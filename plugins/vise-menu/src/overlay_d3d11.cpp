@@ -1081,8 +1081,12 @@ bool file_exists_ansi(const char* path) noexcept {
 
 ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
     static constexpr ImWchar kOverlayGlyphRanges[] = {
-        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement
+        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement (es, pt-BR, de, fr accents)
+        0x0100, 0x024F, // Latin Extended-A & B (œ, Œ, Ÿ, Central/Eastern European)
+        0x0400, 0x052F, // Cyrillic + Cyrillic Supplement (ru)
         0x2010, 0x2027, // General Punctuation (en-dash, em-dash, quotes, bullet, ellipsis)
+        0x20AC, 0x20AC, // Euro sign
+        0x2190, 0x2199, // Arrows
         0,
     };
 
@@ -1160,12 +1164,26 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
         "C:\\Windows\\Fonts\\simhei.ttf",
     };
 
-    // Build exact glyph range covering all active locale strings + common Simplified Chinese.
+    // Build exact fallback glyph range for codepoints not already covered by the primary
+    // Latin/Latin-Extended/Cyrillic font (so Segoe UI renders es/pt-BR/de/fr/ru natively,
+    // while YaHei merges cleanly for CJK and other scripts).
     cjk_ranges.clear();
     ImFontGlyphRangesBuilder builder;
     const std::string corpus = global_menu_i18n().collect_active_utf8_corpus();
     if (!corpus.empty()) {
-        builder.AddText(corpus.c_str(), corpus.c_str() + corpus.size());
+        std::size_t cpos = 0u;
+        std::uint32_t cp = 0u;
+        while (decode_utf8_codepoint(corpus, cpos, cp)) {
+            const bool in_primary =
+                (cp >= 0x0020u && cp <= 0x024Fu) ||
+                (cp >= 0x0400u && cp <= 0x052Fu) ||
+                (cp >= 0x2010u && cp <= 0x2027u) ||
+                cp == 0x20ACu ||
+                (cp >= 0x2190u && cp <= 0x2199u);
+            if (!in_primary && cp > 0x007Fu && cp <= 0xFFFFu) {
+                builder.AddChar(static_cast<ImWchar>(cp));
+            }
+        }
     }
     if (include_full_cjk) {
         static constexpr ImWchar kCjkPunctRanges[] = {

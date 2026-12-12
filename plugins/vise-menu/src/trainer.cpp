@@ -119,6 +119,85 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
     return static_cast<scarlett::CashBucket>(clamped);
 }
 
+struct FreecamPadRaw {
+    float lx = 0.0f;
+    float ly = 0.0f;
+    float rx = 0.0f;
+    float ry = 0.0f;
+    float lt = 0.0f;
+    float rt = 0.0f;
+    bool lb = false;
+    bool rb = false;
+    bool r3 = false;
+    bool active = false;
+};
+
+[[nodiscard]] FreecamPadRaw poll_freecam_xinput_pad() noexcept {
+    struct XiPad {
+        WORD buttons;
+        BYTE lt;
+        BYTE rt;
+        SHORT lx;
+        SHORT ly;
+        SHORT rx;
+        SHORT ry;
+    };
+    struct XiState {
+        DWORD packet;
+        XiPad pad;
+    };
+    using GetStateFn = DWORD(WINAPI*)(DWORD, XiState*);
+
+    static GetStateFn s_get_state = []() noexcept -> GetStateFn {
+        static constexpr const wchar_t* kDlls[] = {
+            L"xinput1_4.dll", L"xinput9_1_0.dll", L"xinput1_3.dll",
+        };
+        for (const wchar_t* dll : kDlls) {
+            HMODULE m = GetModuleHandleW(dll);
+            if (!m) {
+                m = LoadLibraryW(dll);
+            }
+            if (!m) {
+                continue;
+            }
+            if (auto fn = reinterpret_cast<GetStateFn>(GetProcAddress(m, "vise_xinput_get_raw_state"))) {
+                return fn;
+            }
+            if (auto fn = reinterpret_cast<GetStateFn>(GetProcAddress(m, "XInputGetState"))) {
+                return fn;
+            }
+        }
+        return nullptr;
+    }();
+
+    FreecamPadRaw out{};
+    if (!s_get_state) {
+        return out;
+    }
+    for (DWORD slot = 0u; slot < 4u; ++slot) {
+        XiState st{};
+        if (s_get_state(slot, &st) == ERROR_SUCCESS) {
+            out.active = true;
+            out.lx = static_cast<float>(st.pad.lx) / 32767.0f;
+            out.ly = static_cast<float>(st.pad.ly) / 32767.0f;
+            out.rx = static_cast<float>(st.pad.rx) / 32767.0f;
+            out.ry = static_cast<float>(st.pad.ry) / 32767.0f;
+            out.lt = (st.pad.lt > 25u) ? (static_cast<float>(st.pad.lt - 25u) / 230.0f) : 0.0f;
+            out.rt = (st.pad.rt > 25u) ? (static_cast<float>(st.pad.rt - 25u) / 230.0f) : 0.0f;
+            out.lb = (st.pad.buttons & 0x0100u) != 0u;
+            out.rb = (st.pad.buttons & 0x0200u) != 0u;
+            out.r3 = (st.pad.buttons & 0x0080u) != 0u;
+            break;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] double elapsed_ms_since(std::chrono::steady_clock::time_point t0) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(now - t0).count();
+}
+
 [[nodiscard]] bool apply_longarm_carry_limit_for_ped(const natives::Invoker& inv,
                                                      vise::NativeHandle ped,
                                                      int limit,
@@ -1016,11 +1095,17 @@ void Trainer::detach_host() {
     freecam_handle_ = -1;
     freecam_pos_ = {};
     freecam_rot_ = {};
+    freecam_vel_ = {};
     prev_freecam_ = false;
     freecam_has_state_ = false;
+    last_freecam_roll_deg_ = 0.0f;
+    freecam_mouse_dragging_ = false;
+    freecam_photo_hid_hud_ = false;
+    freecam_photo_froze_clock_ = false;
     freecam_frozen_ent_ = {};
     freecam_lock_has_tid_ = false;
     freecam_lock_tid_ = 0;
+    perf_profiler_.reset_all();
     scarlett::firstperson_native_shutdown();
     fp_cam_handle_ = -1;
     prev_first_person_ = false;
@@ -1165,8 +1250,10 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
     }
-    last_script_tick_.store(std::chrono::steady_clock::now(), std::memory_order_relaxed);
+    const auto tick_start = std::chrono::steady_clock::now();
+    last_script_tick_.store(tick_start, std::memory_order_relaxed);
     script_tick_count_.fetch_add(1, std::memory_order_release);
+    perf_profiler_.record_tick_interval(dt_seconds);
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
@@ -1176,9 +1263,12 @@ void Trainer::on_script_tick(double dt_seconds) {
     ext_json_sync_timer_ += dt;
     if (ext_json_sync_timer_ >= 1.0) {
         ext_json_sync_timer_ = 0.0;
+        const auto ext_t0 = std::chrono::steady_clock::now();
         (void)extension_registry().sync_json_bridge(false);
+        perf_profiler_.record_section(PerfSection::ExtensionsBridge, elapsed_ms_since(ext_t0));
     }
 
+    const auto queue_t0 = std::chrono::steady_clock::now();
     if (inv_.ready()) {
         if (menu_open_.load(std::memory_order_acquire)) {
             // The PAD native accepts action hashes. Keep look, steering and pause available.
@@ -1217,10 +1307,17 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     if (!inv_.ready()) {
+        perf_profiler_.record_section(PerfSection::ActionQueue, elapsed_ms_since(queue_t0));
+        perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
+        const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = false;
         hud_.in_vehicle = false;
         hud_.noclip_active = false;
+        hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
+        hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
+        hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
+        hud_.tick_hz = static_cast<float>(ps.tick_hz);
         diag_.natives_ready = false;
         diag_.in_vehicle = false;
         return;
@@ -1231,6 +1328,7 @@ void Trainer::on_script_tick(double dt_seconds) {
             fn();
         }
     }
+    perf_profiler_.record_section(PerfSection::ActionQueue, elapsed_ms_since(queue_t0));
 
     // PersChar despawn/respawn phases operate on pending_wardrobe_op_.perschar while the
     // protagonist ped is despawned, so they must advance before the !ped.valid() early return.
@@ -1260,9 +1358,15 @@ void Trainer::on_script_tick(double dt_seconds) {
         expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
         expire_pending(pending_ped_morph_, PedMorphPhase::Idle);
         expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
+        perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
+        const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = true;
         hud_.in_vehicle = false;
+        hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
+        hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
+        hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
+        hud_.tick_hz = static_cast<float>(ps.tick_hz);
         diag_.natives_ready = true;
         diag_.in_vehicle = false;
         return;
@@ -1302,19 +1406,32 @@ void Trainer::on_script_tick(double dt_seconds) {
         advance_wardrobe_op(ped, dt);
     }
     advance_cannon_vehicle(ped, dt);
+    const auto self_cam_t0 = std::chrono::steady_clock::now();
     apply_self_tick(ped, dt);
     apply_camera_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::SelfAndCamera, elapsed_ms_since(self_cam_t0));
+
+    const auto world_pop_t0 = std::chrono::steady_clock::now();
     apply_world_tick(dt);
     apply_population_tick(dt);
     apply_wanted_tick(ped);
-    apply_vehicle_tick(ped, dt);
-    apply_weapon_tick(ped, dt);
     apply_carry_tick(ped, dt);
     apply_bodyguards_tick(ped);
     apply_blips_tick();
+    perf_profiler_.record_section(PerfSection::WorldAndPop, elapsed_ms_since(world_pop_t0));
+
+    const auto veh_weap_t0 = std::chrono::steady_clock::now();
+    apply_vehicle_tick(ped, dt);
+    apply_weapon_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::VehicleAndWeapon, elapsed_ms_since(veh_weap_t0));
+
+    const auto misc_hud_t0 = std::chrono::steady_clock::now();
     advance_anim_player_tick(ped, dt);
     advance_mission_replay_tick(dt);
     sample_core_stats_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::MissionsAnimsHud, elapsed_ms_since(misc_hud_t0));
+
+    perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
     update_hud_snapshot(ped);
 }
 
@@ -1666,11 +1783,15 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
 }
 
 void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
+    freecam_vel_ = {};
+    freecam_mouse_dragging_ = false;
     if (!inv_.ready()) {
         freecam_handle_ = -1;
         prev_freecam_ = false;
         freecam_has_state_ = false;
         freecam_frozen_ent_ = {};
+        freecam_photo_hid_hud_ = false;
+        freecam_photo_froze_clock_ = false;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             camera_.freecam = false;
@@ -1687,6 +1808,19 @@ void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
             inv_.call<void>(natives::hash::DESTROY_CAM, freecam_handle_, false);
         }
         freecam_handle_ = -1;
+    }
+
+    if (freecam_photo_hid_hud_) {
+        inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
+        freecam_photo_hid_hud_ = false;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        misc_.hide_hud = false;
+    }
+    if (freecam_photo_froze_clock_) {
+        (void)scarlett::set_clock_paused_safe(inv_, false);
+        freecam_photo_froze_clock_ = false;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        world_.freeze_time = false;
     }
 
     if (!pending_tp_.active) {
@@ -1950,8 +2084,11 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         if (!finite_vec3(freecam_pos_) || !finite_vec3(freecam_rot_)) {
             return;
         }
-        freecam_rot_.x = std::clamp(freecam_rot_.x, -1.52f, 1.52f);
-        freecam_rot_.y = 0.0f;
+        freecam_rot_.x = std::clamp(freecam_rot_.x, -kFreecamPitchLimitRad, kFreecamPitchLimitRad);
+        freecam_rot_.y = sanitize_freecam_roll_deg(cst.roll_deg) * kDegToRad;
+        freecam_vel_ = {};
+        freecam_mouse_dragging_ = false;
+        last_freecam_roll_deg_ = sanitize_freecam_roll_deg(cst.roll_deg);
 
         bool used_create_camera_fallback = false;
         int32_t cam = inv_.call<int32_t>(
@@ -2023,48 +2160,94 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
     }
 
     const float dt_f = static_cast<float>(dt);
-    vise::Vec3 move{0.0f, 0.0f, 0.0f};
-    float speed_mult = sanitize_freecam_speed_mult(cst.speed_mult);
+    const float desired_roll_deg = sanitize_freecam_roll_deg(cst.roll_deg);
+    if (std::fabs(desired_roll_deg - last_freecam_roll_deg_) > 0.05f) {
+        freecam_rot_.y = desired_roll_deg * kDegToRad;
+        last_freecam_roll_deg_ = desired_roll_deg;
+    }
 
+    FreecamInputState fin{};
     const bool search_active = menu_search_active_.load(std::memory_order_acquire);
     const bool menu_open = menu_open_.load(std::memory_order_acquire);
 
     if (is_game_foreground() && !search_active) {
-        const float look_rad = std::clamp(cst.look_speed, 30.0f, 180.0f) * kDegToRad * dt_f;
+        // Keyboard flight + look + roll (Z/X roll tilt, R resets roll to level).
         const bool look_up    = key_down('I') || (!menu_open && key_down(VK_UP));
         const bool look_down  = key_down('K') || (!menu_open && key_down(VK_DOWN));
         const bool look_left  = key_down('J') || (!menu_open && key_down(VK_LEFT));
         const bool look_right = key_down('L') || (!menu_open && key_down(VK_RIGHT));
-        if (look_up)    freecam_rot_.x += look_rad;
-        if (look_down)  freecam_rot_.x -= look_rad;
-        if (look_left)  freecam_rot_.z += look_rad;
-        if (look_right) freecam_rot_.z -= look_rad;
-        if (key_down('R')) freecam_rot_.y = 0.0f;
+        if (look_up)    fin.look_pitch += 1.0f;
+        if (look_down)  fin.look_pitch -= 1.0f;
+        if (look_left)  fin.look_yaw   += 1.0f;
+        if (look_right) fin.look_yaw   -= 1.0f;
 
-        freecam_rot_.x = std::clamp(freecam_rot_.x, -1.52f, 1.52f);
-        freecam_rot_.y = std::clamp(freecam_rot_.y, -1.45f, 1.45f);
-        while (freecam_rot_.z > kPi)  freecam_rot_.z -= 2.0f * kPi;
-        while (freecam_rot_.z < -kPi) freecam_rot_.z += 2.0f * kPi;
+        if (key_down('W')) fin.move_forward += 1.0f;
+        if (key_down('S')) fin.move_forward -= 1.0f;
+        if (key_down('D')) fin.move_right   += 1.0f;
+        if (key_down('A')) fin.move_right   -= 1.0f;
+        if (key_down(VK_SPACE) || key_down('E'))   fin.move_up += 1.0f;
+        if (key_down(VK_CONTROL) || key_down('Q')) fin.move_up -= 1.0f;
+        if (!menu_open && key_down('X')) fin.roll_input += 1.0f;
+        if (!menu_open && key_down('Z')) fin.roll_input -= 1.0f;
+        if (key_down('R')) fin.reset_roll = true;
+        fin.sprint = key_down(VK_SHIFT);
+        fin.slow_mod = key_down(VK_MENU);
 
-        const auto fwd = cam_rot_rad_to_forward(freecam_rot_);
-        const vise::Vec3 right{std::cos(freecam_rot_.z), std::sin(freecam_rot_.z), 0.0f};
+        // Smooth RMB mouse-drag look when menu is closed (non-intrusive; never steals cursor).
+        if (!menu_open && key_down(VK_RBUTTON)) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                if (freecam_mouse_dragging_) {
+                    fin.mouse_dx = static_cast<float>(pt.x - freecam_last_mouse_x_);
+                    fin.mouse_dy = static_cast<float>(pt.y - freecam_last_mouse_y_);
+                }
+                freecam_last_mouse_x_ = pt.x;
+                freecam_last_mouse_y_ = pt.y;
+                freecam_mouse_dragging_ = true;
+            }
+        } else {
+            freecam_mouse_dragging_ = false;
+        }
 
-        if (key_down('W')) { move.x += fwd.x; move.y += fwd.y; move.z += fwd.z; }
-        if (key_down('S')) { move.x -= fwd.x; move.y -= fwd.y; move.z -= fwd.z; }
-        if (key_down('D')) { move.x += right.x; move.y += right.y; }
-        if (key_down('A')) { move.x -= right.x; move.y -= right.y; }
-        if (key_down(VK_SPACE) || key_down('E'))   move.z += 1.0f;
-        if (key_down(VK_CONTROL) || key_down('Q')) move.z -= 1.0f;
-        if (key_down(VK_SHIFT))      speed_mult *= 2.5f;
-        else if (key_down(VK_MENU))  speed_mult *= 0.35f;
+        // Smooth Xbox XInput gamepad stick flight when menu is closed.
+        if (!menu_open) {
+            const FreecamPadRaw pad = poll_freecam_xinput_pad();
+            if (pad.active) {
+                fin.move_right   += apply_stick_deadzone(pad.lx);
+                fin.move_forward += apply_stick_deadzone(pad.ly);
+                fin.look_yaw     -= apply_stick_deadzone(pad.rx);
+                fin.look_pitch   += apply_stick_deadzone(pad.ry);
+                fin.move_up      += (pad.rt - pad.lt);
+                if (pad.rb) fin.roll_input += 1.0f;
+                if (pad.lb) fin.roll_input -= 1.0f;
+                if (pad.r3) fin.reset_roll = true;
+            }
+        }
+    } else {
+        freecam_mouse_dragging_ = false;
     }
 
-    const float len = std::sqrt(move.x * move.x + move.y * move.y + move.z * move.z);
-    if (len > 0.001f) {
-        const float step = (std::clamp(cst.speed, 5.0f, 150.0f) * speed_mult * dt_f) / len;
-        freecam_pos_.x += move.x * step;
-        freecam_pos_.y += move.y * step;
-        freecam_pos_.z += move.z * step;
+    FreecamPose pose{
+        {freecam_pos_.x, freecam_pos_.y, freecam_pos_.z},
+        {freecam_rot_.x, freecam_rot_.y, freecam_rot_.z},
+        {freecam_vel_.x, freecam_vel_.y, freecam_vel_.z},
+    };
+    FreecamStepParams step_params{};
+    step_params.base_speed = cst.speed;
+    step_params.speed_mult = sanitize_freecam_speed_mult(cst.speed_mult);
+    step_params.look_speed_deg_per_sec = cst.look_speed;
+    step_params.dt_sec = dt_f;
+    step_freecam_pose(pose, fin, step_params);
+
+    freecam_pos_ = {pose.pos.x, pose.pos.y, pose.pos.z};
+    freecam_rot_ = {pose.rot_rad.x, pose.rot_rad.y, pose.rot_rad.z};
+    freecam_vel_ = {pose.velocity.x, pose.velocity.y, pose.velocity.z};
+
+    const float live_roll_deg = sanitize_freecam_roll_deg(freecam_rot_.y * kFreecamRadToDeg);
+    if (std::fabs(live_roll_deg - last_freecam_roll_deg_) > 0.05f) {
+        last_freecam_roll_deg_ = live_roll_deg;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        camera_.roll_deg = live_roll_deg;
     }
 
     inv_.call<void>(natives::hash::SET_CAM_COORD, freecam_handle_, freecam_pos_, false);
@@ -5642,6 +5825,7 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         }
     }
 
+    const PerfProfilerSnapshot perf_snap = perf_profiler_.snapshot();
     std::lock_guard<std::mutex> hlk(hud_mutex_);
     hud_.show_speedometer = (speedo_mode != 0);
     hud_.use_mph = (speedo_mode == 2);
@@ -5658,6 +5842,10 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     hud_.noclip_active = noclip_active;
     hud_.freecam_active = (freecam_handle_ >= 0 && freecam_has_state_);
     hud_.natives_ready = true;
+    hud_.tick_last_ms = static_cast<float>(perf_snap.total().last_ms);
+    hud_.tick_avg_ms = static_cast<float>(perf_snap.total().avg_ms);
+    hud_.tick_max_ms = static_cast<float>(perf_snap.total().max_ms);
+    hud_.tick_hz = static_cast<float>(perf_snap.tick_hz);
     hud_.protagonist_name = protag_name;
     hud_.zone_name = zone_name;
     hud_.street_hash = street_hash;
@@ -6763,7 +6951,8 @@ void Trainer::shutdown_restore() {
     noclip_release_ticks_ = 0;
     prev_noclip_ = false;
 
-    if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid()) {
+    if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid() ||
+        freecam_photo_hid_hud_ || freecam_photo_froze_clock_) {
         stop_freecam_unconditionally(ped);
     }
     stop_first_person_unconditionally(true);
@@ -7806,7 +7995,9 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "misc_diagnostics") return build_live_diagnostics_page();
     if (menu_id == "loadouts")        return build_loadouts_page();
     if (menu_id == "loadouts_delete") return build_loadouts_delete_page();
-    if (menu_id == "settings")        return build_settings_page();
+    if (menu_id == "settings")             return build_settings_page();
+    if (menu_id == "settings_diagnostics") return build_settings_diagnostics_page();
+    if (menu_id == "settings_perf")        return build_settings_perf_page();
     if (menu_id == "obj_spawner")     return build_object_spawner_page();
     if (menu_id == "obj_verified")    return build_object_verified_page();
     if (menu_id == "obj_live")        return build_object_live_page();
@@ -11827,14 +12018,35 @@ MenuPage Trainer::build_camera_freecam_page() {
     p.subtitle = "FREECAM / PHOTO MODE";
 
     p.rows.push_back(make_toggle(
-        "Freecam / Photo Mode",
-        "Starts smoothly at gameplay camera pos/rot. WASD fly, Q/E or Space/Ctrl up/down, Arrows/IJKL look, Shift sprint.",
+        "Free-Cam / Photo Mode",
+        "Smooth WASD + RMB mouse / gamepad stick flight. Space/E/RT up, Ctrl/Q/LT down, Z/X or LB/RB roll, Shift boost.",
         cst.freecam,
         [this](bool v) { set_freecam_enabled(v, true); }));
 
+    {
+        std::vector<std::string> preset_labels;
+        preset_labels.reserve(kFreecamSpeedPresets.size());
+        for (const auto& sp : kFreecamSpeedPresets) {
+            preset_labels.emplace_back(sp.name);
+        }
+        p.rows.push_back(make_choice(
+            "Speed Preset",
+            "Quick flight speed presets: Slow (0.35x), Normal (1.0x), Fast (2.25x), Turbo (4.5x).",
+            std::move(preset_labels),
+            freecam_speed_mult_to_preset_index(cst.speed_mult),
+            [this](int idx) {
+                const float mult = freecam_speed_preset_mult(idx);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    camera_.speed_mult = mult;
+                }
+                notify(std::string("Free-Cam Speed: ") + freecam_speed_preset_label(idx));
+            }));
+    }
+
     p.rows.push_back(make_float_slider(
         "Freecam Speed",
-        "Photo Mode flight speed multiplier (0.25x to 5.00x).",
+        "Fine-tune Photo Mode flight speed multiplier (0.25x to 5.00x).",
         sanitize_freecam_speed_mult(cst.speed_mult), kMinFreecamSpeedMult, kMaxFreecamSpeedMult, 0.25f, "%.2fx",
         [this](float v) {
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -11843,7 +12055,7 @@ MenuPage Trainer::build_camera_freecam_page() {
 
     p.rows.push_back(make_float_slider(
         "Freecam FOV",
-        "Field of view in degrees (20-110 deg).",
+        "Field of view in degrees (20-120 deg).",
         sanitize_freecam_fov(cst.fov), kMinFreecamFovDeg, kMaxFreecamFovDeg, 2.0f, "%.0f deg",
         [this](float v) {
             const float clamped = sanitize_freecam_fov(v);
@@ -11856,16 +12068,54 @@ MenuPage Trainer::build_camera_freecam_page() {
             });
         }));
 
+    p.rows.push_back(make_float_slider(
+        "Camera Roll",
+        "Dutch-angle roll tilt in degrees (-80 to +80 deg). Also Z/X or LB/RB in flight, R/R3 to level.",
+        sanitize_freecam_roll_deg(cst.roll_deg), -kFreecamRollLimitDeg, kFreecamRollLimitDeg, 2.0f, "%.0f deg",
+        [this](float v) {
+            const float clamped = sanitize_freecam_roll_deg(v);
+            { std::lock_guard<std::mutex> lk(state_mutex_); camera_.roll_deg = clamped; }
+            enqueue([this, clamped]() {
+                freecam_rot_.y = clamped * kDegToRad;
+                last_freecam_roll_deg_ = clamped;
+                if (freecam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, freecam_handle_)) {
+                    inv_.call<void>(natives::hash::SET_CAM_ROT, freecam_handle_, freecam_rot_, static_cast<int32_t>(2), false);
+                }
+            });
+        }));
+
+    p.rows.push_back(make_action(
+        "Reset Roll",
+        "Levels camera roll back to 0 degrees.",
+        [this]() {
+            { std::lock_guard<std::mutex> lk(state_mutex_); camera_.roll_deg = 0.0f; }
+            enqueue([this]() {
+                freecam_rot_.y = 0.0f;
+                last_freecam_roll_deg_ = 0.0f;
+                if (freecam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, freecam_handle_)) {
+                    inv_.call<void>(natives::hash::SET_CAM_ROT, freecam_handle_, freecam_rot_, static_cast<int32_t>(2), false);
+                }
+                notify("Camera roll reset to 0 deg");
+            });
+        },
+        "0 deg"));
+
     p.rows.push_back(make_section("PHOTO MODE ENVIRONMENT"));
 
     p.rows.push_back(make_toggle(
-        "Freeze World Time",
-        "Pauses the in-game clock while framing shots (restored on unload).",
+        "Freeze World / Pause Clock",
+        "Pauses the in-game clock while framing shots (cleanly restored on Photo Mode exit or unload).",
         freeze_world_time,
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); world_.freeze_time = v; }
-            enqueue([this, v]() {
+            bool in_fc = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                world_.freeze_time = v;
+                in_fc = camera_.freecam;
+            }
+            enqueue([this, v, in_fc]() {
                 if (scarlett::set_clock_paused_safe(inv_, v)) {
+                    freecam_photo_froze_clock_ = v && in_fc;
                     notify(v ? "World time frozen" : "World time resumed");
                 } else {
                     log(VISE_LOG_WARN, "set_clock_paused_safe failed for world time freeze toggle");
@@ -11875,13 +12125,19 @@ MenuPage Trainer::build_camera_freecam_page() {
         }));
 
     p.rows.push_back(make_toggle(
-        "Hide Game HUD",
-        "Hides the in-game HUD cleanly for screenshots (restored on unload).",
+        "Hide HUD",
+        "Hides the in-game HUD cleanly for screenshots (cleanly restored on Photo Mode exit or unload).",
         hide_game_hud,
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); misc_.hide_hud = v; }
-            enqueue([this, v]() {
+            bool in_fc = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                misc_.hide_hud = v;
+                in_fc = camera_.freecam;
+            }
+            enqueue([this, v, in_fc]() {
                 inv_.call<void>(natives::hash::SET_HUD_ENABLED, !v);
+                freecam_photo_hid_hud_ = v && in_fc;
                 notify(v ? "Game HUD hidden" : "Game HUD shown");
             });
         }));
@@ -11910,8 +12166,8 @@ MenuPage Trainer::build_camera_freecam_page() {
     p.rows.push_back(make_section("ACTIONS"));
 
     p.rows.push_back(make_action(
-        "Teleport Player to Freecam",
-        "Streams ground collision and safely warps your ped or vehicle to the freecam position.",
+        "Teleport Player to Camera",
+        "Streams ground collision and safely warps your ped or vehicle to the active camera position.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -11937,13 +12193,14 @@ MenuPage Trainer::build_camera_freecam_page() {
 
     p.rows.push_back(make_action(
         "Reset Gameplay Camera",
-        "Disables freecam, destroys scripted camera, and restores normal view.",
+        "Disables freecam, resets FOV/roll, restores HUD/clock, and returns to normal view.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.freecam = false;
                 camera_.speed_mult = 1.0f;
-                camera_.fov = 60.0f;
+                camera_.fov = kFreecamFovDefaultDeg;
+                camera_.roll_deg = 0.0f;
                 camera_.motion_blur = 0.0f;
             }
             enqueue([this]() {
@@ -11958,17 +12215,30 @@ MenuPage Trainer::build_camera_freecam_page() {
 MenuPage Trainer::build_world_page() {
     WorldState wst{};
     bool hide_minimap = false;
+    bool freecam_active = false;
     int exp_tag = kExplosionTagDefault;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = world_;
         hide_minimap = misc_.hide_minimap;
+        freecam_active = camera_.freecam;
         exp_tag = std::clamp(weapon_.explosion_type, 0, kExplosionTagMax);
     }
 
     MenuPage p{};
     p.id = "world";
     p.subtitle = "WORLD & TIME";
+
+    {
+        MenuRow fc_row = make_submenu(
+            "Free-Cam / Photo Mode",
+            "Smooth WASD + mouse/stick flight, speed presets, roll tilt, 20-120 deg FOV, Hide HUD, Pause Clock & Camera Warp.",
+            "camera_freecam");
+        if (freecam_active) {
+            fc_row.right_text = "ACTIVE";
+        }
+        p.rows.push_back(std::move(fc_row));
+    }
 
     {
         bool mflag = false;
@@ -14463,6 +14733,13 @@ MenuPage Trainer::build_settings_page() {
             maybe_auto_save_profile();
         }));
 
+    p.rows.push_back(make_section("DIAGNOSTICS"));
+
+    p.rows.push_back(make_submenu(
+        "Diagnostics",
+        "Built-in Plugin Performance profiler (tick timings, frame budget, Luau bridge) and live telemetry diagnostics.",
+        "settings_diagnostics"));
+
     p.rows.push_back(make_section("PERSISTENCE"));
 
     p.rows.push_back(make_toggle("Persist Core Gameplay Toggles",
@@ -14493,6 +14770,129 @@ MenuPage Trainer::build_settings_page() {
             reset_settings_to_defaults();
             notify("Settings reset to defaults");
         }));
+
+    return p;
+}
+
+MenuPage Trainer::build_settings_diagnostics_page() {
+    const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
+    char avg_buf[32]{};
+    std::snprintf(avg_buf, sizeof(avg_buf), "%.2f ms", ps.total().avg_ms);
+
+    MenuPage p{};
+    p.id = "settings_diagnostics";
+    p.subtitle = "DIAGNOSTICS";
+
+    MenuRow perf_row = make_submenu(
+        "Plugin Performance",
+        "Live script tick Hz, frame budget bar, per-subsystem last/avg/max ms, Luau bridge summary & compact Perf HUD.",
+        "settings_perf");
+    perf_row.right_text = avg_buf;
+    p.rows.push_back(std::move(perf_row));
+
+    p.rows.push_back(make_submenu(
+        "Live Diagnostics",
+        "Live protagonist, coordinates, vehicle telemetry, road hash, wanted stars, and active Luau script count.",
+        "misc_diagnostics"));
+
+    return p;
+}
+
+MenuPage Trainer::build_settings_perf_page() {
+    const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
+    const MenuSettings cfg = menu_settings();
+    const LuauScriptSnapshot luau_snap = luau_snapshot(false);
+    const std::size_t ext_menu_count = extension_registry().submenu_count();
+    const std::size_t ext_item_count = extension_registry().item_count();
+
+    char hz_buf[32]{};
+    std::snprintf(hz_buf, sizeof(hz_buf), "%.1f Hz", ps.tick_hz);
+
+    char total_ms_buf[64]{};
+    std::snprintf(total_ms_buf, sizeof(total_ms_buf), "%.2f / %.2f / %.2f ms",
+                  ps.total().last_ms, ps.total().avg_ms, ps.total().max_ms);
+
+    const std::string budget_str = format_budget_bar(ps.total().avg_ms);
+    const std::string ticks_str = std::to_string(ps.total_ticks);
+
+    MenuPage p{};
+    p.id = "settings_perf";
+    p.subtitle = "PLUGIN PERFORMANCE";
+
+    p.rows.push_back(make_section("RUNTIME SUMMARY"));
+    p.rows.push_back(make_action(
+        "Script Tick Rate",
+        "Measured game script thread dispatch frequency (rolling 64-tick window).",
+        {},
+        hz_buf));
+    p.rows.push_back(make_action(
+        "Frame Budget (16.67ms)",
+        "Share of a 60 FPS frame budget used by trainer ticks (OK <2ms, WARN 2-5ms, HOT >5ms).",
+        {},
+        budget_str));
+    p.rows.push_back(make_action(
+        "Trainer Tick (Last/Avg/Max)",
+        "Total on_script_tick execution time in milliseconds (last / 64-tick avg / peak).",
+        {},
+        total_ms_buf));
+    p.rows.push_back(make_action(
+        "Total Script Ticks",
+        "Cumulative trainer script ticks processed since plugin attach.",
+        {},
+        ticks_str));
+
+    p.rows.push_back(make_section("PER-SUBSYSTEM TIMING"));
+    for (std::size_t i = 1u; i < static_cast<std::size_t>(PerfSection::Count); ++i) {
+        const auto& sec = ps.sections[i];
+        char sec_buf[64]{};
+        std::snprintf(sec_buf, sizeof(sec_buf), "%.2f / %.2f / %.2f ms",
+                      sec.last_ms, sec.avg_ms, sec.max_ms);
+        p.rows.push_back(make_action(
+            sec.name,
+            "Per-subsystem tick timing in ms (last / rolling avg / peak).",
+            {},
+            sec_buf));
+    }
+
+    p.rows.push_back(make_section("LUAU & EXTENSIONS BRIDGE"));
+    const std::string luau_right =
+        std::to_string(luau_snap.active_count) + " / " + std::to_string(kLuauActiveScriptLimit);
+    p.rows.push_back(make_action(
+        "Active Luau Scripts",
+        "Live scripts running in scripts/ out of vise-luau's 8-script limit.",
+        {},
+        luau_right));
+
+    char ext_buf[64]{};
+    std::snprintf(ext_buf, sizeof(ext_buf), "%zu menus / %zu items",
+                  ext_menu_count, ext_item_count);
+    p.rows.push_back(make_action(
+        "Extension Bridge Registry",
+        "Custom menus and items registered over the C ABI / Luau JSON bridge.",
+        {},
+        ext_buf));
+
+    p.rows.push_back(make_section("HUD & ACTIONS"));
+    p.rows.push_back(make_toggle(
+        "Compact Perf HUD (FPS + Tick ms)",
+        "Shows a lightweight corner pill with live FPS, average tick ms, and peak tick ms (auto-saved).",
+        cfg.show_perf_hud,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.show_perf_hud = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Perf HUD ON" : "Perf HUD OFF");
+        }));
+
+    p.rows.push_back(make_action(
+        "Reset Peak Stats",
+        "Clears recorded peak (max_ms) spikes across all trainer subsystems.",
+        [this]() {
+            perf_profiler_.reset_peaks();
+            notify("Peak performance stats reset");
+        },
+        "RESET"));
 
     return p;
 }

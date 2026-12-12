@@ -55,8 +55,20 @@ struct LocaleDescriptor {
     if (lower == "zh-tw" || lower == "zh-hant") {
         return "zh-TW";
     }
-    if (lower == "pt-br") {
+    if (lower == "pt" || lower == "pt-br") {
         return "pt-BR";
+    }
+    if (lower == "es" || lower == "es-es" || lower == "es-mx") {
+        return "es";
+    }
+    if (lower == "de" || lower == "de-de") {
+        return "de";
+    }
+    if (lower == "fr" || lower == "fr-fr") {
+        return "fr";
+    }
+    if (lower == "ru" || lower == "ru-ru") {
+        return "ru";
     }
     return clean;
 }

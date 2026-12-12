@@ -150,6 +150,7 @@ struct MenuSettings {
     float menu_opacity = kMenuOpacityDefault; // Panel background opacity (0.80..1.00, default 0.95)
     int toggle_vk = 0x73; // VK_F4 (also VK_INSERT accepted as secondary)
     bool show_telemetry_hud = false; // Compact corner Telemetry HUD bar (default OFF)
+    bool show_perf_hud = false;      // Compact corner FPS + Tick-ms profiler readout (default OFF)
     bool gamepad_enabled = true;     // Xbox XInput gamepad navigation
     int gamepad_combo = 0;           // 0 = RB + D-Pad Left, 1 = RB + A, 2 = LB + D-Pad Left
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
@@ -252,6 +253,10 @@ struct HudState {
     bool freecam_active = false;
     bool natives_ready = false;
     float fps = 0.0f;
+    float tick_last_ms = 0.0f;
+    float tick_avg_ms = 0.0f;
+    float tick_max_ms = 0.0f;
+    float tick_hz = 0.0f;
     std::string protagonist_name; // "Jason" / "Lucia" when known, empty otherwise
     std::string zone_name;        // Live Leonida region / area name (e.g. "Vice City", "Leonida Keys")
     uint32_t street_hash = 0u;    // Live PATH::GET_STREET_NAME_AT_COORD JOAAT32 hash

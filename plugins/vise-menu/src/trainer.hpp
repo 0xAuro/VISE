@@ -3,6 +3,7 @@
 #include "anim_player.hpp"
 #include "explosion_catalog.hpp"
 #include "fast_run_hooks.hpp"
+#include "freecam_photo.hpp"
 #include "input_nav.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
@@ -12,6 +13,7 @@
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
+#include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
 #include "protagonist_stats.hpp"
 #include "saved_locations.hpp"
@@ -110,10 +112,10 @@ struct VehicleCannonLaunch {
 
 inline constexpr float kMinSafeTimeScale     = 0.05f; // Never pass 0.0f (locks g_TimeScaleLocked @ 0x098F8278)
 inline constexpr float kMaxSafeTimeScale     = 1.0f;
-inline constexpr float kMinFreecamFovDeg     = 20.0f;
-inline constexpr float kMaxFreecamFovDeg     = 110.0f;
-inline constexpr float kMinFreecamSpeedMult  = 0.25f;
-inline constexpr float kMaxFreecamSpeedMult  = 5.0f;
+inline constexpr float kMinFreecamFovDeg     = kFreecamFovMinDeg;
+inline constexpr float kMaxFreecamFovDeg     = kFreecamFovMaxDeg;
+inline constexpr float kMinFreecamSpeedMult  = kFreecamSpeedMultMin;
+inline constexpr float kMaxFreecamSpeedMult  = kFreecamSpeedMultMax;
 inline constexpr float kMinFirstPersonFovDeg = 50.0f;
 inline constexpr float kMaxFirstPersonFovDeg = 110.0f;
 inline constexpr float kMinFirstPersonForwardOffset = -0.20f;
@@ -621,6 +623,10 @@ public:
 
     [[nodiscard]] std::vector<LiveOutfitPresetEntry> live_outfit_presets_snapshot() const;
     [[nodiscard]] std::vector<LiveWardrobeItemEntry> live_wardrobe_items_snapshot() const;
+
+    // Live plugin performance profiler snapshot & peak reset.
+    [[nodiscard]] PerfProfilerSnapshot perf_snapshot() const { return perf_profiler_.snapshot(); }
+    void reset_perf_peaks() noexcept { perf_profiler_.reset_peaks(); }
     [[nodiscard]] WardrobeGroomingState wardrobe_state_snapshot() const;
 
     // Core gameplay toggle persistence & Fun Guns helpers.
@@ -860,6 +866,7 @@ private:
         float speed_mult = 1.0f; // Photo Mode speed multiplier [0.25x..5.0x]
         float look_speed = 90.0f;
         float fov = 60.0f;
+        float roll_deg = 0.0f;   // Camera roll tilt in degrees [-80..+80]
         float motion_blur = 0.0f;
         float shake_amplitude = 1.0f;
         bool first_person = false;
@@ -1305,6 +1312,8 @@ private:
     MenuPage build_loadouts_page();
     MenuPage build_loadouts_delete_page();
     MenuPage build_settings_page();
+    MenuPage build_settings_diagnostics_page();
+    MenuPage build_settings_perf_page();
     MenuPage build_object_spawner_page();
     MenuPage build_object_verified_page();
     MenuPage build_object_live_page();
@@ -1526,13 +1535,21 @@ private:
     int32_t freecam_handle_ = -1;
     vise::Vec3 freecam_pos_{};
     vise::Vec3 freecam_rot_{};
+    vise::Vec3 freecam_vel_{};
     bool prev_freecam_ = false;
     bool freecam_has_state_ = false;
     float last_freecam_fov_ = 60.0f;
     float last_freecam_blur_ = 0.0f;
+    float last_freecam_roll_deg_ = 0.0f;
+    bool freecam_mouse_dragging_ = false;
+    int freecam_last_mouse_x_ = 0;
+    int freecam_last_mouse_y_ = 0;
+    bool freecam_photo_hid_hud_ = false;
+    bool freecam_photo_froze_clock_ = false;
     vise::NativeHandle freecam_frozen_ent_{};
     bool freecam_lock_has_tid_ = false;
     int32_t freecam_lock_tid_ = 0;
+    TrainerPerfProfiler perf_profiler_{};
 
     int32_t fp_cam_handle_ = -1;
     bool prev_first_person_ = false;

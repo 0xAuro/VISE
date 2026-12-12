@@ -1,6 +1,7 @@
 #include "carry_spawner_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "first_person_controller.hpp"
+#include "freecam_photo.hpp"
 #include "input_nav.hpp"
 #include "leonida_landmarks.hpp"
 #include "loadout_presets.hpp"
@@ -9,6 +10,7 @@
 #include "menu_settings.hpp"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
+#include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
@@ -29,6 +31,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -2660,15 +2663,233 @@ void test_menu_i18n_and_settings_language() {
     CHECK(!i18n.set_language("xx-NOPE"));
     CHECK(i18n.language() == "en");
 
-    // 4. Settings persistence round-trip for ui.language.
+    // 4. Settings persistence round-trip for ui.language and ui.show_perf_hud.
     MenuSettingsStore store(tmp.path / "vise-menu-settings.json");
     MenuProfileData prof{};
     prof.ui.language = "zh-CN";
+    prof.ui.show_perf_hud = true;
     store.set_data(prof);
     CHECK(store.save());
     MenuSettingsStore reloaded(tmp.path / "vise-menu-settings.json");
     CHECK(reloaded.load());
     CHECK(reloaded.data().ui.language == "zh-CN");
+    CHECK(reloaded.data().ui.show_perf_hud);
+}
+
+void test_community_locale_packs() {
+    using namespace vise_menu;
+
+#ifdef VISE_MENU_LOCALES_DIR
+    const std::filesystem::path locales_dir(VISE_MENU_LOCALES_DIR);
+#else
+    const std::filesystem::path locales_dir("plugins/vise-menu/locales");
+#endif
+    CHECK(std::filesystem::is_directory(locales_dir));
+
+    struct PackExpect {
+        const char* code;
+        const char* filename;
+        const char* expected_name;
+        bool require_cyrillic;
+    };
+    static constexpr std::array<PackExpect, 5> kPacks = {{
+        {"es",    "es.json",    "Español",        false},
+        {"pt-BR", "pt-BR.json", "Português (BR)", false},
+        {"de",    "de.json",    "Deutsch",        false},
+        {"fr",    "fr.json",    "Français",       false},
+        {"ru",    "ru.json",    "Русский",        true},
+    }};
+
+    static constexpr std::array<const char*, 16> kRequiredKeys = {{
+        "MAIN MENU",
+        "ON",
+        "OFF",
+        "Self Menu",
+        "Vehicle Menu",
+        "Weapon Menu",
+        "World & Time",
+        "Settings",
+        "Handling & Stance",
+        "Mission Replay / Stage Launcher",
+        "Animation Player",
+        "Free-Cam / Photo Mode",
+        "Plugin Performance",
+        "Reset Peak Stats",
+        "Hide HUD",
+        "Teleport Player to Camera",
+    }};
+
+    for (const auto& pack : kPacks) {
+        const auto file_path = locales_dir / pack.filename;
+        CHECK(std::filesystem::is_regular_file(file_path));
+
+        std::ifstream ifs(file_path, std::ios::binary);
+        CHECK(static_cast<bool>(ifs));
+        const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(!raw.empty());
+        CHECK(is_valid_utf8(raw));
+
+        std::unordered_map<std::string, std::string> strings;
+        std::string display_name;
+        CHECK(parse_locale_json(raw, strings, display_name));
+        CHECK(!display_name.empty());
+        CHECK(display_name == pack.expected_name);
+        CHECK(strings.size() >= 100u);
+
+        bool saw_cyrillic = false;
+        bool saw_non_ascii = false;
+        for (const auto& [k, v] : strings) {
+            CHECK(!k.empty() && !v.empty());
+            CHECK(is_valid_utf8(k) && is_valid_utf8(v));
+            std::size_t pos = 0u;
+            std::uint32_t cp = 0u;
+            while (decode_utf8_codepoint(v, pos, cp)) {
+                if (cp >= 0x80u) {
+                    saw_non_ascii = true;
+                }
+                if (cp >= 0x0400u && cp <= 0x04FFu) {
+                    saw_cyrillic = true;
+                }
+            }
+        }
+        CHECK(saw_non_ascii);
+        if (pack.require_cyrillic) {
+            CHECK(saw_cyrillic);
+        }
+        for (const char* req : kRequiredKeys) {
+            const auto it = strings.find(req);
+            CHECK(it != strings.end() && !it->second.empty());
+        }
+    }
+
+    // Load all 5 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    MenuI18n i18n(locales_dir);
+    const auto avail = i18n.available_locales();
+    CHECK(avail.size() >= 7u); // en, zh-CN, de, es, fr, pt-BR, ru
+    for (const auto& pack : kPacks) {
+        CHECK(i18n.set_language(pack.code));
+        CHECK(i18n.language() == pack.code);
+        CHECK(i18n.language_display_name(pack.code) == pack.expected_name);
+        CHECK(i18n.translate("Settings") != "Settings");
+        CHECK(i18n.translate("Plugin Performance") != "Plugin Performance");
+        const std::string corpus = i18n.collect_active_utf8_corpus();
+        CHECK(is_valid_utf8(corpus));
+        CHECK(corpus.find(pack.expected_name) != std::string::npos);
+    }
+}
+
+void test_freecam_photo_math() {
+    using namespace vise_menu;
+
+    // Clamping & NaN sanitization.
+    CHECK(std::fabs(sanitize_freecam_fov_deg(5.0f) - 20.0f) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_fov_deg(120.0f) - 120.0f) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_fov_deg(180.0f) - 120.0f) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_fov_deg(std::numeric_limits<float>::quiet_NaN()) - 60.0f) < 1e-4f);
+
+    CHECK(std::fabs(sanitize_freecam_roll_deg(-120.0f) - (-80.0f)) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_roll_deg(120.0f) - 80.0f) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_roll_deg(std::numeric_limits<float>::quiet_NaN()) - 0.0f) < 1e-4f);
+
+    CHECK(std::fabs(sanitize_freecam_speed_multiplier(0.01f) - 0.25f) < 1e-4f);
+    CHECK(std::fabs(sanitize_freecam_speed_multiplier(99.0f) - 5.0f) < 1e-4f);
+
+    // Speed preset mapping (Slow, Normal, Fast, Turbo).
+    CHECK(kFreecamSpeedPresets.size() == 4u);
+    for (int i = 0; i < 4; ++i) {
+        const float mult = freecam_speed_preset_mult(i);
+        CHECK(freecam_speed_mult_to_preset_index(mult) == i);
+        CHECK(freecam_speed_preset_label(i) != nullptr);
+    }
+
+    // Angle wrapping & stick deadzone.
+    CHECK(std::fabs(wrap_angle_rad(3.0f * kFreecamPi) - (-kFreecamPi)) < 1e-3f ||
+          std::fabs(wrap_angle_rad(3.0f * kFreecamPi) - kFreecamPi) < 1e-3f);
+    CHECK(std::fabs(apply_stick_deadzone(0.10f, 0.18f)) < 1e-6f);
+    CHECK(apply_stick_deadzone(0.90f, 0.18f) > 0.5f);
+    CHECK(apply_stick_deadzone(-0.90f, 0.18f) < -0.5f);
+
+    // Pose integration: forward along yaw=0 (+Y), roll clamp, reset_roll, mouse look, and damping.
+    FreecamPose pose{};
+    FreecamStepParams params{};
+    params.base_speed = 30.0f;
+    params.speed_mult = 1.0f;
+    params.dt_sec = 0.05f;
+
+    FreecamInputState in{};
+    in.move_forward = 1.0f;
+    in.roll_input = 1.0f;
+    in.mouse_dx = 100.0f;
+    for (int i = 0; i < 20; ++i) {
+        step_freecam_pose(pose, in, params);
+    }
+    CHECK(pose.pos.y > 0.0f || pose.pos.x != 0.0f);
+    CHECK(pose.rot_rad.y > 0.0f && pose.rot_rad.y <= kFreecamRollLimitRad + 1e-4f);
+
+    // Reset roll snaps back to 0.
+    FreecamInputState reset_in{};
+    reset_in.reset_roll = true;
+    step_freecam_pose(pose, reset_in, params);
+    CHECK(std::fabs(pose.rot_rad.y) < 1e-5f);
+
+    // Release input -> velocity smoothly decays to zero.
+    FreecamInputState idle{};
+    for (int i = 0; i < 60; ++i) {
+        step_freecam_pose(pose, idle, params);
+    }
+    CHECK(std::fabs(pose.velocity.x) < 1e-3f &&
+          std::fabs(pose.velocity.y) < 1e-3f &&
+          std::fabs(pose.velocity.z) < 1e-3f);
+}
+
+void test_perf_profiler_rolling_stats() {
+    using namespace vise_menu;
+
+    RollingPerfStats st{};
+    st.record(-5.0);
+    st.record(std::numeric_limits<double>::quiet_NaN());
+    CHECK(st.samples == 2u && st.last_ms == 0.0 && st.max_ms == 0.0);
+
+    st.reset_all();
+    // Feed 100 samples (> 64 window) with one spike at sample 10.
+    for (int i = 0; i < 100; ++i) {
+        st.record(i == 10 ? 12.5 : 1.0);
+    }
+    CHECK(st.samples == 100u);
+    CHECK(std::fabs(st.last_ms - 1.0) < 1e-6);
+    CHECK(std::fabs(st.avg_ms - 1.0) < 1e-6); // Spike aged out of 64-sample rolling window
+    CHECK(std::fabs(st.max_ms - 12.5) < 1e-6);
+
+    st.reset_peaks();
+    CHECK(std::fabs(st.max_ms - 1.0) < 1e-6);
+
+    // Budget classification & bar formatting.
+    CHECK(classify_frame_budget(0.8) == FrameBudgetGrade::Healthy);
+    CHECK(classify_frame_budget(2.5) == FrameBudgetGrade::Moderate);
+    CHECK(classify_frame_budget(7.0) == FrameBudgetGrade::Heavy);
+    CHECK(std::string_view(frame_budget_label(FrameBudgetGrade::Healthy)) == "OK");
+    CHECK(std::string_view(frame_budget_label(FrameBudgetGrade::Moderate)) == "WARN");
+    CHECK(std::string_view(frame_budget_label(FrameBudgetGrade::Heavy)) == "HOT");
+    const std::string bar = format_budget_bar(8.3333, 16.6667, 10u);
+    CHECK(bar.find("[#####.....]") != std::string::npos);
+    CHECK(bar.find("HOT") != std::string::npos);
+
+    // TrainerPerfProfiler snapshot & peak reset.
+    TrainerPerfProfiler prof{};
+    for (int i = 0; i < 10; ++i) {
+        prof.record_tick_interval(1.0 / 60.0);
+        prof.record_section(PerfSection::TotalTick, i == 3 ? 6.0 : 0.5);
+        prof.record_section(PerfSection::SelfAndCamera, 0.2);
+    }
+    const auto snap1 = prof.snapshot();
+    CHECK(snap1.total_ticks == 10u);
+    CHECK(std::fabs(snap1.tick_hz - 60.0) < 0.5);
+    CHECK(std::fabs(snap1.total().max_ms - 6.0) < 1e-6);
+    CHECK(std::fabs(snap1.sections[static_cast<std::size_t>(PerfSection::SelfAndCamera)].avg_ms - 0.2) < 1e-6);
+
+    prof.reset_peaks();
+    const auto snap2 = prof.snapshot();
+    CHECK(std::fabs(snap2.total().max_ms - 0.5) < 1e-6);
 }
 
 int main() {
@@ -2702,11 +2923,14 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_community_locale_packs();
+    test_freecam_photo_math();
+    test_perf_profiler_rolling_stats();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (27/27 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (30/30 suites)\n");
     return EXIT_SUCCESS;
 }

@@ -880,6 +880,7 @@ public:
                       "    \"menu_opacity\": %.2f,\n"
                       "    \"toggle_vk\": %d,\n"
                       "    \"show_telemetry_hud\": %s,\n"
+                      "    \"show_perf_hud\": %s,\n"
                       "    \"gamepad_enabled\": %s,\n"
                       "    \"gamepad_combo\": %d,\n"
                       "    \"sound_haptics\": %s,\n"
@@ -894,6 +895,7 @@ public:
                       static_cast<double>(ui.menu_opacity),
                       ui.toggle_vk,
                       ui.show_telemetry_hud ? "true" : "false",
+                      ui.show_perf_hud ? "true" : "false",
                       ui.gamepad_enabled ? "true" : "false",
                       ui.gamepad_combo,
                       ui.sound_haptics ? "true" : "false",
@@ -1036,6 +1038,10 @@ public:
             }
             if (menu_settings_detail::find_json_bool(obj, "show_telemetry_hud", bval)) {
                 parsed.ui.show_telemetry_hud = bval;
+                recognized = true;
+            }
+            if (menu_settings_detail::find_json_bool(obj, "show_perf_hud", bval)) {
+                parsed.ui.show_perf_hud = bval;
                 recognized = true;
             }
             if (menu_settings_detail::find_json_bool(obj, "gamepad_enabled", bval)) {
