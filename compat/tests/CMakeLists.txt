@@ -71,3 +71,35 @@ if(WIN32 AND TARGET vise_mock_vicehook_fixture)
              COMMAND vise_compat_layer_tests vicehook_asi)
     set_tests_properties(vise.compat.vicehook_asi PROPERTIES TIMEOUT 15)
 endif()
+
+add_executable(vise_compat_stress_tests
+    compat_stress_tests.cpp
+)
+target_link_libraries(vise_compat_stress_tests PRIVATE
+    vise::offline_core
+    vise::compat_vicehook_headers
+)
+if(WIN32 AND TARGET vise_compat_vicehook)
+    target_link_libraries(vise_compat_stress_tests PRIVATE vise::compat_vicehook)
+    add_custom_command(TARGET vise_compat_stress_tests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:vise_compat_vicehook>"
+            "$<TARGET_FILE_DIR:vise_compat_stress_tests>"
+        COMMENT "Staging ViceHook.dll alongside vise_compat_stress_tests"
+    )
+endif()
+vise_compat_warnings(vise_compat_stress_tests)
+
+foreach(scenario IN ITEMS shvi_abi_handshake shvi_lifecycle_stress)
+    add_test(NAME vise.compat.stress.${scenario}
+             COMMAND vise_compat_stress_tests ${scenario})
+    set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15)
+endforeach()
+
+if(WIN32 AND TARGET vise_compat_vicehook)
+    foreach(scenario IN ITEMS vicehook_fibers vicehook_keyboard_reentrant vicehook_natives_overlay)
+        add_test(NAME vise.compat.stress.${scenario}
+                 COMMAND vise_compat_stress_tests ${scenario})
+        set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15)
+    endforeach()
+endif()
