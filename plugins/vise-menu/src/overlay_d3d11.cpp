@@ -113,6 +113,7 @@ public:
     ~XInputDynamic() {
         set_suppress_mask(0u);
         stop_vibration();
+        sdl3_.shutdown();
         if (mod_) {
             FreeLibrary(mod_);
             mod_ = nullptr;
@@ -133,156 +134,70 @@ public:
         return get_state_ != nullptr;
     }
 
-    [[nodiscard]] bool poll_buttons(std::int64_t now_ms, std::uint16_t& out_buttons) noexcept {
-        out_buttons = 0u;
+    [[nodiscard]] bool poll_snapshot(std::int64_t now_ms, GamepadSnapshot& out) noexcept {
+        out = GamepadSnapshot{};
+        GamepadSnapshot xi_snap{};
         if (get_state_ != nullptr) {
             XInputStateRaw st{};
             if (active_slot_ < 4u) {
                 if (get_state_(active_slot_, &st) == ERROR_SUCCESS) {
-                    out_buttons = st.Gamepad.wButtons;
-                    return true;
+                    xi_snap = make_xinput_gamepad_snapshot(
+                        st.Gamepad.wButtons,
+                        st.Gamepad.bLeftTrigger,
+                        st.Gamepad.bRightTrigger,
+                        st.Gamepad.sThumbLX,
+                        st.Gamepad.sThumbLY,
+                        st.Gamepad.sThumbRX,
+                        st.Gamepad.sThumbRY);
+                } else {
+                    active_slot_ = 4u;
+                    last_scan_ms_ = 0;
                 }
-                active_slot_ = 4u;
-                last_scan_ms_ = 0;
             }
-
-            if (now_ms - last_scan_ms_ >= 500) {
+            if (!xi_snap.connected && (now_ms - last_scan_ms_ >= 500)) {
                 last_scan_ms_ = now_ms;
                 for (DWORD slot = 0u; slot < 4u; ++slot) {
                     if (get_state_(slot, &st) == ERROR_SUCCESS) {
                         active_slot_ = slot;
-                        out_buttons = st.Gamepad.wButtons;
-                        return true;
+                        xi_snap = make_xinput_gamepad_snapshot(
+                            st.Gamepad.wButtons,
+                            st.Gamepad.bLeftTrigger,
+                            st.Gamepad.bRightTrigger,
+                            st.Gamepad.sThumbLX,
+                            st.Gamepad.sThumbLY,
+                            st.Gamepad.sThumbRX,
+                            st.Gamepad.sThumbRY);
+                        break;
                     }
                 }
             }
         }
-        // No XInput answer (missing XInput, or no Xbox slot): borrow a pad the runner
-        // already opened through its own SDL3.dll. Never SDL_OpenGamepad.
-        return poll_sdl3(now_ms, out_buttons);
-    }
 
-    [[nodiscard]] bool poll_sdl3(std::int64_t now_ms, std::uint16_t& out_buttons) noexcept {
-        (void)now_ms;
-        using GetPadsFn = std::uint32_t*(__cdecl*)(int*);
-        using FromIdFn = void*(__cdecl*)(std::uint32_t);
-        using ButtonFn = bool(__cdecl*)(void*, int);
-        using FreeFn = void(__cdecl*)(void*);
-        using LockFn = void(__cdecl*)();
-        using IsVirtFn = bool(__cdecl*)(std::uint32_t);
-
-        struct SdlApi {
-            HMODULE mod = nullptr;
-            GetPadsFn get_pads = nullptr;
-            FromIdFn from_id = nullptr;
-            ButtonFn button = nullptr;
-            FreeFn sdl_free = nullptr;
-            LockFn lock_js = nullptr;
-            LockFn unlock_js = nullptr;
-            IsVirtFn is_virt = nullptr;
-        };
-        static SdlApi api{};
-
-        const HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
-        if (sdl == nullptr) {
-            api = {};
-            return false;
-        }
-        if (api.mod != sdl) {
-            api = {};
-            api.mod = sdl;
-            api.get_pads = reinterpret_cast<GetPadsFn>(GetProcAddress(sdl, "SDL_GetGamepads"));
-            api.from_id = reinterpret_cast<FromIdFn>(GetProcAddress(sdl, "SDL_GetGamepadFromID"));
-            api.button = reinterpret_cast<ButtonFn>(GetProcAddress(sdl, "SDL_GetGamepadButton"));
-            api.sdl_free = reinterpret_cast<FreeFn>(GetProcAddress(sdl, "SDL_free"));
-            api.lock_js = reinterpret_cast<LockFn>(GetProcAddress(sdl, "SDL_LockJoysticks"));
-            api.unlock_js = reinterpret_cast<LockFn>(GetProcAddress(sdl, "SDL_UnlockJoysticks"));
-            api.is_virt = reinterpret_cast<IsVirtFn>(GetProcAddress(sdl, "SDL_IsJoystickVirtual"));
-        }
-        if (api.get_pads == nullptr || api.from_id == nullptr || api.button == nullptr ||
-            api.sdl_free == nullptr) {
-            return false;
+        GamepadSnapshot sdl_snap{};
+        try {
+            (void)sdl3_.poll(now_ms, sdl_snap);
+        } catch (...) {
+            sdl_snap = GamepadSnapshot{};
         }
 
-        // Joystick lock is optional. Take it only when both ends resolve, and drop it
-        // with RAII before this function returns. SDL mutexes are recursive, so the
-        // SDL calls below may lock again. Do not call out of SDL while it is held.
-        struct JoyLock {
-            LockFn unlock = nullptr;
-            bool held = false;
-            JoyLock() = default;
-            JoyLock(const JoyLock&) = delete;
-            JoyLock& operator=(const JoyLock&) = delete;
-            ~JoyLock() {
-                if (held && unlock != nullptr) {
-                    unlock();
-                }
+        out = merge_gamepad_snapshots(sdl_snap, xi_snap, last_active_backend_);
+        if (out.connected) {
+            if (out.has_any_activity()) {
+                last_active_backend_ = out.backend;
             }
-        };
-        struct IdsGuard {
-            FreeFn free_fn = nullptr;
-            void* ids = nullptr;
-            IdsGuard() = default;
-            IdsGuard(const IdsGuard&) = delete;
-            IdsGuard& operator=(const IdsGuard&) = delete;
-            ~IdsGuard() {
-                if (free_fn != nullptr && ids != nullptr) {
-                    free_fn(ids);
-                }
-            }
-        };
-
-        JoyLock joy_lock;
-        if (api.lock_js != nullptr && api.unlock_js != nullptr) {
-            api.lock_js();
-            joy_lock.unlock = api.unlock_js;
-            joy_lock.held = true;
+            active_backend_ = out.backend;
+            return true;
         }
-
-        int count = 0;
-        std::uint32_t* ids = api.get_pads(&count);
-        IdsGuard ids_guard;
-        ids_guard.free_fn = api.sdl_free;
-        ids_guard.ids = ids;
-        if (ids == nullptr || count <= 0) {
-            return false;
-        }
-
-        // SDL_GamepadButton -> XInput button bit. Snapshot while the joystick lock is held
-        // and the SDL_Gamepad* from this tick is still live. Never cache that pointer.
-        static constexpr struct { int sdl; std::uint16_t xi; } kMap[] = {
-            {0, 0x1000u}, {1, 0x2000u}, {2, 0x4000u}, {3, 0x8000u},
-            {4, 0x0020u}, {6, 0x0010u}, {9, 0x0100u}, {10, 0x0200u},
-            {11, 0x0001u}, {12, 0x0002u}, {13, 0x0004u}, {14, 0x0008u},
-        };
-
-        std::uint16_t bits = 0u;
-        bool found = false;
-        for (int i = 0; i < count; ++i) {
-            const std::uint32_t id = ids[i];
-            if (api.is_virt != nullptr && api.is_virt(id)) {
-                continue;
-            }
-            void* pad = api.from_id(id);
-            if (pad == nullptr) {
-                continue;
-            }
-            for (const auto& mapped : kMap) {
-                if (api.button(pad, mapped.sdl)) {
-                    bits = static_cast<std::uint16_t>(bits | mapped.xi);
-                }
-            }
-            found = true;
-            break;
-        }
-        if (!found) {
-            return false;
-        }
-        out_buttons = bits;
-        return true;
+        active_backend_ = GamepadBackend::None;
+        return false;
     }
 
     void trigger_pulse(WORD left_motor, WORD right_motor, std::int64_t now_ms, std::int64_t duration_ms) noexcept {
+        if (active_backend_ == GamepadBackend::Sdl3) {
+            const auto dur = static_cast<std::uint32_t>(std::clamp<std::int64_t>(duration_ms, 1, 1000));
+            sdl3_.rumble(left_motor, right_motor, dur);
+            return;
+        }
         if (!set_state_ || active_slot_ >= 4u) {
             return;
         }
@@ -321,6 +236,9 @@ private:
     bool vibrating_ = false;
     DWORD vib_slot_ = 4u;
     std::int64_t vib_until_ms_ = 0;
+    Sdl3GamepadPoller sdl3_{};
+    GamepadBackend active_backend_ = GamepadBackend::None;
+    GamepadBackend last_active_backend_ = GamepadBackend::None;
 };
 
 // In-memory IAT guard on the host runner's USER32.dll!GetAsyncKeyState import.
@@ -743,28 +661,29 @@ struct InputPoller {
             ui->toggle_open();
         }
 
-        // XInput when a slot answers; otherwise the SDL3 pad the runner already opened.
-        if (cfg.gamepad_enabled) {
-            std::uint16_t pad_buttons = 0u;
-            if (xinput.poll_buttons(now_ms, pad_buttons)) {
-                const GamepadNavActions pad = gamepad.poll(
-                    pad_buttons, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
-                if (pad.any()) {
-                    last_input_was_gamepad = true;
-                }
-                if (pad.toggle) {
-                    ui->toggle_open();
-                } else if (ui->is_open()) {
-                    if (pad.up)        run_noexcept_action("pad.up", [&]() { ui->nav_up(); });
-                    if (pad.down)      run_noexcept_action("pad.down", [&]() { ui->nav_down(); });
-                    if (pad.left)      run_noexcept_action("pad.left", [&]() { ui->nav_left(); });
-                    if (pad.right)     run_noexcept_action("pad.right", [&]() { ui->nav_right(); });
-                    if (pad.select)    run_noexcept_action("pad.select", [&]() { ui->nav_select(); });
-                    if (pad.back)      run_noexcept_action("pad.back", [&]() { ui->nav_back(); });
-                    if (pad.secondary) run_noexcept_action("pad.secondary", [&]() { ui->nav_secondary(); });
-                }
-            } else {
-                gamepad.reset_all();
+        // Merge dynamic SDL3 (DualSense/DualShock/Switch) with XInput (Xbox).
+        GamepadSnapshot pad_snap{};
+        const bool pad_connected = xinput.poll_snapshot(now_ms, pad_snap);
+        ui->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
+
+        if (cfg.gamepad_enabled && pad_connected) {
+            const GamepadNavActions pad = gamepad.poll_snapshot(
+                pad_snap, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
+            if (pad.any()) {
+                last_input_was_gamepad = true;
+            }
+            if (pad.toggle) {
+                ui->toggle_open();
+            } else if (ui->is_open()) {
+                if (pad.up)        run_noexcept_action("pad.up", [&]() { ui->nav_up(); });
+                if (pad.down)      run_noexcept_action("pad.down", [&]() { ui->nav_down(); });
+                if (pad.page_up)   run_noexcept_action("pad.page_up", [&]() { ui->nav_page_up(); });
+                if (pad.page_down) run_noexcept_action("pad.page_down", [&]() { ui->nav_page_down(); });
+                if (pad.left)      run_noexcept_action("pad.left", [&]() { ui->nav_left(); });
+                if (pad.right)     run_noexcept_action("pad.right", [&]() { ui->nav_right(); });
+                if (pad.select)    run_noexcept_action("pad.select", [&]() { ui->nav_select(); });
+                if (pad.back)      run_noexcept_action("pad.back", [&]() { ui->nav_back(); });
+                if (pad.secondary) run_noexcept_action("pad.secondary", [&]() { ui->nav_secondary(); });
             }
         } else {
             gamepad.reset_all();

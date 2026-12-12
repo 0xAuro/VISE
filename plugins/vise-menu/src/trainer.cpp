@@ -119,20 +119,7 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
     return static_cast<scarlett::CashBucket>(clamped);
 }
 
-struct FreecamPadRaw {
-    float lx = 0.0f;
-    float ly = 0.0f;
-    float rx = 0.0f;
-    float ry = 0.0f;
-    float lt = 0.0f;
-    float rt = 0.0f;
-    bool lb = false;
-    bool rb = false;
-    bool r3 = false;
-    bool active = false;
-};
-
-[[nodiscard]] FreecamPadRaw poll_freecam_xinput_pad() noexcept {
+[[nodiscard]] GamepadSnapshot poll_freecam_xinput_pad() noexcept {
     struct XiPad {
         WORD buttons;
         BYTE lt;
@@ -170,27 +157,23 @@ struct FreecamPadRaw {
         return nullptr;
     }();
 
-    FreecamPadRaw out{};
     if (!s_get_state) {
-        return out;
+        return GamepadSnapshot{};
     }
     for (DWORD slot = 0u; slot < 4u; ++slot) {
         XiState st{};
         if (s_get_state(slot, &st) == ERROR_SUCCESS) {
-            out.active = true;
-            out.lx = static_cast<float>(st.pad.lx) / 32767.0f;
-            out.ly = static_cast<float>(st.pad.ly) / 32767.0f;
-            out.rx = static_cast<float>(st.pad.rx) / 32767.0f;
-            out.ry = static_cast<float>(st.pad.ry) / 32767.0f;
-            out.lt = (st.pad.lt > 25u) ? (static_cast<float>(st.pad.lt - 25u) / 230.0f) : 0.0f;
-            out.rt = (st.pad.rt > 25u) ? (static_cast<float>(st.pad.rt - 25u) / 230.0f) : 0.0f;
-            out.lb = (st.pad.buttons & 0x0100u) != 0u;
-            out.rb = (st.pad.buttons & 0x0200u) != 0u;
-            out.r3 = (st.pad.buttons & 0x0080u) != 0u;
-            break;
+            return make_xinput_gamepad_snapshot(
+                st.pad.buttons,
+                st.pad.lt,
+                st.pad.rt,
+                st.pad.lx,
+                st.pad.ly,
+                st.pad.rx,
+                st.pad.ry);
         }
     }
-    return out;
+    return GamepadSnapshot{};
 }
 
 [[nodiscard]] double elapsed_ms_since(std::chrono::steady_clock::time_point t0) noexcept {
@@ -1031,6 +1014,7 @@ bool parse_menu_suffix_index(std::string_view menu_id, std::string_view prefix, 
 Trainer::Trainer() = default;
 
 Trainer::~Trainer() {
+    freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
     erase_runtime_ext(this);
 }
@@ -2209,18 +2193,20 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
             freecam_mouse_dragging_ = false;
         }
 
-        // Smooth Xbox XInput gamepad stick flight when menu is closed.
+        // Smooth PlayStation SDL3 (DualSense/DualShock) + Xbox XInput gamepad stick flight when menu is closed.
         if (!menu_open) {
-            const FreecamPadRaw pad = poll_freecam_xinput_pad();
-            if (pad.active) {
-                fin.move_right   += apply_stick_deadzone(pad.lx);
-                fin.move_forward += apply_stick_deadzone(pad.ly);
-                fin.look_yaw     -= apply_stick_deadzone(pad.rx);
-                fin.look_pitch   += apply_stick_deadzone(pad.ry);
-                fin.move_up      += (pad.rt - pad.lt);
-                if (pad.rb) fin.roll_input += 1.0f;
-                if (pad.lb) fin.roll_input -= 1.0f;
-                if (pad.r3) fin.reset_roll = true;
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            GamepadSnapshot sdl_pad{};
+            (void)freecam_sdl3_pad_.poll(now_ms, sdl_pad);
+            const GamepadSnapshot xi_pad = poll_freecam_xinput_pad();
+            const GamepadSnapshot pad = merge_gamepad_snapshots(
+                sdl_pad, xi_pad, freecam_last_pad_backend_);
+            if (pad.connected) {
+                if (pad.has_any_activity()) {
+                    freecam_last_pad_backend_ = pad.backend;
+                }
+                apply_gamepad_to_freecam_input(pad, fin);
             }
         }
     } else {
@@ -6258,7 +6244,11 @@ HudState Trainer::hud_snapshot() const {
 
 LiveDiagnosticsSnapshot Trainer::diagnostics_snapshot() const {
     std::lock_guard<std::mutex> lk(hud_mutex_);
-    return diag_;
+    LiveDiagnosticsSnapshot snap = diag_;
+    snap.active_gamepad_kind = active_gamepad_kind_;
+    snap.active_gamepad_backend = active_gamepad_backend_;
+    snap.active_gamepad_name = active_gamepad_name_;
+    return snap;
 }
 
 void Trainer::trigger_quick_waypoint() {
@@ -6751,6 +6741,28 @@ void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept 
     menu_search_active_.store(search_active, std::memory_order_release);
 }
 
+void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    active_gamepad_kind_ = kind;
+    active_gamepad_backend_ = backend;
+    active_gamepad_name_ = std::move(device_name);
+}
+
+GamepadKind Trainer::active_gamepad_kind() const noexcept {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return active_gamepad_kind_;
+}
+
+GamepadBackend Trainer::active_gamepad_backend() const noexcept {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return active_gamepad_backend_;
+}
+
+std::string Trainer::active_controller_diag_text() const {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return format_active_controller_diag(active_gamepad_kind_, active_gamepad_backend_);
+}
+
 bool Trainer::is_menu_search_active() const noexcept {
     return menu_search_active_.load(std::memory_order_acquire);
 }
@@ -6785,6 +6797,7 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
     {
         std::lock_guard<std::mutex> qlk(queue_mutex_);
@@ -14060,6 +14073,19 @@ MenuPage Trainer::build_live_diagnostics_page() {
         "Active scripts in scripts/ out of vise-luau's 8-script limit.",
         {},
         luau_right));
+    {
+        const std::string ctrl_right = format_active_controller_diag(
+            d.active_gamepad_kind, d.active_gamepad_backend);
+        std::string ctrl_desc = "Active gamepad controller & input backend (dynamic SDL3 PlayStation or Xbox XInput).";
+        if (!d.active_gamepad_name.empty()) {
+            ctrl_desc += " Device: " + d.active_gamepad_name + ".";
+        }
+        p.rows.push_back(make_action(
+            "Active Controller",
+            std::move(ctrl_desc),
+            {},
+            ctrl_right));
+    }
     p.rows.push_back(make_action(
         "VISE Menu Build",
         "Loaded plugin version and target GTA VI build.",
@@ -14703,25 +14729,33 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_toggle("Xbox Gamepad Navigation",
-        "Enables dynamic XInput controller navigation (D-Pad, A=Select, B=Back, X=Favorite).",
+        "Enables dynamic Xbox (XInput) and PlayStation DualSense/DualShock (SDL3) controller navigation.",
         cfg.gamepad_enabled,
         [this](bool v) {
             auto s = menu_settings();
             s.gamepad_enabled = v;
             set_menu_settings(s);
             maybe_auto_save_profile();
-            notify(v ? "Xbox Gamepad Nav ON" : "Xbox Gamepad Nav OFF");
+            notify(v ? "Gamepad Nav ON" : "Gamepad Nav OFF");
         }));
 
-    p.rows.push_back(make_choice("Gamepad Open Combo",
-        "Controller button chord to open or hide the menu.",
-        {"RB + D-Pad Left", "RB + A", "LB + D-Pad Left"}, cfg.gamepad_combo,
-        [this](int idx) {
-            auto s = menu_settings();
-            s.gamepad_combo = std::clamp(idx, 0, static_cast<int>(GamepadCombo::Count) - 1);
-            set_menu_settings(s);
-            maybe_auto_save_profile();
-        }));
+    {
+        const GamepadKind active_kind = active_gamepad_kind();
+        std::vector<std::string> combo_labels;
+        combo_labels.reserve(static_cast<std::size_t>(GamepadCombo::Count));
+        for (int i = 0; i < static_cast<int>(GamepadCombo::Count); ++i) {
+            combo_labels.emplace_back(gamepad_combo_label(i, active_kind));
+        }
+        p.rows.push_back(make_choice("Gamepad Open Combo",
+            "Controller button chord to open or hide the menu (L1 + D-Pad Right also works anytime).",
+            std::move(combo_labels), cfg.gamepad_combo,
+            [this](int idx) {
+                auto s = menu_settings();
+                s.gamepad_combo = std::clamp(idx, 0, static_cast<int>(GamepadCombo::Count) - 1);
+                set_menu_settings(s);
+                maybe_auto_save_profile();
+            }));
+    }
 
     p.rows.push_back(make_toggle("Menu Sound & Haptics",
         "Subtle UI audio cues and short Xbox controller haptic feedback on menu actions.",
@@ -14776,8 +14810,17 @@ MenuPage Trainer::build_settings_page() {
 
 MenuPage Trainer::build_settings_diagnostics_page() {
     const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
+    const LiveDiagnosticsSnapshot diag = diagnostics_snapshot();
     char avg_buf[32]{};
     std::snprintf(avg_buf, sizeof(avg_buf), "%.2f ms", ps.total().avg_ms);
+
+    const std::string ctrl_right = format_active_controller_diag(
+        diag.active_gamepad_kind, diag.active_gamepad_backend);
+    std::string ctrl_desc =
+        "Active controller & input backend (DualSense / DualShock via dynamic SDL3, Xbox via XInput, or None).";
+    if (!diag.active_gamepad_name.empty()) {
+        ctrl_desc += " Device: " + diag.active_gamepad_name + ".";
+    }
 
     MenuPage p{};
     p.id = "settings_diagnostics";
@@ -14794,6 +14837,12 @@ MenuPage Trainer::build_settings_diagnostics_page() {
         "Live Diagnostics",
         "Live protagonist, coordinates, vehicle telemetry, road hash, wanted stars, and active Luau script count.",
         "misc_diagnostics"));
+
+    p.rows.push_back(make_action(
+        "Active Controller",
+        std::move(ctrl_desc),
+        {},
+        ctrl_right));
 
     return p;
 }

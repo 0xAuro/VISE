@@ -15,6 +15,7 @@
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
+#include "sdl3_gamepad.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
@@ -2892,6 +2893,161 @@ void test_perf_profiler_rolling_stats() {
     CHECK(std::fabs(snap2.total().max_ms - 0.5) < 1e-6);
 }
 
+void test_sdl3_gamepad_and_playstation_logic() {
+    using namespace vise_menu;
+
+    // 1. classify_sdl3_gamepad_type: DualSense, DualSense Edge, DualShock 4/3, Xbox, Switch, Generic.
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypePs5, 0u, 0u) == GamepadKind::DualSense);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeUnknown, kUsbVidSony, kUsbPidDualSense) == GamepadKind::DualSense);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeStandard, kUsbVidSony, kUsbPidDualSenseEdge) == GamepadKind::DualSense);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypePs4, 0u, 0u) == GamepadKind::DualShock);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypePs3, 0u, 0u) == GamepadKind::DualShock);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeUnknown, kUsbVidSony, kUsbPidDualShock4V1) == GamepadKind::DualShock);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeStandard, kUsbVidSony, kUsbPidDualShock4V2) == GamepadKind::DualShock);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeXbox360, 0u, 0u) == GamepadKind::Xbox);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeXboxOne, 0u, 0u) == GamepadKind::Xbox);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeUnknown, kUsbVidMicrosoft, 0x028Eu) == GamepadKind::Xbox);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeNintendoSwitchPro, 0u, 0u) == GamepadKind::Nintendo);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeNintendoSwitchJoyconPr, 0u, 0u) == GamepadKind::Nintendo);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeUnknown, kUsbVidNintendo, 0x2009u) == GamepadKind::Nintendo);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeStandard, 0x1234u, 0x5678u) == GamepadKind::Generic);
+    CHECK(classify_sdl3_gamepad_type(kSdlGamepadTypeUnknown, 0u, 0u) == GamepadKind::Generic);
+
+    CHECK(is_playstation_gamepad(GamepadKind::DualSense));
+    CHECK(is_playstation_gamepad(GamepadKind::DualShock));
+    CHECK(!is_playstation_gamepad(GamepadKind::Xbox));
+    CHECK(!is_playstation_gamepad(GamepadKind::Nintendo));
+    CHECK(!is_playstation_gamepad(GamepadKind::Generic));
+    CHECK(!is_playstation_gamepad(GamepadKind::None));
+
+    // Diagnostics label formatting.
+    CHECK(format_active_controller_diag(GamepadKind::DualSense, GamepadBackend::Sdl3) == "DualSense (SDL3)");
+    CHECK(format_active_controller_diag(GamepadKind::DualShock, GamepadBackend::Sdl3) == "DualShock (SDL3)");
+    CHECK(format_active_controller_diag(GamepadKind::Xbox, GamepadBackend::XInput) == "Xbox (XInput)");
+    CHECK(format_active_controller_diag(GamepadKind::None, GamepadBackend::None) == "None");
+
+    // PlayStation vs Xbox combo labels and short hints.
+    CHECK(std::string_view(gamepad_combo_label(static_cast<int>(GamepadCombo::LbDpadRight), GamepadKind::DualSense)) == "L1 + D-Pad Right");
+    CHECK(std::string_view(gamepad_combo_label(static_cast<int>(GamepadCombo::RbA), GamepadKind::DualSense)) == "R1 + Cross");
+    CHECK(std::string_view(gamepad_combo_short_hint(static_cast<int>(GamepadCombo::LbDpadRight), GamepadKind::DualShock)) == "L1+Right");
+    CHECK(std::string_view(gamepad_combo_label(static_cast<int>(GamepadCombo::LbDpadRight), GamepadKind::Xbox)) == "LB + D-Pad Right");
+    CHECK(std::string_view(gamepad_combo_short_hint(static_cast<int>(GamepadCombo::LbDpadRight), GamepadKind::Xbox)) == "LB+Right");
+
+    // 2. Axis & trigger normalization + deadzone.
+    CHECK(std::fabs(normalize_sdl3_stick_axis(-32768, true) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(normalize_sdl3_stick_axis(32767, true) + 1.0f) < 1e-5f);
+    CHECK(std::fabs(normalize_sdl3_stick_axis(16384, false) - 0.5f) < 0.001f);
+    CHECK(normalize_sdl3_trigger_axis(-50) == 0.0f);
+    CHECK(std::fabs(normalize_sdl3_trigger_axis(32767) - 1.0f) < 1e-5f);
+    CHECK(apply_trigger_deadzone(0.05f) == 0.0f);
+    CHECK(apply_trigger_deadzone(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+    CHECK(std::fabs(apply_trigger_deadzone(1.0f) - 1.0f) < 1e-5f);
+
+    // 3. Merging SDL3 PlayStation and XInput Xbox snapshots.
+    GamepadSnapshot ps5{};
+    ps5.connected = true;
+    ps5.kind = GamepadKind::DualSense;
+    ps5.backend = GamepadBackend::Sdl3;
+    ps5.device_name = "DualSense Wireless Controller";
+
+    GamepadSnapshot xbox = make_xinput_gamepad_snapshot(0u, 0u, 0u, 0, 0, 0, 0);
+    // Both idle with no prior preference -> prefers PlayStation SDL3.
+    CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::None).kind == GamepadKind::DualSense);
+    // Active Xbox input seamlessly switches to Xbox.
+    xbox.buttons = kPadBtnSouth;
+    CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::Sdl3).kind == GamepadKind::Xbox);
+    // Once Xbox was last active and both idle -> retains Xbox until DualSense is touched.
+    xbox.buttons = 0u;
+    CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::XInput).kind == GamepadKind::Xbox);
+    // Touching DualSense switches immediately back to DualSense.
+    ps5.buttons = kPadBtnCross;
+    CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::XInput).kind == GamepadKind::DualSense);
+    ps5.buttons = 0u;
+
+    // 4. GamepadSnapshot -> Menu navigation actions (L1+D-Pad Right, Left Stick, Cross/Circle/L1/R1/Square/Triangle).
+    GamepadNavPoller nav{};
+    // L1 + D-Pad Right opens menu even with default combo (0 = R1+Left), without leaking right or page_up.
+    ps5.buttons = kPadBtnL1 | kPadBtnDpadRight;
+    auto act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::RbDpadLeft), 100);
+    CHECK(act.toggle && !act.right && !act.page_up);
+
+    // Release chord cleanly.
+    ps5.buttons = 0u;
+    CHECK(!nav.poll_snapshot(ps5, true, true, 0, 150).any());
+
+    // Left stick up/down/left/right navigation while menu open (dominant axis).
+    ps5.left_y = 0.85f;
+    ps5.left_x = 0.20f;
+    act = nav.poll_snapshot(ps5, true, true, 0, 200);
+    CHECK(act.up && !act.right);
+    ps5.left_y = 0.0f;
+    ps5.left_x = -0.80f;
+    act = nav.poll_snapshot(ps5, true, true, 0, 250);
+    CHECK(act.left && !act.up);
+    ps5.left_x = 0.0f;
+
+    // Left stick while menu closed must NOT trigger L1+Right toggle chord.
+    ps5.buttons = kPadBtnL1;
+    ps5.left_x = 0.95f;
+    act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::LbDpadRight), 300);
+    CHECK(!act.toggle && !act.any());
+    ps5.buttons = 0u;
+    ps5.left_x = 0.0f;
+
+    // Cross=Select, Circle=Back, Square & Triangle=Secondary.
+    ps5.buttons = kPadBtnCross;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 400).select);
+    ps5.buttons = kPadBtnCircle;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 450).back);
+    ps5.buttons = kPadBtnSquare;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 500).secondary);
+    ps5.buttons = 0u;
+    (void)nav.poll_snapshot(ps5, true, true, 0, 520);
+    ps5.buttons = kPadBtnTriangle;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 550).secondary);
+    ps5.buttons = 0u;
+    (void)nav.poll_snapshot(ps5, true, true, 0, 570);
+
+    // L1 tap-release triggers page_up; R1 tap-release triggers page_down.
+    ps5.buttons = kPadBtnL1;
+    CHECK(!nav.poll_snapshot(ps5, true, true, 0, 600).page_up);
+    ps5.buttons = 0u;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 640).page_up);
+
+    ps5.buttons = kPadBtnR1;
+    CHECK(!nav.poll_snapshot(ps5, true, true, 0, 700).page_down);
+    ps5.buttons = 0u;
+    CHECK(nav.poll_snapshot(ps5, true, true, 0, 740).page_down);
+
+    // 5. GamepadSnapshot -> Free-Cam axis & trigger mapping.
+    FreecamInputState fin{};
+    ps5.left_x = 0.10f; // inside deadzone -> 0
+    ps5.left_y = 0.85f; // forward > 0
+    ps5.right_x = 0.80f; // look right -> look_yaw < 0
+    ps5.right_y = 0.70f; // pitch up > 0
+    ps5.left_trigger = 0.25f;
+    ps5.right_trigger = 0.90f; // R2 > L2 -> move_up > 0
+    ps5.buttons = kPadBtnR1 | kPadBtnR3;
+    apply_gamepad_to_freecam_input(ps5, fin);
+    CHECK(fin.move_right == 0.0f);
+    CHECK(fin.move_forward > 0.5f);
+    CHECK(fin.look_yaw < -0.4f);
+    CHECK(fin.look_pitch > 0.3f);
+    CHECK(fin.move_up > 0.5f);
+    CHECK(fin.roll_input > 0.5f);
+    CHECK(fin.reset_roll);
+
+    // L1 rolls CCW.
+    FreecamInputState fin2{};
+    ps5.buttons = kPadBtnL1;
+    ps5.left_trigger = 1.0f;
+    ps5.right_trigger = 0.0f;
+    apply_gamepad_to_freecam_input(ps5, fin2);
+    CHECK(fin2.roll_input < -0.5f);
+    CHECK(fin2.move_up < -0.9f);
+    CHECK(!fin2.reset_roll);
+}
+
 int main() {
     test_float_step_decimals();
     test_input_nav();
@@ -2926,11 +3082,12 @@ int main() {
     test_community_locale_packs();
     test_freecam_photo_math();
     test_perf_profiler_rolling_stats();
+    test_sdl3_gamepad_and_playstation_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (30/30 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (31/31 suites)\n");
     return EXIT_SUCCESS;
 }
