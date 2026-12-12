@@ -27,6 +27,7 @@
 #include <vise.h>
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/spawn_intercept.hpp>
 
 #include <array>
 #include <atomic>
@@ -91,6 +92,10 @@ struct PedSpawnNative {
     // Optional.
     void (*on_fault)(const char* step, const void* target,
                      const FaultReport& report) noexcept = nullptr;
+    // Optional spawn filter / interception registry. When attached, VISE::_CREATE_PED
+    // evaluates registered filters before streaming/spawning and can block or substitute
+    // the requested model hash.
+    SpawnInterceptor* interceptor = nullptr;
     // Set after any fault: the native then refuses every call.
     std::atomic<bool> disabled{false};
 };

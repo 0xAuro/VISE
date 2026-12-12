@@ -70,7 +70,7 @@ vise_status_t vehicle_create_native(void* user, NativeCallContext& ctx) noexcept
     if (ctx.arg_count != vehicle_create_native_args)
         return VISE_ERR_INVALID_ARG;
 
-    const uint64_t model = ctx.arg_u64(0);
+    uint64_t model = ctx.arg_u64(0);
     const uint64_t xy = ctx.arg_u64(1);
     const float x = std::bit_cast<float>(static_cast<uint32_t>(xy));
     const float y = std::bit_cast<float>(static_cast<uint32_t>(xy >> 32u));
@@ -82,6 +82,26 @@ vise_status_t vehicle_create_native(void* user, NativeCallContext& ctx) noexcept
     if (!native->thread_ready())
         return VISE_ERR_UNAVAILABLE;
 
+    if (native->interceptor) {
+        SpawnRequest req{};
+        req.kind = SpawnKind::vehicle;
+        req.source = SpawnSource::vise_native;
+        req.model_hash = model;
+        req.x = x;
+        req.y = y;
+        req.z = z;
+        req.heading = heading;
+        const SpawnDecision decision = native->interceptor->evaluate(req);
+        if (decision.action == SpawnAction::block) {
+            ctx.set_return_i32(-1);
+            return VISE_OK;
+        }
+        if (decision.action == SpawnAction::replace && decision.model_hash != 0u) {
+            model = decision.model_hash;
+        }
+    }
+
+    SpawnInterceptor::ScopedBypass game_hook_bypass;
     VehicleCreateRequest request{};
     fill_request(request, model, x, y, z, heading);
     SubmitCall call{native->game.submit, &request, vehicle_create_no_request, 0};

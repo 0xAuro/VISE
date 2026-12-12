@@ -7649,6 +7649,71 @@ type ViseGameUiApi = {
     radio: ViseGameUiRadioApi,
 }
 
+type ViseSpawnKind = "ped" | "vehicle" | "any"
+
+type ViseSpawnRequest = {
+    kind: "ped" | "vehicle" | "unknown",
+    source: "vise_native" | "game_hook" | "unknown",
+    model: string,
+    original_model: string,
+    x: number,
+    y: number,
+    z: number,
+    heading: number,
+}
+
+type ViseSpawnFilterDecision =
+    | nil
+    | boolean
+    | "allow"
+    | "block"
+    | string
+    | number
+    | { action: ("allow" | "block" | "replace")?, model: (string | number)? }
+
+type ViseSpawnFilterFn = (req: ViseSpawnRequest) -> ViseSpawnFilterDecision
+
+type ViseSpawnRule = {
+    kind: ViseSpawnKind?,
+    action: "block" | "replace",
+    model: (string | number | { string | number })?,
+    match: (string | number | { string | number })?,
+    replace_with: (string | number | { string | number })?,
+    replace: (string | number | { string | number })?,
+    chance: number?,
+    priority: number?,
+}
+
+type ViseSpawnStats = {
+    active_filters: number,
+    quarantined_filters: number,
+    enabled: boolean,
+    game_ped_hook_active: boolean,
+    game_vehicle_hook_active: boolean,
+    ped_seen: number,
+    ped_blocked: number,
+    ped_replaced: number,
+    vehicle_seen: number,
+    vehicle_blocked: number,
+    vehicle_replaced: number,
+    filter_faults: number,
+    filter_timeouts: number,
+    recursion_skips: number,
+}
+
+type ViseSpawnApi = {
+    available: () -> boolean,
+    is_enabled: () -> boolean,
+    set_enabled: (enabled: boolean) -> boolean,
+    stats: () -> ViseSpawnStats?,
+    add_rule: (rule: ViseSpawnRule) -> (number | boolean, string?),
+    on_ped: (fn: ViseSpawnFilterFn, priority: number?) -> (number | boolean, string?),
+    on_vehicle: (fn: ViseSpawnFilterFn, priority: number?) -> (number | boolean, string?),
+    on_spawn: (fn: ViseSpawnFilterFn, kind: ViseSpawnKind?, priority: number?) -> (number | boolean, string?),
+    remove: (token: number) -> boolean,
+    clear: () -> number,
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -7684,6 +7749,7 @@ type ViseApi = {
     menu: ViseMenuApi,
     ui: ViseUiApi,
     gameui: ViseGameUiApi,
+    spawn: ViseSpawnApi,
 }
 
 -- Yields the current tick handler for 0..60000 ms of positive host tick time.

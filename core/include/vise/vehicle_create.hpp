@@ -23,6 +23,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/profile.hpp>
+#include <vise/spawn_intercept.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -116,6 +117,9 @@ struct VehicleCreateNative {
     bool (*thread_ready)() noexcept = nullptr;
     // Told about a fault in the game function. Optional.
     void (*on_fault)(const void* target, const FaultReport& report) noexcept = nullptr;
+    // Optional spawn filter / interception registry. When attached, VISE::_CREATE_VEHICLE
+    // evaluates registered filters before submitting and can block or substitute model_hash.
+    SpawnInterceptor* interceptor = nullptr;
     // Set after a fault: the native then refuses every call.
     std::atomic<bool> disabled{false};
 };
