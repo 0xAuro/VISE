@@ -76,6 +76,15 @@ GAME_UI_FRAMEWORK_DOC = REPO_ROOT / "docs" / "game-ui-framework.md"
 GAME_UI_BRIDGE_DOC = REPO_ROOT / "docs" / "game-ui-native-bridge.md"
 GAME_UI_DEMO_DOC = REPO_ROOT / "docs" / "game-ui-demo.md"
 LUAU_COOKBOOK_DOC = REPO_ROOT / "docs" / "luau-cookbook.md"
+ABI_DOC = REPO_ROOT / "docs" / "abi.md"
+COMPAT_LAYER_DOC = REPO_ROOT / "docs" / "compat-layer.md"
+MODDER_DX_DOC = REPO_ROOT / "docs" / "modder-dx.md"
+SDK_QUICKSTART_DOC = REPO_ROOT / "docs" / "sdk-quickstart.md"
+UI_KIT_DOC = REPO_ROOT / "docs" / "ui" / "kit.md"
+UI_PHONE_DOC = REPO_ROOT / "docs" / "ui" / "phone.md"
+EXAMPLES_README_DOC = REPO_ROOT / "examples" / "README.md"
+VISE_H_PATH = REPO_ROOT / "sdk" / "include" / "vise.h"
+MENU_EXT_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "plugin_menu_registry.hpp"
 TRAINER_CPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "trainer.cpp"
 
 WORLD_SYSTEMS_RE_PATHS = (
@@ -3511,17 +3520,56 @@ def collect_release_metadata(releases_dir: Path) -> dict[str, Any]:
     }
 
 
+def _parse_abi_version(header_path: Path, major_macro: str, minor_macro: str) -> str:
+    text = header_path.read_text(encoding="utf-8")
+    m_maj = re.search(rf"#define\s+{re.escape(major_macro)}\s+(\d+)", text)
+    m_min = re.search(rf"#define\s+{re.escape(minor_macro)}\s+(\d+)", text)
+    if not m_maj or not m_min:
+        raise ValueError(f"Could not parse {major_macro}/{minor_macro} from {header_path}")
+    return f"{int(m_maj.group(1))}.{int(m_min.group(1))}"
+
+
 def collect_docs_metadata(repo_root: Path) -> dict[str, Any]:
-    """Index key v0.3.2 GameUI, VISE::_ADD_TEXT_MESSAGE, and RE documentation paths."""
+    """Index key GameUI, ABI 1.4, Compat Layer, Modder DX, Examples, and RE documentation paths."""
     cookbook_text = LUAU_COOKBOOK_DOC.read_text(encoding="utf-8")
     add_text_documented = "VISE::_ADD_TEXT_MESSAGE" in cookbook_text
     if not add_text_documented:
         raise ValueError("VISE::_ADD_TEXT_MESSAGE is not documented in docs/luau-cookbook.md")
     re_deep_json_files = sorted(RE_DEEP_DIR.glob("*.json"))
     guides_count = len(list((repo_root / "docs").glob("*.md")))
+    core_abi = _parse_abi_version(VISE_H_PATH, "VISE_ABI_MAJOR", "VISE_ABI_MINOR")
+    menu_ext_abi = _parse_abi_version(
+        MENU_EXT_HPP_PATH, "VISE_MENU_EXT_ABI_MAJOR", "VISE_MENU_EXT_ABI_MINOR"
+    )
+    examples_dir = repo_root / "examples"
+    example_dirs = sorted(
+        p.name
+        for p in examples_dir.iterdir()
+        if p.is_dir() and (p / "README.md").is_file()
+    )
     return {
         "guides_count": guides_count,
         "re_deep_json_files": len(re_deep_json_files),
+        "abi": {
+            "core": core_abi,
+            "menu_ext": menu_ext_abi,
+            "doc": ABI_DOC.relative_to(repo_root).as_posix(),
+            "sdk_quickstart": SDK_QUICKSTART_DOC.relative_to(repo_root).as_posix(),
+        },
+        "compat_layer": {
+            "doc": COMPAT_LAYER_DOC.relative_to(repo_root).as_posix(),
+            "headers": "sdk/compat",
+        },
+        "modder_dx": {
+            "doc": MODDER_DX_DOC.relative_to(repo_root).as_posix(),
+            "ui_kit": UI_KIT_DOC.relative_to(repo_root).as_posix(),
+            "phone": UI_PHONE_DOC.relative_to(repo_root).as_posix(),
+        },
+        "examples": {
+            "readme": EXAMPLES_README_DOC.relative_to(repo_root).as_posix(),
+            "count": len(example_dirs),
+            "directories": example_dirs,
+        },
         "game_ui": {
             "framework": GAME_UI_FRAMEWORK_DOC.relative_to(repo_root).as_posix(),
             "native_bridge": GAME_UI_BRIDGE_DOC.relative_to(repo_root).as_posix(),
@@ -3634,6 +3682,15 @@ def run_build(check_only: bool) -> int:
         ("GameUI native bridge guide", GAME_UI_BRIDGE_DOC),
         ("GameUI demo guide", GAME_UI_DEMO_DOC),
         ("Luau cookbook", LUAU_COOKBOOK_DOC),
+        ("C ABI guide", ABI_DOC),
+        ("Compat layer guide", COMPAT_LAYER_DOC),
+        ("Modder DX guide", MODDER_DX_DOC),
+        ("SDK quickstart guide", SDK_QUICKSTART_DOC),
+        ("UI kit guide", UI_KIT_DOC),
+        ("UI phone guide", UI_PHONE_DOC),
+        ("Examples suite index", EXAMPLES_README_DOC),
+        ("VISE public C ABI header", VISE_H_PATH),
+        ("VISE menu extension ABI header", MENU_EXT_HPP_PATH),
         ("trainer weapon catalog", TRAINER_CPP_PATH),
         ("Leonida landmarks catalog", LANDMARKS_HPP_PATH),
     ]

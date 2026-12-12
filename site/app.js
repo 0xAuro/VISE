@@ -5877,6 +5877,429 @@
     }
   }
 
+  /* ---------- Modding Framework, ABI 1.4 & Compat Explorer ---------- */
+  const GH_BASE = "https://github.com/letilav0/VISE/blob/main/";
+
+  const FRAMEWORK_CARDS = [
+    {
+      id: "cpp-fibers",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.4",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: fibers",
+      title: "Cooperative Script Fibers",
+      desc: "Spawn fault-isolated cooperative fibers directly on the script tick thread with full GTA VI native access. Backed by Win32 fibers on Windows and ucontext on Linux; yields 0..60,000 ms cleanly.",
+      symbols: ["register_script", "unregister_script", "script_wait(ms)", "has_fibers()"],
+      lang: "C++20",
+      snippet: "void VISE_CALL fiber(void*) {\n  while (g_host.script_wait(100.0) == VISE_OK) {\n    // Safe native calls on script tick thread\n  }\n}",
+      links: [
+        { label: "docs/abi.md", href: GH_BASE + "docs/abi.md" },
+        { label: "cpp-fiber-hud-mod", href: GH_BASE + "examples/cpp-fiber-hud-mod/README.md", muted: true },
+      ],
+    },
+    {
+      id: "cpp-overlay-draw",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.4",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: overlay_draw",
+      title: "2D Immediate-Mode Overlay HUD",
+      desc: "Draw custom per-frame 2D HUD shapes and aligned text via vise_draw_api_v1 even while the VISE menu is closed — with zero ImGui dependency in plugins.",
+      symbols: ["register_hud", "vise_draw_api_v1", "draw_rect", "draw_rect_outline", "draw_line", "draw_text", "measure_text"],
+      lang: "C++20",
+      snippet: "void VISE_CALL hud(void*, const vise_draw_api_v1* d) {\n  d->draw_rect(d->ctx, 20, 20, 260, 56, 0.06f, 0.07f, 0.11f, 0.84f, 8.0f);\n  d->draw_text(d->ctx, 32, 34, vise::view(\"HUD\"), 1.0f, 1, 1, 1, 1, VISE_TEXT_ALIGN_LEFT);\n}",
+      links: [
+        { label: "docs/abi.md", href: GH_BASE + "docs/abi.md" },
+        { label: "cpp-fiber-hud-mod", href: GH_BASE + "examples/cpp-fiber-hud-mod/src/plugin.cpp", muted: true },
+      ],
+    },
+    {
+      id: "cpp-keyboard",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.4",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: keyboard",
+      title: "Game-Window Keyboard Callbacks",
+      desc: "Receive game-window press and release callbacks with shift/ctrl/alt/repeat modifiers. Record state or emit deferred events without calling game natives on the window thread.",
+      symbols: ["register_key", "unregister_key", "vise_key_fn", "VISE_KEY_MOD_REPEAT"],
+      lang: "C++20",
+      snippet: "void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods) {\n  if (down && !(mods & VISE_KEY_MOD_REPEAT) && vk == 0x76u)\n    g_hud_visible.store(!g_hud_visible.load());\n}",
+      links: [
+        { label: "docs/abi.md", href: GH_BASE + "docs/abi.md" },
+        { label: "cpp-fiber-hud-mod", href: GH_BASE + "examples/cpp-fiber-hud-mod/src/plugin.cpp", muted: true },
+      ],
+    },
+    {
+      id: "cpp-events",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.3+",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: events",
+      title: "Bidirectional Host Event Bus (C++ <-> Luau)",
+      desc: "Subscribe to named UTF-8 JSON events (or \"*\" wildcard) and emit synchronously or deferred from any thread. vise-luau bridges events directly to vise.events.on / emit.",
+      symbols: ["subscribe_event", "unsubscribe_event", "emit_event", "VISE_EVENT_EMIT_DEFERRED", "VISE_EVENT_EMIT_EXCLUDE_SELF"],
+      lang: "C++20",
+      snippet: "api.subscribe_event(\"luau:hud_ping\", &on_ping, nullptr, &h);\napi.emit_event(\"cpp_fiber_hud:state\", \"{\\\"ok\\\":true}\",\n               VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF);",
+      links: [
+        { label: "docs/abi.md", href: GH_BASE + "docs/abi.md" },
+        { label: "cpp-fiber-hud-mod", href: GH_BASE + "examples/cpp-fiber-hud-mod/README.md", muted: true },
+      ],
+    },
+    {
+      id: "cpp-menu-ext",
+      cat: "cpp-abi",
+      catLabel: "VISE Menu ABI 1.2",
+      badgeClass: "fw-badge-cpp",
+      cap: "vise_menu_ext_v1",
+      title: "VISE Menu Plugin Extensions (menu_ext 1.2)",
+      desc: "Register custom submenus, actions, toggles, integer/float sliders, option lists, and section headers inside VISE Menu's Plugins tab from any native .asi.",
+      symbols: ["vise_menu_ext_v1", "register_submenu", "register_action", "register_toggle", "register_int", "register_float", "register_list", "register_header"],
+      lang: "C11 / C++20",
+      snippet: "menu_ext->register_submenu(\"My Mod\", &sub_h);\nmenu_ext->register_toggle(sub_h, \"Turbo\", false, &on_turbo, nullptr, &t_h);\nmenu_ext->register_float(sub_h, \"Boost\", 1.5f, 0.5f, 4.0f, 0.25f, &on_boost, nullptr, &f_h);",
+      links: [
+        { label: "plugin_menu_registry.hpp", href: GH_BASE + "plugins/vise-menu/src/plugin_menu_registry.hpp" },
+        { label: "SDK quickstart", href: GH_BASE + "docs/sdk-quickstart.md", muted: true },
+      ],
+    },
+    {
+      id: "cpp-vise-game",
+      cat: "cpp-abi",
+      catLabel: "C++20 Header SDK",
+      badgeClass: "fw-badge-cpp",
+      cap: "<vise_game.hpp>",
+      title: "High-Level C++20 Game & Native SDK",
+      desc: "Header-only C++20 wrappers over verified GTA VI 1.0.2.1 natives: Player, Vehicle, World, Camera, Weapon, compile-time 64-bit model_hash64, and 16-byte AlignedVec3 ground probes.",
+      symbols: ["vise::game::Player", "vise::game::Vehicle", "vise::game::World", "model_hash64()", "AlignedVec3", "invoke_native"],
+      lang: "C++20",
+      snippet: "const auto player = vise::game::Player::local(host);\nconst auto ground = vise::game::World(host).ground_z_and_normal(pos);\nif (auto veh = player.current_vehicle(); veh.valid()) veh.repair();",
+      links: [
+        { label: "docs/sdk-quickstart.md", href: GH_BASE + "docs/sdk-quickstart.md" },
+        { label: "ABI 1.1 natives", href: GH_BASE + "docs/natives-abi-1.1.md", muted: true },
+      ],
+    },
+    {
+      id: "compat-vicehook",
+      cat: "compat",
+      catLabel: "ViceHook Compat",
+      badgeClass: "fw-badge-compat",
+      cap: "ViceHook.dll (26 exports)",
+      title: "Drop-In ViceHook .asi Compatibility",
+      desc: "Place VISE's clean-room MIT ViceHook.dll beside vise_core.dll (or compat/ / plugins/) and drop existing ViceHook .asi mods into plugins/. Full fiber, native, keyboard, XInput, HUD, and spawn bridge.",
+      symbols: ["scriptRegister", "scriptWait / WAIT", "nativeInit / nativeCall", "keyboardHandlerRegister", "drawRect / drawText", "spawnVehicle", "showNotification"],
+      lang: "C++20 (ViceHook)",
+      snippet: "scriptRegister(hModule, &script_main);\nconst Ped ped = vh::invoke<Ped>(0x6471F11FF69D8A77ULL);\ndrawText(\"ViceHook Compat\", 0.02f, 0.03f, 0.34f, 0xF06595FFu, 0);\nWAIT(0);",
+      links: [
+        { label: "docs/compat-layer.md", href: GH_BASE + "docs/compat-layer.md" },
+        { label: "compat-vicehook-sample", href: GH_BASE + "examples/compat-vicehook-sample/README.md", muted: true },
+      ],
+    },
+    {
+      id: "compat-shvi",
+      cat: "compat",
+      catLabel: "ScriptHook-VI Compat",
+      badgeClass: "fw-badge-compat",
+      cap: "shvi_api 1.0 – 1.14",
+      title: "Drop-In ScriptHook-VI .asi Compatibility",
+      desc: "Drop ScriptHook-VI .asi plugins straight into plugins/ with no extra DLLs. VISE auto-detects shvi_plugin_load, resolves raw 64-bit & 0x5649... JOAAT hashes, and enables hot-reload & fault isolation.",
+      symbols: ["shvi_plugin_load", "script_register", "tick_register", "native_exists", "hud_subtitle_show", "game_find / game_call", "notify"],
+      lang: "C11 / C++20 (SHVI)",
+      snippet: "// Drop existing ScriptHook-VI *.asi directly into plugins/\n// Or compile against <shvi/shvi.hpp>:\nSHVI_PLUGIN_LOAD(const shvi_api* api) {\n  api->script_register(self, &my_fiber);\n  return SHVI_OK;\n}",
+      links: [
+        { label: "docs/compat-layer.md", href: GH_BASE + "docs/compat-layer.md" },
+        { label: "sdk/compat/shvi", href: GH_BASE + "sdk/compat/shvi/shvi.hpp", muted: true },
+      ],
+    },
+    {
+      id: "compat-sdk-migrate",
+      cat: "compat",
+      catLabel: "Compat SDK & Migration",
+      badgeClass: "fw-badge-compat",
+      cap: "sdk/compat/ (MIT)",
+      title: "Recompile or Migrate with sdk/compat/",
+      desc: "Use CMake target vise::compat_sdk to compile ViceHook (<vicehook/main.h>) or ScriptHook-VI (<shvi/shvi.hpp>) mods directly, or migrate to native ABI 1.4 with <vise_compat.hpp> zero-DLL helpers.",
+      symbols: ["vise::compat_sdk", "<vicehook/main.h>", "<shvi/shvi.hpp>", "<vise_compat.hpp>", "EntityRef", "engine_hash()", "invoke_hash<R>()"],
+      lang: "C++20",
+      snippet: "#include <vise_compat.hpp>\n// Native ABI 1.4 with ViceHook-style ergonomics:\nauto ped = vise::compat::invoke_hash<vise::compat::EntityRef>(host, kPedHash);\nvise::compat::wait_ms(host, 16.0);",
+      links: [
+        { label: "docs/compat-layer.md", href: GH_BASE + "docs/compat-layer.md" },
+        { label: "vise_compat.hpp", href: GH_BASE + "sdk/compat/vise_compat.hpp", muted: true },
+      ],
+    },
+    {
+      id: "luau-uikit",
+      cat: "luau-dx",
+      catLabel: "Luau UI Kit",
+      badgeClass: "fw-badge-luau",
+      cap: "ui_kit + 4K compact",
+      title: "Native-Look UI Kit & 4K Compact Density",
+      desc: "Build GTA VI pause menus, purple Settings/Help pages, alerts, quick-pick wheels, HUD panels, and a shared F10 Mods menu using the game's own fonts & sprites — with 1440p/4K compact density mode.",
+      symbols: ["require(\"ui_kit\")", "UI.set_density(\"auto\")", "UI.menu / UI.pause", "UI.page", "UI.register (F10)", "UI.wheel / UI.panel"],
+      lang: "Luau",
+      snippet: "local UI = require(\"ui_kit\")\nUI.set_density(\"auto\") -- compact at >=1440p, 1:1 at 1080p\nlocal m = UI.menu(\"Jobs\", { UI.toggle(\"Active\", true, on_toggle) })\nUI.register(\"Jobs\", m, { desc = \"City deliveries\" })",
+      links: [
+        { label: "docs/ui/kit.md", href: GH_BASE + "docs/ui/kit.md" },
+        { label: "Visual gallery", href: GH_BASE + "docs/ui/gallery.md", muted: true },
+      ],
+    },
+    {
+      id: "luau-gameui",
+      cat: "luau-dx",
+      catLabel: "Luau GameUI",
+      badgeClass: "fw-badge-luau",
+      cap: "game_ui · phone · blips · saves",
+      title: "GameUI Facade: Phone, Blips, Notices & Saves",
+      desc: "Unified Luau facade over native notices/hints, world prompts, list menus, minimap blips & POIs, phone apps/wallpaper/contacts, radio tiles, and persisted mod state via vise.storage & UI save keys.",
+      symbols: ["require(\"game_ui\")", "GameUI.hint / notice", "GameUI.blip / map", "GameUI.phone.*", "vise.gameui.*", "vise.storage"],
+      lang: "Luau",
+      snippet: "local GameUI = require(\"game_ui\")\nGameUI.hint(\"DISPATCH\", \"Check your minimap.\")\nlocal blip = GameUI.blip({ x = -1102, y = 789, z = 12, label = \"Meet\" })\nGameUI.phone.app({ id = \"dispatch\", label = \"Dispatch\" })",
+      links: [
+        { label: "docs/game-ui-framework.md", href: GH_BASE + "docs/game-ui-framework.md" },
+        { label: "Phone & UI docs", href: GH_BASE + "docs/ui/README.md", muted: true },
+      ],
+    },
+    {
+      id: "luau-perf",
+      cat: "luau-dx",
+      catLabel: "Luau Modder DX",
+      badgeClass: "fw-badge-luau",
+      cap: "vise.perf + F8 HUD",
+      title: "Live Per-Mod Frame-Time Profiler",
+      desc: "Zero-setup C++ timing of every loaded Luau script's tick cost, peak ms, heap KiB, handlers, and timers — queryable via vise.perf or viewed live with scripts/examples/perf_hud.luau (F8).",
+      symbols: ["vise.perf.stats()", "vise.perf.reset()", "vise.perf.now_ms()", "perf_hud.luau (F8)"],
+      lang: "Luau",
+      snippet: "local snap = vise.perf.stats()\nfor _, s in ipairs(snap.scripts) do\n  vise.log(string.format(\"%s avg=%.2fms heap=%.0fKiB\",\n    s.name, s.avg_ms, s.memory_kb))\nend",
+      links: [
+        { label: "docs/modder-dx.md", href: GH_BASE + "docs/modder-dx.md" },
+        { label: "perf_hud.luau", href: GH_BASE + "scripts/examples/perf_hud.luau", muted: true },
+      ],
+    },
+    {
+      id: "luau-entity-meta",
+      cat: "luau-dx",
+      catLabel: "Luau Modder DX",
+      badgeClass: "fw-badge-luau",
+      cap: "scripts/lib/entity_meta.luau",
+      title: "Entity-Bound Persistent Metadata",
+      desc: "Attach typed KV state to 16-byte GTA VI entity handles with namespaced scopes, automatic despawn/death/TTL GC pruning, on_prune callbacks, and optional vise.storage persistence via bind_id.",
+      symbols: ["EntityMeta.scope()", "EntityMeta.tick(dt)", "bind_id()", "patch()", "on_prune()", "auto_save"],
+      lang: "Luau",
+      snippet: "local EntityMeta = require(\"entity_meta\")\nlocal Fuel = EntityMeta.scope(\"fuel\", { auto_save = true })\nFuel:bind_id(veh, \"personal_car\")\nFuel:patch(veh, { liters = 42.5, grade = \"premium\" })",
+      links: [
+        { label: "docs/modder-dx.md", href: GH_BASE + "docs/modder-dx.md" },
+        { label: "entity_meta.luau", href: GH_BASE + "scripts/lib/entity_meta.luau", muted: true },
+      ],
+    },
+    {
+      id: "luau-prompt-hub",
+      cat: "luau-dx",
+      catLabel: "Luau Modder DX",
+      badgeClass: "fw-badge-luau",
+      cap: "scripts/lib/prompt_hub.luau",
+      title: "Composable Interaction-Prompt Coordinator",
+      desc: "Arbitrate GTA VI world interaction prompts by priority, 3D distance, cooldown, and conflict groups — coordinating cleanly across independent Luau scripts via vise.events claims.",
+      symbols: ["PromptHub.register()", "PromptHub.tick(dt)", "set_group_limit()", "vise.prompt_hub.claim"],
+      lang: "Luau",
+      snippet: "local PromptHub = require(\"prompt_hub\")\nPromptHub.register({\n  id = \"open_trunk\", entity = veh, range = 2.8, priority = 20,\n  text = \"OPEN TRUNK\", on_press = toggle_trunk,\n})",
+      links: [
+        { label: "docs/modder-dx.md", href: GH_BASE + "docs/modder-dx.md" },
+        { label: "prompt_hub.luau", href: GH_BASE + "scripts/lib/prompt_hub.luau", muted: true },
+      ],
+    },
+    {
+      id: "luau-rgba-canvas",
+      cat: "luau-dx",
+      catLabel: "Luau Live Textures",
+      badgeClass: "fw-badge-luau",
+      cap: "RGBA8 streaming buffers",
+      title: "Live Streaming RGBA8 Canvases",
+      desc: "Stream Luau buffer RGBA8 pixel data (up to 16 active textures, 1..1024 px per axis) directly onto the HUD overlay or inside custom in-game phone screens via phone_app.luau.",
+      symbols: ["vise.ui.canvas_create()", "vise.ui.canvas_update()", "vise.ui.canvas_draw()", "vise.ui.canvas_destroy()", "PhoneApp.create_canvas()"],
+      lang: "Luau",
+      snippet: "local c = vise.ui.canvas_create(64, 64)\nlocal buf = buffer.create(64 * 64 * 4)\nvise.ui.canvas_update(c, buf)\nvise.ui.on_hud(function() vise.ui.canvas_draw(c, 24, 24, 128, 128) end)",
+      links: [
+        { label: "docs/luau-cookbook.md", href: GH_BASE + "docs/luau-cookbook.md" },
+        { label: "phone_app.luau", href: GH_BASE + "scripts/lib/phone_app.luau", muted: true },
+      ],
+    },
+  ];
+
+  const fwState = {
+    cat: "all",
+    query: "",
+  };
+
+  function renderFrameworkCards() {
+    const grid = document.getElementById("fw-grid");
+    const summary = document.getElementById("fw-summary");
+    const resetBtn = document.getElementById("fw-reset");
+    const clearBtn = document.getElementById("fw-clear-search");
+    if (!grid) return;
+
+    const q = fwState.query.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+
+    const matched = FRAMEWORK_CARDS.filter(function (card) {
+      if (fwState.cat !== "all" && card.cat !== fwState.cat) return false;
+      if (!tokens.length) return true;
+      const hay = (
+        card.title + " " +
+        card.catLabel + " " +
+        card.cap + " " +
+        card.desc + " " +
+        card.symbols.join(" ") + " " +
+        card.snippet
+      ).toLowerCase();
+      return tokens.every(function (t) { return hay.indexOf(t) !== -1; });
+    });
+
+    if (clearBtn) clearBtn.classList.toggle("hidden", !fwState.query);
+    if (resetBtn) resetBtn.classList.toggle("hidden", fwState.cat === "all" && !fwState.query);
+
+    if (summary) {
+      if (fwState.cat === "all" && !q) {
+        summary.textContent = "Showing all " + FRAMEWORK_CARDS.length + " framework modules & APIs";
+      } else {
+        summary.textContent = "Showing " + matched.length + " of " + FRAMEWORK_CARDS.length + " framework modules & APIs";
+      }
+    }
+
+    if (!matched.length) {
+      grid.innerHTML =
+        '<div class="empty-state" style="grid-column: 1 / -1;">' +
+          "<h3>No matching framework APIs</h3>" +
+          "<p>Try searching for <code>fibers</code>, <code>overlay_draw</code>, <code>ViceHook</code>, <code>shvi</code>, <code>ui_kit</code>, <code>perf</code>, or <code>canvas</code>.</p>" +
+        "</div>";
+      return;
+    }
+
+    grid.innerHTML = matched.map(function (card) {
+      const symsHtml = card.symbols.map(function (s) {
+        return '<span class="fw-sym">' + escapeHtml(s) + "</span>";
+      }).join("");
+      const linksHtml = card.links.map(function (lk) {
+        const cls = lk.muted ? "fw-doc-link-muted" : "fw-doc-link";
+        return '<a class="' + cls + '" href="' + escapeHtml(lk.href) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(lk.label) + " &rarr;</a>";
+      }).join("");
+
+      return (
+        '<article class="fw-card">' +
+          '<div class="fw-card-head">' +
+            '<span class="fw-badge ' + escapeHtml(card.badgeClass) + '">' + escapeHtml(card.catLabel) + "</span>" +
+            '<span class="fw-cap">' + escapeHtml(card.cap) + "</span>" +
+          "</div>" +
+          "<h3>" + escapeHtml(card.title) + "</h3>" +
+          '<p class="fw-card-desc">' + escapeHtml(card.desc) + "</p>" +
+          '<div class="fw-symbols">' + symsHtml + "</div>" +
+          '<div class="fw-snippet">' +
+            '<div class="fw-snippet-head">' +
+              "<span>" + escapeHtml(card.lang) + "</span>" +
+              '<button class="copy-code-btn" type="button" data-fw-copy="' + escapeHtml(card.id) + '">Copy</button>' +
+            "</div>" +
+            "<pre><code>" + escapeHtml(card.snippet) + "</code></pre>" +
+          "</div>" +
+          '<div class="fw-card-footer">' +
+            '<div class="fw-doc-links">' + linksHtml + "</div>" +
+          "</div>" +
+        "</article>"
+      );
+    }).join("");
+  }
+
+  function initFrameworkExplorer() {
+    const searchInput = document.getElementById("fw-search");
+    const clearBtn = document.getElementById("fw-clear-search");
+    const pillsWrap = document.getElementById("fw-pills");
+    const resetBtn = document.getElementById("fw-reset");
+    const grid = document.getElementById("fw-grid");
+    if (!grid) return;
+
+    const counts = { all: FRAMEWORK_CARDS.length, "cpp-abi": 0, compat: 0, "luau-dx": 0 };
+    FRAMEWORK_CARDS.forEach(function (c) {
+      if (Object.prototype.hasOwnProperty.call(counts, c.cat)) counts[c.cat] += 1;
+    });
+    Object.keys(counts).forEach(function (k) {
+      const el = document.querySelector('[data-fw-count="' + k + '"]');
+      if (el) el.textContent = String(counts[k]);
+    });
+
+    if (searchInput) {
+      searchInput.addEventListener("input", function () {
+        fwState.query = searchInput.value || "";
+        renderFrameworkCards();
+      });
+    }
+
+    if (clearBtn && searchInput) {
+      clearBtn.addEventListener("click", function () {
+        fwState.query = "";
+        searchInput.value = "";
+        renderFrameworkCards();
+        searchInput.focus();
+      });
+    }
+
+    if (pillsWrap) {
+      const pills = Array.from(pillsWrap.querySelectorAll(".filter-pill[data-fw-cat]"));
+      pills.forEach(function (pill) {
+        pill.addEventListener("click", function () {
+          fwState.cat = pill.getAttribute("data-fw-cat") || "all";
+          pills.forEach(function (p) {
+            const active = p === pill;
+            p.classList.toggle("active", active);
+            p.setAttribute("aria-pressed", active ? "true" : "false");
+          });
+          renderFrameworkCards();
+        });
+      });
+    }
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", function () {
+        fwState.cat = "all";
+        fwState.query = "";
+        if (searchInput) searchInput.value = "";
+        if (pillsWrap) {
+          Array.from(pillsWrap.querySelectorAll(".filter-pill[data-fw-cat]")).forEach(function (p) {
+            const active = p.getAttribute("data-fw-cat") === "all";
+            p.classList.toggle("active", active);
+            p.setAttribute("aria-pressed", active ? "true" : "false");
+          });
+        }
+        renderFrameworkCards();
+      });
+    }
+
+    grid.addEventListener("click", function (ev) {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-fw-copy]") : null;
+      if (!btn) return;
+      const cardId = btn.getAttribute("data-fw-copy");
+      const card = FRAMEWORK_CARDS.find(function (c) { return c.id === cardId; });
+      if (card) {
+        copyText(card.snippet, card.title + " snippet", btn);
+      }
+    });
+
+    renderFrameworkCards();
+  }
+
+  async function loadMetaIndex() {
+    try {
+      const res = await fetch("data/meta.json");
+      if (!res.ok) return;
+      const meta = await res.json();
+      if (meta && meta.docs && meta.docs.abi && meta.docs.abi.core) {
+        const abiEl = document.getElementById("hero-abi-label");
+        if (abiEl) abiEl.textContent = "C ABI " + meta.docs.abi.core;
+      }
+      if (meta && meta.docs && meta.docs.examples && typeof meta.docs.examples.count === "number") {
+        const exEl = document.getElementById("fw-examples-count");
+        if (exEl) exEl.textContent = String(meta.docs.examples.count);
+      }
+    } catch (_err) {
+      // Static fallback labels remain intact when offline/local file://.
+    }
+  }
+
   /* ---------- Page navigation: current section and back to top ---------- */
   function initPageNav() {
     const nav = document.querySelector(".nav-links");
@@ -5945,12 +6368,14 @@
   initTheme();
   initPageNav();
   initTabs();
+  initFrameworkExplorer();
   initLightbox();
   initBrowserEvents();
   initAssetsEvents();
   initEcsEvents();
   initWorldSystemsEvents();
 
+  loadMetaIndex();
   loadNativeIndex();
   loadAssetsIndex();
   loadEcsIndex();
