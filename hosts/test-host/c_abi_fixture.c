@@ -8,7 +8,9 @@ _Static_assert(sizeof(vise_str_view_t) == 16, "x64 string view layout");
 _Static_assert(sizeof(vise_native_ctx_v1) == 304, "x64 native call context layout");
 _Static_assert(sizeof(vise_target_image_info_v1) == 40, "x64 target image info layout");
 _Static_assert(sizeof(vise_draw_api_v1) == 64, "x64 draw api layout");
-_Static_assert(sizeof(vise_host_api_v1) == 184, "x64 host table layout");
+_Static_assert(sizeof(vise_pause_command_v1) == 32, "x64 pause command layout");
+_Static_assert(sizeof(vise_pause_entry_desc_v1) == 48, "x64 pause entry desc layout");
+_Static_assert(sizeof(vise_host_api_v1) == 216, "x64 host table layout");
 _Static_assert(offsetof(vise_host_api_v1, ctx) == 8, "x64 context offset");
 _Static_assert(offsetof(vise_host_api_v1, unregister_ui) == 56, "x64 ABI 1.0 final function offset");
 _Static_assert(offsetof(vise_host_api_v1, invoke_native) == 64, "x64 ABI 1.1 invoke_native offset");
@@ -25,6 +27,10 @@ _Static_assert(offsetof(vise_host_api_v1, register_hud) == 152, "x64 ABI 1.4 reg
 _Static_assert(offsetof(vise_host_api_v1, unregister_hud) == 160, "x64 ABI 1.4 unregister_hud offset");
 _Static_assert(offsetof(vise_host_api_v1, register_key) == 168, "x64 ABI 1.4 register_key offset");
 _Static_assert(offsetof(vise_host_api_v1, unregister_key) == 176, "x64 ABI 1.4 unregister_key offset");
+_Static_assert(offsetof(vise_host_api_v1, register_pause_entry) == 184, "x64 ABI 1.5 register_pause_entry offset");
+_Static_assert(offsetof(vise_host_api_v1, unregister_pause_entry) == 192, "x64 ABI 1.5 unregister_pause_entry offset");
+_Static_assert(offsetof(vise_host_api_v1, set_pause_page_active) == 200, "x64 ABI 1.5 set_pause_page_active offset");
+_Static_assert(offsetof(vise_host_api_v1, return_to_pause_entry) == 208, "x64 ABI 1.5 return_to_pause_entry offset");
 _Static_assert(sizeof(vise_plugin_info_v1) == 56, "x64 plugin info layout");
 #endif
 

@@ -4389,6 +4389,67 @@ private:
                     g_external_menu_open.store(false, std::memory_order_release);
                 }
             } active_core_guard(&core);
+            struct PauseMenuBridgeGuard {
+                vise::offline::Core& core_ref;
+                bool active = false;
+                explicit PauseMenuBridgeGuard(vise::offline::Core& c) noexcept : core_ref(c)
+                {
+                    if (!g_game_ui.pause_ready.load(std::memory_order_acquire))
+                        return;
+                    const vise::offline::Core::PauseMenuBackend backend{
+                        &g_game_ui,
+                        [](void* user, std::string_view label, uint32_t* out_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_add(
+                                *static_cast<vise::core::GameUiRuntime*>(user), label, out_id);
+                        },
+                        [](void* user, uint32_t row_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_remove(
+                                *static_cast<vise::core::GameUiRuntime*>(user), row_id);
+                        },
+                        [](void* user, uint32_t row_id, bool page_active,
+                           bool restore_focus) noexcept {
+                            return vise::core::game_ui_pause_plugin_set_page_active(
+                                *static_cast<vise::core::GameUiRuntime*>(user), row_id,
+                                page_active, restore_focus);
+                        },
+                    };
+                    core_ref.set_pause_menu_backend(&backend);
+                    vise::core::game_ui_set_pause_callbacks(
+                        g_game_ui,
+                        [](void* user, uint32_t row_id) noexcept -> int32_t {
+                            return static_cast<vise::offline::Core*>(user)
+                                           ->dispatch_pause_select_row(row_id)
+                                       ? 1
+                                       : 0;
+                        },
+                        [](void* user, uint32_t row_id, uint32_t kind, uint64_t event_rva,
+                           void* router, void* event) noexcept -> int32_t {
+                            vise_pause_command_v1 cmd{};
+                            cmd.size = sizeof(cmd);
+                            cmd.kind = kind;
+                            cmd.event_rva = event_rva;
+                            cmd.router = router;
+                            cmd.event = event;
+                            return static_cast<vise::offline::Core*>(user)
+                                           ->dispatch_pause_command_row(row_id, cmd)
+                                       ? 1
+                                       : 0;
+                        },
+                        [](void* user) noexcept {
+                            static_cast<vise::offline::Core*>(user)->notify_pause_menu_rebuilt();
+                        },
+                        &core_ref);
+                    active = true;
+                }
+                ~PauseMenuBridgeGuard() noexcept
+                {
+                    if (!active)
+                        return;
+                    vise::core::game_ui_set_pause_callbacks(
+                        g_game_ui, nullptr, nullptr, nullptr, nullptr);
+                    core_ref.set_pause_menu_backend(nullptr);
+                }
+            } pause_menu_bridge_guard(core);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,

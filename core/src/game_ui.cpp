@@ -3655,6 +3655,8 @@ vise_status_t pause_row_add_impl(
     if (id == 0u)
         id = runtime.next_pause_id++;
     free_slot->active = true;
+    free_slot->plugin_owned = false;
+    free_slot->custom_page_active = false;
     free_slot->id = id;
     free_slot->label = label_hash;
     free_slot->button = button_hash;
@@ -3686,10 +3688,12 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
         std::lock_guard<std::mutex> guard(runtime.pause_mutex);
         for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
             auto& row = runtime.pause_rows[i];
-            if (row.active && row.id == id) {
+            if (row.active && !row.plugin_owned && row.id == id) {
                 page = row.page;
                 row.page = 0u;
                 row.active = false;
+                row.plugin_owned = false;
+                row.custom_page_active = false;
                 row.body.clear();
                 row.widget = nullptr;
                 index = static_cast<int32_t>(i);
@@ -9955,7 +9959,164 @@ void pause_close_open_pages(GameUiRuntime& runtime) noexcept
     }
 }
 
+thread_local uint32_t t_pause_cb_depth = 0u;
+
+struct PauseCallbackInflightGuard {
+    std::atomic<uint32_t>& counter;
+    explicit PauseCallbackInflightGuard(std::atomic<uint32_t>& c) noexcept : counter(c)
+    {
+        ++t_pause_cb_depth;
+    }
+    ~PauseCallbackInflightGuard() noexcept
+    {
+        --t_pause_cb_depth;
+        counter.fetch_sub(1u, std::memory_order_release);
+    }
+    PauseCallbackInflightGuard(const PauseCallbackInflightGuard&) = delete;
+    PauseCallbackInflightGuard& operator=(const PauseCallbackInflightGuard&) = delete;
+};
+
 } // namespace
+
+vise_status_t game_ui_pause_plugin_row_add(
+    GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept
+{
+    if (!out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    if (label.empty() || label.size() > pause_body_max)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.pause_ready.load(std::memory_order_acquire))
+        return runtime.pause_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+
+    std::array<char, pause_body_max + 1u> label_buf{};
+    std::memcpy(label_buf.data(), label.data(), label.size());
+    label_buf[label.size()] = '\0';
+    std::string text;
+    if (!read_text(label_buf.data(), text) || text.empty() || text.size() != label.size())
+        return VISE_ERR_INVALID_ARG;
+
+    std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+    GameUiRuntime::PauseRowEntry* free_slot = nullptr;
+    for (auto& row : runtime.pause_rows) {
+        if (!row.active) {
+            if (!free_slot)
+                free_slot = &row;
+            continue;
+        }
+        if (row.body == text)
+            return VISE_ERR_ALREADY_REGISTERED;
+    }
+    if (!free_slot)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    const uint32_t label_hash = TextHook::instance().add(text);
+    if (label_hash == 0u)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    uint32_t id = runtime.next_pause_id++;
+    if (id == 0u)
+        id = runtime.next_pause_id++;
+    free_slot->active = true;
+    free_slot->plugin_owned = true;
+    free_slot->custom_page_active = false;
+    free_slot->id = id;
+    free_slot->label = label_hash;
+    free_slot->button = 0u;
+    free_slot->body = text;
+    free_slot->widget = nullptr;
+    free_slot->page = 0u;
+    *out_id = free_slot->id;
+    {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line),
+                      "game ui pause row (plugin): added id=0x%08X label=0x%08X", id, label_hash);
+        report(runtime, line);
+    }
+    return VISE_OK;
+}
+
+vise_status_t game_ui_pause_plugin_row_remove(
+    GameUiRuntime& runtime, uint32_t id) noexcept
+{
+    if (id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+    for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
+        auto& row = runtime.pause_rows[i];
+        if (row.active && row.plugin_owned && row.id == id) {
+            row.active = false;
+            row.plugin_owned = false;
+            row.custom_page_active = false;
+            row.id = 0u;
+            row.label = 0u;
+            row.button = 0u;
+            row.body.clear();
+            row.widget = nullptr;
+            row.page = 0u;
+            if (runtime.pause_focused == static_cast<int32_t>(i))
+                runtime.pause_focused = -1;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t game_ui_pause_plugin_set_page_active(
+    GameUiRuntime& runtime, uint32_t id, bool active, bool restore_focus) noexcept
+{
+    if (id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.pause_ready.load(std::memory_order_acquire))
+        return runtime.pause_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+    int32_t target = -1;
+    for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
+        const auto& row = runtime.pause_rows[i];
+        if (row.active && row.plugin_owned && row.id == id) {
+            target = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    if (target < 0)
+        return VISE_ERR_NOT_FOUND;
+    if (active) {
+        for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
+            const auto& other = runtime.pause_rows[i];
+            if (static_cast<int32_t>(i) != target && other.active && other.custom_page_active)
+                return VISE_ERR_ALREADY_REGISTERED;
+        }
+    }
+    auto& row = runtime.pause_rows[static_cast<std::size_t>(target)];
+    row.custom_page_active = active;
+    if (!active && restore_focus)
+        runtime.pause_focused = target;
+    return VISE_OK;
+}
+
+void game_ui_set_pause_callbacks(
+    GameUiRuntime& runtime,
+    int32_t (*on_select)(void* user, uint32_t row_id) noexcept,
+    int32_t (*on_command)(void* user, uint32_t row_id, uint32_t kind,
+                          uint64_t event_rva, void* router, void* event) noexcept,
+    void (*on_rebuilt)(void* user) noexcept,
+    void* user) noexcept
+{
+    {
+        std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+        runtime.pause_on_select = on_select;
+        runtime.pause_on_command = on_command;
+        runtime.pause_on_rebuilt = on_rebuilt;
+        runtime.pause_callback_user = user;
+    }
+    if (!on_select && !on_command && !on_rebuilt && t_pause_cb_depth == 0u) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (runtime.pause_cb_inflight.load(std::memory_order_acquire) != 0u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+}
 
 extern "C" void VISE_CALL game_ui_pause_parse_array(
     void* parser, void* element, void* destination) noexcept
@@ -10049,10 +10210,22 @@ extern "C" void VISE_CALL game_ui_pause_attach(
     if (walk.found_pause_list) {
         pause_close_open_pages(*runtime);
         uint32_t matches = 0u;
+        void (*on_rebuilt)(void*) noexcept = nullptr;
+        void* rebuilt_user = nullptr;
         {
             std::lock_guard<std::mutex> guard(runtime->pause_mutex);
             matches = runtime->pause_shape_matches;
             runtime->pause_shape_matches = 0u;
+            for (auto& row : runtime->pause_rows)
+                row.custom_page_active = false;
+            on_rebuilt = runtime->pause_on_rebuilt;
+            rebuilt_user = runtime->pause_callback_user;
+            if (on_rebuilt)
+                runtime->pause_cb_inflight.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        if (on_rebuilt) {
+            const PauseCallbackInflightGuard inflight(runtime->pause_cb_inflight);
+            on_rebuilt(rebuilt_user);
         }
         char text[160] = {};
         std::snprintf(text, sizeof(text),
@@ -10106,24 +10279,79 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
         const auto vtable_addr = reinterpret_cast<uintptr_t>(vtable);
         const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
         const auto offset = (vtable_addr >= base_addr) ? (vtable_addr - base_addr) : ~uintptr_t{0};
+
+        // 1. While a native ASI plugin's pause settings page is active, route
+        //    commands to it first. Non-zero consumes the command; 0 passes
+        //    through to VISE and the game as usual.
+        uint32_t active_page_row_id = 0u;
+        int32_t (*on_command)(void*, uint32_t, uint32_t, uint64_t, void*, void*) noexcept = nullptr;
+        void* cmd_user = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+            for (const auto& row : runtime->pause_rows) {
+                if (row.active && row.plugin_owned && row.custom_page_active) {
+                    active_page_row_id = row.id;
+                    on_command = runtime->pause_on_command;
+                    cmd_user = runtime->pause_callback_user;
+                    if (on_command)
+                        runtime->pause_cb_inflight.fetch_add(1u, std::memory_order_acq_rel);
+                    break;
+                }
+            }
+        }
+        if (active_page_row_id != 0u && on_command) {
+            const PauseCallbackInflightGuard inflight(runtime->pause_cb_inflight);
+            const uint32_t kind = (offset == pause_event_a_rva)
+                                      ? static_cast<uint32_t>(VISE_PAUSE_CMD_ACCEPT)
+                                      : static_cast<uint32_t>(VISE_PAUSE_CMD_UNKNOWN);
+            const uint64_t event_rva =
+                (offset != ~uintptr_t{0}) ? static_cast<uint64_t>(offset) : 0u;
+            if (on_command(cmd_user, active_page_row_id, kind, event_rva, router, event) != 0)
+                return 1;
+        }
+
+        // 2. Accept / A on a focused VISE pause row.
         if (offset == pause_event_a_rva) {
             int32_t focused = -1;
             bool active = false;
+            bool plugin_owned = false;
+            uint32_t row_id = 0u;
             bool page_open = false;
+            int32_t (*on_select)(void*, uint32_t) noexcept = nullptr;
+            void* select_user = nullptr;
             {
                 std::lock_guard<std::mutex> guard(runtime->pause_mutex);
                 focused = runtime->pause_focused;
                 if (focused >= 0 &&
                     static_cast<std::size_t>(focused) < runtime->pause_rows.size()) {
-                    active = runtime->pause_rows[static_cast<std::size_t>(focused)].active;
+                    const auto& row = runtime->pause_rows[static_cast<std::size_t>(focused)];
+                    active = row.active;
+                    plugin_owned = row.plugin_owned;
+                    row_id = row.id;
+                    if (active && plugin_owned) {
+                        on_select = runtime->pause_on_select;
+                        select_user = runtime->pause_callback_user;
+                    }
                 }
                 for (const auto& row : runtime->pause_rows)
-                    page_open = page_open || (row.active && row.page != 0u);
+                    page_open = page_open || (row.active && (row.page != 0u || row.custom_page_active));
+                if (active && plugin_owned && !page_open && on_select)
+                    runtime->pause_cb_inflight.fetch_add(1u, std::memory_order_acq_rel);
+                else
+                    on_select = nullptr;
             }
             if (active) {
-                if (!page_open)
-                    pause_open_page(*runtime, focused);
-                return 1; // handled; the copied Settings bindings never run
+                if (plugin_owned) {
+                    if (on_select) {
+                        const PauseCallbackInflightGuard inflight(runtime->pause_cb_inflight);
+                        if (on_select(select_user, row_id) != 0)
+                            return 1;
+                    }
+                } else {
+                    if (!page_open)
+                        pause_open_page(*runtime, focused);
+                    return 1; // handled; the copied Settings bindings never run
+                }
             }
         }
     }
