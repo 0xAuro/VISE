@@ -517,6 +517,79 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertTrue(self.exists("plugins/hello.asi"))
 
+    def test_vicehook_install_upgrade_backup_uninstall_and_locales_preserved(self) -> None:
+        self.write("ViceHook.dll", "upstream vicehook")
+        self.write("plugins/locales/pt-BR.json", '{"_name": "Portugues BR"}\n')
+
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
+        self.run_installer("/install")
+        self.assertEqual(self.read("ViceHook.dll"), "vise vicehook 1")
+        self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
+        self.assertEqual(self.read("plugins/locales/pt-BR.json"), '{"_name": "Portugues BR"}\n')
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertIn("ViceHook.dll", manifest["installed_files"])
+        self.assertEqual(
+            manifest["file_hashes"]["ViceHook.dll"],
+            hashlib.sha256(b"vise vicehook 1").hexdigest(),
+        )
+
+        # Clean upgrade v1 -> v2 updates ViceHook.dll without creating a second backup
+        self.make_bundle("2")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 2")
+        self.run_installer("/install")
+        self.assertEqual(self.read("ViceHook.dll"), "vise vicehook 2")
+        self.assertFalse(self.exists("ViceHook.dll.pre-vise.bak-2"))
+        self.assertEqual(self.read("plugins/locales/pt-BR.json"), '{"_name": "Portugues BR"}\n')
+
+        # Uninstall restores pre-existing ViceHook.dll and preserves plugins/locales/
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("ViceHook.dll"), "upstream vicehook")
+        self.assertFalse(self.exists("ViceHook.dll.pre-vise.bak"))
+        self.assertEqual(self.read("plugins/locales/pt-BR.json"), '{"_name": "Portugues BR"}\n')
+
+        # Replacing ViceHook.dll with another foreign DLL prevents uninstall from deleting it
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
+        self.run_installer("/install")
+        self.write("ViceHook.dll", "second foreign vicehook")
+        self.make_bundle("2")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 2")
+        self.run_installer("/install")
+        self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
+        self.assertEqual(self.read("ViceHook.dll.pre-vise.bak-2"), "second foreign vicehook")
+        self.write("ViceHook.dll", "third foreign vicehook")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("ViceHook.dll"), "third foreign vicehook")
+        self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
+
+    def test_americas_launcher_custom_runners_dir_and_direct_source_detection(self) -> None:
+        self.make_bundle("1")
+        local_app = self.root / "local"
+        al_dir = local_app / "AmericasLauncher"
+        al_dir.mkdir(parents=True)
+        custom_runners = self.root / "ExternalRunners"
+        vodka_dir = custom_runners / "sources" / "vodka"
+        vodka_dir.mkdir(parents=True)
+        (vodka_dir / "vodka.exe").write_bytes(b"stub")
+        (al_dir / "config.json").write_text(
+            json.dumps({"CustomRunnersDir": str(custom_runners)}),
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(local_app)),
+            input="1\n1\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(str(vodka_dir), output)
+        self.assertTrue((vodka_dir / "xinput1_4.dll").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

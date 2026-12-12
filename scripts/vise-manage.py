@@ -702,6 +702,7 @@ class BinaryInfo:
     arch: str
     error: Optional[str] = None
     exports: List[str] = field(default_factory=list)
+    imports: List[str] = field(default_factory=list)
 
     @property
     def exports_vise_plugin_init(self) -> bool:
@@ -721,6 +722,22 @@ class BinaryInfo:
             "vise_core_bootstrap" in self.exports
             or "vise_core_bootstrap_utf8" in self.exports
         )
+
+    @property
+    def exports_shvi_plugin_load(self) -> bool:
+        return "shvi_plugin_load" in self.exports
+
+    @property
+    def imports_vicehook_dll(self) -> bool:
+        return any(imp.lower() == "vicehook.dll" for imp in self.imports)
+
+    @property
+    def exports_vicehook_bridge(self) -> bool:
+        return "scriptRegister" in self.exports and "nativeCall" in self.exports
+
+    @property
+    def exports_vise_vicehook_bind(self) -> bool:
+        return "vise_compat_vicehook_init" in self.exports
 
 
 def _read_c_string(data: bytes, offset: int, max_len: int = 512) -> Optional[str]:
@@ -784,8 +801,16 @@ def inspect_pe64_bytes(data: bytes) -> BinaryInfo:
     num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
     export_rva = 0
     export_size = 0
+    import_rva = 0
+    import_size = 0
+    delay_import_rva = 0
+    delay_import_size = 0
     if num_rva_and_sizes >= 1 and opt_header_size >= 120:
         export_rva, export_size = struct.unpack_from("<II", data, opt_off + 112)
+    if num_rva_and_sizes >= 2 and opt_header_size >= 128:
+        import_rva, import_size = struct.unpack_from("<II", data, opt_off + 120)
+    if num_rva_and_sizes >= 14 and opt_header_size >= 224:
+        delay_import_rva, delay_import_size = struct.unpack_from("<II", data, opt_off + 216)
 
     sec_off = opt_off + opt_header_size
     sections: List[Tuple[int, int, int, int]] = []
@@ -820,7 +845,49 @@ def inspect_pe64_bytes(data: bytes) -> BinaryInfo:
                     if sym:
                         exports.append(sym)
 
-    return BinaryInfo(format="PE64", valid=True, arch="x86_64", exports=exports)
+    imports: List[str] = []
+    seen_imports: set[str] = set()
+
+    def _record_import(dll_name: Optional[str]) -> None:
+        if not dll_name:
+            return
+        low_dll = dll_name.lower()
+        if low_dll not in seen_imports:
+            seen_imports.add(low_dll)
+            imports.append(dll_name)
+
+    if import_rva and import_size:
+        imp_off = _rva_to_offset(import_rva, sections)
+        if imp_off is not None:
+            for idx in range(4096):
+                desc_off = imp_off + idx * 20
+                if desc_off + 20 > len(data):
+                    break
+                orig_ft, ts, fwd, name_rva, first_ft = struct.unpack_from("<IIIII", data, desc_off)
+                if orig_ft == 0 and ts == 0 and fwd == 0 and name_rva == 0 and first_ft == 0:
+                    break
+                if name_rva:
+                    name_file_off = _rva_to_offset(name_rva, sections)
+                    if name_file_off is not None:
+                        _record_import(_read_c_string(data, name_file_off))
+
+    if delay_import_rva and delay_import_size:
+        dimp_off = _rva_to_offset(delay_import_rva, sections)
+        if dimp_off is not None:
+            for idx in range(4096):
+                desc_off = dimp_off + idx * 32
+                if desc_off + 32 > len(data):
+                    break
+                fields = struct.unpack_from("<IIIIIIII", data, desc_off)
+                if all(f == 0 for f in fields):
+                    break
+                attrs, dll_name_rva = fields[0], fields[1]
+                if (attrs & 1) and dll_name_rva:
+                    name_file_off = _rva_to_offset(dll_name_rva, sections)
+                    if name_file_off is not None:
+                        _record_import(_read_c_string(data, name_file_off))
+
+    return BinaryInfo(format="PE64", valid=True, arch="x86_64", exports=exports, imports=imports)
 
 
 def inspect_elf64_bytes(data: bytes) -> BinaryInfo:
@@ -1553,6 +1620,14 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                 proxy_dll = bdir / "adapters" / "xinput1_4" / cfg / "xinput1_4.dll"
                 if proxy_dll.is_file():
                     entries["xinput1_4.dll"] = proxy_dll.read_bytes()
+                for vh_cand in (
+                    bdir / "compat" / cfg / "ViceHook.dll",
+                    bdir / "compat" / "ViceHook.dll",
+                    bdir / "compat" / "vicehook" / cfg / "ViceHook.dll",
+                ):
+                    if vh_cand.is_file():
+                        entries["ViceHook.dll"] = vh_cand.read_bytes()
+                        break
                 for plugin_rel, sub in (
                     ("plugins/vise-menu.asi", Path("plugins/vise-menu") / cfg / "vise-menu.asi"),
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
@@ -1628,7 +1703,7 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     if low in ("vise.ini", "vise-bundle.json"):
         return True
     if platform == "windows":
-        if low in ("vise_core.dll", "xinput1_4.dll"):
+        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll"):
             return True
         if low.startswith("plugins/") and rel.count("/") == 1 and low.endswith(".asi"):
             return True
@@ -1990,15 +2065,24 @@ def cmd_install(args: argparse.Namespace) -> int:
     selected: Dict[str, bytes] = {}
     skipped_unrecognized: List[str] = []
     canonical_root_names = (
-        {"vise.ini", "vise-bundle.json", "vise_core.dll", "xinput1_4.dll"}
+        {
+            "vise.ini": "vise.ini",
+            "vise-bundle.json": "vise-bundle.json",
+            "vise_core.dll": "vise_core.dll",
+            "xinput1_4.dll": "xinput1_4.dll",
+            "vicehook.dll": "ViceHook.dll",
+        }
         if platform == "windows"
-        else {"vise.ini", "vise-bundle.json"}
+        else {
+            "vise.ini": "vise.ini",
+            "vise-bundle.json": "vise-bundle.json",
+        }
     )
     for rel, payload in sorted(raw_entries.items()):
         if args.no_trainer and rel.lower() == TRAINER_PLUGIN:
             continue
         if _is_installable_vise_file(rel, platform):
-            dest_rel = rel.lower() if rel.lower() in canonical_root_names else rel
+            dest_rel = canonical_root_names.get(rel.lower(), rel)
             selected[dest_rel] = payload
         else:
             skipped_unrecognized.append(rel)
@@ -2010,10 +2094,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             f"Check --platform ({platform}) or --bundle."
         )
 
-    # Validate binary headers on core and plugins before writing anything
+    # Validate binary headers on core, compatibility bridges, and plugins before writing anything
     for rel, payload in selected.items():
         low = rel.lower()
-        if platform == "windows" and (low in ("vise_core.dll", "xinput1_4.dll") or low.endswith(".asi")):
+        if platform == "windows" and (low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll") or low.endswith(".asi")):
             binfo = inspect_pe64_bytes(payload)
             if not binfo.valid:
                 raise CliError(f"Bundle binary '{rel}' failed PE64 validation: {binfo.error}")
@@ -2112,9 +2196,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 }
             )
             continue
-        # Preserve local builds and same-named third-party plugins. The incoming
+        # Preserve local builds and same-named third-party plugins/bridges. The incoming
         # binaries still upgrade together so the core and plugins stay compatible.
-        is_binary = rel in (core_name, "xinput1_4.dll") or rel.lower().startswith("plugins/")
+        is_binary = rel.lower() in (core_name.lower(), "xinput1_4.dll", "vicehook.dll") or rel.lower().startswith("plugins/")
         if (is_binary and (previous is None or changed_since_install)) or (
             is_script and previous is None
         ):
@@ -2266,12 +2350,48 @@ def _is_game_data_folder(directory: Path) -> bool:
 def _detect_install_runner(platform: str) -> Path:
     local_appdata = os.environ.get("LOCALAPPDATA")
     if local_appdata and platform != "linux":
-        sources = Path(local_appdata) / "AmericasLauncher" / "sources"
-        candidates = sorted({
-            path.resolve()
-            for path in sources.glob("*/target/release")
-            if _find_runner_executables(path, primary_only=True)
-        })
+        americas_root = Path(local_appdata) / "AmericasLauncher"
+        sources_roots: List[Path] = [americas_root / "sources"]
+        cfg_path = americas_root / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    custom_raw = cfg_data.get("CustomRunnersDir") or cfg_data.get("customRunnersDir")
+                    if isinstance(custom_raw, str) and custom_raw.strip():
+                        custom_dir = Path(custom_raw.strip())
+                        if custom_dir.is_dir():
+                            sources_roots.append(custom_dir / "sources")
+            except (OSError, ValueError):
+                pass
+
+        sub_paths: Tuple[Tuple[str, ...], ...] = (
+            (),
+            ("bin",),
+            ("larp", "bin"),
+            ("vodka", "bin"),
+            ("minixs", "bin"),
+            ("jaxe", "bin"),
+            ("dilih", "bin"),
+            ("target", "release"),
+            ("target", "diag"),
+        )
+        found: set[Path] = set()
+        for sources in sources_roots:
+            if not sources.is_dir():
+                continue
+            try:
+                source_dirs = sorted(sources.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for src in source_dirs:
+                if not src.is_dir():
+                    continue
+                for rel_sub in sub_paths:
+                    cand = src.joinpath(*rel_sub) if rel_sub else src
+                    if cand.is_dir() and _find_runner_executables(cand, primary_only=True):
+                        found.add(cand.resolve())
+        candidates = sorted(found)
         if len(candidates) == 1:
             return candidates[0]
         if candidates:
@@ -2342,6 +2462,7 @@ def _validate_bundle_manifest_json(path: Path) -> Dict[str, Any]:
         "abi": None,
         "entry_proxy": None,
         "core_library": None,
+        "compat_libraries": [],
         "bundled_plugins": [],
         "preserved_user_files": [],
         "error": None,
@@ -2366,6 +2487,8 @@ def _validate_bundle_manifest_json(path: Path) -> Dict[str, Any]:
     info["abi"] = data.get("abi")
     info["entry_proxy"] = data.get("entry_proxy")
     info["core_library"] = data.get("core_library")
+    if isinstance(data.get("compat_libraries"), list):
+        info["compat_libraries"] = [str(c) for c in data["compat_libraries"]]
     if isinstance(data.get("bundled_plugins"), list):
         info["bundled_plugins"] = [str(p) for p in data["bundled_plugins"]]
     if isinstance(data.get("preserved_user_files"), list):
@@ -2639,6 +2762,14 @@ def _scan_plugins(plugins_dir: Path) -> List[Dict[str, Any]]:
             if ext not in (".asi", ".so"):
                 continue
             binfo = inspect_binary_file(entry)
+            if binfo.exports_vise_plugin_init:
+                compat_layer = "vise"
+            elif binfo.exports_shvi_plugin_load:
+                compat_layer = "scripthook-vi"
+            elif binfo.imports_vicehook_dll:
+                compat_layer = "vicehook"
+            else:
+                compat_layer = "plain"
             results.append(
                 {
                     "name": entry.name,
@@ -2652,6 +2783,9 @@ def _scan_plugins(plugins_dir: Path) -> List[Dict[str, Any]]:
                     "exports_vise_plugin_init": binfo.exports_vise_plugin_init,
                     "exports_vise_plugin_shutdown": binfo.exports_vise_plugin_shutdown,
                     "exports_vise_luau_watch": binfo.exports_vise_luau_watch,
+                    "exports_shvi_plugin_load": binfo.exports_shvi_plugin_load,
+                    "imports_vicehook_dll": binfo.imports_vicehook_dll,
+                    "compat_layer": compat_layer,
                 }
             )
     return results
@@ -3777,19 +3911,33 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     f"Rebuild or disable with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
                     path=p["path"],
                 )
-            elif not p["exports_vise_plugin_init"]:
+            elif p["exports_vise_plugin_init"]:
                 add_check(
                     f"plugin.{p['name']}",
-                    "warn",
-                    f"Plugin '{p['name']}' is valid {expected_format} without 'vise_plugin_init', so VISE keeps it loaded as a plain module but does not call it",
-                    f"Nothing to do for a plain ASI. A VISE plugin needs VISE_PLUGIN_ENTRY / vise_plugin_init; disable it with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
+                    "ok",
+                    f"Plugin '{p['name']}' valid ({p['format']} {p['arch']}, exports vise_plugin_init)",
+                    path=p["path"],
+                )
+            elif p["exports_shvi_plugin_load"]:
+                add_check(
+                    f"plugin.{p['name']}",
+                    "ok",
+                    f"Plugin '{p['name']}' valid ({p['format']} {p['arch']}, ScriptHook-VI compat: exports shvi_plugin_load)",
+                    path=p["path"],
+                )
+            elif p["imports_vicehook_dll"]:
+                add_check(
+                    f"plugin.{p['name']}",
+                    "ok",
+                    f"Plugin '{p['name']}' valid ({p['format']} {p['arch']}, ViceHook compat: imports ViceHook.dll)",
                     path=p["path"],
                 )
             else:
                 add_check(
                     f"plugin.{p['name']}",
-                    "ok",
-                    f"Plugin '{p['name']}' valid ({p['format']} {p['arch']}, exports vise_plugin_init)",
+                    "warn",
+                    f"Plugin '{p['name']}' is valid {expected_format} without 'vise_plugin_init', so VISE keeps it loaded as a plain module but does not call it",
+                    f"Nothing to do for a plain ASI. A VISE plugin needs VISE_PLUGIN_ENTRY / vise_plugin_init; disable it with 'vise-manage plugins disable {p['name']} --target {target_dir}'.",
                     path=p["path"],
                 )
 
@@ -3810,6 +3958,74 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"No active plugins installed ({len(disabled_plugins)} disabled)",
                 path=str(plugins_dir),
             )
+
+    # 4b. Windows ViceHook compatibility bridge (ViceHook.dll) presence & integrity
+    if platform == "windows":
+        vh_candidates = (
+            target_dir / "ViceHook.dll",
+            target_dir / "vicehook.dll",
+            target_dir / "compat" / "ViceHook.dll",
+            target_dir / "compat" / "vicehook.dll",
+            plugins_dir / "ViceHook.dll",
+            plugins_dir / "vicehook.dll",
+        )
+        vh_path = next((cand for cand in vh_candidates if cand.is_file()), None)
+        vh_importing_plugins = [
+            p for p in enabled_plugins if p.get("valid_binary") and p.get("imports_vicehook_dll")
+        ]
+        if vh_path is not None:
+            vh_info = inspect_binary_file(vh_path)
+            runtime_binaries["ViceHook.dll"] = {
+                "exists": True,
+                "path": str(vh_path),
+                "format": vh_info.format,
+                "valid": vh_info.valid,
+                "exports_vicehook_api": vh_info.exports_vicehook_bridge,
+                "exports_vise_compat_bind": vh_info.exports_vise_vicehook_bind,
+                "error": vh_info.error,
+            }
+            if not vh_info.valid or vh_info.format != "PE64":
+                add_check(
+                    "compat.vicehook",
+                    "error",
+                    f"ViceHook.dll invalid: {vh_info.error or vh_info.format}",
+                    "Reinstall VISE Windows runner bundle via 'vise-manage install' or Install-VISE.cmd.",
+                    path=str(vh_path),
+                )
+            elif vh_info.exports_vicehook_bridge and vh_info.exports_vise_vicehook_bind:
+                add_check(
+                    "compat.vicehook",
+                    "ok",
+                    "ViceHook.dll present (valid PE64 x86_64, VISE compatibility bridge)",
+                    path=str(vh_path),
+                )
+            elif vh_info.exports_vicehook_bridge:
+                add_check(
+                    "compat.vicehook",
+                    "warn",
+                    "ViceHook.dll is valid PE64 but missing vise_compat_vicehook_init export (may be a third-party ViceHook.dll)",
+                    "Reinstall VISE's ViceHook.dll via 'vise-manage install' so ViceHook .asi plugins bind to VISE Core.",
+                    path=str(vh_path),
+                )
+            else:
+                add_check(
+                    "compat.vicehook",
+                    "warn",
+                    "ViceHook.dll is valid PE64 but missing expected ViceHook exports (scriptRegister, nativeCall, vise_compat_vicehook_init)",
+                    "Reinstall ViceHook.dll from an official VISE build.",
+                    path=str(vh_path),
+                )
+        else:
+            runtime_binaries["ViceHook.dll"] = {"exists": False}
+            if vh_importing_plugins:
+                names = ", ".join(p["name"] for p in vh_importing_plugins)
+                add_check(
+                    "compat.vicehook",
+                    "warn",
+                    f"ViceHook.dll is missing, but {len(vh_importing_plugins)} ViceHook plugin(s) in plugins/ import it ({names})",
+                    "Install VISE's ViceHook.dll next to vise_core.dll via 'vise-manage install' or Install-VISE.cmd.",
+                    path=str(target_dir / "ViceHook.dll"),
+                )
 
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
@@ -4189,6 +4405,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "Back up and remove plugins/vise-menu-settings.json so vise-menu.asi regenerates clean defaults.",
             )
 
+    locales_info = plugin_configs["locales"]
+    if locales_info["exists"]:
+        if locales_info["invalid"]:
+            for bad in locales_info["invalid"]:
+                add_check(
+                    f"config.vise_menu_locales.{bad['name']}",
+                    "warn",
+                    f"plugins/locales/{bad['name']} invalid: {bad['error']}",
+                    f"Fix the JSON syntax in plugins/locales/{bad['name']} or remove the file.",
+                    path=bad["path"],
+                )
+        elif locales_info["files"]:
+            add_check(
+                "config.vise_menu_locales",
+                "ok",
+                f"plugins/locales/ valid ({len(locales_info['files'])} community locale override(s))",
+                path=locales_info["path"],
+            )
+
     # 6. vise.log analysis
     log_path = target_dir / "vise.log"
     log_info = parse_vise_log(log_path)
@@ -4497,7 +4732,14 @@ def cmd_plugins(args: argparse.Namespace) -> int:
                 print("  (no plugins found)")
             for p in items:
                 state = "ENABLED " if p["state"] == "enabled" else "DISABLED"
-                abi = "ABI-OK" if p["exports_vise_plugin_init"] else "NO-INIT"
+                if p["exports_vise_plugin_init"]:
+                    abi = "ABI-OK"
+                elif p.get("exports_shvi_plugin_load"):
+                    abi = "SHVI-COMPAT"
+                elif p.get("imports_vicehook_dll"):
+                    abi = "VICEHOOK-COMPAT"
+                else:
+                    abi = "NO-INIT"
                 print(
                     f"  [{state}] {p['name']} ({p['format']} {p['arch']}, {abi}, {p['size_bytes']} bytes)"
                 )
@@ -6137,9 +6379,42 @@ def _inspect_plugin_user_configs(plugins_dir: Path) -> Dict[str, Any]:
                 menu_info["ok"] = False
                 menu_info["error"] = "expected top-level JSON object"
 
+    locales_dir = plugins_dir / "locales"
+    locales_info: Dict[str, Any] = {
+        "path": str(locales_dir),
+        "exists": locales_dir.is_dir(),
+        "files": [],
+        "invalid": [],
+    }
+    if locales_dir.is_dir():
+        try:
+            locale_entries = sorted(locales_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            locale_entries = []
+        for entry in locale_entries:
+            if not entry.is_file() or entry.suffix.lower() != ".json":
+                continue
+            locales_info["files"].append(entry.name)
+            try:
+                loc_data = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                locales_info["invalid"].append(
+                    {"name": entry.name, "path": str(entry), "error": str(exc)}
+                )
+            else:
+                if not isinstance(loc_data, dict):
+                    locales_info["invalid"].append(
+                        {
+                            "name": entry.name,
+                            "path": str(entry),
+                            "error": "expected top-level JSON object",
+                        }
+                    )
+
     return {
         "vise_mnk_ini": mnk_info,
         "vise_menu_settings_json": menu_info,
+        "locales": locales_info,
     }
 
 

@@ -5,10 +5,11 @@ Packages a self-contained Windows x64 VISE drop-in runner bundle ZIP.
 .DESCRIPTION
 Builds <OutDir>\VISE-Runner-Bundle-<Version>-windows-x64.zip containing the
 1-click Windows installer (Install-VISE.cmd), xinput1_4.dll proxy adapter,
-vise_core.dll, build profile and native map catalog, built-in plugins
-(vise-menu.asi, vise-vfs.asi, vise-mnk.asi, vise-luau.asi, hello.asi),
-starter scripts, default vise.ini, vise-bundle.json manifest, runner integration
-README, licenses, and SHA256SUMS.txt.
+vise_core.dll, ViceHook.dll compatibility bridge, build profile and native map
+catalog, built-in plugins (vise-menu.asi, vise-vfs.asi, vise-mnk.asi,
+vise-luau.asi, hello.asi), starter scripts & shared libraries, default
+vise.ini, vise-bundle.json manifest, runner integration README and docs,
+licenses, and SHA256SUMS.txt.
 Verifies PE32+ x64 headers on all packaged binaries and validates the archive
 inventory and SHA-256 digests before finishing.
 #>
@@ -29,7 +30,9 @@ param(
 
     [switch]$IncludeVfs = $true,
 
-    [switch]$IncludeMnk = $true
+    [switch]$IncludeMnk = $true,
+
+    [switch]$IncludeViceHook = $true
 )
 
 Set-StrictMode -Version Latest
@@ -143,10 +146,11 @@ $OutRoot = if ([System.IO.Path]::IsPathRooted($OutDir)) {
     [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $OutDir))
 }
 
-$includeLuauBool = [bool]$IncludeLuau
-$includeMenuBool = [bool]$IncludeMenu
-$includeVfsBool  = [bool]$IncludeVfs
-$includeMnkBool  = [bool]$IncludeMnk
+$includeLuauBool     = [bool]$IncludeLuau
+$includeMenuBool     = [bool]$IncludeMenu
+$includeVfsBool      = [bool]$IncludeVfs
+$includeMnkBool      = [bool]$IncludeMnk
+$includeViceHookBool = [bool]$IncludeViceHook
 
 $viseIniText = @(
     '[vise]'
@@ -170,6 +174,30 @@ $items.Add([PSCustomObject]@{
     Bytes      = $null
     IsPeX64    = $true
 })
+if ($includeViceHookBool) {
+    $viceHookCandidates = @(
+        (Join-Path $BuildRoot "compat/$Config/ViceHook.dll"),
+        (Join-Path $BuildRoot 'compat/ViceHook.dll'),
+        (Join-Path $BuildRoot "compat/vicehook/$Config/ViceHook.dll")
+    )
+    $viceHookPath = $null
+    foreach ($candidate in $viceHookCandidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $viceHookPath = $candidate
+            break
+        }
+    }
+    if ($null -ne $viceHookPath) {
+        $items.Add([PSCustomObject]@{
+            RelPath    = 'ViceHook.dll'
+            SourcePath = $viceHookPath
+            Bytes      = $null
+            IsPeX64    = $true
+        })
+    } else {
+        Write-Warning "ViceHook.dll not found under '$BuildRoot\compat'; omitting from runner bundle."
+    }
+}
 $items.Add([PSCustomObject]@{
     RelPath    = 'profiles/1.0.2.1.json'
     SourcePath = Join-Path $RepoRoot 'profiles/1.0.2.1.json'
@@ -212,6 +240,12 @@ if ($includeLuauBool) {
     if ($libFiles.Count -eq 0) {
         throw "No shared Luau modules (*.luau) found under '$libDir'."
     }
+    foreach ($requiredLib in @('vise_helpers.luau', 'math_helpers.luau', 'entity_meta.luau', 'prompt_hub.luau')) {
+        $reqLibPath = Join-Path $libDir $requiredLib
+        if (-not (Test-Path -LiteralPath $reqLibPath -PathType Leaf)) {
+            throw "Required shared Luau module missing: '$reqLibPath'."
+        }
+    }
     foreach ($libFile in $libFiles) {
         $items.Add([PSCustomObject]@{
             RelPath    = "scripts/lib/$($libFile.Name)"
@@ -238,6 +272,10 @@ if ($includeLuauBool) {
     }
     if ($exampleFiles.Count -eq 0) {
         throw "No example Luau scripts (*.luau) found under '$examplesDir'."
+    }
+    $perfHudPath = Join-Path $examplesDir 'perf_hud.luau'
+    if (-not (Test-Path -LiteralPath $perfHudPath -PathType Leaf)) {
+        throw "Required example Luau script missing: '$perfHudPath'."
     }
     foreach ($exampleFile in $exampleFiles) {
         $items.Add([PSCustomObject]@{
@@ -393,6 +431,18 @@ $items.Add([PSCustomObject]@{
     IsPeX64    = $false
 })
 $items.Add([PSCustomObject]@{
+    RelPath    = 'docs/compat-layer.md'
+    SourcePath = Join-Path $RepoRoot 'docs/compat-layer.md'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
+    RelPath    = 'docs/modder-dx.md'
+    SourcePath = Join-Path $RepoRoot 'docs/modder-dx.md'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
     RelPath    = 'licenses/VISE.txt'
     SourcePath = Join-Path $RepoRoot 'LICENSE'
     Bytes      = $null
@@ -429,13 +479,25 @@ $bundledPlugins = @(
         ForEach-Object { $_.RelPath } |
         Sort-Object
 )
+$compatLibraries = @(
+    $items |
+        Where-Object { $_.RelPath -ieq 'ViceHook.dll' } |
+        ForEach-Object { $_.RelPath } |
+        Sort-Object
+)
 $preservedUserFiles = @(
     'vise.ini',
     'plugins/vise-menu-settings.json',
-    'plugins/vise-mnk.ini'
+    'plugins/vise-mnk.ini',
+    'plugins/locales/'
 )
 $bundledPluginsJson = if ($bundledPlugins.Count -gt 0) {
     '[' + (($bundledPlugins | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
+} else {
+    '[]'
+}
+$compatLibrariesJson = if ($compatLibraries.Count -gt 0) {
+    '[' + (($compatLibraries | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
 } else {
     '[]'
 }
@@ -449,6 +511,7 @@ $bundleManifestText = @(
     '  "abi": "1.1",'
     '  "entry_proxy": "xinput1_4.dll",'
     '  "core_library": "vise_core.dll",'
+    "  `"compat_libraries`": $compatLibrariesJson,"
     "  `"bundled_plugins`": $bundledPluginsJson,"
     "  `"preserved_user_files`": $preservedUserFilesJson"
     '}'
@@ -577,7 +640,7 @@ $verifiedBinaries = @($preparedEntries | Where-Object { $_.IsPeX64 } | ForEach-O
 
 Write-Output "Packaged VISE runner bundle ZIP:"
 Write-Output "  Archive : $ZipPath"
-Write-Output "  Config  : $Config (IncludeLuau=$includeLuauBool, IncludeMenu=$includeMenuBool, IncludeVfs=$includeVfsBool, IncludeMnk=$includeMnkBool)"
+Write-Output "  Config  : $Config (IncludeLuau=$includeLuauBool, IncludeMenu=$includeMenuBool, IncludeVfs=$includeVfsBool, IncludeMnk=$includeMnkBool, IncludeViceHook=$includeViceHookBool)"
 Write-Output "  Files   : $($preparedEntries.Count)"
 Write-Output "  PE x64  : $($verifiedBinaries -join ', ')"
 Write-Output "  SHA256  : $archiveSha256"

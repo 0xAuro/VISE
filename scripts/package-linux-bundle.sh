@@ -7,13 +7,14 @@
 #   - plugins/hello.so (if built and unless --no-hello)
 #   - profiles/1.0.2.1.json
 #   - profiles/natives.1.0.2.1.json
-#   - scripts/lib/*.luau (vise_helpers.luau, math_helpers.luau) and scripts/lib/*.png (the UI kit's atlas)
-#   - scripts/examples/*.luau and scripts/examples/ui_kit_examples/*.png (the UI kit examples' pictures)
+#   - scripts/lib/*.luau (vise_helpers.luau, math_helpers.luau, entity_meta.luau, prompt_hub.luau, ...) and scripts/lib/*.png (the UI kit's atlas)
+#   - scripts/examples/*.luau (including perf_hud.luau) and scripts/examples/ui_kit_examples/*.png (the UI kit examples' pictures)
 #   - sdk/vscode/* (tasks.json, vise.ini.schema.json, settings, snippets)
 #   - sdk/luau/vise.d.luau
 #   - vise.ini
 #   - vise-bundle.json
 #   - README.md (from docs/linux-runner-guide.md)
+#   - docs/compat-layer.md, docs/modder-dx.md
 #   - LICENSE (plus licenses/Luau.txt if Luau source license is present)
 #   - SHA256SUMS.txt
 #
@@ -235,10 +236,15 @@ NATIVES_JSON="${REPO_ROOT}/profiles/natives.1.0.2.1.json"
 LIB_DIR="${REPO_ROOT}/scripts/lib"
 HELPERS_LUAU="${LIB_DIR}/vise_helpers.luau"
 MATH_HELPERS_LUAU="${LIB_DIR}/math_helpers.luau"
+ENTITY_META_LUAU="${LIB_DIR}/entity_meta.luau"
+PROMPT_HUB_LUAU="${LIB_DIR}/prompt_hub.luau"
 EXAMPLES_DIR="${REPO_ROOT}/scripts/examples"
+PERF_HUD_LUAU="${EXAMPLES_DIR}/perf_hud.luau"
 VSCODE_DIR="${REPO_ROOT}/sdk/vscode"
 LUAU_TYPES_FILE="${REPO_ROOT}/sdk/luau/vise.d.luau"
 GUIDE_MD="${REPO_ROOT}/docs/linux-runner-guide.md"
+COMPAT_LAYER_MD="${REPO_ROOT}/docs/compat-layer.md"
+MODDER_DX_MD="${REPO_ROOT}/docs/modder-dx.md"
 LICENSE_FILE="${REPO_ROOT}/LICENSE"
 VALIDATOR_PY="${REPO_ROOT}/scripts/validate-luau-scripts.py"
 ABI_PATCHES="${REPO_ROOT}/docs/ragetools-pr-patches.json"
@@ -320,13 +326,18 @@ fi
 [ -f "$NATIVES_JSON" ] || MISSING+=("profiles/natives.1.0.2.1.json (expected at '${NATIVES_JSON}')")
 [ -f "$HELPERS_LUAU" ] || MISSING+=("scripts/lib/vise_helpers.luau (expected at '${HELPERS_LUAU}')")
 [ -f "$MATH_HELPERS_LUAU" ] || MISSING+=("scripts/lib/math_helpers.luau (expected at '${MATH_HELPERS_LUAU}')")
+[ -f "$ENTITY_META_LUAU" ] || MISSING+=("scripts/lib/entity_meta.luau (expected at '${ENTITY_META_LUAU}')")
+[ -f "$PROMPT_HUB_LUAU" ] || MISSING+=("scripts/lib/prompt_hub.luau (expected at '${PROMPT_HUB_LUAU}')")
 [ "${#LIB_FILES[@]}" -gt 0 ] || MISSING+=("scripts/lib/*.luau (none found in '${LIB_DIR}')")
+[ -f "$PERF_HUD_LUAU" ] || MISSING+=("scripts/examples/perf_hud.luau (expected at '${PERF_HUD_LUAU}')")
 [ "${#EXAMPLE_FILES[@]}" -gt 0 ] || MISSING+=("scripts/examples/*.luau (none found in '${EXAMPLES_DIR}')")
 [ -f "${VSCODE_DIR}/tasks.json" ] || MISSING+=("sdk/vscode/tasks.json (expected at '${VSCODE_DIR}/tasks.json')")
 [ -f "${VSCODE_DIR}/vise.ini.schema.json" ] || MISSING+=("sdk/vscode/vise.ini.schema.json (expected at '${VSCODE_DIR}/vise.ini.schema.json')")
 [ "${#VSCODE_FILES[@]}" -gt 0 ] || MISSING+=("sdk/vscode/* (none found in '${VSCODE_DIR}')")
 [ -f "$LUAU_TYPES_FILE" ] || MISSING+=("sdk/luau/vise.d.luau (expected at '${LUAU_TYPES_FILE}')")
 [ -f "$GUIDE_MD" ] || MISSING+=("README.md (expected at '${GUIDE_MD}')")
+[ -f "$COMPAT_LAYER_MD" ] || MISSING+=("docs/compat-layer.md (expected at '${COMPAT_LAYER_MD}')")
+[ -f "$MODDER_DX_MD" ] || MISSING+=("docs/modder-dx.md (expected at '${MODDER_DX_MD}')")
 [ -f "$LICENSE_FILE" ] || MISSING+=("LICENSE (expected at '${LICENSE_FILE}')")
 [ -f "$VALIDATOR_PY" ] || MISSING+=("tools/validate-luau-scripts.py")
 [ -f "$ABI_PATCHES" ] || MISSING+=("tools/ragetools-pr-patches.json")
@@ -440,6 +451,8 @@ EOF
 chmod 0644 "${BUNDLE_ROOT}/vise.ini"
 
 copy_data "$GUIDE_MD" "README.md"
+copy_data "$COMPAT_LAYER_MD" "docs/compat-layer.md"
+copy_data "$MODDER_DX_MD" "docs/modder-dx.md"
 copy_data "$LICENSE_FILE" "LICENSE"
 copy_data "$VALIDATOR_PY" "tools/validate-luau-scripts.py"
 copy_data "$ABI_PATCHES" "tools/ragetools-pr-patches.json"
@@ -480,7 +493,7 @@ cat <<EOF > "${BUNDLE_ROOT}/vise-bundle.json"
   "entry_proxy": "libvise_core.so",
   "core_library": "libvise_core.so",
   "bundled_plugins": ${BUNDLED_PLUGINS_JSON},
-  "preserved_user_files": ["vise.ini", "plugins/vise-menu-settings.json", "plugins/vise-mnk.ini"]
+  "preserved_user_files": ["vise.ini", "plugins/vise-menu-settings.json", "plugins/vise-mnk.ini", "plugins/locales/"]
 }
 EOF
 chmod 0644 "${BUNDLE_ROOT}/vise-bundle.json"

@@ -94,7 +94,7 @@ class PackageLinuxBundleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._shared_tmp = tempfile.TemporaryDirectory(prefix="vise-pkg-test-")
-        cls.shared_root = pathlib.Path(cls._shared_tmp.name)
+        cls.shared_root = pathlib.Path(cls._shared_tmp.name).resolve()
         cls.sample_so = cls.shared_root / "sample_x86_64.so"
         _build_dummy_elf64_so(cls.sample_so)
 
@@ -143,7 +143,7 @@ class PackageLinuxBundleTests(unittest.TestCase):
 
     def test_symlinked_so_and_deterministic_tarball(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vise-pkg-det-") as tmp:
-            tmp_path = pathlib.Path(tmp)
+            tmp_path = pathlib.Path(tmp).resolve()
             build_dir = self._make_fake_build_dir(tmp_path, symlink_core=True)
             out1 = tmp_path / "out1"
             out2 = tmp_path / "out2"
@@ -176,7 +176,16 @@ class PackageLinuxBundleTests(unittest.TestCase):
                 manifest = json.loads(manifest_member.read().decode("utf-8"))
                 self.assertEqual(manifest["version"], "0.9.1")
                 self.assertEqual(manifest["bundled_plugins"], ["plugins/libvise-luau.so"])
+                self.assertIn("plugins/locales/", manifest.get("preserved_user_files", []))
                 self.assertIn("VISE-Linux-Runner-Bundle-0.9.1-linux-x64/libvise_core.so", names)
+                for expected_rel in (
+                    "scripts/lib/entity_meta.luau",
+                    "scripts/lib/prompt_hub.luau",
+                    "scripts/examples/perf_hud.luau",
+                    "docs/compat-layer.md",
+                    "docs/modder-dx.md",
+                ):
+                    self.assertIn(f"VISE-Linux-Runner-Bundle-0.9.1-linux-x64/{expected_rel}", names)
                 for tool in ("validate-luau-scripts.py", "ragetools-pr-patches.json"):
                     self.assertIn(f"VISE-Linux-Runner-Bundle-0.9.1-linux-x64/tools/{tool}", names)
                 self.assertIn(
