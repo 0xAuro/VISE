@@ -464,8 +464,10 @@ struct OverlayDx12::CjkGlyphAtlas {
 
     HDC hdc = nullptr;
     HFONT font = nullptr;
+    HFONT latin_font = nullptr;
     HGDIOBJ old_font = nullptr;
     TEXTMETRICW tm{};
+    TEXTMETRICW latin_tm{};
     std::vector<std::uint8_t> rgba;
     std::unordered_map<std::uint32_t, FallbackGlyphMetrics> cache;
     std::uint32_t pen_x = 1u;
@@ -478,13 +480,13 @@ struct OverlayDx12::CjkGlyphAtlas {
         if (!hdc) {
             return;
         }
-        static constexpr const wchar_t* kFaces[] = {
+        static constexpr const wchar_t* kCjkFaces[] = {
             L"Microsoft YaHei UI",
             L"Microsoft YaHei",
             L"SimHei",
             L"Segoe UI",
         };
-        for (const wchar_t* face : kFaces) {
+        for (const wchar_t* face : kCjkFaces) {
             font = CreateFontW(
                 -static_cast<int>(kRefFontPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -493,9 +495,32 @@ struct OverlayDx12::CjkGlyphAtlas {
                 break;
             }
         }
+        static constexpr const wchar_t* kLatinCyrFaces[] = {
+            L"Segoe UI",
+            L"Arial",
+            L"Tahoma",
+        };
+        for (const wchar_t* face : kLatinCyrFaces) {
+            latin_font = CreateFontW(
+                -static_cast<int>(kRefFontPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+            if (latin_font) {
+                break;
+            }
+        }
+        if (latin_font) {
+            old_font = SelectObject(hdc, latin_font);
+            GetTextMetricsW(hdc, &latin_tm);
+        }
         if (font) {
-            old_font = SelectObject(hdc, font);
+            HGDIOBJ prev = SelectObject(hdc, font);
+            if (!old_font) {
+                old_font = prev;
+            }
             GetTextMetricsW(hdc, &tm);
+        } else if (latin_font) {
+            tm = latin_tm;
         }
     }
 
@@ -508,6 +533,10 @@ struct OverlayDx12::CjkGlyphAtlas {
             if (font) {
                 DeleteObject(font);
                 font = nullptr;
+            }
+            if (latin_font) {
+                DeleteObject(latin_font);
+                latin_font = nullptr;
             }
             DeleteDC(hdc);
             hdc = nullptr;
@@ -522,16 +551,31 @@ struct OverlayDx12::CjkGlyphAtlas {
             out = it->second;
             return out.valid;
         }
-        if (!hdc || !font || cp == 0u || cp > 0xFFFFu) {
+        if (!hdc || (!font && !latin_font) || cp == 0u || cp > 0xFFFFu) {
             return false;
         }
+
+        // Prefer Segoe UI / Arial for Latin-Extended & Cyrillic (< 0x2E80) and YaHei for CJK.
+        const bool prefer_latin = (cp < 0x2E80u) && (latin_font != nullptr);
+        HFONT primary = prefer_latin ? latin_font : (font ? font : latin_font);
+        const TEXTMETRICW* active_tm = prefer_latin ? &latin_tm : (font ? &tm : &latin_tm);
+        SelectObject(hdc, primary);
 
         MAT2 mat{};
         mat.eM11.value = 1;
         mat.eM22.value = 1;
         GLYPHMETRICS gm{};
-        const DWORD needed = GetGlyphOutlineW(
+        DWORD needed = GetGlyphOutlineW(
             hdc, static_cast<UINT>(cp), GGO_GRAY8_BITMAP, &gm, 0u, nullptr, &mat);
+        if (needed == GDI_ERROR) {
+            HFONT fallback = (primary == latin_font) ? font : latin_font;
+            if (fallback != nullptr && fallback != primary) {
+                SelectObject(hdc, fallback);
+                active_tm = (fallback == latin_font) ? &latin_tm : &tm;
+                needed = GetGlyphOutlineW(
+                    hdc, static_cast<UINT>(cp), GGO_GRAY8_BITMAP, &gm, 0u, nullptr, &mat);
+            }
+        }
         if (needed == GDI_ERROR) {
             cache[cp] = FallbackGlyphMetrics{};
             return false;
@@ -575,7 +619,7 @@ struct OverlayDx12::CjkGlyphAtlas {
                     m.u1 = static_cast<float>(pen_x + bw) * inv;
                     m.v1 = static_cast<float>(pen_y + bh) * inv;
                     m.x0 = static_cast<float>(gm.gmptGlyphOrigin.x);
-                    m.y0 = static_cast<float>(tm.tmAscent - gm.gmptGlyphOrigin.y);
+                    m.y0 = static_cast<float>(active_tm->tmAscent - gm.gmptGlyphOrigin.y);
                     m.x1 = m.x0 + static_cast<float>(bw);
                     m.y1 = m.y0 + static_cast<float>(bh);
 
@@ -1022,8 +1066,9 @@ void OverlayDx12::render() {
     if (dl && (ui_->is_open() || global_menu_i18n().active_language_needs_cjk())) {
         if (!cjk_atlas_) {
             cjk_atlas_ = std::make_unique<CjkGlyphAtlas>();
-            // Pre-warm "简体中文" so the Language picker renders crisply right away.
-            const std::string_view warm = "简体中文";
+            // Pre-warm built-in and community locale names (CJK, Latin-Extended, Cyrillic)
+            // so the Language picker renders every option crisply on the first frame.
+            const std::string_view warm = "简体中文 Español Português Deutsch Français Русский";
             std::size_t wpos = 0u;
             std::uint32_t wcp = 0u;
             FallbackGlyphMetrics wm{};

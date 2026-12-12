@@ -6,6 +6,9 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
     target_include_directories(vise_menu_portable_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
+    target_compile_definitions(vise_menu_portable_tests PRIVATE
+        VISE_MENU_LOCALES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/locales"
+    )
     target_link_libraries(vise_menu_portable_tests PRIVATE
         vise::sdk
     )

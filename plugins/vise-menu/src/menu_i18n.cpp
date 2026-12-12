@@ -728,11 +728,34 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Save Current Spot", "保存当前地点"},
         {"Show Bookmark Blips on Minimap", "在小地图显示书签标记"},
         {"Freecam", "自由视角开关"},
+        {"Free-Cam / Photo Mode", "自由视角 / 拍照模式"},
         {"Freecam / Photo Mode", "自由视角 / 拍照模式"},
         {"Freecam Speed", "自由视角移动速度"},
+        {"Speed Preset", "飞行速度预设"},
+        {"Slow", "慢速"},
+        {"Normal", "标准"},
+        {"Fast", "快速"},
+        {"Turbo", "极速"},
+        {"Camera Roll", "相机滚转倾斜"},
+        {"Reset Roll", "重置滚转角度"},
         {"Freecam FOV", "自由视角视场角 (FOV)"},
         {"Freeze Player in Freecam", "自由视角时冻结角色"},
+        {"Freeze World / Pause Clock", "冻结世界 / 暂停时钟"},
+        {"Teleport Player to Camera", "将角色传送到相机位置"},
         {"Teleport Player to Freecam", "将角色传送到相机位置"},
+        {"Diagnostics", "诊断与性能"},
+        {"DIAGNOSTICS", "诊断与性能"},
+        {"Plugin Performance", "插件性能分析器"},
+        {"PLUGIN PERFORMANCE", "插件性能分析器"},
+        {"Reset Peak Stats", "重置峰值统计"},
+        {"Compact Perf HUD (FPS + Tick ms)", "精简性能 HUD (FPS + 耗时)"},
+        {"Peak performance stats reset", "已重置峰值性能统计"},
+        {"Perf HUD ON", "性能 HUD 已开启"},
+        {"Perf HUD OFF", "性能 HUD 已关闭"},
+        {"RUNTIME SUMMARY", "运行摘要"},
+        {"PER-SUBSYSTEM TIMING", "各子系统耗时"},
+        {"LUAU & EXTENSIONS BRIDGE", "Luau 与扩展桥接"},
+        {"HUD & ACTIONS", "HUD 与操作"},
         {"First-Person Mode", "第一人称模式"},
         {"First-Person View", "第一人称视角"},
         {"First-Person FOV", "第一人称视场角 (FOV)"},
@@ -1395,9 +1418,9 @@ std::string MenuI18n::collect_active_utf8_corpus() const {
     std::lock_guard<std::mutex> lk(mutex_);
     std::string corpus;
     corpus.reserve(8192u);
-    // Always include built-in language names so Settings > Language renders "简体中文"
-    // even while the UI is currently set to English.
-    corpus += "English 简体中文 ";
+    // Always include built-in & community language names so Settings > Language renders
+    // CJK, Latin-Extended, and Cyrillic names crisply even while the UI is set to English.
+    corpus += "English 简体中文 Español Português (BR) Deutsch Français Русский ";
     for (const auto& [code, ov] : overrides_) {
         (void)code;
         corpus += ov.display_name;

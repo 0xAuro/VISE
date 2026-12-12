@@ -5782,7 +5782,8 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
     CHECK(approx_eq(sanitize_freecam_fov(20.0f), 20.0f));
     CHECK(approx_eq(sanitize_freecam_fov(72.0f), 72.0f));
     CHECK(approx_eq(sanitize_freecam_fov(110.0f), 110.0f));
-    CHECK(approx_eq(sanitize_freecam_fov(180.0f), 110.0f));
+    CHECK(approx_eq(sanitize_freecam_fov(120.0f), 120.0f));
+    CHECK(approx_eq(sanitize_freecam_fov(180.0f), 120.0f));
     CHECK(approx_eq(sanitize_freecam_fov(std::numeric_limits<float>::quiet_NaN()), 60.0f));
     CHECK(approx_eq(sanitize_freecam_fov(std::numeric_limits<float>::infinity()), 60.0f));
 
@@ -6026,16 +6027,24 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         const MenuRow* photo_sub = find_row(cam_root, "Freecam / Photo Mode");
         CHECK(photo_sub != nullptr && photo_sub->kind == RowKind::Submenu && photo_sub->target_menu == "camera_freecam");
 
+        MenuPage world_root = trainer.build_page("world");
+        const MenuRow* world_fc_sub = find_row(world_root, "Free-Cam / Photo Mode");
+        CHECK(world_fc_sub != nullptr && world_fc_sub->kind == RowKind::Submenu && world_fc_sub->target_menu == "camera_freecam");
+
         MenuPage photo = trainer.build_page("camera_freecam");
-        const MenuRow* toggle_fc   = find_row(photo, "Freecam / Photo Mode");
+        const MenuRow* toggle_fc   = find_row(photo, "Free-Cam / Photo Mode");
+        const MenuRow* preset_row  = find_row(photo, "Speed Preset");
         const MenuRow* speed_row   = find_row(photo, "Freecam Speed");
         const MenuRow* fov_row     = find_row(photo, "Freecam FOV");
-        const MenuRow* freeze_row  = find_row(photo, "Freeze World Time");
-        const MenuRow* hud_row     = find_row(photo, "Hide Game HUD");
-        const MenuRow* tp_row      = find_row(photo, "Teleport Player to Freecam");
+        const MenuRow* roll_row    = find_row(photo, "Camera Roll");
+        const MenuRow* freeze_row  = find_row(photo, "Freeze World / Pause Clock");
+        const MenuRow* hud_row     = find_row(photo, "Hide HUD");
+        const MenuRow* tp_row      = find_row(photo, "Teleport Player to Camera");
         CHECK(toggle_fc != nullptr && toggle_fc->on_toggle);
+        CHECK(preset_row != nullptr && preset_row->on_choice && preset_row->choices.size() == 4u);
         CHECK(speed_row != nullptr && speed_row->on_float && approx_eq(speed_row->float_min, 0.25f) && approx_eq(speed_row->float_max, 5.0f));
-        CHECK(fov_row != nullptr && fov_row->on_float && approx_eq(fov_row->float_min, 20.0f) && approx_eq(fov_row->float_max, 110.0f));
+        CHECK(fov_row != nullptr && fov_row->on_float && approx_eq(fov_row->float_min, 20.0f) && approx_eq(fov_row->float_max, 120.0f));
+        CHECK(roll_row != nullptr && roll_row->on_float && approx_eq(roll_row->float_min, -80.0f) && approx_eq(roll_row->float_max, 80.0f));
         CHECK(freeze_row != nullptr && freeze_row->on_toggle);
         CHECK(hud_row != nullptr && hud_row->on_toggle);
         CHECK(tp_row != nullptr && tp_row->on_activate);
@@ -6047,11 +6056,12 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         trainer.set_menu_input_state(false, false);
         CHECK(!trainer.is_menu_search_active());
 
-        // Turn Freecam ON, adjust speed & out-of-range FOV (clamped to 110), freeze time, hide HUD.
+        // Turn Freecam ON, adjust speed & out-of-range FOV (clamped to 120), roll tilt, freeze time, hide HUD.
         mock.calls.clear();
         toggle_fc->on_toggle(true);
         speed_row->on_float(10.0f); // clamps to 5.0x
-        fov_row->on_float(150.0f);  // clamps to 110 deg
+        fov_row->on_float(150.0f);  // clamps to 120 deg
+        roll_row->on_float(15.0f);
         freeze_row->on_toggle(true);
         hud_row->on_toggle(true);
         trainer.on_script_tick(0.016);
@@ -6065,15 +6075,51 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         MenuPage photo2 = trainer.build_page("camera_freecam");
         const MenuRow* speed_row2 = find_row(photo2, "Freecam Speed");
         const MenuRow* fov_row2 = find_row(photo2, "Freecam FOV");
+        const MenuRow* roll_row2 = find_row(photo2, "Camera Roll");
         CHECK(speed_row2 != nullptr && approx_eq(speed_row2->float_val, 5.0f));
-        CHECK(fov_row2 != nullptr && approx_eq(fov_row2->float_val, 110.0f));
+        CHECK(fov_row2 != nullptr && approx_eq(fov_row2->float_val, 120.0f));
+        CHECK(roll_row2 != nullptr && approx_eq(roll_row2->float_val, 15.0f));
 
-        // Verify Teleport Player to Freecam initiates safe ground-sweep teleport (LOAD_SCENE_START_SPHERE).
+        // Verify Settings > Diagnostics > Plugin Performance hierarchy + Reset Peak Stats + Perf HUD toggle.
+        MenuPage settings_p = trainer.build_page("settings");
+        const MenuRow* diag_sub = find_row(settings_p, "Diagnostics");
+        CHECK(diag_sub != nullptr && diag_sub->kind == RowKind::Submenu && diag_sub->target_menu == "settings_diagnostics");
+        MenuPage diag_p = trainer.build_page("settings_diagnostics");
+        const MenuRow* perf_sub = find_row(diag_p, "Plugin Performance");
+        CHECK(perf_sub != nullptr && perf_sub->kind == RowKind::Submenu && perf_sub->target_menu == "settings_perf");
+        MenuPage perf_p = trainer.build_page("settings_perf");
+        const MenuRow* reset_peaks = find_row(perf_p, "Reset Peak Stats");
+        const MenuRow* perf_hud_row = find_row(perf_p, "Compact Perf HUD (FPS + Tick ms)");
+        CHECK(reset_peaks != nullptr && reset_peaks->on_activate);
+        CHECK(perf_hud_row != nullptr && perf_hud_row->on_toggle);
+        CHECK(trainer.perf_snapshot().total_ticks > 0u);
+        reset_peaks->on_activate();
+        perf_hud_row->on_toggle(true);
+        CHECK(trainer.menu_settings().show_perf_hud);
+        perf_hud_row->on_toggle(false);
+
+        // Verify Teleport Player to Camera initiates safe ground-sweep teleport (LOAD_SCENE_START_SPHERE).
         mock.calls.clear();
         tp_row->on_activate();
         trainer.on_script_tick(0.016);
         CHECK(has_call(natives::hash::LOAD_SCENE_START_SPHERE));
         CHECK(has_call(natives::hash::REQUEST_COLLISION_AT_COORD));
+
+        // Turning Freecam OFF cleanly restores Photo Mode Hide HUD & Pause Clock.
+        toggle_fc->on_toggle(false);
+        trainer.on_script_tick(0.016);
+        CHECK(!trainer.is_freecam_active());
+        CHECK(mock.hud_enabled);
+        CHECK(!mock.clock_paused);
+
+        // Re-enable Freecam + Photo Mode toggles so the end-of-test shutdown_restore() check verifies unload cleanup too.
+        toggle_fc->on_toggle(true);
+        freeze_row->on_toggle(true);
+        hud_row->on_toggle(true);
+        trainer.on_script_tick(0.016);
+        CHECK(trainer.is_freecam_active());
+        CHECK(mock.clock_paused);
+        CHECK(!mock.hud_enabled);
     }
 
     // 3b. Player Quick-Reset at the top of Self
@@ -8194,7 +8240,7 @@ void test_noclip_safety_and_protagonist_reselect() {
 
         // Turn Freecam ON while Noclip is ON -> Noclip turns OFF cleanly & no freeze tug-of-war
         mock.calls.clear();
-        find_row(trainer.build_page("camera_freecam"), "Freecam / Photo Mode")->on_toggle(true);
+        find_row(trainer.build_page("camera_freecam"), "Free-Cam / Photo Mode")->on_toggle(true);
         trainer.on_script_tick(0.016);
         CHECK(trainer.is_freecam_active());
         CHECK(find_row(trainer.build_page("self"), "Noclip")->bool_val == false);

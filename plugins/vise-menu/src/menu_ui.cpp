@@ -989,6 +989,114 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - fps_val_sz.y * 0.5f)), fps_col, fps_buf);
 }
 
+void draw_perf_hud(ImDrawList* dl, float screen_w, float screen_h,
+                   ImFont* bold_font, const HudState& hud, float fps_value,
+                   bool menu_open, float menu_x, float menu_y, float menu_w,
+                   bool telemetry_shown,
+                   const ThemePalette& pal,
+                   float ui_scale = 1.0f,
+                   float bg_opacity = kMenuOpacityDefault) {
+    const float panel_alpha = sanitize_menu_opacity(bg_opacity);
+    const float base_scale = std::clamp(screen_h / 1080.0f, 0.72f, 1.35f);
+    const float scale = std::clamp(base_scale * sanitize_ui_scale(ui_scale), 0.65f, 1.90f);
+    const float label_sz = std::clamp(11.0f * scale, 9.5f, 20.0f);
+    const float val_sz = std::clamp(14.0f * scale, 11.5f, 25.0f);
+    const float pad_x = snap_px(11.0f * scale);
+    const float inner_gap = snap_px(5.0f * scale);
+    const float seg_gap = snap_px(10.0f * scale);
+    const float bar_h = snap_px(28.0f * scale);
+    const float margin_x = snap_px(24.0f * scale);
+    const float margin_y = snap_px(telemetry_shown ? (58.0f * scale) : (20.0f * scale));
+
+    const float safe_fps = std::isfinite(fps_value) ? std::clamp(fps_value, 0.0f, 999.0f) : 0.0f;
+    const int fps_int = static_cast<int>(std::round(safe_fps));
+    const float tick_ms = (std::isfinite(hud.tick_avg_ms) && hud.tick_avg_ms > 0.0f)
+        ? std::clamp(hud.tick_avg_ms, 0.0f, 999.99f)
+        : (std::isfinite(hud.tick_last_ms) ? std::clamp(hud.tick_last_ms, 0.0f, 999.99f) : 0.0f);
+    const float max_ms = std::isfinite(hud.tick_max_ms) ? std::clamp(hud.tick_max_ms, 0.0f, 999.99f) : 0.0f;
+
+    char fps_buf[16]{};
+    std::snprintf(fps_buf, sizeof(fps_buf), "%d", fps_int);
+    char tick_buf[32]{};
+    std::snprintf(tick_buf, sizeof(tick_buf), "%.2fms", static_cast<double>(tick_ms));
+    char peak_buf[32]{};
+    std::snprintf(peak_buf, sizeof(peak_buf), "%.2fms", static_cast<double>(max_ms));
+
+    const ImVec2 fps_lbl_sz  = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "FPS");
+    const ImVec2 fps_val_sz  = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, fps_buf);
+    const ImVec2 tick_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "TICK");
+    const ImVec2 tick_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, tick_buf);
+    const ImVec2 peak_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "MAX");
+    const ImVec2 peak_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, peak_buf);
+
+    const float seg1_w = fps_lbl_sz.x + inner_gap + fps_val_sz.x;
+    const float seg2_w = tick_lbl_sz.x + inner_gap + tick_val_sz.x;
+    const float seg3_w = peak_lbl_sz.x + inner_gap + peak_val_sz.x;
+    const float total_w = snap_px(pad_x * 2.0f + seg1_w + seg2_w + seg3_w + seg_gap * 4.0f);
+
+    float x1 = snap_px(screen_w - margin_x);
+    float x0 = snap_px(std::max(8.0f, x1 - total_w));
+    const float y0 = margin_y;
+    const float y1 = y0 + bar_h;
+
+    if (menu_open && (menu_x + menu_w > x0 - 12.0f) && (menu_y < y1 + 12.0f) &&
+        (menu_x > total_w + 24.0f)) {
+        x0 = margin_x;
+        x1 = x0 + total_w;
+    }
+
+    draw_drop_shadow(dl, ImVec2(x0, y0), ImVec2(x1, y1), 2.5f);
+    dl->AddRectFilledMultiColor(
+        ImVec2(x0, y0), ImVec2(x1, y1),
+        scale_alpha(IM_COL32(14, 21, 34, 226), panel_alpha),
+        scale_alpha(IM_COL32(14, 21, 34, 226), panel_alpha),
+        scale_alpha(IM_COL32(8, 12, 20, 240), panel_alpha),
+        scale_alpha(IM_COL32(8, 12, 20, 240), panel_alpha));
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(255, 255, 255, 26), 0.0f, ImDrawFlags_None, 1.0f);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y0 + 2.0f), pal.accent);
+
+    const float cy = y0 + bar_h * 0.5f + 0.5f;
+    float cx = x0 + pad_x;
+
+    auto draw_div = [&]() {
+        cx += seg_gap;
+        dl->AddLine(
+            ImVec2(snap_px(cx), y0 + 6.0f * scale),
+            ImVec2(snap_px(cx), y1 - 5.0f * scale),
+            IM_COL32(255, 255, 255, 26), 1.0f);
+        cx += seg_gap;
+    };
+
+    const ImU32 fps_col = (fps_int <= 0 || fps_int >= 45)
+        ? IM_COL32(242, 246, 252, 252)
+        : (fps_int >= 25 ? IM_COL32(255, 202, 74, 255) : IM_COL32(255, 96, 96, 255));
+    const ImU32 tick_col = (tick_ms < 2.0f)
+        ? IM_COL32(106, 232, 152, 252)
+        : (tick_ms < 5.0f ? IM_COL32(255, 202, 74, 255) : IM_COL32(255, 96, 96, 255));
+
+    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - fps_lbl_sz.y * 0.5f)),
+                IM_COL32(148, 163, 184, 205), "FPS");
+    cx += fps_lbl_sz.x + inner_gap;
+    dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - fps_val_sz.y * 0.5f)), fps_col, fps_buf);
+    cx += fps_val_sz.x;
+
+    draw_div();
+
+    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - tick_lbl_sz.y * 0.5f)),
+                IM_COL32(148, 163, 184, 205), "TICK");
+    cx += tick_lbl_sz.x + inner_gap;
+    dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - tick_val_sz.y * 0.5f)), tick_col, tick_buf);
+    cx += tick_val_sz.x;
+
+    draw_div();
+
+    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - peak_lbl_sz.y * 0.5f)),
+                IM_COL32(148, 163, 184, 205), "MAX");
+    cx += peak_lbl_sz.x + inner_gap;
+    dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - peak_val_sz.y * 0.5f)),
+                IM_COL32(226, 232, 240, 240), peak_buf);
+}
+
 void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* body_font, const std::string& text,
                 double remaining_sec, const ThemePalette& pal,
@@ -1159,7 +1267,7 @@ void MenuUi::push_toast(std::string message, double duration_sec) {
 }
 
 bool MenuUi::has_visible_content(const HudState& hud) const noexcept {
-    if (open_ || settings_.show_telemetry_hud || (hud.show_speedometer && hud.in_vehicle)) {
+    if (open_ || settings_.show_telemetry_hud || settings_.show_perf_hud || (hud.show_speedometer && hud.in_vehicle)) {
         return true;
     }
     std::lock_guard<std::mutex> lock(g_toast_mutex);
@@ -2009,10 +2117,17 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
     // The filter row does not move the panel, so the HUD can place itself before the page loads.
     const FallbackGlyphProvider* fb = &fallback_glyphs_;
     draw_speedometer(dl, screen_w, screen_h, f_bold, hud, pal, hud_scale, bg_opacity, fb);
-    if (settings_.show_telemetry_hud) {
+    if (settings_.show_telemetry_hud || settings_.show_perf_hud) {
         const MenuLayout panel = compute_menu_layout(settings_, screen_w, screen_h, false);
-        draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
-                           open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity);
+        if (settings_.show_telemetry_hud) {
+            draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
+                               open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity);
+        }
+        if (settings_.show_perf_hud) {
+            draw_perf_hud(dl, screen_w, screen_h, f_bold, hud, smoothed_fps_,
+                          open_, panel.menu_x, panel.menu_y, panel.menu_w,
+                          settings_.show_telemetry_hud, pal, hud_scale, bg_opacity);
+        }
     }
 
     if (open_) {
