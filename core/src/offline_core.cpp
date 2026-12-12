@@ -150,12 +150,17 @@ struct PauseSelectInvokeContext {
     void* user;
     vise_handle_t entry;
     int32_t handled = 0;
+    bool cpp_exception = false;
 };
 
 void invoke_pause_select_thunk(void* user)
 {
     auto& ctx = *static_cast<PauseSelectInvokeContext*>(user);
-    ctx.handled = ctx.callback(ctx.user, ctx.entry);
+    try {
+        ctx.handled = ctx.callback(ctx.user, ctx.entry);
+    } catch (...) {
+        ctx.cpp_exception = true;
+    }
 }
 
 struct PauseCommandInvokeContext {
@@ -164,12 +169,17 @@ struct PauseCommandInvokeContext {
     vise_handle_t entry;
     const vise_pause_command_v1* command;
     int32_t handled = 0;
+    bool cpp_exception = false;
 };
 
 void invoke_pause_command_thunk(void* user)
 {
     auto& ctx = *static_cast<PauseCommandInvokeContext*>(user);
-    ctx.handled = ctx.callback(ctx.user, ctx.entry, ctx.command);
+    try {
+        ctx.handled = ctx.callback(ctx.user, ctx.entry, ctx.command);
+    } catch (...) {
+        ctx.cpp_exception = true;
+    }
 }
 
 bool valid_pause_label(vise_str_view_t label) noexcept
@@ -849,8 +859,12 @@ bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_s
     bool handled = false;
     {
         const AsyncFrameGuard frame(owner);
-        PauseSelectInvokeContext invoke_ctx{callback, user, handle, 0};
-        const auto report = vise::core::invoke_guarded(invoke_pause_select_thunk, &invoke_ctx);
+        PauseSelectInvokeContext invoke_ctx{callback, user, handle, 0, false};
+        auto report = vise::core::invoke_guarded(invoke_pause_select_thunk, &invoke_ctx);
+        if (!report.faulted && invoke_ctx.cpp_exception) {
+            report.faulted = true;
+            report.exception_code = 0xE06D7363u;
+        }
         if (report.faulted) {
             std::array<uint32_t, pause_capacity> removed{};
             std::size_t removed_count = 0u;
@@ -881,8 +895,12 @@ bool Core::invoke_pause_command(Plugin* owner, vise_handle_t handle,
     bool handled = false;
     {
         const AsyncFrameGuard frame(owner);
-        PauseCommandInvokeContext invoke_ctx{callback, user, handle, &command, 0};
-        const auto report = vise::core::invoke_guarded(invoke_pause_command_thunk, &invoke_ctx);
+        PauseCommandInvokeContext invoke_ctx{callback, user, handle, &command, 0, false};
+        auto report = vise::core::invoke_guarded(invoke_pause_command_thunk, &invoke_ctx);
+        if (!report.faulted && invoke_ctx.cpp_exception) {
+            report.faulted = true;
+            report.exception_code = 0xE06D7363u;
+        }
         if (report.faulted) {
             std::array<uint32_t, pause_capacity> removed{};
             std::size_t removed_count = 0u;
