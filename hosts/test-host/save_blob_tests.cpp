@@ -39,9 +39,42 @@ SaveBlobStatus set(const char* name, std::uint64_t generation, const std::string
     return save_blob_set(name, generation, data.data(), data.size());
 }
 
-bool test_names()
+// Starts each test with no late reader, or the fake below.
+void fresh(SaveBlobLateReader reader = nullptr)
 {
     save_blob_state::reset();
+    save_blob_state::set_late_reader(reader);
+}
+
+struct Fake {
+    SaveBlobLateRead result = SaveBlobLateRead::found;
+    std::string data{};
+    int calls = 0;
+    std::string container{};
+    std::string name{};
+};
+Fake fake;
+
+SaveBlobLateRead fake_reader(const std::string& container, const std::string& name, std::string& data)
+{
+    ++fake.calls;
+    fake.container = container;
+    fake.name = name;
+    data = fake.data;
+    return fake.result;
+}
+
+void with_fake(SaveBlobLateRead result, std::string data = {})
+{
+    fake = Fake{};
+    fake.result = result;
+    fake.data = std::move(data);
+    fresh(&fake_reader);
+}
+
+bool test_names()
+{
+    fresh();
     CHECK(save_blob_name_ok("Ober Stats"));
     CHECK(!save_blob_name_ok(""));
     CHECK(!save_blob_name_ok("Save Game Data"));
@@ -59,7 +92,7 @@ bool test_names()
 
 bool test_load_set_save()
 {
-    save_blob_state::reset();
+    fresh();
     Got got = get("stats");
     CHECK(got.status == SaveBlobStatus::ok && got.generation == 0u && !got.present);
     // Before any load: set and saved.
@@ -112,7 +145,7 @@ bool test_load_set_save()
 // of it is set, written or deleted until the next load.
 bool test_late_name()
 {
-    save_blob_state::reset();
+    fresh();
     CHECK(get("early").status == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0001", {{"early", "e"}}, 100000u));
     const Got late = get("late");
@@ -141,7 +174,7 @@ bool test_late_name()
 // first load, where a new name is known at once.
 bool test_name_during_read()
 {
-    save_blob_state::reset();
+    fresh();
     CHECK(get("first").status == SaveBlobStatus::ok);
     CHECK(get("during").status == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0001", {{"first", "f"}}, 100000u));
@@ -158,7 +191,7 @@ bool test_name_during_read()
 // its blob in the save is neither written nor deleted.
 bool test_failed_read()
 {
-    save_blob_state::reset();
+    fresh();
     CHECK(get("stats").status == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 100000u));
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
@@ -177,7 +210,7 @@ bool test_failed_read()
 // decides what it belongs to. Before the first load a name is known at once.
 bool test_set_during_read()
 {
-    save_blob_state::reset();
+    fresh();
     const Got first = get("stats");
     CHECK(first.known && first.generation == 0u);
     CHECK(save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 100000u));
@@ -190,13 +223,131 @@ bool test_set_during_read()
     CHECK(set("stats", 2u, "w2") == SaveBlobStatus::ok);
 
     // The same load read again: refused during the read, accepted after it.
-    save_blob_state::reset();
+    fresh();
     CHECK(get("stats").status == SaveBlobStatus::ok);
     CHECK(save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 100000u));
     save_blob_state::read_begins();
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::stale);
     CHECK(!save_blob_state::loaded("SARC0001", {{"stats", "v1"}}, 110000u));
     CHECK(set("stats", 1u, "v2") == SaveBlobStatus::ok);
+    return true;
+}
+
+// The title reads the first save before scripts start: a name first asked
+// for after it is read then from that load's container, once.
+bool test_late_read_found()
+{
+    with_fake(SaveBlobLateRead::found, "s1");
+    CHECK(save_blob_state::loaded("SARC0015", {}, 100000u));
+    CHECK(!save_blob_state::loaded("SARC0015", {}, 110000u));
+    Got got = get("stats");
+    CHECK(fake.calls == 1 && fake.container == "SARC0015" && fake.name == "stats");
+    CHECK(got.generation == 1u && got.known && got.present && got.data == "s1");
+    got = get("stats");
+    CHECK(fake.calls == 1 && got.known && got.data == "s1");
+    CHECK(set("stats", 1u, "s2") == SaveBlobStatus::ok);
+    std::map<std::string, std::string> write;
+    std::vector<std::string> erase;
+    save_blob_state::to_write(write, erase);
+    CHECK(write.size() == 1u && write["stats"] == "s2" && erase.empty());
+
+    // The last read of the same load, now with the name: still that load.
+    with_fake(SaveBlobLateRead::found, "s1");
+    CHECK(save_blob_state::loaded("SARC0015", {}, 100000u));
+    CHECK(get("stats").data == "s1");
+    CHECK(!save_blob_state::loaded("SARC0015", {{"stats", "s1"}}, 120000u));
+    CHECK(get("stats").generation == 1u);
+    return true;
+}
+
+bool test_late_read_absent()
+{
+    with_fake(SaveBlobLateRead::absent, "ignored");
+    CHECK(save_blob_state::loaded("SARC0003", {}, 100000u));
+    const Got got = get("stats");
+    CHECK(fake.calls == 1 && got.known && !got.present && got.data.empty());
+    std::map<std::string, std::string> write;
+    std::vector<std::string> erase;
+    save_blob_state::to_write(write, erase);
+    CHECK(write.empty() && erase.size() == 1u && erase[0] == "stats");
+    return true;
+}
+
+// Whether a name is known is settled when it is first asked for and holds for
+// the generation: a failed late read is not tried again, and a name whose read
+// failed at a load is not read late.
+bool test_late_read_failed()
+{
+    with_fake(SaveBlobLateRead::failed);
+    CHECK(save_blob_state::loaded("SARC0001", {}, 100000u));
+    Got got = get("stats");
+    CHECK(fake.calls == 1 && !got.known && !got.present);
+    CHECK(set("stats", 1u, "x") == SaveBlobStatus::stale);
+    fake.result = SaveBlobLateRead::found;
+    fake.data = "late";
+    got = get("stats");
+    CHECK(fake.calls == 1 && !got.known);
+    std::map<std::string, std::string> write;
+    std::vector<std::string> erase;
+    save_blob_state::to_write(write, erase);
+    CHECK(write.empty() && erase.empty());
+
+    // The next load reads it.
+    CHECK(save_blob_state::loaded("SARC0002", {{"stats", "v2"}}, 200000u));
+    got = get("stats");
+    CHECK(got.generation == 2u && got.known && got.data == "v2");
+
+    // A load whose read of it fails: unknown for that load, no late read.
+    CHECK(save_blob_state::loaded("SARC0003", {}, 300000u));
+    got = get("stats");
+    CHECK(fake.calls == 1 && got.generation == 3u && !got.known);
+    CHECK(set("stats", 3u, "x") == SaveBlobStatus::stale);
+    return true;
+}
+
+// Nothing to read before the first load; without a reader a late name stays
+// unknown.
+bool test_late_read_none()
+{
+    with_fake(SaveBlobLateRead::found, "x");
+    CHECK(get("early").known);
+    CHECK(fake.calls == 0);
+    fresh();
+    CHECK(save_blob_state::loaded("SARC0001", {}, 100000u));
+    CHECK(!get("stats").known);
+    return true;
+}
+
+// A name first asked for while the title reads a story save is left to that
+// read; when the read did not include it, it stays unknown for that load, even
+// when the same load is read again or the name is asked for again.
+bool test_late_read_during_read()
+{
+    with_fake(SaveBlobLateRead::found, "old");
+    CHECK(save_blob_state::loaded("SARC0001", {}, 100000u));
+    save_blob_state::read_begins();
+    Got got = get("stats");
+    CHECK(fake.calls == 0 && got.generation == 1u && !got.known);
+    CHECK(!save_blob_state::loaded("SARC0001", {}, 110000u));
+    got = get("stats");
+    CHECK(fake.calls == 0 && got.generation == 1u && !got.known);
+    CHECK(set("stats", 1u, "x") == SaveBlobStatus::stale);
+    CHECK(save_blob_state::loaded("SARC0002", {{"stats", "s"}}, 300000u));
+    got = get("stats");
+    CHECK(fake.calls == 0 && got.known && got.data == "s");
+    return true;
+}
+
+// A set before any get of the name reads it late too: the set then takes the
+// loaded save's place.
+bool test_late_read_set_first()
+{
+    with_fake(SaveBlobLateRead::found, "loaded");
+    CHECK(save_blob_state::loaded("SARC0001", {}, 100000u));
+    CHECK(set("stats", 1u, "mine") == SaveBlobStatus::ok);
+    CHECK(fake.calls == 1);
+    const Got got = get("stats");
+    CHECK(got.known && got.data == "mine");
     return true;
 }
 
@@ -224,6 +375,12 @@ int main()
         {"name_during_read", test_name_during_read},
         {"failed_read", test_failed_read},
         {"set_during_read", test_set_during_read},
+        {"late_read_found", test_late_read_found},
+        {"late_read_absent", test_late_read_absent},
+        {"late_read_failed", test_late_read_failed},
+        {"late_read_none", test_late_read_none},
+        {"late_read_during_read", test_late_read_during_read},
+        {"late_read_set_first", test_late_read_set_first},
         {"not_installed", test_not_installed},
     };
     int failed = 0;
