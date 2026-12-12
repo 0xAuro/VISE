@@ -1291,7 +1291,9 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
     // native rather than a call into whatever now sits at these RVAs.
     constexpr uint32_t create_ped_rva = 0x04BC8DC0u;   // PED::_CREATE_PED_OUTFIT
     constexpr uint32_t request_model_rva = 0x04461060u; // STREAMING::REQUEST_MODEL
-    if (!located.ok || located.rva("pin_task") != 0x0381A110u ||
+    if (!located.ok)
+        return located.error.empty() ? "task holder helpers did not match the verified build" : located.error;
+    if (located.rva("pin_task") != 0x0381A110u ||
         located.rva("unpin_task") != 0x0205D410u || located.rva("release_handle") != 0x00C18C80u)
         return "task holder helpers did not match the verified build";
     const auto pin_task_rva = *located.rva("pin_task");
