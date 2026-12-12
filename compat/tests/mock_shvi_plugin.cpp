@@ -50,7 +50,10 @@ uint64_t sample_native_math(uint64_t a, uint64_t b, uint64_t c)
 
 uint64_t sample_faulting_fn()
 {
-    volatile int* bad = nullptr;
+    // Non-null, aligned unmapped address: triggers SIGSEGV / ACCESS_VIOLATION
+    // without tripping UBSan's null-dereference runtime check.
+    const volatile uintptr_t addr = 0x1000u;
+    const volatile int* bad = reinterpret_cast<const volatile int*>(addr);
     return static_cast<uint64_t>(*bad);
 }
 

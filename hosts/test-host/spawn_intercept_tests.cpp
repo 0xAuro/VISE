@@ -325,8 +325,10 @@ int32_t VISE_CALL filter_throw_cpp(void*, vise_spawn_request_v1*)
 
 int32_t VISE_CALL filter_crash_hw(void*, vise_spawn_request_v1*)
 {
-    volatile uintptr_t zero = 0u;
-    volatile const int* bad = reinterpret_cast<volatile const int*>(zero);
+    // Non-null, aligned unmapped address: triggers SIGSEGV / ACCESS_VIOLATION
+    // without tripping UBSan's null-dereference runtime check.
+    volatile uintptr_t addr = 0x1000u;
+    volatile const int* bad = reinterpret_cast<volatile const int*>(addr);
     return *bad;
 }
 
