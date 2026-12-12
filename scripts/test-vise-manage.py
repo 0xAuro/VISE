@@ -26,9 +26,10 @@ CLI_PATH = SCRIPT_DIR / "vise-manage.py"
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
 
 
-def build_minimal_pe64(exports: Iterable[str]) -> bytes:
-    """Construct a valid minimal PE32+ (x86_64) DLL with an IMAGE_EXPORT_DIRECTORY."""
+def build_minimal_pe64(exports: Iterable[str], imports: Iterable[str] = ()) -> bytes:
+    """Construct a valid minimal PE32+ (x86_64) DLL with optional export and import directories."""
     export_names = [name.encode("ascii") for name in exports]
+    import_names = [name.encode("ascii") for name in imports]
 
     dos_header = bytearray(0x80)
     dos_header[0:2] = b"MZ"
@@ -88,12 +89,30 @@ def build_minimal_pe64(exports: Iterable[str]) -> bytes:
     edata_raw_size = ((max(len(edata), 1) + 0x1FF) // 0x200) * 0x200
     edata_padded = bytes(edata).ljust(edata_raw_size, b"\x00")
 
+    idata_rva = 0x3000
+    idata_raw_off = edata_raw_off + edata_raw_size
+    idata = bytearray()
+    if import_names:
+        desc_table_size = (len(import_names) + 1) * 20
+        str_blob = bytearray()
+        for dll in import_names:
+            name_rva = idata_rva + desc_table_size + len(str_blob)
+            str_blob.extend(dll + b"\x00")
+            idata.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, idata_rva))
+        idata.extend(bytes(20))  # Null terminator IMAGE_IMPORT_DESCRIPTOR
+        idata.extend(str_blob)
+
+    idata_virt_size = len(idata)
+    idata_raw_size = ((max(len(idata), 1) + 0x1FF) // 0x200) * 0x200 if import_names else 0
+    idata_padded = bytes(idata).ljust(idata_raw_size, b"\x00") if import_names else b""
+
+    num_sections = 2 if import_names else 1
     pe_sig = b"PE\x00\x00"
     opt_size = 240  # Standard PE32+ Optional Header size (112 + 16*8)
     coff = struct.pack(
         "<HHIIIHH",
         0x8664,  # Machine: AMD64
-        1,  # NumberOfSections
+        num_sections,  # NumberOfSections
         0,  # TimeDateStamp
         0,  # PointerToSymbolTable
         0,  # NumberOfSymbols
@@ -103,20 +122,30 @@ def build_minimal_pe64(exports: Iterable[str]) -> bytes:
 
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, 0x020B)  # PE32+ Magic
-    struct.pack_into("<I", opt, 56, 0x4000)  # SizeOfImage
+    struct.pack_into("<I", opt, 56, 0x5000 if import_names else 0x4000)  # SizeOfImage
     struct.pack_into("<I", opt, 60, 0x200)  # SizeOfHeaders
     struct.pack_into("<I", opt, 108, 16)  # NumberOfRvaAndSizes
     if export_names:
         struct.pack_into("<II", opt, 112, edata_rva, edata_virt_size)
+    if import_names:
+        struct.pack_into("<II", opt, 120, idata_rva, idata_virt_size)
 
     sec = bytearray(40)
     sec[0:6] = b".edata"
     struct.pack_into("<IIII", sec, 8, edata_virt_size, edata_rva, edata_raw_size, edata_raw_off)
     struct.pack_into("<I", sec, 36, 0x40000040)
 
-    headers = bytes(dos_header) + pe_sig + coff + bytes(opt) + bytes(sec)
+    sec_bytes = bytes(sec)
+    if import_names:
+        sec2 = bytearray(40)
+        sec2[0:6] = b".idata"
+        struct.pack_into("<IIII", sec2, 8, idata_virt_size, idata_rva, idata_raw_size, idata_raw_off)
+        struct.pack_into("<I", sec2, 36, 0x40000040)
+        sec_bytes += bytes(sec2)
+
+    headers = bytes(dos_header) + pe_sig + coff + bytes(opt) + sec_bytes
     assert len(headers) <= edata_raw_off
-    return headers.ljust(edata_raw_off, b"\x00") + edata_padded
+    return headers.ljust(edata_raw_off, b"\x00") + edata_padded + idata_padded
 
 
 def build_minimal_elf64(exports: Iterable[str]) -> bytes:
@@ -3288,16 +3317,22 @@ local api = require( --[[ shared API ]] "api")
     @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Windows runner packager needs PowerShell")
     def test_packaged_windows_examples_keep_their_assets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             for name in (
                 "core/Release/vise_core.dll", "adapters/xinput1_4/Release/xinput1_4.dll",
+                "compat/Release/ViceHook.dll",
                 "plugins/hello-asi/Release/hello.asi", "plugins/luau/Release/vise-luau.asi",
                 "plugins/vise-menu/Release/vise-menu.asi", "plugins/vise-mnk/Release/vise-mnk.asi",
                 "plugins/vise-vfs/Release/vise-vfs.asi",
             ):
                 binary = root / name
                 binary.parent.mkdir(parents=True, exist_ok=True)
-                binary.write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+                exports = (
+                    ["scriptRegister", "nativeCall", "vise_compat_vicehook_init"]
+                    if name.endswith("ViceHook.dll")
+                    else ["vise_plugin_init"]
+                )
+                binary.write_bytes(build_minimal_pe64(exports))
 
             package = subprocess.run(
                 [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT_DIR / "package-runner-bundle.ps1"),
@@ -3316,6 +3351,16 @@ local api = require( --[[ shared API ]] "api")
                 self.assertEqual(json.loads(install.stdout)["verified_checksums"], len(payloads) - 1)
             cli, = extracted.rglob("vise-manage.py")
             release = cli.parent.parent
+            self.assertTrue((release / "ViceHook.dll").is_file())
+            self.assertTrue((target / "ViceHook.dll").is_file())
+            self.assertTrue((release / "docs/compat-layer.md").is_file())
+            self.assertTrue((release / "docs/modder-dx.md").is_file())
+            self.assertTrue((target / "scripts/lib/entity_meta.luau").is_file())
+            self.assertTrue((target / "scripts/lib/prompt_hub.luau").is_file())
+            self.assertTrue((target / "scripts/examples/perf_hud.luau").is_file())
+            bundle_meta = json.loads((release / "vise-bundle.json").read_text(encoding="utf-8"))
+            self.assertIn("ViceHook.dll", bundle_meta.get("compat_libraries", []))
+            self.assertIn("plugins/locales/", bundle_meta.get("preserved_user_files", []))
             self.assertTrue((release / "tools/ragetools-pr-patches.json").is_file())
             for args in (
                 ["validate", "scripts/lib/math_helpers.luau", "--strict", "--check"],
@@ -3523,6 +3568,189 @@ local api = require( --[[ shared API ]] "api")
                 mod.os.replace = orig_replace
             self.assertEqual(dest.read_bytes(), b"OLD")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["vise_core.dll"])
+
+    def test_vicehook_install_upgrade_backup_rollback_uninstall_and_locales_preserved(self) -> None:
+        mod = self._load_manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "runner"
+            (target / "plugins" / "locales").mkdir(parents=True)
+
+            foreign_vh = build_minimal_pe64(["scriptRegister", "nativeCall"])
+            (target / "ViceHook.dll").write_bytes(foreign_vh)
+            user_locale = target / "plugins" / "locales" / "es.json"
+            user_locale.write_text('{"_name": "Espanol", "Player": "Jugador"}\n', encoding="utf-8")
+
+            def make_vh_bundle(version: str) -> Path:
+                bundle_zip = root / f"vh-bundle-{version}.zip"
+                vh_bytes = build_minimal_pe64(
+                    ["scriptRegister", "nativeCall", "vise_compat_vicehook_init", f"vh_v{version}"]
+                )
+                core_bytes = build_minimal_pe64(["vise_core_bootstrap", f"core_v{version}"])
+                proxy_bytes = build_minimal_pe64(["XInputGetState", f"proxy_v{version}"])
+                files = {
+                    "xinput1_4.dll": proxy_bytes,
+                    "vise_core.dll": core_bytes,
+                    "ViceHook.dll": vh_bytes,
+                    "profiles/1.0.2.1.json": sample_profile_bytes(),
+                    "profiles/natives.1.0.2.1.json": sample_natives_bytes(),
+                }
+                sums = "".join(
+                    f"{hashlib.sha256(data).hexdigest()}  {rel}\n" for rel, data in sorted(files.items())
+                ).encode("utf-8")
+                with zipfile.ZipFile(bundle_zip, "w") as zf:
+                    for rel, data in files.items():
+                        zf.writestr(f"VISE-Runner-Bundle-{version}-windows-x64/{rel}", data)
+                    zf.writestr(f"VISE-Runner-Bundle-{version}-windows-x64/SHA256SUMS.txt", sums)
+                return bundle_zip
+
+            b1 = make_vh_bundle("1")
+            res1 = run_cli("install", "--platform", "windows", "--target", str(target), "--bundle", str(b1), "--json")
+            self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+            self.assertEqual((target / "ViceHook.dll.pre-vise.bak").read_bytes(), foreign_vh)
+            vh_v1 = (target / "ViceHook.dll").read_bytes()
+            self.assertNotEqual(vh_v1, foreign_vh)
+            manifest = json.loads((target / mod.MANIFEST_FILE_NAME).read_text(encoding="utf-8"))
+            tracked = {entry["path"]: entry["sha256"] for entry in manifest["files"]}
+            self.assertEqual(tracked.get("ViceHook.dll"), hashlib.sha256(vh_v1).hexdigest())
+            self.assertTrue(user_locale.is_file())
+
+            # Clean upgrade v1 -> v2 must not create a second backup
+            b2 = make_vh_bundle("2")
+            res2 = run_cli("install", "--platform", "windows", "--target", str(target), "--bundle", str(b2), "--json")
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            vh_v2 = (target / "ViceHook.dll").read_bytes()
+            self.assertNotEqual(vh_v2, vh_v1)
+            self.assertFalse((target / "ViceHook.dll.pre-vise.bak-2").exists())
+            self.assertEqual(user_locale.read_text(encoding="utf-8"), '{"_name": "Espanol", "Player": "Jugador"}\n')
+
+            # Rollback on manifest failure during v3 upgrade restores v2 ViceHook.dll
+            b3 = make_vh_bundle("3")
+            orig_replace = os.replace
+
+            def fail_manifest(src, dst):
+                if Path(dst).name == mod.MANIFEST_FILE_NAME:
+                    raise PermissionError("locked manifest")
+                orig_replace(src, dst)
+
+            args = mod.build_parser().parse_args(
+                ["install", "--platform", "windows", "--target", str(target), "--bundle", str(b3)]
+            )
+            with patch.object(mod.os, "replace", fail_manifest):
+                with self.assertRaisesRegex(mod.CliError, "locked manifest"):
+                    mod.cmd_install(args)
+            self.assertEqual((target / "ViceHook.dll").read_bytes(), vh_v2)
+
+            # Uninstall removes VISE's ViceHook.dll, restores foreign backup, preserves plugins/locales/
+            res_un = run_cli("uninstall", "--target", str(target), "--json")
+            self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
+            self.assertEqual((target / "ViceHook.dll").read_bytes(), foreign_vh)
+            self.assertFalse((target / "ViceHook.dll.pre-vise.bak").exists())
+            self.assertTrue(user_locale.is_file())
+
+    def test_doctor_classifies_vicehook_and_shvi_compat_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            win_runner = root / "win_runner"
+            (win_runner / "plugins" / "locales").mkdir(parents=True)
+            (win_runner / "profiles").mkdir(parents=True)
+            (win_runner / "scripts").mkdir(parents=True)
+            (win_runner / "xinput1_4.dll").write_bytes(build_minimal_pe64(["XInputGetState"]))
+            (win_runner / "vise_core.dll").write_bytes(build_minimal_pe64(["vise_core_bootstrap"]))
+            (win_runner / "ViceHook.dll").write_bytes(
+                build_minimal_pe64(["scriptRegister", "nativeCall", "vise_compat_vicehook_init"])
+            )
+            (win_runner / "profiles" / "1.0.2.1.json").write_bytes(sample_profile_bytes())
+            (win_runner / "profiles" / "natives.1.0.2.1.json").write_bytes(sample_natives_bytes())
+            (win_runner / "plugins" / "vh_mod.asi").write_bytes(
+                build_minimal_pe64([], imports=["KERNEL32.dll", "ViceHook.dll"])
+            )
+            (win_runner / "plugins" / "shvi_mod.asi").write_bytes(
+                build_minimal_pe64(["shvi_plugin_load", "shvi_plugin_unload"])
+            )
+            (win_runner / "plugins" / "locales" / "fr.json").write_text('{"_name": "Francais"}\n', encoding="utf-8")
+
+            doc_ok = run_cli("doctor", "--platform", "windows", "--target", str(win_runner), "--json")
+            self.assertEqual(doc_ok.returncode, 0, doc_ok.stdout + doc_ok.stderr)
+            rep_ok = json.loads(doc_ok.stdout)
+            self.assertEqual(rep_ok["status"], "healthy", rep_ok["checks"])
+            by_name = {p["name"]: p for p in rep_ok["plugins"]}
+            self.assertEqual(by_name["vh_mod.asi"]["compat_layer"], "vicehook")
+            self.assertTrue(by_name["vh_mod.asi"]["imports_vicehook_dll"])
+            self.assertEqual(by_name["shvi_mod.asi"]["compat_layer"], "scripthook-vi")
+            self.assertTrue(by_name["shvi_mod.asi"]["exports_shvi_plugin_load"])
+            checks_by_id = {c["id"]: c for c in rep_ok["checks"]}
+            self.assertEqual(checks_by_id["plugin.vh_mod.asi"]["status"], "ok")
+            self.assertEqual(checks_by_id["plugin.shvi_mod.asi"]["status"], "ok")
+            self.assertEqual(checks_by_id["compat.vicehook"]["status"], "ok")
+            self.assertEqual(checks_by_id["config.vise_menu_locales"]["status"], "ok")
+
+            # plugins list human output labels compat layers cleanly
+            plist = run_cli("plugins", "list", "--target", str(win_runner))
+            self.assertEqual(plist.returncode, 0, plist.stdout + plist.stderr)
+            self.assertIn("VICEHOOK-COMPAT", plist.stdout)
+            self.assertIn("SHVI-COMPAT", plist.stdout)
+
+            # Removing ViceHook.dll while a ViceHook-importing .asi is installed emits a clean warning
+            (win_runner / "ViceHook.dll").unlink()
+            doc_missing = run_cli("doctor", "--platform", "windows", "--target", str(win_runner), "--json")
+            self.assertEqual(doc_missing.returncode, 0, doc_missing.stdout + doc_missing.stderr)
+            rep_missing = json.loads(doc_missing.stdout)
+            self.assertEqual(rep_missing["status"], "warnings")
+            checks_missing = {c["id"]: c for c in rep_missing["checks"]}
+            self.assertEqual(checks_missing["compat.vicehook"]["status"], "warn")
+            self.assertIn("vh_mod.asi", checks_missing["compat.vicehook"]["message"])
+
+            # Corrupt ViceHook.dll is flagged as an error
+            (win_runner / "ViceHook.dll").write_bytes(b"not a pe binary")
+            doc_bad = run_cli("doctor", "--platform", "windows", "--target", str(win_runner), "--json")
+            self.assertEqual(doc_bad.returncode, 1, doc_bad.stdout + doc_bad.stderr)
+            rep_bad = json.loads(doc_bad.stdout)
+            checks_bad = {c["id"]: c for c in rep_bad["checks"]}
+            self.assertEqual(checks_bad["compat.vicehook"]["status"], "error")
+
+            # Linux ScriptHook-VI .so plugin is also classified as supported compat layer
+            lin_runner = root / "lin_runner"
+            (lin_runner / "plugins").mkdir(parents=True)
+            (lin_runner / "profiles").mkdir(parents=True)
+            (lin_runner / "scripts").mkdir(parents=True)
+            (lin_runner / "libvise_core.so").write_bytes(build_minimal_elf64(["vise_core_bootstrap_utf8"]))
+            (lin_runner / "profiles" / "1.0.2.1.json").write_bytes(sample_profile_bytes())
+            (lin_runner / "profiles" / "natives.1.0.2.1.json").write_bytes(sample_natives_bytes())
+            (lin_runner / "plugins" / "shvi_mod.so").write_bytes(build_minimal_elf64(["shvi_plugin_load"]))
+            doc_lin = run_cli("doctor", "--platform", "linux", "--target", str(lin_runner), "--json")
+            self.assertEqual(doc_lin.returncode, 0, doc_lin.stdout + doc_lin.stderr)
+            rep_lin = json.loads(doc_lin.stdout)
+            self.assertEqual(rep_lin["status"], "healthy", rep_lin["checks"])
+            lin_by_name = {p["name"]: p for p in rep_lin["plugins"]}
+            self.assertEqual(lin_by_name["shvi_mod.so"]["compat_layer"], "scripthook-vi")
+            self.assertEqual(
+                {c["id"]: c for c in rep_lin["checks"]}["plugin.shvi_mod.so"]["status"],
+                "ok",
+            )
+
+    def test_install_autodetects_americas_launcher_custom_runners_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            local_app = root / "local"
+            al_dir = local_app / "AmericasLauncher"
+            al_dir.mkdir(parents=True)
+            custom_runners = root / "CustomRunners"
+            vodka_dir = custom_runners / "sources" / "vodka"
+            vodka_dir.mkdir(parents=True)
+            (vodka_dir / "vodka.exe").write_bytes(b"stub")
+            (al_dir / "config.json").write_text(
+                json.dumps({"CustomRunnersDir": str(custom_runners)}),
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ, LOCALAPPDATA=str(local_app))
+            res = run_cli("install", "--platform", "windows", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            report = json.loads(res.stdout)
+            self.assertEqual(Path(report["target"]).resolve(), vodka_dir.resolve())
 
 
 if __name__ == "__main__":

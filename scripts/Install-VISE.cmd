@@ -71,6 +71,7 @@ $CLI_MANIFEST_NAME = '.vise-manage-manifest.json'
 $UTF8_NO_BOM   = [System.Text.UTF8Encoding]::new($false)
 
 # User config files inside plugins/ that must NEVER be overwritten on upgrade or removed on uninstall.
+# Note: user locale JSONs under plugins/locales/ are also preserved automatically (never matched by Test-ManagedPayload).
 $PRESERVED_PLUGIN_FILES = @(
     'plugins/vise-menu-settings.json',
     'plugins/vise-mnk.ini'
@@ -484,7 +485,7 @@ function Assert-BundleChecksums {
                 throw "SHA256SUMS.txt mismatch for $rel"
             }
             $expected.Remove($rel)
-        } elseif ($rel -match '^(xinput1_4\.dll$|vise_core\.dll$|vise\.ini$|vise-bundle\.json$|(profiles|plugins|scripts|mods|tools)/)') {
+        } elseif ($rel -match '^(xinput1_4\.dll$|vise_core\.dll$|ViceHook\.dll$|vise\.ini$|vise-bundle\.json$|(profiles|plugins|scripts|mods|tools)/)') {
             throw "SHA256SUMS.txt has no checksum for $rel"
         }
     }
@@ -690,9 +691,31 @@ function Find-CandidateRunnerFolders {
         foreach ($knownRel in @('cnf-larp', 'cnf-larp\bin', 'vodka', 'vodka\bin', 'minixs', 'minixs\bin', 'jaxe', 'jaxe\bin', 'Ignition', 'Ignition\larp', 'Ignition\larp\bin', 'Ignition\vodka', 'Ignition\vodka\bin', 'Ignition\minixs', 'Ignition\minixs\bin', 'Ignition\jaxe', 'Ignition\jaxe\bin')) {
             & $inspectDir (Join-Path $localApp $knownRel) 'LocalAppData'
         }
-        $sources = Join-Path $localApp 'AmericasLauncher\sources'
-        foreach ($source in Get-ChildItem -LiteralPath $sources -Directory -ErrorAction SilentlyContinue) {
-            & $inspectDir (Join-Path $source.FullName 'target\release') 'AmericasLauncher'
+        $americasSourcesDirs = [System.Collections.Generic.List[string]]::new()
+        $americasSourcesDirs.Add((Join-Path $localApp 'AmericasLauncher\sources'))
+        $americasCfgPath = Join-Path $localApp 'AmericasLauncher\config.json'
+        if ([System.IO.File]::Exists($americasCfgPath)) {
+            try {
+                $americasCfg = [System.IO.File]::ReadAllText($americasCfgPath) | ConvertFrom-Json
+                foreach ($propName in @('CustomRunnersDir', 'customRunnersDir')) {
+                    if ($americasCfg.PSObject.Properties[$propName]) {
+                        $customDir = [string]$americasCfg.$propName
+                        if (-not [string]::IsNullOrWhiteSpace($customDir)) {
+                            $customNorm = Normalize-DirPath $customDir
+                            if (-not [string]::IsNullOrWhiteSpace($customNorm) -and [System.IO.Directory]::Exists($customNorm)) {
+                                $americasSourcesDirs.Add((Join-Path $customNorm 'sources'))
+                            }
+                        }
+                        break
+                    }
+                }
+            } catch {}
+        }
+        foreach ($sources in $americasSourcesDirs) {
+            if (-not [System.IO.Directory]::Exists($sources)) { continue }
+            foreach ($source in Get-ChildItem -LiteralPath $sources -Directory -ErrorAction SilentlyContinue) {
+                & $inspectDir $source.FullName 'AmericasLauncher'
+            }
         }
         $ignRoot = Join-Path $localApp 'Ignition'
         if ([System.IO.Directory]::Exists($ignRoot)) {
@@ -1024,7 +1047,7 @@ function Test-ManagedPayload {
     if ($Rel -match '[:\x00-\x1f]|(^|/)(\.{1,2}|\.data)(/|$)|//|[. ](/|$)' -or
         [System.IO.Path]::IsPathRooted($Rel)) { return $false }
     return (
-        $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
+        $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
                    'mods/README.txt', 'mods/stream/README.txt') -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
         $Rel -match '^profiles/[^/]+\.json$' -or
@@ -1151,9 +1174,14 @@ function Invoke-InstallCore {
         }
         $newHashes = [ordered]@{}
 
-        # 1. Preserve third-party proxies and local core builds before replacing either DLL.
+        # 1. Preserve third-party proxies, compatibility bridges, and local core builds before replacing DLLs.
         $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
-        foreach ($dll in @('xinput1_4.dll', 'vise_core.dll')) {
+        $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
+        $coreDlls = @('xinput1_4.dll', 'vise_core.dll')
+        if ([System.IO.File]::Exists((Join-Path $BundleDir 'ViceHook.dll'))) {
+            $coreDlls += 'ViceHook.dll'
+        }
+        foreach ($dll in $coreDlls) {
             $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
             $dst = Join-Path $TargetDir $liveDll
             if ($sameFolder -or -not [System.IO.File]::Exists($dst)) { continue }
@@ -1165,9 +1193,10 @@ function Invoke-InstallCore {
             }
         }
         $hasXinputBackup = [System.IO.File]::Exists($xinputBak)
+        $hasViceHookBackup = [System.IO.File]::Exists($vicehookBak)
 
-        # 2. Core runtime DLLs.
-        foreach ($dll in @('xinput1_4.dll', 'vise_core.dll')) {
+        # 2. Core runtime & compatibility bridge DLLs.
+        foreach ($dll in $coreDlls) {
             $src = Join-Path $BundleDir $dll
             $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
             $dst = Join-Path $TargetDir $liveDll
@@ -1318,13 +1347,14 @@ function Invoke-InstallCore {
         # 6. Save clean install manifest for reliable future uninstall.
         $uniqueTracked = @($trackedFiles | Select-Object -Unique | Sort-Object)
         $manifestObj = [ordered]@{
-            schema                    = 'vise.installer_manifest.v1'
-            installed_at_utc          = [DateTime]::UtcNow.ToString('o')
-            bundle_name               = $BundleFolderName
-            runner_exes               = @($RunnerExes)
-            backed_up_existing_xinput = $hasXinputBackup
-            installed_files           = $uniqueTracked
-            file_hashes               = $newHashes
+            schema                      = 'vise.installer_manifest.v1'
+            installed_at_utc            = [DateTime]::UtcNow.ToString('o')
+            bundle_name                 = $BundleFolderName
+            runner_exes                 = @($RunnerExes)
+            backed_up_existing_xinput   = $hasXinputBackup
+            backed_up_existing_vicehook = $hasViceHookBackup
+            installed_files             = $uniqueTracked
+            file_hashes                 = $newHashes
         }
         $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
@@ -1411,6 +1441,7 @@ function Invoke-UninstallCore {
     $knownViseFiles = @(
         'xinput1_4.dll',
         'vise_core.dll',
+        'ViceHook.dll',
         'vise-bundle.json',
         'vise.ini',
         'vise.log',
@@ -1459,6 +1490,7 @@ function Invoke-UninstallCore {
     $existingTargets = [System.Collections.Generic.List[string]]::new()
     $keptEdited = [System.Collections.Generic.List[string]]::new()
     $keepProxy = $false
+    $keepViceHook = $false
     foreach ($rel in @($filesToRemove | Sort-Object)) {
         $normRel = $rel -replace '\\', '/'
         if (-not (Test-ManagedPayload -Rel $normRel)) { continue }
@@ -1498,13 +1530,24 @@ function Invoke-UninstallCore {
                 continue
             }
         }
+        if ($normRel -ieq 'ViceHook.dll') {
+            $current = Get-FileSha256Lower -LiteralPath $full
+            $bundled = Join-Path $BundleDir 'ViceHook.dll'
+            if ($current -cne $recorded -and
+                -not ($TargetDir -ine $BundleDir -and [System.IO.File]::Exists($bundled) -and $current -ceq (Get-FileSha256Lower -LiteralPath $bundled))) {
+                $keepViceHook = $true
+                continue
+            }
+        }
         $existingTargets.Add($liveRel)
     }
     $hasManifest = $record.HasCli -or [System.IO.File]::Exists($manifestPath)
     $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
     $hasBackup = [System.IO.File]::Exists($xinputBak)
+    $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
+    $hasViceHookBackup = [System.IO.File]::Exists($vicehookBak)
 
-    if ($existingTargets.Count -eq 0 -and -not $hasManifest -and -not $hasBackup) {
+    if ($existingTargets.Count -eq 0 -and -not $hasManifest -and -not $hasBackup -and -not $hasViceHookBackup) {
         Write-Host ''
         Write-Warn "No VISE files were found in: $TargetDir"
         return 4
@@ -1523,6 +1566,11 @@ function Invoke-UninstallCore {
         Write-Warn 'xinput1_4.dll is not the one VISE installed, so it will be kept.'
     } elseif ($hasBackup) {
         Write-Host '  Backup to restore: xinput1_4.dll.pre-vise.bak -> xinput1_4.dll' -ForegroundColor Cyan
+    }
+    if ($keepViceHook) {
+        Write-Warn 'ViceHook.dll is not the one VISE installed, so it will be kept.'
+    } elseif ($hasViceHookBackup) {
+        Write-Host '  Backup to restore: ViceHook.dll.pre-vise.bak -> ViceHook.dll' -ForegroundColor Cyan
     }
     Write-Host ''
     Write-Host '  Your runner .exe, SDL3.dll, game saves, and custom mods/scripts/plugins will NOT be touched.' -ForegroundColor Green
@@ -1560,6 +1608,16 @@ function Invoke-UninstallCore {
             }
             [System.IO.File]::Move($xinputBak, $targetXinput)
             Write-Ok 'Restored pre-existing xinput1_4.dll from xinput1_4.dll.pre-vise.bak'
+        }
+
+        # Restore the pre-existing non-VISE ViceHook.dll, unless another one has since taken its place.
+        $targetViceHook = Join-Path $TargetDir 'ViceHook.dll'
+        if (-not $keepViceHook -and [System.IO.File]::Exists($vicehookBak)) {
+            if ([System.IO.File]::Exists($targetViceHook)) {
+                [System.IO.File]::Delete($targetViceHook)
+            }
+            [System.IO.File]::Move($vicehookBak, $targetViceHook)
+            Write-Ok 'Restored pre-existing ViceHook.dll from ViceHook.dll.pre-vise.bak'
         }
 
         # Remove VISE directories ONLY if completely empty (never touch user files!).
