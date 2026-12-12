@@ -1,4 +1,5 @@
 #include "carry_spawner_logic.hpp"
+#include "cash_amount_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "first_person_controller.hpp"
 #include "freecam_photo.hpp"
@@ -112,6 +113,94 @@ void test_cash_adjustments() {
     CHECK(set_up.native_delta == 99'000 && !set_up.limited);
     const auto bank = plan_cash_adjustment(CashBucket::Bank, 2'000'000, 1000, false);
     CHECK(bank.target == 2'001'000 && bank.native_delta == 1000 && !bank.limited);
+}
+
+void test_cash_amount_logic() {
+    using namespace vise_menu::cash_logic;
+    CHECK(parse_cash_amount("1500") == 1500);
+    CHECK(parse_cash_amount("$1,500") == 1500);
+    CHECK(parse_cash_amount("  $1,000,000 ") == 1'000'000);
+    CHECK(parse_cash_amount("999,999,999") == kMaxCashAmount);
+    CHECK(parse_cash_amount("$999999999") == kMaxCashAmount);
+    CHECK(parse_cash_amount("1") == 1);
+    CHECK(parse_cash_amount("007") == 7);
+    CHECK(!parse_cash_amount(""));
+    CHECK(!parse_cash_amount("$"));
+    CHECK(!parse_cash_amount("   "));
+    CHECK(!parse_cash_amount("0"));
+    CHECK(!parse_cash_amount("$0,000"));
+    CHECK(!parse_cash_amount("1,000,000,000"));
+    CHECK(!parse_cash_amount("99999999999999999999999"));
+    CHECK(!parse_cash_amount("-100"));
+    CHECK(!parse_cash_amount("+100"));
+    CHECK(!parse_cash_amount("10.50"));
+    CHECK(!parse_cash_amount("1e6"));
+    CHECK(!parse_cash_amount("1,00"));
+    CHECK(!parse_cash_amount("1000,000"));
+    CHECK(!parse_cash_amount(",100"));
+    CHECK(!parse_cash_amount("100,"));
+    CHECK(!parse_cash_amount("1,,000"));
+    CHECK(!parse_cash_amount("$$100"));
+    CHECK(!parse_cash_amount("100$"));
+    CHECK(!parse_cash_amount("1 000"));
+    static_assert(parse_cash_amount("$12,345").value_or(0) == 12'345);
+
+    constexpr int64_t wallet_cap = 1'000'000;
+    const auto ok = plan_cash_transfer(1, 0, 50'000, 10'000, 20'000, wallet_cap);
+    CHECK(ok.verdict == CashTransferVerdict::Ok && ok.from_after == 30'000 && ok.to_after == 30'000);
+    const auto exact = plan_cash_transfer(1, 0, 20'000, 980'000, 20'000, wallet_cap);
+    CHECK(exact.verdict == CashTransferVerdict::Ok && exact.from_after == 0 && exact.to_after == wallet_cap);
+    CHECK(plan_cash_transfer(0, 0, 100, 100, 10, wallet_cap).verdict == CashTransferVerdict::SameBucket);
+    CHECK(plan_cash_transfer(1, 0, 100, 0, 0, wallet_cap).verdict == CashTransferVerdict::InvalidAmount);
+    CHECK(plan_cash_transfer(1, 0, 100, 0, -5, wallet_cap).verdict == CashTransferVerdict::InvalidAmount);
+    CHECK(plan_cash_transfer(1, 0, INT64_MAX, 0, kMaxCashAmount + 1, wallet_cap).verdict ==
+          CashTransferVerdict::InvalidAmount);
+    const auto short_funds = plan_cash_transfer(2, 1, 999, 0, 1'000, kMaxCashAmount);
+    CHECK(short_funds.verdict == CashTransferVerdict::InsufficientFunds &&
+          short_funds.from_after == 999 && short_funds.to_after == 0);
+    CHECK(plan_cash_transfer(1, 0, 50'000, 980'001, 20'000, wallet_cap).verdict ==
+          CashTransferVerdict::OverDestinationCap);
+    CHECK(plan_cash_transfer(1, 0, 50'000, 2'000'000, 1, wallet_cap).verdict ==
+          CashTransferVerdict::OverDestinationCap);
+    CHECK(plan_cash_transfer(0, 1, 500, kMaxCashAmount, 1, kMaxCashAmount).verdict ==
+          CashTransferVerdict::OverDestinationCap);
+    CHECK(plan_cash_transfer(0, 2, 500, -1, 1, kMaxCashAmount).verdict ==
+          CashTransferVerdict::OverDestinationCap);
+    // Taking from an over-cap wallet into the bank is allowed.
+    CHECK(plan_cash_transfer(0, 1, 5'000'000, 0, 4'000'000, kMaxCashAmount).verdict == CashTransferVerdict::Ok);
+    CHECK(std::string_view(cash_transfer_verdict_text(CashTransferVerdict::InsufficientFunds)).find("Not enough") == 0);
+
+    CHECK(next_cash_transfer_step(CashTransferStep::Take, 30'000) == CashTransferStep::Give);
+    CHECK(next_cash_transfer_step(CashTransferStep::Take, -1) == CashTransferStep::TakeFailed);
+    CHECK(next_cash_transfer_step(CashTransferStep::Take, 0) == CashTransferStep::Give);
+    CHECK(next_cash_transfer_step(CashTransferStep::Give, 30'000) == CashTransferStep::Done);
+    CHECK(next_cash_transfer_step(CashTransferStep::Give, -1) == CashTransferStep::Rollback);
+    CHECK(next_cash_transfer_step(CashTransferStep::Rollback, 50'000) == CashTransferStep::RolledBack);
+    CHECK(next_cash_transfer_step(CashTransferStep::Rollback, -1) == CashTransferStep::RollbackFailed);
+    CHECK(next_cash_transfer_step(CashTransferStep::Done, -1) == CashTransferStep::Done);
+    CHECK(cash_transfer_step_delta(CashTransferStep::Take, 250) == -250);
+    CHECK(cash_transfer_step_delta(CashTransferStep::Give, 250) == 250);
+    CHECK(cash_transfer_step_delta(CashTransferStep::Rollback, 250) == 250);
+    CHECK(cash_transfer_step_delta(CashTransferStep::Done, 250) == 0);
+    CHECK(cash_transfer_step_uses_source(CashTransferStep::Take));
+    CHECK(!cash_transfer_step_uses_source(CashTransferStep::Give));
+    CHECK(cash_transfer_step_uses_source(CashTransferStep::Rollback));
+    CHECK(!cash_transfer_step_is_final(CashTransferStep::Rollback));
+    CHECK(cash_transfer_step_is_final(CashTransferStep::RolledBack));
+    CHECK(cash_transfer_step_is_final(CashTransferStep::TakeFailed));
+
+    // Full walk where the give fails: take, give (-1), rollback.
+    CashTransferStep step = CashTransferStep::Take;
+    const int64_t results[] = {30'000, -1, 50'000};
+    int calls = 0;
+    int64_t source_delta = 0;
+    while (!cash_transfer_step_is_final(step) && calls < 3) {
+        if (cash_transfer_step_uses_source(step)) {
+            source_delta += cash_transfer_step_delta(step, 20'000);
+        }
+        step = next_cash_transfer_step(step, results[calls++]);
+    }
+    CHECK(step == CashTransferStep::RolledBack && calls == 3 && source_delta == 0);
 }
 
 void test_fast_run_reset_settings() {
@@ -3076,6 +3165,7 @@ int main() {
     test_input_nav();
     test_menu_settings();
     test_cash_adjustments();
+    test_cash_amount_logic();
     test_fast_run_reset_settings();
     test_vehicle_favorites();
     test_luau_script_manager();
@@ -3111,6 +3201,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (31/31 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (35/35 suites)\n");
     return EXIT_SUCCESS;
 }

@@ -1,6 +1,7 @@
 #include "trainer.hpp"
 
 #include "carry_spawner_logic.hpp"
+#include "cash_amount_logic.hpp"
 #include "leonida_landmarks.hpp"
 #include "scenario_catalog.hpp"
 #include "vehicle_catalog.hpp"
@@ -117,6 +118,26 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
 [[nodiscard]] scarlett::CashBucket clamp_cash_bucket(int index) noexcept {
     const int clamped = std::clamp(index, 0, static_cast<int>(scarlett::CashBucket::Count) - 1);
     return static_cast<scarlett::CashBucket>(clamped);
+}
+
+// Highest balance the menu books into a bucket: the wallet's BuckMe safety cap, else the inventory ceiling.
+[[nodiscard]] constexpr int64_t cash_bucket_ceiling(scarlett::CashBucket bucket) noexcept {
+    return bucket == scarlett::CashBucket::Wallet ? scarlett::kSafeWalletBalance : scarlett::kMaxCashBalance;
+}
+
+// VISE::_ADD_CASH(pathset, delta): the bucket's new balance, or -1 when the native,
+// the bucket or the player's inventory is not there. A delta of 0 only reads.
+[[nodiscard]] int64_t add_cash_native(const natives::Invoker& inv,
+                                      scarlett::CashBucket bucket,
+                                      int64_t delta) noexcept {
+    vise::NativeCall call{};
+    call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
+    call.push_i64(delta);
+    if (!inv.call_raw(natives::hash::VISE_ADD_CASH, call)) {
+        return -1;
+    }
+    const int64_t balance = call.return_i64();
+    return balance < 0 ? -1 : balance;
 }
 
 [[nodiscard]] GamepadSnapshot poll_freecam_xinput_pad() noexcept {
@@ -5737,6 +5758,9 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     uint32_t crossing_hash = 0u;
     bool on_road = false;
     float road_speed_mph = -1.0f;
+    int64_t wallet_cash = -1;
+    int64_t bank_cash = -1;
+    int64_t stash_cash = -1;
     {
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         clock_h = hud_.clock_hour;
@@ -5754,6 +5778,9 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         crossing_hash = diag_.crossing_hash;
         on_road = diag_.on_road;
         road_speed_mph = diag_.road_speed_limit_mph;
+        wallet_cash = diag_.wallet_cash;
+        bank_cash = diag_.bank_cash;
+        stash_cash = diag_.stash_cash;
     }
 
     const std::string zone_name = classify_leonida_region(pos.x, pos.y);
@@ -5772,6 +5799,10 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
             natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0));
         radio_hash = inv_.call<uint32_t>(natives::hash::GET_PLAYER_RADIO_STATION_HASH);
         protag_name = scarlett::protagonist_name_from_hash(char_hash);
+        // VISE::_ADD_CASH with delta 0 only reads the balance (one inventory lookup, no HUD write).
+        wallet_cash = add_cash_native(inv_, scarlett::CashBucket::Wallet, 0);
+        bank_cash = add_cash_native(inv_, scarlett::CashBucket::Bank, 0);
+        stash_cash = add_cash_native(inv_, scarlett::CashBucket::Stash, 0);
 
         // Binary-verified 1.0.2.1 PATH:: street/road telemetry.
         street_hash = 0u;
@@ -5884,6 +5915,9 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     diag_.crossing_hash = crossing_hash;
     diag_.on_road = on_road;
     diag_.road_speed_limit_mph = road_speed_mph;
+    diag_.wallet_cash = wallet_cash;
+    diag_.bank_cash = bank_cash;
+    diag_.stash_cash = stash_cash;
 }
 
 void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
@@ -8475,6 +8509,144 @@ MenuPage Trainer::build_self_page() {
     cash_row("Remove Cash -$1,000,000", -1'000'000);
     cash_row("Set Cash to $10,000",   10'000, true);
     cash_row("Set Cash to $100,000", 100'000, true);
+
+    auto cash_amount_row = [&](const char* label, const char* verb, int sign, bool set_balance) {
+        p.rows.push_back(make_text_input(label,
+            std::string(verb) + " a typed amount ($1 to $999,999,999; '$' and commas allowed) for " +
+            bucket_label + " cash via VISE::_ADD_CASH. Wallet limit: $1,000,000.",
+            "AMOUNT",
+            [this, sign, set_balance](const std::string& raw) {
+                const auto parsed = cash_logic::parse_cash_amount(raw);
+                if (!parsed) {
+                    notify("Invalid amount: use $1 to $999,999,999");
+                    return;
+                }
+                scarlett::CashBucket bucket;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    bucket = clamp_cash_bucket(self_.cash_bucket);
+                }
+                const int64_t amount = *parsed * sign;
+                enqueue([this, bucket, amount, set_balance]() {
+                    const std::string name = scarlett::cash_bucket_name(bucket);
+                    const int64_t balance = add_cash_native(inv_, bucket, 0);
+                    if (balance < 0) {
+                        notify("Could not read " + name + " cash (requires VISE::_ADD_CASH)");
+                        return;
+                    }
+                    const auto change = scarlett::plan_cash_adjustment(bucket, balance, amount, set_balance);
+                    const std::string limit = change.limited
+                        ? (bucket == scarlett::CashBucket::Wallet && change.target > 0
+                            ? " (wallet cap $1,000,000)" : " (clamped to safe range)")
+                        : "";
+                    if (change.native_delta == 0) {
+                        notify(name + " Cash: " + format_cash(balance) + limit);
+                        return;
+                    }
+                    const int64_t updated = add_cash_native(inv_, bucket, change.native_delta);
+                    if (updated >= 0) {
+                        notify(name + " Cash: " + format_cash(updated) + limit);
+                    } else {
+                        notify("Could not update " + name + " cash (requires VISE::_ADD_CASH)");
+                    }
+                });
+            }));
+    };
+    cash_amount_row("Add Amount...",    "Adds",                     1, false);
+    cash_amount_row("Remove Amount...", "Removes",                 -1, false);
+    cash_amount_row("Set Amount...",    "Reads the balance and sets", 1, true);
+
+    p.rows.push_back(make_section("TRANSFER MONEY"));
+    const std::vector<std::string> bucket_choices{"Wallet", "Bank", "Stash"};
+    const scarlett::CashBucket transfer_from = clamp_cash_bucket(st.cash_transfer_from);
+    const scarlett::CashBucket transfer_to = clamp_cash_bucket(st.cash_transfer_to);
+    p.rows.push_back(make_choice("From",
+        "Bucket the money is taken from.",
+        bucket_choices,
+        static_cast<int>(transfer_from),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.cash_transfer_from = static_cast<int>(clamp_cash_bucket(idx));
+        }));
+    p.rows.push_back(make_choice("To",
+        "Bucket the money is added to. The wallet stays at or below $1,000,000.",
+        bucket_choices,
+        static_cast<int>(transfer_to),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.cash_transfer_to = static_cast<int>(clamp_cash_bucket(idx));
+        }));
+    p.rows.push_back(make_text_input("Amount",
+        "Amount to transfer ($1 to $999,999,999; '$' and commas allowed).",
+        "AMOUNT",
+        [this](const std::string& raw) {
+            const auto parsed = cash_logic::parse_cash_amount(raw);
+            if (!parsed) {
+                notify("Invalid amount: use $1 to $999,999,999");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                self_.cash_transfer_amount = *parsed;
+            }
+            notify("Transfer Amount: " + format_cash(*parsed));
+        },
+        st.cash_transfer_amount > 0 ? format_cash(st.cash_transfer_amount) : std::string("TYPE...")));
+    p.rows.push_back(make_action("Transfer",
+        "Takes the amount from the From bucket and adds it to the To bucket via VISE::_ADD_CASH. "
+        "Refused when From has less than the amount or To would pass its limit; "
+        "if adding to To fails, the amount goes back to From.",
+        [this]() {
+            scarlett::CashBucket from;
+            scarlett::CashBucket to;
+            int64_t amount = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                from = clamp_cash_bucket(self_.cash_transfer_from);
+                to = clamp_cash_bucket(self_.cash_transfer_to);
+                amount = self_.cash_transfer_amount;
+            }
+            enqueue([this, from, to, amount]() {
+                const std::string from_name = scarlett::cash_bucket_name(from);
+                const std::string to_name = scarlett::cash_bucket_name(to);
+                const int64_t from_balance = add_cash_native(inv_, from, 0);
+                const int64_t to_balance = add_cash_native(inv_, to, 0);
+                if (from_balance < 0 || to_balance < 0) {
+                    notify("Could not read " + from_name + " / " + to_name + " cash (requires VISE::_ADD_CASH)");
+                    return;
+                }
+                const auto plan = cash_logic::plan_cash_transfer(
+                    static_cast<int>(from), static_cast<int>(to),
+                    from_balance, to_balance, amount, cash_bucket_ceiling(to));
+                if (plan.verdict != cash_logic::CashTransferVerdict::Ok) {
+                    notify(std::string("Transfer refused: ") + cash_logic::cash_transfer_verdict_text(plan.verdict));
+                    return;
+                }
+                auto step = cash_logic::CashTransferStep::Take;
+                while (!cash_logic::cash_transfer_step_is_final(step)) {
+                    const scarlett::CashBucket target = cash_logic::cash_transfer_step_uses_source(step) ? from : to;
+                    const int64_t result =
+                        add_cash_native(inv_, target, cash_logic::cash_transfer_step_delta(step, amount));
+                    step = cash_logic::next_cash_transfer_step(step, result);
+                }
+                switch (step) {
+                    case cash_logic::CashTransferStep::Done:
+                        notify("Transferred " + format_cash(amount) + " from " + from_name + " to " + to_name);
+                        break;
+                    case cash_logic::CashTransferStep::TakeFailed:
+                        notify("Transfer failed: could not take from " + from_name + " (nothing moved)");
+                        break;
+                    case cash_logic::CashTransferStep::RolledBack:
+                        notify("Transfer failed: could not add to " + to_name + "; " + from_name + " restored");
+                        break;
+                    default:
+                        notify("Transfer failed: could not add to " + to_name + " or restore " +
+                               format_cash(amount) + " to " + from_name);
+                        break;
+                }
+            });
+        },
+        "GO"));
 
     p.rows.push_back(make_action("Unstick / Rescue Self", "Unfreezes ped/vehicle, restores collision and clears tasks.",
         [this]() {
@@ -14102,6 +14274,14 @@ MenuPage Trainer::build_live_diagnostics_page() {
         "Current 1.0.2.1 eWantedLevel star rating (0..6).",
         {},
         wanted_right));
+    {
+        auto cash_or_na = [](int64_t v) { return v >= 0 ? format_cash(v) : std::string("N/A"); };
+        p.rows.push_back(make_action(
+            "Cash (Wallet / Bank / Stash)",
+            "Balances read every 15 ticks via VISE::_ADD_CASH with delta 0 (read only). N/A when the native or inventory is unavailable.",
+            {},
+            cash_or_na(d.wallet_cash) + " / " + cash_or_na(d.bank_cash) + " / " + cash_or_na(d.stash_cash)));
+    }
     p.rows.push_back(make_action(
         "Active Radio Station",
         "Live AUDIO::_GET_PLAYER_RADIO_STATION_HASH readout.",

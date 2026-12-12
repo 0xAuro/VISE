@@ -1747,6 +1747,7 @@ void test_1021_native_abi_fixes() {
         int64_t cash_wallet = 12500LL;
         int64_t cash_bank = 250000LL;
         int64_t cash_stash = 45000LL;
+        uint32_t add_cash_fail_give_pathset = 0u; // VISE::_ADD_CASH returns -1 for a positive delta here
         bool in_vehicle = true;
         bool waypoint_active = true;
         bool load_scene_active = false;
@@ -2010,6 +2011,22 @@ void test_1021_native_abi_fixes() {
                         }
                     }
                     nc->returns[0] = static_cast<uint64_t>(bal);
+                    nc->return_count = 1u;
+                    break;
+                }
+                case natives::hash::VISE_ADD_CASH: {
+                    const uint32_t ps = static_cast<uint32_t>(nc->args[0]);
+                    const int64_t delta = static_cast<int64_t>(nc->args[1]);
+                    int64_t* bucket = ps == scarlett::kPathsetPlayerCurrency     ? &st->cash_wallet
+                                    : ps == scarlett::kPathsetPlayerCurrencyBank  ? &st->cash_bank
+                                    : ps == scarlett::kPathsetPlayerCurrencyStash ? &st->cash_stash
+                                                                                  : nullptr;
+                    int64_t result = -1;
+                    if (bucket != nullptr && !(delta > 0 && ps == st->add_cash_fail_give_pathset)) {
+                        *bucket = std::clamp<int64_t>(*bucket + delta, 0, scarlett::kMaxCashBalance);
+                        result = *bucket;
+                    }
+                    nc->returns[0] = static_cast<uint64_t>(result);
                     nc->return_count = 1u;
                     break;
                 }
@@ -2974,6 +2991,104 @@ void test_1021_native_abi_fixes() {
         CHECK(saw_combined_toast);
         CHECK(saw_bank_toast);
         CHECK(saw_stash_toast);
+
+        // (g) Typed cash amounts and Transfer Money via VISE::_ADD_CASH (delta 0 reads, rollback on failure).
+        {
+            auto saw_toast = [&](std::string_view needle) {
+                for (const auto& t : toasts) {
+                    if (t.find(needle) != std::string::npos) return true;
+                }
+                return false;
+            };
+            auto count_add_cash = [&]() {
+                std::size_t n = 0u;
+                for (const auto& c : mock.calls) {
+                    if (c.hash == natives::hash::VISE_ADD_CASH) ++n;
+                }
+                return n;
+            };
+            self_page = trainer.build_page("self"); // bucket is Stash after (f)
+            const MenuRow* add_amount = find_row(self_page, "Add Amount...");
+            const MenuRow* remove_amount = find_row(self_page, "Remove Amount...");
+            const MenuRow* set_amount = find_row(self_page, "Set Amount...");
+            const MenuRow* from_row = find_row(self_page, "From");
+            const MenuRow* to_row = find_row(self_page, "To");
+            const MenuRow* amount_row = find_row(self_page, "Amount");
+            const MenuRow* transfer_row = find_row(self_page, "Transfer");
+            CHECK(add_amount != nullptr && add_amount->kind == RowKind::TextInput && add_amount->on_text_submit);
+            CHECK(remove_amount != nullptr && remove_amount->kind == RowKind::TextInput && remove_amount->on_text_submit);
+            CHECK(set_amount != nullptr && set_amount->kind == RowKind::TextInput && set_amount->on_text_submit);
+            CHECK(from_row != nullptr && from_row->kind == RowKind::Choice && from_row->choices.size() == 3u);
+            CHECK(to_row != nullptr && to_row->kind == RowKind::Choice && to_row->choices.size() == 3u);
+            CHECK(amount_row != nullptr && amount_row->kind == RowKind::TextInput && amount_row->on_text_submit);
+            CHECK(transfer_row != nullptr && transfer_row->on_activate);
+            if (add_amount && remove_amount && set_amount && from_row && to_row && amount_row && transfer_row) {
+                mock.calls.clear();
+                toasts.clear();
+                set_amount->on_text_submit("$50,000");
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_stash == 50'000);
+                remove_amount->on_text_submit("5,000");
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_stash == 45'000);
+                add_amount->on_text_submit("12.5");
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_stash == 45'000);
+                CHECK(saw_toast("Invalid amount"));
+
+                // Bank -> Wallet $20,000
+                from_row->on_choice(1);
+                to_row->on_choice(0);
+                amount_row->on_text_submit("$20,000");
+                toasts.clear();
+                transfer_row->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_bank == 230'000 && mock.cash_wallet == 32'500);
+                CHECK(saw_toast("Transferred $20,000 from Bank to Wallet"));
+
+                // Wallet cap: 32,500 + 990,000 > 1,000,000 is refused without booking.
+                amount_row->on_text_submit("990,000");
+                mock.calls.clear();
+                toasts.clear();
+                transfer_row->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_bank == 230'000 && mock.cash_wallet == 32'500);
+                CHECK(saw_toast("Transfer refused"));
+                for (const auto& c : mock.calls) {
+                    if (c.hash == natives::hash::VISE_ADD_CASH) CHECK(c.args[1] == 0u);
+                }
+
+                // Insufficient funds: Stash (45,000) -> Bank 50,000.
+                from_row->on_choice(2);
+                to_row->on_choice(1);
+                amount_row->on_text_submit("50000");
+                toasts.clear();
+                transfer_row->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_stash == 45'000 && mock.cash_bank == 230'000);
+                CHECK(saw_toast("Not enough money"));
+
+                // Give fails: Bank -> Stash 1,000 rolls back to Bank.
+                from_row->on_choice(1);
+                to_row->on_choice(2);
+                amount_row->on_text_submit("1,000");
+                mock.add_cash_fail_give_pathset = scarlett::kPathsetPlayerCurrencyStash;
+                mock.calls.clear();
+                toasts.clear();
+                transfer_row->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(mock.cash_bank == 230'000 && mock.cash_stash == 45'000);
+                CHECK(saw_toast("Bank restored"));
+                CHECK(count_add_cash() >= 5u); // 2 reads, take, give, rollback
+                mock.add_cash_fail_give_pathset = 0u;
+
+                // Live Diagnostics shows the balances after the slow refresh.
+                for (int i = 0; i < 16; ++i) trainer.on_script_tick(0.016);
+                const MenuPage diag_page = trainer.build_page("misc_diagnostics");
+                const MenuRow* cash_diag = find_row(diag_page, "Cash (Wallet / Bank / Stash)");
+                CHECK(cash_diag != nullptr && cash_diag->right_text == "$32,500 / $230,000 / $45,000");
+            }
+        }
 
         // Leave combat cheats + longarm limit active so section 7 verifies shutdown_restore()!
         exp_ammo_row->on_toggle(true);
