@@ -1,6 +1,7 @@
 if(VISE_BUILD_HOSTS OR BUILD_TESTING)
     add_executable(vise_menu_portable_tests
         tests/portable_logic_tests.cpp
+        src/menu_i18n.cpp
     )
     target_include_directories(vise_menu_portable_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -84,6 +85,7 @@ endif()
 
 add_library(vise_menu_asi SHARED
     src/plugin_entry.cpp
+    src/menu_i18n.cpp
     src/menu_ui.cpp
     src/menu_overlay.cpp
     src/mission_replay.cpp
@@ -91,6 +93,7 @@ add_library(vise_menu_asi SHARED
     src/overlay_dx12.cpp
     src/scarlett_runtime.cpp
     src/trainer.cpp
+    src/vehicle_handling.cpp
 )
 
 set_target_properties(vise_menu_asi PROPERTIES
@@ -144,10 +147,12 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
 
     add_executable(vise_menu_ui_tests
         tests/menu_ui_tests.cpp
+        src/menu_i18n.cpp
         src/menu_ui.cpp
         src/mission_replay.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
+        src/vehicle_handling.cpp
     )
     target_compile_definitions(vise_menu_ui_tests PRIVATE
         UNICODE
@@ -169,6 +174,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
 
     add_executable(vise_menu_overlay_tests
         tests/overlay_tests.cpp
+        src/menu_i18n.cpp
         src/menu_ui.cpp
         src/overlay_d3d11.cpp
     )
@@ -201,6 +207,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
 
     add_executable(vise_menu_render_preview
         tests/render_preview.cpp
+        src/menu_i18n.cpp
         src/menu_ui.cpp
     )
     set_target_properties(vise_menu_render_preview PROPERTIES

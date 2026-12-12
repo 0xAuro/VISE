@@ -1,6 +1,7 @@
 #include "overlay_d3d11.hpp"
 
 #include "input_nav.hpp"
+#include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1100,6 +1101,107 @@ ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t 
     return nullptr;
 }
 
+void merge_cjk_fallback_font(ImGuiIO& io,
+                             const char* const* candidates,
+                             std::size_t count,
+                             float size_px,
+                             const ImWchar* glyph_ranges) {
+    if (!glyph_ranges || glyph_ranges[0] == 0) {
+        return;
+    }
+    ImFontConfig cfg{};
+    cfg.MergeMode = true;
+    // OversampleH = 1 prevents dropped thin Hanzi strokes in high-density CJK atlases.
+    cfg.OversampleH = 1;
+    cfg.OversampleV = 1;
+    cfg.PixelSnapH = true;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        if (file_exists_ansi(candidates[i])) {
+            if (io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, glyph_ranges) != nullptr) {
+                return;
+            }
+        }
+    }
+}
+
+void build_d3d11_overlay_fonts(ImGuiIO& io,
+                               bool include_full_cjk,
+                               ImVector<ImWchar>& cjk_ranges,
+                               ImFont*& body_font,
+                               ImFont*& bold_font,
+                               ImFont*& title_font) {
+    io.Fonts->Clear();
+    io.Fonts->TexDesiredWidth = include_full_cjk ? 4096 : 2048;
+
+    static constexpr const char* kBodyFonts[] = {
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    };
+    static constexpr const char* kBoldFonts[] = {
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+    };
+    static constexpr const char* kTitleFonts[] = {
+        "C:\\Windows\\Fonts\\georgiaz.ttf",
+        "C:\\Windows\\Fonts\\georgiab.ttf",
+        "C:\\Windows\\Fonts\\timesbi.ttf",
+    };
+    static constexpr const char* kCjkBodyFonts[] = {
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+    };
+    static constexpr const char* kCjkBoldFonts[] = {
+        "C:\\Windows\\Fonts\\msyhbd.ttc",
+        "C:\\Windows\\Fonts\\msyhbd.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+    };
+
+    // Build exact glyph range covering all active locale strings + common Simplified Chinese.
+    cjk_ranges.clear();
+    ImFontGlyphRangesBuilder builder;
+    const std::string corpus = global_menu_i18n().collect_active_utf8_corpus();
+    if (!corpus.empty()) {
+        builder.AddText(corpus.c_str(), corpus.c_str() + corpus.size());
+    }
+    if (include_full_cjk) {
+        static constexpr ImWchar kCjkPunctRanges[] = {
+            0x3000, 0x303F, // CJK Symbols and Punctuation
+            0xFF00, 0xFFEF, // Halfwidth and Fullwidth Forms
+            0,
+        };
+        builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        builder.AddRanges(kCjkPunctRanges);
+    }
+    builder.BuildRanges(&cjk_ranges);
+    const ImWchar* ranges_ptr = cjk_ranges.empty() ? nullptr : cjk_ranges.Data;
+
+    body_font = load_first_font(io, kBodyFonts, 2, 17.0f);
+    if (!body_font) {
+        body_font = io.Fonts->AddFontDefault();
+    }
+    if (body_font && ranges_ptr) {
+        merge_cjk_fallback_font(io, kCjkBodyFonts, 4, 17.5f, ranges_ptr);
+    }
+
+    bold_font = load_first_font(io, kBoldFonts, 2, 17.0f);
+    if (bold_font && ranges_ptr) {
+        merge_cjk_fallback_font(io, kCjkBoldFonts, 4, 17.5f, ranges_ptr);
+    } else if (!bold_font) {
+        bold_font = body_font;
+    }
+
+    title_font = load_first_font(io, kTitleFonts, 3, 30.0f);
+    if (!title_font) {
+        title_font = bold_font;
+    }
+
+    (void)io.Fonts->Build();
+}
+
 LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_NCHITTEST:
@@ -1615,6 +1717,9 @@ void OverlayD3D11::thread_main() {
     ImFont* body_font = nullptr;
     ImFont* bold_font = nullptr;
     ImFont* title_font = nullptr;
+    ImVector<ImWchar> cjk_ranges;
+    std::uint64_t loaded_i18n_rev = 0u;
+    bool loaded_full_cjk = false;
     bool imgui_win32_inited = false;
     bool imgui_dx11_inited = false;
 
@@ -1633,33 +1738,9 @@ void OverlayD3D11::thread_main() {
         io.LogFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
-        // Load crisp Windows system fonts (never CJK fallback fonts).
-        static constexpr const char* kBodyFonts[] = {
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-        };
-        static constexpr const char* kBoldFonts[] = {
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
-        };
-        static constexpr const char* kTitleFonts[] = {
-            "C:\\Windows\\Fonts\\georgiaz.ttf",
-            "C:\\Windows\\Fonts\\georgiab.ttf",
-            "C:\\Windows\\Fonts\\timesbi.ttf",
-        };
-
-        body_font = load_first_font(io, kBodyFonts, 2, 17.0f);
-        bold_font = load_first_font(io, kBoldFonts, 2, 17.0f);
-        title_font = load_first_font(io, kTitleFonts, 3, 30.0f);
-        if (!body_font) {
-            body_font = io.Fonts->AddFontDefault();
-        }
-        if (!bold_font) {
-            bold_font = body_font;
-        }
-        if (!title_font) {
-            title_font = bold_font;
-        }
+        loaded_full_cjk = global_menu_i18n().active_language_needs_cjk();
+        loaded_i18n_rev = global_menu_i18n().revision();
+        build_d3d11_overlay_fonts(io, loaded_full_cjk, cjk_ranges, body_font, bold_font, title_font);
         return true;
     };
 
@@ -2024,6 +2105,19 @@ void OverlayD3D11::thread_main() {
         bool in_imgui_frame = false;
         ImDrawData* draw_data = nullptr;
         const bool ui_render_ok = run_guarded_phase("frame.ui_render", [&]() {
+            const std::uint64_t cur_i18n_rev = global_menu_i18n().revision();
+            const bool need_full_cjk = global_menu_i18n().active_language_needs_cjk();
+            if (cur_i18n_rev != loaded_i18n_rev && (need_full_cjk || loaded_full_cjk)) {
+                ImGui_ImplDX11_InvalidateDeviceObjects();
+                build_d3d11_overlay_fonts(
+                    ImGui::GetIO(), need_full_cjk, cjk_ranges, body_font, bold_font, title_font);
+                ImGui_ImplDX11_CreateDeviceObjects();
+                loaded_full_cjk = need_full_cjk;
+                loaded_i18n_rev = cur_i18n_rev;
+            } else {
+                loaded_i18n_rev = cur_i18n_rev;
+            }
+
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             if (d3d.mode == RenderMode::HwndFallback) {

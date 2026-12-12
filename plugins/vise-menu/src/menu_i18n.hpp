@@ -1,0 +1,115 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace vise_menu {
+
+inline constexpr std::uintmax_t kMaxLocaleFileBytes = 512u * 1024u;
+inline constexpr std::size_t    kMaxLocaleEntries   = 8192u;
+inline constexpr std::string_view kDefaultLanguageCode = "en";
+inline constexpr std::string_view kZhCnLanguageCode    = "zh-CN";
+
+struct LocaleDescriptor {
+    std::string code;
+    std::string display_name;
+    bool builtin = false;
+    bool has_override_file = false;
+};
+
+// Sanitizes a language code into a safe BCP-47-style token ([A-Za-z0-9_-], max 16 chars).
+// Normalizes common aliases ("zh", "zh_cn", "zh-cn" -> "zh-CN"; "en_us", "en-us" -> "en").
+[[nodiscard]] std::string sanitize_language_code(std::string_view raw);
+
+// UTF-8 utilities (strictly validates continuation bytes & rejects overlong/surrogate sequences).
+[[nodiscard]] bool decode_utf8_codepoint(std::string_view text,
+                                         std::size_t& pos,
+                                         std::uint32_t& out_cp) noexcept;
+[[nodiscard]] bool is_valid_utf8(std::string_view text) noexcept;
+[[nodiscard]] bool string_contains_non_ascii(std::string_view text) noexcept;
+[[nodiscard]] bool is_cjk_codepoint(std::uint32_t cp) noexcept;
+[[nodiscard]] bool string_contains_cjk(std::string_view text) noexcept;
+void append_utf8_codepoint(std::string& out, std::uint32_t cp);
+
+// Resolves default `<vise-menu.asi dir>/locales` directory.
+[[nodiscard]] std::filesystem::path resolve_default_locales_dir();
+
+// Parses a community locale JSON file (flat `{ "English Key": "Translated Value", ... }`
+// with optional `"_name": "..."` or `"_meta": { "name": "..." }`).
+// Decodes standard JSON escapes including `\uXXXX` and surrogate pairs into UTF-8.
+[[nodiscard]] bool parse_locale_json(std::string_view raw,
+                                     std::unordered_map<std::string, std::string>& out_strings,
+                                     std::string& out_display_name);
+
+// Thread-safe localization manager supporting built-in English (`en`), complete
+// built-in Simplified Chinese (`zh-CN`), and drop-in community JSON overrides
+// under `plugins/locales/<lang>.json` (e.g. fr.json, de.json, es.json, ru.json, pt-BR.json).
+class MenuI18n {
+public:
+    MenuI18n();
+    explicit MenuI18n(std::filesystem::path locales_dir);
+
+    void set_locales_dir(std::filesystem::path locales_dir);
+    [[nodiscard]] std::filesystem::path locales_dir() const;
+
+    // Scans `locales_dir` for safe `.json` locale files and reloads overrides.
+    void refresh_locales();
+
+    // Sets active language code (normalized via sanitize_language_code).
+    // Returns true if the language is built-in or discovered in `locales_dir`;
+    // unknown codes fall back cleanly to `"en"`.
+    bool set_language(std::string_view code);
+    [[nodiscard]] std::string language() const;
+    [[nodiscard]] std::string language_display_name(std::string_view code) const;
+    [[nodiscard]] std::vector<LocaleDescriptor> available_locales() const;
+
+    // True when the active language or any loaded override contains non-ASCII / CJK glyphs.
+    [[nodiscard]] bool active_language_needs_cjk() const;
+
+    // Translates `key` into the active language:
+    //   1. JSON override for active language (if present)
+    //   2. Built-in translation table (e.g. zh-CN)
+    //   3. Dynamic pattern translator (e.g. "Recently Spawned Vehicles (3)", "N menus")
+    //   4. Original English `key` fallback (never returns empty for non-empty input)
+    [[nodiscard]] std::string translate(std::string_view key) const;
+    [[nodiscard]] std::string translate_in(std::string_view code, std::string_view key) const;
+
+    // Collects all UTF-8 strings belonging to the active language (plus all locale
+    // display names) so font atlas builders guarantee complete glyph coverage.
+    [[nodiscard]] std::string collect_active_utf8_corpus() const;
+
+    // Monotonic revision incremented on language change or locale reload.
+    [[nodiscard]] std::uint64_t revision() const noexcept;
+
+private:
+    struct LoadedOverride {
+        std::string code;
+        std::string display_name;
+        std::unordered_map<std::string, std::string> strings;
+    };
+
+    void refresh_locales_locked();
+    [[nodiscard]] std::string translate_locked(const std::string& code, std::string_view key) const;
+
+    mutable std::mutex mutex_;
+    std::filesystem::path locales_dir_;
+    std::string active_language_{"en"};
+    std::unordered_map<std::string, LoadedOverride> overrides_;
+    std::uint64_t revision_ = 1u;
+};
+
+// Global localization instance shared by MenuUi, Trainer, and D3D11/DX12 overlays.
+[[nodiscard]] MenuI18n& global_menu_i18n();
+
+// Convenience wrapper delegating to global_menu_i18n().translate(key).
+[[nodiscard]] inline std::string tr(std::string_view key) {
+    return global_menu_i18n().translate(key);
+}
+
+} // namespace vise_menu

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "menu_i18n.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -151,6 +153,29 @@ struct MenuSettings {
     bool gamepad_enabled = true;     // Xbox XInput gamepad navigation
     int gamepad_combo = 0;           // 0 = RB + D-Pad Left, 1 = RB + A, 2 = LB + D-Pad Left
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
+    std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
+};
+
+// Optional fallback glyph atlas supplied by render backends (e.g. DX12 GDI YaHei
+// atlas) for UTF-8 / CJK codepoints not present in the active ImFont atlas.
+struct FallbackGlyphMetrics {
+    bool valid = false;
+    float advance_x = 0.0f;
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+};
+
+struct FallbackGlyphProvider {
+    void* ctx = nullptr;
+    float reference_size_px = 24.0f;
+    std::uint64_t texture_id = 0u;
+    bool (*lookup_glyph)(void* ctx, std::uint32_t codepoint, FallbackGlyphMetrics& out) noexcept = nullptr;
 };
 
 enum class RowKind {
@@ -275,7 +300,7 @@ class MenuUi {
 public:
     MenuUi();
 
-    void set_settings(const MenuSettings& s) noexcept {
+    void set_settings(const MenuSettings& s) {
         const MenuSettings defaults{};
         MenuSettings clean = s;
         clean.theme = std::clamp(clean.theme, 0, static_cast<int>(ThemeId::Count) - 1);
@@ -285,6 +310,11 @@ public:
         clean.ui_scale = sanitize_ui_scale(clean.ui_scale);
         clean.font_scale = sanitize_font_scale(clean.font_scale);
         clean.menu_opacity = sanitize_menu_opacity(clean.menu_opacity);
+        clean.language = sanitize_language_code(clean.language);
+        if (clean.language != settings_.language) {
+            (void)global_menu_i18n().set_language(clean.language);
+            page_dirty_.store(true, std::memory_order_release);
+        }
         if (std::fabs(clean.ui_scale - settings_.ui_scale) > 0.001f ||
             std::fabs(clean.width - settings_.width) > 0.0005f ||
             std::fabs(clean.pos_x - settings_.pos_x) > 0.0005f ||
@@ -295,7 +325,7 @@ public:
         }
         settings_ = clean;
     }
-    [[nodiscard]] MenuSettings settings() const noexcept { return settings_; }
+    [[nodiscard]] MenuSettings settings() const { return settings_; }
 
     void set_open(bool open) noexcept;
     [[nodiscard]] bool is_open() const noexcept { return open_; }
@@ -305,6 +335,7 @@ public:
 
     void push_toast(std::string message, double duration_sec = 2.6);
     void set_feedback_callback(std::function<void(MenuSoundEvent)> cb);
+    void set_fallback_glyph_provider(FallbackGlyphProvider provider) noexcept { fallback_glyphs_ = provider; }
 
     // Navigation input actions (driven by Keyboard or Xbox XInput Gamepad).
     void nav_up();
@@ -413,6 +444,9 @@ private:
     }
 
     std::function<void()> action_observer_;
+    FallbackGlyphProvider fallback_glyphs_{};
+    std::uint64_t loaded_i18n_rev_ = 0u;
+    mutable std::string status_banner_cache_;
     std::string toast_text_;
     double toast_remaining_sec_ = 0.0;
     MenuPanelBounds last_menu_bounds_{};
