@@ -528,6 +528,27 @@ INPUT_NAMED_KEYS: frozenset[str] = frozenset({
 })
 INPUT_SINGLE_CHAR_SYMBOLS: frozenset[str] = frozenset("-=[];',./\\`")
 
+# Exact gamepad button and axis name tables from plugins/luau/src/input_pad.cpp.
+INPUT_PAD_BUTTONS: frozenset[str] = frozenset({
+    "A", "B", "X", "Y",
+    "CROSS", "CIRCLE", "SQUARE", "TRIANGLE",
+    "LB", "RB", "L1", "R1", "LEFT_SHOULDER", "RIGHT_SHOULDER",
+    "LT", "RT", "L2", "R2", "LEFT_TRIGGER", "RIGHT_TRIGGER",
+    "LS", "RS", "L3", "R3", "LEFT_STICK", "RIGHT_STICK",
+    "START", "OPTIONS", "MENU",
+    "BACK", "VIEW", "SELECT", "SHARE", "CREATE",
+    "GUIDE", "PS", "HOME",
+    "TOUCHPAD", "TOUCH_PAD", "TOUCH",
+    "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT",
+    "DPADUP", "DPADDOWN", "DPADLEFT", "DPADRIGHT",
+    "DUP", "DDOWN", "DLEFT", "DRIGHT",
+})
+INPUT_PAD_AXES: frozenset[str] = frozenset({
+    "LX", "LY", "RX", "RY", "LT", "RT",
+    "LEFT_X", "LEFT_Y", "RIGHT_X", "RIGHT_Y",
+    "L2", "R2", "LEFT_TRIGGER", "RIGHT_TRIGGER",
+})
+
 INTERFACE_CALL_RE = re.compile(
     r"(?:pcall\s*\(\s*vise\.native\.interface_call\s*,|vise\.native\.interface_call\s*\()",
     re.MULTILINE,
@@ -545,6 +566,14 @@ MENU_BRIDGE_CALL_RE = re.compile(
 GLOBAL_PRINT_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.:])print\s*\(")
 INPUT_KEY_CALL_RE = re.compile(
     r"(?:pcall\s*\(\s*vise\.input\.(?P<pfn>is_down|just_pressed)\s*,|vise\.input\.(?P<fn>is_down|just_pressed)\s*\()",
+    re.MULTILINE,
+)
+INPUT_PAD_BUTTON_CALL_RE = re.compile(
+    r"(?:pcall\s*\(\s*vise\.input\.(?P<pfn>pad_is_down|pad_just_pressed)\s*,|vise\.input\.(?P<fn>pad_is_down|pad_just_pressed)\s*\()",
+    re.MULTILINE,
+)
+INPUT_PAD_AXIS_CALL_RE = re.compile(
+    r"(?:pcall\s*\(\s*vise\.input\.(?P<pfn>pad_axis)\s*,|vise\.input\.(?P<fn>pad_axis)\s*\()",
     re.MULTILINE,
 )
 
@@ -2429,6 +2458,78 @@ def check_input_keys(
                     message=(
                         f"Unknown input key `{key_val}` in `vise.input.{fn}(...)` "
                         f"(not accepted by resolve_virtual_key in input_keys.cpp).{hint}"
+                    ),
+                )
+            )
+
+    valid_pad_buttons_sorted = sorted(INPUT_PAD_BUTTONS)
+    for m in INPUT_PAD_BUTTON_CALL_RE.finditer(masked_code):
+        fn = m.group("fn") or m.group("pfn")
+        open_paren = code.find("(", m.start())
+        if open_paren == -1:
+            continue
+        end_paren = _find_matching_paren(code, open_paren)
+        if end_paren == -1:
+            continue
+        line, col = offset_to_line_col(code, m.start())
+        if "ignore" in directives.get(line, set()):
+            continue
+        payload = code[m.end() : end_paren].strip()
+        args = _split_top_level_args(payload)
+        if not args:
+            continue
+        btn_val = _unquote_luau_string(args[0])
+        if btn_val is None:
+            continue
+        if btn_val.upper() not in INPUT_PAD_BUTTONS:
+            close = difflib.get_close_matches(btn_val.upper(), valid_pad_buttons_sorted, n=2, cutoff=0.6)
+            hint = f" Did you mean {', '.join(close)}?" if close else ""
+            diagnostics.append(
+                Diagnostic(
+                    file=file_label,
+                    line=line,
+                    column=col,
+                    severity="error",
+                    rule="invalid-pad-button",
+                    message=(
+                        f"Unknown gamepad button `{btn_val}` in `vise.input.{fn}(...)` "
+                        f"(not accepted by resolve_pad_button in input_pad.cpp).{hint}"
+                    ),
+                )
+            )
+
+    valid_pad_axes_sorted = sorted(INPUT_PAD_AXES)
+    for m in INPUT_PAD_AXIS_CALL_RE.finditer(masked_code):
+        fn = m.group("fn") or m.group("pfn")
+        open_paren = code.find("(", m.start())
+        if open_paren == -1:
+            continue
+        end_paren = _find_matching_paren(code, open_paren)
+        if end_paren == -1:
+            continue
+        line, col = offset_to_line_col(code, m.start())
+        if "ignore" in directives.get(line, set()):
+            continue
+        payload = code[m.end() : end_paren].strip()
+        args = _split_top_level_args(payload)
+        if not args:
+            continue
+        axis_val = _unquote_luau_string(args[0])
+        if axis_val is None:
+            continue
+        if axis_val.upper() not in INPUT_PAD_AXES:
+            close = difflib.get_close_matches(axis_val.upper(), valid_pad_axes_sorted, n=2, cutoff=0.6)
+            hint = f" Did you mean {', '.join(close)}?" if close else ""
+            diagnostics.append(
+                Diagnostic(
+                    file=file_label,
+                    line=line,
+                    column=col,
+                    severity="error",
+                    rule="invalid-pad-axis",
+                    message=(
+                        f"Unknown gamepad axis `{axis_val}` in `vise.input.{fn}(...)` "
+                        f"(not accepted by resolve_pad_axis in input_pad.cpp).{hint}"
                     ),
                 )
             )

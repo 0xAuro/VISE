@@ -235,8 +235,16 @@ bool unit_storage_and_input()
         CHECK(resolve_pad_button("R3") == pad_right_stick);
         CHECK(resolve_pad_button("START") == pad_start);
         CHECK(resolve_pad_button("OPTIONS") == pad_start);
+        CHECK(resolve_pad_button("MENU") == pad_start);
         CHECK(resolve_pad_button("BACK") == pad_back);
         CHECK(resolve_pad_button("VIEW") == pad_back);
+        CHECK(resolve_pad_button("SHARE") == pad_back);
+        CHECK(resolve_pad_button("CREATE") == pad_back);
+        CHECK(resolve_pad_button("GUIDE") == pad_guide);
+        CHECK(resolve_pad_button("PS") == pad_guide);
+        CHECK(resolve_pad_button("HOME") == pad_guide);
+        CHECK(resolve_pad_button("TOUCHPAD") == pad_touchpad);
+        CHECK(resolve_pad_button("touch_pad") == pad_touchpad);
         CHECK(resolve_pad_button("DPAD_UP") == pad_dpad_up);
         CHECK(resolve_pad_button("dpad_down") == pad_dpad_down);
         CHECK(resolve_pad_button("DPAD_LEFT") == pad_dpad_left);
@@ -283,6 +291,154 @@ bool unit_storage_and_input()
         // Nothing polls until a script asks.
         poll_pad_backend();
         CHECK(!current_pad_state().connected);
+        CHECK(current_pad_type() == "none");
+        CHECK(current_pad_name().empty());
+        CHECK(current_pad_backend() == "none");
+
+        // SDL3 controller classification (explicit SDL_GamepadType + Sony VID/PID fallback).
+        CHECK(classify_sdl3_pad_type(sdl3::kTypePs5, 0u, 0u) == PadType::DualSense);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypePs4, 0u, 0u) == PadType::DualShock);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypePs3, 0u, 0u) == PadType::DualShock);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeXboxOne, 0u, 0u) == PadType::Xbox);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeNintendoSwitchPro, 0u, 0u) == PadType::Nintendo);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeStandard, sdl3::kVendorSony,
+                                     sdl3::kProductDualSense) == PadType::DualSense);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeUnknown, sdl3::kVendorSony,
+                                     sdl3::kProductDualSenseEdge) == PadType::DualSense);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeStandard, sdl3::kVendorSony,
+                                     sdl3::kProductDualShock4V1) == PadType::DualShock);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeStandard, sdl3::kVendorSony,
+                                     sdl3::kProductDualShock4V2) == PadType::DualShock);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeUnknown, 0u, 0u, "DualSense Wireless Controller") ==
+              PadType::DualSense);
+        CHECK(classify_sdl3_pad_type(sdl3::kTypeUnknown, 0u, 0u, "Generic USB Pad") ==
+              PadType::Generic);
+
+        // SDL3 snapshot normalization: Y axes are negated (SDL3 +down -> VISE +up), triggers
+        // scale [0, 32767] -> [0, 1].
+        const PadState ds_snap = make_sdl3_pad_state(
+            pad_a | pad_left_shoulder | pad_touchpad, 32767, 0, 32767, -32768, 0, 32767,
+            PadType::DualSense, "DualSense Wireless Controller");
+        CHECK(ds_snap.connected);
+        CHECK(ds_snap.type == PadType::DualSense);
+        CHECK(ds_snap.backend == PadBackendKind::Sdl3);
+        CHECK(ds_snap.name_view() == "DualSense Wireless Controller");
+        CHECK(ds_snap.buttons == (pad_a | pad_left_shoulder | pad_touchpad | pad_left_trigger));
+        CHECK(ds_snap.axes[pad_axis_lx] == 1.0f);
+        CHECK(ds_snap.axes[pad_axis_ly] == 1.0f);
+        CHECK(ds_snap.axes[pad_axis_ry] == -1.0f);
+        CHECK(ds_snap.axes[pad_axis_lt] == 1.0f);
+        CHECK(ds_snap.axes[pad_axis_rt] == 0.0f);
+
+        // Offline SDL3 mock injection seam (exercises DualSense reading and runner safety
+        // cross-platform without physical hardware).
+        struct MockSdl3 {
+            bool host_init = true;
+            std::uint32_t init_flags = sdl3::kInitGamepad;
+            int init_calls = 0;
+            int quit_calls = 0;
+            int update_calls = 0;
+            int open_handles = 0;
+            bool connected = true;
+            std::uint32_t id = 42u;
+            int sdl_type = sdl3::kTypePs5;
+            std::uint16_t vid = sdl3::kVendorSony;
+            std::uint16_t pid = sdl3::kProductDualSense;
+            const char* name = "DualSense Wireless Controller";
+            std::uint32_t btn_bits = 0u;
+            std::array<std::int16_t, 6> axes{};
+        };
+        static MockSdl3 s_mock{};
+        s_mock = MockSdl3{};
+        s_mock.btn_bits = (1u << sdl3::kButtonSouth) | (1u << sdl3::kButtonLeftShoulder) |
+                          (1u << sdl3::kButtonTouchpad);
+        s_mock.axes = {32767, -32768, 0, 32767, 32767, 0};
+
+        Sdl3GamepadApi mock_api{};
+        mock_api.was_init = [](std::uint32_t flags) -> std::uint32_t {
+            return flags == 0u ? s_mock.init_flags : (s_mock.init_flags & flags);
+        };
+        mock_api.init_subsystem = [](std::uint32_t flags) -> bool {
+            ++s_mock.init_calls;
+            s_mock.init_flags |= flags;
+            return true;
+        };
+        mock_api.quit_subsystem = [](std::uint32_t flags) {
+            ++s_mock.quit_calls;
+            s_mock.init_flags &= ~flags;
+        };
+        mock_api.update_gamepads = []() { ++s_mock.update_calls; };
+        mock_api.get_gamepads = [](int* count) -> std::uint32_t* {
+            const int n = s_mock.connected ? 1 : 0;
+            if (count)
+                *count = n;
+            auto* arr = new std::uint32_t[static_cast<std::size_t>(n + 1)]{};
+            if (s_mock.connected)
+                arr[0] = s_mock.id;
+            return arr;
+        };
+        mock_api.open_gamepad = [](std::uint32_t id) -> void* {
+            if (!s_mock.connected || id != s_mock.id)
+                return nullptr;
+            ++s_mock.open_handles;
+            return &s_mock;
+        };
+        mock_api.close_gamepad = [](void* gp) {
+            if (gp == &s_mock && s_mock.open_handles > 0)
+                --s_mock.open_handles;
+        };
+        mock_api.get_gamepad_type = [](void*) -> int { return s_mock.sdl_type; };
+        mock_api.get_gamepad_name = [](void*) -> const char* { return s_mock.name; };
+        mock_api.get_gamepad_vendor = [](void*) -> std::uint16_t { return s_mock.vid; };
+        mock_api.get_gamepad_product = [](void*) -> std::uint16_t { return s_mock.pid; };
+        mock_api.get_gamepad_button = [](void*, int btn) -> bool {
+            return btn >= 0 && btn < 32 && ((s_mock.btn_bits & (1u << btn)) != 0u);
+        };
+        mock_api.get_gamepad_axis = [](void*, int axis) -> std::int16_t {
+            return (axis >= 0 && axis < 6) ? s_mock.axes[static_cast<std::size_t>(axis)] : 0;
+        };
+        mock_api.sdl_free = [](void* mem) { delete[] static_cast<std::uint32_t*>(mem); };
+        mock_api.gamepad_connected = [](void* gp) -> bool {
+            return gp == &s_mock && s_mock.connected;
+        };
+
+        // Host-initialized SDL3 (LarpCity / Vodka pattern): never calls Init/Quit/Update.
+        set_sdl3_test_api(&mock_api);
+        request_pad_polling();
+        CHECK(current_pad_state().connected);
+        CHECK(current_pad_type() == "dualsense");
+        CHECK(current_pad_backend() == "sdl3");
+        CHECK(current_pad_name() == "DualSense Wireless Controller");
+        CHECK((current_pad_state().buttons & resolve_pad_button("A")) != 0u);
+        CHECK((current_pad_state().buttons & resolve_pad_button("CROSS")) != 0u);
+        CHECK((current_pad_state().buttons & resolve_pad_button("LB")) != 0u);
+        CHECK((current_pad_state().buttons & resolve_pad_button("L1")) != 0u);
+        CHECK((current_pad_state().buttons & resolve_pad_button("TOUCHPAD")) != 0u);
+        CHECK((current_pad_state().buttons & resolve_pad_button("L2")) != 0u);
+        CHECK(current_pad_state().axes[pad_axis_ly] == 1.0f);
+        CHECK(current_pad_state().axes[pad_axis_ry] == -1.0f);
+        CHECK(s_mock.init_calls == 0);
+        CHECK(s_mock.update_calls == 0);
+
+        shutdown_pad_backend();
+        CHECK(s_mock.quit_calls == 0);
+        CHECK(s_mock.open_handles == 0);
+
+        // Self-initialized SDL3 (standalone): calls InitSubSystem, UpdateGamepads, QuitSubSystem.
+        s_mock = MockSdl3{};
+        s_mock.host_init = false;
+        s_mock.init_flags = 0u;
+        set_sdl3_test_api(&mock_api);
+        request_pad_polling();
+        CHECK(current_pad_state().connected);
+        CHECK(s_mock.init_calls == 1);
+        CHECK(s_mock.update_calls >= 1);
+        shutdown_pad_backend();
+        CHECK(s_mock.quit_calls == 1);
+        CHECK(s_mock.open_handles == 0);
+
+        // Restore real dynamic probing.
+        set_sdl3_test_api(nullptr);
     }
 
     // 2. Path traversal & reserved device name protection.
@@ -1063,7 +1219,10 @@ bool input_offline_and_invalid_keys()
         CHECK(pad_host.queue(R"(
             assert(not pcall(function() vise.input.pad_is_down = nil end))
             assert(vise.input.pad_connected() == false)
-            for _, button in ipairs({ "A", "a", "CROSS", "LB", "RT", "DPAD_UP", "START", "LS" }) do
+            assert(vise.input.pad_type() == "none")
+            assert(vise.input.pad_name() == nil)
+            assert(vise.input.pad_backend() == "none")
+            for _, button in ipairs({ "A", "a", "CROSS", "LB", "L1", "RT", "DPAD_UP", "START", "OPTIONS", "CREATE", "TOUCHPAD", "GUIDE", "LS" }) do
                 assert(vise.input.pad_is_down(button) == false)
                 assert(vise.input.pad_just_pressed(button) == false)
             end
@@ -1084,6 +1243,9 @@ bool input_offline_and_invalid_keys()
 
             vise.on_tick(function()
                 assert(vise.input.pad_connected() == false)
+                assert(vise.input.pad_type() == "none")
+                assert(vise.input.pad_name() == nil)
+                assert(vise.input.pad_backend() == "none")
                 assert(vise.input.pad_is_down("A") == false)
                 assert(vise.input.pad_just_pressed("A") == false)
                 assert(vise.input.pad_axis("LX") == 0)
@@ -1189,6 +1351,95 @@ bool input_offline_and_invalid_keys()
                        "p2 false false false false false 0.00 0.00 0.00"));
         CHECK(pad_host.logs.reload_failures == 0 && pad_host.logs.tick_failures == 0);
         pad_host.plugin.stop();
+
+        // Native PlayStation DualSense via stand-in SDL3.dll (both fake_xinput and fake_sdl3
+        // loaded in process: verifies DualSense priority, PlayStation + Xbox aliases, pad_type /
+        // pad_name / pad_backend, runner safety, and clean fallback to XInput on disconnect).
+        using FakeSdlResetFn = void(__cdecl*)(int);
+        using FakeSdlSetPadFn = void(__cdecl*)(std::uint32_t, int, int, std::uint16_t,
+                                               std::uint16_t, const char*, std::uint32_t,
+                                               std::int16_t, std::int16_t, std::int16_t,
+                                               std::int16_t, std::int16_t, std::int16_t);
+        using FakeSdlCountFn = std::uint32_t(__cdecl*)(void);
+        using FakeSdlOpenFn = int(__cdecl*)(void);
+
+        OfflineModule fake_sdl{luau_fake_sdl3_path};
+        CHECK(fake_sdl.loaded());
+        const auto sdl_reset = fake_sdl.symbol<FakeSdlResetFn>("fake_sdl3_reset");
+        const auto sdl_set = fake_sdl.symbol<FakeSdlSetPadFn>("fake_sdl3_set_pad");
+        const auto sdl_inits = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_init_calls");
+        const auto sdl_quits = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_quit_calls");
+        const auto sdl_updates = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_update_calls");
+        const auto sdl_opens = fake_sdl.symbol<FakeSdlOpenFn>("fake_sdl3_open_handles");
+        CHECK(sdl_reset && sdl_set && sdl_inits && sdl_quits && sdl_updates && sdl_opens);
+
+        // Simulate host runner (LarpCity / Vodka) already owning SDL_INIT_GAMEPAD.
+        sdl_reset(1);
+        const std::uint32_t ds_buttons =
+            (1u << vise::luau::sdl3::kButtonSouth) |
+            (1u << vise::luau::sdl3::kButtonLeftShoulder) |
+            (1u << vise::luau::sdl3::kButtonTouchpad);
+        sdl_set(7u, 1, vise::luau::sdl3::kTypePs5, vise::luau::sdl3::kVendorSony,
+                vise::luau::sdl3::kProductDualSense, "DualSense Wireless Controller",
+                ds_buttons, 0, -32768, 0, 32767, 32767, 0);
+        // Also connect XInput slot 0 to verify DualSense SDL3 takes priority over XInput.
+        fake_set(0u, 1, 0x2000u, 0u, 0u, 0, 0, 0, 0);
+
+        Host ds_host;
+        CHECK(ds_host.start());
+        CHECK(ds_host.queue(R"(
+            vise.on_tick(function()
+                local parts = {
+                    tostring(vise.input.pad_connected()),
+                    tostring(vise.input.pad_type()),
+                    tostring(vise.input.pad_backend()),
+                    tostring(vise.input.pad_name()),
+                    tostring(vise.input.pad_is_down("A")),
+                    tostring(vise.input.pad_is_down("CROSS")),
+                    tostring(vise.input.pad_is_down("LB")),
+                    tostring(vise.input.pad_is_down("L1")),
+                    tostring(vise.input.pad_just_pressed("TOUCHPAD")),
+                    tostring(vise.input.pad_is_down("L2")),
+                    string.format("%.2f", vise.input.pad_axis("LY")),
+                    string.format("%.2f", vise.input.pad_axis("RY")),
+                    tostring(vise.input.pad_is_down("B")),
+                }
+                vise.log(table.concat(parts, "|"))
+            end)
+        )") == VISE_OK);
+
+        // Tick 1: DualSense active with Cross/A, L1/LB, Touchpad (just pressed), L2, LY=+1, RY=-1.
+        CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(ds_host.logs.reload_failures == 0 && ds_host.logs.tick_failures == 0);
+        CHECK(ds_host.logs.last_info() ==
+              "true|dualsense|sdl3|DualSense Wireless Controller|true|true|true|true|true|true|1.00|-1.00|false");
+
+        // Tick 2: Touchpad held, so just_pressed becomes false.
+        CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(ds_host.logs.last_info() ==
+              "true|dualsense|sdl3|DualSense Wireless Controller|true|true|true|true|false|true|1.00|-1.00|false");
+
+        // Disconnect DualSense: clean immediate fallback to XInput slot 0 (which has B=0x2000 held).
+        sdl_set(7u, 0, vise::luau::sdl3::kTypePs5, vise::luau::sdl3::kVendorSony,
+                vise::luau::sdl3::kProductDualSense, "DualSense Wireless Controller",
+                0u, 0, 0, 0, 0, 0, 0);
+        CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(ds_host.logs.last_info() ==
+              "true|xbox|xinput|XInput Controller|false|false|false|false|false|false|0.00|0.00|true");
+
+        // Disconnect XInput too: cleanly reports disconnected / none / nil.
+        fake_set(0u, 0, 0u, 0u, 0u, 0, 0, 0, 0);
+        CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(ds_host.logs.last_info() ==
+              "false|none|none|nil|false|false|false|false|false|false|0.00|0.00|false");
+
+        ds_host.plugin.stop();
+        // Runner safety: never called InitSubSystem, QuitSubSystem, or UpdateGamepads on a
+        // host-initialized SDL3.dll, and closed our own SDL_Gamepad handle cleanly.
+        CHECK(sdl_inits() == 0u);
+        CHECK(sdl_quits() == 0u);
+        CHECK(sdl_updates() == 0u);
+        CHECK(sdl_opens() == 0);
     }
 #endif
     return true;

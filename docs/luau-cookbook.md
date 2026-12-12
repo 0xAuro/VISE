@@ -441,13 +441,21 @@ vise.on_tick(function(_dt: number)
     if turn ~= 0 or throttle > 0.5 then
         -- steer something
     end
+
+    -- Show PlayStation or Xbox button prompts automatically (DualSense / DualShock / Xbox / Switch).
+    local kind = vise.input.pad_type() -- "dualsense" | "dualshock" | "xbox" | "nintendo" | "generic" | "none"
+    local accept_prompt = if kind == "dualsense" or kind == "dualshock" then "Cross" else "A"
+    if vise.input.pad_just_pressed("TOUCHPAD") then
+        vise.log("DualSense touchpad pressed on " .. (vise.input.pad_name() or "controller"))
+    end
 end)
 ```
 
-- **Buttons:** `"A"`, `"B"`, `"X"`, `"Y"`, `"LB"`, `"RB"`, `"LT"`, `"RT"`, `"LS"`, `"RS"`, `"START"`, `"BACK"`, `"DPAD_UP"`, `"DPAD_DOWN"`, `"DPAD_LEFT"`, `"DPAD_RIGHT"`. The PlayStation names for the same positions work too (`"CROSS"`, `"CIRCLE"`, `"SQUARE"`, `"TRIANGLE"`, `"L1"`, `"R1"`, `"L2"`, `"R2"`, `"L3"`, `"R3"`, `"OPTIONS"`, `"SHARE"`). Names are case-insensitive and typed as `VisePadButton`.
+- **Buttons:** `"A"`, `"B"`, `"X"`, `"Y"`, `"LB"`, `"RB"`, `"LT"`, `"RT"`, `"LS"`, `"RS"`, `"START"`, `"BACK"`, `"GUIDE"`, `"TOUCHPAD"`, `"DPAD_UP"`, `"DPAD_DOWN"`, `"DPAD_LEFT"`, `"DPAD_RIGHT"`. The PlayStation names for the same positions work interchangeably (`"CROSS"`, `"CIRCLE"`, `"SQUARE"`, `"TRIANGLE"`, `"L1"`, `"R1"`, `"L2"`, `"R2"`, `"L3"`, `"R3"`, `"OPTIONS"`, `"SHARE"`, `"CREATE"`, `"PS"`, `"TOUCHPAD"`). Names are case-insensitive and typed as `VisePadButton`.
 - **Axes:** `"LX"`, `"LY"`, `"RX"`, `"RY"`, `"LT"`, `"RT"` (`VisePadAxis`).
-- **What it reads:** the pad state the game itself reads through VISE's `xinput1_4.dll`. That is the physical controller, or the `vise-mnk` virtual pad when you play on mouse and keyboard, and it leaves out the buttons `vise-menu` masks while its menu is open, so navigating the menu does not trigger your script.
-- **When there is nothing to read** (Linux, offline hosts, no controller, a controller the runner does not expose through XInput, an unknown name) the answers are `false` and `0`, never an error.
+- **Controller metadata:** `vise.input.pad_type()` returns `"dualsense"`, `"dualshock"`, `"xbox"`, `"nintendo"`, `"generic"`, or `"none"`; `vise.input.pad_name()` returns the controller display name (e.g. `"DualSense Wireless Controller"`) or `nil` when disconnected; `vise.input.pad_backend()` returns `"sdl3"`, `"xinput"`, `"evdev"`, or `"none"`.
+- **Native PlayStation / SDL3 & XInput support:** VISE dynamically attaches to the runner's in-process SDL3 runtime (LarpCity, Vodka, MiniXs, Jaxe, Dilih, and Linux) with zero static SDL3 dependency, reading DualSense, DualShock, and Nintendo Switch controllers directly without falling back to keyboard prompts. When no SDL3 PlayStation/Switch pad is active and XInput is loaded on Windows, VISE reads through `xinput1_4.dll` (including `vise-mnk` virtual pads and `vise-menu` button masking).
+- **When there is nothing to read** (offline hosts, no controller connected, or an unknown name) `pad_connected` / `pad_is_down` / `pad_just_pressed` answer `false`, `pad_axis` answers `0`, `pad_type` / `pad_backend` answer `"none"`, and `pad_name` answers `nil` — never an error.
 
 ### Clean Cleanup & World Restoration
 

@@ -1220,6 +1220,9 @@ private:
     static int input_pad_is_down(lua_State*);
     static int input_pad_just_pressed(lua_State*);
     static int input_pad_axis(lua_State*);
+    static int input_pad_type(lua_State*);
+    static int input_pad_name(lua_State*);
+    static int input_pad_backend(lua_State*);
     static int events_on(lua_State*);
     static int events_off(lua_State*);
     static int events_emit(lua_State*);
@@ -1715,7 +1718,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "memory");
 
-    lua_createtable(vm, 0, 3);
+    lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, input_is_key_down, "vise.input.is_key_down");
     lua_setfield(vm, -2, "is_key_down");
     lua_pushcfunction(vm, input_is_down, "vise.input.is_down");
@@ -1730,6 +1733,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "pad_just_pressed");
     lua_pushcfunction(vm, input_pad_axis, "vise.input.pad_axis");
     lua_setfield(vm, -2, "pad_axis");
+    lua_pushcfunction(vm, input_pad_type, "vise.input.pad_type");
+    lua_setfield(vm, -2, "pad_type");
+    lua_pushcfunction(vm, input_pad_name, "vise.input.pad_name");
+    lua_setfield(vm, -2, "pad_name");
+    lua_pushcfunction(vm, input_pad_backend, "vise.input.pad_backend");
+    lua_setfield(vm, -2, "pad_backend");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "input");
 
@@ -2726,6 +2735,34 @@ int Script::input_pad_axis(lua_State* vm)
                  : static_cast<double>(
                        vise::luau::current_pad_state().axes[static_cast<std::size_t>(axis)]);
     lua_pushnumber(vm, value);
+    return 1;
+}
+
+int Script::input_pad_type(lua_State* vm)
+{
+    vise::luau::request_pad_polling();
+    const std::string_view kind = vise::luau::current_pad_type();
+    lua_pushlstring(vm, kind.data(), kind.size());
+    return 1;
+}
+
+int Script::input_pad_name(lua_State* vm)
+{
+    vise::luau::request_pad_polling();
+    const std::string_view name = vise::luau::current_pad_name();
+    if (name.empty()) {
+        lua_pushnil(vm);
+    } else {
+        lua_pushlstring(vm, name.data(), name.size());
+    }
+    return 1;
+}
+
+int Script::input_pad_backend(lua_State* vm)
+{
+    vise::luau::request_pad_polling();
+    const std::string_view backend = vise::luau::current_pad_backend();
+    lua_pushlstring(vm, backend.data(), backend.size());
     return 1;
 }
 
