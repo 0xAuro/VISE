@@ -1,0 +1,338 @@
+#include "console_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace {
+namespace fs = std::filesystem;
+using vise::console::Engine;
+
+struct Settings {
+    uint32_t toggle = 0xC0;
+    bool log = true;
+    size_t lines = 256;
+};
+
+fs::path pluginDirectory()
+{
+#ifdef _WIN32
+    HMODULE self{};
+    static const char marker = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, &marker, &self)) {
+        wchar_t path[32768]{};
+        const auto n = GetModuleFileNameW(self, path, static_cast<DWORD>(std::size(path)));
+        if (n && n < std::size(path))
+            return fs::path(path).parent_path();
+    }
+#endif
+    return fs::current_path() / "plugins";
+}
+
+Settings settings(const fs::path& file)
+{
+    Settings config;
+    std::ifstream input(file);
+    for (std::string line; std::getline(input, line);) {
+        line = line.substr(0, line.find_first_of(";#"));
+        std::erase_if(line, [](char c) { return c == ' ' || c == '\t' || c == '\r'; });
+        const auto pos = line.find('=');
+        if (pos == line.npos)
+            continue;
+        const auto key = line.substr(0, pos), value = line.substr(pos + 1);
+        if (key == "log_calls") {
+            config.log = value != "0" && value != "false" && value != "off";
+            continue;
+        }
+        try {
+            size_t end = 0;
+            const auto n = std::stoul(value, &end, 0);
+            if (!n || end != value.size())
+                continue;
+            if (key == "toggle_vk" && n <= 255)
+                config.toggle = static_cast<uint32_t>(n);
+            if (key == "max_output_lines")
+                config.lines = n;
+        } catch (const std::exception&) {
+            // Ignore malformed settings independently.
+        }
+    }
+    return config;
+}
+
+#ifdef _WIN32
+bool guardedCopy(void* dest, const void* src, size_t count)
+{
+#ifdef _MSC_VER
+    __try {
+        std::memcpy(dest, src, count);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), src, dest, count, &copied) && copied == count;
+#endif
+}
+
+bool readMemory(uint64_t address, std::span<uint8_t> bytes)
+{
+    while (!bytes.empty()) {
+        MEMORY_BASIC_INFORMATION region{};
+        auto src = reinterpret_cast<const void*>(address);
+        if (!VirtualQuery(src, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+            (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0)
+            return false;
+        constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!(region.Protect & readable))
+            return false;
+        const size_t offset = static_cast<size_t>(address - reinterpret_cast<uintptr_t>(region.BaseAddress));
+        if (offset >= region.RegionSize)
+            return false;
+        const size_t n = std::min(bytes.size(), region.RegionSize - offset);
+        if (!guardedCopy(bytes.data(), src, n))
+            return false;
+        bytes = bytes.subspan(n);
+        address += n;
+    }
+    return true;
+}
+
+uint64_t moduleBase(const std::string& name)
+{
+    return reinterpret_cast<uintptr_t>(GetModuleHandleA(name == "module" ? nullptr : name.c_str()));
+}
+
+char translate(uint32_t vk, bool shift)
+{
+    if (vk >= 'A' && vk <= 'Z')
+        return static_cast<char>(vk + (shift ? 0 : 32));
+    if (vk >= '0' && vk <= '9')
+        return shift ? ")!@#$%^&*("[vk - '0'] : static_cast<char>(vk);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        return static_cast<char>('0' + vk - VK_NUMPAD0);
+    if (vk == VK_SPACE)
+        return ' ';
+    if (vk >= VK_OEM_1 && vk <= VK_OEM_3)
+        return (shift ? ":+<_>?~" : ";=,-./`")[vk - VK_OEM_1];
+    if (vk >= VK_OEM_4 && vk <= VK_OEM_7)
+        return (shift ? "{|}\"" : "[\\]'")[vk - VK_OEM_4];
+    return 0;
+}
+#else
+constexpr std::nullptr_t readMemory = nullptr;
+constexpr std::nullptr_t moduleBase = nullptr;
+#endif
+
+struct State {
+    vise::Host host;
+    vise_handle_t tick{}, hud{}, key{};
+    Settings config;
+    Engine engine;
+    std::mutex editor;
+    bool open = false;
+    std::string input;
+    vise::console::Completion completion;
+
+    State(vise::Host api, Settings prefs)
+        : host(api), config(prefs), engine([api](uint64_t hash, vise::NativeCall& args) {
+              return api.invoke_native(hash, args);
+          }, readMemory, moduleBase, prefs.lines)
+    {
+    }
+
+    void edit(std::string text)
+    {
+        input = std::move(text);
+        completion.update(engine.catalog, input);
+    }
+
+    void unregister()
+    {
+        if (key.id)
+            host.unregister_key(key);
+        if (hud.id)
+            host.unregister_hud(hud);
+        if (tick.id)
+            host.unregister_tick(tick);
+    }
+};
+
+std::mutex lifecycle;
+std::shared_ptr<State> active;
+
+std::shared_ptr<State> current()
+{
+    std::lock_guard lock(lifecycle);
+    return active;
+}
+
+void VISE_CALL onTick(void*, double) try
+{
+    if (auto state = current())
+        state->engine.drain();
+} catch (...) {}
+
+void VISE_CALL onKey(void*, uint32_t vk, int32_t down, uint32_t mods) try
+{
+    auto s = current();
+    if (!down || !s)
+        return;
+    std::lock_guard lock(s->editor);
+    if (vk == s->config.toggle) {
+        if (!(mods & VISE_KEY_MOD_REPEAT))
+            s->open = !s->open;
+        return;
+    }
+#ifdef _WIN32
+    if (!s->open || (mods & (VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)))
+        return;
+    switch (vk) {
+    case VK_ESCAPE: s->open = false; break;
+    case VK_RETURN:
+        s->engine.submit(s->input);
+        s->edit({});
+        break;
+    case VK_BACK:
+        if (!s->input.empty())
+            s->edit(s->input.substr(0, s->input.size() - 1));
+        break;
+    case VK_UP:
+    case VK_DOWN: s->edit(s->engine.navigate(vk == VK_UP ? -1 : 1, s->input)); break;
+    case VK_PRIOR:
+    case VK_NEXT: s->engine.scroll(vk == VK_PRIOR ? 6 : -6); break;
+    case VK_TAB: s->completion.cycle(s->input); break;
+    default:
+        if (const char c = translate(vk, (mods & VISE_KEY_MOD_SHIFT) != 0); c && s->input.size() < 1024)
+            s->edit(s->input + c);
+    }
+#endif
+} catch (...) {}
+
+void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
+{
+    auto s = current();
+    if (!s || !d || d->size < sizeof(*d) || !d->draw_rect || !d->draw_text)
+        return;
+    std::string input;
+    std::vector<std::string> suggestions;
+    {
+        std::lock_guard lock(s->editor);
+        if (!s->open)
+            return;
+        input = s->input;
+        const auto& matches = s->completion.matches;
+        for (size_t i = 0; i < std::min<size_t>(4, matches.size()); ++i)
+            suggestions.push_back(matches[(s->completion.next + i) % matches.size()]);
+    }
+    const float w = d->viewport_width, h = d->viewport_height * 0.42f;
+    if (w < 180 || h < 90)
+        return;
+    struct Color { float r, g, b; };
+    constexpr Color mint{0.29f, 0.93f, 0.8f}, white{0.91f, 0.94f, 1.0f};
+    constexpr Color gray{0.63f, 0.71f, 0.84f}, red{1, 0.44f, 0.53f};
+    auto text = [d](float x, float y, std::string_view str, Color c, int align = VISE_TEXT_ALIGN_LEFT) {
+        d->draw_text(d->ctx, x, y, vise::view(str), 1.0f, c.r, c.g, c.b, 1, align);
+    };
+    auto width = [d](std::string_view str) {
+        float x = static_cast<float>(str.size()) * 8, y = 0;
+        if (d->measure_text)
+            d->measure_text(d->ctx, vise::view(str), 1, &x, &y);
+        return x;
+    };
+    d->draw_rect(d->ctx, 0, 0, w, h, .035f, .046f, .08f, .92f, 0);
+    d->draw_rect(d->ctx, 0, 0, w, 32, .09f, .12f, .18f, .98f, 0);
+    text(16, 8, "VISE  /  NATIVE CONSOLE", mint);
+    text(w - 16, 8, std::to_string(s->engine.catalog.size()) + " natives", gray, VISE_TEXT_ALIGN_RIGHT);
+    float y = h - 56;
+    auto lines = s->engine.visible(static_cast<size_t>((h - 70) / 19));
+    if (lines.empty())
+        text(16, y, "Type help for commands    /    Tab completes names    /    Esc closes", gray);
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it, y -= 19)
+        text(16, y, *it, it->starts_with('!') ? red : it->starts_with('>') ? gray :
+                         it->starts_with('=') ? mint : white);
+    d->draw_rect(d->ctx, 0, h - 32, w, 32, .07f, .09f, .14f, 1, 0);
+    d->draw_rect(d->ctx, 0, h - 2, w, 2, mint.r, mint.g, mint.b, 1, 0);
+    text(16, h - 25, ">", mint);
+    std::string_view tail(input);
+    while (!tail.empty() && width(tail) > w - 52)
+        tail.remove_prefix(std::min<size_t>(8, tail.size()));
+    text(34, h - 25, tail, white);
+    using namespace std::chrono;
+    if (duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() % 1000 < 550)
+        d->draw_rect(d->ctx, 36 + width(tail), h - 24, 2, 15, mint.r, mint.g, mint.b, 1, 0);
+    if (!suggestions.empty()) {
+        const float left = std::max(8.f, w - 480);
+        y = h - 40 - 20 * static_cast<float>(suggestions.size());
+        d->draw_rect(d->ctx, left, y - 5, w - left - 8, h - 32 - y, .10f, .14f, .21f, 1, 5);
+        for (const auto& match : suggestions) {
+            text(left + 10, y, match, &match == &suggestions.front() ? mint : white);
+            y += 20;
+        }
+    }
+} catch (...) {}
+} // namespace
+
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) try
+{
+    if (!host || host->size < offsetof(vise_host_api_v1, register_pause_entry) ||
+        host->abi_major != 1 || host->abi_minor < 4)
+        return VISE_ERR_ABI_MISMATCH;
+    if (!host->unregister_tick || !host->unregister_key || !host->unregister_hud)
+        return VISE_ERR_NOT_SUPPORTED;
+    if (auto status = vise::fill_info(info, "vise-console", "1.0.0", "VISE"); status != VISE_OK)
+        return status;
+    info->abi_minor = 4;
+    const auto dir = pluginDirectory();
+    const vise::Host api(host);
+    auto s = std::make_shared<State>(api, settings(dir / "vise-console.ini"));
+    const auto root = dir.parent_path();
+    if (!s->engine.catalog.load(root / "profiles" / "1.0.2.1.json"))
+        api.log(VISE_LOG_WARN, "vise-console: missing native map, raw hashes available");
+    if (s->config.log && !s->engine.open_log(root / "vise_console.log"))
+        api.log(VISE_LOG_WARN, "vise-console: cannot open vise_console.log");
+    {
+        std::lock_guard lock(lifecycle);
+        if (active)
+            return VISE_ERR_ALREADY_REGISTERED;
+        active = s;
+    }
+    auto status = api.register_tick(onTick, nullptr, &s->tick);
+    if (status == VISE_OK)
+        status = api.register_hud(onHud, nullptr, &s->hud);
+    if (status == VISE_OK)
+        status = api.register_key(onKey, nullptr, &s->key);
+    if (status != VISE_OK) {
+        {
+            std::lock_guard lock(lifecycle);
+            active.reset();
+        }
+        s->unregister();
+        return status;
+    }
+    api.log(VISE_LOG_INFO, "vise-console ready");
+    return VISE_OK;
+} catch (...) {
+    return VISE_ERR_INTERNAL;
+}
+
+VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
+{
+    std::shared_ptr<State> s;
+    {
+        std::lock_guard lock(lifecycle);
+        if (!active || active->host.get() != host)
+            return;
+        s = std::move(active);
+    }
+    s->unregister();
+}
