@@ -1421,6 +1421,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     apply_world_tick(dt);
     apply_population_tick(dt);
     apply_wanted_tick(ped);
+    apply_criminal_profile_tick(ped, dt);
     apply_carry_tick(ped, dt);
     apply_bodyguards_tick(ped);
     apply_blips_tick();
@@ -8026,6 +8027,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "main")            return build_main_page();
     if (menu_id == "self")            return build_self_page();
     if (menu_id == "self_protagonist") return build_protagonist_page();
+    if (menu_id == "self_criminal_profile") return build_criminal_profile_page();
     if (menu_id == "self_bodyguards") return build_bodyguards_page();
     if (menu_id == "bg_spawn_hub")    return build_bodyguard_spawn_hub_page();
     if (menu_id == "bg_spawn_quick")  return build_bodyguard_spawn_quick_picks_page();
@@ -8244,6 +8246,23 @@ MenuPage Trainer::build_self_page() {
             protag_row.right_text = cur_name;
         }
         p.rows.push_back(std::move(protag_row));
+    }
+
+    {
+        CriminalProfileState crim{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            crim = criminal_;
+        }
+        MenuRow crim_row = make_submenu(
+            "Criminal Profile",
+            "Read and set Jason's or Lucia's story Criminal Profile (Professional .. Irredeemable), with an optional Lock.",
+            "self_criminal_profile");
+        if (crim.have_read) {
+            crim_row.right_text = criminal_profile::tier_name(
+                criminal_profile::tier_from_game(crim.level, crim.condition, crim.value));
+        }
+        p.rows.push_back(std::move(crim_row));
     }
 
     {
@@ -8839,6 +8858,282 @@ MenuPage Trainer::build_protagonist_page() {
         },
         active_label));
 
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Self > Criminal Profile (story temperament)
+// Research credit (MIT): ACDevkit/Kerosene research/temperament + src/criminal.cpp
+// (score keyed by joaat("jason") / joaat("lucia"), tier bands, Irredeemable condition 3).
+// ---------------------------------------------------------------------------
+
+uint32_t Trainer::resolve_criminal_profile_key(vise::NativeHandle ped, int character) const noexcept {
+    if (character == 1 || character == 2) {
+        return criminal_profile::key_for_choice(character, 0u);
+    }
+    if (!inv_.ready()) {
+        return 0u;
+    }
+    uint32_t perschar = ped.valid() ? scarlett::resolve_ped_perschar_hash(inv_, ped) : 0u;
+    if (perschar == 0u && ped.valid()) {
+        perschar = story_protagonist_perschar_for_model(inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped));
+    }
+    if (perschar == 0u) {
+        perschar = inv_.call<uint32_t>(natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0));
+    }
+    return criminal_profile::key_for_perschar(perschar);
+}
+
+bool Trainer::read_criminal_profile(uint32_t key, float& value, int32_t& level, int32_t& condition) const noexcept {
+    if (key == 0u || !inv_.ready()) {
+        return false;
+    }
+    vise::NativeCall vc{};
+    vc.push_i32(static_cast<int32_t>(key));
+    if (!inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_VALUE, vc) || vc.ctx.return_count < 1u) {
+        return false;
+    }
+    value = vc.return_f32();
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    vise::NativeCall lc{};
+    lc.push_u32(key);
+    level = (inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_LEVEL, lc) && lc.ctx.return_count >= 1u)
+                ? lc.return_i32() : 0;
+    vise::NativeCall cc{};
+    cc.push_u32(key);
+    condition = (inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_CONDITION, cc) && cc.ctx.return_count >= 1u)
+                    ? cc.return_i32() : criminal_profile::kConditionNone;
+    return true;
+}
+
+void Trainer::run_criminal_profile_plan(uint32_t key, float current_value, const criminal_profile::ApplyPlan& plan) {
+    if (key == 0u || !criminal_profile::plan_has_work(plan)) {
+        return;
+    }
+    if (plan.set_condition) {
+        inv_.call<void>(natives::hash::SET_STORY_CHAR_TEMPERAMENT_CONDITION, static_cast<int32_t>(key), plan.condition);
+    }
+    if (plan.delta != 0) {
+        // (i32 key, i32 amount, f32 extra): amount carries the whole-number delta, extra stays 0.
+        inv_.call<void>(natives::hash::ADD_STORY_CHAR_TEMPERAMENT_DELTA, static_cast<int32_t>(key), plan.delta, 0.0f);
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.verify_pending = true;
+        criminal_.verify_key = key;
+        criminal_.verify_before = current_value;
+        criminal_.verify_target = plan.target_value;
+        criminal_.refresh_timer = 0.0;
+    }
+}
+
+void Trainer::apply_criminal_profile_tick(vise::NativeHandle ped, double dt) {
+    CriminalProfileState st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.refresh_timer += dt;
+        criminal_.lock_timer += dt;
+        if (criminal_.refresh_timer < 1.0) {
+            return;
+        }
+        criminal_.refresh_timer = 0.0;
+        st = criminal_;
+    }
+    if (!menu_open_.load(std::memory_order_acquire) && !st.lock && !st.verify_pending) {
+        return;
+    }
+
+    // A delta that left the score where it was gets finished by the direct value setter.
+    if (st.verify_pending) {
+        float v = 0.0f;
+        int32_t l = 0;
+        int32_t c = 0;
+        if (read_criminal_profile(st.verify_key, v, l, c) &&
+            criminal_profile::delta_had_no_effect(st.verify_before, v, st.verify_target)) {
+            inv_.call<void>(natives::hash::SET_STORY_CHAR_TEMPERAMENT_VALUE, st.verify_key, st.verify_target);
+            char buf[128]{};
+            std::snprintf(buf, sizeof(buf), "criminal profile: delta did not move %s (%.1f), set %.1f directly",
+                          criminal_profile::name_for_key(st.verify_key), static_cast<double>(v),
+                          static_cast<double>(st.verify_target));
+            log(VISE_LOG_INFO, buf);
+        }
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.verify_pending = false;
+    } else if (st.lock && st.lock_key != 0u && st.lock_timer >= 3.0) {
+        float v = 0.0f;
+        int32_t l = 0;
+        int32_t c = 0;
+        if (read_criminal_profile(st.lock_key, v, l, c)) {
+            const auto plan = criminal_profile::plan_relock(v, c, st.lock_value, st.lock_condition);
+            run_criminal_profile_plan(st.lock_key, v, plan);
+        }
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.lock_timer = 0.0;
+    }
+
+    const uint32_t key = resolve_criminal_profile_key(ped, st.character);
+    float value = 0.0f;
+    int32_t level = 0;
+    int32_t condition = 0;
+    const bool ok = read_criminal_profile(key, value, level, condition);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    criminal_.have_read = ok;
+    criminal_.key = key;
+    criminal_.value = value;
+    criminal_.level = level;
+    criminal_.condition = condition;
+}
+
+MenuPage Trainer::build_criminal_profile_page() {
+    CriminalProfileState st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        st = criminal_;
+    }
+
+    const char* who = criminal_profile::name_for_key(st.key);
+    std::string status = "Reading...";
+    if (st.have_read) {
+        status = criminal_profile::status_text(
+            criminal_profile::tier_from_game(st.level, st.condition, st.value), st.value);
+    } else if (st.key == 0u && st.character == 0) {
+        status = "No story protagonist";
+    }
+
+    MenuPage p{};
+    p.id = "self_criminal_profile";
+    p.subtitle = "CRIMINAL PROFILE";
+
+    p.rows.push_back(make_section("CHARACTER"));
+    p.rows.push_back(make_choice(
+        "Character",
+        "Whose Criminal Profile to read and change: the protagonist you control now, Jason, or Lucia.",
+        std::vector<std::string>(criminal_profile::kCharacterChoices.begin(), criminal_profile::kCharacterChoices.end()),
+        std::clamp(st.character, 0, static_cast<int>(criminal_profile::kCharacterChoices.size()) - 1),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            criminal_.character = std::clamp(idx, 0, static_cast<int>(criminal_profile::kCharacterChoices.size()) - 1);
+            criminal_.have_read = false;
+            if (!criminal_.verify_pending) criminal_.refresh_timer = 1.0;
+        }));
+    p.rows.push_back(make_action(
+        who[0] != '\0' ? std::string("Current Profile (") + who + ")" : std::string("Current Profile"),
+        "The tier and score the game has now (score -100 Psycho .. +10 Professional; Irredeemable is a separate condition). Refreshes every second while the menu is open.",
+        [this]() {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (!criminal_.verify_pending) criminal_.refresh_timer = 1.0;
+        },
+        status));
+
+    p.rows.push_back(make_section("CHANGE PROFILE"));
+    p.rows.push_back(make_choice(
+        "Target Profile",
+        "Professional (score 0), Hardened (-26), Violent (-56), Psycho (-85), or Irredeemable (condition 3, score kept). Press Apply to set it.",
+        std::vector<std::string>(criminal_profile::kTierNames.begin(), criminal_profile::kTierNames.end()),
+        std::clamp(st.target_tier, 0, criminal_profile::kTierCount - 1),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            criminal_.target_tier = std::clamp(idx, 0, criminal_profile::kTierCount - 1);
+        }));
+    p.rows.push_back(make_action(
+        "Apply Target Profile",
+        "Moves the score to the target tier through PLAYER::_ADD_STORY_CHARACTER_TEMPERAMENT_DELTA (delta = target - current) and sets or clears the Irredeemable condition (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                CriminalProfileState cur{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    cur = criminal_;
+                }
+                const uint32_t key = resolve_criminal_profile_key(get_player_ped(), cur.character);
+                if (key == 0u) {
+                    notify("Criminal Profile: no story protagonist (Jason or Lucia) to change");
+                    return;
+                }
+                float value = 0.0f;
+                int32_t level = 0;
+                int32_t condition = 0;
+                if (!read_criminal_profile(key, value, level, condition)) {
+                    notify("Criminal Profile: the game did not answer (natives unavailable)");
+                    return;
+                }
+                const std::string name = criminal_profile::name_for_key(key);
+                const std::string tier = criminal_profile::tier_name(cur.target_tier);
+                const auto plan = criminal_profile::plan_apply(value, condition, cur.target_tier);
+                if (!criminal_profile::plan_has_work(plan)) {
+                    notify(name + " is already " + tier);
+                    return;
+                }
+                run_criminal_profile_plan(key, value, plan);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (criminal_.lock && criminal_.lock_key == key) {
+                        criminal_.lock_value = plan.target_value;
+                        criminal_.lock_condition = plan.condition;
+                    }
+                    // A pending delta check keeps the 1 s wait run_criminal_profile_plan set, so a delta
+                    // that lands late is not finished a second time by the value setter.
+                    if (!criminal_.verify_pending) {
+                        criminal_.refresh_timer = 1.0;
+                    }
+                }
+                char buf[160]{};
+                std::snprintf(buf, sizeof(buf), "criminal profile: %s %.1f (condition %d) -> %s, delta %d",
+                              name.c_str(), static_cast<double>(value), condition, tier.c_str(), plan.delta);
+                log(VISE_LOG_INFO, buf);
+                notify(name + "'s Criminal Profile set to " + tier + " (story save)");
+            });
+        },
+        "APPLY"));
+    p.rows.push_back(make_action(
+        "Warning: Changes Your Story Save",
+        "The Criminal Profile is story progress: the next save (or autosave) keeps what you apply here. The pause menu and the check-in screen follow it.",
+        []() {},
+        "!"));
+    p.rows.push_back(make_toggle(
+        "Lock Profile",
+        "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Not saved between sessions.",
+        st.lock,
+        [this](bool on) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                criminal_.lock = on;
+                if (!on) {
+                    criminal_.lock_key = 0u;
+                    return;
+                }
+            }
+            enqueue([this]() {
+                int character = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (!criminal_.lock) return;
+                    character = criminal_.character;
+                }
+                const uint32_t key = resolve_criminal_profile_key(get_player_ped(), character);
+                float value = 0.0f;
+                int32_t level = 0;
+                int32_t condition = 0;
+                const bool ok = read_criminal_profile(key, value, level, condition);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (!ok) {
+                        criminal_.lock = false;
+                    } else {
+                        criminal_.lock_key = key;
+                        criminal_.lock_value = value;
+                        criminal_.lock_condition = condition;
+                        criminal_.lock_timer = 0.0;
+                    }
+                }
+                if (!ok) {
+                    notify("Criminal Profile: nothing to lock (no story protagonist or natives unavailable)");
+                    return;
+                }
+                notify(std::string(criminal_profile::name_for_key(key)) + "'s Criminal Profile locked on " +
+                       criminal_profile::status_text(criminal_profile::tier_from_game(level, condition, value), value));
+            });
+        }));
     return p;
 }
 

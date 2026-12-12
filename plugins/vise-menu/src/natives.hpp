@@ -61,6 +61,13 @@ inline constexpr uint64_t PERSCHAR_FORCE_SPAWN                 = 0x88668B8DF3523
 inline constexpr uint64_t PERSCHAR_GET_OUTFIT                  = 0x8213FCAC2369AA2BULL; // (u32 charHash) -> u32 (1 -> 1)
 inline constexpr uint64_t PERSCHAR_SET_OUTFIT                  = 0x12E2F421D207632DULL; // (u32 charHash, u32 outfitHash) -> void (2 -> 0)
 inline constexpr uint64_t IS_PED_READY_TO_RENDER               = 0x273014C35F437051ULL; // (Ped) -> b (2 -> 1)
+// Story Criminal Profile (temperament), keyed by joaat("jason") / joaat("lucia") (docs/re-shards/sweep-ped-entity-player-1.0.2.1.md)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_VALUE     = 0xDBC5FD94E329B1B7ULL; // (i32 key) -> f32 (1 -> 1, -100..+10)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_LEVEL     = 0x6FD083FFCF8D1155ULL; // (u32 key) -> i32 (1 -> 1, 7/5/4/2 tier)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_CONDITION = 0x8E7E5529D775CC9FULL; // (u32 key) -> i32 (1 -> 1, 3 = Irredeemable)
+inline constexpr uint64_t SET_STORY_CHAR_TEMPERAMENT_CONDITION = 0xB99BA0E3611EFFBBULL; // (i32 key, i32 condition) -> void (2 -> 0)
+inline constexpr uint64_t SET_STORY_CHAR_TEMPERAMENT_VALUE     = 0x4FA3A918D3A62600ULL; // (u32 key, f32) -> void (2 -> 0)
+inline constexpr uint64_t ADD_STORY_CHAR_TEMPERAMENT_DELTA     = 0x4049F64BD9922282ULL; // (i32 key, i32 amount, f32 extra) -> void (3 -> 0, docs/ragetools-diff-report.md)
 
 // Entity
 inline constexpr uint64_t DOES_ENTITY_EXIST                  = 0xD1F0E9882BD42914ULL; // (Entity) -> b (2 -> 1)

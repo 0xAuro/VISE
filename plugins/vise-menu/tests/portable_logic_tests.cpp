@@ -1,5 +1,6 @@
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
+#include "criminal_profile.hpp"
 #include "criminal_record_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "first_person_controller.hpp"
@@ -3202,6 +3203,95 @@ void test_criminal_record_logic() {
     CHECK(law_pursuers_label(0xFFFFFFFFu) == "Law pursuers: 255");
 }
 
+void test_criminal_profile() {
+    namespace cp = vise_menu::criminal_profile;
+    static_assert(cp::kKeyJason == vise_menu::natives::joaat32("jason"));
+    static_assert(cp::kKeyLucia == vise_menu::natives::joaat32("lucia"));
+
+    // Character picker: current protagonist follows the PersChar hash, Jason / Lucia are fixed.
+    CHECK(cp::key_for_perschar(vise_menu::scarlett::kPersCharJason) == cp::kKeyJason);
+    CHECK(cp::key_for_perschar(vise_menu::scarlett::kPersCharLucia) == cp::kKeyLucia);
+    CHECK(cp::key_for_perschar(0x12345678u) == 0u);
+    CHECK(cp::key_for_choice(0, vise_menu::scarlett::kPersCharLucia) == cp::kKeyLucia);
+    CHECK(cp::key_for_choice(0, 0u) == 0u);
+    CHECK(cp::key_for_choice(1, vise_menu::scarlett::kPersCharLucia) == cp::kKeyJason);
+    CHECK(cp::key_for_choice(2, 0u) == cp::kKeyLucia);
+    CHECK(std::string_view(cp::name_for_key(cp::kKeyJason)) == "Jason");
+    CHECK(std::string_view(cp::name_for_key(0u)).empty());
+
+    // Tier names and score bands.
+    CHECK(std::string_view(cp::tier_name(0)) == "Professional");
+    CHECK(std::string_view(cp::tier_name(4)) == "Irredeemable");
+    CHECK(std::string_view(cp::tier_name(5)) == "Unknown");
+    CHECK(std::string_view(cp::tier_name(-1)) == "Unknown");
+    CHECK(cp::tier_from_value(10.0f) == 0);
+    CHECK(cp::tier_from_value(-10.9f) == 0);
+    CHECK(cp::tier_from_value(-11.0f) == 1);
+    CHECK(cp::tier_from_value(-25.0f) == 1);
+    CHECK(cp::tier_from_value(-41.0f) == 2);
+    CHECK(cp::tier_from_value(-70.9f) == 2);
+    CHECK(cp::tier_from_value(-71.0f) == 3);
+    CHECK(cp::tier_from_value(-100.0f) == 3);
+    CHECK(cp::tier_from_value(std::numeric_limits<float>::quiet_NaN()) == -1);
+    for (int t = 0; t < 4; ++t) {
+        CHECK(cp::tier_from_value(cp::tier_value(t)) == t);
+    }
+
+    // Game read: condition 3 wins, then the level, then the score band.
+    CHECK(cp::tier_from_game(7, 3, 0.0f) == 4);
+    CHECK(cp::tier_from_game(2, 0, -100.0f) == 3);
+    CHECK(cp::tier_from_game(5, 0, -25.0f) == 1);
+    CHECK(cp::tier_from_game(4, 0, 0.0f) == 2);
+    CHECK(cp::tier_from_game(0, 0, -60.0f) == 2);
+
+    // Delta planning: delta = target - current, whole numbers, bounded by the score range.
+    CHECK(cp::value_delta(-100.0f, 0.0f) == 100);
+    CHECK(cp::value_delta(-25.0f, -85.0f) == -60);
+    CHECK(cp::value_delta(-25.4f, -26.0f) == -1);
+    CHECK(cp::value_delta(500.0f, -100.0f) == -110);
+    CHECK(cp::value_delta(std::numeric_limits<float>::infinity(), 0.0f) == 0);
+
+    auto plan = cp::plan_apply(-100.0f, 0, 0);
+    CHECK(plan.valid && !plan.set_condition && plan.delta == 100 && plan.target_value == 0.0f);
+    CHECK(cp::plan_has_work(plan));
+    plan = cp::plan_apply(-25.0f, 0, 1);
+    CHECK(plan.valid && plan.delta == -1 && plan.target_value == -26.0f);
+    plan = cp::plan_apply(-26.0f, 0, 1);
+    CHECK(plan.valid && plan.delta == 0 && !cp::plan_has_work(plan));
+    // Leaving Irredeemable clears the condition first.
+    plan = cp::plan_apply(-56.0f, cp::kConditionIrredeemable, 2);
+    CHECK(plan.valid && plan.set_condition && plan.condition == cp::kConditionNone && plan.delta == 0);
+    CHECK(cp::plan_has_work(plan));
+    // Irredeemable sets the condition and keeps the score.
+    plan = cp::plan_apply(-40.0f, 0, 4);
+    CHECK(plan.valid && plan.set_condition && plan.condition == cp::kConditionIrredeemable && plan.delta == 0);
+    CHECK(plan.target_value == -40.0f);
+    plan = cp::plan_apply(-40.0f, cp::kConditionIrredeemable, 4);
+    CHECK(plan.valid && !cp::plan_has_work(plan));
+    CHECK(!cp::plan_apply(0.0f, 0, 5).valid);
+    CHECK(!cp::plan_apply(0.0f, 0, -1).valid);
+    CHECK(!cp::plan_apply(std::numeric_limits<float>::quiet_NaN(), 0, 0).valid);
+
+    // Lock: small drift is ignored, real drift and condition changes are put back.
+    plan = cp::plan_relock(-0.3f, 0, 0.0f, 0);
+    CHECK(plan.valid && !cp::plan_has_work(plan));
+    plan = cp::plan_relock(-30.0f, 0, 0.0f, 0);
+    CHECK(plan.valid && plan.delta == 30 && !plan.set_condition);
+    plan = cp::plan_relock(-30.0f, cp::kConditionIrredeemable, -30.0f, 0);
+    CHECK(plan.valid && plan.set_condition && plan.condition == 0 && plan.delta == 0);
+    CHECK(!cp::plan_relock(0.0f, 0, std::numeric_limits<float>::quiet_NaN(), 0).valid);
+
+    // Verification after a delta.
+    CHECK(cp::delta_had_no_effect(-100.0f, -100.0f, 0.0f));
+    CHECK(!cp::delta_had_no_effect(-100.0f, 0.0f, 0.0f));
+    CHECK(!cp::delta_had_no_effect(-100.0f, -50.0f, 0.0f));
+    CHECK(!cp::delta_had_no_effect(0.0f, 0.2f, 0.0f));
+
+    CHECK(cp::status_text(1, -25.0f) == "Hardened (-25)");
+    CHECK(cp::status_text(4, -100.0f) == "Irredeemable (-100)");
+    CHECK(cp::status_text(0, std::numeric_limits<float>::quiet_NaN()) == "?");
+}
+
 int main() {
     test_float_step_decimals();
     test_input_nav();
@@ -3239,11 +3329,12 @@ int main() {
     test_perf_profiler_rolling_stats();
     test_sdl3_gamepad_and_playstation_logic();
     test_criminal_record_logic();
+    test_criminal_profile();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (36/36 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (37/37 suites)\n");
     return EXIT_SUCCESS;
 }

@@ -1664,6 +1664,21 @@ void test_wave2_trainer_submenu_builders() {
     CHECK(find_row(protag_page, "Switch to Lucia") != nullptr);
     CHECK(find_row(protag_page, "Check Protagonist & Partner Status") != nullptr);
 
+    // 1b. Self -> Criminal Profile
+    const MenuRow* crim_sub = find_row(self_page, "Criminal Profile");
+    CHECK(crim_sub != nullptr && crim_sub->kind == RowKind::Submenu &&
+          crim_sub->target_menu == "self_criminal_profile");
+    const MenuPage crim_page = trainer.build_page("self_criminal_profile");
+    CHECK(crim_page.id == "self_criminal_profile");
+    const MenuRow* crim_target = find_row(crim_page, "Target Profile");
+    CHECK(crim_target != nullptr && crim_target->kind == RowKind::Choice && crim_target->choices.size() == 5u &&
+          crim_target->choices.front() == "Professional" && crim_target->choices.back() == "Irredeemable");
+    CHECK(find_row(crim_page, "Character") != nullptr);
+    CHECK(find_row(crim_page, "Apply Target Profile") != nullptr);
+    CHECK(find_row(crim_page, "Warning: Changes Your Story Save") != nullptr);
+    const MenuRow* crim_lock = find_row(crim_page, "Lock Profile");
+    CHECK(crim_lock != nullptr && crim_lock->kind == RowKind::Toggle && !crim_lock->bool_val);
+
     // 2. Vehicle -> Mod Parts (1.0.2.1)
     const MenuPage veh_page = trainer.build_page("vehicle");
     const MenuRow* mods_sub = find_row(veh_page, "Mod Parts (1.0.2.1)");
