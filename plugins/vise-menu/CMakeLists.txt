@@ -18,6 +18,26 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
         NAME vise.offline.menu_portable_unit
         COMMAND vise_menu_portable_tests
     )
+
+    add_executable(vise_menu_missions_anims_stats_tests
+        tests/missions_anims_stats_tests.cpp
+    )
+    target_include_directories(vise_menu_missions_anims_stats_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(vise_menu_missions_anims_stats_tests PRIVATE
+        vise::sdk
+    )
+    target_compile_features(vise_menu_missions_anims_stats_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_missions_anims_stats_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_missions_anims_stats_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.menu_missions_anims_stats
+        COMMAND vise_menu_missions_anims_stats_tests
+    )
 endif()
 
 if(NOT WIN32 OR NOT VISE_BUILD_MENU_PLUGIN)
@@ -66,6 +86,7 @@ add_library(vise_menu_asi SHARED
     src/plugin_entry.cpp
     src/menu_ui.cpp
     src/menu_overlay.cpp
+    src/mission_replay.cpp
     src/overlay_d3d11.cpp
     src/overlay_dx12.cpp
     src/scarlett_runtime.cpp
@@ -124,6 +145,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
     add_executable(vise_menu_ui_tests
         tests/menu_ui_tests.cpp
         src/menu_ui.cpp
+        src/mission_replay.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
     )

@@ -531,6 +531,62 @@ inline constexpr uint64_t PATH_IS_VEHICLE_NODE_ID_VALID      = 0x0B0F4C34A7D65FD
 inline constexpr uint64_t PATH_GET_ROAD_NODE_SPEED_LIMIT     = 0x59394921903842F9ULL; // (i32 nodeId, b inMph) -> f32 (2 -> 1; -1.0f invalid)
 inline constexpr uint64_t PATH_GET_APPROX_HEIGHT_FOR_POINT   = 0x12754704D63DB404ULL; // (f32 x, f32 y) -> f32 (2 -> 1, UNPACKED floats!)
 
+// Binary-verified 1.0.2.1 Animation Dicts & Scripted Anim Playback (all dict/clip args are JOAAT32 u32 hashes!)
+// NOTE: TASK::TASK_PLAY_ANIM & TASK_PLAY_ANIM_ADVANCED are REMOVED in 1.0.2.1; use PLAY_ENTITY_SCRIPTED_ANIM.
+// NOTE: TASK::STOP_ANIM_PLAYBACK skips cell +0x10 (pass 0); ENTITY::IS_ENTITY_PLAYING_ANIM requires taskFlag bit 0 set.
+inline constexpr uint64_t REQUEST_ANIM_DICT                  = 0xCDE06B4B579D5D52ULL; // (u32 dictHash) -> void (1 -> 0)
+inline constexpr uint64_t HAS_ANIM_DICT_LOADED               = 0xFF64BF35D8009017ULL; // (u32 dictHash) -> b (1 -> 1)
+inline constexpr uint64_t REMOVE_ANIM_DICT                   = 0xAC5CC2B9B89CEBAFULL; // (u32 dictHash) -> void (1 -> 0)
+inline constexpr uint64_t DOES_ANIM_DICT_EXIST               = 0xF280EAF2AC80BB34ULL; // (u32 dictHash) -> b (1 -> 1)
+inline constexpr uint64_t PLAY_ENTITY_SCRIPTED_ANIM          = 0xB818030E885E113AULL; // (Entity, const ScriptedAnimParams*) -> void (3 -> 0)
+inline constexpr uint64_t STOP_ANIM_TASK                     = 0x2BF15FF56800C95EULL; // (Ped, u32 dictHash, u32 clipHash, f32 blendOut) -> void (5 -> 0)
+inline constexpr uint64_t STOP_ANIM_PLAYBACK                 = 0x2DC73A2E11F7366DULL; // (Ped, u64 pad0_unused, b secondary) -> void (4 -> 0)
+inline constexpr uint64_t IS_ENTITY_PLAYING_ANIM             = 0x593B6EB7211B62A3ULL; // (Entity, u32 dictHash, u32 clipHash, i32 taskFlag) -> b (5 -> 1)
+inline constexpr uint64_t STOP_ENTITY_ANIM                   = 0x79216EA6879A6E26ULL; // (Entity, u32 dictHash, u32 clipHash, f32 blendOut) -> void (5 -> 0)
+inline constexpr uint64_t TASK_START_SCENARIO_AT_POSITION    = 0xCB50C32EB2E09E03ULL; // (Ped, u32 scenHash, Vec3, f32 hdgRad, i32 ms, b sit, b tp, u32 cond, f32 p7, b p8) -> void (12 -> 0)
+
+// Binary-verified 1.0.2.1 Protagonist Core Stats, Boosts & Attributes
+inline constexpr uint64_t SET_PED_MAX_HEALTH                      = 0xB0CBE62C0A09C873ULL; // (Ped, i32 maxHealth) -> void (3 -> 0)
+inline constexpr uint64_t GET_ENTITY_MAX_HEALTH                   = 0x92E8F3C3EA28A89FULL; // (Entity, b unused) -> i32 (3 -> 1)
+inline constexpr uint64_t SET_ENTITY_MAX_HEALTH                   = 0x7A68274AE9918309ULL; // (Entity, i32 maxHealth) -> void (3 -> 0)
+inline constexpr uint64_t GET_PED_STAMINA                         = 0x76C5574A88A5E358ULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t GET_PED_MAX_STAMINA                     = 0x49EC11AA34BD501DULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t CHANGE_PED_STAMINA                      = 0x3F1794613C2B48ABULL; // (Ped, f32 delta) -> b (3 -> 1)
+inline constexpr uint64_t RESET_PED_STAMINA                       = 0x38FC39F2C9AEC500ULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t SET_HEALTH_RECHARGE_MULTIPLIER          = 0x57C5EAAF21E4E6F8ULL; // (Ped, f32 mult) -> void (3 -> 0)
+inline constexpr uint64_t SET_MAX_HEALTH_RECHARGE_PERCENT         = 0xDAF07979EB8FCFB3ULL; // (Ped, f32 pct [0..1]) -> void (3 -> 0)
+inline constexpr uint64_t RESET_HEALTH_RECHARGE_FOR_PED           = 0x17E214FB5D7EA2ADULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t RESET_BODY_PART_ARMOUR_FOR_PED          = 0x45B71D2E50847A12ULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t GET_PED_UNDERWATER_BREATH_REMAINING     = 0x25E96F6F9C85BA19ULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t PLAYER_SET_INFINITE_BREATH              = 0xF646A4510EBC893FULL; // (i32 playerIdx, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_PLAYER_HEALTH_BOOST_ACTIVE          = 0xB47AFE1F79A7F3ABULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t SET_PLAYER_STAMINA_BOOST_ACTIVE         = 0x5C7300FDB87C96D6ULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE = 0x21568C7116B0B85BULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t IS_SPECIAL_ABILITY_ACTIVE               = 0x82569A0F4E9DDC34ULL; // (Ped, i32 slot) -> b (3 -> 1)
+inline constexpr uint64_t SET_PLAYER_SPECIAL_ABILITY_METER        = 0x74C5D2DAF356C98EULL; // (Ped, i32 slot, f32 val) -> void (4 -> 0)
+inline constexpr uint64_t SPECIAL_ABILITY_ACTIVATE                = 0xD4EA5753445EBFF9ULL; // (Ped, i32 slot) -> void (3 -> 0)
+inline constexpr uint64_t SPECIAL_ABILITY_DEACTIVATE              = 0x10FE878A519C8447ULL; // (Ped, i32 slot, b p2) -> void (4 -> 0)
+inline constexpr uint64_t GET_ATTRIBUTE_RANK                      = 0xD6FBF21F5B371DC1ULL; // (Ped, i32 attrIdx) -> i32 (3 -> 1)
+inline constexpr uint64_t SET_ATTRIBUTE_BASE_RANK                 = 0xA2B82B1AA25ED1FDULL; // (Ped, i32 attrIdx, i32 rank) -> void (4 -> 0)
+inline constexpr uint64_t SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT      = 0x89BDC75BE9528797ULL; // (Ped, i32 attrIdx) -> void (3 -> 0)
+
+// Binary-verified 1.0.2.1 Script Engine & Mission Launch / Thread Management
+inline constexpr uint64_t SET_MISSION_FLAG                                = 0x37A6A63FE57FA549ULL; // (b) -> void (1 -> 0, RVA 0x03E90DF0)
+inline constexpr uint64_t START_NEW_SCRIPT_WITH_NAME_HASH                 = 0x5ACCC56D14E3983CULL; // (u32 scriptHash, u64 managedArgsObj, u32 entryHash) -> u32 (3 -> 1)
+inline constexpr uint64_t SET_PROGRAM_GUID_FOR_THREAD                     = 0x2387008DF9672C78ULL; // (i32 tid, NativeHandle guidLoHi, u32 missionId) -> void (4 -> 0)
+inline constexpr uint64_t SETUP_SCRIPT_THREAD_PAUSED                      = 0x16D61BD21189FA24ULL; // (i32 tid, b paused) -> void (2 -> 0)
+inline constexpr uint64_t DOES_SCRIPT_EXIST                               = 0xA30F4C78C1697E9DULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t DOES_SCRIPT_WITH_NAME_HASH_EXIST                = 0x609D7D7B5CB1768BULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t HAS_SCRIPT_WITH_NAME_HASH_LOADED                = 0xBB37C9E0E033A2A5ULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC             = 0xC1D326E309B1F532ULL; // (u32 scriptHash, u64 cb0, i32 resId0) -> u64 (3 -> 1)
+inline constexpr uint64_t SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED   = 0x9837C9E1AF8DC5EAULL; // (u32 scriptHash) -> void (1 -> 0)
+inline constexpr uint64_t IS_THREAD_ACTIVE                                = 0x27059BE8B91651C9ULL; // (i32 tid, b includeExiting) -> b (2 -> 1)
+inline constexpr uint64_t REQUEST_THREAD_EXIT                             = 0xA8529B93821B9BCEULL; // (i32 tid) -> void (1 -> 0)
+inline constexpr uint64_t TERMINATE_THREAD                                = 0xBF15E5AD7812AD51ULL; // (i32 tid) -> void (1 -> 0)
+inline constexpr uint64_t GET_NAME_OF_SCRIPT_WITH_THIS_ID                 = 0xCA4D7C2F8DB34762ULL; // (i32 tid) -> u32 scriptHash (1 -> 1)
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_RESET                    = 0x232797B2C6C7D147ULL; // () -> void (0 -> 0)
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID       = 0x817C8283C31C04E9ULL; // () -> i32 (0 -> 1)
+
 } // namespace hash
 
 // Binary-verified GTA VI Xbox Series 1.0.2.1 ePedScriptConfigFlags (0..1115, .data:0x06DD5BB0).
