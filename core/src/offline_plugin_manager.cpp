@@ -292,25 +292,35 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
                 discard_copy();
                 return error(source, source_busy, VISE_ERR_UNAVAILABLE, "file changed during copy");
             }
-            if (detail::inspect_plugin_binary(target) != PluginBinary::sdk) {
+            if (detail::inspect_plugin_binary(target) != PluginBinary::sdk &&
+                detail::inspect_plugin_binary(target) != PluginBinary::shvi) {
                 discard_copy();
                 return error(source, module_load_failed, VISE_ERR_UNAVAILABLE,
-                             "shadow copy has an invalid header or lacks 'vise_plugin_init'");
+                             "shadow copy has an invalid header or lacks a supported plugin entry point");
             }
             shadow = true;
         }
     }
 
-    auto module = std::make_unique<OfflineModule>(target, shadow);
+    const auto parent_dir = source.parent_path().parent_path();
+    auto module = std::make_unique<OfflineModule>(target, shadow, parent_dir);
     if (!module->loaded())
         return make_load_error(*module, source);
     const auto entry = plain ? nullptr : module->own_symbol<vise_plugin_entry_fn>("vise_plugin_init");
-    if (!entry && (!allow_plain || shadow))
+    const auto shvi_entry =
+        (!entry && !plain) ? module->own_symbol<shvi_plugin_load_fn>("shvi_plugin_load") : nullptr;
+    if (!entry && !shvi_entry && (!allow_plain || shadow))
         return make_missing_export_error(*module, "vise_plugin_init", source);
 
     const auto shutdown = entry ? module->own_symbol<vise_plugin_shutdown_fn>("vise_plugin_shutdown")
                                 : nullptr;
+    const auto shvi_shutdown =
+        shvi_entry ? module->own_symbol<shvi_plugin_unload_fn>("shvi_plugin_unload") : nullptr;
     auto candidate = std::make_unique<Generation>(core_, std::move(module));
+    if (shvi_entry) {
+        candidate->shvi_bridge = std::make_unique<vise::compat::ShviPluginBridge>(
+            core_, plugin.display_name, source.parent_path(), shvi_entry, shvi_shutdown);
+    }
     if (plugin.generation)
         retired_modules_.reserve(retired_modules_.size() + 1);
 
@@ -322,13 +332,15 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
         retired_modules_.push_back(std::move(plugin.generation));
     }
     plugin.generation = std::move(candidate);
-    plugin.plain = !entry;
+    plugin.plain = !entry && !shvi_entry;
     auto& generation = *plugin.generation;
 
     PluginLoadDiagnostic result{};
     result.plugin_name = plugin.display_name;
     result.plain = plugin.plain;
     if (entry && generation.session.start(entry, shutdown) != VISE_OK)
+        return make_start_error(*generation.module, generation.session.start_diagnostic(), source);
+    if (shvi_entry && generation.shvi_bridge->start(generation.session) != VISE_OK)
         return make_start_error(*generation.module, generation.session.start_diagnostic(), source);
     result.start = generation.session.start_diagnostic();
     return result;

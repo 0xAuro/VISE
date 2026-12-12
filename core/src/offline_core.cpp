@@ -227,6 +227,11 @@ void Core::set_native_registry(const vise::core::NativeRegistry* registry) noexc
     native_registry_ = registry;
 }
 
+const vise::core::NativeRegistry* Core::native_registry() const noexcept
+{
+    return native_registry_;
+}
+
 bool Core::natives_enabled() const noexcept
 {
     return native_registry_ != nullptr;

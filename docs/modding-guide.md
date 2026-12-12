@@ -2,7 +2,7 @@
 
 This guide covers writing, validating, and testing both **Luau scripts** (`.luau`) with the VS Code Modder Kit (`sdk/vscode/` + `sdk/luau/vise.d.luau`) and **native plugins** (`.asi` on Windows x64 or `.so` on Linux x64 in C++20 or C11) against VISE's public `C ABI 1.1`, invoking any of the **6,829** binary-audited `1.0.2.1` natives via `<vise_game.hpp>`, `<vise_natives.hpp>`, or `vise.native.*`, avoiding critical **GTA VI `1.0.2.1` Modder Gotchas**, building HUD/menu overlays, configuring `vise.ini`, and diagnosing plugin load or runtime faults.
 
-For deeper specifications, see the [Getting Started Guide](getting-started.md), [C ABI Specification](abi.md), [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md), [GTA VI `1.0.2.1` ECS & Engine Reference](architecture/gta6-scarlett-ecs-reference.md), [Installer & Diagnostics CLI (`vise-manage`)](installer-cli.md), [Linux Compatibility Runner Guide (`LD_PRELOAD`)](linux-runner-guide.md), and [Luau Plugin Guide](../plugins/luau/README.md).
+For deeper specifications, see the [Getting Started Guide](getting-started.md), [C ABI Specification](abi.md), [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md), [ViceHook & ScriptHook-VI Compatibility Layer](compat-layer.md), [GTA VI `1.0.2.1` ECS & Engine Reference](architecture/gta6-scarlett-ecs-reference.md), [Installer & Diagnostics CLI (`vise-manage`)](installer-cli.md), [Linux Compatibility Runner Guide (`LD_PRELOAD`)](linux-runner-guide.md), and [Luau Plugin Guide](../plugins/luau/README.md).
 
 ---
 

@@ -1,4 +1,5 @@
 #include <vise/core_config.hpp>
+#include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
 #include <vise/fault_guard.hpp>
@@ -4364,14 +4365,24 @@ private:
                     "native registry attached to core (count=" +
                         std::to_string(native_registry.count()) + ")");
             }
+            const std::filesystem::path plugins_dir =
+                root_path / utf8_to_path(config.plugins_dir);
+            vise::compat::ViceHookHostAttachment vicehook_compat(core);
+            if (vicehook_compat.attach_from_search_dirs({
+                    root_path,
+                    root_path / "compat",
+                    plugins_dir,
+                })) {
+                log(VISE_LOG_INFO,
+                    "attached ViceHook compatibility bridge from '" +
+                        path_to_utf8(vicehook_compat.path()) + "'");
+            }
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
                 .dispatch_mutex = &g_core_dispatch_mutex,
             });
 
-            const std::filesystem::path plugins_dir =
-                root_path / utf8_to_path(config.plugins_dir);
             std::error_code plugins_ec;
             if (!std::filesystem::is_directory(plugins_dir, plugins_ec) || plugins_ec) {
                 log(VISE_LOG_WARN,
@@ -4779,6 +4790,7 @@ private:
             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
             log(VISE_LOG_INFO, "unloading plugins");
             manager.unload_all();
+            vicehook_compat.detach();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {

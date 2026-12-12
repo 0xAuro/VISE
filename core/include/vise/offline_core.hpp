@@ -93,6 +93,7 @@ public:
     // Optional native/interface registry exposed via ABI 1.1 ("natives" capability).
     // Caller must keep the registry alive until Core is destroyed or cleared with nullptr.
     void set_native_registry(const vise::core::NativeRegistry* registry) noexcept;
+    const vise::core::NativeRegistry* native_registry() const noexcept;
     bool natives_enabled() const noexcept;
 
     // Menu/UI input capture state exposed via ABI 1.2 (host->is_menu_open).

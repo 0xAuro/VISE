@@ -35,11 +35,12 @@ add_library(vise_offline_core STATIC
     src/text_labels.cpp
     src/text_messages.cpp
     src/thread_suspend.cpp
+    "${PROJECT_SOURCE_DIR}/compat/scripthookvi/src/shvi_bridge.cpp"
 )
 add_library(vise::offline_core ALIAS vise_offline_core)
 set_target_properties(vise_offline_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(vise_offline_core PUBLIC vise::sdk)
+target_link_libraries(vise_offline_core PUBLIC vise::sdk vise::compat_shvi_headers)
 if(WIN32)
     # WIC decodes picture_load's PNG/JPEG/BMP/GIF.
     target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32)
@@ -133,7 +134,11 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         SUFFIX ".dll"
     )
     target_compile_definitions(vise_core_dll PRIVATE VISE_BUILDING_CORE_DLL)
-    target_link_libraries(vise_core_dll PRIVATE vise::offline_core vise::luau_host_api)
+    target_link_libraries(vise_core_dll PRIVATE
+        vise::offline_core
+        vise::compat_vicehook_headers
+        vise::luau_host_api
+    )
     if(VISE_ENABLE_IMGUI_OVERLAY)
         target_link_libraries(vise_core_dll PRIVATE vise::dx12_overlay)
         target_compile_definitions(vise_core_dll PRIVATE VISE_CORE_HAS_DX12_OVERLAY=1)
