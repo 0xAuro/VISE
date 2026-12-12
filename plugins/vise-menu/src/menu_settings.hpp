@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -625,8 +626,11 @@ inline void module_anchor_symbol() noexcept {}
         }
     }
 
+    static std::atomic<std::uint64_t> s_tmp_counter{0u};
+    const std::uint64_t tmp_id = s_tmp_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::filesystem::path tmp = target;
-    tmp += L".tmp";
+    tmp += L".tmp.";
+    tmp += std::to_string(tmp_id);
 
     ec.clear();
     const auto tst = std::filesystem::symlink_status(tmp, ec);
@@ -651,8 +655,22 @@ inline void module_anchor_symbol() noexcept {}
     }
 
 #ifdef _WIN32
-    if (::MoveFileExW(tmp.c_str(), target.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    // Retry briefly if a concurrent reader momentarily holds the target open
+    // without FILE_SHARE_DELETE (e.g. Luau polling custom_menu_cmd.json).
+    bool moved = false;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        if (::MoveFileExW(tmp.c_str(), target.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            moved = true;
+            break;
+        }
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        ::Sleep(attempt < 8 ? 0u : 1u);
+    }
+    if (!moved) {
         std::filesystem::remove(tmp, ec);
         return false;
     }

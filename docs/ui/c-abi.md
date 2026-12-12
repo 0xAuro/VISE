@@ -51,7 +51,10 @@ typedef struct vise_gameui_api_v1 {
                                  const char* body);
     vise_status_t (*page_poll)(void* ctx, uint64_t handle, int32_t* out_slot);
 
-    /* phone, pause/settings, radio ... */
+    /* ... through page_update_buttons */
+
+    vise_status_t (*text_key)(void* ctx, const char* text, uint32_t* out_hash);
+    vise_status_t (*text_key_release)(void* ctx, uint32_t hash);
 } vise_gameui_api_v1;
 ```
 
@@ -64,7 +67,23 @@ The struct only grows at its end. The newest entries, after `picture_bind`, are 
 `mission_flag_get` follows `phone_app_poll` and reads the flag `MISC::SET_MISSION_FLAG` sets.
 `phone_app_add_clone` and `phone_app_lock` follow it. `save_data_get` and `save_data_set` expose
 script data in story saves. The phone label API adds `phone_label_watch`, `phone_label_show` and
-`phone_label_rows`. See [phone.md](phone.md).
+`phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place.
+
+`text_key` and `text_key_release` follow `page_update_buttons`. Check that
+`size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
+before calling either function. The Luau plugin binds older tables and returns
+`not_supported` when either entry is missing.
+
+`text_key` returns a key for nonempty text on the game thread. Equal text shares
+a key. Each successful call takes a reference, and `text_key_release` drops
+one. The key stops resolving once all references are released. Its text stays
+in the slot for the session because a title thread may still be reading it.
+The 1024 slots are separate from the bridge's page, row and station text.
+Before using a slot for the first time, VISE asks the title whether its hash
+already resolves and skips the slot if it does. When no slots remain,
+`text_key` returns `VISE_ERR_OUT_OF_MEMORY` for new text. If the title's check
+faults, text keys stay off until the game restarts and `text_key` returns
+`VISE_ERR_INTERNAL`.
 
 Notice kinds: `VISE_GAMEUI_NOTICE_TIP/TOAST/BANNER/BIG/CARD/CHOICE`. `picture_key` is an asset key
 already present in the title's picture store (0 = none); only banner and card use it. `seconds <= 0`
