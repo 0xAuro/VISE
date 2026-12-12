@@ -58,7 +58,7 @@ if(WIN32)
     )
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(vise_luau_plugin PRIVATE Threads::Threads)
+    target_link_libraries(vise_luau_plugin PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     set_target_properties(vise_luau_plugin PROPERTIES
         PREFIX "lib"
         OUTPUT_NAME "vise-luau"
@@ -104,6 +104,26 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         string(APPEND _luau_eco_header
             "constexpr auto luau_fake_xinput_path = u8R\"vise($<TARGET_FILE:vise_luau_fake_xinput>)vise\";
 ")
+        # A stand-in SDL3.dll the tests load by full path to drive native PlayStation DualSense
+        # gamepad tests end to end without hardware or static SDL3 linkage.
+        add_library(vise_luau_fake_sdl3 SHARED tests/fake_sdl3.cpp)
+        target_compile_features(vise_luau_fake_sdl3 PRIVATE cxx_std_20)
+        set_target_properties(vise_luau_fake_sdl3 PROPERTIES
+            PREFIX ""
+            OUTPUT_NAME "SDL3"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-sdl3"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-sdl3"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-sdl3"
+            PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-sdl3"
+        )
+        if(MSVC)
+            target_compile_options(vise_luau_fake_sdl3 PRIVATE /W4 /permissive- /utf-8)
+        else()
+            target_compile_options(vise_luau_fake_sdl3 PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        string(APPEND _luau_eco_header
+            "constexpr auto luau_fake_sdl3_path = u8R\"vise($<TARGET_FILE:vise_luau_fake_sdl3>)vise\";
+")
     endif()
     string(CONFIGURE "${_luau_eco_header}" _luau_eco_header @ONLY)
     file(GENERATE
@@ -137,6 +157,9 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
     add_dependencies(vise_luau_ecosystem_tests vise_luau_plugin)
     if(TARGET vise_luau_fake_xinput)
         add_dependencies(vise_luau_ecosystem_tests vise_luau_fake_xinput)
+    endif()
+    if(TARGET vise_luau_fake_sdl3)
+        add_dependencies(vise_luau_ecosystem_tests vise_luau_fake_sdl3)
     endif()
     if(MSVC)
         target_compile_options(vise_luau_ecosystem_tests PRIVATE /W4 /permissive- /utf-8)
