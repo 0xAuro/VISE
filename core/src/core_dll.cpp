@@ -1346,10 +1346,11 @@ bool read_ped_field(uintptr_t base, uintptr_t offset, T& out) noexcept
                              &out, sizeof(T), &copied) && copied == sizeof(T);
 }
 
-uintptr_t ped_collector() noexcept
+uintptr_t ped_collector_via_tls_slot(int32_t slot) noexcept
 {
-    // Both holder helpers use TLS slot zero, even on DLL hosts.
-    const auto block = read_tls_block(0);
+    const auto block = read_tls_block(slot);
+    if (block == 0u)
+        return 0u;
     uintptr_t owner = 0u;
     uintptr_t thread = 0u;
     uint32_t index = 0u;
@@ -1358,13 +1359,32 @@ uintptr_t ped_collector() noexcept
     constexpr uintptr_t states = 0x0ABC3B80u + 0xB8u;
     if (!read_ped_field(block, 0x1470u, owner) || owner < 0x10000u ||
         !read_ped_field(block, 0x1478u, thread) || !is_readable_addr(thread, 16u) ||
-        !read_ped_field(block, 0x1458u, index) || index >= 128u ||
+        !read_ped_field(block, 0x1458u, index) || index >= 1024u ||
         states + (index + 1u) * sizeof(state) > bridge.image_size ||
         !read_ped_field(bridge.image_base, states + index * sizeof(state), state) ||
         state < 0x10000u || !is_readable_addr(state, 0xA0u) ||
         !is_readable_addr(owner, 0x17D4u))
         return 0u;
     return owner;
+}
+
+uintptr_t ped_collector() noexcept
+{
+    static std::atomic<int32_t> cached_slot{-1};
+    const int32_t hint = cached_slot.load(std::memory_order_relaxed);
+    if (hint >= 0 && hint < 128) {
+        if (const uintptr_t owner = ped_collector_via_tls_slot(hint); owner != 0u)
+            return owner;
+    }
+    for (int32_t slot = 0; slot < 128; ++slot) {
+        if (slot == hint)
+            continue;
+        if (const uintptr_t owner = ped_collector_via_tls_slot(slot); owner != 0u) {
+            cached_slot.store(slot, std::memory_order_relaxed);
+            return owner;
+        }
+    }
+    return 0u;
 }
 
 bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept

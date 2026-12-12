@@ -66,7 +66,7 @@ bool pin_task_guarded(PedSpawnNative& native, PedSpawnNative::Holder& holder,
             native.on_fault("pin_task", reinterpret_cast<const void*>(native.pin_task), report);
         return false;
     }
-    if (native.unpin_task) {
+    if (native.unpin_task && owner != 0u) {
         if (!holder.words[0])
             return false;
         holder.collector = owner;
@@ -169,14 +169,25 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     if (native.stopping.load(std::memory_order_acquire) || native.disabled.load(std::memory_order_acquire))
         return VISE_ERR_UNAVAILABLE;
     const auto owner = native.collector ? native.collector() : 0u;
-    if (native.unpin_task && (!owner || !native.finished || !native.pin_task))
+    if (native.unpin_task && (!native.finished || !native.pin_task))
         return VISE_ERR_UNAVAILABLE;
-    // Refuse the request before dispatch if every holder is still in use.
+    // Refuse the request before dispatch if every holder is still in use
+    // (when collector tracking is active); if collector lookup fell back to 0,
+    // recycle the oldest untracked holder so spawns remain available.
     PedSpawnNative::Holder* free_holder = nullptr;
     for (auto& holder : native.holders) {
         if (!holder.words[0]) {
             free_holder = &holder;
             break;
+        }
+    }
+    if (!free_holder && owner == 0u) {
+        for (auto& holder : native.holders) {
+            if (holder.collector == 0u) {
+                holder = {};
+                free_holder = &holder;
+                break;
+            }
         }
     }
     if (!free_holder) {
