@@ -272,6 +272,29 @@ void test_vehicle_catalog() {
     const auto* first = find_catalog_vehicle_by_model(kVehicleCatalog[0].model);
     CHECK(first != nullptr && std::string_view(first->model) == kVehicleCatalog[0].model);
     CHECK(find_catalog_vehicle_by_hash(natives::model_hash64(kVehicleCatalog[0].model)) == first);
+
+    // resolve_vehicle_spawn_input (Vehicle Spawner "Spawn by Name / 0xHash")
+    {
+        VehicleSpawnInput in{};
+        CHECK(!resolve_vehicle_spawn_input("", in) && in.hash == 0u && in.model.empty());
+        CHECK(!resolve_vehicle_spawn_input("   ", in));
+        CHECK(!resolve_vehicle_spawn_input("0x", in));
+        CHECK(!resolve_vehicle_spawn_input("0x0", in));
+        CHECK(!resolve_vehicle_spawn_input("0xZZZZ", in));
+
+        CHECK(resolve_vehicle_spawn_input("  EMERUS ", in));
+        CHECK(in.hash == natives::model_hash64("emerus") && in.model == "emerus" && in.display == "Progen Emerus");
+
+        CHECK(resolve_vehicle_spawn_input("0x9132b1fa6b156c7c", in));
+        CHECK(in.hash == 0x9132B1FA6B156C7CULL && in.model == "emerus" && in.display == "Progen Emerus");
+
+        CHECK(resolve_vehicle_spawn_input("My_Custom_Car", in));
+        CHECK(in.hash == natives::model_hash64("my_custom_car") && in.model == "my_custom_car" &&
+              in.display == "my_custom_car");
+
+        CHECK(resolve_vehicle_spawn_input("0X1234ABCD", in));
+        CHECK(in.hash == 0x1234ABCDULL && in.model == "0x000000001234ABCD" && in.display == in.model);
+    }
 }
 
 void test_explosion_catalog() {

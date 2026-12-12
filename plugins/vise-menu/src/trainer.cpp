@@ -10251,6 +10251,21 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "Filter all " + std::to_string(kVehicleCatalog.size()) + " vehicles by first letter, brand/make, type, or favorites.",
         "veh_search"));
 
+    p.rows.push_back(make_text_input(
+        "Spawn by Name / 0xHash",
+        "Enter any vehicle model name (MM3-64) or 64-bit 0xHash, then press Enter to spawn it with the current Spawn Options.",
+        "VEHICLE",
+        [this](const std::string& raw) {
+            VehicleSpawnInput in{};
+            if (!resolve_vehicle_spawn_input(raw, in)) {
+                notify("Enter a vehicle model name or 0x... hash64");
+                return;
+            }
+            enqueue([this, in]() {
+                begin_vehicle_spawn_by_hash(in.hash, in.model, in.display, std::nullopt, false);
+            });
+        }));
+
     p.rows.push_back(make_submenu(
         "Custom Vehicle Presets (" + std::to_string(preset_count) + ")",
         "Save and spawn custom vehicle setups (god mode, tyres, nitrous, top speed, lights).",

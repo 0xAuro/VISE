@@ -1,6 +1,7 @@
 #pragma once
 
 #include "natives.hpp"
+#include "object_ped_catalog.hpp"
 #include "vehicle_favorites.hpp"
 
 #include <array>
@@ -443,6 +444,35 @@ inline constexpr std::array<VehicleEntry, 329> kVehicleCatalog = {{
         }
     }
     return nullptr;
+}
+
+struct VehicleSpawnInput {
+    uint64_t hash = 0u;
+    std::string model;
+    std::string display;
+};
+
+// Resolves the Vehicle Spawner's free-text "Spawn by Name / 0xHash" input. A catalog match (by
+// MM3-64 name or by hash) yields the catalog model and display name; otherwise the lowercase name
+// or the formatted 0x hash64 is used for both. Returns false for input the parser rejects.
+[[nodiscard]] inline bool resolve_vehicle_spawn_input(std::string_view raw, VehicleSpawnInput& out) {
+    out = {};
+    std::string label;
+    uint64_t hash = 0u;
+    if (!parse_model_name_or_hash64(raw, hash, label)) {
+        return false;
+    }
+    out.hash = hash;
+    if (const auto* entry = find_catalog_vehicle_by_hash(hash)) {
+        out.model = entry->model;
+        out.display = entry->display;
+        return true;
+    }
+    const std::string_view trimmed = trim_ascii_view(raw);
+    const bool is_hex = trimmed.size() >= 2u && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X');
+    out.model = is_hex ? format_hash64(hash) : detail::to_lower_trimmed(trimmed);
+    out.display = out.model;
+    return true;
 }
 
 } // namespace vise_menu
