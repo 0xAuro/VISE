@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -25,7 +27,39 @@ struct LocaleDescriptor {
 
 // Sanitizes a language code into a safe BCP-47-style token ([A-Za-z0-9_-], max 16 chars).
 // Normalizes common aliases ("zh", "zh_cn", "zh-cn" -> "zh-CN"; "en_us", "en-us" -> "en").
-[[nodiscard]] std::string sanitize_language_code(std::string_view raw);
+[[nodiscard]] inline std::string sanitize_language_code(std::string_view raw) {
+    std::string clean;
+    clean.reserve(std::min<std::size_t>(raw.size(), 16u));
+    for (char c : raw) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc) || c == '-' || c == '_') {
+            clean.push_back(c == '_' ? '-' : c);
+            if (clean.size() >= 16u) {
+                break;
+            }
+        }
+    }
+    if (clean.empty()) {
+        return std::string(kDefaultLanguageCode);
+    }
+    std::string lower = clean;
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (lower == "en" || lower == "en-us" || lower == "en-gb") {
+        return "en";
+    }
+    if (lower == "zh" || lower == "zh-cn" || lower == "zh-hans" || lower == "cn") {
+        return "zh-CN";
+    }
+    if (lower == "zh-tw" || lower == "zh-hant") {
+        return "zh-TW";
+    }
+    if (lower == "pt-br") {
+        return "pt-BR";
+    }
+    return clean;
+}
 
 // UTF-8 utilities (strictly validates continuation bytes & rejects overlong/surrogate sequences).
 [[nodiscard]] bool decode_utf8_codepoint(std::string_view text,

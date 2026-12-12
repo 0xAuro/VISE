@@ -954,40 +954,6 @@ std::string translate_zh_cn_dynamic(std::string_view key) {
 
 } // namespace
 
-std::string sanitize_language_code(std::string_view raw) {
-    std::string clean;
-    clean.reserve(std::min<std::size_t>(raw.size(), 16u));
-    for (char c : raw) {
-        const auto uc = static_cast<unsigned char>(c);
-        if (std::isalnum(uc) || c == '-' || c == '_') {
-            clean.push_back(c == '_' ? '-' : c);
-            if (clean.size() >= 16u) {
-                break;
-            }
-        }
-    }
-    if (clean.empty()) {
-        return std::string(kDefaultLanguageCode);
-    }
-    std::string lower = clean;
-    for (char& c : lower) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (lower == "en" || lower == "en-us" || lower == "en-gb") {
-        return "en";
-    }
-    if (lower == "zh" || lower == "zh-cn" || lower == "zh-hans" || lower == "cn") {
-        return "zh-CN";
-    }
-    if (lower == "zh-tw" || lower == "zh-hant") {
-        return "zh-TW";
-    }
-    if (lower == "pt-br") {
-        return "pt-BR";
-    }
-    return clean;
-}
-
 bool decode_utf8_codepoint(std::string_view text,
                            std::size_t& pos,
                            std::uint32_t& out_cp) noexcept {
