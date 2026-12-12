@@ -511,11 +511,11 @@ void Engine::execute(const std::string& line)
         print(display(expression(words[0])));
     } else {
         // Keep all pointed-to storage stable until the synchronous host call returns.
-        struct alignas(16) Output {
+        struct alignas(16) OutputBuf {
             std::array<std::byte, 16> bytes{};
-            std::string type;
         };
-        std::array<Output, VISE_NATIVE_MAX_ARGS> outputs{};
+        std::array<OutputBuf, VISE_NATIVE_MAX_ARGS> output_bufs{};
+        std::array<std::string, VISE_NATIVE_MAX_ARGS> output_types{};
         size_t used = 0;
         std::deque<std::string> strings;
         NativeCall args;
@@ -527,11 +527,11 @@ void Engine::execute(const std::string& line)
         for (size_t i = 1; i < words.size(); ++i) {
             const auto& word = words[i];
             if (word == "out:int" || word == "out:float" || word == "out:vec3") {
-                if (used == outputs.size())
+                if (used == output_bufs.size())
                     throw Error("too many outputs");
-                auto& out = outputs[used++];
-                out.type = word;
-                push(reinterpret_cast<uintptr_t>(out.bytes.data()));
+                output_types[used] = word;
+                push(reinterpret_cast<uintptr_t>(output_bufs[used].bytes.data()));
+                ++used;
                 continue;
             }
             auto v = expression(word);
@@ -554,12 +554,12 @@ void Engine::execute(const std::string& line)
         }
         call(words[0], args, false);
         for (size_t i = 0; i < used; ++i) {
-            const auto& out = outputs[i];
-            const auto prefix = out.type + " = ";
-            const auto bits = std::bit_cast<std::array<uint32_t, 4>>(out.bytes);
-            if (out.type == "out:int")
+            const auto& out_type = output_types[i];
+            const auto prefix = out_type + " = ";
+            const auto bits = std::bit_cast<std::array<uint32_t, 4>>(output_bufs[i].bytes);
+            if (out_type == "out:int")
                 print(prefix + std::to_string(std::bit_cast<int32_t>(bits[0])));
-            else if (out.type == "out:float")
+            else if (out_type == "out:float")
                 print(prefix + display(std::bit_cast<float>(bits[0])));
             else
                 print(prefix + display(Vec3{std::bit_cast<float>(bits[0]), std::bit_cast<float>(bits[1]),

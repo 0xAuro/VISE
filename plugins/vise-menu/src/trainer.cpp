@@ -2177,8 +2177,32 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         fin.sprint = key_down(VK_SHIFT);
         fin.slow_mod = key_down(VK_MENU);
 
-        // Smooth RMB mouse-drag look when menu is closed (non-intrusive; never steals cursor).
-        if (!menu_open && key_down(VK_RBUTTON)) {
+        // Native look axis (captures LarpCity LARP_MOUSE_CAMERA=stick, Vodka native mouse,
+        // and any runner-translated right-stick look without requiring RMB hold).
+        bool had_native_look = false;
+        if (!menu_open) {
+            static constexpr uint32_t kLookLr = natives::joaat32("INPUT_LOOK_LR");
+            static constexpr uint32_t kLookUd = natives::joaat32("INPUT_LOOK_UD");
+            float look_x = inv_.call<float>(natives::hash::GET_CONTROL_UNBOUND_NORMAL, static_cast<int32_t>(0), kLookLr);
+            float look_y = inv_.call<float>(natives::hash::GET_CONTROL_UNBOUND_NORMAL, static_cast<int32_t>(0), kLookUd);
+            if (!std::isfinite(look_x) || std::fabs(look_x) < 1e-4f) {
+                look_x = inv_.call<float>(natives::hash::GET_CONTROL_NORMAL, static_cast<int32_t>(0), kLookLr);
+            }
+            if (!std::isfinite(look_y) || std::fabs(look_y) < 1e-4f) {
+                look_y = inv_.call<float>(natives::hash::GET_CONTROL_NORMAL, static_cast<int32_t>(0), kLookUd);
+            }
+            if (std::isfinite(look_x) && std::fabs(look_x) > 0.01f) {
+                fin.look_yaw -= std::clamp(look_x * 1.4f, -1.0f, 1.0f);
+                had_native_look = true;
+            }
+            if (std::isfinite(look_y) && std::fabs(look_y) > 0.01f) {
+                fin.look_pitch -= std::clamp(look_y * 1.4f, -1.0f, 1.0f);
+                had_native_look = true;
+            }
+        }
+
+        // Smooth RMB mouse-drag look fallback when menu is closed and runner isn't pinning the cursor.
+        if (!menu_open && !had_native_look && key_down(VK_RBUTTON)) {
             POINT pt{};
             if (GetCursorPos(&pt)) {
                 if (freecam_mouse_dragging_) {

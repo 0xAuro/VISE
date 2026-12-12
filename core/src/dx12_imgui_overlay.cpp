@@ -2853,10 +2853,15 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         ImGui_ImplWin32_NewFrame();
 
         ImGuiIO& io = ImGui::GetIO();
-        // The status window needs the pointer to be usable; plugin menus that do
-        // not use the mouse leave cursor_visible_ off.
+        // The status window needs the pointer to be usable when enabled; plugin
+        // menus that do not use the mouse leave cursor_visible_ off. When
+        // use_default_window_ is false, no status window is drawn, so never
+        // force a stuck software cursor just because status_visible_ defaults true.
+        const bool showing_status =
+            use_default_window_.load(std::memory_order_relaxed) &&
+            status_visible_.load(std::memory_order_acquire);
         io.MouseDrawCursor = visible_.load(std::memory_order_acquire) &&
-                             (status_visible_.load(std::memory_order_acquire) ||
+                             (showing_status ||
                               cursor_visible_.load(std::memory_order_acquire));
         const uint32_t target_w = width_.load(std::memory_order_relaxed);
         const uint32_t target_h = height_.load(std::memory_order_relaxed);
@@ -3127,10 +3132,33 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         }
     }
 
+    if ((message == WM_KEYDOWN || message == WM_KEYUP ||
+         message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
+        has_key_fn_.load(std::memory_order_acquire)) {
+        KeyFn key_cb;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            key_cb = key_fn_;
+        }
+        if (key_cb) {
+            const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
+            uint32_t mods = VISE_KEY_MOD_NONE;
+            if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_SHIFT;
+            if ((::GetKeyState(VK_CONTROL) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_CTRL;
+            if ((::GetKeyState(VK_MENU) & 0x8000) != 0)
+                mods |= VISE_KEY_MOD_ALT;
+            if (down && (lparam & (static_cast<LPARAM>(1) << 30)) != 0)
+                mods |= VISE_KEY_MOD_REPEAT;
+            key_cb(static_cast<uint32_t>(wparam), down, mods);
+        }
+    }
+
     if (swallow_keys_.load(std::memory_order_acquire)) {
-        // Only the keys an open menu owns: arrows/WASD, Enter, Space, Tab,
-        // Backspace, Escape and the page/home/end keys. Toggle keys, F9/F10 and
-        // everything else still reach the game.
+        // Only the keys an open menu/console owns: arrows/WASD, Enter, Space, Tab,
+        // Backspace, Escape and the page/home/end keys (plus printable keys while
+        // text input is active). Toggle keys, F9/F10 and everything else still reach the game.
         switch (message) {
             case WM_CHAR:
             case WM_SYSCHAR:
@@ -3145,7 +3173,8 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 if (text_input_active_.load(std::memory_order_relaxed) &&
                     ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
                      (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_SPACE ||
-                     (vk >= VK_OEM_1 && vk <= VK_OEM_3) || (vk >= VK_OEM_4 && vk <= VK_OEM_7))) {
+                     (vk >= VK_OEM_1 && vk <= VK_OEM_3) || (vk >= VK_OEM_4 && vk <= VK_OEM_7) ||
+                     vk == VK_OEM_PLUS || vk == VK_OEM_COMMA || vk == VK_OEM_MINUS || vk == VK_OEM_PERIOD)) {
                     return 1;
                 }
                 switch (vk) {
@@ -3175,29 +3204,6 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 toggle_visible();
                 return 0;
             }
-        }
-    }
-
-    if ((message == WM_KEYDOWN || message == WM_KEYUP ||
-         message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
-        has_key_fn_.load(std::memory_order_acquire)) {
-        KeyFn key_cb;
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            key_cb = key_fn_;
-        }
-        if (key_cb) {
-            const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
-            uint32_t mods = VISE_KEY_MOD_NONE;
-            if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
-                mods |= VISE_KEY_MOD_SHIFT;
-            if ((::GetKeyState(VK_CONTROL) & 0x8000) != 0)
-                mods |= VISE_KEY_MOD_CTRL;
-            if ((::GetKeyState(VK_MENU) & 0x8000) != 0)
-                mods |= VISE_KEY_MOD_ALT;
-            if (down && (lparam & (static_cast<LPARAM>(1) << 30)) != 0)
-                mods |= VISE_KEY_MOD_REPEAT;
-            key_cb(static_cast<uint32_t>(wparam), down, mods);
         }
     }
 

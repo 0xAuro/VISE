@@ -156,8 +156,26 @@ struct State {
         completion.update(engine.catalog, input);
     }
 
+    void setOpen(bool next)
+    {
+        if (open == next)
+            return;
+        open = next;
+#ifdef _WIN32
+        using SetCaptureFn = void (VISE_CALL *)(int);
+        if (HMODULE core = ::GetModuleHandleW(L"vise_core.dll")) {
+            if (auto fn = reinterpret_cast<SetCaptureFn>(::GetProcAddress(core, "vise_core_set_input_capture")))
+                fn(open ? 1 : 0);
+        }
+#endif
+    }
+
     void unregister()
     {
+        {
+            std::lock_guard lock(editor);
+            setOpen(false);
+        }
         if (key.id)
             host.unregister_key(key);
         if (hud.id)
@@ -176,10 +194,67 @@ std::shared_ptr<State> current()
     return active;
 }
 
+void disableGameControlsWhileOpen(const vise::Host& host)
+{
+    static constexpr uint64_t kDisableControlAction = 0xF863094301664992ULL;
+    static constexpr std::string_view kControls[] = {
+        "INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_MOVE_UP_ONLY", "INPUT_MOVE_DOWN_ONLY",
+        "INPUT_MOVE_LEFT_ONLY", "INPUT_MOVE_RIGHT_ONLY", "INPUT_SPRINT", "INPUT_JUMP",
+        "INPUT_DUCK", "INPUT_ENTER", "INPUT_VEH_EXIT", "INPUT_VEH_ACCELERATE",
+        "INPUT_VEH_BRAKE", "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD", "INPUT_VEH_HANDBRAKE",
+        "INPUT_VEH_HORN", "INPUT_VEH_ATTACK", "INPUT_VEH_AIM", "INPUT_ATTACK", "INPUT_AIM",
+        "INPUT_RELOAD", "INPUT_COVER", "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY",
+        "INPUT_PHONE", "INPUT_CELLPHONE_CANCEL", "INPUT_OPEN_WHEEL_MENU", "INPUT_CHARACTER_WHEEL",
+        "INPUT_SELECT_WEAPON", "INPUT_NEXT_CAMERA", "INPUT_LOOK_BEHIND", "INPUT_CONTEXT",
+        "INPUT_CONTEXT_Y", "INPUT_HUD_SPECIAL", "INPUT_SPECIAL_ABILITY",
+        "INPUT_FRONTEND_PAUSE", "INPUT_FRONTEND_PAUSE_ALTERNATE", "INPUT_FRONTEND_UP",
+        "INPUT_FRONTEND_DOWN", "INPUT_FRONTEND_LEFT", "INPUT_FRONTEND_RIGHT",
+        "INPUT_FRONTEND_ACCEPT", "INPUT_FRONTEND_CANCEL", "INPUT_FRONTEND_X", "INPUT_FRONTEND_Y",
+        "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN", "INPUT_GAME_MENU_LEFT", "INPUT_GAME_MENU_RIGHT",
+        "INPUT_GAME_MENU_ACCEPT", "INPUT_GAME_MENU_CANCEL", "INPUT_GAME_MENU_OPTION",
+        "INPUT_GAME_MENU_TAB_LEFT", "INPUT_GAME_MENU_TAB_RIGHT",
+    };
+    static const auto kHashes = [] {
+        std::vector<uint32_t> out;
+        out.reserve(std::size(kControls));
+        for (const auto name : kControls) {
+            uint32_t h = 0u;
+            for (const char ch : name) {
+                const auto c = static_cast<unsigned char>(ch >= 'A' && ch <= 'Z' ? (ch + 32) : ch);
+                h += c;
+                h += (h << 10);
+                h ^= (h >> 6);
+            }
+            h += (h << 3);
+            h ^= (h >> 11);
+            h += (h << 15);
+            out.push_back(h);
+        }
+        return out;
+    }();
+    for (const int32_t group : {0, 2}) {
+        for (const uint32_t hash : kHashes) {
+            vise::NativeCall args{};
+            (void)args.push_i32(group);
+            (void)args.push_u32(hash);
+            (void)args.push_bool(true);
+            (void)host.invoke_native(kDisableControlAction, args);
+        }
+    }
+}
+
 void VISE_CALL onTick(void*, double) try
 {
-    if (auto state = current())
+    if (auto state = current()) {
+        bool is_open = false;
+        {
+            std::lock_guard lock(state->editor);
+            is_open = state->open;
+        }
+        if (is_open)
+            disableGameControlsWhileOpen(state->host);
         state->engine.drain();
+    }
 } catch (...) {}
 
 void VISE_CALL onKey(void*, uint32_t vk, int32_t down, uint32_t mods) try
@@ -190,14 +265,14 @@ void VISE_CALL onKey(void*, uint32_t vk, int32_t down, uint32_t mods) try
     std::lock_guard lock(s->editor);
     if (vk == s->config.toggle) {
         if (!(mods & VISE_KEY_MOD_REPEAT))
-            s->open = !s->open;
+            s->setOpen(!s->open);
         return;
     }
 #ifdef _WIN32
     if (!s->open || (mods & (VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)))
         return;
     switch (vk) {
-    case VK_ESCAPE: s->open = false; break;
+    case VK_ESCAPE: s->setOpen(false); break;
     case VK_RETURN:
         s->engine.submit(s->input);
         s->edit({});

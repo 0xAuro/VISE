@@ -118,6 +118,10 @@ std::mutex g_core_dispatch_mutex{};
 std::mutex g_active_core_mutex{};
 vise::offline::Core* g_active_core = nullptr;
 std::atomic<bool> g_external_menu_open{false};
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+std::mutex g_active_overlay_mutex{};
+vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
+#endif
 
 struct ScriptReadableRegionEntry {
     uintptr_t base = 0u;
@@ -5185,6 +5189,10 @@ private:
                     log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
                                        "Using verified live slots. Private vtables may limit overlay coverage.");
                 if (SUCCEEDED(overlay_hr)) {
+                    {
+                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                        g_active_dx12_overlay = &overlay;
+                    }
                     overlay_installed = true;
                     log(VISE_LOG_INFO, "DX12 ImGui overlay installed (toggle: Insert)");
                 } else {
@@ -5398,6 +5406,10 @@ private:
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             if (overlay_installed) {
+                {
+                    std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                    g_active_dx12_overlay = nullptr;
+                }
                 overlay.uninstall();
                 overlay.set_key_fn({});
                 overlay.set_hud_fn({});
@@ -5587,6 +5599,20 @@ VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32
     const auto api = g_tracer.bridge();
     std::memcpy(out, &api, sizeof(api));
     return 1;
+}
+
+VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active)
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+    if (g_active_dx12_overlay != nullptr) {
+        const bool on = (active != 0);
+        g_active_dx12_overlay->set_input_swallow(on);
+        g_active_dx12_overlay->set_text_input_active(on);
+    }
+#else
+    (void)active;
+#endif
 }
 
 VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size)
