@@ -2139,6 +2139,100 @@ void test_1021_native_abi_fixes() {
         trainer.on_script_tick(0.016);
     }
 
+    // 1b. Wanted > Criminal Record & Heat: 4-step heat wipe, timed exemption seconds,
+    //     revoke, and per-tick witness-report suppression restored on toggle-off.
+    {
+        MenuPage wanted_page = trainer.build_page("wanted");
+        const MenuRow* rec_link = find_row(wanted_page, "Criminal Record & Heat");
+        CHECK(rec_link != nullptr && rec_link->kind == RowKind::Submenu && rec_link->target_menu == "wanted_record");
+
+        MenuPage rec_page = trainer.build_page("wanted_record");
+        CHECK(find_row(rec_page, "Law pursuers: 0") != nullptr);
+        const MenuRow* wipe = find_row(rec_page, "Wipe All Heat & ID");
+        const MenuRow* dur = find_row(rec_page, "Exemption Duration");
+        const MenuRow* exempt = find_row(rec_page, "Timed Law Exemption");
+        const MenuRow* revoke = find_row(rec_page, "Revoke Law Exemption");
+        const MenuRow* witness = find_row(rec_page, "Auto-suppress Witness Reports");
+        CHECK(wipe != nullptr && wipe->on_activate);
+        CHECK(dur != nullptr && dur->kind == RowKind::Choice && dur->choices.size() == 3u && dur->choice_index == 1);
+        CHECK(exempt != nullptr && exempt->on_activate);
+        CHECK(revoke != nullptr && revoke->on_activate);
+        CHECK(witness != nullptr && witness->kind == RowKind::Toggle && !witness->bool_val);
+        CHECK(find_row(rec_page, "Clear Crime Record") != nullptr);
+        CHECK(find_row(rec_page, "Absolve Crimes") != nullptr);
+        CHECK(find_row(rec_page, "Absolve Witnesses") != nullptr);
+        CHECK(find_row(rec_page, "Absolve Recognition") != nullptr);
+
+        if (wipe && dur && exempt && revoke && witness) {
+            mock.calls.clear();
+            wipe->on_activate();
+            trainer.on_script_tick(0.016);
+            const uint64_t plan[] = {
+                natives::hash::CLEAR_CRIME_RECORD_FOR_PED,
+                natives::hash::ABSOLVE_PED_CRIMES,
+                natives::hash::ABSOLVE_PED_FROM_WITNESSES,
+                natives::hash::ABSOLVE_PED_RECOGNITION,
+            };
+            std::size_t next = 0u;
+            for (const auto& c : mock.calls) {
+                if (next < std::size(plan) && c.hash == plan[next]) {
+                    CHECK(c.args[0] == mock.ped.lo);
+                    CHECK(c.args[1] == mock.ped.hi);
+                    ++next;
+                }
+            }
+            CHECK(next == std::size(plan));
+            const auto* c_clr = find_last_call(natives::hash::CLEAR_CRIME_RECORD_FOR_PED);
+            CHECK(c_clr != nullptr && c_clr->arg_count == 3u);
+            const auto* c_rec = find_last_call(natives::hash::ABSOLVE_PED_RECOGNITION);
+            CHECK(c_rec != nullptr && c_rec->arg_count == 5u);
+
+            mock.calls.clear();
+            dur->on_choice(2);
+            exempt->on_activate();
+            trainer.on_script_tick(0.016);
+            const auto* c_ex = find_last_call(natives::hash::SET_PED_TIMED_LAW_EXEMPTION);
+            CHECK(c_ex != nullptr);
+            if (c_ex) {
+                CHECK(c_ex->arg_count == 4u);
+                CHECK(c_ex->args[0] == mock.ped.lo);
+                CHECK(std::bit_cast<float>(static_cast<uint32_t>(c_ex->args[3])) == 300.0f);
+            }
+
+            mock.calls.clear();
+            revoke->on_activate();
+            trainer.on_script_tick(0.016);
+            const auto* c_rv = find_last_call(natives::hash::REVOKE_PED_TIMED_LAW_EXEMPTION);
+            CHECK(c_rv != nullptr && c_rv->arg_count == 3u);
+
+            // Pursuer count is polled twice a second, not every tick.
+            mock.calls.clear();
+            for (int i = 0; i < 3; ++i) trainer.on_script_tick(0.25);
+            const auto* c_np = find_last_call(natives::hash::GET_NUM_LAW_PURSUERS);
+            CHECK(c_np != nullptr && c_np->arg_count == 2u);
+            mock.calls.clear();
+            trainer.on_script_tick(0.016);
+            CHECK(find_last_call(natives::hash::GET_NUM_LAW_PURSUERS) == nullptr);
+
+            mock.calls.clear();
+            witness->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            const auto* c_on = find_last_call(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED);
+            CHECK(c_on != nullptr && c_on->arg_count == 3u && c_on->args[2] == 1u);
+            CHECK(trainer.build_page("wanted_record").rows.size() == rec_page.rows.size());
+
+            mock.calls.clear();
+            witness->on_toggle(false);
+            trainer.on_script_tick(0.016);
+            const auto* c_off = find_last_call(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED);
+            CHECK(c_off != nullptr && c_off->arg_count == 3u && c_off->args[2] == 0u);
+
+            mock.calls.clear();
+            trainer.on_script_tick(0.016);
+            CHECK(find_last_call(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED) == nullptr);
+        }
+    }
+
     // 2. God Mode calls real PLAYER::SET_PLAYER_INVINCIBLE (0x7FB384F8DD8F14DF, 2 cells: i32, bool),
     //    NOT misnamed SET_POLICE_IGNORE_PLAYER (0x3CDC5451252F7504).
     {

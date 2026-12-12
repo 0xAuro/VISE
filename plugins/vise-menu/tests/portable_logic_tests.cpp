@@ -1,5 +1,6 @@
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
+#include "criminal_record_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "first_person_controller.hpp"
 #include "freecam_photo.hpp"
@@ -3160,6 +3161,47 @@ void test_sdl3_gamepad_and_playstation_logic() {
     CHECK(!fin2.reset_roll);
 }
 
+void test_criminal_record_logic() {
+    using namespace vise_menu;
+
+    CHECK(kLawExemptionSecondsChoices.size() == 3u);
+    CHECK(kLawExemptionSecondsChoices[0] == 30);
+    CHECK(kLawExemptionSecondsChoices[1] == 60);
+    CHECK(kLawExemptionSecondsChoices[2] == 300);
+    CHECK(law_exemption_seconds_for_index(kDefaultLawExemptionIndex) == 60);
+    CHECK(law_exemption_seconds_for_index(0) == 30);
+    CHECK(law_exemption_seconds_for_index(2) == 300);
+    CHECK(law_exemption_seconds_for_index(-5) == 30);
+    CHECK(law_exemption_seconds_for_index(99) == 300);
+    CHECK(clamp_law_exemption_index(std::numeric_limits<int>::min()) == 0);
+    CHECK(clamp_law_exemption_index(std::numeric_limits<int>::max()) == 2);
+    static_assert(law_exemption_seconds_for_index(1) == 60);
+    for (const int sec : kLawExemptionSecondsChoices) {
+        CHECK(sec > 0);
+    }
+    CHECK(law_exemption_choice_label(30) == "30 s");
+    CHECK(law_exemption_choice_label(60) == "1 min");
+    CHECK(law_exemption_choice_label(300) == "5 min");
+    CHECK(law_exemption_choice_label(90) == "90 s");
+
+    CHECK(kHeatWipePlan.size() == 4u);
+    CHECK(kHeatWipePlan[0] == HeatWipeStep::ClearCrimeRecord);
+    CHECK(kHeatWipePlan[1] == HeatWipeStep::AbsolveCrimes);
+    CHECK(kHeatWipePlan[2] == HeatWipeStep::AbsolveWitnesses);
+    CHECK(kHeatWipePlan[3] == HeatWipeStep::AbsolveRecognition);
+    std::unordered_set<std::string> step_names;
+    for (const HeatWipeStep step : kHeatWipePlan) {
+        step_names.insert(std::string(heat_wipe_step_name(step)));
+    }
+    CHECK(step_names.size() == kHeatWipePlan.size());
+    CHECK(step_names.count("Unknown") == 0u);
+
+    CHECK(law_pursuers_label(0u) == "Law pursuers: 0");
+    CHECK(law_pursuers_label(7u) == "Law pursuers: 7");
+    CHECK(law_pursuers_label(255u) == "Law pursuers: 255");
+    CHECK(law_pursuers_label(0xFFFFFFFFu) == "Law pursuers: 255");
+}
+
 int main() {
     test_float_step_decimals();
     test_input_nav();
@@ -3196,11 +3238,12 @@ int main() {
     test_freecam_photo_math();
     test_perf_profiler_rolling_stats();
     test_sdl3_gamepad_and_playstation_logic();
+    test_criminal_record_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (35/35 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (36/36 suites)\n");
     return EXIT_SUCCESS;
 }

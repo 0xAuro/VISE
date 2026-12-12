@@ -28,6 +28,16 @@ inline constexpr uint64_t SET_POLICE_IGNORE_PLAYER           = 0x3CDC5451252F750
 inline constexpr uint64_t SET_EVERYONE_IGNORE_PLAYER         = 0x76DA47ADCB9CF589ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL; // (i32, b) -> void (2 -> 0)
 inline constexpr uint64_t SET_WANTED_ACTION_IGNORED_FOR_PED  = 0xC6E004E4798B2EC7ULL; // (Ped, b) -> void (3 -> 0)
+// Criminal record & heat (LAW::, 1.0.2.1). Layouts from docs/re-shards rage.tools sweep;
+// only _GET_NUM_LAW_PURSUERS and _SUPPRESS_WITNESS_REPORTS_FOR_PED match an SDK vise::game::Law wrapper.
+inline constexpr uint64_t CLEAR_CRIME_RECORD_FOR_PED         = 0xDE5E897C76041647ULL; // (Ped, b) -> void (3 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_CRIMES                 = 0x86C2F731EA528E4DULL; // (Ped, i32, h) -> void (5 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_FROM_WITNESSES         = 0x18C604751D80CE34ULL; // (Ped, i32, b) -> void (4 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_RECOGNITION            = 0x765EEACC6CBCDD50ULL; // (Ped, u32, h) -> void (5 -> 0, unconfirmed)
+inline constexpr uint64_t SET_PED_TIMED_LAW_EXEMPTION        = 0x2353393EF86BDFC2ULL; // (Ped, u32, f32 sec) -> void (4 -> 0, unconfirmed)
+inline constexpr uint64_t REVOKE_PED_TIMED_LAW_EXEMPTION     = 0xA3DD97FFE6B3D281ULL; // (Ped, u32) -> void (3 -> 0, unconfirmed)
+inline constexpr uint64_t GET_NUM_LAW_PURSUERS               = 0x6CD3654A4EA32D06ULL; // (Ped) -> u32 (2 -> 1, CPed +0x5DD9 u8)
+inline constexpr uint64_t SUPPRESS_WITNESS_REPORTS_FOR_PED   = 0x69669A8B7D0EE1EDULL; // (Ped, b) -> void (3 -> 0, vise::game::Law)
 inline constexpr uint64_t SET_EXPLOSIVE_AMMO_CHEAT           = 0xFC2FB742A0E6A6F3ULL; // (i32, b) -> void (2 -> 0, persistent bit 0)
 inline constexpr uint64_t SET_FORCE_PLAYER_CHEAT_FLAG        = 0x080FFE81EDA3499EULL; // (i32, b) -> void (2 -> 0, persistent bit 1 Fire Ammo)
 inline constexpr uint64_t GET_PLAYERS_LAST_VEHICLE           = 0xF4F4E615D069188DULL; // () -> Vehicle (0 -> 2)

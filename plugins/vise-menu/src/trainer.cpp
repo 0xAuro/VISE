@@ -654,6 +654,7 @@ struct TrainerRuntimeExt {
     vise::NativeHandle crimes_no_stars_ped{};
     vise::NativeHandle police_ignore_ped{};
     vise::NativeHandle everyone_ignore_ped{};
+    vise::NativeHandle witness_reports_ped{};
 
     void clear_all() noexcept {
         *this = TrainerRuntimeExt{};
@@ -3060,6 +3061,32 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         inv_.call<void>(natives::hash::SET_WANTED_ACTION_IGNORED_FOR_PED, ped, false);
         ext.crimes_no_stars_ped = {};
         prev_crimes_no_stars_ = false;
+    }
+
+    // Per-ped CPedECS_C4A+0x10 bit 24 (SuppressWitnessReports); same (Ped, BOOL)
+    // layout as vise::game::Law::suppress_witness_reports_for_ped.
+    if (wst.auto_suppress_witness_reports) {
+        if (ext.witness_reports_ped.valid() && !handles_equal(ext.witness_reports_ped, ped) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+            inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
+        }
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ped, true);
+        ext.witness_reports_ped = ped;
+        prev_suppress_witness_reports_ = true;
+    } else if (prev_suppress_witness_reports_ || ext.witness_reports_ped.valid()) {
+        if (ext.witness_reports_ped.valid() && !handles_equal(ext.witness_reports_ped, ped) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+            inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
+        }
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ped, false);
+        ext.witness_reports_ped = {};
+        prev_suppress_witness_reports_ = false;
+    }
+
+    if (uptime_seconds_ >= next_law_pursuers_poll_) {
+        law_pursuers_cached_.store(inv_.call<uint32_t>(natives::hash::GET_NUM_LAW_PURSUERS, ped),
+                                   std::memory_order_release);
+        next_law_pursuers_poll_ = uptime_seconds_ + 0.5;
     }
 
     auto set_story_ignore_flags = [this](vise::NativeHandle p, bool police_only, bool enable) {
@@ -7188,6 +7215,9 @@ void Trainer::shutdown_restore() {
     if (ext.crimes_no_stars_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.crimes_no_stars_ped)) {
         inv_.call<void>(natives::hash::SET_WANTED_ACTION_IGNORED_FOR_PED, ext.crimes_no_stars_ped, false);
     }
+    if (ext.witness_reports_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
+    }
     auto clear_story_ignore_flags = [this](vise::NativeHandle p, bool include_everyone) {
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(7), false);
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(96), false);
@@ -7513,6 +7543,8 @@ void Trainer::shutdown_restore() {
     }
     prev_never_wanted_ = false;
     prev_crimes_no_stars_ = false;
+    prev_suppress_witness_reports_ = false;
+    law_pursuers_cached_.store(0u, std::memory_order_release);
     prev_police_ignore_ = false;
     prev_everyone_ignore_ = false;
     prev_veh_god_ = false;
@@ -8013,6 +8045,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
     if (menu_id == "self_core_stats")     return build_self_core_stats_page();
     if (menu_id == "wanted")          return build_wanted_page();
+    if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
@@ -9105,7 +9138,150 @@ MenuPage Trainer::build_wanted_page() {
             });
         }));
 
+    p.rows.push_back(make_submenu("Criminal Record & Heat",
+        "Clear crime record, absolve witnesses/recognition, timed law exemption, live pursuer count.",
+        "wanted_record"));
+
     return p;
+}
+
+MenuPage Trainer::build_wanted_record_page() {
+    WantedState wst{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        wst = wanted_;
+    }
+    const uint32_t pursuers = law_pursuers_cached_.load(std::memory_order_acquire);
+    const int exemption_idx = clamp_law_exemption_index(wst.law_exemption_index);
+
+    MenuPage p{};
+    p.id = "wanted_record";
+    p.subtitle = "CRIMINAL RECORD & HEAT";
+
+    p.rows.push_back(make_section("STATUS"));
+    p.rows.push_back(make_action(law_pursuers_label(pursuers),
+        "Live LAW::_GET_NUM_LAW_PURSUERS (CPed +0x5DD9) for your ped, refreshed twice a second.",
+        {}));
+
+    p.rows.push_back(make_section("RECORD & IDENTITY"));
+    p.rows.push_back(make_action("Clear Crime Record",
+        "LAW::_CLEAR_CRIME_RECORD_FOR_PED on your ped (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::ClearCrimeRecord, ped);
+                notify("Crime record cleared");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Crimes",
+        "LAW::_ABSOLVE_PED_CRIMES: drops crimes the law holds against you (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveCrimes, ped);
+                notify("Crimes absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Witnesses",
+        "LAW::_ABSOLVE_PED_FROM_WITNESSES: witnesses forget what they saw (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveWitnesses, ped);
+                notify("Witnesses absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Recognition",
+        "LAW::_ABSOLVE_PED_RECOGNITION: police forget your face and outfit (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveRecognition, ped);
+                notify("Recognition absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Wipe All Heat & ID",
+        "Runs Clear Crime Record, Absolve Crimes, Absolve Witnesses and Absolve Recognition in order (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                for (const HeatWipeStep step : kHeatWipePlan) {
+                    run_heat_wipe_step(step, ped);
+                }
+                notify("Heat and identity wiped");
+            });
+        },
+        "ALL"));
+
+    p.rows.push_back(make_section("LAW EXEMPTION & WITNESSES"));
+    std::vector<std::string> exemption_choices;
+    exemption_choices.reserve(kLawExemptionSecondsChoices.size());
+    for (const int sec : kLawExemptionSecondsChoices) {
+        exemption_choices.push_back(law_exemption_choice_label(sec));
+    }
+    p.rows.push_back(make_choice("Exemption Duration", "Length used by Timed Law Exemption.",
+        std::move(exemption_choices), exemption_idx,
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            wanted_.law_exemption_index = clamp_law_exemption_index(idx);
+        }));
+    p.rows.push_back(make_action("Timed Law Exemption",
+        "LAW::_SET_PED_TIMED_LAW_EXEMPTION for the chosen duration (unconfirmed on 1.0.2.1).",
+        [this]() {
+            int idx = kDefaultLawExemptionIndex;
+            { std::lock_guard<std::mutex> lk(state_mutex_); idx = wanted_.law_exemption_index; }
+            const int seconds = law_exemption_seconds_for_index(idx);
+            enqueue([this, seconds]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                inv_.call<void>(natives::hash::SET_PED_TIMED_LAW_EXEMPTION, ped, uint32_t{0u},
+                                static_cast<float>(seconds));
+                notify("Law exemption for " + law_exemption_choice_label(seconds));
+            });
+        }));
+    p.rows.push_back(make_action("Revoke Law Exemption",
+        "LAW::_REVOKE_PED_TIMED_LAW_EXEMPTION ends an active exemption (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                inv_.call<void>(natives::hash::REVOKE_PED_TIMED_LAW_EXEMPTION, ped, uint32_t{0u});
+                notify("Law exemption revoked");
+            });
+        }));
+    p.rows.push_back(make_toggle("Auto-suppress Witness Reports",
+        "LAW::_SUPPRESS_WITNESS_REPORTS_FOR_PED every tick: witnesses stop phoning in your crimes.",
+        wst.auto_suppress_witness_reports,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); wanted_.auto_suppress_witness_reports = v; }
+            notify(v ? "Witness report suppression ON" : "Witness report suppression OFF");
+        }));
+
+    return p;
+}
+
+void Trainer::run_heat_wipe_step(HeatWipeStep step, vise::NativeHandle ped) {
+    // Layouts from the 1.0.2.1 rage.tools sweep (docs/re-shards); argument meaning
+    // beyond the Ped is not documented, so pass the neutral "any / all" values.
+    switch (step) {
+    case HeatWipeStep::ClearCrimeRecord:
+        inv_.call<void>(natives::hash::CLEAR_CRIME_RECORD_FOR_PED, ped, true);
+        break;
+    case HeatWipeStep::AbsolveCrimes:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_CRIMES, ped, int32_t{0}, vise::NativeHandle{});
+        break;
+    case HeatWipeStep::AbsolveWitnesses:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_FROM_WITNESSES, ped, int32_t{0}, true);
+        break;
+    case HeatWipeStep::AbsolveRecognition:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_RECOGNITION, ped, uint32_t{0u}, vise::NativeHandle{});
+        break;
+    }
 }
 
 MenuPage Trainer::build_vehicle_page() {

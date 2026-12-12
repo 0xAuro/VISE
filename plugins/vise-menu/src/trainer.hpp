@@ -1,6 +1,7 @@
 #pragma once
 
 #include "anim_player.hpp"
+#include "criminal_record_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "fast_run_hooks.hpp"
 #include "freecam_photo.hpp"
@@ -720,6 +721,8 @@ private:
         bool everyone_ignore = false;
         int wanted_level = 0;
         int max_wanted_level = 6;
+        bool auto_suppress_witness_reports = false;
+        int law_exemption_index = kDefaultLawExemptionIndex;
     };
 
     struct VehicleState {
@@ -1175,6 +1178,7 @@ private:
     ClearAreaResult clear_area_entities(ClearAreaMode mode, float radius, bool silent = false);
     void apply_world_tick(double dt);
     void apply_wanted_tick(vise::NativeHandle ped);
+    void run_heat_wipe_step(HeatWipeStep step, vise::NativeHandle ped);
     [[nodiscard]] bool apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset);
     void apply_vehicle_tick(vise::NativeHandle ped, double dt);
     void apply_weapon_tick(vise::NativeHandle ped, double dt);
@@ -1270,6 +1274,7 @@ private:
     MenuPage build_bodyguard_spawn_all_page();
     MenuPage build_bodyguard_spawn_category_page(std::size_t category_idx);
     MenuPage build_wanted_page();
+    MenuPage build_wanted_record_page();
     MenuPage build_vehicle_page();
     MenuPage build_vehicle_mods_page();
     MenuPage build_vehicle_extras_page();
@@ -1495,6 +1500,7 @@ private:
     bool prev_crimes_no_stars_ = false;
     bool prev_police_ignore_ = false;
     bool prev_everyone_ignore_ = false;
+    bool prev_suppress_witness_reports_ = false;
     bool prev_veh_god_ = false;
     bool prev_veh_no_grav_ = false;
     bool prev_veh_burnout_ = false;
@@ -1586,6 +1592,8 @@ private:
     std::vector<TrackedBodyguard> bodyguards_;
     std::size_t bodyguard_model_cursor_ = 0u;
     std::atomic<std::size_t> bodyguard_count_cached_{0u};
+    std::atomic<uint32_t> law_pursuers_cached_{0u};
+    double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
     AsyncWeaponAcquire pending_weapon_{};
