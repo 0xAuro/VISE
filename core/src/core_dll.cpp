@@ -1981,6 +1981,16 @@ void drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds timeout) n
     }
 }
 
+void clear_script_bridge() noexcept
+{
+    g_script_bridge.active.store(false, std::memory_order_release);
+    drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
+    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+    g_script_bridge.ped_spawn = nullptr;
+    g_script_bridge.core = nullptr;
+    g_script_bridge.text_labels = nullptr;
+}
+
 // Called on the script thread while a tick is due. True when the game script
 // running now has a resource container (or when the profile names no check).
 bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
@@ -4679,6 +4689,67 @@ private:
                     g_external_menu_open.store(false, std::memory_order_release);
                 }
             } active_core_guard(&core);
+            struct PauseMenuBridgeGuard {
+                vise::offline::Core& core_ref;
+                bool active = false;
+                explicit PauseMenuBridgeGuard(vise::offline::Core& c) noexcept : core_ref(c)
+                {
+                    if (!g_game_ui.pause_ready.load(std::memory_order_acquire))
+                        return;
+                    const vise::offline::Core::PauseMenuBackend backend{
+                        &g_game_ui,
+                        [](void* user, std::string_view label, uint32_t* out_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_add(
+                                *static_cast<vise::core::GameUiRuntime*>(user), label, out_id);
+                        },
+                        [](void* user, uint32_t row_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_remove(
+                                *static_cast<vise::core::GameUiRuntime*>(user), row_id);
+                        },
+                        [](void* user, uint32_t row_id, bool page_active,
+                           bool restore_focus) noexcept {
+                            return vise::core::game_ui_pause_plugin_set_page_active(
+                                *static_cast<vise::core::GameUiRuntime*>(user), row_id,
+                                page_active, restore_focus);
+                        },
+                    };
+                    core_ref.set_pause_menu_backend(&backend);
+                    vise::core::game_ui_set_pause_callbacks(
+                        g_game_ui,
+                        [](void* user, uint32_t row_id) noexcept -> int32_t {
+                            return static_cast<vise::offline::Core*>(user)
+                                           ->dispatch_pause_select_row(row_id)
+                                       ? 1
+                                       : 0;
+                        },
+                        [](void* user, uint32_t row_id, uint32_t kind, uint64_t event_rva,
+                           void* router, void* event) noexcept -> int32_t {
+                            vise_pause_command_v1 cmd{};
+                            cmd.size = sizeof(cmd);
+                            cmd.kind = kind;
+                            cmd.event_rva = event_rva;
+                            cmd.router = router;
+                            cmd.event = event;
+                            return static_cast<vise::offline::Core*>(user)
+                                           ->dispatch_pause_command_row(row_id, cmd)
+                                       ? 1
+                                       : 0;
+                        },
+                        [](void* user) noexcept {
+                            static_cast<vise::offline::Core*>(user)->notify_pause_menu_rebuilt();
+                        },
+                        &core_ref);
+                    active = true;
+                }
+                ~PauseMenuBridgeGuard() noexcept
+                {
+                    if (!active)
+                        return;
+                    vise::core::game_ui_set_pause_callbacks(
+                        g_game_ui, nullptr, nullptr, nullptr, nullptr);
+                    core_ref.set_pause_menu_backend(nullptr);
+                }
+            } pause_menu_bridge_guard(core);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,
@@ -4911,6 +4982,11 @@ private:
                     std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
 
             vise::core::InlineHook script_hook{};
+            // Declared after core and ped_spawn_state: an exception unwinding past
+            // here drops the bridge's pointers before those locals are destroyed.
+            struct ScriptBridgeTeardown {
+                ~ScriptBridgeTeardown() { clear_script_bridge(); }
+            } script_bridge_teardown;
             bool using_script_thread_hook = false;
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
@@ -5134,14 +5210,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
-            g_script_bridge.active.store(false, std::memory_order_release);
-            drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
-            {
-                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                g_script_bridge.ped_spawn = nullptr;
-                g_script_bridge.core = nullptr;
-                g_script_bridge.text_labels = nullptr;
-            }
+            clear_script_bridge();
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);

@@ -359,6 +359,7 @@ public:
     [[nodiscard]] bool has_fibers() const noexcept { return has_capability("fibers"); }
     [[nodiscard]] bool has_overlay_draw() const noexcept { return has_capability("overlay_draw"); }
     [[nodiscard]] bool has_keyboard() const noexcept { return has_capability("keyboard"); }
+    [[nodiscard]] bool has_pause_menu() const noexcept { return has_capability("pause_menu"); }
 
     vise_status_t register_script(vise_script_fn fn, void *user,
                                   vise_handle_t *out_handle) const noexcept
@@ -421,6 +422,59 @@ public:
             !api_->unregister_key)
             return VISE_ERR_NOT_SUPPORTED;
         return api_->unregister_key(api_->ctx, handle);
+    }
+
+    vise_status_t register_pause_entry(const vise_pause_entry_desc_v1 *desc,
+                                       vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, register_pause_entry),
+                      sizeof(api_->register_pause_entry)) ||
+            !api_->register_pause_entry)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->register_pause_entry(api_->ctx, desc, out_handle);
+    }
+
+    vise_status_t register_pause_entry(std::string_view label,
+                                       vise_pause_select_fn on_select,
+                                       vise_pause_command_fn on_command,
+                                       void *user,
+                                       vise_handle_t *out_handle) const noexcept
+    {
+        vise_pause_entry_desc_v1 desc{};
+        desc.size = sizeof(desc);
+        desc.flags = 0u;
+        desc.label = view(label);
+        desc.on_select = on_select;
+        desc.on_command = on_command;
+        desc.user = user;
+        return register_pause_entry(&desc, out_handle);
+    }
+
+    vise_status_t unregister_pause_entry(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unregister_pause_entry),
+                      sizeof(api_->unregister_pause_entry)) ||
+            !api_->unregister_pause_entry)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unregister_pause_entry(api_->ctx, handle);
+    }
+
+    vise_status_t set_pause_page_active(vise_handle_t handle, bool active) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, set_pause_page_active),
+                      sizeof(api_->set_pause_page_active)) ||
+            !api_->set_pause_page_active)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->set_pause_page_active(api_->ctx, handle, active ? 1 : 0);
+    }
+
+    vise_status_t return_to_pause_entry(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, return_to_pause_entry),
+                      sizeof(api_->return_to_pause_entry)) ||
+            !api_->return_to_pause_entry)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->return_to_pause_entry(api_->ctx, handle);
     }
 
 private:

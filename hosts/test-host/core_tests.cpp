@@ -2,9 +2,13 @@
 #include <vise.hpp>
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1775,8 +1779,49 @@ bool abi_13_events()
     return true;
 }
 
+struct SlotReuse {
+    vise::Host api;
+    vise_handle_t self{};
+    vise_handle_t b{};
+    int b_runs = 0;
+    vise_status_t unregistered = VISE_ERR_INTERNAL;
+    vise_status_t registered = VISE_ERR_INTERNAL;
+};
+
+void VISE_CALL slot_reuse_b(void* user)
+{
+    auto& s = *static_cast<SlotReuse*>(user);
+    ++s.b_runs;
+    while (s.api.script_wait(1000.0) == VISE_OK) {
+    }
+}
+
+void VISE_CALL slot_reuse_a(void* user)
+{
+    auto& s = *static_cast<SlotReuse*>(user);
+    s.unregistered = s.api.unregister_script(s.self);
+    s.registered = s.api.register_script(slot_reuse_b, &s, &s.b);
+}
+
 bool abi_14_sdk()
 {
+    // 0. A script that unregisters itself and registers another script into its
+    //    freed slot must not mark that script finished when it returns.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        SlotReuse reuse{vise::Host(first_api)};
+        CHECK(reuse.api.register_script(slot_reuse_a, &reuse, &reuse.self) == VISE_OK);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(reuse.unregistered == VISE_OK && reuse.registered == VISE_OK);
+        CHECK(reuse.b.id == reuse.self.id && reuse.b.generation != reuse.self.generation);
+        CHECK(core.dispatch(0.0) == VISE_OK);
+        CHECK(reuse.b_runs == 1 && core.script_count() == 1u);
+        CHECK(reuse.api.unregister_script(reuse.b) == VISE_OK);
+        plugin.stop();
+    }
+
     // 1. Script fibers: spawn, script_wait(0), script_wait(100), invoke_native inside fiber,
     //    slot reclamation on exit, unregister_script, and shutdown cleanup.
     {
@@ -2028,6 +2073,424 @@ bool abi_14_sdk()
     return true;
 }
 
+// HUD/key callbacks run on the render and window threads; a plugin stopped on
+// another thread must not reach its shutdown while one of them is still running.
+struct DrainState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    std::atomic<bool> shutdown_ran{false};
+    bool shutdown_seen_in_callback = false;
+    Core::Plugin* stop_self = nullptr;
+};
+
+DrainState* g_drain = nullptr;
+
+void VISE_CALL drain_shutdown(const vise_host_api_v1*)
+{
+    g_drain->shutdown_ran = true;
+}
+
+void drain_block(DrainState& s)
+{
+    std::unique_lock lock(s.mutex);
+    s.entered = true;
+    s.cv.notify_all();
+    s.cv.wait(lock, [&] { return s.release; });
+    s.shutdown_seen_in_callback = s.shutdown_ran.load();
+}
+
+void VISE_CALL drain_hud(void* user, const vise_draw_api_v1*)
+{
+    drain_block(*static_cast<DrainState*>(user));
+}
+
+void VISE_CALL drain_key(void* user, uint32_t, int32_t, uint32_t)
+{
+    drain_block(*static_cast<DrainState*>(user));
+}
+
+void VISE_CALL stop_self_hud(void* user, const vise_draw_api_v1*)
+{
+    auto& s = *static_cast<DrainState*>(user);
+    s.stop_self->stop();
+    s.shutdown_seen_in_callback = s.shutdown_ran.load();
+}
+
+// Blocks one callback in thread A, stops the plugin in thread B, and checks the
+// shutdown waits for the callback.
+bool drain_one(bool key)
+{
+    DrainState state;
+    g_drain = &state;
+    Core core(nullptr, nullptr, /*enable_overlay=*/true);
+    Core::Plugin plugin(core);
+    CHECK(plugin.start(init_first, drain_shutdown) == VISE_OK);
+    const vise::Host api(first_api);
+    vise_handle_t handle{};
+    CHECK((key ? api.register_key(drain_key, &state, &handle)
+               : api.register_hud(drain_hud, &state, &handle)) == VISE_OK);
+
+    vise_draw_api_v1 draw{};
+    draw.size = sizeof(draw);
+    std::thread dispatcher([&] {
+        if (key)
+            (void)core.dispatch_key(0x41u, true);
+        else
+            (void)core.dispatch_hud(&draw);
+    });
+    {
+        std::unique_lock lock(state.mutex);
+        state.cv.wait(lock, [&] { return state.entered; });
+    }
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] {
+        plugin.stop();
+        stopped = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool early_shutdown = state.shutdown_ran.load();
+    const bool early_stop = stopped.load();
+    {
+        std::scoped_lock lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+    dispatcher.join();
+    stopper.join();
+    g_drain = nullptr;
+
+    CHECK(!early_shutdown && !early_stop);
+    CHECK(!state.shutdown_seen_in_callback);
+    CHECK(state.shutdown_ran.load() && stopped.load());
+    CHECK((key ? core.key_count() : core.hud_count()) == 0u);
+    return true;
+}
+
+bool callback_drain()
+{
+    CHECK(drain_one(false));
+    CHECK(drain_one(true));
+
+    // A stop() from inside the plugin's own HUD callback finishes at once rather
+    // than waiting for itself.
+    DrainState state;
+    g_drain = &state;
+    Core core(nullptr, nullptr, /*enable_overlay=*/true);
+    Core::Plugin plugin(core);
+    state.stop_self = &plugin;
+    CHECK(plugin.start(init_first, drain_shutdown) == VISE_OK);
+    const vise::Host api(first_api);
+    vise_handle_t handle{};
+    CHECK(api.register_hud(stop_self_hud, &state, &handle) == VISE_OK);
+    vise_draw_api_v1 draw{};
+    draw.size = sizeof(draw);
+    CHECK(core.dispatch_hud(&draw) == VISE_OK);
+    g_drain = nullptr;
+    CHECK(state.shutdown_seen_in_callback && core.hud_count() == 0u);
+    CHECK(plugin.info() == nullptr);
+    return true;
+}
+
+struct PauseTestContext {
+    vise::Host api;
+    vise_handle_t entry{};
+    int select_calls = 0;
+    int command_calls = 0;
+    int32_t select_return = 1;
+    int32_t command_return = 1;
+    bool open_page_on_select = true;
+    bool return_on_back_rva = false;
+    uint64_t back_rva = 0x6318170u;
+    uint64_t last_event_rva = 0u;
+    uint32_t last_kind = 0u;
+    void* last_router = nullptr;
+    void* last_event = nullptr;
+    bool throw_on_select = false;
+    bool throw_on_command = false;
+};
+
+int32_t VISE_CALL pause_test_select(void* user, vise_handle_t entry)
+{
+    auto& ctx = *static_cast<PauseTestContext*>(user);
+    ++ctx.select_calls;
+    if (ctx.throw_on_select)
+        throw 77;
+    if (ctx.open_page_on_select)
+        (void)ctx.api.set_pause_page_active(entry, true);
+    return ctx.select_return;
+}
+
+int32_t VISE_CALL pause_test_command(void* user, vise_handle_t entry,
+                                     const vise_pause_command_v1* cmd)
+{
+    auto& ctx = *static_cast<PauseTestContext*>(user);
+    ++ctx.command_calls;
+    if (cmd) {
+        ctx.last_event_rva = cmd->event_rva;
+        ctx.last_kind = cmd->kind;
+        ctx.last_router = cmd->router;
+        ctx.last_event = cmd->event;
+    }
+    if (ctx.throw_on_command)
+        throw 88;
+    if (ctx.return_on_back_rva && cmd && cmd->event_rva == ctx.back_rva) {
+        (void)ctx.api.return_to_pause_entry(entry);
+        return 1;
+    }
+    return ctx.command_return;
+}
+
+struct MockPauseBackendState {
+    uint32_t next_id = 100u;
+    int add_calls = 0;
+    int remove_calls = 0;
+    int active_calls = 0;
+    int restore_focus_calls = 0;
+    uint32_t active_row = 0u;
+    uint32_t last_restored_row = 0u;
+    uint32_t last_removed_row = 0u;
+};
+
+vise_status_t mock_pause_add(void* user, std::string_view, uint32_t* out_id) noexcept
+{
+    auto& s = *static_cast<MockPauseBackendState*>(user);
+    ++s.add_calls;
+    *out_id = s.next_id++;
+    return VISE_OK;
+}
+
+vise_status_t mock_pause_remove(void* user, uint32_t row_id) noexcept
+{
+    auto& s = *static_cast<MockPauseBackendState*>(user);
+    ++s.remove_calls;
+    s.last_removed_row = row_id;
+    if (s.active_row == row_id)
+        s.active_row = 0u;
+    return VISE_OK;
+}
+
+vise_status_t mock_pause_set_active(void* user, uint32_t row_id, bool active,
+                                    bool restore_focus) noexcept
+{
+    auto& s = *static_cast<MockPauseBackendState*>(user);
+    ++s.active_calls;
+    if (active) {
+        if (s.active_row != 0u && s.active_row != row_id)
+            return VISE_ERR_ALREADY_REGISTERED;
+        s.active_row = row_id;
+    } else if (s.active_row == row_id) {
+        s.active_row = 0u;
+    }
+    if (restore_focus) {
+        ++s.restore_focus_calls;
+        s.last_restored_row = row_id;
+    }
+    return VISE_OK;
+}
+
+int32_t VISE_CALL drain_pause_select(void* user, vise_handle_t)
+{
+    drain_block(*static_cast<DrainState*>(user));
+    return 1;
+}
+
+bool abi_15_pause_menu()
+{
+    // 1. Disabled by default: capability is 0 and registration returns NOT_SUPPORTED.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        CHECK(!api.has_pause_menu());
+        PauseTestContext ctx{api};
+        vise_handle_t h{};
+        CHECK(api.register_pause_entry("Custom Radio", pause_test_select, pause_test_command,
+                                       &ctx, &h) == VISE_ERR_NOT_SUPPORTED);
+        CHECK(!vise_handle_valid(h));
+        plugin.stop();
+    }
+
+    // 2. Full lifecycle with backend: validation, select, page active command routing,
+    //    pass-through, return_to_pause_entry without unpausing, rebuild reset, and cleanup.
+    {
+        MockPauseBackendState backend_state{};
+        const Core::PauseMenuBackend backend{
+            &backend_state, mock_pause_add, mock_pause_remove, mock_pause_set_active};
+        Core core;
+        core.set_pause_menu_backend(&backend);
+        Core::Plugin plugin(core);
+        Core::Plugin other(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        CHECK(other.start(init_second) == VISE_OK);
+        const vise::Host api(first_api);
+        const vise::Host api2(second_api);
+        CHECK(api.has_pause_menu());
+
+        PauseTestContext ctx{api};
+        vise_handle_t h{};
+        // Invalid descriptors rejected.
+        vise_pause_entry_desc_v1 bad{};
+        CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
+        bad.size = sizeof(bad);
+        bad.flags = 1u;
+        bad.label = vise::view("Radio");
+        bad.on_select = pause_test_select;
+        CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
+        bad.flags = 0u;
+        bad.label = vise::view("");
+        CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
+        bad.label = vise::view("Bad\nLabel");
+        CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
+        bad.label = vise::view("Valid");
+        bad.on_select = nullptr;
+        CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
+
+        // Register Custom Radio entry.
+        CHECK(api.register_pause_entry("Custom Radio", pause_test_select, pause_test_command,
+                                       &ctx, &ctx.entry) == VISE_OK);
+        CHECK(vise_handle_valid(ctx.entry));
+        CHECK(core.pause_entry_count() == 1u && backend_state.add_calls == 1);
+        // Duplicate label across plugins rejected.
+        vise_handle_t dup{};
+        CHECK(api2.register_pause_entry("Custom Radio", pause_test_select, nullptr, &ctx, &dup) ==
+              VISE_ERR_ALREADY_REGISTERED);
+        // Second plugin registers its own entry.
+        PauseTestContext ctx2{api2};
+        ctx2.open_page_on_select = false;
+        ctx2.select_return = 0; // pass-through
+        CHECK(api2.register_pause_entry("Other Mod", pause_test_select, nullptr, &ctx2,
+                                        &ctx2.entry) == VISE_OK);
+        CHECK(core.pause_entry_count() == 2u);
+
+        // Cross-plugin ownership enforced.
+        CHECK(api2.set_pause_page_active(ctx.entry, true) == VISE_ERR_NOT_FOUND);
+        CHECK(api2.return_to_pause_entry(ctx.entry) == VISE_ERR_NOT_FOUND);
+        CHECK(api2.unregister_pause_entry(ctx.entry) == VISE_ERR_NOT_FOUND);
+
+        // Before page is active, commands pass through.
+        int dummy_router = 1;
+        int dummy_event = 2;
+        vise_pause_command_v1 nav_cmd{
+            sizeof(vise_pause_command_v1), VISE_PAUSE_CMD_UNKNOWN, 0x6318190u,
+            &dummy_router, &dummy_event};
+        CHECK(!core.dispatch_pause_command(nav_cmd));
+        CHECK(ctx.command_calls == 0);
+
+        // Selecting entry 2 returns 0 -> passes through.
+        CHECK(!core.dispatch_pause_select(ctx2.entry));
+        CHECK(ctx2.select_calls == 1);
+
+        // Selecting entry 1 activates its settings page and consumes A.
+        CHECK(core.dispatch_pause_select(ctx.entry));
+        CHECK(ctx.select_calls == 1 && backend_state.active_row == 100u);
+        // Another entry cannot steal active page ownership while entry 1's page is open.
+        CHECK(api2.set_pause_page_active(ctx2.entry, true) == VISE_ERR_ALREADY_REGISTERED);
+
+        // While page is active, commands route to entry 1's on_command.
+        ctx.command_return = 1;
+        CHECK(core.dispatch_pause_command(nav_cmd));
+        CHECK(ctx.command_calls == 1 && ctx.last_event_rva == 0x6318190u &&
+              ctx.last_router == &dummy_router && ctx.last_event == &dummy_event);
+
+        // Unhandled command (returning 0) passes through.
+        ctx.command_return = 0;
+        CHECK(!core.dispatch_pause_command(nav_cmd));
+        CHECK(ctx.command_calls == 2);
+
+        // Back command triggers return_to_pause_entry and returns 1 (consumes Back so no unpause).
+        ctx.return_on_back_rva = true;
+        vise_pause_command_v1 back_cmd{
+            sizeof(vise_pause_command_v1), VISE_PAUSE_CMD_UNKNOWN, ctx.back_rva,
+            &dummy_router, &dummy_event};
+        CHECK(core.dispatch_pause_command(back_cmd));
+        CHECK(backend_state.active_row == 0u && backend_state.restore_focus_calls == 1 &&
+              backend_state.last_restored_row == 100u);
+
+        // After returning, subsequent Back commands pass through to game.
+        CHECK(!core.dispatch_pause_command(back_cmd));
+        CHECK(ctx.command_calls == 3);
+
+        // Pause menu rebuild clears any active page.
+        CHECK(api.set_pause_page_active(ctx.entry, true) == VISE_OK);
+        core.notify_pause_menu_rebuilt();
+        CHECK(!core.dispatch_pause_command(nav_cmd));
+
+        // Plugin shutdown automatically removes its entry from Core and backend.
+        plugin.stop();
+        CHECK(core.pause_entry_count() == 1u && backend_state.remove_calls == 1 &&
+              backend_state.last_removed_row == 100u);
+        other.stop();
+        CHECK(core.pause_entry_count() == 0u && backend_state.remove_calls == 2);
+    }
+
+    // 3. Fault isolation in on_select and on_command quarantines faulting entries safely.
+    {
+        Core core;
+        core.set_pause_menu_enabled(true);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        PauseTestContext ctx{api};
+        ctx.throw_on_command = true;
+        CHECK(api.register_pause_entry("Faulty", pause_test_select, pause_test_command,
+                                       &ctx, &ctx.entry) == VISE_OK);
+        CHECK(core.dispatch_pause_select(ctx.entry));
+        vise_pause_command_v1 cmd{sizeof(vise_pause_command_v1), VISE_PAUSE_CMD_ACCEPT, 0u,
+                                  nullptr, nullptr};
+        CHECK(!core.dispatch_pause_command(cmd));
+        CHECK(core.pause_entry_count() == 0u);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(plugin.faulted());
+        plugin.stop();
+    }
+
+    // 4. Shutdown drains an in-flight pause callback before running vise_plugin_shutdown.
+    {
+        DrainState state;
+        g_drain = &state;
+        Core core;
+        core.set_pause_menu_enabled(true);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first, drain_shutdown) == VISE_OK);
+        const vise::Host api(first_api);
+        vise_handle_t handle{};
+        CHECK(api.register_pause_entry("Drain Entry", drain_pause_select, nullptr, &state,
+                                       &handle) == VISE_OK);
+
+        std::thread dispatcher([&] { (void)core.dispatch_pause_select(handle); });
+        {
+            std::unique_lock lock(state.mutex);
+            state.cv.wait(lock, [&] { return state.entered; });
+        }
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] {
+            plugin.stop();
+            stopped = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const bool early_shutdown = state.shutdown_ran.load();
+        const bool early_stop = stopped.load();
+        {
+            std::scoped_lock lock(state.mutex);
+            state.release = true;
+        }
+        state.cv.notify_all();
+        dispatcher.join();
+        stopper.join();
+        g_drain = nullptr;
+
+        CHECK(!early_shutdown && !early_stop);
+        CHECK(!state.shutdown_seen_in_callback);
+        CHECK(state.shutdown_ran.load() && stopped.load());
+        CHECK(core.pause_entry_count() == 0u);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2061,9 +2524,15 @@ int main(int argc, char** argv)
     if (scenario == "sdk_14")
         return abi_14_sdk() ? 0 : 1;
 
+    if (scenario == "callback_drain")
+        return callback_drain() ? 0 : 1;
+
+    if (scenario == "pause_menu_abi")
+        return abi_15_pause_menu() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, events_abi, or sdk_14\n",
+        "ui_overlay, natives_abi, events_abi, sdk_14, callback_drain, or pause_menu_abi\n",
         stderr);
     return 2;
 }

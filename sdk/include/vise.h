@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 4
+#define VISE_ABI_MINOR 5
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -178,6 +178,51 @@ typedef void (VISE_CALL *vise_key_fn)(
     uint32_t vk_code,
     int32_t down,
     uint32_t modifiers);
+
+/* Native pause menu entry and command callbacks (ABI 1.5, "pause_menu" capability). */
+#define VISE_PAUSE_ENTRY_MAX_LABEL_BYTES 255u
+
+typedef enum vise_pause_command_kind {
+    VISE_PAUSE_CMD_UNKNOWN = 0,
+    VISE_PAUSE_CMD_ACCEPT  = 1  /* Accept / A / Enter on the pause menu */
+} vise_pause_command_kind_t;
+
+/* Command delivered to vise_pause_command_fn while an entry's custom settings
+ * page is active. router and event are borrowed pointers valid only for the
+ * duration of the callback. */
+typedef struct vise_pause_command_v1 {
+    uint32_t size;          /* sizeof(vise_pause_command_v1) */
+    uint32_t kind;          /* vise_pause_command_kind_t */
+    uint64_t event_rva;     /* Event vtable RVA relative to game image base, or 0 */
+    void *router;           /* Borrowed game UI router pointer */
+    void *event;            /* Borrowed game UI event pointer */
+} vise_pause_command_v1;
+
+/* Invoked when the player selects (Accept / A) this custom pause menu entry.
+ * Return non-zero if the plugin handled the selection (suppressing VISE's
+ * default page and the game's cloned Settings action), or 0 to pass through
+ * to VISE and the game as usual. */
+typedef int32_t (VISE_CALL *vise_pause_select_fn)(
+    void *user,
+    vise_handle_t entry);
+
+/* Invoked for pause menu router commands while this entry's custom page is
+ * active (set_pause_page_active(..., 1)). Return non-zero to consume the
+ * command so VISE and the game do not act on it (e.g. Back/B closes the page
+ * without unpausing); return 0 to pass through to VISE and the game as usual. */
+typedef int32_t (VISE_CALL *vise_pause_command_fn)(
+    void *user,
+    vise_handle_t entry,
+    const vise_pause_command_v1 *command);
+
+typedef struct vise_pause_entry_desc_v1 {
+    uint32_t size;                    /* Must be sizeof(vise_pause_entry_desc_v1) */
+    uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
+    vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
+    vise_pause_select_fn on_select;   /* Required: selection callback */
+    vise_pause_command_fn on_command; /* Optional: command handler while page active */
+    void *user;                       /* Opaque pointer passed to callbacks */
+} vise_pause_entry_desc_v1;
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -356,6 +401,36 @@ typedef struct vise_host_api_v1 {
 
     /* Remove a keyboard event callback previously created by register_key. */
     vise_status_t (VISE_CALL *unregister_key)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* --- Appended in ABI 1.5 --- */
+
+    /* Register a custom native pause menu entry ("pause_menu" capability).
+     * Automatically unregistered on plugin shutdown or fault quarantine. */
+    vise_status_t (VISE_CALL *register_pause_entry)(
+        void *ctx,
+        const vise_pause_entry_desc_v1 *desc,
+        vise_handle_t *out_handle);
+
+    /* Remove a pause menu entry previously created by register_pause_entry. */
+    vise_status_t (VISE_CALL *unregister_pause_entry)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* Mark this entry's custom settings page active (1) or inactive (0).
+     * While active, pause menu commands are routed to the entry's on_command
+     * callback before VISE or the game handles them. Only one entry may hold
+     * active page ownership at a time. */
+    vise_status_t (VISE_CALL *set_pause_page_active)(
+        void *ctx,
+        vise_handle_t handle,
+        int32_t active);
+
+    /* Close this entry's custom settings page and return focus to this same
+     * pause menu entry without unpausing the game. Safe to call from
+     * on_command (return non-zero to consume Back/B) or from a script tick. */
+    vise_status_t (VISE_CALL *return_to_pause_entry)(
         void *ctx,
         vise_handle_t handle);
 } vise_host_api_v1;

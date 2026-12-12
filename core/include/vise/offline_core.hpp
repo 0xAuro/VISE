@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -27,13 +28,24 @@ public:
     static constexpr std::size_t script_capacity = vise::core::FiberScheduler::max_fibers;
     static constexpr std::size_t hud_capacity = 16;
     static constexpr std::size_t key_capacity = 16;
+    static constexpr std::size_t pause_capacity = 8;
     static constexpr std::size_t max_ui_tab_name = 64;
+    static constexpr std::size_t max_pause_label = VISE_PAUSE_ENTRY_MAX_LABEL_BYTES;
     static constexpr std::size_t max_event_name = VISE_EVENT_MAX_NAME_BYTES;
     static constexpr std::size_t max_event_payload = VISE_EVENT_MAX_PAYLOAD_BYTES;
     static constexpr std::size_t max_queued_events = 256;
     static constexpr std::size_t max_event_emit_depth = 8;
     using LogSink = void (*)(void*, vise_log_level_t, vise_str_view_t) noexcept;
     using UiTabObserver = void (*)(void*, vise_str_view_t) noexcept;
+
+    struct PauseMenuBackend {
+        void* user = nullptr;
+        vise_status_t (*add_row)(void* user, std::string_view label,
+                                 uint32_t* out_row_id) noexcept = nullptr;
+        vise_status_t (*remove_row)(void* user, uint32_t row_id) noexcept = nullptr;
+        vise_status_t (*set_page_active)(void* user, uint32_t row_id, bool active,
+                                         bool restore_focus) noexcept = nullptr;
+    };
 
     enum class StartFailure {
         none,
@@ -82,6 +94,7 @@ public:
     std::size_t script_count() const noexcept;
     std::size_t hud_count() const noexcept;
     std::size_t key_count() const noexcept;
+    std::size_t pause_entry_count() const noexcept;
     void log(vise_log_level_t level, std::string_view message) const noexcept;
 
     // Emit a host-originated event over the ABI 1.3 event bus. Safe from any thread;
@@ -120,6 +133,22 @@ public:
     // Thread-safe game-window keyboard event dispatch (ABI 1.4). Safe to call
     // from the window thread concurrently with dispatch().
     vise_status_t dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers = 0u) noexcept;
+
+    // Native pause menu callback bridge (ABI 1.5, "pause_menu" capability).
+    // Passing a non-null backend enables the "pause_menu" capability and binds
+    // row lifecycle to the game UI; set_pause_menu_enabled(true) enables pure
+    // offline mode with synthetic row ids for tests.
+    void set_pause_menu_backend(const PauseMenuBackend* backend) noexcept;
+    void set_pause_menu_enabled(bool enabled) noexcept;
+    bool pause_menu_enabled() const noexcept;
+    // Returns true if a plugin handled the selection/command, false to pass through.
+    bool dispatch_pause_select(vise_handle_t handle) noexcept;
+    bool dispatch_pause_select_row(uint32_t backend_row_id) noexcept;
+    bool dispatch_pause_command(const vise_pause_command_v1& command) noexcept;
+    bool dispatch_pause_command_row(uint32_t backend_row_id,
+                                    const vise_pause_command_v1& command) noexcept;
+    // Clears any active custom page flags when the game rebuilds the pause list.
+    void notify_pause_menu_rebuilt() noexcept;
 
     class Plugin {
     public:
@@ -178,6 +207,12 @@ public:
         static vise_status_t VISE_CALL register_key(void*, vise_key_fn, void*,
                                                     vise_handle_t*) noexcept;
         static vise_status_t VISE_CALL unregister_key(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL register_pause_entry(void*, const vise_pause_entry_desc_v1*,
+                                                            vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unregister_pause_entry(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL set_pause_page_active(void*, vise_handle_t,
+                                                             int32_t) noexcept;
+        static vise_status_t VISE_CALL return_to_pause_entry(void*, vise_handle_t) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -187,6 +222,7 @@ public:
         vise_plugin_shutdown_fn shutdown_ = nullptr;
         std::atomic<State> state_{State::stopped};
         uint32_t active_callback_depth_ = 0u;
+        uint32_t async_inflight_ = 0u; // HUD/key callbacks running; guarded by async_inflight_mutex_
     };
 
 private:
@@ -253,6 +289,18 @@ private:
         uint32_t generation = 0;
     };
 
+    struct PauseSlot {
+        Plugin* owner = nullptr;
+        vise_pause_select_fn on_select = nullptr;
+        vise_pause_command_fn on_command = nullptr;
+        void* user = nullptr;
+        uint32_t generation = 0;
+        uint32_t backend_row_id = 0;
+        bool page_active = false;
+        std::array<char, max_pause_label> label{};
+        std::size_t label_len = 0;
+    };
+
     struct AsyncFault {
         Plugin* owner = nullptr;
         const char* prefix = nullptr;
@@ -273,9 +321,18 @@ private:
     void erase_hud_locked(HudSlot& slot) noexcept;
     KeySlot* find_key_locked(vise_handle_t handle) noexcept;
     void erase_key_locked(KeySlot& slot) noexcept;
+    PauseSlot* find_pause_locked(vise_handle_t handle) noexcept;
+    PauseSlot* find_pause_by_row_locked(uint32_t backend_row_id) noexcept;
+    vise_handle_t pause_handle_for_slot(const PauseSlot& slot) const noexcept;
+    uint32_t erase_pause_locked(PauseSlot& slot) noexcept;
+    void remove_backend_rows(const std::array<uint32_t, pause_capacity>& rows,
+                             std::size_t count) noexcept;
     void record_async_fault(Plugin* owner, const char* prefix,
                             const vise::core::FaultReport& report) noexcept;
     void drain_async_faults() noexcept;
+    void begin_async_callback(Plugin& owner) noexcept;
+    void end_async_callback(Plugin& owner) noexcept;
+    void drain_async_callbacks(Plugin& owner) noexcept;
     void clear(Plugin& owner) noexcept;
     vise_status_t add(Plugin& owner, vise_tick_fn callback, void* user,
                       vise_handle_t& handle) noexcept;
@@ -289,6 +346,15 @@ private:
                           vise_handle_t& handle) noexcept;
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
+    vise_status_t add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc,
+                                  vise_handle_t& handle) noexcept;
+    vise_status_t remove_pause_entry(Plugin& owner, vise_handle_t handle) noexcept;
+    vise_status_t update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
+                                          bool restore_focus) noexcept;
+    bool invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
+                             void* user) noexcept;
+    bool invoke_pause_command(Plugin* owner, vise_handle_t handle, vise_pause_command_fn callback,
+                              void* user, const vise_pause_command_v1& command) noexcept;
     vise_status_t emit_event_impl(Plugin* sender, vise_str_view_t name,
                                   vise_str_view_t payload_json, uint32_t flags) noexcept;
     void deliver_event_snapshot(const std::array<vise_handle_t, event_capacity>& pending,
@@ -322,8 +388,16 @@ private:
     std::array<KeySlot, key_capacity> key_slots_{};
     std::array<vise_handle_t, key_capacity> key_order_{};
     std::size_t key_count_ = 0;
+    mutable std::mutex pause_mutex_;
+    std::array<PauseSlot, pause_capacity> pause_slots_{};
+    std::size_t pause_count_ = 0;
+    uint32_t next_synthetic_pause_row_id_ = 1u;
+    bool pause_menu_enabled_ = false;
+    PauseMenuBackend pause_backend_{};
     mutable std::mutex async_fault_mutex_;
     std::vector<AsyncFault> async_faults_;
+    std::mutex async_inflight_mutex_;
+    std::condition_variable async_inflight_cv_;
     // Declared after script_slots_ so suspended fibers tear down before their slot storage.
     vise::core::FiberScheduler fiber_scheduler_{};
     LogSink sink_;

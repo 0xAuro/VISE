@@ -4350,6 +4350,145 @@ bool test_teardown_clears_active_runtime_and_null_image_base()
     return true;
 }
 
+bool test_pause_plugin_callbacks()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.pause_symbols_ok = true;
+    game_ui_set_override_ready(runtime, false);
+    game_ui_set_pause_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->available == 1u);
+
+    game_ui_pause_hook_install(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_parse_array)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_attach)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_send)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_route)));
+
+    // Plugin rows can register even when thread_ready() is false (e.g. inside vise_plugin_init).
+    g_fake.thread_ok = false;
+    uint32_t plugin_row_id = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", &plugin_row_id) == VISE_OK);
+    CHECK(plugin_row_id != 0u);
+    // Duplicate label rejected.
+    uint32_t dup_id = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", &dup_id) ==
+          VISE_ERR_ALREADY_REGISTERED);
+    g_fake.thread_ok = true;
+
+    // Luau pause_row_remove cannot remove a plugin-owned row.
+    CHECK(api->pause_row_remove(api->ctx, plugin_row_id) == VISE_ERR_NOT_FOUND);
+
+    // Attach a fake widget pointer to our plugin row and focus it via game_ui_pause_send.
+    int fake_widget = 0;
+    {
+        std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+        runtime.pause_rows[0].widget = &fake_widget;
+    }
+
+    struct CallbackHarness {
+        GameUiRuntime* rt = nullptr;
+        uint32_t row_id = 0u;
+        int select_count = 0;
+        int command_count = 0;
+        int rebuilt_count = 0;
+        uint64_t last_rva = 0u;
+        uint32_t last_kind = 0u;
+        bool consume_unknown = true;
+        bool return_on_back = false;
+    } harness{&runtime, plugin_row_id};
+
+    constexpr uint64_t kBackEventRva = 0x6318170ull;
+    constexpr uint64_t kDownEventRva = 0x6318180ull;
+    constexpr uint64_t kAcceptEventRva = 0x6318160ull;
+    constexpr uint64_t kFocusGainedRva = 0x6317300ull;
+    constexpr uint64_t kFocusLostRva = 0x6317340ull;
+
+    game_ui_set_pause_callbacks(
+        runtime,
+        [](void* user, uint32_t row_id) noexcept -> int32_t {
+            auto& h = *static_cast<CallbackHarness*>(user);
+            if (row_id != h.row_id)
+                return 0;
+            ++h.select_count;
+            (void)game_ui_pause_plugin_set_page_active(*h.rt, row_id, true, false);
+            return 1;
+        },
+        [](void* user, uint32_t row_id, uint32_t kind, uint64_t event_rva, void*,
+           void*) noexcept -> int32_t {
+            auto& h = *static_cast<CallbackHarness*>(user);
+            if (row_id != h.row_id)
+                return 0;
+            ++h.command_count;
+            h.last_rva = event_rva;
+            h.last_kind = kind;
+            if (h.return_on_back && event_rva == kBackEventRva) {
+                (void)game_ui_pause_plugin_set_page_active(*h.rt, row_id, false, true);
+                return 1;
+            }
+            return h.consume_unknown ? 1 : 0;
+        },
+        [](void* user) noexcept { ++static_cast<CallbackHarness*>(user)->rebuilt_count; },
+        &harness);
+
+    auto make_msg = [&](uint64_t rva) {
+        std::array<uint8_t, 16> buf{};
+        void* vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+        std::memcpy(buf.data(), &vtable, sizeof(vtable));
+        return buf;
+    };
+
+    auto focus_gained = make_msg(kFocusGainedRva);
+    auto focus_lost = make_msg(kFocusLostRva);
+    auto accept_ev = make_msg(kAcceptEventRva);
+    auto down_ev = make_msg(kDownEventRva);
+    auto back_ev = make_msg(kBackEventRva);
+    int fake_router = 0;
+
+    // 1. Focus row and press Accept -> on_select opens plugin page and consumes A (no game route).
+    game_ui_pause_send(&fake_widget, focus_gained.data());
+    CHECK(runtime.pause_focused == 0);
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
+    CHECK(harness.select_count == 1 && g_ps.pause_route_calls == 0);
+    CHECK(runtime.pause_rows[0].custom_page_active);
+
+    // 2. While plugin page is active, Down routes to on_command and is consumed.
+    CHECK(game_ui_pause_route(&fake_router, down_ev.data()) == 1);
+    CHECK(harness.command_count == 1 && harness.last_rva == kDownEventRva &&
+          harness.last_kind == VISE_PAUSE_CMD_UNKNOWN && g_ps.pause_route_calls == 0);
+
+    // 3. Unhandled command passes through to original pause router (returns 7).
+    harness.consume_unknown = false;
+    CHECK(game_ui_pause_route(&fake_router, down_ev.data()) == 7);
+    CHECK(harness.command_count == 2 && g_ps.pause_route_calls == 1);
+
+    // 4. Even if focus_lost happened while plugin page was open, returning to pause entry on Back
+    //    consumes Back (no unpause!) AND restores focus to the same pause entry.
+    game_ui_pause_send(&fake_widget, focus_lost.data());
+    CHECK(runtime.pause_focused == -1);
+    harness.return_on_back = true;
+    CHECK(game_ui_pause_route(&fake_router, back_ev.data()) == 1);
+    CHECK(!runtime.pause_rows[0].custom_page_active);
+    CHECK(runtime.pause_focused == 0 && g_ps.pause_route_calls == 1);
+
+    // 5. Pressing Back again now passes through to the game (unpause).
+    CHECK(game_ui_pause_route(&fake_router, back_ev.data()) == 7);
+    CHECK(g_ps.pause_route_calls == 2);
+
+    // 6. Pressing Accept again re-enters the same pause menu entry cleanly.
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
+    CHECK(harness.select_count == 2 && runtime.pause_rows[0].custom_page_active);
+
+    // 7. Cleanup and callback teardown.
+    game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
+    CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -4397,7 +4536,8 @@ int main()
         !test_radio_hardening_null_storage_rollback_and_disabled() ||
         !test_picture_empty_scripts_dir_rejected() ||
         !test_phone_screen_rect_and_open_state() ||
-        !test_teardown_clears_active_runtime_and_null_image_base()) {
+        !test_teardown_clears_active_runtime_and_null_image_base() ||
+        !test_pause_plugin_callbacks()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

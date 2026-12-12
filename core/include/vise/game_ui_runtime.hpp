@@ -236,6 +236,8 @@ struct GameUiRuntime {
 
     struct PauseRowEntry {
         bool active = false;
+        bool plugin_owned = false;       // native ASI pause entry (ABI 1.5)
+        bool custom_page_active = false; // plugin's own settings page is active
         uint32_t id = 0u;
         uint32_t label = 0u;  // text-hook heading hash
         uint32_t button = 0u; // text-hook button label hash
@@ -252,10 +254,16 @@ struct GameUiRuntime {
         uint8_t value = 0u;    // the lent switch's byte
         bool changed = false;  // set by the value-change detour
     };
-    std::mutex pause_mutex; // guards pause_rows, pause_focused, pause_shape_matches
+    std::mutex pause_mutex; // guards pause_rows, pause_focused, pause_shape_matches, pause callbacks
     std::array<PauseRowEntry, 4> pause_rows{};
     int32_t pause_focused = -1;
     uint32_t pause_shape_matches = 0u;
+    int32_t (*pause_on_select)(void* user, uint32_t row_id) noexcept = nullptr;
+    int32_t (*pause_on_command)(void* user, uint32_t row_id, uint32_t kind,
+                                uint64_t event_rva, void* router, void* event) noexcept = nullptr;
+    void (*pause_on_rebuilt)(void* user) noexcept = nullptr;
+    void* pause_callback_user = nullptr;
+    std::atomic<uint32_t> pause_cb_inflight{0u};
     std::mutex settings_mutex; // guards the section and rows
     std::array<SettingsRowEntry, 8> settings_rows{};
     std::array<uint8_t, 8> settings_values{}; // stable bytes the rows reference
@@ -578,6 +586,19 @@ bool game_ui_archive_watch_start(GameUiRuntime& runtime, uint64_t image_base,
 void game_ui_set_radio_ready(GameUiRuntime& runtime, bool hook_installed) noexcept;
 void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_settings_ready(GameUiRuntime& runtime, bool ready) noexcept;
+vise_status_t game_ui_pause_plugin_row_add(
+    GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept;
+vise_status_t game_ui_pause_plugin_row_remove(
+    GameUiRuntime& runtime, uint32_t id) noexcept;
+vise_status_t game_ui_pause_plugin_set_page_active(
+    GameUiRuntime& runtime, uint32_t id, bool active, bool restore_focus) noexcept;
+void game_ui_set_pause_callbacks(
+    GameUiRuntime& runtime,
+    int32_t (*on_select)(void* user, uint32_t row_id) noexcept,
+    int32_t (*on_command)(void* user, uint32_t row_id, uint32_t kind,
+                          uint64_t event_rva, void* router, void* event) noexcept,
+    void (*on_rebuilt)(void* user) noexcept,
+    void* user) noexcept;
 void game_ui_pause_hook_install(
     void* parse_original,
     void* attach_original,

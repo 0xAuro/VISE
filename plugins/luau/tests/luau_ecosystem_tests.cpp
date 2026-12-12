@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -349,6 +350,58 @@ bool unit_storage_and_input()
     CHECK(vise::luau::parse_json("\"\\uD83D\\uDE00\"", emoji));
     CHECK(emoji.is_string() && std::get<std::string>(emoji.value) == "\xF0\x9F\x98\x80");
 
+    // UTF-8 BOM handling: single leading BOM accepted; BOM-only and double BOM rejected.
+    {
+        vise::luau::DataValue bom_parsed;
+        CHECK(vise::luau::parse_json("\xEF\xBB\xBF{\"ok\":true}", bom_parsed));
+        CHECK(bom_parsed.is_object());
+        const auto& bom_obj = std::get<vise::luau::DataObject>(bom_parsed.value);
+        CHECK(bom_obj.contains("ok") && bom_obj.at("ok") == vise::luau::DataValue(true));
+
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF", bad));
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF   \r\n", bad));
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF\xEF\xBB\xBF{}", bad));
+    }
+
+    // Embedded NUL via \u0000 rejected in strings, object keys, and menu bridge JSON.
+    {
+        CHECK(!vise::luau::parse_json("\"a\\u0000b\"", bad));
+        CHECK(!vise::luau::parse_json("{\"k\\u0000\":1}", bad));
+        CHECK(!vise::luau::parse_json("{\"nested\":{\"msg\":\"hi\\u0000\"}}", bad));
+        CHECK(!vise::luau::write_menu_bridge_json("{\"menus\":[\"a\\u0000b\"]}", dir.path));
+    }
+
+    // Duplicate object keys rejected at root and nested levels (parse_json and ScriptStorage).
+    {
+        CHECK(!vise::luau::parse_json("{\"a\":1,\"a\":2}", bad));
+        CHECK(!vise::luau::parse_json("{\"outer\":{\"k\":1,\"k\":2}}", bad));
+        CHECK(!vise::luau::parse_json("[{\"x\":1,\"x\":2}]", bad));
+    }
+
+    // Nesting depth enforcement: empty containers respect max_depth and extreme max_depth is capped.
+    {
+        vise::luau::DataValue depth_val;
+        CHECK(vise::luau::parse_json("42", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(!vise::luau::parse_json("[]", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(!vise::luau::parse_json("{}", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(depth_val == vise::luau::DataValue(42.0));
+
+        CHECK(vise::luau::parse_json("[]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(vise::luau::parse_json("[1,2]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(vise::luau::parse_json("{\"a\":1}", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(!vise::luau::parse_json("[[]]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(!vise::luau::parse_json("{\"a\":{}}", depth_val, vise::luau::max_storage_bytes, 1u));
+
+        CHECK(vise::luau::parse_json("[[]]", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(vise::luau::parse_json("{\"a\":{\"b\":1}}", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(!vise::luau::parse_json("[[[]]]", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(!vise::luau::parse_json("{\"a\":{\"b\":{}}}", depth_val, vise::luau::max_storage_bytes, 2u));
+
+        const std::string deep = std::string(70u, '[') + std::string(70u, ']');
+        CHECK(!vise::luau::parse_json(deep, depth_val, vise::luau::max_storage_bytes,
+                                      std::numeric_limits<std::size_t>::max(), 10000u));
+    }
+
     // 4. ScriptStorage atomic persistence & cap enforcement.
     {
         vise::luau::ScriptStorage store(*good);
@@ -382,6 +435,13 @@ bool unit_storage_and_input()
         CHECK(reopened.get("third") && *reopened.get("third") == vise::luau::DataValue(values));
         std::ofstream(path, std::ios::trunc) << R"({"key":1,"key":2})";
         CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::trunc) << R"({"outer":{"dup":1,"dup":2}})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::trunc) << R"({"msg":"bad\u0000nul"})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << "\xEF\xBB\xBF" << R"({"bom":7})";
+        CHECK(reopened.load() && reopened.size() == 1u);
+        CHECK(reopened.get("bom") && *reopened.get("bom") == vise::luau::DataValue(7.0));
     }
 
 #ifdef _WIN32
@@ -2441,7 +2501,7 @@ bool runtime_diagnostics_and_telemetry()
             assert(type(ver) == "table")
             assert(ver.version == "0.2.0")
             assert(ver.abi_major == 1)
-            assert(ver.abi_minor == 4)
+            assert(ver.abi_minor == 5)
             assert(ver.engine == "luau")
 
             -- vise.platform()
@@ -6991,6 +7051,97 @@ bool audio_opus_tests()
     return true;
 }
 
+// vise.audio.play_at and its friends from a script: bad arguments are errors,
+// a sound that cannot be read is nil, ids nobody was given are false, and a
+// good sound, where there is a sound device, plays, moves and stops.
+bool audio_spatial_tests()
+{
+    TempDir dir("audio-spatial");
+    CHECK(!dir.path.empty());
+    // One second of 48 kHz 16-bit mono silence.
+    std::string wav = "RIFF";
+    const auto put32 = [&wav](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            wav.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    const auto put16 = [&wav](std::uint16_t v) {
+        wav.push_back(static_cast<char>(v & 0xFFu));
+        wav.push_back(static_cast<char>(v >> 8));
+    };
+    put32(36u + 96000u);
+    wav += "WAVEfmt ";
+    put32(16u);
+    put16(1u);
+    put16(1u);
+    put32(48000u);
+    put32(96000u);
+    put16(2u);
+    put16(16u);
+    wav += "data";
+    put32(96000u);
+    wav.append(96000u, '\0');
+    CHECK(dir.write("quiet.wav", wav));
+    CHECK(dir.write("bad.wav", "RIFF but not a wave"));
+    CHECK(dir.write("bad.opus", "not an Ogg Opus file"));
+    CHECK(dir.write("a.luau", R"(
+        local function fails(f, ...)
+            local ok = pcall(f, ...)
+            return not ok
+        end
+        assert(fails(vise.audio.play_at, "quiet.wav", 0 / 0, 0, 0))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2))
+        assert(fails(vise.audio.play_at, "", 1, 2, 3))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { near = 0 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { near = 5, far = 5 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = -1 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = 5 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = "loud" }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, 7))
+        assert(fails(vise.audio.listener, 1, 2, 3))
+        assert(fails(vise.audio.listener, 1, 2, 3, math.huge))
+        assert(fails(vise.audio.move, "a", 1, 2, 3))
+        assert(fails(vise.audio.move, 1, 1, 2, math.huge))
+        assert(fails(vise.audio.stop))
+
+        assert(vise.audio.play_at("missing.wav", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("bad.wav", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("bad.opus", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("a.luau", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("../quiet.wav", 1, 2, 3) == nil)
+        assert(vise.audio.move(12345, 1, 2, 3) == false)
+        assert(vise.audio.stop(0) == false)
+        assert(vise.audio.playing(1.5) == false)
+        vise.audio.listener(0, 0, 0, math.pi / 2)
+
+        local id = vise.audio.play_at("quiet.wav", 3, 4, 0, { near = 1, far = 30, volume = 0.5 })
+        vise.log("quiet.wav id: " .. (if id == nil then "none" else "a number"))
+        if id ~= nil then
+            assert(type(id) == "number" and id >= 1 and id % 1 == 0)
+            assert(vise.audio.playing(id))
+            assert(vise.audio.move(id, 5, 5, 0))
+            vise.audio.listener(1, 1, 0, 0)
+            assert(vise.audio.stop(id))
+            assert(not vise.audio.playing(id))
+            assert(vise.audio.stop(id) == false)
+            assert(vise.audio.move(id, 1, 1, 1) == false)
+            local other = vise.audio.play_at("quiet.wav", 0, 0, 0)
+            assert(other ~= nil and other ~= id)
+        end
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(host.logs.infos.size() == 1u);
+#if !defined(_WIN32)
+    CHECK(has_info(host.logs, "quiet.wav id: none"));
+#endif
+    return true;
+}
+
 // scripts/lib/game_ui.luau's map points against fake blip natives that, as
 // the title does, answer MAP::DOES_BLIP_EXIST and MAP::REMOVE_BLIP only for
 // blips the calling script made, while MAP::GET_BLIP_COORDS answers for any
@@ -10442,6 +10593,8 @@ int main(int argc, char** argv)
         return unload_handlers_tests() ? 0 : 1;
     if (scenario == "audio_opus")
         return audio_opus_tests() ? 0 : 1;
+    if (scenario == "audio_spatial")
+        return audio_spatial_tests() ? 0 : 1;
     if (scenario == "game_ui_map_points")
         return game_ui_map_points_tests() ? 0 : 1;
     if (scenario == "game_ui_labels")
@@ -10461,7 +10614,7 @@ int main(int argc, char** argv)
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, ui_kit, gameui_atlas, or modder_dx\n",
         stderr);
     return 2;
 }

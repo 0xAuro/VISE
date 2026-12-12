@@ -145,6 +145,45 @@ void invoke_key_thunk(void* user)
     ctx.callback(ctx.user, ctx.vk_code, ctx.down, ctx.modifiers);
 }
 
+struct PauseSelectInvokeContext {
+    vise_pause_select_fn callback;
+    void* user;
+    vise_handle_t entry;
+    int32_t handled = 0;
+};
+
+void invoke_pause_select_thunk(void* user)
+{
+    auto& ctx = *static_cast<PauseSelectInvokeContext*>(user);
+    ctx.handled = ctx.callback(ctx.user, ctx.entry);
+}
+
+struct PauseCommandInvokeContext {
+    vise_pause_command_fn callback;
+    void* user;
+    vise_handle_t entry;
+    const vise_pause_command_v1* command;
+    int32_t handled = 0;
+};
+
+void invoke_pause_command_thunk(void* user)
+{
+    auto& ctx = *static_cast<PauseCommandInvokeContext*>(user);
+    ctx.handled = ctx.callback(ctx.user, ctx.entry, ctx.command);
+}
+
+bool valid_pause_label(vise_str_view_t label) noexcept
+{
+    if (!label.data || label.len == 0u || label.len > Core::max_pause_label)
+        return false;
+    for (std::size_t i = 0; i < label.len; ++i) {
+        const auto ch = static_cast<unsigned char>(label.data[i]);
+        if (ch < 0x20u || ch == 0x7Fu)
+            return false;
+    }
+    return true;
+}
+
 bool has_embedded_nul(const char* data, std::size_t len) noexcept
 {
     return len > 0u && std::memchr(data, '\0', len) != nullptr;
@@ -172,6 +211,36 @@ bool valid_event_payload(vise_str_view_t payload) noexcept
 
 constexpr uint32_t valid_event_emit_flags =
     VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF;
+
+// The HUD/key callbacks running on this thread, innermost first, so a stop() made
+// from inside one does not wait for itself.
+struct AsyncCallbackFrame {
+    const void* owner;
+    const AsyncCallbackFrame* prev;
+};
+
+thread_local const AsyncCallbackFrame* t_async_frames = nullptr;
+
+struct AsyncFrameGuard {
+    AsyncCallbackFrame frame;
+    explicit AsyncFrameGuard(const void* owner) noexcept : frame{owner, t_async_frames}
+    {
+        t_async_frames = &frame;
+    }
+    ~AsyncFrameGuard() { t_async_frames = frame.prev; }
+    AsyncFrameGuard(const AsyncFrameGuard&) = delete;
+    AsyncFrameGuard& operator=(const AsyncFrameGuard&) = delete;
+};
+
+uint32_t own_async_frames(const void* owner) noexcept
+{
+    uint32_t count = 0u;
+    for (const auto* frame = t_async_frames; frame; frame = frame->prev) {
+        if (frame->owner == owner)
+            ++count;
+    }
+    return count;
+}
 
 } // namespace
 
@@ -211,6 +280,38 @@ std::size_t Core::key_count() const noexcept
 {
     std::scoped_lock lock(key_mutex_);
     return key_count_;
+}
+
+std::size_t Core::pause_entry_count() const noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    return pause_count_;
+}
+
+void Core::set_pause_menu_backend(const PauseMenuBackend* backend) noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    if (backend) {
+        pause_backend_ = *backend;
+        pause_menu_enabled_ = true;
+    } else {
+        pause_backend_ = {};
+        pause_menu_enabled_ = false;
+    }
+}
+
+void Core::set_pause_menu_enabled(bool enabled) noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    pause_menu_enabled_ = enabled;
+    if (!enabled)
+        pause_backend_ = {};
+}
+
+bool Core::pause_menu_enabled() const noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    return pause_menu_enabled_;
 }
 
 vise_status_t Core::emit_event(std::string_view name, std::string_view payload_json,
@@ -372,6 +473,19 @@ void Core::clear(Plugin& owner) noexcept
                 erase_key_locked(slot);
         }
     }
+    std::array<uint32_t, pause_capacity> removed_pause_rows{};
+    std::size_t removed_pause_count = 0u;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        for (auto& slot : pause_slots_) {
+            if (slot.owner == &owner) {
+                const uint32_t row_id = erase_pause_locked(slot);
+                if (row_id != 0u && removed_pause_count < removed_pause_rows.size())
+                    removed_pause_rows[removed_pause_count++] = row_id;
+            }
+        }
+    }
+    remove_backend_rows(removed_pause_rows, removed_pause_count);
     {
         std::scoped_lock lock(async_fault_mutex_);
         std::erase_if(async_faults_,
@@ -382,8 +496,12 @@ void Core::clear(Plugin& owner) noexcept
 void Core::script_fiber_trampoline(void* slot_ptr)
 {
     auto& slot = *static_cast<ScriptSlot*>(slot_ptr);
+    const uint32_t generation = slot.generation;
     ScriptInvokeContext invoke_ctx{slot.callback, slot.user};
     const auto report = vise::core::invoke_guarded(invoke_script_thunk, &invoke_ctx);
+    // The script unregistered itself and the slot may now hold another script.
+    if (slot.generation != generation || !slot.owner)
+        return;
     if (report.faulted) {
         slot.faulted = true;
         slot.fault_report = report;
@@ -565,6 +683,325 @@ vise_status_t Core::add_key(Plugin& owner, vise_key_fn callback, void* user,
     handle = {id, generation};
     key_order_[key_count_++] = handle;
     return VISE_OK;
+}
+
+Core::PauseSlot* Core::find_pause_locked(vise_handle_t handle) noexcept
+{
+    constexpr auto first_pause_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity + 1);
+    constexpr auto last_pause_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity + pause_capacity);
+    if (handle.id < first_pause_id || handle.id > last_pause_id)
+        return nullptr;
+
+    auto& slot = pause_slots_[handle.id - first_pause_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+Core::PauseSlot* Core::find_pause_by_row_locked(uint32_t backend_row_id) noexcept
+{
+    if (backend_row_id == 0u)
+        return nullptr;
+    for (auto& slot : pause_slots_) {
+        if (slot.owner && slot.backend_row_id == backend_row_id)
+            return &slot;
+    }
+    return nullptr;
+}
+
+vise_handle_t Core::pause_handle_for_slot(const PauseSlot& slot) const noexcept
+{
+    const auto index = static_cast<std::size_t>(&slot - pause_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity + 1 + index);
+    return {id, slot.generation};
+}
+
+uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
+{
+    const uint32_t generation = slot.generation;
+    const uint32_t row_id = slot.backend_row_id;
+    if (slot.owner && pause_count_ > 0u)
+        --pause_count_;
+    slot = PauseSlot{};
+    slot.generation = generation;
+    return row_id;
+}
+
+void Core::remove_backend_rows(const std::array<uint32_t, pause_capacity>& rows,
+                               std::size_t count) noexcept
+{
+    if (count == 0u)
+        return;
+    PauseMenuBackend backend{};
+    {
+        std::scoped_lock lock(pause_mutex_);
+        backend = pause_backend_;
+    }
+    if (!backend.remove_row)
+        return;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (rows[i] != 0u)
+            (void)backend.remove_row(backend.user, rows[i]);
+    }
+}
+
+vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc,
+                                    vise_handle_t& handle) noexcept
+{
+    const std::string_view label(desc.label.data, desc.label.len);
+    std::scoped_lock lock(pause_mutex_);
+    if (!pause_menu_enabled_)
+        return VISE_ERR_NOT_SUPPORTED;
+
+    PauseSlot* available = nullptr;
+    for (auto& slot : pause_slots_) {
+        if (slot.owner) {
+            if (std::string_view(slot.label.data(), slot.label_len) == label)
+                return VISE_ERR_ALREADY_REGISTERED;
+        } else if (!available && slot.generation < std::numeric_limits<uint32_t>::max()) {
+            available = &slot;
+        }
+    }
+    if (!available)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    uint32_t row_id = 0u;
+    if (pause_backend_.add_row) {
+        const vise_status_t status = pause_backend_.add_row(pause_backend_.user, label, &row_id);
+        if (status != VISE_OK)
+            return status;
+        if (row_id == 0u)
+            return VISE_ERR_INTERNAL;
+    } else {
+        row_id = next_synthetic_pause_row_id_++;
+        if (row_id == 0u)
+            row_id = next_synthetic_pause_row_id_++;
+    }
+
+    const uint32_t generation = available->generation + 1u;
+    *available = PauseSlot{};
+    available->owner = &owner;
+    available->on_select = desc.on_select;
+    available->on_command = desc.on_command;
+    available->user = desc.user;
+    available->generation = generation;
+    available->backend_row_id = row_id;
+    available->page_active = false;
+    std::memcpy(available->label.data(), label.data(), label.size());
+    available->label_len = label.size();
+    ++pause_count_;
+    handle = pause_handle_for_slot(*available);
+    return VISE_OK;
+}
+
+vise_status_t Core::remove_pause_entry(Plugin& owner, vise_handle_t handle) noexcept
+{
+    uint32_t row_id = 0u;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        if (!pause_menu_enabled_)
+            return VISE_ERR_NOT_SUPPORTED;
+        auto* slot = find_pause_locked(handle);
+        if (!slot || slot->owner != &owner)
+            return VISE_ERR_NOT_FOUND;
+        row_id = erase_pause_locked(*slot);
+    }
+    std::array<uint32_t, pause_capacity> removed{};
+    removed[0] = row_id;
+    remove_backend_rows(removed, row_id != 0u ? 1u : 0u);
+    return VISE_OK;
+}
+
+vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
+                                            bool restore_focus) noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    if (!pause_menu_enabled_)
+        return VISE_ERR_NOT_SUPPORTED;
+    auto* slot = find_pause_locked(handle);
+    if (!slot || slot->owner != &owner)
+        return VISE_ERR_NOT_FOUND;
+    if (active) {
+        for (const auto& other : pause_slots_) {
+            if (other.owner && &other != slot && other.page_active)
+                return VISE_ERR_ALREADY_REGISTERED;
+        }
+    }
+    if (pause_backend_.set_page_active) {
+        const vise_status_t status = pause_backend_.set_page_active(
+            pause_backend_.user, slot->backend_row_id, active, restore_focus);
+        if (status != VISE_OK)
+            return status;
+    }
+    slot->page_active = active;
+    return VISE_OK;
+}
+
+bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
+                               void* user) noexcept
+{
+    bool handled = false;
+    {
+        const AsyncFrameGuard frame(owner);
+        PauseSelectInvokeContext invoke_ctx{callback, user, handle, 0};
+        const auto report = vise::core::invoke_guarded(invoke_pause_select_thunk, &invoke_ctx);
+        if (report.faulted) {
+            std::array<uint32_t, pause_capacity> removed{};
+            std::size_t removed_count = 0u;
+            {
+                std::scoped_lock lock(pause_mutex_);
+                for (auto& slot : pause_slots_) {
+                    if (slot.owner == owner) {
+                        const uint32_t row_id = erase_pause_locked(slot);
+                        if (row_id != 0u && removed_count < removed.size())
+                            removed[removed_count++] = row_id;
+                    }
+                }
+            }
+            remove_backend_rows(removed, removed_count);
+            record_async_fault(owner, "plugin pause select faulted: ", report);
+        } else {
+            handled = invoke_ctx.handled != 0;
+        }
+    }
+    end_async_callback(*owner);
+    return handled;
+}
+
+bool Core::invoke_pause_command(Plugin* owner, vise_handle_t handle,
+                                vise_pause_command_fn callback, void* user,
+                                const vise_pause_command_v1& command) noexcept
+{
+    bool handled = false;
+    {
+        const AsyncFrameGuard frame(owner);
+        PauseCommandInvokeContext invoke_ctx{callback, user, handle, &command, 0};
+        const auto report = vise::core::invoke_guarded(invoke_pause_command_thunk, &invoke_ctx);
+        if (report.faulted) {
+            std::array<uint32_t, pause_capacity> removed{};
+            std::size_t removed_count = 0u;
+            {
+                std::scoped_lock lock(pause_mutex_);
+                for (auto& slot : pause_slots_) {
+                    if (slot.owner == owner) {
+                        const uint32_t row_id = erase_pause_locked(slot);
+                        if (row_id != 0u && removed_count < removed.size())
+                            removed[removed_count++] = row_id;
+                    }
+                }
+            }
+            remove_backend_rows(removed, removed_count);
+            record_async_fault(owner, "plugin pause command faulted: ", report);
+        } else {
+            handled = invoke_ctx.handled != 0;
+        }
+    }
+    end_async_callback(*owner);
+    return handled;
+}
+
+bool Core::dispatch_pause_select(vise_handle_t handle) noexcept
+{
+    Plugin* owner = nullptr;
+    vise_pause_select_fn callback = nullptr;
+    void* user = nullptr;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        const auto* slot = find_pause_locked(handle);
+        if (!slot || !slot->owner || !slot->on_select)
+            return false;
+        if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+            return false;
+        owner = slot->owner;
+        callback = slot->on_select;
+        user = slot->user;
+        begin_async_callback(*owner);
+    }
+    return invoke_pause_select(owner, handle, callback, user);
+}
+
+bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
+{
+    Plugin* owner = nullptr;
+    vise_handle_t handle{};
+    vise_pause_select_fn callback = nullptr;
+    void* user = nullptr;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        const auto* slot = find_pause_by_row_locked(backend_row_id);
+        if (!slot || !slot->owner || !slot->on_select)
+            return false;
+        if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+            return false;
+        owner = slot->owner;
+        handle = pause_handle_for_slot(*slot);
+        callback = slot->on_select;
+        user = slot->user;
+        begin_async_callback(*owner);
+    }
+    return invoke_pause_select(owner, handle, callback, user);
+}
+
+bool Core::dispatch_pause_command(const vise_pause_command_v1& command) noexcept
+{
+    Plugin* owner = nullptr;
+    vise_handle_t handle{};
+    vise_pause_command_fn callback = nullptr;
+    void* user = nullptr;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        for (const auto& slot : pause_slots_) {
+            if (!slot.owner || !slot.page_active || !slot.on_command)
+                continue;
+            if (slot.owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                continue;
+            owner = slot.owner;
+            handle = pause_handle_for_slot(slot);
+            callback = slot.on_command;
+            user = slot.user;
+            begin_async_callback(*owner);
+            break;
+        }
+    }
+    if (!owner)
+        return false;
+    return invoke_pause_command(owner, handle, callback, user, command);
+}
+
+bool Core::dispatch_pause_command_row(uint32_t backend_row_id,
+                                      const vise_pause_command_v1& command) noexcept
+{
+    Plugin* owner = nullptr;
+    vise_handle_t handle{};
+    vise_pause_command_fn callback = nullptr;
+    void* user = nullptr;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        const auto* slot = find_pause_by_row_locked(backend_row_id);
+        if (!slot || !slot->owner || !slot->page_active || !slot->on_command)
+            return false;
+        if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+            return false;
+        owner = slot->owner;
+        handle = pause_handle_for_slot(*slot);
+        callback = slot->on_command;
+        user = slot->user;
+        begin_async_callback(*owner);
+    }
+    return invoke_pause_command(owner, handle, callback, user, command);
+}
+
+void Core::notify_pause_menu_rebuilt() noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    for (auto& slot : pause_slots_)
+        slot.page_active = false;
 }
 
 void Core::record_async_fault(Plugin* owner, const char* prefix,
@@ -1119,20 +1556,25 @@ vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
             owner = slot->owner;
             callback = slot->callback;
             user = slot->user;
+            begin_async_callback(*owner);
         }
 
-        HudInvokeContext invoke_ctx{callback, user, draw};
-        const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
-        if (report.faulted) {
-            {
-                std::scoped_lock lock(hud_mutex_);
-                for (auto& slot : hud_slots_) {
-                    if (slot.owner == owner)
-                        erase_hud_locked(slot);
+        {
+            const AsyncFrameGuard frame(owner);
+            HudInvokeContext invoke_ctx{callback, user, draw};
+            const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+            if (report.faulted) {
+                {
+                    std::scoped_lock lock(hud_mutex_);
+                    for (auto& slot : hud_slots_) {
+                        if (slot.owner == owner)
+                            erase_hud_locked(slot);
+                    }
                 }
+                record_async_fault(owner, "plugin hud faulted: ", report);
             }
-            record_async_fault(owner, "plugin hud faulted: ", report);
         }
+        end_async_callback(*owner);
     }
     return VISE_OK;
 }
@@ -1162,22 +1604,77 @@ vise_status_t Core::dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers
             owner = slot->owner;
             callback = slot->callback;
             user = slot->user;
+            begin_async_callback(*owner);
         }
 
-        KeyInvokeContext invoke_ctx{callback, user, vk_code, down ? 1 : 0, modifiers};
-        const auto report = vise::core::invoke_guarded(invoke_key_thunk, &invoke_ctx);
-        if (report.faulted) {
-            {
-                std::scoped_lock lock(key_mutex_);
-                for (auto& slot : key_slots_) {
-                    if (slot.owner == owner)
-                        erase_key_locked(slot);
+        {
+            const AsyncFrameGuard frame(owner);
+            KeyInvokeContext invoke_ctx{callback, user, vk_code, down ? 1 : 0, modifiers};
+            const auto report = vise::core::invoke_guarded(invoke_key_thunk, &invoke_ctx);
+            if (report.faulted) {
+                {
+                    std::scoped_lock lock(key_mutex_);
+                    for (auto& slot : key_slots_) {
+                        if (slot.owner == owner)
+                            erase_key_locked(slot);
+                    }
                 }
+                record_async_fault(owner, "plugin key faulted: ", report);
             }
-            record_async_fault(owner, "plugin key faulted: ", report);
         }
+        end_async_callback(*owner);
     }
     return VISE_OK;
+}
+
+void Core::begin_async_callback(Plugin& owner) noexcept
+{
+    std::scoped_lock lock(async_inflight_mutex_);
+    ++owner.async_inflight_;
+}
+
+void Core::end_async_callback(Plugin& owner) noexcept
+{
+    {
+        std::scoped_lock lock(async_inflight_mutex_);
+        --owner.async_inflight_;
+    }
+    async_inflight_cv_.notify_all();
+}
+
+void Core::drain_async_callbacks(Plugin& owner) noexcept
+{
+    {
+        std::scoped_lock lock(hud_mutex_);
+        for (auto& slot : hud_slots_) {
+            if (slot.owner == &owner)
+                erase_hud_locked(slot);
+        }
+    }
+    {
+        std::scoped_lock lock(key_mutex_);
+        for (auto& slot : key_slots_) {
+            if (slot.owner == &owner)
+                erase_key_locked(slot);
+        }
+    }
+    std::array<uint32_t, pause_capacity> removed_pause_rows{};
+    std::size_t removed_pause_count = 0u;
+    {
+        std::scoped_lock lock(pause_mutex_);
+        for (auto& slot : pause_slots_) {
+            if (slot.owner == &owner) {
+                const uint32_t row_id = erase_pause_locked(slot);
+                if (row_id != 0u && removed_pause_count < removed_pause_rows.size())
+                    removed_pause_rows[removed_pause_count++] = row_id;
+            }
+        }
+    }
+    remove_backend_rows(removed_pause_rows, removed_pause_count);
+    // A callback of this plugin running further up this thread's stack cannot finish first.
+    const uint32_t own = own_async_frames(&owner);
+    std::unique_lock lock(async_inflight_mutex_);
+    async_inflight_cv_.wait(lock, [&] { return owner.async_inflight_ <= own; });
 }
 
 void Core::log(vise_log_level_t level, std::string_view message) const noexcept
@@ -1194,7 +1691,9 @@ Core::Plugin::Plugin(Core& core) noexcept
            is_menu_open, target_image,
            subscribe_event, unsubscribe_event, emit_event,
            register_script, unregister_script, script_wait,
-           register_hud, unregister_hud, register_key, unregister_key}
+           register_hud, unregister_hud, register_key, unregister_key,
+           register_pause_entry, unregister_pause_entry,
+           set_pause_page_active, return_to_pause_entry}
 {
 }
 
@@ -1326,6 +1825,8 @@ void Core::Plugin::stop() noexcept
 void Core::Plugin::finish(vise_plugin_shutdown_fn shutdown) noexcept
 {
     state_ = State::stopping;
+    // HUD/key callbacks run off the tick thread: let them return before shutdown frees their state.
+    core_.drain_async_callbacks(*this);
     if (shutdown) {
         ShutdownInvokeContext invoke_ctx{shutdown, &api_};
         const auto report = vise::core::invoke_guarded(invoke_shutdown_thunk, &invoke_ctx);
@@ -1431,7 +1932,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.overlay_enabled_ &&
                        (capability == "overlay" || capability == "overlay_draw")) ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
-                      (plugin.core_.has_target_image() && capability == "target_image"));
+                      (plugin.core_.has_target_image() && capability == "target_image") ||
+                      (plugin.core_.pause_menu_enabled() && capability == "pause_menu"));
     return VISE_OK;
 }
 
@@ -1778,6 +2280,59 @@ vise_status_t VISE_CALL Core::Plugin::unregister_key(void* ctx, vise_handle_t ha
 
     plugin.core_.erase_key_locked(*slot);
     return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
+    void* ctx, const vise_pause_entry_desc_v1* desc, vise_handle_t* out) noexcept
+{
+    if (out)
+        *out = {};
+    if (!ctx || !desc || !out)
+        return VISE_ERR_INVALID_ARG;
+    if (desc->size < sizeof(vise_pause_entry_desc_v1) || desc->flags != 0u ||
+        !desc->on_select || !valid_pause_label(desc->label))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_pause_entry(plugin, *desc, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unregister_pause_entry(
+    void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
+    return plugin.core_.remove_pause_entry(plugin, handle);
+}
+
+vise_status_t VISE_CALL Core::Plugin::set_pause_page_active(
+    void* ctx, vise_handle_t handle, int32_t active) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.update_pause_page_state(plugin, handle, active != 0, false);
+}
+
+vise_status_t VISE_CALL Core::Plugin::return_to_pause_entry(
+    void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.update_pause_page_state(plugin, handle, false, true);
 }
 
 } // namespace vise::offline
