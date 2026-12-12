@@ -216,6 +216,15 @@ $items.Add([PSCustomObject]@{
     Bytes      = $null
     IsPeX64    = $true
 })
+$consolePluginPath = Join-Path $BuildRoot "plugins/vise-console/$Config/vise-console.asi"
+if (Test-Path -LiteralPath $consolePluginPath -PathType Leaf) {
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'plugins/.disabled/vise-console.asi'
+        SourcePath = $consolePluginPath
+        Bytes      = $null
+        IsPeX64    = $true
+    })
+}
 if ($includeLuauBool) {
     $items.Add([PSCustomObject]@{
         RelPath    = 'plugins/vise-luau.asi'
