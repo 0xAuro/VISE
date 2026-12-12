@@ -136,10 +136,28 @@ method type `2712`.
 | `_isOnCall` | `0x9225F6BC` | `+0x50` | `0x05A551`, `0x05A579` |
 
 The screen uses `_isOnCall` to switch between the phone and hang-up icons. The
-constructor sets the byte at `0x05A2DB`. The render binding does not establish
-the underlying call-state transitions, the call-screen object's lifetime, or a
-safe programmatic hang-up. Call status, caller-name control and hang-up are
-therefore unavailable through VISE.
+constructor sets the byte at `0x05A2DB`. VISE hooks `UiCallScreen` registration
+(`0xDD4396C6`, class `0x15D17818`) via `_REGISTER_OBJECT` (`0x044CCEE0`),
+unregistration via `_DATABINDING_UNREGISTER_OBJECT` (`0x044CE460`), binding
+table fallback (`0x09E24948` / `0x01540FD0`), and field re-application via
+`_EVENTS_UI_NOTIFY_FIELD_CHANGED` (`0x044CC9A0` / `0x01517F10`). Live overrides
+write `_callerNameLabel` (`+0x30`, guarded against 64-bit GC heap pointers),
+`_callStatusLabel` (`+0x38`, same guard), `_callIconTiledTextureId` (`+0x40`),
+`_backgroundTiledTextureId` (`+0x48`), and `_isOnCall` (`+0x50`), saving and
+restoring the script's original values on `phone_call_end`.
+
+Programmatic launch of `UiCallScreen` from a closed phone remains unverified:
+disassembly of `MOBILE::_SET_MOBILE_PHONE_STATE_FOR_PED` (`0x04C16E80` ->
+`0x04C1A250` -> `0x01C97AE0`) and `MOBILE::_SET_PLAYER_MOBILE_PHONE_MODE`
+(`0x04C17990` -> `0x04C190C0`) confirms they mutate the ped's physical phone
+task state (`+0x70`/`+0x90`), not the `gamemodes.#script` UI screen stack;
+`UIAPPS::_PUSH_UI_NAVIGATION` (`0x044CCD60` -> `0x044D0F90` -> `0x02318FA0`)
+dispatches an unverified 20-byte `UiNavigationRequest` struct; and the
+`CELLPHONE` (`0xC44A10D7`) `CALL` (`0x6273D2ED`) event requires the Contacts
+controller's stock selection state. Accordingly, `phone_call_state` reports
+`can_launch=0` and `phone_call_show` returns `VISE_ERR_UNAVAILABLE` (while
+arming the override for the next `UiCallScreen` registration) when no live
+`UiCallScreen` is registered.
 
 ## Executable corroboration and runtime limits
 

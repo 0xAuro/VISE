@@ -749,6 +749,64 @@ function phone.contact(opts: {
     return provider_id("phone_contact", { opts })
 end
 
+export type PhoneCallStateName = "idle" | "ringing" | "connected" | "ended"
+
+export type PhoneCallOptions = {
+    caller: string,
+    status: string?,
+    icon: (string | number)?,
+    icon_path: string?,
+    icon_key: (string | number)?,
+    background: (string | number)?,
+    state: ("ringing" | "connected")?,
+}
+
+export type PhoneCallUpdateOptions = {
+    caller: string?,
+    status: string?,
+    icon: (string | number)?,
+    icon_path: string?,
+    icon_key: (string | number)?,
+    background: (string | number)?,
+    state: ("ringing" | "connected")?,
+}
+
+export type PhoneCallState = {
+    state: PhoneCallStateName,
+    active_id: number,
+    screen_registered: boolean,
+    applied: boolean,
+    is_on_call: boolean,
+    can_launch: boolean,
+}
+
+function phone.call_show(opts: PhoneCallOptions): (number?, string?)
+    return provider_id("phone_call_show", { opts })
+end
+
+function phone.call_update(id: number, opts: PhoneCallUpdateOptions): (boolean, string?)
+    return provider_bool("phone_call_update", { id, opts })
+end
+
+function phone.call_end(id: number?): (boolean, string?)
+    return provider_bool("phone_call_end", { id })
+end
+
+function phone.call_state(): (PhoneCallState?, string?)
+    local f = provider_fn("phone_call_state")
+    if f == nil then
+        return nil, NOT_INSTALLED
+    end
+    local ok, info, err = pcall(f)
+    if not ok then
+        return nil, tostring(info)
+    end
+    if type(info) ~= "table" then
+        return nil, err or "the native bridge returned no call state"
+    end
+    return info :: PhoneCallState, err
+end
+
 function phone.open(app: string): (boolean, string?)
     return provider_bool("phone_open", { app })
 end
@@ -1674,7 +1732,7 @@ local function refresh_capabilities(bridge: any)
     c.phone_app_events = false
     c.phone_contacts = if has("phone_contact") then "native" else false
     c.phone_dial = false
-    c.phone_call = false
+    c.phone_call = if has("phone_call_show") and has("phone_call_state") then "native" else false
     c.phone_reminders = if has("phone_reminder") then "native" else false
     c.phone_messages = if has("phone_message") then "native" else false
     c.phone_feed = if has("phone_post") then "native" else false

@@ -25,6 +25,7 @@ an unregistered object and no draw.
 | `phone.wallpaper_set` | implemented | Home object `+0x50` write and field notify; repeated at each open. |
 | `phone.picture_set` | NOT_SUPPORTED | the same app-object picture fields |
 | `phone.is_open` / `screen_rect` / `set_screen_rect` | implemented | Lock-free phone open state and normalized (`0..1`) phone screen rect calibration for custom apps and live canvases. |
+| `phone.call_show` / `call_update` / `call_end` / `call_state` | implemented | Hooks `UiCallScreen` (`0xDD4396C6`, class `0x15D17818`) via `_REGISTER_OBJECT`/`_DATABINDING_UNREGISTER_OBJECT`/`_EVENTS_UI_NOTIFY_FIELD_CHANGED` for live caller name, status, icon, background and `_isOnCall` state overrides with GC-pointer safety and clean restore. Programmatic launch from a closed phone reports `can_launch=false` / `UNAVAILABLE` (armed for next registration). |
 
 Icons and wallpaper pictures are ready on the native side once the object layer exists: `picture_load`
 returns an asset id and the asset override/gate above answers it. The Lua names, argument checks and
@@ -168,6 +169,23 @@ the phone's own fill window**.
   object rather than fault, so the class and bounds checks above are the real safety line. The home
   object is old and stable across openings per the handbook, but a collection could move the list
   storage; that is why every step re-reads it. Do not hold a pointer from one tick to the next.
+
+### Native call screen (`UiCallScreen`)
+
+VISE hooks the title's `UiCallScreen` VM model (`0xDD4396C6`, class `0x15D17818`, layout `000175_7ba9590e4eceb520.#mt`) through the existing phone binding hooks (`_REGISTER_OBJECT`, `_DATABINDING_UNREGISTER_OBJECT`, `_EVENTS_UI_NOTIFY_FIELD_CHANGED`) and binding name-table fallback (`0x9E24948` + `0x1540FD0`).
+
+- **Controlled VM fields (offsets from `object + 8`):**
+  - `+0x30` `_callerNameLabel` (`0xB2A51B8C`): 32-bit text-hook label hash; guarded so a 64-bit GC heap reference (upper 32 bits nonzero) is never clobbered.
+  - `+0x38` `_callStatusLabel` (`0x0D958DF4`): 32-bit text-hook label hash, same GC-pointer safety guard.
+  - `+0x40` `_callIconTiledTextureId` (`0x0874F7D3`): optional 64-bit picture/asset key (`0` keeps stock icon).
+  - `+0x48` `_backgroundTiledTextureId` (`0x6BDC8A65`): optional 64-bit picture/asset key (`0` keeps stock background).
+  - `+0x50` `_isOnCall` (`0x9225F6BC`): `u8` bool (`0` = `"ringing"`, `1` = `"connected"`, switches native phone/hang-up icon).
+- **State machine & honest launch limits:**
+  - `vise.gameui.phone.call_show(caller, status?, icon_key?, bg_key?, state?)` (or `GameUI.phone.call_show({ caller, status?, icon?, background?, state? })`) writes all fields immediately when `UiCallScreen` is registered and re-applies them if the phone script overwrites them via `_EVENTS_UI_NOTIFY_FIELD_CHANGED`.
+  - Programmatic launch of `UiCallScreen` from a closed phone is unverified in `1.0.2.1` (`MOBILE::_SET_MOBILE_PHONE_STATE_FOR_PED` / `_SET_PLAYER_MOBILE_PHONE_MODE` control the 3D ped phone prop/task state, `UIAPPS::_PUSH_UI_NAVIGATION` takes an unverified 20-byte `UiNavigationRequest`, and `CELLPHONE` `CALL` events require the Contacts controller's stock selection state). When `UiCallScreen` is not registered, `call_show` arms the override for the next `UiCallScreen` registration and returns `(id, "unavailable")` (`VISE_ERR_UNAVAILABLE` with `*out_id` populated in C ABI).
+  - `call_update(id, ...)` updates fields or transitions between `"ringing"` and `"connected"`.
+  - `call_end(id?)` restores the script's original values when `UiCallScreen` is still live and clears the active override (also called automatically on script unload/reload).
+  - `call_state()` is lock-free and safe from both `vise.on_tick` and `vise.ui.on_hud`, returning `{ state, active_id, screen_registered, applied, is_on_call, can_launch }`.
 
 ### Home tile launches
 

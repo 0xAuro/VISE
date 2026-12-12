@@ -63,7 +63,7 @@ local function state_for(g: NativeTable): any
         end
         state = {
             groups = {}, pages = {}, choices = {}, next_id = next_id, generation = generation, apps = {}, contacts = {},
-            pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {},
+            pause_rows = {}, stations = {}, settings_rows = {}, settings_sections = {}, active_call_id = nil,
         }
         states[g] = state
     end
@@ -501,6 +501,9 @@ local function build(g: NativeTable): any
             entry.on_call = nil
             provider.phone_remove("contact", id)
         end
+        if state.active_call_id ~= nil then
+            provider.phone_call_end(state.active_call_id)
+        end
         -- Keep transient failures for a later close. A removed section also
         -- retires its rows, even if a separate row removal failed.
         for id in pairs(state.pause_rows) do
@@ -655,6 +658,111 @@ local function build(g: NativeTable): any
         end
         state.contacts[id] = { on_call = opts.on_call }
         return id, nil
+    end
+
+    local call_screen_present = fn(g.phone, "call_show") and fn(g.phone, "call_update")
+        and fn(g.phone, "call_end") and fn(g.phone, "call_state")
+
+    function provider.phone_call_show(opts: any): (any, any)
+        if not call_screen_present then
+            return nil, "native phone call screen is unavailable"
+        end
+        if type(opts) ~= "table" then
+            return nil, "opts is not a table"
+        end
+        if type(opts.caller) ~= "string" or opts.caller == "" then
+            return nil, "call needs a caller name"
+        end
+        if opts.status ~= nil and type(opts.status) ~= "string" then
+            return nil, "status is not a string"
+        end
+        if opts.state ~= nil and opts.state ~= "ringing" and opts.state ~= "connected" then
+            return nil, "state must be ringing or connected"
+        end
+        local icon_src = if opts.icon_path ~= nil then opts.icon_path
+            elseif opts.icon_key ~= nil then opts.icon_key
+            else opts.icon
+        local icon_key, icon_err = picture_key(g, icon_src)
+        if icon_err ~= nil then
+            return nil, icon_err
+        end
+        local bg_key, bg_err = picture_key(g, opts.background)
+        if bg_err ~= nil then
+            return nil, bg_err
+        end
+        local id, err = call(g.phone.call_show, opts.caller, opts.status, icon_key, bg_key, opts.state)
+        if type(id) ~= "number" or id == 0 then
+            return false, err or "the native bridge refused the call"
+        end
+        state.active_call_id = id
+        return id, err
+    end
+
+    function provider.phone_call_update(id: number, opts: any): (boolean, string?)
+        if not call_screen_present then
+            return false, "native phone call screen is unavailable"
+        end
+        if type(id) ~= "number" or id == 0 then
+            return false, "id is not a number"
+        end
+        if type(opts) ~= "table" then
+            return false, "opts is not a table"
+        end
+        if opts.caller ~= nil and type(opts.caller) ~= "string" then
+            return false, "caller is not a string"
+        end
+        if opts.status ~= nil and type(opts.status) ~= "string" then
+            return false, "status is not a string"
+        end
+        if opts.state ~= nil and opts.state ~= "ringing" and opts.state ~= "connected" then
+            return false, "state must be ringing or connected"
+        end
+        local icon_src = if opts.icon_path ~= nil then opts.icon_path
+            elseif opts.icon_key ~= nil then opts.icon_key
+            else opts.icon
+        local icon_key, icon_err = picture_key(g, icon_src)
+        if icon_err ~= nil then
+            return false, icon_err
+        end
+        local bg_key, bg_err = picture_key(g, opts.background)
+        if bg_err ~= nil then
+            return false, bg_err
+        end
+        local ok, err = call(g.phone.call_update, id, opts.caller, opts.status, icon_key, bg_key, opts.state)
+        if ok ~= true then
+            return false, err or "the native bridge refused the call update"
+        end
+        return true, nil
+    end
+
+    function provider.phone_call_end(id: number?): (boolean, string?)
+        if not call_screen_present then
+            return false, "native phone call screen is unavailable"
+        end
+        if id ~= nil and type(id) ~= "number" then
+            return false, "id is not a number"
+        end
+        local ok, err = call(g.phone.call_end, id)
+        if ok == true or err == "not_found" then
+            if id == nil or state.active_call_id == id then
+                state.active_call_id = nil
+            end
+        end
+        if ok ~= true then
+            return false, err or "the native bridge refused ending the call"
+        end
+        return true, nil
+    end
+
+    function provider.phone_call_state(): (any, string?)
+        if not call_screen_present then
+            return nil, "native phone call screen is unavailable"
+        end
+        local info, err = call(g.phone.call_state)
+        if type(info) ~= "table" then
+            return nil, err or "the native bridge returned no call state"
+        end
+        return info, nil
     end
 
     function provider.phone_open(_app: string): (boolean, string?)
@@ -988,7 +1096,7 @@ local function build(g: NativeTable): any
     function provider.capabilities(): any
         local status = call(g.status)
         if type(status) ~= "string" then
-            return { phone_app_events = false, phone_contacts = false }
+            return { phone_app_events = false, phone_contacts = false, phone_call = false }
         end
         local function has(token: string): boolean
             return string.find(status, token, 1, true) ~= nil
@@ -996,6 +1104,7 @@ local function build(g: NativeTable): any
         local c: any = {}
         c.phone_app_events = if phone_app_events_ready(status) then "native" else false
         c.phone_contacts = if contacts_present and has("phone_contacts=ready") then "native" else false
+        c.phone_call = if call_screen_present and has("phone_call_screen=ready") then "native" else false
         if has("hud=ready") then
             c.notice = "native"
             c.notice_kinds = "native"
@@ -1023,6 +1132,7 @@ local function build(g: NativeTable): any
             c.phone_feed = false
             c.phone_wallpaper = false
             c.phone_pictures = false
+            c.phone_call = false
         end
         if has("pause/settings=not_supported") or has("pause=not_supported") then
             c.pause = false

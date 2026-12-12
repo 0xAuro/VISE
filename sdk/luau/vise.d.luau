@@ -7583,6 +7583,17 @@ type ViseGameUiAtlas = {
     icons: { [string]: ViseGameUiAtlasRect },
 }
 
+type ViseGameUiPhoneCallStateName = "idle" | "ringing" | "connected" | "ended"
+
+type ViseGameUiPhoneCallState = {
+    state: ViseGameUiPhoneCallStateName,
+    active_id: number,
+    screen_registered: boolean,
+    applied: boolean,
+    is_on_call: boolean,
+    can_launch: boolean,
+}
+
 type ViseGameUiPhoneApi = {
     app_add: (id: string, label: string?, icon_key: ViseGameUiKey?, stock_id: number?) -> (number | boolean, string?),
     app_remove: (id: number) -> (boolean, string?),
@@ -7602,6 +7613,15 @@ type ViseGameUiPhoneApi = {
     screen_rect: () -> (number?, number?, number?, number?),
     -- Updates the normalized (0..1) phone screen rect calibration for custom resolutions/aspect ratios.
     set_screen_rect: (x: number, y: number, w: number, h: number) -> (boolean, string?),
+    -- Applies caller/status/icon/background/on-call fields to the native UiCallScreen (0xDD4396C6).
+    -- Returns (id) when applied live, (id, "unavailable") when armed while UiCallScreen is closed, or (false, reason).
+    call_show: (caller_name: string, status_text: string?, icon_key: ViseGameUiKey?, background_key: ViseGameUiKey?, state: ("ringing" | "connected")?) -> (number | boolean, string?),
+    -- Updates an active native UiCallScreen call override owned by this script.
+    call_update: (id: number, caller_name: string?, status_text: string?, icon_key: ViseGameUiKey?, background_key: ViseGameUiKey?, state: ("ringing" | "connected")?) -> (boolean, string?),
+    -- Restores UiCallScreen fields and clears the active call override (id omitted ends this script's active call).
+    call_end: (id: number?) -> (boolean, string?),
+    -- Returns a lock-free snapshot of the native UiCallScreen state (safe on UI & tick threads).
+    call_state: () -> (ViseGameUiPhoneCallState | boolean, string?),
 }
 
 type ViseGameUiPauseApi = {

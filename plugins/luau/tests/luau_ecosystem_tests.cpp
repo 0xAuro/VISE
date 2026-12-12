@@ -10546,6 +10546,245 @@ bool modder_dx_tests()
     return true;
 }
 
+bool phone_call_screen_tests()
+{
+    struct CallBridge {
+        bool supported = false;
+        bool screen_registered = false;
+        uint32_t next_id = 1u;
+        uint32_t active_id = 0u;
+        uint32_t state = VISE_GAMEUI_PHONE_CALL_IDLE;
+        uint32_t applied = 0u;
+        uint32_t is_on_call = 0u;
+        std::string caller;
+        std::string status_text;
+        uint64_t icon_key = 0u;
+        uint64_t bg_key = 0u;
+        uint32_t end_calls = 0u;
+    } state;
+
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.status = [](void* ctx, const char** out) -> vise_status_t {
+        *out = static_cast<CallBridge*>(ctx)->supported
+                   ? "phone=ready; phone_call_screen=ready"
+                   : "phone=not_supported; phone_call_screen=not_supported";
+        return VISE_OK;
+    };
+    bridge.phone_call_show = [](void* ctx, const char* caller, const char* status_text,
+                                uint64_t icon, uint64_t bg, int32_t initial_state,
+                                uint32_t* out_id) -> vise_status_t {
+        auto& s = *static_cast<CallBridge*>(ctx);
+        if (!s.supported)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (!caller || !*caller ||
+            (initial_state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_RINGING) &&
+             initial_state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED)))
+            return VISE_ERR_INVALID_ARG;
+        s.active_id = s.next_id++;
+        s.state = static_cast<uint32_t>(initial_state);
+        s.caller = caller;
+        s.status_text = status_text ? status_text : "";
+        s.icon_key = icon;
+        s.bg_key = bg;
+        s.is_on_call =
+            initial_state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? 1u : 0u;
+        s.applied = s.screen_registered ? 1u : 0u;
+        *out_id = s.active_id;
+        return s.screen_registered ? VISE_OK : VISE_ERR_UNAVAILABLE;
+    };
+    bridge.phone_call_update = [](void* ctx, uint32_t id, const char* caller,
+                                  const char* status_text, uint64_t icon, uint64_t bg,
+                                  int32_t next_state) -> vise_status_t {
+        auto& s = *static_cast<CallBridge*>(ctx);
+        if (!s.supported)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (s.active_id == 0u || s.active_id != id)
+            return VISE_ERR_NOT_FOUND;
+        if (caller && *caller)
+            s.caller = caller;
+        if (status_text && *status_text)
+            s.status_text = status_text;
+        if (icon != 0u)
+            s.icon_key = icon;
+        if (bg != 0u)
+            s.bg_key = bg;
+        if (next_state != -1) {
+            s.state = static_cast<uint32_t>(next_state);
+            s.is_on_call =
+                next_state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? 1u : 0u;
+        }
+        s.applied = s.screen_registered ? 1u : 0u;
+        return s.screen_registered ? VISE_OK : VISE_ERR_UNAVAILABLE;
+    };
+    bridge.phone_call_end = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& s = *static_cast<CallBridge*>(ctx);
+        if (!s.supported)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (id != 0u && s.active_id != id)
+            return VISE_ERR_NOT_FOUND;
+        ++s.end_calls;
+        s.active_id = 0u;
+        s.state = VISE_GAMEUI_PHONE_CALL_ENDED;
+        s.applied = 0u;
+        s.is_on_call = 0u;
+        return VISE_OK;
+    };
+    bridge.phone_call_state = [](void* ctx, vise_gameui_phone_call_info_t* out) -> vise_status_t {
+        auto& s = *static_cast<CallBridge*>(ctx);
+        out->size = sizeof(*out);
+        out->state = s.state;
+        out->active_id = s.active_id;
+        out->screen_registered = s.screen_registered ? 1u : 0u;
+        out->applied = s.applied;
+        out->is_on_call = s.is_on_call;
+        out->can_launch = 0u;
+        out->reserved = 0u;
+        return VISE_OK;
+    };
+
+    // Legacy table without phone_call_* pointers returns not_supported cleanly.
+    {
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_call_show));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local id, err = vise.gameui.phone.call_show("The Handler")
+            assert(id == false and err == "not_supported")
+            local ok, why = vise.gameui.phone.call_update(1, "X")
+            assert(ok == false and why == "not_supported")
+            local ended, ewhy = vise.gameui.phone.call_end(1)
+            assert(ended == false and ewhy == "not_supported")
+            local info, swhy = vise.gameui.phone.call_state()
+            assert(info == false and swhy == "not_supported")
+            vise.log("LEGACY_CALL_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "LEGACY_CALL_OK"));
+        host.plugin.stop();
+    }
+
+    // Raw vise.gameui.phone.call_* lifecycle, armed vs live, validation, and auto-cleanup on unload.
+    {
+        state = {};
+        state.supported = true;
+        state.screen_registered = false;
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local bad, berr = vise.gameui.phone.call_show("Handler", "Ring", nil, nil, "bogus")
+            assert(bad == false and berr == "invalid_arg")
+            local id, err = vise.gameui.phone.call_show("The Handler", "Incoming", "0x1234", "0x5678", "ringing")
+            assert(type(id) == "number" and id == 1 and err == "unavailable")
+            local st = vise.gameui.phone.call_state()
+            assert(type(st) == "table" and st.state == "ringing" and st.active_id == 1)
+            assert(st.screen_registered == false and st.applied == false and st.is_on_call == false and st.can_launch == false)
+            local wrong, werr = vise.gameui.phone.call_update(999, "Nobody")
+            assert(wrong == false and werr == "not_found")
+            vise.log("CALL_ARMED_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "CALL_ARMED_OK"));
+        CHECK(state.caller == "The Handler" && state.status_text == "Incoming" &&
+              state.icon_key == 0x1234u && state.bg_key == 0x5678u && state.active_id == 1u);
+        // Stopping/unloading the script automatically ends its owned call.
+        host.plugin.stop();
+        CHECK(state.end_calls == 1u && state.active_id == 0u);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    }
+
+    // Live UiCallScreen flow: ringing -> connected -> explicit call_end.
+    {
+        state = {};
+        state.supported = true;
+        state.screen_registered = true;
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local id, err = vise.gameui.phone.call_show("Diana", "Ringing...", 0, 0, "ringing")
+            assert(type(id) == "number" and err == nil)
+            local ok, uerr = vise.gameui.phone.call_update(id, nil, "00:05", nil, nil, "connected")
+            assert(ok == true and uerr == nil)
+            local st = vise.gameui.phone.call_state()
+            assert(st.state == "connected" and st.applied == true and st.is_on_call == true and st.screen_registered == true)
+            local eok, eerr = vise.gameui.phone.call_end(id)
+            assert(eok == true and eerr == nil)
+            local st2 = vise.gameui.phone.call_state()
+            assert(st2.state == "ended" and st2.active_id == 0)
+            vise.log("CALL_LIVE_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "CALL_LIVE_OK"));
+        CHECK(state.end_calls == 1u);
+        host.plugin.stop();
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    }
+
+    // GameUI facade + native adapter integration.
+    {
+        state = {};
+        state.supported = true;
+        state.screen_registered = true;
+        const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+        TempDir dir("phone-call-screen");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+        for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+            std::string source;
+            const auto path = std::string(name) + ".luau";
+            CHECK(read_file_text(lib / path, source));
+            CHECK(dir.write(("lib/" + path).c_str(), source));
+        }
+        CHECK(dir.write("call_screen.luau", R"lua(
+            local GameUI = require("game_ui")
+            local ran = false
+            vise.on_tick(function()
+                if ran then
+                    return
+                end
+                ran = true
+                GameUI.update()
+                assert(GameUI.capabilities.phone_call == "native")
+                local id, err = GameUI.phone.call_show({
+                    caller = "Contract Broker",
+                    status = "Incoming Call",
+                    icon_key = "0xABCD",
+                    state = "ringing",
+                })
+                assert(type(id) == "number" and err == nil)
+                local ok, uerr = GameUI.phone.call_update(id, { status = "Connected", state = "connected" })
+                assert(ok == true and uerr == nil)
+                local info, serr = GameUI.phone.call_state()
+                assert(type(info) == "table" and serr == nil and info.state == "connected" and info.is_on_call == true)
+                GameUI.close_all()
+                local after = GameUI.phone.call_state()
+                assert(after.state == "ended" and after.active_id == 0)
+                vise.log("CALL_FACADE_OK")
+            end)
+        )lua"));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 4 && !has_info(host.logs, "CALL_FACADE_OK"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "CALL_FACADE_OK"));
+        CHECK(state.caller == "Contract Broker" && state.status_text == "Connected" &&
+              state.icon_key == 0xABCDu && state.end_calls >= 1u);
+        host.plugin.stop();
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -10607,6 +10846,8 @@ int main(int argc, char** argv)
         return phone_contacts_tests() ? 0 : 1;
     if (scenario == "phone_home_apps")
         return phone_home_apps_tests() ? 0 : 1;
+    if (scenario == "phone_call_screen")
+        return phone_call_screen_tests() ? 0 : 1;
     if (scenario == "ui_kit")
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")

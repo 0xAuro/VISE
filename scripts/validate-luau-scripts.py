@@ -2739,6 +2739,10 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "is_open",
             "screen_rect",
             "set_screen_rect",
+            "call_show",
+            "call_update",
+            "call_end",
+            "call_state",
         }
     ),
     "pause": frozenset({"row_add", "row_remove"}),
