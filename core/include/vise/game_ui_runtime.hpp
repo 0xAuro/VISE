@@ -166,9 +166,53 @@ struct GameUiGame {
 
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
+
+    // Map styles (byte-checked before use). The title keeps the address of its
+    // sorted style table here, and the entry count as the u16 after it.
+    const uint8_t* const* map_style_table = nullptr;
+    void* map_sprite_vtable = nullptr;
+    void* map_colour_vtable = nullptr;
 };
 
 struct GameUiRuntime;
+
+// One style of ours as handed to the title: the record the style search
+// answers and the components it lists, each laid out as the title's own
+// factories make them. Immutable once published.
+struct GameUiMapStyle {
+    struct Component {
+        const void* vtable;
+        uint32_t key;
+        uint32_t padding;
+    };
+    struct Colour {
+        const void* vtable;
+        uint8_t mask;
+        uint8_t padding[7];
+        uint32_t colour;
+        uint8_t raw; // 1: `colour` is RGB as it is, not a named colour
+        uint8_t tail[3];
+    };
+    struct Record {
+        uint32_t parent;
+        uint32_t group; // 0: applying the style leaves the blip's other styles on
+        uint32_t unknown;
+        uint32_t count;
+        const void* const* components;
+        uint64_t condition;
+    };
+
+    Record record{};
+    std::array<const void*, 3> components{};
+    Component sprite{};
+    std::array<Colour, 2> colours{};
+    uint32_t sprite_key = 0u;
+    uint32_t flags = 0u;
+    uint32_t sprite_color = 0u;
+    uint32_t frame_color = 0u;
+};
+static_assert(sizeof(GameUiMapStyle::Component) == 0x10u, "the sprite factory makes 16 bytes");
+static_assert(sizeof(GameUiMapStyle::Colour) == 0x18u, "the colour factory makes 24 bytes");
 
 // Install the table's function pointers into runtime.api and return it.
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
@@ -364,6 +408,21 @@ struct GameUiRuntime {
     uint32_t next_phone_contact_id = first_phone_contact_id;
     std::bitset<phone_contact_id_count> published_phone_contacts;
 
+    // Blips keep style hashes and component addresses. Names and records
+    // keep their storage for the life of the process.
+    struct MapStyleSlot {
+        std::string name;
+        uint32_t holds = 0u;
+    };
+    bool map_symbols_ok = false;
+    std::atomic<bool> map_ready{false};
+    std::atomic<bool> map_disabled{false};
+    std::mutex map_mutex; // guards map_styles, map_made and map_made_count
+    std::array<MapStyleSlot, 64> map_styles{};
+    std::array<std::atomic<const GameUiMapStyle*>, 64> map_records{};
+    std::array<GameUiMapStyle, 256> map_made{};
+    std::size_t map_made_count = 0u;
+
     struct NoticeEntry {
         uint32_t id = 0u;
         uint32_t type = 0u;
@@ -527,6 +586,8 @@ struct GameUiRuntime {
     std::atomic<uint32_t> phone_screen_h_bits{0x3EF851ECu}; // 0.485f
 
     std::array<char, 768> status_text{};
+    // The status once a fault turned map styles off; status() answers it then.
+    std::array<char, 768> status_text_map_off{};
     uint32_t status_hud_verified = 0u;
     uint32_t status_hud_missing = 0u;
     uint32_t status_prompt_verified = 0u;
@@ -536,6 +597,7 @@ struct GameUiRuntime {
     uint32_t status_phone_verified = 0u;
     uint32_t status_pause_verified = 0u;
     uint32_t status_settings_verified = 0u;
+    uint32_t status_map_verified = 0u;
     vise_gameui_api_v1 api{};
 
     GameUiRuntime() = default;
@@ -645,6 +707,16 @@ void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_insta
 void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 std::atomic<void*>& game_ui_phone_event_original() noexcept;
 std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
+// The style test's call target: the call hook publishes the title's set
+// lookup here before its patch goes live.
+std::atomic<void*>& game_ui_map_style_test_original() noexcept;
+// Publishes the runtime to the map detours when the hooks are in. A core
+// restart keeps the names and records; the holds were the old scripts'.
+void game_ui_set_map_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+// Unpublishes the runtime, so the detours pass every call to the title's own
+// code, and waits up to 500 ms for detour calls still reading it. False if one
+// is still in.
+bool game_ui_map_stop() noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -698,6 +770,12 @@ extern "C" void VISE_CALL game_ui_phone_item_source_request(
 // Notifies the UI that a script field changed, under the UI lock, the way the
 // phone's writes do; false while the phone hooks are not ready.
 bool game_ui_notify_field(uint64_t field) noexcept;
+
+// Map styles: the title's style search, replaced whole, and the map's style
+// set test, at its call of the set lookup.
+extern "C" const void* VISE_CALL game_ui_map_style_search(
+    const void* table, uint16_t count, uint32_t key) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept;
 
 } // namespace vise::core
 

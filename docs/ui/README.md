@@ -20,6 +20,7 @@ required by this bridge.
 | [Phone](phone.md) | wallpaper (M0), the grid app (M1), the remaining API |
 | [Radio](radio.md) | the wheel registry, station replacement, the tile picture |
 | [UI kit](kit.md) | your own menus, Settings and Help pages, alerts and questions, HUD pieces, a quick-pick wheel, text entry and one shared Mods menu, in the game's own look, drawn with its sprites (Luau); every piece with a picture in the [gallery](gallery.md) |
+| [Map blip styles](map.md) | styles of a mod's own: the style search, the filters, holds and hot reload |
 
 ## What works now
 
@@ -37,6 +38,7 @@ required by this bridge.
 | Text keys (`text_key`, `text_key_release`) | implemented | A mod's own words for blip and POI labels through the text hook, from a pool of 1024 apart from the bridge's words; a key's words never change for the session. See [C ABI](c-abi.md). |
 | Pause rows (`pause.row_add/row_remove`) | implemented | Up to four rows cloned from Settings' layout source; A opens one alert page per row. Byte-checked, not run. |
 | Settings section/rows (`settings.section_add/remove`, `row_add/remove`) | implemented | One section at the end of Display with up to eight bool-switch rows lent from the tab's own rows; `settings_row_poll` reports changes. Byte-checked, not run. |
+| Map blip styles (`map.style_add/style_remove`) | implemented | Up to 64 styles of a mod's own: a parent style, a stock sprite and its colours. The title's style search answers them and its filters treat them as their parent. Run in game on the radar and the pause map, through a hot reload. |
 
 Known display limits from the handbook, kept rather than faked:
 
@@ -114,7 +116,7 @@ fallback; the rows stay empty until then.
 - `core/include/vise/game_ui.hpp` — C ABI.
 - `core/include/vise/game_ui_runtime.hpp` — core-side runtime (not part of the plugin ABI).
 - `core/src/game_ui.cpp` — address table, notice builder, prompt path, groups, picture gates, text
-  hook, pages, stubs.
+  hook, pages, map styles, stubs.
 - `core/src/core_dll.cpp` — install check, hooks, log, Lua bridge binding.
 - `plugins/luau/include/vise_luau.h` — `vise_luau_set_gameui_bridge`.
 - `plugins/luau/src/plugin.cpp` — `vise.gameui` tables.

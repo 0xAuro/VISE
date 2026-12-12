@@ -1,3 +1,4 @@
+#include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
@@ -13,6 +14,7 @@
 #include <vise/outfit_items.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
+#include <vise/jump_hook.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/native_tracer.hpp>
 #include "hook_memory.hpp"
@@ -4523,6 +4525,8 @@ private:
             vise::core::NearHook phone_text_hook{};
             vise::core::NearHook phone_contact_peek_hook{};
             vise::core::InlineHook phone_item_source_hook{};
+            vise::core::JumpHook map_search_hook{};
+            vise::core::CallHook map_style_test_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -4878,6 +4882,47 @@ private:
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));
+
+            // vise_core is already pinned for live detours and blip records.
+            bool map_ok = false;
+            if (g_game_ui.map_symbols_ok) {
+                constexpr std::array<uint8_t, 6> search_prologue = {
+                    0x56, 0x66, 0x85, 0xD2, 0x74, 0x4D,
+                };
+                constexpr std::array<uint8_t, 5> style_test_call = {
+                    0xE8, 0xB4, 0x8E, 0x77, 0xFD,
+                };
+                std::string hook_error;
+                const bool search_ok = map_search_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x13CAC80u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_style_search),
+                    search_prologue, 0u, std::nullopt, &hook_error);
+                const bool test_ok = search_ok && map_style_test_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x2A5D487u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_style_shown),
+                    style_test_call, vise::core::game_ui_map_style_test_original(), &hook_error);
+                if (search_ok && test_ok) {
+                    map_ok = true;
+                    log(VISE_LOG_INFO,
+                        "game ui: map style search and style set test hooks installed");
+                } else {
+                    const bool test_removed =
+                        !map_style_test_hook.installed() || map_style_test_hook.uninstall();
+                    const bool search_removed =
+                        !map_search_hook.installed() || map_search_hook.uninstall();
+                    const bool map_removed = test_removed && search_removed;
+                    log(VISE_LOG_WARN,
+                        "game ui: map style hooks not installed: search=" +
+                            std::to_string(search_ok ? 1 : 0) + " style_test=" +
+                            std::to_string(test_ok ? 1 : 0) + " error=" + hook_error +
+                            (map_removed ? "" : "; a patch could not be taken out"));
+                }
+            }
+            vise::core::game_ui_set_map_ready(g_game_ui, map_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui map styles: ") +
+                    (g_game_ui.map_ready.load(std::memory_order_acquire) ? "ready"
+                                                                        : "unavailable"));
 
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +
@@ -5430,6 +5475,17 @@ private:
                 (void)luau_set_gameui_bridge(nullptr);
                 luau_gameui_bound = false;
             }
+            // Unpublish first so any remaining patch uses the title's code.
+            const bool map_drained = vise::core::game_ui_map_stop();
+            const bool test_removed =
+                !map_style_test_hook.installed() || map_style_test_hook.uninstall();
+            const bool search_removed = !map_search_hook.installed() || map_search_hook.uninstall();
+            const bool map_removed = test_removed && search_removed;
+            if (!map_drained || !map_removed)
+                log(VISE_LOG_WARN,
+                    std::string("game ui: map style ") +
+                        (map_removed ? "detour call still running" : "hooks left in place") +
+                        "; vise_core stays loaded until the game exits");
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();
@@ -5451,6 +5507,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
+            (void)vise::core::game_ui_map_stop();
             clear_script_bridge();
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);

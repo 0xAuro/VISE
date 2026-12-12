@@ -108,6 +108,16 @@ export type MapCategoryOptions = {
     scale: number?,
 }
 
+-- `parent` is a style of the title's (default BLIP_STYLE_SAFEHOUSE), `sprite` a
+-- stock sprite hash (default the parent's), `sprite_color` and `frame_color`
+-- are 0xRRGGBB.
+export type MapStyleOptions = {
+    parent: number?,
+    sprite: number?,
+    sprite_color: number?,
+    frame_color: number?,
+}
+
 export type MapPoiOptions = {
     label: string | number?,
     text: string?,
@@ -135,6 +145,8 @@ local POI_STORAGE_KEY = "gameui_map_pois"
 -- style (read from [g_minimapMgr+0x118] at runtime; joaat32 of
 -- "BLIP_STYLE_WAYPOINT"). BLIP_STYLE_NORTH is the radar compass and
 -- BLIP_STYLE_DEBUG_PINK is debug-only: both create a handle but draw nothing.
+-- map.style makes a style of the mod's own, parented to a stock one
+-- (BLIP_STYLE_SAFEHOUSE by default).
 -- Colours go to HudColorMgr::GetColorByHash.
 local BLIP_STYLE_WAYPOINT = 0x85C4987B -- joaat32("BLIP_STYLE_WAYPOINT")
 local COLOR_WHITE = 0x41DD2EAF -- joaat32("COLOR_WHITE")
@@ -1202,6 +1214,7 @@ local categories: { [string]: MapCategory } = {
 }
 
 local pois: { MapEntry } = {}
+local map_styles: { [string]: number } = {}
 local next_poi_id = 1
 local poi_check = 29 -- check live blips about every 30 updates
 
@@ -1274,6 +1287,67 @@ end
 
 function map.remove_blip(id: number): (boolean, string?)
     return remove_blip_checked(id)
+end
+
+-- Makes or changes a blip style of this mod's and returns its hash, to pass as
+-- `style` to map.blip, GameUI.blip or map.category. A blip of the style draws
+-- its sprite and colours, and the pause map's filters show it where they show
+-- the parent style. The same name gets the same hash back, also after a hot
+-- reload. Needs GameUI.capabilities.map_styles.
+function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
+    if type(name) ~= "string" then
+        return nil, "name is not a string"
+    end
+    local bad = text_error(name, 1)
+    if bad then
+        return nil, bad
+    end
+    if opts ~= nil and type(opts) ~= "table" then
+        return nil, "opts is not a table"
+    end
+    local o: MapStyleOptions = opts or {}
+    if o.parent ~= nil and not is_u32(o.parent) then
+        return nil, "parent is not a u32 hash"
+    end
+    if o.sprite ~= nil and not is_u32(o.sprite) then
+        return nil, "sprite is not a u32 hash"
+    end
+    for _, key in { "sprite_color", "frame_color" } do
+        local colour = (o :: any)[key]
+        if colour ~= nil and not (is_u32(colour) and colour <= 0xFFFFFF) then
+            return nil, key .. " is not a 0xRRGGBB colour"
+        end
+    end
+    local style, err = provider_id("map_style_add", { name, {
+        parent = o.parent,
+        sprite = o.sprite,
+        sprite_color = o.sprite_color,
+        frame_color = o.frame_color,
+    } })
+    if style == nil then
+        return nil, err
+    end
+    -- Each add holds the style once; this script keeps a single hold.
+    local held = map_styles[name]
+    if held ~= nil then
+        provider_bool("map_style_remove", { held })
+    end
+    map_styles[name] = style
+    return style, nil
+end
+
+-- Removes a style made by map.style, by its name. Remove its blips first: a
+-- blip of a removed style drops out of the pause map's filters.
+function map.remove_style(name: string): (boolean, string?)
+    local style = map_styles[name]
+    if style == nil then
+        return false, string.format("no map style %q", tostring(name))
+    end
+    local ok, err = provider_bool("map_style_remove", { style })
+    if ok then
+        map_styles[name] = nil
+    end
+    return ok, err
 end
 
 -- Registers or overrides a category. `label` is a game text label name/hash;
@@ -1723,6 +1797,8 @@ local function refresh_capabilities(bridge: any)
         then "native" else false
     c.blip = "luau"
     c.map = if vise.native.available() then "luau" else false
+    c.map_styles = if has("map_style_add") and has("map_style_remove")
+        then "native" else false
     c.label = "luau"
     c.text_keys = if has("text_key") and has("text_key_release")
         then "native" else false
@@ -1823,7 +1899,7 @@ function GameUI.update()
 end
 
 -- Removes everything this module made: bridge objects, prompts, the list menu,
--- blips and labels. It does not touch overlay images or stop a sound.
+-- blips, map styles and labels. It does not touch overlay images or stop a sound.
 function GameUI.close_all()
     local bridge_close = provider_fn("close_all")
     if bridge_close ~= nil then
@@ -1858,6 +1934,9 @@ function GameUI.close_all()
         end
     end
     pois = saved
+    for name in map_styles do
+        map.remove_style(name)
+    end
 
     local live_labels: { number } = {}
     for hash in labels do

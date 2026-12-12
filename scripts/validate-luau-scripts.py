@@ -2849,6 +2849,7 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
     "pause": frozenset({"row_add", "row_remove"}),
     "settings": frozenset({"section_add", "section_remove", "row_add", "row_remove"}),
     "radio": frozenset({"station_add", "station_remove", "tile_set"}),
+    "map": frozenset({"style_add", "style_remove"}),
 }
 
 GAMEUI_NOTICE_KINDS: frozenset[str] = frozenset({"tip", "toast", "banner", "big", "card", "choice"})

@@ -55,8 +55,16 @@ typedef struct vise_gameui_api_v1 {
 
     vise_status_t (*text_key)(void* ctx, const char* text, uint32_t* out_hash);
     vise_status_t (*text_key_release)(void* ctx, uint32_t hash);
+
+    /* ... through phone_call_state */
+
+    vise_status_t (*map_style_add)(void* ctx, const vise_gameui_map_style_v1* style,
+                                   uint32_t* out_style);
+    vise_status_t (*map_style_remove)(void* ctx, uint32_t style);
 } vise_gameui_api_v1;
 ```
+
+The map style calls and `vise_gameui_map_style_v1` are described in [Map blip styles](map.md).
 
 Every function takes `ctx` first. `size` and `version` are checked before use. Text is
 NUL-terminated UTF-8, at most 255 bytes, no control characters.
@@ -69,10 +77,11 @@ The struct only grows at its end. The newest entries, after `picture_bind`, are 
 script data in story saves. The phone label API adds `phone_label_watch`, `phone_label_show` and
 `phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place.
 
-`text_key` and `text_key_release` follow `page_update_buttons`. Check that
+`text_key` and `text_key_release` follow `page_update_buttons`.
+`map_style_add` and `map_style_remove` follow `phone_call_state`. Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
-before calling either function. The Luau plugin binds older tables and returns
-`not_supported` when either entry is missing.
+before calling any of them. The Luau plugin binds older tables and returns
+`not_supported` when an entry is missing.
 
 `text_key` returns a key for nonempty text on the game thread. Equal text shares
 a key. Each successful call takes a reference, and `text_key_release` drops
@@ -84,6 +93,25 @@ already resolves and skips the slot if it does. When no slots remain,
 `text_key` returns `VISE_ERR_OUT_OF_MEMORY` for new text. If the title's check
 faults, text keys stay off until the game restarts and `text_key` returns
 `VISE_ERR_INTERNAL`.
+
+`map_style_add` makes a blip style of the caller's on the game thread and returns its hash in
+`out_style`; pass the hash as a blip's style. `size` is `sizeof(vise_gameui_map_style_v1)`.
+`name` is NUL-terminated UTF-8, at most 255 bytes, no control characters; the same name gets the
+same hash back. `parent_style` is a style of the title's, and `0` means `BLIP_STYLE_SAFEHOUSE`;
+a parent the title does not have returns `VISE_ERR_NOT_FOUND`, and a style of ours returns
+`VISE_ERR_INVALID_ARG`. `sprite` is a stock sprite hash, and `0` keeps the parent's. With
+`VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR` or `VISE_GAMEUI_MAP_STYLE_FRAME_COLOR` set, `sprite_color`
+or `frame_color` (`0xRRGGBB`) replaces the parent's colour for the sprite or the plate behind
+it; a colour above `0xFFFFFF` or an unknown flag returns `VISE_ERR_INVALID_ARG`. A second add of
+a name takes another hold and replaces the style's look. `map_style_remove` releases one hold,
+and the style goes when the last is released.
+
+A blip keeps its style's hash and records by address, so names and looks last until the game
+exits, a core restart included: at most 64 names and 256 looks. Past either,
+`map_style_add` returns `VISE_ERR_OUT_OF_MEMORY` and the style stays as it was. Without the
+verified title code both calls return `VISE_ERR_NOT_SUPPORTED`, and `VISE_ERR_UNAVAILABLE`
+when the hooks are not in. If a map detour faults, map styles turn off until the game
+restarts, and `status()` reports `map=disabled`.
 
 Notice kinds: `VISE_GAMEUI_NOTICE_TIP/TOAST/BANNER/BIG/CARD/CHOICE`. `picture_key` is an asset key
 already present in the title's picture store (0 = none); only banner and card use it. `seconds <= 0`

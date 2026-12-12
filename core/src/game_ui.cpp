@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -551,6 +552,81 @@ constexpr uint32_t phone_event_select = 0xB841988Cu;
 constexpr uint32_t phone_event_launch = 0xE15DE0A1u;
 constexpr uint32_t phone_event_exit = 0xDE4D21CBu;
 
+// Map styles. Adding a blip names a style, which the title finds in its
+// sorted table of 0x28-byte entries with the search below (the record at +8,
+// or null). Applying a style applies its parent first, then hands each of its
+// components to the blip, which keeps the component's address. The map, the
+// radar and the map's hover draw a blip only when the style set test finds
+// one of the blip's styles in the set the map's filter chose.
+constexpr SymbolSpec map_symbols[] = {
+    {"map.style_search", 0x13CAC80u,
+     "56 66 85 D2 74 4D 0F B7 D2 48 89 C8 49 89 D1 4D 89 CA 49 D1 EA 4F 8D 1C 92 4C 89 D6 "
+     "48 F7 D6 4E 8D 5C D8 28 4C 01 CE 45 39 43 D8 49 0F 43 F2 49 0F 42 C3"},
+    {"map.style_search_end", 0x13CACB3u,
+     "49 89 F1 48 85 F6 7F D4 48 8D 14 92 48 8D 0C D1 48 39 C8 74 0B 44 39 00 75 06 48 83 "
+     "C0 08 EB 02 31 C0 5E C3"},
+    // adding a blip searches the table at [0x999AA00] for its style
+    {"map.blip_add_style", 0x2A575E8u,
+     "0F B7 15 19 34 F4 06 48 8B 0D 0A 34 F4 06 41 89 F0 E8 82 36 97 FE"},
+    // applying a style reads its parent, then its component count and array
+    {"map.style_apply_parent", 0x13CAB8Eu, "4C 89 C3 45 8B 00"},
+    {"map.style_apply_components", 0x13CABA2u,
+     "44 8B 63 0C 4D 85 E4 0F 84 B1 00 00 00 4C 8B 6B 10"},
+    {"map.style_group", 0x2A56E5Du, "83 7B 04 00"},
+    // the sprite component's factory (0x1FBDA90), from its allocation after the
+    // `sub rsp`: 16 bytes, vtable 0x63161F0, the key at +8
+    {"map.sprite_factory", 0x1FBDA94u,
+     "B9 10 00 00 00 BA 08 00 00 00 E8 BD E6 DD 02 48 85 C0 74 0E 48 8D 0D 41 87 35 04 48 89 "
+     "08 83 60 08 00"},
+    {"map.sprite_apply", 0x13016D0u, "8B 49 08 E9 08 00 00 00"},
+    // the colour component's factory (0x1FBDAC0), from its allocation after the
+    // `sub rsp`: 24 bytes, vtable 0x63163C0, mask +8, colour +0x10, raw +0x14
+    {"map.colour_factory", 0x1FBDAC4u,
+     "B9 18 00 00 00 BA 08 00 00 00 E8 8D E6 DD 02 48 85 C0 74 16 31 C9 48 8D 15 DF 88 35 04 "
+     "88 48 08 48 89 10 83 60 10 00 88 48 14"},
+    {"map.colour_apply", 0xC65968u, "FF 90 B8 00 00 00 44 8B 03 8A 57 08"},
+    {"map.colour_raw", 0xC65AC6u, "80 79 14 01"},
+    {"map.colour_value", 0xC65AF9u, "8B 47 10"},
+    // mask bit 3 is the glyph's slot, bit 4 the plate's; the draw tints by them
+    {"map.colour_glyph_slot", 0xC65A9Fu, "41 C0 EA 03"},
+    {"map.colour_frame_slot", 0xC65AA3u, "41 C0 EB 04"},
+    {"map.draw_glyph_tint", 0x6C513Bu, "8A 45 2C 8B 54 24 34 A8 08 75 10"},
+    {"map.draw_frame_tint", 0x6C5146u, "8B 54 24 30 A8 10 75 08"},
+    // the tint reads RGB in byte order, red in the low byte
+    {"map.tint_byte_order", 0xEA847Bu, "C5 F9 6E CF C4 E3 71 20 C8 01 B8 10 08 00 00"},
+    // the style set test hands each of the blip's styles and the set to the
+    // set's lookup; the map, the radar and the hover call it
+    {"map.style_test", 0x2A5D460u,
+     "41 56 56 57 53 48 83 EC 28 85 C9 74 31 89 C8 4C 89 C6 48 89 D7 45 31 F6 48 8D 1C 85 "
+     "FC FF FF FF 42 8B 14 37 48 89 F1 E8 B4 8E 77 FD"},
+    {"map.set_lookup", 0x1D6340u,
+     "56 83 79 04 00 74 6A 85 D2 74 6B 44 8B 09 45 85 C9 74 54 48 8B 41 08 41 FF C9 45 89 "
+     "C8 41 21 D0 46 8B 14 80 45 85 D2 41 0F 95 C3 41 39 D2 41 0F 95 C2 45 20 DA 41 80 FA "
+     "01 75 25 45 89 C9"},
+    {"map.set_lookup_end", 0x1D637Eu,
+     "4C 8D 50 04 4F 8D 04 82 49 29 C0 49 C1 E8 02 45 21 C8 42 8B 34 80 85 F6 41 0F 95 C3 "
+     "74 04 39 D6 75 E2 B0 01 45 84 DB 75 02 31 C0 38 41 10 0F 95 C0 EB 07 8A 41 10 EB 02 "
+     "31 C0 5E C3"},
+    {"map.style_test_map", 0x2A5D766u, "8B 4E 44 48 8B 56 48 E8 EE FC FF FF"},
+    {"map.style_test_radar", 0x535CC03u,
+     "8B 41 44 4C 8B 49 48 48 89 CE 48 89 D7 89 C1 4C 89 CA E8 46 08 70 FD"},
+    {"map.style_test_hover", 0x2A72C70u, "E9 EB A7 FE FF"},
+    {"map.style_test_hover_call", 0x2A72CF7u,
+     "48 8B 47 48 8B 4F 44 89 D3 4D 89 C8 48 89 C2 E8 55 A7 FE FF"},
+};
+
+constexpr uint32_t map_style_table_rva = 0x999AA00u;
+constexpr uint32_t map_sprite_vtable_rva = 0x63161F0u;
+constexpr uint32_t map_colour_vtable_rva = 0x63163C0u;
+constexpr std::size_t map_style_entry_size = 0x28u;
+constexpr uint32_t map_style_first = 0x4D53544Cu; // "MSTL"
+constexpr auto map_style_slot_count = std::tuple_size_v<decltype(GameUiRuntime::map_records)>;
+constexpr uint32_t map_safehouse_style = 0xFA79D23Fu; // BLIP_STYLE_SAFEHOUSE
+constexpr uint8_t map_glyph_slot = 0x08u;
+constexpr uint8_t map_frame_slot = 0x10u;
+static_assert(sizeof(GameUiMapStyle::Record) == map_style_entry_size - 8u,
+              "a style record is a table entry after its key");
+
 constexpr uint32_t hud_lock_object_rva = 0xAAD44E0u; // the scripts' UI command lock
 constexpr std::size_t hud_symbol_count = std::size(hud_symbols);
 constexpr std::size_t prompt_symbol_count = std::size(prompt_symbols);
@@ -569,6 +645,7 @@ constexpr std::size_t pause_symbol_count = std::size(pause_symbols);
 constexpr std::size_t pause_core_symbol_count = pause_symbol_count - 1u;
 constexpr std::size_t settings_symbol_count = std::size(settings_symbols);
 constexpr std::size_t phone_symbol_count = std::size(phone_symbols);
+constexpr std::size_t map_symbol_count = std::size(map_symbols);
 constexpr std::size_t pause_data_check_count = std::size(pause_data_checks);
 constexpr std::size_t settings_data_check_count = std::size(settings_data_checks);
 static_assert(hud_symbol_count == 15u, "the HUD table must cover manager, post, allocator, "
@@ -589,6 +666,9 @@ static_assert(settings_symbol_count == 7u, "the Settings table covers count, mak
                                            "section find, value change and the two row slots");
 static_assert(phone_symbol_count == 14u,
               "the phone table covers the binding handlers, grid writer, notifies and lock");
+static_assert(map_symbol_count == 24u,
+              "the map table covers the style search and its caller, the style apply, the "
+              "sprite and colour components and their draw, and the style set test");
 
 constexpr uint32_t notice_max_seconds = 60u;
 constexpr std::size_t text_max = 255u;
@@ -1567,37 +1647,43 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
                       settings_state);
     }
 
-    std::array<char, 768> status{};
     const char* phone_call_screen_state =
         runtime.phone_ready.load(std::memory_order_acquire)
             ? "ready"
             : (runtime.phone_symbols_ok ? "symbols_ok" : "not_supported");
-    std::snprintf(
-        status.data(), status.size(),
-        "hud=%s (types 0,1,3,4,6,7,8,11,12; verified %u of %u); "
-        "prompt=%s (verified %u of %u); groups=prompts; "
-        "pictures=%s (verified %u of %u, override=%s); text=%s; pages=%s (verified %u of %u); "
-        "radio=%s (verified %u of %u); phone=%s (verified %u of %u); "
-        "phone_app_events=%s; phone_contacts=%s; phone_call_screen=%s; %s",
-        runtime.hud_ready ? "ready" : "unavailable", runtime.status_hud_verified,
-        static_cast<unsigned>(hud_symbol_count),
-        runtime.prompt_ready ? "ready" : "unavailable", runtime.status_prompt_verified,
-        static_cast<unsigned>(prompt_symbol_count),
-        picture_ready ? "ready" : "unavailable", runtime.status_picture_verified,
-        static_cast<unsigned>(picture_symbol_count), override_state,
-        runtime.text_ready.load(std::memory_order_acquire) ? "ready" : "unavailable",
-        page_state,
-        runtime.status_page_verified, static_cast<unsigned>(page_symbol_count), radio_state,
-        runtime.status_radio_verified, static_cast<unsigned>(radio_symbol_count),
-        runtime.phone_ready.load(std::memory_order_acquire)
-            ? "ready"
-            : (runtime.phone_symbols_ok ? "symbols_ok" : "unavailable"),
-        runtime.status_phone_verified, static_cast<unsigned>(phone_symbol_count),
-        runtime.phone_events_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
-        runtime.phone_contacts_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
-        phone_call_screen_state,
-        menu_status);
-    runtime.status_text = status;
+    const auto format = [&](std::array<char, 768>& status, const char* map_state) {
+        std::snprintf(
+            status.data(), status.size(),
+            "hud=%s (types 0,1,3,4,6,7,8,11,12; verified %u of %u); "
+            "prompt=%s (verified %u of %u); groups=prompts; "
+            "pictures=%s (verified %u of %u, override=%s); text=%s; pages=%s (verified %u of %u); "
+            "radio=%s (verified %u of %u); phone=%s (verified %u of %u); "
+            "phone_app_events=%s; phone_contacts=%s; phone_call_screen=%s; map=%s (verified %u of %u); %s",
+            runtime.hud_ready ? "ready" : "unavailable", runtime.status_hud_verified,
+            static_cast<unsigned>(hud_symbol_count),
+            runtime.prompt_ready ? "ready" : "unavailable", runtime.status_prompt_verified,
+            static_cast<unsigned>(prompt_symbol_count),
+            picture_ready ? "ready" : "unavailable", runtime.status_picture_verified,
+            static_cast<unsigned>(picture_symbol_count), override_state,
+            runtime.text_ready.load(std::memory_order_acquire) ? "ready" : "unavailable",
+            page_state,
+            runtime.status_page_verified, static_cast<unsigned>(page_symbol_count), radio_state,
+            runtime.status_radio_verified, static_cast<unsigned>(radio_symbol_count),
+            runtime.phone_ready.load(std::memory_order_acquire)
+                ? "ready"
+                : (runtime.phone_symbols_ok ? "symbols_ok" : "unavailable"),
+            runtime.status_phone_verified, static_cast<unsigned>(phone_symbol_count),
+            runtime.phone_events_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
+            runtime.phone_contacts_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
+            phone_call_screen_state,
+            map_state,
+            runtime.status_map_verified, static_cast<unsigned>(map_symbol_count), menu_status);
+    };
+    format(runtime.status_text,
+           runtime.map_ready.load(std::memory_order_acquire)
+               ? "ready"
+               : (runtime.map_symbols_ok ? "symbols_ok" : "unavailable"));
+    format(runtime.status_text_map_off, "disabled");
 }
 
 bool hud_usable(const GameUiRuntime& runtime) noexcept
@@ -6804,7 +6890,9 @@ vise_status_t VISE_CALL api_status(void* ctx, const char** out_text) noexcept
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
-    *out_text = runtime->status_text.data();
+    *out_text = runtime->map_disabled.load(std::memory_order_acquire)
+                    ? runtime->status_text_map_off.data()
+                    : runtime->status_text.data();
     return VISE_OK;
 }
 
@@ -8715,6 +8803,278 @@ vise_status_t VISE_CALL api_text_key_release(void* ctx, uint32_t hash) noexcept
     return runtime ? text_key_release_impl(*runtime, hash) : VISE_ERR_INVALID_ARG;
 }
 
+// ---------------------------------------------------------------------------
+// Map style detours read immutable records through atomic slot pointers.
+// ---------------------------------------------------------------------------
+
+// Detours enter the count before loading the runtime so stop can drain them.
+std::atomic<GameUiRuntime*> g_map_runtime{nullptr};
+std::atomic<uint32_t> g_map_in_flight{0u};
+
+struct MapDetourCall {
+    GameUiRuntime* runtime = nullptr;
+
+    MapDetourCall() noexcept
+    {
+        g_map_in_flight.fetch_add(1u);
+        runtime = g_map_runtime.load();
+    }
+    ~MapDetourCall() { g_map_in_flight.fetch_sub(1u); }
+    MapDetourCall(const MapDetourCall&) = delete;
+    MapDetourCall& operator=(const MapDetourCall&) = delete;
+};
+
+void disable_map(GameUiRuntime& runtime, const char* what) noexcept
+{
+    runtime.map_disabled.store(true, std::memory_order_release);
+    report(runtime, what);
+}
+
+bool map_usable(const GameUiRuntime& runtime) noexcept
+{
+    return runtime.map_ready.load(std::memory_order_acquire) &&
+           !runtime.map_disabled.load(std::memory_order_acquire);
+}
+
+// The title's search (0x13CAC80): the lowest entry whose key is not below
+// `key`, by unsigned compare; that entry's +8 when its key is `key`, else null.
+const uint8_t* title_style_search(const uint8_t* table, uint16_t count, uint32_t key) noexcept
+{
+    std::size_t first = 0u;
+    std::size_t length = count;
+    while (length > 0u) {
+        const std::size_t half = length / 2u;
+        if (read_u32(table, (first + half) * map_style_entry_size) < key) {
+            first += half + 1u;
+            length -= half + 1u;
+        } else {
+            length = half;
+        }
+    }
+    if (first < count && read_u32(table, first * map_style_entry_size) == key)
+        return table + first * map_style_entry_size + 8u;
+    return nullptr;
+}
+
+const GameUiMapStyle* map_style_record(const GameUiRuntime& runtime, uint32_t key) noexcept
+{
+    const uint32_t slot = key - map_style_first;
+    return slot < runtime.map_records.size()
+               ? runtime.map_records[slot].load(std::memory_order_acquire)
+               : nullptr;
+}
+
+struct MapSearchCall {
+    GameUiRuntime* runtime = nullptr;
+    const void* table = nullptr;
+    uint32_t key = 0u;
+    const GameUiMapStyle* found = nullptr;
+};
+
+// Only the style table is answered for: other tables have keys of their own.
+void map_search_thunk(void* user)
+{
+    auto& call = *static_cast<MapSearchCall*>(user);
+    const GameUiMapStyle* const style = map_style_record(*call.runtime, call.key);
+    if (style && call.table == *call.runtime->game.map_style_table)
+        call.found = style;
+}
+
+struct MapShownCall {
+    GameUiRuntime* runtime = nullptr;
+    uint8_t (*lookup)(const void*, uint32_t) = nullptr;
+    const void* set = nullptr;
+    uint32_t key = 0u;
+    const GameUiMapStyle* style = nullptr;
+    uint8_t shown = 0u;
+};
+
+// The title's style sets hold the title's styles alone; one of ours is asked
+// about as its parent.
+void map_shown_thunk(void* user)
+{
+    auto& call = *static_cast<MapShownCall*>(user);
+    call.style = map_style_record(*call.runtime, call.key);
+    if (call.style)
+        call.shown = call.lookup(call.set, call.style->record.parent);
+}
+
+struct MapParentCall {
+    const GameUiGame* game = nullptr;
+    uint32_t key = 0u;
+    bool found = false;
+};
+
+void map_parent_thunk(void* user)
+{
+    auto& call = *static_cast<MapParentCall*>(user);
+    const auto* const table = call.game->map_style_table;
+    uint16_t count = 0u;
+    std::memcpy(&count, table + 1, sizeof(count));
+    call.found = title_style_search(*table, count, call.key) != nullptr;
+}
+
+// The slot for `name`: its own, else one never named. A named slot is never
+// given to another name: a blip of the old name may still be on the map.
+std::size_t map_style_slot(const GameUiRuntime& runtime, const std::string& name) noexcept
+{
+    const auto& slots = runtime.map_styles;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].name == name)
+            return i;
+    }
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].name.empty())
+            return i;
+    }
+    return slots.size();
+}
+
+uint32_t map_title_colour(uint32_t rgb) noexcept
+{
+    return ((rgb & 0xFFu) << 16) | (rgb & 0xFF00u) | ((rgb >> 16) & 0xFFu);
+}
+
+// The record for these fields: one made before when the fields match (a hot
+// reload adds the same styles again), else the pool's next, or null when the
+// pool is used up. Call with map_mutex.
+const GameUiMapStyle* map_style_made(
+    GameUiRuntime& runtime,
+    uint32_t parent,
+    const vise_gameui_map_style_v1& style) noexcept
+{
+    const uint32_t flags = style.flags;
+    const uint32_t sprite_color =
+        (flags & VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR) != 0u ? style.sprite_color : 0u;
+    const uint32_t frame_color =
+        (flags & VISE_GAMEUI_MAP_STYLE_FRAME_COLOR) != 0u ? style.frame_color : 0u;
+    for (std::size_t i = 0; i < runtime.map_made_count; ++i) {
+        const GameUiMapStyle& made = runtime.map_made[i];
+        if (made.record.parent == parent && made.sprite_key == style.sprite &&
+            made.flags == flags && made.sprite_color == sprite_color &&
+            made.frame_color == frame_color)
+            return &made;
+    }
+    if (runtime.map_made_count == runtime.map_made.size())
+        return nullptr;
+    GameUiMapStyle& made = runtime.map_made[runtime.map_made_count++];
+    made.sprite_key = style.sprite;
+    made.flags = flags;
+    made.sprite_color = sprite_color;
+    made.frame_color = frame_color;
+    uint32_t count = 0u;
+    if (style.sprite != 0u) {
+        made.sprite = {runtime.game.map_sprite_vtable, style.sprite, 0u};
+        made.components[count++] = &made.sprite;
+    }
+    std::size_t colours = 0u;
+    const auto add_colour = [&](uint8_t slot, uint32_t rgb) {
+        auto& colour = made.colours[colours++];
+        colour = {};
+        colour.vtable = runtime.game.map_colour_vtable;
+        colour.mask = slot;
+        colour.colour = map_title_colour(rgb);
+        colour.raw = 1u;
+        made.components[count++] = &colour;
+    };
+    if ((flags & VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR) != 0u)
+        add_colour(map_glyph_slot, sprite_color);
+    if ((flags & VISE_GAMEUI_MAP_STYLE_FRAME_COLOR) != 0u)
+        add_colour(map_frame_slot, frame_color);
+    made.record = {parent, 0u, 0u, count, made.components.data(), 0u};
+    return &made;
+}
+
+vise_status_t map_style_add_impl(
+    GameUiRuntime& runtime,
+    const vise_gameui_map_style_v1* style,
+    uint32_t* out_style) noexcept
+{
+    if (out_style)
+        *out_style = 0u;
+    if (!style || !out_style || style->size < sizeof(vise_gameui_map_style_v1))
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!map_usable(runtime))
+        return runtime.map_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+
+    constexpr uint32_t known_flags =
+        VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR | VISE_GAMEUI_MAP_STYLE_FRAME_COLOR;
+    std::string name;
+    if (!read_text(style->name, name) || name.empty() || (style->flags & ~known_flags) != 0u ||
+        style->sprite_color > 0xFFFFFFu || style->frame_color > 0xFFFFFFu)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t parent = style->parent_style != 0u ? style->parent_style : map_safehouse_style;
+    if (parent - map_style_first < runtime.map_records.size())
+        return VISE_ERR_INVALID_ARG;
+    MapParentCall parent_call{&runtime.game, parent, false};
+    if (invoke_guarded(map_parent_thunk, &parent_call).faulted) {
+        disable_map(runtime, "game ui map: reading the title's style table faulted; map styles "
+                             "are off until the game restarts");
+        return VISE_ERR_UNAVAILABLE;
+    }
+    if (!parent_call.found)
+        return VISE_ERR_NOT_FOUND;
+
+    uint32_t added = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.map_mutex);
+        const std::size_t slot = map_style_slot(runtime, name);
+        if (slot == runtime.map_styles.size())
+            return VISE_ERR_OUT_OF_MEMORY;
+        const GameUiMapStyle* const made = map_style_made(runtime, parent, *style);
+        if (!made)
+            return VISE_ERR_OUT_OF_MEMORY;
+        auto& entry = runtime.map_styles[slot];
+        if (entry.name.empty())
+            entry.name = std::move(name);
+        ++entry.holds;
+        runtime.map_records[slot].store(made, std::memory_order_release);
+        added = map_style_first + static_cast<uint32_t>(slot);
+    }
+    *out_style = added;
+    return VISE_OK;
+}
+
+vise_status_t map_style_remove_impl(GameUiRuntime& runtime, uint32_t style) noexcept
+{
+    if (style == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!runtime.map_ready.load(std::memory_order_acquire))
+        return runtime.map_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    const uint32_t slot = style - map_style_first;
+    if (slot >= runtime.map_styles.size())
+        return VISE_ERR_NOT_FOUND;
+    {
+        std::lock_guard<std::mutex> guard(runtime.map_mutex);
+        auto& entry = runtime.map_styles[slot];
+        if (entry.holds == 0u)
+            return VISE_ERR_NOT_FOUND;
+        if (--entry.holds > 0u)
+            return VISE_OK;
+        runtime.map_records[slot].store(nullptr, std::memory_order_release);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_map_style_add(
+    void* ctx,
+    const vise_gameui_map_style_v1* style,
+    uint32_t* out_style) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? map_style_add_impl(*runtime, style, out_style) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_map_style_remove(void* ctx, uint32_t style) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? map_style_remove_impl(*runtime, style) : VISE_ERR_INVALID_ARG;
+}
+
 bool verify_symbols(
     const SymbolSpec* specs,
     std::size_t count,
@@ -9527,6 +9887,16 @@ void fill_phone_item_source_symbols(uint64_t image_base, GameUiGame& game) noexc
     game.phone_item_source_reset =
         reinterpret_cast<void (*)(void*, uint32_t, int32_t)>(
             static_cast<uintptr_t>(image_base + phone_item_source_reset_rva));
+}
+
+void fill_map_symbols(uint64_t image_base, GameUiGame& game) noexcept
+{
+    const auto at = [image_base](uint32_t rva) {
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+    };
+    game.map_style_table = static_cast<const uint8_t* const*>(at(map_style_table_rva));
+    game.map_sprite_vtable = at(map_sprite_vtable_rva);
+    game.map_colour_vtable = at(map_colour_vtable_rva);
 }
 
 } // namespace
@@ -10640,6 +11010,78 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
     }
     return present;
 }
+namespace {
+std::atomic<void*> g_map_style_test_original{nullptr};
+} // namespace
+
+std::atomic<void*>& game_ui_map_style_test_original() noexcept
+{
+    return g_map_style_test_original;
+}
+
+extern "C" const void* VISE_CALL game_ui_map_style_search(
+    const void* table, uint16_t count, uint32_t key) noexcept
+{
+    if (key - map_style_first < map_style_slot_count) {
+        const MapDetourCall detour;
+        if (auto* const runtime = detour.runtime; runtime && map_usable(*runtime)) {
+            MapSearchCall call{runtime, table, key, nullptr};
+            if (invoke_guarded(map_search_thunk, &call).faulted)
+                disable_map(*runtime, "game ui map: the style search faulted; map styles are off "
+                                      "until the game restarts");
+            else if (call.found)
+                return &call.found->record;
+        }
+    }
+    return title_style_search(static_cast<const uint8_t*>(table), count, key);
+}
+
+extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept
+{
+    const auto lookup = reinterpret_cast<uint8_t (*)(const void*, uint32_t)>(
+        g_map_style_test_original.load(std::memory_order_acquire));
+    if (key - map_style_first < map_style_slot_count) {
+        const MapDetourCall detour;
+        if (auto* const runtime = detour.runtime; runtime && map_usable(*runtime)) {
+            MapShownCall call{runtime, lookup, set, key};
+            if (invoke_guarded(map_shown_thunk, &call).faulted) {
+                disable_map(*runtime, "game ui map: the style set test faulted; map styles are off "
+                                      "until the game restarts");
+            } else if (call.style) {
+                return call.shown;
+            }
+        }
+    }
+    return lookup(set, key);
+}
+
+void game_ui_set_map_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept
+{
+    runtime.map_ready.store(
+        runtime.map_symbols_ok && hooks_installed, std::memory_order_release);
+    runtime.map_disabled.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> guard(runtime.map_mutex);
+        for (auto& slot : runtime.map_styles)
+            slot.holds = 0u;
+        for (auto& record : runtime.map_records)
+            record.store(nullptr, std::memory_order_release);
+    }
+    refresh_game_ui_status(runtime);
+    g_map_runtime.store(
+        runtime.map_ready.load(std::memory_order_acquire) ? &runtime : nullptr);
+}
+
+bool game_ui_map_stop() noexcept
+{
+    if (auto* const runtime = g_map_runtime.exchange(nullptr))
+        runtime->map_ready.store(false, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (g_map_in_flight.load() != 0u && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    return g_map_in_flight.load() == 0u;
+}
+
 uint32_t game_ui_text_add(std::string_view text) noexcept
 {
     return TextHook::instance().add(text);
@@ -11362,6 +11804,8 @@ GameUiRuntime::~GameUiRuntime() noexcept
     g_active_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     expected = this;
     g_phone_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    expected = this;
+    g_map_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     // game_ui_shutdown joins the poller. Without it (the process exiting, a static
     // runtime destroyed under the loader lock) a finished poller still owns its
     // handle: let it go rather than join there or let std::thread terminate.
@@ -11423,7 +11867,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
                      runtime.radio_ready.load(std::memory_order_acquire) ||
                      runtime.pause_ready.load(std::memory_order_acquire) ||
                      runtime.settings_ready.load(std::memory_order_acquire) ||
-                     runtime.phone_ready.load(std::memory_order_acquire))
+                     runtime.phone_ready.load(std::memory_order_acquire) ||
+                     runtime.map_ready.load(std::memory_order_acquire))
                         ? 1u
                         : 0u;
     api.ctx = &runtime;
@@ -11488,6 +11933,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_call_update = &api_phone_call_update;
     api.phone_call_end = &api_phone_call_end;
     api.phone_call_state = &api_phone_call_state;
+    api.map_style_add = &api_map_style_add;
+    api.map_style_remove = &api_map_style_remove;
     return &api;
 }
 
@@ -11505,6 +11952,12 @@ bool init_game_ui(
     uint32_t& out_hud_verified,
     uint32_t& out_hud_missing) noexcept
 {
+    if (!game_ui_map_stop()) {
+        if (log)
+            log(log_user, "game ui: map style detour still running during init");
+        runtime.map_symbols_ok = false;
+        return false;
+    }
     release_texture_sets(runtime); // holds from an earlier init, with its calls
     runtime.game = {};
     runtime.natives = natives;
@@ -11597,6 +12050,9 @@ bool init_game_ui(
         runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
     }
+    runtime.map_symbols_ok = false;
+    runtime.map_ready.store(false, std::memory_order_release);
+    runtime.map_disabled.store(false, std::memory_order_release);
     runtime.hud_disabled.store(false, std::memory_order_release);
     runtime.prompt_disabled.store(false, std::memory_order_release);
     TextHook::instance().reset(true);
@@ -11808,6 +12264,14 @@ bool init_game_ui(
         verify_symbols(phone_event_symbols, std::size(phone_event_symbols), image_base,
                        image_size, event_verified, event_missing);
 
+    uint32_t map_verified = 0u;
+    uint32_t map_missing = 0u;
+    runtime.map_symbols_ok = verify_symbols(map_symbols, map_symbol_count, image_base, image_size,
+                                            map_verified, map_missing) &&
+                             map_style_table_rva + 0x10u <= image_size;
+    if (runtime.map_symbols_ok)
+        fill_map_symbols(image_base, runtime.game);
+
     // Pause and Settings share the alert page for a row's A action.
     runtime.status_hud_verified = hud_verified;
     runtime.status_hud_missing = hud_missing;
@@ -11818,12 +12282,13 @@ bool init_game_ui(
     runtime.status_phone_verified = phone_verified;
     runtime.status_pause_verified = pause_verified;
     runtime.status_settings_verified = settings_verified;
+    runtime.status_map_verified = map_verified;
     refresh_game_ui_status(runtime);
 
     return runtime.hud_ready || runtime.prompt_ready ||
            runtime.picture_ready.load(std::memory_order_acquire) || runtime.page_symbols_ok ||
            runtime.radio_symbols_ok || runtime.pause_symbols_ok ||
-           runtime.settings_symbols_ok || runtime.phone_symbols_ok;
+           runtime.settings_symbols_ok || runtime.phone_symbols_ok || runtime.map_symbols_ok;
 }
 
 } // namespace vise::core

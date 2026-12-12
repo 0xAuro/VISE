@@ -7656,6 +7656,19 @@ type ViseGameUiRadioApi = {
     tile_set: (station_id: number, picture_key: ViseGameUiKey) -> (boolean, string?),
 }
 
+-- vise.gameui.map.style_add options; the colours are 0xRRGGBB.
+type ViseGameUiMapStyle = {
+    parent: number?,
+    sprite: number?,
+    sprite_color: number?,
+    frame_color: number?,
+}
+
+type ViseGameUiMapApi = {
+    style_add: (name: string, style: ViseGameUiMapStyle) -> (number | boolean, string?),
+    style_remove: (style: number) -> (boolean, string?),
+}
+
 -- Native Game UI bridge (present when host integrates vise::gameui).
 type ViseGameUiApi = {
     -- Changes when the host binds a different native table or clears the bridge.
@@ -7699,6 +7712,7 @@ type ViseGameUiApi = {
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
     radio: ViseGameUiRadioApi,
+    map: ViseGameUiMapApi,
 }
 
 type ViseSpawnKind = "ped" | "vehicle" | "any"

@@ -11,7 +11,7 @@
 --
 -- Routed to native: notice kinds, HUD types/cards, interaction groups, pages,
 -- phone entries, pause rows, Settings sections/rows, radio stations/tiles and
--- free-text keys.
+-- free-text keys and map blip styles.
 -- Stays Luau: the hint box (the native table has no hint kind), interaction
 -- prompts with at/entity (the native prompt is at the player only), the list
 -- menu / ask page, text labels, blips, image and sound.
@@ -1090,6 +1090,30 @@ local function build(g: NativeTable): any
         end
     end
 
+    if fn(g.map, "style_add") and fn(g.map, "style_remove") then
+        function provider.map_style_add(name: string, opts: any): (any, any)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local style, err = call(g.map.style_add, name, opts)
+            if style == false or style == nil then
+                return false, err or "the native bridge refused the map style"
+            end
+            return style, nil
+        end
+
+        function provider.map_style_remove(style: number): (boolean, string?)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local ok, err = call(g.map.style_remove, style)
+            if ok ~= true then
+                return false, err or "the native bridge refused the map style removal"
+            end
+            return true, nil
+        end
+    end
+
     -- Surface truth from the native status line, so the facade does not claim a
     -- surface the native bridge still refuses. The status format is the core's
     -- own; only the tokens below are read.
@@ -1123,6 +1147,11 @@ local function build(g: NativeTable): any
         end
         if has("radio=ready") or has("radio=symbols_ok") then
             c.radio_stations = "native"
+        end
+        if fn(g.map, "style_add") and fn(g.map, "style_remove") and has("map=ready") then
+            c.map_styles = "native"
+        else
+            c.map_styles = false
         end
         if has("phone=not_supported") then
             c.phone = false

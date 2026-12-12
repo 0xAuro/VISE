@@ -1097,7 +1097,10 @@ public:
         }
         gameui_setting_rows_.clear();
         gameui_text_keys_.clear();
+        gameui_map_styles_.clear();
     }
+    // For a new version that failed to start, before it is destroyed.
+    void discard_gameui_map_styles(const Script* running) noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1327,6 +1330,8 @@ private:
     static int gameui_texture_set_release(lua_State*);
     static int gameui_text_key(lua_State*);
     static int gameui_text_key_release(lua_State*);
+    static int gameui_map_style_add(lua_State*);
+    static int gameui_map_style_remove(lua_State*);
     static int spawn_available(lua_State*);
     static int spawn_is_enabled(lua_State*);
     static int spawn_set_enabled(lua_State*);
@@ -1357,6 +1362,8 @@ private:
     const vise_luau_ui_bridge_v1& require_ui_bridge(lua_State* vm, const char* fn_name) const;
     const vise_luau_ui_bridge_v1* bound_ui_bridge() const noexcept;
     static const vise_gameui_api_v1* gameui_bridge(lua_State* vm);
+    const vise_gameui_api_v1* bound_gameui() const noexcept;
+    void release_gameui_map_styles() noexcept;
     void step(Handler& handler, double dt);
     void tick_timers(double elapsed_ms);
     bool invoke_timer_callback(int fn_ref);
@@ -1438,6 +1445,17 @@ private:
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
     vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::map<uint32_t, uint32_t> gameui_text_keys_;
+    // A map style this script holds: its holds, and the name and fields of its
+    // last add, to put back if a new version that changed them fails to start.
+    struct GameUiMapStyleHold {
+        uint32_t holds = 0u;
+        std::string name;
+        vise_gameui_map_style_v1 style{};
+    };
+    std::map<uint32_t, GameUiMapStyleHold> gameui_map_styles_;
+    // The chunk name, the same for every version of a script: its map style
+    // names are joined to it, so two scripts' names never meet.
+    std::string identity_;
     std::array<LogLine, log_limit> init_logs_{};
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
@@ -1592,6 +1610,7 @@ bool Script::load(const std::string& source, const char* chunk)
         storage_frozen_ = true;
     }
 
+    identity_ = chunk;
     std::size_t length = 0;
     const std::unique_ptr<char, FreeDeleter> bytecode(
         luau_compile(source.data(), source.size(), nullptr, &length));
@@ -1622,6 +1641,7 @@ bool Script::load(const std::string& source, const char* chunk)
         host_.log(VISE_LOG_ERROR, "Luau reload rejected: failed to commit script storage");
         return false;
     }
+    std::erase_if(gameui_map_styles_, [](const auto& entry) { return entry.second.holds == 0u; });
     loading_ = false;
     return true;
 }
@@ -2000,6 +2020,14 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "text_key");
     lua_pushcfunction(vm, gameui_text_key_release, "vise.gameui.text_key_release");
     lua_setfield(vm, -2, "text_key_release");
+
+    lua_createtable(vm, 0, 2);
+    lua_pushcfunction(vm, gameui_map_style_add, "vise.gameui.map.style_add");
+    lua_setfield(vm, -2, "style_add");
+    lua_pushcfunction(vm, gameui_map_style_remove, "vise.gameui.map.style_remove");
+    lua_setfield(vm, -2, "style_remove");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "map");
 
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "gameui");
@@ -3730,6 +3758,7 @@ void Script::unload(UnloadReason reason)
     release_gameui_entries();
     release_texture_sets();
     release_spawn_entries();
+    release_gameui_map_styles();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
     // unloaded. Stop listening now, so an event a later script emits from its own handler
@@ -4092,6 +4121,7 @@ struct Runtime {
         if (!candidate->load(source, chunk)) {
             if (rejected_modules)
                 *rejected_modules = std::move(candidate->dependencies);
+            candidate->discard_gameui_map_styles(script.get());
             return false;
         }
 
@@ -5090,16 +5120,56 @@ bool gameui_has_text_keys(const vise_gameui_api_v1& bridge)
            bridge.text_key && bridge.text_key_release;
 }
 
-const vise_gameui_api_v1* Script::gameui_bridge(lua_State* vm)
+bool gameui_has_map_styles(const vise_gameui_api_v1& bridge)
 {
-    const auto& self = script(vm);
-    const auto* runtime = self.owner_runtime();
-    const auto* bridge =
-        runtime ? runtime->gameui.load(std::memory_order_acquire) : nullptr;
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, map_style_remove),
+                             sizeof(bridge.map_style_remove)) &&
+           bridge.map_style_add && bridge.map_style_remove;
+}
+
+const vise_gameui_api_v1* Script::bound_gameui() const noexcept
+{
+    const auto* bridge = runtime_ ? runtime_->gameui.load(std::memory_order_acquire) : nullptr;
     if (!bridge || bridge->size < offsetof(vise_gameui_api_v1, game_atlas) ||
         bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
         return nullptr;
     return bridge;
+}
+
+const vise_gameui_api_v1* Script::gameui_bridge(lua_State* vm)
+{
+    return script(vm).bound_gameui();
+}
+
+// A restarted core clears its holds if the bridge was unbound first.
+void Script::release_gameui_map_styles() noexcept
+{
+    const auto* bridge = bound_gameui();
+    if (bridge && gameui_has_map_styles(*bridge)) {
+        for (const auto& [hash, hold] : gameui_map_styles_) {
+            for (uint32_t i = 0; i < hold.holds; ++i)
+                (void)bridge->map_style_remove(bridge->ctx, hash);
+        }
+    }
+    gameui_map_styles_.clear();
+}
+
+void Script::discard_gameui_map_styles(const Script* running) noexcept
+{
+    const auto* bridge = bound_gameui();
+    if (running && bridge && gameui_has_map_styles(*bridge)) {
+        for (const auto& entry : gameui_map_styles_) {
+            const auto kept = running->gameui_map_styles_.find(entry.first);
+            if (kept == running->gameui_map_styles_.end())
+                continue;
+            auto style = kept->second.style;
+            style.name = kept->second.name.c_str();
+            uint32_t hash = 0u;
+            if (bridge->map_style_add(bridge->ctx, &style, &hash) == VISE_OK)
+                (void)bridge->map_style_remove(bridge->ctx, hash);
+        }
+    }
+    release_gameui_map_styles();
 }
 
 int push_gameui_status(lua_State* vm, vise_status_t status)
@@ -6915,6 +6985,96 @@ int Script::gameui_text_key_release(lua_State* vm)
         else
             --it->second;
     }
+    return push_gameui_ok(vm, status);
+}
+
+bool read_gameui_field_u32(lua_State* vm, int index, const char* field, uint32_t& out,
+                           bool* present = nullptr)
+{
+    lua_getfield(vm, index, field);
+    bool ok = true;
+    const bool given = !lua_isnil(vm, -1);
+    if (given) {
+        const double value = lua_type(vm, -1) == LUA_TNUMBER ? lua_tonumber(vm, -1) : -1.0;
+        ok = value >= 0.0 && value <= 4294967295.0 && value == std::floor(value);
+        if (ok)
+            out = static_cast<uint32_t>(value);
+    }
+    lua_pop(vm, 1);
+    if (present)
+        *present = given;
+    return ok;
+}
+
+// vise.gameui.map.style_add(name, { parent?, sprite?, sprite_color?,
+// frame_color? }) -> style hash.
+int Script::gameui_map_style_add(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_map_styles(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    std::size_t length = 0u;
+    const char* name = luaL_checklstring(vm, 1, &length);
+    luaL_checktype(vm, 2, LUA_TTABLE);
+    vise_gameui_map_style_v1 style{};
+    style.size = sizeof(style);
+    bool sprite_color = false;
+    bool frame_color = false;
+    if (length == 0u || std::strlen(name) != length ||
+        !read_gameui_field_u32(vm, 2, "parent", style.parent_style) ||
+        !read_gameui_field_u32(vm, 2, "sprite", style.sprite) ||
+        !read_gameui_field_u32(vm, 2, "sprite_color", style.sprite_color, &sprite_color) ||
+        !read_gameui_field_u32(vm, 2, "frame_color", style.frame_color, &frame_color))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    style.flags = (sprite_color ? VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR : 0u) |
+                  (frame_color ? VISE_GAMEUI_MAP_STYLE_FRAME_COLOR : 0u);
+    auto& self = script(vm);
+    std::string scoped;
+    try {
+        scoped = std::to_string(self.identity_.size()) + ":" + self.identity_;
+        scoped.append(name, length);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
+    style.name = scoped.c_str();
+    uint32_t hash = 0u;
+    const vise_status_t status = bridge->map_style_add(bridge->ctx, &style, &hash);
+    if (status == VISE_OK) {
+        try {
+            auto& hold = self.gameui_map_styles_[hash];
+            ++hold.holds;
+            hold.name = std::move(scoped);
+            hold.style = style;
+            hold.style.name = nullptr;
+        } catch (...) {
+            (void)bridge->map_style_remove(bridge->ctx, hash);
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+    }
+    return push_gameui_id(vm, status, hash);
+}
+
+int Script::gameui_map_style_remove(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_map_styles(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    const double raw = luaL_checknumber(vm, 1);
+    if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& self = script(vm);
+    auto& held = self.gameui_map_styles_;
+    const auto it = held.find(static_cast<uint32_t>(raw));
+    if (it == held.end() || it->second.holds == 0u)
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const vise_status_t status = bridge->map_style_remove(bridge->ctx, it->first);
+    // A failed reload must restore styles it changed, even after releasing them.
+    if (status == VISE_OK && --it->second.holds == 0u && !self.loading_)
+        held.erase(it);
     return push_gameui_ok(vm, status);
 }
 

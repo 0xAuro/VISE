@@ -10,8 +10,15 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#if defined(_WIN32) && defined(_MSC_VER)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #ifdef __linux__
 #include <csignal>
+#include <sys/mman.h>
 #endif
 #include <cstddef>
 #include <cstdint>
@@ -4713,6 +4720,490 @@ bool test_pause_plugin_callbacks()
     return true;
 }
 
+// --- Map styles ------------------------------------------------------------
+
+constexpr uint32_t map_style_first = 0x4D53544Cu;
+constexpr uint32_t map_safehouse = 0xFA79D23Fu;
+constexpr uint32_t map_waypoint = 0x85C4987Bu;
+constexpr uint32_t map_sprite = 0xD6D67A87u;
+
+// The title's style table: sorted keys, each entry's +8 the record the
+// search answers. `globals` is where the title keeps the table's address and,
+// at +8, its count.
+struct MapTitle {
+    alignas(8) std::array<uint8_t, 4u * 0x28u> table{};
+    alignas(8) std::array<uint8_t, 0x10u> globals{};
+    uint8_t sprite_vtable = 0u;
+    uint8_t colour_vtable = 0u;
+
+    MapTitle()
+    {
+        const uint32_t keys[] = {0x00000003u, map_waypoint, map_safehouse, 0xFFFFFFFFu};
+        for (std::size_t i = 0; i < std::size(keys); ++i)
+            std::memcpy(table.data() + i * 0x28u, &keys[i], sizeof(keys[i]));
+        const uint8_t* const address = table.data();
+        const uint16_t count = 4u;
+        std::memcpy(globals.data(), &address, sizeof(address));
+        std::memcpy(globals.data() + 8u, &count, sizeof(count));
+    }
+
+    const void* entry(std::size_t index) const { return table.data() + index * 0x28u + 8u; }
+};
+
+std::vector<uint32_t> g_set_asked;
+
+// A style set holding the styles listed in a vector.
+uint8_t fake_set_lookup(const void* set, uint32_t hash)
+{
+    g_set_asked.push_back(hash);
+    const auto& held = *static_cast<const std::vector<uint32_t>*>(set);
+    return std::find(held.begin(), held.end(), hash) != held.end() ? 1u : 0u;
+}
+
+void configure_map(GameUiRuntime& runtime, MapTitle& title)
+{
+    configure_runtime(runtime, nullptr);
+    runtime.game.map_style_table = reinterpret_cast<const uint8_t* const*>(title.globals.data());
+    runtime.game.map_sprite_vtable = &title.sprite_vtable;
+    runtime.game.map_colour_vtable = &title.colour_vtable;
+    runtime.map_symbols_ok = true;
+    game_ui_map_style_test_original().store(reinterpret_cast<void*>(&fake_set_lookup));
+    game_ui_set_map_ready(runtime, true);
+    g_set_asked.clear();
+}
+
+vise_gameui_map_style_v1 map_style(const char* name, uint32_t sprite = map_sprite)
+{
+    vise_gameui_map_style_v1 style{};
+    style.size = sizeof(style);
+    style.name = name;
+    style.sprite = sprite;
+    return style;
+}
+
+const GameUiMapStyle::Record* searched(const MapTitle& title, uint32_t key)
+{
+    return static_cast<const GameUiMapStyle::Record*>(
+        game_ui_map_style_search(title.table.data(), 4u, key));
+}
+
+bool test_map_style_validation()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t style = 1u;
+    auto good = map_style("shop");
+    CHECK(api->map_style_add(api->ctx, &good, &style) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(style == 0u);
+    CHECK(api->map_style_remove(api->ctx, map_style_first) == VISE_ERR_NOT_SUPPORTED);
+
+    configure_map(runtime, title);
+    CHECK(api->map_style_add(api->ctx, nullptr, &style) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_style_add(api->ctx, &good, nullptr) == VISE_ERR_INVALID_ARG);
+    auto bad = good;
+    bad.size = sizeof(bad) - 4u;
+    style = 1u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    CHECK(style == 0u);
+    bad = map_style("");
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    bad = good;
+    bad.flags = 4u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    bad = good;
+    bad.flags = VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR;
+    bad.sprite_color = 0x1000000u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    CHECK(style == 0u);
+
+    // The parent must be a style in the title's table, and not one of ours.
+    bad = good;
+    bad.parent_style = 0x12345678u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_NOT_FOUND);
+    bad.parent_style = map_style_first;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+
+    g_fake.thread_ok = false;
+    CHECK(api->map_style_add(api->ctx, &good, &style) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->map_style_remove(api->ctx, map_style_first) == VISE_ERR_UNAVAILABLE);
+    g_fake.thread_ok = true;
+
+    CHECK(api->map_style_add(api->ctx, &good, &style) == VISE_OK);
+    CHECK(style == map_style_first);
+    CHECK(api->map_style_remove(api->ctx, 0u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_style_remove(api->ctx, map_safehouse) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
+bool test_map_style_registry()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(std::strstr(runtime.status_text.data(), "map=ready") != nullptr);
+
+    uint32_t a = 0u;
+    uint32_t b = 0u;
+    uint32_t again = 0u;
+    auto style_a = map_style("a");
+    auto style_b = map_style("b");
+    CHECK(api->map_style_add(api->ctx, &style_a, &a) == VISE_OK);
+    CHECK(api->map_style_add(api->ctx, &style_b, &b) == VISE_OK);
+    CHECK(a == map_style_first && b == a + 1u);
+
+    // A reloaded script adds its style before the old version removes it:
+    // each add holds the style, and it stays until every hold is released.
+    CHECK(api->map_style_add(api->ctx, &style_a, &again) == VISE_OK);
+    CHECK(again == a);
+    CHECK(api->map_style_remove(api->ctx, a) == VISE_OK);
+    CHECK(searched(title, a) != nullptr);
+    CHECK(api->map_style_remove(api->ctx, a) == VISE_OK);
+    CHECK(searched(title, a) == nullptr);
+    CHECK(api->map_style_remove(api->ctx, a) == VISE_ERR_NOT_FOUND);
+
+    // A released style keeps its slot for its name: a new name takes another.
+    auto style_c = map_style("c");
+    CHECK(api->map_style_add(api->ctx, &style_c, &again) == VISE_OK);
+    CHECK(again == b + 1u);
+    CHECK(api->map_style_add(api->ctx, &style_a, &again) == VISE_OK);
+    CHECK(again == a);
+
+    std::vector<std::string> names;
+    for (int i = 3; i < 64; ++i)
+        names.push_back("style " + std::to_string(i));
+    for (const auto& name : names) {
+        auto style = map_style(name.c_str());
+        CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_OK);
+    }
+    CHECK(again == a + 63u);
+    auto extra = map_style("one too many");
+    CHECK(api->map_style_add(api->ctx, &extra, &again) == VISE_ERR_OUT_OF_MEMORY);
+
+    // Full, a released name keeps its hash, since a blip may still name it: a
+    // new name gets none, and the old name gets its own back.
+    CHECK(api->map_style_remove(api->ctx, b) == VISE_OK);
+    CHECK(api->map_style_add(api->ctx, &extra, &again) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(api->map_style_add(api->ctx, &style_b, &again) == VISE_OK);
+    CHECK(again == b);
+    return true;
+}
+
+bool test_map_style_search()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    // Every title key finds its entry; anything else finds nothing.
+    const uint32_t keys[] = {0x00000003u, map_waypoint, map_safehouse, 0xFFFFFFFFu};
+    for (std::size_t i = 0; i < std::size(keys); ++i)
+        CHECK(game_ui_map_style_search(title.table.data(), 4u, keys[i]) == title.entry(i));
+    for (const uint32_t key : {0u, 4u, 0x80000000u, map_safehouse + 1u, map_style_first})
+        CHECK(game_ui_map_style_search(title.table.data(), 4u, key) == nullptr);
+    CHECK(game_ui_map_style_search(title.table.data(), 0u, map_waypoint) == nullptr);
+    CHECK(game_ui_map_style_search(title.table.data(), 2u, map_safehouse) == nullptr);
+
+    uint32_t key = 0u;
+    auto style = map_style("ours");
+    style.parent_style = map_waypoint;
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const auto* const record = searched(title, key);
+    CHECK(record != nullptr);
+    CHECK(record->parent == map_waypoint && record->group == 0u && record->count == 1u);
+
+    // A key of ours asked of another table is that table's key.
+    MapTitle other;
+    std::memcpy(other.table.data(), &key, sizeof(key));
+    CHECK(game_ui_map_style_search(other.table.data(), 1u, key) == other.entry(0));
+    CHECK(game_ui_map_style_search(title.table.data(), 4u, key + 1u) == nullptr);
+    CHECK(game_ui_map_style_search(title.table.data(), 4u, map_safehouse) == title.entry(2));
+    return true;
+}
+
+bool test_map_style_record()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("coloured");
+    style.flags = VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR | VISE_GAMEUI_MAP_STYLE_FRAME_COLOR;
+    style.sprite_color = 0x123456u;
+    style.frame_color = 0xABCDEFu;
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const auto* record = searched(title, key);
+    CHECK(record && record->parent == map_safehouse && record->group == 0u);
+    CHECK(record->count == 3u && record->condition == 0u);
+
+    const auto* const sprite =
+        static_cast<const GameUiMapStyle::Component*>(record->components[0]);
+    CHECK(sprite->vtable == &title.sprite_vtable && sprite->key == map_sprite);
+    const auto* const glyph = static_cast<const uint8_t*>(record->components[1]);
+    const auto* const frame = static_cast<const uint8_t*>(record->components[2]);
+    CHECK(*reinterpret_cast<void* const*>(glyph) == &title.colour_vtable);
+    CHECK(glyph[8] == 0x08u && glyph[0x14] == 1u);
+    CHECK(read_u32_test(glyph, 0x10u) == 0x563412u); // red in the low byte
+    CHECK(*reinterpret_cast<void* const*>(frame) == &title.colour_vtable);
+    CHECK(frame[8] == 0x10u && frame[0x14] == 1u);
+    CHECK(read_u32_test(frame, 0x10u) == 0xEFCDABu);
+
+    // No sprite and no colour: the parent's look under a style of ours.
+    auto plain = map_style("plain", 0u);
+    CHECK(api->map_style_add(api->ctx, &plain, &key) == VISE_OK);
+    record = searched(title, key);
+    CHECK(record && record->parent == map_safehouse && record->count == 0u);
+    return true;
+}
+
+bool test_map_style_record_lifetime()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("live");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const auto* const first = searched(title, key);
+    CHECK(first != nullptr);
+    const auto* const first_sprite =
+        static_cast<const GameUiMapStyle::Component*>(first->components[0]);
+
+    CHECK(api->map_style_remove(api->ctx, key) == VISE_OK);
+    CHECK(searched(title, key) == nullptr);
+
+    // The same fields after a reload get the very record a blip may still hold.
+    uint32_t again = 0u;
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_OK);
+    CHECK(again == key && searched(title, key) == first);
+
+    // New fields get a new record; the old one stays as it was.
+    style.sprite = 0x9386A142u;
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_OK);
+    const auto* const second = searched(title, key);
+    CHECK(second != nullptr && second != first);
+    CHECK(static_cast<const GameUiMapStyle::Component*>(second->components[0])->key ==
+          0x9386A142u);
+    CHECK(first->count == 1u && first->components[0] == first_sprite);
+    CHECK(first_sprite->key == map_sprite && first_sprite->vtable == &title.sprite_vtable);
+    return true;
+}
+
+bool test_map_style_set_test()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("filtered");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const std::vector<uint32_t> safehouses{map_safehouse};
+    const std::vector<uint32_t> waypoints{map_waypoint};
+
+    // A style of ours shows where its parent shows, and nowhere else.
+    CHECK(game_ui_map_style_shown(&safehouses, key) == 1u);
+    CHECK(game_ui_map_style_shown(&waypoints, key) == 0u);
+    CHECK(game_ui_map_style_shown(&waypoints, map_waypoint) == 1u);
+    CHECK(g_set_asked == std::vector<uint32_t>({map_safehouse, map_safehouse, map_waypoint}));
+
+    // Removed, it is asked about as itself, which no set of the title's holds.
+    CHECK(api->map_style_remove(api->ctx, key) == VISE_OK);
+    g_set_asked.clear();
+    CHECK(game_ui_map_style_shown(&safehouses, key) == 0u);
+    CHECK(g_set_asked == std::vector<uint32_t>({key}));
+    return true;
+}
+
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+bool test_map_style_fault()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("faulty");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    CHECK(searched(title, key) != nullptr);
+
+    {
+#if defined(_WIN32) && defined(_MSC_VER)
+        void* const page = VirtualAlloc(nullptr, 4096u, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(page != nullptr);
+#else
+        void* const page = mmap(nullptr, 4096u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(page != MAP_FAILED);
+#endif
+        struct RestoreTable {
+            GameUiRuntime& runtime;
+            const uint8_t* const* table;
+            void* page;
+
+            ~RestoreTable()
+            {
+                runtime.game.map_style_table = table;
+#if defined(_WIN32) && defined(_MSC_VER)
+                VirtualFree(page, 0u, MEM_RELEASE);
+#else
+                munmap(page, 4096u);
+#endif
+            }
+        } restore{runtime, runtime.game.map_style_table, page};
+        runtime.game.map_style_table = static_cast<const uint8_t* const*>(page);
+        CHECK(searched(title, key) == nullptr);
+        CHECK(runtime.map_disabled.load());
+    }
+    CHECK(searched(title, key) == nullptr);
+    CHECK(game_ui_map_style_search(title.table.data(), 4u, map_safehouse) == title.entry(2));
+    const std::vector<uint32_t> safehouses{map_safehouse};
+    CHECK(game_ui_map_style_shown(&safehouses, key) == 0u);
+    CHECK(g_set_asked == std::vector<uint32_t>({key}));
+    uint32_t again = 0u;
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_ERR_UNAVAILABLE);
+
+    // The status says the surface is off, and only then.
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(std::strstr(status, "map=disabled (verified 0 of 24)") != nullptr);
+    CHECK(std::strstr(runtime.status_text.data(), "map=ready") != nullptr);
+    return true;
+}
+
+uint8_t faulting_set_lookup(const void* set, uint32_t hash)
+{
+    if (hash == map_safehouse) {
+#if defined(_WIN32) && defined(_MSC_VER)
+        const volatile std::uintptr_t address = 0u;
+        return *reinterpret_cast<const volatile uint8_t*>(address);
+#else
+        std::raise(SIGSEGV);
+        return 0u;
+#endif
+    }
+    return fake_set_lookup(set, hash);
+}
+
+bool test_map_style_set_test_fault()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("asked");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+
+    // A fault while the set is asked about the parent in its place turns the
+    // map off, and the title gets the answer to what it asked.
+    game_ui_map_style_test_original().store(reinterpret_cast<void*>(&faulting_set_lookup));
+    const std::vector<uint32_t> safehouses{map_safehouse};
+    CHECK(game_ui_map_style_shown(&safehouses, key) == 0u);
+    CHECK(runtime.map_disabled.load());
+    CHECK(g_set_asked == std::vector<uint32_t>({key}));
+    game_ui_map_style_test_original().store(reinterpret_cast<void*>(&fake_set_lookup));
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(std::strstr(status, "map=disabled") != nullptr);
+    return true;
+}
+#endif
+
+bool test_map_style_stop_and_restart()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t key = 0u;
+    auto style = map_style("kept");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const auto* const record = searched(title, key);
+
+    // Stopped, the detours read nothing of ours: the title's own search and
+    // set test answer a hash of ours.
+    CHECK(game_ui_map_stop());
+    uint32_t rejected = 0u;
+    CHECK(api->map_style_add(api->ctx, &style, &rejected) == VISE_ERR_UNAVAILABLE);
+    CHECK(searched(title, key) == nullptr);
+    const std::vector<uint32_t> safehouses{map_safehouse};
+    CHECK(game_ui_map_style_shown(&safehouses, key) == 0u);
+    CHECK(g_set_asked == std::vector<uint32_t>({key}));
+
+    // A core restart: the old start's holds are gone, a name keeps its hash
+    // and a look its record, which a blip of the old start may still hold.
+    game_ui_set_map_ready(runtime, true);
+    CHECK(runtime.map_styles[0].holds == 0u && searched(title, key) == nullptr);
+    uint32_t again = 0u;
+    auto other = map_style("new");
+    CHECK(api->map_style_add(api->ctx, &other, &again) == VISE_OK && again == key + 1u);
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_OK && again == key);
+    CHECK(searched(title, key) == record);
+    CHECK(record->parent == map_safehouse && record->count == 1u);
+    return true;
+}
+
+bool test_map_style_limits()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t key = 0u;
+    auto style = map_style("limits");
+    CHECK(api->map_style_add(api->ctx, &style, &key) == VISE_OK);
+    const auto* const first = searched(title, key);
+    const auto& slot = runtime.map_styles[key - map_style_first];
+    uint32_t again = 1u;
+
+    // A style whose colour changes every tick: each new look takes a record,
+    // 256 at most. At the limit the current look stays and a look made before
+    // is still had.
+    style.flags = VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR;
+    uint32_t looks = 1u;
+    vise_status_t status = VISE_OK;
+    const GameUiMapStyle::Record* last = first;
+    for (uint32_t colour = 0u; colour < 1000u && status == VISE_OK; ++colour) {
+        style.sprite_color = colour;
+        status = api->map_style_add(api->ctx, &style, &again);
+        if (status == VISE_OK) {
+            ++looks;
+            CHECK(api->map_style_remove(api->ctx, key) == VISE_OK);
+            last = searched(title, key);
+        }
+    }
+    CHECK(status == VISE_ERR_OUT_OF_MEMORY && again == 0u && looks == 256u);
+    CHECK(slot.holds == 1u && searched(title, key) == last);
+    style.sprite_color = 7u;
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_OK && again == key);
+    CHECK(searched(title, key) != last && searched(title, key) != nullptr);
+    auto same_look = map_style("same look");
+    CHECK(api->map_style_add(api->ctx, &same_look, &again) == VISE_OK);
+    CHECK(searched(title, again) == first);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -4762,7 +5253,14 @@ int main()
         !test_picture_empty_scripts_dir_rejected() ||
         !test_phone_screen_rect_and_open_state() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
-        !test_pause_plugin_callbacks()) {
+        !test_pause_plugin_callbacks() ||
+        !test_map_style_validation() ||
+        !test_map_style_registry() || !test_map_style_search() || !test_map_style_record() ||
+        !test_map_style_record_lifetime() || !test_map_style_set_test() ||
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+        !test_map_style_fault() || !test_map_style_set_test_fault() ||
+#endif
+        !test_map_style_stop_and_restart() || !test_map_style_limits()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

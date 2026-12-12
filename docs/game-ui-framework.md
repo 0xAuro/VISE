@@ -103,6 +103,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | Minimap blips (`blip`, `remove_blip`) | **Luau** | - | 10 |
 | Map categories and POIs (`map.*`) | **Luau** | - | 10 |
 | Free-text labels on blips and POIs (`text`) | - | **Native** (`text_keys`) | 10 |
+| Map blip styles (`map.style`, `map.remove_style`) | - | **Native** (`map_styles`) | 10 |
 | Overlay image (`image`) | **Luau**, if this build has `vise.ui.draw_image` | - | 8 |
 | Overlay sound (`sound`) | **Luau**, if this build has `vise.audio.play` | - | 9 |
 
@@ -113,8 +114,8 @@ hint box is not the tip/toast/banner/big/card/choice family and the native table
 has no hint kind. The detailed capability keys are
 `notice_kinds`, `phone_apps`, `phone_contacts`, `phone_reminders`, `phone_messages`, `phone_feed`,
 `phone_wallpaper`, `phone_pictures`, `pause_rows`, `settings_rows`,
-`radio_stations` and `text_keys`. `capabilities.map` is `"luau"` while the blip natives are
-available and `false` otherwise.
+`radio_stations`, `text_keys` and `map_styles`. `capabilities.map` is `"luau"` while the blip
+natives are available and `false` otherwise.
 
 ### Why these surfaces need a bridge
 
@@ -396,7 +397,19 @@ GameUI.map.list_categories() -> { string }
 GameUI.map.list_pois() -> { { id, name, coords, category } }
 GameUI.map.open() -> boolean, err?
 GameUI.map.close() -> boolean, err?
+GameUI.map.style(name, opts?) -> style?, err?        -- native
+GameUI.map.remove_style(name) -> boolean, err?       -- native
 ```
+
+`map.style` makes a blip style of the mod's own and returns its hash, to pass as
+`style` to `map.blip`, `GameUI.blip` or `map.category`: `parent` (a style of the
+title's, default `BLIP_STYLE_SAFEHOUSE`), `sprite` (a stock sprite hash),
+`sprite_color` and `frame_color` (`0xRRGGBB`). The title's filters show such a
+blip where they show its parent. The same name in the same script gets the
+same hash back, also after a hot reload; another script's name of the same
+spelling is another style. `GameUI.close_all` removes the script's styles after
+its blips, and whatever the script still holds is released when it unloads. At
+most 64 names and 256 looks a session. See [docs/ui/map.md](ui/map.md).
 
 `map.blip` is `GameUI.blip` with `coords` first; `opts` takes the same
 `style`, `color`, `sprite`, `scale`, `label` and `text` options.
@@ -423,6 +436,9 @@ Built-in categories and their verified hashes:
 metadata (read from `[g_minimapMgr+0x118]`); it is the one style proven to draw
 a world marker. `BLIP_STYLE_NORTH` is the radar compass and
 `BLIP_STYLE_DEBUG_PINK` is debug-only: both return a handle but draw nothing.
+Besides it, a style of a mod's own whose parent is the safehouse style
+(`0xFA79D23F`) draws on the pause map and the radar: `map.style` makes one (see
+[Map blip styles](ui/map.md)); the categories above keep `BLIP_STYLE_WAYPOINT`.
 The three colours were read out of the binary (passed to
 `HudColorMgr::GetColorByHash`). No shop, service or activity sprite hash is
 verified in 1.0.2.1; the only verified sprites are the four compass sprites

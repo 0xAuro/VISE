@@ -9316,6 +9316,263 @@ bool game_ui_labels_tests()
     return true;
 }
 
+// scripts/lib/game_ui.luau's map styles through the plugin and the core's own
+// table, against a fake title style table: the fields a style is made from,
+// the refusals, and a hot reload whose new version adds its style before the
+// old version's close_all removes it.
+uint8_t map_test_set_lookup(const void*, uint32_t)
+{
+    return 0u;
+}
+
+bool map_test_thread() noexcept
+{
+    return true;
+}
+
+const vise::core::GameUiMapStyle::Record* map_test_style(const uint8_t* table, uint32_t hash)
+{
+    return static_cast<const vise::core::GameUiMapStyle::Record*>(
+        vise::core::game_ui_map_style_search(table, 1u, hash));
+}
+
+bool game_ui_map_tests()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    TempDir dir("game-ui-map");
+    CHECK(!dir.path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+    for (const char* name : {"game_ui", "game_ui_native", "prompt_helpers", "list_menu_helpers"}) {
+        std::string source;
+        CHECK(read_file_text(lib / (std::string(name) + ".luau"), source));
+        CHECK(dir.write(("lib/" + std::string(name) + ".luau").c_str(), source));
+    }
+
+    constexpr uint32_t safehouse = 0xFA79D23Fu;
+    alignas(8) std::array<uint8_t, 0x28> table{};
+    std::memcpy(table.data(), &safehouse, sizeof(safehouse));
+    alignas(8) std::array<uint8_t, 0x10> globals{};
+    const uint8_t* const address = table.data();
+    const uint16_t count = 1u;
+    std::memcpy(globals.data(), &address, sizeof(address));
+    std::memcpy(globals.data() + 8u, &count, sizeof(count));
+    uint8_t sprite_vtable = 0u;
+    uint8_t colour_vtable = 0u;
+
+    vise::core::GameUiRuntime runtime{};
+    runtime.thread_ready = &map_test_thread;
+    runtime.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
+    runtime.game.map_sprite_vtable = &sprite_vtable;
+    runtime.game.map_colour_vtable = &colour_vtable;
+    runtime.map_symbols_ok = true;
+    vise::core::game_ui_map_style_test_original().store(
+        reinterpret_cast<void*>(&map_test_set_lookup));
+    vise::core::game_ui_set_map_ready(runtime, true);
+    const vise_gameui_api_v1* api = vise::core::make_game_ui_api(runtime);
+
+    CHECK(dir.write("map.luau", R"(
+        local GameUI = require("game_ui")
+        local made = false
+        vise.on_tick(function()
+            if made then
+                return
+            end
+            made = true
+            GameUI.update()
+            vise.log("CAP " .. tostring(GameUI.capabilities.map_styles))
+            local style, why = GameUI.map.style("vise_test", {
+                sprite = 0xD6D67A87, sprite_color = 0xFF8000, frame_color = 0x203040,
+            })
+            vise.log("STYLE " .. tostring(style) .. " " .. tostring(why))
+            local again = GameUI.map.style("vise_test", { sprite = 0xD6D67A87 })
+            vise.log("AGAIN " .. tostring(again))
+        end)
+        vise.on_unload(function()
+            GameUI.close_all()
+        end)
+    )"));
+
+    {
+        Host host;
+        const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
+            "vise_luau_set_gameui_bridge");
+        CHECK(bind != nullptr);
+        CHECK(host.start());
+        CHECK(bind(api) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 4 && !has_info(host.logs, "AGAIN 1297306700"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(has_info(host.logs, "CAP native"));
+        CHECK(has_info(host.logs, "STYLE 1297306700 nil"));
+        CHECK(has_info(host.logs, "AGAIN 1297306700"));
+
+        // The second call changed the style to the sprite alone, and the
+        // script holds it once.
+        const auto* record = map_test_style(table.data(), 0x4D53544Cu);
+        CHECK(record && record->parent == safehouse && record->count == 1u);
+        const auto* const sprite =
+            static_cast<const vise::core::GameUiMapStyle::Component*>(record->components[0]);
+        CHECK(sprite->vtable == &sprite_vtable && sprite->key == 0xD6D67A87u);
+        CHECK(runtime.map_styles[0].holds == 1u);
+
+        // Another script's style of the same name is its own; it can release
+        // only its own holds, takes a name whole, and its holds go when the
+        // script is removed without close_all.
+        CHECK(dir.write("other.luau", R"(
+            local GameUI = require("game_ui")
+            local done = false
+            vise.on_tick(function()
+                if done then
+                    return
+                end
+                done = true
+                GameUI.update()
+                local released = 0
+                for hash = 0x4D53544C, 0x4D53548B do
+                    if vise.gameui.map.style_remove(hash) == true then
+                        released += 1
+                    end
+                end
+                local mine = GameUI.map.style("vise_test", { sprite = 0x9386A142 })
+                local _, nul = vise.gameui.map.style_add("vise\0test", {})
+                vise.log("OTHER " .. tostring(mine) .. " " .. tostring(released) .. " "
+                    .. tostring(nul))
+                local empty, why = vise.gameui.map.style_add("", {})
+                vise.log("EMPTY " .. tostring(empty) .. " " .. tostring(why))
+            end)
+        )"));
+        for (int i = 0; i < 4; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "OTHER 1297306701 0 invalid_arg"));
+        CHECK(has_info(host.logs, "EMPTY false invalid_arg"));
+        CHECK(map_test_style(table.data(), 0x4D53544Cu) == record);
+        CHECK(runtime.map_styles[0].holds == 1u && runtime.map_styles[1].holds == 1u);
+        CHECK(std::filesystem::remove(dir.path / "other.luau"));
+        for (int i = 0; i < 4 && runtime.map_styles[1].holds != 0u; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(runtime.map_styles[1].holds == 0u);
+        CHECK(map_test_style(table.data(), 0x4D53544Du) == nullptr);
+        CHECK(runtime.map_styles[0].holds == 1u);
+
+        // The new version adds the style while it initializes, before the
+        // old version's close_all; the style survives with the same hash.
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            local style = GameUI.map.style("vise_test", {
+                sprite = 0xD6D67A87, sprite_color = 0xFF8000, frame_color = 0x203040,
+            })
+            vise.log("RELOADED " .. tostring(style))
+            vise.on_unload(function()
+                GameUI.close_all()
+            end)
+        )"));
+        for (int i = 0; i < 4 && !has_info(host.logs, "RELOADED 1297306700"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "RELOADED 1297306700"));
+        CHECK(host.logs.reload_failures == 0 && host.logs.unload_failures == 0);
+        record = map_test_style(table.data(), 0x4D53544Cu);
+        CHECK(record && record->count == 3u);
+        const auto* const glyph = static_cast<const uint8_t*>(record->components[1]);
+        uint32_t colour = 0u;
+        std::memcpy(&colour, glyph + 0x10u, sizeof(colour));
+        CHECK(glyph[8] == 0x08u && colour == 0x0080FFu);
+        CHECK(runtime.map_styles[0].holds == 1u);
+
+        // A version that changes the style and then fails to start leaves no
+        // trace: the running version's look and holds as they were.
+        const auto* const running = map_test_style(table.data(), 0x4D53544Cu);
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            GameUI.map.style("vise_test", { sprite = 0x9386A142, sprite_color = 0x00FF00 })
+            GameUI.map.style("candidate_only", {})
+            error("this version does not start")
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        for (int i = 0; i < 4 && host.logs.reload_failures == 0; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1);
+        CHECK(map_test_style(table.data(), 0x4D53544Cu) == running);
+        CHECK(runtime.map_styles[0].holds == 1u);
+        for (std::size_t i = 1; i < runtime.map_styles.size(); ++i)
+            CHECK(runtime.map_styles[i].holds == 0u);
+
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            local style = assert(GameUI.map.style("vise_test", { sprite = 0x9386A142 }))
+            assert(GameUI.map.remove_style("vise_test"))
+            local removed, why = vise.gameui.map.style_remove(style)
+            assert(removed == false and why == "not_found")
+            error("reload rejected after removing style")
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(4), ec);
+        for (int i = 0; i < 4 && host.logs.reload_failures == 1; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 2);
+        CHECK(host.logs.errors.back().find("reload rejected after removing style") !=
+              std::string::npos);
+        CHECK(map_test_style(table.data(), 0x4D53544Cu) == running);
+        CHECK(runtime.map_styles[0].holds == 1u);
+
+        // Removing the script gives the style back.
+        CHECK(std::filesystem::remove(dir.path / "map.luau"));
+        for (int i = 0; i < 4 && runtime.map_styles[0].holds != 0u; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(runtime.map_styles[0].holds == 0u);
+        CHECK(map_test_style(table.data(), 0x4D53544Cu) == nullptr);
+        CHECK(bind(nullptr) == VISE_OK);
+    }
+
+    // A full bridge without map support and older bridges without style callbacks
+    // all report map_styles as false.
+    CHECK(dir.write("map.luau", R"lua(
+        local GameUI = require("game_ui")
+        GameUI.update()
+        local _, why = vise.gameui.map.style_add("old", {})
+        local _, removed = vise.gameui.map.style_remove(0x4D53544C)
+        local map_status = string.match(vise.gameui.status(), "map=(%a+)")
+        vise.log("OLD " .. tostring(map_status) .. " " .. tostring(why) .. " "
+            .. tostring(removed) .. " " .. tostring(GameUI.capabilities.map_styles))
+    )lua"));
+    runtime.map_symbols_ok = false;
+    vise::core::game_ui_set_map_ready(runtime, false);
+    for (const auto& [size, has_style_calls] : {
+             std::pair{sizeof(vise_gameui_api_v1), true},
+             std::pair{offsetof(vise_gameui_api_v1, text_key), false},
+             std::pair{offsetof(vise_gameui_api_v1, map_style_add), false},
+             std::pair{sizeof(vise_gameui_api_v1), false},
+         }) {
+        std::vector<std::byte> old_table(size);
+        std::memcpy(old_table.data(), api, size);
+        const auto size32 = static_cast<uint32_t>(size);
+        std::memcpy(old_table.data() + offsetof(vise_gameui_api_v1, size), &size32,
+                    sizeof(size32));
+        if (size == sizeof(vise_gameui_api_v1) && !has_style_calls) {
+            auto* const absent = reinterpret_cast<vise_gameui_api_v1*>(old_table.data());
+            absent->map_style_add = nullptr;
+            absent->map_style_remove = nullptr;
+        }
+        Host host;
+        const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
+            "vise_luau_set_gameui_bridge");
+        CHECK(host.start());
+        CHECK(bind(reinterpret_cast<const vise_gameui_api_v1*>(old_table.data())) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 4 && host.logs.infos.empty(); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0);
+        CHECK(has_info(host.logs, has_style_calls
+            ? "OLD unavailable not_supported not_found false"
+            : "OLD unavailable not_supported not_supported false"));
+        CHECK(bind(nullptr) == VISE_OK);
+    }
+    return true;
+}
+
 } // namespace
 
 bool contains_line(const std::vector<std::string>& lines, std::string_view text)
@@ -11103,10 +11360,12 @@ int main(int argc, char** argv)
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
+    if (scenario == "game_ui_map")
+        return game_ui_map_tests() ? 0 : 1;
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, ui_kit, gameui_atlas, or modder_dx\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, or game_ui_map\n",
         stderr);
     return 2;
 }

@@ -19,9 +19,9 @@
  *    restarts; the call returns an error and the game is never taken down.
  *
  * Build 1.0.2.1 is the only build whose addresses are in the table. HUD notices,
- * prompts, pages, pictures, pause rows and Settings rows are the implemented
- * surfaces; see docs/game-ui-native-bridge.md for the phases and for which
- * parts are verified by byte checks only.
+ * prompts, pages, pictures, pause rows, Settings rows and map blip styles are
+ * the implemented surfaces; see docs/game-ui-native-bridge.md for the phases
+ * and for which parts are verified by byte checks only.
  */
 
 #include <stddef.h>
@@ -99,6 +99,22 @@ typedef struct vise_gameui_phone_call_info {
     uint32_t can_launch;        /* 1 when programmatic launch from closed phone is verified (0 in 1.0.2.1) */
     uint32_t reserved;
 } vise_gameui_phone_call_info_t;
+
+/* map_style_add flags: which colours the style sets. */
+#define VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR 0x1u
+#define VISE_GAMEUI_MAP_STYLE_FRAME_COLOR 0x2u
+
+/* A blip style of the caller's: what the title draws a blip from. The style
+ * applies its parent first, then its own sprite and colours. */
+typedef struct vise_gameui_map_style_v1 {
+    uint32_t size;         /* sizeof(vise_gameui_map_style_v1) */
+    uint32_t flags;        /* VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR, _FRAME_COLOR */
+    const char* name;      /* the same name gets the same style hash back */
+    uint32_t parent_style; /* a style of the title's; 0 is BLIP_STYLE_SAFEHOUSE */
+    uint32_t sprite;       /* a stock sprite hash; 0 keeps the parent's */
+    uint32_t sprite_color; /* 0xRRGGBB for the sprite, with _SPRITE_COLOR */
+    uint32_t frame_color;  /* 0xRRGGBB for the plate behind it, with _FRAME_COLOR */
+} vise_gameui_map_style_v1;
 
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
@@ -481,6 +497,24 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* phone_call_state)(
         void* ctx,
         vise_gameui_phone_call_info_t* out_info);
+
+    /* Map blip styles. map_style_add writes the style hash to pass as a
+     * blip's style (MAP::BLIP_ADD_FOR_COORDS, MAP::BLIP_ADD_FOR_ENTITY); the
+     * title draws the blip with the style's sprite and colours, and its own
+     * map filters treat the blip as the parent style. Names are shared by all
+     * callers: the same name gets the same hash and replaces the style's
+     * fields. Each add holds the style and each map_style_remove releases one
+     * hold; with none left the hash places no blips and drops out of the
+     * filters, so remove a style's blips first. A blip keeps the look it was
+     * given by address, so a name keeps its hash and a look its record for
+     * the life of the process: at most 64 names and 256 different looks
+     * (parent, sprite and colours). Past either limit map_style_add returns
+     * VISE_ERR_OUT_OF_MEMORY and the style stays as it was. */
+    vise_status_t (VISE_CALL* map_style_add)(
+        void* ctx,
+        const vise_gameui_map_style_v1* style,
+        uint32_t* out_style);
+    vise_status_t (VISE_CALL* map_style_remove)(void* ctx, uint32_t style);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
