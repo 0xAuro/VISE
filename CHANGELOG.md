@@ -8,7 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.5.0] - 2026-12-13
+
+Full release notes: [`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md).
+
 ### Added
+- **Custom map blip styles (`vise.gameui.map`, PR #220):** adds custom map blip style registration (`map_style_add`/`map_style_remove` with append-only `vise_gameui_api_v1`, 24 byte checks, refcounted per-script holds with failed-reload rollback, and `docs/ui/map.md`).
+- **`vise-menu` community feature pack (PRs #213–#218):** adds Vehicle Spawner `Spawn by Name / 0xHash` (#213), typed cash amounts, Wallet/Bank/Stash money transfer & live balances in Live Diagnostics (#214), `Wanted > Criminal Record & Heat` (#215), `Self > Criminal Profile` temperament tier/lock (#216), `Self > Jason & Lucia Relationship` (#217), and Wardrobe `Randomize Outfit` / `Randomize Slot` / slot locks (#218).
 - **In-game Native Console (`plugins/vise-console/`, `vise-console.asi`, `docs/native-console.md`):** press `~` (configurable in `plugins/vise-console.ini`) to open a zero-ImGui ABI 1.4 developer console with Tab-autocomplete across all 6,829 catalog natives, built-in dynamic variables (`me`, `veh`, `pos`, `$last`), typed argument marshaling (`int`/`float`/`bool`/`string`/`0xHEX`/`joaat`/`mm3`/`vec3`/`out:*`), `find`, `hash`, fault-guarded memory `peek`, command history, and `vise_console.log` logging.
 - **Live Native Call Tracer (`core/include/vise/native_tracer.hpp`, `docs/native-tracer.md`):** zero-overhead-when-disabled (`std::atomic<bool>`) live tracer for both game script native dispatch and VISE mod calls with `unnamed_only` filtering for unnamed GTA VI natives, allowlist/blocklist, per-hash throttling, frequency-sorted summaries, `.log` and `.jsonl` dumps, optional `[tracer]` config in `vise.ini`, and `vise_core_get_native_tracer_bridge()` C ABI.
 - **Native PlayStation DualSense / DualShock SDL3 controller support (`plugins/vise-menu/`, `plugins/luau/`):** dynamically attaches to `SDL3.dll` (`GetModuleHandleW` first to safely share LarpCity/Vodka's SDL3 instance without double-init or static linkage, preserving `vise-luau.asi`'s `KERNEL32.dll`-only import table and zero static `SDL3.dll` dependency on `vise-menu.asi`). Adds native DualSense/DualShock menu open (`L1 + D-Pad Right`), navigation, Free-Cam stick/trigger/roll flight, automatic PlayStation vs Xbox footer hints, `Settings > Diagnostics` controller readout, Luau PlayStation button aliases (`CROSS`, `CIRCLE`, `SQUARE`, `TRIANGLE`, `L1`–`R3`, `OPTIONS`, `CREATE`, `TOUCHPAD`), and `vise.input.pad_type()` / `pad_name()` / `pad_backend()`.
@@ -46,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Linux runner guide synced to packaged bundle layout (`docs/linux-runner-guide.md`):** aligns every path and command 1:1 with `scripts/package-linux-bundle.sh` and separates native Linux `LD_PRELOAD` setup from Wine/Proton (`WINEDLLOVERRIDES`).
 
 ### Fixed
+- **Late story-save blob reads (`save_blob`, PR #212):** reads a save blob name even when a script first requests it after a story save has already loaded.
 - **Core, VFS, and Luau stability & teardown hardening (PRs #207, #208, #209, #210, #211):** hardens Luau storage file bounds and JSON edge cases (#207), isolates C++ exceptions inside `FiberScheduler` trampolines (#208), guards fiber slot reuse and drains HUD/key callbacks before plugin shutdown (#209), prevents premature VFS runtime free on hook drain timeout (#210), and drains `WndProc` on overlay teardown while guarding the script bridge and ped pending handles on unpin fault (#211).
 - **`VISE::_CREATE_PED` resilience on LarpCity & non-zero Scarlett TLS runners:** wildcards the runtime-rewritten TLS prologue in `profiles/1.0.2.1.json`'s `pin_task` pattern and scans TLS slots `0..127` in `ped_collector()` instead of assuming slot `0`.
 - **`vise-mnk` auto-standby on VODKA, Dilih, Jaxe, KittyGasm, and other native M&K runners:** expands `detect_native_mnk_runner_reason` to all modern native-M&K runners (including versioned executable names) and gives connected physical controllers precedence over virtual pads so DualSense/Xbox controllers keep working unless `enabled = 1` is explicitly configured.
