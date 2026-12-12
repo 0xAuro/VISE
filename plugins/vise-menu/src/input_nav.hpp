@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdl3_gamepad.hpp"
+
 #include <cstdint>
 #include <limits>
 
@@ -20,27 +22,50 @@ inline constexpr std::uint16_t kXInputX             = 0x4000u;
 inline constexpr std::uint16_t kXInputY             = 0x8000u;
 
 enum class GamepadCombo : int {
-    RbDpadLeft = 0, // RB + D-Pad Left (default)
-    RbA        = 1, // RB + A
-    LbDpadLeft = 2, // LB + D-Pad Left
-    Count      = 3,
+    RbDpadLeft  = 0, // RB / R1 + D-Pad Left (default)
+    RbA         = 1, // RB / R1 + A / Cross
+    LbDpadLeft  = 2, // LB / L1 + D-Pad Left
+    LbDpadRight = 3, // LB / L1 + D-Pad Right
+    Count       = 4,
 };
 
-[[nodiscard]] inline const char* gamepad_combo_label(int combo) noexcept {
+[[nodiscard]] inline const char* gamepad_combo_label(int combo,
+                                                     GamepadKind kind = GamepadKind::Xbox) noexcept {
+    if (is_playstation_gamepad(kind)) {
+        switch (static_cast<GamepadCombo>(combo)) {
+            case GamepadCombo::RbA:         return "R1 + Cross";
+            case GamepadCombo::LbDpadLeft:  return "L1 + D-Pad Left";
+            case GamepadCombo::LbDpadRight: return "L1 + D-Pad Right";
+            case GamepadCombo::RbDpadLeft:
+            default:                        return "R1 + D-Pad Left";
+        }
+    }
     switch (static_cast<GamepadCombo>(combo)) {
-        case GamepadCombo::RbA:        return "RB + A";
-        case GamepadCombo::LbDpadLeft: return "LB + D-Pad Left";
+        case GamepadCombo::RbA:         return "RB + A";
+        case GamepadCombo::LbDpadLeft:  return "LB + D-Pad Left";
+        case GamepadCombo::LbDpadRight: return "LB + D-Pad Right";
         case GamepadCombo::RbDpadLeft:
-        default:                       return "RB + D-Pad Left";
+        default:                        return "RB + D-Pad Left";
     }
 }
 
-[[nodiscard]] inline const char* gamepad_combo_short_hint(int combo) noexcept {
+[[nodiscard]] inline const char* gamepad_combo_short_hint(int combo,
+                                                          GamepadKind kind = GamepadKind::Xbox) noexcept {
+    if (is_playstation_gamepad(kind)) {
+        switch (static_cast<GamepadCombo>(combo)) {
+            case GamepadCombo::RbA:         return "R1+Cross";
+            case GamepadCombo::LbDpadLeft:  return "L1+Left";
+            case GamepadCombo::LbDpadRight: return "L1+Right";
+            case GamepadCombo::RbDpadLeft:
+            default:                        return "R1+Left";
+        }
+    }
     switch (static_cast<GamepadCombo>(combo)) {
-        case GamepadCombo::RbA:        return "RB+A";
-        case GamepadCombo::LbDpadLeft: return "LB+Left";
+        case GamepadCombo::RbA:         return "RB+A";
+        case GamepadCombo::LbDpadLeft:  return "LB+Left";
+        case GamepadCombo::LbDpadRight: return "LB+Right";
         case GamepadCombo::RbDpadLeft:
-        default:                       return "RB+Left";
+        default:                        return "RB+Left";
     }
 }
 
@@ -87,23 +112,27 @@ struct GamepadNavActions {
     bool down      = false;
     bool left      = false;
     bool right     = false;
+    bool page_up   = false;
+    bool page_down = false;
     bool select    = false;
     bool back      = false;
     bool secondary = false;
 
     [[nodiscard]] bool any() const noexcept {
-        return toggle || up || down || left || right || select || back || secondary;
+        return toggle || up || down || left || right ||
+               page_up || page_down || select || back || secondary;
     }
 };
 
-// Pure state machine translating XInput button bitmasks into debounced / repeatable
-// menu navigation actions with clean chord suppression.
+// Pure state machine translating XInput / SDL3 gamepad snapshots into debounced /
+// repeatable menu navigation actions with clean chord suppression.
 class GamepadNavPoller {
 public:
     void reset_all() noexcept {
         toggle_.reset();
         reset_nav();
         suppress_until_release_ = false;
+        suppress_key_mask_ = 0u;
     }
 
     void reset_nav() noexcept {
@@ -114,6 +143,27 @@ public:
         select_.reset();
         back_.reset();
         secondary_.reset();
+        lb_held_ = false;
+        lb_chord_used_ = false;
+        lb_repeat_ms_ = 0;
+        rb_held_ = false;
+        rb_chord_used_ = false;
+        rb_repeat_ms_ = 0;
+    }
+
+    [[nodiscard]] GamepadNavActions poll_snapshot(const GamepadSnapshot& snap,
+                                                  bool menu_open,
+                                                  bool gamepad_enabled,
+                                                  int gamepad_combo,
+                                                  std::int64_t now_ms) noexcept {
+        if (!snap.connected || !gamepad_enabled) {
+            reset_all();
+            return GamepadNavActions{};
+        }
+        // Only fold Left Stick into D-Pad while menu is open so walking with L1 held
+        // in-game never accidentally triggers an open chord.
+        const std::uint16_t buttons = gamepad_snapshot_to_nav_buttons(snap, menu_open);
+        return poll(buttons, menu_open, gamepad_enabled, gamepad_combo, now_ms);
     }
 
     [[nodiscard]] GamepadNavActions poll(std::uint16_t buttons,
@@ -130,18 +180,25 @@ public:
         const std::uint16_t mod_mask = combo_modifier_mask(gamepad_combo);
         const std::uint16_t key_mask = combo_secondary_mask(gamepad_combo);
         const bool mod_held = (buttons & mod_mask) != 0u;
-        const bool combo_held = mod_held && ((buttons & key_mask) != 0u);
+        const bool configured_combo_held = mod_held && ((buttons & key_mask) != 0u);
+        // Also accept LB/L1 + D-Pad Right universally so PlayStation & Xbox players can
+        // open or close the menu with L1 + D-Pad Right out of the box.
+        const bool l1_right_held = ((buttons & kXInputLeftShoulder) != 0u) &&
+                                   ((buttons & kXInputDpadRight) != 0u);
+        const bool combo_held = configured_combo_held || l1_right_held;
 
         if (toggle_.poll(combo_held, now_ms, false)) {
             out.toggle = true;
             suppress_until_release_ = true;
+            suppress_key_mask_ = configured_combo_held ? key_mask : kXInputDpadRight;
             reset_nav();
             return out;
         }
 
         if (suppress_until_release_) {
-            if (!combo_held && (buttons & key_mask) == 0u) {
+            if (!combo_held && (buttons & suppress_key_mask_) == 0u) {
                 suppress_until_release_ = false;
+                suppress_key_mask_ = 0u;
             } else {
                 reset_nav();
                 return out;
@@ -154,16 +211,20 @@ public:
         }
 
         // Suppress the combo's secondary button while its modifier shoulder is held
-        // so opening/closing the menu never accidentally triggers nav_left or nav_select.
+        // so opening/closing the menu never accidentally triggers nav_left/right/select.
+        const bool lb_down     = (buttons & kXInputLeftShoulder) != 0u;
+        const bool rb_down     = (buttons & kXInputRightShoulder) != 0u;
         const bool up_down     = (buttons & kXInputDpadUp) != 0u;
         const bool down_down   = (buttons & kXInputDpadDown) != 0u;
         const bool left_down   = ((buttons & kXInputDpadLeft) != 0u) &&
                                  !(mod_held && key_mask == kXInputDpadLeft);
-        const bool right_down  = (buttons & kXInputDpadRight) != 0u;
+        const bool right_down  = ((buttons & kXInputDpadRight) != 0u) &&
+                                 !lb_down &&
+                                 !(mod_held && key_mask == kXInputDpadRight);
         const bool select_down = ((buttons & kXInputA) != 0u) &&
                                  !(mod_held && key_mask == kXInputA);
         const bool back_down   = (buttons & kXInputB) != 0u;
-        const bool sec_down    = (buttons & kXInputX) != 0u;
+        const bool sec_down    = ((buttons & (kXInputX | kXInputY)) != 0u);
 
         out.up        = up_.poll(up_down, now_ms, true);
         out.down      = down_.poll(down_down, now_ms, true);
@@ -172,25 +233,67 @@ public:
         out.select    = select_.poll(select_down, now_ms, false);
         out.back      = back_.poll(back_down, now_ms, false);
         out.secondary = secondary_.poll(sec_down, now_ms, false);
+
+        // Shoulder buttons (L1/LB = Page Up, R1/RB = Page Down) fire on clean tap-release
+        // or after initial hold delay when not consumed by a toggle chord, preventing
+        // accidental page jumps while initiating RB/R1 or LB/L1 open/close chords.
+        out.page_up   = poll_shoulder_page(lb_down, now_ms, lb_held_, lb_chord_used_, lb_repeat_ms_);
+        out.page_down = poll_shoulder_page(rb_down, now_ms, rb_held_, rb_chord_used_, rb_repeat_ms_);
         return out;
     }
 
 private:
+    static std::int64_t sat_add(std::int64_t base, std::int64_t delta) noexcept {
+        constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+        if (delta > 0 && base > kMax - delta) {
+            return kMax;
+        }
+        return base + delta;
+    }
+
+    [[nodiscard]] static bool poll_shoulder_page(bool is_down,
+                                                 std::int64_t now_ms,
+                                                 bool& was_down,
+                                                 bool& chord_or_repeated,
+                                                 std::int64_t& next_repeat_ms) noexcept {
+        if (is_down) {
+            if (!was_down) {
+                was_down = true;
+                chord_or_repeated = false;
+                next_repeat_ms = sat_add(now_ms, RepeatButtonState::kInitialDelayMs);
+                return false;
+            }
+            if (now_ms >= next_repeat_ms) {
+                chord_or_repeated = true;
+                next_repeat_ms = sat_add(now_ms, RepeatButtonState::kRepeatIntervalMs);
+                return true;
+            }
+            return false;
+        }
+        const bool fire_tap = was_down && !chord_or_repeated;
+        was_down = false;
+        chord_or_repeated = false;
+        next_repeat_ms = 0;
+        return fire_tap;
+    }
+
     [[nodiscard]] static std::uint16_t combo_modifier_mask(int combo) noexcept {
         switch (static_cast<GamepadCombo>(combo)) {
-            case GamepadCombo::LbDpadLeft: return kXInputLeftShoulder;
+            case GamepadCombo::LbDpadLeft:
+            case GamepadCombo::LbDpadRight: return kXInputLeftShoulder;
             case GamepadCombo::RbA:
             case GamepadCombo::RbDpadLeft:
-            default:                       return kXInputRightShoulder;
+            default:                        return kXInputRightShoulder;
         }
     }
 
     [[nodiscard]] static std::uint16_t combo_secondary_mask(int combo) noexcept {
         switch (static_cast<GamepadCombo>(combo)) {
-            case GamepadCombo::RbA:        return kXInputA;
+            case GamepadCombo::RbA:         return kXInputA;
+            case GamepadCombo::LbDpadRight: return kXInputDpadRight;
             case GamepadCombo::LbDpadLeft:
             case GamepadCombo::RbDpadLeft:
-            default:                       return kXInputDpadLeft;
+            default:                        return kXInputDpadLeft;
         }
     }
 
@@ -202,7 +305,14 @@ private:
     RepeatButtonState select_{};
     RepeatButtonState back_{};
     RepeatButtonState secondary_{};
+    bool lb_held_ = false;
+    bool lb_chord_used_ = false;
+    std::int64_t lb_repeat_ms_ = 0;
+    bool rb_held_ = false;
+    bool rb_chord_used_ = false;
+    std::int64_t rb_repeat_ms_ = 0;
     bool suppress_until_release_ = false;
+    std::uint16_t suppress_key_mask_ = 0u;
 };
 
 // XInput buttons consumed by vise-menu while open (masked out from game XInputGetState).

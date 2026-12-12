@@ -18,6 +18,7 @@
 #include "protagonist_stats.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
+#include "sdl3_gamepad.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
@@ -443,6 +444,9 @@ struct LiveDiagnosticsSnapshot {
     uint32_t crossing_hash = 0u;    // Live PATH::GET_STREET_NAME_AT_COORD crossing hash
     bool on_road = false;           // Live PATH::IS_POINT_ON_ROAD
     float road_speed_limit_mph = -1.0f; // Live PATH::_GET_ROAD_NODE_SPEED_LIMIT (MPH, < 0 unavailable)
+    GamepadKind active_gamepad_kind = GamepadKind::None;
+    GamepadBackend active_gamepad_backend = GamepadBackend::None;
+    std::string active_gamepad_name;
 };
 
 // Clean-room GTA VI 1.0.2.1 trainer engine.
@@ -494,6 +498,10 @@ public:
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
+    void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
+    [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
+    [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
+    [[nodiscard]] std::string active_controller_diag_text() const;
     [[nodiscard]] bool is_menu_search_active() const noexcept;
     [[nodiscard]] bool is_freecam_active() const noexcept;
     [[nodiscard]] bool is_first_person_active() const noexcept;
@@ -1455,6 +1463,11 @@ private:
     mutable std::mutex hud_mutex_;
     HudState hud_{};
     LiveDiagnosticsSnapshot diag_{};
+    GamepadKind active_gamepad_kind_ = GamepadKind::None;
+    GamepadBackend active_gamepad_backend_ = GamepadBackend::None;
+    std::string active_gamepad_name_{};
+    Sdl3GamepadPoller freecam_sdl3_pad_{};
+    GamepadBackend freecam_last_pad_backend_ = GamepadBackend::None;
 
     // Script-thread-only runtime state.
     bool logged_first_live_tick_ = false;

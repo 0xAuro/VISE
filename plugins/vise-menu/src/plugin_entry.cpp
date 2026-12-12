@@ -141,6 +141,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     raw->ui.push_toast(std::move(t));
                 }
                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
+                raw->trainer.set_active_gamepad_info(
+                    raw->ui.active_gamepad_kind(),
+                    raw->ui.active_gamepad_backend(),
+                    raw->ui.active_gamepad_name());
                 vise_menu::global_plugin_menu_registry().set_menu_open(raw->ui.is_open());
                 notify_core_menu_open(raw->ui.is_open());
                 return raw->trainer.hud_snapshot();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "menu_i18n.hpp"
+#include "sdl3_gamepad.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -151,8 +153,8 @@ struct MenuSettings {
     int toggle_vk = 0x73; // VK_F4 (also VK_INSERT accepted as secondary)
     bool show_telemetry_hud = false; // Compact corner Telemetry HUD bar (default OFF)
     bool show_perf_hud = false;      // Compact corner FPS + Tick-ms profiler readout (default OFF)
-    bool gamepad_enabled = true;     // Xbox XInput gamepad navigation
-    int gamepad_combo = 0;           // 0 = RB + D-Pad Left, 1 = RB + A, 2 = LB + D-Pad Left
+    bool gamepad_enabled = true;     // Dynamic XInput & SDL3 PlayStation/Xbox gamepad navigation
+    int gamepad_combo = 0;           // 0 = RB/R1 + D-Pad Left, 1 = RB/R1 + A/Cross, 2 = LB/L1 + D-Pad Left, 3 = LB/L1 + D-Pad Right
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
 };
@@ -342,7 +344,24 @@ public:
     void set_feedback_callback(std::function<void(MenuSoundEvent)> cb);
     void set_fallback_glyph_provider(FallbackGlyphProvider provider) noexcept { fallback_glyphs_ = provider; }
 
-    // Navigation input actions (driven by Keyboard or Xbox XInput Gamepad).
+    // Active gamepad telemetry for dynamic PlayStation / Xbox footer hints & diagnostics.
+    void set_active_gamepad(GamepadKind kind,
+                            GamepadBackend backend = GamepadBackend::None,
+                            std::string device_name = {});
+    void set_active_gamepad_kind(GamepadKind kind) noexcept {
+        active_gamepad_kind_.store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+    }
+    [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept {
+        return static_cast<GamepadKind>(active_gamepad_kind_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept {
+        return static_cast<GamepadBackend>(active_gamepad_backend_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] std::string active_gamepad_name() const;
+    [[nodiscard]] std::string footer_back_hint() const;
+    [[nodiscard]] std::string footer_nav_hint(bool show_fast_scroll_hint = false) const;
+
+    // Navigation input actions (driven by Keyboard, Xbox XInput, or SDL3 DualSense/DualShock).
     void nav_up();
     void nav_down();
     void nav_page_up();
@@ -457,6 +476,10 @@ private:
     MenuPanelBounds last_menu_bounds_{};
     float last_bounds_screen_w_ = 0.0f;
     float last_bounds_screen_h_ = 0.0f;
+    std::atomic<std::uint8_t> active_gamepad_kind_{static_cast<std::uint8_t>(GamepadKind::None)};
+    std::atomic<std::uint8_t> active_gamepad_backend_{static_cast<std::uint8_t>(GamepadBackend::None)};
+    mutable std::mutex gamepad_info_mutex_{};
+    std::string active_gamepad_name_{};
 };
 
 } // namespace vise_menu

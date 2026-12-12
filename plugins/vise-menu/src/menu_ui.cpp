@@ -1309,6 +1309,68 @@ MenuPanelBounds MenuUi::menu_panel_bounds(float screen_w, float screen_h) const 
     return MenuPanelBounds{menu_x, menu_y, clamped_w, clamped_h};
 }
 
+void MenuUi::set_active_gamepad(GamepadKind kind,
+                                GamepadBackend backend,
+                                std::string device_name) {
+    const auto prev_kind = active_gamepad_kind();
+    active_gamepad_kind_.store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+    active_gamepad_backend_.store(static_cast<std::uint8_t>(backend), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(gamepad_info_mutex_);
+        active_gamepad_name_ = std::move(device_name);
+    }
+    if (is_playstation_gamepad(prev_kind) != is_playstation_gamepad(kind)) {
+        page_dirty_.store(true, std::memory_order_release);
+    }
+}
+
+std::string MenuUi::active_gamepad_name() const {
+    std::lock_guard<std::mutex> lk(gamepad_info_mutex_);
+    return active_gamepad_name_;
+}
+
+std::string MenuUi::footer_back_hint() const {
+    if (!settings_.gamepad_enabled) {
+        return global_menu_i18n().translate("BACK");
+    }
+    if (is_playstation_gamepad(active_gamepad_kind())) {
+        return global_menu_i18n().translate("BACK (Circle)");
+    }
+    return global_menu_i18n().translate("BACK (B)");
+}
+
+std::string MenuUi::footer_nav_hint(bool show_fast_scroll_hint) const {
+    if (text_input_active_) {
+        return global_menu_i18n().translate(
+            "Type name or 0xHash | Enter: Confirm | Backspace: Del | Esc: Cancel");
+    }
+    if (filter_active_) {
+        return global_menu_i18n().translate(
+            show_fast_scroll_hint
+                ? "Type to filter | Up/Down | PgUp/PgDn: Fast | Enter: Select | Esc: Clear"
+                : "Type to filter | Up/Down/PgUp/PgDn: Nav | Enter: Select | Esc: Clear");
+    }
+    if (settings_.gamepad_enabled) {
+        const GamepadKind kind = active_gamepad_kind();
+        if (is_playstation_gamepad(kind)) {
+            return global_menu_i18n().translate(
+                       show_fast_scroll_hint
+                           ? "D-Pad/Stick: Nav | L1/R1: Page | Cross: Select | Circle: Back | F4/"
+                           : "Cross: Select | Circle: Back | L1/R1: Step | F4/") +
+                   gamepad_combo_short_hint(settings_.gamepad_combo, kind);
+        }
+        return global_menu_i18n().translate(
+                   show_fast_scroll_hint
+                       ? "Arrows/D-Pad: Nav | PgUp/PgDn: Fast | Enter/A | Back/B | F4/"
+                       : "Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") +
+               gamepad_combo_short_hint(settings_.gamepad_combo, kind);
+    }
+    return global_menu_i18n().translate(
+        show_fast_scroll_hint
+            ? "Arrows: Nav | PgUp/PgDn: Fast | Enter: Select | Back | F4: Hide"
+            : "Arrows/PgUp/PgDn: Nav | Enter: Select | Backspace: Back | F4: Hide");
+}
+
 void MenuUi::set_page_builder(std::function<MenuPage(const std::string& menu_id)> builder) {
     page_builder_ = std::move(builder);
     page_loaded_ = false;
@@ -2694,8 +2756,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     IM_COL32(198, 210, 226, 215), counter_buf);
 
         if (!nav_stack_.empty()) {
-            const std::string back_hint_str = global_menu_i18n().translate(
-                settings_.gamepad_enabled ? "BACK (B)" : "BACK");
+            const std::string back_hint_str = footer_back_hint();
             const ImVec2 bsz = measure_utf8_text(f_body, foot_size, back_hint_str.c_str(), 0.0f, fb);
             draw_utf8_text(dl, f_body, foot_size,
                            ImVec2(menu_x + pad_x, snap_px(footer_y + (footer_h - bsz.y) * 0.5f)),
@@ -2719,27 +2780,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const char* desc_cstr = desc_text.empty() ? "" : resolve_display_text(desc_text, f_body, desc_scratch);
         constexpr int kLargePageHintMinRows = 24;
         const bool show_fast_scroll_hint = (selectable_total > kLargePageHintMinRows);
-        std::string hint_buf;
-        if (text_input_active_) {
-            hint_buf = global_menu_i18n().translate(
-                "Type name or 0xHash | Enter: Confirm | Backspace: Del | Esc: Cancel");
-        } else if (filter_active_) {
-            hint_buf = global_menu_i18n().translate(
-                show_fast_scroll_hint
-                    ? "Type to filter | Up/Down | PgUp/PgDn: Fast | Enter: Select | Esc: Clear"
-                    : "Type to filter | Up/Down/PgUp/PgDn: Nav | Enter: Select | Esc: Clear");
-        } else if (settings_.gamepad_enabled) {
-            hint_buf = global_menu_i18n().translate(
-                           show_fast_scroll_hint
-                               ? "Arrows/D-Pad: Nav | PgUp/PgDn: Fast | Enter/A | Back/B | F4/"
-                               : "Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") +
-                       gamepad_combo_short_hint(settings_.gamepad_combo);
-        } else {
-            hint_buf = global_menu_i18n().translate(
-                show_fast_scroll_hint
-                    ? "Arrows: Nav | PgUp/PgDn: Fast | Enter: Select | Back | F4: Hide"
-                    : "Arrows/PgUp/PgDn: Nav | Enter: Select | Backspace: Back | F4: Hide");
-        }
+        const std::string hint_buf = footer_nav_hint(show_fast_scroll_hint);
         const char* hint_str = hint_buf.c_str();
 
         const float desc_y = footer_y + footer_h + snap_px(5.0f * ui_scale);

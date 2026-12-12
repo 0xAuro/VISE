@@ -92,6 +92,7 @@ public:
         }
     }
     ~XInputPad() {
+        shutdown();
         if (module_ != nullptr) {
             FreeLibrary(module_);
         }
@@ -99,7 +100,17 @@ public:
     XInputPad(const XInputPad&) = delete;
     XInputPad& operator=(const XInputPad&) = delete;
 
-    void vibrate(std::uint16_t left, std::uint16_t right) const {
+    void shutdown() noexcept {
+        sdl3_.shutdown();
+    }
+
+    void vibrate(std::uint16_t left, std::uint16_t right, std::uint32_t duration_ms = 32u) {
+        if (active_backend_ == GamepadBackend::Sdl3) {
+            if (left != 0u || right != 0u) {
+                sdl3_.rumble(left, right, duration_ms);
+            }
+            return;
+        }
         if (set_state_ == nullptr || !has_slot_) {
             return;
         }
@@ -117,20 +128,46 @@ public:
         }
     }
 
-    // Buttons of the first slot that answers, 0 when there is no pad.
-    WORD poll() const {
-        if (get_state_ == nullptr) {
-            return 0;
-        }
-        for (DWORD slot = 0; slot < 4u; ++slot) {
-            XInputStateRaw state{};
-            if (get_state_(slot, &state) == ERROR_SUCCESS) {
-                active_slot_ = slot;
-                has_slot_ = true;
-                return state.Gamepad.wButtons;
+    // Merges dynamic SDL3 (DualSense/DualShock/Switch) with XInput (Xbox).
+    [[nodiscard]] bool poll_snapshot(std::int64_t now_ms, GamepadSnapshot& out) noexcept {
+        out = GamepadSnapshot{};
+        GamepadSnapshot xi_snap{};
+        if (get_state_ != nullptr) {
+            for (DWORD slot = 0; slot < 4u; ++slot) {
+                XInputStateRaw state{};
+                if (get_state_(slot, &state) == ERROR_SUCCESS) {
+                    active_slot_ = slot;
+                    has_slot_ = true;
+                    xi_snap = make_xinput_gamepad_snapshot(
+                        state.Gamepad.wButtons,
+                        state.Gamepad.bLeftTrigger,
+                        state.Gamepad.bRightTrigger,
+                        state.Gamepad.sThumbLX,
+                        state.Gamepad.sThumbLY,
+                        state.Gamepad.sThumbRX,
+                        state.Gamepad.sThumbRY);
+                    break;
+                }
             }
         }
-        return 0;
+
+        GamepadSnapshot sdl_snap{};
+        try {
+            (void)sdl3_.poll(now_ms, sdl_snap);
+        } catch (...) {
+            sdl_snap = GamepadSnapshot{};
+        }
+
+        out = merge_gamepad_snapshots(sdl_snap, xi_snap, last_active_backend_);
+        if (out.connected) {
+            if (out.has_any_activity()) {
+                last_active_backend_ = out.backend;
+            }
+            active_backend_ = out.backend;
+            return true;
+        }
+        active_backend_ = GamepadBackend::None;
+        return false;
     }
 
 private:
@@ -142,6 +179,9 @@ private:
     mutable DWORD active_slot_ = 0;
     mutable bool has_slot_ = false;
     bool raw_available_ = false;
+    Sdl3GamepadPoller sdl3_{};
+    GamepadBackend active_backend_ = GamepadBackend::None;
+    GamepadBackend last_active_backend_ = GamepadBackend::None;
 };
 
 
@@ -440,16 +480,11 @@ struct NavKeys {
     RepeatKey page_down;
     RepeatKey home;
     RepeatKey end;
-    RepeatKey pad_up;
-    RepeatKey pad_down;
-    RepeatKey pad_left;
-    RepeatKey pad_right;
 
     void reset() noexcept {
         up.reset(); down.reset(); left.reset(); right.reset();
         select.reset(); back.reset(); secondary.reset();
         page_up.reset(); page_down.reset(); home.reset(); end.reset();
-        pad_up.reset(); pad_down.reset(); pad_left.reset(); pad_right.reset();
     }
 };
 
@@ -795,6 +830,7 @@ void OverlayDx12::stop() {
     if (g_pad != nullptr) {
         g_pad->set_suppress_mask(0u);
         g_pad->vibrate(0, 0);
+        g_pad->shutdown();
         g_pad = nullptr;
     }
     g_pulse_until_ms = 0u;
@@ -967,80 +1003,51 @@ void OverlayDx12::render() {
         }
     }
 
-    // Gamepad: RB + D-pad Left / RB + A / LB + D-pad Left (MenuSettings' combo)
-    // opens it, as the README says; D-pad navigates, A selects, B backs, Y is
-    // the secondary action.
+    // Gamepad: merges dynamic SDL3 (PlayStation DualSense/DualShock/Switch) with XInput (Xbox).
+    // Configured combo + L1/LB + D-Pad Right open/close; D-Pad / Left Stick navigate;
+    // Cross/A selects, Circle/B backs, L1/R1 pages, Square/Triangle triggers secondary action.
     static XInputPad pad;
+    static GamepadNavPoller pad_nav;
     g_pad = &pad;
-    static WORD pad_previous = 0;
-    static WORD pad_mask = 0;
-    pad_mask = cfg.gamepad_enabled ? pad.poll() : 0;
-    auto pad_pressed = [&](WORD button) {
-        return (pad_mask & button) != 0u && (pad_previous & button) == 0u;
-    };
-    constexpr WORD kDpadUp = 0x0001u;
-    constexpr WORD kDpadDown = 0x0002u;
-    constexpr WORD kDpadLeft = 0x0004u;
-    constexpr WORD kDpadRight = 0x0008u;
-    constexpr WORD kLb = 0x0100u;
-    constexpr WORD kRb = 0x0200u;
-    constexpr WORD kA = 0x1000u;
-    constexpr WORD kB = 0x2000u;
-    constexpr WORD kY = 0x8000u;
 
-    bool pad_open = false;
-    if (cfg.gamepad_combo == 1) {
-        pad_open = (pad_mask & kRb) != 0u && pad_pressed(kA);
-    } else if (cfg.gamepad_combo == 2) {
-        pad_open = (pad_mask & kLb) != 0u && pad_pressed(kDpadLeft);
+    GamepadSnapshot pad_snap{};
+    const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap);
+    ui_->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
+
+    if (cfg.gamepad_enabled && pad_connected) {
+        const GamepadNavActions actions = pad_nav.poll_snapshot(
+            pad_snap, ui_->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
+        if (actions.any()) {
+            g_last_input_was_gamepad = true;
+        }
+        if (actions.toggle) {
+            ui_->toggle_open();
+        } else if (ui_->is_open()) {
+            if (actions.up)        ui_->nav_up();
+            if (actions.down)      ui_->nav_down();
+            if (actions.page_up)   ui_->nav_page_up();
+            if (actions.page_down) ui_->nav_page_down();
+            if (actions.left)      ui_->nav_left();
+            if (actions.right)     ui_->nav_right();
+            if (actions.select)    ui_->nav_select();
+            if (actions.back)      ui_->nav_back();
+            if (actions.secondary) ui_->nav_secondary();
+        }
     } else {
-        pad_open = (pad_mask & kRb) != 0u && pad_pressed(kDpadLeft);
+        pad_nav.reset_all();
     }
-    if (pad_open) {
-        g_last_input_was_gamepad = true;
-        ui_->toggle_open();
-    } else if (ui_->is_open()) {
-        if (keys.pad_up.poll((pad_mask & kDpadUp) != 0u, now_ms, 160)) {
-            g_last_input_was_gamepad = true;
-            ui_->nav_up();
-        }
-        if (keys.pad_down.poll((pad_mask & kDpadDown) != 0u, now_ms, 160)) {
-            g_last_input_was_gamepad = true;
-            ui_->nav_down();
-        }
-        if (keys.pad_left.poll((pad_mask & kDpadLeft) != 0u, now_ms, 160)) {
-            ui_->nav_left();
-        }
-        if (keys.pad_right.poll((pad_mask & kDpadRight) != 0u, now_ms, 160)) {
-            ui_->nav_right();
-        }
-        if (pad_pressed(kA)) {
-            g_last_input_was_gamepad = true;
-            ui_->nav_select();
-        }
-        if (pad_pressed(kB)) {
-            g_last_input_was_gamepad = true;
-            ui_->nav_back();
-        }
-        if (pad_pressed(kY)) {
-            g_last_input_was_gamepad = true;
-            ui_->nav_secondary();
-        }
-    }
+
     // Keep the game from also acting on the menu's buttons.
-    // Same set the D3D11 overlay hides: d-pad, A, B, X.
-    static constexpr WORD kMenuButtons = 0x000Fu | 0x1000u | 0x2000u | 0x4000u;
-    pad.set_suppress_mask(menu_open ? kMenuButtons : 0u);
+    pad.set_suppress_mask(menu_open ? kXInputMenuSuppressMask : 0u);
     if (g_pulse_until_ms != 0u) {
         const std::uint32_t tick = GetTickCount();
         if (tick < g_pulse_until_ms) {
-            pad.vibrate(g_pulse_left, g_pulse_right);
+            pad.vibrate(g_pulse_left, g_pulse_right, g_pulse_until_ms - tick);
         } else {
             pad.vibrate(0, 0);
             g_pulse_until_ms = 0;
         }
     }
-    pad_previous = pad_mask;
 
     HudState hud{};
     if (hud_provider_) {

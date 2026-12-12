@@ -11735,6 +11735,137 @@ void test_handling_submenu_and_i18n_ui_rendering() {
     ImGui::DestroyContext(ctx);
 }
 
+void test_playstation_hints_and_controller_diagnostics() {
+    using namespace vise_menu;
+
+    auto find_row = [](const MenuPage& page, const char* label) -> const MenuRow* {
+        for (const auto& r : page.rows) {
+            if (r.label == label) {
+                return &r;
+            }
+        }
+        return nullptr;
+    };
+
+    // Reset locale to English so hint assertions are deterministic.
+    (void)global_menu_i18n().set_language("en");
+
+    // 1. Dynamic PlayStation vs Xbox footer hint switching in MenuUi.
+    MenuUi ui{};
+    MenuSettings cfg = ui.settings();
+    cfg.gamepad_enabled = true;
+    cfg.gamepad_combo = static_cast<int>(GamepadCombo::RbDpadLeft);
+    ui.set_settings(cfg);
+
+    // Default (None / Xbox) shows Xbox button hints.
+    CHECK(ui.footer_back_hint() == "BACK (B)");
+    const std::string xbox_hint = ui.footer_nav_hint(false);
+    CHECK(xbox_hint.find("Enter/A: Select") != std::string::npos);
+    CHECK(xbox_hint.find("Back/B") != std::string::npos);
+    CHECK(xbox_hint.find("RB+Left") != std::string::npos);
+    CHECK(xbox_hint.find("Cross") == std::string::npos);
+
+    // Switch to DualSense -> PlayStation button hints (Cross, Circle, L1/R1, R1+Left).
+    ui.set_active_gamepad(GamepadKind::DualSense, GamepadBackend::Sdl3, "DualSense Wireless Controller");
+    CHECK(ui.active_gamepad_kind() == GamepadKind::DualSense);
+    CHECK(ui.active_gamepad_backend() == GamepadBackend::Sdl3);
+    CHECK(ui.active_gamepad_name() == "DualSense Wireless Controller");
+    CHECK(ui.footer_back_hint() == "BACK (Circle)");
+    const std::string ps5_hint = ui.footer_nav_hint(false);
+    CHECK(ps5_hint.find("Cross: Select") != std::string::npos);
+    CHECK(ps5_hint.find("Circle: Back") != std::string::npos);
+    CHECK(ps5_hint.find("L1/R1: Step") != std::string::npos);
+    CHECK(ps5_hint.find("R1+Left") != std::string::npos);
+    const std::string ps5_fast_hint = ui.footer_nav_hint(true);
+    CHECK(ps5_fast_hint.find("L1/R1: Page") != std::string::npos);
+    CHECK(ps5_fast_hint.find("Cross: Select") != std::string::npos);
+    CHECK(ps5_fast_hint.find("Circle: Back") != std::string::npos);
+
+    // DualShock with L1 + D-Pad Right combo -> L1+Right short hint.
+    cfg.gamepad_combo = static_cast<int>(GamepadCombo::LbDpadRight);
+    ui.set_settings(cfg);
+    ui.set_active_gamepad(GamepadKind::DualShock, GamepadBackend::Sdl3, "DualShock 4");
+    CHECK(ui.footer_back_hint() == "BACK (Circle)");
+    CHECK(ui.footer_nav_hint(false).find("L1+Right") != std::string::npos);
+
+    // Switch seamlessly back to Xbox -> restores Xbox hints.
+    ui.set_active_gamepad(GamepadKind::Xbox, GamepadBackend::XInput, "Xbox Controller");
+    CHECK(ui.footer_back_hint() == "BACK (B)");
+    const std::string xbox_back = ui.footer_nav_hint(false);
+    CHECK(xbox_back.find("Enter/A: Select") != std::string::npos);
+    CHECK(xbox_back.find("LB+Right") != std::string::npos);
+    CHECK(xbox_back.find("Circle") == std::string::npos);
+
+    // Headless render with DualSense hints succeeds cleanly.
+    {
+        IMGUI_CHECKVERSION();
+        ImGuiContext* ctx = ImGui::CreateContext();
+        ImGui::SetCurrentContext(ctx);
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        ImFont* font = io.Fonts->AddFontDefault();
+        unsigned char* px = nullptr;
+        int w = 0, h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);
+
+        ui.set_active_gamepad(GamepadKind::DualSense, GamepadBackend::Sdl3, "DualSense Wireless Controller");
+        ui.set_open(true);
+        ui.set_page_builder([](const std::string& id) {
+            MenuPage p{};
+            p.id = id;
+            p.subtitle = "PS5 TEST";
+            p.rows.push_back(make_action("Item 1"));
+            return p;
+        });
+
+        ImGui::NewFrame();
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        const int before = dl->VtxBuffer.Size;
+        HudState hud{};
+        ui.render(dl, 1280.0f, 720.0f, font, font, font, hud, 1.0f / 60.0f);
+        CHECK(dl->VtxBuffer.Size > before);
+        ImGui::EndFrame();
+        ImGui::DestroyContext(ctx);
+    }
+
+    // 2. Settings > Diagnostics and Settings > Gamepad Open Combo reflect active controller.
+    Trainer trainer{};
+    {
+        const MenuPage diag_none = trainer.build_page("settings_diagnostics");
+        const MenuRow* ctrl = find_row(diag_none, "Active Controller");
+        CHECK(ctrl != nullptr && ctrl->right_text == "None");
+    }
+    trainer.set_active_gamepad_info(GamepadKind::DualSense, GamepadBackend::Sdl3, "DualSense Wireless Controller");
+    {
+        const MenuPage diag_ps5 = trainer.build_page("settings_diagnostics");
+        const MenuRow* ctrl = find_row(diag_ps5, "Active Controller");
+        CHECK(ctrl != nullptr && ctrl->right_text == "DualSense (SDL3)");
+        CHECK(ctrl->description.find("DualSense Wireless Controller") != std::string::npos);
+
+        const MenuPage live_diag = trainer.build_page("misc_diagnostics");
+        const MenuRow* live_ctrl = find_row(live_diag, "Active Controller");
+        CHECK(live_ctrl != nullptr && live_ctrl->right_text == "DualSense (SDL3)");
+
+        const MenuPage settings = trainer.build_page("settings");
+        const MenuRow* combo = find_row(settings, "Gamepad Open Combo");
+        CHECK(combo != nullptr && combo->choices.size() == static_cast<std::size_t>(GamepadCombo::Count));
+        CHECK(combo->choices[static_cast<std::size_t>(GamepadCombo::LbDpadRight)] == "L1 + D-Pad Right");
+    }
+    trainer.set_active_gamepad_info(GamepadKind::Xbox, GamepadBackend::XInput, "Xbox Controller");
+    {
+        const MenuPage diag_xbox = trainer.build_page("settings_diagnostics");
+        const MenuRow* ctrl = find_row(diag_xbox, "Active Controller");
+        CHECK(ctrl != nullptr && ctrl->right_text == "Xbox (XInput)");
+
+        const MenuPage settings = trainer.build_page("settings");
+        const MenuRow* combo = find_row(settings, "Gamepad Open Combo");
+        CHECK(combo != nullptr && combo->choices.size() == static_cast<std::size_t>(GamepadCombo::Count));
+        CHECK(combo->choices[static_cast<std::size_t>(GamepadCombo::LbDpadRight)] == "LB + D-Pad Right");
+    }
+}
+
 int main() {
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
@@ -11782,6 +11913,7 @@ int main() {
     test_toggle_keys_do_not_collide();
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
+    test_playstation_hints_and_controller_diagnostics();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);
