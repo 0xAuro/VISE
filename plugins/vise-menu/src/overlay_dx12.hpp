@@ -57,6 +57,10 @@ private:
     std::uint32_t font_body_ = 0u;
     std::uint32_t font_bold_ = 0u;
     std::uint32_t font_title_ = 0u;
+
+    struct CjkGlyphAtlas;
+    std::unique_ptr<CjkGlyphAtlas> cjk_atlas_;
+    std::uint32_t cjk_canvas_id_ = 0u;
 };
 
 } // namespace vise_menu

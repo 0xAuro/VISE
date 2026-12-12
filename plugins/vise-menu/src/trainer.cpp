@@ -556,6 +556,11 @@ struct TrainerRuntimeExt {
     bool fast_run_has_prev = false;
     vise::Vec3 fast_run_prev_pos{};
     vise::NativeHandle top_speed_veh{};
+    vise::NativeHandle handling_veh{};
+    VehicleStanceController stance_ctrl{};
+    bool handling_handbrake_pulsed = false;
+    bool stance_apply_requested = false;
+    double stance_poll_accum_sec = 0.0;
     vise::NativeHandle burnout_veh{};
     vise::NativeHandle inf_fuel_veh{};
     vise::NativeHandle hazards_veh{};
@@ -580,6 +585,13 @@ struct TrainerRuntimeExt {
         if (handles_equal(no_gravity_veh, veh)) no_gravity_veh = {};
         if (handles_equal(god_mode_veh, veh)) god_mode_veh = {};
         if (handles_equal(top_speed_veh, veh)) top_speed_veh = {};
+        if (handles_equal(handling_veh, veh)) {
+            handling_veh = {};
+            handling_handbrake_pulsed = false;
+        }
+        if (stance_ctrl.has_binding() && handles_equal(stance_ctrl.bound_handle(), veh)) {
+            stance_ctrl.clear_binding();
+        }
         if (handles_equal(burnout_veh, veh)) burnout_veh = {};
         if (handles_equal(inf_fuel_veh, veh)) inf_fuel_veh = {};
         if (handles_equal(hazards_veh, veh)) hazards_veh = {};
@@ -3184,13 +3196,119 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         }
     }
 
-    // Top speed multiplier (converts 1.0x..5.0x into pctDelta [-99..100] + cheat power mult)
-    if (vst.top_speed_mult > 1.01f) {
-        apply_vehicle_top_speed_mult(inv_, veh, vst.top_speed_mult);
-        ext.top_speed_veh = veh;
-    } else if (ext.top_speed_veh.valid() && handles_equal(ext.top_speed_veh, veh)) {
-        apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
-        ext.top_speed_veh = {};
+    // Vehicle Handling / Drift / Power / Top Speed / Brake Assist / Stance (1.0.2.1)
+    {
+        const VehicleHandlingTuning h = sanitize_vehicle_handling_tuning(vst.handling);
+        const bool handling_active = !handling_tuning_is_stock(h);
+        const bool legacy_top_speed = vst.top_speed_mult > 1.01f;
+
+        if (ext.handling_veh.valid() && !handles_equal(ext.handling_veh, veh)) {
+            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
+                if (ext.handling_handbrake_pulsed) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, ext.handling_veh, false);
+                }
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, ext.handling_veh, 0.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 1.0f);
+            }
+            if (ext.stance_ctrl.has_binding() &&
+                handles_equal(ext.stance_ctrl.bound_handle(), ext.handling_veh)) {
+                (void)ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.stance_ctrl.clear_binding();
+            }
+            ext.handling_veh = {};
+            ext.handling_handbrake_pulsed = false;
+        }
+
+        if (handling_active || legacy_top_speed) {
+            const float effective_power = legacy_top_speed
+                ? std::max(h.power_mult, std::clamp(vst.top_speed_mult, 1.0f, 5.0f))
+                : h.power_mult;
+            const float legacy_pct = legacy_top_speed
+                ? std::clamp((vst.top_speed_mult - 1.0f) * 100.0f, -99.0f, 100.0f)
+                : 0.0f;
+            const float effective_top_pct = legacy_top_speed
+                ? std::max(h.top_speed_boost_pct, legacy_pct)
+                : h.top_speed_boost_pct;
+
+            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, h.drift_mode);
+            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, effective_top_pct);
+            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, effective_power);
+            ext.top_speed_veh = veh;
+            ext.handling_veh = veh;
+
+            // Brake Strength & Brake Bias assist while braking.
+            if (std::fabs(h.brake_strength - kStockBrakeStrength) >= 0.02f ||
+                std::fabs(h.brake_bias - kStockBrakeBias) >= 0.05f) {
+                float brake_in = 0.0f;
+                float throttle_in = 0.0f;
+                (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
+                                      veh, static_cast<uint64_t>(kVehicleInputBrake), &brake_in);
+                (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
+                                      veh, static_cast<uint64_t>(kVehicleInputThrottle), &throttle_in);
+                const float speed_mps = inv_.call<float>(natives::hash::GET_ENTITY_SPEED, veh);
+                const BrakeAssistOutput ba = compute_brake_assist(
+                    brake_in, throttle_in, speed_mps, h.brake_strength, h.brake_bias, dt);
+                if (ba.active) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, ba.brake_native_amount);
+                    if (ba.speed_scale_factor < 0.999f) {
+                        auto vel = get_entity_root_velocity(inv_, veh);
+                        if (finite_vec3(vel)) {
+                            vel.x *= ba.speed_scale_factor;
+                            vel.y *= ba.speed_scale_factor;
+                            inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, veh, vel);
+                        }
+                    }
+                    if (ba.pulse_handbrake) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, true);
+                        ext.handling_handbrake_pulsed = true;
+                    } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                        ext.handling_handbrake_pulsed = false;
+                    }
+                } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                    ext.handling_handbrake_pulsed = false;
+                }
+            } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                ext.handling_handbrake_pulsed = false;
+            }
+
+            // Per-instance 1.0.2.1 wheel stance (suspension height, camber, track width).
+            ext.stance_poll_accum_sec += std::clamp(dt, 0.0, 0.25);
+            if (ext.stance_apply_requested || ext.stance_poll_accum_sec >= 0.20) {
+                ext.stance_apply_requested = false;
+                ext.stance_poll_accum_sec = 0.0;
+                const StanceApplyResult sres =
+                    ext.stance_ctrl.apply(veh, h, scarlett::vehicle_stance_backend_ops());
+                const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_stance_result = sres;
+                vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+            }
+        } else {
+            if (ext.handling_veh.valid() && handles_equal(ext.handling_veh, veh)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                }
+                ext.handling_handbrake_pulsed = false;
+                ext.handling_veh = {};
+            }
+            if (ext.stance_ctrl.has_binding()) {
+                const StanceApplyResult rres =
+                    ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_stance_result = rres;
+            }
+            if (ext.top_speed_veh.valid() && handles_equal(ext.top_speed_veh, veh)) {
+                apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
+                ext.top_speed_veh = {};
+            }
+        }
     }
 
     // Horn Boost ('E' / VK_E while menu is closed adds smooth forward velocity)
@@ -6671,6 +6789,17 @@ void Trainer::shutdown_restore() {
     if (ext.top_speed_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.top_speed_veh)) {
         apply_vehicle_top_speed_mult(inv_, ext.top_speed_veh, 1.0f);
     }
+    if (ext.handling_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
+        inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
+        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
+        if (ext.handling_handbrake_pulsed) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, ext.handling_veh, false);
+        }
+    }
+    if (ext.stance_ctrl.has_binding()) {
+        (void)ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+        ext.stance_ctrl.clear_binding();
+    }
     if (ext.god_mode_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
         inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
     }
@@ -6962,6 +7091,8 @@ void Trainer::shutdown_restore() {
         if (!handles_equal(v, ext.top_speed_veh)) {
             apply_vehicle_top_speed_mult(inv_, v, 1.0f);
         }
+        inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, v, false);
+        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, v, 0.0f);
         bool restore_hazards = false;
         std::array<bool, scarlett::kVerifiedLightGroups.size()> restore_lights{};
         {
@@ -7280,6 +7411,8 @@ MenuSettings Trainer::load_settings() {
             std::to_string(profile.bookmarks.size()) + " bookmark(s)");
     }
 
+    (void)global_menu_i18n().set_language(clean_ui.language);
+
     std::function<void(const MenuSettings&)> sink;
     {
         std::lock_guard<std::mutex> lk(sink_mutex_);
@@ -7336,6 +7469,8 @@ void Trainer::reset_settings_to_defaults() {
         settings_store_.reset_settings_to_defaults(true);
     }
 
+    (void)global_menu_i18n().set_language(defaults.language);
+
     std::function<void(const MenuSettings&)> sink;
     {
         std::lock_guard<std::mutex> lk(sink_mutex_);
@@ -7353,6 +7488,7 @@ void Trainer::set_menu_settings(const MenuSettings& settings) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         settings_ = clean;
     }
+    (void)global_menu_i18n().set_language(clean.language);
     std::function<void(const MenuSettings&)> sink;
     {
         std::lock_guard<std::mutex> lk(sink_mutex_);
@@ -7588,6 +7724,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "vehicle")         return build_vehicle_page();
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
+    if (menu_id == "veh_handling")    return build_vehicle_handling_page();
     if (menu_id == "veh_spawner")     return build_vehicle_spawner_page();
     if (menu_id == "veh_favorites")   return build_vehicle_favorites_page();
     if (menu_id == "veh_recent")      return build_vehicle_recent_page();
@@ -8720,6 +8857,9 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_submenu("Sirens, Lights & Appearance",
         "Verified 1.0.2.1 sirens, fullbeam/all lights, dirt & interior sliders, engine health, nitrous, plate.",
         "veh_extras"));
+    p.rows.push_back(make_submenu("Handling & Stance",
+        "Drift mode, engine power/torque, top speed boost, brake strength/bias, slammed suspension, camber, and track width (1.0.2.1).",
+        "veh_handling"));
 
     p.rows.push_back(make_action("Warp Into Nearest Vehicle", "Finds the closest empty vehicle within 75m and warps you into driver seat.",
         [this]() {
@@ -13990,6 +14130,47 @@ MenuPage Trainer::build_settings_page() {
 
     p.rows.push_back(make_section("APPEARANCE"));
 
+    {
+        auto& i18n = global_menu_i18n();
+        const auto locales = i18n.available_locales();
+        std::vector<std::string> lang_labels;
+        std::vector<std::string> lang_codes;
+        lang_labels.reserve(locales.size());
+        lang_codes.reserve(locales.size());
+        int cur_lang_idx = 0;
+        const std::string cur_lang = sanitize_language_code(cfg.language);
+        for (std::size_t i = 0u; i < locales.size(); ++i) {
+            lang_labels.push_back(locales[i].display_name);
+            lang_codes.push_back(locales[i].code);
+            if (locales[i].code == cur_lang) {
+                cur_lang_idx = static_cast<int>(i);
+            }
+        }
+        p.rows.push_back(make_choice(
+            "Language",
+            "Switches menu UI language immediately. Drop custom .json files into plugins/locales/ to add more languages.",
+            std::move(lang_labels),
+            cur_lang_idx,
+            [this, lang_codes = std::move(lang_codes)](int idx) {
+                if (lang_codes.empty()) return;
+                const std::size_t ci = static_cast<std::size_t>(
+                    std::clamp(idx, 0, static_cast<int>(lang_codes.size()) - 1));
+                auto s = menu_settings();
+                s.language = lang_codes[ci];
+                set_menu_settings(s);
+                maybe_auto_save_profile();
+                notify(std::string("Language: ") + global_menu_i18n().language_display_name(s.language));
+            }));
+
+        p.rows.push_back(make_action(
+            "Reload Locale Files",
+            "Rescans plugins/locales/*.json for community translation packs and overrides.",
+            [this]() {
+                global_menu_i18n().refresh_locales();
+                notify("Locale files reloaded");
+            }));
+    }
+
     p.rows.push_back(make_choice("Theme", "Switches header banner and accent color palette.",
         {"Classic Blue", "Vice Dusk", "Crimson", "Emerald", "Midnight"}, cfg.theme,
         [this](int idx) {
@@ -18681,6 +18862,319 @@ MenuPage Trainer::build_wardrobe_strip_page() {
             std::string(tag.description) + " [" + format_hash32(h) + "]",
             [this, h, name]() { remove_wardrobe_tag(h, name); },
             tag.tag_name));
+    }
+
+    return p;
+}
+
+void Trainer::reset_vehicle_handling_to_stock() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        vehicle_.handling = VehicleHandlingTuning{};
+        vehicle_.top_speed_mult = 1.0f;
+        vehicle_.last_stance_result = StanceApplyResult::NoChange;
+    }
+    enqueue([this]() {
+        auto& ext = runtime_ext(this);
+        const auto veh = get_player_vehicle(get_player_ped());
+        const auto target = veh.valid() ? veh : ext.handling_veh;
+        if (target.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, target, false);
+            inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, target, 0.0f);
+            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, target, 0.0f);
+            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, target, 1.0f);
+            if (ext.handling_handbrake_pulsed) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, target, false);
+            }
+        }
+        ext.handling_handbrake_pulsed = false;
+        ext.handling_veh = {};
+        ext.top_speed_veh = {};
+        if (ext.stance_ctrl.has_binding()) {
+            const StanceApplyResult r = ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+            ext.stance_ctrl.clear_binding();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.last_stance_result = r;
+        }
+        notify("Handling & stance reset to stock");
+    });
+}
+
+VehicleHandlingTuning Trainer::vehicle_handling_tuning() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sanitize_vehicle_handling_tuning(vehicle_.handling);
+}
+
+MenuPage Trainer::build_vehicle_handling_page() {
+    VehicleHandlingTuning h{};
+    StanceApplyResult last_res = StanceApplyResult::NoChange;
+    float est_top_mps = -1.0f;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        h = sanitize_vehicle_handling_tuning(vehicle_.handling);
+        last_res = vehicle_.last_stance_result;
+        est_top_mps = vehicle_.last_estimated_top_speed_mps;
+    }
+
+    auto request_apply = [this]() {
+        enqueue([this]() {
+            auto& ext = runtime_ext(this);
+            ext.stance_apply_requested = true;
+            const auto veh = get_player_vehicle(get_player_ped());
+            if (!veh.valid()) {
+                return;
+            }
+            VehicleHandlingTuning cur{};
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                cur = sanitize_vehicle_handling_tuning(vehicle_.handling);
+            }
+            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, cur.drift_mode);
+            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, cur.top_speed_boost_pct);
+            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, cur.power_mult);
+            ext.handling_veh = veh;
+            ext.top_speed_veh = veh;
+            const StanceApplyResult sres =
+                ext.stance_ctrl.apply(veh, cur, scarlett::vehicle_stance_backend_ops());
+            const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.last_stance_result = sres;
+            vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+        });
+    };
+
+    MenuPage p{};
+    p.id = "veh_handling";
+    p.subtitle = "HANDLING & STANCE";
+
+    p.rows.push_back(make_section("RESET & DIAGNOSTICS"));
+
+    p.rows.push_back(make_action(
+        "Reset Handling & Stance to Stock",
+        "Cleanly restores factory grip, power, top speed, brakes, and captured stock wheel height/camber/track baselines.",
+        [this]() { reset_vehicle_handling_to_stock(); },
+        "RESET"));
+
+    {
+        const bool stance_ok = scarlett::vehicle_stance_supported();
+        std::string status_badge = stance_ok ? "Ready (1.0.2.1)" : "Offline / Non-1.0.2.1";
+        if (stance_ok && handling_tuning_has_stance(h)) {
+            status_badge = stance_apply_result_label(last_res);
+        }
+        p.rows.push_back(make_action(
+            "Stance Backend Status",
+            "Per-instance CVehicleECS_C32 / CWheel rig status (never mutates shared CHandlingData).",
+            request_apply,
+            status_badge));
+    }
+
+    if (est_top_mps > 0.0f) {
+        char spd_buf[40]{};
+        std::snprintf(spd_buf, sizeof(spd_buf), "%.0f km/h", static_cast<double>(est_top_mps * 3.6f));
+        p.rows.push_back(make_action(
+            "Estimated Top Speed",
+            "Live VEHICLE::GET_VEHICLE_ESTIMATED_MAX_SPEED readout for current vehicle.",
+            request_apply,
+            spd_buf));
+    }
+
+    p.rows.push_back(make_section("HANDLING & DRIFT"));
+
+    p.rows.push_back(make_toggle(
+        "Drift Mode (Low Grip)",
+        "Enables verified 1.0.2.1 SET_VEHICLE_REDUCE_GRIP low-grip physics for smooth tail-out drifting.",
+        h.drift_mode,
+        [this, request_apply](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.drift_mode = v;
+            }
+            request_apply();
+            notify(v ? "Drift Mode ON" : "Drift Mode OFF");
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Power / Torque Multiplier",
+        "Scales engine drive torque via SET_VEHICLE_CHEAT_POWER_INCREASE (0.50x to 5.00x; 1.00x = Stock).",
+        h.power_mult, kMinPowerMult, kMaxPowerMult, 0.10f, "%.2fx",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.power_mult = std::clamp(v, kMinPowerMult, kMaxPowerMult);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Top Speed Boost (%)",
+        "Adjusts vehicle top speed via MODIFY_VEHICLE_TOP_SPEED (-50% to +100%; 0% = Stock).",
+        h.top_speed_boost_pct, kMinTopSpeedBoostPct, kMaxTopSpeedBoostPct, 5.0f, "%+.0f%%",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.top_speed_boost_pct = std::clamp(v, kMinTopSpeedBoostPct, kMaxTopSpeedBoostPct);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Brake Strength",
+        "Multiplies braking force while braking (0.50x to 3.00x; 1.00x = Stock).",
+        h.brake_strength, kMinBrakeStrength, kMaxBrakeStrength, 0.10f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.handling.brake_strength = std::clamp(v, kMinBrakeStrength, kMaxBrakeStrength);
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Brake Bias (Rear <-> Front)",
+        "Shifts braking feel between rear-biased drift entry (-1.0) and crisp front-biased stopping (+1.0).",
+        h.brake_bias, kMinBrakeBias, kMaxBrakeBias, 0.10f, "%+.2f",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.handling.brake_bias = std::clamp(v, kMinBrakeBias, kMaxBrakeBias);
+        }));
+
+    p.rows.push_back(make_section("STANCE & WHEELS (1.0.2.1)"));
+
+    const int avg_height_mm = (h.front_height_mm + h.rear_height_mm) / 2;
+    {
+        MenuRow all_h = make_int_slider(
+            "Suspension Height (All Wheels)",
+            "Raises or slams both front and rear axles together (-120 mm slammed to +120 mm lifted).",
+            avg_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                const int clamped = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_height_mm = clamped;
+                    vehicle_.handling.rear_height_mm = clamped;
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", avg_height_mm);
+        all_h.right_text = buf;
+        p.rows.push_back(std::move(all_h));
+    }
+
+    {
+        MenuRow fh = make_int_slider(
+            "Front Suspension Height",
+            "Adjusts front axle ride height in millimetres (-120 mm slammed to +120 mm lifted).",
+            h.front_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_height_mm = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.front_height_mm);
+        fh.right_text = buf;
+        p.rows.push_back(std::move(fh));
+    }
+
+    {
+        MenuRow rh = make_int_slider(
+            "Rear Suspension Height",
+            "Adjusts rear axle ride height in millimetres (-120 mm slammed to +120 mm lifted).",
+            h.rear_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.rear_height_mm = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.rear_height_mm);
+        rh.right_text = buf;
+        p.rows.push_back(std::move(rh));
+    }
+
+    p.rows.push_back(make_float_slider(
+        "Front Wheel Camber",
+        "Tilts front wheel tops inward (negative degrees) or outward (positive) on the per-instance 1.0.2.1 wheel rig.",
+        h.front_camber_deg, kMinCamberDeg, kMaxCamberDeg, 0.5f, "%+.1f deg",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.front_camber_deg = std::clamp(v, kMinCamberDeg, kMaxCamberDeg);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Rear Wheel Camber",
+        "Tilts rear wheel tops inward (negative degrees) or outward (positive) on the per-instance 1.0.2.1 wheel rig.",
+        h.rear_camber_deg, kMinCamberDeg, kMaxCamberDeg, 0.5f, "%+.1f deg",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.rear_camber_deg = std::clamp(v, kMinCamberDeg, kMaxCamberDeg);
+            }
+            request_apply();
+        }));
+
+    {
+        MenuRow ft = make_int_slider(
+            "Front Track Width",
+            "Widens or narrows front axle track spacing in millimetres (-120 mm to +200 mm).",
+            h.front_track_mm, kMinTrackWidthMm, kMaxTrackWidthMm, 10,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_track_mm = std::clamp(v, kMinTrackWidthMm, kMaxTrackWidthMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.front_track_mm);
+        ft.right_text = buf;
+        p.rows.push_back(std::move(ft));
+    }
+
+    {
+        MenuRow rt = make_int_slider(
+            "Rear Track Width",
+            "Widens or narrows rear axle track spacing in millimetres (-120 mm to +200 mm).",
+            h.rear_track_mm, kMinTrackWidthMm, kMaxTrackWidthMm, 10,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.rear_track_mm = std::clamp(v, kMinTrackWidthMm, kMaxTrackWidthMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.rear_track_mm);
+        rt.right_text = buf;
+        p.rows.push_back(std::move(rt));
+    }
+
+    p.rows.push_back(make_section("HANDLING PRESETS"));
+
+    for (const auto& preset : kVehicleHandlingPresets) {
+        const std::string preset_name = preset.name;
+        const VehicleHandlingTuning preset_tuning = preset.tuning;
+        p.rows.push_back(make_action(
+            "Preset: " + preset_name,
+            preset.description,
+            [this, preset_name, preset_tuning, request_apply]() {
+                if (handling_tuning_is_stock(preset_tuning)) {
+                    reset_vehicle_handling_to_stock();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling = sanitize_vehicle_handling_tuning(preset_tuning);
+                }
+                request_apply();
+                notify("Applied handling preset: " + preset_name);
+            },
+            preset.badge));
     }
 
     return p;

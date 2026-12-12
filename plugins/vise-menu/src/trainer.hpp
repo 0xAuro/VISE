@@ -14,6 +14,7 @@
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
 #include "vehicle_favorites.hpp"
+#include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
 
 #include <vise.hpp>
@@ -662,6 +663,10 @@ public:
     [[nodiscard]] float carry_throw_speed() const noexcept;
     [[nodiscard]] float carry_hold_distance() const noexcept;
 
+    // Vehicle Handling / Drift / Stance tuning helpers (thread-safe).
+    void reset_vehicle_handling_to_stock();
+    [[nodiscard]] VehicleHandlingTuning vehicle_handling_tuning() const;
+
 private:
     struct SelfState {
         bool god_mode = false;
@@ -736,6 +741,9 @@ private:
         int lights_mode = 2;              // Verified 1.0.2.1 SET_VEHICLE_LIGHTS: 1=Off, 2=On
         float boost_speed = 70.0f;
         float top_speed_mult = 1.0f;
+        VehicleHandlingTuning handling{};
+        StanceApplyResult last_stance_result = StanceApplyResult::NoChange;
+        float last_estimated_top_speed_mps = -1.0f;
         bool engine_on = true;
         bool doors_locked = false;
         int speedometer_mode = 0; // 0 = Off, 1 = KM/H, 2 = MPH
@@ -1236,6 +1244,7 @@ private:
     MenuPage build_vehicle_page();
     MenuPage build_vehicle_mods_page();
     MenuPage build_vehicle_extras_page();
+    MenuPage build_vehicle_handling_page();
     MenuPage build_vehicle_spawner_page();
     MenuPage build_vehicle_favorites_page();
     MenuPage build_vehicle_recent_page();

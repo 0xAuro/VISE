@@ -1,6 +1,7 @@
 #include "overlay_dx12.hpp"
 
 #include "input_nav.hpp"
+#include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
 
@@ -24,6 +25,7 @@
 #include <cmath>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vise_menu {
@@ -453,6 +455,152 @@ struct NavKeys {
 
 } // namespace
 
+// On-demand Win32 GDI Microsoft YaHei glyph atlas uploaded through Dx12ImGuiOverlay's
+// live RGBA8 canvas API so Chinese/Unicode glyphs render crisply in DX12 without
+// modifying core/ or blocking startup.
+struct OverlayDx12::CjkGlyphAtlas {
+    static constexpr std::uint32_t kAtlasSize = 1024u;
+    static constexpr float kRefFontPx = 28.0f;
+
+    HDC hdc = nullptr;
+    HFONT font = nullptr;
+    HGDIOBJ old_font = nullptr;
+    TEXTMETRICW tm{};
+    std::vector<std::uint8_t> rgba;
+    std::unordered_map<std::uint32_t, FallbackGlyphMetrics> cache;
+    std::uint32_t pen_x = 1u;
+    std::uint32_t pen_y = 1u;
+    std::uint32_t shelf_h = 0u;
+    bool dirty = false;
+
+    CjkGlyphAtlas() : rgba(static_cast<std::size_t>(kAtlasSize) * kAtlasSize * 4u, 0u) {
+        hdc = CreateCompatibleDC(nullptr);
+        if (!hdc) {
+            return;
+        }
+        static constexpr const wchar_t* kFaces[] = {
+            L"Microsoft YaHei UI",
+            L"Microsoft YaHei",
+            L"SimHei",
+            L"Segoe UI",
+        };
+        for (const wchar_t* face : kFaces) {
+            font = CreateFontW(
+                -static_cast<int>(kRefFontPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+            if (font) {
+                break;
+            }
+        }
+        if (font) {
+            old_font = SelectObject(hdc, font);
+            GetTextMetricsW(hdc, &tm);
+        }
+    }
+
+    ~CjkGlyphAtlas() {
+        if (hdc) {
+            if (old_font) {
+                SelectObject(hdc, old_font);
+                old_font = nullptr;
+            }
+            if (font) {
+                DeleteObject(font);
+                font = nullptr;
+            }
+            DeleteDC(hdc);
+            hdc = nullptr;
+        }
+    }
+
+    CjkGlyphAtlas(const CjkGlyphAtlas&) = delete;
+    CjkGlyphAtlas& operator=(const CjkGlyphAtlas&) = delete;
+
+    bool lookup_or_rasterize(std::uint32_t cp, FallbackGlyphMetrics& out) noexcept {
+        if (const auto it = cache.find(cp); it != cache.end()) {
+            out = it->second;
+            return out.valid;
+        }
+        if (!hdc || !font || cp == 0u || cp > 0xFFFFu) {
+            return false;
+        }
+
+        MAT2 mat{};
+        mat.eM11.value = 1;
+        mat.eM22.value = 1;
+        GLYPHMETRICS gm{};
+        const DWORD needed = GetGlyphOutlineW(
+            hdc, static_cast<UINT>(cp), GGO_GRAY8_BITMAP, &gm, 0u, nullptr, &mat);
+        if (needed == GDI_ERROR) {
+            cache[cp] = FallbackGlyphMetrics{};
+            return false;
+        }
+
+        FallbackGlyphMetrics m{};
+        m.valid = true;
+        m.advance_x = static_cast<float>(gm.gmCellIncX);
+        if (m.advance_x <= 0.0f) {
+            m.advance_x = kRefFontPx * 0.9f;
+        }
+
+        const std::uint32_t bw = gm.gmBlackBoxX;
+        const std::uint32_t bh = gm.gmBlackBoxY;
+        if (needed > 0u && bw > 0u && bh > 0u && bw < kAtlasSize - 2u && bh < kAtlasSize - 2u) {
+            std::vector<std::uint8_t> buf(needed, 0u);
+            if (GetGlyphOutlineW(hdc, static_cast<UINT>(cp), GGO_GRAY8_BITMAP, &gm,
+                                 needed, buf.data(), &mat) != GDI_ERROR) {
+                if (pen_x + bw + 2u >= kAtlasSize) {
+                    pen_x = 1u;
+                    pen_y += shelf_h + 2u;
+                    shelf_h = 0u;
+                }
+                if (pen_y + bh + 2u < kAtlasSize) {
+                    const std::uint32_t pitch = (bw + 3u) & ~3u;
+                    for (std::uint32_t row = 0u; row < bh; ++row) {
+                        for (std::uint32_t col = 0u; col < bw; ++col) {
+                            const std::uint32_t gray = std::min<std::uint32_t>(64u, buf[row * pitch + col]);
+                            const std::uint8_t alpha = static_cast<std::uint8_t>((gray * 255u + 32u) / 64u);
+                            const std::size_t dst =
+                                (static_cast<std::size_t>(pen_y + row) * kAtlasSize + (pen_x + col)) * 4u;
+                            rgba[dst + 0u] = 255u;
+                            rgba[dst + 1u] = 255u;
+                            rgba[dst + 2u] = 255u;
+                            rgba[dst + 3u] = alpha;
+                        }
+                    }
+                    const float inv = 1.0f / static_cast<float>(kAtlasSize);
+                    m.u0 = static_cast<float>(pen_x) * inv;
+                    m.v0 = static_cast<float>(pen_y) * inv;
+                    m.u1 = static_cast<float>(pen_x + bw) * inv;
+                    m.v1 = static_cast<float>(pen_y + bh) * inv;
+                    m.x0 = static_cast<float>(gm.gmptGlyphOrigin.x);
+                    m.y0 = static_cast<float>(tm.tmAscent - gm.gmptGlyphOrigin.y);
+                    m.x1 = m.x0 + static_cast<float>(bw);
+                    m.y1 = m.y0 + static_cast<float>(bh);
+
+                    pen_x += bw + 2u;
+                    shelf_h = std::max(shelf_h, bh);
+                    dirty = true;
+                }
+            }
+        }
+
+        cache[cp] = m;
+        out = m;
+        return m.valid;
+    }
+
+    static bool lookup_thunk(void* ctx, std::uint32_t cp, FallbackGlyphMetrics& out) noexcept {
+        if (!ctx) return false;
+        try {
+            return static_cast<CjkGlyphAtlas*>(ctx)->lookup_or_rasterize(cp, out);
+        } catch (...) {
+            return false;
+        }
+    }
+};
+
 OverlayDx12::OverlayDx12() = default;
 
 OverlayDx12::~OverlayDx12() {
@@ -580,10 +728,18 @@ bool OverlayDx12::start(MenuUi* ui,
 }
 
 void OverlayDx12::stop() {
+    if (ui_) {
+        ui_->set_fallback_glyph_provider({});
+    }
     if (overlay_) {
+        if (cjk_canvas_id_ != 0u) {
+            overlay_->destroy_canvas(cjk_canvas_id_);
+            cjk_canvas_id_ = 0u;
+        }
         overlay_->set_input_swallow(false);
         overlay_->set_text_input_active(false);
     }
+    cjk_atlas_.reset();
     const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
     if (overlay_) {
         overlay_->uninstall();
@@ -861,7 +1017,57 @@ void OverlayDx12::render() {
     ImFont* bold = font_bold_ ? overlay_->custom_font(font_bold_) : nullptr;
     ImFont* title = font_title_ ? overlay_->custom_font(font_title_) : nullptr;
 
-    ui_->render(ImGui::GetForegroundDrawList(), screen_w, screen_h, title, body, bold, hud, dt);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    FallbackGlyphProvider fb_provider{};
+    if (dl && (ui_->is_open() || global_menu_i18n().active_language_needs_cjk())) {
+        if (!cjk_atlas_) {
+            cjk_atlas_ = std::make_unique<CjkGlyphAtlas>();
+            // Pre-warm "简体中文" so the Language picker renders crisply right away.
+            const std::string_view warm = "简体中文";
+            std::size_t wpos = 0u;
+            std::uint32_t wcp = 0u;
+            FallbackGlyphMetrics wm{};
+            while (decode_utf8_codepoint(warm, wpos, wcp)) {
+                (void)cjk_atlas_->lookup_or_rasterize(wcp, wm);
+            }
+        }
+        if (cjk_canvas_id_ == 0u && cjk_atlas_) {
+            cjk_canvas_id_ = overlay_->create_canvas(CjkGlyphAtlas::kAtlasSize, CjkGlyphAtlas::kAtlasSize);
+            if (cjk_canvas_id_ != 0u) {
+                (void)overlay_->update_canvas(
+                    cjk_canvas_id_, cjk_atlas_->rgba.data(), cjk_atlas_->rgba.size(),
+                    CjkGlyphAtlas::kAtlasSize * 4u);
+                cjk_atlas_->dirty = false;
+            }
+        }
+        if (cjk_canvas_id_ != 0u && cjk_atlas_) {
+            // Probe live GPU SRV handle via a clipped 0-alpha 1x1 sentinel draw_canvas call.
+            dl->PushClipRect(ImVec2(0.0f, 0.0f), ImVec2(0.0f, 0.0f), false);
+            const bool ready = overlay_->draw_canvas(cjk_canvas_id_, -4.0f, -4.0f, 1.0f, 1.0f,
+                                                     0.0f, 0.0f, 0.0f, 0.0f);
+            dl->PopClipRect();
+            if (ready && !dl->CmdBuffer.empty()) {
+                const ImTextureID tex = dl->CmdBuffer.back().GetTexID();
+                if (tex != 0u) {
+                    fb_provider.ctx = cjk_atlas_.get();
+                    fb_provider.reference_size_px = CjkGlyphAtlas::kRefFontPx;
+                    fb_provider.texture_id = static_cast<std::uint64_t>(tex);
+                    fb_provider.lookup_glyph = &CjkGlyphAtlas::lookup_thunk;
+                }
+            }
+        }
+    }
+    ui_->set_fallback_glyph_provider(fb_provider);
+
+    ui_->render(dl, screen_w, screen_h, title, body, bold, hud, dt);
+
+    // Flush any newly rasterized glyphs on this very same frame before DX12 DrawData renders.
+    if (cjk_canvas_id_ != 0u && cjk_atlas_ && cjk_atlas_->dirty) {
+        (void)overlay_->update_canvas(
+            cjk_canvas_id_, cjk_atlas_->rgba.data(), cjk_atlas_->rgba.size(),
+            CjkGlyphAtlas::kAtlasSize * 4u);
+        cjk_atlas_->dirty = false;
+    }
 }
 
 } // namespace vise_menu

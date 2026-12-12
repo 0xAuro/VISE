@@ -5,6 +5,7 @@
 #include "leonida_landmarks.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
+#include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
@@ -14,6 +15,7 @@
 #include "scarlett_runtime.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
+#include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 #include "world_poi_catalog.hpp"
@@ -2093,6 +2095,288 @@ void test_float_step_decimals() {
     CHECK(std::string(vise_menu::float_step_format(99)) == "%.6f");
 }
 
+struct FakeWheelRig {
+    float height = 0.0f;
+    float track_x = 0.0f;
+    vise_menu::WheelBasisMatrix basis{};
+    int height_writes = 0;
+    int dirty_marks = 0;
+};
+
+struct FakeStanceHarness {
+    bool supported = true;
+    bool native_lowered = false;
+    std::uint32_t wheel_count = 4u;
+    std::uintptr_t veh_addr = 0x100000u;
+    std::uintptr_t c32_addr = 0x200000u;
+    std::uint64_t model_hash = 0xAABBCCDDEEFF0011ull;
+    std::array<FakeWheelRig, 4> wheels{};
+
+    FakeStanceHarness() {
+        const float xs[4] = {-0.85f, 0.85f, -0.88f, 0.88f};
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            wheels[i].height = 0.02f;
+            wheels[i].track_x = xs[i];
+            wheels[i].basis.m = {
+                1.0f, 0.0f, 0.0f, 0.25f,
+                0.0f, 1.0f, 0.0f, 0.50f,
+                0.0f, 0.0f, 1.0f, 0.75f,
+            };
+        }
+    }
+
+    vise_menu::StanceBackendOps ops() noexcept {
+        vise_menu::StanceBackendOps o{};
+        o.ctx = this;
+        o.is_supported = [](void* ctx, const char** why) noexcept -> bool {
+            const auto& h = *static_cast<const FakeStanceHarness*>(ctx);
+            if (!h.supported) {
+                if (why) *why = "unsupported";
+                return false;
+            }
+            if (why) *why = "";
+            return true;
+        };
+        o.observe_vehicle = [](void* ctx, vise::NativeHandle, vise_menu::ObservedFourWheelVehicle& out) noexcept -> bool {
+            auto& h = *static_cast<FakeStanceHarness*>(ctx);
+            out = {};
+            out.vehicle_addr = h.veh_addr;
+            out.c32_addr = h.c32_addr;
+            out.model_hash = h.model_hash;
+            out.wheel_count = h.wheel_count;
+            out.native_lowered_mode = h.native_lowered;
+            if (h.wheel_count != 4u) return false;
+            for (std::size_t i = 0u; i < 4u; ++i) {
+                auto& rec = out.wheels[i];
+                rec.wheel_addr = 0x300000u + i * 0x100u;
+                rec.runtime_addr = reinterpret_cast<std::uintptr_t>(&h.wheels[i].height) - 0x48u;
+                rec.info_addr = 0x400000u + i * 0x100u;
+                rec.root_x_addr = reinterpret_cast<std::uintptr_t>(&h.wheels[i].track_x);
+                rec.basis_addr = reinterpret_cast<std::uintptr_t>(&h.wheels[i].basis);
+                rec.is_left = (i == 0u || i == 2u);
+                rec.is_front = (i == 0u || i == 1u);
+                rec.stock_height = h.wheels[i].height;
+                rec.applied_height = h.wheels[i].height;
+                rec.stock_x = h.wheels[i].track_x;
+                rec.stock_basis = h.wheels[i].basis;
+                rec.applied_basis = h.wheels[i].basis;
+            }
+            return true;
+        };
+        o.read_f32 = [](void*, std::uintptr_t addr, float& out) noexcept -> bool {
+            out = *reinterpret_cast<const float*>(addr);
+            return true;
+        };
+        o.write_f32 = [](void*, std::uintptr_t addr, float val) noexcept -> bool {
+            *reinterpret_cast<float*>(addr) = val;
+            return true;
+        };
+        o.read_basis = [](void*, std::uintptr_t addr, vise_menu::WheelBasisMatrix& out) noexcept -> bool {
+            out = *reinterpret_cast<const vise_menu::WheelBasisMatrix*>(addr);
+            return true;
+        };
+        o.write_basis = [](void*, std::uintptr_t addr, const vise_menu::WheelBasisMatrix& val) noexcept -> bool {
+            *reinterpret_cast<vise_menu::WheelBasisMatrix*>(addr) = val;
+            return true;
+        };
+        o.set_wheel_height = [](void* ctx, std::uintptr_t wheel, std::uintptr_t runtime, float height) noexcept -> bool {
+            auto& h = *static_cast<FakeStanceHarness*>(ctx);
+            const std::size_t idx = (wheel - 0x300000u) / 0x100u;
+            if (idx >= 4u) return false;
+            *reinterpret_cast<float*>(runtime + 0x48u) = height;
+            ++h.wheels[idx].height_writes;
+            return true;
+        };
+        o.mark_wheel_rig_dirty = [](void* ctx, std::uintptr_t wheel) noexcept -> bool {
+            auto& h = *static_cast<FakeStanceHarness*>(ctx);
+            const std::size_t idx = (wheel - 0x300000u) / 0x100u;
+            if (idx >= 4u) return false;
+            ++h.wheels[idx].dirty_marks;
+            return true;
+        };
+        return o;
+    }
+};
+
+void test_vehicle_handling_and_stance() {
+    using namespace vise_menu;
+
+    // 1. Clamp & NaN/Inf sanitization.
+    VehicleHandlingTuning dirty{};
+    dirty.power_mult = std::numeric_limits<float>::quiet_NaN();
+    dirty.top_speed_boost_pct = 999.0f;
+    dirty.brake_strength = -5.0f;
+    dirty.brake_bias = 5.0f;
+    dirty.front_height_mm = -500;
+    dirty.rear_height_mm = 500;
+    dirty.front_camber_deg = -45.0f;
+    dirty.rear_camber_deg = std::numeric_limits<float>::infinity();
+    dirty.front_track_mm = -999;
+    dirty.rear_track_mm = 999;
+    const VehicleHandlingTuning clean = sanitize_vehicle_handling_tuning(dirty);
+    CHECK(clean.power_mult == kStockPowerMult);
+    CHECK(clean.top_speed_boost_pct == kMaxTopSpeedBoostPct);
+    CHECK(clean.brake_strength == kMinBrakeStrength);
+    CHECK(clean.brake_bias == kMaxBrakeBias);
+    CHECK(clean.front_height_mm == kMinSuspensionMm);
+    CHECK(clean.rear_height_mm == kMaxSuspensionMm);
+    CHECK(clean.front_camber_deg == kMinCamberDeg);
+    CHECK(clean.rear_camber_deg == kStockCamberDeg);
+    CHECK(clean.front_track_mm == kMinTrackWidthMm);
+    CHECK(clean.rear_track_mm == kMaxTrackWidthMm);
+    CHECK(!handling_tuning_is_stock(clean));
+    CHECK(handling_tuning_has_stance(clean));
+    CHECK(handling_tuning_is_stock(VehicleHandlingTuning{}));
+    CHECK(kVehicleHandlingPresets.size() == 6u);
+    CHECK(handling_tuning_is_stock(kVehicleHandlingPresets[0].tuning));
+
+    // 2. Camber basis rotation preserves row lengths, column-3 padding, and mirrors left/right.
+    WheelBasisMatrix stock_b{};
+    stock_b.m = {1.0f, 0.0f, 0.0f, 0.25f, 0.0f, 1.0f, 0.0f, 0.50f, 0.0f, 0.0f, 1.0f, 0.75f};
+    CHECK(wheel_basis_valid(stock_b));
+    const WheelBasisMatrix left_c = compute_camber_basis(stock_b, true, -10.0f);
+    const WheelBasisMatrix right_c = compute_camber_basis(stock_b, false, -10.0f);
+    CHECK(wheel_basis_valid(left_c) && wheel_basis_valid(right_c));
+    CHECK(left_c.m[3] == 0.25f && left_c.m[7] == 0.50f && left_c.m[11] == 0.75f);
+    CHECK(std::fabs(left_c.m[2] + right_c.m[2]) < 1e-5f); // mirrored X-Z cross terms
+    CHECK(wheel_basis_approx_equal(compute_camber_basis(stock_b, true, 0.0f), stock_b));
+
+    // 3. Brake assist math.
+    const BrakeAssistOutput idle_b = compute_brake_assist(0.0f, 0.0f, 20.0f, 2.0f, 0.0f, 0.016);
+    CHECK(!idle_b.active && idle_b.speed_scale_factor == 1.0f);
+    const BrakeAssistOutput rear_drift_b = compute_brake_assist(0.0f, -0.8f, 22.0f, 1.8f, -0.6f, 0.016);
+    CHECK(rear_drift_b.active && rear_drift_b.pulse_handbrake && rear_drift_b.speed_scale_factor < 1.0f);
+    const BrakeAssistOutput front_stop_b = compute_brake_assist(1.0f, 0.0f, 25.0f, 2.5f, 0.5f, 0.016);
+    CHECK(front_stop_b.active && !front_stop_b.pulse_handbrake && front_stop_b.brake_native_amount > 2.0f);
+
+    // 4. Full VehicleStanceController bind -> apply -> no-op -> update -> external refusal -> restore-to-stock.
+    FakeStanceHarness harness{};
+    const auto ops = harness.ops();
+    const vise::NativeHandle veh{0x1234u, 0x5678u};
+    VehicleStanceController ctrl{};
+
+    // Stock tuning leaves vehicle unbound & untouched.
+    CHECK(ctrl.apply(veh, VehicleHandlingTuning{}, ops) == StanceApplyResult::NoChange);
+    CHECK(!ctrl.has_binding());
+
+    // Apply Slammed Stance preset.
+    const VehicleHandlingTuning slam = kVehicleHandlingPresets[2].tuning;
+    CHECK(ctrl.apply(veh, slam, ops) == StanceApplyResult::Applied);
+    CHECK(ctrl.has_binding() && ctrl.has_active_modifications());
+    CHECK(std::fabs(harness.wheels[0].height - (0.02f - 0.095f)) < 1e-5f);
+    CHECK(std::fabs(harness.wheels[0].track_x - (-0.85f - 0.04f)) < 1e-5f);
+    CHECK(std::fabs(harness.wheels[1].track_x - (0.85f + 0.04f)) < 1e-5f);
+    CHECK(harness.wheels[0].dirty_marks == 1 && harness.wheels[0].height_writes == 1);
+
+    // Re-applying identical tuning is a clean NoChange (no compounding, no redundant writes).
+    CHECK(ctrl.apply(veh, slam, ops) == StanceApplyResult::NoChange);
+    CHECK(harness.wheels[0].dirty_marks == 1 && harness.wheels[0].height_writes == 1);
+
+    // Native lowered-suspension mode yields cleanly without mutating state.
+    harness.native_lowered = true;
+    CHECK(ctrl.apply(veh, slam, ops) == StanceApplyResult::NativeLoweredYield);
+    harness.native_lowered = false;
+
+    // External unknown height override is refused safely.
+    const float saved_h = harness.wheels[0].height;
+    harness.wheels[0].height = 0.55f;
+    CHECK(ctrl.apply(veh, slam, ops) == StanceApplyResult::VerificationFailed);
+    harness.wheels[0].height = saved_h;
+
+    // Switch to Street Drift preset without compounding prior offsets.
+    const VehicleHandlingTuning drift = kVehicleHandlingPresets[1].tuning;
+    CHECK(ctrl.apply(veh, drift, ops) == StanceApplyResult::Applied);
+    CHECK(std::fabs(harness.wheels[0].height - (0.02f - 0.040f)) < 1e-5f);
+    CHECK(std::fabs(harness.wheels[0].track_x - (-0.85f - 0.030f)) < 1e-5f);
+
+    // Restore to stock recovers exact captured baseline values and clears binding.
+    CHECK(ctrl.restore_stock(ops) == StanceApplyResult::Applied);
+    CHECK(!ctrl.has_binding());
+    CHECK(std::fabs(harness.wheels[0].height - 0.02f) < 1e-5f);
+    CHECK(std::fabs(harness.wheels[0].track_x - (-0.85f)) < 1e-5f);
+    CHECK(std::fabs(harness.wheels[1].track_x - 0.85f) < 1e-5f);
+    CHECK(wheel_basis_approx_equal(harness.wheels[0].basis, stock_b));
+}
+
+void test_menu_i18n_and_settings_language() {
+    using namespace vise_menu;
+
+    // 1. Language code sanitization & UTF-8 helpers.
+    CHECK(sanitize_language_code("") == "en");
+    CHECK(sanitize_language_code("zh_cn") == "zh-CN");
+    CHECK(sanitize_language_code("ZH") == "zh-CN");
+    CHECK(sanitize_language_code("en-US") == "en");
+    CHECK(sanitize_language_code("../evil") == "evil");
+    CHECK(is_valid_utf8("简体中文 / English"));
+    CHECK(string_contains_cjk("简体中文"));
+    CHECK(!string_contains_cjk("English 123"));
+    CHECK(!is_valid_utf8(std::string_view("\xC0\xAF", 2u))); // overlong UTF-8 rejected
+    CHECK(!is_valid_utf8(std::string_view("\xE4\xB8", 2u))); // truncated UTF-8 rejected
+
+    // 2. JSON parser (UTF-8 + \uXXXX + _meta.name + invalid rejection).
+    std::unordered_map<std::string, std::string> parsed_map;
+    std::string disp_name;
+    CHECK(parse_locale_json(
+        R"({"_meta":{"name":"Fran\u00e7ais"},"Self Menu":"Menu Joueur","Settings":"Param\u00e8tres"})",
+        parsed_map, disp_name));
+    CHECK(disp_name == "Français");
+    CHECK(parsed_map["Self Menu"] == "Menu Joueur");
+    CHECK(parsed_map["Settings"] == "Paramètres");
+    CHECK(!parse_locale_json("{not json", parsed_map, disp_name));
+
+    // 3. Built-in en / zh-CN + community drop-in plugins/locales/*.json overrides.
+    ScopedTempDir tmp("i18n_locales");
+    {
+        std::ofstream fr(tmp.path / "fr.json", std::ios::binary);
+        fr << R"({"_meta":{"name":"Français"},"Self Menu":"Menu Joueur","Vehicle Menu":"Menu Véhicule"})";
+    }
+    {
+        std::ofstream zh_ov(tmp.path / "zh-CN.json", std::ios::binary);
+        zh_ov << "{\"Self Menu\":\"自定义玩家菜单\"}";
+    }
+
+    MenuI18n i18n(tmp.path);
+    const auto locales = i18n.available_locales();
+    CHECK(locales.size() == 3u);
+    CHECK(locales[0].code == "en" && locales[1].code == "zh-CN" && locales[2].code == "fr");
+    CHECK(locales[1].has_override_file);
+
+    // Built-in English fallback.
+    CHECK(i18n.translate("Self Menu") == "Self Menu");
+    CHECK(!i18n.active_language_needs_cjk());
+
+    // Switch to zh-CN: override wins on overridden key, built-in covers everything else, dynamic patterns work.
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.active_language_needs_cjk());
+    CHECK(i18n.translate("Self Menu") == "自定义玩家菜单");
+    CHECK(i18n.translate("Handling & Stance") == "操控调校与姿态");
+    CHECK(i18n.translate("ON") == "开");
+    CHECK(i18n.translate("OFF") == "关");
+    CHECK(i18n.translate("Recently Spawned Vehicles (5)") == "最近生成的载具 (5)");
+    CHECK(i18n.translate("3 menus") == "3 个菜单");
+    CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
+    CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
+
+    // Switch to community fr.json locale.
+    CHECK(i18n.set_language("fr"));
+    CHECK(i18n.translate("Self Menu") == "Menu Joueur");
+    CHECK(i18n.translate("Settings") == "Settings"); // falls back cleanly to English
+
+    // Unknown language falls back safely to en.
+    CHECK(!i18n.set_language("xx-NOPE"));
+    CHECK(i18n.language() == "en");
+
+    // 4. Settings persistence round-trip for ui.language.
+    MenuSettingsStore store(tmp.path / "vise-menu-settings.json");
+    MenuProfileData prof{};
+    prof.ui.language = "zh-CN";
+    store.set_data(prof);
+    CHECK(store.save());
+    MenuSettingsStore reloaded(tmp.path / "vise-menu-settings.json");
+    CHECK(reloaded.load());
+    CHECK(reloaded.data().ui.language == "zh-CN");
+}
+
 int main() {
     test_float_step_decimals();
     test_input_nav();
@@ -2121,11 +2405,13 @@ int main() {
     test_plugin_menu_value_items();
     test_plugin_menu_item_updates();
     test_hardening_regressions();
+    test_vehicle_handling_and_stance();
+    test_menu_i18n_and_settings_language();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (24/24 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (26/26 suites)\n");
     return EXIT_SUCCESS;
 }

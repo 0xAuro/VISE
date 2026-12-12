@@ -11571,6 +11571,124 @@ void test_menu_layout_scales_with_ui_scale_and_resolution() {
     CHECK(b4k.y + b4k.height <= 2160.0f);
 }
 
+void test_handling_submenu_and_i18n_ui_rendering() {
+    using namespace vise_menu;
+
+    // Ensure clean default language on entry and exit.
+    struct LangGuard {
+        ~LangGuard() { (void)global_menu_i18n().set_language("en"); }
+    } lang_guard;
+    (void)global_menu_i18n().set_language("en");
+
+    Trainer trainer;
+    const MenuPage veh_page = trainer.build_page("vehicle");
+    bool has_handling_sub = false;
+    for (const auto& r : veh_page.rows) {
+        if (r.kind == RowKind::Submenu && r.target_menu == "veh_handling") {
+            has_handling_sub = true;
+            break;
+        }
+    }
+    CHECK(has_handling_sub);
+
+    const MenuPage h_page = trainer.build_page("veh_handling");
+    CHECK(h_page.id == "veh_handling");
+    CHECK(h_page.subtitle == "HANDLING & STANCE");
+    bool found_drift = false;
+    bool found_camber = false;
+    bool found_reset = false;
+    for (const auto& r : h_page.rows) {
+        if (r.label == "Drift Mode (Low Grip)" && r.on_toggle) {
+            found_drift = true;
+            r.on_toggle(true);
+        }
+        if (r.label == "Front Wheel Camber" && r.on_float) {
+            found_camber = true;
+            r.on_float(-8.5f);
+        }
+        if (r.label == "Reset Handling & Stance to Stock" && r.on_activate) {
+            found_reset = true;
+        }
+    }
+    CHECK(found_drift && found_camber && found_reset);
+    const VehicleHandlingTuning tuned = trainer.vehicle_handling_tuning();
+    CHECK(tuned.drift_mode);
+    CHECK(approx_eq(tuned.front_camber_deg, -8.5f));
+
+    trainer.reset_vehicle_handling_to_stock();
+    CHECK(handling_tuning_is_stock(trainer.vehicle_handling_tuning()));
+
+    // Verify Settings > Appearance > Language switches live to zh-CN & translates MenuUi + renders via fallback glyphs.
+    MenuUi ui;
+    ui.set_open(true);
+    ui.set_page_builder([&trainer](const std::string& id) { return trainer.build_page(id); });
+    trainer.set_settings_sink([&ui](const MenuSettings& s) { ui.set_settings(s); });
+
+    const MenuPage set_page = trainer.build_page("settings");
+    bool switched_zh = false;
+    for (const auto& r : set_page.rows) {
+        if (r.label == "Language" && r.kind == RowKind::Choice && r.on_choice) {
+            CHECK(r.choices.size() >= 2u);
+            CHECK(r.choices[0] == "English");
+            CHECK(r.choices[1] == "简体中文");
+            r.on_choice(1);
+            switched_zh = true;
+            break;
+        }
+    }
+    CHECK(switched_zh);
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(global_menu_i18n().language() == "zh-CN");
+    CHECK(std::string(ui.script_status_banner(ScriptTickStatus::Waiting)) ==
+          "正在等待游戏脚本线程（操作暂未生效）");
+
+    // Headless render with mock DX12 fallback glyph provider verifying CJK lookup + AddImage emission.
+    ImGuiContext* ctx = ImGui::CreateContext();
+    CHECK(ctx != nullptr);
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    unsigned char* px = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1u));
+
+    int cjk_lookups = 0;
+    FallbackGlyphProvider fb{};
+    fb.ctx = &cjk_lookups;
+    fb.reference_size_px = 24.0f;
+    fb.texture_id = 0xCAFEu;
+    fb.lookup_glyph = [](void* c, std::uint32_t cp, FallbackGlyphMetrics& out) noexcept -> bool {
+        if (is_cjk_codepoint(cp)) {
+            ++(*static_cast<int*>(c));
+        }
+        out.valid = true;
+        out.advance_x = 22.0f;
+        out.x0 = 0.0f;
+        out.y0 = 0.0f;
+        out.x1 = 20.0f;
+        out.y1 = 22.0f;
+        out.u0 = 0.0f;
+        out.v0 = 0.0f;
+        out.u1 = 0.1f;
+        out.v1 = 0.1f;
+        return true;
+    };
+    ui.set_fallback_glyph_provider(fb);
+    ui.push_toast("Handling & stance reset to stock");
+
+    ImGui::NewFrame();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    HudState hud{};
+    hud.script_tick_status = ScriptTickStatus::Waiting;
+    ui.render(dl, 1920.0f, 1080.0f, nullptr, nullptr, nullptr, hud, 0.016f);
+    ImGui::Render();
+
+    CHECK(cjk_lookups > 20);
+    CHECK(ui.breadcrumb_text() == "主菜单");
+    ImGui::DestroyContext(ctx);
+}
+
 int main() {
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
@@ -11617,6 +11735,7 @@ int main() {
     test_world_poi_and_scenario_catalogs();
     test_toggle_keys_do_not_collide();
     test_menu_layout_scales_with_ui_scale_and_resolution();
+    test_handling_submenu_and_i18n_ui_rendering();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

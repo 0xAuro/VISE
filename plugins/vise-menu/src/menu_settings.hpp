@@ -195,7 +195,7 @@ struct MenuProfileData {
     std::vector<CustomBookmark> bookmarks;
 };
 
-[[nodiscard]] inline MenuSettings sanitize_menu_settings(MenuSettings s) noexcept {
+[[nodiscard]] inline MenuSettings sanitize_menu_settings(MenuSettings s) {
     const MenuSettings defaults{};
     s.theme = std::clamp(s.theme, 0, static_cast<int>(ThemeId::Count) - 1);
     s.width = std::isfinite(s.width) ? std::clamp(s.width, 0.18f, 0.30f) : defaults.width;
@@ -211,6 +211,7 @@ struct MenuProfileData {
         s.toggle_vk = defaults.toggle_vk;
     }
     s.gamepad_combo = std::clamp(s.gamepad_combo, 0, static_cast<int>(GamepadCombo::Count) - 1);
+    s.language = sanitize_language_code(s.language);
     return s;
 }
 
@@ -848,7 +849,8 @@ public:
         const MenuSettings ui = sanitize_menu_settings(data_.ui);
         const TrainerPreferences pr = sanitize_trainer_prefs(data_.prefs);
 
-        char ui_buf[640]{};
+        char ui_buf[768]{};
+        const std::string esc_lang = menu_settings_detail::escape_json(ui.language);
         std::snprintf(ui_buf, sizeof(ui_buf),
                       "  \"ui\": {\n"
                       "    \"theme\": %d,\n"
@@ -862,7 +864,8 @@ public:
                       "    \"show_telemetry_hud\": %s,\n"
                       "    \"gamepad_enabled\": %s,\n"
                       "    \"gamepad_combo\": %d,\n"
-                      "    \"sound_haptics\": %s\n"
+                      "    \"sound_haptics\": %s,\n"
+                      "    \"language\": \"%s\"\n"
                       "  },\n",
                       ui.theme,
                       static_cast<double>(ui.pos_x),
@@ -875,7 +878,8 @@ public:
                       ui.show_telemetry_hud ? "true" : "false",
                       ui.gamepad_enabled ? "true" : "false",
                       ui.gamepad_combo,
-                      ui.sound_haptics ? "true" : "false");
+                      ui.sound_haptics ? "true" : "false",
+                      esc_lang.c_str());
 
         char tuning_buf[1024]{};
         std::snprintf(tuning_buf, sizeof(tuning_buf),
@@ -1026,6 +1030,11 @@ public:
             }
             if (menu_settings_detail::find_json_bool(obj, "sound_haptics", bval)) {
                 parsed.ui.sound_haptics = bval;
+                recognized = true;
+            }
+            std::string sval;
+            if (menu_settings_detail::find_json_string(obj, "language", sval)) {
+                parsed.ui.language = sanitize_language_code(sval);
                 recognized = true;
             }
         };

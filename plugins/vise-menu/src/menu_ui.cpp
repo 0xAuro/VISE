@@ -121,7 +121,10 @@ ImU32 scale_alpha(ImU32 col, float factor) noexcept {
 std::string to_upper_ascii(const std::string& input) {
     std::string out = input;
     for (char& c : out) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 'a' && uc <= 'z') {
+            c = static_cast<char>(uc - ('a' - 'A'));
+        }
     }
     return out;
 }
@@ -252,9 +255,170 @@ const char* resolve_display_text(const std::string& text, ImFont* font, std::str
     return scratch.c_str();
 }
 
+bool text_needs_glyph_fallback(std::string_view text, ImFont* font, const FallbackGlyphProvider* fb) noexcept {
+    if (!fb || !fb->lookup_glyph || fb->texture_id == 0u || !string_contains_non_ascii(text)) {
+        return false;
+    }
+    std::size_t pos = 0u;
+    std::uint32_t cp = 0u;
+    while (pos < text.size()) {
+        if (!decode_utf8_codepoint(text, pos, cp)) {
+            ++pos;
+            continue;
+        }
+        if (cp >= 0x80u) {
+            const bool in_font = (font != nullptr) && (cp <= 0xFFFFu) &&
+                                 (font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) != nullptr);
+            if (!in_font) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+ImVec2 measure_utf8_text(ImFont* font, float font_size, const char* text,
+                         float wrap_w = 0.0f, const FallbackGlyphProvider* fb = nullptr) {
+    if (!font || !text || text[0] == '\0') {
+        return ImVec2(0.0f, 0.0f);
+    }
+    const std::string_view sv(text);
+    if (!text_needs_glyph_fallback(sv, font, fb)) {
+        return font->CalcTextSizeA(font_size, FLT_MAX, wrap_w, text);
+    }
+
+    const float scale = (fb->reference_size_px > 1.0f) ? (font_size / fb->reference_size_px) : 1.0f;
+    const float line_h = font_size;
+    float cur_x = 0.0f;
+    float max_x = 0.0f;
+    int lines = 1;
+
+    std::size_t pos = 0u;
+    while (pos < sv.size()) {
+        const std::size_t start = pos;
+        std::uint32_t cp = 0u;
+        if (!decode_utf8_codepoint(sv, pos, cp)) {
+            ++pos;
+            continue;
+        }
+        if (cp == '\n') {
+            max_x = std::max(max_x, cur_x);
+            cur_x = 0.0f;
+            ++lines;
+            continue;
+        }
+        float adv = 0.0f;
+        const bool in_font = (cp <= 0xFFFFu) && (font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) != nullptr);
+        if (in_font) {
+            adv = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, sv.data() + start, sv.data() + pos).x;
+        } else {
+            FallbackGlyphMetrics m{};
+            if (fb->lookup_glyph(fb->ctx, cp, m) && m.valid) {
+                adv = m.advance_x * scale;
+            } else {
+                adv = font_size * 0.55f;
+            }
+        }
+        if (wrap_w > 0.0f && cur_x > 0.0f && (cur_x + adv) > wrap_w) {
+            max_x = std::max(max_x, cur_x);
+            cur_x = 0.0f;
+            ++lines;
+        }
+        cur_x += adv;
+    }
+    max_x = std::max(max_x, cur_x);
+    return ImVec2(max_x, static_cast<float>(lines) * line_h);
+}
+
+void draw_utf8_text(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, ImU32 col,
+                    const char* text, float wrap_w = 0.0f, const FallbackGlyphProvider* fb = nullptr) {
+    if (!dl || !font || !text || text[0] == '\0') {
+        return;
+    }
+    const std::string_view sv(text);
+    if (!text_needs_glyph_fallback(sv, font, fb)) {
+        dl->AddText(font, font_size, pos, col, text, nullptr, wrap_w);
+        return;
+    }
+
+    const float scale = (fb->reference_size_px > 1.0f) ? (font_size / fb->reference_size_px) : 1.0f;
+    const float line_h = font_size;
+    float pen_x = pos.x;
+    float pen_y = pos.y;
+    const ImTextureID tex_id = static_cast<ImTextureID>(fb->texture_id);
+
+    std::size_t idx = 0u;
+    while (idx < sv.size()) {
+        const std::size_t start = idx;
+        std::uint32_t cp = 0u;
+        if (!decode_utf8_codepoint(sv, idx, cp)) {
+            ++idx;
+            continue;
+        }
+        if (cp == '\n') {
+            pen_x = pos.x;
+            pen_y += line_h;
+            continue;
+        }
+        const bool in_font = (cp <= 0xFFFFu) && (font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) != nullptr);
+        if (in_font) {
+            const float adv = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, sv.data() + start, sv.data() + idx).x;
+            if (wrap_w > 0.0f && pen_x > pos.x && (pen_x - pos.x + adv) > wrap_w) {
+                pen_x = pos.x;
+                pen_y += line_h;
+            }
+            dl->AddText(font, font_size, ImVec2(snap_px(pen_x), snap_px(pen_y)), col,
+                        sv.data() + start, sv.data() + idx);
+            pen_x += adv;
+        } else {
+            FallbackGlyphMetrics m{};
+            if (fb->lookup_glyph(fb->ctx, cp, m) && m.valid) {
+                const float adv = m.advance_x * scale;
+                if (wrap_w > 0.0f && pen_x > pos.x && (pen_x - pos.x + adv) > wrap_w) {
+                    pen_x = pos.x;
+                    pen_y += line_h;
+                }
+                if (m.x1 > m.x0 && m.y1 > m.y0) {
+                    const ImVec2 p0(snap_px(pen_x + m.x0 * scale), snap_px(pen_y + m.y0 * scale));
+                    const ImVec2 p1(snap_px(pen_x + m.x1 * scale), snap_px(pen_y + m.y1 * scale));
+                    dl->AddImage(tex_id, p0, p1, ImVec2(m.u0, m.v0), ImVec2(m.u1, m.v1), col);
+                }
+                pen_x += adv;
+            } else {
+                pen_x += font_size * 0.55f;
+            }
+        }
+    }
+}
+
+void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
+    if (!page.subtitle.empty()) {
+        page.subtitle = i18n.translate(page.subtitle);
+    }
+    for (auto& row : page.rows) {
+        if (!row.label.empty()) {
+            row.label = i18n.translate(row.label);
+        }
+        if (!row.description.empty()) {
+            row.description = i18n.translate(row.description);
+        }
+        if (!row.right_text.empty()) {
+            row.right_text = i18n.translate(row.right_text);
+        }
+        if (!row.input_prompt.empty()) {
+            row.input_prompt = i18n.translate(row.input_prompt);
+        }
+        for (auto& ch : row.choices) {
+            if (!ch.empty()) {
+                ch = i18n.translate(ch);
+            }
+        }
+    }
+}
+
 std::string compact_crumb_label(const std::string& menu_id, const std::string& subtitle) {
     if (menu_id == "main") {
-        return "MAIN";
+        return global_menu_i18n().translate("MAIN");
     }
     std::string s = subtitle.empty() ? menu_id : subtitle;
     // Strip trailing parenthetical counters such as "VEHICLE SPAWNER (110)" -> "VEHICLE SPAWNER".
@@ -268,7 +432,7 @@ std::string compact_crumb_label(const std::string& menu_id, const std::string& s
         s.compare(s.size() - kMenuSuffix.size(), kMenuSuffix.size(), kMenuSuffix) == 0) {
         s.erase(s.size() - kMenuSuffix.size());
     }
-    return s;
+    return global_menu_i18n().translate(s);
 }
 
 std::string format_float_value(const MenuRow& row) {
@@ -359,13 +523,14 @@ void draw_up_down_chevrons(ImDrawList* dl, float center_x, float center_y,
 
 void draw_slider_value(ImDrawList* dl, ImFont* font, float font_size,
                        float right_x, float row_center_y,
-                       const std::string& val_text, bool selected, const ThemePalette& pal) {
+                       const std::string& val_text, bool selected, const ThemePalette& pal,
+                       const FallbackGlyphProvider* fb = nullptr) {
     const float arrow_w = 4.2f;
     const float arrow_h = 3.8f;
     const float arrow_pad = 7.0f;
     const float thickness = 1.5f;
 
-    const ImVec2 text_sz = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, val_text.c_str());
+    const ImVec2 text_sz = measure_utf8_text(font, font_size, val_text.c_str(), 0.0f, fb);
     const float right_arrow_tip = right_x;
     const float text_x = snap_px(right_arrow_tip - arrow_w - arrow_pad - text_sz.x);
     const float text_y = snap_px(row_center_y - text_sz.y * 0.5f);
@@ -381,7 +546,7 @@ void draw_slider_value(ImDrawList* dl, ImFont* font, float font_size,
     };
     dl->AddPolyline(left_pts, 3, arrow_col, ImDrawFlags_None, thickness);
 
-    dl->AddText(font, font_size, ImVec2(text_x, text_y), text_col, val_text.c_str());
+    draw_utf8_text(dl, font, font_size, ImVec2(text_x, text_y), text_col, val_text.c_str(), 0.0f, fb);
 
     const ImVec2 right_pts[3] = {
         ImVec2(right_arrow_tip - arrow_w, row_center_y - arrow_h),
@@ -394,8 +559,13 @@ void draw_slider_value(ImDrawList* dl, ImFont* font, float font_size,
 void draw_toggle_pill(ImDrawList* dl, ImFont* bold_font, float font_size,
                       float right_x, float row_center_y,
                       bool enabled, bool selected, const ThemePalette& pal,
-                      float ui_scale = 1.0f) {
-    const float pill_w = snap_px(38.0f * ui_scale);
+                      float ui_scale = 1.0f,
+                      const FallbackGlyphProvider* fb = nullptr) {
+    const std::string label_str = global_menu_i18n().translate(enabled ? "ON" : "OFF");
+    const char* label = label_str.c_str();
+    const float tag_size = std::max(10.5f, font_size * 0.72f);
+    const ImVec2 sz = measure_utf8_text(bold_font, tag_size, label, 0.0f, fb);
+    const float pill_w = snap_px(std::max(38.0f * ui_scale, sz.x + 14.0f * ui_scale));
     const float pill_h = snap_px(17.0f * ui_scale);
     const float x1 = snap_px(right_x);
     const float x0 = x1 - pill_w;
@@ -406,7 +576,6 @@ void draw_toggle_pill(ImDrawList* dl, ImFont* bold_font, float font_size,
     ImU32 fill_col = 0;
     ImU32 border_col = 0;
     ImU32 txt_col = 0;
-    const char* label = enabled ? "ON" : "OFF";
 
     if (enabled) {
         if (selected) {
@@ -433,11 +602,9 @@ void draw_toggle_pill(ImDrawList* dl, ImFont* bold_font, float font_size,
     dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), fill_col, rounding);
     dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), border_col, rounding, ImDrawFlags_None, 1.0f);
 
-    const float tag_size = std::max(10.5f, font_size * 0.72f);
-    const ImVec2 sz = bold_font->CalcTextSizeA(tag_size, FLT_MAX, 0.0f, label);
     const float tx = snap_px(x0 + (pill_w - sz.x) * 0.5f);
     const float ty = snap_px(y0 + (pill_h - sz.y) * 0.5f);
-    dl->AddText(bold_font, tag_size, ImVec2(tx, ty), txt_col, label);
+    draw_utf8_text(dl, bold_font, tag_size, ImVec2(tx, ty), txt_col, label, 0.0f, fb);
 }
 
 std::string format_rpm_label(float rpm_value) {
@@ -455,7 +622,8 @@ void draw_speedometer(ImDrawList* dl, float screen_w, float screen_h,
                       ImFont* bold_font,
                       const HudState& hud, const ThemePalette& pal,
                       float ui_scale = 1.0f,
-                      float bg_opacity = kMenuOpacityDefault) {
+                      float bg_opacity = kMenuOpacityDefault,
+                      const FallbackGlyphProvider* fb = nullptr) {
     if (!hud.show_speedometer || !hud.in_vehicle) {
         return;
     }
@@ -512,8 +680,9 @@ void draw_speedometer(ImDrawList* dl, float screen_w, float screen_h,
     const float unit_y = snap_px(baseline_y - unit_sz.y - 4.0f * scale);
     const float num_x = snap_px(std::max(x0 + pad_x, unit_x - 8.0f * scale - num_sz.x));
 
-    dl->AddText(bold_font, label_size, ImVec2(x0 + pad_x, snap_px(y0 + 10.0f * scale)),
-                IM_COL32(148, 163, 184, 180), "SPEED");
+    const std::string speed_lbl = global_menu_i18n().translate("SPEED");
+    draw_utf8_text(dl, bold_font, label_size, ImVec2(x0 + pad_x, snap_px(y0 + 10.0f * scale)),
+                   IM_COL32(148, 163, 184, 180), speed_lbl.c_str(), 0.0f, fb);
 
     // Subtle Engine RPM pill (live GET_VEHICLE_ENVEFF_SCALE powertrain readout)
     if (has_rpm) {
@@ -823,7 +992,8 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
 void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* body_font, const std::string& text,
                 double remaining_sec, const ThemePalette& pal,
-                float ui_scale = 1.0f) {
+                float ui_scale = 1.0f,
+                const FallbackGlyphProvider* fb = nullptr) {
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -834,7 +1004,7 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     const float max_text_w = std::clamp(screen_w * 0.42f * s, 220.0f, std::max(220.0f, screen_w - 64.0f));
     std::string toast_scratch;
     const char* display_text = resolve_display_text(text, body_font, toast_scratch);
-    const ImVec2 sz = body_font->CalcTextSizeA(font_size, FLT_MAX, max_text_w, display_text);
+    const ImVec2 sz = measure_utf8_text(body_font, font_size, display_text, max_text_w, fb);
 
     const float pad_x = snap_px(18.0f * s);
     const float pad_y = snap_px(9.0f * s);
@@ -867,9 +1037,9 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
 
     const float tx = snap_px(x0 + pad_x + 3.0f);
     const float ty = snap_px(y0 + pad_y);
-    dl->AddText(body_font, font_size, ImVec2(tx, ty),
-                scale_alpha(IM_COL32(242, 246, 252, 255), alpha),
-                display_text, nullptr, max_text_w);
+    draw_utf8_text(dl, body_font, font_size, ImVec2(tx, ty),
+                   scale_alpha(IM_COL32(242, 246, 252, 255), alpha),
+                   display_text, max_text_w, fb);
 }
 
 } // namespace
@@ -955,13 +1125,21 @@ void MenuUi::set_open(bool open) noexcept {
 }
 
 const char* MenuUi::script_status_banner(ScriptTickStatus status) const noexcept {
+    const char* key = nullptr;
     if (open_ && status == ScriptTickStatus::Waiting) {
-        return "Waiting for game script thread (actions inactive)";
+        key = "Waiting for game script thread (actions inactive)";
+    } else if (open_ && status == ScriptTickStatus::Stalled) {
+        key = "Game script thread paused (actions pending)";
     }
-    if (open_ && status == ScriptTickStatus::Stalled) {
-        return "Game script thread paused (actions pending)";
+    if (!key) {
+        return nullptr;
     }
-    return nullptr;
+    try {
+        status_banner_cache_ = global_menu_i18n().translate(key);
+        return status_banner_cache_.c_str();
+    } catch (...) {
+        return key;
+    }
 }
 
 void MenuUi::push_toast(std::string message, double duration_sec) {
@@ -972,7 +1150,7 @@ void MenuUi::push_toast(std::string message, double duration_sec) {
             toast_remaining_sec_ = 0.0;
             return;
         }
-        toast_text_ = std::move(message);
+        toast_text_ = global_menu_i18n().translate(message);
         toast_remaining_sec_ = std::max(0.25, duration_sec);
     }
     // Async script completions (e.g. live wardrobe/ped catalog scans) notify via toast;
@@ -1267,14 +1445,14 @@ void MenuUi::rebuild_filtered_indices() {
 
 std::string MenuUi::breadcrumb_text() const {
     const std::string leaf = active_page_.subtitle.empty()
-        ? (current_menu_id_ == "main" ? std::string("MAIN MENU") : to_upper_ascii(current_menu_id_))
+        ? (current_menu_id_ == "main" ? global_menu_i18n().translate("MAIN MENU") : to_upper_ascii(current_menu_id_))
         : to_upper_ascii(active_page_.subtitle);
     if (nav_titles_.empty()) {
         return leaf;
     }
     std::string out;
     for (const auto& t : nav_titles_) {
-        out += t;
+        out += global_menu_i18n().translate(t);
         out += " > ";
     }
     out += compact_crumb_label(current_menu_id_, active_page_.subtitle);
@@ -1283,14 +1461,18 @@ std::string MenuUi::breadcrumb_text() const {
 
 void MenuUi::ensure_page_loaded(bool force) {
     if (page_builder_) {
+        const std::uint64_t i18n_rev = global_menu_i18n().revision();
+        const bool i18n_changed = (i18n_rev != loaded_i18n_rev_);
         const bool id_mismatch = !page_loaded_ || (active_page_.id != current_menu_id_);
         const bool dirty = page_dirty_.load(std::memory_order_acquire);
         const bool small_page = active_page_.rows.size() <= kLargePageRowThreshold;
-        if (force || id_mismatch || dirty || small_page) {
+        if (force || id_mismatch || dirty || small_page || i18n_changed) {
             page_dirty_.store(false, std::memory_order_release);
             page_refresh_accum_sec_ = 0.0f;
+            loaded_i18n_rev_ = i18n_rev;
             try {
                 active_page_ = page_builder_(current_menu_id_);
+                localize_menu_page(active_page_, global_menu_i18n());
             } catch (...) {
                 // Keep the last valid page snapshot rather than aborting the overlay thread.
             }
@@ -1825,7 +2007,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
     // Speedometer & Telemetry HUD render independently of menu open state.
     // The filter row does not move the panel, so the HUD can place itself before the page loads.
-    draw_speedometer(dl, screen_w, screen_h, f_bold, hud, pal, hud_scale, bg_opacity);
+    const FallbackGlyphProvider* fb = &fallback_glyphs_;
+    draw_speedometer(dl, screen_w, screen_h, f_bold, hud, pal, hud_scale, bg_opacity, fb);
     if (settings_.show_telemetry_hud) {
         const MenuLayout panel = compute_menu_layout(settings_, screen_w, screen_h, false);
         draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
@@ -1963,50 +2146,51 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         dl->PushClipRect(ImVec2(menu_x + pad_x, sub_y), ImVec2(sub_clip_max, sub_y + sub_h), true);
         if (nav_titles_.empty()) {
             const std::string subtitle = active_page_.subtitle.empty()
-                ? std::string("MAIN MENU")
+                ? global_menu_i18n().translate("MAIN MENU")
                 : to_upper_ascii(active_page_.subtitle);
-            const ImVec2 sub_sz = f_bold->CalcTextSizeA(sub_size, FLT_MAX, 0.0f, subtitle.c_str());
+            const ImVec2 sub_sz = measure_utf8_text(f_bold, sub_size, subtitle.c_str(), 0.0f, fb);
             const float sub_text_y = snap_px(sub_y + (sub_h - sub_sz.y) * 0.5f);
-            dl->AddText(f_bold, sub_size, ImVec2(menu_x + pad_x, sub_text_y), pal.accent, subtitle.c_str());
+            draw_utf8_text(dl, f_bold, sub_size, ImVec2(menu_x + pad_x, sub_text_y), pal.accent, subtitle.c_str(), 0.0f, fb);
         } else {
             const float crumb_size = std::clamp(body_ref * 0.84f * 0.92f, 11.5f, 15.0f) * text_scale;
             const std::string leaf = compact_crumb_label(current_menu_id_, active_page_.subtitle);
             const char* sep = " > ";
             const float sep_w = f_body->CalcTextSizeA(crumb_size, FLT_MAX, 0.0f, sep).x;
-            const float leaf_w = f_bold->CalcTextSizeA(crumb_size, FLT_MAX, 0.0f, leaf.c_str()).x;
+            const ImVec2 leaf_sz = measure_utf8_text(f_bold, crumb_size, leaf.c_str(), 0.0f, fb);
+            const float leaf_w = leaf_sz.x;
 
             // Build visible parent chain, collapsing leading ancestors to "..." if wider than available space.
-            std::vector<std::string> parents = nav_titles_;
+            std::vector<std::string> parents;
+            parents.reserve(nav_titles_.size());
+            for (const auto& t : nav_titles_) {
+                parents.push_back(global_menu_i18n().translate(t));
+            }
             auto measure_parents = [&](const std::vector<std::string>& p_list) -> float {
                 float w = 0.0f;
                 for (const auto& s : p_list) {
-                    w += f_body->CalcTextSizeA(crumb_size, FLT_MAX, 0.0f, s.c_str()).x + sep_w;
+                    w += measure_utf8_text(f_body, crumb_size, s.c_str(), 0.0f, fb).x + sep_w;
                 }
                 return w;
             };
             if (!parents.empty() && (measure_parents(parents) + leaf_w) > avail_sub_w) {
-                // Replace the oldest ancestor with "..." once, then drop intermediate
-                // ancestors from index 1 until the chain fits or only "..." remains.
-                // Every iteration strictly shrinks parents.size(), guaranteeing termination
-                // at any submenu nesting depth (depth >= 3 previously looped infinitely).
                 parents[0] = "...";
                 while (parents.size() > 1u && (measure_parents(parents) + leaf_w) > avail_sub_w) {
                     parents.erase(parents.begin() + 1);
                 }
             }
 
-            const float text_y = snap_px(sub_y + (sub_h - f_bold->CalcTextSizeA(crumb_size, FLT_MAX, 0.0f, leaf.c_str()).y) * 0.5f);
+            const float text_y = snap_px(sub_y + (sub_h - leaf_sz.y) * 0.5f);
             float cur_x = menu_x + pad_x;
             for (const auto& p_str : parents) {
-                const float pw = f_body->CalcTextSizeA(crumb_size, FLT_MAX, 0.0f, p_str.c_str()).x;
-                dl->AddText(f_body, crumb_size, ImVec2(snap_px(cur_x), text_y),
-                            IM_COL32(158, 174, 196, 215), p_str.c_str());
+                const float pw = measure_utf8_text(f_body, crumb_size, p_str.c_str(), 0.0f, fb).x;
+                draw_utf8_text(dl, f_body, crumb_size, ImVec2(snap_px(cur_x), text_y),
+                               IM_COL32(158, 174, 196, 215), p_str.c_str(), 0.0f, fb);
                 cur_x += pw;
                 dl->AddText(f_body, crumb_size, ImVec2(snap_px(cur_x), text_y),
                             IM_COL32(110, 128, 152, 180), sep);
                 cur_x += sep_w;
             }
-            dl->AddText(f_bold, crumb_size, ImVec2(snap_px(cur_x), text_y), pal.accent, leaf.c_str());
+            draw_utf8_text(dl, f_bold, crumb_size, ImVec2(snap_px(cur_x), text_y), pal.accent, leaf.c_str(), 0.0f, fb);
         }
         dl->PopClipRect();
 
@@ -2017,10 +2201,10 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             dl->AddRectFilled(ImVec2(menu_x, banner_y), ImVec2(menu_x + menu_w, filter_y),
                               IM_COL32(69, 43, 16, 255));
             const float available_w = std::max(1.0f, menu_w - 2.0f * pad_x);
-            const float text_w = f_bold->CalcTextSizeA(body_size, FLT_MAX, 0.0f, script_banner).x;
+            const float text_w = measure_utf8_text(f_bold, body_size, script_banner, 0.0f, fb).x;
             const float banner_font = body_size * std::min(1.0f, available_w / std::max(1.0f, text_w));
-            dl->AddText(f_bold, banner_font, ImVec2(menu_x + pad_x, banner_y + (banner_h - banner_font) * 0.5f),
-                        IM_COL32(255, 219, 152, 255), script_banner);
+            draw_utf8_text(dl, f_bold, banner_font, ImVec2(menu_x + pad_x, banner_y + (banner_h - banner_font) * 0.5f),
+                           IM_COL32(255, 219, 152, 255), script_banner, 0.0f, fb);
         }
 
         // -----------------------------------------------------------------
@@ -2054,44 +2238,48 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             }
 
             const float f_font_sz = std::clamp(body_ref * 0.82f, 12.5f, 15.5f) * text_scale;
-            const char* right_badge = text_input_active_
-                ? "ENTER / ESC"
-                : (filter_active_
-                    ? "ESC: CLEAR"
-                    : (!filter_text_.empty() ? "ESC: CLEAR" : "/ or Ctrl+F"));
-            const ImVec2 badge_sz = f_bold->CalcTextSizeA(f_font_sz * 0.88f, FLT_MAX, 0.0f, right_badge);
+            const std::string right_badge_str = global_menu_i18n().translate(
+                text_input_active_
+                    ? "ENTER / ESC"
+                    : (filter_active_
+                        ? "ESC: CLEAR"
+                        : (!filter_text_.empty() ? "ESC: CLEAR" : "/ or Ctrl+F")));
+            const char* right_badge = right_badge_str.c_str();
+            const ImVec2 badge_sz = measure_utf8_text(f_bold, f_font_sz * 0.88f, right_badge, 0.0f, fb);
             const float badge_x = snap_px(menu_x + menu_w - pad_x - badge_sz.x);
             const float badge_y = snap_px(filter_y + (filter_h - badge_sz.y) * 0.5f);
             const ImU32 badge_col = (bar_active || !filter_text_.empty())
                 ? pal.accent
                 : IM_COL32(148, 163, 184, 165);
-            dl->AddText(f_bold, f_font_sz * 0.88f, ImVec2(badge_x, badge_y), badge_col, right_badge);
+            draw_utf8_text(dl, f_bold, f_font_sz * 0.88f, ImVec2(badge_x, badge_y), badge_col, right_badge, 0.0f, fb);
 
             std::string display_filter;
             ImU32 filter_col = IM_COL32(148, 163, 184, 185);
             if (text_input_active_) {
                 const bool caret_on = filter_blink_sec_ < 0.55f;
-                const std::string prompt_lbl = text_input_prompt_.empty() ? std::string("INPUT") : text_input_prompt_;
+                const std::string prompt_lbl = text_input_prompt_.empty()
+                    ? global_menu_i18n().translate("INPUT")
+                    : text_input_prompt_;
                 display_filter = prompt_lbl + ": " + text_input_text_ + (caret_on ? "_" : " ");
                 filter_col = IM_COL32(244, 248, 255, 255);
             } else if (filter_active_) {
                 const bool caret_on = filter_blink_sec_ < 0.55f;
-                display_filter = "FILTER: " + filter_text_ + (caret_on ? "_" : " ");
+                display_filter = global_menu_i18n().translate("FILTER: ") + filter_text_ + (caret_on ? "_" : " ");
                 filter_col = IM_COL32(244, 248, 255, 255);
             } else if (!filter_text_.empty()) {
-                display_filter = "FILTER: " + filter_text_;
+                display_filter = global_menu_i18n().translate("FILTER: ") + filter_text_;
                 filter_col = pal.accent;
             } else {
-                display_filter = "Search catalog...";
+                display_filter = global_menu_i18n().translate("Search catalog...");
             }
 
             const float clip_right = std::max(menu_x + pad_x + 40.0f, badge_x - 8.0f);
-            const ImVec2 fsz = f_body->CalcTextSizeA(f_font_sz, FLT_MAX, 0.0f, display_filter.c_str());
+            const ImVec2 fsz = measure_utf8_text(f_body, f_font_sz, display_filter.c_str(), 0.0f, fb);
             const float fy = snap_px(filter_y + (filter_h - fsz.y) * 0.5f);
             dl->PushClipRect(ImVec2(menu_x + pad_x, filter_y), ImVec2(clip_right, filter_y + filter_h), true);
-            dl->AddText(bar_active ? f_bold : f_body, f_font_sz,
-                        ImVec2(snap_px(menu_x + pad_x + (bar_active ? 2.0f : 0.0f)), fy),
-                        filter_col, display_filter.c_str());
+            draw_utf8_text(dl, bar_active ? f_bold : f_body, f_font_sz,
+                           ImVec2(snap_px(menu_x + pad_x + (bar_active ? 2.0f : 0.0f)), fy),
+                           filter_col, display_filter.c_str(), 0.0f, fb);
             dl->PopClipRect();
         }
 
@@ -2106,11 +2294,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             scale_alpha(IM_COL32(10, 14, 22, 235), bg_opacity));
 
         if (total_rows <= 0) {
-            const char* empty_msg = filter_text_.empty() ? "No items available" : "No matching items";
-            const ImVec2 esz = f_body->CalcTextSizeA(body_size, FLT_MAX, 0.0f, empty_msg);
-            dl->AddText(f_body, body_size,
-                        ImVec2(snap_px(menu_x + pad_x), snap_px(list_y + (row_h - esz.y) * 0.5f)),
-                        IM_COL32(148, 163, 184, 200), empty_msg);
+            const std::string empty_str = global_menu_i18n().translate(
+                filter_text_.empty() ? "No items available" : "No matching items");
+            const ImVec2 esz = measure_utf8_text(f_body, body_size, empty_str.c_str(), 0.0f, fb);
+            draw_utf8_text(dl, f_body, body_size,
+                           ImVec2(snap_px(menu_x + pad_x), snap_px(list_y + (row_h - esz.y) * 0.5f)),
+                           IM_COL32(148, 163, 184, 200), empty_str.c_str(), 0.0f, fb);
         } else {
             // Subtle alternating row stripes for scanability
             for (int vis = 0; vis < visible_rows; ++vis) {
@@ -2177,9 +2366,9 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                         IM_COL32(0, 0, 0, 72));
                     const std::string hdr = to_upper_ascii(row.label);
                     const float hdr_size = std::clamp(body_ref * 0.78f, 11.5f, 14.5f) * text_scale;
-                    const ImVec2 hsz = f_bold->CalcTextSizeA(hdr_size, FLT_MAX, 0.0f, hdr.c_str());
+                    const ImVec2 hsz = measure_utf8_text(f_bold, hdr_size, hdr.c_str(), 0.0f, fb);
                     const float hy = snap_px(rcy - hsz.y * 0.5f);
-                    dl->AddText(f_bold, hdr_size, ImVec2(menu_x + pad_x, hy), pal.accent, hdr.c_str());
+                    draw_utf8_text(dl, f_bold, hdr_size, ImVec2(menu_x + pad_x, hy), pal.accent, hdr.c_str(), 0.0f, fb);
                     const float line_x0 = menu_x + pad_x + hsz.x + 8.0f;
                     const float line_x1 = menu_x + menu_w - pad_x - scroll_reserve;
                     if (line_x0 < line_x1) {
@@ -2198,22 +2387,22 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     case RowKind::Submenu:
                         right_reserve = 28.0f * ui_scale + scroll_reserve;
                         if (!row.right_text.empty()) {
-                            right_reserve += f_body->CalcTextSizeA(body_size * 0.86f, FLT_MAX, 0.0f, row.right_text.c_str()).x + 10.0f * ui_scale;
+                            right_reserve += measure_utf8_text(f_body, body_size * 0.86f, row.right_text.c_str(), 0.0f, fb).x + 10.0f * ui_scale;
                         }
                         break;
                     case RowKind::Toggle:
                         right_reserve = 52.0f * text_scale + scroll_reserve;
                         if (!row.right_text.empty()) {
-                            right_reserve += f_body->CalcTextSizeA(body_size * 0.86f, FLT_MAX, 0.0f, row.right_text.c_str()).x + 10.0f * ui_scale;
+                            right_reserve += measure_utf8_text(f_body, body_size * 0.86f, row.right_text.c_str(), 0.0f, fb).x + 10.0f * ui_scale;
                         }
                         break;
                     case RowKind::IntSlider:
                         value_str = row.right_text.empty() ? std::to_string(row.int_val) : row.right_text;
-                        right_reserve = f_body->CalcTextSizeA(body_size, FLT_MAX, 0.0f, value_str.c_str()).x + 36.0f * ui_scale + scroll_reserve;
+                        right_reserve = measure_utf8_text(f_body, body_size, value_str.c_str(), 0.0f, fb).x + 36.0f * ui_scale + scroll_reserve;
                         break;
                     case RowKind::FloatSlider:
                         value_str = format_float_value(row);
-                        right_reserve = f_body->CalcTextSizeA(body_size, FLT_MAX, 0.0f, value_str.c_str()).x + 36.0f * ui_scale + scroll_reserve;
+                        right_reserve = measure_utf8_text(f_body, body_size, value_str.c_str(), 0.0f, fb).x + 36.0f * ui_scale + scroll_reserve;
                         break;
                     case RowKind::Choice: {
                         if (!row.choices.empty()) {
@@ -2222,18 +2411,20 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                         } else {
                             value_str = row.right_text;
                         }
-                        right_reserve = f_body->CalcTextSizeA(body_size, FLT_MAX, 0.0f, value_str.c_str()).x + 36.0f * ui_scale + scroll_reserve;
+                        right_reserve = measure_utf8_text(f_body, body_size, value_str.c_str(), 0.0f, fb).x + 36.0f * ui_scale + scroll_reserve;
                         break;
                     }
                     case RowKind::Action:
                     case RowKind::SearchTrigger:
                         if (!row.right_text.empty()) {
-                            right_reserve = f_body->CalcTextSizeA(body_size, FLT_MAX, 0.0f, row.right_text.c_str()).x + 18.0f * ui_scale + scroll_reserve;
+                            right_reserve = measure_utf8_text(f_body, body_size, row.right_text.c_str(), 0.0f, fb).x + 18.0f * ui_scale + scroll_reserve;
                         }
                         break;
                     case RowKind::TextInput: {
-                        const char* hint = row.right_text.empty() ? "TYPE..." : row.right_text.c_str();
-                        right_reserve = f_bold->CalcTextSizeA(body_size * 0.86f, FLT_MAX, 0.0f, hint).x + 18.0f * ui_scale + scroll_reserve;
+                        const std::string hint_str_ti = row.right_text.empty()
+                            ? global_menu_i18n().translate("TYPE...")
+                            : row.right_text;
+                        right_reserve = measure_utf8_text(f_bold, body_size * 0.86f, hint_str_ti.c_str(), 0.0f, fb).x + 18.0f * ui_scale + scroll_reserve;
                         break;
                     }
                     case RowKind::SectionHeader:
@@ -2245,7 +2436,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* row_font = is_sel ? f_bold : f_body;
                 std::string label_scratch;
                 const char* row_label_cstr = resolve_display_text(row.label, row_font, label_scratch);
-                const ImVec2 lsz = row_font->CalcTextSizeA(body_size, FLT_MAX, 0.0f, row_label_cstr);
+                const ImVec2 lsz = measure_utf8_text(row_font, body_size, row_label_cstr, 0.0f, fb);
                 float lx = menu_x + pad_x + (is_sel ? 2.0f : 0.0f);
                 if (row.starred) {
                     const float star_r = std::clamp(body_ref * 0.34f, 4.5f, 6.4f) * text_scale;
@@ -2258,7 +2449,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                 const float label_clip_max = std::max(lx + 40.0f, menu_x + menu_w - pad_x - right_reserve);
 
                 dl->PushClipRect(ImVec2(menu_x, ry0), ImVec2(label_clip_max, ry1), true);
-                dl->AddText(row_font, body_size, ImVec2(lx, ly), text_col, row_label_cstr);
+                draw_utf8_text(dl, row_font, body_size, ImVec2(lx, ly), text_col, row_label_cstr, 0.0f, fb);
                 dl->PopClipRect();
 
                 const float right_edge = menu_x + menu_w - pad_x - scroll_reserve;
@@ -2266,12 +2457,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     case RowKind::Submenu: {
                         if (!row.right_text.empty()) {
                             const float rsz_font = body_size * 0.86f;
-                            const ImVec2 rsz = f_body->CalcTextSizeA(rsz_font, FLT_MAX, 0.0f, row.right_text.c_str());
+                            const ImVec2 rsz = measure_utf8_text(f_body, rsz_font, row.right_text.c_str(), 0.0f, fb);
                             const ImU32 rcol = is_sel ? IM_COL32(42, 52, 68, 225) : IM_COL32(158, 174, 198, 215);
-                            dl->AddText(f_body, rsz_font,
-                                        ImVec2(snap_px(right_edge - 16.0f * ui_scale - rsz.x),
-                                               snap_px(rcy - rsz.y * 0.5f)),
-                                        rcol, row.right_text.c_str());
+                            draw_utf8_text(dl, f_body, rsz_font,
+                                           ImVec2(snap_px(right_edge - 16.0f * ui_scale - rsz.x),
+                                                  snap_px(rcy - rsz.y * 0.5f)),
+                                           rcol, row.right_text.c_str(), 0.0f, fb);
                         }
                         const ImU32 chev_col = is_sel ? IM_COL32(11, 14, 20, 235) : IM_COL32(205, 218, 236, 215);
                         draw_double_chevron_right(dl, right_edge, rcy, 10.0f * ui_scale, chev_col);
@@ -2280,38 +2471,40 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     case RowKind::Toggle:
                         if (!row.right_text.empty()) {
                             const float rsz_font = body_size * 0.86f;
-                            const ImVec2 rsz = f_body->CalcTextSizeA(rsz_font, FLT_MAX, 0.0f, row.right_text.c_str());
+                            const ImVec2 rsz = measure_utf8_text(f_body, rsz_font, row.right_text.c_str(), 0.0f, fb);
                             const ImU32 rcol = is_sel ? IM_COL32(42, 52, 68, 225) : IM_COL32(158, 174, 198, 215);
                             const float pill_w_est = std::clamp(body_size * 2.55f, 38.0f * text_scale, 48.0f * text_scale);
-                            dl->AddText(f_body, rsz_font,
-                                        ImVec2(snap_px(right_edge - pill_w_est - 8.0f * ui_scale - rsz.x),
-                                               snap_px(rcy - rsz.y * 0.5f)),
-                                        rcol, row.right_text.c_str());
+                            draw_utf8_text(dl, f_body, rsz_font,
+                                           ImVec2(snap_px(right_edge - pill_w_est - 8.0f * ui_scale - rsz.x),
+                                                  snap_px(rcy - rsz.y * 0.5f)),
+                                           rcol, row.right_text.c_str(), 0.0f, fb);
                         }
-                        draw_toggle_pill(dl, f_bold, body_size, right_edge, rcy, row.bool_val, is_sel, pal, text_scale);
+                        draw_toggle_pill(dl, f_bold, body_size, right_edge, rcy, row.bool_val, is_sel, pal, text_scale, fb);
                         break;
                     case RowKind::IntSlider:
                     case RowKind::FloatSlider:
                     case RowKind::Choice:
-                        draw_slider_value(dl, row_font, body_size, right_edge, rcy, value_str, is_sel, pal);
+                        draw_slider_value(dl, row_font, body_size, right_edge, rcy, value_str, is_sel, pal, fb);
                         break;
                     case RowKind::Action:
                     case RowKind::SearchTrigger:
                         if (!row.right_text.empty()) {
-                            const ImVec2 rsz = f_body->CalcTextSizeA(body_size * 0.90f, FLT_MAX, 0.0f, row.right_text.c_str());
+                            const ImVec2 rsz = measure_utf8_text(f_body, body_size * 0.90f, row.right_text.c_str(), 0.0f, fb);
                             const ImU32 rcol = is_sel ? IM_COL32(36, 44, 58, 235) : IM_COL32(168, 182, 204, 220);
-                            dl->AddText(f_body, body_size * 0.90f,
-                                        ImVec2(snap_px(right_edge - rsz.x), snap_px(rcy - rsz.y * 0.5f)),
-                                        rcol, row.right_text.c_str());
+                            draw_utf8_text(dl, f_body, body_size * 0.90f,
+                                           ImVec2(snap_px(right_edge - rsz.x), snap_px(rcy - rsz.y * 0.5f)),
+                                           rcol, row.right_text.c_str(), 0.0f, fb);
                         }
                         break;
                     case RowKind::TextInput: {
-                        const char* hint = row.right_text.empty() ? "TYPE..." : row.right_text.c_str();
-                        const ImVec2 rsz = f_bold->CalcTextSizeA(body_size * 0.86f, FLT_MAX, 0.0f, hint);
+                        const std::string hint_ti = row.right_text.empty()
+                            ? global_menu_i18n().translate("TYPE...")
+                            : row.right_text;
+                        const ImVec2 rsz = measure_utf8_text(f_bold, body_size * 0.86f, hint_ti.c_str(), 0.0f, fb);
                         const ImU32 rcol = is_sel ? IM_COL32(20, 28, 40, 235) : pal.accent;
-                        dl->AddText(f_bold, body_size * 0.86f,
-                                    ImVec2(snap_px(right_edge - rsz.x), snap_px(rcy - rsz.y * 0.5f)),
-                                    rcol, hint);
+                        draw_utf8_text(dl, f_bold, body_size * 0.86f,
+                                       ImVec2(snap_px(right_edge - rsz.x), snap_px(rcy - rsz.y * 0.5f)),
+                                       rcol, hint_ti.c_str(), 0.0f, fb);
                         break;
                     }
                     case RowKind::SectionHeader:
@@ -2386,11 +2579,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     IM_COL32(198, 210, 226, 215), counter_buf);
 
         if (!nav_stack_.empty()) {
-            const char* back_hint = settings_.gamepad_enabled ? "BACK (B)" : "BACK";
-            const ImVec2 bsz = f_body->CalcTextSizeA(foot_size, FLT_MAX, 0.0f, back_hint);
-            dl->AddText(f_body, foot_size,
-                        ImVec2(menu_x + pad_x, snap_px(footer_y + (footer_h - bsz.y) * 0.5f)),
-                        IM_COL32(150, 166, 188, 185), back_hint);
+            const std::string back_hint_str = global_menu_i18n().translate(
+                settings_.gamepad_enabled ? "BACK (B)" : "BACK");
+            const ImVec2 bsz = measure_utf8_text(f_body, foot_size, back_hint_str.c_str(), 0.0f, fb);
+            draw_utf8_text(dl, f_body, foot_size,
+                           ImVec2(menu_x + pad_x, snap_px(footer_y + (footer_h - bsz.y) * 0.5f)),
+                           IM_COL32(150, 166, 188, 185), back_hint_str.c_str(), 0.0f, fb);
         }
 
         // Crisp 1px outer frame around main menu column
@@ -2412,20 +2606,24 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const bool show_fast_scroll_hint = (selectable_total > kLargePageHintMinRows);
         std::string hint_buf;
         if (text_input_active_) {
-            hint_buf = "Type name or 0xHash | Enter: Confirm | Backspace: Del | Esc: Cancel";
+            hint_buf = global_menu_i18n().translate(
+                "Type name or 0xHash | Enter: Confirm | Backspace: Del | Esc: Cancel");
         } else if (filter_active_) {
-            hint_buf = show_fast_scroll_hint
-                ? "Type to filter | Up/Down | PgUp/PgDn: Fast | Enter: Select | Esc: Clear"
-                : "Type to filter | Up/Down/PgUp/PgDn: Nav | Enter: Select | Esc: Clear";
+            hint_buf = global_menu_i18n().translate(
+                show_fast_scroll_hint
+                    ? "Type to filter | Up/Down | PgUp/PgDn: Fast | Enter: Select | Esc: Clear"
+                    : "Type to filter | Up/Down/PgUp/PgDn: Nav | Enter: Select | Esc: Clear");
         } else if (settings_.gamepad_enabled) {
-            hint_buf = std::string(show_fast_scroll_hint
-                           ? "Arrows/D-Pad: Nav | PgUp/PgDn: Fast | Enter/A | Back/B | F4/"
-                           : "Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") +
+            hint_buf = global_menu_i18n().translate(
+                           show_fast_scroll_hint
+                               ? "Arrows/D-Pad: Nav | PgUp/PgDn: Fast | Enter/A | Back/B | F4/"
+                               : "Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") +
                        gamepad_combo_short_hint(settings_.gamepad_combo);
         } else {
-            hint_buf = show_fast_scroll_hint
-                ? "Arrows: Nav | PgUp/PgDn: Fast | Enter: Select | Back | F4: Hide"
-                : "Arrows/PgUp/PgDn: Nav | Enter: Select | Backspace: Back | F4: Hide";
+            hint_buf = global_menu_i18n().translate(
+                show_fast_scroll_hint
+                    ? "Arrows: Nav | PgUp/PgDn: Fast | Enter: Select | Back | F4: Hide"
+                    : "Arrows/PgUp/PgDn: Nav | Enter: Select | Backspace: Back | F4: Hide");
         }
         const char* hint_str = hint_buf.c_str();
 
@@ -2436,8 +2634,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         const ImVec2 desc_sz = desc_text.empty()
             ? ImVec2(0.0f, 0.0f)
-            : f_body->CalcTextSizeA(desc_font_size, FLT_MAX, wrap_w, desc_cstr);
-        const ImVec2 hint_sz = f_body->CalcTextSizeA(hint_font_size, FLT_MAX, wrap_w, hint_str);
+            : measure_utf8_text(f_body, desc_font_size, desc_cstr, wrap_w, fb);
+        const ImVec2 hint_sz = measure_utf8_text(f_body, hint_font_size, hint_str, wrap_w, fb);
 
         const float top_pad = snap_px(9.0f * ui_scale);
         const float bot_pad = snap_px(7.0f * ui_scale);
@@ -2462,8 +2660,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         float cur_y = desc_y + top_pad;
         if (!desc_text.empty()) {
-            dl->AddText(f_body, desc_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
-                        IM_COL32(226, 233, 244, 242), desc_cstr, nullptr, wrap_w);
+            draw_utf8_text(dl, f_body, desc_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
+                           IM_COL32(226, 233, 244, 242), desc_cstr, wrap_w, fb);
             cur_y += desc_sz.y + mid_gap;
             dl->AddLine(
                 ImVec2(menu_x + pad_x, snap_px(cur_y)),
@@ -2472,8 +2670,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             cur_y += snap_px(6.0f * ui_scale);
         }
 
-        dl->AddText(f_body, hint_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
-                    IM_COL32(148, 163, 184, 215), hint_str, nullptr, wrap_w);
+        draw_utf8_text(dl, f_body, hint_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
+                       IM_COL32(148, 163, 184, 215), hint_str, wrap_w, fb);
 
         const float exact_h = std::clamp((desc_y + desc_h) - menu_y, 16.0f, std::max(16.0f, screen_h - menu_y));
         const float exact_w = std::clamp(menu_w, 16.0f, std::max(16.0f, screen_w - menu_x));
@@ -2487,7 +2685,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
     }
 
     // Live toast notification pill (bottom-center, smooth fade-out).
-    draw_toast(dl, screen_w, screen_h, f_body, toast_copy, toast_rem, pal, hud_scale);
+    draw_toast(dl, screen_w, screen_h, f_body, toast_copy, toast_rem, pal, hud_scale, fb);
 }
 
 } // namespace vise_menu
