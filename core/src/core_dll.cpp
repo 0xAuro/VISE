@@ -14,6 +14,8 @@
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/native_tracer.hpp>
+#include "hook_memory.hpp"
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/gps_route.hpp>
@@ -59,6 +61,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -96,6 +99,19 @@ struct Gta6NativeCallCtx {
 };
 
 using Gta6NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
+
+vise::core::NativeTracer g_tracer;
+using HandlerHashes = std::unordered_map<void*, uint64_t>;
+std::atomic<std::shared_ptr<const HandlerHashes>> g_handler_hashes;
+
+uint64_t traced_hash(void* handler) noexcept
+{
+    const auto hashes = g_handler_hashes.load(std::memory_order_acquire);
+    if (!hashes)
+        return 0;
+    const auto it = hashes->find(handler);
+    return it == hashes->end() ? 0 : it->second;
+}
 using Gta6ScriptInterpFn = void (*)(void*);
 
 std::mutex g_core_dispatch_mutex{};
@@ -1688,6 +1704,16 @@ vise_status_t live_gta6_native_trampoline(void* user,
     ctx.return_count = static_cast<uint32_t>(vise::core::NativeCallContext::max_native_returns);
     for (uint32_t i = 0u; i < ctx.return_count; ++i)
         ctx.returns[i] = res_buf[i];
+    if (g_tracer.is_enabled()) {
+        vise_native_trace_event_v1 event{};
+        event.hash = traced_hash(user);
+        event.source = VISE_NATIVE_TRACE_VISE_MOD;
+        event.arg_count = count;
+        std::copy_n(ctx.args.begin(), 4, event.args);
+        event.result = res_buf[0];
+        if (event.hash)
+            g_tracer.record_event(event);
+    }
     return VISE_OK;
 }
 
@@ -2449,6 +2475,100 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
     return vise::core::invoke_guarded(guarded_copy_thunk, &copy).faulted ? 0u : want;
 }
 
+#if VISE_NEAR_HOOK_WIN64
+// The interpreter has already prepared RCX and the Win64 shadow space.
+// Only tracer reads are guarded. The original handler retains its normal fault semantics.
+void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
+{
+    if (!g_tracer.is_enabled())
+        return handler(ctx);
+    vise_native_trace_event_v1 event{};
+    event.hash = traced_hash(reinterpret_cast<void*>(handler));
+    Gta6NativeCallCtx frame{};
+    if (!event.hash ||
+        watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
+        frame.arg_count < 0)
+        return handler(ctx);
+
+    event.source = VISE_NATIVE_TRACE_GAME_SCRIPT;
+    event.arg_count = static_cast<uint32_t>(frame.arg_count);
+    const auto bytes = std::min(event.arg_count, 4u) * sizeof(uint64_t);
+    if (bytes && watch_read(reinterpret_cast<uintptr_t>(frame.args), event.args, bytes) != bytes)
+        return handler(ctx);
+    handler(ctx);
+    if (frame.result)
+        (void)watch_read(reinterpret_cast<uintptr_t>(frame.result), &event.result, sizeof(event.result));
+    g_tracer.record_event(event);
+}
+
+// Reuse NearHook's suspended, atomic patch primitive. The jump covers five
+// bytes of a six-byte pair. Execution resumes after both instructions.
+struct ScriptTraceHook {
+    static constexpr uintptr_t site_rva = 0x03DE7503;
+    static constexpr std::array<uint8_t, 14> expected{
+        0x48, 0x8d, 0x8c, 0x24, 0xa8, 0, 0, 0, // lea rcx,[rsp+a8h]
+        0xc5, 0xf8, 0x77, 0x41, 0xff, 0xd7      // vzeroupper / call r15
+    };
+    static constexpr size_t offset = 8;
+    uint8_t* site = nullptr;
+    std::array<uint8_t, 14> patched = expected;
+    bool installed = false;
+    bool ready = false;
+
+    bool prepare() noexcept
+    {
+        namespace mem = vise::core::hook_memory;
+        const auto address = reinterpret_cast<uintptr_t>(site);
+        if ((address & 7u) > 3u)
+            return false;
+        mem::ExecutableBlock block(address);
+        auto* stub = block.data();
+        int32_t displacement{};
+        if (!stub || !mem::rel32(address + offset + 5, reinterpret_cast<uintptr_t>(stub),
+                                 displacement))
+            return false;
+        // Keep the original stack alignment and use a real call/return pair.
+        const uint8_t prefix[]{
+            0xc5, 0xf8, 0x77, // vzeroupper
+            0x4c, 0x89, 0xfa, // mov rdx,r15
+            0x48, 0xb8        // mov rax,imm64
+        };
+        const auto detour = reinterpret_cast<uintptr_t>(&trace_script_call);
+        std::memcpy(stub, prefix, sizeof(prefix));
+        std::memcpy(stub + sizeof(prefix), &detour, sizeof(detour));
+        stub[16] = 0xff;
+        stub[17] = 0xd0; // call rax
+        mem::write_abs_jmp64(stub + 18, address + expected.size());
+        if (!block.make_executable())
+            return false;
+        patched[offset] = 0xe9;
+        std::memcpy(patched.data() + offset + 1, &displacement, sizeof(displacement));
+        block.retain(); // pinned like the DLL, including calls returning after detach
+        ready = true;
+        return true;
+    }
+
+    bool toggle(bool on) noexcept
+    {
+        if (installed == on || !site)
+            return installed;
+        const auto& before = on ? expected : patched;
+        const auto& after = on ? patched : expected;
+        GuardedCompare cmp{site, before.data(), before.size(), false};
+        if (vise::core::invoke_guarded(guarded_compare_thunk, &cmp).faulted || !cmp.equal ||
+            (!ready && !prepare()))
+            return installed;
+        const auto result = vise::core::hook_memory::patch_code(
+            site, before, offset, std::span(after).subspan(offset, 5));
+        if (result.committed)
+            installed = on;
+        return installed;
+    }
+};
+
+ScriptTraceHook g_script_trace;
+#endif
+
 std::string format_hex_compact(uint64_t value)
 {
     static constexpr char digits[] = "0123456789ABCDEF";
@@ -3012,6 +3132,84 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
     return std::nullopt;
 }
 
+struct TraceConfig {
+    bool enabled = false;
+    bool unnamed_only = false;
+    bool dump = false;
+    std::string file = "vise_native_trace.log";
+};
+
+// The shared parser accepts only [vise] and [luau]. Blank the private
+// section in place to preserve line numbers for its diagnostics.
+vise::core::CoreConfigResult load_runtime_config(const std::filesystem::path& path,
+                                                 TraceConfig& trace)
+{
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 256u * 1024u)
+        return vise::core::load_core_config_file(path);
+    std::ifstream in(path, std::ios::binary);
+    std::string text(static_cast<size_t>(size), '\0');
+    if (!in.read(text.data(), static_cast<std::streamsize>(size)) ||
+        text.find('\0') != std::string::npos)
+        return vise::core::load_core_config_file(path);
+
+    const auto trim = [](std::string_view s) {
+        const auto first = s.find_first_not_of(" \t\r");
+        return first == s.npos ? std::string_view{} :
+            s.substr(first, s.find_last_not_of(" \t\r") - first + 1);
+    };
+    bool section = false;
+    for (size_t pos = text.starts_with("\xef\xbb\xbf") ? 3u : 0u; pos < text.size();) {
+        const auto end = std::min(text.find('\n', pos), text.size());
+        std::string_view line(text.data() + pos, end - pos);
+        line = trim(line.substr(0, line.find_first_of("#;")));
+        if (line.starts_with('['))
+            section = line == "[tracer]";
+        if (section) {
+            const auto eq = line.find('=');
+            if (eq != line.npos) {
+                const auto key = trim(line.substr(0, eq));
+                auto value = trim(line.substr(eq + 1));
+                if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                    value = value.substr(1, value.size() - 2);
+                const bool on = value == "true" || value == "1";
+                if (key == "enabled")
+                    trace.enabled = on;
+                else if (key == "unnamed_only")
+                    trace.unnamed_only = on;
+                else if (key == "dump_on_shutdown")
+                    trace.dump = on;
+                else if (key == "log_file" && !value.empty())
+                    trace.file = value;
+            }
+            std::fill_n(text.data() + pos, end - pos, ' ');
+        }
+        pos = end + 1;
+    }
+    auto result = vise::core::parse_core_config(text);
+    result.file_found = true;
+    return result;
+}
+
+struct TraceSession {
+    const TraceConfig& config;
+    ~TraceSession()
+    {
+        g_tracer.set_enabled(false);
+        g_handler_hashes.store(nullptr, std::memory_order_release);
+        if (config.dump) {
+            const auto format = config.file.ends_with(".jsonl")
+                ? VISE_NATIVE_TRACE_JSONL : VISE_NATIVE_TRACE_LOG;
+            if (g_tracer.dump_to_file(nullptr, format) != VISE_OK)
+                log_runtime_message(VISE_LOG_WARN, "native tracer: shutdown dump failed");
+        }
+        g_tracer.configure({}, {}, nullptr);
+        if (g_tracer.stats().game_hook_active)
+            log_runtime_message(VISE_LOG_WARN, "native tracer: dispatch hook could not be removed");
+    }
+};
+
 class CoreRuntime {
 public:
     CoreRuntime() = default;
@@ -3065,7 +3263,8 @@ public:
 
         log(VISE_LOG_INFO, "vise_core bootstrap started; root=" + path_to_utf8(root_path));
 
-        const auto config_result = vise::core::load_core_config_file(root_path / L"vise.ini");
+        TraceConfig trace_config;
+        const auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
         vise::core::CoreConfig config{};
         if (config_result.ok) {
             config = config_result.config;
@@ -3106,6 +3305,7 @@ public:
                                   this,
                                   root_path,
                                   config,
+                                  trace_config,
                                   std::move(loaded.profiles),
                                   std::move(loaded.native_maps));
         } catch (...) {
@@ -3343,6 +3543,7 @@ private:
 
     void worker_main(std::filesystem::path root_path,
                      vise::core::CoreConfig config,
+                     TraceConfig trace_config,
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
@@ -3478,7 +3679,8 @@ private:
             vise::core::CashNative cash_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
-            std::unordered_map<uint64_t, std::string_view> known_native_names;
+            vise::core::NativeTracer::Names known_native_names;
+            auto hashes = std::make_shared<HandlerHashes>();
             std::size_t named_natives = 0u;
             std::size_t unverified_natives = 0u;
             std::vector<std::string> skipped_samples;
@@ -3502,7 +3704,7 @@ private:
                     if (entry.hash == 0u)
                         continue;
                     if (!entry.name.empty())
-                        known_native_names.emplace(entry.hash, std::string_view(entry.name));
+                        known_native_names.emplace(entry.hash, entry.name);
                     if (!entry.rva.has_value())
                         continue;
                     if (*entry.rva >= match->identity.image_size) {
@@ -3518,6 +3720,7 @@ private:
                         note_skipped_native(entry, "stub hash mismatch");
                         continue;
                     }
+                    hashes->emplace(handler_addr, entry.hash);
                     if (native_registry.register_native(
                             entry.hash, &live_gta6_native_trampoline, handler_addr, entry.name) ==
                         VISE_OK) {
@@ -3550,6 +3753,7 @@ private:
             const auto pdata_discovered =
                 discover_pdata_native_handlers(matched_base, match->identity.image_size);
             for (const auto& item : pdata_discovered) {
+                hashes->emplace(item.handler_addr, item.hash);
                 if (native_registry.contains(item.hash))
                     continue;
                 std::string_view canonical_name{};
@@ -3564,6 +3768,31 @@ private:
                         ++named_natives;
                 }
             }
+
+            TraceSession trace_session{trace_config};
+            g_tracer.set_enabled(false);
+            g_tracer.clear_records();
+            g_tracer.clear_filters();
+            g_tracer.set_flags(trace_config.unnamed_only, true, true, 0);
+            vise::core::NativeTracer::HookControl control = nullptr;
+#if VISE_NEAR_HOOK_WIN64
+            if (matched_profile->build == "1.0.2.1" && !hashes->empty() &&
+                match->identity.image_size >= ScriptTraceHook::site_rva + ScriptTraceHook::expected.size()) {
+                auto* site = reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva);
+                if (!g_script_trace.installed && g_script_trace.site != site) {
+                    g_script_trace.site = site;
+                    g_script_trace.ready = false;
+                }
+                if (g_script_trace.site == site)
+                    control = [](bool on) noexcept { return g_script_trace.toggle(on); };
+            }
+#endif
+            g_handler_hashes.store(std::move(hashes), std::memory_order_release);
+            g_tracer.configure(std::move(known_native_names),
+                               root_path / utf8_to_path(trace_config.file), control);
+            g_tracer.set_enabled(trace_config.enabled);
+            if (trace_config.enabled && !g_tracer.stats().game_hook_active)
+                log(VISE_LOG_WARN, "native tracer: game dispatch hook unavailable");
 
             // Profile entries given as code patterns (`locate`, see
             // vise/code_locator.hpp) are found here, before any hook changes the
@@ -5349,6 +5578,15 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
 {
     return g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE
         ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32_t size)
+{
+    if (!out || size < sizeof(vise_native_tracer_api_v1))
+        return 0;
+    const auto api = g_tracer.bridge();
+    std::memcpy(out, &api, sizeof(api));
+    return 1;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size)
