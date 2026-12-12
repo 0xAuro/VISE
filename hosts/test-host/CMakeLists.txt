@@ -171,6 +171,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.vehicle_create COMMAND vise_vehicle_create_tests)
     set_tests_properties(vise.offline.core.vehicle_create PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_spawn_intercept_tests spawn_intercept_tests.cpp)
+    target_link_libraries(vise_spawn_intercept_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_spawn_intercept_tests)
+    add_test(NAME vise.offline.core.spawn_intercept COMMAND vise_spawn_intercept_tests)
+    set_tests_properties(vise.offline.core.spawn_intercept PROPERTIES TIMEOUT 15)
+
     add_executable(vise_objective_text_tests objective_text_tests.cpp)
     target_link_libraries(vise_objective_text_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_objective_text_tests)

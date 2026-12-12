@@ -147,7 +147,7 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     if (ctx.arg_count < ped_spawn_native_args)
         return VISE_ERR_INVALID_ARG;
 
-    const uint64_t model = ctx.arg_u64(0);
+    uint64_t model = ctx.arg_u64(0);
     const uint64_t pos_lo = ctx.arg_u64(1);
     const uint64_t pos_hi = ctx.arg_u64(2);
     const float heading = ctx.arg_f32(3);
@@ -163,6 +163,25 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     if (std::fabs(x) >= kSpawnCoordLimit || std::fabs(y) >= kSpawnCoordLimit) {
         ctx.set_return_i32(0);
         return VISE_OK;
+    }
+
+    if (native.interceptor) {
+        SpawnRequest req{};
+        req.kind = SpawnKind::ped;
+        req.source = SpawnSource::vise_native;
+        req.model_hash = model;
+        req.x = x;
+        req.y = y;
+        req.z = z;
+        req.heading = heading;
+        const SpawnDecision decision = native.interceptor->evaluate(req);
+        if (decision.action == SpawnAction::block) {
+            ctx.set_return_i32(0);
+            return VISE_OK;
+        }
+        if (decision.action == SpawnAction::replace && decision.model_hash != 0u) {
+            model = decision.model_hash;
+        }
     }
 
     collect_ped_tasks(native);
@@ -194,6 +213,9 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
         ctx.set_return_i32(0);
         return VISE_OK;
     }
+
+    // Suppress nested game-hook evaluation while submitting the already-evaluated spawn.
+    SpawnInterceptor::ScopedBypass game_hook_bypass;
 
     // Ask streaming to bring the model in. A model that is not ready yet can
     // still be spawned; the game finishes the request on its own.

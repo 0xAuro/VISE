@@ -251,6 +251,21 @@ private:
 #endif
 };
 
+std::uint64_t current_thread_token() noexcept
+{
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(::GetCurrentThreadId());
+#else
+    const pthread_t self = ::pthread_self();
+    std::uint64_t tid = 0u;
+    constexpr std::size_t n = sizeof(self) < sizeof(tid) ? sizeof(self) : sizeof(tid);
+    std::memcpy(&tid, &self, n);
+    return tid;
+#endif
+}
+
+std::atomic<std::uint64_t> g_next_spawn_owner_id{1u};
+
 class ScopedLock {
 public:
     explicit ScopedLock(LightweightMutex& mutex) noexcept : mutex_(mutex) { mutex_.lock(); }
@@ -1028,6 +1043,7 @@ public:
         menu_handlers_.fill(LUA_NOREF);
         hud_handlers_.fill(LUA_NOREF);
         unload_handlers_.fill(LUA_NOREF);
+        spawn_owner_id_ = g_next_spawn_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
         } else if (owned_storage_path) {
@@ -1044,6 +1060,7 @@ public:
         // Failed initializers never enter unload().
         release_texture_sets();
         release_gameui_entries();
+        release_spawn_entries();
         release_owned_canvases();
         if (event_bus_)
             event_bus_->unsubscribe_owner(this);
@@ -1062,6 +1079,8 @@ public:
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
+    void release_spawn_entries() noexcept;
+    void detach_spawn() noexcept { release_spawn_entries(); }
     vise_status_t release_radio_station(uint32_t id, bool discard) noexcept;
     void release_texture_sets() noexcept;
     void detach_gameui() noexcept
@@ -1297,6 +1316,23 @@ private:
     static int gameui_texture_set_release(lua_State*);
     static int gameui_text_key(lua_State*);
     static int gameui_text_key_release(lua_State*);
+    static int spawn_available(lua_State*);
+    static int spawn_is_enabled(lua_State*);
+    static int spawn_set_enabled(lua_State*);
+    static int spawn_stats(lua_State*);
+    static int spawn_add_rule(lua_State*);
+    static int spawn_on_ped(lua_State*);
+    static int spawn_on_vehicle(lua_State*);
+    static int spawn_on_spawn(lua_State*);
+    static int spawn_remove(lua_State*);
+    static int spawn_clear(lua_State*);
+    static int spawn_register_callback_impl(lua_State* vm, uint32_t kind_mask, int fn_idx,
+                                            int prio_idx);
+    static int32_t VISE_CALL spawn_filter_trampoline(void* user,
+                                                     vise_spawn_request_v1* request) noexcept;
+    static int call_spawn_filter_trampoline(lua_State*);
+    int32_t invoke_spawn_filter(int fn_ref, vise_spawn_request_v1& request) noexcept;
+    static const vise_spawn_intercept_api_v1* spawn_bridge(lua_State* vm);
     static int audio_play(lua_State*);
     static int prepare_thread(lua_State*);
     static int call_event_trampoline(lua_State*);
@@ -1392,6 +1428,17 @@ private:
     double perf_last_ms_ = 0.0;
     double perf_max_ms_ = 0.0;
     double perf_total_ms_ = 0.0;
+    struct SpawnFilterEntry {
+        uint64_t token = 0u;
+        vise_handle_t handle{};
+        int fn_ref = LUA_NOREF;
+        bool is_rule = false;
+        Script* owner = nullptr;
+    };
+    uint64_t spawn_owner_id_ = 0u;
+    uint64_t next_spawn_token_ = 1u;
+    bool in_spawn_filter_ = false;
+    std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
     std::map<std::string, int> module_cache_;
     std::vector<std::string> module_loading_stack_;
 };
@@ -1914,6 +1961,30 @@ int Script::install_api(lua_State* vm)
 
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "gameui");
+
+    lua_createtable(vm, 0, 10);
+    lua_pushcfunction(vm, spawn_available, "vise.spawn.available");
+    lua_setfield(vm, -2, "available");
+    lua_pushcfunction(vm, spawn_is_enabled, "vise.spawn.is_enabled");
+    lua_setfield(vm, -2, "is_enabled");
+    lua_pushcfunction(vm, spawn_set_enabled, "vise.spawn.set_enabled");
+    lua_setfield(vm, -2, "set_enabled");
+    lua_pushcfunction(vm, spawn_stats, "vise.spawn.stats");
+    lua_setfield(vm, -2, "stats");
+    lua_pushcfunction(vm, spawn_add_rule, "vise.spawn.add_rule");
+    lua_setfield(vm, -2, "add_rule");
+    lua_pushcfunction(vm, spawn_on_ped, "vise.spawn.on_ped");
+    lua_setfield(vm, -2, "on_ped");
+    lua_pushcfunction(vm, spawn_on_vehicle, "vise.spawn.on_vehicle");
+    lua_setfield(vm, -2, "on_vehicle");
+    lua_pushcfunction(vm, spawn_on_spawn, "vise.spawn.on_spawn");
+    lua_setfield(vm, -2, "on_spawn");
+    lua_pushcfunction(vm, spawn_remove, "vise.spawn.remove");
+    lua_setfield(vm, -2, "remove");
+    lua_pushcfunction(vm, spawn_clear, "vise.spawn.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "spawn");
 
     lua_setreadonly(vm, -1, true);
     lua_setglobal(vm, "vise");
@@ -3588,6 +3659,7 @@ void Script::unload(UnloadReason reason)
     unload_handler_count_ = 0;
     release_gameui_entries();
     release_texture_sets();
+    release_spawn_entries();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
     // unloaded. Stop listening now, so an event a later script emits from its own handler
@@ -4152,6 +4224,16 @@ struct Runtime {
         }
     }
 
+    void release_spawn_resources() noexcept
+    {
+        if (active)
+            active->detach_spawn();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->detach_spawn();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -4185,6 +4267,8 @@ struct Runtime {
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
+    std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
+    std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
     mutable std::mutex texture_set_users_mutex;
@@ -6430,11 +6514,545 @@ int Script::gameui_text_key_release(lua_State* vm)
 LightweightMutex runtime_mutex;
 std::unique_ptr<Runtime> runtime;
 
+namespace {
+
+bool read_spawn_model_hash(lua_State* vm, int idx, uint64_t& out) noexcept
+{
+    const int abs_idx = lua_absindex(vm, idx);
+    const int type = lua_type(vm, abs_idx);
+    if (type == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, abs_idx, &len);
+        if (!text || len == 0u)
+            return false;
+        uint64_t val = 0u;
+        if (!parse_u64_string(std::string_view(text, len), val) || val == 0u)
+            return false;
+        out = val;
+        return true;
+    }
+    if (type == LUA_TNUMBER) {
+        const double num = lua_tonumber(vm, abs_idx);
+        if (!std::isfinite(num) || num < 1.0 || num > 9007199254740992.0)
+            return false;
+        const auto whole = static_cast<uint64_t>(num);
+        if (static_cast<double>(whole) != num || whole == 0u)
+            return false;
+        out = whole;
+        return true;
+    }
+    return false;
+}
+
+bool read_spawn_model_list(lua_State* vm, int idx, std::vector<uint64_t>& out)
+{
+    const int abs_idx = lua_absindex(vm, idx);
+    if (lua_isnoneornil(vm, abs_idx))
+        return true;
+    if (lua_istable(vm, abs_idx)) {
+        const int len = lua_objlen(vm, abs_idx);
+        if (len < 0 || static_cast<std::size_t>(len) > vise::core::SpawnInterceptor::max_rule_models)
+            return false;
+        out.reserve(static_cast<std::size_t>(len));
+        for (int i = 1; i <= len; ++i) {
+            lua_rawgeti(vm, abs_idx, i);
+            uint64_t h = 0u;
+            const bool ok = read_spawn_model_hash(vm, -1, h);
+            lua_pop(vm, 1);
+            if (!ok)
+                return false;
+            out.push_back(h);
+        }
+        return true;
+    }
+    uint64_t single = 0u;
+    if (!read_spawn_model_hash(vm, abs_idx, single))
+        return false;
+    out.push_back(single);
+    return true;
+}
+
+bool parse_spawn_kind_mask(const char* text, uint32_t& out_mask) noexcept
+{
+    if (!text)
+        return false;
+    const std::string_view sv(text);
+    if (sv == "ped") {
+        out_mask = VISE_SPAWN_KIND_PED;
+        return true;
+    }
+    if (sv == "vehicle") {
+        out_mask = VISE_SPAWN_KIND_VEHICLE;
+        return true;
+    }
+    if (sv == "any" || sv == "all") {
+        out_mask = VISE_SPAWN_KIND_ANY;
+        return true;
+    }
+    return false;
+}
+
+int push_spawn_unavailable(lua_State* vm)
+{
+    lua_pushboolean(vm, 0);
+    lua_pushliteral(vm, "spawn interception bridge unavailable");
+    return 2;
+}
+
+struct SpawnFilterCallCtx {
+    int fn_ref = LUA_NOREF;
+    vise_spawn_request_v1* request = nullptr;
+    int32_t action = VISE_SPAWN_ACTION_ALLOW;
+};
+
+} // namespace
+
+const vise_spawn_intercept_api_v1* Script::spawn_bridge(lua_State* vm)
+{
+    const auto& self = script(vm);
+    const auto* rt = self.owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* bridge = rt->spawn_bridge.load(std::memory_order_acquire);
+    if (!bridge || bridge->size < sizeof(vise_spawn_intercept_api_v1) ||
+        bridge->version != VISE_SPAWN_INTERCEPT_API_VERSION || !bridge->ctx) {
+        return nullptr;
+    }
+    return bridge;
+}
+
+void Script::release_spawn_entries() noexcept
+{
+    const auto* bridge = runtime_ ? runtime_->spawn_bridge.load(std::memory_order_acquire) : nullptr;
+    if (bridge && bridge->ctx && bridge->clear_owner && spawn_owner_id_ != 0u) {
+        (void)bridge->clear_owner(bridge->ctx, spawn_owner_id_);
+    }
+    auto* vm = vm_.get();
+    for (auto& entry : spawn_filters_) {
+        if (vm && entry && entry->fn_ref != LUA_NOREF)
+            lua_unref(vm, entry->fn_ref);
+    }
+    spawn_filters_.clear();
+}
+
+int Script::call_spawn_filter_trampoline(lua_State* vm)
+{
+    auto* ctx = static_cast<SpawnFilterCallCtx*>(lua_touserdata(vm, 1));
+    if (!ctx || !ctx->request || ctx->fn_ref == LUA_NOREF)
+        return 0;
+    const auto& req = *ctx->request;
+    lua_getref(vm, ctx->fn_ref);
+    lua_createtable(vm, 0, 8);
+    lua_pushstring(vm, req.kind == VISE_SPAWN_KIND_PED
+                           ? "ped"
+                           : (req.kind == VISE_SPAWN_KIND_VEHICLE ? "vehicle" : "unknown"));
+    lua_setfield(vm, -2, "kind");
+    lua_pushstring(vm, req.source == VISE_SPAWN_SOURCE_VISE_NATIVE
+                           ? "vise_native"
+                           : (req.source == VISE_SPAWN_SOURCE_GAME_HOOK ? "game_hook" : "unknown"));
+    lua_setfield(vm, -2, "source");
+    std::array<char, 18> model_hex{};
+    format_hex_u64(req.model_hash, model_hex);
+    lua_pushlstring(vm, model_hex.data(), model_hex.size());
+    lua_setfield(vm, -2, "model");
+    std::array<char, 18> orig_hex{};
+    format_hex_u64(req.original_model_hash, orig_hex);
+    lua_pushlstring(vm, orig_hex.data(), orig_hex.size());
+    lua_setfield(vm, -2, "original_model");
+    lua_pushnumber(vm, static_cast<double>(req.x));
+    lua_setfield(vm, -2, "x");
+    lua_pushnumber(vm, static_cast<double>(req.y));
+    lua_setfield(vm, -2, "y");
+    lua_pushnumber(vm, static_cast<double>(req.z));
+    lua_setfield(vm, -2, "z");
+    lua_pushnumber(vm, static_cast<double>(req.heading));
+    lua_setfield(vm, -2, "heading");
+
+    lua_call(vm, 1, 1);
+
+    const int ret_type = lua_type(vm, -1);
+    if (ret_type == LUA_TNIL || ret_type == LUA_TBOOLEAN) {
+        ctx->action = VISE_SPAWN_ACTION_ALLOW;
+    } else if (ret_type == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* s = lua_tolstring(vm, -1, &len);
+        const std::string_view sv(s ? s : "", len);
+        if (sv == "block") {
+            ctx->action = VISE_SPAWN_ACTION_BLOCK;
+        } else if (sv == "allow" || sv.empty()) {
+            ctx->action = VISE_SPAWN_ACTION_ALLOW;
+        } else {
+            uint64_t replacement = 0u;
+            if (parse_u64_string(sv, replacement) && replacement != 0u) {
+                ctx->request->model_hash = replacement;
+                ctx->action = VISE_SPAWN_ACTION_REPLACE;
+            }
+        }
+    } else if (ret_type == LUA_TNUMBER) {
+        uint64_t replacement = 0u;
+        if (read_spawn_model_hash(vm, -1, replacement)) {
+            ctx->request->model_hash = replacement;
+            ctx->action = VISE_SPAWN_ACTION_REPLACE;
+        }
+    } else if (ret_type == LUA_TTABLE) {
+        lua_getfield(vm, -1, "action");
+        const char* act = lua_isstring(vm, -1) ? lua_tostring(vm, -1) : nullptr;
+        const std::string_view act_sv(act ? act : "");
+        lua_pop(vm, 1);
+        if (act_sv == "block") {
+            ctx->action = VISE_SPAWN_ACTION_BLOCK;
+        } else if (act_sv == "replace" || act_sv.empty()) {
+            lua_getfield(vm, -1, "model");
+            uint64_t replacement = 0u;
+            const bool has_model = read_spawn_model_hash(vm, -1, replacement);
+            lua_pop(vm, 1);
+            if (has_model) {
+                ctx->request->model_hash = replacement;
+                ctx->action = VISE_SPAWN_ACTION_REPLACE;
+            }
+        }
+    }
+    lua_pop(vm, 1);
+    return 0;
+}
+
+int32_t Script::invoke_spawn_filter(int fn_ref, vise_spawn_request_v1& request) noexcept
+{
+    if (!vm_ || fn_ref == LUA_NOREF || in_spawn_filter_)
+        return VISE_SPAWN_ACTION_ALLOW;
+    auto* vm = vm_.get();
+    const int saved_top = lua_gettop(vm);
+    const bool prev_in_tick_event = in_tick_event_;
+    const unsigned prev_interrupts = interrupts_;
+    const bool prev_alloc_denied = allocation_denied_;
+
+    in_spawn_filter_ = true;
+    in_tick_event_ = false;
+    reset_execution();
+
+    SpawnFilterCallCtx ctx{fn_ref, &request, VISE_SPAWN_ACTION_ALLOW};
+    const int status = lua_cpcall(vm, call_spawn_filter_trampoline, &ctx);
+
+    in_spawn_filter_ = false;
+    in_tick_event_ = prev_in_tick_event;
+    if (status != LUA_OK) {
+        report(vm, "Luau spawn filter failed");
+        ctx.action = VISE_SPAWN_ACTION_ALLOW;
+    }
+    lua_settop(vm, saved_top);
+    interrupts_ = prev_interrupts;
+    allocation_denied_ = prev_alloc_denied;
+    return ctx.action;
+}
+
+int32_t VISE_CALL Script::spawn_filter_trampoline(void* user,
+                                                  vise_spawn_request_v1* request) noexcept
+{
+    auto* entry = static_cast<SpawnFilterEntry*>(user);
+    if (!entry || !entry->owner || !request)
+        return VISE_SPAWN_ACTION_ALLOW;
+    if (!runtime || runtime->shutting_down)
+        return VISE_SPAWN_ACTION_ALLOW;
+    const uint64_t script_tid = runtime->script_thread_token.load(std::memory_order_acquire);
+    if (script_tid != 0u && current_thread_token() != script_tid)
+        return VISE_SPAWN_ACTION_ALLOW;
+    ReentrantScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_SPAWN_ACTION_ALLOW;
+    return entry->owner->invoke_spawn_filter(entry->fn_ref, *request);
+}
+
+int Script::spawn_available(lua_State* vm)
+{
+    const auto* bridge = spawn_bridge(vm);
+    lua_pushboolean(vm, bridge && bridge->available != 0u ? 1 : 0);
+    return 1;
+}
+
+int Script::spawn_is_enabled(lua_State* vm)
+{
+    const auto* bridge = spawn_bridge(vm);
+    const bool en = bridge && bridge->is_enabled && bridge->is_enabled(bridge->ctx) != 0;
+    lua_pushboolean(vm, en ? 1 : 0);
+    return 1;
+}
+
+int Script::spawn_set_enabled(lua_State* vm)
+{
+    const auto* bridge = spawn_bridge(vm);
+    if (!bridge || !bridge->set_enabled)
+        return push_spawn_unavailable(vm);
+    const bool enabled = lua_toboolean(vm, 1) != 0;
+    const vise_status_t st = bridge->set_enabled(bridge->ctx, enabled ? 1 : 0);
+    lua_pushboolean(vm, st == VISE_OK ? 1 : 0);
+    return 1;
+}
+
+int Script::spawn_stats(lua_State* vm)
+{
+    const auto* bridge = spawn_bridge(vm);
+    if (!bridge || !bridge->get_stats) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    vise_spawn_intercept_stats_v1 st{};
+    st.size = static_cast<uint32_t>(sizeof(st));
+    if (bridge->get_stats(bridge->ctx, &st) != VISE_OK) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_createtable(vm, 0, 14);
+    lua_pushnumber(vm, static_cast<double>(st.active_filters));
+    lua_setfield(vm, -2, "active_filters");
+    lua_pushnumber(vm, static_cast<double>(st.quarantined_filters));
+    lua_setfield(vm, -2, "quarantined_filters");
+    lua_pushboolean(vm, st.enabled != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "enabled");
+    lua_pushboolean(vm, st.game_ped_hook_active != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "game_ped_hook_active");
+    lua_pushboolean(vm, st.game_vehicle_hook_active != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "game_vehicle_hook_active");
+    lua_pushnumber(vm, static_cast<double>(st.ped_seen));
+    lua_setfield(vm, -2, "ped_seen");
+    lua_pushnumber(vm, static_cast<double>(st.ped_blocked));
+    lua_setfield(vm, -2, "ped_blocked");
+    lua_pushnumber(vm, static_cast<double>(st.ped_replaced));
+    lua_setfield(vm, -2, "ped_replaced");
+    lua_pushnumber(vm, static_cast<double>(st.vehicle_seen));
+    lua_setfield(vm, -2, "vehicle_seen");
+    lua_pushnumber(vm, static_cast<double>(st.vehicle_blocked));
+    lua_setfield(vm, -2, "vehicle_blocked");
+    lua_pushnumber(vm, static_cast<double>(st.vehicle_replaced));
+    lua_setfield(vm, -2, "vehicle_replaced");
+    lua_pushnumber(vm, static_cast<double>(st.filter_faults));
+    lua_setfield(vm, -2, "filter_faults");
+    lua_pushnumber(vm, static_cast<double>(st.filter_timeouts));
+    lua_setfield(vm, -2, "filter_timeouts");
+    lua_pushnumber(vm, static_cast<double>(st.recursion_skips));
+    lua_setfield(vm, -2, "recursion_skips");
+    return 1;
+}
+
+int Script::spawn_add_rule(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto* bridge = spawn_bridge(vm);
+    if (!bridge || !bridge->register_rule)
+        return push_spawn_unavailable(vm);
+    luaL_checktype(vm, 1, LUA_TTABLE);
+
+    uint32_t kind_mask = VISE_SPAWN_KIND_ANY;
+    lua_getfield(vm, 1, "kind");
+    if (!lua_isnil(vm, -1)) {
+        const char* kind_str = luaL_checkstring(vm, -1);
+        if (!parse_spawn_kind_mask(kind_str, kind_mask)) {
+            lua_pop(vm, 1);
+            luaL_errorL(vm, "vise.spawn.add_rule: kind must be 'ped', 'vehicle', or 'any'");
+        }
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 1, "action");
+    const char* action_str = luaL_checkstring(vm, -1);
+    const std::string_view action_sv(action_str ? action_str : "");
+    int32_t action = VISE_SPAWN_ACTION_ALLOW;
+    if (action_sv == "block") {
+        action = VISE_SPAWN_ACTION_BLOCK;
+    } else if (action_sv == "replace") {
+        action = VISE_SPAWN_ACTION_REPLACE;
+    } else {
+        lua_pop(vm, 1);
+        luaL_errorL(vm, "vise.spawn.add_rule: action must be 'block' or 'replace'");
+    }
+    lua_pop(vm, 1);
+
+    int32_t priority = 0;
+    lua_getfield(vm, 1, "priority");
+    if (!lua_isnil(vm, -1))
+        priority = static_cast<int32_t>(luaL_checkinteger(vm, -1));
+    lua_pop(vm, 1);
+
+    float chance = 1.0f;
+    lua_getfield(vm, 1, "chance");
+    if (!lua_isnil(vm, -1)) {
+        const double ch = luaL_checknumber(vm, -1);
+        if (!std::isfinite(ch)) {
+            lua_pop(vm, 1);
+            luaL_errorL(vm, "vise.spawn.add_rule: chance must be finite");
+        }
+        chance = static_cast<float>(std::clamp(ch, 0.0, 1.0));
+    }
+    lua_pop(vm, 1);
+
+    std::vector<uint64_t> match_models;
+    lua_getfield(vm, 1, "match");
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        lua_getfield(vm, 1, "model");
+    }
+    if (!read_spawn_model_list(vm, -1, match_models)) {
+        lua_pop(vm, 1);
+        luaL_errorL(vm, "vise.spawn.add_rule: match/model must be a u64 hash or list of hashes");
+    }
+    lua_pop(vm, 1);
+
+    std::vector<uint64_t> replace_models;
+    lua_getfield(vm, 1, "replace_with");
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        lua_getfield(vm, 1, "replace");
+    }
+    if (!read_spawn_model_list(vm, -1, replace_models)) {
+        lua_pop(vm, 1);
+        luaL_errorL(vm, "vise.spawn.add_rule: replace_with must be a u64 hash or list of hashes");
+    }
+    lua_pop(vm, 1);
+
+    if (action == VISE_SPAWN_ACTION_REPLACE && replace_models.empty())
+        luaL_errorL(vm, "vise.spawn.add_rule: replace action requires non-empty replace_with");
+
+    vise_spawn_rule_v1 rule{};
+    rule.size = static_cast<uint32_t>(sizeof(rule));
+    rule.kind_mask = kind_mask;
+    rule.priority = priority;
+    rule.action = action;
+    rule.match_models = match_models.empty() ? nullptr : match_models.data();
+    rule.match_count = static_cast<uint32_t>(match_models.size());
+    rule.replace_models = replace_models.empty() ? nullptr : replace_models.data();
+    rule.replace_count = static_cast<uint32_t>(replace_models.size());
+    rule.chance = chance;
+
+    vise_handle_t handle{};
+    const vise_status_t st =
+        bridge->register_rule(bridge->ctx, self.spawn_owner_id_, &rule, &handle);
+    if (st != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(st));
+        return 2;
+    }
+
+    auto entry = std::make_unique<SpawnFilterEntry>();
+    entry->token = self.next_spawn_token_++;
+    entry->handle = handle;
+    entry->fn_ref = LUA_NOREF;
+    entry->is_rule = true;
+    entry->owner = &self;
+    const uint64_t token = entry->token;
+    self.spawn_filters_.push_back(std::move(entry));
+
+    lua_pushnumber(vm, static_cast<double>(token));
+    return 1;
+}
+
+int Script::spawn_register_callback_impl(lua_State* vm, uint32_t kind_mask, int fn_idx,
+                                         int prio_idx)
+{
+    auto& self = script(vm);
+    const auto* bridge = spawn_bridge(vm);
+    if (!bridge || !bridge->register_filter)
+        return push_spawn_unavailable(vm);
+    luaL_checktype(vm, fn_idx, LUA_TFUNCTION);
+    const int32_t priority =
+        lua_isnoneornil(vm, prio_idx) ? 0 : static_cast<int32_t>(luaL_checkinteger(vm, prio_idx));
+
+    if (runtime && runtime->script_thread_token.load(std::memory_order_acquire) == 0u) {
+        runtime->script_thread_token.store(current_thread_token(), std::memory_order_release);
+    }
+
+    lua_pushvalue(vm, fn_idx);
+    const int fn_ref = lua_ref(vm, -1);
+    lua_pop(vm, 1);
+
+    auto entry = std::make_unique<SpawnFilterEntry>();
+    entry->token = self.next_spawn_token_++;
+    entry->fn_ref = fn_ref;
+    entry->is_rule = false;
+    entry->owner = &self;
+
+    vise_handle_t handle{};
+    const vise_status_t st = bridge->register_filter(
+        bridge->ctx, self.spawn_owner_id_, kind_mask, priority, &Script::spawn_filter_trampoline,
+        entry.get(), &handle);
+    if (st != VISE_OK) {
+        lua_unref(vm, fn_ref);
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(st));
+        return 2;
+    }
+    entry->handle = handle;
+    const uint64_t token = entry->token;
+    self.spawn_filters_.push_back(std::move(entry));
+
+    lua_pushnumber(vm, static_cast<double>(token));
+    return 1;
+}
+
+int Script::spawn_on_ped(lua_State* vm)
+{
+    return spawn_register_callback_impl(vm, VISE_SPAWN_KIND_PED, 1, 2);
+}
+
+int Script::spawn_on_vehicle(lua_State* vm)
+{
+    return spawn_register_callback_impl(vm, VISE_SPAWN_KIND_VEHICLE, 1, 2);
+}
+
+int Script::spawn_on_spawn(lua_State* vm)
+{
+    uint32_t kind_mask = VISE_SPAWN_KIND_ANY;
+    int prio_idx = 3;
+    if (!lua_isnoneornil(vm, 2)) {
+        if (lua_type(vm, 2) == LUA_TNUMBER) {
+            prio_idx = 2;
+        } else {
+            const char* kind_str = luaL_checkstring(vm, 2);
+            if (!parse_spawn_kind_mask(kind_str, kind_mask))
+                luaL_errorL(vm, "vise.spawn.on_spawn: kind must be 'ped', 'vehicle', or 'any'");
+        }
+    }
+    return spawn_register_callback_impl(vm, kind_mask, 1, prio_idx);
+}
+
+int Script::spawn_remove(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double raw_token = luaL_checknumber(vm, 1);
+    if (!std::isfinite(raw_token) || raw_token < 1.0) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const auto token = static_cast<uint64_t>(raw_token);
+    const auto* bridge = spawn_bridge(vm);
+    for (auto it = self.spawn_filters_.begin(); it != self.spawn_filters_.end(); ++it) {
+        if ((*it)->token != token)
+            continue;
+        if (bridge && bridge->unregister)
+            (void)bridge->unregister(bridge->ctx, (*it)->handle);
+        if ((*it)->fn_ref != LUA_NOREF)
+            lua_unref(vm, (*it)->fn_ref);
+        self.spawn_filters_.erase(it);
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    lua_pushboolean(vm, 0);
+    return 1;
+}
+
+int Script::spawn_clear(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::size_t count = self.spawn_filters_.size();
+    self.release_spawn_entries();
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
 void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
 {
     ScopedLock lock(runtime_mutex);
     if (!runtime || runtime.get() != userdata || runtime->shutting_down)
         return;
+    runtime->script_thread_token.store(current_thread_token(), std::memory_order_release);
     vise::luau::poll_input_backend();
     vise::luau::poll_pad_backend();
     runtime->tick_locked(dt);
@@ -6550,6 +7168,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->ui_bridge.reset();
         runtime->release_gameui_resources();
         runtime->gameui.store(nullptr, std::memory_order_release);
+        runtime->release_spawn_resources();
+        runtime->spawn_bridge.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
     }
@@ -6640,6 +7260,23 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
         runtime->release_gameui_resources();
         ++runtime->gameui_generation;
         runtime->gameui.store(bridge, std::memory_order_release);
+    }
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_SPAWN_BRIDGE(const vise_spawn_intercept_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge) {
+        if (bridge->size < sizeof(vise_spawn_intercept_api_v1) ||
+            bridge->version != VISE_SPAWN_INTERCEPT_API_VERSION || !bridge->ctx)
+            return VISE_ERR_ABI_MISMATCH;
+    }
+    if (runtime->spawn_bridge.load(std::memory_order_acquire) != bridge) {
+        runtime->release_spawn_resources();
+        runtime->spawn_bridge.store(bridge, std::memory_order_release);
     }
     return VISE_OK;
 }
