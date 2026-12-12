@@ -1,4 +1,5 @@
 #include <vise.hpp>
+#include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise_luau.h>
 

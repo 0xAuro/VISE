@@ -3,7 +3,6 @@
 
 #include <vise.h>
 #include <vise/game_ui.hpp>
-#include <vise/spawn_intercept.hpp>
 
 #ifdef __cplusplus
 extern "C" {
@@ -223,8 +222,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_gameui_bridge_fn)(
 
 /* Bind or clear the spawn interception table (vise/spawn_intercept.hpp).
  * Passing NULL clears the bridge and detaches script spawn filters. */
+struct vise_spawn_intercept_api_v1;
 typedef vise_status_t (VISE_CALL *vise_luau_set_spawn_bridge_fn)(
-    const vise_spawn_intercept_api_v1 *bridge);
+    const struct vise_spawn_intercept_api_v1 *bridge);
 
 #define VISE_LUAU_SET_SPAWN_BRIDGE \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
