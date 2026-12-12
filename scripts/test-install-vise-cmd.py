@@ -27,7 +27,7 @@ class InstallViseCmdTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.bundle = self.root / "bundle"
         self.runner = self.root / "runner"
         self.runner.mkdir()
