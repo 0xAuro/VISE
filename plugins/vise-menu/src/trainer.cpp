@@ -8028,6 +8028,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "self")            return build_self_page();
     if (menu_id == "self_protagonist") return build_protagonist_page();
     if (menu_id == "self_criminal_profile") return build_criminal_profile_page();
+    if (menu_id == "self_relationship") return build_self_relationship_page();
     if (menu_id == "self_bodyguards") return build_bodyguards_page();
     if (menu_id == "bg_spawn_hub")    return build_bodyguard_spawn_hub_page();
     if (menu_id == "bg_spawn_quick")  return build_bodyguard_spawn_quick_picks_page();
@@ -8263,6 +8264,22 @@ MenuPage Trainer::build_self_page() {
                 criminal_profile::tier_from_game(crim.level, crim.condition, crim.value));
         }
         p.rows.push_back(std::move(crim_row));
+    }
+
+    {
+        relationship::Snapshot rsnap{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            rsnap = relationship_snap_;
+        }
+        MenuRow rel_row = make_submenu(
+            "Jason & Lucia Relationship",
+            "Read and set the Jason & Lucia relationship value (0-100), tier, and level lock. Changes your story save. (unconfirmed on 1.0.2.1)",
+            "self_relationship");
+        if (rsnap.valid) {
+            rel_row.right_text = relationship::format_summary(rsnap);
+        }
+        p.rows.push_back(std::move(rel_row));
     }
 
     {
@@ -8727,6 +8744,149 @@ MenuPage Trainer::build_self_page() {
                 notify("Player unstuck & restored");
             });
         }));
+
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Jason & Lucia Relationship (Self > Jason & Lucia Relationship)
+// ---------------------------------------------------------------------------
+
+void Trainer::refresh_relationship_snapshot() {
+    relationship::Snapshot snap{};
+    if (inv_.ready()) {
+        snap.value = relationship::value_from_game(
+            inv_.call<float>(natives::hash::GET_RELATIONSHIP_VALUE));
+        snap.tier = inv_.call<uint32_t>(natives::hash::GET_RELATIONSHIP_TIER);
+        snap.locked = inv_.call<bool>(natives::hash::IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED);
+        snap.valid = true;
+    }
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    relationship_snap_ = snap;
+}
+
+MenuPage Trainer::build_self_relationship_page() {
+    relationship::Snapshot snap{};
+    int32_t target = relationship::kDefaultTarget;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        snap = relationship_snap_;
+        target = relationship_target_;
+    }
+
+    MenuPage p{};
+    p.id = "self_relationship";
+    p.subtitle = "JASON & LUCIA RELATIONSHIP";
+
+    p.rows.push_back(make_action(
+        "Warning: Apply and Lock change your story save",
+        "The relationship value is story progress: the next save keeps what you set here. Back up your save first. (unconfirmed on 1.0.2.1)",
+        [this]() { notify("Relationship changes are written to your story save"); },
+        "!"));
+
+    p.rows.push_back(make_section("CURRENT"));
+
+    p.rows.push_back(make_action(
+        "Read Relationship",
+        "Reads the value (0-100) via PLAYER::_GET_RELATIONSHIP_VALUE, the tier via _GET_RELATIONSHIP_TIER, and the lock flag. (unconfirmed on 1.0.2.1)",
+        [this]() {
+            enqueue([this]() {
+                refresh_relationship_snapshot();
+                relationship::Snapshot s{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    s = relationship_snap_;
+                }
+                notify(s.valid ? ("Relationship: " + relationship::format_summary(s))
+                               : std::string("Natives unavailable"));
+            });
+        },
+        relationship::format_summary(snap)));
+
+    p.rows.push_back(make_section("SET VALUE"));
+
+    p.rows.push_back(make_choice(
+        "Target Value",
+        "Value to write on Apply (0-100 in steps of 5). Nothing changes until you press Apply.",
+        relationship::value_choice_labels(),
+        relationship::choice_index_for_value(target),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            relationship_target_ = relationship::value_for_choice_index(idx);
+        }));
+
+    p.rows.push_back(make_action(
+        "Apply Target Value",
+        "Widens the bounds to 0-100, sets the value via PLAYER::_SET_RELATIONSHIP_VALUE, then clears both bounds. (unconfirmed on 1.0.2.1)",
+        [this]() {
+            int32_t value = relationship::kDefaultTarget;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                value = relationship_target_;
+            }
+            enqueue([this, value]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                for (const auto& step : relationship::build_apply_plan(value)) {
+                    switch (step.op) {
+                    case relationship::ApplyOp::SetLowerBound:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE_LOWER_BOUND, step.arg);
+                        break;
+                    case relationship::ApplyOp::SetUpperBound:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE_UPPER_BOUND, step.arg);
+                        break;
+                    case relationship::ApplyOp::SetValue:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE, step.arg, 0u);
+                        break;
+                    case relationship::ApplyOp::ClearLowerBound:
+                        inv_.call<void>(natives::hash::CLEAR_RELATIONSHIP_VALUE_LOWER_BOUND);
+                        break;
+                    case relationship::ApplyOp::ClearUpperBound:
+                        inv_.call<void>(natives::hash::CLEAR_RELATIONSHIP_VALUE_UPPER_BOUND);
+                        break;
+                    }
+                }
+                refresh_relationship_snapshot();
+                relationship::Snapshot s{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    s = relationship_snap_;
+                }
+                const int32_t sent = relationship::clamp_value(value);
+                const bool matched = s.valid && s.value == sent;
+                notify((matched ? "Relationship set to " : "Relationship apply sent ") +
+                       std::to_string(sent) + " (read back: " +
+                       relationship::format_summary(s) + ")");
+            });
+        },
+        std::to_string(target)));
+
+    p.rows.push_back(make_section("LOCK"));
+
+    p.rows.push_back(make_action(
+        "Lock Relationship Level",
+        "Locks the level via PLAYER::_LOCK_PROTAGONIST_RELATIONSHIP_LEVEL. The game has no unlock native, so this cannot be undone from the menu. (unconfirmed on 1.0.2.1)",
+        [this]() {
+            enqueue([this]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                if (!inv_.call<bool>(natives::hash::IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED)) {
+                    inv_.call<void>(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL);
+                }
+                refresh_relationship_snapshot();
+                bool locked = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    locked = relationship_snap_.locked;
+                }
+                notify(locked ? "Relationship level locked" : "Relationship level did not lock");
+            });
+        },
+        snap.valid ? (snap.locked ? "LOCKED" : "UNLOCKED") : "?"));
 
     return p;
 }

@@ -6363,6 +6363,46 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(has_call(natives::hash::CLEAR_PED_WETNESS));
     }
 
+    // 3b2. Self > Jason & Lucia Relationship: nothing is written until Apply, then bounds are widened, set, cleared
+    {
+        MenuPage self_page = trainer.build_page("self");
+        const MenuRow* rel_row = find_row(self_page, "Jason & Lucia Relationship");
+        CHECK(rel_row != nullptr && rel_row->target_menu == "self_relationship");
+
+        mock.calls.clear();
+        MenuPage rel_page = trainer.build_page("self_relationship");
+        const MenuRow* target_row = find_row(rel_page, "Target Value");
+        const MenuRow* apply_row = find_row(rel_page, "Apply Target Value");
+        CHECK(target_row != nullptr && apply_row != nullptr && find_row(rel_page, "Lock Relationship Level") != nullptr);
+        if (target_row != nullptr && apply_row != nullptr) {
+            CHECK(target_row->choices.size() == 21u);
+            target_row->on_choice(14);
+            trainer.on_script_tick(0.016);
+            CHECK(!has_call(natives::hash::SET_RELATIONSHIP_VALUE));
+
+            apply_row->on_activate();
+            trainer.on_script_tick(0.016);
+            const std::array<uint64_t, 5> expected{
+                natives::hash::SET_RELATIONSHIP_VALUE_LOWER_BOUND,
+                natives::hash::SET_RELATIONSHIP_VALUE_UPPER_BOUND,
+                natives::hash::SET_RELATIONSHIP_VALUE,
+                natives::hash::CLEAR_RELATIONSHIP_VALUE_LOWER_BOUND,
+                natives::hash::CLEAR_RELATIONSHIP_VALUE_UPPER_BOUND,
+            };
+            std::size_t next = 0u;
+            for (const auto& c : mock.calls) {
+                if (next < expected.size() && c.hash == expected[next]) {
+                    if (c.hash == natives::hash::SET_RELATIONSHIP_VALUE) {
+                        CHECK(c.arg_count == 2u && static_cast<int32_t>(c.args[0]) == 70);
+                    }
+                    ++next;
+                }
+            }
+            CHECK(next == expected.size());
+            CHECK(count_calls(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL) == 0);
+        }
+    }
+
     // 3c. Vehicle Menu: Pin/Unpin Current Vehicle, Quick-Spawn Top Favorite, Recently Spawned submenu & Spawn Options
     {
         trainer.record_recent_vehicle_spawn(kVehicleCatalog[0].model, kVehicleCatalog[0].display);

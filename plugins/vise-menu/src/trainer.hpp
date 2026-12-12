@@ -18,6 +18,7 @@
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
 #include "protagonist_stats.hpp"
+#include "relationship_logic.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
@@ -1289,12 +1290,14 @@ private:
                                 vise::Vec3& out_hit, vise::NativeHandle& out_entity,
                                 vise::Vec3* out_forward = nullptr) const;
     void try_swap_protagonist_path_a(uint32_t target_perschar_hash);
+    void refresh_relationship_snapshot();
 
     // Menu page builders.
     MenuPage build_main_page();
     MenuPage build_self_page();
     MenuPage build_protagonist_page();
     MenuPage build_criminal_profile_page();
+    MenuPage build_self_relationship_page();
     MenuPage build_bodyguards_page();
     MenuPage build_bodyguard_spawn_hub_page();
     MenuPage build_bodyguard_spawn_quick_picks_page();
@@ -1473,6 +1476,8 @@ private:
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;
+    int32_t relationship_target_ = relationship::kDefaultTarget;
+    relationship::Snapshot relationship_snap_{};
     uint32_t cached_radio_station_hash_ = 0u;
     int cached_radio_station_cursor_ = 0;
     LuauScriptManager luau_mgr_{};
