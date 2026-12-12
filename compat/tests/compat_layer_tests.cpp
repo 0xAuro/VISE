@@ -316,12 +316,14 @@ vise_status_t mock_add_two(void* /*user*/, NativeCallContext& ctx) noexcept
     return VISE_OK;
 }
 
+#ifdef _WIN32
 vise_status_t mock_get_entity(void* /*user*/, NativeCallContext& ctx) noexcept
 {
     ctx.set_return_u64(0x1122334455667788ull, 0);
     ctx.set_return_u64(0x99AABBCCDDEEFF00ull, 1);
     return VISE_OK;
 }
+#endif
 
 vise_status_t mock_show_objective(void* user, NativeCallContext& ctx) noexcept
 {
@@ -352,6 +354,7 @@ vise_status_t mock_create_ped(void* user, NativeCallContext& ctx) noexcept
     return VISE_OK;
 }
 
+#ifdef _WIN32
 vise_status_t mock_create_vehicle(void* user, NativeCallContext& ctx) noexcept
 {
     auto& c = *static_cast<NativeCounters*>(user);
@@ -367,6 +370,7 @@ vise_status_t mock_add_cash(void* user, NativeCallContext& ctx) noexcept
     ctx.set_return_i64(250000);
     return VISE_OK;
 }
+#endif
 
 int test_shvi_asi_integration()
 {
