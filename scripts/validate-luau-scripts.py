@@ -2710,6 +2710,8 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "phone_contact_add",
         "phone_contact_remove",
         "phone_contact_poll",
+        "text_key",
+        "text_key_release",
         "save_get",
         "save_set",
     }
