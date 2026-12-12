@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vise/compat/shvi_bridge.hpp>
 #include <vise/offline_plugin.hpp>
 
 #include <chrono>
@@ -80,11 +81,12 @@ public:
 private:
     struct Generation {
         Generation(Core& core, std::unique_ptr<OfflineModule> lib) noexcept
-            : session(core), module(std::move(lib)) {}
+            : module(std::move(lib)), session(core) {}
 
-        // Keep the host API alive through native module destruction.
-        Core::Plugin session;
+        // Keep the module and any compat bridge alive until session stops.
         std::unique_ptr<OfflineModule> module;
+        std::unique_ptr<vise::compat::ShviPluginBridge> shvi_bridge;
+        Core::Plugin session;
         Generation* pinned_next = nullptr;
     };
 

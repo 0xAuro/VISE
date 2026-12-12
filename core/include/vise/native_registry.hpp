@@ -193,6 +193,7 @@ public:
     vise_status_t invoke_interface(InterfaceMethodKey key, NativeCallContext& ctx) const noexcept;
 
     std::optional<uint64_t> find_hash_by_name(std::string_view name) const noexcept;
+    std::optional<uint64_t> find_hash_by_joaat(uint32_t name_joaat) const noexcept;
     const NativeDescriptor* find(uint64_t hash) const noexcept;
     const NativeDescriptor* find_interface(InterfaceMethodKey key) const noexcept;
 
@@ -208,6 +209,8 @@ private:
         }
     };
 
+    void index_joaat_name(std::string_view name, uint64_t hash);
+    void unindex_joaat_name(std::string_view name, uint64_t hash);
     void remove_entry(std::size_t slot_index);
 
     std::vector<std::optional<NativeDescriptor>> descriptors_;
@@ -215,6 +218,7 @@ private:
     std::unordered_map<uint64_t, std::size_t> hash_index_;
     std::unordered_map<InterfaceMethodKey, std::size_t, InterfaceKeyHash> interface_index_;
     std::map<std::string, uint64_t, std::less<>> name_index_;
+    std::unordered_map<uint32_t, uint64_t> joaat_name_index_;
     std::size_t active_count_ = 0;
 };
 

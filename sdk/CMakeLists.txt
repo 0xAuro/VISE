@@ -23,6 +23,15 @@ target_include_directories(vise_luau_host_api INTERFACE
 )
 target_link_libraries(vise_luau_host_api INTERFACE vise::sdk)
 
+add_library(vise_compat_sdk INTERFACE)
+add_library(vise::compat_sdk ALIAS vise_compat_sdk)
+set_target_properties(vise_compat_sdk PROPERTIES EXPORT_NAME compat_sdk)
+target_include_directories(vise_compat_sdk INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/compat>"
+    "$<INSTALL_INTERFACE:include/compat>"
+)
+target_link_libraries(vise_compat_sdk INTERFACE vise::sdk_cpp)
+
 set(sdk_cmake_dir lib/cmake/VISE)
 configure_package_config_file(VISEConfig.cmake.in VISEConfig.cmake
     INSTALL_DESTINATION "${sdk_cmake_dir}"
@@ -32,7 +41,7 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/VISEConfigVersion.
     COMPATIBILITY SameMinorVersion
     ARCH_INDEPENDENT
 )
-install(TARGETS vise_sdk vise_sdk_cpp vise_luau_host_api EXPORT VISETargets)
+install(TARGETS vise_sdk vise_sdk_cpp vise_luau_host_api vise_compat_sdk EXPORT VISETargets)
 install(EXPORT VISETargets NAMESPACE vise:: DESTINATION "${sdk_cmake_dir}")
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/VISEConfig.cmake"
@@ -47,6 +56,7 @@ install(FILES
     "${PROJECT_SOURCE_DIR}/plugins/luau/include/vise_luau.h"
     DESTINATION include
 )
+install(DIRECTORY compat/ DESTINATION include/compat)
 # vise_luau.h includes <vise/game_ui.hpp> (a C ABI header).
 install(FILES "${PROJECT_SOURCE_DIR}/core/include/vise/game_ui.hpp" DESTINATION include/vise)
 install(FILES

@@ -598,6 +598,8 @@ vise_status_t NativeRegistry::register_native(uint64_t hash, NativeHandler handl
         inserted_hash = true;
         if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
             name_index_.emplace(desc.name, hash);
+        if (!desc.name.empty())
+            index_joaat_name(desc.name, hash);
     } catch (...) {
         if (inserted_hash)
             hash_index_.erase(hash);
@@ -654,6 +656,8 @@ vise_status_t NativeRegistry::register_interface_method(InterfaceMethodKey key,
             inserted_hash = true;
             if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
                 name_index_.emplace(desc.name, alias_hash);
+            if (!desc.name.empty())
+                index_joaat_name(desc.name, alias_hash);
         }
     } catch (...) {
         if (inserted_hash)
@@ -703,7 +707,55 @@ void NativeRegistry::remove_entry(std::size_t slot_index)
                 }
             }
         }
+        unindex_joaat_name(removed_name, removed_hash);
     }
+}
+
+void NativeRegistry::index_joaat_name(std::string_view name, uint64_t hash)
+{
+    if (name.empty() || hash == 0)
+        return;
+    const uint32_t full_hash = joaat(name);
+    if (joaat_name_index_.find(full_hash) == joaat_name_index_.end())
+        joaat_name_index_.emplace(full_hash, hash);
+    const std::size_t sep = name.rfind("::");
+    if (sep != std::string_view::npos && sep + 2u < name.size()) {
+        const std::string_view bare = name.substr(sep + 2u);
+        const uint32_t bare_hash = joaat(bare);
+        if (joaat_name_index_.find(bare_hash) == joaat_name_index_.end())
+            joaat_name_index_.emplace(bare_hash, hash);
+    }
+}
+
+void NativeRegistry::unindex_joaat_name(std::string_view name, uint64_t hash)
+{
+    if (name.empty() || hash == 0)
+        return;
+    const auto erase_and_refill = [&](uint32_t key) {
+        const auto it = joaat_name_index_.find(key);
+        if (it == joaat_name_index_.end() || it->second != hash)
+            return;
+        joaat_name_index_.erase(it);
+        for (const auto& candidate : descriptors_) {
+            if (!candidate.has_value() || candidate->hash == 0 || candidate->name.empty())
+                continue;
+            const std::string_view cname = candidate->name;
+            if (joaat(cname) == key) {
+                joaat_name_index_.emplace(key, candidate->hash);
+                return;
+            }
+            const std::size_t sep = cname.rfind("::");
+            if (sep != std::string_view::npos && sep + 2u < cname.size() &&
+                joaat(cname.substr(sep + 2u)) == key) {
+                joaat_name_index_.emplace(key, candidate->hash);
+                return;
+            }
+        }
+    };
+    erase_and_refill(joaat(name));
+    const std::size_t sep = name.rfind("::");
+    if (sep != std::string_view::npos && sep + 2u < name.size())
+        erase_and_refill(joaat(name.substr(sep + 2u)));
 }
 
 vise_status_t NativeRegistry::unregister_native(uint64_t hash)
@@ -786,6 +838,14 @@ std::optional<uint64_t> NativeRegistry::find_hash_by_name(std::string_view name)
     return it->second;
 }
 
+std::optional<uint64_t> NativeRegistry::find_hash_by_joaat(uint32_t name_joaat) const noexcept
+{
+    const auto it = joaat_name_index_.find(name_joaat);
+    if (it == joaat_name_index_.end())
+        return std::nullopt;
+    return it->second;
+}
+
 const NativeDescriptor* NativeRegistry::find(uint64_t hash) const noexcept
 {
     if (hash == 0)
@@ -815,6 +875,7 @@ void NativeRegistry::clear() noexcept
     hash_index_.clear();
     interface_index_.clear();
     name_index_.clear();
+    joaat_name_index_.clear();
     active_count_ = 0;
 }
 

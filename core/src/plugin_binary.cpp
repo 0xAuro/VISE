@@ -20,6 +20,7 @@ namespace vise::offline::detail {
 namespace {
 
 constexpr char entry_name[] = "vise_plugin_init";
+constexpr char shvi_entry_name[] = "shvi_plugin_load";
 
 class BinaryFile {
 public:
@@ -130,41 +131,52 @@ PluginBinary inspect(BinaryFile& file)
         }
         return false;
     };
-    const auto read_rva_cstr_prefix = [&](uint64_t rva, char (&out)[sizeof(entry_name)]) {
-        std::memset(out, 0, sizeof(out));
-        for (std::size_t i = 0; i < sizeof(out); ++i) {
-            char ch = '\0';
-            if (!read_rva(rva + i, ch))
-                return false;
-            out[i] = ch;
-            if (ch == '\0')
-                return true;
-        }
-        return true;
-    };
 
     IMAGE_EXPORT_DIRECTORY table{};
     if (exports.Size < sizeof(table) || !read_rva(exports.VirtualAddress, table))
         return PluginBinary::invalid;
-    // PE export names are sorted lexicographically by the linker.
-    uint64_t first = 0;
-    uint64_t end = table.NumberOfNames;
-    while (first < end) {
-        const auto mid = first + (end - first) / 2;
-        DWORD name_rva = 0;
-        char name[sizeof(entry_name)]{};
-        if (!read_rva(table.AddressOfNames + mid * sizeof(name_rva), name_rva) ||
-            !read_rva_cstr_prefix(name_rva, name)) {
-            return PluginBinary::invalid;
+    const auto find_export = [&](const char* target, std::size_t target_buf_len) -> int {
+        uint64_t first = 0;
+        uint64_t end = table.NumberOfNames;
+        while (first < end) {
+            const auto mid = first + (end - first) / 2;
+            DWORD name_rva = 0;
+            char name[32]{};
+            const std::size_t read_len =
+                target_buf_len < sizeof(name) ? target_buf_len : sizeof(name);
+            if (!read_rva(table.AddressOfNames + mid * sizeof(name_rva), name_rva))
+                return -1;
+            std::memset(name, 0, sizeof(name));
+            for (std::size_t i = 0; i < read_len; ++i) {
+                char ch = '\0';
+                if (!read_rva(name_rva + i, ch))
+                    return -1;
+                name[i] = ch;
+                if (ch == '\0')
+                    break;
+            }
+            const int order = std::strncmp(name, target, read_len);
+            if (order == 0)
+                return 1;
+            if (order < 0)
+                first = mid + 1;
+            else
+                end = mid;
         }
-        const int order = std::strncmp(name, entry_name, sizeof(name));
-        if (order == 0)
-            return PluginBinary::sdk;
-        if (order < 0)
-            first = mid + 1;
-        else
-            end = mid;
-    }
+        return 0;
+    };
+
+    const int has_vise = find_export(entry_name, sizeof(entry_name));
+    if (has_vise < 0)
+        return PluginBinary::invalid;
+    if (has_vise > 0)
+        return PluginBinary::sdk;
+
+    const int has_shvi = find_export(shvi_entry_name, sizeof(shvi_entry_name));
+    if (has_shvi < 0)
+        return PluginBinary::invalid;
+    if (has_shvi > 0)
+        return PluginBinary::shvi;
     return PluginBinary::plain;
 }
 
@@ -239,21 +251,26 @@ PluginBinary inspect(BinaryFile& file)
     }
     const uint64_t max_symbols = (file.size() - *symbols) / sizeof(Elf64_Sym);
 
-    const auto matches = [&](uint32_t index) {
+    const auto matches_name = [&](uint32_t index, const char* target, std::size_t target_size) {
         Elf64_Sym symbol{};
-        char name[sizeof(entry_name)]{};
-        if (uint64_t{index} >= max_symbols ||
+        char name[32]{};
+        if (target_size > sizeof(name) || uint64_t{index} >= max_symbols ||
             !file.read(*symbols + uint64_t{index} * sizeof(symbol), symbol) ||
             symbol.st_shndx == SHN_UNDEF || symbol.st_name >= strsize ||
-            sizeof(name) > strsize - symbol.st_name) {
+            target_size > strsize - symbol.st_name) {
             return false;
         }
         const auto binding = ELF64_ST_BIND(symbol.st_info);
         const auto visibility = ELF64_ST_VISIBILITY(symbol.st_other);
-        return (binding == STB_GLOBAL || binding == STB_WEAK) &&
-               (visibility == STV_DEFAULT || visibility == STV_PROTECTED) &&
-               file.read(*strings + symbol.st_name, name) &&
-               std::memcmp(name, entry_name, sizeof(name)) == 0;
+        if ((binding != STB_GLOBAL && binding != STB_WEAK) ||
+            (visibility != STV_DEFAULT && visibility != STV_PROTECTED)) {
+            return false;
+        }
+        for (std::size_t i = 0; i < target_size; ++i) {
+            if (!file.read(*strings + symbol.st_name + i, name[i]))
+                return false;
+        }
+        return std::memcmp(name, target, target_size) == 0;
     };
 
     if (gnu_hash != 0) {
@@ -272,30 +289,41 @@ PluginBinary inspect(BinaryFile& file)
         }
         const auto buckets = *base + sizeof(header) + bloom_bytes;
         const auto chains = buckets + bucket_bytes;
-        uint32_t hash = 5381;
-        for (const char ch : entry_name) {
-            if (ch != '\0')
-                hash = hash * 33u + static_cast<unsigned char>(ch);
-        }
-        uint32_t index = 0;
-        if (!file.read(buckets + uint64_t{hash % bucket_count} * sizeof(index), index))
+        const auto lookup_gnu = [&](const char* target, std::size_t target_size) -> int {
+            uint32_t hash = 5381;
+            for (std::size_t i = 0; i + 1 < target_size; ++i)
+                hash = hash * 33u + static_cast<unsigned char>(target[i]);
+            uint32_t index = 0;
+            if (!file.read(buckets + uint64_t{hash % bucket_count} * sizeof(index), index))
+                return -1;
+            if (index == 0)
+                return 0;
+            if (index < first_symbol || uint64_t{index} >= max_symbols)
+                return -1;
+            for (; uint64_t{index} < max_symbols; ++index) {
+                uint32_t value = 0;
+                if (!file.read(chains + uint64_t{index - first_symbol} * sizeof(value), value))
+                    return -1;
+                if ((value | 1u) == (hash | 1u) && matches_name(index, target, target_size))
+                    return 1;
+                if ((value & 1u) != 0)
+                    return 0;
+                if (index == std::numeric_limits<uint32_t>::max())
+                    break;
+            }
+            return -1;
+        };
+        const int has_vise = lookup_gnu(entry_name, sizeof(entry_name));
+        if (has_vise < 0)
             return PluginBinary::invalid;
-        if (index == 0)
-            return PluginBinary::plain;
-        if (index < first_symbol || uint64_t{index} >= max_symbols)
+        if (has_vise > 0)
+            return PluginBinary::sdk;
+        const int has_shvi = lookup_gnu(shvi_entry_name, sizeof(shvi_entry_name));
+        if (has_shvi < 0)
             return PluginBinary::invalid;
-        for (; uint64_t{index} < max_symbols; ++index) {
-            uint32_t value = 0;
-            if (!file.read(chains + uint64_t{index - first_symbol} * sizeof(value), value))
-                return PluginBinary::invalid;
-            if ((value | 1u) == (hash | 1u) && matches(index))
-                return PluginBinary::sdk;
-            if ((value & 1u) != 0)
-                return PluginBinary::plain;
-            if (index == std::numeric_limits<uint32_t>::max())
-                break;
-        }
-        return PluginBinary::invalid;
+        if (has_shvi > 0)
+            return PluginBinary::shvi;
+        return PluginBinary::plain;
     }
 
     const auto base = to_offset(sysv_hash);
@@ -307,11 +335,14 @@ PluginBinary inspect(BinaryFile& file)
             file.size() - *base - sizeof(header)) {
         return PluginBinary::invalid;
     }
+    bool found_shvi = false;
     for (uint32_t i = 1; i < header[1]; ++i) {
-        if (matches(i))
+        if (matches_name(i, entry_name, sizeof(entry_name)))
             return PluginBinary::sdk;
+        if (!found_shvi && matches_name(i, shvi_entry_name, sizeof(shvi_entry_name)))
+            found_shvi = true;
     }
-    return PluginBinary::plain;
+    return found_shvi ? PluginBinary::shvi : PluginBinary::plain;
 }
 #else
 PluginBinary inspect(BinaryFile&)

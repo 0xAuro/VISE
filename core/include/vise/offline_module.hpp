@@ -24,7 +24,9 @@
 
 class OfflineModule {
 public:
-    explicit OfflineModule(const std::filesystem::path& file, bool shadow = false)
+    explicit OfflineModule(const std::filesystem::path& file,
+                           bool shadow = false,
+                           const std::filesystem::path& extra_dll_dir = {})
         : path_(file), shadow_(shadow)
     {
         if (path_.empty()) {
@@ -42,16 +44,25 @@ public:
         const auto source_dir = shadow ? load_path.parent_path().parent_path()
                                        : std::filesystem::path{};
         const auto cookie = shadow ? AddDllDirectory(source_dir.c_str()) : nullptr;
+        DLL_DIRECTORY_COOKIE extra_cookie = nullptr;
+        if (!extra_dll_dir.empty()) {
+            std::error_code ec;
+            auto abs_extra = std::filesystem::absolute(extra_dll_dir, ec);
+            if (!ec && !abs_extra.empty() && std::filesystem::is_directory(abs_extra, ec))
+                extra_cookie = AddDllDirectory(abs_extra.c_str());
+        }
         DWORD prior_mode = 0;
         const BOOL restore_error_mode = SetThreadErrorMode(
             GetThreadErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prior_mode);
         module_ = LoadLibraryExW(load_path.c_str(), nullptr,
                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                  LOAD_LIBRARY_SEARCH_SYSTEM32 |
-                                 (cookie ? LOAD_LIBRARY_SEARCH_USER_DIRS : 0));
+                                 ((cookie || extra_cookie) ? LOAD_LIBRARY_SEARCH_USER_DIRS : 0));
         const DWORD code = module_ ? ERROR_SUCCESS : GetLastError();
         if (restore_error_mode)
             SetThreadErrorMode(prior_mode, nullptr);
+        if (extra_cookie)
+            RemoveDllDirectory(extra_cookie);
         if (cookie)
             RemoveDllDirectory(cookie);
         if (!module_) {
@@ -75,6 +86,7 @@ public:
             }
         }
 #else
+        (void)extra_dll_dir;
         dlerror();
         module_ = dlopen(load_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!module_) {
