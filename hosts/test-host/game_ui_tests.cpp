@@ -3676,6 +3676,230 @@ bool test_phone_wallpaper()
     return true;
 }
 
+bool test_phone_call_screen()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    // Before phone hooks are ready: call_show refuses with NOT_SUPPORTED,
+    // while lock-free call_state succeeds with honest idle/can_launch=0.
+    uint32_t id = 0xDEADBEEFu;
+    CHECK(api->phone_call_show(api->ctx, "The Handler", "Incoming Call", 0u, 0u,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &id) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    vise_gameui_phone_call_info_t info{};
+    info.size = sizeof(info);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_IDLE && info.active_id == 0u &&
+          info.screen_registered == 0u && info.applied == 0u && info.can_launch == 0u);
+
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original), nullptr, nullptr);
+    game_ui_set_phone_ready(runtime, true);
+
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK && status != nullptr);
+    CHECK(std::string_view(status).find("phone_call_screen=ready") != std::string_view::npos);
+
+    // Armed before UiCallScreen registers: returns UNAVAILABLE with valid armed id.
+    constexpr uint64_t icon_key = 0x1122334455667788ull;
+    constexpr uint64_t bg_key = 0x8877665544332211ull;
+    CHECK(api->phone_call_show(api->ctx, "The Handler", "Incoming Call", icon_key, bg_key,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(id != 0u);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_RINGING && info.active_id == id &&
+          info.screen_registered == 0u && info.applied == 0u && info.is_on_call == 0u &&
+          info.can_launch == 0u);
+
+    // Build a fake UiCallScreen VM object: class ptr at +0, VM fields at +8.
+    alignas(8) uint8_t call_screen[0x100]{};
+    alignas(8) uint8_t call_class[0x80]{};
+    *reinterpret_cast<void**>(call_screen) = call_class;
+    *reinterpret_cast<uint32_t*>(call_class + 0x18u) = 0x15D17818u;
+    const uint32_t stock_caller = 0x11112222u;
+    const uint32_t stock_status = 0x33334444u;
+    const uint64_t stock_icon = 0xAAAA0000BBBB0001ull;
+    const uint64_t stock_bg = 0xCCCC0000DDDD0002ull;
+    std::memcpy(call_screen + 8u + 0x30u, &stock_caller, sizeof(stock_caller));
+    std::memcpy(call_screen + 8u + 0x38u, &stock_status, sizeof(stock_status));
+    std::memcpy(call_screen + 8u + 0x40u, &stock_icon, sizeof(stock_icon));
+    std::memcpy(call_screen + 8u + 0x48u, &stock_bg, sizeof(stock_bg));
+    call_screen[8u + 0x50u] = 1u; // stock initially 1 so ringing writes 0
+
+    // Register UiCallScreen -> armed override applies immediately and notifies.
+    uint64_t reg_args[2] = {0xDD4396C6ull, reinterpret_cast<uint64_t>(call_screen)};
+    void* reg_cell[1] = {reg_args};
+    g_fake.phone_fields.clear();
+    game_ui_phone_register_object(reg_cell, nullptr);
+    CHECK(runtime.phone_call_screen.load() == reinterpret_cast<uint64_t>(call_screen) + 8u);
+
+    uint32_t applied_caller = 0u;
+    uint32_t applied_status = 0u;
+    uint64_t applied_icon = 0u;
+    uint64_t applied_bg = 0u;
+    std::memcpy(&applied_caller, call_screen + 8u + 0x30u, sizeof(applied_caller));
+    std::memcpy(&applied_status, call_screen + 8u + 0x38u, sizeof(applied_status));
+    std::memcpy(&applied_icon, call_screen + 8u + 0x40u, sizeof(applied_icon));
+    std::memcpy(&applied_bg, call_screen + 8u + 0x48u, sizeof(applied_bg));
+    CHECK(game_ui_text_is_ours(applied_caller));
+    CHECK(game_ui_text_is_ours(applied_status));
+    CHECK(applied_icon == icon_key);
+    CHECK(applied_bg == bg_key);
+    CHECK(call_screen[8u + 0x50u] == 0u);
+    CHECK(g_fake.phone_fields.size() == 5u);
+
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_RINGING && info.active_id == id &&
+          info.screen_registered == 1u && info.applied == 1u && info.is_on_call == 0u);
+
+    // Script overwrites caller label and notifies -> VISE restores its override and records new stock value.
+    const uint32_t script_caller2 = 0x55556666u;
+    std::memcpy(call_screen + 8u + 0x30u, &script_caller2, sizeof(script_caller2));
+    uint64_t fld_args[1] = {reinterpret_cast<uint64_t>(call_screen) + 8u + 0x30u};
+    void* fld_cell[1] = {fld_args};
+    const auto notifies_before = g_fake.phone_fields.size();
+    game_ui_phone_field_changed(fld_cell, nullptr);
+    CHECK(g_fake.phone_fields.size() == notifies_before + 1u);
+    uint32_t after_notify_caller = 0u;
+    std::memcpy(&after_notify_caller, call_screen + 8u + 0x30u, sizeof(after_notify_caller));
+    CHECK(after_notify_caller == applied_caller);
+
+    // Live update: transition to CONNECTED, change status text.
+    CHECK(api->phone_call_update(api->ctx, id, nullptr, "00:04", 0u, 0u,
+                                 VISE_GAMEUI_PHONE_CALL_CONNECTED) == VISE_OK);
+    uint32_t updated_status = 0u;
+    std::memcpy(&updated_status, call_screen + 8u + 0x38u, sizeof(updated_status));
+    CHECK(game_ui_text_is_ours(updated_status) && updated_status != applied_status);
+    CHECK(call_screen[8u + 0x50u] == 1u);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_CONNECTED && info.is_on_call == 1u &&
+          info.applied == 1u);
+
+    // End call: restores saved script values (including script_caller2 written during override).
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK);
+    uint32_t restored_caller = 0u;
+    uint32_t restored_status = 0u;
+    uint64_t restored_icon = 0u;
+    uint64_t restored_bg = 0u;
+    std::memcpy(&restored_caller, call_screen + 8u + 0x30u, sizeof(restored_caller));
+    std::memcpy(&restored_status, call_screen + 8u + 0x38u, sizeof(restored_status));
+    std::memcpy(&restored_icon, call_screen + 8u + 0x40u, sizeof(restored_icon));
+    std::memcpy(&restored_bg, call_screen + 8u + 0x48u, sizeof(restored_bg));
+    CHECK(restored_caller == script_caller2);
+    CHECK(restored_status == stock_status);
+    CHECK(restored_icon == stock_icon);
+    CHECK(restored_bg == stock_bg);
+    CHECK(call_screen[8u + 0x50u] == 1u);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_ENDED && info.active_id == 0u &&
+          info.applied == 0u && info.screen_registered == 1u);
+
+    // Start another live call, then unregister UiCallScreen -> transitions to ENDED.
+    uint32_t id2 = 0u;
+    CHECK(api->phone_call_show(api->ctx, "Fixer", "Ringing...", 0u, 0u,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &id2) == VISE_OK);
+    CHECK(id2 != 0u && id2 != id);
+    uint64_t unreg_args[1] = {reinterpret_cast<uint64_t>(call_screen)};
+    void* unreg_cell[1] = {unreg_args};
+    game_ui_phone_unregister_object(unreg_cell, nullptr);
+    CHECK(runtime.phone_call_screen.load() == 0u);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    CHECK(info.state == VISE_GAMEUI_PHONE_CALL_ENDED && info.active_id == 0u &&
+          info.screen_registered == 0u && info.applied == 0u);
+
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
+bool test_phone_call_screen_gc_guard_and_validation()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original), nullptr, nullptr);
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    // Validation checks.
+    uint32_t id = 0x123u;
+    CHECK(api->phone_call_show(nullptr, "A", "", 0u, 0u, VISE_GAMEUI_PHONE_CALL_RINGING, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(id == 0u);
+    CHECK(api->phone_call_show(api->ctx, "", "", 0u, 0u, VISE_GAMEUI_PHONE_CALL_RINGING, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_call_show(api->ctx, "Bad\nCaller", "", 0u, 0u,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_call_show(api->ctx, "Caller", "Bad\tStatus", 0u, 0u,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_call_show(api->ctx, "Caller", "", 0u, 0u, VISE_GAMEUI_PHONE_CALL_IDLE, &id) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_call_update(api->ctx, 0u, "A", nullptr, 0u, 0u, -1) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_call_update(api->ctx, 99u, "A", nullptr, 0u, 0u, -1) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_call_end(api->ctx, 99u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_call_end(api->ctx, 0u) == VISE_OK);
+
+    vise_gameui_phone_call_info_t bad_info{};
+    bad_info.size = 4u;
+    CHECK(api->phone_call_state(api->ctx, &bad_info) == VISE_ERR_INVALID_ARG);
+
+    // Off-script-thread gate: mutations return UNAVAILABLE, call_state stays lock-free OK.
+    g_fake.thread_ok = false;
+    CHECK(api->phone_call_show(api->ctx, "Caller", "", 0u, 0u, VISE_GAMEUI_PHONE_CALL_RINGING,
+                               &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->phone_call_end(api->ctx, 0u) == VISE_ERR_UNAVAILABLE);
+    vise_gameui_phone_call_info_t info{};
+    info.size = sizeof(info);
+    CHECK(api->phone_call_state(api->ctx, &info) == VISE_OK);
+    g_fake.thread_ok = true;
+
+    // Wrong class hash on UiCallScreen registration is ignored.
+    alignas(8) uint8_t bad_screen[0x100]{};
+    alignas(8) uint8_t bad_class[0x80]{};
+    *reinterpret_cast<void**>(bad_screen) = bad_class;
+    *reinterpret_cast<uint32_t*>(bad_class + 0x18u) = 0xDEADBEEFu;
+    uint64_t bad_reg[2] = {0xDD4396C6ull, reinterpret_cast<uint64_t>(bad_screen)};
+    void* bad_cell[1] = {bad_reg};
+    game_ui_phone_register_object(bad_cell, nullptr);
+    CHECK(runtime.phone_call_screen.load() == 0u);
+
+    // GC heap pointer safety guard: 64-bit heap pointer in label slots must NEVER be clobbered.
+    alignas(8) uint8_t call_screen[0x100]{};
+    alignas(8) uint8_t call_class[0x80]{};
+    *reinterpret_cast<void**>(call_screen) = call_class;
+    *reinterpret_cast<uint32_t*>(call_class + 0x18u) = 0x15D17818u;
+    const uint64_t gc_ref_caller = 0x00007FF712345678ull;
+    const uint64_t gc_ref_status = 0x00007FF787654321ull;
+    std::memcpy(call_screen + 8u + 0x30u, &gc_ref_caller, sizeof(gc_ref_caller));
+    std::memcpy(call_screen + 8u + 0x38u, &gc_ref_status, sizeof(gc_ref_status));
+    call_screen[8u + 0x50u] = 0u;
+    uint64_t reg_args[2] = {0xDD4396C6ull, reinterpret_cast<uint64_t>(call_screen)};
+    void* reg_cell[1] = {reg_args};
+    game_ui_phone_register_object(reg_cell, nullptr);
+
+    CHECK(api->phone_call_show(api->ctx, "Safe Caller", "Connected", 0u, 0u,
+                               VISE_GAMEUI_PHONE_CALL_CONNECTED, &id) == VISE_OK);
+    uint64_t after_caller = 0u;
+    uint64_t after_status = 0u;
+    std::memcpy(&after_caller, call_screen + 8u + 0x30u, sizeof(after_caller));
+    std::memcpy(&after_status, call_screen + 8u + 0x38u, sizeof(after_status));
+    CHECK(after_caller == gc_ref_caller);
+    CHECK(after_status == gc_ref_status);
+    CHECK(call_screen[8u + 0x50u] == 1u);
+
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
 struct FakeRadio {
     uint8_t object[0x20]{};
     uint8_t storage[0x100]{};
@@ -4382,7 +4606,8 @@ int main()
         !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
         !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
-        !test_phone_wallpaper() ||
+        !test_phone_wallpaper() || !test_phone_call_screen() ||
+        !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid() || !test_phone_app_clone() ||
         !test_phone_label_watch_show_rows() || !test_thread_gate() ||
         !test_prompt() ||

@@ -81,6 +81,25 @@ typedef struct vise_gameui_atlas {
     const vise_gameui_atlas_rect* icons;
 } vise_gameui_atlas;
 
+/* Native phone call screen (UiCallScreen, 0xDD4396C6, class 0x15D17818). */
+typedef enum vise_gameui_phone_call_state {
+    VISE_GAMEUI_PHONE_CALL_IDLE = 0,
+    VISE_GAMEUI_PHONE_CALL_RINGING = 1,
+    VISE_GAMEUI_PHONE_CALL_CONNECTED = 2,
+    VISE_GAMEUI_PHONE_CALL_ENDED = 3
+} vise_gameui_phone_call_state_t;
+
+typedef struct vise_gameui_phone_call_info {
+    uint32_t size;              /* sizeof(vise_gameui_phone_call_info) */
+    uint32_t state;             /* vise_gameui_phone_call_state_t */
+    uint32_t active_id;         /* nonzero while a VISE call override is active */
+    uint32_t screen_registered; /* 1 while the title's UiCallScreen object is live */
+    uint32_t applied;           /* 1 when VISE's fields are applied to UiCallScreen */
+    uint32_t is_on_call;        /* 1 = connected/hang-up icon, 0 = ringing/phone icon */
+    uint32_t can_launch;        /* 1 when programmatic launch from closed phone is verified (0 in 1.0.2.1) */
+    uint32_t reserved;
+} vise_gameui_phone_call_info_t;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -428,6 +447,40 @@ typedef struct vise_gameui_api_v1 {
      * that already has a key still gets it. */
     vise_status_t (VISE_CALL* text_key)(void* ctx, const char* text, uint32_t* out_hash);
     vise_status_t (VISE_CALL* text_key_release)(void* ctx, uint32_t hash);
+
+    /* Native phone call screen (UiCallScreen, 0xDD4396C6, class 0x15D17818).
+     * call_show() validates caller/status UTF-8 text (caller 1..255 bytes;
+     * status may be NULL/""), allocates text-hook hashes, arms the call state
+     * machine (initial_state must be RINGING or CONNECTED), and applies all
+     * fields immediately when UiCallScreen is registered. When UiCallScreen is
+     * not currently registered, call_show() arms the override for the next
+     * UiCallScreen registration, writes the assigned id to *out_id, and
+     * returns VISE_ERR_UNAVAILABLE (programmatic launch from a closed phone is
+     * unverified in 1.0.2.1). call_update() updates an active call's fields or
+     * state (NULL/"" keeps text, 0 keeps picture key, -1 keeps state).
+     * call_end() restores the script's original fields when UiCallScreen is
+     * live and clears the active call (id == 0 ends any active call).
+     * call_state() fills a lock-free snapshot (safe on script and UI threads). */
+    vise_status_t (VISE_CALL* phone_call_show)(
+        void* ctx,
+        const char* caller_name,
+        const char* status_text,
+        uint64_t icon_key,
+        uint64_t background_key,
+        int32_t initial_state,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* phone_call_update)(
+        void* ctx,
+        uint32_t id,
+        const char* caller_name,
+        const char* status_text,
+        uint64_t icon_key,
+        uint64_t background_key,
+        int32_t state);
+    vise_status_t (VISE_CALL* phone_call_end)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* phone_call_state)(
+        void* ctx,
+        vise_gameui_phone_call_info_t* out_info);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

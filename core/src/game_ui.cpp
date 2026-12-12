@@ -517,6 +517,16 @@ constexpr SymbolSpec phone_event_symbols[] = {
 };
 constexpr uint32_t phone_class_home = 0x910D6A0Fu;
 constexpr uint32_t phone_name_home = 0x5AF9E133u;
+// UiCallScreen (000175_7ba9590e4eceb520.#mt): registered under case-sensitive
+// JOAAT 0xDD4396C6, descriptor 0x31DD38 (class hash 0x15D17818, type 2712).
+// Field offsets are from VM field base (native object pointer + 8).
+constexpr uint32_t phone_call_screen_name = 0xDD4396C6u;
+constexpr uint32_t phone_call_screen_class = 0x15D17818u;
+constexpr uint64_t phone_call_field_caller_name = 0x30u; // _callerNameLabel (0xB2A51B8C)
+constexpr uint64_t phone_call_field_status = 0x38u;      // _callStatusLabel (0x0D958DF4)
+constexpr uint64_t phone_call_field_icon = 0x40u;        // _callIconTiledTextureId (0x0874F7D3)
+constexpr uint64_t phone_call_field_background = 0x48u;  // _backgroundTiledTextureId (0x6BDC8A65)
+constexpr uint64_t phone_call_field_is_on_call = 0x50u;  // _isOnCall (0x9225F6BC)
 constexpr uint64_t phone_field_wallpaper = 0x50u;
 constexpr uint64_t phone_field_grid = 0x28u;
 constexpr uint32_t phone_class_wrapper = 0x3300F2B0u;
@@ -1558,13 +1568,17 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
     }
 
     std::array<char, 768> status{};
+    const char* phone_call_screen_state =
+        runtime.phone_ready.load(std::memory_order_acquire)
+            ? "ready"
+            : (runtime.phone_symbols_ok ? "symbols_ok" : "not_supported");
     std::snprintf(
         status.data(), status.size(),
         "hud=%s (types 0,1,3,4,6,7,8,11,12; verified %u of %u); "
         "prompt=%s (verified %u of %u); groups=prompts; "
         "pictures=%s (verified %u of %u, override=%s); text=%s; pages=%s (verified %u of %u); "
         "radio=%s (verified %u of %u); phone=%s (verified %u of %u); "
-        "phone_app_events=%s; phone_contacts=%s; %s",
+        "phone_app_events=%s; phone_contacts=%s; phone_call_screen=%s; %s",
         runtime.hud_ready ? "ready" : "unavailable", runtime.status_hud_verified,
         static_cast<unsigned>(hud_symbol_count),
         runtime.prompt_ready ? "ready" : "unavailable", runtime.status_prompt_verified,
@@ -1581,6 +1595,7 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
         runtime.status_phone_verified, static_cast<unsigned>(phone_symbol_count),
         runtime.phone_events_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
         runtime.phone_contacts_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
+        phone_call_screen_state,
         menu_status);
     runtime.status_text = status;
 }
@@ -4579,6 +4594,9 @@ struct PhoneRegisterCall {
 void phone_labels_forget() noexcept;
 void phone_labels_notified(GameUiRuntime& runtime, uint64_t field) noexcept;
 void phone_rows_notified(GameUiRuntime& runtime, uint64_t field) noexcept;
+void phone_call_on_register(GameUiRuntime& runtime, uint64_t object) noexcept;
+void phone_call_on_unregister(GameUiRuntime& runtime, uint64_t object) noexcept;
+bool phone_call_field_written(GameUiRuntime& runtime, uint64_t call_screen, uint64_t field) noexcept;
 
 void phone_register_checked(void* user)
 {
@@ -4588,7 +4606,8 @@ void phone_register_checked(void* user)
         return;
     const uint32_t name = static_cast<uint32_t>(args[0]);
     const uint64_t object = args[1];
-    if (object == 0u || (name != phone_name_home && name != phone_contacts_name))
+    if (object == 0u ||
+        (name != phone_name_home && name != phone_contacts_name && name != phone_call_screen_name))
         return;
 
     void* klass = nullptr;
@@ -4598,6 +4617,12 @@ void phone_register_checked(void* user)
         return;
     uint32_t type = 0u;
     std::memcpy(&type, static_cast<uint8_t*>(klass) + 0x18u, sizeof(type));
+    if (name == phone_call_screen_name) {
+        if (type != phone_call_screen_class)
+            return;
+        phone_call_on_register(*call.runtime, object);
+        return;
+    }
     if (name == phone_contacts_name) {
         if (type != phone_contacts_class)
             return;
@@ -4653,6 +4678,11 @@ void phone_unregister_checked(void* user)
         call.runtime->phone_contacts_total_count.store(0u, std::memory_order_release);
         return;
     }
+    const uint64_t call_screen = call.runtime->phone_call_screen.load(std::memory_order_acquire);
+    if (call_screen != 0u && args[0] == call_screen - 8u) {
+        phone_call_on_unregister(*call.runtime, args[0]);
+        return;
+    }
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
     if (home == 0u || args[0] != home - 8u)
         return;
@@ -4674,6 +4704,9 @@ void phone_field_checked(void* user)
     auto& call = *static_cast<PhoneRegisterCall*>(user);
     uint64_t args[1]{};
     if (!phone_cell_args(call.cell, args, 1u))
+        return;
+    const uint64_t call_screen = call.runtime->phone_call_screen.load(std::memory_order_acquire);
+    if (call_screen != 0u && phone_call_field_written(*call.runtime, call_screen, args[0]))
         return;
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
     if (home != 0u) {
@@ -7149,6 +7182,830 @@ vise_status_t VISE_CALL api_phone_is_open(void* ctx, int32_t* out_open) noexcept
     return VISE_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Native UiCallScreen (0xDD4396C6, class 0x15D17818) phone call support.
+// ---------------------------------------------------------------------------
+
+void phone_call_sync_atomics_locked(GameUiRuntime& runtime) noexcept
+{
+    runtime.phone_call_live_state.store(runtime.phone_call.state, std::memory_order_release);
+    runtime.phone_call_live_id.store(runtime.phone_call.id, std::memory_order_release);
+    runtime.phone_call_live_applied.store(runtime.phone_call.applied ? 1u : 0u,
+                                          std::memory_order_release);
+    if (runtime.phone_call.id != 0u)
+        runtime.phone_call_live_on_call.store(runtime.phone_call.is_on_call ? 1u : 0u,
+                                              std::memory_order_release);
+}
+
+bool phone_call_screen_class_ok(uint64_t screen) noexcept
+{
+    if (screen < 0x10008ull)
+        return false;
+    uint64_t klass = 0u;
+    uint32_t class_id = 0u;
+    return phone_read(screen - 8u, klass) && klass != 0u &&
+           phone_read(klass + 0x18u, class_id) && class_id == phone_call_screen_class;
+}
+
+struct PhoneCallBindingLookup {
+    GameUiRuntime* runtime = nullptr;
+    uint64_t object = 0u;
+};
+
+void resolve_phone_call_binding(void* user)
+{
+    auto& state = *static_cast<PhoneCallBindingLookup*>(user);
+    const auto& game = state.runtime->game;
+    const uint64_t registry = reinterpret_cast<uint64_t>(game.phone_binding_registry);
+    uint32_t groups = 0u;
+    uint64_t storage = 0u;
+    if (!registry || !phone_read(registry, groups) || groups == 0u || groups > 4096u ||
+        (groups & (groups - 1u)) != 0u || !phone_read(registry + 8u, storage) || !storage)
+        return;
+
+    uint32_t hash = phone_call_screen_name;
+    hash = (hash ^ (hash >> 16u)) * 0x85EBCA6Bu;
+    hash = (hash ^ (hash >> 13u)) * 0xC2B2AE35u;
+    hash ^= hash >> 16u;
+    for (uint32_t probe = 0u; probe < groups; ++probe) {
+        const uint32_t index = ((hash >> 7u) + probe) & (groups - 1u);
+        const uint64_t group = storage + static_cast<uint64_t>(index) * 0x190u;
+        bool has_empty = false;
+        for (uint32_t slot = 0u; slot < 16u; ++slot) {
+            uint8_t control = 0u;
+            phone_read(group + slot, control);
+            has_empty = has_empty || control == 0x80u;
+            if (control != (hash & 0x7Fu))
+                continue;
+            const uint64_t entry = group + 0x10u + static_cast<uint64_t>(slot) * 0x18u;
+            uint32_t key = 0u;
+            if (!phone_read(entry, key) || key != phone_call_screen_name)
+                continue;
+
+            uint64_t binding = 0u;
+            uint32_t handle = 0u;
+            uint32_t class_id = 0u;
+            if (!phone_read(entry + 8u, binding) || !binding ||
+                !phone_read(binding + 0x4C0u, handle) ||
+                (handle & 0x8000000Fu) != 0x80000002u ||
+                !phone_read(binding + 0x4C8u, class_id) || class_id != phone_call_screen_class)
+                return;
+            const uint64_t object =
+                reinterpret_cast<uint64_t>(game.phone_resolve_ui_handle(handle));
+            uint64_t klass = 0u;
+            if (object && phone_read(object, klass) && klass &&
+                phone_read(klass + 0x18u, class_id) && class_id == phone_call_screen_class)
+                state.object = object;
+            return;
+        }
+        if (has_empty)
+            break;
+    }
+}
+
+uint64_t phone_call_resolve_screen(GameUiRuntime& runtime) noexcept
+{
+    const uint64_t direct = runtime.phone_call_screen.load(std::memory_order_acquire);
+    if (direct != 0u) {
+        struct VerifyCall {
+            uint64_t screen = 0u;
+            bool ok = false;
+        } verify{direct, false};
+        const auto fault = invoke_guarded(
+            [](void* user) {
+                auto& c = *static_cast<VerifyCall*>(user);
+                c.ok = phone_call_screen_class_ok(c.screen);
+            },
+            &verify);
+        if (fault.faulted) {
+            runtime.phone_call_screen.store(0u, std::memory_order_release);
+            disable_phone(runtime, "game ui phone: verifying UiCallScreen faulted");
+            return 0u;
+        }
+        if (verify.ok)
+            return direct;
+        runtime.phone_call_screen.store(0u, std::memory_order_release);
+    }
+
+    if (!runtime.game.phone_binding_registry || !runtime.game.phone_resolve_ui_handle ||
+        !phone_take_lock(runtime, true))
+        return 0u;
+    PhoneCallBindingLookup lookup{&runtime, 0u};
+    const auto fault = invoke_guarded(resolve_phone_call_binding, &lookup);
+    const bool unlocked = phone_take_lock(runtime, false);
+    if (fault.faulted) {
+        disable_phone(runtime, "game ui phone: resolving UiCallScreen binding faulted");
+        return 0u;
+    }
+    if (!unlocked || lookup.object == 0u)
+        return 0u;
+    const uint64_t screen = lookup.object + 8u;
+    runtime.phone_call_screen.store(screen, std::memory_order_release);
+    return screen;
+}
+
+// Writes one 32-bit label field on UiCallScreen only when the 8-byte slot
+// holds a raw 32-bit label hash (upper 32 bits == 0). Refuses to overwrite a
+// 64-bit GC-managed heap reference so the collector is never corrupted.
+bool phone_call_write_label_field(
+    GameUiRuntime& runtime,
+    uint64_t field,
+    uint32_t wanted_hash,
+    bool& saved_valid,
+    uint32_t& saved_value,
+    bool& out_heap_ref_blocked) noexcept
+{
+    uint64_t raw = 0u;
+    if (!phone_read(field, raw))
+        return false;
+    if (raw > 0xFFFFFFFFull) {
+        out_heap_ref_blocked = true;
+        return false;
+    }
+    const auto current = static_cast<uint32_t>(raw);
+    if (!saved_valid) {
+        saved_value = current;
+        saved_valid = true;
+    }
+    if (current == wanted_hash)
+        return true;
+    if (!phone_write(field, wanted_hash))
+        return false;
+    return phone_notify_field(runtime, field);
+}
+
+struct PhoneCallApplyResult {
+    bool class_valid = false;
+    bool applied_any = false;
+    bool label_ref_blocked = false;
+    bool notify_failed = false;
+};
+
+PhoneCallApplyResult phone_call_apply_unchecked(
+    GameUiRuntime& runtime,
+    uint64_t screen,
+    GameUiRuntime::PhoneCallState& call_state) noexcept
+{
+    PhoneCallApplyResult res{};
+    if (!phone_call_screen_class_ok(screen))
+        return res;
+    res.class_valid = true;
+
+    if (call_state.caller_label_hash != 0u) {
+        bool blocked = false;
+        if (phone_call_write_label_field(runtime, screen + phone_call_field_caller_name,
+                                         call_state.caller_label_hash,
+                                         call_state.saved_caller_valid,
+                                         call_state.saved_caller_label, blocked)) {
+            res.applied_any = true;
+        } else if (blocked) {
+            res.label_ref_blocked = true;
+        } else {
+            res.notify_failed = true;
+        }
+    }
+
+    if (call_state.status_label_hash != 0u) {
+        bool blocked = false;
+        if (phone_call_write_label_field(runtime, screen + phone_call_field_status,
+                                         call_state.status_label_hash,
+                                         call_state.saved_status_valid,
+                                         call_state.saved_status_label, blocked)) {
+            res.applied_any = true;
+        } else if (blocked) {
+            res.label_ref_blocked = true;
+        } else {
+            res.notify_failed = true;
+        }
+    }
+
+    if (call_state.icon_key != 0u) {
+        const uint64_t field = screen + phone_call_field_icon;
+        uint64_t cur = 0u;
+        if (phone_read(field, cur)) {
+            if (!call_state.saved_icon_valid) {
+                call_state.saved_icon_key = cur;
+                call_state.saved_icon_valid = true;
+            }
+            if (cur == call_state.icon_key ||
+                (phone_write(field, call_state.icon_key) && phone_notify_field(runtime, field))) {
+                res.applied_any = true;
+            } else {
+                res.notify_failed = true;
+            }
+        }
+    }
+
+    if (call_state.background_key != 0u) {
+        const uint64_t field = screen + phone_call_field_background;
+        uint64_t cur = 0u;
+        if (phone_read(field, cur)) {
+            if (!call_state.saved_background_valid) {
+                call_state.saved_background_key = cur;
+                call_state.saved_background_valid = true;
+            }
+            if (cur == call_state.background_key ||
+                (phone_write(field, call_state.background_key) &&
+                 phone_notify_field(runtime, field))) {
+                res.applied_any = true;
+            } else {
+                res.notify_failed = true;
+            }
+        }
+    }
+
+    {
+        const uint64_t field = screen + phone_call_field_is_on_call;
+        uint8_t cur = 0u;
+        if (phone_read(field, cur) && cur <= 1u) {
+            if (!call_state.saved_on_call_valid) {
+                call_state.saved_on_call = cur;
+                call_state.saved_on_call_valid = true;
+            }
+            if (cur == call_state.is_on_call ||
+                (phone_write(field, call_state.is_on_call) && phone_notify_field(runtime, field))) {
+                res.applied_any = true;
+            } else {
+                res.notify_failed = true;
+            }
+        }
+    }
+
+    if (res.label_ref_blocked) {
+        static std::atomic<uint64_t> last_warn_screen{0u};
+        if (last_warn_screen.exchange(screen) != screen) {
+            char line[180] = {};
+            std::snprintf(line, sizeof(line),
+                          "game ui phone: UiCallScreen %p label slot holds heap ref; skipped raw u32 write",
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(screen)));
+            report(runtime, line);
+        }
+    }
+    return res;
+}
+
+void phone_call_restore_unchecked(
+    GameUiRuntime& runtime,
+    uint64_t screen,
+    const GameUiRuntime::PhoneCallState& prev) noexcept
+{
+    if (!phone_call_screen_class_ok(screen))
+        return;
+    if (prev.saved_caller_valid && prev.caller_label_hash != 0u) {
+        const uint64_t field = screen + phone_call_field_caller_name;
+        uint64_t raw = 0u;
+        if (phone_read(field, raw) && raw == prev.caller_label_hash &&
+            phone_write(field, prev.saved_caller_label))
+            (void)phone_notify_field(runtime, field);
+    }
+    if (prev.saved_status_valid && prev.status_label_hash != 0u) {
+        const uint64_t field = screen + phone_call_field_status;
+        uint64_t raw = 0u;
+        if (phone_read(field, raw) && raw == prev.status_label_hash &&
+            phone_write(field, prev.saved_status_label))
+            (void)phone_notify_field(runtime, field);
+    }
+    if (prev.saved_icon_valid && prev.icon_key != 0u) {
+        const uint64_t field = screen + phone_call_field_icon;
+        uint64_t cur = 0u;
+        if (phone_read(field, cur) && cur == prev.icon_key &&
+            phone_write(field, prev.saved_icon_key))
+            (void)phone_notify_field(runtime, field);
+    }
+    if (prev.saved_background_valid && prev.background_key != 0u) {
+        const uint64_t field = screen + phone_call_field_background;
+        uint64_t cur = 0u;
+        if (phone_read(field, cur) && cur == prev.background_key &&
+            phone_write(field, prev.saved_background_key))
+            (void)phone_notify_field(runtime, field);
+    }
+    if (prev.saved_on_call_valid) {
+        const uint64_t field = screen + phone_call_field_is_on_call;
+        uint8_t cur = 0u;
+        if (phone_read(field, cur) && cur == prev.is_on_call &&
+            phone_write(field, prev.saved_on_call)) {
+            (void)phone_notify_field(runtime, field);
+            runtime.phone_call_live_on_call.store(prev.saved_on_call ? 1u : 0u,
+                                                  std::memory_order_release);
+        }
+    }
+}
+
+void phone_call_on_register(GameUiRuntime& runtime, uint64_t object) noexcept
+{
+    const uint64_t screen = object + 8u;
+    const uint64_t previous = runtime.phone_call_screen.exchange(screen, std::memory_order_acq_rel);
+    if (previous != screen) {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line), "game ui phone: call screen registered screen=%p",
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(screen)));
+        report(runtime, line);
+    }
+
+    uint8_t live_on_call = 0u;
+    if (phone_read(screen + phone_call_field_is_on_call, live_on_call) && live_on_call <= 1u)
+        runtime.phone_call_live_on_call.store(live_on_call, std::memory_order_release);
+
+    GameUiRuntime::PhoneCallState snapshot{};
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id == 0u ||
+            (runtime.phone_call.state != VISE_GAMEUI_PHONE_CALL_RINGING &&
+             runtime.phone_call.state != VISE_GAMEUI_PHONE_CALL_CONNECTED))
+            return;
+        if (previous != screen) {
+            runtime.phone_call.saved_caller_valid = false;
+            runtime.phone_call.saved_status_valid = false;
+            runtime.phone_call.saved_icon_valid = false;
+            runtime.phone_call.saved_background_valid = false;
+            runtime.phone_call.saved_on_call_valid = false;
+            runtime.phone_call.applied = false;
+        }
+        snapshot = runtime.phone_call;
+    }
+
+    const auto res = phone_call_apply_unchecked(runtime, screen, snapshot);
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id == snapshot.id) {
+            runtime.phone_call.saved_caller_valid = snapshot.saved_caller_valid;
+            runtime.phone_call.saved_status_valid = snapshot.saved_status_valid;
+            runtime.phone_call.saved_icon_valid = snapshot.saved_icon_valid;
+            runtime.phone_call.saved_background_valid = snapshot.saved_background_valid;
+            runtime.phone_call.saved_on_call_valid = snapshot.saved_on_call_valid;
+            runtime.phone_call.saved_caller_label = snapshot.saved_caller_label;
+            runtime.phone_call.saved_status_label = snapshot.saved_status_label;
+            runtime.phone_call.saved_icon_key = snapshot.saved_icon_key;
+            runtime.phone_call.saved_background_key = snapshot.saved_background_key;
+            runtime.phone_call.saved_on_call = snapshot.saved_on_call;
+            runtime.phone_call.applied = res.applied_any;
+            phone_call_sync_atomics_locked(runtime);
+        }
+    }
+}
+
+void phone_call_on_unregister(GameUiRuntime& runtime, uint64_t /*object*/) noexcept
+{
+    runtime.phone_call_screen.store(0u, std::memory_order_release);
+    runtime.phone_call_live_on_call.store(0u, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id != 0u && runtime.phone_call.applied) {
+            runtime.phone_call = {};
+            runtime.phone_call.state = VISE_GAMEUI_PHONE_CALL_ENDED;
+        } else {
+            runtime.phone_call.applied = false;
+            runtime.phone_call.saved_caller_valid = false;
+            runtime.phone_call.saved_status_valid = false;
+            runtime.phone_call.saved_icon_valid = false;
+            runtime.phone_call.saved_background_valid = false;
+            runtime.phone_call.saved_on_call_valid = false;
+        }
+        phone_call_sync_atomics_locked(runtime);
+    }
+    report(runtime, "game ui phone: call screen unregistered");
+}
+
+bool phone_call_field_written(GameUiRuntime& runtime, uint64_t call_screen, uint64_t field) noexcept
+{
+    int which = -1;
+    if (field == call_screen + phone_call_field_caller_name)
+        which = 0;
+    else if (field == call_screen + phone_call_field_status)
+        which = 1;
+    else if (field == call_screen + phone_call_field_icon)
+        which = 2;
+    else if (field == call_screen + phone_call_field_background)
+        which = 3;
+    else if (field == call_screen + phone_call_field_is_on_call)
+        which = 4;
+    if (which < 0)
+        return false;
+
+    GameUiRuntime::PhoneCallState snapshot{};
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        snapshot = runtime.phone_call;
+    }
+
+    if (snapshot.id == 0u ||
+        (snapshot.state != VISE_GAMEUI_PHONE_CALL_RINGING &&
+         snapshot.state != VISE_GAMEUI_PHONE_CALL_CONNECTED)) {
+        if (which == 4) {
+            uint8_t cur = 0u;
+            if (phone_read(field, cur) && cur <= 1u)
+                runtime.phone_call_live_on_call.store(cur, std::memory_order_release);
+        }
+        return true;
+    }
+
+    if (which == 0 || which == 1) {
+        const uint32_t wanted =
+            which == 0 ? snapshot.caller_label_hash : snapshot.status_label_hash;
+        if (wanted == 0u)
+            return true;
+        uint64_t raw = 0u;
+        if (!phone_read(field, raw) || raw > 0xFFFFFFFFull)
+            return true;
+        const auto current = static_cast<uint32_t>(raw);
+        if (current == wanted)
+            return true;
+        if (!phone_write(field, wanted))
+            return true;
+        {
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            if (runtime.phone_call.id == snapshot.id) {
+                if (which == 0) {
+                    runtime.phone_call.saved_caller_label = current;
+                    runtime.phone_call.saved_caller_valid = true;
+                } else {
+                    runtime.phone_call.saved_status_label = current;
+                    runtime.phone_call.saved_status_valid = true;
+                }
+                runtime.phone_call.applied = true;
+                phone_call_sync_atomics_locked(runtime);
+            }
+        }
+        (void)phone_notify_field(runtime, field);
+        return true;
+    }
+
+    if (which == 2 || which == 3) {
+        const uint64_t wanted = which == 2 ? snapshot.icon_key : snapshot.background_key;
+        if (wanted == 0u)
+            return true;
+        uint64_t current = 0u;
+        if (!phone_read(field, current) || current == wanted || !phone_write(field, wanted))
+            return true;
+        {
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            if (runtime.phone_call.id == snapshot.id) {
+                if (which == 2) {
+                    runtime.phone_call.saved_icon_key = current;
+                    runtime.phone_call.saved_icon_valid = true;
+                } else {
+                    runtime.phone_call.saved_background_key = current;
+                    runtime.phone_call.saved_background_valid = true;
+                }
+                runtime.phone_call.applied = true;
+                phone_call_sync_atomics_locked(runtime);
+            }
+        }
+        (void)phone_notify_field(runtime, field);
+        return true;
+    }
+
+    uint8_t current = 0u;
+    if (!phone_read(field, current) || current > 1u || current == snapshot.is_on_call ||
+        !phone_write(field, snapshot.is_on_call))
+        return true;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id == snapshot.id) {
+            runtime.phone_call.saved_on_call = current;
+            runtime.phone_call.saved_on_call_valid = true;
+            runtime.phone_call.applied = true;
+            phone_call_sync_atomics_locked(runtime);
+        }
+    }
+    (void)phone_notify_field(runtime, field);
+    return true;
+}
+
+bool phone_call_picture_key_ok(GameUiRuntime& runtime, uint64_t key,
+                               vise_status_t& out_error) noexcept
+{
+    if (key == 0u)
+        return true;
+    uint64_t picture = 0u;
+    uint32_t texture_hash = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    if (find_picture_by_key(runtime, key, picture, texture_hash, width, height)) {
+        if (!runtime.picture_override.load(std::memory_order_acquire)) {
+            out_error = VISE_ERR_NOT_SUPPORTED;
+            return false;
+        }
+        if (width > 512u || height > 512u) {
+            out_error = VISE_ERR_INVALID_ARG;
+            return false;
+        }
+    }
+    return true;
+}
+
+vise_status_t phone_call_apply_live(
+    GameUiRuntime& runtime,
+    uint64_t screen,
+    uint32_t call_id,
+    bool& out_applied) noexcept
+{
+    out_applied = false;
+    GameUiRuntime::PhoneCallState snapshot{};
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id != call_id)
+            return VISE_ERR_NOT_FOUND;
+        snapshot = runtime.phone_call;
+    }
+
+    struct ApplyCall {
+        GameUiRuntime* runtime = nullptr;
+        uint64_t screen = 0u;
+        GameUiRuntime::PhoneCallState state{};
+        PhoneCallApplyResult res{};
+    } call{&runtime, screen, snapshot, {}};
+
+    const auto fault = invoke_guarded(
+        [](void* user) {
+            auto& c = *static_cast<ApplyCall*>(user);
+            c.res = phone_call_apply_unchecked(*c.runtime, c.screen, c.state);
+        },
+        &call);
+    if (fault.faulted) {
+        runtime.phone_call_screen.store(0u, std::memory_order_release);
+        disable_phone(runtime, "game ui phone: writing UiCallScreen fields faulted");
+        return VISE_ERR_INTERNAL;
+    }
+    if (!call.res.class_valid) {
+        runtime.phone_call_screen.store(0u, std::memory_order_release);
+        return VISE_ERR_UNAVAILABLE;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (runtime.phone_call.id == call_id) {
+            runtime.phone_call.saved_caller_valid = call.state.saved_caller_valid;
+            runtime.phone_call.saved_status_valid = call.state.saved_status_valid;
+            runtime.phone_call.saved_icon_valid = call.state.saved_icon_valid;
+            runtime.phone_call.saved_background_valid = call.state.saved_background_valid;
+            runtime.phone_call.saved_on_call_valid = call.state.saved_on_call_valid;
+            runtime.phone_call.saved_caller_label = call.state.saved_caller_label;
+            runtime.phone_call.saved_status_label = call.state.saved_status_label;
+            runtime.phone_call.saved_icon_key = call.state.saved_icon_key;
+            runtime.phone_call.saved_background_key = call.state.saved_background_key;
+            runtime.phone_call.saved_on_call = call.state.saved_on_call;
+            runtime.phone_call.applied = call.res.applied_any;
+            phone_call_sync_atomics_locked(runtime);
+        }
+    }
+    out_applied = call.res.applied_any;
+    if (call.res.notify_failed)
+        return VISE_ERR_INTERNAL;
+    return call.res.applied_any ? VISE_OK : VISE_ERR_NOT_SUPPORTED;
+}
+
+vise_status_t VISE_CALL api_phone_call_show(
+    void* ctx,
+    const char* caller_name,
+    const char* status_text,
+    uint64_t icon_key,
+    uint64_t background_key,
+    int32_t initial_state,
+    uint32_t* out_id) noexcept
+{
+    if (!out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    std::string caller;
+    std::string status;
+    if (!runtime || !caller_name || !read_text(caller_name, caller) || caller.empty() ||
+        !read_text(status_text, status) ||
+        (initial_state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_RINGING) &&
+         initial_state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED)))
+        return VISE_ERR_INVALID_ARG;
+
+    if (!runtime->thread_ready || !runtime->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!runtime->phone_ready.load(std::memory_order_acquire))
+        return runtime->phone_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    if (runtime->phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+
+    vise_status_t pic_err = VISE_OK;
+    if (!phone_call_picture_key_ok(*runtime, icon_key, pic_err) ||
+        !phone_call_picture_key_ok(*runtime, background_key, pic_err))
+        return pic_err;
+
+    const uint32_t caller_hash = TextHook::instance().add(caller);
+    if (caller_hash == 0u)
+        return VISE_ERR_OUT_OF_MEMORY;
+    uint32_t status_hash = 0u;
+    if (!status.empty()) {
+        status_hash = TextHook::instance().add(status);
+        if (status_hash == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t id = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        id = runtime->next_phone_call_id++;
+        if (id == 0u)
+            id = runtime->next_phone_call_id++;
+        // Preserve saved script values if replacing an already-applied call on the same live screen.
+        const GameUiRuntime::PhoneCallState prev = runtime->phone_call;
+        GameUiRuntime::PhoneCallState next{};
+        next.id = id;
+        next.state = static_cast<uint32_t>(initial_state);
+        next.caller_label_hash = caller_hash;
+        next.status_label_hash = status_hash;
+        next.icon_key = icon_key;
+        next.background_key = background_key;
+        next.is_on_call =
+            initial_state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? 1u : 0u;
+        if (prev.applied && runtime->phone_call_screen.load(std::memory_order_acquire) != 0u) {
+            next.saved_caller_valid = prev.saved_caller_valid;
+            next.saved_status_valid = prev.saved_status_valid;
+            next.saved_icon_valid = prev.saved_icon_valid;
+            next.saved_background_valid = prev.saved_background_valid;
+            next.saved_on_call_valid = prev.saved_on_call_valid;
+            next.saved_caller_label = prev.saved_caller_label;
+            next.saved_status_label = prev.saved_status_label;
+            next.saved_icon_key = prev.saved_icon_key;
+            next.saved_background_key = prev.saved_background_key;
+            next.saved_on_call = prev.saved_on_call;
+        }
+        runtime->phone_call = next;
+        phone_call_sync_atomics_locked(*runtime);
+    }
+    *out_id = id;
+
+    const uint64_t screen = phone_call_resolve_screen(*runtime);
+    if (screen == 0u) {
+        char line[180] = {};
+        std::snprintf(
+            line, sizeof(line), "game ui phone: call show id=0x%08X state=%s screen=(null) armed",
+            id,
+            initial_state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? "connected"
+                                                                                    : "ringing");
+        report(*runtime, line);
+        return VISE_ERR_UNAVAILABLE;
+    }
+
+    bool applied = false;
+    const vise_status_t res = phone_call_apply_live(*runtime, screen, id, applied);
+    {
+        char line[200] = {};
+        std::snprintf(
+            line, sizeof(line), "game ui phone: call show id=0x%08X state=%s screen=%p applied=%u",
+            id,
+            initial_state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? "connected"
+                                                                                    : "ringing",
+            reinterpret_cast<void*>(static_cast<uintptr_t>(screen)), applied ? 1u : 0u);
+        report(*runtime, line);
+    }
+    return res;
+}
+
+vise_status_t VISE_CALL api_phone_call_update(
+    void* ctx,
+    uint32_t id,
+    const char* caller_name,
+    const char* status_text,
+    uint64_t icon_key,
+    uint64_t background_key,
+    int32_t state) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    std::string caller;
+    std::string status;
+    if (!runtime || id == 0u || !read_text(caller_name, caller) || !read_text(status_text, status) ||
+        (state != -1 &&
+         state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_RINGING) &&
+         state != static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED)))
+        return VISE_ERR_INVALID_ARG;
+
+    if (!runtime->thread_ready || !runtime->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!runtime->phone_ready.load(std::memory_order_acquire))
+        return runtime->phone_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    if (runtime->phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+
+    vise_status_t pic_err = VISE_OK;
+    if (!phone_call_picture_key_ok(*runtime, icon_key, pic_err) ||
+        !phone_call_picture_key_ok(*runtime, background_key, pic_err))
+        return pic_err;
+
+    uint32_t caller_hash = 0u;
+    if (!caller.empty()) {
+        caller_hash = TextHook::instance().add(caller);
+        if (caller_hash == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+    }
+    uint32_t status_hash = 0u;
+    if (!status.empty()) {
+        status_hash = TextHook::instance().add(status);
+        if (status_hash == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        if (runtime->phone_call.id != id)
+            return VISE_ERR_NOT_FOUND;
+        if (caller_hash != 0u)
+            runtime->phone_call.caller_label_hash = caller_hash;
+        if (status_hash != 0u)
+            runtime->phone_call.status_label_hash = status_hash;
+        if (icon_key != 0u)
+            runtime->phone_call.icon_key = icon_key;
+        if (background_key != 0u)
+            runtime->phone_call.background_key = background_key;
+        if (state != -1) {
+            runtime->phone_call.state = static_cast<uint32_t>(state);
+            runtime->phone_call.is_on_call =
+                state == static_cast<int32_t>(VISE_GAMEUI_PHONE_CALL_CONNECTED) ? 1u : 0u;
+        }
+        phone_call_sync_atomics_locked(*runtime);
+    }
+
+    const uint64_t screen = phone_call_resolve_screen(*runtime);
+    if (screen == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    bool applied = false;
+    return phone_call_apply_live(*runtime, screen, id, applied);
+}
+
+vise_status_t VISE_CALL api_phone_call_end(void* ctx, uint32_t id) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime->thread_ready || !runtime->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!runtime->phone_ready.load(std::memory_order_acquire))
+        return runtime->phone_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    if (runtime->phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+
+    GameUiRuntime::PhoneCallState prev{};
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        if (runtime->phone_call.id == 0u)
+            return id == 0u ? VISE_OK : VISE_ERR_NOT_FOUND;
+        if (id != 0u && runtime->phone_call.id != id)
+            return VISE_ERR_NOT_FOUND;
+        prev = runtime->phone_call;
+        runtime->phone_call = {};
+        runtime->phone_call.state = VISE_GAMEUI_PHONE_CALL_ENDED;
+        phone_call_sync_atomics_locked(*runtime);
+    }
+
+    const uint64_t screen = runtime->phone_call_screen.load(std::memory_order_acquire);
+    if (screen != 0u && prev.applied) {
+        struct RestoreCall {
+            GameUiRuntime* runtime = nullptr;
+            uint64_t screen = 0u;
+            GameUiRuntime::PhoneCallState prev{};
+        } call{runtime, screen, prev};
+        const auto fault = invoke_guarded(
+            [](void* user) {
+                auto& c = *static_cast<RestoreCall*>(user);
+                phone_call_restore_unchecked(*c.runtime, c.screen, c.prev);
+            },
+            &call);
+        if (fault.faulted) {
+            runtime->phone_call_screen.store(0u, std::memory_order_release);
+            disable_phone(*runtime, "game ui phone: restoring UiCallScreen fields faulted");
+            return VISE_ERR_INTERNAL;
+        }
+    } else if (screen == 0u) {
+        runtime->phone_call_live_on_call.store(0u, std::memory_order_release);
+    }
+
+    {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line), "game ui phone: call ended id=0x%08X", prev.id);
+        report(*runtime, line);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_call_state(
+    void* ctx,
+    vise_gameui_phone_call_info_t* out_info) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !out_info)
+        return VISE_ERR_INVALID_ARG;
+    if (out_info->size != 0u && out_info->size < sizeof(vise_gameui_phone_call_info_t))
+        return VISE_ERR_INVALID_ARG;
+
+    const uint64_t screen = runtime->phone_call_screen.load(std::memory_order_acquire);
+    out_info->size = static_cast<uint32_t>(sizeof(vise_gameui_phone_call_info_t));
+    out_info->state = runtime->phone_call_live_state.load(std::memory_order_acquire);
+    out_info->active_id = runtime->phone_call_live_id.load(std::memory_order_acquire);
+    out_info->screen_registered = screen != 0u ? 1u : 0u;
+    out_info->applied = runtime->phone_call_live_applied.load(std::memory_order_acquire);
+    out_info->is_on_call = runtime->phone_call_live_on_call.load(std::memory_order_acquire);
+    out_info->can_launch = 0u;
+    out_info->reserved = 0u;
+    return VISE_OK;
+}
+
 vise_status_t VISE_CALL api_phone_screen_rect(
     void* ctx,
     float* out_x,
@@ -9599,6 +10456,11 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_home.store(0u, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_call_screen.store(0u, std::memory_order_release);
+    runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE, std::memory_order_release);
+    runtime.phone_call_live_id.store(0u, std::memory_order_release);
+    runtime.phone_call_live_applied.store(0u, std::memory_order_release);
+    runtime.phone_call_live_on_call.store(0u, std::memory_order_release);
     runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
     runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
     runtime.phone_contacts_total_count.store(0u, std::memory_order_release);
@@ -9608,9 +10470,12 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
         runtime.phone_focus = {};
+        runtime.phone_call = {};
+        runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
     }
     g_phone_runtime.store(&runtime, std::memory_order_release);
+    refresh_game_ui_status(runtime);
 }
 
 void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept
@@ -10391,6 +11256,10 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_label_rows = &api_phone_label_rows;
     api.text_key = &api_text_key;
     api.text_key_release = &api_text_key_release;
+    api.phone_call_show = &api_phone_call_show;
+    api.phone_call_update = &api_phone_call_update;
+    api.phone_call_end = &api_phone_call_end;
+    api.phone_call_state = &api_phone_call_state;
     return &api;
 }
 
@@ -10482,6 +11351,11 @@ bool init_game_ui(
     runtime.phone_home.store(0u, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_call_screen.store(0u, std::memory_order_release);
+    runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE, std::memory_order_release);
+    runtime.phone_call_live_id.store(0u, std::memory_order_release);
+    runtime.phone_call_live_applied.store(0u, std::memory_order_release);
+    runtime.phone_call_live_on_call.store(0u, std::memory_order_release);
     runtime.phone_contacts_item_source_base.store(0u, std::memory_order_release);
     runtime.phone_contacts_stock_count.store(0u, std::memory_order_release);
     runtime.phone_contacts_total_count.store(0u, std::memory_order_release);
@@ -10491,6 +11365,8 @@ bool init_game_ui(
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
         runtime.phone_focus = {};
+        runtime.phone_call = {};
+        runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
     }
     runtime.hud_disabled.store(false, std::memory_order_release);

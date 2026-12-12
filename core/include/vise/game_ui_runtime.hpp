@@ -300,9 +300,37 @@ struct GameUiRuntime {
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
     std::atomic<uint64_t> phone_contacts_obj{0u};
+    std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};
     std::atomic<bool> phone_fill_active{false};
+    std::atomic<uint32_t> phone_call_live_state{VISE_GAMEUI_PHONE_CALL_IDLE};
+    std::atomic<uint32_t> phone_call_live_id{0u};
+    std::atomic<uint32_t> phone_call_live_applied{0u};
+    std::atomic<uint32_t> phone_call_live_on_call{0u};
     std::mutex phone_mutex; // guards the fields below
+    struct PhoneCallState {
+        uint32_t id = 0u;
+        uint32_t state = VISE_GAMEUI_PHONE_CALL_IDLE;
+        uint32_t caller_label_hash = 0u;
+        uint32_t status_label_hash = 0u;
+        uint64_t icon_key = 0u;
+        uint64_t background_key = 0u;
+        uint8_t is_on_call = 0u;
+        bool applied = false;
+        bool saved_caller_valid = false;
+        bool saved_status_valid = false;
+        bool saved_icon_valid = false;
+        bool saved_background_valid = false;
+        bool saved_on_call_valid = false;
+        uint32_t saved_caller_label = 0u;
+        uint32_t saved_status_label = 0u;
+        uint64_t saved_icon_key = 0u;
+        uint64_t saved_background_key = 0u;
+        uint8_t saved_on_call = 0u;
+    };
+    static constexpr uint32_t first_phone_call_id = 0x4C414301u;
+    PhoneCallState phone_call{};
+    uint32_t next_phone_call_id = first_phone_call_id;
     std::array<PhoneApp, 8> phone_apps{};
     PhoneFocus phone_focus{};
     uint32_t next_phone_app_id = phone_first_app_id;
