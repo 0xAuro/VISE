@@ -1,5 +1,6 @@
 #pragma once
 
+#include "anim_player.hpp"
 #include "explosion_catalog.hpp"
 #include "fast_run_hooks.hpp"
 #include "input_nav.hpp"
@@ -7,10 +8,12 @@
 #include "luau_script_manager.hpp"
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
+#include "mission_replay.hpp"
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
 #include "plugin_menu_registry.hpp"
+#include "protagonist_stats.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
 #include "vehicle_favorites.hpp"
@@ -1154,6 +1157,11 @@ private:
     void release_carried_entity(vise::NativeHandle ped, bool throw_forward, bool is_shutdown = false);
     void apply_bodyguards_tick(vise::NativeHandle ped);
     void apply_blips_tick();
+    void advance_anim_player_tick(vise::NativeHandle ped, double dt);
+    void advance_mission_replay_tick(double dt);
+    void sample_core_stats_tick(vise::NativeHandle ped, double dt);
+    void request_custom_anim_playback(const std::string& dict_input, const std::string& clip_input);
+    void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
     void clear_all_bookmark_blips();
     void attach_spawned_vehicle_blip(vise::NativeHandle veh);
@@ -1256,6 +1264,14 @@ private:
     MenuPage build_self_scenarios_page();
     MenuPage build_self_scenarios_all_page();
     MenuPage build_self_scenario_category_page(const std::string& category_id);
+    MenuPage build_self_animations_page();
+    MenuPage build_self_anim_favorites_page();
+    MenuPage build_self_anim_all_page();
+    MenuPage build_self_anim_category_page(const std::string& category_id);
+    MenuPage build_self_core_stats_page();
+    MenuPage build_world_missions_page();
+    MenuPage build_world_missions_list_page(bool verified_only);
+    MenuPage build_mission_detail_page(std::size_t mission_idx);
     MenuPage build_saved_locations_page();
     MenuPage build_saved_positions_page();
     MenuPage build_saved_bookmarks_delete_page();
@@ -1399,6 +1415,24 @@ private:
     bool luau_snapshot_loaded_ = false;
     std::chrono::steady_clock::time_point luau_last_scan_{};
 
+    // Animation Player, Mission Replay / Stage Launcher, and Protagonist Core Stats state (guarded by state_mutex_).
+    anims::AnimPlaybackOptions anim_opts_{};
+    anims::AnimFavorites anim_favorites_{};
+    std::string anim_custom_dict_input_;
+    std::string anim_custom_clip_input_;
+    std::string anim_last_played_label_;
+    stats::CoreStatsState core_stats_{};
+    stats::CoreStatsSnapshot core_stats_snap_{};
+    bool mission_allow_risky_ = false;
+    missions::StageSelectionMode mission_stage_mode_ = missions::StageSelectionMode::Stage1;
+    uint32_t mission_custom_stage_hash_ = 0u;
+    std::string mission_custom_stage_label_;
+    bool mission_flag_live_ = false;
+    bool mission_flag_readable_ = false;
+    double mission_teardown_cooldown_sec_ = 0.0;
+    std::vector<missions::ActiveMissionThread> active_mission_threads_cache_;
+    missions::ScriptProgramInfo last_inspected_mission_prog_{};
+
     // Thread-safe HUD & live diagnostics snapshots.
     mutable std::mutex hud_mutex_;
     HudState hud_{};
@@ -1539,6 +1573,12 @@ private:
     std::deque<vise::NativeHandle> cannon_vehicles_;
     uint32_t saved_outfit_collection_ = kInvalidOutfitCollection;
     bool facial_mood_applied_ = false;
+
+    // Script-thread-only runtime state for Animation Player, Mission Replay, and Core Stats.
+    anims::AnimRequestState anim_request_{};
+    missions::MissionStreamState mission_stream_{};
+    double mission_poll_timer_sec_ = 0.0;
+    double core_stats_poll_timer_sec_ = 0.0;
 
     double uptime_seconds_ = 0.0;
     bool crash_guard_active_ = false;

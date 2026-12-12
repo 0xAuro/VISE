@@ -1300,6 +1300,9 @@ void Trainer::on_script_tick(double dt_seconds) {
     apply_carry_tick(ped, dt);
     apply_bodyguards_tick(ped);
     apply_blips_tick();
+    advance_anim_player_tick(ped, dt);
+    advance_mission_replay_tick(dt);
+    sample_core_stats_tick(ped, dt);
     update_hud_snapshot(ped);
 }
 
@@ -6526,6 +6529,8 @@ void Trainer::shutdown_restore() {
         pending_live_dress_cleanup_ = {};
         pending_protag_bring_ = {};
         pending_cannon_veh_ = {};
+        anim_request_ = {};
+        mission_stream_ = {};
         original_protagonist_ped_ = {};
         original_protagonist_model_hash_ = 0u;
         original_protagonist_perschar_hash_ = 0u;
@@ -6928,6 +6933,28 @@ void Trainer::shutdown_restore() {
         clear_seatbelt_flags(p);
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p,
                         natives::ped_config_flag::PREVENT_AUTO_SHUFFLE_TO_DRIVERS_SEAT, false);
+        anims::stop_active_animation(inv_, p, anim_request_);
+        {
+            stats::CoreStatsState ccopy{};
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                ccopy = core_stats_;
+                core_stats_.health_boost_active = false;
+                core_stats_.stamina_boost_active = false;
+                core_stats_.focus_boost_active = false;
+                core_stats_.infinite_breath_flag = false;
+                core_stats_.health_recharge_mult = 1.0f;
+                core_stats_.max_health_recharge_pct = 1.0f;
+                core_stats_.stamina_depletion_mult = 1.0f;
+                core_stats_.stamina_recharge_mult = 1.0f;
+            }
+            stats::restore_core_stats_on_unload(inv_, p, ccopy);
+        }
+        if (mission_stream_.script_requested && mission_stream_.script_hash != 0u) {
+            inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, mission_stream_.script_hash);
+            mission_stream_.script_requested = false;
+        }
+        mission_stream_ = {};
 
         if (longarm_limit_modified_) {
             const int32_t cur_inv = inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, p);
@@ -7584,6 +7611,11 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "self_scenarios")  return build_self_scenarios_page();
     if (menu_id == "self_scen_all")   return build_self_scenarios_all_page();
     if (menu_id.rfind("scen_cat_", 0) == 0) return build_self_scenario_category_page(menu_id);
+    if (menu_id == "self_animations")     return build_self_animations_page();
+    if (menu_id == "self_anim_favorites") return build_self_anim_favorites_page();
+    if (menu_id == "self_anim_all")       return build_self_anim_all_page();
+    if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
+    if (menu_id == "self_core_stats")     return build_self_core_stats_page();
     if (menu_id == "wanted")          return build_wanted_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
@@ -7610,6 +7642,15 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "camera")          return build_camera_page();
     if (menu_id == "camera_freecam")  return build_camera_freecam_page();
     if (menu_id == "world")           return build_world_page();
+    if (menu_id == "world_missions")          return build_world_missions_page();
+    if (menu_id == "world_missions_verified") return build_world_missions_list_page(true);
+    if (menu_id == "world_missions_all")      return build_world_missions_list_page(false);
+    {
+        std::size_t mission_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "mission_detail_", mission_idx)) {
+            return build_mission_detail_page(mission_idx);
+        }
+    }
     if (menu_id == "world_carry")     return build_world_carry_page();
     if (menu_id == "world_zones")     return build_world_zones_page();
     if (menu_id == "world_audio")     return build_world_audio_page();
@@ -7792,6 +7833,38 @@ MenuPage Trainer::build_self_page() {
             "self_scenarios");
         scen_row.right_text = std::to_string(kScenarioCatalog.size());
         p.rows.push_back(std::move(scen_row));
+    }
+
+    {
+        std::size_t fav_count = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            fav_count = anim_favorites_.count();
+        }
+        MenuRow anim_row = make_submenu(
+            "Animation Player",
+            "Curated 1.0.2.1 ped animations, favorites, '/' search, and custom REQUEST_ANIM_DICT + PLAY_ENTITY_SCRIPTED_ANIM player.",
+            "self_animations");
+        anim_row.right_text = (fav_count > 0u)
+            ? (std::to_string(anims::kCuratedAnimPresets.size()) + " | " + std::to_string(fav_count) + " fav")
+            : std::to_string(anims::kCuratedAnimPresets.size());
+        p.rows.push_back(std::move(anim_row));
+    }
+
+    {
+        stats::CoreStatsSnapshot csnap{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            csnap = core_stats_snap_;
+        }
+        MenuRow core_row = make_submenu(
+            "Protagonist Core Stats",
+            "Verified 1.0.2.1 health, stamina, focus, 6-zone armor, breath, core boosts, and ATTRIBUTE base ranks.",
+            "self_core_stats");
+        if (csnap.valid) {
+            core_row.right_text = stats::format_core_summary(csnap);
+        }
+        p.rows.push_back(std::move(core_row));
     }
 
     p.rows.push_back(make_toggle("God Mode", "Applies both player and entity invincibility.", st.god_mode,
@@ -11757,6 +11830,25 @@ MenuPage Trainer::build_world_page() {
     p.id = "world";
     p.subtitle = "WORLD & TIME";
 
+    {
+        bool mflag = false;
+        std::size_t mthreads = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mflag = mission_flag_live_;
+            mthreads = active_mission_threads_cache_.size();
+        }
+        MenuRow miss_row = make_submenu(
+            "Mission Replay / Stage Launcher",
+            "Verified 1.0.2.1 story mission catalog, Stage 1/0 picker, active-mission save guard, thread controls & trigger warps.",
+            "world_missions");
+        if (mflag || mthreads > 0u) {
+            miss_row.right_text = "ACTIVE";
+        } else {
+            miss_row.right_text = std::to_string(missions::kMissionCatalog.size());
+        }
+        p.rows.push_back(std::move(miss_row));
+    }
     p.rows.push_back(make_submenu("Zones & Pathfind",       "Live Leonida area/street hash, road warps, minimap zone & density.", "world_zones"));
     p.rows.push_back(make_submenu("Weather",                "Apply live loaded weather types via SET_CURR_WEATHER_STATE.",   "world_weather"));
     p.rows.push_back(make_submenu("Time",                   "Jump to time presets, step hours, pause, or scale clock speed.",  "world_time"));
@@ -18681,6 +18773,1300 @@ MenuPage Trainer::build_wardrobe_strip_page() {
             std::string(tag.description) + " [" + format_hash32(h) + "]",
             [this, h, name]() { remove_wardrobe_tag(h, name); },
             tag.tag_name));
+    }
+
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Animation Player (Player > Animation Player)
+// ---------------------------------------------------------------------------
+
+void Trainer::request_custom_anim_playback(const std::string& dict_input,
+                                           const std::string& clip_input) {
+    uint32_t dict_hash = 0u;
+    uint32_t clip_hash = 0u;
+    if (!anims::parse_hash_or_name_u32(dict_input, dict_hash)) {
+        notify("Invalid anim dict (enter name or 0xHEX hash)");
+        return;
+    }
+    if (!anims::parse_hash_or_name_u32(clip_input, clip_hash)) {
+        notify("Invalid anim clip (enter name or 0xHEX hash)");
+        return;
+    }
+    anims::AnimPlaybackOptions opts{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        anim_custom_dict_input_ = dict_input;
+        anim_custom_clip_input_ = clip_input;
+    }
+    enqueue([this, dict_hash, clip_hash, dict_input, clip_input, opts]() {
+        const auto ped = get_player_ped();
+        if (!ped.valid()) {
+            notify("No active player ped");
+            return;
+        }
+        const auto outcome = anims::begin_anim_dict_request(
+            anim_request_,
+            dict_hash,
+            clip_hash,
+            dict_input,
+            clip_input,
+            opts,
+            [this](uint32_t dh) { return inv_.call<bool>(natives::hash::DOES_ANIM_DICT_EXIST, dh); },
+            [this](uint32_t dh) { inv_.call<void>(natives::hash::REQUEST_ANIM_DICT, dh); },
+            [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); });
+        if (outcome == anims::AnimTickOutcome::DictMissing) {
+            notify("Anim dict not found in 1.0.2.1: " + format_hash32(dict_hash));
+            return;
+        }
+        notify("Streaming anim dict " + format_hash32(dict_hash) + "...");
+    });
+}
+
+void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
+    if (anim_request_.phase != anims::AnimRequestPhase::WaitingDict) {
+        return;
+    }
+    const auto outcome = anims::advance_anim_request_tick(
+        anim_request_,
+        dt,
+        [this](uint32_t dh) { return inv_.call<bool>(natives::hash::HAS_ANIM_DICT_LOADED, dh); },
+        [this, ped](uint32_t dh, uint32_t ch, const anims::AnimPlaybackOptions& opts) {
+            const vise::Vec3 pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+            const vise::Vec3 rot = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_ROTATION, ped, static_cast<int32_t>(2));
+            const auto params = anims::build_scripted_anim_params(dh, ch, opts, pos, rot);
+            inv_.call<void>(natives::hash::PLAY_ENTITY_SCRIPTED_ANIM, ped, &params);
+        },
+        [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); });
+
+    if (outcome == anims::AnimTickOutcome::StartedPlaying) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_last_played_label_ = anim_request_.dict_label + " / " + anim_request_.clip_label;
+        }
+        notify("Playing anim: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
+    } else if (outcome == anims::AnimTickOutcome::TimedOut) {
+        notify("Timed out loading anim dict " + format_hash32(anim_request_.dict_hash));
+    }
+}
+
+MenuPage Trainer::build_self_animations_page() {
+    anims::AnimPlaybackOptions opts{};
+    std::size_t fav_count = 0u;
+    std::string custom_dict;
+    std::string custom_clip;
+    std::string last_played;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        fav_count = anim_favorites_.count();
+        custom_dict = anim_custom_dict_input_;
+        custom_clip = anim_custom_clip_input_;
+        last_played = anim_last_played_label_;
+    }
+
+    MenuPage p{};
+    p.id = "self_animations";
+    p.subtitle = "ANIMATION PLAYER";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation (STOP_ANIM_TASK + STOP_ANIM_PLAYBACK), unloads anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    {
+        MenuRow fav_row = make_submenu(
+            "Favorite Animations",
+            "Quick-play your starred animations. Press Right / F7 / X on any preset to favorite or unfavorite.",
+            "self_anim_favorites");
+        fav_row.right_text = std::to_string(fav_count);
+        p.rows.push_back(std::move(fav_row));
+    }
+
+    {
+        MenuRow all_row = make_submenu(
+            "Search All Curated Presets (Press /)",
+            "Browse or live-search all 48 curated 1.0.2.1 ped animations (dance, sit, smoke, lean, phone, gym, combat).",
+            "self_anim_all");
+        all_row.right_text = std::to_string(anims::kCuratedAnimPresets.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    p.rows.push_back(make_section("CATEGORIES"));
+    for (const auto& cat : anims::kCuratedAnimCategories) {
+        std::size_t cat_count = 0u;
+        for (const auto& pr : anims::kCuratedAnimPresets) {
+            if (std::string_view(pr.category_id) == cat.id) {
+                ++cat_count;
+            }
+        }
+        MenuRow r = make_submenu(cat.label, cat.description, cat.id);
+        r.right_text = std::to_string(cat_count);
+        p.rows.push_back(std::move(r));
+    }
+
+    p.rows.push_back(make_section("PLAYBACK FLAGS & OPTIONS"));
+    p.rows.push_back(make_toggle(
+        "Loop Animation",
+        "Sets eAnimFlags bit 0 (AF_LOOPING) for scripted dict+clip animations.",
+        opts.loop,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.loop = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Hold Last Frame",
+        "Sets eAnimFlags bit 1 (AF_HOLD_LAST_FRAME) when a scripted clip finishes.",
+        opts.hold_last_frame,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.hold_last_frame = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Upper Body Only",
+        "Sets eAnimFlags bit 4 (AF_UPPERBODY) so legs remain free during scripted clips.",
+        opts.upper_body,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.upper_body = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Movable / Secondary Slot",
+        "Sets eAnimFlags bit 5 (AF_SECONDARY) so you can move while playing scripted clips.",
+        opts.movable,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.movable = v; }));
+
+    p.rows.push_back(make_float_slider(
+        "Playback Speed",
+        "Scripted animation playback rate multiplier (0.25x to 2.50x).",
+        anims::sanitize_playback_rate(opts.playback_rate),
+        anims::kMinPlaybackRate, anims::kMaxPlaybackRate, 0.25f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.playback_rate = anims::sanitize_playback_rate(v);
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Curated Play Mode: At Position",
+        "Off = TASK_START_SCENARIO_IN_PLACE_HASH (default); On = TASK_START_SCENARIO_AT_POSITION at current coords.",
+        opts.use_at_position,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.use_at_position = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Play Enter Transition",
+        "Plays entry transition animation when starting curated scenarios in place.",
+        opts.play_enter_anim,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.play_enter_anim = v; }));
+
+    p.rows.push_back(make_section("CUSTOM ANIM DICT & CLIP (1.0.2.1 JOAAT32)"));
+    p.rows.push_back(make_text_input(
+        "Set Anim Dict (Name or 0xHEX)",
+        "Streams via STREAMING::REQUEST_ANIM_DICT(joaat32). Verified with DOES_ANIM_DICT_EXIST before requesting.",
+        "Anim Dict name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim dict input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_dict_input_ = val;
+            }
+            notify("Anim Dict set: " + val + " (" + format_hash32(h) + ")");
+        },
+        custom_dict.empty() ? "SET DICT" : custom_dict));
+
+    p.rows.push_back(make_text_input(
+        "Set Anim Clip (Name or 0xHEX)",
+        "Clip name or 0xHEX hash passed in ScriptedAnimParams+0x0C to TASK::PLAY_ENTITY_SCRIPTED_ANIM.",
+        "Anim Clip name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim clip input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_clip_input_ = val;
+            }
+            notify("Anim Clip set: " + val + " (" + format_hash32(h) + ")");
+        },
+        custom_clip.empty() ? "SET CLIP" : custom_clip));
+
+    p.rows.push_back(make_action(
+        "Play Custom Dict + Clip",
+        "Async-loads the configured anim dict via REQUEST_ANIM_DICT and plays via TASK::PLAY_ENTITY_SCRIPTED_ANIM (0xB818030E885E113A).",
+        [this]() {
+            std::string d, c;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                d = anim_custom_dict_input_;
+                c = anim_custom_clip_input_;
+            }
+            request_custom_anim_playback(d, c);
+        },
+        last_played.empty() ? "PLAY" : "READY"));
+
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_favorites_page() {
+    std::vector<std::string> fav_ids;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_ids = anim_favorites_.ids();
+    }
+
+    MenuPage p{};
+    p.id = "self_anim_favorites";
+    p.subtitle = "FAVORITE ANIMATIONS (" + std::to_string(fav_ids.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    if (fav_ids.empty()) {
+        p.rows.push_back(make_action(
+            "No favorites yet (Browse presets & press Right/F7/X)",
+            "Star any preset in Curated Presets or Categories to pin it here.",
+            []() {},
+            "EMPTY"));
+        return p;
+    }
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        const bool is_fav = std::find(fav_ids.begin(), fav_ids.end(), preset.id) != fav_ids.end();
+        if (!is_fav) {
+            continue;
+        }
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Unfavorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = true;
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_all_page() {
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = "self_anim_all";
+    p.subtitle = "ALL ANIMATIONS (" + std::to_string(anims::kCuratedAnimPresets.size()) + ")  [/ SEARCH]";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Toggle Favorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_category_page(const std::string& category_id) {
+    const anims::CuratedAnimCategory* cat = nullptr;
+    for (const auto& c : anims::kCuratedAnimCategories) {
+        if (category_id == c.id) {
+            cat = &c;
+            break;
+        }
+    }
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = category_id;
+    p.subtitle = cat ? (std::string(cat->subtitle) + "  [/ SEARCH]") : "ANIMATIONS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        if (category_id != preset.category_id) {
+            continue;
+        }
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Toggle Favorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Protagonist Core Stats (Player > Protagonist Core Stats)
+// ---------------------------------------------------------------------------
+
+void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
+    core_stats_poll_timer_sec_ -= dt;
+    if (core_stats_poll_timer_sec_ > 0.0) {
+        return;
+    }
+    core_stats_poll_timer_sec_ = 0.5;
+    const auto snap = stats::sample_core_stats(inv_, ped);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    core_stats_snap_ = snap;
+    if (snap.valid) {
+        core_stats_.attr_ranks = snap.attr_ranks;
+    }
+}
+
+MenuPage Trainer::build_self_core_stats_page() {
+    stats::CoreStatsState cs{};
+    stats::CoreStatsSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cs = core_stats_;
+        snap = core_stats_snap_;
+    }
+
+    MenuPage p{};
+    p.id = "self_core_stats";
+    p.subtitle = "PROTAGONIST CORE STATS";
+
+    p.rows.push_back(make_section("ONE-CLICK CORE PRESETS"));
+
+    p.rows.push_back(make_action(
+        "Refill All Cores (Health + Stamina + Focus + Armor + Breath)",
+        "Instantly refills Health, 6-zone Body Armor, Stamina, Focus (if unlocked), and Underwater Breath.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                const auto rep = stats::refill_all_cores(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                char buf[128]{};
+                std::snprintf(buf, sizeof(buf), "Cores refilled (HP %d | ARM %.0f | Focus %s)",
+                              rep.health, static_cast<double>(rep.total_armour),
+                              rep.focus_refilled ? "FULL" : "N/A");
+                notify(buf);
+            });
+        },
+        snap.valid ? stats::format_core_summary(snap) : "REFILL"));
+
+    p.rows.push_back(make_action(
+        "Max Out Protagonist Cores (HP 500 + Boosts + Max Ranks)",
+        "Sets Max Health to 500, enables Health/Stamina/Focus core boosts, maxes core attribute ranks (10), and refills all cores.",
+        [this]() {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health = 500;
+                core_stats_.health_recharge_mult = 4.0f;
+                core_stats_.max_health_recharge_pct = 1.0f;
+                core_stats_.stamina_depletion_mult = 0.0f;
+                core_stats_.stamina_recharge_mult = 5.0f;
+                core_stats_.health_boost_active = true;
+                core_stats_.stamina_boost_active = true;
+                core_stats_.focus_boost_active = true;
+                core_stats_.modified_any = true;
+                core_stats_.attr_ranks.fill(stats::kMaxAttributeRank);
+            }
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                stats::apply_max_health(inv_, ped, 500, true);
+                stats::apply_health_recharge_tuning(inv_, ped, 4.0f, 1.0f);
+                stats::apply_stamina_tuning(inv_, ped, 0.0f, 5.0f);
+                stats::apply_core_boosts(inv_, ped, true, true, true);
+                for (const auto& attr : stats::kCoreAttributes) {
+                    stats::set_core_attribute_rank(inv_, ped, attr.index, stats::kMaxAttributeRank);
+                }
+                (void)stats::refill_all_cores(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                notify("Protagonist cores maxed (HP 500, Boosts ON, Ranks 10)");
+            });
+        },
+        "MAX"));
+
+    p.rows.push_back(make_action(
+        "Restore Default Core Stats",
+        "Restores Max Health (200), default recharge/depletion multipliers, disables core boosts, and resets core attribute ranks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::restore_core_stats_defaults(inv_, ped, updated);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_ = updated;
+                }
+                core_stats_poll_timer_sec_ = 0.0;
+                notify("Protagonist core stats restored to defaults");
+            });
+        },
+        "RESET"));
+
+    p.rows.push_back(make_section("HEALTH & ARMOR CORES"));
+
+    p.rows.push_back(make_int_slider(
+        "Max Health",
+        "Adjusts protagonist Max Health [100..2000] via PED::SET_PED_MAX_HEALTH (0xB0CBE62C0A09C873) and heals to match.",
+        stats::sanitize_max_health(cs.max_health),
+        stats::kMinMaxHealth, stats::kMaxMaxHealth, 50,
+        [this](int v) {
+            const int32_t clamped = stats::sanitize_max_health(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health = clamped;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, clamped]() {
+                const auto ped = get_player_ped();
+                stats::apply_max_health(inv_, ped, clamped, true);
+                core_stats_poll_timer_sec_ = 0.0;
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Health Recharge Multiplier",
+        "Scales ped health regen rate [0.0x..10.0x] via PED::_SET_HEALTH_RECHARGE_MULTIPLIER (0x57C5EAAF21E4E6F8).",
+        stats::sanitize_health_recharge_mult(cs.health_recharge_mult),
+        stats::kMinHealthRechargeMult, stats::kMaxHealthRechargeMult, 0.5f, "%.1fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_health_recharge_mult(v);
+            float pct = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.health_recharge_mult = clamped;
+                core_stats_.modified_any = true;
+                pct = core_stats_.max_health_recharge_pct;
+            }
+            enqueue([this, clamped, pct]() {
+                const auto ped = get_player_ped();
+                stats::apply_health_recharge_tuning(inv_, ped, clamped, pct);
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Max Health Recharge Cap",
+        "Fraction of max health auto-regen can reach [0.00..1.00] via PED::_SET_MAX_HEALTH_RECHARGE_PERCENT.",
+        stats::sanitize_health_recharge_pct(cs.max_health_recharge_pct),
+        stats::kMinHealthRechargePct, stats::kMaxHealthRechargePct, 0.1f, "%.1f",
+        [this](float v) {
+            const float clamped = stats::sanitize_health_recharge_pct(v);
+            float mult = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health_recharge_pct = clamped;
+                core_stats_.modified_any = true;
+                mult = core_stats_.health_recharge_mult;
+            }
+            enqueue([this, mult, clamped]() {
+                const auto ped = get_player_ped();
+                stats::apply_health_recharge_tuning(inv_, ped, mult, clamped);
+            });
+        }));
+
+    p.rows.push_back(make_action(
+        "Refill 6-Zone Body Armor",
+        "Fills all 6 CPedECS_C4B body armor zones via _FORCE_SET_PED_ARMOUR_ON_BODY_PART.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                const float total = stats::refill_armour_zones(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                char buf[64]{};
+                std::snprintf(buf, sizeof(buf), "Body Armor refilled (total %.0f)", static_cast<double>(total));
+                notify(buf);
+            });
+        },
+        snap.valid ? ("ARM " + std::to_string(static_cast<int>(snap.total_armour))) : "FILL"));
+
+    p.rows.push_back(make_section("STAMINA, FOCUS & BREATH CORES"));
+
+    {
+        char stam_badge[48]{};
+        if (snap.valid && snap.max_stamina > 0.0f) {
+            std::snprintf(stam_badge, sizeof(stam_badge), "%.0f/%.0f",
+                          static_cast<double>(snap.stamina), static_cast<double>(snap.max_stamina));
+        } else {
+            std::snprintf(stam_badge, sizeof(stam_badge), "FILL");
+        }
+        p.rows.push_back(make_action(
+            "Refill Stamina Now",
+            "Restores stamina to 100% via PED::_RESTORE_PED_STAMINA (0x76405DE098A97F2F).",
+            [this]() {
+                enqueue([this]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    inv_.call<void>(natives::hash::RESTORE_PED_STAMINA, ped, 1.0f);
+                    core_stats_poll_timer_sec_ = 0.0;
+                    notify("Stamina refilled");
+                });
+            },
+            stam_badge));
+    }
+
+    p.rows.push_back(make_float_slider(
+        "Stamina Depletion Multiplier",
+        "0.0x = no stamina drain, 1.0x = normal, 2.0x = double drain (_SET_STAMINA_DEPLETION_MULTIPLIER).",
+        stats::sanitize_stamina_depletion_mult(cs.stamina_depletion_mult),
+        stats::kMinStaminaDepletionMult, stats::kMaxStaminaDepletionMult, 0.25f, "%.2fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_stamina_depletion_mult(v);
+            float rech = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_depletion_mult = clamped;
+                core_stats_.modified_any = true;
+                rech = core_stats_.stamina_recharge_mult;
+            }
+            enqueue([this, clamped, rech]() {
+                const auto ped = get_player_ped();
+                stats::apply_stamina_tuning(inv_, ped, clamped, rech);
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Stamina Recharge Multiplier",
+        "Scales stamina recovery speed [0.5x..10.0x] via _SET_STAMINA_RECHARGE_MULTIPLIER.",
+        stats::sanitize_stamina_recharge_mult(cs.stamina_recharge_mult),
+        stats::kMinStaminaRechargeMult, stats::kMaxStaminaRechargeMult, 0.5f, "%.1fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_stamina_recharge_mult(v);
+            float dep = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_recharge_mult = clamped;
+                core_stats_.modified_any = true;
+                dep = core_stats_.stamina_depletion_mult;
+            }
+            enqueue([this, dep, clamped]() {
+                const auto ped = get_player_ped();
+                stats::apply_stamina_tuning(inv_, ped, dep, clamped);
+            });
+        }));
+
+    {
+        char focus_badge[48]{};
+        if (!snap.valid) {
+            std::snprintf(focus_badge, sizeof(focus_badge), "FILL");
+        } else if (!snap.focus_enabled) {
+            std::snprintf(focus_badge, sizeof(focus_badge), "LOCKED");
+        } else {
+            std::snprintf(focus_badge, sizeof(focus_badge), "%.1f", static_cast<double>(snap.focus_meter));
+        }
+        p.rows.push_back(make_action(
+            "Refill Focus / Special Ability",
+            "Iteratively fills the Focus meter via _CHANGE_PED_SPECIAL_ABILITY_METER when unlocked for this character.",
+            [this]() {
+                enqueue([this]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    const bool ok = stats::refill_focus_meter(inv_, ped);
+                    core_stats_poll_timer_sec_ = 0.0;
+                    notify(ok ? "Focus meter refilled" : "Focus unavailable (locked for current character)");
+                });
+            },
+            focus_badge));
+    }
+
+    p.rows.push_back(make_toggle(
+        "Health Core Boost",
+        "Toggles protagonist Health Boost via PLAYER::_SET_PLAYER_HEALTH_BOOST_ACTIVE (0xB47AFE1F79A7F3AB).",
+        cs.health_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.health_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_HEALTH_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Health Core Boost ON" : "Health Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Stamina Core Boost",
+        "Toggles protagonist Stamina Boost via PLAYER::_SET_PLAYER_STAMINA_BOOST_ACTIVE (0x5C7300FDB87C96D6).",
+        cs.stamina_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_STAMINA_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Stamina Core Boost ON" : "Stamina Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Focus Core Boost",
+        "Toggles protagonist Special Ability Boost via PLAYER::_SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE (0x21568C7116B0B85B).",
+        cs.focus_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.focus_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Focus Core Boost ON" : "Focus Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Infinite Underwater Breath (Engine Flag)",
+        "Writes CPlayerInfo+0x5F24 directly via PLAYER::_PLAYER_SET_INFINITE_BREATH (0xF646A4510EBC893F).",
+        cs.infinite_breath_flag,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.infinite_breath_flag = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::PLAYER_SET_INFINITE_BREATH, static_cast<int32_t>(0), v);
+                if (v) {
+                    inv_.call<void>(natives::hash::REFILL_BREATH, true, 100.0f);
+                }
+                notify(v ? "Infinite Breath Flag ON" : "Infinite Breath Flag OFF");
+            });
+        }));
+
+    p.rows.push_back(make_section("PROTAGONIST BASE ATTRIBUTE RANKS (0-10)"));
+    for (std::size_t i = 0u; i < stats::kCoreAttributes.size(); ++i) {
+        const auto& attr = stats::kCoreAttributes[i];
+        p.rows.push_back(make_int_slider(
+            attr.name,
+            attr.description,
+            stats::sanitize_attribute_rank(cs.attr_ranks[i]),
+            stats::kMinAttributeRank, stats::kMaxAttributeRank, 1,
+            [this, i, attr](int v) {
+                const int32_t rank = stats::sanitize_attribute_rank(v);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_.attr_ranks[i] = rank;
+                    core_stats_.modified_any = true;
+                }
+                enqueue([this, attr, rank]() {
+                    const auto ped = get_player_ped();
+                    stats::set_core_attribute_rank(inv_, ped, attr.index, rank);
+                    core_stats_poll_timer_sec_ = 0.0;
+                });
+            }));
+    }
+
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Mission Replay / Stage Launcher (World > Mission Replay / Stage Launcher)
+// ---------------------------------------------------------------------------
+
+void Trainer::request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready) {
+    if (mission_idx >= missions::kMissionCatalog.size()) {
+        return;
+    }
+    missions::StageSelectionMode mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_hash = 0u;
+    bool allow_risky = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        mode = mission_stage_mode_;
+        custom_hash = mission_custom_stage_hash_;
+        allow_risky = mission_allow_risky_;
+    }
+    const auto& entry = missions::kMissionCatalog[mission_idx];
+    const uint32_t stage_hash = missions::resolve_selected_stage_hash(entry, mode, custom_hash);
+
+    enqueue([this, mission_idx, mode, stage_hash, launch_when_ready, allow_risky]() {
+        const auto& m = missions::kMissionCatalog[mission_idx];
+        const uint32_t shash = m.script_hash();
+
+        if (launch_when_ready) {
+            bool mflag = false;
+            (void)missions::read_mission_flag_1021(mflag);
+            const auto threads = missions::scan_active_mission_threads(inv_);
+            double cooldown_rem = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_flag_live_ = mflag;
+                active_mission_threads_cache_ = threads;
+                cooldown_rem = mission_teardown_cooldown_sec_;
+            }
+            const bool exists = inv_.call<bool>(natives::hash::DOES_SCRIPT_WITH_NAME_HASH_EXIST, shash) ||
+                                inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, shash);
+            missions::MissionGuardInput gin{};
+            gin.tier = m.tier;
+            gin.allow_risky_missions = allow_risky;
+            gin.mission_flag_active = mflag;
+            gin.active_mission_thread_present = !threads.empty();
+            gin.teardown_cooldown_remaining_sec = cooldown_rem;
+            gin.script_exists_in_store = exists;
+            gin.entry_arg_count = 0u; // Verified again once loaded before calling START_NEW_SCRIPT
+            const auto gres = missions::evaluate_mission_launch_guard(gin);
+            if (!gres.allowed()) {
+                notify(gres.message);
+                return;
+            }
+        }
+
+        const auto outcome = missions::begin_mission_script_stream(
+            mission_stream_,
+            mission_idx,
+            mode,
+            stage_hash,
+            launch_when_ready,
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::DOES_SCRIPT_WITH_NAME_HASH_EXIST, h); },
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, h); },
+            [this](uint32_t h) {
+                // Always pass scriptResourceId = 0 (NEVER -1!).
+                (void)inv_.call<uint64_t>(natives::hash::REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC,
+                                          h, uint64_t{0}, static_cast<int32_t>(0));
+            },
+            [this](uint32_t h) {
+                inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, h);
+            });
+
+        if (outcome == missions::MissionStreamOutcome::NotFound) {
+            notify(std::string("Script not in 1.0.2.1 store: ") + m.script_name + " (" + format_hash32(shash) + ")");
+            return;
+        }
+        if (outcome == missions::MissionStreamOutcome::Ready) {
+            // Advance immediately on next line via the shared ready handler.
+            advance_mission_replay_tick(0.0);
+            return;
+        }
+        notify(std::string("Streaming script ") + m.script_name + " (" + format_hash32(shash) + ")...");
+    });
+}
+
+void Trainer::advance_mission_replay_tick(double dt) {
+    const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+
+    // Tick down 30-second streaming teardown cooldown.
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (mission_teardown_cooldown_sec_ > 0.0) {
+            mission_teardown_cooldown_sec_ = std::max(0.0, mission_teardown_cooldown_sec_ - safe_dt);
+        }
+    }
+
+    // Periodically sample live mission flag & active mission threads (1 Hz).
+    mission_poll_timer_sec_ -= safe_dt;
+    if (mission_poll_timer_sec_ <= 0.0) {
+        mission_poll_timer_sec_ = 1.0;
+        bool mflag = false;
+        const bool readable = missions::read_mission_flag_1021(mflag);
+        const auto active_threads = missions::scan_active_mission_threads(inv_);
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        mission_flag_readable_ = readable;
+        if (readable) {
+            mission_flag_live_ = mflag;
+        }
+        active_mission_threads_cache_ = active_threads;
+    }
+
+    // Advance single-script async streaming request.
+    if (mission_stream_.phase == missions::MissionStreamPhase::StreamingScript) {
+        const auto outcome = missions::advance_mission_stream_tick(
+            mission_stream_,
+            safe_dt,
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, h); },
+            [this](uint32_t h) {
+                inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, h);
+            });
+        if (outcome == missions::MissionStreamOutcome::TimedOut) {
+            notify("Timed out streaming mission script " + format_hash32(mission_stream_.script_hash));
+            mission_stream_.phase = missions::MissionStreamPhase::Idle;
+            return;
+        }
+        if (outcome != missions::MissionStreamOutcome::Ready) {
+            return;
+        }
+    }
+
+    if (mission_stream_.phase != missions::MissionStreamPhase::Ready) {
+        return;
+    }
+
+    const std::size_t idx = mission_stream_.mission_index;
+    const uint32_t shash = mission_stream_.script_hash;
+    const uint32_t stage_hash = mission_stream_.stage_hash;
+    const bool want_launch = mission_stream_.launch_when_ready;
+    mission_stream_.phase = missions::MissionStreamPhase::Idle;
+
+    if (idx >= missions::kMissionCatalog.size()) {
+        return;
+    }
+    const auto& entry = missions::kMissionCatalog[idx];
+
+    missions::ScriptProgramInfo pinfo{};
+    const bool inspected = missions::inspect_loaded_script_program_1021(shash, pinfo);
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        last_inspected_mission_prog_ = pinfo;
+    }
+
+    if (!want_launch) {
+        char buf[160]{};
+        if (inspected) {
+            std::snprintf(buf, sizeof(buf),
+                          "Loaded %s (%s): %u entries, argCount=%u",
+                          entry.mission_name, entry.script_name,
+                          static_cast<unsigned int>(pinfo.entry_count),
+                          static_cast<unsigned int>(pinfo.first_entry_arg_count));
+        } else {
+            std::snprintf(buf, sizeof(buf), "Loaded %s (%s)", entry.mission_name, entry.script_name);
+        }
+        notify(buf);
+        return;
+    }
+
+    // Re-evaluate all guards right before calling START_NEW_SCRIPT_WITH_NAME_HASH.
+    // On 1.0.2.1, calling START_NEW_SCRIPT with arg=0 on an entry that expects argCount >= 1
+    // causes an immediate null-deref crash in the script VM (see script-engine-and-mission-starts-1.0.2.1.md).
+    bool mflag = false;
+    (void)missions::read_mission_flag_1021(mflag);
+    const auto active_threads = missions::scan_active_mission_threads(inv_);
+    bool allow_risky = false;
+    double cooldown_rem = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        allow_risky = mission_allow_risky_;
+        cooldown_rem = mission_teardown_cooldown_sec_;
+    }
+
+    missions::MissionGuardInput gin{};
+    gin.tier = entry.tier;
+    gin.allow_risky_missions = allow_risky;
+    gin.mission_flag_active = mflag;
+    gin.active_mission_thread_present = !active_threads.empty();
+    gin.teardown_cooldown_remaining_sec = cooldown_rem;
+    gin.script_exists_in_store = true;
+    // Conservative default: if inspection didn't confirm argCount == 0 on 1.0.2.1, assume 1-arg descriptor is required.
+    gin.entry_arg_count = inspected ? pinfo.first_entry_arg_count : 1u;
+    gin.has_managed_launch_descriptor = false;
+
+    const auto gres = missions::evaluate_mission_launch_guard(gin);
+    if (!gres.allowed()) {
+        notify(gres.message);
+        return;
+    }
+
+    // Safe 0-arg entry launch path: start thread, set program GUID, and unpause in the same tick.
+    const uint32_t tid = inv_.call<uint32_t>(
+        natives::hash::START_NEW_SCRIPT_WITH_NAME_HASH,
+        shash,
+        uint64_t{0},
+        pinfo.first_entry_hash);
+    if (tid == 0u) {
+        notify(std::string("Script start returned no thread for ") + entry.mission_name);
+        return;
+    }
+    inv_.call<void>(natives::hash::SET_PROGRAM_GUID_FOR_THREAD,
+                    static_cast<int32_t>(tid),
+                    vise::NativeHandle{static_cast<uint64_t>(shash), static_cast<uint64_t>(stage_hash)},
+                    shash);
+    inv_.call<void>(natives::hash::SETUP_SCRIPT_THREAD_PAUSED, static_cast<int32_t>(tid), false);
+    mission_poll_timer_sec_ = 0.0;
+
+    char buf[160]{};
+    std::snprintf(buf, sizeof(buf), "Started %s (TID %u, stage %s)",
+                  entry.mission_name,
+                  static_cast<unsigned int>(tid),
+                  stage_hash != 0u ? format_hash32(stage_hash).c_str() : "Stage 0");
+    notify(buf);
+}
+
+MenuPage Trainer::build_world_missions_page() {
+    bool mflag = false;
+    bool mflag_ok = false;
+    bool allow_risky = false;
+    double cooldown = 0.0;
+    missions::StageSelectionMode stage_mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_stage = 0u;
+    std::vector<missions::ActiveMissionThread> active_threads;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        mflag = mission_flag_live_;
+        mflag_ok = mission_flag_readable_;
+        allow_risky = mission_allow_risky_;
+        cooldown = mission_teardown_cooldown_sec_;
+        stage_mode = mission_stage_mode_;
+        custom_stage = mission_custom_stage_hash_;
+        active_threads = active_mission_threads_cache_;
+    }
+
+    MenuPage p{};
+    p.id = "world_missions";
+    p.subtitle = "MISSION REPLAY / STAGE LAUNCHER";
+
+    p.rows.push_back(make_section("SAVE SAFETY & ACTIVE MISSION STATUS"));
+
+    {
+        std::string status_right = !mflag_ok ? "OFFLINE" : (mflag ? "MISSION ON" : "FREE ROAM");
+        if (cooldown > 0.01) {
+            status_right = "WAIT " + std::to_string(static_cast<int>(std::ceil(cooldown))) + "s";
+        }
+        p.rows.push_back(make_action(
+            "Mission Guard Status",
+            "Active missions block new launches to protect story saves. A 30s teardown cooldown runs after stopping a mission.",
+            [this]() {
+                enqueue([this]() {
+                    mission_poll_timer_sec_ = 0.0;
+                    notify("Refreshed live mission flag & active script threads");
+                });
+            },
+            status_right));
+    }
+
+    if (!active_threads.empty()) {
+        for (const auto& t : active_threads) {
+            const int32_t tid = t.thread_id;
+            const std::string mname = t.mission_name;
+            p.rows.push_back(make_action(
+                "Active: " + mname + " (TID " + std::to_string(tid) + ")",
+                "Press Enter to request graceful thread exit (_REQUEST_THREAD_EXIT) + clear mission flag (starts 30s teardown cooldown).",
+                [this, tid, mname]() {
+                    enqueue([this, tid, mname]() {
+                        inv_.call<void>(natives::hash::REQUEST_THREAD_EXIT, tid);
+                        inv_.call<void>(natives::hash::SET_MISSION_FLAG, false);
+                        {
+                            std::lock_guard<std::mutex> lk(state_mutex_);
+                            mission_teardown_cooldown_sec_ = missions::kMissionTeardownCooldownSec;
+                        }
+                        mission_poll_timer_sec_ = 0.0;
+                        notify("Requested graceful exit for " + mname + " (30s cooldown started)");
+                    });
+                },
+                "EXIT"));
+        }
+    } else if (mflag) {
+        p.rows.push_back(make_action(
+            "Clear Stuck Mission Flag (SET_MISSION_FLAG=false)",
+            "Manually clears g_missionFlag only if a mission ended abnormally with no active mission thread.",
+            [this]() {
+                enqueue([this]() {
+                    inv_.call<void>(natives::hash::SET_MISSION_FLAG, false);
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        mission_teardown_cooldown_sec_ = missions::kMissionTeardownCooldownSec;
+                    }
+                    mission_poll_timer_sec_ = 0.0;
+                    notify("Cleared mission flag (30s teardown cooldown started)");
+                });
+            },
+            "CLEAR"));
+    }
+
+    p.rows.push_back(make_section("STAGE PICKER & LAUNCH OPTIONS"));
+
+    p.rows.push_back(make_choice(
+        "Default Launch Stage",
+        "Stage 1 skips open-world intro cutscenes that wait on launchers. Stage 0 starts from opening (Gone Fishing).",
+        {"Stage 1 (Recommended)", "Stage 0 (Opening)", "Custom Stage Hash"},
+        static_cast<int>(stage_mode),
+        [this](int idx) {
+            const int clamped = std::clamp(idx, 0, 2);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_stage_mode_ = static_cast<missions::StageSelectionMode>(clamped);
+        }));
+
+    p.rows.push_back(make_text_input(
+        "Custom Stage Hash (0xHEX or Name)",
+        "Used when Default Launch Stage is set to 'Custom Stage Hash'. Accepts 0xHEX or stage string (joaat32).",
+        "Stage hash (0xHEX or name):",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!missions::parse_stage_hash_input(val, h)) {
+                notify("Invalid stage hash input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_custom_stage_hash_ = h;
+                mission_custom_stage_label_ = val;
+                mission_stage_mode_ = missions::StageSelectionMode::CustomHash;
+            }
+            notify("Custom stage hash set: " + format_hash32(h));
+        },
+        custom_stage != 0u ? format_hash32(custom_stage) : "SET HASH"));
+
+    p.rows.push_back(make_toggle(
+        "Allow Known-Risk Missions",
+        "OFF (recommended) blocks Pipework, Coming Home, Clear Skies, and Just Moved In (known 1.0.2.1 crashes).",
+        allow_risky,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_allow_risky_ = v;
+            }
+            notify(v ? "Warning: Known-risk missions unlocked" : "Known-risk missions protected");
+        }));
+
+    p.rows.push_back(make_section("STORY MISSION CATALOG (1.0.2.1 STAGE TABLES)"));
+
+    {
+        const std::size_t verified_cnt = missions::count_missions_by_tier(missions::MissionTestTier::VerifiedWorking);
+        MenuRow ver_row = make_submenu(
+            "Verified Working Missions (Tested on 1.0.2.1)",
+            "17 story missions verified in-game on 1.0.2.1 with Stage 1 hashes and trigger warps.",
+            "world_missions_verified");
+        ver_row.right_text = std::to_string(verified_cnt);
+        p.rows.push_back(std::move(ver_row));
+    }
+
+    {
+        MenuRow all_row = make_submenu(
+            "All Story Missions (Search with /)",
+            "Complete 105-entry 1.0.2.1 mission & Stage 1 catalog from stage-tables-1.0.2.1.md.",
+            "world_missions_all");
+        all_row.right_text = std::to_string(missions::kMissionCatalog.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_world_missions_list_page(bool verified_only) {
+    MenuPage p{};
+    p.id = verified_only ? "world_missions_verified" : "world_missions_all";
+    p.subtitle = verified_only
+        ? "VERIFIED MISSIONS (1.0.2.1)  [/ SEARCH]"
+        : ("ALL STORY MISSIONS (" + std::to_string(missions::kMissionCatalog.size()) + ")  [/ SEARCH]");
+    p.searchable = true;
+
+    for (std::size_t i = 0u; i < missions::kMissionCatalog.size(); ++i) {
+        const auto& m = missions::kMissionCatalog[i];
+        if (verified_only && m.tier != missions::MissionTestTier::VerifiedWorking) {
+            continue;
+        }
+        char desc[224]{};
+        std::snprintf(desc, sizeof(desc),
+                      "Script: %s (%s) | Stage 1: %s%s",
+                      m.script_name,
+                      format_hash32(m.script_hash()).c_str(),
+                      m.has_stage1 ? format_hash32(m.stage1_hash).c_str() : "none",
+                      m.has_warp_coords ? " | Start Warp Available" : "");
+        MenuRow r = make_submenu(m.mission_name, desc, "mission_detail_" + std::to_string(i));
+        r.right_text = missions::mission_tier_badge(m.tier);
+        p.rows.push_back(std::move(r));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_mission_detail_page(std::size_t mission_idx) {
+    MenuPage p{};
+    if (mission_idx >= missions::kMissionCatalog.size()) {
+        p.id = "world_missions";
+        p.subtitle = "MISSION NOT FOUND";
+        return p;
+    }
+    const auto& m = missions::kMissionCatalog[mission_idx];
+    const uint32_t shash = m.script_hash();
+
+    missions::StageSelectionMode stage_mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_stage = 0u;
+    missions::ScriptProgramInfo last_prog{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        stage_mode = mission_stage_mode_;
+        custom_stage = mission_custom_stage_hash_;
+        last_prog = last_inspected_mission_prog_;
+    }
+    const uint32_t resolved_stage = missions::resolve_selected_stage_hash(m, stage_mode, custom_stage);
+
+    p.id = "mission_detail_" + std::to_string(mission_idx);
+    p.subtitle = m.mission_name;
+
+    {
+        char info_desc[256]{};
+        std::snprintf(info_desc, sizeof(info_desc),
+                      "Bare script: %s (%s) | Tier: %s | Stage 1 hash: %s",
+                      m.script_name,
+                      format_hash32(shash).c_str(),
+                      missions::mission_tier_badge(m.tier),
+                      m.has_stage1 ? format_hash32(m.stage1_hash).c_str() : "none (stage 0 only)");
+        std::string badge = missions::mission_tier_badge(m.tier);
+        if (last_prog.loaded && last_prog.script_hash == shash) {
+            badge = "LOADED (" + std::to_string(last_prog.first_entry_arg_count) + " arg)";
+        }
+        p.rows.push_back(make_action("Script Metadata", info_desc, []() {}, badge));
+    }
+
+    p.rows.push_back(make_choice(
+        "Stage To Launch",
+        "Pick Stage 1 (verified first objective), Stage 0 (opening), or your Custom Stage Hash.",
+        {
+            m.has_stage1 ? ("Stage 1 (" + format_hash32(m.stage1_hash) + ")") : "Stage 1 (N/A)",
+            "Stage 0 (Opening)",
+            custom_stage != 0u ? ("Custom (" + format_hash32(custom_stage) + ")") : "Custom (unset)",
+        },
+        static_cast<int>(stage_mode),
+        [this](int idx) {
+            const int clamped = std::clamp(idx, 0, 2);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_stage_mode_ = static_cast<missions::StageSelectionMode>(clamped);
+        }));
+
+    p.rows.push_back(make_action(
+        "Launch Mission at Selected Stage",
+        "Runs active-mission & save-safety guards, streams script async, verifies entry argCount, and launches safely.",
+        [this, mission_idx]() { request_mission_stage_launch(mission_idx, true); },
+        resolved_stage != 0u ? format_hash32(resolved_stage) : "STAGE 0"));
+
+    p.rows.push_back(make_action(
+        "Preload & Inspect Script Program (Single Async)",
+        "Streams only this script via _REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC and reads its live 1.0.2.1 entry table.",
+        [this, mission_idx]() { request_mission_stage_launch(mission_idx, false); },
+        "STREAM"));
+
+    if (m.has_warp_coords) {
+        char wdesc[192]{};
+        std::snprintf(wdesc, sizeof(wdesc),
+                      "Teleports near %s start trigger (%.1f, %.1f, %.1f) so open-world intro scenes & launchers stream in cleanly.",
+                      m.mission_name,
+                      static_cast<double>(m.warp_x),
+                      static_cast<double>(m.warp_y),
+                      static_cast<double>(m.warp_z));
+        p.rows.push_back(make_action(
+            "Warp to Mission Start Area",
+            wdesc,
+            [this, m]() {
+                enqueue([this, m]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    begin_ground_sweep_teleport(ped, m.warp_x, m.warp_y, m.mission_name, m.warp_z + 1.5f, true);
+                });
+            },
+            "WARP"));
     }
 
     return p;
