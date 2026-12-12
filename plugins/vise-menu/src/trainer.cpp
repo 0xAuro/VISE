@@ -1411,6 +1411,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (!wardrobe_perschar_advanced) {
         advance_wardrobe_op(ped, dt);
     }
+    advance_random_outfit();
     advance_cannon_vehicle(ped, dt);
     const auto self_cam_t0 = std::chrono::steady_clock::now();
     apply_self_tick(ped, dt);
@@ -6932,6 +6933,7 @@ void Trainer::shutdown_restore() {
         pending_wardrobe_op_ = {};
         pending_outfit_strip_ = {};
         pending_live_dress_cleanup_ = {};
+        pending_random_outfit_ = {};
         pending_protag_bring_ = {};
         pending_cannon_veh_ = {};
         anim_request_ = {};
@@ -7167,6 +7169,7 @@ void Trainer::shutdown_restore() {
     }
     pending_wardrobe_op_ = {};
     pending_live_dress_cleanup_ = {};
+    pending_random_outfit_ = {};
     pending_protag_bring_ = {};
     release_pending_outfit_strip();
 
@@ -18359,6 +18362,107 @@ bool Trainer::wardrobe_is_male() const {
     return cached_protagonist_hash_ != scarlett::kPersCharLucia;
 }
 
+void Trainer::set_wardrobe_random_slot_locked(std::size_t slot, bool locked) {
+    const uint32_t bit = wardrobe_random::random_slot_bit(slot);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    wardrobe_random_lock_mask_ = locked ? (wardrobe_random_lock_mask_ | bit)
+                                        : (wardrobe_random_lock_mask_ & ~bit);
+}
+
+uint32_t Trainer::wardrobe_random_lock_mask() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return wardrobe_random_lock_mask_;
+}
+
+void Trainer::randomize_wardrobe_outfit(uint32_t slot_mask) {
+    const bool is_male = wardrobe_is_male();
+    const bool show_all = wardrobe_show_all_genders();
+    uint32_t lock_mask = 0u;
+    std::unordered_map<uint32_t, bool> owned_map;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        lock_mask = wardrobe_random_lock_mask_;
+        owned_map = wardrobe_owned_map_;
+    }
+    enqueue([this, slot_mask, lock_mask, is_male, show_all, owned_map = std::move(owned_map)]() {
+        if (!inv_.ready()) {
+            notify("Natives unavailable");
+            return;
+        }
+        if (pending_random_outfit_.next < pending_random_outfit_.items.size()) {
+            notify("Random outfit already in progress");
+            return;
+        }
+        auto eligible = [is_male, show_all](const wardrobe_catalog::WardrobeCatalogItem& it) noexcept {
+            return wardrobe_catalog::item_matches_gender(it, is_male, show_all);
+        };
+        auto is_worn = [this, &owned_map](uint32_t h) {
+            const auto it = owned_map.find(h);
+            if (it != owned_map.end() && it->second) {
+                return true;
+            }
+            return std::find(live_dressed_items_.begin(), live_dressed_items_.end(), h) !=
+                   live_dressed_items_.end();
+        };
+        const auto picks = wardrobe_random::plan_random_outfit(
+            wardrobe_catalog::kWardrobeItems, slot_mask, lock_mask,
+            wardrobe_random_last_picks_, wardrobe_random_rng_, eligible, is_worn);
+        if (picks.empty()) {
+            notify((slot_mask & ~lock_mask) == 0u ? "Random outfit: slot(s) locked"
+                                                  : "Random outfit: no other items for this slot");
+            return;
+        }
+        pending_random_outfit_ = {};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_random_outfit_.protagonist_hash = cached_protagonist_hash_;
+        }
+        pending_random_outfit_.items.reserve(picks.size());
+        for (const auto& pick : picks) {
+            pending_random_outfit_.items.emplace_back(
+                pick.item_hash,
+                wardrobe_catalog::format_wardrobe_item_label(wardrobe_catalog::kWardrobeItems[pick.item_index]));
+        }
+        notify("Random outfit: equipping " + std::to_string(picks.size()) + " item(s)...");
+    });
+}
+
+// Issues one random pick at a time through the single-item equip path, waiting for the
+// previous equip (and its phase-2 cleanup) to settle so wardrobe changes never burst (#42).
+void Trainer::advance_random_outfit() {
+    auto& pro = pending_random_outfit_;
+    if (pro.next >= pro.items.size()) {
+        if (!pro.items.empty()) {
+            pro = {};
+        }
+        return;
+    }
+    uint32_t protagonist_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        protagonist_hash = cached_protagonist_hash_;
+    }
+    // A zero hash is a transient read (e.g. mid-respawn), not a switch.
+    if (pro.protagonist_hash != 0u && protagonist_hash != 0u && protagonist_hash != pro.protagonist_hash) {
+        // Picks were planned for the other protagonist's gender filter; don't dress the new one.
+        pro = {};
+        notify("Random outfit cancelled (protagonist changed)");
+        return;
+    }
+    if (pro.cooldown_ticks > 0) {
+        --pro.cooldown_ticks;
+        return;
+    }
+    if (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active) {
+        return;
+    }
+    const auto& [hash, label] = pro.items[pro.next];
+    ++pro.next;
+    equip_catalog_wardrobe_item(hash, label, true);
+    // The equip runs from the action queue next tick; give it time to arm its cleanup.
+    pro.cooldown_ticks = 3;
+}
+
 bool Trainer::copy_outfit_between_peds(vise::NativeHandle src_ped, vise::NativeHandle dst_ped) noexcept {
     if (!inv_.ready() || !src_ped.valid() || !dst_ped.valid()) {
         return false;
@@ -19835,6 +19939,53 @@ MenuPage Trainer::build_wardrobe_customizer_page() {
         "Reloads live owned & worn [WORN]/[OWNED] tags from your character's inventory.",
         [this]() { refresh_player_wardrobe(false); },
         owned_count > 0u ? (std::to_string(owned_count) + " owned") : "SYNC"));
+
+    p.rows.push_back(make_section("RANDOMIZE OUTFIT"));
+    {
+        const uint32_t lock_mask = wardrobe_random_lock_mask();
+        p.rows.push_back(make_action(
+            "Randomize Outfit",
+            "Rerolls Hair, Hat, Glasses, Top, Jacket, Legs & Shoes from the catalog for the current gender filter, "
+            "one item at a time. Skips locked slots, worn items and the last pick. Idea: Menyoo DX12 'Randomize Outfit (Full Reroll)'.",
+            [this]() { randomize_wardrobe_outfit(wardrobe_random::kAllRandomSlotsMask); },
+            "ROLL"));
+        std::vector<std::string> slot_labels;
+        slot_labels.reserve(wardrobe_random::kRandomSlotCount);
+        for (const auto& slot : wardrobe_random::kRandomSlots) {
+            slot_labels.emplace_back(slot.name);
+        }
+        int slot_choice = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            slot_choice = wardrobe_random_slot_choice_;
+        }
+        MenuRow slot_row = make_choice(
+            "Randomize Slot",
+            "Left/Right picks a slot, Enter rerolls just that slot (never the worn item or the last pick).",
+            std::move(slot_labels),
+            slot_choice,
+            [this](int idx) {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                wardrobe_random_slot_choice_ = idx;
+            });
+        slot_row.on_activate = [this]() {
+            int idx = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                idx = wardrobe_random_slot_choice_;
+            }
+            randomize_wardrobe_outfit(wardrobe_random::random_slot_bit(static_cast<std::size_t>(std::max(idx, 0))));
+        };
+        p.rows.push_back(std::move(slot_row));
+        for (std::size_t s = 0u; s < wardrobe_random::kRandomSlotCount; ++s) {
+            const std::string name = wardrobe_random::kRandomSlots[s].name;
+            p.rows.push_back(make_toggle(
+                "Lock " + name,
+                "Keeps your current " + name + " when randomizing.",
+                (lock_mask & wardrobe_random::random_slot_bit(s)) != 0u,
+                [this, s](bool v) { set_wardrobe_random_slot_locked(s, v); }));
+        }
+    }
 
     p.rows.push_back(make_section("OUTFITS & SNAPSHOTS"));
     p.rows.push_back(make_action(

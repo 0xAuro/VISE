@@ -7863,6 +7863,30 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
             CHECK(c_knock != nullptr && c_knock->argc == 6u && c_knock->args[2] == 0u);
         }
 
+        // Wardrobe random outfit rows: slot choice, per-slot locks, and a spread-out full reroll.
+        {
+            const MenuRow* r_rand  = find_row(ward, "Randomize Outfit");
+            const MenuRow* r_rslot = find_row(ward, "Randomize Slot");
+            const MenuRow* r_lock  = find_row(ward, "Lock Hair");
+            CHECK(r_rand && r_rslot && r_lock);
+            CHECK(find_row(ward, "Lock Shoes") != nullptr);
+            if (r_rand && r_rslot && r_lock) {
+                CHECK(r_rslot->choices.size() == wardrobe_random::kRandomSlotCount);
+                CHECK(static_cast<bool>(r_rslot->on_activate));
+                r_lock->on_toggle(true);
+                CHECK(trainer.wardrobe_random_lock_mask() == wardrobe_random::random_slot_bit(0u));
+                CHECK(trainer.build_page("wardrobe_customizer").rows.size() == ward.rows.size());
+                r_lock->on_toggle(false);
+                CHECK(trainer.wardrobe_random_lock_mask() == 0u);
+                r_rand->on_activate();
+                r_rslot->on_choice(6);
+                r_rslot->on_activate();
+                for (int i = 0; i < 120; ++i) {
+                    trainer.on_script_tick(0.016);
+                }
+            }
+        }
+
         // Verify Fun Guns rows in Weapon page.
         const MenuPage weap = trainer.build_page("weapon");
         CHECK(find_row(weap, "Teleport Gun") != nullptr);

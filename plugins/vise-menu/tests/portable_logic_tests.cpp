@@ -25,6 +25,7 @@
 #include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
+#include "wardrobe_random.hpp"
 #include "world_poi_catalog.hpp"
 
 #include <algorithm>
@@ -1147,6 +1148,147 @@ void test_wardrobe_and_ped_catalog_data() {
         CHECK(item_matches_gender(male, false, true));
         CHECK(!item_matches_gender(female, true, false) && item_matches_gender(female, false, false));
         CHECK(item_matches_gender(female, true, true));
+    }
+}
+
+void test_wardrobe_random_planner() {
+    using namespace vise_menu::wardrobe_random;
+    namespace wc = vise_menu::wardrobe_catalog;
+
+    // Slot table: each slot maps to distinct categories that never conflict across slots.
+    CHECK(kAllRandomSlotsMask == 0x7Fu);
+    for (std::size_t a = 0u; a < kRandomSlotCount; ++a) {
+        CHECK(random_slot_bit(a) == (1u << a));
+        for (std::size_t i = 0u; i < kRandomSlots[a].cat_count; ++i) {
+            const uint16_t ca = kRandomSlots[a].cats[i];
+            CHECK(ca < wc::kWardrobeCategories.size());
+            CHECK(random_slot_for_category(ca) == a);
+            for (std::size_t b = a + 1u; b < kRandomSlotCount; ++b) {
+                for (std::size_t j = 0u; j < kRandomSlots[b].cat_count; ++j) {
+                    const uint16_t cb = kRandomSlots[b].cats[j];
+                    CHECK(!vise_menu::wardrobe_logic::wardrobe_categories_conflict(ca, cb));
+                    CHECK(!vise_menu::wardrobe_logic::wardrobe_categories_conflict(cb, ca));
+                }
+            }
+        }
+    }
+    CHECK(random_slot_bit(kRandomSlotCount) == 0u);
+    CHECK(!random_slot_for_category(29u).has_value()); // full-body outfits are not rolled
+    CHECK(!random_slot_for_category(8u).has_value());
+
+    // Seeded RNG is deterministic and stays in range.
+    WardrobeRng r1{42u};
+    WardrobeRng r2{42u};
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t a = r1.below(7u);
+        CHECK(a == r2.below(7u));
+        CHECK(a < 7u);
+    }
+    CHECK(r1.below(0u) == 0u);
+
+    struct MockItem {
+        uint32_t item_hash;
+        uint16_t category_idx;
+        uint8_t gender;
+    };
+    const std::vector<MockItem> items{
+        {0x100u, 31u, 1u}, {0x101u, 31u, 1u}, {0x102u, 31u, 2u},      // hair
+        {0x200u, 17u, 0u}, {0x201u, 17u, 0u},                         // hats
+        {0x300u, 0u, 1u}, {0x301u, 3u, 1u},                           // tops
+        {0x400u, 10u, 1u}, {0x401u, 11u, 2u},                         // legs
+        {0x500u, 15u, 1u},                                            // shoes (only one)
+        {0x600u, 29u, 1u},                                            // outfit: never rolled
+        {vise_menu::wardrobe_logic::kWardrobeBodyMaleItem, 31u, 1u},  // body: never rolled
+    };
+    auto male_only = [](const MockItem& it) noexcept { return it.gender != 2u; };
+    auto none_worn = [](uint32_t) noexcept { return false; };
+
+    // Full reroll: at most one item per slot, gender filtered, never outfits or body.
+    {
+        RandomLastPicks last{};
+        WardrobeRng rng{7u};
+        const auto picks = plan_random_outfit(items, kAllRandomSlotsMask, 0u, last, rng, male_only, none_worn);
+        CHECK(picks.size() == 5u); // Hair, Hat, Top, Legs, Shoes (no glasses or jackets in the mock)
+        uint32_t seen = 0u;
+        for (const auto& p : picks) {
+            CHECK((seen & random_slot_bit(p.slot)) == 0u);
+            seen |= random_slot_bit(p.slot);
+            CHECK(p.item_index < items.size() && items[p.item_index].item_hash == p.item_hash);
+            CHECK(random_slot_has_category(p.slot, items[p.item_index].category_idx));
+            CHECK(items[p.item_index].gender != 2u);
+            CHECK(p.item_hash != 0x600u && p.item_hash != vise_menu::wardrobe_logic::kWardrobeBodyMaleItem);
+            CHECK(last[p.slot] == p.item_hash);
+        }
+        // Shoes had one candidate and it is now the last pick: the next roll skips the slot.
+        const auto again = plan_random_outfit(items, random_slot_bit(6u), 0u, last, rng, male_only, none_worn);
+        CHECK(again.empty());
+    }
+
+    // Same seed, same plan.
+    {
+        RandomLastPicks la{};
+        RandomLastPicks lb{};
+        WardrobeRng ra{1234u};
+        WardrobeRng rb{1234u};
+        const auto pa = plan_random_outfit(items, kAllRandomSlotsMask, 0u, la, ra, male_only, none_worn);
+        const auto pb = plan_random_outfit(items, kAllRandomSlotsMask, 0u, lb, rb, male_only, none_worn);
+        CHECK(pa.size() == pb.size());
+        for (std::size_t i = 0u; i < pa.size() && i < pb.size(); ++i) {
+            CHECK(pa[i].item_hash == pb[i].item_hash && pa[i].slot == pb[i].slot);
+        }
+    }
+
+    // Locks: locked slots are never rolled, even when asked for directly.
+    {
+        RandomLastPicks last{};
+        WardrobeRng rng{99u};
+        const uint32_t lock = random_slot_bit(0u) | random_slot_bit(6u); // Hair + Shoes
+        const auto picks = plan_random_outfit(items, kAllRandomSlotsMask, lock, last, rng, male_only, none_worn);
+        for (const auto& p : picks) {
+            CHECK(p.slot != 0u && p.slot != 6u);
+        }
+        CHECK(last[0] == 0u && last[6] == 0u);
+        CHECK(plan_random_outfit(items, random_slot_bit(0u), lock, last, rng, male_only, none_worn).empty());
+    }
+
+    // Single slot: never the worn item nor the previous pick, alternating between two hairs.
+    {
+        RandomLastPicks last{};
+        WardrobeRng rng{5u};
+        auto any_gender = [](const MockItem&) noexcept { return true; };
+        auto worn_102 = [](uint32_t h) noexcept { return h == 0x102u; };
+        uint32_t prev = 0u;
+        for (int i = 0; i < 16; ++i) {
+            const auto picks = plan_random_outfit(items, random_slot_bit(0u), 0u, last, rng, any_gender, worn_102);
+            CHECK(picks.size() == 1u);
+            if (!picks.empty()) {
+                CHECK(picks[0].slot == 0u);
+                CHECK(picks[0].item_hash == 0x100u || picks[0].item_hash == 0x101u);
+                CHECK(picks[0].item_hash != prev);
+                prev = picks[0].item_hash;
+            }
+        }
+        // Only worn candidates left: nothing is picked.
+        auto all_worn = [](uint32_t) noexcept { return true; };
+        CHECK(plan_random_outfit(items, random_slot_bit(0u), 0u, last, rng, any_gender, all_worn).empty());
+    }
+
+    // Real catalog: both protagonists get a full roll over every slot that has items.
+    for (const bool is_male : {true, false}) {
+        RandomLastPicks last{};
+        WardrobeRng rng{is_male ? 11u : 22u};
+        auto eligible = [is_male](const wc::WardrobeCatalogItem& it) noexcept {
+            return wc::item_matches_gender(it, is_male, false);
+        };
+        const auto picks = plan_random_outfit(wc::kWardrobeItems, kAllRandomSlotsMask, 0u, last, rng, eligible, none_worn);
+        CHECK(picks.size() >= 5u);
+        for (const auto& p : picks) {
+            CHECK(p.item_index < wc::kWardrobeItems.size());
+            const auto& it = wc::kWardrobeItems[p.item_index];
+            CHECK(it.item_hash == p.item_hash);
+            CHECK(random_slot_has_category(p.slot, it.category_idx));
+            CHECK(wc::item_matches_gender(it, is_male, false));
+        }
     }
 }
 
@@ -3382,6 +3524,7 @@ int main() {
     test_object_ped_catalog();
     test_wardrobe_and_ped_catalog_data();
     test_wardrobe_logic();
+    test_wardrobe_random_planner();
     test_carry_smoothing_and_sanitization();
     test_replaced_ped_action();
     test_script_task_token_cache();
@@ -3406,6 +3549,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (38/38 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (39/39 suites)\n");
     return EXIT_SUCCESS;
 }

@@ -25,6 +25,7 @@
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
+#include "wardrobe_random.hpp"
 
 #include <vise.hpp>
 
@@ -614,6 +615,10 @@ public:
     void set_wardrobe_show_all_genders(bool show_all);
     [[nodiscard]] bool wardrobe_show_all_genders() const;
     [[nodiscard]] bool wardrobe_is_male() const;
+    // Random outfit (idea credit: Menyoo DX12 "Randomize Outfit (Full Reroll)", MIT).
+    void randomize_wardrobe_outfit(uint32_t slot_mask);
+    void set_wardrobe_random_slot_locked(std::size_t slot, bool locked);
+    [[nodiscard]] uint32_t wardrobe_random_lock_mask() const;
 
     void copy_outfit_from_nearest_npc();
     void copy_outfit_from_nearby_npc(std::size_t idx);
@@ -1239,6 +1244,7 @@ private:
     void advance_outfit_strip(vise::NativeHandle ped, double dt);
     void release_pending_outfit_strip();
     void advance_live_dress_cleanup(vise::NativeHandle ped);
+    void advance_random_outfit();
     bool execute_protagonist_swap(vise::NativeHandle target_ped,
                                   uint32_t target_perschar_hash,
                                   const std::string& target_name,
@@ -1460,6 +1466,8 @@ private:
     bool wardrobe_inventory_loaded_ = false;
     bool wardrobe_is_male_ = true;
     std::unordered_map<uint32_t, bool> wardrobe_owned_map_;
+    uint32_t wardrobe_random_lock_mask_ = 0u;
+    int wardrobe_random_slot_choice_ = 0;
     uint64_t cached_player_model_hash_ = 0u;
     VehicleFavoritesStore favorites_{};
     std::filesystem::path favorites_path_override_;
@@ -1643,6 +1651,17 @@ private:
     PendingLiveDressCleanup pending_live_dress_cleanup_{};
     PendingProtagBring pending_protag_bring_{};
     std::vector<uint32_t> live_dressed_items_;
+    // Random outfit equips, issued one item at a time from the script tick (issue #42).
+    struct PendingRandomOutfit {
+        std::vector<std::pair<uint32_t, std::string>> items;
+        std::size_t next = 0u;
+        int cooldown_ticks = 0;
+        uint32_t protagonist_hash = 0u; // cancel if the player switches protagonist mid-roll
+    };
+    PendingRandomOutfit pending_random_outfit_{};
+    wardrobe_random::RandomLastPicks wardrobe_random_last_picks_{};
+    wardrobe_random::WardrobeRng wardrobe_random_rng_{static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
     uint32_t live_dressed_protag_ = 0u;
     AsyncCannonVehicle pending_cannon_veh_{};
     QueuedCannonShot queued_cannon_shot_{};
