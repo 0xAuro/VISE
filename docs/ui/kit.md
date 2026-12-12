@@ -282,6 +282,27 @@ align, tracking, max_width })`, `UI.hints(list, right_x?, cap_top?)`,
 Positions are in UI units: the screen is 1080 high and as wide as its aspect
 ratio makes it (1920 at 16:9).
 
+## Compact density mode (1440p / 4K)
+
+By default the kit uses `"normal"` density (1:1 measurements from GTA VI at
+1080p). On 1440p and 4K displays, modders can switch to `"compact"` density for
+tighter row spacing, smaller button hints, narrower side panels, more visible
+rows per screen, and sleeker HUD boxes — or `"auto"` to switch automatically
+based on the detected screen height:
+
+```lua
+local UI = require("ui_kit")
+UI.set_density("compact")      -- always use compact 1440p/4K spacing
+UI.set_density("auto")         -- "compact" when screen height >= 1440, "normal" otherwise
+UI.set_density("auto", 2160)   -- "compact" only at 4K+
+UI.set_density("normal")       -- restore exact 1:1 game-measured spacing
+```
+
+`UI.density()` returns the active effective density (`"normal"` or `"compact"`),
+and `UI.density_mode()` returns the configured mode (`"normal"`, `"compact"`, or
+`"auto"`). Switching back to `"normal"` restores the baseline measurements
+losslessly.
+
 `UI.hooks.sound(name)` is called with `nav`, `select`, `back` and `tab` on menu
 presses. No front-end sound ids are known for this build, so it is not set:
 the screens are silent unless your mod sets it.

@@ -1,3 +1,4 @@
+#include <vise/offline_core.hpp>
 #include <vise/profile.hpp>
 #include <vise/script_tick_scheduler.hpp>
 
@@ -871,6 +872,99 @@ bool test_repo_profiles_directory_clean()
     return true;
 }
 
+struct PerfPluginState {
+    uint64_t calls = 0;
+    vise_handle_t tick_handle{};
+};
+
+void VISE_CALL perf_test_tick_a(void* user, double) noexcept
+{
+    auto* st = static_cast<PerfPluginState*>(user);
+    ++st->calls;
+}
+
+void VISE_CALL perf_test_tick_b(void* user, double) noexcept
+{
+    auto* st = static_cast<PerfPluginState*>(user);
+    ++st->calls;
+    volatile uint32_t acc = 0;
+    for (uint32_t i = 0; i < 4000u; ++i)
+        acc += i;
+    (void)acc;
+}
+
+PerfPluginState g_perf_state_a{};
+PerfPluginState g_perf_state_b{};
+
+vise_status_t VISE_CALL perf_entry_a(const vise_host_api_v1* host,
+                                     vise_plugin_info_v1* info) noexcept
+{
+    info->size = sizeof(*info);
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = VISE_ABI_MINOR;
+    info->name = {"perf-alpha", 10};
+    info->version = {"1.0.0", 5};
+    return host->register_tick(host->ctx, perf_test_tick_a, &g_perf_state_a,
+                               &g_perf_state_a.tick_handle);
+}
+
+vise_status_t VISE_CALL perf_entry_b(const vise_host_api_v1* host,
+                                     vise_plugin_info_v1* info) noexcept
+{
+    info->size = sizeof(*info);
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = VISE_ABI_MINOR;
+    info->name = {"perf-beta", 9};
+    info->version = {"1.0.0", 5};
+    return host->register_tick(host->ctx, perf_test_tick_b, &g_perf_state_b,
+                               &g_perf_state_b.tick_handle);
+}
+
+bool test_core_plugin_tick_perf()
+{
+    g_perf_state_a = {};
+    g_perf_state_b = {};
+    vise::offline::Core core;
+    vise::offline::Core::Plugin plugin_a(core);
+    vise::offline::Core::Plugin plugin_b(core);
+    CHECK(plugin_a.start(perf_entry_a) == VISE_OK);
+    CHECK(plugin_b.start(perf_entry_b) == VISE_OK);
+
+    for (int i = 0; i < 5; ++i)
+        CHECK(core.dispatch(0.016) == VISE_OK);
+
+    CHECK(g_perf_state_a.calls == 5u);
+    CHECK(g_perf_state_b.calls == 5u);
+
+    const auto stats = core.plugin_tick_perf();
+    CHECK(stats.size() == 2u);
+    CHECK(stats[0].name == "perf-alpha");
+    CHECK(stats[1].name == "perf-beta");
+    for (const auto& entry : stats) {
+        CHECK(entry.ticks == 5u);
+        CHECK(entry.last_ms >= 0.0);
+        CHECK(entry.avg_ms >= 0.0);
+        CHECK(entry.max_ms >= entry.last_ms);
+        CHECK(entry.total_ms >= entry.max_ms);
+    }
+
+    core.reset_plugin_tick_perf();
+    const auto cleared = core.plugin_tick_perf();
+    CHECK(cleared.size() == 2u);
+    for (const auto& entry : cleared) {
+        CHECK(entry.ticks == 0u);
+        CHECK(entry.last_ms == 0.0);
+        CHECK(entry.avg_ms == 0.0);
+        CHECK(entry.max_ms == 0.0);
+        CHECK(entry.total_ms == 0.0);
+    }
+
+    plugin_b.stop();
+    plugin_a.stop();
+    CHECK(core.plugin_tick_perf().empty());
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -909,6 +1003,7 @@ int main()
         {"profile_directory_skips_schemas_without_warnings",
          test_profile_directory_skips_schemas_without_warnings},
         {"repo_profiles_directory_clean", test_repo_profiles_directory_clean},
+        {"core_plugin_tick_perf", test_core_plugin_tick_perf},
     };
 
     int failed = 0;

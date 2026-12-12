@@ -7493,6 +7493,35 @@ type ViseRuntimeStats = {
     max_tick_us: number,
 }
 
+type VisePerfScriptStats = {
+    name: string,
+    ticks: number,
+    last_ms: number,
+    avg_ms: number,
+    max_ms: number,
+    total_ms: number,
+    memory_kb: number,
+    handlers: number,
+    timers: number,
+}
+
+type VisePerfStats = {
+    ticks: number,
+    total_last_ms: number,
+    total_avg_ms: number,
+    total_max_ms: number,
+    scripts: { VisePerfScriptStats },
+}
+
+type VisePerfApi = {
+    -- Returns a live per-script frame-time profiling snapshot sorted by avg_ms descending.
+    stats: () -> VisePerfStats,
+    -- Resets accumulated per-script and runtime frame-time counters without affecting vise.stats().
+    reset: () -> (),
+    -- Returns monotonic milliseconds since the Luau runtime started (for sub-section benchmarking).
+    now_ms: () -> number,
+}
+
 -- Named or numeric (0..5) notice kind for vise.gameui.notice.
 type ViseGameUiNoticeKind =
     | "tip"
@@ -7639,6 +7668,7 @@ type ViseApi = {
     platform: () -> VisePlatform,
     -- Returns a live snapshot of runtime tick, script, listener, timer, and storage telemetry.
     stats: () -> ViseRuntimeStats,
+    perf: VisePerfApi,
     native: ViseNativeApi,
     memory: ViseMemoryApi,
     input: ViseInputApi,

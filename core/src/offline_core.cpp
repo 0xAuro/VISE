@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -293,7 +294,9 @@ void Core::erase(Slot& slot) noexcept
         std::move(position + 1, end, position);
         --count_;
     }
-    slot = Slot{nullptr, nullptr, nullptr, slot.generation};
+    const auto generation = slot.generation;
+    slot = Slot{};
+    slot.generation = generation;
 }
 
 Core::UiSlot* Core::find_ui(vise_handle_t handle) noexcept
@@ -857,7 +860,11 @@ vise_status_t Core::add(Plugin& owner, vise_tick_fn callback, void* user,
 
     const auto id = static_cast<uint32_t>(available - slots_.data() + 1);
     const auto generation = available->generation + 1;
-    *available = Slot{&owner, callback, user, generation};
+    *available = Slot{};
+    available->owner = &owner;
+    available->callback = callback;
+    available->user = user;
+    available->generation = generation;
     handle = {id, generation};
     order_[count_++] = handle;
     return VISE_OK;
@@ -916,7 +923,19 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
             active_callback_owner_ = owner;
             ++owner->active_callback_depth_;
             TickInvokeContext invoke_ctx{slot->callback, slot->user, dt_seconds};
+            const auto tick_start = std::chrono::steady_clock::now();
             const auto report = vise::core::invoke_guarded(invoke_tick_thunk, &invoke_ctx);
+            const auto tick_end = std::chrono::steady_clock::now();
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(tick_end - tick_start).count();
+            if (auto* live_slot = find(pending[i]);
+                live_slot != nullptr && std::isfinite(elapsed_ms) && elapsed_ms >= 0.0) {
+                ++live_slot->perf_ticks;
+                live_slot->perf_last_ms = elapsed_ms;
+                live_slot->perf_total_ms += elapsed_ms;
+                if (elapsed_ms > live_slot->perf_max_ms)
+                    live_slot->perf_max_ms = elapsed_ms;
+            }
             --owner->active_callback_depth_;
             active_callback_owner_ = nullptr;
             if (report.faulted) {
@@ -991,6 +1010,43 @@ vise_status_t Core::dispatch(double dt_seconds) noexcept
     in_script_tick_ = false;
     dispatching_ = false;
     return VISE_OK;
+}
+
+std::vector<Core::PluginTickPerf> Core::plugin_tick_perf() const
+{
+    std::vector<PluginTickPerf> out;
+    out.reserve(count_);
+    for (std::size_t i = 0; i < count_; ++i) {
+        const auto handle = order_[i];
+        if (handle.id == 0 || handle.id > slots_.size())
+            continue;
+        const auto& slot = slots_[handle.id - 1];
+        if (!slot.owner || slot.generation != handle.generation)
+            continue;
+        PluginTickPerf item{};
+        if (const auto* info = slot.owner->info(); info && info->name.data && info->name.len > 0)
+            item.name.assign(info->name.data, info->name.len);
+        else
+            item.name = "plugin#" + std::to_string(handle.id);
+        item.ticks = slot.perf_ticks;
+        item.last_ms = slot.perf_last_ms;
+        item.avg_ms =
+            slot.perf_ticks > 0 ? (slot.perf_total_ms / static_cast<double>(slot.perf_ticks)) : 0.0;
+        item.max_ms = slot.perf_max_ms;
+        item.total_ms = slot.perf_total_ms;
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+void Core::reset_plugin_tick_perf() noexcept
+{
+    for (auto& slot : slots_) {
+        slot.perf_ticks = 0;
+        slot.perf_last_ms = 0.0;
+        slot.perf_max_ms = 0.0;
+        slot.perf_total_ms = 0.0;
+    }
 }
 
 vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) noexcept

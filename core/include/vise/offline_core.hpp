@@ -62,6 +62,15 @@ public:
         vise::core::FaultReport fault{};
     };
 
+    struct PluginTickPerf {
+        std::string name;
+        uint64_t ticks = 0;
+        double last_ms = 0.0;
+        double avg_ms = 0.0;
+        double max_ms = 0.0;
+        double total_ms = 0.0;
+    };
+
     explicit Core(LogSink sink = nullptr, void* log_context = nullptr,
                   bool enable_overlay = false) noexcept;
     Core(const Core&) = delete;
@@ -99,6 +108,9 @@ public:
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
+    // Live per-plugin tick timing stats accumulated across dispatch() calls.
+    std::vector<PluginTickPerf> plugin_tick_perf() const;
+    void reset_plugin_tick_perf() noexcept;
     vise_status_t dispatch_ui(UiTabObserver observer = nullptr,
                               void* observer_context = nullptr) noexcept;
     // Thread-safe per-frame HUD 2D draw dispatch (ABI 1.4). Safe to call from
@@ -182,6 +194,10 @@ private:
         vise_tick_fn callback = nullptr;
         void* user = nullptr;
         uint32_t generation = 0;
+        uint64_t perf_ticks = 0;
+        double perf_last_ms = 0.0;
+        double perf_max_ms = 0.0;
+        double perf_total_ms = 0.0;
     };
 
     struct UiSlot {

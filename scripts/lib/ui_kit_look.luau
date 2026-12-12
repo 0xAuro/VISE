@@ -133,12 +133,15 @@ local G = {
     -- values, right-aligned to 926 (switch 866..927, ">" 917..925)
     value_right = u(33), -- from the list's right edge (the switch ends 927)
     switch_w = u(62), switch_h = u(28), knob = u(19), switch_gap = u(26), -- "On" 807..837
+    switch_knob_on = u(16), switch_knob_off = u(17),
     -- the game's arrow images (64 square, ink 20..43 x 12..51) drawn 27.2 square:
     -- ">" ink 917..925 x 584..600, "<" 880..889
     arrow = u(27.2), arrow_right = u(19.5), arrow_left = u(56.1),
     choice_gap = u(22), -- from 926: 840, 805.5, 779; words 26 before the index
+    choice_total_right = u(88), choice_slash_right = u(122), choice_index_right = u(148),
     slider_w = u(181), slider_h = u(13), slider_right = u(81), nub_w = u(5), nub_h = u(17), -- 665..845, nub 841..845
     slider_num_right = u(22), -- "4" ends at 904
+    slider_x_right = u(263), slider_val_right = u(23),
     lock = u(30.6), lock_x = u(16.3), lock_text_x = u(82), -- the lock image (ink 14..49 x 8..53) as 55..71 x 317..338
     -- scroll bar 8 px right of the list (969..976), the thumb from 168
     thumb_gap = u(8), thumb_w = u(8), thumb_top = u(168), thumb_bottom = u(790),
@@ -232,5 +235,245 @@ Look.motion = {
     highlight_slide = 0,
     open_fade = 0.1,
 }
+
+-- HUD piece metrics (panels, meters, timers, objectives, checklists).
+Look.hud = {
+    pad = 30,
+    title_cap = 30,
+    line_cap = 19,
+    line_step = 40,
+    panel_w = 520,
+    margin = 56,
+    anchor_margin = 48,
+    panel_below = 64,
+    bar_h = 8,
+    timer_h = 64,
+    objective_cap = 22,
+    objective_pad = 30,
+    checklist_w = 440,
+    checkbox = 24,
+}
+
+-- Density modes: "normal" (1:1 game-measured layout) and "compact" (tighter
+-- row, button, panel and HUD spacing tailored for 1440p/4K displays).
+Look.AUTO_COMPACT_HEIGHT = 1440
+
+local function snapshot_numbers(tbl: { [string]: any }): { [string]: any }
+    local out: { [string]: any } = {}
+    for k, v in pairs(tbl) do
+        if type(v) == "number" then
+            out[k] = v
+        elseif k == "logo" and type(v) == "table" then
+            out[k] = { x = v.x, y = v.y, w = v.w, h = v.h }
+        end
+    end
+    return out
+end
+
+local function apply_patch(target: { [string]: any }, patch: { [string]: any })
+    for k, v in pairs(patch) do
+        if k == "logo" and type(v) == "table" and type(target[k]) == "table" then
+            target[k].x = v.x
+            target[k].y = v.y
+            target[k].w = v.w
+            target[k].h = v.h
+        else
+            target[k] = v
+        end
+    end
+end
+
+local NORMAL = {
+    pause = snapshot_numbers(P),
+    page = snapshot_numbers(G),
+    map = snapshot_numbers(M),
+    hints = snapshot_numbers(Look.hints),
+    hud = snapshot_numbers(Look.hud),
+}
+
+local COMPACT = {
+    pause = {
+        panel_w = u(456),
+        logo = { x = u(26), y = u(24), w = u(104), h = u(102) },
+        bar_x = u(26),
+        bar_w = u(404),
+        bar_h = u(46),
+        text_cap = u(14.5),
+        text_tracking = u(0.7),
+        title_tracking = u(1.3),
+        home_mid1 = u(198),
+        home_pitch = u(54),
+        home_text_x = u(74),
+        icon_cx = u(52),
+        icon_size = u(26),
+        sub_mid1 = u(196),
+        sub_pitch = u(47),
+        sub_text_x = u(40),
+        line_x1 = u(26),
+        line_x2 = u(455),
+        line_dy = u(23.5),
+        title_x = u(26),
+        title_cap_top = u(36),
+        title_cap = u(27),
+        footer_rule_y = u(966),
+        footer_x = u(26),
+        footer_cap_top = u(986),
+        footer_cap = u(14.5),
+        rows_bottom = u(944),
+    },
+    page = {
+        title_x = u(26),
+        title_cap_top = u(26),
+        title_cap = u(21),
+        lb_x = u(26),
+        rb_x = u(860),
+        pill_y = u(68),
+        pill_w = u(26),
+        pill_h = u(15),
+        tab_y = u(60),
+        tab_h = u(29),
+        tab_cap_top = u(67),
+        tab_cap = u(15.5),
+        tab_text_x = u(9.5),
+        tab_pad = u(24),
+        tab_gap = u(4),
+        tabs_left = u(66),
+        tabs_right = u(844),
+        list_x = u(26),
+        list_w = u(800),
+        list_top = u(116),
+        list_bottom = u(852),
+        pitch = u(50),
+        bar_h = u(49),
+        text_x = u(40),
+        icon_cx = u(54),
+        icon_size = u(20),
+        icon_text_x = u(76),
+        text_cap = u(14.5),
+        text_tracking = u(0.7),
+        head_h = u(66),
+        head_cap_top = u(34),
+        head_cap = u(20),
+        value_right = u(26),
+        switch_w = u(52),
+        switch_h = u(23),
+        knob = u(16),
+        switch_gap = u(20),
+        switch_knob_on = u(13.5),
+        switch_knob_off = u(14.5),
+        arrow = u(23),
+        arrow_right = u(16.5),
+        arrow_left = u(47.5),
+        choice_gap = u(18),
+        choice_total_right = u(74),
+        choice_slash_right = u(102),
+        choice_index_right = u(124),
+        slider_w = u(154),
+        slider_h = u(11),
+        slider_right = u(68),
+        nub_w = u(4.5),
+        nub_h = u(15),
+        slider_num_right = u(19),
+        slider_x_right = u(224),
+        slider_val_right = u(20),
+        lock = u(25),
+        lock_x = u(13),
+        lock_text_x = u(68),
+        thumb_gap = u(7),
+        thumb_w = u(6),
+        thumb_top = u(134),
+        thumb_bottom = u(844),
+        counter_x = u(28),
+        counter_cap_top = u(880),
+        counter_cap = u(14.5),
+        counter_gap = u(15),
+        detail_gap = u(130),
+        detail_w = u(820),
+        detail_cap_top = u(152),
+        detail_cap = u(20),
+        detail_icon = u(25),
+        detail_icon_gap = u(50),
+        rule_y = u(188),
+        body_cap_top = u(216),
+        body_cap = u(14.8),
+        body_pitch = u(30),
+        body_button = u(24),
+        box_pad = u(20),
+        box_image = u(108),
+        box_text_gap = u(26),
+        hints_cap_top = u(1002),
+    },
+    map = {
+        bar_h = u(72),
+        tab_cap = u(18),
+        tab_cap_top = u(30),
+        tab_gap = u(36),
+        pill_y = u(32),
+        underline_y = u(56),
+        sheet_pitch = u(43),
+        row_cap = u(15.5),
+        row_cap_top = u(17),
+        icon = u(24),
+    },
+    hints = {
+        right = u(32),
+        cap_top = u(1002),
+        cap = u(14.5),
+        button = u(25),
+        button_top = u(997),
+        word_gap = u(8.5),
+        pair_gap = u(13.5),
+        outline = u(1.25),
+        tracking = u(1.0),
+    },
+    hud = {
+        pad = 22,
+        title_cap = 24,
+        line_cap = 15.5,
+        line_step = 30,
+        panel_w = 430,
+        margin = 40,
+        anchor_margin = 36,
+        panel_below = 52,
+        bar_h = 6,
+        timer_h = 52,
+        objective_cap = 18.5,
+        objective_pad = 22,
+        checklist_w = 370,
+        checkbox = 20,
+    },
+}
+
+local current_density = "normal"
+
+function Look.density(): string
+    return current_density
+end
+
+function Look.is_compact(): boolean
+    return current_density == "compact"
+end
+
+function Look.set_density(mode: string): string
+    local target = if mode == "compact" then "compact" else "normal"
+    if target == current_density then
+        return current_density
+    end
+    -- Restore baseline first so switching compact -> normal is exact and lossless.
+    apply_patch(P, NORMAL.pause)
+    apply_patch(G, NORMAL.page)
+    apply_patch(M, NORMAL.map)
+    apply_patch(Look.hints, NORMAL.hints)
+    apply_patch(Look.hud, NORMAL.hud)
+    if target == "compact" then
+        apply_patch(P, COMPACT.pause)
+        apply_patch(G, COMPACT.page)
+        apply_patch(M, COMPACT.map)
+        apply_patch(Look.hints, COMPACT.hints)
+        apply_patch(Look.hud, COMPACT.hud)
+    end
+    current_density = target
+    return current_density
+end
 
 return Look

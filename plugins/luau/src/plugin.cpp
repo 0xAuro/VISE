@@ -1000,9 +1000,20 @@ public:
 
 class Script {
 public:
+    struct PerfStats {
+        uint64_t ticks = 0;
+        double last_ms = 0.0;
+        double avg_ms = 0.0;
+        double max_ms = 0.0;
+        double total_ms = 0.0;
+        double memory_kb = 0.0;
+        std::size_t handlers = 0;
+        std::size_t timers = 0;
+    };
+
     ModuleVersions dependencies;
 
-    Script(vise::Host host, const Runtime* runtime_owner, MenuRegistry& menus,
+    Script(vise::Host host, Runtime* runtime_owner, MenuRegistry& menus,
            const std::optional<vise_luau_ui_bridge_v1>* ui_bridge_slot,
            EventBus* event_bus, vise::luau::ScriptStorage* shared_storage,
            std::optional<std::filesystem::path> owned_storage_path,
@@ -1069,6 +1080,32 @@ public:
     void publish_init_logs() const noexcept;
     bool is_loading() const noexcept { return loading_; }
     const Runtime* owner_runtime() const noexcept { return runtime_; }
+    std::string_view display_name() const noexcept
+    {
+        if (!chunk_.empty() && chunk_.front() == '@')
+            return std::string_view(chunk_).substr(1);
+        return chunk_;
+    }
+    PerfStats perf_stats() const noexcept
+    {
+        PerfStats out{};
+        out.ticks = perf_ticks_;
+        out.last_ms = perf_last_ms_;
+        out.avg_ms = perf_ticks_ > 0 ? (perf_total_ms_ / static_cast<double>(perf_ticks_)) : 0.0;
+        out.max_ms = perf_max_ms_;
+        out.total_ms = perf_total_ms_;
+        out.memory_kb = static_cast<double>(used_) / 1024.0;
+        out.handlers = handler_count_;
+        out.timers = active_timer_count();
+        return out;
+    }
+    void reset_perf_stats() noexcept
+    {
+        perf_ticks_ = 0;
+        perf_last_ms_ = 0.0;
+        perf_max_ms_ = 0.0;
+        perf_total_ms_ = 0.0;
+    }
     std::size_t storage_key_count() const noexcept { return storage_ ? storage_->size() : 0u; }
     std::size_t active_timer_count() const noexcept
     {
@@ -1142,6 +1179,9 @@ private:
     static int version(lua_State*);
     static int platform(lua_State*);
     static int stats(lua_State*);
+    static int perf_stats(lua_State*);
+    static int perf_reset(lua_State*);
+    static int perf_now_ms(lua_State*);
     static int native_available(lua_State*);
     static int native_resolve(lua_State*);
     static int native_handle_valid(lua_State*);
@@ -1274,7 +1314,7 @@ private:
     void pump_gameui_settings();
 
     vise::Host host_;
-    const Runtime* runtime_ = nullptr;
+    Runtime* runtime_ = nullptr;
     MenuRegistry& menus_;
     std::optional<vise::luau::DataArray> pending_pages_;
     bool menu_publisher_ = false;
@@ -1344,6 +1384,10 @@ private:
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
     std::size_t ui_log_count_ = 0;
+    uint64_t perf_ticks_ = 0;
+    double perf_last_ms_ = 0.0;
+    double perf_max_ms_ = 0.0;
+    double perf_total_ms_ = 0.0;
     std::map<std::string, int> module_cache_;
     std::vector<std::string> module_loading_stack_;
 };
@@ -1572,6 +1616,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "platform");
     lua_pushcfunction(vm, stats, "vise.stats");
     lua_setfield(vm, -2, "stats");
+
+    lua_createtable(vm, 0, 3);
+    lua_pushcfunction(vm, perf_stats, "vise.perf.stats");
+    lua_setfield(vm, -2, "stats");
+    lua_pushcfunction(vm, perf_reset, "vise.perf.reset");
+    lua_setfield(vm, -2, "reset");
+    lua_pushcfunction(vm, perf_now_ms, "vise.perf.now_ms");
+    lua_setfield(vm, -2, "now_ms");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "perf");
 
     lua_createtable(vm, 0, 5);
     lua_pushcfunction(vm, native_available, "vise.native.available");
@@ -3541,6 +3595,7 @@ void Script::unload(UnloadReason reason)
 
 void Script::tick(double dt)
 {
+    const auto perf_start = std::chrono::steady_clock::now();
     tick_log_count_ = 0;
     keep_heap_room();
     for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {
@@ -3559,6 +3614,16 @@ void Script::tick(double dt)
     pump_gameui_settings();
     for (std::size_t i = 0; i < handler_count_; ++i)
         step(handlers_[i], elapsed);
+    const auto perf_end = std::chrono::steady_clock::now();
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(perf_end - perf_start).count();
+    if (std::isfinite(elapsed_ms) && elapsed_ms >= 0.0) {
+        ++perf_ticks_;
+        perf_last_ms_ = elapsed_ms;
+        perf_total_ms_ += elapsed_ms;
+        if (elapsed_ms > perf_max_ms_)
+            perf_max_ms_ = elapsed_ms;
+    }
 }
 
 void Script::pump_gameui_settings()
@@ -3692,6 +3757,19 @@ struct Runtime {
         double max_tick_us = 0.0;
     };
 
+    struct PerfScriptEntry {
+        std::string name;
+        Script::PerfStats stats{};
+    };
+
+    struct PerfSnapshot {
+        uint64_t ticks = 0;
+        double total_last_ms = 0.0;
+        double total_avg_ms = 0.0;
+        double total_max_ms = 0.0;
+        std::vector<PerfScriptEntry> scripts;
+    };
+
     explicit Runtime(const vise_host_api_v1* api) : host(api) {}
 
     static void VISE_CALL tick(void* userdata, double dt) noexcept;
@@ -3748,6 +3826,58 @@ struct Runtime {
         return out;
     }
 
+    double now_ms() const noexcept
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(now - start_time).count();
+        return (std::isfinite(elapsed_ms) && elapsed_ms > 0.0) ? elapsed_ms : 0.0;
+    }
+
+    PerfSnapshot snapshot_perf() const
+    {
+        PerfSnapshot out{};
+        out.ticks = perf_ticks;
+        out.total_last_ms = perf_last_ms;
+        out.total_avg_ms =
+            perf_ticks > 0 ? (perf_total_ms / static_cast<double>(perf_ticks)) : 0.0;
+        out.total_max_ms = perf_max_ms;
+
+        if (active) {
+            out.scripts.push_back(
+                PerfScriptEntry{std::string(active->display_name()), active->perf_stats()});
+        }
+        for (const auto& entry : watched) {
+            if (entry.second.active) {
+                out.scripts.push_back(PerfScriptEntry{
+                    std::string(entry.second.active->display_name()),
+                    entry.second.active->perf_stats(),
+                });
+            }
+        }
+        std::sort(out.scripts.begin(), out.scripts.end(),
+                  [](const PerfScriptEntry& a, const PerfScriptEntry& b) {
+                      if (a.stats.avg_ms != b.stats.avg_ms)
+                          return a.stats.avg_ms > b.stats.avg_ms;
+                      return a.name < b.name;
+                  });
+        return out;
+    }
+
+    void reset_perf() noexcept
+    {
+        perf_ticks = 0;
+        perf_last_ms = 0.0;
+        perf_max_ms = 0.0;
+        perf_total_ms = 0.0;
+        if (active)
+            active->reset_perf_stats();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->reset_perf_stats();
+        }
+    }
+
     void tick_locked(double dt) noexcept
     {
         const auto tick_start = std::chrono::steady_clock::now();
@@ -3778,6 +3908,12 @@ struct Runtime {
             last_tick_us = elapsed_us;
             if (elapsed_us > max_tick_us)
                 max_tick_us = elapsed_us;
+            const double elapsed_ms = elapsed_us / 1000.0;
+            ++perf_ticks;
+            perf_last_ms = elapsed_ms;
+            perf_total_ms += elapsed_ms;
+            if (elapsed_ms > perf_max_ms)
+                perf_max_ms = elapsed_ms;
         }
     }
 
@@ -4034,6 +4170,10 @@ struct Runtime {
     uint64_t ticks = 0;
     double last_tick_us = 0.0;
     double max_tick_us = 0.0;
+    uint64_t perf_ticks = 0;
+    double perf_last_ms = 0.0;
+    double perf_max_ms = 0.0;
+    double perf_total_ms = 0.0;
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
@@ -4570,6 +4710,66 @@ int Script::stats(lua_State* vm)
     lua_setfield(vm, -2, "last_tick_us");
     lua_pushnumber(vm, snap.max_tick_us);
     lua_setfield(vm, -2, "max_tick_us");
+    return 1;
+}
+
+int Script::perf_stats(lua_State* vm)
+{
+    const auto& self = script(vm);
+    Runtime::PerfSnapshot snap{};
+    if (self.runtime_)
+        snap = self.runtime_->snapshot_perf();
+
+    lua_createtable(vm, 0, 5);
+    lua_pushnumber(vm, static_cast<double>(snap.ticks));
+    lua_setfield(vm, -2, "ticks");
+    lua_pushnumber(vm, snap.total_last_ms);
+    lua_setfield(vm, -2, "total_last_ms");
+    lua_pushnumber(vm, snap.total_avg_ms);
+    lua_setfield(vm, -2, "total_avg_ms");
+    lua_pushnumber(vm, snap.total_max_ms);
+    lua_setfield(vm, -2, "total_max_ms");
+
+    lua_createtable(vm, static_cast<int>(snap.scripts.size()), 0);
+    for (std::size_t i = 0; i < snap.scripts.size(); ++i) {
+        const auto& item = snap.scripts[i];
+        lua_createtable(vm, 0, 9);
+        lua_pushlstring(vm, item.name.data(), item.name.size());
+        lua_setfield(vm, -2, "name");
+        lua_pushnumber(vm, static_cast<double>(item.stats.ticks));
+        lua_setfield(vm, -2, "ticks");
+        lua_pushnumber(vm, item.stats.last_ms);
+        lua_setfield(vm, -2, "last_ms");
+        lua_pushnumber(vm, item.stats.avg_ms);
+        lua_setfield(vm, -2, "avg_ms");
+        lua_pushnumber(vm, item.stats.max_ms);
+        lua_setfield(vm, -2, "max_ms");
+        lua_pushnumber(vm, item.stats.total_ms);
+        lua_setfield(vm, -2, "total_ms");
+        lua_pushnumber(vm, item.stats.memory_kb);
+        lua_setfield(vm, -2, "memory_kb");
+        lua_pushnumber(vm, static_cast<double>(item.stats.handlers));
+        lua_setfield(vm, -2, "handlers");
+        lua_pushnumber(vm, static_cast<double>(item.stats.timers));
+        lua_setfield(vm, -2, "timers");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1));
+    }
+    lua_setfield(vm, -2, "scripts");
+    return 1;
+}
+
+int Script::perf_reset(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (self.runtime_)
+        self.runtime_->reset_perf();
+    return 0;
+}
+
+int Script::perf_now_ms(lua_State* vm)
+{
+    const auto& self = script(vm);
+    lua_pushnumber(vm, self.runtime_ ? self.runtime_->now_ms() : 0.0);
     return 1;
 }
 

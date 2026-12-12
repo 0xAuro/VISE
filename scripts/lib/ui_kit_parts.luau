@@ -333,7 +333,7 @@ function Parts.page_value(row: { [string]: any }, right: number, mid: number, co
                 G.switch_h / 2 - inset * 2, C.part_edge)
         end
         local ring = G.knob + Look.u(2)
-        local kx = if row.value then right - Look.u(16) else x + Look.u(17)
+        local kx = if row.value then right - G.switch_knob_on else x + G.switch_knob_off
         Draw.shape("circle", kx - ring / 2, mid - ring / 2, ring, ring, C.part_edge)
         Draw.shape("circle", kx - G.knob / 2, mid - G.knob / 2, G.knob, G.knob, C.text)
         local word = if row.value then "On" else "Off"
@@ -344,14 +344,14 @@ function Parts.page_value(row: { [string]: any }, right: number, mid: number, co
         local a = G.arrow
         Draw.icon("arrow_right", right - G.arrow_right, mid - a / 2, a, a, color)
         Draw.icon("arrow_left", right - G.arrow_left, mid - a / 2, a, a, color)
-        plain(tostring(n), right - Look.u(88), mid, color, "right")
-        plain("/", right - Look.u(122), mid, color, "center")
-        local iw = plain(tostring(row.index or 1), right - Look.u(148), mid, color, "right")
-        local wx = right - Look.u(148) - iw - G.choice_gap
+        plain(tostring(n), right - G.choice_total_right, mid, color, "right")
+        plain("/", right - G.choice_slash_right, mid, color, "center")
+        local iw = plain(tostring(row.index or 1), right - G.choice_index_right, mid, color, "right")
+        local wx = right - G.choice_index_right - iw - G.choice_gap
         local word = tostring((row.options or {})[row.index or 1] or "")
         return wx - plain(word, wx, mid, color, "right")
     elseif row.kind == "slider" then
-        local x = right - Look.u(263)
+        local x = right - G.slider_x_right
         local y = mid - G.slider_h / 2
         local lo, hi = row.min or 0, row.max or 1
         local f = if hi > lo then math.clamp(((row.value or lo) - lo) / (hi - lo), 0, 1) else 0
@@ -364,7 +364,7 @@ function Parts.page_value(row: { [string]: any }, right: number, mid: number, co
         Draw.rect(nx, mid - G.nub_h / 2 - e, G.nub_w, G.nub_h + e * 2, C.part_edge)
         Draw.rect(nx + e, mid - G.nub_h / 2, G.nub_w - e * 2, G.nub_h, C.pink)
         local fmt = row.format or (if (row.step or 1) % 1 == 0 then "%d" else "%.1f")
-        plain(string.format(fmt, row.value or 0), right - Look.u(23), mid, color, "right")
+        plain(string.format(fmt, row.value or 0), right - G.slider_val_right, mid, color, "right")
         return x
     elseif row.kind == "info" and row.text ~= nil then
         local t = tostring(row.text)

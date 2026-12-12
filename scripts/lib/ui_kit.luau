@@ -451,11 +451,45 @@ end
 -- "top", "top_right", "left", "center", "right", "bottom_left", "bottom",
 -- "bottom_right", `margin` units in from the edges.
 function UI.anchor(where: string, w: number, h: number, margin: number?): (number, number)
-    local m = margin or 48
+    local m = margin or Look.hud.anchor_margin
     local sw, sh = Draw.width(), Draw.height()
     local x = if string.find(where, "left") then m elseif string.find(where, "right") then sw - m - w else (sw - w) / 2
     local y = if string.find(where, "top") then m elseif string.find(where, "bottom") then sh - m - h else (sh - h) / 2
     return x, y
+end
+
+-- Layout density: "normal" (1:1 game-measured spacing), "compact" (denser
+-- rows, buttons and HUD spacing for 1440p/4K), or "auto" (switches to
+-- "compact" automatically when physical screen height >= threshold_h, default 1440).
+local density_mode = "normal"
+local auto_compact_height = Look.AUTO_COMPACT_HEIGHT
+
+local function sync_density(): string
+    if density_mode == "auto" then
+        local sh = Draw.state.screen_h or 1080
+        return Look.set_density(if sh >= auto_compact_height then "compact" else "normal")
+    end
+    return Look.set_density(density_mode)
+end
+
+function UI.set_density(mode: string, threshold_h: number?): string
+    if mode == "compact" or mode == "auto" or mode == "normal" then
+        density_mode = mode
+    else
+        density_mode = "normal"
+    end
+    if type(threshold_h) == "number" and threshold_h > 0 then
+        auto_compact_height = threshold_h
+    end
+    return sync_density()
+end
+
+function UI.density(): string
+    return Look.density()
+end
+
+function UI.density_mode(): string
+    return density_mode
 end
 
 function UI.width(): number
@@ -514,6 +548,9 @@ function UI.tick(dt: number?)
                 Draw.set_screen(w, h)
             end
         end
+    end
+    if density_mode == "auto" then
+        sync_density()
     end
     Draw.begin_frame(d)
     if yield_focus then

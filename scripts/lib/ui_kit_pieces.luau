@@ -22,11 +22,10 @@ local Look = require("ui_kit_look")
 local Parts = require("ui_kit_parts")
 
 local C = Look.colors
+local H = Look.hud
 local Pieces = {}
 
 local BOX = { 32, 32, 44, 0.85 } -- the pause panel's colour, a little see-through
-local PAD = 30
-local TITLE_CAP, LINE_CAP, LINE_STEP = 30, 19, 40
 local FADE = 0.3
 
 local function call(what: string, fn: any)
@@ -81,35 +80,38 @@ function Pieces.install(UI: any)
                 return
             end
             local w, h = self:size()
-            local x, y = UI.anchor(self.anchor, w, h, self.margin)
+            local pad, title_cap, line_cap, line_step = H.pad, H.title_cap, H.line_cap, H.line_step
+            local top_pad = math.floor(pad * 0.73 + 0.5)
+            local body_y = top_pad + title_cap + math.floor(pad * 0.53 + 0.5)
+            local x, y = UI.anchor(self.anchor, w, h, self.margin or H.margin)
             -- the game shows the player's money at the top right: sit under it
-            y += if self.below ~= nil then self.below elseif self.anchor == "top_right" then 64 else 0
+            y += if self.below ~= nil then self.below elseif self.anchor == "top_right" then H.panel_below else 0
             Draw.rect(x, y, w, h, BOX)
             local accent = self.accent
             Draw.rect(x, y, 6, h, if accent == false then C.hint_off elseif type(accent) == "table" then accent else C.pink)
-            local cap = Draw.cap_size(TITLE_CAP, "condensed")
-            UI.text(string.upper(tostring(self.title or "")), x + PAD, y + 22,
+            local cap = Draw.cap_size(title_cap, "condensed")
+            UI.text(string.upper(tostring(self.title or "")), x + pad, y + top_pad,
                 { size = cap, face = "condensed", capline = true, tracking = 0.8 })
             if self.value ~= nil then
-                UI.text(tostring(self.value), x + w - 26, y + 22,
+                UI.text(tostring(self.value), x + w - (pad - 4), y + top_pad,
                     { size = cap, face = "condensed", capline = true, align = "right" })
             end
-            local small = Draw.cap_size(LINE_CAP, "plain")
+            local small = Draw.cap_size(line_cap, "plain")
             for i, line in ipairs(self.lines) do
                 local text, color = line, nil
                 if type(line) == "table" then
                     text, color = line[1], line[2]
                 end
-                UI.text(tostring(text), x + PAD, y + 68 + (i - 1) * LINE_STEP,
-                    { size = small, capline = true, color = color, max_width = w - PAD * 2 })
+                UI.text(tostring(text), x + pad, y + body_y + (i - 1) * line_step,
+                    { size = small, capline = true, color = color, max_width = w - pad * 2 })
             end
             local m = self.meter
             if m ~= nil then
-                UI.bar(x + PAD, y + 64 + LINE_STEP * #self.lines, w - PAD * 2, tonumber(m[1] or m.fraction) or 0,
+                UI.bar(x + pad, y + (body_y - 4) + line_step * #self.lines, w - pad * 2, tonumber(m[1] or m.fraction) or 0,
                     { label = m[2] or m.label or "", value = m[3] or m.value })
             end
         end)
-        p.anchor, p.width, p.margin, p.lines = "top_right", 520, 56, {}
+        p.anchor, p.lines = "top_right", {}
         function p.set(s: any, o: { [string]: any })
             for k, v in pairs(o) do
                 s[k] = v
@@ -118,10 +120,14 @@ function Pieces.install(UI: any)
         end
         function p.size(s: any): (number, number)
             local n = #s.lines
+            local w = s.width or H.panel_w
+            local pad, title_cap, line_cap, line_step = H.pad, H.title_cap, H.line_cap, H.line_step
+            local top_pad = math.floor(pad * 0.73 + 0.5)
+            local body_y = top_pad + title_cap + math.floor(pad * 0.53 + 0.5)
             if s.meter ~= nil then
-                return s.width, 64 + LINE_STEP * n + LINE_CAP + 14 + 8 + 24
+                return w, (body_y - 4) + line_step * n + line_cap + 14 + H.bar_h + 24
             end
-            return s.width, if n == 0 then 74 else 66 + LINE_STEP * n
+            return w, if n == 0 then (top_pad * 2 + title_cap) else (body_y - 2) + line_step * n
         end
         p:set(opts or {})
         return p
@@ -132,17 +138,17 @@ function Pieces.install(UI: any)
     -- from a UI.hud function or your own piece's draw. Returns its height.
     function UI.bar(x: number, y: number, w: number, fraction: number, opts: { [string]: any }?): number
         local o = opts or {}
-        local h = o.height or 8
+        local h = o.height or H.bar_h
         local top = y
         if o.label ~= nil or o.value ~= nil then
-            local small = Draw.cap_size(LINE_CAP, "plain")
+            local small = Draw.cap_size(H.line_cap, "plain")
             if o.label ~= nil then
                 UI.text(tostring(o.label), x, y, { size = small, capline = true })
             end
             if o.value ~= nil then
                 UI.text(tostring(o.value), x + w, y, { size = small, capline = true, align = "right" })
             end
-            top = y + LINE_CAP + 14
+            top = y + H.line_cap + 14
         end
         local f = math.clamp(if fraction == fraction then fraction else 0, 0, 1)
         Draw.rect(x, top, w, h, C.thumb)
@@ -169,21 +175,22 @@ function Pieces.install(UI: any)
                 return
             end
             local label = string.upper(self.label)
-            local small = Draw.cap_size(LINE_CAP, "condensed")
-            local big = Draw.cap_size(TITLE_CAP, "condensed")
+            local small = Draw.cap_size(H.line_cap, "condensed")
+            local big = Draw.cap_size(H.title_cap, "condensed")
             local text = self:text()
-            local w = math.max(220, 24 + Draw.measure(label, small, "condensed", 0.8) + 40
-                + Draw.measure(text, big, "condensed") + 24)
-            local h = 64
-            local x, y = UI.anchor(self.anchor, w, h, self.margin)
+            local pad = math.max(16, H.pad - 6)
+            local w = math.max(180, pad + Draw.measure(label, small, "condensed", 0.8) + 32
+                + Draw.measure(text, big, "condensed") + pad)
+            local h = H.timer_h
+            local x, y = UI.anchor(self.anchor, w, h, self.margin or H.anchor_margin)
             Draw.rect(x, y, w, h, BOX)
-            UI.text(label, x + 24, y + (h - LINE_CAP) / 2,
+            UI.text(label, x + pad, y + (h - H.line_cap) / 2,
                 { size = small, face = "condensed", capline = true, tracking = 0.8 })
             local warn = self.left > 0 and self.left <= self.warn
-            UI.text(text, x + w - 24, y + (h - TITLE_CAP) / 2,
+            UI.text(text, x + w - pad, y + (h - H.title_cap) / 2,
                 { size = big, face = "condensed", capline = true, align = "right", color = if warn then C.pink else nil })
         end)
-        t.label, t.anchor, t.margin = o.label or "Time", o.anchor or "top", o.margin or 48
+        t.label, t.anchor, t.margin = o.label or "Time", o.anchor or "top", o.margin
         t.warn, t.on_done = o.warn or 10, o.on_done
         t.left, t.running = math.max(0, seconds), seconds > 0
         function t.set(s: any, secs: number)
@@ -216,20 +223,20 @@ function Pieces.install(UI: any)
             if not shown(self) or self.alpha <= 0 then
                 return
             end
-            local size = Draw.cap_size(22, "plain")
+            local size = Draw.cap_size(H.objective_cap, "plain")
             local parts = string.split(self.text, "**")
             local total = 0
             for _, s in ipairs(parts) do
                 total += Draw.measure(s, size, "plain")
             end
-            local bh = 22 + 30
+            local bh = H.objective_cap + H.objective_pad
             local x = (Draw.width() - total) / 2
             local y = Draw.height() - self.bottom - bh
             Draw.set_alpha(self.alpha)
             Draw.rect(x - 28, y, total + 56, bh, BOX)
             for i, s in ipairs(parts) do
                 if s ~= "" then
-                    UI.text(s, x, y + 15, { size = size, capline = true, color = if i % 2 == 0 then C.pink else nil })
+                    UI.text(s, x, y + H.objective_pad / 2, { size = size, capline = true, color = if i % 2 == 0 then C.pink else nil })
                 end
                 x += Draw.measure(s, size, "plain")
             end
@@ -336,7 +343,7 @@ function Pieces.install(UI: any)
                 self.detail = string.format("%d m", math.floor(dist + 0.5))
             end
             local x, y = sx * Draw.width(), sy * Draw.height()
-            local size = Draw.cap_size(LINE_CAP, "plain")
+            local size = Draw.cap_size(H.line_cap, "plain")
             local small = Draw.cap_size(15, "condensed")
             local w = Draw.measure(self.text, size, "plain")
             if self.detail ~= nil then
@@ -498,16 +505,19 @@ function Pieces.install(UI: any)
                 return
             end
             local w, h = self:size()
-            local x, y = UI.anchor(self.anchor, w, h, self.margin)
+            local pad, title_cap, line_cap, line_step = H.pad, H.title_cap, H.line_cap, H.line_step
+            local top_pad = math.floor(pad * 0.73 + 0.5)
+            local body_y = top_pad + title_cap + math.floor(pad * 0.53 + 0.5)
+            local x, y = UI.anchor(self.anchor, w, h, self.margin or H.margin)
             Draw.rect(x, y, w, h, BOX)
-            local cap = Draw.cap_size(TITLE_CAP, "condensed")
-            UI.text(string.upper(tostring(self.title or "")), x + PAD, y + 22,
+            local cap = Draw.cap_size(title_cap, "condensed")
+            UI.text(string.upper(tostring(self.title or "")), x + pad, y + top_pad,
                 { size = cap, face = "condensed", capline = true, tracking = 0.8 })
-            local small = Draw.cap_size(LINE_CAP, "plain")
+            local small = Draw.cap_size(line_cap, "plain")
+            local bs = H.checkbox
             for i, it in ipairs(self.items) do
-                local ry = y + 68 + (i - 1) * LINE_STEP
-                local bs = 24
-                local bx, by = x + PAD, ry - (bs - LINE_CAP) / 2
+                local ry = y + body_y + (i - 1) * line_step
+                local bx, by = x + pad, ry - (bs - line_cap) / 2
                 if it.state == true then
                     Draw.rect(bx, by, bs, bs, C.pink)
                     Draw.icon("tick", bx + 3, by + 3, bs - 6, bs - 6, C.ink)
@@ -519,10 +529,10 @@ function Pieces.install(UI: any)
                     Draw.frame(bx, by, bs, bs, 2, C.text)
                 end
                 UI.text(it.text, bx + bs + 14, ry, { size = small, capline = true,
-                    color = if it.state == nil then nil else C.off, max_width = w - PAD * 2 - bs - 14 })
+                    color = if it.state == nil then nil else C.off, max_width = w - pad * 2 - bs - 14 })
             end
         end)
-        cl.title, cl.anchor, cl.margin, cl.width = o.title or "", o.anchor or "left", o.margin or 56, o.width or 440
+        cl.title, cl.anchor, cl.margin, cl.width = o.title or "", o.anchor or "left", o.margin, o.width
         cl.items = {}
         function cl.add(s: any, text: string, state: boolean?)
             table.insert(s.items, { text = text, state = state })
@@ -541,7 +551,10 @@ function Pieces.install(UI: any)
         end
         function cl.size(s: any): (number, number)
             local n = #s.items
-            return s.width, if n == 0 then 74 else 66 + LINE_STEP * n
+            local pad, title_cap, line_step = H.pad, H.title_cap, H.line_step
+            local top_pad = math.floor(pad * 0.73 + 0.5)
+            local body_y = top_pad + title_cap + math.floor(pad * 0.53 + 0.5)
+            return s.width or H.checklist_w, if n == 0 then (top_pad * 2 + title_cap) else (body_y - 2) + line_step * n
         end
         for _, it in ipairs(o.items or {}) do
             if type(it) == "table" then

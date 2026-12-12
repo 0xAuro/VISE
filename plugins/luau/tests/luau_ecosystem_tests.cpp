@@ -9541,6 +9541,409 @@ bool phone_canvas_tests()
     return true;
 }
 
+bool modder_dx_tests()
+{
+    const auto examples_dir = std::filesystem::path(luau_examples_dir);
+    const auto lib_src_dir = examples_dir.parent_path() / "lib";
+
+    auto copy_libs = [&](const TempDir& dir) -> bool {
+        std::error_code ec;
+        if (!std::filesystem::create_directories(dir.path / "lib", ec) && ec)
+            return false;
+        for (const auto& entry : std::filesystem::directory_iterator(lib_src_dir, ec)) {
+            if (entry.path().extension() != ".luau")
+                continue;
+            std::string src;
+            if (!read_file_text(entry.path(), src))
+                return false;
+            std::ofstream out(dir.path / "lib" / entry.path().filename(),
+                              std::ios::binary | std::ios::trunc);
+            out.write(src.data(), static_cast<std::streamsize>(src.size()));
+            if (!out)
+                return false;
+        }
+        return !ec;
+    };
+
+    // 1. Live Per-Mod Frame-Time Profiler (`vise.perf`) + `perf_hud.luau` smoke.
+    {
+        TempDir dir("modder-dx-perf");
+        CHECK(!dir.path.empty());
+        CHECK(copy_libs(dir));
+
+        std::string perf_hud_src;
+        CHECK(read_file_text(examples_dir / "perf_hud.luau", perf_hud_src));
+        CHECK(dir.write("perf_hud.luau", perf_hud_src));
+        CHECK(dir.write("worker_heavy.luau", R"lua(
+            local acc = 0
+            vise.on_tick(function()
+                for i = 1, 2000 do
+                    acc = (acc + i) % 1000003
+                end
+            end)
+        )lua"));
+        CHECK(dir.write("perf_verify.luau", R"lua(
+            local step = 0
+            local t0 = vise.perf.now_ms()
+            assert(type(t0) == "number" and t0 >= 0)
+            vise.on_tick(function()
+                step += 1
+                if step == 4 then
+                    local snap = vise.perf.stats()
+                    assert(type(snap) == "table")
+                    assert(snap.ticks >= 3)
+                    assert(snap.total_last_ms >= 0 and snap.total_avg_ms >= 0 and snap.total_max_ms >= snap.total_last_ms)
+                    assert(type(snap.scripts) == "table" and #snap.scripts == 3)
+                    local found = {}
+                    for i, s in ipairs(snap.scripts) do
+                        assert(type(s.name) == "string" and #s.name > 0)
+                        assert(s.ticks >= 2)
+                        assert(s.last_ms >= 0 and s.avg_ms >= 0 and s.max_ms >= s.last_ms and s.total_ms >= 0)
+                        assert(s.memory_kb > 0)
+                        assert(s.handlers >= 1)
+                        assert(s.timers >= 0)
+                        found[s.name] = true
+                        if i > 1 then
+                            assert(snap.scripts[i - 1].avg_ms >= s.avg_ms)
+                        end
+                    end
+                    assert(found["perf_hud.luau"] and found["worker_heavy.luau"] and found["perf_verify.luau"])
+                    local t1 = vise.perf.now_ms()
+                    assert(t1 >= t0)
+                    local ticks_before = vise.stats().ticks
+                    vise.perf.reset()
+                    local after = vise.perf.stats()
+                    assert(after.ticks == 0 and after.total_max_ms == 0)
+                    for _, s in ipairs(after.scripts) do
+                        assert(s.ticks == 0 and s.max_ms == 0 and s.avg_ms == 0)
+                    end
+                    assert(vise.stats().ticks == ticks_before)
+                    vise.log("perf_api_ok")
+                end
+            end)
+        )lua"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        for (int i = 0; i < 5; ++i)
+            CHECK(host.core.dispatch(0.05) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        bool saw_ok = false;
+        for (const auto& line : host.logs.infos)
+            saw_ok = saw_ok || line == "perf_api_ok";
+        CHECK(saw_ok);
+        host.plugin.stop();
+    }
+
+    // 2. Compact 4K `ui_kit` Density Mode (normal / compact / auto + lossless restore).
+    {
+        TempDir dir("modder-dx-density");
+        CHECK(!dir.path.empty());
+        CHECK(copy_libs(dir));
+        CHECK(dir.write("density_test.luau", R"lua(
+            local UI = require("ui_kit")
+            local Look = UI.look
+            local Draw = UI.draw
+            Draw.use("record")
+
+            assert(UI.density() == "normal" and UI.density_mode() == "normal")
+            local norm_panel_w = Look.pause.panel_w
+            local norm_home_pitch = Look.pause.home_pitch
+            local norm_sub_pitch = Look.pause.sub_pitch
+            local norm_page_pitch = Look.page.pitch
+            local norm_hint_btn = Look.hints.button
+            local norm_home_rows = Look.pause.max_rows(true)
+            local norm_sub_rows = Look.pause.max_rows(false)
+            local panel = UI.panel({ title = "Info", lines = { "A", "B" } })
+            local norm_pw, norm_ph = panel:size()
+
+            assert(UI.set_density("compact") == "compact")
+            assert(UI.density() == "compact" and UI.density_mode() == "compact" and Look.is_compact())
+            assert(Look.pause.panel_w < norm_panel_w)
+            assert(Look.pause.home_pitch < norm_home_pitch)
+            assert(Look.pause.sub_pitch < norm_sub_pitch)
+            assert(Look.page.pitch < norm_page_pitch)
+            assert(Look.hints.button < norm_hint_btn)
+            assert(Look.pause.max_rows(true) > norm_home_rows)
+            assert(Look.pause.max_rows(false) > norm_sub_rows)
+            local comp_pw, comp_ph = panel:size()
+            assert(comp_pw < norm_pw and comp_ph < norm_ph)
+
+            -- Switching back to normal restores exact baseline dimensions.
+            assert(UI.set_density("normal") == "normal")
+            assert(Look.pause.panel_w == norm_panel_w)
+            assert(Look.pause.home_pitch == norm_home_pitch)
+            assert(Look.pause.sub_pitch == norm_sub_pitch)
+            assert(Look.page.pitch == norm_page_pitch)
+            assert(Look.hints.button == norm_hint_btn)
+            local rest_pw, rest_ph = panel:size()
+            assert(rest_pw == norm_pw and rest_ph == norm_ph)
+
+            -- Auto density reacts to screen resolution (1080p -> normal, 4K -> compact).
+            Draw.set_screen(1920, 1080)
+            assert(UI.set_density("auto") == "normal")
+            assert(UI.density_mode() == "auto" and UI.density() == "normal")
+
+            local screen_w, screen_h = 3840, 2160
+            UI.hooks.screen = function() return screen_w, screen_h end
+            local page = UI.page({
+                title = "Compact Test",
+                tabs = { { name = "General", rows = {
+                    UI.toggle("Toggle", true),
+                    UI.choice("Mode", { "A", "B" }, 1),
+                    UI.slider("Speed", { min = 0, max = 10, value = 5 }),
+                } } },
+            })
+            page:open()
+
+            local tick_n = 0
+            vise.on_tick(function(dt)
+                tick_n += 1
+                UI.tick(dt)
+                if tick_n == 1 then
+                    assert(UI.density() == "compact")
+                    assert(Look.page.pitch < norm_page_pitch)
+                    screen_w, screen_h = 1920, 1080
+                    Draw.set_screen(screen_w, screen_h)
+                elseif tick_n == 2 then
+                    assert(UI.density() == "normal")
+                    assert(Look.page.pitch == norm_page_pitch)
+                    vise.log("density_ok")
+                end
+            end)
+        )lua"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        CHECK(host.logs.last_info() == "density_ok");
+        host.plugin.stop();
+    }
+
+    // 3. Entity-Bound Persistent Metadata (`entity_meta.luau`): GC cleanup + persistence.
+    {
+        TempDir dir("modder-dx-entity-meta");
+        CHECK(!dir.path.empty());
+        CHECK(copy_libs(dir));
+        CHECK(dir.write("meta_test.luau", R"lua(
+            local EntityMeta = require("entity_meta")
+            local H1 = "ENT0000000000001"
+            local H2 = "ENT0000000000002"
+            local H3 = "ENT0000000000003"
+            local H4 = "ENT0000000000004"
+
+            local alive = { [H1] = true, [H2] = true, [H3] = true, [H4] = true }
+            local dead = { [H2] = false }
+            local now_t = 0
+            EntityMeta.hooks.entity_exists = function(h) return alive[h] == true end
+            EntityMeta.hooks.entity_dead = function(h) return dead[h] == true end
+            EntityMeta.hooks.clock = function() return now_t end
+
+            local pruned_log = {}
+            EntityMeta.on_prune(function(ent, data, reason)
+                table.insert(pruned_log, { ent = ent, reason = reason, tag = data.tag })
+            end)
+
+            assert(EntityMeta.set(H1, "tag", "despawn_me"))
+            assert(EntityMeta.patch(H2, { tag = "die_me", hp = 100 }, { prune_dead = true }))
+            assert(EntityMeta.set(H3, "tag", "expire_me", { ttl_s = 2.0 }))
+            assert(EntityMeta.set(H4, "tag", "survivor"))
+            assert(EntityMeta.count() == 4)
+            assert(EntityMeta.get(H2, "hp") == 100)
+            assert(#EntityMeta.entities("tag", "survivor") == 1)
+
+            -- Trigger despawn, death, and TTL expiration.
+            alive[H1] = false
+            dead[H2] = true
+            now_t = 2.5
+            local n_pruned = EntityMeta.prune()
+            assert(n_pruned == 3)
+            assert(EntityMeta.count() == 1)
+            assert(EntityMeta.has(H4, "tag") and not EntityMeta.has(H1) and not EntityMeta.has(H2) and not EntityMeta.has(H3))
+            local reasons = {}
+            for _, item in ipairs(pruned_log) do
+                reasons[item.ent] = item.reason
+            end
+            assert(reasons[H1] == "despawned")
+            assert(reasons[H2] == "dead")
+            assert(reasons[H3] == "expired")
+
+            -- Scoped store with stable-ID persistence across load/save.
+            local veh_store = EntityMeta.scope("vehicles", { auto_save = true })
+            assert(veh_store:bind_id(H4, "personal_banshee"))
+            assert(veh_store:set(H4, "fuel", 0.62))
+            assert(veh_store:set(H4, "plate", "VISE6"))
+            assert(veh_store:save())
+
+            local restored = EntityMeta.scope("vehicles_reloaded", { storage_key = "entity_meta:vehicles" })
+            assert(restored:load() == 1)
+            local H5 = "ENT0000000000005"
+            assert(restored:bind_id(H5, "personal_banshee"))
+            assert(restored:get(H5, "plate") == "VISE6")
+            assert(math.abs(restored:get(H5, "fuel") - 0.62) < 1e-6)
+            assert(restored:entity_for_id("personal_banshee") == H5)
+
+            vise.log("entity_meta_ok")
+        )lua"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+        CHECK(host.logs.last_info() == "entity_meta_ok");
+        host.plugin.stop();
+    }
+
+    // 4. Composable Interaction-Prompt Coordinator (`prompt_hub.luau`): local + cross-script arbitration.
+    {
+        TempDir dir("modder-dx-prompt-hub");
+        CHECK(!dir.path.empty());
+        CHECK(copy_libs(dir));
+
+        CHECK(dir.write("prompt_low.luau", R"lua(
+            local Hub = require("prompt_hub")
+            local next_id = 100
+            local active_native = {}
+            local pressed_id = nil
+            Hub.hooks.player_pos = function() return 0, 0, 0 end
+            Hub.hooks.prompt_at = function(x, y, z, text)
+                next_id += 1
+                active_native[next_id] = { x = x, y = y, z = z, text = text }
+                return next_id, nil
+            end
+            Hub.hooks.prompt_set_text = function(id, text)
+                if active_native[id] then active_native[id].text = text; return true, nil end
+                return false, "missing"
+            end
+            Hub.hooks.prompt_exists = function(id) return active_native[id] ~= nil end
+            Hub.hooks.prompt_pressed = function(id)
+                if pressed_id == id then pressed_id = nil; return true end
+                return false
+            end
+            Hub.hooks.prompt_remove = function(id) active_native[id] = nil; return true, nil end
+
+            local press_count = 0
+            local near_label = "OPEN NEAR"
+            local far = Hub.register({
+                id = "far_box",
+                pos = { 4, 0, 0 },
+                range = 10,
+                priority = 10,
+                text = "OPEN FAR",
+            })
+            local near = Hub.register({
+                id = "near_box",
+                pos = { 1, 0, 0 },
+                range = 10,
+                priority = 10,
+                cooldown_s = 0.5,
+                text = function() return near_label end,
+                on_press = function() press_count += 1 end,
+            })
+
+            local step = 0
+            vise.on_tick(function(dt)
+                step += 1
+                Hub.tick(dt)
+                if step == 1 then
+                    -- Tie priority (10 vs 10): closer prompt wins locally.
+                    assert(near:is_active() and not far:is_active())
+                    -- Trigger press + dynamic text update.
+                    for id in pairs(active_native) do pressed_id = id end
+                    near_label = "OPENED"
+                elseif step == 2 then
+                    assert(press_count == 1)
+                elseif step == 3 then
+                    -- Cooldown suppresses `near_box` so `far_box` takes over cleanly.
+                    assert(far:is_active() and not near:is_active())
+                elseif step == 6 then
+                    -- By tick 6, peer `prompt_high.luau` has claimed priority 50 and displaced us.
+                    assert(not near:is_active() and not far:is_active())
+                    vise.log("low_yielded_ok")
+                elseif step == 8 then
+                    -- After `prompt_high.luau` is removed, `near_box` regains control.
+                    assert(near:is_active())
+                    vise.log("low_recovered_ok")
+                end
+            end)
+        )lua"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);  // poll 1
+        CHECK(host.core.dispatch(0.25) == VISE_OK); // poll 2: loads prompt_low, tick 1
+        CHECK(host.core.dispatch(0.05) == VISE_OK); // tick 2: press handled, cooldown starts
+        CHECK(host.core.dispatch(0.05) == VISE_OK); // tick 3: far takes over during cooldown
+
+        // Drop in a higher-priority peer script and let it take over.
+        CHECK(dir.write("prompt_high.luau", R"lua(
+            local Hub = require("prompt_hub")
+            local next_id = 500
+            local active_native = {}
+            Hub.hooks.player_pos = function() return 0, 0, 0 end
+            Hub.hooks.prompt_at = function(x, y, z, text)
+                next_id += 1
+                active_native[next_id] = text
+                return next_id, nil
+            end
+            Hub.hooks.prompt_exists = function(id) return active_native[id] ~= nil end
+            Hub.hooks.prompt_pressed = function() return false end
+            Hub.hooks.prompt_remove = function(id) active_native[id] = nil; return true, nil end
+
+            local vip = Hub.register({
+                id = "vip_door",
+                pos = { 3, 0, 0 },
+                range = 10,
+                priority = 50,
+                text = "ENTER VIP",
+            })
+            local n = 0
+            vise.on_tick(function(dt)
+                n += 1
+                Hub.tick(dt)
+                if n == 2 then
+                    assert(vip:is_active())
+                    vise.log("high_active_ok")
+                end
+            end)
+        )lua"));
+
+        CHECK(host.core.dispatch(0.3) == VISE_OK); // tick 4: directory poll sees new high (settles next poll)
+        CHECK(host.core.dispatch(0.3) == VISE_OK); // tick 5: high loads + tick 1 (claims priority 50)
+        CHECK(host.core.dispatch(0.1) == VISE_OK); // tick 6: high tick 2, low yields
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+
+        // Remove the higher-priority peer script; low script should immediately reclaim.
+        std::error_code ec;
+        std::filesystem::remove(dir.path / "prompt_high.luau", ec);
+        CHECK(!ec);
+        CHECK(host.core.dispatch(0.3) == VISE_OK); // tick 7: poll sees removal
+        CHECK(host.core.dispatch(0.3) == VISE_OK); // tick 8: high unloads & emits bye, low recovers
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+
+        bool saw_high = false, saw_yielded = false, saw_recovered = false;
+        for (const auto& line : host.logs.infos) {
+            saw_high = saw_high || line == "high_active_ok";
+            saw_yielded = saw_yielded || line == "low_yielded_ok";
+            saw_recovered = saw_recovered || line == "low_recovered_ok";
+        }
+        CHECK(saw_high && saw_yielded && saw_recovered);
+        host.plugin.stop();
+    }
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -9602,6 +10005,8 @@ int main(int argc, char** argv)
         return ui_kit_tests() ? 0 : 1;
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
+    if (scenario == "modder_dx")
+        return modder_dx_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
