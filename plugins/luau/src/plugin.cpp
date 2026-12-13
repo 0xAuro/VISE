@@ -1301,9 +1301,11 @@ public:
         gameui_setting_rows_.clear();
         gameui_text_keys_.clear();
         release_gameui_map_styles();
+        release_gameui_map_sprites();
     }
     // For a new version that failed to start, before it is destroyed.
     void discard_gameui_map_styles(const Script* running) noexcept;
+    void discard_gameui_map_sprites(const Script* running) noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1555,6 +1557,8 @@ private:
     static int gameui_text_key_release(lua_State*);
     static int gameui_map_style_add(lua_State*);
     static int gameui_map_style_remove(lua_State*);
+    static int gameui_map_sprite_add(lua_State*);
+    static int gameui_map_sprite_remove(lua_State*);
     static int spawn_available(lua_State*);
     static int spawn_is_enabled(lua_State*);
     static int spawn_set_enabled(lua_State*);
@@ -1587,6 +1591,7 @@ private:
     static const vise_gameui_api_v1* gameui_bridge(lua_State* vm);
     const vise_gameui_api_v1* bound_gameui() const noexcept;
     void release_gameui_map_styles() noexcept;
+    void release_gameui_map_sprites() noexcept;
     void step(Handler& handler, double dt);
     void tick_timers(double elapsed_ms);
     bool invoke_timer_callback(int fn_ref);
@@ -1685,6 +1690,12 @@ private:
         vise_gameui_map_style_v1 style{};
     };
     std::map<uint32_t, GameUiMapStyleHold> gameui_map_styles_;
+    struct GameUiMapSpriteHold {
+        uint32_t holds = 0u;
+        std::string name;
+        uint32_t revision = 0u;
+    };
+    std::map<uint32_t, GameUiMapSpriteHold> gameui_map_sprites_;
     // The chunk name, the same for every version of a script: its map style
     // names are joined to it, so two scripts' names never meet.
     std::string identity_;
@@ -1883,6 +1894,7 @@ bool Script::load(const std::string& source, const char* chunk)
         return false;
     }
     std::erase_if(gameui_map_styles_, [](const auto& entry) { return entry.second.holds == 0u; });
+    std::erase_if(gameui_map_sprites_, [](const auto& entry) { return entry.second.holds == 0u; });
     loading_ = false;
     return true;
 }
@@ -2303,11 +2315,15 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_text_key_release, "vise.gameui.text_key_release");
     lua_setfield(vm, -2, "text_key_release");
 
-    lua_createtable(vm, 0, 2);
+    lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, gameui_map_style_add, "vise.gameui.map.style_add");
     lua_setfield(vm, -2, "style_add");
     lua_pushcfunction(vm, gameui_map_style_remove, "vise.gameui.map.style_remove");
     lua_setfield(vm, -2, "style_remove");
+    lua_pushcfunction(vm, gameui_map_sprite_add, "vise.gameui.map.sprite_add");
+    lua_setfield(vm, -2, "sprite_add");
+    lua_pushcfunction(vm, gameui_map_sprite_remove, "vise.gameui.map.sprite_remove");
+    lua_setfield(vm, -2, "sprite_remove");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "map");
 
@@ -4390,6 +4406,7 @@ void Script::unload(UnloadReason reason)
     release_texture_sets();
     release_spawn_entries();
     release_gameui_map_styles();
+    release_gameui_map_sprites();
 
     // The cleanup is done, but the VM lives until every script leaving in this pass has
     // unloaded. Stop listening now, so an event a later script emits from its own handler
@@ -4778,6 +4795,7 @@ struct Runtime {
             if (rejected_modules)
                 *rejected_modules = std::move(candidate->dependencies);
             candidate->discard_gameui_map_styles(script.get());
+            candidate->discard_gameui_map_sprites(script.get());
             return false;
         }
 
@@ -5796,6 +5814,13 @@ bool gameui_has_map_styles(const vise_gameui_api_v1& bridge)
            bridge.map_style_add && bridge.map_style_remove;
 }
 
+bool gameui_has_map_sprites(const vise_gameui_api_v1& bridge)
+{
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, map_sprite_remove),
+                             sizeof(bridge.map_sprite_remove)) &&
+           bridge.map_sprite_add && bridge.map_sprite_remove;
+}
+
 const vise_gameui_api_v1* Script::bound_gameui() const noexcept
 {
     const auto* bridge = runtime_ ? runtime_->gameui.load(std::memory_order_acquire) : nullptr;
@@ -5839,6 +5864,43 @@ void Script::discard_gameui_map_styles(const Script* running) noexcept
         }
     }
     release_gameui_map_styles();
+}
+
+void Script::release_gameui_map_sprites() noexcept
+{
+    const auto* bridge = bound_gameui();
+    if (bridge && gameui_has_map_sprites(*bridge)) {
+        for (const auto& [hash, hold] : gameui_map_sprites_) {
+            for (uint32_t i = 0; i < hold.holds; ++i)
+                (void)bridge->map_sprite_remove(bridge->ctx, hash);
+        }
+    }
+    gameui_map_sprites_.clear();
+}
+
+void Script::discard_gameui_map_sprites(const Script* running) noexcept
+{
+    const auto* bridge = bound_gameui();
+    if (running && bridge && gameui_has_map_sprites(*bridge)) {
+        for (const auto& entry : gameui_map_sprites_) {
+            const auto kept = running->gameui_map_sprites_.find(entry.first);
+            if (kept == running->gameui_map_sprites_.end() || kept->second.revision == 0u)
+                continue;
+            vise_gameui_map_sprite_v1 restore{};
+            restore.size = sizeof(restore);
+            restore.flags = VISE_GAMEUI_MAP_SPRITE_RESTORE;
+            restore.name = kept->second.name.c_str();
+            restore.restore_revision = kept->second.revision;
+            uint32_t hash = 0u;
+            const vise_status_t restore_status = bridge->map_sprite_add(bridge->ctx, &restore, &hash);
+            if (restore_status != VISE_OK) {
+                host_.log(VISE_LOG_WARN, "Failed to restore previous map sprite revision during reload rollback");
+            } else if (bridge->map_sprite_remove(bridge->ctx, hash) != VISE_OK) {
+                host_.log(VISE_LOG_WARN, "Failed to release balancing map sprite hold during reload rollback");
+            }
+        }
+    }
+    release_gameui_map_sprites();
 }
 
 int push_gameui_status(lua_State* vm, vise_status_t status)
@@ -5987,10 +6049,30 @@ int Script::gameui_status(lua_State* vm)
         return 1;
     }
     const char* text = "";
-    if (bridge->status && bridge->status(bridge->ctx, &text) == VISE_OK && text)
-        lua_pushstring(vm, text);
-    else
+    if (bridge->status && bridge->status(bridge->ctx, &text) == VISE_OK && text) {
+        if (gameui_has_map_styles(*bridge) && gameui_has_map_sprites(*bridge)) {
+            lua_pushstring(vm, text);
+        } else {
+            try {
+                std::string status(text);
+                if (!gameui_has_map_styles(*bridge)) {
+                    const std::size_t pos = status.find("map=ready");
+                    if (pos != std::string::npos)
+                        status.replace(pos, 9u, "map=not_supported");
+                }
+                if (!gameui_has_map_sprites(*bridge)) {
+                    const std::size_t pos = status.find("map_sprites=ready");
+                    if (pos != std::string::npos)
+                        status.replace(pos, 17u, "map_sprites=not_supported");
+                }
+                lua_pushlstring(vm, status.data(), status.size());
+            } catch (...) {
+                lua_pushstring(vm, text);
+            }
+        }
+    } else {
         lua_pushliteral(vm, "status unavailable");
+    }
     return 1;
 }
 
@@ -7675,8 +7757,76 @@ bool read_gameui_field_u32(lua_State* vm, int index, const char* field, uint32_t
     return ok;
 }
 
+bool read_gameui_map_size(lua_State* vm, float& scale, bool& present)
+{
+    lua_getfield(vm, 2, "size");
+    present = !lua_isnil(vm, -1);
+    const double value = lua_type(vm, -1) == LUA_TNUMBER ? lua_tonumber(vm, -1) : 0.0;
+    lua_pop(vm, 1);
+    if (!present)
+        return true;
+    if (!(value >= 0.5 && value <= 2.0))
+        return false;
+    scale = static_cast<float>(value);
+    return true;
+}
+
+bool read_gameui_field_string(lua_State* vm, int index, const char* field, std::string& out,
+                              bool& present)
+{
+    lua_getfield(vm, index, field);
+    bool ok = true;
+    present = !lua_isnil(vm, -1);
+    if (present) {
+        if (lua_type(vm, -1) != LUA_TSTRING) {
+            ok = false;
+        } else {
+            std::size_t len = 0u;
+            const char* ptr = lua_tolstring(vm, -1, &len);
+            if (!ptr || std::strlen(ptr) != len) {
+                ok = false;
+            } else {
+                try {
+                    out.assign(ptr, len);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+        }
+    }
+    lua_pop(vm, 1);
+    return ok;
+}
+
+bool pin_gameui_field_bytes(lua_State* vm, int index, const char* field,
+                            const uint8_t*& out_ptr, std::size_t& out_len, bool& out_present,
+                            int& pinned_count)
+{
+    out_ptr = nullptr;
+    out_len = 0u;
+    out_present = false;
+    lua_getfield(vm, index, field);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return true;
+    }
+    if (lua_type(vm, -1) != LUA_TSTRING) {
+        lua_pop(vm, 1);
+        return false;
+    }
+    const char* ptr = lua_tolstring(vm, -1, &out_len);
+    if (!ptr) {
+        lua_pop(vm, 1);
+        return false;
+    }
+    out_ptr = reinterpret_cast<const uint8_t*>(ptr);
+    out_present = true;
+    ++pinned_count;
+    return true;
+}
+
 // vise.gameui.map.style_add(name, { parent?, sprite?, sprite_color?,
-// frame_color? }) -> style hash.
+// frame_color?, size? }) -> style hash.
 int Script::gameui_map_style_add(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -7691,14 +7841,17 @@ int Script::gameui_map_style_add(lua_State* vm)
     style.size = sizeof(style);
     bool sprite_color = false;
     bool frame_color = false;
+    bool has_size = false;
     if (length == 0u || std::strlen(name) != length ||
         !read_gameui_field_u32(vm, 2, "parent", style.parent_style) ||
         !read_gameui_field_u32(vm, 2, "sprite", style.sprite) ||
         !read_gameui_field_u32(vm, 2, "sprite_color", style.sprite_color, &sprite_color) ||
-        !read_gameui_field_u32(vm, 2, "frame_color", style.frame_color, &frame_color))
+        !read_gameui_field_u32(vm, 2, "frame_color", style.frame_color, &frame_color) ||
+        !read_gameui_map_size(vm, style.scale, has_size))
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
     style.flags = (sprite_color ? VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR : 0u) |
-                  (frame_color ? VISE_GAMEUI_MAP_STYLE_FRAME_COLOR : 0u);
+                  (frame_color ? VISE_GAMEUI_MAP_STYLE_FRAME_COLOR : 0u) |
+                  (has_size ? VISE_GAMEUI_MAP_STYLE_SCALE : 0u);
     auto& self = script(vm);
     std::string scoped;
     try {
@@ -7742,6 +7895,198 @@ int Script::gameui_map_style_remove(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     const vise_status_t status = bridge->map_style_remove(bridge->ctx, it->first);
     // A failed reload must restore styles it changed, even after releasing them.
+    if (status == VISE_OK && --it->second.holds == 0u && !self.loading_)
+        held.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+// vise.gameui.map.sprite_add(name, opts) -> sprite hash.
+int Script::gameui_map_sprite_add(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_map_sprites(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    std::size_t length = 0u;
+    const char* name = luaL_checklstring(vm, 1, &length);
+    luaL_checktype(vm, 2, LUA_TTABLE);
+    if (length == 0u || std::strlen(name) != length)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    vise_gameui_map_sprite_v1 sprite{};
+    sprite.size = sizeof(sprite);
+    std::string image_path;
+    const uint8_t* rgba_ptr = nullptr;
+    std::size_t rgba_len = 0u;
+    std::string shape_str;
+    std::string frame_str;
+    std::string fit_str;
+    std::string mask_path;
+    const uint8_t* mask_rgba_ptr = nullptr;
+    std::size_t mask_rgba_len = 0u;
+    bool has_image = false;
+    bool has_rgba = false;
+    bool has_width = false;
+    bool has_height = false;
+    bool has_shape = false;
+    bool has_frame = false;
+    bool has_fit = false;
+    bool has_rim = false;
+    bool has_rim_color = false;
+    bool has_ground = false;
+    bool has_mask_rgba = false;
+    bool has_mask_width = false;
+    bool has_mask_height = false;
+    int pinned_bytes = 0;
+    const auto fail_invalid = [&]() {
+        if (pinned_bytes > 0)
+            lua_pop(vm, pinned_bytes);
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    };
+    if (!read_gameui_field_string(vm, 2, "image", image_path, has_image) ||
+        !pin_gameui_field_bytes(vm, 2, "rgba", rgba_ptr, rgba_len, has_rgba, pinned_bytes) ||
+        !read_gameui_field_u32(vm, 2, "width", sprite.width, &has_width) ||
+        !read_gameui_field_u32(vm, 2, "height", sprite.height, &has_height) ||
+        !read_gameui_field_string(vm, 2, "shape", shape_str, has_shape) ||
+        !read_gameui_field_string(vm, 2, "frame", frame_str, has_frame) ||
+        !read_gameui_field_string(vm, 2, "fit", fit_str, has_fit) ||
+        !read_gameui_field_u32(vm, 2, "rim", sprite.rim_width, &has_rim) ||
+        !read_gameui_field_u32(vm, 2, "rim_color", sprite.rim_color, &has_rim_color) ||
+        !read_gameui_field_u32(vm, 2, "ground", sprite.ground_color, &has_ground) ||
+        !pin_gameui_field_bytes(vm, 2, "mask_rgba", mask_rgba_ptr, mask_rgba_len, has_mask_rgba,
+                                pinned_bytes) ||
+        !read_gameui_field_u32(vm, 2, "mask_width", sprite.mask_width, &has_mask_width) ||
+        !read_gameui_field_u32(vm, 2, "mask_height", sprite.mask_height, &has_mask_height))
+        return fail_invalid();
+
+    if (has_image == has_rgba || (has_shape && has_frame))
+        return fail_invalid();
+    if (has_rgba) {
+        if (sprite.width == 0u || sprite.height == 0u || sprite.width > 2048u ||
+            sprite.height > 2048u ||
+            rgba_len != static_cast<std::size_t>(sprite.width) * sprite.height * 4u)
+            return fail_invalid();
+    } else if (image_path.empty() || has_width || has_height) {
+        return fail_invalid();
+    }
+
+    const bool has_any_mask = has_mask_rgba || has_mask_width || has_mask_height;
+    if (has_shape) {
+        if (shape_str == "circle") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_CIRCLE;
+        } else if (shape_str == "rounded") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_ROUNDED;
+        } else if (shape_str == "diamond") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_DIAMOND;
+        } else if (shape_str == "hexagon") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_HEXAGON;
+        } else if (shape_str == "shield") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_SHIELD;
+        } else if (shape_str == "pin") {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_PIN;
+        } else if (shape_str == "silhouette") {
+            if (!has_mask_rgba)
+                return fail_invalid();
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_SILHOUETTE;
+        } else if (!shape_str.empty() && !has_any_mask) {
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_SILHOUETTE;
+            mask_path = std::move(shape_str);
+        } else {
+            return fail_invalid();
+        }
+    } else if (has_frame) {
+        if (frame_str == "safehouse")
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_SAFEHOUSE;
+        else if (frame_str == "bank")
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_BANK;
+        else if (frame_str == "none")
+            sprite.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_NONE;
+        else
+            return fail_invalid();
+    } else {
+        sprite.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_SAFEHOUSE;
+    }
+
+    if (sprite.shape != VISE_GAMEUI_MAP_SPRITE_SHAPE_SILHOUETTE && has_any_mask)
+        return fail_invalid();
+    if (has_mask_rgba) {
+        if (sprite.mask_width == 0u || sprite.mask_height == 0u || sprite.mask_width > 2048u ||
+            sprite.mask_height > 2048u ||
+            mask_rgba_len !=
+                static_cast<std::size_t>(sprite.mask_width) * sprite.mask_height * 4u)
+            return fail_invalid();
+    }
+
+    if (has_fit) {
+        if (fit_str == "inside")
+            sprite.fit = VISE_GAMEUI_MAP_SPRITE_FIT_INSIDE;
+        else if (fit_str == "contain")
+            sprite.fit = VISE_GAMEUI_MAP_SPRITE_FIT_CONTAIN;
+        else if (fit_str == "cover")
+            sprite.fit = VISE_GAMEUI_MAP_SPRITE_FIT_COVER;
+        else
+            return fail_invalid();
+    } else {
+        sprite.fit = VISE_GAMEUI_MAP_SPRITE_FIT_INSIDE;
+    }
+
+    sprite.flags = (has_rim ? VISE_GAMEUI_MAP_SPRITE_RIM : 0u) |
+                   (has_rim_color ? VISE_GAMEUI_MAP_SPRITE_RIM_COLOR : 0u) |
+                   (has_ground ? VISE_GAMEUI_MAP_SPRITE_GROUND : 0u);
+
+    auto& self = script(vm);
+    std::string scoped;
+    try {
+        scoped = std::to_string(self.identity_.size()) + ":" + self.identity_;
+        scoped.append(name, length);
+    } catch (...) {
+        if (pinned_bytes > 0)
+            lua_pop(vm, pinned_bytes);
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
+    uint32_t revision = 0u;
+    sprite.name = scoped.c_str();
+    sprite.image_path = has_image ? image_path.c_str() : nullptr;
+    sprite.rgba = has_rgba ? rgba_ptr : nullptr;
+    sprite.mask_path = mask_path.empty() ? nullptr : mask_path.c_str();
+    sprite.mask_rgba = has_mask_rgba ? mask_rgba_ptr : nullptr;
+    sprite.out_revision = &revision;
+
+    uint32_t hash = 0u;
+    const vise_status_t status = bridge->map_sprite_add(bridge->ctx, &sprite, &hash);
+    if (pinned_bytes > 0)
+        lua_pop(vm, pinned_bytes);
+    if (status == VISE_OK) {
+        try {
+            auto& hold = self.gameui_map_sprites_[hash];
+            ++hold.holds;
+            hold.name = std::move(scoped);
+            hold.revision = revision;
+        } catch (...) {
+            (void)bridge->map_sprite_remove(bridge->ctx, hash);
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+    }
+    return push_gameui_id(vm, status, hash);
+}
+
+int Script::gameui_map_sprite_remove(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_map_sprites(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    const double raw = luaL_checknumber(vm, 1);
+    if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& self = script(vm);
+    auto& held = self.gameui_map_sprites_;
+    const auto it = held.find(static_cast<uint32_t>(raw));
+    if (it == held.end() || it->second.holds == 0u)
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const vise_status_t status = bridge->map_sprite_remove(bridge->ctx, it->first);
     if (status == VISE_OK && --it->second.holds == 0u && !self.loading_)
         held.erase(it);
     return push_gameui_ok(vm, status);

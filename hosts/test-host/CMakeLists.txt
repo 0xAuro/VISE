@@ -118,6 +118,12 @@ if(BUILD_TESTING)
     target_link_libraries(vise_game_ui_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_game_ui_tests)
     add_test(NAME vise.offline.core.game_ui COMMAND vise_game_ui_tests)
+
+    add_executable(vise_map_shapes_tests map_shapes_tests.cpp)
+    target_link_libraries(vise_map_shapes_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_map_shapes_tests)
+    add_test(NAME vise.offline.core.map_shapes COMMAND vise_map_shapes_tests)
+    set_tests_properties(vise.offline.core.map_shapes PROPERTIES TIMEOUT 15)
     set_tests_properties(vise.offline.core.game_ui PROPERTIES TIMEOUT 15)
 
     add_executable(vise_swf_raster_tests swf_raster_tests.cpp)

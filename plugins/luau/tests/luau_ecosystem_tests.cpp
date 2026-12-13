@@ -10003,34 +10003,57 @@ bool game_ui_map_tests()
         vise::core::game_ui_set_map_ready(runtime, true);
     }
 
-    // A full bridge without map support and older bridges without style callbacks
-    // all report map_styles as false.
+    // A full bridge without map support and older bridges without style/sprite
+    // callbacks report map_styles/map_sprites as false and not_supported.
     CHECK(dir.write("map.luau", R"lua(
         local GameUI = require("game_ui")
         GameUI.update()
         local _, why = vise.gameui.map.style_add("old", {})
         local _, removed = vise.gameui.map.style_remove(0x4D53544C)
+        local px = string.rep("\255\40\20\255", 4)
+        local _, swhy = vise.gameui.map.sprite_add("old_spr", { rgba = px, width = 2, height = 2 })
+        local _, srem = vise.gameui.map.sprite_remove(0x4D535052)
         local map_status = string.match(vise.gameui.status(), "map=(%a+)")
         vise.log("OLD " .. tostring(map_status) .. " " .. tostring(why) .. " "
-            .. tostring(removed) .. " " .. tostring(GameUI.capabilities.map_styles))
+            .. tostring(removed) .. " " .. tostring(GameUI.capabilities.map_styles) .. " "
+            .. tostring(swhy) .. " " .. tostring(srem) .. " "
+            .. tostring(GameUI.capabilities.map_sprites))
     )lua"));
     runtime.map_symbols_ok = false;
     vise::core::game_ui_set_map_ready(runtime, false);
-    for (const auto& [size, has_style_calls] : {
-             std::pair{sizeof(vise_gameui_api_v1), true},
-             std::pair{offsetof(vise_gameui_api_v1, text_key), false},
-             std::pair{offsetof(vise_gameui_api_v1, map_style_add), false},
-             std::pair{sizeof(vise_gameui_api_v1), false},
+    struct OldBridgeCase {
+        std::size_t size;
+        bool clear_styles;
+        bool clear_sprite_remove;
+        const char* expected;
+    };
+    for (const auto& tc : {
+             OldBridgeCase{sizeof(vise_gameui_api_v1), false, false,
+                           "OLD unavailable not_supported not_found false not_supported not_found false"},
+             OldBridgeCase{offsetof(vise_gameui_api_v1, text_key), false, false,
+                           "OLD unavailable not_supported not_supported false not_supported not_supported false"},
+             OldBridgeCase{offsetof(vise_gameui_api_v1, map_style_add), false, false,
+                           "OLD unavailable not_supported not_supported false not_supported not_supported false"},
+             OldBridgeCase{sizeof(vise_gameui_api_v1), true, false,
+                           "OLD unavailable not_supported not_supported false not_supported not_found false"},
+             OldBridgeCase{offsetof(vise_gameui_api_v1, map_sprite_add), false, false,
+                           "OLD unavailable not_supported not_found false not_supported not_supported false"},
+             OldBridgeCase{sizeof(vise_gameui_api_v1), false, true,
+                           "OLD unavailable not_supported not_found false not_supported not_supported false"},
          }) {
-        std::vector<std::byte> old_table(size);
-        std::memcpy(old_table.data(), api, size);
-        const auto size32 = static_cast<uint32_t>(size);
+        std::vector<std::byte> old_table(tc.size);
+        std::memcpy(old_table.data(), api, tc.size);
+        const auto size32 = static_cast<uint32_t>(tc.size);
         std::memcpy(old_table.data() + offsetof(vise_gameui_api_v1, size), &size32,
                     sizeof(size32));
-        if (size == sizeof(vise_gameui_api_v1) && !has_style_calls) {
-            auto* const absent = reinterpret_cast<vise_gameui_api_v1*>(old_table.data());
-            absent->map_style_add = nullptr;
-            absent->map_style_remove = nullptr;
+        if (tc.size == sizeof(vise_gameui_api_v1)) {
+            auto* const tbl = reinterpret_cast<vise_gameui_api_v1*>(old_table.data());
+            if (tc.clear_styles) {
+                tbl->map_style_add = nullptr;
+                tbl->map_style_remove = nullptr;
+            }
+            if (tc.clear_sprite_remove)
+                tbl->map_sprite_remove = nullptr;
         }
         Host host;
         const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
@@ -10041,10 +10064,401 @@ bool game_ui_map_tests()
         for (int i = 0; i < 4 && host.logs.infos.empty(); ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 0);
-        CHECK(has_info(host.logs, has_style_calls
-            ? "OLD unavailable not_supported not_found false"
-            : "OLD unavailable not_supported not_supported false"));
+        CHECK(has_info(host.logs, tc.expected));
         CHECK(bind(nullptr) == VISE_OK);
+    }
+
+    // Custom blip sprites, shapes, size, reload rollback, and older bridge gating.
+    {
+        struct FakeTxd {
+            alignas(8) std::array<uint8_t, 64> store{};
+            alignas(8) std::array<uint8_t, 64> tex_slot{};
+            alignas(8) std::array<uint8_t, 64> dict_pool[16]{};
+            std::size_t dict_index = 0u;
+        };
+        static FakeTxd g_txd{};
+        g_txd = {};
+        vise::core::GameUiMapSpriteRecord model_primary{};
+        vise::core::GameUiMapSpriteRecord model_second{};
+        const uint32_t model_key = 0x9386A142u;
+        const uint32_t model_second_key = 0x9386A143u;
+        std::memcpy(model_primary.bytes.data() + 0x5Cu, &model_second_key, sizeof(model_second_key));
+        alignas(16) std::array<uint8_t, 32> sprite_entries{};
+        const void* const p0 = &model_primary;
+        const void* const p1 = &model_second;
+        std::memcpy(sprite_entries.data(), &model_key, sizeof(model_key));
+        std::memcpy(sprite_entries.data() + 8u, &p0, sizeof(p0));
+        std::memcpy(sprite_entries.data() + 16u, &model_second_key, sizeof(model_second_key));
+        std::memcpy(sprite_entries.data() + 24u, &p1, sizeof(p1));
+        alignas(8) std::array<uint8_t, 16> sprite_globals{};
+        const uint8_t* const stable = sprite_entries.data();
+        const uint16_t scount = 2u;
+        std::memcpy(sprite_globals.data(), &stable, sizeof(stable));
+        std::memcpy(sprite_globals.data() + 8u, &scount, sizeof(scount));
+
+        vise::core::GameUiRuntime sruntime{};
+        sruntime.thread_ready = &map_test_thread;
+        sruntime.image_base = 0x140000000ull;
+        const uint64_t store_vtable = sruntime.image_base + 0x61CF7C0ull;
+        std::memcpy(g_txd.store.data(), &store_vtable, sizeof(store_vtable));
+        sruntime.game.native_lock = g_txd.store.data();
+        sruntime.game.lock = [](void*) {};
+        sruntime.game.unlock = [](void*) {};
+        sruntime.game.picture_store = g_txd.store.data();
+        sruntime.game.key_exists = [](void*, uint64_t) { return false; };
+        sruntime.game.create_texture = [](uint64_t, const void*, uint32_t, uint32_t, const void*,
+                                          uint32_t, uint8_t, void*, uint64_t, void*) -> void* {
+            return g_txd.tex_slot.data();
+        };
+        sruntime.game.allocate = [](uint64_t) -> void* {
+            return g_txd.dict_pool[(g_txd.dict_index++) % 16].data();
+        };
+        sruntime.game.make_dictionary = [](void* d) -> void* { return d; };
+        sruntime.game.add_texture = [](void*, uint32_t, void*) { return true; };
+        sruntime.game.register_dictionary = [](void*, uint32_t* out_slot, uint64_t, void*) {
+            *out_slot = 1u;
+        };
+        sruntime.game.release_texture = [](void*) {};
+        sruntime.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
+        sruntime.game.map_sprite_vtable = &sprite_vtable;
+        sruntime.game.map_colour_vtable = &colour_vtable;
+        sruntime.game.map_sprite_table =
+            reinterpret_cast<const uint8_t* const*>(sprite_globals.data());
+        sruntime.picture_ready.store(true, std::memory_order_release);
+        sruntime.map_symbols_ok = true;
+        sruntime.map_sprites_symbols_ok = true;
+        sruntime.map_list_sprites_symbols_ok = true;
+        sruntime.map_sizing_symbols_ok = true;
+        vise::core::game_ui_set_map_ready(sruntime, true);
+        vise::core::game_ui_set_map_sprites_ready(sruntime, true, true, true);
+        const vise_gameui_api_v1* const sapi = vise::core::make_game_ui_api(sruntime);
+
+        vise::core::GameUiRuntime sruntime2{};
+        sruntime2.thread_ready = &map_test_thread;
+        sruntime2.image_base = 0x140000000ull;
+        sruntime2.game = sruntime.game;
+        sruntime2.picture_ready.store(true, std::memory_order_release);
+        sruntime2.map_symbols_ok = true;
+        sruntime2.map_sprites_symbols_ok = true;
+        sruntime2.map_list_sprites_symbols_ok = true;
+        sruntime2.map_sizing_symbols_ok = true;
+
+        CHECK(dir.write("map.luau", R"lua(
+            local GameUI = require("game_ui")
+            GameUI.update()
+            local px = string.rep("\255\40\20\255", 16)
+            local spr, serr = GameUI.map.sprite("badge", {
+                rgba = px, width = 4, height = 4,
+                shape = "pin", fit = "inside", rim = 6, rim_color = 0xFFFFFF,
+            })
+            local st, sterr = GameUI.map.style("shaped", { sprite = spr, size = 1.5 })
+            local _, why = vise.gameui.map.style_add("rounded", { size = 2.00000001 })
+            vise.log("SIZE " .. tostring(why))
+            local bad_both, berr = GameUI.map.sprite("bad", {
+                rgba = px, width = 4, height = 4, shape = "circle", frame = "bank",
+            })
+            local bad_mask, merr = GameUI.map.sprite("bad_mask", {
+                rgba = px, width = 4, height = 4, shape = "circle",
+                mask_rgba = "junk", mask_width = 1, mask_height = 1,
+            })
+            local bad_frame_mask, fmerr = GameUI.map.sprite("bad_fmask", {
+                rgba = px, width = 4, height = 4, frame = "safehouse", mask_rgba = "x",
+            })
+            vise.log("SPR " .. tostring(GameUI.capabilities.map_sprites) .. " " .. tostring(spr)
+                .. " " .. tostring(serr) .. " " .. tostring(st) .. " " .. tostring(sterr)
+                .. " " .. tostring(bad_both) .. " " .. tostring(berr ~= nil)
+                .. " " .. tostring(bad_mask) .. " " .. tostring(merr ~= nil)
+                .. " " .. tostring(bad_frame_mask) .. " " .. tostring(fmerr ~= nil))
+            vise.on_unload(function() GameUI.close_all() end)
+        )lua"));
+
+        {
+            Host host;
+            const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
+                "vise_luau_set_gameui_bridge");
+            CHECK(host.start());
+            CHECK(bind(sapi) == VISE_OK);
+            CHECK(host.watch(dir.path) == VISE_OK);
+            for (int i = 0; i < 4 && !has_info(host.logs, "SPR native 1297305682 nil 1297306700 nil nil true nil true nil true"); ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, "SPR native 1297305682 nil 1297306700 nil nil true nil true nil true"));
+            CHECK(has_info(host.logs, "SIZE invalid_arg"));
+            CHECK(sruntime.map_sprites[0].holds == 1u);
+            const auto* const pin_active = sruntime.map_sprite_active[0].load();
+            CHECK(pin_active != nullptr && pin_active->has_list);
+            const auto pin = pin_active->primary.bytes;
+            const auto list = pin_active->list_primary.bytes;
+            const auto* const style = sruntime.map_records[0].load();
+            CHECK(style && style->scale == 1.5f);
+
+            // Candidate mutating sprite to circle, releasing it to 0 holds, then failing reload
+            // restores the previous immutable pin revision with zero extra textures.
+            CHECK(dir.write("map.luau", R"lua(
+                local GameUI = require("game_ui")
+                local px = string.rep("\20\200\40\255", 16)
+                local h = assert(vise.gameui.map.sprite_add("badge", {
+                    rgba = px, width = 4, height = 4, shape = "circle",
+                }))
+                assert(vise.gameui.map.sprite_remove(h))
+                error("sprite candidate rejected")
+            )lua"));
+            std::filesystem::last_write_time(dir.path / "map.luau",
+                std::filesystem::file_time_type::clock::now() + std::chrono::seconds(8), ec);
+            const std::size_t dicts_before_fail = g_txd.dict_index;
+            for (int i = 0; i < 4 && host.logs.reload_failures == 0; ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 1);
+            CHECK(host.logs.errors.back().find("sprite candidate rejected") != std::string::npos);
+            CHECK(sruntime.map_sprites[0].holds == 1u);
+            const auto* const restored = sruntime.map_sprite_active[0].load();
+            CHECK(restored == pin_active);
+            CHECK(restored->primary.bytes == pin && restored->list_primary.bytes == list);
+            // Only the candidate's circle baked a new texture; rollback created none.
+            CHECK(g_txd.dict_index == dicts_before_fail + 1u);
+
+            // Rebind with a live sprite and reuse its hash: the stale facade entry
+            // must reject removal and leave the replacement bridge's hold intact.
+            CHECK(dir.write("map.luau", R"lua(
+                local GameUI = require("game_ui")
+                local px = string.rep("\255\40\20\255", 16)
+                local sprite_a = assert(GameUI.map.sprite("badge", {
+                    rgba = px, width = 4, height = 4, shape = "circle",
+                }))
+                local stage = 0
+                vise.on_tick(function()
+                    stage += 1
+                    if stage == 1 then
+                        vise.log("SPR_STAGE1 " .. tostring(sprite_a))
+                    elseif stage == 2 then
+                        local sprite_b = assert(vise.gameui.map.sprite_add("fresh_b", {
+                            rgba = px, width = 4, height = 4, shape = "circle",
+                        }))
+                        assert(sprite_b == sprite_a)
+                        local ok, why = GameUI.map.remove_sprite("badge")
+                        assert(ok == false and why == "game ui bridge changed")
+                        vise.log("SPR_REBIND_OK")
+                    elseif stage == 3 then
+                        GameUI.update()
+                        vise.log("SPR_CAP " .. tostring(GameUI.capabilities.map_styles) .. " "
+                            .. tostring(GameUI.capabilities.map_sprites))
+                    end
+                end)
+            )lua"));
+            std::filesystem::last_write_time(dir.path / "map.luau",
+                std::filesystem::file_time_type::clock::now() + std::chrono::seconds(16), ec);
+            for (int i = 0; i < 6 && !has_info(host.logs, "SPR_STAGE1 1297305682"); ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, "SPR_STAGE1 1297305682"));
+
+            CHECK(bind(nullptr) == VISE_OK);
+            CHECK(vise::core::game_ui_map_sprites_stop());
+            CHECK(vise::core::game_ui_map_stop());
+            vise::core::game_ui_set_map_ready(sruntime2, true);
+            vise::core::game_ui_set_map_sprites_ready(sruntime2, true, true, true);
+            const vise_gameui_api_v1* const sapi2 = vise::core::make_game_ui_api(sruntime2);
+            CHECK(bind(sapi2) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, "SPR_REBIND_OK"));
+            CHECK(sruntime2.map_sprites[0].holds == 1u);
+
+            // Picture store fault flips GameUI.capabilities.map_sprites to false on next update
+            // while GameUI.capabilities.map_styles stays "native".
+            sruntime2.picture_ready.store(false, std::memory_order_release);
+            sruntime2.picture_disabled.store(true, std::memory_order_release);
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, "SPR_CAP native false"));
+
+            // Removing script releases remaining holds cleanly.
+            CHECK(std::filesystem::remove(dir.path / "map.luau"));
+            for (int i = 0; i < 4 && sruntime2.map_sprites[0].holds != 0u; ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(sruntime2.map_styles[0].holds == 0u);
+            CHECK(sruntime2.map_sprites[0].holds == 0u);
+            CHECK(bind(nullptr) == VISE_OK);
+        }
+
+        // Even when the core reports map=ready and map_sprites=ready, a bridge missing
+        // map_sprite_remove or truncated before map_sprite_add must report map_sprites=false.
+        sruntime2.picture_ready.store(true, std::memory_order_release);
+        sruntime2.picture_disabled.store(false, std::memory_order_release);
+        vise::core::game_ui_set_map_sprites_ready(sruntime2, true, true, true);
+        const vise_gameui_api_v1* const ready_api = vise::core::make_game_ui_api(sruntime2);
+        CHECK(dir.write("map.luau", R"lua(
+            local GameUI = require("game_ui")
+            GameUI.update()
+            local px = string.rep("\255\40\20\255", 4)
+            local _, swhy = vise.gameui.map.sprite_add("nope", { rgba = px, width = 2, height = 2 })
+            local _, srem = vise.gameui.map.sprite_remove(0x4D535052)
+            vise.log("PARTIAL " .. tostring(GameUI.capabilities.map_styles) .. " "
+                .. tostring(GameUI.capabilities.map_sprites) .. " " .. tostring(swhy) .. " "
+                .. tostring(srem))
+        )lua"));
+        for (const bool truncate : {true, false}) {
+            const std::size_t sz =
+                truncate ? offsetof(vise_gameui_api_v1, map_sprite_add) : sizeof(vise_gameui_api_v1);
+            std::vector<std::byte> partial(sz);
+            std::memcpy(partial.data(), ready_api, sz);
+            const auto sz32 = static_cast<uint32_t>(sz);
+            std::memcpy(partial.data() + offsetof(vise_gameui_api_v1, size), &sz32, sizeof(sz32));
+            if (!truncate)
+                reinterpret_cast<vise_gameui_api_v1*>(partial.data())->map_sprite_remove = nullptr;
+            Host phost;
+            const auto pbind = phost.module.symbol<vise_luau_set_gameui_bridge_fn>(
+                "vise_luau_set_gameui_bridge");
+            CHECK(phost.start());
+            CHECK(pbind(reinterpret_cast<const vise_gameui_api_v1*>(partial.data())) == VISE_OK);
+            CHECK(phost.watch(dir.path) == VISE_OK);
+            for (int i = 0; i < 4 && phost.logs.infos.empty(); ++i)
+                CHECK(phost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(phost.logs, "PARTIAL native false not_supported not_supported"));
+            CHECK(pbind(nullptr) == VISE_OK);
+        }
+
+        // #7: Failed release of the previous hold on sprite replacement stays tracked and is
+        // retried on remove_sprite / close_all instead of leaking a hold.
+        {
+            static vise_status_t (VISE_CALL* g_real_sprite_remove)(void*, uint32_t) = nullptr;
+            static int g_fail_remove_once = 0;
+            g_real_sprite_remove = ready_api->map_sprite_remove;
+            g_fail_remove_once = 1;
+            vise_gameui_api_v1 flaky_api = *ready_api;
+            flaky_api.map_sprite_remove = [](void* ctx, uint32_t sprite) -> vise_status_t {
+                if (g_fail_remove_once > 0) {
+                    --g_fail_remove_once;
+                    return VISE_ERR_UNAVAILABLE;
+                }
+                return g_real_sprite_remove(ctx, sprite);
+            };
+            CHECK(dir.write("map.luau", R"lua(
+                local GameUI = require("game_ui")
+                local px = string.rep("\255\40\20\255", 16)
+                local ran = false
+                vise.on_tick(function()
+                    if ran then return end
+                    ran = true
+                    assert(GameUI.map.sprite("flaky", {
+                        rgba = px, width = 4, height = 4, shape = "circle",
+                    }))
+                    -- Replacement triggers one failed release of the previous hold.
+                    assert(GameUI.map.sprite("flaky", {
+                        rgba = px, width = 4, height = 4, shape = "pin",
+                    }))
+                    -- remove_sprite must retire both the current hold and the failed old hold.
+                    local ok, err = GameUI.map.remove_sprite("flaky")
+                    assert(ok == true and err == nil, tostring(err))
+                    vise.log("FLAKY_OK")
+                end)
+            )lua"));
+            Host fhost;
+            const auto fbind = fhost.module.symbol<vise_luau_set_gameui_bridge_fn>(
+                "vise_luau_set_gameui_bridge");
+            CHECK(fhost.start());
+            CHECK(fbind(&flaky_api) == VISE_OK);
+            CHECK(fhost.watch(dir.path) == VISE_OK);
+            for (int i = 0; i < 4 && !has_info(fhost.logs, "FLAKY_OK"); ++i)
+                CHECK(fhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(fhost.logs, "FLAKY_OK"));
+            CHECK(g_fail_remove_once == 0);
+            for (const auto& entry : sruntime2.map_sprites)
+                CHECK(entry.holds == 0u);
+            CHECK(fbind(nullptr) == VISE_OK);
+        }
+
+        // #8: close_all defers releasing a custom sprite hold while a blip using it (directly or
+        // via a style) is queued in `leaving`, releases that captured hold once the queued blip
+        // disappears, and does not remove a later replacement registered under the same name.
+        {
+            MapPointsTitle blip_title{};
+            vise::core::NativeRegistry blip_reg;
+            CHECK(blip_reg.register_native(0x09692FFDAAB262ACULL, map_points_add, &blip_title,
+                                           "MAP::BLIP_ADD_FOR_COORDS") == VISE_OK);
+            CHECK(blip_reg.register_native(0xB8555AB50D3C3625ULL, map_points_remove, &blip_title,
+                                           "MAP::REMOVE_BLIP") == VISE_OK);
+            CHECK(blip_reg.register_native(0xBF7F4C4E327D05E8ULL, map_points_exists, &blip_title,
+                                           "MAP::DOES_BLIP_EXIST") == VISE_OK);
+            CHECK(blip_reg.register_native(0x684259FCDFE3CE68ULL, map_points_coords, &blip_title,
+                                           "MAP::GET_BLIP_COORDS") == VISE_OK);
+            CHECK(blip_reg.register_native(0xF812ADA38B08B2CDULL, map_points_true, &blip_title,
+                                           "MAP::SET_BLIP_SPRITE") == VISE_OK);
+            CHECK(dir.write("map.luau", R"lua(
+                local GameUI = require("game_ui")
+                local px = string.rep("\255\40\20\255", 16)
+                local stage = 0
+                vise.on_tick(function()
+                    stage += 1
+                    if stage == 1 then
+                        local spr = assert(GameUI.map.sprite("queued_spr", {
+                            rgba = px, width = 4, height = 4, shape = "circle",
+                        }))
+                        local st = assert(GameUI.map.style("queued_st", { sprite = spr }))
+                        assert(GameUI.blip({ coords = { 7, 8, 9 }, style = st }))
+                        vise.log("Q_STAGE1")
+                    elseif stage == 2 then
+                        -- Different game script owns the tick: blip stays queued in `leaving`.
+                        GameUI.close_all()
+                        vise.log("Q_STAGE2")
+                    elseif stage == 3 then
+                        -- Register a fresh replacement under the same name while old blip is queued.
+                        assert(GameUI.map.sprite("queued_spr", {
+                            rgba = px, width = 4, height = 4, shape = "pin",
+                        }))
+                        vise.log("Q_STAGE3")
+                    elseif stage == 4 then
+                        -- Original game script owns the tick: retry_removals drops the blip and
+                        -- releases only the deferred old hold, keeping the replacement intact.
+                        GameUI.update()
+                        vise.log("Q_STAGE4")
+                    elseif stage == 5 then
+                        assert(GameUI.map.remove_sprite("queued_spr"))
+                        vise.log("Q_STAGE5")
+                    end
+                end)
+            )lua"));
+            Host qhost;
+            qhost.core.set_native_registry(&blip_reg);
+            const auto qbind = qhost.module.symbol<vise_luau_set_gameui_bridge_fn>(
+                "vise_luau_set_gameui_bridge");
+            CHECK(qhost.start());
+            CHECK(qbind(ready_api) == VISE_OK);
+            CHECK(qhost.watch(dir.path) == VISE_OK);
+
+            auto queued_holds = [&sruntime2]() -> uint32_t {
+                for (const auto& entry : sruntime2.map_sprites) {
+                    if (entry.name.find("queued_spr") != std::string::npos)
+                        return entry.holds;
+                }
+                return 0u;
+            };
+            for (int i = 0; i < 4 && !has_info(qhost.logs, "Q_STAGE1"); ++i)
+                CHECK(qhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(qhost.logs, "Q_STAGE1"));
+            CHECK(blip_title.live.size() == 1u && queued_holds() == 1u);
+
+            // Stage 2 under script 2: blip remains alive and sprite hold stays deferred at 1.
+            blip_title.script = 2u;
+            CHECK(qhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(qhost.logs, "Q_STAGE2"));
+            CHECK(blip_title.live.size() == 1u && queued_holds() == 1u);
+
+            // Stage 3: new hold under same name raises holds to 2.
+            CHECK(qhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(qhost.logs, "Q_STAGE3"));
+            CHECK(queued_holds() == 2u);
+
+            // Stage 4 back under script 1: queued blip removed, deferred old hold released (2 -> 1).
+            blip_title.script = 1u;
+            CHECK(qhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(qhost.logs, "Q_STAGE4"));
+            CHECK(blip_title.live.empty() && queued_holds() == 1u);
+
+            // Stage 5: removing the replacement drops holds to 0.
+            CHECK(qhost.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(qhost.logs, "Q_STAGE5"));
+            CHECK(queued_holds() == 0u);
+            CHECK(qbind(nullptr) == VISE_OK);
+        }
+        CHECK(vise::core::game_ui_map_sprites_stop());
+        CHECK(vise::core::game_ui_map_stop());
     }
     return true;
 }

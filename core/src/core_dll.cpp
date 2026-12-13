@@ -4527,6 +4527,8 @@ private:
             vise::core::InlineHook phone_item_source_hook{};
             vise::core::JumpHook map_search_hook{};
             vise::core::CallHook map_style_test_hook{};
+            vise::core::JumpHook map_sprite_lookup_hook{};
+            vise::core::JumpHook map_sprite_set_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -4923,6 +4925,53 @@ private:
                 std::string("game ui map styles: ") +
                     (g_game_ui.map_ready.load(std::memory_order_acquire) ? "ready"
                                                                         : "unavailable"));
+
+            bool map_sprites_ok = false;
+            bool map_list_sprites_ok = false;
+            bool map_sizing_ok = false;
+            if (g_game_ui.map_sprites_symbols_ok) {
+                constexpr std::array<uint8_t, 8> sprite_lookup_prologue = {
+                    0x56, 0x0F, 0xB7, 0x15, 0x78, 0x72, 0xCD, 0x07,
+                };
+                constexpr std::array<uint8_t, 7> sprite_setter_prologue = {
+                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30,
+                };
+                std::string sprite_err;
+                map_sprites_ok = map_sprite_lookup_hook.install(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x1CC3750u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_sprite_lookup),
+                    sprite_lookup_prologue, 0u, std::nullopt, &sprite_err);
+                if (map_sprites_ok) {
+                    // The pause-map list calls 0x1CC3750 from 0x5A05D8D; its
+                    // return address dispatches inside game_ui_map_sprite_lookup.
+                    map_list_sprites_ok = g_game_ui.map_list_sprites_symbols_ok;
+                    if (g_game_ui.map_sizing_symbols_ok) {
+                        std::string size_err;
+                        map_sizing_ok = map_sprite_set_hook.install(
+                            reinterpret_cast<void*>(
+                                static_cast<uintptr_t>(matched_base + 0x13017A0u)),
+                            reinterpret_cast<void*>(&vise::core::game_ui_map_set_sprite),
+                            sprite_setter_prologue, sprite_setter_prologue.size(), std::nullopt,
+                            &size_err, &vise::core::game_ui_map_sprite_setter_original());
+                        if (!map_sizing_ok)
+                            log(VISE_LOG_WARN,
+                                "game ui: map blip sizing hook not installed: " + size_err);
+                    }
+                    log(VISE_LOG_INFO,
+                        "game ui: map sprite hooks installed (lookup=1 list=" +
+                            std::to_string(map_list_sprites_ok ? 1 : 0) +
+                            " sizing=" + std::to_string(map_sizing_ok ? 1 : 0) + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "game ui: map sprite lookup hook not installed: " + sprite_err);
+                }
+            }
+            vise::core::game_ui_set_map_sprites_ready(g_game_ui, map_sprites_ok,
+                                                      map_list_sprites_ok, map_sizing_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui map sprites: ") +
+                    (g_game_ui.map_sprites_ready.load(std::memory_order_acquire) ? "ready"
+                                                                                : "unavailable"));
 
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +
@@ -5479,13 +5528,19 @@ private:
             }
             // Unpublish first so any remaining patch uses the title's code.
             const bool map_drained = vise::core::game_ui_map_stop();
+            const bool sprites_drained = vise::core::game_ui_map_sprites_stop();
             const bool test_removed =
                 !map_style_test_hook.installed() || map_style_test_hook.uninstall();
             const bool search_removed = !map_search_hook.installed() || map_search_hook.uninstall();
-            const bool map_removed = test_removed && search_removed;
-            if (!map_drained || !map_removed)
+            const bool size_removed =
+                !map_sprite_set_hook.installed() || map_sprite_set_hook.uninstall();
+            const bool sprite_removed =
+                !map_sprite_lookup_hook.installed() || map_sprite_lookup_hook.uninstall();
+            const bool map_removed =
+                test_removed && search_removed && size_removed && sprite_removed;
+            if (!map_drained || !sprites_drained || !map_removed)
                 log(VISE_LOG_WARN,
-                    std::string("game ui: map style ") +
+                    std::string("game ui: map ") +
                         (map_removed ? "detour call still running" : "hooks left in place") +
                         "; vise_core stays loaded until the game exits");
             vise::core::game_ui_shutdown(g_game_ui);
@@ -5510,6 +5565,7 @@ private:
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
             (void)vise::core::game_ui_map_stop();
+            (void)vise::core::game_ui_map_sprites_stop();
             clear_script_bridge();
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);

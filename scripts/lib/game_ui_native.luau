@@ -1114,13 +1114,42 @@ local function build(g: NativeTable): any
         end
     end
 
+    if fn(g.map, "sprite_add") and fn(g.map, "sprite_remove") then
+        function provider.map_sprite_add(name: string, opts: any): (any, any)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local sprite, err = call(g.map.sprite_add, name, opts)
+            if sprite == false or sprite == nil then
+                return false, err or "the native bridge refused the map sprite"
+            end
+            return sprite, nil
+        end
+
+        function provider.map_sprite_remove(sprite: number): (boolean, string?)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local ok, err = call(g.map.sprite_remove, sprite)
+            if ok ~= true then
+                return false, err or "the native bridge refused the map sprite removal"
+            end
+            return true, nil
+        end
+    end
+
     -- Surface truth from the native status line, so the facade does not claim a
     -- surface the native bridge still refuses. The status format is the core's
     -- own; only the tokens below are read.
     function provider.capabilities(): any
         local status = call(g.status)
         if type(status) ~= "string" then
-            return { phone_app_events = false, phone_contacts = false, phone_call = false }
+            return {
+                phone_app_events = false,
+                phone_contacts = false,
+                phone_call = false,
+                map_sprites = false,
+            }
         end
         local function has(token: string): boolean
             return string.find(status, token, 1, true) ~= nil
@@ -1152,6 +1181,11 @@ local function build(g: NativeTable): any
             c.map_styles = "native"
         else
             c.map_styles = false
+        end
+        if fn(g.map, "sprite_add") and fn(g.map, "sprite_remove") and has("map_sprites=ready") then
+            c.map_sprites = "native"
+        else
+            c.map_sprites = false
         end
         if has("phone=not_supported") then
             c.phone = false

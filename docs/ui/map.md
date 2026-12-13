@@ -11,9 +11,8 @@ safehouse hiding ours with it (under the two rows tried, all of them stayed on t
 
 The title draws a blip from its style, not from the blip: adding a blip names a style, and the
 style supplies the sprite, the colours and the category that the pause map's filters test. A style
-of ours has a parent style of the title's, a stock sprite and, optionally, the colours of the
-sprite and of the plate behind it. A blip added with its hash draws on the map and the radar with
-that sprite and those colours, and the title's own filters show it where they show the parent.
+of ours can override its parent's sprite, colours and icon size on the map and radar. The title's
+filters show the blip where they show its parent.
 
 ```luau
 local GameUI = require("game_ui")
@@ -33,9 +32,60 @@ vise.on_unload(function() GameUI.close_all() end)
 
 - `parent` defaults to `BLIP_STYLE_SAFEHOUSE` (`0xFA79D23F`) and must be a style in the title's
   table; a parent the table lacks answers `NOT_FOUND`, and a style of ours cannot be a parent.
-- `sprite` is a stock sprite hash; `0` (or none) keeps the parent's.
-- `sprite_color` and `frame_color` are `0xRRGGBB`. Left out, the parent's colours stay. The
-  safehouse style draws its glyph dark, so a stock sprite under it usually wants `sprite_color`.
+- `sprite` is a stock or custom sprite hash (`map.sprite`); `0` (or none) keeps the parent's.
+- `sprite_color` and `frame_color` are `0xRRGGBB`. Left out, the parent's colours stay, except when
+  `sprite` is a custom sprite from `map.sprite`: its glyph colour defaults to white (`0xFFFFFF`) so
+  the safehouse parent's dark glyph tint does not darken full-colour artwork.
+- `size` scales the blip icon on the pause map and radar (`0.5..2.0`, default `1.0`). Pause-map
+  list icons stay stock size.
+
+## Custom sprites, shapes and frames
+
+`map_sprite_add` and `map_sprite_remove` (Luau `vise.gameui.map.sprite_add/sprite_remove`, facade
+`GameUI.map.sprite` and `GameUI.map.remove_sprite`, capability `GameUI.capabilities.map_sprites`)
+bake an image into a 128x128 texture in the title's TxdStore and publish a `0x70`-byte sprite
+record copied from the title's safehouse (`0x9386A142`) or bank (`0x8A7166BC`) record. Pass the
+returned hash as `sprite` to `GameUI.map.style`.
+
+```luau
+local sprite = map.sprite("my_badge", {
+    image = "my_mod/logo.png",
+    shape = "pin",          -- circle | rounded | diamond | hexagon | shield | pin | <mask png>
+    fit = "inside",         -- inside (default) | contain | cover
+    rim = 8,                -- 0..32 in 128ths (default 8)
+    rim_color = 0xFFFFFF,
+})
+if sprite then
+    local style = map.style("my_pin", { sprite = sprite, size = 1.25 })
+    if style then
+        map.blip({ x = 1960.5, y = 1571.4, z = 5.5 }, { style = style })
+    end
+end
+```
+
+- `image` is a path inside `scripts/` (PNG, JPEG, BMP or GIF, decoded with WIC on Windows). From C
+  or Luau you can also pass tight RGBA8888 bytes (`rgba`, `width`, `height`, 1..2048 per side).
+  For a raw mask, set `shape = "silhouette"` and supply `mask_rgba`, `mask_width` and `mask_height`.
+  File inputs have the same dimension limit and an `8 MiB` file size limit.
+- `shape` and `frame` are mutually exclusive. Built-in shapes (`circle`, `rounded`, `diamond`,
+  `hexagon`, `shield`, `pin`) and custom PNG silhouettes (`shape = "my_mod/mask.png"`) bake the
+  outline, rim and thin dark outer edge with no stock plate. The sizing hook matches the head to
+  stock markers. Without it, shapes draw at the title's default scale. A pin gets a head-only icon
+  when the list call verifies. Otherwise the list uses the whole pin.
+- For shapes, `fit = "inside"` keeps the entire image inside the outline. `"contain"` fits the image
+  to the bounding box and clips it at the outline. `"cover"` fills that box and crops the excess.
+  `ground` sets the padding colour for `"inside"` and `"contain"` and defaults to the top-left pixel.
+- Frames ignore `fit`, `rim`, `rim_color` and `ground`. Both `frame = "safehouse"` (the Luau
+  default) and `frame = "bank"` crop the image to cover the stock opening and keep its plate.
+  `frame = "none"` fits the image into a bare square and pads it with the top-left pixel.
+- Sprite hashes use `0x4D535052 + slot` (64 names, 256 immutable sprite versions per session, each
+  with primary and secondary records and one texture, plus a list record and second texture for
+  pins with list support). Secondary keys start at `+64` and belong to one version each.
+- A `JumpHook` replaces the sprite lookup (`0x1CC3750`, 17 byte checks). It returns the head when called
+  from the checked pause-map list call (`0x5A05D8D`, 3 byte checks). The aligned sprite setter
+  (`0x13017A0`, 11 byte checks) uses a `JumpHook` with a 7-byte trampoline and scales blip icons
+  only for the verified caller (`0x13016FC`). A sprite detour or picture store fault disables new
+  sprites until the game restarts (`map_sprites=disabled`).
 
 ## Names, holds and reloads
 
@@ -52,12 +102,12 @@ The plugin also keeps each script's holds:
 - a script can release only holds it has (`not_found` otherwise);
 - whatever a script still holds is released when it unloads, also when it is reloaded or removed
   without `GameUI.close_all()`;
-- a new version that fails to start gives back its holds, and a style it changed gets the running
-  version's look back.
+- a failed reload releases its holds and restores the running script's styles and sprite versions
+  without reopening image or mask files.
 
 The facade keeps one hold per name per script. Remove a style's blips before the style: a blip of a
 style with no holds drops out of the pause map's filters. `GameUI.close_all()` removes blips first,
-then the styles.
+then styles, then sprites.
 
 ## Limits and results
 
@@ -66,19 +116,19 @@ anything else while the game runs, core restarts included. That bounds a session
 
 - **64 names.** A name keeps its hash for the session, held or not. The 65th different name answers
   `OUT_OF_MEMORY`.
-- **256 looks.** A look is a parent, a sprite and its colours; the same look again (another name, a
-  reload, a colour put back) reuses its record. A mod that changes a style's colour every tick uses
-  up a look per new colour, and at the 257th different one `map_style_add` answers
+- **256 looks.** A look is a parent, a sprite, its colours and its scale; the same look again
+  (another name, a reload, a colour put back) reuses its record. A mod that changes a style's colour
+  every tick uses up a look per new colour, and at the 257th different one `map_style_add` answers
   `OUT_OF_MEMORY` and the style keeps its current look.
 
 | Result | When |
 | --- | --- |
 | `OK` | the style hash is written to `out_style` (`map_style_add`), or one hold is released |
-| `INVALID_ARG` | a null style or output, `size` below `sizeof(vise_gameui_map_style_v1)`, an empty name or one with a control character (from Luau also a NUL inside the string), unknown flags, a colour above `0xFFFFFF`, a parent that is a style of ours, a remove of `0` |
+| `INVALID_ARG` | a null style or output, `size` below `32` bytes (or below `40` with `VISE_GAMEUI_MAP_STYLE_SCALE`), an empty name or one with a control character (from Luau also a NUL inside the string), unknown flags, a colour above `0xFFFFFF`, a scale outside `0.5..2.0`, a parent that is a style of ours, a remove of `0` |
 | `NOT_FOUND` | a parent the title's table lacks; a remove of a hash with no hold (from Luau, one this script does not hold) |
 | `OUT_OF_MEMORY` | the 65th name or the 257th look; nothing changes |
-| `UNAVAILABLE` | off the script thread, the hooks are missing, or an add follows a map fault. Removal still releases holds after a fault |
-| `NOT_SUPPORTED` | not build `1.0.2.1`, or a byte check failed; from Luau also a core whose table has no style calls |
+| `UNAVAILABLE` | off the script thread, the hooks are missing (including a non-default `scale` without the sizing hook), or an add follows a map fault. Removal still releases holds after a fault |
+| `NOT_SUPPORTED` | not build `1.0.2.1`, or a byte check failed (including a non-default `scale` when the sizing checks failed); from Luau also a core whose table has no style calls |
 
 `out_style` is `0` after any result but `OK`. With an older core, whose `vise_gameui_api_v1` ends
 at `picture_bind` or at `text_key_release`, the Luau plugin still binds the bridge, and
@@ -86,15 +136,15 @@ at `picture_bind` or at `text_key_release`, the Luau plugin still binds the brid
 
 ## What stays alive
 
-- `vise_core` pins itself before the two detours go in and stays loaded until the game exits, so a
+- `vise_core` pins itself before the map detours go in and stays loaded until the game exits, so a
   title thread inside a detour or its stub never runs unloaded code. The hook classes never free a
   stub that went live.
 - The records a blip holds (the style record and its sprite and colour components) live in a fixed
   pool in `vise_core` and are never changed or reused until the game exits.
-- At core shutdown the detours stop reading the runtime first (`game_ui_map_stop`, which waits up to
-  500 ms for a detour call still in), then both patches are taken out. A patch that cannot be taken
-  out stays and passes every call to the title's own code (`game ui: map style hooks left in
-  place`). A blip of ours still on the map keeps its look's records but drops out of the filters.
+- At shutdown, `game_ui_map_stop` and `game_ui_map_sprites_stop` each wait up to `500 ms` for
+  readers before the core removes the four patches. If removal fails (`game ui: map hooks left
+  in place`), the remaining detours use stock behaviour. A blip keeps its records but drops
+  out of the filters.
 - A core restart in the same game keeps the names and the pool and drops the old start's holds:
   the same name gets its hash back, and its blips show again once a script holds the style.
 
@@ -118,7 +168,7 @@ Addresses for `1.0.2.1`, relative to the image base.
   finds one of the blip's styles in the set the filter chose, through the set lookup at
   `0x1D6340`.
 
-## The two detours
+## The two style detours
 
 - **The style search is replaced** with a `JumpHook` (its prologue branches, so nothing of it is
   moved): a hash of ours asked of the title's style table answers our record, every other search is
@@ -143,6 +193,5 @@ A warning names the operation that faulted.
 
 ## Threading
 
-`map_style_add` and `map_style_remove` run on the script thread like every other call and answer
-`UNAVAILABLE` elsewhere. `map_style_add` reads the title's style table to check the parent, under
-the fault guard.
+Style and sprite calls run on the script thread and answer `UNAVAILABLE` elsewhere. The fault
+guard covers the parent check in `map_style_add` and reads of the title's sprite table.

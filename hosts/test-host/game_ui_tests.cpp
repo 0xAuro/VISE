@@ -5,6 +5,7 @@
 #include "gfx_test_files.hpp"
 
 #include <vise/game_ui_runtime.hpp>
+#include <vise/jump_hook.hpp>
 
 #include <algorithm>
 #include <array>
@@ -83,7 +84,12 @@ struct Fake {
     int create_calls = 0;
     std::array<uint8_t, 16> texture_desc{}; // the description of the last texture asked for
     bool refuse_texture = false; // the game makes no texture (no memory for one)
+    int refuse_on_create_call = 0;
+    int fault_on_create_call = 0;
     int register_calls = 0;
+    std::vector<uint64_t> registered_keys;
+    std::vector<uint32_t> added_tex_hashes;
+    uint32_t slot_holders_return = 1u;
     int remove_calls = 0;
     int dict_dtor_calls = 0;
     uint32_t registered_slot = 5u;
@@ -232,7 +238,17 @@ void* fake_create_texture(
     ++g_fake.create_calls;
     // The game reads the description's first 14 bytes; keep 16 to see its padding.
     std::memcpy(g_fake.texture_desc.data(), desc, g_fake.texture_desc.size());
-    if (g_fake.refuse_texture)
+    if (g_fake.fault_on_create_call != 0 && g_fake.create_calls == g_fake.fault_on_create_call) {
+#if defined(_WIN32) && defined(_MSC_VER)
+        const volatile std::uintptr_t address = 0u;
+        return reinterpret_cast<void*>(static_cast<std::uintptr_t>(
+            *reinterpret_cast<const volatile uint8_t*>(address)));
+#elif defined(__linux__)
+        std::raise(SIGSEGV);
+#endif
+    }
+    if (g_fake.refuse_texture ||
+        (g_fake.refuse_on_create_call != 0 && g_fake.create_calls == g_fake.refuse_on_create_call))
         return nullptr;
     g_fake.texture.fill(0);
     *reinterpret_cast<uint16_t*>(g_fake.texture.data() + 0x46u) = 1u;
@@ -246,14 +262,16 @@ void* fake_make_dictionary(void* dictionary)
     return dictionary;
 }
 
-bool fake_add_texture(void*, uint32_t, void*)
+bool fake_add_texture(void*, uint32_t hash, void*)
 {
+    g_fake.added_tex_hashes.push_back(hash);
     return true;
 }
 
-void fake_register_dictionary(void*, uint32_t* out_slot, uint64_t, void*)
+void fake_register_dictionary(void*, uint32_t* out_slot, uint64_t key, void*)
 {
     ++g_fake.register_calls;
+    g_fake.registered_keys.push_back(key);
     *out_slot = g_fake.registered_slot;
 }
 
@@ -264,7 +282,7 @@ bool fake_key_exists(void*, uint64_t)
 
 uint32_t fake_slot_holders(void*, uint32_t)
 {
-    return 1u;
+    return g_fake.slot_holders_return;
 }
 
 void fake_remove_slot(void*, uint32_t)
@@ -4875,14 +4893,28 @@ bool test_map_style_validation()
     CHECK(api->map_style_add(api->ctx, nullptr, &style) == VISE_ERR_INVALID_ARG);
     CHECK(api->map_style_add(api->ctx, &good, nullptr) == VISE_ERR_INVALID_ARG);
     auto bad = good;
-    bad.size = sizeof(bad) - 4u;
+    bad.size = static_cast<uint32_t>(offsetof(vise_gameui_map_style_v1, scale)) - 4u;
     style = 1u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    CHECK(style == 0u);
+    // Legacy 32-byte struct succeeds without _SCALE and is rejected with _SCALE.
+    bad = good;
+    bad.size = static_cast<uint32_t>(offsetof(vise_gameui_map_style_v1, scale));
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_OK);
+    CHECK(api->map_style_remove(api->ctx, style) == VISE_OK);
+    bad.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     CHECK(style == 0u);
     bad = map_style("");
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     bad = good;
-    bad.flags = 4u;
+    bad.flags = 8u;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    bad = good;
+    bad.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
+    bad.scale = 0.25f;
+    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
+    bad.scale = 2.5f;
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     bad = good;
     bad.flags = VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR;
@@ -5240,6 +5272,743 @@ bool test_map_style_stop_and_restart()
     return true;
 }
 
+struct MapSpriteTitle {
+    static constexpr uint32_t safehouse_key = 0x9386A142u;
+    static constexpr uint32_t safehouse_second = 0x9386A143u;
+    static constexpr uint32_t bank_key = 0x8A7166BCu;
+    static constexpr uint32_t bank_second = 0x8A7166BDu;
+
+    GameUiMapSpriteRecord safehouse_rec{};
+    GameUiMapSpriteRecord safehouse_second_rec{};
+    GameUiMapSpriteRecord bank_rec{};
+    GameUiMapSpriteRecord bank_second_rec{};
+    alignas(16) std::array<uint8_t, 4u * 16u> entries{};
+    alignas(8) std::array<uint8_t, 16u> globals{};
+
+    MapSpriteTitle()
+    {
+        auto seed = [](GameUiMapSpriteRecord& r, uint8_t tag) {
+            for (std::size_t i = 0u; i < r.bytes.size(); ++i)
+                r.bytes[i] = static_cast<uint8_t>((tag + i * 7u) | 1u);
+        };
+        auto set_u32 = [](GameUiMapSpriteRecord& r, std::size_t off, uint32_t v) {
+            std::memcpy(r.bytes.data() + off, &v, sizeof(v));
+        };
+        seed(safehouse_rec, 0x10u);
+        seed(safehouse_second_rec, 0x30u);
+        seed(bank_rec, 0x50u);
+        seed(bank_second_rec, 0x70u);
+        set_u32(safehouse_rec, 0x54u, 0x11111111u);
+        set_u32(safehouse_rec, 0x5Cu, safehouse_second);
+        set_u32(safehouse_second_rec, 0x54u, 0x22222222u);
+        set_u32(safehouse_second_rec, 0x5Cu, 0x33333333u);
+        set_u32(bank_rec, 0x54u, 0x44444444u);
+        set_u32(bank_rec, 0x5Cu, bank_second);
+        set_u32(bank_second_rec, 0x54u, 0x55555555u);
+        set_u32(bank_second_rec, 0x5Cu, 0x66666666u);
+
+        // Sorted by unsigned key: bank_key, bank_second, safehouse_key, safehouse_second.
+        const std::pair<uint32_t, const void*> rows[4] = {
+            {bank_key, &bank_rec},
+            {bank_second, &bank_second_rec},
+            {safehouse_key, &safehouse_rec},
+            {safehouse_second, &safehouse_second_rec},
+        };
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            std::memcpy(entries.data() + i * 16u, &rows[i].first, sizeof(uint32_t));
+            std::memcpy(entries.data() + i * 16u + 8u, &rows[i].second, sizeof(const void*));
+        }
+        const uint8_t* const table = entries.data();
+        const uint16_t count = 4u;
+        std::memcpy(globals.data(), &table, sizeof(table));
+        std::memcpy(globals.data() + 8u, &count, sizeof(count));
+    }
+};
+
+uint64_t VISE_CALL fake_sprite_setter(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
+{
+    auto* const bytes = static_cast<uint8_t*>(icon);
+    const void* const rec = game_ui_map_sprite_lookup_from(key, 0u);
+    std::memcpy(bytes + 0x20u, &rec, sizeof(rec));
+    const float init[2] = {0.5f, 0.25f};
+    std::memcpy(bytes + 0x28u, init, sizeof(init));
+    return (a3 ^ a4) + 0xCAFEu;
+}
+
+struct MidSetterSwap {
+    const vise_gameui_api_v1* api = nullptr;
+    const vise_gameui_map_sprite_v1* replacement = nullptr;
+};
+MidSetterSwap g_mid_swap{};
+
+uint64_t VISE_CALL fake_sprite_setter_with_swap(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
+{
+    auto* const bytes = static_cast<uint8_t*>(icon);
+    const void* const rec = game_ui_map_sprite_lookup_from(key, 0u);
+    std::memcpy(bytes + 0x20u, &rec, sizeof(rec));
+    const float init[2] = {0.5f, 0.25f};
+    std::memcpy(bytes + 0x28u, init, sizeof(init));
+    // Simulate a concurrent replacement after 0x1CC3750 already bound the old record.
+    if (g_mid_swap.api && g_mid_swap.replacement) {
+        uint32_t swapped = 0u;
+        (void)g_mid_swap.api->map_sprite_add(g_mid_swap.api->ctx, g_mid_swap.replacement, &swapped);
+    }
+    return (a3 ^ a4) + 0xCAFEu;
+}
+
+bool sprite_record_preserves_geometry(
+    const GameUiMapSpriteRecord& actual,
+    const GameUiMapSpriteRecord& model)
+{
+    for (std::size_t i = 0u; i < actual.bytes.size(); ++i) {
+        if ((i >= 0x08u && i < 0x10u) || (i >= 0x40u && i < 0x44u) ||
+            (i >= 0x54u && i < 0x58u) || (i >= 0x5Cu && i < 0x60u))
+            continue;
+        if (actual.bytes[i] != model.bytes[i])
+            return false;
+    }
+    return true;
+}
+
+bool test_map_sprites_and_sizing()
+{
+    reset_fake();
+    MapTitle title;
+    MapSpriteTitle sprites;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.picture_ready.store(true, std::memory_order_release);
+    runtime.image_base = 0x140000000ull;
+    const uint64_t store_vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &store_vtable, sizeof(store_vtable));
+    runtime.map_sprites_symbols_ok = true;
+    runtime.map_list_sprites_symbols_ok = true;
+    runtime.map_sizing_symbols_ok = true;
+    runtime.game.map_sprite_table =
+        reinterpret_cast<const uint8_t* const*>(sprites.globals.data());
+    game_ui_map_sprite_setter_original().store(reinterpret_cast<void*>(&fake_sprite_setter));
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    constexpr uintptr_t list_ret = static_cast<uintptr_t>(0x140000000ull + 0x5A05D8Du + 5u);
+    constexpr uintptr_t setter_ret = static_cast<uintptr_t>(0x140000000ull + 0x13016FCu + 5u);
+    constexpr uintptr_t other_ret = static_cast<uintptr_t>(0x140000000ull + 0x1000u);
+
+    // Size-only style (sprite = 0) works before any custom sprite is added, scales only
+    // for the verified caller, and preserves the setter's return value and extra registers.
+    vise_gameui_map_style_v1 size_only = map_style("size_only", 0u);
+    size_only.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
+    size_only.scale = 1.5f;
+    uint32_t size_only_key = 0u;
+    CHECK(api->map_style_add(api->ctx, &size_only, &size_only_key) == VISE_OK);
+    const auto* const size_only_rec = searched(title, size_only_key);
+    CHECK(size_only_rec != nullptr && size_only_rec->count == 0u);
+    alignas(16) std::array<uint8_t, 0x150> blip{};
+    std::memcpy(blip.data() + 0x88u, &size_only_key, sizeof(size_only_key));
+    const uint64_t ret_other =
+        game_ui_map_set_sprite_from(blip.data() + 0xC0u, MapSpriteTitle::safehouse_key, 0x10u, 0x3u,
+                                    other_ret);
+    CHECK(ret_other == ((0x10u ^ 0x3u) + 0xCAFEu));
+    float scaled[2] = {};
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.5f) < 1e-6f && std::fabs(scaled[1] - 0.25f) < 1e-6f);
+    const uint64_t ret_verified =
+        game_ui_map_set_sprite_from(blip.data() + 0xC0u, MapSpriteTitle::safehouse_key, 0x20u, 0x5u,
+                                    setter_ret);
+    CHECK(ret_verified == ((0x20u ^ 0x5u) + 0xCAFEu));
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.75f) < 1e-5f && std::fabs(scaled[1] - 0.375f) < 1e-5f);
+    CHECK(game_ui_map_stop());
+    (void)game_ui_map_set_sprite_from(blip.data() + 0xC0u, MapSpriteTitle::safehouse_key, 0u, 0u,
+                                      setter_ret);
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(scaled[0] == 0.5f && scaled[1] == 0.25f);
+    game_ui_set_map_ready(runtime, true);
+
+    // Non-default size is rejected when sizing is unavailable or unsupported; 1.0 still works.
+    runtime.map_sizing_ready.store(false, std::memory_order_release);
+    uint32_t rejected = 99u;
+    CHECK(api->map_style_add(api->ctx, &size_only, &rejected) == VISE_ERR_UNAVAILABLE &&
+          rejected == 0u);
+    runtime.map_sizing_symbols_ok = false;
+    CHECK(api->map_style_add(api->ctx, &size_only, &rejected) == VISE_ERR_NOT_SUPPORTED &&
+          rejected == 0u);
+    size_only.scale = 1.0f;
+    CHECK(api->map_style_add(api->ctx, &size_only, &rejected) == VISE_OK);
+    CHECK(api->map_style_remove(api->ctx, rejected) == VISE_OK);
+    runtime.map_sizing_symbols_ok = true;
+    runtime.map_sizing_ready.store(true, std::memory_order_release);
+
+    // 4x4 opaque red RGBA input.
+    std::vector<uint8_t> rgba(4u * 4u * 4u, 255u);
+    for (std::size_t i = 0u; i < 16u; ++i) {
+        rgba[i * 4u + 1u] = 40u;
+        rgba[i * 4u + 2u] = 20u;
+    }
+
+    uint32_t out_rev = 77u;
+    vise_gameui_map_sprite_v1 spec{};
+    spec.size = sizeof(spec);
+    spec.name = "pin_icon";
+    spec.rgba = rgba.data();
+    spec.width = 4u;
+    spec.height = 4u;
+    spec.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_PIN;
+    spec.fit = VISE_GAMEUI_MAP_SPRITE_FIT_INSIDE;
+    spec.out_revision = &out_rev;
+
+    // Validation + null ctx zeroing (including out_revision).
+    uint32_t out = 99u;
+    CHECK(api->map_sprite_add(nullptr, &spec, &out) == VISE_ERR_INVALID_ARG && out == 0u &&
+          out_rev == 0u);
+    auto bad = spec;
+    bad.flags = 0x10u;
+    out_rev = 55u;
+    CHECK(api->map_sprite_add(api->ctx, &bad, &out) == VISE_ERR_INVALID_ARG && out == 0u &&
+          out_rev == 0u);
+    bad = spec;
+    bad.flags = VISE_GAMEUI_MAP_SPRITE_RIM;
+    bad.rim_width = 33u;
+    CHECK(api->map_sprite_add(api->ctx, &bad, &out) == VISE_ERR_INVALID_ARG);
+    bad = spec;
+    bad.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_SILHOUETTE;
+    CHECK(api->map_sprite_add(api->ctx, &bad, &out) == VISE_ERR_INVALID_ARG);
+    bad = spec;
+    bad.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_CIRCLE;
+    bad.mask_rgba = rgba.data();
+    CHECK(api->map_sprite_add(api->ctx, &bad, &out) == VISE_ERR_INVALID_ARG);
+
+    // Refusal on pin's second (list) texture rolls back the primary texture and leaves state clean.
+    g_fake.refuse_on_create_call = 2;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_INTERNAL && out == 0u &&
+          out_rev == 0u);
+    CHECK(g_fake.register_calls == 1 && g_fake.remove_calls == 1 && g_fake.dict_dtor_calls == 1);
+    CHECK(runtime.map_sprites_made_count == 0u && runtime.map_sprite_active[0].load() == nullptr);
+    g_fake.refuse_on_create_call = 0;
+
+    // When the store reports 2 holders during rollback, unremoved textures are tracked
+    // against the 256 pool budget; game_ui_game_thread_tick drains one per tick (rotating
+    // still-busy entries to the back) and skips while picture_ready is false.
+    g_fake.slot_holders_return = 2u;
+    const uint32_t saved_slot = g_fake.registered_slot;
+    g_fake.registered_slot = 11u;
+    g_fake.refuse_on_create_call = g_fake.create_calls + 2;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_INTERNAL && out == 0u);
+    g_fake.registered_slot = 22u;
+    g_fake.refuse_on_create_call = g_fake.create_calls + 2;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_INTERNAL && out == 0u);
+    g_fake.registered_slot = saved_slot;
+    CHECK(runtime.map_sprite_pending_release_count == 2u);
+    CHECK(g_fake.remove_calls == 1);
+    CHECK(runtime.map_sprite_pending_releases[0].slot == 11u &&
+          runtime.map_sprite_pending_releases[1].slot == 22u);
+    // Tick while still busy rotates front to back without dropping either entry.
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.map_sprite_pending_release_count == 2u);
+    CHECK(runtime.map_sprite_pending_releases[0].slot == 22u &&
+          runtime.map_sprite_pending_releases[1].slot == 11u);
+    // Tick skips when picture_ready is false.
+    g_fake.slot_holders_return = 1u;
+    runtime.picture_ready.store(false, std::memory_order_release);
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.map_sprite_pending_release_count == 2u && g_fake.remove_calls == 1);
+    // With picture_ready restored, one tick drains one pending entry without another sprite call;
+    // the next add drains the remaining one.
+    runtime.picture_ready.store(true, std::memory_order_release);
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.map_sprite_pending_release_count == 1u && g_fake.remove_calls == 2);
+    CHECK(runtime.map_sprite_pending_releases[0].slot == 11u);
+    g_fake.refuse_on_create_call = 0;
+
+    // Clean retry drains the remaining pending release and creates primary + second + head-only
+    // list record, zeroes plate, patches dict/tex, preserves model geometry, and sets pin ratio.
+    const std::size_t keys_before = g_fake.registered_keys.size();
+    const std::size_t hashes_before = g_fake.added_tex_hashes.size();
+    uint32_t pin_key = 0u;
+    uint32_t pin_rev1 = 0u;
+    spec.out_revision = &pin_rev1;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &pin_key) == VISE_OK);
+    CHECK(runtime.map_sprite_pending_release_count == 0u && g_fake.remove_calls == 3);
+    CHECK(pin_key == 0x4D535052u && pin_rev1 == 1u);
+    CHECK(g_fake.registered_keys.size() == keys_before + 2u);
+    CHECK(g_fake.added_tex_hashes.size() == hashes_before + 2u);
+    const uint64_t expected_dict = g_fake.registered_keys[keys_before];
+    const uint64_t expected_list_dict = g_fake.registered_keys[keys_before + 1u];
+    const uint32_t expected_tex = g_fake.added_tex_hashes[hashes_before];
+    const uint32_t expected_list_tex = g_fake.added_tex_hashes[hashes_before + 1u];
+
+    const auto* const pin_primary =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(pin_key, other_ret));
+    const auto* const pin_list =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(pin_key, list_ret));
+    CHECK(pin_primary != nullptr && pin_list != nullptr && pin_list != pin_primary);
+    uint64_t rec_dict = 0u;
+    uint32_t rec_tex = 0u;
+    uint32_t plate = 99u;
+    uint32_t second_ref = 0u;
+    std::memcpy(&rec_dict, pin_primary->bytes.data() + 0x08u, sizeof(rec_dict));
+    std::memcpy(&rec_tex, pin_primary->bytes.data() + 0x40u, sizeof(rec_tex));
+    std::memcpy(&plate, pin_primary->bytes.data() + 0x54u, sizeof(plate));
+    std::memcpy(&second_ref, pin_primary->bytes.data() + 0x5Cu, sizeof(second_ref));
+    CHECK(rec_dict == expected_dict && rec_tex == expected_tex && plate == 0u &&
+          second_ref == 0x4D535052u + 64u);
+    CHECK(sprite_record_preserves_geometry(*pin_primary, sprites.safehouse_rec));
+
+    const auto* const pin_second =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(second_ref, other_ret));
+    CHECK(pin_second != nullptr);
+    std::memcpy(&rec_dict, pin_second->bytes.data() + 0x08u, sizeof(rec_dict));
+    std::memcpy(&rec_tex, pin_second->bytes.data() + 0x40u, sizeof(rec_tex));
+    std::memcpy(&plate, pin_second->bytes.data() + 0x54u, sizeof(plate));
+    uint32_t second_next = 0u;
+    std::memcpy(&second_next, pin_second->bytes.data() + 0x5Cu, sizeof(second_next));
+    CHECK(rec_dict == expected_dict && rec_tex == expected_tex && plate == 0u &&
+          second_next == 0x33333333u);
+    CHECK(sprite_record_preserves_geometry(*pin_second, sprites.safehouse_second_rec));
+
+    std::memcpy(&rec_dict, pin_list->bytes.data() + 0x08u, sizeof(rec_dict));
+    std::memcpy(&rec_tex, pin_list->bytes.data() + 0x40u, sizeof(rec_tex));
+    std::memcpy(&plate, pin_list->bytes.data() + 0x54u, sizeof(plate));
+    uint32_t list_second_ref = 0u;
+    std::memcpy(&list_second_ref, pin_list->bytes.data() + 0x5Cu, sizeof(list_second_ref));
+    CHECK(rec_dict == expected_list_dict && rec_tex == expected_list_tex && plate == 0u &&
+          list_second_ref == second_ref);
+    CHECK(sprite_record_preserves_geometry(*pin_list, sprites.safehouse_rec));
+
+    // Stock key lookup still resolves through guarded title table.
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, other_ret) ==
+          &sprites.safehouse_rec);
+
+    // Re-adding identical pin reuses record and creates no extra textures.
+    const int created_after_pin = g_fake.create_calls;
+    uint32_t pin_again = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &pin_again) == VISE_OK && pin_again == pin_key);
+    CHECK(g_fake.create_calls == created_after_pin);
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+
+    // Replacing the same sprite name allocates a fresh per-version secondary key while
+    // keeping the retained old primary's +0x5C resolving to the old secondary record.
+    std::vector<uint8_t> rgba_alt = rgba;
+    rgba_alt[0] = 20u;
+    rgba_alt[1] = 220u;
+    auto alt_spec = spec;
+    alt_spec.rgba = rgba_alt.data();
+    alt_spec.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_CIRCLE;
+    uint32_t alt_rev = 0u;
+    alt_spec.out_revision = &alt_rev;
+    uint32_t alt_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &alt_spec, &alt_key) == VISE_OK && alt_key == pin_key &&
+          alt_rev == 2u);
+    const auto* const alt_primary =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(pin_key, other_ret));
+    CHECK(alt_primary != nullptr && alt_primary != pin_primary);
+    uint32_t alt_second_ref = 0u;
+    std::memcpy(&alt_second_ref, alt_primary->bytes.data() + 0x5Cu, sizeof(alt_second_ref));
+    CHECK(alt_second_ref == 0x4D535052u + 64u + 1u);
+    CHECK(game_ui_map_sprite_lookup_from(second_ref, other_ret) == pin_second);
+    const auto* const alt_second =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(alt_second_ref, other_ret));
+    CHECK(alt_second != nullptr && alt_second != pin_second);
+
+    // VISE_GAMEUI_MAP_SPRITE_RESTORE reactivates rev 1 without baking or creating textures,
+    // including when out_revision aliases restore_revision.
+    const int created_before_restore = g_fake.create_calls;
+    vise_gameui_map_sprite_v1 restore{};
+    restore.size = sizeof(restore);
+    restore.flags = VISE_GAMEUI_MAP_SPRITE_RESTORE;
+    restore.name = "pin_icon";
+    restore.restore_revision = pin_rev1;
+    restore.out_revision = &restore.restore_revision;
+    uint32_t restored_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &restore, &restored_key) == VISE_OK &&
+          restored_key == pin_key && restore.restore_revision == pin_rev1);
+    CHECK(g_fake.create_calls == created_before_restore);
+    CHECK(game_ui_map_sprite_lookup_from(pin_key, other_ret) == pin_primary);
+    CHECK(game_ui_map_sprite_lookup_from(pin_key, list_ret) == pin_list);
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+    // Bad restore revision or mismatched name returns NOT_FOUND and zeroes out_revision.
+    restore.restore_revision = 99u;
+    CHECK(api->map_sprite_add(api->ctx, &restore, &restored_key) == VISE_ERR_NOT_FOUND &&
+          restored_key == 0u && restore.restore_revision == 0u);
+    restore.restore_revision = pin_rev1;
+    restore.name = "wrong_name";
+    CHECK(api->map_sprite_add(api->ctx, &restore, &restored_key) == VISE_ERR_NOT_FOUND &&
+          restored_key == 0u && restore.restore_revision == 0u);
+
+    // Pin skips creating a head-only list texture when list hook is unavailable.
+    runtime.map_list_sprites_ready.store(false, std::memory_order_release);
+    const int created_before_nolist = g_fake.create_calls;
+    auto nolist_spec = spec;
+    nolist_spec.name = "pin_nolist";
+    uint32_t nolist_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &nolist_spec, &nolist_key) == VISE_OK);
+    CHECK(g_fake.create_calls == created_before_nolist + 1);
+    const auto* const nolist_rec =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(nolist_key, other_ret));
+    CHECK(nolist_rec != nullptr &&
+          game_ui_map_sprite_lookup_from(nolist_key, list_ret) == nolist_rec);
+    CHECK(api->map_sprite_remove(api->ctx, nolist_key) == VISE_OK);
+    runtime.map_list_sprites_ready.store(true, std::memory_order_release);
+
+    // Stock safehouse frame keeps stock plate and uses primary in list lookup.
+    vise_gameui_map_sprite_v1 framed = spec;
+    framed.name = "framed_icon";
+    framed.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_SAFEHOUSE;
+    uint32_t framed_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &framed, &framed_key) == VISE_OK);
+    const auto* const framed_rec =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(framed_key, other_ret));
+    CHECK(framed_rec != nullptr);
+    CHECK(game_ui_map_sprite_lookup_from(framed_key, list_ret) == framed_rec);
+    std::memcpy(&plate, framed_rec->bytes.data() + 0x54u, sizeof(plate));
+    CHECK(plate == 0x11111111u);
+
+    // Style using custom sprite gets auto-white glyph tint and optional scale multiplier.
+    vise_gameui_map_style_v1 st = map_style("shaped_style");
+    st.sprite = pin_key;
+    st.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
+    st.scale = 1.5f;
+    uint32_t style_key = 0u;
+    CHECK(api->map_style_add(api->ctx, &st, &style_key) == VISE_OK);
+    const auto* const style_rec = searched(title, style_key);
+    CHECK(style_rec && style_rec->count == 2u); // sprite + auto-white glyph tint
+    const auto* const glyph = static_cast<const uint8_t*>(style_rec->components[1]);
+    uint32_t colour = 0u;
+    std::memcpy(&colour, glyph + 0x10u, sizeof(colour));
+    CHECK(glyph[8] == 0x08u && colour == 0xFFFFFFu);
+
+    // Independent pin ratio: 124 * 49 / 47 / 96.
+    constexpr float expected_pin_scale = (124.0f * 49.0f / 47.0f) / 96.0f;
+    std::memcpy(blip.data() + 0x88u, &style_key, sizeof(style_key));
+    (void)game_ui_map_set_sprite_from(blip.data() + 0xC0u, pin_key, 0u, 0u, setter_ret);
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.5f * 1.5f * expected_pin_scale) < 1e-4f);
+    CHECK(std::fabs(scaled[1] - 0.25f * 1.5f * expected_pin_scale) < 1e-4f);
+
+    // Concurrent replacement after 0x1CC3750 binds the pin record must still apply the
+    // pin record's scale (not the replacement's 1.0 scale).
+    auto framed_replace = spec;
+    framed_replace.shape = VISE_GAMEUI_MAP_SPRITE_FRAME_SAFEHOUSE;
+    framed_replace.out_revision = nullptr;
+    g_mid_swap = {api, &framed_replace};
+    game_ui_map_sprite_setter_original().store(
+        reinterpret_cast<void*>(&fake_sprite_setter_with_swap));
+    (void)game_ui_map_set_sprite_from(blip.data() + 0xC0u, pin_key, 0u, 0u, setter_ret);
+    g_mid_swap = {};
+    game_ui_map_sprite_setter_original().store(reinterpret_cast<void*>(&fake_sprite_setter));
+    const void* bound_rec = nullptr;
+    std::memcpy(&bound_rec, blip.data() + 0xE0u, sizeof(bound_rec));
+    CHECK(bound_rec == pin_primary);
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.5f * 1.5f * expected_pin_scale) < 1e-4f);
+    CHECK(std::fabs(scaled[1] - 0.25f * 1.5f * expected_pin_scale) < 1e-4f);
+    // Clean up the extra hold taken by the mid-setter replacement.
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+
+    uint32_t stock_style = map_safehouse;
+    std::memcpy(blip.data() + 0x88u, &stock_style, sizeof(stock_style));
+    (void)game_ui_map_set_sprite_from(blip.data() + 0xC0u, MapSpriteTitle::safehouse_key, 0u, 0u,
+                                      setter_ret);
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.5f) < 1e-6f && std::fabs(scaled[1] - 0.25f) < 1e-6f);
+
+    // Releasing pin down to 0 holds drops primary lookup but keeps both secondary keys resolvable.
+    CHECK(api->map_style_remove(api->ctx, style_key) == VISE_OK);
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+    CHECK(api->map_sprite_remove(api->ctx, framed_key) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(pin_key, other_ret) == nullptr);
+    CHECK(game_ui_map_sprite_lookup_from(second_ref, other_ret) == pin_second);
+    CHECK(game_ui_map_sprite_lookup_from(alt_second_ref, other_ret) == alt_second);
+
+    // Stop + restart.
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_UNAVAILABLE);
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    CHECK(api->map_sprite_add(api->ctx, &spec, &pin_again) == VISE_OK && pin_again == pin_key);
+    CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(game_ui_map_stop());
+    return true;
+}
+
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+bool test_map_sprite_faults_and_picture_disable()
+{
+    reset_fake();
+    MapTitle title;
+    MapSpriteTitle sprites;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.picture_ready.store(true, std::memory_order_release);
+    runtime.image_base = 0x140000000ull;
+    const uint64_t store_vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &store_vtable, sizeof(store_vtable));
+    runtime.map_sprites_symbols_ok = true;
+    runtime.map_list_sprites_symbols_ok = true;
+    runtime.map_sizing_symbols_ok = true;
+    runtime.game.map_sprite_table =
+        reinterpret_cast<const uint8_t* const*>(sprites.globals.data());
+    int log_count = 0;
+    runtime.log = [](void* user, const char*) noexcept { ++*static_cast<int*>(user); };
+    runtime.log_user = &log_count;
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    // 1. A picture-store fault disables pictures and flips map_sprites status to disabled,
+    //    while map=ready and ordinary map styles keep working.
+    std::vector<uint8_t> rgba(4u * 4u * 4u, 255u);
+    vise_gameui_map_sprite_v1 spec{};
+    spec.size = sizeof(spec);
+    spec.name = "store_fault";
+    spec.rgba = rgba.data();
+    spec.width = 4u;
+    spec.height = 4u;
+    spec.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_CIRCLE;
+    g_fake.fault_on_create_call = 1;
+    uint32_t out = 99u;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_INTERNAL && out == 0u);
+    g_fake.fault_on_create_call = 0;
+    CHECK(!runtime.picture_ready.load() && runtime.picture_disabled.load());
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(std::strstr(status, "map=ready") != nullptr);
+    CHECK(std::strstr(status, "map_sprites=disabled") != nullptr);
+    CHECK(std::strstr(status, "pictures=unavailable") != nullptr);
+    CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_UNAVAILABLE);
+    auto ordinary = map_style("still_works");
+    uint32_t style_out = 0u;
+    CHECK(api->map_style_add(api->ctx, &ordinary, &style_out) == VISE_OK);
+    CHECK(api->map_style_remove(api->ctx, style_out) == VISE_OK);
+
+    // 2. Protected sprite table page: lookup catches the fault, latches map_sprites_disabled,
+    //    logs once, keeps catching after latch and after stop; valid stock table still resolves
+    //    when only map_sprites_disabled is set.
+#if defined(_WIN32) && defined(_MSC_VER)
+    void* const page = VirtualAlloc(nullptr, 4096u, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(page != nullptr);
+#else
+    void* const page = mmap(nullptr, 4096u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+#endif
+    struct FreePage {
+        void* p;
+        ~FreePage()
+        {
+#if defined(_WIN32) && defined(_MSC_VER)
+            VirtualFree(p, 0u, MEM_RELEASE);
+#else
+            munmap(p, 4096u);
+#endif
+        }
+    } guard{page};
+
+    runtime.picture_ready.store(true, std::memory_order_release);
+    runtime.picture_disabled.store(false, std::memory_order_release);
+    uint32_t kept_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &kept_key) == VISE_OK);
+    const auto* const kept_primary =
+        static_cast<const GameUiMapSpriteRecord*>(game_ui_map_sprite_lookup_from(kept_key, 0u));
+    CHECK(kept_primary != nullptr);
+    uint32_t kept_second_ref = 0u;
+    std::memcpy(&kept_second_ref, kept_primary->bytes.data() + 0x5Cu, sizeof(kept_second_ref));
+    const void* const kept_second = game_ui_map_sprite_lookup_from(kept_second_ref, 0u);
+    CHECK(kept_second != nullptr);
+    auto unreadable = spec;
+    unreadable.rgba = static_cast<const uint8_t*>(page);
+    CHECK(api->map_sprite_add(api->ctx, &unreadable, &out) == VISE_ERR_INVALID_ARG);
+    unreadable.rgba = nullptr;
+    unreadable.image_path = static_cast<const char*>(page);
+    runtime.scripts_dir = ".";
+    CHECK(api->map_sprite_add(api->ctx, &unreadable, &out) == VISE_ERR_INVALID_ARG);
+
+    runtime.game.map_sprite_table = static_cast<const uint8_t* const*>(page);
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    log_count = 0;
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) == nullptr);
+    CHECK(runtime.map_sprites_disabled.load() && log_count == 1);
+    // Second lookup still catches the fault and does not spam logs.
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) == nullptr);
+    CHECK(log_count == 1);
+    // Disabled primary lookups stop returning custom records, but already-published secondary
+    // records stay resolvable for previously bound blips without touching the faulting table.
+    CHECK(game_ui_map_sprite_lookup_from(kept_key, 0u) == nullptr);
+    CHECK(game_ui_map_sprite_lookup_from(kept_second_ref, 0u) == kept_second);
+    // Safe fallback after stop even with protected table.
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) == nullptr);
+    CHECK(game_ui_map_sprite_lookup_from(kept_second_ref, 0u) == nullptr);
+
+    // Valid stock table still answers stock rows when map_sprites_disabled is set.
+    runtime.game.map_sprite_table =
+        reinterpret_cast<const uint8_t* const*>(sprites.globals.data());
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    CHECK(runtime.map_sprites_disabled.load());
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) ==
+          &sprites.safehouse_rec);
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(game_ui_map_stop());
+    return true;
+}
+#endif
+
+#if defined(_WIN32) && defined(_M_X64)
+bool test_map_sprite_jump_hooks_real_alignment()
+{
+    reset_fake();
+    MapTitle title;
+    MapSpriteTitle sprites;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.picture_ready.store(true, std::memory_order_release);
+    runtime.image_base = 0x140000000ull;
+    const uint64_t store_vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &store_vtable, sizeof(store_vtable));
+    runtime.map_sprites_symbols_ok = true;
+    runtime.map_list_sprites_symbols_ok = true;
+    runtime.map_sizing_symbols_ok = true;
+    runtime.game.map_sprite_table =
+        reinterpret_cast<const uint8_t* const*>(sprites.globals.data());
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    // Allocate a 64 KiB-aligned executable page to match real PE image-base alignment.
+    auto* const base = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x2000u, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(base != nullptr && (reinterpret_cast<uintptr_t>(base) & 0xFFFu) == 0u);
+    struct FreeCode {
+        uint8_t* p;
+        ~FreeCode() { VirtualFree(p, 0u, MEM_RELEASE); }
+    } code_guard{base};
+    std::memset(base, 0xCC, 0x2000u);
+
+    // 0x1CC3750 -> offset 0x750 (% 8 == 0), exact 1.0.2.1 prologue bytes.
+    constexpr std::array<uint8_t, 8> lookup_prologue = {
+        0x56, 0x0F, 0xB7, 0x15, 0x78, 0x72, 0xCD, 0x07,
+    };
+    uint8_t* const lookup_target = base + 0x750u;
+    std::memcpy(lookup_target, lookup_prologue.data(), lookup_prologue.size());
+
+    // 0x13017A0 -> offset 0x7A0 (% 8 == 0), exact 1.0.2.1 prologue + body that calls
+    // lookup_target(edx), stores [rsi + 0x20] = rax, writes {0.5f, 0.25f} at [rsi + 0x28],
+    // and returns 0x123456789ABCDEF0ULL in rax.
+    constexpr std::array<uint8_t, 7> setter_prologue = {
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30,
+    };
+    uint8_t* const setter_target = base + 0x7A0u;
+    std::memcpy(setter_target, setter_prologue.data(), setter_prologue.size());
+    uint8_t* p = setter_target + setter_prologue.size();
+    // mov rsi, rcx; mov ecx, edx
+    const uint8_t setup_lookup[] = {0x48, 0x89, 0xCE, 0x89, 0xD1, 0xE8};
+    std::memcpy(p, setup_lookup, sizeof(setup_lookup));
+    p += sizeof(setup_lookup);
+    const auto lookup_disp = static_cast<int32_t>(lookup_target - (p + 4));
+    std::memcpy(p, &lookup_disp, sizeof(lookup_disp));
+    p += 4;
+    constexpr uint8_t setter_tail[] = {
+        0x48, 0x89, 0x46, 0x20,                                           // mov [rsi+0x20], rax
+        0xC7, 0x46, 0x28, 0x00, 0x00, 0x00, 0x3F,                         // mov dword ptr [rsi+0x28], 0.5f
+        0xC7, 0x46, 0x2C, 0x00, 0x00, 0x80, 0x3E,                         // mov dword ptr [rsi+0x2C], 0.25f
+        0x48, 0xB8, 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12,       // mov rax, 0x123456789ABCDEF0
+        0x48, 0x83, 0xC4, 0x30,                                           // add rsp, 0x30
+        0x5B, 0x5F, 0x5E, 0xC3,                                           // pop rbx; pop rdi; pop rsi; ret
+    };
+    std::memcpy(p, setter_tail, sizeof(setter_tail));
+
+    // Emit two caller stubs for lookup and two for setter so _ReturnAddress() matches real call sites.
+    auto emit_caller = [](uint8_t* stub, uint8_t* callee, uintptr_t& out_ret) {
+        // sub rsp, 0x28; call rel32; add rsp, 0x28; ret
+        stub[0] = 0x48;
+        stub[1] = 0x83;
+        stub[2] = 0xEC;
+        stub[3] = 0x28;
+        stub[4] = 0xE8;
+        const auto disp = static_cast<int32_t>(callee - (stub + 9));
+        std::memcpy(stub + 5, &disp, sizeof(disp));
+        out_ret = reinterpret_cast<uintptr_t>(stub + 9);
+        stub[9] = 0x48;
+        stub[10] = 0x83;
+        stub[11] = 0xC4;
+        stub[12] = 0x28;
+        stub[13] = 0xC3;
+    };
+    uintptr_t verified_list_ret = 0u;
+    uintptr_t other_lookup_ret = 0u;
+    uintptr_t verified_setter_ret = 0u;
+    uintptr_t other_setter_ret = 0u;
+    uint8_t* const list_caller = base + 0x900u;
+    uint8_t* const main_caller = base + 0x920u;
+    uint8_t* const sizing_caller = base + 0x940u;
+    uint8_t* const plain_caller = base + 0x960u;
+    emit_caller(list_caller, lookup_target, verified_list_ret);
+    emit_caller(main_caller, lookup_target, other_lookup_ret);
+    emit_caller(sizing_caller, setter_target, verified_setter_ret);
+    emit_caller(plain_caller, setter_target, other_setter_ret);
+    FlushInstructionCache(GetCurrentProcess(), base, 0x2000u);
+
+    JumpHook lookup_hook{};
+    JumpHook setter_hook{};
+    std::string err;
+    CHECK(lookup_hook.install(lookup_target, reinterpret_cast<void*>(&game_ui_map_sprite_lookup),
+                              lookup_prologue, 0u, std::nullopt, &err));
+    CHECK(setter_hook.install(setter_target, reinterpret_cast<void*>(&game_ui_map_set_sprite),
+                              setter_prologue, setter_prologue.size(), std::nullopt, &err,
+                              &game_ui_map_sprite_setter_original()));
+    game_ui_map_set_return_addrs(verified_list_ret, verified_setter_ret);
+
+    // Add a pin sprite and a scaled style.
+    std::vector<uint8_t> rgba(4u * 4u * 4u, 255u);
+    vise_gameui_map_sprite_v1 spec{};
+    spec.size = sizeof(spec);
+    spec.name = "win_pin";
+    spec.rgba = rgba.data();
+    spec.width = 4u;
+    spec.height = 4u;
+    spec.shape = VISE_GAMEUI_MAP_SPRITE_SHAPE_PIN;
+    uint32_t pin_key = 0u;
+    CHECK(api->map_sprite_add(api->ctx, &spec, &pin_key) == VISE_OK);
+    vise_gameui_map_style_v1 st = map_style("win_style");
+    st.sprite = pin_key;
+    st.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
+    st.scale = 1.5f;
+    uint32_t style_key = 0u;
+    CHECK(api->map_style_add(api->ctx, &st, &style_key) == VISE_OK);
+
+    using LookupFn = const void*(VISE_CALL*)(uint32_t);
+    using SetterFn = uint64_t(VISE_CALL*)(void*, uint32_t);
+    const auto call_list = reinterpret_cast<LookupFn>(list_caller);
+    const auto call_main = reinterpret_cast<LookupFn>(main_caller);
+    const auto call_sizing = reinterpret_cast<SetterFn>(sizing_caller);
+    const auto call_plain = reinterpret_cast<SetterFn>(plain_caller);
+
+    const void* const main_rec = call_main(pin_key);
+    const void* const list_rec = call_list(pin_key);
+    CHECK(main_rec != nullptr && list_rec != nullptr && list_rec != main_rec);
+
+    alignas(16) std::array<uint8_t, 0x150> blip{};
+    std::memcpy(blip.data() + 0x88u, &style_key, sizeof(style_key));
+    CHECK(call_plain(blip.data() + 0xC0u, pin_key) == 0x123456789ABCDEF0ull);
+    float scaled[2] = {};
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    CHECK(std::fabs(scaled[0] - 0.5f) < 1e-6f && std::fabs(scaled[1] - 0.25f) < 1e-6f);
+
+    CHECK(call_sizing(blip.data() + 0xC0u, pin_key) == 0x123456789ABCDEF0ull);
+    std::memcpy(scaled, blip.data() + 0xE8u, sizeof(scaled));
+    constexpr float expected_pin_scale = (124.0f * 49.0f / 47.0f) / 96.0f;
+    CHECK(std::fabs(scaled[0] - 0.5f * 1.5f * expected_pin_scale) < 1e-4f);
+    CHECK(std::fabs(scaled[1] - 0.25f * 1.5f * expected_pin_scale) < 1e-4f);
+
+    CHECK(game_ui_map_sprites_stop());
+    CHECK(game_ui_map_stop());
+    CHECK(setter_hook.uninstall());
+    CHECK(lookup_hook.uninstall());
+    game_ui_map_sprite_setter_original().store(nullptr, std::memory_order_release);
+    CHECK(std::memcmp(lookup_target, lookup_prologue.data(), lookup_prologue.size()) == 0);
+    CHECK(std::memcmp(setter_target, setter_prologue.data(), setter_prologue.size()) == 0);
+    return true;
+}
+#endif
+
 bool test_map_style_limits()
 {
     reset_fake();
@@ -5339,7 +6108,14 @@ int main()
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
         !test_map_style_fault() || !test_map_style_set_test_fault() ||
 #endif
-        !test_map_style_stop_and_restart() || !test_map_style_limits()) {
+        !test_map_style_stop_and_restart() || !test_map_sprites_and_sizing() ||
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+        !test_map_sprite_faults_and_picture_disable() ||
+#endif
+#if defined(_WIN32) && defined(_M_X64)
+        !test_map_sprite_jump_hooks_real_alignment() ||
+#endif
+        !test_map_style_limits()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

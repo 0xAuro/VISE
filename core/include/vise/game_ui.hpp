@@ -19,7 +19,7 @@
  *    restarts; the call returns an error and the game is never taken down.
  *
  * Build 1.0.2.1 is the only build whose addresses are in the table. HUD notices,
- * prompts, pages, pictures, pause rows, Settings rows and map blip styles are
+ * prompts, pages, pictures, pause rows, Settings rows, map blip styles and sprites are
  * the implemented surfaces; see docs/game-ui-native-bridge.md for the phases
  * and for which parts are verified by byte checks only.
  */
@@ -100,21 +100,71 @@ typedef struct vise_gameui_phone_call_info {
     uint32_t reserved;
 } vise_gameui_phone_call_info_t;
 
-/* map_style_add flags: which colours the style sets. */
+/* map_style_add flags: which optional fields the style sets. */
 #define VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR 0x1u
 #define VISE_GAMEUI_MAP_STYLE_FRAME_COLOR 0x2u
+#define VISE_GAMEUI_MAP_STYLE_SCALE 0x4u
 
 /* A blip style of the caller's: what the title draws a blip from. The style
  * applies its parent first, then its own sprite and colours. */
 typedef struct vise_gameui_map_style_v1 {
-    uint32_t size;         /* sizeof(vise_gameui_map_style_v1) */
-    uint32_t flags;        /* VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR, _FRAME_COLOR */
+    uint32_t size;         /* sizeof(vise_gameui_map_style_v1); 32-byte v1 callers accepted without _SCALE */
+    uint32_t flags;        /* VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR, _FRAME_COLOR, _SCALE */
     const char* name;      /* the same name gets the same style hash back */
     uint32_t parent_style; /* a style of the title's; 0 is BLIP_STYLE_SAFEHOUSE */
-    uint32_t sprite;       /* a stock sprite hash; 0 keeps the parent's */
+    uint32_t sprite;       /* a stock or custom sprite hash; 0 keeps the parent's */
     uint32_t sprite_color; /* 0xRRGGBB for the sprite, with _SPRITE_COLOR */
     uint32_t frame_color;  /* 0xRRGGBB for the plate behind it, with _FRAME_COLOR */
+    float scale;           /* 0.5..2.0 icon multiplier on map and radar, with _SCALE */
+    uint32_t reserved;
 } vise_gameui_map_style_v1;
+
+/* map_sprite_add shapes / frames. */
+#define VISE_GAMEUI_MAP_SPRITE_FRAME_NONE 0u
+#define VISE_GAMEUI_MAP_SPRITE_FRAME_SAFEHOUSE 1u
+#define VISE_GAMEUI_MAP_SPRITE_FRAME_BANK 2u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_CIRCLE 3u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_ROUNDED 4u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_DIAMOND 5u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_HEXAGON 6u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_SHIELD 7u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_PIN 8u
+#define VISE_GAMEUI_MAP_SPRITE_SHAPE_SILHOUETTE 9u
+
+/* map_sprite_add picture fit modes (for custom shapes). */
+#define VISE_GAMEUI_MAP_SPRITE_FIT_INSIDE 0u
+#define VISE_GAMEUI_MAP_SPRITE_FIT_CONTAIN 1u
+#define VISE_GAMEUI_MAP_SPRITE_FIT_COVER 2u
+
+/* map_sprite_add flags. */
+#define VISE_GAMEUI_MAP_SPRITE_RIM 0x1u       /* use rim_width (0..32) instead of default 8 */
+#define VISE_GAMEUI_MAP_SPRITE_RIM_COLOR 0x2u /* use rim_color (0xRRGGBB) instead of 0xFFFFFF */
+#define VISE_GAMEUI_MAP_SPRITE_GROUND 0x4u    /* use ground_color (0xRRGGBB) instead of top-left pixel */
+#define VISE_GAMEUI_MAP_SPRITE_RESTORE 0x8u   /* re-activate prior revision by restore_revision */
+
+/* A custom map blip sprite baked from an image file or RGBA pixels into a
+ * stock frame opening, bare square, built-in shape, or custom silhouette. */
+typedef struct vise_gameui_map_sprite_v1 {
+    uint32_t size;             /* sizeof(vise_gameui_map_sprite_v1) */
+    uint32_t flags;            /* VISE_GAMEUI_MAP_SPRITE_* */
+    const char* name;          /* 1..255 UTF-8 bytes, no control chars */
+    const char* image_path;    /* path inside scripts dir (NULL when rgba is supplied) */
+    const uint8_t* rgba;       /* optional tight RGBA8888 pixels (NULL when image_path is set) */
+    uint32_t width;            /* 1..2048 when rgba != NULL */
+    uint32_t height;           /* 1..2048 when rgba != NULL */
+    uint32_t shape;            /* VISE_GAMEUI_MAP_SPRITE_FRAME_* or _SHAPE_* */
+    uint32_t fit;              /* VISE_GAMEUI_MAP_SPRITE_FIT_* */
+    uint32_t rim_width;        /* 0..32 when _RIM set; default 8 */
+    uint32_t rim_color;        /* 0xRRGGBB when _RIM_COLOR set; default 0xFFFFFF */
+    uint32_t ground_color;     /* 0xRRGGBB when _GROUND set */
+    const char* mask_path;     /* silhouette image inside scripts dir (_SHAPE_SILHOUETTE) */
+    const uint8_t* mask_rgba;  /* optional RGBA8888 silhouette (_SHAPE_SILHOUETTE) */
+    uint32_t mask_width;       /* 1..2048 when mask_rgba != NULL */
+    uint32_t mask_height;      /* 1..2048 when mask_rgba != NULL */
+    uint32_t restore_revision; /* 1-based revision from out_revision when _RESTORE is set */
+    uint32_t reserved;
+    uint32_t* out_revision;    /* optional; receives the active 1-based revision on VISE_OK */
+} vise_gameui_map_sprite_v1;
 
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
@@ -515,6 +565,18 @@ typedef struct vise_gameui_api_v1 {
         const vise_gameui_map_style_v1* style,
         uint32_t* out_style);
     vise_status_t (VISE_CALL* map_style_remove)(void* ctx, uint32_t style);
+
+    /* Custom map blip sprites and shapes. map_sprite_add bakes an image (file
+     * or RGBA buffer) into a 128x128 TxdStore texture with optional shape,
+     * rim, fit, or stock frame opening and writes its sprite hash to
+     * out_sprite (pass it as vise_gameui_map_style_v1::sprite). Refcounted per
+     * name like map_style_add, with process-lifetime storage (up to 64 names
+     * and 256 immutable sprite versions). */
+    vise_status_t (VISE_CALL* map_sprite_add)(
+        void* ctx,
+        const vise_gameui_map_sprite_v1* sprite,
+        uint32_t* out_sprite);
+    vise_status_t (VISE_CALL* map_sprite_remove)(void* ctx, uint32_t sprite);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

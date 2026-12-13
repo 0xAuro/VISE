@@ -172,6 +172,10 @@ struct GameUiGame {
     const uint8_t* const* map_style_table = nullptr;
     void* map_sprite_vtable = nullptr;
     void* map_colour_vtable = nullptr;
+
+    // Map sprites (byte-checked before use). Sorted 16-byte entries {key, ptr}
+    // at *map_sprite_table, count u16 at map_sprite_table + 1 (0x999A9C8/+8).
+    const uint8_t* const* map_sprite_table = nullptr;
 };
 
 struct GameUiRuntime;
@@ -210,9 +214,30 @@ struct GameUiMapStyle {
     uint32_t flags = 0u;
     uint32_t sprite_color = 0u;
     uint32_t frame_color = 0u;
+    float scale = 1.0f;
 };
 static_assert(sizeof(GameUiMapStyle::Component) == 0x10u, "the sprite factory makes 16 bytes");
 static_assert(sizeof(GameUiMapStyle::Colour) == 0x18u, "the colour factory makes 24 bytes");
+
+// One 0x70-byte blip sprite record, 16-byte aligned as the title's constructor
+// writes it. Copied from a stock model record with dictionary, texture, plate
+// and second-record key patched in. Immutable once published.
+struct alignas(16) GameUiMapSpriteRecord {
+    std::array<uint8_t, 0x70> bytes{};
+};
+static_assert(sizeof(GameUiMapSpriteRecord) == 0x70u, "sprite records are 0x70 bytes");
+
+struct GameUiMapSprite {
+    GameUiMapSpriteRecord primary{};
+    GameUiMapSpriteRecord second{};
+    GameUiMapSpriteRecord list_primary{};
+    bool has_list = false;
+    bool uses_stock_frame = false;
+    uint32_t model_sprite = 0u;
+    uint32_t slot_index = 0u;
+    float scale = 1.0f;
+    uint64_t fingerprint = 0u;
+};
 
 // Install the table's function pointers into runtime.api and return it.
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
@@ -263,6 +288,7 @@ struct GameUiRuntime {
     bool hud_ready = false;
     bool prompt_ready = false;
     std::atomic<bool> picture_ready{false}; // false: no verified texture-from-pixels path
+    std::atomic<bool> picture_disabled{false}; // a picture store lock/insert/release faulted
     bool picture_override_symbols_ok = false;
     std::atomic<bool> picture_override{false}; // asset override + picture gate installed
     bool page_symbols_ok = false;
@@ -422,6 +448,33 @@ struct GameUiRuntime {
     std::array<std::atomic<const GameUiMapStyle*>, 64> map_records{};
     std::array<GameUiMapStyle, 256> map_made{};
     std::size_t map_made_count = 0u;
+
+    // Custom map blip sprites and sizing (process-lifetime pool like map_styles).
+    struct MapSpriteSlot {
+        std::string name;
+        uint32_t holds = 0u;
+    };
+    bool map_sprites_symbols_ok = false;
+    bool map_list_sprites_symbols_ok = false;
+    bool map_sizing_symbols_ok = false;
+    std::atomic<bool> map_sprites_ready{false};
+    std::atomic<bool> map_list_sprites_ready{false};
+    std::atomic<bool> map_sizing_ready{false};
+    std::atomic<bool> map_sprites_disabled{false};
+    std::mutex map_sprites_mutex; // guards map_sprites, map_sprites_made and count
+    std::array<MapSpriteSlot, 64> map_sprites{};
+    struct PendingMapSpriteRelease {
+        void* texture = nullptr;
+        void* dictionary = nullptr;
+        uint32_t slot = 0u;
+    };
+    std::array<std::atomic<const GameUiMapSprite*>, 64> map_sprite_active{};
+    std::array<GameUiMapSprite, 256> map_sprites_made{};
+    std::size_t map_sprites_made_count = 0u;
+    std::atomic<std::size_t> map_sprites_made_published{0u};
+    std::array<PendingMapSpriteRelease, 256> map_sprite_pending_releases{};
+    std::size_t map_sprite_pending_release_count = 0u;
+    uint32_t map_sprite_texture_seq = 0u;
 
     struct NoticeEntry {
         uint32_t id = 0u;
@@ -585,9 +638,11 @@ struct GameUiRuntime {
     std::atomic<uint32_t> phone_screen_w_bits{0x3E333333u}; // 0.175f
     std::atomic<uint32_t> phone_screen_h_bits{0x3EF851ECu}; // 0.485f
 
-    std::array<char, 768> status_text{};
-    // The status once a fault turned map styles off; status() answers it then.
-    std::array<char, 768> status_text_map_off{};
+    std::array<char, 1024> status_text{};
+    // Preformatted statuses for fault-disabled map surfaces; status() answers them lock-free.
+    std::array<char, 1024> status_text_map_off{};
+    std::array<char, 1024> status_text_sprites_off{};
+    std::array<char, 1024> status_text_map_both_off{};
     uint32_t status_hud_verified = 0u;
     uint32_t status_hud_missing = 0u;
     uint32_t status_prompt_verified = 0u;
@@ -598,6 +653,7 @@ struct GameUiRuntime {
     uint32_t status_pause_verified = 0u;
     uint32_t status_settings_verified = 0u;
     uint32_t status_map_verified = 0u;
+    uint32_t status_map_sprites_verified = 0u;
     vise_gameui_api_v1 api{};
 
     GameUiRuntime() = default;
@@ -710,13 +766,21 @@ std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
 // The style test's call target: the call hook publishes the title's set
 // lookup here before its patch goes live.
 std::atomic<void*>& game_ui_map_style_test_original() noexcept;
+std::atomic<void*>& game_ui_map_sprite_setter_original() noexcept;
+void game_ui_map_set_return_addrs(uintptr_t list_ret, uintptr_t setter_ret) noexcept;
 // Publishes the runtime to the map detours when the hooks are in. A core
 // restart keeps the names and records; the holds were the old scripts'.
 void game_ui_set_map_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+void game_ui_set_map_sprites_ready(
+    GameUiRuntime& runtime,
+    bool sprite_hook_installed,
+    bool list_hook_installed,
+    bool sizing_hook_installed) noexcept;
 // Unpublishes the runtime, so the detours pass every call to the title's own
 // code, and waits up to 500 ms for detour calls still reading it. False if one
 // is still in.
 bool game_ui_map_stop() noexcept;
+bool game_ui_map_sprites_stop() noexcept;
 void game_ui_page_events_reset() noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
@@ -776,6 +840,16 @@ bool game_ui_notify_field(uint64_t field) noexcept;
 extern "C" const void* VISE_CALL game_ui_map_style_search(
     const void* table, uint16_t count, uint32_t key) noexcept;
 extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept;
+
+// Custom map blip sprites and sizing: sprite lookup replaced whole (choosing
+// the pin's head-only record for the verified list caller) and sprite setter
+// hooked at its aligned entry (scaling only the verified blip caller).
+extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcept;
+extern "C" uint64_t VISE_CALL game_ui_map_set_sprite(
+    void* icon, uint32_t key, uint64_t a3, uint64_t a4) noexcept;
+const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept;
+uint64_t game_ui_map_set_sprite_from(
+    void* icon, uint32_t key, uint64_t a3, uint64_t a4, uintptr_t caller_ret) noexcept;
 
 } // namespace vise::core
 
