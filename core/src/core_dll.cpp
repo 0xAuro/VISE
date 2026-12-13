@@ -16,6 +16,7 @@
 #include <vise/inline_hook.hpp>
 #include <vise/jump_hook.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/native_stub.hpp>
 #include <vise/native_tracer.hpp>
 #include "hook_memory.hpp"
 #include <vise/near_hook.hpp>
@@ -534,139 +535,57 @@ void log_game_ui_message(void*, const char* text) noexcept
     }
 }
 
-bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
-                                        const uint8_t* image_begin,
-                                        const uint8_t* image_end,
-                                        uint64_t expected_hash,
-                                        uint64_t& out_hash,
-                                        const uint8_t* function_end = nullptr) noexcept
-{
-    if (!entry || !image_begin || !image_end || entry < image_begin || entry >= image_end)
-        return false;
-
-    // The compare and the jump must sit inside the handler itself. A caller that knows
-    // the function's end (a .pdata entry) passes it, so a short function just before a
-    // native handler cannot borrow that handler's compare and hash. The jump target may
-    // still lie anywhere in the image.
-    const uint8_t* code_end = image_end;
-    if (function_end) {
-        if (function_end <= entry)
-            return false;
-        code_end = std::min(function_end, image_end);
-    }
-    const auto avail = static_cast<std::size_t>(code_end - entry);
-    if (avail < 6u)
-        return false;
-
-    // Locate `cmp dword ptr [rcx+10h], 0` (83 79 10 00) within the handler prologue.
-    // 64 bytes: handlers that save XMM registers first (the sprite draws) put
-    // the check at byte 36.
-    const std::size_t cmp_limit = std::min<std::size_t>(avail, 64u);
-    std::size_t cmp_pos = 0u;
-    bool found_cmp = false;
-    for (std::size_t i = 0u; i + 4u <= cmp_limit; ++i) {
-        if (entry[i] == 0x83u && entry[i + 1u] == 0x79u &&
-            entry[i + 2u] == 0x10u && entry[i + 3u] == 0x00u) {
-            cmp_pos = i + 4u;
-            found_cmp = true;
-            break;
-        }
-    }
-    if (!found_cmp)
-        return false;
-
-    // Follow `js short` (78 rel8) or `js near` (0F 88 rel32) to the embedded hash block.
-    const std::size_t jmp_limit = std::min<std::size_t>(avail, 80u);
-    const auto entry_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entry));
-    uint64_t target_addr = 0u;
-    bool found_jmp = false;
-    for (std::size_t i = cmp_pos; i < cmp_pos + 12u && i + 2u <= jmp_limit; ++i) {
-        if (entry[i] == 0x78u) {
-            const auto rel8 = static_cast<int8_t>(entry[i + 1u]);
-            target_addr = entry_addr + static_cast<uint64_t>(i + 2u) +
-                          static_cast<uint64_t>(static_cast<int64_t>(rel8));
-            found_jmp = true;
-            break;
-        }
-        if (i + 6u <= jmp_limit && entry[i] == 0x0Fu && entry[i + 1u] == 0x88u) {
-            int32_t rel32 = 0;
-            std::memcpy(&rel32, entry + i + 2u, sizeof(rel32));
-            target_addr = entry_addr + static_cast<uint64_t>(i + 6u) +
-                          static_cast<uint64_t>(static_cast<int64_t>(rel32));
-            found_jmp = true;
-            break;
-        }
-    }
-    if (!found_jmp)
-        return false;
-
-    const auto img_lo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image_begin));
-    const auto img_hi = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image_end));
-    if (target_addr < img_lo || target_addr >= img_hi)
-        return false;
-
-    const std::size_t hash_block_avail =
-        std::min<std::size_t>(static_cast<std::size_t>(img_hi - target_addr), 24u);
-    if (hash_block_avail < 10u)
-        return false;
-
-    const auto* hash_block =
-        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(target_addr));
-
-    // Match `mov r64, imm64` (48 B8..BF <u64> or 49 B8..BF <u64>).
-    for (std::size_t i = 0u; i + 10u <= hash_block_avail; ++i) {
-        if ((hash_block[i] == 0x48u || hash_block[i] == 0x49u) &&
-            hash_block[i + 1u] >= 0xB8u && hash_block[i + 1u] <= 0xBFu) {
-            uint64_t imm = 0u;
-            std::memcpy(&imm, hash_block + i + 2u, sizeof(imm));
-            if (expected_hash != 0u) {
-                if (imm == expected_hash) {
-                    out_hash = imm;
-                    return true;
-                }
-            } else if (imm != 0u) {
-                out_hash = imm;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 struct VerifyNativeHandlerContext {
-    const uint8_t* entry = nullptr;
     const uint8_t* image_begin = nullptr;
-    const uint8_t* image_end = nullptr;
+    uint32_t image_size = 0u;
+    uint32_t rva = 0u;
     uint64_t expected_hash = 0u;
-    bool matched = false;
+    const void* pdata = nullptr;
+    std::size_t pdata_count = 0u;
+    vise::core::NativeStubResult result{};
 };
 
 void verify_native_handler_thunk(void* user)
 {
     auto& ctx = *static_cast<VerifyNativeHandlerContext*>(user);
-    uint64_t extracted = 0u;
-    ctx.matched = extract_gta6_native_hash_from_stub(
-        ctx.entry, ctx.image_begin, ctx.image_end, ctx.expected_hash, extracted);
+    ctx.result = vise::core::read_catalog_native_stub(
+        ctx.image_begin, ctx.image_size, ctx.rva, ctx.expected_hash, ctx.pdata, ctx.pdata_count);
 }
 
-bool verify_gta6_native_handler(const void* handler_addr,
-                                uint64_t image_base,
-                                uint32_t image_size,
-                                uint64_t expected_hash) noexcept
+struct NativeHandlerCheck {
+    bool faulted = false;
+    vise::core::NativeStubResult stub{};
+
+    bool verified() const noexcept
+    {
+        return !faulted && stub.check == vise::core::NativeStubCheck::matched;
+    }
+};
+
+// Checks that the catalog's RVA starts the handler for expected_hash. pdata is
+// the image's .pdata table (nullptr when it could not be read), which bounds
+// the read to the function at the RVA.
+NativeHandlerCheck verify_gta6_native_handler(uint64_t image_base,
+                                              uint32_t image_size,
+                                              uint32_t rva,
+                                              uint64_t expected_hash,
+                                              const void* pdata,
+                                              std::size_t pdata_count) noexcept
 {
-    if (!handler_addr || image_base == 0u || image_size == 0u || expected_hash == 0u)
-        return false;
-    const auto* image_begin =
-        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base));
-    VerifyNativeHandlerContext ctx{
-        static_cast<const uint8_t*>(handler_addr),
-        image_begin,
-        image_begin + image_size,
-        expected_hash,
-        false,
-    };
+    NativeHandlerCheck check{};
+    if (image_base == 0u || image_size == 0u || expected_hash == 0u)
+        return check;
+    VerifyNativeHandlerContext ctx{};
+    ctx.image_begin = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base));
+    ctx.image_size = image_size;
+    ctx.rva = rva;
+    ctx.expected_hash = expected_hash;
+    ctx.pdata = pdata;
+    ctx.pdata_count = pdata_count;
     const auto report = vise::core::invoke_guarded(verify_native_handler_thunk, &ctx);
-    return !report.faulted && ctx.matched;
+    check.faulted = report.faulted;
+    check.stub = ctx.result;
+    return check;
 }
 
 struct DiscoveredNativeHandler {
@@ -681,6 +600,8 @@ struct PdataDirectoryContext {
     uint32_t exception_size = 0u;
     bool valid = false;
 };
+
+static_assert(sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY) == 12u);
 
 void read_pdata_directory_thunk(void* user)
 {
@@ -761,11 +682,11 @@ void scan_pdata_batch_thunk(void* user)
         const uint8_t* entry_ptr = ctx.image_begin + rf.BeginAddress;
         const uint8_t* function_end =
             rf.EndAddress < image_size ? ctx.image_begin + rf.EndAddress : ctx.image_end;
-        uint64_t hash = 0u;
-        if (extract_gta6_native_hash_from_stub(entry_ptr, ctx.image_begin, ctx.image_end, 0u,
-                                               hash, function_end)) {
+        const vise::core::NativeStubResult stub = vise::core::read_native_stub_hash(
+            entry_ptr, ctx.image_begin, ctx.image_end, 0u, function_end);
+        if (stub.check == vise::core::NativeStubCheck::matched) {
             ctx.out_buffer[out_count++] = DiscoveredNativeHandler{
-                hash,
+                stub.hash,
                 const_cast<uint8_t*>(entry_ptr),
             };
             ctx.out_count.store(out_count, std::memory_order_relaxed);
@@ -3788,6 +3709,26 @@ private:
                     skipped_samples.push_back(label);
                 }
             };
+            // The .pdata table bounds each catalog handler to its own function.
+            const void* catalog_pdata = nullptr;
+            std::size_t catalog_pdata_count = 0u;
+            {
+                PdataDirectoryContext dir_ctx{};
+                dir_ctx.image_begin =
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(matched_base));
+                dir_ctx.image_size = match->identity.image_size;
+                const auto dir_report =
+                    vise::core::invoke_guarded(read_pdata_directory_thunk, &dir_ctx);
+                if (!dir_report.faulted && dir_ctx.valid) {
+                    catalog_pdata = dir_ctx.image_begin + dir_ctx.exception_rva;
+                    catalog_pdata_count = static_cast<std::size_t>(dir_ctx.exception_size) /
+                                          sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+                } else {
+                    log(VISE_LOG_WARN,
+                        "native handler verification: no readable .pdata, catalog handlers "
+                        "are checked without function bounds");
+                }
+            }
             for (const auto& map : native_maps) {
                 if (!map.build.empty() && map.build != matched_profile->build)
                     continue;
@@ -3804,11 +3745,28 @@ private:
                     }
                     void* handler_addr =
                         reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + *entry.rva));
-                    if (!verify_gta6_native_handler(handler_addr,
-                                                    matched_base,
-                                                    match->identity.image_size,
-                                                    entry.hash)) {
-                        note_skipped_native(entry, "stub hash mismatch");
+                    const NativeHandlerCheck handler_check =
+                        verify_gta6_native_handler(matched_base,
+                                                   match->identity.image_size,
+                                                   *entry.rva,
+                                                   entry.hash,
+                                                   catalog_pdata,
+                                                   catalog_pdata_count);
+                    if (!handler_check.verified()) {
+                        if (handler_check.faulted) {
+                            note_skipped_native(entry, "fault reading handler");
+                        } else if (handler_check.stub.check ==
+                                   vise::core::NativeStubCheck::other_hash) {
+                            const std::string reason =
+                                std::string(vise::core::native_stub_check_reason(
+                                    handler_check.stub.check)) +
+                                ", handler has " + format_hex_u64(handler_check.stub.hash);
+                            note_skipped_native(entry, reason.c_str());
+                        } else {
+                            note_skipped_native(
+                                entry,
+                                vise::core::native_stub_check_reason(handler_check.stub.check));
+                        }
                         continue;
                     }
                     hashes->emplace(handler_addr, entry.hash);
