@@ -135,7 +135,9 @@ public:
     static constexpr uint32_t max_buffers = Dx12OverlayHost::max_buffers;
     static constexpr uint32_t srv_heap_capacity = 128u;
     static constexpr std::size_t present_vtable_slot = Dx12SwapChainHook::present_vtable_slot;
+    static constexpr std::size_t present1_vtable_slot = 22u;
     static constexpr std::size_t resize_buffers_vtable_slot = Dx12SwapChainHook::resize_buffers_vtable_slot;
+    static constexpr std::size_t resize_buffers1_vtable_slot = 39u;
     static constexpr std::size_t execute_lists_vtable_slot = Dx12VtableDiscovery::command_queue_execute_lists_slot;
 
     using RenderCallback = void (*)(void* user);
@@ -278,12 +280,24 @@ private:
     using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain* swap_chain,
                                        UINT sync_interval,
                                        UINT flags);
+    using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1* swap_chain,
+                                        UINT sync_interval,
+                                        UINT present_flags,
+                                        const DXGI_PRESENT_PARAMETERS* present_parameters);
     using ResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain* swap_chain,
                                              UINT buffer_count,
                                              UINT width,
                                              UINT height,
                                              DXGI_FORMAT new_format,
                                              UINT swap_chain_flags);
+    using ResizeBuffers1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
+                                              UINT buffer_count,
+                                              UINT width,
+                                              UINT height,
+                                              DXGI_FORMAT format,
+                                              UINT swap_chain_flags,
+                                              const UINT* creation_node_mask,
+                                              IUnknown* const* present_queue);
     using ExecuteCommandListsFn = void(WINAPI*)(ID3D12CommandQueue* queue,
                                                 UINT num_command_lists,
                                                 ID3D12CommandList* const* command_lists);
@@ -291,12 +305,24 @@ private:
     static HRESULT WINAPI detour_present(IDXGISwapChain* swap_chain,
                                          UINT sync_interval,
                                          UINT flags);
+    static HRESULT WINAPI detour_present1(IDXGISwapChain1* swap_chain,
+                                          UINT sync_interval,
+                                          UINT present_flags,
+                                          const DXGI_PRESENT_PARAMETERS* present_parameters);
     static HRESULT WINAPI detour_resize_buffers(IDXGISwapChain* swap_chain,
                                                 UINT buffer_count,
                                                 UINT width,
                                                 UINT height,
                                                 DXGI_FORMAT new_format,
                                                 UINT swap_chain_flags);
+    static HRESULT WINAPI detour_resize_buffers1(IDXGISwapChain3* swap_chain,
+                                                 UINT buffer_count,
+                                                 UINT width,
+                                                 UINT height,
+                                                 DXGI_FORMAT format,
+                                                 UINT swap_chain_flags,
+                                                 const UINT* creation_node_mask,
+                                                 IUnknown* const* present_queue);
     static void WINAPI detour_execute_command_lists(ID3D12CommandQueue* queue,
                                                     UINT num_command_lists,
                                                     ID3D12CommandList* const* command_lists);
@@ -364,7 +390,9 @@ private:
     void release_canvas_gpu_resources() noexcept;
 
     VtableHook present_hook_{};
+    VtableHook present1_hook_{};
     VtableHook resize_buffers_hook_{};
+    VtableHook resize_buffers1_hook_{};
     VtableHook execute_lists_hook_{};
     HMODULE pinned_swapchain_module_ = nullptr;
     HMODULE pinned_queue_module_ = nullptr;

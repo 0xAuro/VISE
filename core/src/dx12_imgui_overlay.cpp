@@ -59,15 +59,45 @@ constexpr UINT kTempBufferCount = 2u;
 using SwapChainPresentFn = HRESULT(WINAPI*)(IDXGISwapChain* swap_chain,
                                             UINT sync_interval,
                                             UINT flags);
+using SwapChainPresent1Fn = HRESULT(WINAPI*)(IDXGISwapChain1* swap_chain,
+                                             UINT sync_interval,
+                                             UINT present_flags,
+                                             const DXGI_PRESENT_PARAMETERS* present_parameters);
 using SwapChainResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain* swap_chain,
                                                   UINT buffer_count,
                                                   UINT width,
                                                   UINT height,
                                                   DXGI_FORMAT new_format,
                                                   UINT swap_chain_flags);
+using SwapChainResizeBuffers1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
+                                                   UINT buffer_count,
+                                                   UINT width,
+                                                   UINT height,
+                                                   DXGI_FORMAT format,
+                                                   UINT swap_chain_flags,
+                                                   const UINT* creation_node_mask,
+                                                   IUnknown* const* present_queue);
 using QueueExecuteCommandListsFn = void(WINAPI*)(ID3D12CommandQueue* queue,
                                                  UINT num_command_lists,
                                                  ID3D12CommandList* const* command_lists);
+
+// ReShade / RenoDX add-ons can upgrade or wrap swapchain backbuffers with
+// TYPELESS formats; D3D12 RTVs and ImGui's DX12 PSO require a typed format.
+DXGI_FORMAT normalize_rtv_format(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        return fmt;
+    }
+}
 
 struct SrwExclusiveLock {
     explicit SrwExclusiveLock(SRWLOCK& lock) noexcept
@@ -131,7 +161,9 @@ SRWLOCK g_overlay_hook_lock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_overlay_detour_cv = CONDITION_VARIABLE_INIT;
 Dx12ImGuiOverlay* g_active_overlay = nullptr;
 SwapChainPresentFn g_orig_present = nullptr;
+SwapChainPresent1Fn g_orig_present1 = nullptr;
 SwapChainResizeBuffersFn g_orig_resize_buffers = nullptr;
+SwapChainResizeBuffers1Fn g_orig_resize_buffers1 = nullptr;
 QueueExecuteCommandListsFn g_orig_execute_lists = nullptr;
 uint32_t g_overlay_active_detours = 0u;
 DWORD g_overlay_detour_tid = 0u;
@@ -1053,11 +1085,38 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     }
     g_orig_resize_buffers = reinterpret_cast<ResizeBuffersFn>(orig_resize);
 
+    // Optional IDXGISwapChain1::Present1 (slot 22) and IDXGISwapChain3::ResizeBuffers1 (slot 39)
+    // hooks for runners and wrappers (e.g. ReShade 6.8+ / RenoDX) that present or resize via the
+    // extended swapchain methods instead of Present / ResizeBuffers.
+    g_orig_present1 = nullptr;
+    if (void* const present1_slot = swap_vtable[present1_vtable_slot]; present1_slot != nullptr) {
+        void* orig_present1 = nullptr;
+        if (present1_hook_.install(swap_chain,
+                                   present1_vtable_slot,
+                                   reinterpret_cast<void*>(&detour_present1),
+                                   &orig_present1, present1_slot)) {
+            g_orig_present1 = reinterpret_cast<Present1Fn>(orig_present1);
+        }
+    }
+
+    g_orig_resize_buffers1 = nullptr;
+    if (void* const resize1_slot = swap_vtable[resize_buffers1_vtable_slot]; resize1_slot != nullptr) {
+        void* orig_resize1 = nullptr;
+        if (resize_buffers1_hook_.install(swap_chain,
+                                          resize_buffers1_vtable_slot,
+                                          reinterpret_cast<void*>(&detour_resize_buffers1),
+                                          &orig_resize1, resize1_slot)) {
+            g_orig_resize_buffers1 = reinterpret_cast<ResizeBuffers1Fn>(orig_resize1);
+        }
+    }
+
     void* orig_exec = nullptr;
     if (!execute_lists_hook_.install(queue_to_hook,
                                      execute_lists_vtable_slot,
                                      reinterpret_cast<void*>(&detour_execute_command_lists),
                                      &orig_exec, live.command_queue_execute_lists)) {
+        resize_buffers1_hook_.uninstall();
+        present1_hook_.uninstall();
         resize_buffers_hook_.uninstall();
         present_hook_.uninstall();
         release_pinned_modules();
@@ -1097,7 +1156,9 @@ void Dx12ImGuiOverlay::uninstall() noexcept
             return;
 
         present_hook_.uninstall();
+        present1_hook_.uninstall();
         resize_buffers_hook_.uninstall();
+        resize_buffers1_hook_.uninstall();
         execute_lists_hook_.uninstall();
 
         if (g_active_overlay == this)
@@ -2331,7 +2392,16 @@ HRESULT Dx12ImGuiOverlay::create_render_targets(uint32_t new_buffer_count) noexc
             return buf_hr;
         }
 
-        device_->CreateRenderTargetView(buffers_[i].render_target.Get(), nullptr, rtv_handle);
+        const D3D12_RESOURCE_DESC res_desc = buffers_[i].render_target->GetDesc();
+        const DXGI_FORMAT view_fmt = normalize_rtv_format(res_desc.Format);
+        if (view_fmt != res_desc.Format && view_fmt != DXGI_FORMAT_UNKNOWN) {
+            D3D12_RENDER_TARGET_VIEW_DESC rtv_desc{};
+            rtv_desc.Format = view_fmt;
+            rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device_->CreateRenderTargetView(buffers_[i].render_target.Get(), &rtv_desc, rtv_handle);
+        } else {
+            device_->CreateRenderTargetView(buffers_[i].render_target.Get(), nullptr, rtv_handle);
+        }
         buffers_[i].rtv_handle = rtv_handle;
         buffers_[i].fence_value = 0u;
         rtv_handle.ptr += static_cast<SIZE_T>(rtv_descriptor_size_);
@@ -2527,11 +2597,12 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         }
         imgui_win32_init_ = true;
 
+        const DXGI_FORMAT normalized_fmt = normalize_rtv_format(desc1.Format);
         ImGui_ImplDX12_InitInfo init_info{};
         init_info.Device = device_.Get();
         init_info.CommandQueue = command_queue_.Get();
         init_info.NumFramesInFlight = static_cast<int>(desc1.BufferCount);
-        init_info.RTVFormat = desc1.Format;
+        init_info.RTVFormat = normalized_fmt;
         init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
         init_info.UserData = this;
         init_info.SrvDescriptorHeap = srv_heap_.Get();
@@ -2545,7 +2616,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         imgui_dx12_init_ = true;
     }
 
-    rtv_format_ = desc1.Format;
+    rtv_format_ = normalize_rtv_format(desc1.Format);
     imgui_frames_in_flight_ = desc1.BufferCount;
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
@@ -2582,7 +2653,8 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
     if (FAILED(hr))
         return hr;
 
-    if (desc1.Format != rtv_format_ || desc1.BufferCount != imgui_frames_in_flight_) {
+    const DXGI_FORMAT normalized_fmt = normalize_rtv_format(desc1.Format);
+    if (normalized_fmt != rtv_format_ || desc1.BufferCount != imgui_frames_in_flight_) {
         CriticalSectionGuard imgui_guard(imgui_lock_);
         ImGui::SetCurrentContext(imgui_ctx_);
         if (imgui_dx12_init_) {
@@ -2594,7 +2666,7 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
         init_info.Device = device_.Get();
         init_info.CommandQueue = command_queue_.Get();
         init_info.NumFramesInFlight = static_cast<int>(desc1.BufferCount);
-        init_info.RTVFormat = desc1.Format;
+        init_info.RTVFormat = normalized_fmt;
         init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
         init_info.UserData = this;
         init_info.SrvDescriptorHeap = srv_heap_.Get();
@@ -2605,7 +2677,7 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
             return E_FAIL;
 
         imgui_dx12_init_ = true;
-        rtv_format_ = desc1.Format;
+        rtv_format_ = normalized_fmt;
         imgui_frames_in_flight_ = desc1.BufferCount;
         imgui_render_index_ = 0u;
     }
@@ -2796,9 +2868,41 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     if (!renderer_ready_.load(std::memory_order_acquire) || buffers_need_recreate_)
         return E_UNEXPECTED;
 
+    // Self-heal if a wrapper or HDR add-on (e.g. ReShade 6.8+ / RenoDX) resized
+    // or altered the swapchain format/backbuffers without passing through our
+    // hooked ResizeBuffers slot.
+    DXGI_SWAP_CHAIN_DESC1 live_desc{};
+    if (SUCCEEDED(swap_chain_->GetDesc1(&live_desc))) {
+        const DXGI_FORMAT live_fmt = normalize_rtv_format(live_desc.Format);
+        if (live_desc.Width != width_.load(std::memory_order_relaxed) ||
+            live_desc.Height != height_.load(std::memory_order_relaxed) ||
+            live_desc.BufferCount != buffer_count_ ||
+            live_fmt != rtv_format_) {
+            if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+                return S_FALSE;
+            const HRESULT re_hr = recreate_render_targets();
+            if (FAILED(re_hr))
+                return re_hr;
+        }
+    }
+
     const UINT back_buffer_index = swap_chain_->GetCurrentBackBufferIndex();
     if (back_buffer_index >= buffer_count_)
         return E_UNEXPECTED;
+
+    {
+        ComPtr<ID3D12Resource> live_rt;
+        if (SUCCEEDED(swap_chain_->GetBuffer(back_buffer_index, IID_PPV_ARGS(&live_rt))) &&
+            live_rt.Get() != buffers_[back_buffer_index].render_target.Get()) {
+            if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+                return S_FALSE;
+            const HRESULT re_hr = recreate_render_targets();
+            if (FAILED(re_hr))
+                return re_hr;
+            if (back_buffer_index >= buffer_count_)
+                return E_UNEXPECTED;
+        }
+    }
 
     FrameSlot& slot = buffers_[back_buffer_index];
     if (!slot.render_target || !slot.command_allocator)
@@ -3059,8 +3163,23 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     ScopedInternalGuard internal_guard(g_in_overlay_internal);
     present_calls_.fetch_add(1u, std::memory_order_relaxed);
 
-    if (!matches_swap_chain(swap_chain))
-        return;
+    if (!matches_swap_chain(swap_chain)) {
+        // In auto-hook mode, runners or wrappers (e.g. VODKA + ReShade 6.8+) can
+        // recreate the swapchain for the same output window after boot. Rebind
+        // cleanly instead of staying pinned to the retired swapchain forever.
+        if (target_swap_chain_ == nullptr && renderer_ready_.load(std::memory_order_acquire) &&
+            hwnd_ != nullptr && swap_chain != nullptr) {
+            DXGI_SWAP_CHAIN_DESC sc_desc{};
+            if (SUCCEEDED(swap_chain->GetDesc(&sc_desc)) && sc_desc.OutputWindow == hwnd_) {
+                unhook_wndproc();
+                shutdown_renderer();
+            } else {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
 
     if (!renderer_ready_.load(std::memory_order_acquire)) {
         ID3D12CommandQueue* queue = observed_queue_.Get();
@@ -3339,7 +3458,7 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_present;
         if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
-            !(flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT))) {
+            !(flags & DXGI_PRESENT_TEST)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -3363,6 +3482,92 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
         return E_UNEXPECTED;
 
     return original(swap_chain, sync_interval, flags);
+}
+
+HRESULT WINAPI Dx12ImGuiOverlay::detour_present1(IDXGISwapChain1* swap_chain,
+                                                 UINT sync_interval,
+                                                 UINT present_flags,
+                                                 const DXGI_PRESENT_PARAMETERS* present_parameters)
+{
+    Present1Fn original = nullptr;
+    Dx12ImGuiOverlay* active = nullptr;
+    bool tracked = false;
+
+    {
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        original = g_orig_present1;
+        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+            !(present_flags & DXGI_PRESENT_TEST)) {
+            active = g_active_overlay;
+            ++g_overlay_active_detours;
+            g_overlay_detour_tid = GetCurrentThreadId();
+            tracked = true;
+        }
+    }
+
+    if (tracked) {
+        active->on_present(swap_chain);
+
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        if (g_overlay_active_detours > 0u)
+            --g_overlay_active_detours;
+        if (g_overlay_active_detours == 0u) {
+            g_overlay_detour_tid = 0u;
+            WakeAllConditionVariable(&g_overlay_detour_cv);
+        }
+    }
+
+    if (original == nullptr)
+        return E_UNEXPECTED;
+
+    return original(swap_chain, sync_interval, present_flags, present_parameters);
+}
+
+HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_chain,
+                                                        UINT buffer_count,
+                                                        UINT width,
+                                                        UINT height,
+                                                        DXGI_FORMAT format,
+                                                        UINT swap_chain_flags,
+                                                        const UINT* creation_node_mask,
+                                                        IUnknown* const* present_queue)
+{
+    ResizeBuffers1Fn original = nullptr;
+    Dx12ImGuiOverlay* active = nullptr;
+    uint64_t generation = 0u;
+    {
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        original = g_orig_resize_buffers1;
+        if (original && !g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours &&
+            !g_overlay_resizing && g_active_overlay->matches_swap_chain(swap_chain)) {
+            active = g_active_overlay;
+            generation = g_overlay_generation;
+            g_overlay_resizing = true;
+            ++g_overlay_active_detours;
+            g_overlay_detour_tid = GetCurrentThreadId();
+        }
+    }
+    if (!original)
+        return E_UNEXPECTED;
+    if (active) {
+        active->on_before_resize();
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        --g_overlay_active_detours;
+        g_overlay_detour_tid = 0u;
+        WakeAllConditionVariable(&g_overlay_detour_cv);
+    }
+
+    const HRESULT hr = original(swap_chain, buffer_count, width, height,
+                                format, swap_chain_flags, creation_node_mask, present_queue);
+    if (generation) {
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        if (generation == g_overlay_generation && g_active_overlay) {
+            g_overlay_resizing = false;
+            if (SUCCEEDED(hr))
+                g_active_overlay->on_after_resize_succeeded();
+        }
+    }
+    return hr;
 }
 
 HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chain,
