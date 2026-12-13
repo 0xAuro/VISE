@@ -5692,6 +5692,19 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
 #endif
 }
 
+VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api_size)
+{
+    if (out_api == nullptr || api_size < sizeof(uint32_t))
+        return 0;
+    const vise_gameui_api_v1& api = g_game_ui.api;
+    if (api.size == 0u || api.ctx == nullptr)
+        return 0;
+    const uint32_t copy_size = api_size < api.size ? api_size : api.size;
+    std::memcpy(out_api, &api, copy_size);
+    std::memcpy(out_api, &copy_size, sizeof(copy_size));
+    return 1;
+}
+
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
 {
     const bool is_open = (open != 0);

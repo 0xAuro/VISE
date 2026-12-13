@@ -87,6 +87,19 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void);
  * `out_bridge` up to `bridge_size` bytes. Returns 1 on success, 0 on error. */
 VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size);
 
+/* Copies the game UI table (vise_gameui_api_v1, <vise/game_ui.hpp>) that
+ * vise-luau.asi receives into `out_api`, up to `api_size` bytes; the copy's
+ * `size` field is the number of bytes written, so check
+ * size >= offsetof(field) + sizeof(field) before calling an appended field.
+ * Returns 1 once the core has published the table for the matched build (the
+ * table's `available` and `status` tell which surfaces were verified), 0 before
+ * that or on an invalid argument. The functions keep the threading rules
+ * documented in game_ui.hpp. A native caller releases what it added (prompts,
+ * rows, pictures, apps) from its script fiber: vise_plugin_shutdown runs on
+ * the worker thread, where the game-thread removals answer
+ * VISE_ERR_UNAVAILABLE. */
+VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api_size);
+
 /* Reports whether a VISE overlay/menu is currently open and capturing input. */
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open);
 
