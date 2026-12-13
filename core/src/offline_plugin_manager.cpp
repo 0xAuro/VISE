@@ -129,7 +129,8 @@ PluginManager::PluginManager(Core& core)
 
 PluginManager::PluginManager(Core& core, Options options)
     : core_(core), shadow_copy_(options.shadow_copy || options.watch), watch_(options.watch),
-      extension_(options.extension), dispatch_mutex_(options.dispatch_mutex)
+      extension_(options.extension), dispatch_mutex_(options.dispatch_mutex),
+      prepare_load_(std::move(options.prepare_load))
 {
 }
 
@@ -300,6 +301,15 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
             }
             shadow = true;
         }
+    }
+
+    if (prepare_load_ && !prepare_load_(target, source)) {
+        if (shadow) {
+            std::error_code ignored;
+            std::filesystem::remove(target, ignored);
+        }
+        return error(source, module_load_failed, VISE_ERR_UNAVAILABLE,
+                     "required ViceHook compatibility bridge is unavailable");
     }
 
     const auto parent_dir = source.parent_path().parent_path();

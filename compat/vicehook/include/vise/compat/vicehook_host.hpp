@@ -12,9 +12,53 @@
 
 #include <filesystem>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#  include <tlhelp32.h>
+#endif
+
 namespace vise::compat {
+
+inline bool is_external_vicehook_loaded_in_process() noexcept
+{
+#ifdef _WIN32
+    const auto classify = [](DWORD flags, const wchar_t* name_or_address) {
+        HMODULE existing = nullptr;
+        if (!GetModuleHandleExW(flags, name_or_address, &existing))
+            return false;
+        const bool external = GetProcAddress(existing, "vise_compat_vicehook_init") == nullptr;
+        FreeLibrary(existing);
+        return external;
+    };
+    if (classify(0, L"ViceHook.dll"))
+        return true;
+    if (!GetModuleHandleW(L"ViceHook.dll"))
+        return false;
+
+    // A name-only lookup is ambiguous when two copies are loaded by full path.
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return true;
+    bool external = false;
+    MODULEENTRY32W module{};
+    module.dwSize = sizeof(module);
+    for (BOOL more = Module32FirstW(snapshot, &module); more;
+         more = Module32NextW(snapshot, &module)) {
+        if (CompareStringOrdinal(module.szModule, -1, L"ViceHook.dll", -1, TRUE) == CSTR_EQUAL &&
+            classify(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                     reinterpret_cast<const wchar_t*>(module.modBaseAddr))) {
+            external = true;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return external;
+#else
+    return false;
+#endif
+}
 
 class ViceHookHostAttachment {
 public:
@@ -32,7 +76,7 @@ public:
     bool attach_from_path(const std::filesystem::path& dll_path) noexcept
     {
         detach();
-        if (dll_path.empty())
+        if (dll_path.empty() || is_external_vicehook_loaded_in_process())
             return false;
 
         try {
@@ -47,26 +91,23 @@ public:
             if (!init_fn)
                 return false;
 
+            auto session = std::make_unique<vise::offline::Core::Plugin>(core_);
+            auto attached_path = dll_path;
             set_native_exists_fn_ = module->symbol<vise_compat_vicehook_set_native_exists_fn>(
                 "vise_compat_vicehook_set_native_exists");
             get_stats_fn_ = module->symbol<vise_compat_vicehook_get_stats_fn>(
                 "vise_compat_vicehook_get_stats");
 
-            auto session = std::make_unique<vise::offline::Core::Plugin>(core_);
             if (set_native_exists_fn_)
                 set_native_exists_fn_(&ViceHookHostAttachment::query_native_exists, &core_);
 
-            if (session->start(init_fn, shutdown_fn) != VISE_OK) {
-                if (set_native_exists_fn_)
-                    set_native_exists_fn_(nullptr, nullptr);
-                set_native_exists_fn_ = nullptr;
-                get_stats_fn_ = nullptr;
-                return false;
-            }
-
             module_ = std::move(module);
             session_ = std::move(session);
-            attached_path_ = dll_path;
+            if (session_->start(init_fn, shutdown_fn) != VISE_OK) {
+                detach();
+                return false;
+            }
+            attached_path_ = std::move(attached_path);
             return true;
         } catch (...) {
             detach();

@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,9 @@ public:
         bool watch = false;
         std::u8string_view extension = u8".asi";
         std::mutex* dispatch_mutex = nullptr;
+        // Runs after staging and before loading a candidate generation.
+        std::function<bool(const std::filesystem::path&, const std::filesystem::path&)>
+            prepare_load = {};
     };
 
     struct DirectoryLoadReport {
@@ -130,6 +134,7 @@ private:
     const bool watch_;
     const std::u8string extension_;
     std::mutex* const dispatch_mutex_;
+    const decltype(Options::prepare_load) prepare_load_;
     std::filesystem::path watch_directory_;
     std::vector<std::filesystem::path> cleaned_directories_;
     std::vector<LoadedPlugin> plugins_;

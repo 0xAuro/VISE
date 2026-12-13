@@ -53,6 +53,7 @@ target_link_libraries(vise_compat_layer_tests PRIVATE
 )
 add_dependencies(vise_compat_layer_tests vise_mock_shvi_fixture)
 if(WIN32 AND TARGET vise_mock_vicehook_fixture)
+    target_include_directories(vise_compat_layer_tests PRIVATE "${PROJECT_SOURCE_DIR}/core/src")
     add_dependencies(vise_compat_layer_tests
         vise_compat_vicehook
         vise_mock_vicehook_fixture

@@ -8,6 +8,9 @@
 #include <vise/cash.hpp>
 #include <vise/compat/shvi_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
+#ifdef _WIN32
+#  include "plugin_binary.hpp"
+#endif
 #include <vise/hud_hint.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/objective_text.hpp>
@@ -571,9 +574,33 @@ int test_vicehook_asi_integration()
     core.set_target_image(reinterpret_cast<uint64_t>(fake_image.data()), fake_image.size(),
                           1794606036u, "1.0.2.1");
 
+    if (vise::offline::detail::inspect_vicehook_binary(vh_dll_dest) !=
+            vise::offline::detail::ViceHookBinary::vise_bridge ||
+        !vise::offline::detail::imports_vicehook(vh_asi_dest, vh_asi_dest)) {
+        return fail("ViceHook PE detection did not recognize the bundled bridge and importer");
+    }
+
     vise::compat::ViceHookHostAttachment vh_host(core);
+    const auto mods_dir = root_dir / "mods";
+    const auto external_path = mods_dir / "ViceHook.dll";
+    if (!std::filesystem::create_directory(mods_dir, ec) ||
+        !std::filesystem::copy_file(std::filesystem::path(mock_shvi_fixture_path), external_path, ec)) {
+        return fail("could not stage a foreign DLL for the ViceHook basename guard");
+    }
+    {
+        const OfflineModule external(external_path);
+        if (!external.loaded() || !vise::compat::is_external_vicehook_loaded_in_process() ||
+            vh_host.attach_from_search_dirs({root_dir, plugins_dir})) {
+            return fail("ViceHook host did not defer to a foreign module with the same basename");
+        }
+    }
     if (!vh_host.attach_from_search_dirs({root_dir, plugins_dir}))
         return fail("ViceHookHostAttachment failed to attach ViceHook.dll");
+    {
+        const OfflineModule external(external_path);
+        if (!external.loaded() || !vise::compat::is_external_vicehook_loaded_in_process())
+            return fail("ViceHook basename guard missed a second DLL loaded by full path");
+    }
 
     {
         PluginManager manager(core);

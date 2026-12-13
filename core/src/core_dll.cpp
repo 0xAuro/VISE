@@ -1,3 +1,5 @@
+#include "plugin_binary.hpp"
+
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
 #include <vise/compat/vicehook_host.hpp>
@@ -5150,19 +5152,48 @@ private:
             const std::filesystem::path plugins_dir =
                 root_path / utf8_to_path(config.plugins_dir);
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
-            if (vicehook_compat.attach_from_search_dirs({
-                    root_path,
-                    root_path / "compat",
-                    plugins_dir,
-                })) {
-                log(VISE_LOG_INFO,
-                    "attached ViceHook compatibility bridge from '" +
-                        path_to_utf8(vicehook_compat.path()) + "'");
+            using vise::offline::detail::inspect_vicehook_binary;
+            using vise::offline::detail::ViceHookBinary;
+            const auto attach_vicehook = [&] {
+                for (const auto& dir : {root_path, root_path / "compat", plugins_dir}) {
+                    const auto candidate = dir / "ViceHook.dll";
+                    if (inspect_vicehook_binary(candidate) == ViceHookBinary::vise_bridge &&
+                        vicehook_compat.attach_from_path(candidate)) {
+                        log(VISE_LOG_INFO, "attached ViceHook compatibility bridge from '" +
+                                               path_to_utf8(vicehook_compat.path()) + "'");
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const bool external_loaded = vise::compat::is_external_vicehook_loaded_in_process();
+            const bool external_on_disk =
+                inspect_vicehook_binary(root_path / "mods" / "ViceHook.dll") == ViceHookBinary::external;
+            const bool defer_vicehook = external_loaded || external_on_disk;
+            if (external_loaded) {
+                log(VISE_LOG_INFO, "external ViceHook.dll already loaded; skipping VISE bridge preload");
+            } else if (external_on_disk) {
+                log(VISE_LOG_INFO, "external mods/ViceHook.dll detected; deferring VISE bridge preload");
+            } else {
+                (void)attach_vicehook();
             }
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
                 .dispatch_mutex = &g_core_dispatch_mutex,
+                .prepare_load = [&](const auto& target, const auto& source) {
+                    if (!defer_vicehook || vicehook_compat.attached() ||
+                        !vise::offline::detail::imports_vicehook(target, source)) {
+                        return true;
+                    }
+                    std::lock_guard<std::mutex> lock(g_core_dispatch_mutex);
+                    if (vise::compat::is_external_vicehook_loaded_in_process()) {
+                        log(VISE_LOG_WARN, "external ViceHook.dll already owns the DLL basename; "
+                                           "VISE bridge unavailable for '" + path_to_utf8(source) + "'");
+                        return false;
+                    }
+                    return attach_vicehook();
+                },
             });
 
             std::error_code plugins_ec;
