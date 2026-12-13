@@ -698,15 +698,20 @@ class InstallViseCmdTests(unittest.TestCase):
     def test_vicehook_install_upgrade_backup_uninstall_and_locales_preserved(self) -> None:
         self.write("ViceHook.dll", "upstream vicehook")
         self.write("plugins/locales/pt-BR.json", '{"_name": "Portugues BR"}\n')
+        locale_readme = "plugins/locales/README.txt"
 
         self.make_bundle("1")
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
+        (self.bundle / locale_readme).parent.mkdir()
+        (self.bundle / locale_readme).write_bytes(b"Drop language packs here.")
         self.run_installer("/install")
         self.assertEqual(self.read("ViceHook.dll"), "vise vicehook 1")
         self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
         self.assertEqual(self.read("plugins/locales/pt-BR.json"), '{"_name": "Portugues BR"}\n')
+        self.assertEqual(self.read(locale_readme), "Drop language packs here.")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertIn("ViceHook.dll", manifest["installed_files"])
+        self.assertIn(locale_readme, manifest["installed_files"])
         self.assertEqual(
             manifest["file_hashes"]["ViceHook.dll"],
             hashlib.sha256(b"vise vicehook 1").hexdigest(),
@@ -715,6 +720,8 @@ class InstallViseCmdTests(unittest.TestCase):
         # Clean upgrade v1 -> v2 updates ViceHook.dll without creating a second backup
         self.make_bundle("2")
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 2")
+        (self.bundle / locale_readme).parent.mkdir()
+        (self.bundle / locale_readme).write_bytes(b"Drop language packs here.")
         self.run_installer("/install")
         self.assertEqual(self.read("ViceHook.dll"), "vise vicehook 2")
         self.assertFalse(self.exists("ViceHook.dll.pre-vise.bak-2"))
@@ -724,6 +731,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/uninstall")
         self.assertEqual(self.read("ViceHook.dll"), "upstream vicehook")
         self.assertFalse(self.exists("ViceHook.dll.pre-vise.bak"))
+        self.assertFalse(self.exists(locale_readme))
         self.assertEqual(self.read("plugins/locales/pt-BR.json"), '{"_name": "Portugues BR"}\n')
 
         # Replacing ViceHook.dll with another foreign DLL prevents uninstall from deleting it

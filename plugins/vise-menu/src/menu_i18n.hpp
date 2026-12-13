@@ -104,7 +104,7 @@ public:
     void set_locales_dir(std::filesystem::path locales_dir);
     [[nodiscard]] std::filesystem::path locales_dir() const;
 
-    // Scans `locales_dir` for safe `.json` locale files and reloads overrides.
+    // Creates `locales_dir` if missing, then scans it for safe `.json` overrides.
     void refresh_locales();
 
     // Sets active language code (normalized via sanitize_language_code).
@@ -119,10 +119,12 @@ public:
     [[nodiscard]] bool active_language_needs_cjk() const;
 
     // Translates `key` into the active language:
-    //   1. JSON override for active language (if present)
-    //   2. Built-in translation table (e.g. zh-CN)
-    //   3. Dynamic pattern translator (e.g. "Recently Spawned Vehicles (3)", "N menus")
-    //   4. Original English `key` fallback (never returns empty for non-empty input)
+    //   1. Exact JSON override for the active language
+    //   2. JSON override prefix followed by a runtime value
+    //   3. Exact built-in translation (e.g. zh-CN)
+    //   4. Built-in dynamic pattern (e.g. "Recently Spawned Vehicles (3)", "N menus")
+    //   5. Built-in prefix followed by a runtime value
+    //   6. Original English `key`
     [[nodiscard]] std::string translate(std::string_view key) const;
     [[nodiscard]] std::string translate_in(std::string_view code, std::string_view key) const;
 

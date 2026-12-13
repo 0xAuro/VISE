@@ -71,7 +71,7 @@ bool is_safe_locale_file(const std::filesystem::path& p) noexcept {
     return !ec && sz > 0u && sz <= kMaxLocaleFileBytes;
 }
 
-bool is_safe_locales_dir(const std::filesystem::path& dir) noexcept {
+bool ensure_locales_dir(const std::filesystem::path& dir) {
     if (dir.empty()) {
         return false;
     }
@@ -81,11 +81,12 @@ bool is_safe_locales_dir(const std::filesystem::path& dir) noexcept {
         }
     }
     std::error_code ec;
-    const auto st = std::filesystem::symlink_status(dir, ec);
-    if (ec || st.type() == std::filesystem::file_type::not_found) {
-        return false;
+    auto st = std::filesystem::symlink_status(dir, ec);
+    if (st.type() == std::filesystem::file_type::not_found) {
+        std::filesystem::create_directories(dir, ec);
+        st = std::filesystem::symlink_status(dir, ec);
     }
-    return !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st);
+    return !ec && std::filesystem::is_directory(st);
 }
 
 int hex_digit_value(char c) noexcept {
@@ -986,6 +987,58 @@ std::string translate_zh_cn_dynamic(std::string_view key) {
     return {};
 }
 
+constexpr std::size_t kMinPrefixStem = 4u;
+constexpr std::string_view kFullwidthColon = "：";
+constexpr std::string_view kPrefixBoundaries = ": ('\"";
+
+bool uses_fullwidth_colon(std::string_view code) noexcept {
+    return code == "zh-CN" || code == "zh-TW" || code == "ja-JP";
+}
+
+bool space_split_is_safe(std::string_view rest) noexcept {
+    if (rest.size() < 2u) {
+        return false;
+    }
+    const char next = rest[1];
+    return (next != ' ' && kPrefixBoundaries.find(next) != std::string_view::npos) ||
+           std::isdigit(static_cast<unsigned char>(next)) != 0;
+}
+
+// Find the longest translated prefix of a label assembled with a runtime value.
+template <typename LookupFn>
+std::string translate_by_prefix(std::string_view key, bool fullwidth_colon, const LookupFn& lookup) {
+    for (std::size_t cut = key.find_last_of(kPrefixBoundaries);
+         cut != std::string_view::npos && cut >= kMinPrefixStem;
+         cut = key.find_last_of(kPrefixBoundaries, cut - 1u)) {
+        const auto stem_end = key.find_last_not_of(kPrefixBoundaries, cut - 1u);
+        if (stem_end == std::string_view::npos || stem_end + 1u < kMinPrefixStem) {
+            break;
+        }
+        const std::string_view rest = key.substr(cut);
+        const char separator = rest.front();
+        // Keep punctuation from entries such as "FILTER: " and "Owned: '".
+        if (cut + 1u < key.size()) {
+            if (const auto head = lookup(key.substr(0u, cut + 1u)); !head.empty()) {
+                return std::string(head).append(rest.substr(1u));
+            }
+        }
+        // A bare space in prose is insufficient evidence of an appended value.
+        if (separator == ' ' && !space_split_is_safe(rest)) {
+            continue;
+        }
+        const auto head = lookup(key.substr(0u, cut));
+        if (head.empty()) {
+            continue;
+        }
+        if (separator == ':' && fullwidth_colon) {
+            const std::size_t value_start = rest.size() > 1u && rest[1] == ' ' ? 2u : 1u;
+            return std::string(head).append(kFullwidthColon).append(rest.substr(value_start));
+        }
+        return std::string(head).append(rest);
+    }
+    return {};
+}
+
 } // namespace
 
 bool decode_utf8_codepoint(std::string_view text,
@@ -1266,13 +1319,12 @@ void MenuI18n::refresh_locales() {
 
 void MenuI18n::refresh_locales_locked() {
     overrides_.clear();
-    if (is_safe_locales_dir(locales_dir_)) {
+    if (ensure_locales_dir(locales_dir_)) {
         std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(locales_dir_, ec)) {
-            if (ec) {
-                break;
-            }
-            const auto& p = entry.path();
+        for (auto entry = std::filesystem::directory_iterator(locales_dir_, ec);
+             !ec && entry != std::filesystem::directory_iterator();
+             entry.increment(ec)) {
+            const auto& p = entry->path();
             std::string ext = p.extension().string();
             for (char& c : ext) {
                 c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1392,25 +1444,36 @@ std::string MenuI18n::translate_locked(const std::string& code, std::string_view
     if (key.empty()) {
         return {};
     }
-    // 1. Community JSON override for active language takes top priority.
+    const bool fullwidth_colon = uses_fullwidth_colon(code);
     if (const auto ov_it = overrides_.find(code); ov_it != overrides_.end()) {
-        if (const auto str_it = ov_it->second.strings.find(std::string(key));
-            str_it != ov_it->second.strings.end() && !str_it->second.empty()) {
-            return str_it->second;
+        const auto& strings = ov_it->second.strings;
+        const auto lookup_override = [&strings](std::string_view text) -> std::string_view {
+            const auto it = strings.find(std::string(text));
+            return it == strings.end() ? std::string_view{} : std::string_view(it->second);
+        };
+        if (const auto exact = lookup_override(key); !exact.empty()) {
+            return std::string(exact);
+        }
+        if (auto prefixed = translate_by_prefix(key, fullwidth_colon, lookup_override); !prefixed.empty()) {
+            return prefixed;
         }
     }
-    // 2. Built-in Simplified Chinese catalog + dynamic patterns.
     if (code == "zh-CN") {
         const auto& tbl = builtin_zh_cn_table();
-        if (const auto it = tbl.find(key); it != tbl.end()) {
-            return std::string(it->second);
+        const auto lookup_builtin = [&tbl](std::string_view text) -> std::string_view {
+            const auto it = tbl.find(text);
+            return it == tbl.end() ? std::string_view{} : it->second;
+        };
+        if (const auto exact = lookup_builtin(key); !exact.empty()) {
+            return std::string(exact);
         }
-        std::string dyn = translate_zh_cn_dynamic(key);
-        if (!dyn.empty()) {
-            return dyn;
+        if (auto dynamic = translate_zh_cn_dynamic(key); !dynamic.empty()) {
+            return dynamic;
+        }
+        if (auto prefixed = translate_by_prefix(key, fullwidth_colon, lookup_builtin); !prefixed.empty()) {
+            return prefixed;
         }
     }
-    // 3. Fallback to original English key.
     return std::string(key);
 }
 
@@ -1432,6 +1495,9 @@ std::string MenuI18n::collect_active_utf8_corpus() const {
     // Always include built-in & community language names so Settings > Language renders
     // CJK, Latin-Extended, and Cyrillic names crisply even while the UI is set to English.
     corpus += "English 简体中文 Español Português (BR) Deutsch Français Русский ";
+    if (uses_fullwidth_colon(active_language_)) {
+        corpus += kFullwidthColon;
+    }
     for (const auto& [code, ov] : overrides_) {
         (void)code;
         corpus += ov.display_name;

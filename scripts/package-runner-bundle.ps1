@@ -349,6 +349,12 @@ if ($includeMenuBool) {
             Bytes      = $null
             IsPeX64    = $true
         })
+        $items.Add([PSCustomObject]@{
+            RelPath    = 'plugins/locales/README.txt'
+            SourcePath = Join-Path $RepoRoot 'plugins/vise-menu/locales/README.txt'
+            Bytes      = $null
+            IsPeX64    = $false
+        })
     } else {
         Write-Warning "vise-menu.asi not found at '$menuPluginPath'; omitting from runner bundle."
     }

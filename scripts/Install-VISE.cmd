@@ -1102,7 +1102,7 @@ function Test-ManagedPayload {
         [System.IO.Path]::IsPathRooted($Rel)) { return $false }
     return (
         $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
-                   'mods/README.txt', 'mods/stream/README.txt') -or
+                   'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt') -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
         $Rel -match '^profiles/[^/]+\.json$' -or
         $Rel -match '^tools/[^/]+\.(py|ps1|sh|json)$' -or
@@ -1125,6 +1125,7 @@ function Get-InPlaceFallbackFiles {
         'profiles/natives.1.0.2.1.json',
         'plugins/.disabled/hello.asi',
         'plugins/.disabled/vise-console.asi',
+        'plugins/locales/README.txt',
         'tools/vise-manage.py',
         'tools/vise-manage.ps1',
         'tools/vise-manage.sh',

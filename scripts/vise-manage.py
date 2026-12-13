@@ -1719,7 +1719,7 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     if low in ("vise.ini", "vise-bundle.json"):
         return True
     if platform == "windows":
-        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll"):
+        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll", "plugins/locales/readme.txt"):
             return True
         if low.startswith("plugins/") and rel.count("/") == 1 and low.endswith(".asi"):
             return True

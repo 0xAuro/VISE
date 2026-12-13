@@ -3539,6 +3539,9 @@ local api = require( --[[ shared API ]] "api")
             bundle_meta = json.loads((release / "vise-bundle.json").read_text(encoding="utf-8"))
             self.assertIn("ViceHook.dll", bundle_meta.get("compat_libraries", []))
             self.assertIn("plugins/locales/", bundle_meta.get("preserved_user_files", []))
+            locale_readme = "plugins/locales/README.txt"
+            self.assertIn(b"<lang>.json", (release / locale_readme).read_bytes())
+            self.assertEqual((target / locale_readme).read_bytes(), (release / locale_readme).read_bytes())
             self.assertTrue((release / "tools/ragetools-pr-patches.json").is_file())
             for args in (
                 ["validate", "scripts/lib/math_helpers.luau", "--strict", "--check"],

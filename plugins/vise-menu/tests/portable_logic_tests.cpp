@@ -2965,6 +2965,72 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.data().ui.show_perf_hud);
 }
 
+void test_menu_i18n_prefix_fallback() {
+    using vise_menu::MenuI18n;
+
+    ScopedTempDir tmp("i18n_prefix");
+    const auto locales_dir = tmp.path / "plugins" / "locales";
+    CHECK(!std::filesystem::exists(locales_dir));
+    MenuI18n i18n(locales_dir);
+    CHECK(std::filesystem::is_directory(locales_dir));
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.translate("BODYGUARDS (12)") == "保镖 (12)");
+    CHECK(i18n.translate("FILTER: foo") == "筛选: foo");
+
+    CHECK(std::filesystem::remove(locales_dir));
+    i18n.refresh_locales();
+    CHECK(std::filesystem::is_directory(locales_dir));
+    {
+        std::ofstream zh(locales_dir / "zh-CN.json", std::ios::binary);
+        zh << R"json({
+            "BODYGUARDS": "护卫",
+            "BODYGUARDS (1)": "一名护卫",
+            "Active": "活跃",
+            "Spawned": "已生成",
+            "Spawned bodyguard": "已生成护卫",
+            "FILTER": "筛选",
+            "FILTER: ": "过滤：",
+            "Owned: '": "已拥有 '",
+            "Search bodyguards": "搜索护卫",
+            "FPS": "帧率",
+            "FPS: ": "帧率：",
+            "Time": "时间"
+        })json";
+        std::ofstream es(locales_dir / "es-ES.json", std::ios::binary);
+        es << R"({"Active":"Activos","Spawned bodyguard":"Escolta generado"})";
+        std::ofstream ru(locales_dir / "ru-RU.json", std::ios::binary);
+        ru << R"({"Active":"Активно"})";
+        std::ofstream ja(locales_dir / "ja-JP.json", std::ios::binary);
+        ja << R"({"Active":"有効"})";
+    }
+    i18n.refresh_locales();
+    CHECK(i18n.translate("BODYGUARDS (12)") == "护卫 (12)");
+    CHECK(i18n.translate("BODYGUARDS (1)") == "一名护卫");
+    CHECK(i18n.translate("Active: 3 mods") == "活跃：3 mods");
+    CHECK(i18n.translate("Spawned bodyguard: John") == "已生成护卫：John");
+    CHECK(i18n.translate("FILTER: foo") == "过滤：foo");
+    CHECK(i18n.translate("Owned: 'AdB M350'") == "已拥有 'AdB M350'");
+    CHECK(i18n.translate("Search bodyguards now") == "Search bodyguards now");
+    CHECK(i18n.translate("FPS: 60") == "FPS: 60");
+    CHECK(i18n.translate("FPS:60") == "FPS:60");
+    CHECK(i18n.translate("FPS (60)") == "FPS (60)");
+    CHECK(i18n.translate("Time:now") == "时间：now");
+    CHECK(i18n.translate("Time 12") == "时间 12");
+    CHECK(i18n.translate_in("ru-RU", "Active: 3 mods") == "Активно: 3 mods");
+    CHECK(i18n.translate_in("ja-JP", "Active: 3 mods") == "有効：3 mods");
+    CHECK(i18n.set_language("es-ES"));
+    CHECK(i18n.translate("Active: 3 mods") == "Activos: 3 mods");
+    CHECK(i18n.translate("Active:3 mods") == "Activos:3 mods");
+    CHECK(i18n.translate("Spawned bodyguard: John") == "Escolta generado: John");
+
+    // A file in place of the directory leaves the built-in catalog available.
+    const auto blocked = tmp.path / "blocked";
+    std::ofstream(blocked).close();
+    i18n.set_locales_dir(blocked / "locales");
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.translate("BODYGUARDS (12)") == "保镖 (12)");
+}
+
 void test_community_locale_packs() {
     using namespace vise_menu;
 
@@ -3594,6 +3660,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_prefix_fallback();
     test_community_locale_packs();
     test_freecam_photo_math();
     test_perf_profiler_rolling_stats();
