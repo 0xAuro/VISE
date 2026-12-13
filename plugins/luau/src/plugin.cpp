@@ -8891,6 +8891,30 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
     return VISE_OK;
 }
 
+VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)
+{
+    const std::string_view key(name.data != nullptr ? name.data : "", name.data != nullptr ? name.len : 0u);
+    if (key.empty()) {
+        vise::luau::reset_test_keys();
+        return VISE_OK;
+    }
+    const int vk = vise::luau::resolve_virtual_key(key);
+    if (vk < 0)
+        return VISE_ERR_INVALID_ARG;
+    vise::luau::set_test_key(vk, down != 0);
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)
+{
+    const std::string_view control(name.data != nullptr ? name.data : "", name.data != nullptr ? name.len : 0u);
+    if (control.empty()) {
+        vise::luau::reset_test_pad();
+        return VISE_OK;
+    }
+    return vise::luau::set_test_pad(control, value) ? VISE_OK : VISE_ERR_INVALID_ARG;
+}
+
 VISE_LUAU_DISPATCH_UI(int overlay_open)
 {
     ScopedLock lock(runtime_mutex);

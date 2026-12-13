@@ -1055,6 +1055,77 @@ class ViseManageTests(unittest.TestCase):
         self.assertEqual(data_lim["returned"], 3)
         self.assertGreater(data_lim["total_matches"], 3)
 
+    def test_test_finds_runner_and_forwards_options(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod_test", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_mod_test"] = mod
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Long path names: on a CI runner the temp folder can be an 8.3 short name (RUNNER~1).
+            repo = Path(tmp).resolve() / "vise"
+            (repo / "scripts" / "lib").mkdir(parents=True)
+            (repo / "scripts" / "lib" / "vise_test.luau").write_text("return {}\n", encoding="utf-8")
+            (repo / "profiles").mkdir()
+            (repo / "profiles" / "natives.1.0.2.1.json").write_text("{}\n", encoding="utf-8")
+            mod_dir = Path(tmp).resolve() / "my_mod"
+            (mod_dir / "tests").mkdir(parents=True)
+
+            # No runner anywhere: a clear error, nothing run.
+            env_without = {k: v for k, v in os.environ.items() if k != "VISE_MOD_TEST"}
+            with patch.dict(os.environ, env_without, clear=True), patch.object(mod.subprocess, "run") as run:
+                self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo)]), 2)
+                run.assert_not_called()
+
+            # The newest build is used, with the repository's lib and natives map.
+            old = repo / "build-old" / "hosts" / "mod-test" / mod.MOD_TEST_EXE
+            new = repo / "build" / "hosts" / "mod-test" / "Release" / mod.MOD_TEST_EXE
+            for exe in (old, new):
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"stub")
+            os.utime(old, (1_000_000_000, 1_000_000_000))
+            with patch.dict(os.environ, env_without, clear=True), patch.object(mod.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 1)
+                rc = mod.main(
+                    ["test", str(mod_dir), "--repo", str(repo), "--filter", "warp", "--seconds", "30", "--verbose"]
+                )
+                self.assertEqual(rc, 1)
+                cmd = run.call_args.args[0]
+            self.assertEqual(Path(cmd[0]).resolve(), new.resolve())
+            self.assertEqual(Path(cmd[1]), mod_dir.resolve())
+            self.assertEqual(Path(cmd[cmd.index("--lib") + 1]), repo / "scripts" / "lib")
+            self.assertEqual(Path(cmd[cmd.index("--natives") + 1]), repo / "profiles" / "natives.1.0.2.1.json")
+            self.assertEqual(cmd[cmd.index("--filter") + 1], "warp")
+            self.assertEqual(float(cmd[cmd.index("--seconds") + 1]), 30.0)
+            self.assertIn("--verbose", cmd)
+            self.assertNotIn("--keep", cmd)
+
+            # A build folder one level down (docs/runner-integration.md builds into build/luau-x64).
+            nested = repo / "build" / "luau-x64" / "hosts" / "mod-test" / "Release" / mod.MOD_TEST_EXE
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"stub")
+            os.utime(new, (1_100_000_000, 1_100_000_000))
+            with patch.dict(os.environ, env_without, clear=True), patch.object(mod.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0)
+                self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo)]), 0)
+                self.assertEqual(Path(run.call_args.args[0][0]).resolve(), nested.resolve())
+
+            # --runner wins over the build, and a missing one is an error.
+            chosen = Path(tmp) / "elsewhere" / mod.MOD_TEST_EXE
+            chosen.parent.mkdir()
+            chosen.write_bytes(b"stub")
+            with patch.object(mod.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0)
+                self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo), "--runner", str(chosen)]), 0)
+                self.assertEqual(Path(run.call_args.args[0][0]), chosen.resolve())
+            with patch.object(mod.subprocess, "run") as run:
+                missing = str(Path(tmp) / "nope.exe")
+                self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo), "--runner", missing]), 2)
+                run.assert_not_called()
+
     def test_validate_forwards_max_source_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             big = Path(tmp) / "big.luau"
@@ -1133,6 +1204,12 @@ class ViseManageTests(unittest.TestCase):
             luau_text = luau_file.read_text(encoding="utf-8")
             for token in ("vise.events", "vise.storage", "vise.input", "vise-manage lookup"):
                 self.assertIn(token, luau_text)
+            # A starter test for `vise-manage test`, outside the folder the game loads scripts from.
+            test_file = luau_dir / "tests" / "strict_wave_two_mod.test.luau"
+            self.assertTrue(test_file.is_file())
+            test_text = test_file.read_text(encoding="utf-8")
+            for token in ('require("vise_test")', "T.test(", "strict_wave_two_mod.toggle_hud", "vise-manage.py test"):
+                self.assertIn(token, test_text)
 
             val = run_cli("validate", str(luau_file), "--strict", "--json")
             self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
