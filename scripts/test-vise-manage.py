@@ -376,6 +376,108 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(Path(json.loads(result.stdout)["target"]), downloads)
 
+    def test_install_detects_packaged_forks_and_launcher_runtimes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            for launcher_path, name in (
+                ("local/Aura/engine", "aura.exe"),
+                ("local/Ignition/Aura/bin", "AURA.exe"),
+                ("local/Ignition/DILIH/bin", "dilih.exe"),
+                ("roaming/Ignition/Jaxe/bin", "jaxe.exe"),
+                ("local/XSEmu/runners/clancy/bin", "clancy.exe"),
+                ("local/VILauncher/target/sousa/release", "sousa.exe"),
+                ("local/ViceLauncher/ports/minixs/app/bin", "MiniXS.exe"),
+                ("local/MiniVI-Launcher/builds/v1", "MiniVI.exe"),
+                ("local/LarpLauncher/DILIH-1.3.1/bin", "larp.exe"),
+                ("local/Programs/VODKA Launcher", "vodka.exe"),
+                ("local/Programs/ReVIve/runtime", "revive-runtime.exe"),
+                ("local/Ravana/target/dist", "ravana.exe"),
+                ("local/JustCity", "JustCity.exe"),
+                ("local/AmericasLauncher/sources/SandBar/target/x86_64-pc-windows-msvc/release", "victory.exe"),
+            ):
+                with self.subTest(path=launcher_path, exe=name):
+                    folder = root / launcher_path
+                    folder.mkdir(parents=True)
+                    exe = folder / name
+                    exe.touch()
+                    try:
+                        env = dict(os.environ, APPDATA=str(root / "roaming"), LOCALAPPDATA=str(root / "local"))
+                        args = ("install", "--bundle", str(bundle), "--dry-run", "--json")
+                        detected = run_cli(*args, env=env)
+                        self.assertEqual(detected.returncode, 0, detected.stdout + detected.stderr)
+                        self.assertEqual(Path(json.loads(detected.stdout)["target"]), folder)
+                        if folder.name == "engine":
+                            redirected = run_cli(*args, "--target", str(folder.parent), env=env)
+                            self.assertEqual(redirected.returncode, 0, redirected.stdout + redirected.stderr)
+                            self.assertEqual(Path(json.loads(redirected.stdout)["target"]), folder)
+                    finally:
+                        exe.unlink()
+
+    def test_install_detects_configured_vilauncher_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            settings = root / "roaming" / "VILauncher" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            workspace = root / "custom workspace"
+            settings.write_text(json.dumps({"install_dir": str(workspace)}), encoding="utf-8")
+            output = workspace / "target" / "JustNowaa_JustCity" / "release"
+            output.mkdir(parents=True)
+            (output / "darner.exe").touch()
+            env = dict(os.environ, APPDATA=str(settings.parent.parent), LOCALAPPDATA=str(root / "local"))
+            result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), output)
+
+    def test_install_detects_unknown_forks_only_in_runner_layouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            launcher = root / "AmericasLauncher"
+            launcher.mkdir()
+            custom = root / "external"
+            (launcher / "config.json").write_text(json.dumps({"customRunnersDir": str(custom)}), encoding="utf-8-sig")
+            build = custom / "sources" / "unknown" / "target" / "release"
+            build.mkdir(parents=True)
+            for name in ("renamed-win64.exe", "renamed-updater.exe", "crashreporter.exe"):
+                (build / name).touch()
+            for label, names in (
+                ("setup", ("setup.exe", "unins000.exe", "XSEmuLauncher.exe")),
+                ("ambiguous", ("unknown.exe", "other.exe")),
+                ("raw", ("proposed.exe", "game_scarlett_master.exe", "common.RPF")),
+            ):
+                rejected = launcher / "sources" / label / "target" / "release"
+                rejected.mkdir(parents=True)
+                for name in names:
+                    (rejected / name).touch()
+            env = dict(os.environ, APPDATA=str(root / "roaming"), LOCALAPPDATA=str(root))
+            args = ("install", "--bundle", str(bundle), "--json")
+            result = run_cli(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), build)
+            self.assertTrue((build / "xinput1_4.dll").is_file())
+
+            runner = root / "extra"
+            bin_dir = runner / "bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "another-fork.exe").touch()
+            result = run_cli(*args, "--target", str(runner), env=env)
+            self.assertIn("Raw GTA VI game data folder", json.loads(result.stdout)["error"])
+            (runner / "config.toml").touch()
+            (runner / "common.rpf").touch()
+            result = run_cli(*args, "--target", str(runner), env=env)
+            self.assertIn("Raw GTA VI game data folder", json.loads(result.stdout)["error"])
+            (runner / "common.rpf").unlink()
+            result = run_cli(*args, "--target", str(runner), env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), bin_dir)
+            self.assertFalse((runner / "xinput1_4.dll").exists())
+            self.assertTrue((bin_dir / "xinput1_4.dll").is_file())
+
     def test_install_autodetects_configured_vodka_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

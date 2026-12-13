@@ -143,19 +143,45 @@ VODKA_NON_RUNNER_EXES = ("vodka-launcher.exe", "vodka-setup.exe")
 
 WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "larp*.exe",
+    "cnf-larp*.exe",
+    "aura*.exe",
     "scarlett*.exe",
     "thanos*.exe",
     "kittygasm*.exe",
     "dilih*.exe",
     "jaxe*.exe",
+    "sousa*.exe",
     "vodka*.exe",
     "gimzzy*.exe",
+    "gimmzy*.exe",
     "minixs*.exe",
+    "minivi*.exe",
     "darner*.exe",
     "victory*.exe",
     "oceandrive*.exe",
+    "revictory*.exe",
+    "nvictory*.exe",
+    "bandaid.exe",
+    "clancy.exe",
+    "ctavi.exe",
+    "darlinglucia.exe",
+    "fatality.exe",
+    "flint-vi*.exe",
+    "justcity.exe",
+    "kestrel-next.exe",
+    "kovak.exe",
+    "leila.exe",
+    "leonida.exe",
+    "palmline.exe",
+    "port.exe",
+    "ravana.exe",
+    "revive-runtime.exe",
+    "sixmoon.exe",
+    "vivid.exe",
+    "xcl.exe",
+    "whiskey.exe",
+    "vice-tay.exe",
     "vesper.exe",
-    "revictory.exe",
     "foxhound.exe",
     "ditto.exe",
     "xmem.exe",
@@ -164,7 +190,20 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
 )
 # Downloaded setup programs and uninstallers match the patterns above (vodka-setup.exe) but are
 # not runners: a folder that only holds one of them (Downloads) is not a runner folder.
-NOT_RUNNER_PATTERNS: Tuple[str, ...] = ("*setup*", "*install*", "unins*")
+NOT_RUNNER_PATTERNS: Tuple[str, ...] = (
+    "*setup*", "*install*", "unins*", "*crash*", "*updat*", "*launcher*", "*helper*",
+    "vc_redist*", "build-script-*", "game_*", "gta6", "gtavi", "ignition", "xsemu",
+    "revive", "larpgpufixer", "dxc", "cargo", "rustc",
+)
+RUNNER_FOLDER_PATTERNS = (
+    "cnf*", "app.skuza.vodka", "cgbj*", "sandbar*", "slaktarnvi*", "whiplash*",
+    "smoothlarp*", "darlinglucia*", "delusion*", "project*kovak*", "project*revive*", "revive*", "mandy*",
+    "hitman-v7*", "longroad*", "kilo-nvidia*", "cool_fox*", "oldwolf*", "razda4a*",
+) + tuple(pattern[:-4].rstrip("*") + "*" for pattern in WINDOWS_RUNNER_PATTERNS)
+LAUNCHER_FOLDERS = ("americaslauncher", "ignition", "xsemu", "vilauncher", "vicelauncher", "larplauncher", "larp-launcher")
+RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
+RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", ".larp-root")
+RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "xmem",
     "vesper",
@@ -2059,7 +2098,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    target_dir = Path(args.target).resolve() if args.target else _detect_install_runner(args.platform)
+    target_dir = Path(args.target).resolve() if args.target else _detect_install_runner(args.platform, args.bundle)
     if target_dir.exists() and not target_dir.is_dir():
         raise CliError(f"Target path exists and is not a directory: '{target_dir}'")
 
@@ -2068,13 +2107,16 @@ def cmd_install(args: argparse.Namespace) -> int:
         if not runner_exes and _is_game_data_folder(target_dir):
             raise CliError(
                 f"Raw GTA VI game data folder selected: '{target_dir}'. "
-                "Select the runner folder containing vodka.exe, larp*.exe, dilih.exe, "
-                "jaxe.exe, or kittygasm.exe."
+                "Select the runner folder containing the executable that starts your runner."
             )
         if not runner_exes and any((target_dir / name).is_file() for name in VODKA_NON_RUNNER_EXES):
             raise CliError(
                 f"Select the folder containing vodka.exe. No VODKA runner was found in '{target_dir}'."
             )
+        if not runner_exes:
+            exes = [entry for entry in _runner_dir_entries(target_dir) if entry.suffix.lower() == ".exe" and entry.is_file()]
+            if exes and all(_is_non_runner_exe(entry.name) for entry in exes):
+                raise CliError(f"No runner executable was found in '{target_dir}'. Select the runner folder.")
 
     raw_entries = load_bundle_entries(args.bundle, detect_platform(args.platform, target_dir))
     platform = detect_platform(args.platform, target_dir, raw_entries.keys())
@@ -2337,37 +2379,95 @@ def cmd_install(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> List[str]:
-    """Return known Windows/Linux runner executables present directly inside directory."""
-    if not directory.is_dir():
-        return []
-    found: List[str] = []
-    seen: set[str] = set()
+def _runner_dir_entries(directory: Path) -> List[Path]:
     try:
-        entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        return sorted(directory.iterdir(), key=lambda path: path.name.lower())
     except OSError:
         return []
-    for entry in entries:
-        if not entry.is_file():
-            continue
-        low = entry.name.lower()
-        stem = low[:-4] if low.endswith(".exe") else low
-        if low in VODKA_NON_RUNNER_EXES or any(fnmatchcase(stem, pattern) for pattern in NOT_RUNNER_PATTERNS):
-            continue
-        if low not in seen and any(fnmatchcase(low, pattern) for pattern in WINDOWS_RUNNER_PATTERNS):
-            found.append(entry.name)
-            seen.add(low)
-        elif not primary_only and entry.name in LINUX_RUNNER_BINS and entry.name not in seen:
-            found.append(entry.name)
-            seen.add(entry.name)
-    return found
+
+
+def _is_non_runner_exe(name: str) -> bool:
+    return any(fnmatchcase(Path(name).stem.lower(), pattern) for pattern in NOT_RUNNER_PATTERNS)
+
+
+def _has_raw_game_files(directory: Path) -> bool:
+    return (directory / "game_scarlett_master.exe").is_file() or any(
+        entry.is_file() for entry in directory.glob("*.[rR][pP][fF]")
+    )
 
 
 def _is_game_data_folder(directory: Path) -> bool:
-    return (directory / "bin").is_dir() or any(
-        entry.is_file() and (entry.suffix.lower() == ".rpf" or entry.name.lower() == "game_scarlett_master.exe")
-        for entry in directory.iterdir()
+    return ((directory / "bin").is_dir() or _has_raw_game_files(directory)
+            or (directory.name.lower() == "bin" and _has_raw_game_files(directory.parent)))
+
+
+def _has_runner_markers(directory: Path) -> bool:
+    if any((directory / name).is_file() for name in RUNNER_MARKERS):
+        return True
+    if sum((directory / name).is_dir() for name in RUNNER_ASSET_DIRS) >= 2:
+        return True
+    return any(
+        entry.is_file() and entry.suffix.lower() == ".dll"
+        and entry.name.lower().startswith(("xinput", "d3d12", "xenon", "scarlett", "xmem"))
+        for entry in _runner_dir_entries(directory)
     )
+
+
+def _configured_launcher_dir(config_path: Path, *keys: str) -> Optional[Path]:
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        if isinstance(config, dict):
+            for key in keys:
+                custom = config.get(key)
+                if isinstance(custom, str) and Path(custom.strip()).is_absolute():
+                    return Path(custom.strip())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _americas_sources(launcher: Path) -> Iterable[Path]:
+    yield launcher / "sources"
+    custom = _configured_launcher_dir(launcher / "config.json", "CustomRunnersDir", "customRunnersDir")
+    if custom is not None:
+        yield custom / "sources"
+
+
+def _is_americas_build(directory: Path) -> bool:
+    if directory.name.lower() not in RUST_OUTPUT_FOLDERS:
+        return False
+    target = directory.parent
+    if target.name.lower() == "x86_64-pc-windows-msvc":
+        target = target.parent
+    sources = target.parent.parent
+    if target.name.lower() != "target" or sources.name.lower() != "sources":
+        return False
+    if sources.parent.name.lower() == "americaslauncher":
+        return True
+    return any(sources.resolve() == root.resolve() for path in _appdata_roots()
+               for root in _americas_sources(path / "AmericasLauncher"))
+
+
+def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> List[str]:
+    """Prefer known runner names. Infer a renamed Windows runner only in a runner layout."""
+    if not directory.is_dir():
+        return []
+    entries = _runner_dir_entries(directory)
+    windows_exes = [entry.name for entry in entries if entry.suffix.lower() == ".exe"
+                    and not _is_non_runner_exe(entry.name) and entry.is_file()]
+    known = {name.lower(): name for name in reversed(windows_exes)
+             if any(fnmatchcase(name.lower(), pattern) for pattern in WINDOWS_RUNNER_PATTERNS)}
+    if known:
+        return sorted(known.values(), key=str.lower)
+    if len(windows_exes) == 1 and not _has_raw_game_files(directory):
+        if _is_americas_build(directory) or (
+            directory.name.lower() == "bin" and not _has_raw_game_files(directory.parent)
+            and (_has_runner_markers(directory) or _has_runner_markers(directory.parent))
+        ):
+            return windows_exes
+    if not primary_only:
+        return [entry.name for entry in entries if entry.name in LINUX_RUNNER_BINS and entry.is_file()]
+    return []
 
 
 def _configured_vodka_runner() -> Optional[Path]:
@@ -2382,7 +2482,7 @@ def _configured_vodka_runner() -> Optional[Path]:
         if isinstance(raw_exe, str) and raw_exe:
             exe = Path(raw_exe)
             name = exe.name.lower()
-            if exe.is_absolute() and fnmatchcase(name, "vodka*.exe") and name not in VODKA_NON_RUNNER_EXES:
+            if exe.is_absolute() and fnmatchcase(name, "vodka*.exe") and not _is_non_runner_exe(name):
                 if exe.is_file():
                     return exe.parent.resolve()
     except (OSError, ValueError):
@@ -2390,53 +2490,108 @@ def _configured_vodka_runner() -> Optional[Path]:
     return None
 
 
-def _detect_install_runner(platform: str) -> Path:
-    found: set[Path] = set()
-    vodka_runner = _configured_vodka_runner() if platform != "linux" else None
-    if vodka_runner is not None:
-        found.add(vodka_runner)
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata and platform != "linux":
-        americas_root = Path(local_appdata) / "AmericasLauncher"
-        sources_roots: List[Path] = [americas_root / "sources"]
-        cfg_path = americas_root / "config.json"
-        if cfg_path.is_file():
-            try:
-                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(cfg_data, dict):
-                    custom_raw = cfg_data.get("CustomRunnersDir") or cfg_data.get("customRunnersDir")
-                    if isinstance(custom_raw, str) and custom_raw.strip():
-                        custom_dir = Path(custom_raw.strip())
-                        if custom_dir.is_dir():
-                            sources_roots.append(custom_dir / "sources")
-            except (OSError, ValueError):
-                pass
+def _appdata_roots() -> Iterable[Path]:
+    for variable in ("LOCALAPPDATA", "APPDATA"):
+        value = os.environ.get(variable)
+        if value:
+            yield Path(value)
 
-        sub_paths: Tuple[Tuple[str, ...], ...] = (
-            (),
-            ("bin",),
-            ("larp", "bin"),
-            ("vodka", "bin"),
-            ("minixs", "bin"),
-            ("jaxe", "bin"),
-            ("dilih", "bin"),
-            ("target", "release"),
-            ("target", "diag"),
-        )
-        for sources in sources_roots:
-            if not sources.is_dir():
-                continue
-            try:
-                source_dirs = sorted(sources.iterdir(), key=lambda p: p.name.lower())
-            except OSError:
-                continue
-            for src in source_dirs:
-                if not src.is_dir():
-                    continue
-                for rel_sub in sub_paths:
-                    cand = src.joinpath(*rel_sub) if rel_sub else src
-                    if cand.is_dir() and _find_runner_executables(cand, primary_only=True):
-                        found.add(cand.resolve())
+
+def _runner_folders(root: Path) -> Iterable[Path]:
+    """Try the package itself, then release package and Rust output directories."""
+    if root.is_dir():
+        yield root
+        for subdir in ("bin", "engine", "runtime", *RUST_OUTPUT_FOLDERS):
+            yield root / subdir
+        for build_root in (root / "target", root / "target" / "x86_64-pc-windows-msvc", root / "runtime" / "target"):
+            if build_root.is_dir():
+                yield from (build_root / output for output in RUST_OUTPUT_FOLDERS)
+
+
+def _is_runner_folder_name(name: str) -> bool:
+    return any(fnmatchcase(name.lower(), pattern) for pattern in RUNNER_FOLDER_PATTERNS)
+
+
+def _launcher_kind(root: Path) -> str:
+    name = root.name.lower()
+    if name in LAUNCHER_FOLDERS:
+        return name
+    if name in ("minixs launcher", "minixs-launcher", "minivi launcher", "minivi-launcher"):
+        return "minixs-launcher"
+    if (root / "Ignition.exe").is_file():
+        return "ignition"
+    if (root / "LarpLauncher.exe").is_file():
+        return "larplauncher"
+    return ""
+
+
+def _runner_packages(root: Path) -> Iterable[Path]:
+    yield root
+    launcher = _launcher_kind(root)
+    if launcher == "americaslauncher":
+        for sources in _americas_sources(root):
+            yield from (path for path in _runner_dir_entries(sources) if path.is_dir())
+    elif launcher in ("xsemu", "vilauncher", "vicelauncher", "minixs-launcher"):
+        subdir = {"xsemu": "runners", "vilauncher": "target", "vicelauncher": "ports", "minixs-launcher": "builds"}[launcher]
+        containers = [root / subdir]
+        if launcher == "vilauncher":
+            custom = _configured_launcher_dir(root / "settings.json", "install_dir")
+            if custom is not None:
+                containers.append(custom / "target")
+        if launcher == "vicelauncher":
+            custom = _configured_launcher_dir(root / "settings.json", "WorkspaceRoot", "workspaceRoot")
+            if custom is not None:
+                containers.append(custom)
+        for container in containers:
+            for package in _runner_dir_entries(container):
+                if package.is_dir():
+                    if launcher == "vicelauncher":
+                        yield package / "app"
+                        yield package / "game"
+                    else:
+                        yield package
+    for child in _runner_dir_entries(root):
+        if child.is_dir() and (launcher in ("ignition", "larplauncher", "larp-launcher")
+                               or _is_runner_folder_name(child.name)):
+            yield child
+
+
+def _runner_locations(root: Path) -> Iterable[Tuple[Path, List[str]]]:
+    for package in _runner_packages(root):
+        packages = [package]
+        if package != root:
+            packages.extend(child for child in _runner_dir_entries(package)
+                            if child.is_dir() and _is_runner_folder_name(child.name))
+        for nested in packages:
+            for folder in _runner_folders(nested):
+                exes = _find_runner_executables(folder, primary_only=True)
+                if exes:
+                    yield folder, exes
+
+
+def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
+    found: set[Path] = set()
+    if platform != "linux":
+        vodka_runner = _configured_vodka_runner()
+        if vodka_runner is not None:
+            found.add(vodka_runner)
+        xsemu_runners = Path(os.environ.get("XSEMU_RUNNERS_DIR", ""))
+        if xsemu_runners.is_absolute():
+            for package in _runner_dir_entries(xsemu_runners):
+                found.update(folder.resolve() for folder, _ in _runner_locations(package))
+        for path in _appdata_roots():
+            for container in (path, path / "Programs"):
+                for root in _runner_dir_entries(container):
+                    if root.is_dir() and (root.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(root.name)):
+                        found.update(folder.resolve() for folder, _ in _runner_locations(root))
+        if not found:
+            roots = {Path.cwd()}
+            if bundle:
+                bundle_path = Path(bundle)
+                if bundle_path.exists():
+                    roots.add(bundle_path.resolve().parent)
+            for root in roots:
+                found.update(folder.resolve() for folder, _ in _runner_locations(root))
     candidates = sorted(found)
     if len(candidates) == 1:
         return candidates[0]
@@ -2455,27 +2610,17 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     if not requested_dir.is_dir():
         raise CliError(f"Target runner directory does not exist: '{requested_dir}'")
 
-    direct_primary = _find_runner_executables(requested_dir, primary_only=True)
-    if direct_primary:
-        return requested_dir, requested_dir, False, direct_primary
-
-    # Auto-redirect <root> -> <root>/bin, <root>/<fork>/bin, <root>/target/release, <root>/target/diag
-    # when a primary runner executable (e.g. larp.exe, vodka.exe, minixs.exe, jaxe.exe, vesper.exe, victory.exe) lives there.
-    for rel_sub in (
-        ("bin",),
-        ("larp", "bin"),
-        ("vodka", "bin"),
-        ("minixs", "bin"),
-        ("jaxe", "bin"),
-        ("dilih", "bin"),
-        ("target", "release"),
-        ("target", "diag"),
-    ):
-        candidate = requested_dir.joinpath(*rel_sub)
-        if candidate.is_dir():
-            sub_exes = _find_runner_executables(candidate, primary_only=True)
-            if sub_exes:
-                return candidate.resolve(), requested_dir, True, sub_exes
+    locations = _runner_locations(requested_dir)
+    first = next(locations, None)
+    if first:
+        candidate, exes = first
+        if candidate != requested_dir and _launcher_kind(requested_dir):
+            matches = {folder.resolve() for folder, _ in locations}
+            matches.add(candidate.resolve())
+            if len(matches) > 1:
+                choices = "\n  ".join(str(folder) for folder in sorted(matches))
+                raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {choices}")
+        return candidate.resolve(), requested_dir, candidate != requested_dir, exes
 
     fallback_exes = _find_runner_executables(requested_dir, primary_only=False)
     return requested_dir, requested_dir, False, fallback_exes
@@ -6732,7 +6877,7 @@ def build_parser() -> argparse.ArgumentParser:
         "install",
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
-    p_install.add_argument("--target", help="Runner directory. If omitted, detect an AmericasLauncher runner.")
+    p_install.add_argument("--target", help="Runner directory. If omitted, detect a Windows runner or launcher build.")
     p_install.add_argument(
         "--no-trainer", "--without-menu",
         action="store_true",

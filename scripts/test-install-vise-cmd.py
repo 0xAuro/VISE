@@ -94,6 +94,109 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue((releases[0] / "plugins" / "vise-menu.asi").is_file())
         self.assertFalse((raw / "xinput1_4.dll").exists())
 
+    def test_auto_detection_finds_packaged_forks_and_launcher_runtimes(self) -> None:
+        self.make_bundle("1")
+        local = self.root / "local"
+        roaming = self.root / "roaming"
+        workspace = self.root / "custom workspace"
+        locations = {
+            local / "Aura" / "engine": "aura.exe",
+            local / "Ignition" / "Aura" / "bin": "AURA.exe",
+            local / "Ignition" / "DILIH" / "bin": "dilih.exe",
+            roaming / "Ignition" / "Jaxe" / "bin": "jaxe.exe",
+            local / "XSEmu" / "runners" / "clancy" / "bin": "clancy.exe",
+            local / "VILauncher" / "target" / "sousa" / "release": "sousa.exe",
+            workspace / "target" / "custom" / "release": "darner.exe",
+            local / "ViceLauncher" / "ports" / "minixs" / "app" / "bin": "MiniXS.exe",
+            local / "MiniVI-Launcher" / "builds" / "v1": "MiniVI.exe",
+            local / "LarpLauncher" / "DILIH-1.3.1" / "bin": "larp.exe",
+            local / "Programs" / "VODKA Launcher": "vodka.exe",
+            local / "Programs" / "ReVIve" / "runtime": "revive-runtime.exe",
+            local / "Ravana" / "target" / "dist": "ravana.exe",
+            local / "JustCity": "JustCity.exe",
+            local / "AmericasLauncher" / "sources" / "SandBar" / "target" /
+            "x86_64-pc-windows-msvc" / "release": "victory.exe",
+        }
+        for folder, name in locations.items():
+            folder.mkdir(parents=True)
+            (folder / name).touch()
+        (local / "Programs" / "VODKA Launcher" / "vodka-launcher.exe").touch()
+        (local / "Programs" / "ReVIve" / "revive.exe").touch()
+        (local / "JustCity" / "game_scarlett_master.exe").touch()
+        settings = roaming / "VILauncher" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"install_dir": str(workspace)}), encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(local), APPDATA=str(roaming)),
+            input=f"1\n{local / 'Aura'}\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        for folder, name in locations.items():
+            self.assertIn(f"] {folder}  [{name}]", output)
+        self.assertTrue((local / "Aura" / "engine" / "xinput1_4.dll").is_file())
+        self.assertFalse((local / "Aura" / "xinput1_4.dll").exists())
+
+    def test_unknown_fork_discovery_requires_a_runner_layout(self) -> None:
+        self.make_bundle("1")
+        (self.runner / "larp.exe").unlink()
+        custom = self.root / "External"
+        launcher = self.root / "local" / "AmericasLauncher"
+        launcher.mkdir(parents=True)
+        (launcher / "config.json").write_text(json.dumps({"CustomRunnersDir": str(custom)}), encoding="utf-8")
+        build = custom / "sources" / "new-fork" / "target" / "release"
+        build.mkdir(parents=True)
+        (build / "custom-win64.exe").touch()
+        (build / "custom-updater.exe").touch()
+        valid_bin = self.runner / "bin"
+        valid_bin.mkdir()
+        (self.runner / "config.toml").touch()
+        (valid_bin / "another-fork.exe").touch()
+
+        rejected = []
+        for label, files in (
+            ("setup", ("setup.exe", "unins000.exe", "crashreporter.exe", "update.exe", "AmericasLauncher.exe")),
+            ("ambiguous", ("unknown.exe", "other.exe")),
+            ("raw", ("proposed.exe", "game_scarlett_master.exe", "common.RPF")),
+        ):
+            release = launcher / "sources" / label / "target" / "release"
+            release.mkdir(parents=True)
+            for name in files:
+                (release / name).touch()
+            rejected.append(release)
+        for label, markers in (("unmarked", ()), ("raw-parent", ("CONFIG.TOML", "common.RPF"))):
+            folder = self.root / label / "bin"
+            folder.mkdir(parents=True)
+            (folder / "unknown.exe").touch()
+            for marker in markers:
+                (folder.parent / marker).touch()
+            rejected.append(folder)
+
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(launcher.parent), APPDATA=str(self.root / "roaming")),
+            input=f"1\n{build}\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(f"] {build}  [custom-win64.exe]", output)
+        self.assertIn(f"] {valid_bin}  [another-fork.exe]", output)
+        for folder in rejected:
+            self.assertNotIn(str(folder), output)
+        self.assertTrue((build / "xinput1_4.dll").is_file())
+        self.run_installer("/install")
+        self.assertTrue((valid_bin / "xinput1_4.dll").is_file())
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.run_installer("/uninstall")
+        self.assertFalse((valid_bin / "xinput1_4.dll").exists())
+
     def test_explicit_target_rejects_raw_data_markers(self) -> None:
         self.make_bundle("1")
         (self.runner / "larp.exe").rename(self.runner / "unrelated.exe")

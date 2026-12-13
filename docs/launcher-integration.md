@@ -187,15 +187,9 @@ Alias flags `--install`, `-install`, `--uninstall`, `-uninstall`, `--help`, `-h`
 
 ### Automatic Subfolder Redirect Rules
 
-If a launcher passes a top-level runner or launcher folder instead of the exact binary folder, `Install-VISE.cmd` automatically resolves the true target directory in this order:
+`Install-VISE.cmd` and `vise-manage install` look for a runner executable in the supplied directory, then in its `bin\`, `engine\`, or Rust `target\release\` and `target\diag\` subdirectories. They also check nested fork packages, including layouts such as `Ignition\larp\bin\` and `AmericasLauncher\sources\<fork>\target\release\`. If a launcher contains several runner folders, pass the desired runner folder explicitly.
 
-1. **Direct match:** `<dir>` already contains a primary runner executable (such as `larp.exe`, `vodka.exe`, `vesper.exe`, or `victory.exe`) -> uses `<dir>`.
-2. **CNF-Larp / GIMZZY / Ignition `bin\`:** `<dir>\bin\` contains a primary runner executable -> redirects to `<dir>\bin\`.
-3. **Ignition root `larp\bin\`:** `<dir>\larp\bin\` contains a primary runner executable -> redirects to `<dir>\larp\bin\`.
-4. **Rust runner roots:** `<dir>\target\release\` or `<dir>\target\diag\` contains a primary runner executable -> redirects there.
-5. **Pure game-data guard:** if no `.exe` is present and `.rpf` files are detected, `/install` rejects the path with exit code `1` so VISE is never installed into a raw GTA VI data directory.
-
-The interactive installer reads VODKA's configured runner from `paths.larpExe` in `%APPDATA%\app.skuza.vodka\launcher-config.json`. For a portable setup, select the folder containing `vodka.exe`. The VODKA launcher and setup executables are excluded from runner detection.
+Automatic discovery reads VODKA's `paths.larpExe` from `%APPDATA%\app.skuza.vodka\launcher-config.json` and AmericasLauncher's `CustomRunnersDir` from its `config.json`. A `bin\` folder with runner markers such as `config.toml` or XInput DLLs, or an AmericasLauncher build directory, can also qualify when it contains exactly one eligible executable. Setup programs, launcher executables, updaters, and crash reporters are excluded. Folders containing raw GTA VI data without a detected runner are rejected.
 
 ### Install Manifest & Backup Guarantees
 

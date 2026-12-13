@@ -44,37 +44,74 @@ $NATIVE_DB_URL = 'https://letilav0.github.io/VISE/'
 
 $RUNNER_PATTERNS = @(
     'larp*.exe',
+    'cnf-larp*.exe',
+    'aura*.exe',
     'scarlett*.exe',
     'thanos*.exe',
     'kittygasm*.exe',
     'dilih*.exe',
     'jaxe*.exe',
+    'sousa*.exe',
     'vodka*.exe',
     'gimzzy*.exe',
+    'gimmzy*.exe',
     'minixs*.exe',
+    'minivi*.exe',
     'darner*.exe',
     'victory*.exe',
     'oceandrive*.exe',
+    'revictory*.exe',
+    'nvictory*.exe',
+    'bandaid.exe',
+    'clancy.exe',
+    'ctavi.exe',
+    'darlinglucia.exe',
+    'fatality.exe',
+    'flint-vi*.exe',
+    'justcity.exe',
+    'kestrel-next.exe',
+    'kovak.exe',
+    'leila.exe',
+    'leonida.exe',
+    'palmline.exe',
+    'port.exe',
+    'ravana.exe',
+    'revive-runtime.exe',
+    'sixmoon.exe',
+    'vivid.exe',
+    'xcl.exe',
+    'whiskey.exe',
+    'vice-tay.exe',
     'vesper.exe',
-    'revictory.exe',
     'foxhound.exe',
     'ditto.exe',
     'xmem.exe',
     'xmem-win.exe',
     'vice.exe'
 )
-$RUNNER_PROCS = @($RUNNER_PATTERNS | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
-# Downloaded setup programs and uninstallers match the patterns above (VODKA-Setup.exe) but are
-# not runners: a folder that only holds one of them (Downloads) is not a runner folder.
-$NOT_RUNNER_PATTERNS = @('*setup*', '*install*', 'unins*')
+$RUNNER_FOLDER_PATTERNS = @('cnf*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
+    'smoothlarp*', 'darlinglucia*', 'delusion*', 'project*kovak*', 'project*revive*', 'revive*', 'mandy*',
+    'hitman-v7*', 'longroad*', 'kilo-nvidia*', 'cool_fox*', 'oldwolf*', 'razda4a*') +
+    @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4).TrimEnd('*') + '*' })
+$LAUNCHER_FOLDERS = @('AmericasLauncher', 'Ignition', 'XSEmu', 'VILauncher', 'ViceLauncher', 'LarpLauncher', 'Larp-Launcher')
+$RUST_OUTPUT_FOLDERS = @('release', 'diag', 'dist', 'fast')
+$NOT_RUNNER_PATTERNS = @(
+    '*setup*', '*install*', 'unins*', '*crash*', '*updat*', '*launcher*', '*helper*',
+    'vc_redist*', 'build-script-*', 'game_*', 'gta6', 'gtavi', 'ignition', 'xsemu',
+    'revive', 'larpgpufixer', 'dxc', 'cargo', 'rustc'
+)
+
+function Test-MatchesPattern {
+    param([string]$Name, [string[]]$Patterns)
+    foreach ($pattern in $Patterns) {
+        if ($Name -like $pattern) { return $true }
+    }
+    return $false
+}
 
 function Test-IsNotRunnerName {
     param([string]$Name)
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($Name)
-    foreach ($pattern in $NOT_RUNNER_PATTERNS) {
-        if ($stem -like $pattern) { return $true }
-    }
-    return $false
+    return Test-MatchesPattern ([System.IO.Path]::GetFileNameWithoutExtension($Name)) $NOT_RUNNER_PATTERNS
 }
 $VODKA_NON_RUNNER_EXES = @('vodka-launcher.exe', 'vodka-setup.exe')
 $TRAINER_PLUGIN = 'plugins/vise-menu.asi'
@@ -346,16 +383,72 @@ function Show-MissingPayloadMessage {
 function Get-RunnerExesInDir {
     param([Parameter(Mandatory = $true)][string]$Dir)
     if (-not [System.IO.Directory]::Exists($Dir)) { return }
-    foreach ($exe in Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue) {
-        if (Test-IsNotRunnerName -Name $exe.Name) { continue }
-        if ($exe.Name -in $VODKA_NON_RUNNER_EXES) { continue }
-        foreach ($pattern in $RUNNER_PATTERNS) {
-            if ($exe.Name -like $pattern) {
-                $exe.Name
-                break
-            }
+    $exes = @(Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -ieq '.exe' -and -not (Test-IsNotRunnerName $_.Name) } |
+        Select-Object -ExpandProperty Name)
+    $known = @($exes | Where-Object { Test-MatchesPattern $_ $RUNNER_PATTERNS })
+    if ($known.Count -gt 0) { return $known }
+
+    # A renamed runner needs a runner layout and one eligible executable.
+    if ($exes.Count -ne 1 -or (Test-HasRawGameFiles $Dir)) { return }
+    if (Test-IsAmericasBuildDir $Dir) { return $exes }
+    if ((Split-Path -Leaf $Dir) -ieq 'bin') {
+        $parent = Split-Path -Parent $Dir
+        if (-not (Test-HasRawGameFiles $parent) -and ((Test-HasRunnerMarkers $Dir) -or (Test-HasRunnerMarkers $parent))) {
+            return $exes
         }
     }
+}
+
+function Test-HasRunnerMarkers {
+    param([string]$Dir)
+    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', '.larp-root')) {
+        if ([System.IO.File]::Exists((Join-Path $Dir $name))) { return $true }
+    }
+    $assetCount = 0
+    foreach ($name in @('game', 'larp', 'xenon', 'scarlett', 'xmem', 'mods', 'shaders')) {
+        if ([System.IO.Directory]::Exists((Join-Path $Dir $name))) { $assetCount++ }
+    }
+    return ($assetCount -ge 2 -or @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(xinput|d3d12|xenon|scarlett|xmem).*\.dll$' } |
+        Select-Object -First 1).Count -gt 0)
+}
+
+function Get-AppDataRoots {
+    @($env:LOCALAPPDATA, $env:APPDATA) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+}
+
+function Get-AmericasSourcesDirs {
+    param([string]$LauncherDir)
+    Join-Path $LauncherDir 'sources'
+    $custom = Get-ConfiguredLauncherDir (Join-Path $LauncherDir 'config.json') 'CustomRunnersDir'
+    if ($custom) { Join-Path $custom 'sources' }
+}
+
+function Get-ConfiguredLauncherDir {
+    param([string]$Config, [string]$Key)
+    try {
+        $data = [System.IO.File]::ReadAllText($Config) | ConvertFrom-Json
+        $value = $data.$Key
+        if ($value -is [string] -and $value.Trim() -match '^(?:[a-z]:[\\/]|[\\/]{2})') {
+            Normalize-DirPath $value.Trim()
+        }
+    } catch {
+        # An unreadable or malformed setting leaves the default path available.
+    }
+}
+
+function Test-IsAmericasBuildDir {
+    param([string]$Dir)
+    if ($Dir -notmatch '^(?<sources>.+[\\/]sources)[\\/][^\\/]+[\\/]target[\\/](?:x86_64-pc-windows-msvc[\\/])?(?:release|diag|dist|fast)$') {
+        return $false
+    }
+    $sources = $Matches.sources
+    if ((Split-Path -Leaf (Split-Path -Parent $sources)) -ieq 'AmericasLauncher') { return $true }
+    foreach ($root in Get-AppDataRoots) {
+        if ($sources -in @(Get-AmericasSourcesDirs (Join-Path $root 'AmericasLauncher'))) { return $true }
+    }
+    return $false
 }
 
 function Test-HasVodkaLauncherOrSetup {
@@ -374,7 +467,7 @@ function Get-ConfiguredVodkaRunner {
         $path = $cfg.paths.larpExe
         if ($path -isnot [string] -or $path -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})') { return }
         $name = [System.IO.Path]::GetFileName($path)
-        if ($name -like 'vodka*.exe' -and $name -notin $VODKA_NON_RUNNER_EXES -and
+        if ($name -like 'vodka*.exe' -and -not (Test-IsNotRunnerName $name) -and
             [System.IO.File]::Exists($path)) {
             return $path
         }
@@ -385,17 +478,21 @@ function Get-ConfiguredVodkaRunner {
 
 function Test-IsPureGameDataFolder {
     param([Parameter(Mandatory = $true)][string]$Dir)
-    return ([System.IO.Directory]::Exists((Join-Path $Dir 'bin')) -or
-        [System.IO.File]::Exists((Join-Path $Dir 'game_scarlett_master.exe')) -or
+    return ([System.IO.Directory]::Exists((Join-Path $Dir 'bin')) -or (Test-HasRawGameFiles $Dir) -or
+        ((Split-Path -Leaf $Dir) -ieq 'bin' -and (Test-HasRawGameFiles (Split-Path -Parent $Dir))))
+}
+
+function Test-HasRawGameFiles {
+    param([string]$Dir)
+    return ([System.IO.File]::Exists((Join-Path $Dir 'game_scarlett_master.exe')) -or
         @(Get-ChildItem -LiteralPath $Dir -Filter '*.rpf' -File -ErrorAction SilentlyContinue |
-            Select-Object -First 1).Count -gt 0)
+            Where-Object Extension -IEQ '.rpf' | Select-Object -First 1).Count -gt 0)
 }
 
 function Write-GameDataTargetError {
     param([string]$Dir)
     Write-Err "Raw GTA VI game data folder selected: $Dir"
-    Write-Host '      Select the runner folder containing vodka.exe, larp*.exe, dilih.exe,' -ForegroundColor Yellow
-    Write-Host '      jaxe.exe, or kittygasm.exe.' -ForegroundColor Yellow
+    Write-Host '      Select the runner folder containing the executable that starts your runner.' -ForegroundColor Yellow
 }
 
 function Set-BundleIniDefaults {
@@ -573,110 +670,147 @@ function Backup-PreVise {
 }
 
 function Get-RunningRunners {
-    param([switch]$IncludeGame)
-    $processNames = if ($IncludeGame) { $RUNNER_PROCS + 'game_scarlett_master' } else { $RUNNER_PROCS }
-    $results = [System.Collections.Generic.List[object]]::new()
-    $procs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue |
-        Where-Object { -not (Test-IsNotRunnerName -Name $_.ProcessName) } | Sort-Object Id -Unique)
-    foreach ($proc in $procs) {
-        if (($proc.ProcessName + '.exe') -in $VODKA_NON_RUNNER_EXES) { continue }
+    param([string]$TargetDir)
+    $processNames = @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4) })
+    if ($TargetDir) {
+        $processNames += 'game_scarlett_master'
+        $processNames += @(Get-RunnerExesInDir $TargetDir | ForEach-Object { $_.Substring(0, $_.Length - 4) })
+        $procs = Get-Process -Name $processNames -ErrorAction SilentlyContinue
+    } else {
+        $procs = Get-Process -ErrorAction SilentlyContinue
+    }
+    $checkedDirs = @{}
+    foreach ($proc in $procs | Sort-Object Id -Unique) {
+        $name = $proc.ProcessName + '.exe'
+        $isGame = $TargetDir -and $name -ieq 'game_scarlett_master.exe'
+        if (-not $isGame -and (Test-IsNotRunnerName $name)) { continue }
+        $known = $isGame -or (Test-MatchesPattern $proc.ProcessName $processNames)
         $exePath = $null
         try { $exePath = $proc.Path } catch {}
-        if ([string]::IsNullOrWhiteSpace($exePath)) {
+        if ($known -and [string]::IsNullOrWhiteSpace($exePath)) {
             try {
                 $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction SilentlyContinue
-                if ($null -ne $cim -and -not [string]::IsNullOrWhiteSpace($cim.ExecutablePath)) {
-                    $exePath = $cim.ExecutablePath
-                }
+                if ($null -ne $cim) { $exePath = $cim.ExecutablePath }
             } catch {}
         }
-        $dirPath = if (-not [string]::IsNullOrWhiteSpace($exePath)) {
-            Normalize-DirPath (Split-Path -Parent $exePath)
-        } else {
-            ''
+        if ([string]::IsNullOrWhiteSpace($exePath)) { continue }
+        $dirPath = Normalize-DirPath ([System.IO.Path]::GetDirectoryName($exePath))
+        if ($TargetDir -and $dirPath -ine $TargetDir) { continue }
+
+        if (-not $known) {
+            if ($dirPath -notmatch '\\(?:bin|release|diag|dist|fast)$') { continue }
+            if (-not $checkedDirs.ContainsKey($dirPath)) {
+                $checkedDirs[$dirPath] = @(Get-RunnerExesInDir $dirPath)
+            }
+            if ($name -notin $checkedDirs[$dirPath]) { continue }
         }
-        $results.Add([PSCustomObject]@{
-            Name    = $proc.ProcessName + '.exe'
-            Pid     = $proc.Id
-            ExePath = $exePath
-            DirPath = $dirPath
-        })
+        [PSCustomObject]@{ Name = $name; Pid = $proc.Id; DirPath = $dirPath }
     }
-    return @($results)
+}
+
+function Get-LauncherKind {
+    param([string]$Dir)
+    $name = Split-Path -Leaf $Dir
+    if ($name -in $LAUNCHER_FOLDERS) { return $name }
+    if ($name -match '^mini(?:xs|vi)[ -]launcher$') { return 'MiniXSLauncher' }
+    if ([System.IO.File]::Exists((Join-Path $Dir 'Ignition.exe'))) { return 'Ignition' }
+    if ([System.IO.File]::Exists((Join-Path $Dir 'LarpLauncher.exe'))) { return 'LarpLauncher' }
+}
+
+function Get-RunnerPackages {
+    param([string]$Dir)
+    $Dir
+    $launcher = Get-LauncherKind $Dir
+    switch ($launcher) {
+        'AmericasLauncher' {
+            foreach ($sources in Get-AmericasSourcesDirs $Dir) {
+                Get-ChildItem -LiteralPath $sources -Directory -ErrorAction SilentlyContinue |
+                    Select-Object -ExpandProperty FullName
+            }
+        }
+        { $_ -in @('XSEmu', 'VILauncher', 'ViceLauncher', 'MiniXSLauncher') } {
+            $subdir = @{ XSEmu = 'runners'; VILauncher = 'target'; ViceLauncher = 'ports'; MiniXSLauncher = 'builds' }[$launcher]
+            $containers = @((Join-Path $Dir $subdir))
+            if ($launcher -ieq 'VILauncher') {
+                $custom = Get-ConfiguredLauncherDir (Join-Path $Dir 'settings.json') 'install_dir'
+                if ($custom) { $containers += Join-Path $custom 'target' }
+            }
+            if ($launcher -ieq 'ViceLauncher') {
+                $custom = Get-ConfiguredLauncherDir (Join-Path $Dir 'settings.json') 'WorkspaceRoot'
+                if ($custom) { $containers += $custom }
+            }
+            foreach ($package in Get-ChildItem -LiteralPath $containers -Directory -ErrorAction SilentlyContinue) {
+                if ($launcher -ieq 'ViceLauncher') {
+                    Join-Path $package.FullName 'app'
+                    Join-Path $package.FullName 'game'
+                } else {
+                    $package.FullName
+                }
+            }
+        }
+    }
+    foreach ($child in Get-ChildItem -LiteralPath $Dir -Directory -ErrorAction SilentlyContinue) {
+        if ($launcher -in @('Ignition', 'LarpLauncher', 'Larp-Launcher') -or
+            (Test-MatchesPattern $child.Name $RUNNER_FOLDER_PATTERNS)) {
+            $child.FullName
+        }
+    }
+}
+
+function Get-RunnerLocations {
+    param([string]$Dir)
+    if (-not [System.IO.Directory]::Exists($Dir)) { return }
+    foreach ($package in Get-RunnerPackages $Dir) {
+        $packages = @($package)
+        if ($package -ine $Dir) {
+            $packages += @(Get-ChildItem -LiteralPath $package -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-MatchesPattern $_.Name $RUNNER_FOLDER_PATTERNS } |
+                Select-Object -ExpandProperty FullName)
+        }
+        foreach ($nested in $packages) {
+            $folders = @($nested)
+            foreach ($sub in @('bin', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
+                $folders += [System.IO.Path]::Combine($nested, $sub)
+            }
+            foreach ($target in @('target', 'target\x86_64-pc-windows-msvc', 'runtime\target')) {
+                $buildRoot = [System.IO.Path]::Combine($nested, $target)
+                if (-not [System.IO.Directory]::Exists($buildRoot)) { continue }
+                foreach ($output in $RUST_OUTPUT_FOLDERS) {
+                    $folders += [System.IO.Path]::Combine($buildRoot, $output)
+                }
+            }
+            foreach ($folder in $folders) {
+                $exes = @(Get-RunnerExesInDir $folder)
+                if ($exes.Count -gt 0) {
+                    [PSCustomObject]@{ DirPath = $folder; RunnerExes = $exes }
+                }
+            }
+        }
+    }
 }
 
 function Resolve-SubfolderRedirect {
-    param(
-        [Parameter(Mandatory = $true)][string]$Dir,
-        [Parameter(Mandatory = $true)][string]$Mode # 'install' or 'uninstall'
-    )
+    param([string]$Dir, [string]$Mode)
 
-    $primaryHere = @(Get-RunnerExesInDir -Dir $Dir)
-    if ($primaryHere.Count -gt 0) {
-        return [PSCustomObject]@{
-            DirPath    = $Dir
-            RunnerExes = $primaryHere
-            Redirected = $false
-        }
+    $launcher = Get-LauncherKind $Dir
+    $matches = @(if ($launcher) {
+        Get-RunnerLocations $Dir | Sort-Object DirPath -Unique
+    } else {
+        Get-RunnerLocations $Dir | Select-Object -First 1
+    })
+    $here = @($matches | Where-Object DirPath -IEQ $Dir)
+    if ($here.Count -gt 0) { return $here[0] }
+    if ($matches.Count -gt 1) {
+        Write-Err "Multiple runner folders found in '$Dir'. Select one of these folders:"
+        foreach ($match in $matches) { Write-Host "      $($match.DirPath)" }
+        return $null
     }
-
-    # CRITICAL CNF-Larp / GIMZZY / Ignition rule: auto-redirect <root> -> <root>\bin\ when bin\ has a runner exe.
-    $binDir = Join-Path $Dir 'bin'
-    if ([System.IO.Directory]::Exists($binDir)) {
-        $binExes = @(Get-RunnerExesInDir -Dir $binDir)
-        if ($binExes.Count -gt 0) {
-            $normBin = Normalize-DirPath $binDir
-            $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
-            Write-Info "Detected CNF-Larp/GIMZZY bin\ folder -> $verb $normBin"
-            return [PSCustomObject]@{
-                DirPath    = $normBin
-                RunnerExes = $binExes
-                Redirected = $true
-            }
-        }
+    if ($matches.Count -eq 1) {
+        $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
+        Write-Info "Detected runner subfolder -> $verb $($matches[0].DirPath)"
+        return $matches[0]
     }
-
-    # Ignition / fork root folders: auto-redirect <root> -> <root>\<fork>\bin\ when present.
-    foreach ($sub in @('larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin')) {
-        $forkBinDir = Join-Path $Dir $sub
-        if ([System.IO.Directory]::Exists($forkBinDir)) {
-            $forkBinExes = @(Get-RunnerExesInDir -Dir $forkBinDir)
-            if ($forkBinExes.Count -gt 0) {
-                $normForkBin = Normalize-DirPath $forkBinDir
-                $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
-                Write-Info "Detected runner $sub\ folder -> $verb $normForkBin"
-                return [PSCustomObject]@{
-                    DirPath    = $normForkBin
-                    RunnerExes = $forkBinExes
-                    Redirected = $true
-                }
-            }
-        }
-    }
-
-    # Rust runner repo roots (e.g. VIctory / ReVIctory): auto-redirect to target\release or target\diag.
-    foreach ($sub in @('target\release', 'target\diag')) {
-        $subDir = Join-Path $Dir $sub
-        if ([System.IO.Directory]::Exists($subDir)) {
-            $subExes = @(Get-RunnerExesInDir -Dir $subDir)
-            if ($subExes.Count -gt 0) {
-                $normSub = Normalize-DirPath $subDir
-                $verb = if ($Mode -eq 'uninstall') { 'uninstalling from' } else { 'installing into' }
-                Write-Info "Detected runner in $sub\ -> $verb $normSub"
-                return [PSCustomObject]@{
-                    DirPath    = $normSub
-                    RunnerExes = $subExes
-                    Redirected = $true
-                }
-            }
-        }
-    }
-
-    return [PSCustomObject]@{
-        DirPath    = $Dir
-        RunnerExes = @()
-        Redirected = $false
-    }
+    return [PSCustomObject]@{ DirPath = $Dir; RunnerExes = @() }
 }
 
 function Find-CandidateRunnerFolders {
@@ -704,27 +838,14 @@ function Find-CandidateRunnerFolders {
         param([string]$Dir, [string]$Source)
         if ([string]::IsNullOrWhiteSpace($Dir)) { return }
         if (-not [System.IO.Directory]::Exists($Dir)) { return }
-        $exes = @(Get-RunnerExesInDir -Dir $Dir)
-        if ($exes.Count -gt 0) {
-            & $addCandidate $Dir $exes[0] $false $Source
-        }
-        # Check CNF-Larp/GIMZZY/fork bin\, Ignition <fork>\bin\, and Rust target\ folders.
-        foreach ($sub in @('bin', 'larp\bin', 'vodka\bin', 'minixs\bin', 'jaxe\bin', 'dilih\bin', 'target\release', 'target\diag')) {
-            $subDir = Join-Path $Dir $sub
-            if ([System.IO.Directory]::Exists($subDir)) {
-                $subExes = @(Get-RunnerExesInDir -Dir $subDir)
-                if ($subExes.Count -gt 0) {
-                    & $addCandidate $subDir $subExes[0] $false $Source
-                }
-            }
+        foreach ($location in Get-RunnerLocations $Dir) {
+            & $addCandidate $location.DirPath $location.RunnerExes[0] $false $Source
         }
     }
 
     # 1. Running runner processes first (highest priority).
-    foreach ($rr in @(Get-RunningRunners)) {
-        if (-not [string]::IsNullOrWhiteSpace($rr.DirPath)) {
-            & $addCandidate $rr.DirPath $rr.Name $true 'running process'
-        }
+    foreach ($rr in Get-RunningRunners) {
+        & $addCandidate $rr.DirPath $rr.Name $true 'running process'
     }
 
     # 2. Configured VODKA runner and known runner/launcher locations.
@@ -732,49 +853,19 @@ function Find-CandidateRunnerFolders {
     if ($vodkaRunner) {
         & $addCandidate (Split-Path -Parent $vodkaRunner) (Split-Path -Leaf $vodkaRunner) $false 'VODKA settings'
     }
-    $localApp = $env:LOCALAPPDATA
-    if (-not [string]::IsNullOrWhiteSpace($localApp)) {
-        foreach ($knownRel in @('cnf-larp', 'cnf-larp\bin', 'vodka', 'vodka\bin', 'minixs', 'minixs\bin', 'jaxe', 'jaxe\bin', 'Ignition', 'Ignition\larp', 'Ignition\larp\bin', 'Ignition\vodka', 'Ignition\vodka\bin', 'Ignition\minixs', 'Ignition\minixs\bin', 'Ignition\jaxe', 'Ignition\jaxe\bin')) {
-            & $inspectDir (Join-Path $localApp $knownRel) 'LocalAppData'
-        }
-        $americasSourcesDirs = [System.Collections.Generic.List[string]]::new()
-        $americasSourcesDirs.Add((Join-Path $localApp 'AmericasLauncher\sources'))
-        $americasCfgPath = Join-Path $localApp 'AmericasLauncher\config.json'
-        if ([System.IO.File]::Exists($americasCfgPath)) {
-            try {
-                $americasCfg = [System.IO.File]::ReadAllText($americasCfgPath) | ConvertFrom-Json
-                foreach ($propName in @('CustomRunnersDir', 'customRunnersDir')) {
-                    if ($americasCfg.PSObject.Properties[$propName]) {
-                        $customDir = [string]$americasCfg.$propName
-                        if (-not [string]::IsNullOrWhiteSpace($customDir)) {
-                            $customNorm = Normalize-DirPath $customDir
-                            if (-not [string]::IsNullOrWhiteSpace($customNorm) -and [System.IO.Directory]::Exists($customNorm)) {
-                                $americasSourcesDirs.Add((Join-Path $customNorm 'sources'))
-                            }
-                        }
-                        break
-                    }
-                }
-            } catch {}
-        }
-        foreach ($sources in $americasSourcesDirs) {
-            if (-not [System.IO.Directory]::Exists($sources)) { continue }
-            foreach ($source in Get-ChildItem -LiteralPath $sources -Directory -ErrorAction SilentlyContinue) {
-                & $inspectDir $source.FullName 'AmericasLauncher'
-            }
-        }
-        $ignRoot = Join-Path $localApp 'Ignition'
-        if ([System.IO.Directory]::Exists($ignRoot)) {
-            try {
-                foreach ($ignSub in @(Get-ChildItem -LiteralPath $ignRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 25)) {
-                    & $inspectDir $ignSub.FullName 'Ignition'
-                }
-            } catch {}
+    if ($env:XSEMU_RUNNERS_DIR -match '^(?:[a-z]:[\\/]|[\\/]{2})') {
+        foreach ($package in Get-ChildItem -LiteralPath $env:XSEMU_RUNNERS_DIR -Directory -ErrorAction SilentlyContinue) {
+            & $inspectDir $package.FullName 'XSEmu settings'
         }
     }
-    $roamingApp = $env:APPDATA
-    if (-not [string]::IsNullOrWhiteSpace($roamingApp)) {
-        & $inspectDir (Join-Path $roamingApp 'Ignition') 'AppData'
+    foreach ($appData in Get-AppDataRoots) {
+        foreach ($container in @($appData, (Join-Path $appData 'Programs'))) {
+            foreach ($entry in Get-ChildItem -LiteralPath $container -Directory -ErrorAction SilentlyContinue) {
+                if ($entry.Name -in $LAUNCHER_FOLDERS -or (Test-MatchesPattern $entry.Name $RUNNER_FOLDER_PATTERNS)) {
+                    & $inspectDir $entry.FullName 'AppData'
+                }
+            }
+        }
     }
 
     # 3. Bundle directory, its parent, and sibling directories.
@@ -811,11 +902,8 @@ function Find-CandidateRunnerFolders {
     }
 
     # 5. Fixed drives: targeted scan of common runner / Games folders.
-    $namePatterns = @(
-        '*larp*', '*cnf*', '*gimzzy*', '*ignition*', '*vodka*', '*minixs*', '*jaxe*', '*dilih*', '*ditto*',
-        '*vesper*', '*victory*', '*thanos*', '*kittygasm*', '*scarlett*', '*foxhound*', '*darner*', '*oceandrive*', '*xmem*',
-        '*runner*', '*gta*', '*vise*'
-    )
+    $namePatterns = $RUNNER_FOLDER_PATTERNS + @('*ignition*', '*americaslauncher*', '*xsemu*',
+        '*vilauncher*', '*vicelauncher*', '*runner*', '*gta*', '*vise*')
     try {
         $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed -and $_.IsReady })
         foreach ($drv in $drives) {
@@ -887,7 +975,8 @@ function Show-FolderBrowserDialog {
 function Resolve-ExplicitTargetPath {
     param(
         [Parameter(Mandatory = $true)][string]$RawPath,
-        [Parameter(Mandatory = $true)][string]$Mode
+        [Parameter(Mandatory = $true)][string]$Mode,
+        [switch]$ConfirmUnknown
     )
 
     $cleaned = Sanitize-UserPath $RawPath
@@ -898,6 +987,10 @@ function Resolve-ExplicitTargetPath {
 
     if ([System.IO.File]::Exists($cleaned)) {
         $leafName = Split-Path -Leaf $cleaned
+        if ($Mode -eq 'install' -and (Test-IsNotRunnerName $leafName)) {
+            Write-Err "Select your runner executable or its folder. '$leafName' is excluded from runner detection."
+            return $null
+        }
         $parentDir = Split-Path -Parent $cleaned
         Write-Info "File '$leafName' detected -> using its folder: $parentDir"
         $cleaned = $parentDir
@@ -910,6 +1003,7 @@ function Resolve-ExplicitTargetPath {
     }
 
     $resolved = Resolve-SubfolderRedirect -Dir $targetDir -Mode $Mode
+    if ($null -eq $resolved) { return $null }
     $targetDir = $resolved.DirPath
     $runnerExes = @($resolved.RunnerExes)
 
@@ -927,7 +1021,20 @@ function Resolve-ExplicitTargetPath {
     } elseif ($Mode -eq 'uninstall' -and (Test-HasViseInstalled -Dir $targetDir)) {
         Write-Ok "Existing VISE installation detected in $targetDir"
     } else {
-        Write-Warn "No known runner executable found in '$targetDir'; proceeding with explicit target."
+        $exes = @(Get-ChildItem -LiteralPath $targetDir -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+            Where-Object Extension -IEQ '.exe')
+        $eligible = @($exes | Where-Object { -not (Test-IsNotRunnerName $_.Name) } |
+            Select-Object -ExpandProperty Name)
+        if ($Mode -eq 'install' -and $exes.Count -gt 0 -and $eligible.Count -eq 0) {
+            Write-Err "No runner executable was found in '$targetDir'. Select the runner folder."
+            return $null
+        }
+        Write-Warn "No supported runner executable was found in '$targetDir'."
+        if ($ConfirmUnknown) {
+            $confirm = Read-PromptLine '  Continue with this folder anyway (custom/renamed runner)? [y/N]: '
+            if ($null -eq $confirm -or $confirm.Trim() -notmatch '^[Yy]') { return $null }
+            $runnerExes = $eligible
+        }
     }
 
     return [PSCustomObject]@{
@@ -941,7 +1048,7 @@ function Resolve-TargetRunnerFolder {
         [Parameter(Mandatory = $true)][string]$Mode # 'install' or 'uninstall'
     )
 
-    Write-Info 'Scanning for runner folders, including AmericasLauncher builds...'
+    Write-Info 'Scanning for runner folders and launcher-managed builds...'
     $detected = @(Find-CandidateRunnerFolders)
 
     while ($true) {
@@ -1000,71 +1107,8 @@ function Resolve-TargetRunnerFolder {
             continue
         }
 
-        # If the user dragged or pasted the runner .exe itself, use its parent folder cleanly.
-        if ([System.IO.File]::Exists($chosenPath)) {
-            $leafName = Split-Path -Leaf $chosenPath
-            $parentDir = Split-Path -Parent $chosenPath
-            Write-Info "File '$leafName' detected -> using its folder: $parentDir"
-            $chosenPath = $parentDir
-        }
-
-        $targetDir = Normalize-DirPath $chosenPath
-        if ([string]::IsNullOrWhiteSpace($targetDir) -or -not [System.IO.Directory]::Exists($targetDir)) {
-            Write-Err "Folder does not exist: $chosenPath"
-            continue
-        }
-
-        # Auto-redirect CNF-Larp/GIMZZY bin\, Ignition larp\bin\, or Rust target\release.
-        $resolved = Resolve-SubfolderRedirect -Dir $targetDir -Mode $Mode
-        $targetDir = $resolved.DirPath
-        $runnerExes = @($resolved.RunnerExes)
-
-        if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
-            Write-GameDataTargetError -Dir $targetDir
-            continue
-        }
-        if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-HasVodkaLauncherOrSetup -Dir $targetDir)) {
-            Write-Err "Select the folder containing vodka.exe. No VODKA runner was found in '$targetDir'."
-            continue
-        }
-
-        if ($runnerExes.Count -gt 0) {
-            Write-Ok "Runner verified: $($runnerExes -join ', ') in $targetDir"
-            return [PSCustomObject]@{
-                DirPath    = $targetDir
-                RunnerExes = $runnerExes
-            }
-        }
-
-        # For uninstall, allow proceeding if VISE files are already present even without a known exe.
-        if ($Mode -eq 'uninstall' -and (Test-HasViseInstalled -Dir $targetDir)) {
-            Write-Ok "Existing VISE installation detected in $targetDir"
-            return [PSCustomObject]@{
-                DirPath    = $targetDir
-                RunnerExes = @()
-            }
-        }
-
-        # Neither a known runner nor game folder -> warn clearly and require explicit confirmation.
-        Write-Host ''
-        Write-Warn "No supported runner executable ($($RUNNER_PATTERNS -join ', ')) was found in:"
-        Write-Host "      $targetDir" -ForegroundColor White
-        $otherExes = @()
-        try {
-            $otherExes = @(Get-ChildItem -LiteralPath $targetDir -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -First 8)
-        } catch {}
-        if ($otherExes.Count -gt 0) {
-            Write-Host "      Other .exe files here: $($otherExes -join ', ')" -ForegroundColor DarkGray
-        } else {
-            Write-Host '      No .exe files were found in this folder at all.' -ForegroundColor DarkGray
-        }
-        $confirm = Read-PromptLine '  Continue with this folder anyway (custom/renamed runner)? [y/N]: '
-        if ($null -ne $confirm -and $confirm.Trim() -match '^[Yy]') {
-            return [PSCustomObject]@{
-                DirPath    = $targetDir
-                RunnerExes = $otherExes
-            }
-        }
+        $selection = Resolve-ExplicitTargetPath -RawPath $chosenPath -Mode $Mode -ConfirmUnknown
+        if ($null -ne $selection) { return $selection }
     }
 }
 
@@ -1074,9 +1118,7 @@ function Wait-ForRunnerClosed {
         [bool]$Interactive = $true
     )
     while ($true) {
-        $runningHere = @(Get-RunningRunners -IncludeGame | Where-Object {
-            -not [string]::IsNullOrWhiteSpace($_.DirPath) -and ($_.DirPath -ieq $TargetDir)
-        })
+        $runningHere = @(Get-RunningRunners -TargetDir $TargetDir)
         if ($runningHere.Count -eq 0) {
             return $true
         }
