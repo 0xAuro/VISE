@@ -5551,8 +5551,93 @@ bool menu_bridge_and_libs_tests()
         const auto lib_src_dir = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
         std::string math_src;
         std::string bridge_src;
+        std::string vehicle_src;
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
+        CHECK(read_file_text(lib_src_dir / "vehicle_helpers.luau", vehicle_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
+
+        // npc_director: a cleanup() called from a spawn's on_ready (a mission giving up when a
+        // spawn times out) cancels every other pending spawn for good, and each model is
+        // released once. Spawns queued from on_ready are kept.
+        {
+            std::string director_src;
+            std::string nav_src;
+            CHECK(read_file_text(lib_src_dir / "npc_director.luau", director_src));
+            CHECK(read_file_text(lib_src_dir / "world_nav.luau", nav_src));
+            TempDir npc("npc-director");
+            CHECK(!npc.path.empty());
+            CHECK(std::filesystem::create_directories(npc.path / "lib"));
+            CHECK(npc.write("lib/npc_director.luau", director_src));
+            CHECK(npc.write("lib/world_nav.luau", nav_src));
+            CHECK(npc.write("npc.luau", R"(
+                local NpcDirector = require("npc_director")
+                local loaded, releases, created = false, 0, 0
+                local h = NpcDirector.hooks
+                h.resolve_model = function(m) return "0x0000000000000001" end
+                h.request_model = function() return true end
+                h.has_model_loaded = function() return loaded end
+                h.release_model = function() releases += 1; return true end
+                h.create_ped = function() created += 1; return true end
+                h.find_spawned_ped = function() return if created > 0 then string.format("%016X", 0xA0 + created) else nil end
+                h.entity_exists = function() return true end
+                h.entity_dead = function() return false end
+                h.delete_ped = function() return true end
+                h.release_ped = function() return true end
+
+                local dir = NpcDirector.Director.new({ auto_cleanup_on_unload = false })
+                local fast = { model = "m", x = 1, y = 2, z = 3, snap_ground = false, timeout_ms = 50 }
+                local slow = { model = "m", x = 1, y = 2, z = 3, snap_ground = false, timeout_ms = 100000 }
+                local slow_ready = false
+                dir:spawn_async(fast, function() dir:cleanup("release") end)
+                dir:spawn_async(slow, function() slow_ready = true end)
+                for _ = 1, 3 do dir:tick(0.03) end
+                assert(dir:pending_count() == 0, "pending after cleanup: " .. dir:pending_count())
+                loaded = true
+                for _ = 1, 5 do dir:tick(0.03) end
+                assert(not slow_ready and created == 0 and dir:count() == 0, "a cancelled spawn came back")
+                assert(releases == 2, "models released " .. releases .. " times, not 2")
+
+                -- A spawn queued from on_ready is kept and finishes.
+                local chained = false
+                dir:spawn_async(fast, function()
+                    dir:spawn_async(fast, function(ped) chained = ped ~= nil end)
+                end)
+                for _ = 1, 5 do dir:tick(0.03) end
+                assert(chained and dir:count() == 2, "the chained spawn was lost")
+                vise.log("npc director ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(npc.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "npc director ok");
+            host.plugin.stop();
+        }
+
+        // ViseHelpers.model_hash64 (pure Luau) must match vise.mm3_64 and the game's
+        // model-name table: A-Z fold to a-z and a backslash folds to a slash.
+        {
+            std::string helpers_src;
+            CHECK(read_file_text(lib_src_dir / "vise_helpers.luau", helpers_src));
+            TempDir helpers("helpers-hash");
+            CHECK(!helpers.path.empty());
+            CHECK(std::filesystem::create_directories(helpers.path / "lib"));
+            CHECK(helpers.write("lib/vise_helpers.luau", helpers_src));
+            CHECK(helpers.write("hash.luau", R"(
+                local H = require("vise_helpers")
+                local bs = string.char(92)
+                assert(H.model_hash64("banshee") == "0x4892BE1F9E76DE37")
+                for _, name in { "adder", "BANSHEE", "a_name_longer_than_16_bytes", "a" .. bs .. "b",
+                                 "props" .. bs .. "Crate", "folder" .. bs .. "a_name_past_sixteen" } do
+                    assert(H.model_hash64(name) == vise.mm3_64(name), name)
+                end
+                vise.log("helpers hash ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(helpers.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "helpers hash ok");
+            host.plugin.stop();
+        }
 
         // A newly loaded bridge must ignore the last command left on disk.
         // Simulate the mailbox without touching the user's menu files.
@@ -5603,6 +5688,12 @@ bool menu_bridge_and_libs_tests()
             CHECK(!!out);
         }
         {
+            std::ofstream out(scripts_dir / "lib" / "vehicle_helpers.luau",
+                              std::ios::binary | std::ios::trunc);
+            out.write(vehicle_src.data(), static_cast<std::streamsize>(vehicle_src.size()));
+            CHECK(!!out);
+        }
+        {
             std::ofstream out(scripts_dir / "lib" / "menu_bridge.luau",
                               std::ios::binary | std::ios::trunc);
             out.write(bridge_src.data(), static_cast<std::streamsize>(bridge_src.size()));
@@ -5623,6 +5714,17 @@ bool menu_bridge_and_libs_tests()
                 assert(Math.inv_lerp(10, 20, 15) == 0.5)
                 assert(Math.remap(50, 0, 100, 0, 200, true) == 100)
                 assert(Math.round(2.6) == 3 and Math.round(-2.6) == -3)
+                local Vehicle = require("vehicle_helpers")
+                assert(Vehicle.format_heading(0) == "000 deg N")
+                -- A heading that is not a number printed as -9223372036854775808; NaN decimals raised an error
+                assert(Vehicle.format_heading(0 / 0) == "--- deg" and Vehicle.format_heading(math.huge) == "--- deg")
+                assert(Vehicle.format_telemetry(10, 0 / 0) == "36.0 KM/H | --- deg")
+                assert(Vehicle.format_speed(10, false, 0 / 0) == "36 KM/H")
+                assert(Math.round(2.5) == 3 and Math.round(-2.5) == -3)
+                -- v + 0.5 rounds up to 1.0 here, and past 2^52 it moves odd integers to the next even one
+                assert(Math.round(0.49999999999999994) == 0 and Math.round(-0.49999999999999994) == 0)
+                assert(Math.round(4503599627370497) == 4503599627370497)
+                assert(Math.round(-4503599627370497) == -4503599627370497)
                 assert(math.abs(Math.vec3_dist(0, 0, 0, 3, 4, 0) - 5.0) < 1e-6)
                 local nx, ny, nz = Math.vec3_normalize(0, 5, 0)
                 assert(math.abs(nx) < 1e-6 and math.abs(ny - 1.0) < 1e-6 and math.abs(nz) < 1e-6)
@@ -7722,7 +7824,8 @@ bool ui_kit_tests()
     // One step a tick: a tick has an execution budget, and drawing a menu is
     // most of one.
     // A named constant: CHECK prints its argument, which would make the whole
-    // script one string literal, past MSVC's limit of 16,380 bytes a literal.
+    // script one string literal, past MSVC's limit of 16,380 bytes a literal. The script
+    // itself is two adjacent literals for the same reason.
     static const char* const ui_kit_script = R"(
         local UI = require("ui_kit")
         local Draw, Input = UI.draw, UI.input
@@ -7841,6 +7944,24 @@ bool ui_kit_tests()
             }, { save = "kit_test" })
             assert(again:value("flag") == true and again:value("level") == 6 and again:value("mode") == "C")
         end)
+        -- A choice index that is not a whole number is put right (rounded down, NaN counts as the
+        -- first option), so the row always shows one of its options and presses stay whole.
+        run(function()
+            local odd = UI.menu("Odd", {
+                UI.choice("Nan", { "A", "B", "C" }, 0 / 0, nil, { id = "nan" }),
+                UI.choice("Half", { "A", "B", "C" }, 2.5, nil, { id = "half" }),
+            })
+            local text, index = odd:value("nan")
+            assert(text == "A" and index == 1, "NaN index: " .. tostring(text) .. " " .. tostring(index))
+            text, index = odd:value("half")
+            assert(text == "B" and index == 2, "2.5 index: " .. tostring(text) .. " " .. tostring(index))
+            odd:set_value("half", 2.75)
+            text, index = odd:value("half")
+            assert(text == "B" and index == 2, "set 2.75: " .. tostring(text) .. " " .. tostring(index))
+            odd:set_value("half", 0 / 0)
+            text, index = odd:value("half")
+            assert(text == "A" and index == 1, "set NaN: " .. tostring(text) .. " " .. tostring(index))
+        end)
         -- A row on_open hides gives up the highlight, and A does not run it.
         local hid, ran_hidden, ran_shown = nil, false, false
         run(function()
@@ -7869,7 +7990,8 @@ bool ui_kit_tests()
             assert(UI.busy() and UI.is_open(alert), "an alert takes the controls")
             assert(alert.drawn.title == "NO NETWORK CONNECTION" and alert.drawn.lines == 1,
                 tostring(alert.drawn.title) .. " " .. tostring(alert.drawn.lines))
-            assert(alert.drawn.hints == 1, "one hint: GOT IT")
+)"
+R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
         end)
         press("back")
         run(function() assert(UI.is_open(alert) and closed_with == nil, "B does nothing without a B hint") end)
@@ -8235,6 +8357,21 @@ bool ui_kit_tests()
             vise.events.emit("vise.ui_kit.focus", heard[1])
         end)
         idle()
+        -- A HUD that removes itself while it draws (a timed message) does not
+        -- hide the next HUD that frame.
+        local hud_seen, hud_first, hud_second = {}, nil, nil
+        run(function()
+            hud_first = UI.hud(function()
+                table.insert(hud_seen, "first")
+                hud_first:remove()
+            end)
+            hud_second = UI.hud(function() table.insert(hud_seen, "second") end)
+        end)
+        idle()
+        run(function()
+            assert(table.concat(hud_seen, ",") == "first,second", table.concat(hud_seen, ","))
+            hud_second:remove()
+        end)
         run(function()
             assert(UI.is_open(again), "our own menu stays")
             UI.close_all()
@@ -8660,6 +8797,48 @@ bool ui_kit_tests()
                                              "unavailable): the kit's own font and buttons for now"));
     CHECK(told >= 1 && told <= 16);
     host.plugin.stop();
+
+    // On the overlay backend a piece with a number the overlay refuses (NaN, or too big for a
+    // float) must be left out: the overlay raises, and VISE then stops calling the kit's HUD
+    // function for good, so nothing the kit draws would show again.
+    {
+        TempDir odir("ui-kit-overlay");
+        CHECK(!odir.path.empty());
+        CHECK(std::filesystem::create_directories(odir.path / "lib", ec) && !ec);
+        for (const char* name : {"ui_kit_draw.luau", "ui_kit_font.luau"})
+            CHECK(std::filesystem::copy_file(lib_src_dir / name, odir.path / "lib" / name, ec) && !ec);
+        CHECK(odir.write("overlay_probe.luau", R"(
+            local Draw = require("ui_kit_draw")
+            Draw.use("overlay")
+            vise.on_tick(function()
+                Draw.begin_frame(1 / 60)
+                Draw.rect(0 / 0, 10, 50, 50)
+                Draw.rect(10, 10, 50, 50, { 0 / 0, 255, 255, 1 })
+                Draw.rect(10, 10, 50, 50, { 1e39, 255, 255, 1 })
+                Draw.text("after the bad pieces", 0 / 0, 40, { size = 20 })
+                Draw.rect(10, 10, 50, 50, { 255, 0, 0, 1 })
+                Draw.text("still drawn", 20, 40, { size = 20 })
+                Draw.end_frame()
+            end)
+        )"));
+        Host ohost;
+        CHECK(ohost.start());
+        SimpleUiBridge ui;
+        const auto bridge = ui.table();
+        CHECK(ohost.set_ui_bridge(&bridge) == VISE_OK);
+        CHECK(ohost.watch(odir.path) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.0) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.25) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.016) == VISE_OK);
+        CHECK(ohost.dispatch_ui(1) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.016) == VISE_OK);
+        CHECK(ohost.dispatch_ui(1) == VISE_OK);
+        CHECK(ohost.logs.reload_failures == 0u && ohost.logs.tick_failures == 0u);
+        CHECK(ohost.logs.ui_failures == 0u);
+        CHECK(std::count(ui.hud_texts.begin(), ui.hud_texts.end(), std::string("still drawn")) == 2);
+        CHECK(std::count(ui.hud_texts.begin(), ui.hud_texts.end(), std::string("after the bad pieces")) == 0);
+        ohost.plugin.stop();
+    }
     return true;
 }
 
@@ -10625,6 +10804,26 @@ bool phone_canvas_tests()
                 choice_app:adjust_selected(1)
                 assert(choice_app.rows[1].value == 2)
 
+                -- A choice value that is NaN or infinite counts as the first choice: it draws
+                -- as that choice, and pressing it moves on from there instead of storing NaN.
+                local odd_app = PhoneApp.create_app({
+                    id = "odd",
+                    title = "Odd values",
+                    rows = {
+                        { kind = "choice", label = "Nan", choices = { "A", "B" }, value = nan },
+                        { kind = "choice", label = "Huge", choices = { "A", "B" }, value = math.huge },
+                    },
+                })
+                odd_app.visible = true
+                odd_app:move_selection(1)
+                odd_app:adjust_selected(1)
+                assert(odd_app.rows[2].value == 2, "pressed huge value: " .. tostring(odd_app.rows[2].value))
+                odd_app.rows[2].value = -math.huge
+                vise.ui.on_hud(function()
+                    odd_app:draw()
+                    vise.log("odd_app_drawn")
+                end)
+
                 assert(c:destroy() == true)
                 vise.log("phone_app_hardening_ok")
             )lua"));
@@ -10638,6 +10837,12 @@ bool phone_canvas_tests()
             CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
             CHECK(host.logs.last_info() == "phone_app_hardening_ok");
             CHECK(ui.canvases.empty());
+            // Drawing the rows with odd values neither raises nor leaves a clip rect pushed.
+            ui.clip_depth = 0;
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(host.logs.ui_failures == 0u);
+            CHECK(host.logs.last_info() == "odd_app_drawn");
+            CHECK(ui.clip_depth == 0);
             host.plugin.stop();
         }
     }
@@ -11030,6 +11235,21 @@ bool modder_dx_tests()
             assert(restored:get(H5, "plate") == "VISE6")
             assert(math.abs(restored:get(H5, "fuel") - 0.62) < 1e-6)
             assert(restored:entity_for_id("personal_banshee") == H5)
+
+            -- A listener that unsubscribes itself while it is told does not hide the next one.
+            local once_store = EntityMeta.scope("unsubscribe_in_callback")
+            local heard = {}
+            local unsubscribe_once
+            unsubscribe_once = once_store:on_prune(function()
+                table.insert(heard, "once")
+                unsubscribe_once()
+            end)
+            once_store:on_prune(function() table.insert(heard, "always") end)
+            local H6 = "ENT0000000000006"
+            assert(once_store:set(H6, "k", 1) and once_store:clear_entity(H6))
+            assert(table.concat(heard, ",") == "once,always", table.concat(heard, ","))
+            assert(once_store:set(H6, "k", 1) and once_store:clear_entity(H6))
+            assert(table.concat(heard, ",") == "once,always,always", table.concat(heard, ","))
 
             vise.log("entity_meta_ok")
         )lua"));
