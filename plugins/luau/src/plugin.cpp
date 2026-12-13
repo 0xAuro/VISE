@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +34,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -455,6 +457,13 @@ using vise::luau::parse_hex_u64;
 using vise::luau::parse_i64_string;
 using vise::luau::parse_signature;
 using vise::luau::parse_u64_string;
+
+std::string_view lua_string_arg(lua_State* vm, int idx)
+{
+    std::size_t len = 0;
+    const char* text = lua_tolstring(vm, idx, &len);
+    return text != nullptr ? std::string_view(text, len) : std::string_view{};
+}
 
 int resolve_lua_vk_arg(lua_State* vm, int idx)
 {
@@ -906,11 +915,19 @@ using ModuleVersions = std::map<std::string, ModuleVersion>;
 constexpr std::size_t max_watched_modules_per_script = 64;
 
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
-                        std::size_t limit, std::string& source)
+                        std::size_t limit, std::string& source, std::string* file_key = nullptr)
 {
     const auto path = vise::luau::resolve_module_path(directory, name);
     if (!path)
         return "require() rejected invalid or missing module";
+    // One key per file: on Windows "Counter" and "counter" find the same file, and
+    // canonical() spells it as it is on disk, so both names share one module.
+    if (file_key != nullptr) {
+        std::error_code canonical_ec;
+        const auto canonical = std::filesystem::canonical(*path, canonical_ec);
+        const auto key_utf8 = (canonical_ec ? *path : canonical).generic_u8string();
+        file_key->assign(key_utf8.begin(), key_utf8.end());
+    }
     std::ifstream file(*path, std::ios::binary);
     if (!file)
         return "require() could not open module";
@@ -1080,6 +1097,7 @@ public:
     bool load(const std::string& source, const char* chunk = "=offline Luau");
     void activate();
     void tick(double dt);
+    void report_dropped_logs() noexcept;
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
@@ -1430,6 +1448,9 @@ private:
     std::array<uint8_t, 256> input_prev_{};
     std::array<uint8_t, 256> input_curr_{};
     bool pad_watched_ = false;
+    // Unknown key / button / axis names this script was told about (a few, once each).
+    std::set<std::string, std::less<>> warned_input_names_;
+    void warn_unknown_input_name(std::string_view kind, std::string_view name) noexcept;
     uint32_t pad_prev_ = 0;
     uint32_t pad_curr_ = 0;
     std::vector<QueuedEvent> init_events_;
@@ -1460,6 +1481,7 @@ private:
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
     std::size_t ui_log_count_ = 0;
+    std::size_t dropped_logs_ = 0; // vise.log lines past a budget, reported on the next tick
     uint64_t perf_ticks_ = 0;
     double perf_last_ms_ = 0.0;
     double perf_max_ms_ = 0.0;
@@ -1475,8 +1497,9 @@ private:
     uint64_t next_spawn_token_ = 1u;
     bool in_spawn_filter_ = false;
     std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
-    std::map<std::string, int> module_cache_;
-    std::vector<std::string> module_loading_stack_;
+    std::map<std::string, int> module_cache_;         // by the name passed to require()
+    std::map<std::string, int> module_file_cache_;    // by the module file (see read_module)
+    std::vector<std::string> module_loading_stack_;   // module files being loaded
 };
 
 std::size_t EventBus::emit(Script* emitter, std::string_view name,
@@ -2078,15 +2101,21 @@ int Script::log(lua_State* vm)
             auto& line = self.init_logs_[self.init_log_count_++];
             std::copy_n(text, length, line.text.data());
             line.length = length;
+        } else {
+            ++self.dropped_logs_;
         }
     } else if (self.ui_bridge_active_ != nullptr) {
         if (self.ui_log_count_ < log_limit) {
             ++self.ui_log_count_;
             self.host_.log(VISE_LOG_INFO, std::string_view(text, length));
+        } else {
+            ++self.dropped_logs_;
         }
     } else if (self.tick_log_count_ < log_limit) {
         ++self.tick_log_count_;
         self.host_.log(VISE_LOG_INFO, std::string_view(text, length));
+    } else {
+        ++self.dropped_logs_;
     }
     return 0;
 }
@@ -2677,6 +2706,32 @@ int Script::memory_read_string(lua_State* vm)
     return 1;
 }
 
+// An unknown name reads as not pressed (or 0), as documented. Say so once per name so a
+// typo in a key name does not fail silently; a handful of names per script at most.
+void Script::warn_unknown_input_name(std::string_view kind, std::string_view name) noexcept
+{
+    constexpr std::size_t max_warned_names = 16u;
+    constexpr std::size_t max_shown_bytes = 32u;
+    try {
+        std::string key(kind);
+        key += ':';
+        key.append(name.substr(0, max_shown_bytes));
+        if (warned_input_names_.size() >= max_warned_names || warned_input_names_.contains(key))
+            return;
+        warned_input_names_.insert(key);
+        std::string shown;
+        for (const char ch : name.substr(0, max_shown_bytes))
+            shown += (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+        if (name.size() > max_shown_bytes)
+            shown += "...";
+        const bool axis = kind == "axis";
+        host_.log(VISE_LOG_WARN, std::string(display_name()) + ": vise.input does not know the " + std::string(kind) +
+                                     " name '" + shown + "'; it always reads as " +
+                                     (axis ? "0" : "not pressed") + " (see the names in docs/modding-guide.md)");
+    } catch (...) {
+    }
+}
+
 int Script::input_is_key_down(lua_State* vm)
 {
     const double vk = luaL_checknumber(vm, 1);
@@ -2692,6 +2747,8 @@ int Script::input_is_down(lua_State* vm)
 {
     const int vk = resolve_lua_vk_arg(vm, 1);
     if (vk < 0) {
+        if (lua_type(vm, 1) == LUA_TSTRING)
+            script(vm).warn_unknown_input_name("key", lua_string_arg(vm, 1));
         lua_pushboolean(vm, 0);
         return 1;
     }
@@ -2703,6 +2760,8 @@ int Script::input_just_pressed(lua_State* vm)
 {
     auto& self = script(vm);
     const int vk = resolve_lua_vk_arg(vm, 1);
+    if (vk < 0 && lua_type(vm, 1) == LUA_TSTRING)
+        self.warn_unknown_input_name("key", lua_string_arg(vm, 1));
     if (vk < 0 || self.loading_) {
         lua_pushboolean(vm, 0);
         return 1;
@@ -2727,7 +2786,10 @@ int Script::input_pad_connected(lua_State* vm)
 
 int Script::input_pad_is_down(lua_State* vm)
 {
-    const uint32_t mask = vise::luau::resolve_pad_button(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const uint32_t mask = vise::luau::resolve_pad_button(name);
+    if (mask == 0u)
+        script(vm).warn_unknown_input_name("button", name);
     vise::luau::request_pad_polling();
     lua_pushboolean(vm, (vise::luau::current_pad_state().buttons & mask) != 0u ? 1 : 0);
     return 1;
@@ -2736,7 +2798,10 @@ int Script::input_pad_is_down(lua_State* vm)
 int Script::input_pad_just_pressed(lua_State* vm)
 {
     auto& self = script(vm);
-    const uint32_t mask = vise::luau::resolve_pad_button(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const uint32_t mask = vise::luau::resolve_pad_button(name);
+    if (mask == 0u)
+        self.warn_unknown_input_name("button", name);
     vise::luau::request_pad_polling();
     if (mask == 0u || self.loading_) {
         lua_pushboolean(vm, 0);
@@ -2756,7 +2821,10 @@ int Script::input_pad_just_pressed(lua_State* vm)
 
 int Script::input_pad_axis(lua_State* vm)
 {
-    const int axis = vise::luau::resolve_pad_axis(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const int axis = vise::luau::resolve_pad_axis(name);
+    if (axis < 0)
+        script(vm).warn_unknown_input_name("axis", name);
     vise::luau::request_pad_polling();
     const double value =
         axis < 0 ? 0.0
@@ -3033,6 +3101,8 @@ int Script::storage_set(lua_State* vm)
     if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_storage_value_nodes,
                            vise::luau::max_data_string_bytes, err_msg))
         luaL_argerror(vm, 2, err_msg ? err_msg : "invalid storage value");
+    if (vise::luau::contains_nul_string(value))
+        luaL_argerror(vm, 2, "strings in vise.storage cannot hold NUL bytes (\\0)");
 
     const bool ok = self.storage_->set(key, std::move(value));
     lua_pushboolean(vm, ok ? 1 : 0);
@@ -3773,9 +3843,29 @@ void Script::unload(UnloadReason reason)
     vise::luau::spatial_stop_all(this);
 }
 
+void Script::report_dropped_logs() noexcept
+{
+    if (dropped_logs_ == 0)
+        return;
+    std::string_view name = chunk_;
+    if (!name.empty() && (name.front() == '@' || name.front() == '='))
+        name.remove_prefix(1);
+    char message[256];
+    const int written = std::snprintf(
+        message, sizeof(message),
+        "%.*s%svise.log dropped %zu line%s: a script may log %zu lines per tick (and %zu while loading, %zu per UI frame)",
+        static_cast<int>(std::min<std::size_t>(name.size(), 96)), name.data(), name.empty() ? "" : ": ",
+        dropped_logs_, dropped_logs_ == 1 ? "" : "s", log_limit, init_logs_.size(), log_limit);
+    dropped_logs_ = 0;
+    if (written > 0)
+        host_.log(VISE_LOG_WARN,
+                  std::string_view(message, std::min(static_cast<std::size_t>(written), sizeof(message) - 1)));
+}
+
 void Script::tick(double dt)
 {
     const auto perf_start = std::chrono::steady_clock::now();
+    report_dropped_logs();
     tick_log_count_ = 0;
     keep_heap_room();
     for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {
@@ -4969,17 +5059,14 @@ int Script::require_module(lua_State* vm)
         return 1;
     }
 
-    for (const auto& loading_name : self.module_loading_stack_) {
-        if (loading_name == module_key)
-            luaL_errorL(vm, "circular require detected: %s", module_key.c_str());
-    }
     if (self.module_loading_stack_.size() >= vise::luau::max_require_depth)
         luaL_errorL(vm, "require() nesting depth limit exceeded");
 
     std::string source;
+    std::string file_key;
     try {
         const char* error = read_module(self.runtime_->directory->directory(), name_view,
-                                        self.runtime_->limits.max_source_bytes, source);
+                                        self.runtime_->limits.max_source_bytes, source, &file_key);
         if (name_len <= vise::luau::max_module_name_bytes &&
             self.dependencies.size() < max_watched_modules_per_script) {
             ModuleVersion version;
@@ -4993,6 +5080,21 @@ int Script::require_module(lua_State* vm)
         luaL_errorL(vm, "require() out of memory");
     }
 
+    // The same file under another spelling of its name: hand back the module already loaded.
+    if (const auto it = self.module_file_cache_.find(file_key); it != self.module_file_cache_.end()) {
+        try {
+            self.module_cache_.insert_or_assign(module_key, it->second);
+        } catch (const std::bad_alloc&) {
+            luaL_errorL(vm, "require() out of memory");
+        }
+        lua_getref(vm, it->second);
+        return 1;
+    }
+    for (const auto& loading_file : self.module_loading_stack_) {
+        if (loading_file == file_key)
+            luaL_errorL(vm, "circular require detected: %s", module_key.c_str());
+    }
+
     std::size_t bytecode_len = 0;
     const std::unique_ptr<char, FreeDeleter> bytecode(
         luau_compile(source.data(), source.size(), nullptr, &bytecode_len));
@@ -5003,7 +5105,7 @@ int Script::require_module(lua_State* vm)
     if (luau_load(vm, chunk_name.c_str(), bytecode.get(), bytecode_len, 0) != LUA_OK)
         lua_error(vm);
 
-    self.module_loading_stack_.push_back(module_key);
+    self.module_loading_stack_.push_back(file_key);
     const int status = lua_pcall(vm, 0, 1, 0);
     self.module_loading_stack_.pop_back();
 
@@ -5012,6 +5114,7 @@ int Script::require_module(lua_State* vm)
 
     const int ref = lua_ref(vm, -1);
     self.module_cache_.insert_or_assign(module_key, ref);
+    self.module_file_cache_.insert_or_assign(file_key, ref);
     return 1;
 }
 

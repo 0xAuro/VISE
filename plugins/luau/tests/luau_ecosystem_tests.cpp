@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -595,6 +596,19 @@ bool unit_storage_and_input()
         CHECK(!reopened.load() && reopened.size() == 0u);
         std::ofstream(path, std::ios::trunc) << R"({"msg":"bad\u0000nul"})";
         CHECK(!reopened.load() && reopened.size() == 0u);
+        // The loader refuses a NUL in a string, so the store must never write one.
+        {
+            vise::luau::ScriptStorage writer(path);
+            CHECK(writer.set("ok", vise::luau::DataValue(1.0)));
+            CHECK(!writer.set("msg", vise::luau::DataValue(std::string("bad\0nul", 7))));
+            vise::luau::DataObject nul_key;
+            nul_key[std::string("k\0", 2)] = vise::luau::DataValue(1.0);
+            CHECK(!writer.set("nested", vise::luau::DataValue(std::move(nul_key))));
+            auto staged = writer.stage();
+            CHECK(!staged.set("msg", vise::luau::DataValue(std::string("bad\0nul", 7))));
+            vise::luau::ScriptStorage check(path);
+            CHECK(check.load() && check.size() == 1u);
+        }
         std::ofstream(path, std::ios::binary | std::ios::trunc) << "\xEF\xBB\xBF" << R"({"bom":7})";
         CHECK(reopened.load() && reopened.size() == 1u);
         CHECK(reopened.get("bom") && *reopened.get("bom") == vise::luau::DataValue(7.0));
@@ -617,6 +631,25 @@ bool unit_storage_and_input()
         for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
             CHECK(entry.path().filename().string().find("busy.json.tmp.") != 0u);
         CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(2.0));
+    }
+    // A reader that lets go after a moment (a virus scan or the search indexer opening the
+    // save) must not cost the write: the replace waits a short, bounded while for it.
+    {
+        const auto path = good->parent_path() / "brief.json";
+        vise::luau::ScriptStorage store(path);
+        CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        auto reader = std::make_unique<std::ifstream>(path, std::ios::binary);
+        CHECK(reader->is_open());
+        std::thread release([&reader] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            reader.reset();
+        });
+        const bool saved = store.set("value", vise::luau::DataValue(2.0));
+        release.join();
+        CHECK(saved);
+        vise::luau::ScriptStorage reopened(path);
         CHECK(reopened.load() && reopened.get("value") &&
               *reopened.get("value") == vise::luau::DataValue(2.0));
     }
@@ -1037,6 +1070,11 @@ bool storage_persistence_and_isolation()
         local ok_bad_v = pcall(vise.storage.set, "fn", function() end)
         local ok_nan = pcall(vise.storage.set, "nan", 0 / 0)
         assert(not ok_bad_k and not ok_bad_v and not ok_nan)
+        -- The file could not be read back with a NUL in a string: refuse it with a clear message.
+        for _, value in { "a\0b", { note = "x\0" }, { ["k\0"] = 1 } } do
+            local ok_nul, err_nul = pcall(vise.storage.set, "nul", value)
+            assert(not ok_nul and string.find(tostring(err_nul), "NUL", 1, true), tostring(err_nul))
+        end
 
         assert(vise.storage.set("flag", true) == true)
         assert(vise.storage.set("num", 123.5) == true)
@@ -1210,6 +1248,15 @@ bool input_offline_and_invalid_keys()
     CHECK(host.core.dispatch(0.016) == VISE_OK);
     CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
     CHECK(host.logs.last_info() == "input_ok");
+    // An unknown name answers false, and says so once (a typo would otherwise fail silently).
+    const auto warned = [](const Logs& logs, std::string_view text) {
+        return std::count_if(logs.warns.begin(), logs.warns.end(),
+                             [&](const std::string& w) { return w.find(text) != std::string::npos; });
+    };
+    CHECK(warned(host.logs, "vise.input does not know the key name 'NO_SUCH_KEY'") == 1);
+    CHECK(warned(host.logs, "the key name 'INVALID'") == 1);
+    CHECK(warned(host.logs, "the key name ''") == 1);
+    CHECK(warned(host.logs, "the key name 'F7'") == 0 && warned(host.logs, "the key name 'f7'") == 0);
     host.plugin.stop();
 
     // Gamepad, no XInput module loaded: everything answers "no pad" without an error.
@@ -1256,6 +1303,9 @@ bool input_offline_and_invalid_keys()
         CHECK(pad_host.core.dispatch(0.016) == VISE_OK);
         CHECK(pad_host.logs.reload_failures == 0 && pad_host.logs.tick_failures == 0);
         CHECK(pad_host.logs.last_info() == "pad_offline_ok");
+        CHECK(warned(pad_host.logs, "does not know the button name 'NO_SUCH_BUTTON'") == 1);
+        CHECK(warned(pad_host.logs, "the button name 'LX'") == 1 && warned(pad_host.logs, "the axis name 'A'") == 1);
+        CHECK(warned(pad_host.logs, "the button name 'A'") == 0 && warned(pad_host.logs, "the axis name 'LX'") == 0);
         pad_host.plugin.stop();
     }
 
@@ -5052,6 +5102,10 @@ bool require_and_config_limits()
                 assert(c1 == c2, "cache identity failed")
                 assert(c1.bump() == 42, "first bump failed")
                 assert(c2.value == 42, "shared cached state failed")
+                -- Windows finds lib/counter.luau for "Counter" too: it must be the same module, not a second copy.
+                if vise.platform() == "windows" then
+                    assert(require("Counter") == c1 and require("COUNTER").value == 42, "a differently cased name loaded a second copy")
+                end
 
                 local calc = require("nested/calc")
                 assert(calc.doubled(10) == 21, "nested require failed")
@@ -9773,6 +9827,42 @@ bool error_messages_tests()
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
         CHECK(host.logs.last_info() == "native_name_ok");
         CHECK(calls == 1u);
+        host.plugin.stop();
+    }
+
+    // Part 6: lines past the vise.log budget are not dropped silently: the next tick says how many.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            for i = 1, 18 do vise.log("init " .. i) end
+            local first = true
+            vise.on_tick(function()
+                if first then
+                    first = false
+                    for i = 1, 20 do vise.log("tick " .. i) end
+                end
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        const auto count_infos = [&](std::string_view prefix) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [&](const std::string& line) { return line.starts_with(prefix); });
+        };
+        CHECK(count_infos("init ") == 16);
+        CHECK(count_infos("tick ") == 16);
+        const auto warned = [&](std::string_view text) {
+            return std::count_if(host.logs.warns.begin(), host.logs.warns.end(), [&](const std::string& line) {
+                return line.find(text) != std::string::npos;
+            });
+        };
+        CHECK(warned("vise.log dropped 2 lines") == 1);
+        CHECK(warned("vise.log dropped 4 lines") == 1);
+        CHECK(warned("may log 16 lines per tick") == 2);
+        CHECK(warned("vise.log dropped") == 2); // nothing more once the script logs within budget
         host.plugin.stop();
     }
     return true;
