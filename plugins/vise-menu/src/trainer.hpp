@@ -975,6 +975,7 @@ private:
         vise::NativeHandle previous_vehicle{};
         bool queue_busy = false;
         std::optional<VehiclePreset> preset_to_apply;
+        uint32_t factory_preset = 0u;
     };
 
     struct AsyncWeaponAcquire {
@@ -1267,11 +1268,12 @@ private:
     void update_hud_snapshot(vise::NativeHandle ped);
 
     void begin_vehicle_spawn(const std::string& model_name, const std::string& display_name,
-                             std::optional<VehiclePreset> preset = std::nullopt);
+                             std::optional<VehiclePreset> preset = std::nullopt,
+                             uint32_t factory_preset = 0u);
     void begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                      const std::string& display_name,
                                      std::optional<VehiclePreset> preset = std::nullopt,
-                                     bool spawn_beside = false);
+                                     bool spawn_beside = false, uint32_t factory_preset = 0u);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1323,7 +1325,8 @@ private:
     MenuPage build_vehicle_presets_page();
     MenuPage build_vehicle_category_page(const std::string& category_id);
     MenuPage build_vehicle_spawn_opts_page();
-    MenuRow make_vehicle_spawn_row(const std::string& model, const std::string& display, bool is_fav);
+    MenuRow make_vehicle_spawn_row(const std::string& model, const std::string& display,
+                                   bool is_fav, uint32_t factory_preset = 0u);
     MenuPage build_weapon_page();
     MenuPage build_weapon_loadouts_page();
     MenuPage build_weapon_give_page();

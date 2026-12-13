@@ -20,6 +20,13 @@ struct VehicleCategoryInfo {
     size_t count;
 };
 
+struct VehicleVariant {
+    const char* model;
+    const char* display;
+    const char* category;
+    uint32_t preset_hash;
+};
+
 struct VehicleEntry {
     const char* model;
     const char* display;
@@ -45,11 +52,11 @@ inline constexpr std::array<VehicleCategoryInfo, 25> kVehicleCategories = {{
     {"veh_cat_boats", "Boats & Watercraft", "BOATS & WATERCRAFT", "Verified boats, airboats, kayaks, and watercraft.", 31u},
     {"veh_cat_helicopters", "Helicopters", "HELICOPTERS", "Verified helicopters.", 8u},
     {"veh_cat_planes", "Planes", "PLANES", "Verified airplanes and jets.", 11u},
-    {"veh_cat_emergency", "Emergency", "EMERGENCY", "Verified emergency and law enforcement vehicles.", 6u},
+    {"veh_cat_emergency", "Police & Emergency", "POLICE & EMERGENCY", "Police, emergency and coast guard vehicles.", 6u},
     {"veh_cat_military", "Military", "MILITARY", "Verified military armor and combat aircraft.", 6u},
     {"veh_cat_commercial", "Commercial", "COMMERCIAL", "Verified commercial haulers and cargo trucks.", 8u},
     {"veh_cat_industrial", "Industrial", "INDUSTRIAL", "Verified heavy industrial and construction equipment.", 8u},
-    {"veh_cat_service", "Service & Buses", "SERVICE & BUSES", "Verified city buses, coaches, and shuttles.", 5u},
+    {"veh_cat_service", "Service & Buses", "SERVICE & BUSES", "Buses, shuttles, taxis and other service vehicles.", 5u},
     {"veh_cat_utility", "Utility", "UTILITY", "Verified farm, airport, and utility vehicles.", 11u},
     {"veh_cat_trailers", "Trailers", "TRAILERS", "Verified cargo, boat, and specialized trailers.", 28u},
     {"veh_cat_trains", "Trains", "TRAINS", "Verified locomotives, metrotrains, and rail cars.", 8u},
@@ -414,6 +421,105 @@ inline constexpr std::array<VehicleEntry, 329> kVehicleCatalog = {{
     {"bus2_dmg", "Whiffler Bus (Damaged)", "veh_cat_variants", 0x04183F18C5BB63B7ULL, true},
     {"bus2_frag", "Whiffler Bus (Fragment)", "veh_cat_variants", 0x8B94586263CA99C1ULL, true},
 }};
+
+// Factory preset hashes from the 1.0.2.1 vehicleinfo catalogs, cross-checked against
+// Kerosene's vehicles.txt and vehicle_parts.txt. A preset selects a kit and parts
+// for an existing base model. Numbered entries are distinct selectable presets.
+inline constexpr auto kVehicleVariants = std::to_array<VehicleVariant>({
+    {"ambulance", "Declasse Ambulance 1", "veh_cat_emergency", 0x7F996E99u},
+    {"ambulance", "Declasse Ambulance 2", "veh_cat_emergency", 0xEAADF9E2u},
+    {"ambulance", "Declasse Ambulance 3", "veh_cat_emergency", 0x2AB73B9Fu},
+    {"ambulance", "Declasse Ambulance 4", "veh_cat_emergency", 0xD23AC207u},
+    {"ambulance", "Declasse Ambulance 5", "veh_cat_emergency", 0x92E0E465u},
+    {"ambulance", "Declasse Ambulance 6", "veh_cat_emergency", 0x6E1A9B59u},
+    {"ambulance2", "Interstate Ambulance (Alternate)", "veh_cat_emergency", 0xFA358EC9u},
+    {"apc", "Police APC", "veh_cat_emergency", 0xC1445B20u},
+    {"bison1800", "Police Bison 1800 1", "veh_cat_emergency", 0x272B583Fu},
+    {"bison1800", "Police Bison 1800 2", "veh_cat_emergency", 0x916E4C03u},
+    {"blast", "Police Blast", "veh_cat_emergency", 0x825481B7u},
+    {"brigade", "Police Brigade", "veh_cat_emergency", 0x86A3B6EDu},
+    {"buffalo", "Police Buffalo (2007)", "veh_cat_emergency", 0x1FD2CC6Cu},
+    {"buffalo6", "Police Buffalo 1", "veh_cat_emergency", 0x845C4327u},
+    {"buffalo6", "Police Buffalo 2", "veh_cat_emergency", 0x84F29776u},
+    {"buffalo6", "Police Buffalo 3", "veh_cat_emergency", 0x6FCFC207u},
+    {"buzzard", "Police Buzzard 1", "veh_cat_emergency", 0xFB5578D8u},
+    {"buzzard", "Police Buzzard 2", "veh_cat_emergency", 0xE1681937u},
+    {"buzzard", "Police Buzzard 3", "veh_cat_emergency", 0xA9D7B3AFu},
+    {"buzzard", "Police Buzzard 4", "veh_cat_emergency", 0xEDACB07Bu},
+    {"buzzard", "Police Buzzard 5", "veh_cat_emergency", 0x5630C72Cu},
+    {"coastguard", "Police Garda 1", "veh_cat_emergency", 0xC2198D73u},
+    {"coastguard", "Police Garda 2", "veh_cat_emergency", 0x34F77311u},
+    {"coastguard", "Police Garda 3", "veh_cat_emergency", 0x1F83156Bu},
+    {"coastguard", "Police Garda 4", "veh_cat_emergency", 0x5EE19C45u},
+    {"coquette4", "Police Coquette", "veh_cat_emergency", 0x5E3E0034u},
+    {"dinghy", "Police Como", "veh_cat_emergency", 0x157486C9u},
+    {"gauntlet4", "Police Gauntlet 1", "veh_cat_emergency", 0x087D0BC4u},
+    {"gauntlet4", "Police Gauntlet 2", "veh_cat_emergency", 0x829DF565u},
+    {"granger", "Police Granger", "veh_cat_emergency", 0xF6263CCAu},
+    {"granger3600lx", "Coast Guard Granger 3600LX", "veh_cat_emergency", 0x09BB8533u},
+    {"landstalker2", "Police Landstalker", "veh_cat_emergency", 0x82D4A58Cu},
+    {"lowline", "Police Lowline 1", "veh_cat_emergency", 0x25A217E7u},
+    {"lowline", "Police Lowline 2", "veh_cat_emergency", 0xFEB8CA15u},
+    {"lowline", "Police Lowline 3", "veh_cat_emergency", 0xF8C7DE61u},
+    {"lowline", "Police Lowline 4", "veh_cat_emergency", 0xA8CE1EF9u},
+    {"lowline", "Police Lowline 5", "veh_cat_emergency", 0x8FAD92A8u},
+    {"lowline", "Police Lowline 6", "veh_cat_emergency", 0xAA183385u},
+    {"lurepredator", "Police Lurepredator", "veh_cat_emergency", 0x283E04D0u},
+    {"montagne", "Police Montagne", "veh_cat_emergency", 0xB6213FB3u},
+    {"polmav", "Police Maverick 1", "veh_cat_emergency", 0xEEC56AEBu},
+    {"polmav", "Police Maverick 2", "veh_cat_emergency", 0x78E2871Eu},
+    {"polmav", "Police Maverick 3", "veh_cat_emergency", 0xFE2FBD2Cu},
+    {"polmav", "Police Maverick 4", "veh_cat_emergency", 0x6C9538C4u},
+    {"polmav", "Police Maverick 5", "veh_cat_emergency", 0x3F2F2C27u},
+    {"polmav", "Police Maverick 6", "veh_cat_emergency", 0x1C273A58u},
+    {"polmav", "Police Maverick 7", "veh_cat_emergency", 0x54AE2B65u},
+    {"polmav", "Police Maverick 8", "veh_cat_emergency", 0x22DBC7C1u},
+    {"polmav", "Police Maverick 9", "veh_cat_emergency", 0x91367D67u},
+    {"polmav", "Police Maverick 10", "veh_cat_emergency", 0x5582EBC7u},
+    {"rhode", "Police Rhode", "veh_cat_emergency", 0xAD63973Au},
+    {"riot", "Police Riot 1", "veh_cat_emergency", 0x0948AC66u},
+    {"riot", "Police Riot 2", "veh_cat_emergency", 0x178648E1u},
+    {"riot", "Police Riot 3", "veh_cat_emergency", 0x07EC61DCu},
+    {"riot", "Police Riot (Standard Kit) 1", "veh_cat_emergency", 0x3675F43Au},
+    {"riot", "Police Riot (Standard Kit) 2", "veh_cat_emergency", 0xC727EE13u},
+    {"stanierg2", "Police Stanier G2 1", "veh_cat_emergency", 0x8BDE041Cu},
+    {"stanierg2", "Police Stanier G2 2", "veh_cat_emergency", 0x2CA274DEu},
+    {"stanierg2", "Police Stanier G2 3", "veh_cat_emergency", 0x7F8AE636u},
+    {"stanierg2", "Police Stanier G2 4", "veh_cat_emergency", 0xD75192A7u},
+    {"tempesta", "Police Tempesta", "veh_cat_emergency", 0xAA5C6802u},
+    {"verus", "Police Verus", "veh_cat_emergency", 0xB129588Au},
+    {"patriot3", "Military Patriot 1", "veh_cat_military", 0x17F1455Eu},
+    {"patriot3", "Military Patriot 2", "veh_cat_military", 0x72D8A125u},
+    {"patriot3", "Military Patriot 3", "veh_cat_military", 0x97AB04DBu},
+    {"patriot3", "Military Patriot 4", "veh_cat_military", 0x177A4C8Au},
+    {"bus2", "Whiffler Bus (Alternate)", "veh_cat_service", 0x36F0ACD4u},
+    {"minivan", "Sojourn Taxi", "veh_cat_service", 0x1E3584FFu},
+    {"packer", "MTL Packer (Alternate)", "veh_cat_service", 0xDC734F41u},
+    {"stanierg2", "Stanier G2 Taxi 1", "veh_cat_service", 0x56C55834u},
+    {"stanierg2", "Stanier G2 Taxi 2", "veh_cat_service", 0x9B0D3072u},
+    {"stanierg2", "Stanier G2 Taxi 3", "veh_cat_service", 0x6A501E37u},
+    {"verus", "Lifeguard Verus", "veh_cat_service", 0xD7248959u},
+});
+
+[[nodiscard]] inline size_t vehicle_category_spawn_count(const VehicleCategoryInfo& category) noexcept {
+    size_t count = category.count;
+    for (const auto& variant : kVehicleVariants) {
+        if (std::string_view(category.id) == variant.category) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] inline const VehicleVariant* find_vehicle_variant(std::string_view model,
+                                                               uint32_t preset_hash) noexcept {
+    for (const auto& variant : kVehicleVariants) {
+        if (variant.preset_hash == preset_hash && model == variant.model) {
+            return &variant;
+        }
+    }
+    return nullptr;
+}
 
 [[nodiscard]] inline const VehicleCategoryInfo* find_vehicle_category(std::string_view category_id) noexcept {
     for (const auto& cat : kVehicleCategories) {

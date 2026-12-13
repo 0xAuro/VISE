@@ -22,6 +22,11 @@ namespace vise_menu {
 struct RecentVehicleEntry {
     std::string model;
     std::string display_name;
+    uint32_t factory_preset = 0u;
+
+    [[nodiscard]] bool matches(std::string_view key, uint32_t preset) const noexcept {
+        return model == key && factory_preset == preset;
+    }
 };
 
 struct VehiclePreset {
@@ -383,8 +388,9 @@ public:
     }
 
     // Records a recently spawned vehicle at the front (most recent first),
-    // deduplicating by normalized model name and capping at kMaxRecentSpawns (10).
-    void record_recent_spawn(std::string_view model, std::string_view display_name = {}) {
+    // deduplicating by normalized model and factory preset, capped at kMaxRecentSpawns.
+    void record_recent_spawn(std::string_view model, std::string_view display_name = {},
+                             uint32_t factory_preset = 0u) {
         const std::string key = detail::to_lower_trimmed(model);
         if (key.empty()) {
             return;
@@ -394,11 +400,11 @@ public:
             label = key;
         }
         const auto it = std::find_if(recent_spawns_.begin(), recent_spawns_.end(),
-                                     [&key](const RecentVehicleEntry& e) { return e.model == key; });
+                                     [&](const RecentVehicleEntry& e) { return e.matches(key, factory_preset); });
         if (it != recent_spawns_.end()) {
             recent_spawns_.erase(it);
         }
-        recent_spawns_.insert(recent_spawns_.begin(), RecentVehicleEntry{key, std::move(label)});
+        recent_spawns_.insert(recent_spawns_.begin(), RecentVehicleEntry{key, std::move(label), factory_preset});
         if (recent_spawns_.size() > kMaxRecentSpawns) {
             recent_spawns_.resize(kMaxRecentSpawns);
         }
@@ -482,8 +488,11 @@ public:
             const auto& r = recent_spawns_[i];
             os << "    {"
                << "\"model\": \"" << detail::escape_json_str(r.model) << "\", "
-               << "\"display_name\": \"" << detail::escape_json_str(r.display_name) << "\""
-               << "}";
+               << "\"display_name\": \"" << detail::escape_json_str(r.display_name) << "\"";
+            if (r.factory_preset != 0u) {
+                os << ", \"factory_preset\": " << r.factory_preset;
+            }
+            os << "}";
             if (i + 1 < recent_spawns_.size()) {
                 os << ",";
             }
@@ -593,7 +602,7 @@ public:
             }
         }
 
-        // Parse "recent": [ { "model": "...", "display_name": "..." }, ... ]
+        // Older recent entries omit the optional factory preset.
         std::string_view rec_arr;
         const bool has_recent = menu_settings_detail::find_json_array(root, "recent", rec_arr);
         if (has_recent && rec_arr.size() >= 2u) {
@@ -627,8 +636,16 @@ public:
                 if (entry.display_name.empty()) {
                     entry.display_name = entry.model;
                 }
+                double factory_preset = 0.0;
+                if (detail::find_json_number(obj, "factory_preset", factory_preset) &&
+                    factory_preset > 0.0 && factory_preset <= UINT32_MAX &&
+                    std::trunc(factory_preset) == factory_preset) {
+                    entry.factory_preset = static_cast<uint32_t>(factory_preset);
+                }
                 const bool dup = std::any_of(parsed_recent.begin(), parsed_recent.end(),
-                                             [&](const RecentVehicleEntry& e) { return e.model == entry.model; });
+                                             [&](const RecentVehicleEntry& e) {
+                                                 return e.matches(entry.model, entry.factory_preset);
+                                             });
                 if (!dup) {
                     parsed_recent.push_back(std::move(entry));
                 }

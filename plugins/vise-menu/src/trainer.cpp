@@ -4325,15 +4325,15 @@ float Trainer::carry_hold_distance() const noexcept {
 }
 
 void Trainer::begin_vehicle_spawn(const std::string& model_name, const std::string& display_name,
-                                  std::optional<VehiclePreset> preset) {
+                                  std::optional<VehiclePreset> preset, uint32_t factory_preset) {
     const uint64_t mhash = natives::model_hash64(model_name);
-    begin_vehicle_spawn_by_hash(mhash, model_name, display_name, std::move(preset), false);
+    begin_vehicle_spawn_by_hash(mhash, model_name, display_name, std::move(preset), false, factory_preset);
 }
 
 void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
-                                          bool spawn_beside) {
+                                          bool spawn_beside, uint32_t factory_preset) {
     if (!inv_.ready()) {
         notify("Natives unavailable");
         return;
@@ -4396,6 +4396,7 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
     pending_spawn_.spawn_heading = hdg_rad;
     pending_spawn_.spawn_pos = spawn_pos;
     pending_spawn_.preset_to_apply = std::move(preset);
+    pending_spawn_.factory_preset = factory_preset;
 
     inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash);
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pending_spawn_.spawn_pos);
@@ -4522,6 +4523,16 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+        if (pending_spawn_.factory_preset != 0u) {
+            vise::NativeCall preset_call{};
+            preset_call.push_handle(found);
+            preset_call.push_u32(pending_spawn_.factory_preset);
+            if (!inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call)) {
+                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
+                abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
+                return;
+            }
+        }
         if (unlock_spawn) {
             scarlett::unlock_and_clear_hotwire(inv_, found);
         }
@@ -4576,7 +4587,8 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             last_spawned_model_ = pending_spawn_.model_name;
-            favorites_.record_recent_spawn(pending_spawn_.model_name, pending_spawn_.display_name);
+            favorites_.record_recent_spawn(pending_spawn_.model_name, pending_spawn_.display_name,
+                                           pending_spawn_.factory_preset);
         }
         save_favorites();
         if (spawn_inside) {
@@ -9920,7 +9932,7 @@ MenuPage Trainer::build_vehicle_page() {
         "PIN"));
 
     p.rows.push_back(make_submenu("Vehicle Spawner",
-        "Spawn all " + std::to_string(kVehicleCatalog.size()) + " verified GTA VI 1.0.2.1 vehicles across " +
+        "Spawn " + std::to_string(kVehicleCatalog.size() + kVehicleVariants.size()) + " verified vehicle configurations across " +
         std::to_string(kVehicleCategories.size()) + " classes.",
         "veh_spawner"));
     p.rows.push_back(make_submenu(
@@ -10957,13 +10969,16 @@ MenuPage Trainer::build_vehicle_extras_page() {
     return p;
 }
 
-MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::string& display, bool is_fav) {
+MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::string& display,
+                                        bool is_fav, uint32_t factory_preset) {
     MenuRow r = make_action(
         display,
-        "Spawn '" + model + "' via Scarlett async spawner. Left/Right, F7, or Gamepad X stars/unstars.",
-        [this, model, display]() {
-            enqueue([this, model, display]() {
-                begin_vehicle_spawn(model, display);
+        factory_preset == 0u
+            ? "Spawn '" + model + "' via Scarlett async spawner. Left/Right, F7, or Gamepad X stars/unstars."
+            : "Spawn '" + model + "' with its factory preset. Left/Right, F7, or Gamepad X stars/unstars the base model.",
+        [this, model, display, factory_preset]() {
+            enqueue([this, model, display, factory_preset]() {
+                begin_vehicle_spawn(model, display, std::nullopt, factory_preset);
             });
         },
         model);
@@ -10993,7 +11008,8 @@ MenuPage Trainer::build_vehicle_spawner_page() {
 
     MenuPage p{};
     p.id = "veh_spawner";
-    p.subtitle = "VEHICLE SPAWNER (" + std::to_string(kVehicleCatalog.size()) + ")";
+    const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
+    p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 
     // Favorites quick-spawn right at the top of the Vehicle Spawner.
     if (!favs.empty()) {
@@ -11024,7 +11040,7 @@ MenuPage Trainer::build_vehicle_spawner_page() {
 
     p.rows.push_back(make_submenu(
         "Quick Search & Filter",
-        "Filter all " + std::to_string(kVehicleCatalog.size()) + " vehicles by first letter, brand/make, type, or favorites.",
+        "Filter all " + std::to_string(spawn_count) + " vehicle configurations by first letter, brand/make, type, or favorites.",
         "veh_search"));
 
     p.rows.push_back(make_text_input(
@@ -11047,11 +11063,12 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "Save and spawn custom vehicle setups (god mode, tyres, nitrous, top speed, lights).",
         "veh_presets"));
 
-    p.rows.push_back(make_section("VEHICLE CLASSES (" + std::to_string(kVehicleCatalog.size()) + ")"));
+    p.rows.push_back(make_section("VEHICLE CLASSES (" + std::to_string(spawn_count) + ")"));
     for (const auto& cat : kVehicleCategories) {
+        const auto count = vehicle_category_spawn_count(cat);
         p.rows.push_back(make_submenu(
-            std::string(cat.label) + " (" + std::to_string(cat.count) + ")",
-            std::to_string(cat.count) + " " + cat.description,
+            std::string(cat.label) + " (" + std::to_string(count) + ")",
+            cat.description,
             cat.id));
     }
     return p;
@@ -11151,6 +11168,11 @@ MenuPage Trainer::build_vehicle_recent_page() {
 
     p.rows.push_back(make_section("LAST " + std::to_string(recent.size()) + " SPAWNED VEHICLES"));
     for (const auto& item : recent) {
+        if (const auto* variant = find_vehicle_variant(item.model, item.factory_preset)) {
+            p.rows.push_back(make_vehicle_spawn_row(variant->model, variant->display,
+                fav_snapshot.is_favorite(variant->model), variant->preset_hash));
+            continue;
+        }
         const auto* entry = find_catalog_vehicle_by_model(item.model);
         const std::string model = entry ? std::string(entry->model) : item.model;
         const std::string display = entry ? std::string(entry->display) : item.display_name;
@@ -11227,20 +11249,21 @@ MenuPage Trainer::build_vehicle_search_page() {
             }));
     }
 
-    std::vector<const VehicleEntry*> matches;
-    matches.reserve(kVehicleCatalog.size());
-    for (const auto& entry : kVehicleCatalog) {
-        const bool is_fav = fav_snapshot.is_favorite(entry.model);
-        if (vehicle_matches_filter(entry.model, entry.display, entry.category, is_fav, filter)) {
-            matches.push_back(&entry);
+    const auto section = p.rows.size();
+    p.rows.push_back(make_section("MATCHES"));
+    const auto add_match = [&](const char* model, const char* display, const char* category, uint32_t preset) {
+        const bool is_fav = fav_snapshot.is_favorite(model);
+        if (vehicle_matches_filter(model, display, category, is_fav, filter)) {
+            p.rows.push_back(make_vehicle_spawn_row(model, display, is_fav, preset));
         }
+    };
+    for (const auto& entry : kVehicleCatalog) {
+        add_match(entry.model, entry.display, entry.category, 0u);
     }
-
-    p.rows.push_back(make_section("MATCHES (" + std::to_string(matches.size()) + ")"));
-    for (const auto* entry : matches) {
-        const bool is_fav = fav_snapshot.is_favorite(entry->model);
-        p.rows.push_back(make_vehicle_spawn_row(entry->model, entry->display, is_fav));
+    for (const auto& variant : kVehicleVariants) {
+        add_match(variant.model, variant.display, variant.category, variant.preset_hash);
     }
+    p.rows[section].label = "MATCHES (" + std::to_string(p.rows.size() - section - 1u) + ")";
 
     return p;
 }
@@ -11364,6 +11387,12 @@ MenuPage Trainer::build_vehicle_category_page(const std::string& category_id) {
         if (category_id == entry.category) {
             const bool is_fav = fav_snapshot.is_favorite(entry.model);
             p.rows.push_back(make_vehicle_spawn_row(entry.model, entry.display, is_fav));
+        }
+    }
+    for (const auto& variant : kVehicleVariants) {
+        if (category_id == variant.category) {
+            p.rows.push_back(make_vehicle_spawn_row(variant.model, variant.display,
+                fav_snapshot.is_favorite(variant.model), variant.preset_hash));
         }
     }
     return p;

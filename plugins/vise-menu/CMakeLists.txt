@@ -129,6 +129,19 @@ target_compile_features(vise_menu_asi PRIVATE cxx_std_20)
 
 if(MSVC)
     target_compile_options(vise_menu_asi PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    target_link_libraries(vise_menu_asi PRIVATE delayimp)
+    # Keep overlay dependencies out of the ASI's load-time import table.
+    target_link_options(vise_menu_asi PRIVATE
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:d3d12.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:dwmapi.dll
+        /DELAYLOAD:user32.dll
+        /DELAYLOAD:gdi32.dll
+        /DELAYLOAD:d3dcompiler_47.dll
+        /DELAYLOAD:shell32.dll
+        /DELAYLOAD:imm32.dll
+    )
 else()
     target_compile_options(vise_menu_asi PRIVATE -Wall -Wextra -Wpedantic)
 endif()

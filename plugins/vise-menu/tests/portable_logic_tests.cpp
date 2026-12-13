@@ -303,6 +303,15 @@ void test_vehicle_favorites() {
     CHECK(loaded.is_favorite("banshee"));
     CHECK(loaded.presets().size() == 1u && loaded.presets()[0].name == "Drift Spec");
     CHECK(loaded.recent_spawns().size() == 2u);
+    CHECK(loaded.recent_spawns()[0].factory_preset == 0u);
+
+    store.record_recent_spawn("Montagne", "Vapid Montagne");
+    store.record_recent_spawn("Montagne", "Police Montagne", 0xB6213FB3u);
+    store.record_recent_spawn(" MONTAGNE ", "Police Montagne", 0xB6213FB3u);
+    CHECK(loaded.parse_json(store.serialize_json()));
+    CHECK(loaded.recent_spawns().size() == 4u);
+    CHECK(loaded.recent_spawns()[0].matches("montagne", 0xB6213FB3u));
+    CHECK(loaded.recent_spawns()[1].matches("montagne", 0u));
 }
 
 void test_luau_script_manager() {
@@ -363,6 +372,20 @@ void test_vehicle_catalog() {
         CHECK(find_vehicle_category(v.category) != nullptr);
         CHECK(models.insert(v.model).second);
     }
+    CHECK(kVehicleVariants.size() == 73u);
+    std::unordered_set<uint32_t> presets;
+    for (const auto& variant : kVehicleVariants) {
+        CHECK(models.contains(variant.model));
+        CHECK(find_vehicle_category(variant.category) != nullptr);
+        CHECK(variant.display[0] != '\0');
+        CHECK(variant.preset_hash != 0u);
+        CHECK(presets.insert(variant.preset_hash).second);
+        CHECK(find_vehicle_variant(variant.model, variant.preset_hash) == &variant);
+    }
+    CHECK(find_vehicle_variant("montagne", 0xB6213FB3u) != nullptr);
+    CHECK(find_vehicle_variant("lowline", 0x25A217E7u) != nullptr);
+    CHECK(find_vehicle_variant("montagne", 0x25A217E7u) == nullptr);
+    CHECK(find_vehicle_variant("montagne", 0u) == nullptr);
     const auto* first = find_catalog_vehicle_by_model(kVehicleCatalog[0].model);
     CHECK(first != nullptr && std::string_view(first->model) == kVehicleCatalog[0].model);
     CHECK(find_catalog_vehicle_by_hash(natives::model_hash64(kVehicleCatalog[0].model)) == first);

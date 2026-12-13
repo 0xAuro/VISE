@@ -18,11 +18,13 @@ option(VISE_BUILD_CORE    "Build the standalone offline core" OFF)
 option(VISE_BUILD_HOSTS   "Build offline test hosts" OFF)
 option(VISE_BUILD_PLUGINS "Build example plugins" OFF)
 option(VISE_BUILD_ADAPTERS "Build Windows proxy adapters and core DLL" OFF)
+option(VISE_BUILD_MENU_PLUGIN "Build the clean-room VISE Menu .asi trainer plugin" ${WIN32})
 option(VISE_BUILD_LUAU_PLUGIN "Build the first-party offline Luau plugin" OFF)
 option(VISE_BUILD_LUAU_TESTS "Build the optional first-party Luau offline fixture" OFF)
 
-# Keep the packaged Windows demo and its plugin independent of a VC runtime install.
-if(MSVC AND VISE_BUILD_LUAU_PLUGIN AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+# Match the static CRT across the ASIs and the static libraries they link.
+if(MSVC AND (VISE_BUILD_LUAU_PLUGIN OR (VISE_BUILD_PLUGINS AND VISE_BUILD_MENU_PLUGIN))
+        AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 

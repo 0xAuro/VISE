@@ -6412,6 +6412,26 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
 
     // 3c. Vehicle Menu: Pin/Unpin Current Vehicle, Quick-Spawn Top Favorite, Recently Spawned submenu & Spawn Options
     {
+        const MenuPage spawner = trainer.build_page("veh_spawner");
+        CHECK(spawner.subtitle == "VEHICLE SPAWNER (402)");
+        const auto* police = find_row(spawner, "Police & Emergency (68)");
+        const auto* service = find_row(spawner, "Service & Buses (12)");
+        CHECK(police != nullptr && police->target_menu == "veh_cat_emergency");
+        CHECK(service != nullptr && service->target_menu == "veh_cat_service");
+
+        const MenuPage emergency_page = trainer.build_page("veh_cat_emergency");
+        CHECK(emergency_page.rows.size() == 68u);
+        CHECK(find_row(emergency_page, "Police Montagne") != nullptr);
+        CHECK(find_row(emergency_page, "Police Lowline 6") != nullptr);
+        const MenuPage service_page = trainer.build_page("veh_cat_service");
+        CHECK(service_page.rows.size() == 12u);
+        CHECK(find_row(service_page, "Stanier G2 Taxi 3") != nullptr);
+        const MenuPage military_page = trainer.build_page("veh_cat_military");
+        CHECK(military_page.rows.size() == 10u);
+        CHECK(find_row(military_page, "Military Patriot 4") != nullptr);
+        const MenuPage search_page = trainer.build_page("veh_search");
+        CHECK(find_row(search_page, "Police Montagne") != nullptr);
+
         trainer.record_recent_vehicle_spawn(kVehicleCatalog[0].model, kVehicleCatalog[0].display);
         trainer.record_recent_vehicle_spawn(kVehicleCatalog[1].model, kVehicleCatalog[1].display);
         CHECK(trainer.recent_vehicle_spawns().size() == 2u);
