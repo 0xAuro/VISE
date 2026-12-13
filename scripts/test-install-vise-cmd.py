@@ -278,6 +278,152 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertFalse(self.exists("vise_core.dll"))
         self.assertFalse(self.exists("vise.ini"))
 
+    def test_in_place_install_without_checksums_and_existing_ini_trainer_yes_and_no(self) -> None:
+        for install_trainer in (True, False):
+            with self.subTest(install_trainer=install_trainer):
+                sub_root = self.root / ("inplace_yes" if install_trainer else "inplace_no")
+                runner = sub_root / "bin"
+                runner.mkdir(parents=True)
+                (runner / "larp.exe").write_bytes(b"stub")
+                self.runner = runner
+                self.bundle = runner
+
+                bundle_files = {
+                    "xinput1_4.dll": "proxy 0.5",
+                    "vise_core.dll": "core 0.5",
+                    "ViceHook.dll": "vicehook 0.5",
+                    "vise.ini": "[vise]\nlog_level = info\n",
+                    "profiles/1.0.2.1.json": '{"build":"1.0.2.1"}\n',
+                    "plugins/vise-luau.asi": "luau 0.5",
+                    "plugins/vise-menu.asi": "menu 0.5",
+                    "plugins/vise-mnk.asi": "mnk 0.5",
+                    "plugins/vise-vfs.asi": "vfs 0.5",
+                    "tools/vise-manage.py": "# tool\n",
+                    "vise-bundle.json": json.dumps({
+                        "schema": "vise.bundle_manifest.v1",
+                        "version": "0.5.0",
+                        "platform": "windows-x64",
+                        "entry_proxy": "xinput1_4.dll",
+                        "core_library": "vise_core.dll",
+                        "compat_libraries": ["ViceHook.dll"],
+                        "bundled_plugins": [
+                            "plugins/vise-luau.asi",
+                            "plugins/vise-menu.asi",
+                            "plugins/vise-mnk.asi",
+                            "plugins/vise-vfs.asi",
+                        ],
+                    }),
+                }
+                for rel, text in bundle_files.items():
+                    self.write(rel, text)
+                shutil.copy(INSTALLER, runner / INSTALLER.name)
+
+                personal = (
+                    "plugins/local.asi",
+                    "scripts/personal.luau",
+                    "profiles/custom.json",
+                    "tools/private.py",
+                    "mods/stream/custom.ztd",
+                )
+                for rel in personal:
+                    self.write(rel, "personal")
+
+                # Exercise both interactive [Y/n] and CLI flags; no SHA256SUMS.txt present.
+                choice = "y\n\n" if install_trainer else "n\n\n"
+                result = subprocess.run(
+                    ["cmd.exe", "/c", str(runner / INSTALLER.name), str(runner)],
+                    input=choice,
+                    text=True,
+                    capture_output=True,
+                    timeout=120,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("VISE INSTALLED SUCCESSFULLY", output)
+                self.assertNotIn("empty collection", output)
+                self.assertIn("Preserved existing vise.ini", output)
+                self.assertEqual(self.read("vise.ini"), "[vise]\nlog_level = info\n")
+
+                manifest = json.loads(self.read(".vise-install-manifest.json"))
+                tracked = set(manifest["installed_files"])
+                expected_tracked = {
+                    "xinput1_4.dll",
+                    "vise_core.dll",
+                    "ViceHook.dll",
+                    "vise-bundle.json",
+                    "profiles/1.0.2.1.json",
+                    "plugins/vise-luau.asi",
+                    "plugins/vise-menu.asi",
+                    "plugins/vise-mnk.asi",
+                    "plugins/vise-vfs.asi",
+                    "tools/vise-manage.py",
+                }
+                self.assertTrue(expected_tracked.issubset(tracked), tracked)
+                self.assertTrue(set(personal).isdisjoint(tracked), tracked)
+
+                if install_trainer:
+                    self.assertTrue(self.exists("plugins/vise-menu.asi"))
+                    self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+                    self.assertIn("Press F4", output)
+                else:
+                    self.assertIn("Moved the bundled trainer", output)
+                    self.assertFalse(self.exists("plugins/vise-menu.asi"))
+                    self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 0.5")
+                    self.assertNotIn("Press F4", output)
+
+                    # Re-running in-place with --no-trainer and then default keeps trainer disabled & tracked.
+                    self.run_installer("/install", 0, "--no-trainer")
+                    self.run_installer("/install", 0)
+                    manifest2 = json.loads(self.read(".vise-install-manifest.json"))
+                    self.assertIn("plugins/vise-menu.asi", manifest2["installed_files"])
+                    self.assertFalse(self.exists("plugins/vise-menu.asi"))
+                    self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 0.5")
+
+                # Uninstall removes every tracked VISE file and keeps personal files + pre-existing vise.ini.
+                self.run_installer("/uninstall")
+                for rel in personal:
+                    self.assertEqual(self.read(rel), "personal")
+                self.assertEqual(self.read("vise.ini"), "[vise]\nlog_level = info\n")
+                self.assertFalse(self.exists("xinput1_4.dll"))
+                self.assertFalse(self.exists("vise_core.dll"))
+                self.assertFalse(self.exists("ViceHook.dll"))
+                self.assertFalse(self.exists("vise-bundle.json"))
+                self.assertFalse(self.exists("plugins/vise-luau.asi"))
+                self.assertFalse(self.exists("plugins/vise-menu.asi"))
+                self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+                self.assertFalse(self.exists("profiles/1.0.2.1.json"))
+                self.assertFalse(self.exists("tools/vise-manage.py"))
+
+    def test_in_place_install_with_checksums_and_trainer_opt_out(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "vise.ini").write_text("[vise]\nlog_level = debug\n", encoding="utf-8")
+        sums = "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+            for p in self.bundle.rglob("*") if p.is_file()
+        )
+        (self.bundle / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        self.write("plugins/local.asi", "personal")
+
+        output = self.run_installer("/install", 0, "--no-trainer")
+        self.assertIn("Moved the bundled trainer", output)
+        self.assertNotIn("Press F4", output)
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 1")
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertIn("plugins/vise-menu.asi", manifest["installed_files"])
+        self.assertIn("xinput1_4.dll", manifest["installed_files"])
+        self.assertIn("vise_core.dll", manifest["installed_files"])
+        self.assertNotIn("plugins/local.asi", manifest["installed_files"])
+
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("plugins/local.asi"), "personal")
+        self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertFalse(self.exists("vise_core.dll"))
+        self.assertFalse(self.exists("vise.ini"))
+
     def test_legacy_manifest_cannot_remove_runner_or_mod_data(self) -> None:
         self.install("1")
         name = ".vise-install-manifest.json"

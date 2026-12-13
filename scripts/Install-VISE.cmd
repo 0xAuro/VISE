@@ -1056,12 +1056,74 @@ function Test-ManagedPayload {
     )
 }
 
+# When a bundle is extracted directly into the runner folder without SHA256SUMS.txt,
+# identify only known VISE-shipped runtime/manifest files present on disk so personal
+# plugins, scripts, mods, and saves are never claimed by the install manifest.
+function Get-InPlaceFallbackFiles {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($base in @(
+        'xinput1_4.dll',
+        'vise_core.dll',
+        'ViceHook.dll',
+        'vise-bundle.json',
+        'profiles/1.0.2.1.json',
+        'profiles/natives.1.0.2.1.json',
+        'plugins/.disabled/hello.asi',
+        'plugins/.disabled/vise-console.asi',
+        'tools/vise-manage.py',
+        'tools/vise-manage.ps1',
+        'tools/vise-manage.sh',
+        'tools/validate-luau-scripts.py',
+        'tools/ragetools-pr-patches.json'
+    )) {
+        $candidates.Add($base)
+    }
+
+    $bundleManifestPath = Join-Path $Dir 'vise-bundle.json'
+    if ([System.IO.File]::Exists($bundleManifestPath)) {
+        try {
+            $bm = [System.IO.File]::ReadAllText($bundleManifestPath) | ConvertFrom-Json
+            if ($null -ne $bm -and $bm.PSObject.Properties['schema'] -and $bm.schema -ceq 'vise.bundle_manifest.v1') {
+                foreach ($scalarProp in @('entry_proxy', 'core_library')) {
+                    if ($bm.PSObject.Properties[$scalarProp] -and -not [string]::IsNullOrWhiteSpace([string]$bm.$scalarProp)) {
+                        $normItem = ([string]$bm.$scalarProp) -replace '\\', '/'
+                        $candidates.Add($normItem)
+                    }
+                }
+                foreach ($listProp in @('compat_libraries', 'bundled_plugins')) {
+                    if ($bm.PSObject.Properties[$listProp] -and $null -ne $bm.$listProp) {
+                        foreach ($entry in @($bm.$listProp)) {
+                            if (-not [string]::IsNullOrWhiteSpace([string]$entry)) {
+                                $normEntry = ([string]$entry) -replace '\\', '/'
+                                $candidates.Add($normEntry)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    $found = @{}
+    foreach ($raw in $candidates) {
+        $rel = ($raw -replace '\\', '/').Trim()
+        if ($found.ContainsKey($rel) -or -not (Test-ManagedPayload -Rel $rel)) { continue }
+        $liveRel = Resolve-DisabledRel -Dir $Dir -Rel $rel
+        $full = Join-Path $Dir ($liveRel -replace '/', '\')
+        if ([System.IO.File]::Exists($full)) {
+            $found[$rel] = Get-FileSha256Lower -LiteralPath $full
+        }
+    }
+    return $found
+}
+
 function Copy-DirectoryRecursiveTracked {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDir,
         [Parameter(Mandatory = $true)][string]$DestRoot,
         [Parameter(Mandatory = $true)][string]$RelRoot,
-        [Parameter(Mandatory = $true)][System.Collections.Generic.List[string]]$TrackedFiles,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles,
         [Parameter(Mandatory = $true)][bool]$SameFolder,
         [Parameter(Mandatory = $true)][hashtable]$OldHashes,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
@@ -1088,21 +1150,30 @@ function Copy-DirectoryRecursiveTracked {
         $relTarget = ($RelRoot + '/' + ($relInside -replace '\\', '/'))
         if (-not (Test-ManagedPayload -Rel $relTarget)) { continue }
         if ($relTarget -ieq $SkipFile) { continue }
-        if ($SameFolder -and -not $OldHashes[$relTarget]) { continue }
-        $destRel   = Resolve-DisabledRel -Dir $DestRoot -Rel $relTarget
+        $trackKey = $relTarget
+        if ($SameFolder -and -not $OldHashes[$trackKey]) {
+            if ($relTarget -match '^(plugins|scripts)/\.disabled/([^/]+)$') {
+                $activeKey = "$($Matches[1])/$($Matches[2])"
+                if ($activeKey -ieq $SkipFile -or -not $OldHashes[$activeKey] -or [System.IO.File]::Exists((Join-Path $DestRoot ($activeKey -replace '/', '\')))) { continue }
+                $trackKey = $activeKey
+            } else {
+                continue
+            }
+        }
+        $destRel   = Resolve-DisabledRel -Dir $DestRoot -Rel $trackKey
         $destFile  = Join-Path $DestRoot ($destRel -replace '/', '\')
-        if ($preserveSet.Contains($relTarget) -and [System.IO.File]::Exists($destFile)) {
-            Write-Info "Preserved existing $relTarget"
+        if ($preserveSet.Contains($trackKey) -and [System.IO.File]::Exists($destFile)) {
+            Write-Info "Preserved existing $trackKey"
             continue
         }
         $srcHash = Get-FileSha256Lower -LiteralPath $f.FullName
-        $oldHash = $OldHashes[$relTarget]
+        $oldHash = $OldHashes[$trackKey]
         if ($SameFolder) {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
-            $NewHashes[$relTarget] = $oldHash
+            $NewHashes[$trackKey] = $oldHash
         } else {
-            $plugin = $relTarget -like 'plugins/*.asi'
-            if (($plugin -or $relTarget -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
+            $plugin = $trackKey -like 'plugins/*.asi'
+            if (($plugin -or $trackKey -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
                 $current = Get-FileSha256Lower -LiteralPath $destFile
                 if ($current -cne $srcHash) {
                     if (-not $oldHash -or ($plugin -and $current -cne $oldHash)) {
@@ -1110,16 +1181,16 @@ function Copy-DirectoryRecursiveTracked {
                         Write-Info "Backed up $destRel to $bak"
                     } elseif ($current -cne $oldHash) {
                         Write-Warn "Kept your edited $destRel (delete it and reinstall to get the new version)"
-                        $NewHashes[$relTarget] = $oldHash
-                        $TrackedFiles.Add($relTarget)
+                        $NewHashes[$trackKey] = $oldHash
+                        $TrackedFiles.Add($trackKey)
                         continue
                     }
                 }
             }
             Write-InstallFile -Source $f.FullName -Destination $destFile -Journal $journal
-            $NewHashes[$relTarget] = $srcHash
+            $NewHashes[$trackKey] = $srcHash
         }
-        $TrackedFiles.Add($relTarget)
+        $TrackedFiles.Add($trackKey)
         $count++
     }
     return $count
@@ -1163,13 +1234,26 @@ function Invoke-InstallCore {
         if (-not $sameFolder) { Assert-BundleChecksums }
         $record = Read-InstallRecord -Dir $TargetDir
         $listed = @{}
+        $hasChecksumInventory = $false
         if ($sameFolder) {
             # An extracted bundle can share its tree with personal scripts,
             # plugins and saves. Never infer ownership from presence alone.
             $listed = Read-BundleChecksums
-            foreach ($rel in $listed.Keys) {
-                if ($rel -ieq 'vise.ini' -and $record.Hashes[$rel]) { continue }
-                $record.Hashes[$rel] = $listed[$rel]
+            $hasChecksumInventory = ($listed.ContainsKey('xinput1_4.dll') -and $listed.ContainsKey('vise_core.dll'))
+            if ($hasChecksumInventory) {
+                foreach ($rel in $listed.Keys) {
+                    if ($rel -ieq 'vise.ini' -and $record.Hashes[$rel]) { continue }
+                    $record.Hashes[$rel] = $listed[$rel]
+                }
+            } else {
+                Write-Warn 'SHA256SUMS.txt was not found in this folder; verifying known VISE bundle files in place.'
+                Write-Info 'Tip: For full checksum verification, extract the complete ZIP to a separate folder before running Install-VISE.cmd.'
+                $fallback = Get-InPlaceFallbackFiles -Dir $TargetDir
+                foreach ($rel in $fallback.Keys) {
+                    if (-not $record.Hashes[$rel]) {
+                        $record.Hashes[$rel] = $fallback[$rel]
+                    }
+                }
             }
         }
         $newHashes = [ordered]@{}
@@ -1219,8 +1303,8 @@ function Invoke-InstallCore {
             if (-not $sameFolder -or $record.Hashes['vise-bundle.json']) {
                 $trackedFiles.Add('vise-bundle.json')
                 $newHashes['vise-bundle.json'] = if ($sameFolder) { $record.Hashes['vise-bundle.json'] } else { Get-FileSha256Lower -LiteralPath $srcBundleManifest }
+                Write-Ok 'Installed vise-bundle.json'
             }
-            Write-Ok 'Installed vise-bundle.json'
         }
 
         # Apply defaults to a new config or a verified, freshly extracted bundle config.
@@ -1254,10 +1338,6 @@ function Invoke-InstallCore {
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
         $skipPlugin = if ($InstallTrainer) { '' } else { $TRAINER_PLUGIN }
-        if (-not $InstallTrainer -and $record.Hashes[$TRAINER_PLUGIN]) {
-            $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
-            $trackedFiles.Add($TRAINER_PLUGIN)
-        }
         if (-not $InstallTrainer -and $sameFolder) {
             $activeTrainer = Join-Path $TargetDir $TRAINER_PLUGIN
             if ([System.IO.File]::Exists($activeTrainer)) {
@@ -1265,11 +1345,18 @@ function Invoke-InstallCore {
                 if ([System.IO.File]::Exists($disabledTrainer)) {
                     throw 'Both active and disabled copies of vise-menu.asi exist. Move one copy before opting out.'
                 }
+                if (-not $hasChecksumInventory -and -not $record.Hashes[$TRAINER_PLUGIN]) {
+                    $record.Hashes[$TRAINER_PLUGIN] = Get-FileSha256Lower -LiteralPath $activeTrainer
+                }
                 Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
                 [System.IO.File]::Move($activeTrainer, $disabledTrainer)
                 $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
                 Write-Ok 'Moved the bundled trainer to plugins/.disabled/vise-menu.asi'
             }
+        }
+        if (-not $InstallTrainer -and $record.Hashes[$TRAINER_PLUGIN]) {
+            $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
+            $trackedFiles.Add($TRAINER_PLUGIN)
         }
         $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
