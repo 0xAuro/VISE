@@ -109,6 +109,70 @@ __declspec(noinline) bool invoke_seh_raw(GuardedFn fn, void* user, CapturedFault
     }
 }
 
+// Reserve enough stack below the guard page so KiUserExceptionDispatcher,
+// RtlDispatchException (including extended AVX-512/AMX XSTATE contexts),
+// seh_filter, and RtlUnwindEx can always run and unwind after
+// EXCEPTION_STACK_OVERFLOW without hitting the uncommitted bottom page.
+// Mirrors the 64 KiB alternate signal stack used on Linux.
+constexpr ULONG kMinThreadStackGuaranteeBytes = 64u * 1024u;
+
+void ensure_thread_stack_guarantee() noexcept
+{
+    ULONG current = 0u;
+    if (SetThreadStackGuarantee(&current) == 0)
+        return;
+    if (current >= kMinThreadStackGuaranteeBytes)
+        return;
+
+    thread_local const void* tl_configured_stack_base = nullptr;
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    if (current > 0u && tib != nullptr && tib->StackBase == tl_configured_stack_base)
+        return;
+
+    ULONG desired = kMinThreadStackGuaranteeBytes;
+    int stack_probe = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (tib != nullptr &&
+        VirtualQuery(&stack_probe, &mbi, sizeof(mbi)) != 0u) {
+        const auto stack_base = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+        const auto alloc_base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
+        if (stack_base > alloc_base) {
+            const std::uintptr_t quarter = (stack_base - alloc_base) / 4u;
+            if (quarter < static_cast<std::uintptr_t>(desired))
+                desired = static_cast<ULONG>(quarter);
+        }
+    }
+
+    if (desired == 0u || current >= desired) {
+        if (current > 0u && tib != nullptr)
+            tl_configured_stack_base = tib->StackBase;
+        return;
+    }
+
+    static constexpr std::array<ULONG, 3> kFallbacks = {
+        64u * 1024u,
+        32u * 1024u,
+        16u * 1024u,
+    };
+
+    ULONG requested = desired;
+    bool ok = (SetThreadStackGuarantee(&requested) != 0);
+    if (!ok) {
+        for (const ULONG fallback : kFallbacks) {
+            if (fallback >= desired || fallback <= current)
+                continue;
+            requested = fallback;
+            if (SetThreadStackGuarantee(&requested) != 0) {
+                ok = true;
+                break;
+            }
+        }
+    }
+
+    if (ok && tib != nullptr)
+        tl_configured_stack_base = tib->StackBase;
+}
+
 void copy_utf8_basename(const wchar_t* wide_path,
                         std::size_t wide_len,
                         std::array<char, 128>& out_name) noexcept
@@ -582,6 +646,8 @@ FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept
         return report;
 
 #if defined(_WIN32) && defined(_MSC_VER)
+    ensure_thread_stack_guarantee();
+
     CapturedFault captured{};
     if (!invoke_seh_raw(fn, user, &captured))
         return report;
