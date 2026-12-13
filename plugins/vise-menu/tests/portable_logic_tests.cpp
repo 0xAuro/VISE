@@ -1,3 +1,4 @@
+#include "vehicle_spawn_timing.hpp"
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
 #include "criminal_profile.hpp"
@@ -3504,7 +3505,33 @@ void test_relationship_logic() {
     }
 }
 
+void test_vehicle_spawn_timing() {
+    vise_menu::VehicleSpawnTiming t{};
+    for (int spawn = 0; spawn < 2; ++spawn) {
+        t = {};
+        CHECK(!t.poll(0.05));
+        CHECK(t.poll(0.1));
+        CHECK(!t.refresh_model(0.1));
+        CHECK(t.refresh_model(1.0));
+        CHECK(!t.refresh_model(1.1));
+        t.back_off(1.1);
+        CHECK(!t.poll(1.2));
+        CHECK(t.poll(1.31));
+        t.submitted(1.31);
+        CHECK(!t.poll(1.41));
+        CHECK(t.poll(1.47));
+        for (int i = 0; i < 10; ++i) t.back_off(1.47);
+        CHECK(!t.poll(1.95));
+        CHECK(t.poll(1.98));
+        CHECK(!t.poll(1.98));
+        t.seating(19.5);
+        CHECK(t.seat_deadline == 21.5);
+        CHECK(t.poll(19.61));
+    }
+}
+
 int main() {
+    test_vehicle_spawn_timing();
     test_float_step_decimals();
     test_input_nav();
     test_menu_settings();
@@ -3549,6 +3576,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (39/39 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (40/40 suites)\n");
     return EXIT_SUCCESS;
 }

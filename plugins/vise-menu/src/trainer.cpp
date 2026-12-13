@@ -3091,43 +3091,22 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         next_law_pursuers_poll_ = uptime_seconds_ + 0.5;
     }
 
-    auto set_story_ignore_flags = [this](vise::NativeHandle p, bool police_only, bool enable) {
-        if (!p.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, p)) {
-            return;
-        }
-        // Story-mode ePedScriptConfigFlags (credit: joeplenty/menyoo-dx12):
-        // 7=DontInfluenceWantedLevel, 96=DontBehaveLikeLaw, 97=DisablePoliceInvestigatingBody,
-        // 113=CantWitnessCrimes, 57=Avoidance_Ignored_by_All, 193=DontAttackPlayerWithoutWantedLevel.
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(7), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(96), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(97), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(113), enable);
-        if (!police_only) {
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(57), enable);
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(193), enable);
-        }
-    };
-
+    // The story player has dedicated ignore bits. Leave AI, witness and
+    // avoidance flags owned by the game, including when switching characters.
     if (wst.police_ignore) {
         if (ext.police_ignore_ped.valid() && !handles_equal(ext.police_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-            set_story_ignore_flags(ext.police_ignore_ped, true, false);
         }
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ped, true);
-        set_story_ignore_flags(ped, true, true);
         ext.police_ignore_ped = ped;
         prev_police_ignore_ = true;
     } else if (prev_police_ignore_ || ext.police_ignore_ped.valid()) {
         if (ext.police_ignore_ped.valid() && !handles_equal(ext.police_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-            set_story_ignore_flags(ext.police_ignore_ped, true, false);
         }
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ped, false);
-        if (!wst.everyone_ignore) {
-            set_story_ignore_flags(ped, true, false);
-        }
         ext.police_ignore_ped = {};
         prev_police_ignore_ = false;
     }
@@ -3136,23 +3115,16 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         if (ext.everyone_ignore_ped.valid() && !handles_equal(ext.everyone_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-            set_story_ignore_flags(ext.everyone_ignore_ped, false, false);
         }
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ped, true);
-        set_story_ignore_flags(ped, false, true);
         ext.everyone_ignore_ped = ped;
         prev_everyone_ignore_ = true;
     } else if (prev_everyone_ignore_ || ext.everyone_ignore_ped.valid()) {
         if (ext.everyone_ignore_ped.valid() && !handles_equal(ext.everyone_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-            set_story_ignore_flags(ext.everyone_ignore_ped, false, false);
         }
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ped, false);
-        set_story_ignore_flags(ped, false, false);
-        if (wst.police_ignore) {
-            set_story_ignore_flags(ped, true, true);
-        }
         ext.everyone_ignore_ped = {};
         prev_everyone_ignore_ = false;
     }
@@ -4435,8 +4407,9 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         return;
     }
     auto& ext = runtime_ext(this);
-    pending_spawn_.elapsed_sec += dt;
-    pending_spawn_.poll_timer_sec += dt;
+    if (std::isfinite(dt) && dt > 0.0) pending_spawn_.elapsed_sec += dt;
+    const double elapsed = pending_spawn_.elapsed_sec;
+    auto& timing = pending_spawn_.timing;
 
     auto abort_spawn = [&](const std::string& msg) {
         if (pending_spawn_.model_hash != 0u) {
@@ -4451,22 +4424,23 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         return;
     }
 
-    if (pending_spawn_.elapsed_sec > 20.0) {
-        abort_spawn("Vehicle spawn timed out: " + pending_spawn_.display_name);
+    if (pending_spawn_.phase != SpawnPhase::PostProcessing && elapsed >= 20.0) {
+        const char* stage = pending_spawn_.phase == SpawnPhase::WaitingPoolResult
+            ? "finding vehicle" : (pending_spawn_.queue_busy ? "queue busy" : "loading model");
+        abort_spawn(std::string("Vehicle spawn timed out (") + stage + "): " + pending_spawn_.display_name);
         return;
     }
-
-    if (pending_spawn_.poll_timer_sec < 0.1) {
-        return;
-    }
-    pending_spawn_.poll_timer_sec = 0.0;
-
-    inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pending_spawn_.spawn_pos);
+    if (!timing.poll(elapsed)) return;
 
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_spawn_.model_hash)) {
+            pending_spawn_.queue_busy = false;
+            if (timing.refresh_model(elapsed)) {
+                inv_.call<void>(natives::hash::REQUEST_MODEL, pending_spawn_.model_hash);
+            }
             return;
         }
+
         if (!scarlett::snapshot_vehicle_pool(pending_spawn_.pool_before)) {
             abort_spawn("Vehicle pool unavailable");
             return;
@@ -4483,7 +4457,8 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
         if (status == 1 && req_id == 0xFFFFFFFFu) {
             // Queue temporarily busy; retry next poll.
-            pending_spawn_.poll_timer_sec = -0.15;
+            pending_spawn_.queue_busy = true;
+            timing.back_off(elapsed);
             return;
         }
         if (!accepted) {
@@ -4492,10 +4467,24 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
 
         pending_spawn_.request_id = req_id;
+        timing.submitted(elapsed);
         pending_spawn_.phase = SpawnPhase::WaitingPoolResult;
         notify("Spawning " + pending_spawn_.display_name + "...");
         return;
     }
+
+    auto cleanup_previous = [&](vise::NativeHandle active_veh_after) {
+        const auto previous = pending_spawn_.previous_vehicle;
+        if (previous.valid() &&
+            !handles_equal(previous, pending_spawn_.result_vehicle) &&
+            !handles_equal(previous, active_veh_after) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, previous)) {
+            remove_spawned_vehicle_blip(previous);
+            ext.clear_vehicle_refs(previous);
+            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, previous, true, true);
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, previous);
+        }
+    };
 
     if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult) {
         vise::NativeHandle found{};
@@ -4512,6 +4501,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             return;
         }
         if (match == 0) {
+            timing.back_off(elapsed);
             return;
         }
 
@@ -4601,43 +4591,33 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             }
             inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, ped, found, static_cast<int32_t>(-1));
             inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_ON, found, true, true, false);
-            pending_spawn_.seating_sent = true;
         }
 
-        const auto active_veh_after = get_player_vehicle(ped);
-        if (delete_prev && last_spawned_veh_.valid() &&
-            !handles_equal(last_spawned_veh_, found) &&
-            !handles_equal(last_spawned_veh_, active_veh_after) &&
-            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, last_spawned_veh_)) {
-            remove_spawned_vehicle_blip(last_spawned_veh_);
-            ext.clear_vehicle_refs(last_spawned_veh_);
-            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, last_spawned_veh_, true, true);
-            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, last_spawned_veh_);
-        }
-
+        if (delete_prev) pending_spawn_.previous_vehicle = last_spawned_veh_;
         last_spawned_veh_ = found;
         if (tag_blip) {
             attach_spawned_vehicle_blip(found);
         }
         pending_spawn_.result_vehicle = found;
-        pending_spawn_.post_elapsed_sec = 0.0;
-
-        if (pending_spawn_.seating_sent) {
+        if (spawn_inside) {
+            // Warp is asynchronous. Only retire the old car once the new seat is confirmed.
             pending_spawn_.phase = SpawnPhase::PostProcessing;
+            timing.seating(elapsed);
         } else {
+            cleanup_previous(get_player_vehicle(ped));
             abort_spawn("Spawned " + pending_spawn_.display_name);
         }
         return;
     }
 
     if (pending_spawn_.phase == SpawnPhase::PostProcessing) {
-        pending_spawn_.post_elapsed_sec += 0.1;
         const auto cur_veh = get_player_vehicle(ped);
         if (handles_equal(cur_veh, pending_spawn_.result_vehicle)) {
+            cleanup_previous(cur_veh);
             abort_spawn("Spawned & entered " + pending_spawn_.display_name);
             return;
         }
-        if (pending_spawn_.post_elapsed_sec >= 2.0) {
+        if (elapsed >= timing.seat_deadline) {
             abort_spawn("Spawned " + pending_spawn_.display_name);
         }
     }
@@ -7222,16 +7202,6 @@ void Trainer::shutdown_restore() {
     if (ext.witness_reports_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
         inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
     }
-    auto clear_story_ignore_flags = [this](vise::NativeHandle p, bool include_everyone) {
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(7), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(96), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(97), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(113), false);
-        if (include_everyone) {
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(57), false);
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(193), false);
-        }
-    };
     auto clear_seatbelt_flags = [this](vise::NativeHandle p) {
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p,
                         natives::ped_config_flag::DISABLE_EXIT_THROUGH_WINDSCREEN, false);
@@ -7245,11 +7215,9 @@ void Trainer::shutdown_restore() {
 
     if (ext.police_ignore_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-        clear_story_ignore_flags(ext.police_ignore_ped, false);
     }
     if (ext.everyone_ignore_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-        clear_story_ignore_flags(ext.everyone_ignore_ped, true);
     }
     if (ext.proofs_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.proofs_ped)) {
         inv_.call<void>(natives::hash::SET_ENTITY_PROOFS, ext.proofs_ped, static_cast<uint32_t>(0u), false);
@@ -7349,7 +7317,6 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::SET_WANTED_ACTION_IGNORED_FOR_PED, p, false);
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, p, false);
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, p, false);
-        clear_story_ignore_flags(p, true);
         inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, p, false);
         inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, p, false);
         apply_outgoing_damage_modifier(inv_, p, 1.0f);

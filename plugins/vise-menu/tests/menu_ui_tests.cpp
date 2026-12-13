@@ -2154,6 +2154,13 @@ void test_1021_native_abi_fixes() {
         trainer.on_script_tick(0.016);
     }
 
+    // Ignore toggles must leave story AI flags untouched on both enable and disable.
+    for (const auto& call : mock.calls) {
+        if (call.hash != natives::hash::SET_PED_CONFIG_FLAG || call.arg_count != 4u) continue;
+        const auto flag = call.args[2];
+        CHECK(flag != 7u && flag != 96u && flag != 97u && flag != 113u && flag != 57u && flag != 193u);
+    }
+
     // 1b. Wanted > Criminal Record & Heat: 4-step heat wipe, timed exemption seconds,
     //     revoke, and per-tick witness-report suppression restored on toggle-off.
     {

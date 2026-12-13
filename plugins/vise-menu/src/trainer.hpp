@@ -23,6 +23,7 @@
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
 #include "vehicle_favorites.hpp"
+#include "vehicle_spawn_timing.hpp"
 #include "vehicle_handling.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_random.hpp"
@@ -970,9 +971,9 @@ private:
         vise::NativeHandle result_vehicle{};
         uint32_t request_id = 0xFFFFFFFFu;
         double elapsed_sec = 0.0;
-        double poll_timer_sec = 0.0;
-        double post_elapsed_sec = 0.0;
-        bool seating_sent = false;
+        VehicleSpawnTiming timing{};
+        vise::NativeHandle previous_vehicle{};
+        bool queue_busy = false;
         std::optional<VehiclePreset> preset_to_apply;
     };
 
