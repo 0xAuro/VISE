@@ -8,7 +8,7 @@
 [![Fluxer Community](https://img.shields.io/badge/Fluxer-Join%20Community-5865F2?style=flat-square)](https://fluxer.gg/qVj9nZUv)
 [![Windows + Linux CI](https://img.shields.io/github/actions/workflow/status/letilav0/VISE/offline-smoke.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/letilav0/VISE/actions/workflows/offline-smoke.yml)
 [![Natives](https://img.shields.io/badge/1.0.2.1%20Natives-6%2C829%20Verified-f59e0b?style=flat-square)](https://letilav0.github.io/VISE/)
-[![Platforms](https://img.shields.io/badge/Windows%20%7C%20Linux-CNF--Larp%20%C2%B7%20LARPSLOP%20%C2%B7%20ReVIctory%20%C2%B7%20Vesper%20%C2%B7%20xmem-6366f1?style=flat-square)](#install-30-seconds)
+[![Platforms](https://img.shields.io/badge/Windows%20%7C%20Linux-VODKA%20%C2%B7%20LarpCity%20%C2%B7%20CNF--Larp%20%C2%B7%20DILIH%20%C2%B7%20Jaxe%20%C2%B7%20xmem-6366f1?style=flat-square)](#install-30-seconds)
 [![License](https://img.shields.io/github/license/letilav0/VISE?style=flat-square&color=10b981)](LICENSE)
 
 <br/>
@@ -27,29 +27,30 @@
 
 ---
 
-**VISE** (*VI Script Extender*) is an open-source mod loader, scripting framework (**hot-reloadable Luau** + **C++ `.asi`/`.so`**), and built-in trainer menu (`vise-menu.asi`) for offline single-player GTA VI (`1.0.2.1`).
+**VISE** (*VI Script Extender*) is an open-source mod loader, scripting framework (**hot-reloadable Luau** + **C++ `.asi`/`.so`** + **ViceHook & ScriptHook-VI mod compatibility**), and built-in trainer menu (`vise-menu.asi`) for offline single-player GTA VI (`1.0.2.1`).
 
-It works out of the box on **CNF-Larp**, **Larp**, **LARPSLOP**, **ReVIctory**, **Vesper**, **VIctory**, and **Linux (`xmem`)** — no patching the game exe, no extra dependencies, just drag and drop. Join the official [**VISE Fluxer Community**](https://fluxer.gg/qVj9nZUv) for mod releases, troubleshooting, and scripting discussion.
+It works out of the box on **VODKA**, **LarpCity**, **CNF-Larp**, **DILIH**, **Jaxe**, **Sousa**, **LARPSLOP**, **ReVIctory**, **Vesper**, **VIctory**, and **Linux (`xmem`)** — including **VODKA Launcher** and **AmericasLauncher** builds — no patching the game exe, no extra dependencies, just drag and drop. Join the official [**VISE Fluxer Community**](https://fluxer.gg/qVj9nZUv) for mod releases, troubleshooting, and scripting discussion.
 
 ---
 
 ## Install (30 Seconds)
 
-### Windows (Ignition 1.3.11, CNF-Larp, Larp, LARPSLOP, GIMZZY, ReVIctory, Vesper, VIctory, Foxhound, Darner, OceanDrive, VODKA)
+### Windows (VODKA, LarpCity, CNF-Larp, DILIH, Jaxe, Sousa, Ignition, LARPSLOP, GIMZZY, ReVIctory, Vesper, VIctory, Foxhound, Darner, OceanDrive)
 
-- **Using Ignition `1.3.11`?** Open Ignition's **Mods** tab to auto-install and auto-update VISE in one click.
+- **Using VODKA `0.7.0+` or Ignition `1.3.11`?** VODKA includes a built-in **Mods → VISE** manager tab, and Ignition's **Mods** tab can auto-install and update VISE in one click.
 - **Manual / 1-Click Installer:**
-  1. Go to [**Releases**](https://github.com/letilav0/VISE/releases/latest) and download **`VISE-Runner-Bundle-*-windows-x64.zip`** *(includes VISE Core + built-in **VISE Menu** + **PC Mouse & Keyboard (`vise-mnk.asi`)** + **Runtime VFS (`vise-vfs.asi`)** + **Luau script loader** + **`Install-VISE.cmd`**)*.
-  2. **Extract the entire ZIP and double-click `Install-VISE.cmd`** *(1-click auto-detect installer + uninstaller; automatically redirects CNF-Larp/GIMZZY roots to `bin\`, backs up any pre-existing `xinput1_4.dll`, and preserves `vise.ini`, plugin settings, and custom mods; also supports `Install-VISE.cmd /install "<dir>"` & `/uninstall "<dir>"`)* — or manually drag-and-drop the files next to your runner `.exe` *(NOT into a raw GTA VI `.rpf` game files folder!)*:
+  1. Go to [**Releases**](https://github.com/letilav0/VISE/releases/latest) and download **`VISE-Runner-Bundle-*-windows-x64.zip`** *(includes VISE Core + built-in **VISE Menu** + **PC Mouse & Keyboard (`vise-mnk.asi`)** + **Runtime VFS (`vise-vfs.asi`)** + **Luau script loader** + **ViceHook/ScriptHook-VI compatibility** + **`Install-VISE.cmd`**)*.
+  2. **Extract the entire ZIP and double-click `Install-VISE.cmd`** *(1-click auto-detect installer + uninstaller; automatically detects VODKA Launcher, AmericasLauncher, and CNF-Larp/LarpCity `bin\` folders, backs up any pre-existing `xinput1_4.dll`, and preserves `vise.ini`, plugin settings, and custom mods; also supports `Install-VISE.cmd /install "<dir>"` & `/uninstall "<dir>"`)* — or manually drag-and-drop the files next to your runner `.exe` *(NOT into a raw GTA VI `.rpf` game files folder!)*:
 
 | Runner | Where to drop the files |
 | :--- | :--- |
-| **CNF-Larp / Larp** | `Larp\bin\` *(same folder as `larp.exe`)* |
-| **AmericasLauncher** | `%LOCALAPPDATA%\AmericasLauncher\sources\<runner>\target\release\` (same folder as the runner executable) |
+| **VODKA / VODKA Launcher** | Folder containing `vodka.exe` *(auto-detected by `Install-VISE.cmd`)* |
+| **LarpCity / CNF-Larp / Larp** | `Larp\bin\` *(same folder as `larp.exe`)* |
+| **DILIH / Jaxe / Sousa** | Folder containing the runner `.exe` *(or `bin\` if the `.exe` is inside `bin\`)* |
+| **AmericasLauncher** | `%LOCALAPPDATA%\AmericasLauncher\sources\<runner>\target\release\` *(auto-detected by `Install-VISE.cmd`)* |
 | **LARPSLOP** | `LARPSLOP\` *(same folder as `larp.exe`)* |
 | **ReVIctory / VIctory** | Folder containing `victory.exe` |
 | **Vesper** | `vesper\` *(same folder as `vesper.exe`)* |
-| **VODKA** | Folder containing the configured `vodka.exe` |
 | **Linux (`xmem` / Linux Vesper)** | Next to your runner binary, launched via `LD_PRELOAD` *(see below)* |
 
    Your runner folder should now have `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` sitting next to the runner `.exe`.
@@ -157,7 +158,7 @@ Built-in trainer (`plugins/vise-menu.asi`) written using VISE's own public SDK �
 ```mermaid
 flowchart LR
     subgraph WinLive["Windows x64 Runtime (Verified on 1.0.2.1)"]
-        WinRunner["Windows Runner (CNF-Larp / LARPSLOP / ReVIctory / Vesper / VIctory)"] --> Proxy["xinput1_4.dll Proxy"]
+        WinRunner["Windows Runner (VODKA / LarpCity / CNF-Larp / DILIH / Jaxe / ReVIctory / Vesper)"] --> Proxy["xinput1_4.dll Proxy"]
         Proxy --> CoreDLL["vise_core.dll + SEH Fault Guard + profiles/natives.1.0.2.1.json"]
         CoreDLL -- "x64 Inline Hook (0x03DE2550)" --> ScriptThread["Game Script Thread + 6,829 Verified Natives"]
     end
