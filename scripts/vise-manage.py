@@ -139,6 +139,7 @@ MANIFEST_FILE_NAME = ".vise-manage-manifest.json"
 MANIFEST_SCHEMA = "vise.manage-manifest.v1"
 WINDOWS_INSTALL_RECORD = ".vise-install-manifest.json"
 TRAINER_PLUGIN = "plugins/vise-menu.asi"
+VODKA_NON_RUNNER_EXES = ("vodka-launcher.exe", "vodka-setup.exe")
 
 WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "larp*.exe",
@@ -2070,6 +2071,10 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "Select the runner folder containing vodka.exe, larp*.exe, dilih.exe, "
                 "jaxe.exe, or kittygasm.exe."
             )
+        if not runner_exes and any((target_dir / name).is_file() for name in VODKA_NON_RUNNER_EXES):
+            raise CliError(
+                f"Select the folder containing vodka.exe. No VODKA runner was found in '{target_dir}'."
+            )
 
     raw_entries = load_bundle_entries(args.bundle, detect_platform(args.platform, target_dir))
     platform = detect_platform(args.platform, target_dir, raw_entries.keys())
@@ -2347,7 +2352,7 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
             continue
         low = entry.name.lower()
         stem = low[:-4] if low.endswith(".exe") else low
-        if any(fnmatchcase(stem, pattern) for pattern in NOT_RUNNER_PATTERNS):
+        if low in VODKA_NON_RUNNER_EXES or any(fnmatchcase(stem, pattern) for pattern in NOT_RUNNER_PATTERNS):
             continue
         if low not in seen and any(fnmatchcase(low, pattern) for pattern in WINDOWS_RUNNER_PATTERNS):
             found.append(entry.name)
@@ -2365,7 +2370,31 @@ def _is_game_data_folder(directory: Path) -> bool:
     )
 
 
+def _configured_vodka_runner() -> Optional[Path]:
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    config_path = Path(appdata) / "app.skuza.vodka" / "launcher-config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        paths = config.get("paths") if isinstance(config, dict) else None
+        raw_exe = paths.get("larpExe") if isinstance(paths, dict) else None
+        if isinstance(raw_exe, str) and raw_exe:
+            exe = Path(raw_exe)
+            name = exe.name.lower()
+            if exe.is_absolute() and fnmatchcase(name, "vodka*.exe") and name not in VODKA_NON_RUNNER_EXES:
+                if exe.is_file():
+                    return exe.parent.resolve()
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _detect_install_runner(platform: str) -> Path:
+    found: set[Path] = set()
+    vodka_runner = _configured_vodka_runner() if platform != "linux" else None
+    if vodka_runner is not None:
+        found.add(vodka_runner)
     local_appdata = os.environ.get("LOCALAPPDATA")
     if local_appdata and platform != "linux":
         americas_root = Path(local_appdata) / "AmericasLauncher"
@@ -2394,7 +2423,6 @@ def _detect_install_runner(platform: str) -> Path:
             ("target", "release"),
             ("target", "diag"),
         )
-        found: set[Path] = set()
         for sources in sources_roots:
             if not sources.is_dir():
                 continue
@@ -2409,12 +2437,12 @@ def _detect_install_runner(platform: str) -> Path:
                     cand = src.joinpath(*rel_sub) if rel_sub else src
                     if cand.is_dir() and _find_runner_executables(cand, primary_only=True):
                         found.add(cand.resolve())
-        candidates = sorted(found)
-        if len(candidates) == 1:
-            return candidates[0]
-        if candidates:
-            locations = "\n  ".join(str(path) for path in candidates)
-            raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {locations}")
+    candidates = sorted(found)
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        locations = "\n  ".join(str(path) for path in candidates)
+        raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {locations}")
     raise CliError("No runner folder was auto-detected. Pass --target <runner_dir>.")
 
 

@@ -35,7 +35,7 @@ It works out of the box on **CNF-Larp**, **Larp**, **LARPSLOP**, **ReVIctory**, 
 
 ## Install (30 Seconds)
 
-### Windows (Ignition 1.3.11, CNF-Larp, Larp, LARPSLOP, GIMZZY, ReVIctory, Vesper, VIctory, Foxhound, Darner, OceanDrive)
+### Windows (Ignition 1.3.11, CNF-Larp, Larp, LARPSLOP, GIMZZY, ReVIctory, Vesper, VIctory, Foxhound, Darner, OceanDrive, VODKA)
 
 - **Using Ignition `1.3.11`?** Open Ignition's **Mods** tab to auto-install and auto-update VISE in one click.
 - **Manual / 1-Click Installer:**
@@ -49,10 +49,13 @@ It works out of the box on **CNF-Larp**, **Larp**, **LARPSLOP**, **ReVIctory**, 
 | **LARPSLOP** | `LARPSLOP\` *(same folder as `larp.exe`)* |
 | **ReVIctory / VIctory** | Folder containing `victory.exe` |
 | **Vesper** | `vesper\` *(same folder as `vesper.exe`)* |
+| **VODKA** | Folder containing the configured `vodka.exe` |
 | **Linux (`xmem` / Linux Vesper)** | Next to your runner binary, launched via `LD_PRELOAD` *(see below)* |
 
    Your runner folder should now have `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` sitting next to the runner `.exe`.
 3. **Launch the game normally.** If you installed the trainer, wait for shader compilation to finish, then press **`F4`** or **`Insert`** to open VISE Menu.
+
+On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods), open **Mods → VISE** after installing to manage the VISE loader, plugins, and Luau scripts. The launcher's **Native mods** switch controls the separate `mods/` loader.
 
 Answer **N** at the trainer prompt or pass `--no-trainer` to either installer to skip copying the trainer on a fresh install. A new `vise.ini` enables the core overlay with `enable_overlay = true` and sets `max_scripts = 32` under `[luau]`.
 

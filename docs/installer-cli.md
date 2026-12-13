@@ -63,6 +63,7 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 
 - `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, the source checkout searches for a local build or archive under `build*/dist/`. The CLI in an extracted release uses its own bundle when both `vise-bundle.json` and `SHA256SUMS.txt` are present. Keep the extracted folder separate from your runner.
 - `--platform`: Defaults to `auto` (inferred from target runner files, bundle contents, then host OS).
+- With `--target` omitted, the Windows CLI can detect the runner from VODKA's `paths.larpExe` launcher setting or from AmericasLauncher's build folders. Use `--target` with the folder containing `vodka.exe` for a portable VODKA setup or when multiple runners are detected.
 - `--dry-run`: Prints planned actions (`CREATE`, `UPDATE`, `KEEP`, `UNCHANGED`) without writing to disk.
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).
 - On Windows, an `xinput1_4.dll` or `ViceHook.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `<name>.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.

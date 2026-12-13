@@ -189,11 +189,13 @@ Alias flags `--install`, `-install`, `--uninstall`, `-uninstall`, `--help`, `-h`
 
 If a launcher passes a top-level runner or launcher folder instead of the exact binary folder, `Install-VISE.cmd` automatically resolves the true target directory in this order:
 
-1. **Direct match:** `<dir>` already contains a primary runner executable (`larp.exe`, `larpslop.exe`, `vesper.exe`, `victory.exe`, `foxhound.exe`, `darner.exe`, `oceandrive.exe`) -> uses `<dir>`.
+1. **Direct match:** `<dir>` already contains a primary runner executable (such as `larp.exe`, `vodka.exe`, `vesper.exe`, or `victory.exe`) -> uses `<dir>`.
 2. **CNF-Larp / GIMZZY / Ignition `bin\`:** `<dir>\bin\` contains a primary runner executable -> redirects to `<dir>\bin\`.
 3. **Ignition root `larp\bin\`:** `<dir>\larp\bin\` contains a primary runner executable -> redirects to `<dir>\larp\bin\`.
 4. **Rust runner roots:** `<dir>\target\release\` or `<dir>\target\diag\` contains a primary runner executable -> redirects there.
 5. **Pure game-data guard:** if no `.exe` is present and `.rpf` files are detected, `/install` rejects the path with exit code `1` so VISE is never installed into a raw GTA VI data directory.
+
+The interactive installer reads VODKA's configured runner from `paths.larpExe` in `%APPDATA%\app.skuza.vodka\launcher-config.json`. For a portable setup, select the folder containing `vodka.exe`. The VODKA launcher and setup executables are excluded from runner detection.
 
 ### Install Manifest & Backup Guarantees
 

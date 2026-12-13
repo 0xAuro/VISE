@@ -850,6 +850,9 @@ int test_proxy_adapter_skips_utility_subcommands()
 
     static constexpr const wchar_t* kUtilitySubcommands[] = {
         L"shaders",
+        L"prepare-shaders",
+        L"nvprofile",
+        L"nv-profile",
         L"WARM",
         L"--help",
     };

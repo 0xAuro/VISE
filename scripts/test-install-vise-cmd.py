@@ -113,6 +113,37 @@ class InstallViseCmdTests(unittest.TestCase):
                 else:
                     path.unlink()
 
+    def test_vodka_uses_configured_runtime_and_skips_launcher_and_setup(self) -> None:
+        self.make_bundle("1")
+        (self.runner / "larp.exe").unlink()
+        (self.runner / "vodka-launcher.exe").touch()
+        (self.runner / "VODKA-Setup.exe").touch()
+        output = self.run_installer("/install", 1)
+        self.assertIn("Select the folder containing vodka.exe", output)
+        self.assertFalse(self.exists("xinput1_4.dll"))
+
+        runtime = self.root / "custom" / "runtime" / "vodka.exe"
+        runtime.parent.mkdir(parents=True)
+        runtime.touch()
+        appdata = self.root / "roaming"
+        config = appdata / "app.skuza.vodka" / "launcher-config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"paths": {"larpExe": str(runtime)}}), encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, APPDATA=str(appdata), LOCALAPPDATA=str(self.root / "local")),
+            input=f"1\n{runtime.parent}\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, r"\[\d+\]\s+" + re.escape(str(runtime.parent)) + r"\s+\[vodka\.exe\]")
+        self.assertNotIn("[vodka-launcher.exe]", output)
+        self.assertTrue((runtime.parent / "xinput1_4.dll").is_file())
+        self.assertFalse(self.exists("xinput1_4.dll"))
+
     def test_interactive_trainer_opt_out(self) -> None:
         self.make_bundle("1")
         result = subprocess.run(
@@ -758,7 +789,7 @@ class InstallViseCmdTests(unittest.TestCase):
         # real runner (running, or in %APPDATA% or a drive root) number 1 is that real folder.
         result = subprocess.run(
             ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
-            env=dict(os.environ, LOCALAPPDATA=str(local_app)),
+            env=dict(os.environ, APPDATA=str(self.root / "roaming"), LOCALAPPDATA=str(local_app)),
             input=f"1\n{vodka_dir}\n\n\n0\n",
             text=True,
             capture_output=True,

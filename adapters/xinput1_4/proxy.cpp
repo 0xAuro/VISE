@@ -260,10 +260,13 @@ bool is_utility_subcommand_token(const wchar_t* token, std::size_t len) noexcept
 {
     static constexpr const wchar_t* kUtilityTokens[] = {
         L"shaders",
+        L"prepare-shaders",
         L"warm",
         L"translate",
         L"precache",
         L"replay",
+        L"nvprofile",
+        L"nv-profile",
         L"help",
         L"--help",
         L"-h",
