@@ -16,6 +16,7 @@ enum class HookInstallResult : uint8_t {
     PrologueMismatch = 4,
     ProtectFailed = 5,
     UnsupportedPlatform = 6,
+    PatchBusy = 7,
 };
 
 [[nodiscard]] const char* hook_result_name(HookInstallResult r) noexcept;
@@ -25,7 +26,7 @@ enum class HookInstallResult : uint8_t {
 //
 // Zero static executable patching: installs purely in memory, verifies the
 // exact 1.0.2.1 PE64 image fingerprint, thunk bytes, and fiDeviceLocal vtable,
-// and cleanly restores the original 16 bytes on uninstall().
+// and restores the original thunk jump on uninstall().
 class FiDeviceHook {
 public:
     FiDeviceHook() = default;
@@ -44,7 +45,6 @@ public:
     [[nodiscard]] bool uninstall() noexcept;
 
     [[nodiscard]] bool installed() const noexcept;
-    [[nodiscard]] uintptr_t game_image_base() const noexcept;
 };
 
 } // namespace vise_vfs

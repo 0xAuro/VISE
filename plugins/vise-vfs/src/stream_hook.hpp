@@ -16,6 +16,7 @@ enum class StreamHookInstallResult : uint8_t {
     TrampolineAllocFailed = 5,
     ProtectFailed = 6,
     UnsupportedPlatform = 7,
+    PatchBusy = 8,
 };
 
 [[nodiscard]] const char* stream_hook_result_name(StreamHookInstallResult r) noexcept;
@@ -35,8 +36,8 @@ public:
     StreamHook& operator=(const StreamHook&) = delete;
 
     // Validates the 1.0.2.1 PE64 image, verifies RawStreamer::sm_Instance vtable
-    // and the 16-byte RegisterStreamingFile prologue, pre-binds scanned entries
-    // from `index` into RawStreamer, and installs the trampoline hook.
+    // and the 16-byte RegisterStreamingFile prologue, then installs the hook.
+    // File binding is deferred to the mount or title thread.
     [[nodiscard]] StreamHookInstallResult install(StreamIndex* index,
                                                   StreamLogFn log_fn = nullptr,
                                                   void* log_user = nullptr,
@@ -46,16 +47,18 @@ public:
     // Binds any newly scanned Pending entries to RawStreamer, registers brand-new
     // add-on assets, safely rebinds unloaded existing slots, and skips already-loaded
     // assets without risking the 0x0258E3B2 int3 assertion.
-    StreamSyncSummary sync_pending_on_main_thread(StreamIndex* index,
-                                                  StreamLogFn log_fn = nullptr,
-                                                  void* log_user = nullptr) noexcept;
+    StreamSyncSummary sync_pending_on_main_thread() noexcept;
 
-    // Returns false if a detour call was still in flight after the bounded drain;
-    // the caller must then keep alive whatever it passed to install().
+    // Called during startup, before publishing the runtime to other threads.
+    void register_addons_at_next_mount() noexcept { early_addons_requested_ = true; }
+
+    // A false result means the runtime must stay alive because hook retirement
+    // or the bounded drain could not complete.
     [[nodiscard]] bool uninstall() noexcept;
 
     [[nodiscard]] bool installed() const noexcept;
-    [[nodiscard]] uintptr_t game_image_base() const noexcept;
+private:
+    bool early_addons_requested_ = false;
 };
 
 } // namespace vise_vfs

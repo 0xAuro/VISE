@@ -101,9 +101,13 @@ public:
 private:
     bool suspend_one(DWORD pid, DWORD id) noexcept;
 
-    std::array<HANDLE, 2048> threads_{};
+    struct SuspendedThread {
+        DWORD id;
+        HANDLE handle;
+    };
+    std::array<SuspendedThread, 2048> threads_{};
     std::size_t count_ = 0;
-    bool locked_ = false;
+    HANDLE lock_ = nullptr;
 };
 
 } // namespace vise::core::hook_memory

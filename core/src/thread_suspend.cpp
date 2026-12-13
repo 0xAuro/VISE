@@ -4,49 +4,80 @@
 
 #include <tlhelp32.h>
 
+#include <algorithm>
+#include <iterator>
+
 namespace vise::core::hook_memory {
 
 namespace {
 
-// One suspension pass at a time in the process: two threads that suspended
-// each other at once would both stay suspended.
-SRWLOCK g_suspend_lock = SRWLOCK_INIT;
+// The core and the VFS ASI can patch concurrently. They must acquire the same
+// process-specific mutex before either suspends threads.
+HANDLE open_patch_lock(DWORD pid) noexcept
+{
+    wchar_t name[] = L"Local\\VISE.HookPatch.00000000";
+    constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    for (std::size_t i = std::size(name) - 2u; pid != 0u; --i, pid >>= 4u)
+        name[i] = hex[pid & 0xFu];
+    return CreateMutexW(nullptr, FALSE, name);
+}
 
 } // namespace
 
 // false: a thread could not be listed or suspended; none is left suspended.
 bool OtherThreadsSuspended::suspend() noexcept
 {
-    if (!locked_) {
-        AcquireSRWLockExclusive(&g_suspend_lock);
-        locked_ = true;
-    }
     const DWORD pid = GetCurrentProcessId();
     const DWORD self = GetCurrentThreadId();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE)
+    lock_ = open_patch_lock(pid);
+    if (lock_ == nullptr)
         return false;
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    if (!Thread32First(snapshot, &entry)) {
-        (void)CloseHandle(snapshot);
+    const DWORD wait = WaitForSingleObject(lock_, 100u);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        (void)CloseHandle(lock_);
+        lock_ = nullptr;
         return false;
     }
-    bool listed = true;
-    do {
-        if (entry.th32OwnerProcessID == pid && entry.th32ThreadID != self &&
-            (count_ == threads_.size() || !suspend_one(pid, entry.th32ThreadID))) {
-            listed = false;
+
+    // Repeat the snapshot after suspensions take effect to include threads
+    // created by game threads while the first snapshot was being processed.
+    for (int pass = 0; pass < 8; ++pass) {
+        const std::size_t previous_count = count_;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
             break;
-        }
+
+        THREADENTRY32 entry{};
         entry.dwSize = sizeof(entry);
-        SetLastError(ERROR_SUCCESS);
-    } while (Thread32Next(snapshot, &entry));
-    listed = listed && GetLastError() == ERROR_NO_MORE_FILES;
-    (void)CloseHandle(snapshot);
-    if (!listed)
-        resume();
-    return listed;
+        bool listed = Thread32First(snapshot, &entry) != FALSE;
+        while (listed) {
+            if (entry.th32OwnerProcessID == pid && entry.th32ThreadID != self) {
+                const auto end = threads_.begin() + static_cast<std::ptrdiff_t>(count_);
+                const auto known = std::find_if(threads_.begin(), end, [&](const SuspendedThread& thread) {
+                    return thread.id == entry.th32ThreadID;
+                });
+                if (known == end &&
+                    (count_ == threads_.size() || !suspend_one(pid, entry.th32ThreadID))) {
+                    listed = false;
+                    break;
+                }
+            }
+            entry.dwSize = sizeof(entry);
+            SetLastError(ERROR_SUCCESS);
+            if (!Thread32Next(snapshot, &entry)) {
+                listed = GetLastError() == ERROR_NO_MORE_FILES;
+                break;
+            }
+        }
+        (void)CloseHandle(snapshot);
+        if (!listed)
+            break;
+        if (count_ == previous_count)
+            return true;
+    }
+
+    resume();
+    return false;
 }
 
 // Whether a suspended thread's next instruction lies in (lo, hi): inside
@@ -58,8 +89,8 @@ bool OtherThreadsSuspended::any_inside(std::uintptr_t lo, std::uintptr_t hi) con
     for (std::size_t i = 0; i < count_; ++i) {
         CONTEXT context{};
         context.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(threads_[i], &context)) {
-            if (WaitForSingleObject(threads_[i], 0) == WAIT_OBJECT_0)
+        if (!GetThreadContext(threads_[i].handle, &context)) {
+            if (WaitForSingleObject(threads_[i].handle, 0) == WAIT_OBJECT_0)
                 continue;
             return true;
         }
@@ -73,13 +104,14 @@ bool OtherThreadsSuspended::any_inside(std::uintptr_t lo, std::uintptr_t hi) con
 void OtherThreadsSuspended::resume() noexcept
 {
     for (std::size_t i = 0; i < count_; ++i) {
-        (void)ResumeThread(threads_[i]);
-        (void)CloseHandle(threads_[i]);
+        (void)ResumeThread(threads_[i].handle);
+        (void)CloseHandle(threads_[i].handle);
     }
     count_ = 0;
-    if (locked_) {
-        locked_ = false;
-        ReleaseSRWLockExclusive(&g_suspend_lock);
+    if (lock_ != nullptr) {
+        (void)ReleaseMutex(lock_);
+        (void)CloseHandle(lock_);
+        lock_ = nullptr;
     }
 }
 
@@ -101,8 +133,11 @@ bool OtherThreadsSuspended::suspend_one(DWORD pid, DWORD id) noexcept
         return owner != 0u;
     }
     if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-        threads_[count_++] = thread;
-        return true;
+        threads_[count_++] = {id, thread};
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL;
+        return GetThreadContext(thread, &context) != 0 ||
+               WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
     }
     const bool exited = WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
     (void)CloseHandle(thread);

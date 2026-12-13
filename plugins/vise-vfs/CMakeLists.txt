@@ -8,12 +8,19 @@ if(WIN32)
         src/plugin_entry.cpp
         src/fidevice_hook.cpp
         src/stream_hook.cpp
+        "${PROJECT_SOURCE_DIR}/core/src/hook_memory.cpp"
+        "${PROJECT_SOURCE_DIR}/core/src/thread_suspend.cpp"
     )
 
     set_target_properties(vise_vfs_asi PROPERTIES
         PREFIX ""
         OUTPUT_NAME "vise-vfs"
         SUFFIX ".asi"
+    )
+
+    target_include_directories(vise_vfs_asi PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
+        "${PROJECT_SOURCE_DIR}/core/src"
     )
 
     target_compile_definitions(vise_vfs_asi PRIVATE
@@ -30,6 +37,8 @@ if(WIN32)
     target_compile_features(vise_vfs_asi PRIVATE cxx_std_20)
 
     if(MSVC)
+        set_property(TARGET vise_vfs_asi PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(vise_vfs_asi PRIVATE /W4 /permissive- /utf-8)
     else()
         target_compile_options(vise_vfs_asi PRIVATE -Wall -Wextra -Wpedantic)
