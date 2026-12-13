@@ -161,6 +161,9 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "xmem-win.exe",
     "vice.exe",
 )
+# Downloaded setup programs and uninstallers match the patterns above (vodka-setup.exe) but are
+# not runners: a folder that only holds one of them (Downloads) is not a runner folder.
+NOT_RUNNER_PATTERNS: Tuple[str, ...] = ("*setup*", "*install*", "unins*")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "xmem",
     "vesper",
@@ -248,7 +251,17 @@ def normalize_archive_relpath(raw_path: str) -> Optional[str]:
             return None
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in part):
             return None
+        if windows_cannot_store(part):
+            return None
     return "/".join(parts)
+
+
+def windows_cannot_store(part: str) -> bool:
+    """True for a path part Windows would not keep as named: it drops a trailing dot or space
+    (so 'a.dll.' writes over 'a.dll'), and CON, NUL, AUX.txt, COM1.log ... open devices."""
+    if part.endswith((".", " ")):
+        return True
+    return part.split(".", 1)[0].rstrip(" ").lower() in WINDOWS_RESERVED_NAMES
 
 
 def validate_single_filename(raw_name: str, kind: str) -> str:
@@ -1475,7 +1488,8 @@ def load_bundle_from_zip(zip_path: Path) -> Dict[str, bytes]:
                 rel = normalize_archive_relpath(info.filename)
                 if rel is None:
                     raise CliError(
-                        f"Unsafe path traversal or absolute entry in ZIP archive: '{info.filename}'"
+                        f"Unsafe entry in ZIP archive (path traversal, an absolute path, or a name "
+                        f"Windows cannot store): '{info.filename}'"
                     )
                 if info.file_size > MAX_BUNDLE_ENTRY_BYTES:
                     raise CliError(
@@ -1515,7 +1529,8 @@ def load_bundle_from_tar(tar_path: Path) -> Dict[str, bytes]:
                 rel = normalize_archive_relpath(member.name)
                 if rel is None:
                     raise CliError(
-                        f"Unsafe path traversal or absolute entry in tar archive: '{member.name}'"
+                        f"Unsafe entry in tar archive (path traversal, an absolute path, or a name "
+                        f"Windows cannot store): '{member.name}'"
                     )
                 if member.size > MAX_BUNDLE_ENTRY_BYTES:
                     raise CliError(
@@ -2331,6 +2346,9 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
         if not entry.is_file():
             continue
         low = entry.name.lower()
+        stem = low[:-4] if low.endswith(".exe") else low
+        if any(fnmatchcase(stem, pattern) for pattern in NOT_RUNNER_PATTERNS):
+            continue
         if low not in seen and any(fnmatchcase(low, pattern) for pattern in WINDOWS_RUNNER_PATTERNS):
             found.append(entry.name)
             seen.add(low)
