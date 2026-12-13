@@ -18,12 +18,14 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 namespace {
@@ -103,8 +105,15 @@ struct VfsRuntime {
     std::atomic<bool> status_dump_requested{false};
     std::atomic<bool> stream_sync_needed{false};
     std::atomic<uint64_t> tick_counter{0u};
-    bool hook_permanently_failed = false;
+    // Atomic: written by the early-attach watcher thread, read by the tick/menu thread.
+    std::atomic<bool> hook_permanently_failed{false};
     bool stream_hook_permanently_failed = false;
+
+    // Early-attach watcher: polls for fiDeviceLocal::sm_Instance from plugin load instead of
+    // waiting for script ticks, which start only after the game has read its startup data.
+    std::thread attach_watcher{};
+    std::atomic<bool> attach_watcher_active{false};
+    std::atomic<bool> attach_watcher_stop{false};
 
     std::mutex logged_hits_mutex{};
     std::unordered_set<std::string> logged_first_hits{};
@@ -122,6 +131,18 @@ struct VfsRuntime {
     std::string last_l1_stats_label{};
     std::string last_l2_stats_label{};
     std::atomic<bool> menu_stats_dirty{false};
+
+    VfsRuntime() = default;
+    VfsRuntime(const VfsRuntime&) = delete;
+    VfsRuntime& operator=(const VfsRuntime&) = delete;
+    ~VfsRuntime() {
+        // Normal unload joins the watcher in VISE_PLUGIN_SHUTDOWN. If we are destroyed without
+        // that (process exit), never let a joinable std::thread call std::terminate.
+        if (attach_watcher.joinable()) {
+            attach_watcher_stop.store(true, std::memory_order_release);
+            attach_watcher.detach();
+        }
+    }
 };
 
 std::unique_ptr<VfsRuntime> g_rt;
@@ -646,6 +667,69 @@ void try_install_hook(VfsRuntime& rt, bool is_init) {
     }
 }
 
+// Polls for the game's local file device from a background thread and attaches the
+// GetDevice hook as soon as it exists, so common.rpf data read at startup is redirected.
+// Gives up after kAttachWatchLimit; the tick-based retry keeps trying after that.
+constexpr auto kAttachWatchPoll = std::chrono::milliseconds(1);
+constexpr auto kAttachWatchLimit = std::chrono::minutes(10);
+
+void attach_watcher_main(VfsRuntime* rt) noexcept {
+    try {
+        const auto started = std::chrono::steady_clock::now();
+        while (!rt->attach_watcher_stop.load(std::memory_order_acquire)) {
+            if (rt->hook.installed() || rt->hook_permanently_failed.load(std::memory_order_acquire)) {
+                break;
+            }
+            try_install_hook(*rt, false);
+            if (rt->hook.installed()) {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started).count();
+                log_msg(rt->host, VISE_LOG_INFO,
+                        "[vise-vfs] early-attach watcher: hook attached " + std::to_string(ms) +
+                        " ms after plugin load");
+                break;
+            }
+            if (std::chrono::steady_clock::now() - started > kAttachWatchLimit) {
+                log_msg(rt->host, VISE_LOG_WARN,
+                        "[vise-vfs] early-attach watcher: gave up after 10 min; tick retry continues");
+                break;
+            }
+            std::this_thread::sleep_for(kAttachWatchPoll);
+        }
+    } catch (...) {
+    }
+    rt->attach_watcher_active.store(false, std::memory_order_release);
+}
+
+void start_attach_watcher(VfsRuntime& rt) {
+    if (rt.hook.installed() || rt.hook_permanently_failed.load(std::memory_order_acquire) ||
+        rt.attach_watcher.joinable()) {
+        return;
+    }
+    rt.attach_watcher_stop.store(false, std::memory_order_release);
+    rt.attach_watcher_active.store(true, std::memory_order_release);
+    try {
+        rt.attach_watcher = std::thread(&attach_watcher_main, &rt);
+        log_msg(rt.host, VISE_LOG_INFO,
+                "[vise-vfs] early-attach watcher started (polls every 1 ms for fiDeviceLocal)");
+    } catch (...) {
+        rt.attach_watcher_active.store(false, std::memory_order_release);
+        log_msg(rt.host, VISE_LOG_WARN,
+                "[vise-vfs] early-attach watcher could not start; falling back to tick retry");
+    }
+}
+
+void stop_attach_watcher(VfsRuntime& rt) noexcept {
+    rt.attach_watcher_stop.store(true, std::memory_order_release);
+    if (rt.attach_watcher.joinable()) {
+        try {
+            rt.attach_watcher.join();
+        } catch (...) {
+        }
+    }
+    rt.attach_watcher_active.store(false, std::memory_order_release);
+}
+
 void try_install_stream_hook(VfsRuntime& rt, bool is_init) {
     if (rt.stream_hook.installed() || rt.stream_hook_permanently_failed) {
         return;
@@ -679,10 +763,13 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     }
     const uint64_t tick = rt->tick_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
-    // Retry deferred Layer 1 hook attachment only when loose overrides exist (zero hook overhead when empty)
-    if (!rt->hook.installed() && !rt->hook_permanently_failed &&
+    // Retry deferred Layer 1 hook attachment only when loose overrides exist (zero hook overhead when empty).
+    // The early-attach watcher owns attachment while it runs; after it stops this keeps retrying
+    // (no 600-tick cutoff, so a slow boot can't leave the hook permanently deferred).
+    if (!rt->hook.installed() && !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
+        !rt->attach_watcher_active.load(std::memory_order_acquire) &&
         rt->index.size() > 0u &&
-        tick <= 600u && (tick % 30u) == 0u) {
+        (tick % 30u) == 0u) {
         try_install_hook(*rt, false);
     }
 
@@ -706,7 +793,9 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
         format_scan_summary(*rt, st, "hot-rescan");
-        if (st.file_count > 0u && !rt->hook.installed() && !rt->hook_permanently_failed) {
+        if (st.file_count > 0u && !rt->hook.installed() &&
+            !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
+            !rt->attach_watcher_active.load(std::memory_order_acquire)) {
             try_install_hook(*rt, false);
         }
 
@@ -816,6 +905,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             return tick_status;
         }
 
+        // Attach as early as possible instead of waiting for script ticks.
+        if (scan_stats.file_count > 0u && !rt->hook.installed()) {
+            start_attach_watcher(*rt);
+        }
+
         g_rt = std::move(rt);
         return VISE_OK;
     } catch (...) {
@@ -831,6 +925,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         const vise_host_api_v1* active_host = host != nullptr ? host : g_rt->host;
 
         const bool freed = vise_vfs::shutdown_runtime(std::move(g_rt), [active_host](VfsRuntime& rt) {
+            stop_attach_watcher(rt);
             detach_vise_menu(rt);
             if (active_host != nullptr && vise_handle_valid(rt.tick_handle)) {
                 vise::Host(active_host).unregister_tick(rt.tick_handle);

@@ -121,7 +121,23 @@ bool match_scarlett_image_at(uintptr_t base) noexcept {
            nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
 }
 
+// Last base found, so the early-attach watcher (polling every 1 ms) doesn't walk the
+// whole address space on every attempt.
+std::atomic<uintptr_t> g_cached_game_base{0u};
+
+uintptr_t find_scarlett_game_base_uncached() noexcept;
+
 uintptr_t find_scarlett_game_base() noexcept {
+    const uintptr_t cached = g_cached_game_base.load(std::memory_order_acquire);
+    if (cached != 0u && match_scarlett_image_at(cached)) {
+        return cached;
+    }
+    const uintptr_t found = find_scarlett_game_base_uncached();
+    g_cached_game_base.store(found, std::memory_order_release);
+    return found;
+}
+
+uintptr_t find_scarlett_game_base_uncached() noexcept {
     // Fast path: check canonical Xbox/Scarlett load address first
     constexpr uintptr_t kDefaultBase = 0x140000000ULL;
     if (match_scarlett_image_at(kDefaultBase)) {
@@ -289,8 +305,24 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
     }
 
     g_hook.installed.store(true, std::memory_order_release);
-    write_abs_jmp16(static_cast<uint8_t*>(g_hook.patch_addr),
-                    reinterpret_cast<uintptr_t>(&get_device_detour));
+
+    // The hook may now go in while game threads are running (early attach), so never let a
+    // thread execute a half-written thunk. The old thunk executes only bytes 0..4 (`jmp +0x0B`);
+    // bytes 5..15 are int3 padding nobody runs. Write the new tail (8..15) first, then swap
+    // bytes 0..7 with one aligned 8-byte store, which x64 performs atomically.
+    std::array<uint8_t, 16u> new_thunk{};
+    write_abs_jmp16(new_thunk.data(), reinterpret_cast<uintptr_t>(&get_device_detour));
+    auto* patch_bytes = static_cast<uint8_t*>(g_hook.patch_addr);
+    std::memcpy(patch_bytes + 8u, new_thunk.data() + 8u, 8u);
+    if ((reinterpret_cast<uintptr_t>(patch_bytes) & 7u) == 0u) {
+        uint64_t head = 0u;
+        std::memcpy(&head, new_thunk.data(), sizeof(head));
+        static_assert(sizeof(LONG64) == sizeof(uint64_t));
+        (void)InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch_bytes),
+                                    static_cast<LONG64>(head));
+    } else {
+        std::memcpy(patch_bytes, new_thunk.data(), 8u);
+    }
     (void)FlushInstructionCache(GetCurrentProcess(),
                                 g_hook.patch_addr,
                                 g_hook.saved_bytes.size());
@@ -315,7 +347,19 @@ bool FiDeviceHook::uninstall() noexcept {
         DWORD old_protect = 0u;
         if (VirtualProtect(g_hook.patch_addr, g_hook.saved_bytes.size(),
                            PAGE_EXECUTE_READWRITE, &old_protect)) {
-            std::memcpy(g_hook.patch_addr, g_hook.saved_bytes.data(), g_hook.saved_bytes.size());
+            // Restore bytes 0..7 atomically first (original `jmp +0x0B` skips bytes 5..15),
+            // then restore bytes 8..15 so concurrent callers never see a torn thunk.
+            auto* patch_bytes = static_cast<uint8_t*>(g_hook.patch_addr);
+            if ((reinterpret_cast<uintptr_t>(patch_bytes) & 7u) == 0u) {
+                uint64_t saved_head = 0u;
+                std::memcpy(&saved_head, g_hook.saved_bytes.data(), sizeof(saved_head));
+                static_assert(sizeof(LONG64) == sizeof(uint64_t));
+                (void)InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch_bytes),
+                                            static_cast<LONG64>(saved_head));
+            } else {
+                std::memcpy(patch_bytes, g_hook.saved_bytes.data(), 8u);
+            }
+            std::memcpy(patch_bytes + 8u, g_hook.saved_bytes.data() + 8u, 8u);
             (void)FlushInstructionCache(GetCurrentProcess(),
                                         g_hook.patch_addr,
                                         g_hook.saved_bytes.size());
