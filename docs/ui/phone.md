@@ -224,6 +224,7 @@ rectangle. Native live drawing on the phone glass remains unavailable.
   - `vise.ui.canvas_update(id, buf, stride?)` copies RGBA8 pixels from a Luau `buffer` into the canvas staging buffer; the DX12 overlay flushes dirty canvases via persistently-mapped per-frame-slot `UPLOAD` ring buffers with zero per-frame allocations or GPU stalls.
   - `vise.ui.canvas_draw(id, x, y, w, h, r?, g?, b?, a?)` renders the live texture inside an active UI callback; `vise.ui.canvas_destroy(id)` frees it immediately.
   - Native C++ `.asi` plugins can access the exact same bridge via `vise_core_get_ui_bridge(&bridge, sizeof(bridge))` (defined in `core/include/vise/core_runtime.h`).
+    Its `load_font` and `draw_image` read files under the scripts folder (`scripts_dir` in `vise.ini`), with or without `vise-luau.asi`.
 - **Luau Toolkit & Example:**
   - `local PhoneApp = require("phone_app")` (`scripts/lib/phone_app.luau`) provides `PhoneApp.screen_pixels()`, `PhoneApp.create_app(...)` (status bar, header, scrollable action/toggle/choice/uninstall rows, keyboard & gamepad navigation), and `PhoneApp.create_canvas(w, h)`.
   - `canvas:clear` and `canvas:fill_rect` work at any canvas size. A loop of your own that writes every pixel does not: each callback has an [execution budget](../modding-guide.md) of 20,000 loop steps, so draw in blocks and copy rows with `buffer.copy`, as the example does.

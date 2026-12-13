@@ -5179,8 +5179,10 @@ private:
                         (void)core.dispatch_ui();
                     }
                 });
+                // The asset root serves every caller of the UI draw bridge: vise-luau.asi
+                // and native plugins that take it from vise_core_get_ui_bridge.
+                overlay.set_asset_root(scripts_dir);
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
-                    overlay.set_asset_root(scripts_dir);
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
                     luau_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
                     luau_ui_bridge.ctx = imgui_bridge.ctx;
