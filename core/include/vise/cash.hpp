@@ -41,8 +41,9 @@ inline constexpr uint32_t cash_native_args = 2u; // pathset, delta
 inline constexpr int64_t cash_max_balance = 999999999;
 
 // The game code the native calls. `for_each` hands every item of a
-// definition to the callback stored in `context` (`find_first`); the
-// context's first field is where the first matching item is stored.
+// definition to the callback stored in `context` (`find_first` or our
+// multi-stack collector); the context's first field is where the first
+// matching item is stored on the `find_first` path.
 struct CashGame {
     void* (*local_inventory)() = nullptr;
     const void* (*item_definition)(uint32_t pathset) = nullptr;
@@ -52,6 +53,26 @@ struct CashGame {
     // Where the game keeps its script memory's base, and the memory's size.
     const uintptr_t* script_memory = nullptr;
     std::size_t script_memory_size = 0u;
+
+    // Optional 1.0.2.1 helpers resolved when their bytes match:
+    // ABI-complete rage::function copy/destroy thunks, multi-stack lookup,
+    // inventory-ready check, InventoryManager lookup fallback, $0 wallet credit
+    // transaction, and native HUD wallet-updated broadcast.
+    void* callback_copy = nullptr;
+    void* callback_destroy = nullptr;
+    void* (*item_lookup)(const void* items, uint16_t count, uint32_t name_hash,
+                         uint32_t variant) = nullptr;
+    uint32_t (*inventory_ready)(uint32_t inv_id, uint64_t storage) = nullptr;
+    void* const* inventory_manager = nullptr;
+    void* (*inventory_by_id)(void* manager, uint32_t inv_id) = nullptr;
+    void (*pay_credit)(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
+                       uint32_t reason, const uint8_t* flags) = nullptr;
+    const uint32_t* no_transaction_id = nullptr;
+    int64_t (*get_cash_total)() = nullptr;
+    int64_t (*get_bank_total)() = nullptr;
+    int64_t (*get_stash_total)() = nullptr;
+    int64_t (*get_all_total)() = nullptr;
+    void (*hud_wallet_updated)(int64_t total, int64_t cash, int64_t stash, int64_t bank) = nullptr;
 };
 
 // Null when the game's code at the functions used is what 1.0.2.1 has

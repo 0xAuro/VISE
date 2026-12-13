@@ -8529,8 +8529,11 @@ MenuPage Trainer::build_self_page() {
                     vise::NativeCall call{};
                     call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
                     call.push_i64(change.native_delta);
+                    int64_t fallback_actual = 0;
                     if (inv_.call_raw(natives::hash::VISE_ADD_CASH, call) && call.return_i64() >= 0) {
                         notify(name + " Cash: " + format_cash(call.return_i64()) + limit);
+                    } else if (scarlett::set_cash_bucket(bucket, change.target, fallback_actual)) {
+                        notify(name + " Cash: " + format_cash(fallback_actual) + limit);
                     } else {
                         notify("Could not update " + name + " cash and HUD (requires VISE::_ADD_CASH)");
                     }

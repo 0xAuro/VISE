@@ -245,6 +245,105 @@ bool test_args_and_unresolved()
     return true;
 }
 
+struct MultiStackFixture {
+    Item bank_tier1{};
+    Item bank_tier2{};
+    struct Element {
+        uint8_t pad[0x08]{};
+        const void* list = nullptr;
+        uint16_t count = 0u;
+    };
+    Element elem1{};
+    Element elem2{};
+    int hud_calls = 0;
+    int64_t hud_cash = 0;
+    int pay_calls = 0;
+    int64_t pay_amount = 0;
+    uint32_t no_tx = 0xFFFFFFFFu;
+    uint8_t fake_inv[0x200]{};
+};
+
+MultiStackFixture g_ms;
+
+void* ms_item_lookup(const void* list, uint16_t count, uint32_t name, uint32_t)
+{
+    if (name != currency_cash || count == 0u)
+        return nullptr;
+    return const_cast<void*>(list);
+}
+
+void ms_for_each(void*, const void* def, void* context)
+{
+    if (def != &g.bank_def)
+        return;
+    using InvokeFn = uint32_t (*)(void*, const void*, uint32_t);
+    InvokeFn invoke = nullptr;
+    std::memcpy(&invoke, static_cast<const uint8_t*>(context) + 0x50u, sizeof(invoke));
+    if (!invoke)
+        return;
+    (void)invoke(context, &g_ms.elem1, 1u);
+    (void)invoke(context, &g_ms.elem2, 2u);
+}
+
+void ms_pay_credit(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
+                   uint32_t, const uint8_t*)
+{
+    if (query != 0x123456u || item != currency_cash)
+        return;
+    ++g_ms.pay_calls;
+    g_ms.pay_amount = amount;
+    *tx_id = 42u;
+}
+
+int64_t ms_zero() { return 0; }
+int64_t ms_cash() { return g_ms.pay_amount; }
+void ms_hud(int64_t, int64_t cash, int64_t, int64_t)
+{
+    ++g_ms.hud_calls;
+    g_ms.hud_cash = cash;
+}
+
+bool test_multistack_bank_and_empty_wallet_credit()
+{
+    g_ms = {};
+    g_ms.bank_tier1.quantity = 15000;
+    g_ms.bank_tier2.quantity = 5000;
+    g_ms.elem1.list = &g_ms.bank_tier1;
+    g_ms.elem1.count = 1u;
+    g_ms.elem2.list = &g_ms.bank_tier2;
+    g_ms.elem2.count = 1u;
+
+    CashNative native;
+    reset(native, 0, 20000);
+    native.game.for_each = &ms_for_each;
+    native.game.item_lookup = &ms_item_lookup;
+    // Positive delta goes into highest-tier Bank stack (tier2), leaving tier1 untouched.
+    CHECK(add_cash(native, bank, 10000) == 30000);
+    CHECK(g_ms.bank_tier1.quantity == 15000);
+    CHECK(g_ms.bank_tier2.quantity == 15000);
+    // Negative delta drains from tier2 first, then tier1.
+    CHECK(add_cash(native, bank, -20000) == 10000);
+    CHECK(g_ms.bank_tier2.quantity == 0);
+    CHECK(g_ms.bank_tier1.quantity == 10000);
+
+    // Empty ($0) wallet with 0 stacks falls back to pay_credit and broadcasts native HUD update.
+    const uint64_t fake_query = 0x123456u;
+    std::memcpy(g_ms.fake_inv + 0x198u, &fake_query, sizeof(fake_query));
+    native.game.local_inventory = []() -> void* { return g_ms.fake_inv; };
+    native.game.pay_credit = &ms_pay_credit;
+    native.game.no_transaction_id = &g_ms.no_tx;
+    native.game.get_cash_total = &ms_cash;
+    native.game.get_bank_total = &ms_zero;
+    native.game.get_stash_total = &ms_zero;
+    native.game.get_all_total = &ms_cash;
+    native.game.hud_wallet_updated = &ms_hud;
+
+    CHECK(add_cash(native, wallet, 2500) == 2500);
+    CHECK(g_ms.pay_calls == 1 && g_ms.pay_amount == 2500);
+    CHECK(g_ms.hud_calls == 1 && g_ms.hud_cash == 2500);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -261,6 +360,7 @@ int main()
         {"display_not_holding_totals_is_left_alone", test_display_not_holding_totals_is_left_alone},
         {"reused_display_field_is_left_alone", test_reused_display_field_is_left_alone},
         {"args_and_unresolved", test_args_and_unresolved},
+        {"multistack_bank_and_empty_wallet_credit", test_multistack_bank_and_empty_wallet_credit},
     };
     int failed = 0;
     for (const auto& test : tests) {

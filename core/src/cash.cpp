@@ -30,6 +30,29 @@ constexpr uintptr_t quantity_sum_rva = 0x00B1EF00u;
 constexpr uintptr_t script_memory_check_rva = 0x03E89870u;
 constexpr std::size_t script_memory_size = 0x1000000u;
 
+// Optional verified 1.0.2.1 helpers for ABI-complete rage::function thunks,
+// multi-stack collection, InventoryManager fallback, $0 wallet credit, and
+// native HUD wallet-updated broadcast.
+constexpr uintptr_t callback_copy_rva = 0x008D04C0u;
+constexpr uintptr_t callback_destroy_rva = 0x00004380u;
+constexpr uintptr_t item_lookup_rva = 0x02EB6CA0u;
+constexpr uintptr_t inventory_ready_rva = 0x00129270u;
+constexpr uintptr_t inventory_manager_rva = 0x0A922BD8u;
+constexpr uintptr_t inventory_by_id_rva = 0x00B44D50u;
+constexpr uintptr_t pay_credit_rva = 0x011FC930u;
+constexpr uintptr_t no_transaction_id_rva = 0x0AB3CD80u;
+constexpr uintptr_t bank_total_rva = 0x00B7C910u;
+constexpr uintptr_t stash_total_rva = 0x00B7C990u;
+constexpr uintptr_t cash_total_rva = 0x00B7C9E0u;
+constexpr uintptr_t all_total_rva = 0x00B7CA30u;
+constexpr uintptr_t hud_wallet_updated_rva = 0x00B7CA60u;
+
+constexpr std::size_t inventory_id_offset = 0x0Cu;
+constexpr std::size_t inventory_storage_offset = 0x10u;
+constexpr std::size_t inventory_query_offset = 0x198u;
+constexpr uint32_t pay_credit_reason = 0xBC9403C8u;
+constexpr std::size_t max_cash_stacks = 8u;
+
 constexpr uint32_t currency_cash = 0x7C407083u;
 constexpr uint32_t pathset_wallet = 0x96F2DE61u;
 constexpr uint32_t pathset_bank = 0x545AA73Au;
@@ -51,70 +74,243 @@ constexpr CodeCheck code_checks[] = {
     {script_memory_check_rva, 3, {0x48, 0x2B, 0x0D}},
 };
 
+constexpr CodeCheck check_callback_copy = {
+    callback_copy_rva, 8, {0x48, 0x85, 0xC9, 0x74, 0x08, 0xC5, 0xF8, 0x10}};
+constexpr CodeCheck check_callback_destroy = {
+    callback_destroy_rva, 4, {0xC3, 0xCC, 0xCC, 0xCC}};
+constexpr CodeCheck check_item_lookup = {
+    item_lookup_rva, 8, {0x56, 0x57, 0x66, 0x85, 0xD2, 0x74, 0x6D, 0x0F}};
+constexpr CodeCheck check_inventory_ready = {
+    inventory_ready_rva, 8, {0x48, 0x89, 0xD0, 0x48, 0x85, 0xD2, 0x74, 0x0A}};
+constexpr CodeCheck check_inventory_by_id = {
+    inventory_by_id_rva, 8, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48}};
+constexpr CodeCheck check_pay_credit = {
+    pay_credit_rva, 8, {0x4D, 0x85, 0xC9, 0x0F, 0x8F, 0xA7, 0x7E, 0xCC}};
+constexpr CodeCheck check_bank_total = {
+    bank_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x1D}};
+constexpr CodeCheck check_stash_total = {
+    stash_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x9D}};
+constexpr CodeCheck check_cash_total = {
+    cash_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x4D}};
+constexpr CodeCheck check_all_total = {
+    all_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xFD}};
+constexpr CodeCheck check_hud_wallet_updated = {
+    hud_wallet_updated_rva, 8, {0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24}};
+
+bool check_code_at(uintptr_t base, const CodeCheck& check) noexcept
+{
+    return std::memcmp(reinterpret_cast<const void*>(base + check.rva), check.bytes,
+                       check.size) == 0;
+}
+
 struct InventoryItem {
     uint8_t pad[0x18];
     int64_t quantity;
 };
 static_assert(offsetof(InventoryItem, quantity) == 0x18);
 
-// The context the for-each hands to its callback: the callback stores the
-// first item whose name hash matches into *out_item.
+// Full 0x70-byte rage::function closure layout expected by for_each:
+// +0x00..0x4F payload (aligned on 16-byte boundary), +0x50 invoke,
+// +0x58 copy, +0x60 destroy.
 struct alignas(16) FindContext {
     InventoryItem** out_item;
     uint32_t key_filter;
     uint32_t name_hash;
     uint8_t pad[0x40];
     void* callback;
+    void* copy;
+    void* destroy;
     uint64_t pad_tail;
 };
 static_assert(offsetof(FindContext, name_hash) == 0x0C);
 static_assert(offsetof(FindContext, callback) == 0x50);
-static_assert(sizeof(FindContext) == 0x60);
+static_assert(offsetof(FindContext, copy) == 0x58);
+static_assert(offsetof(FindContext, destroy) == 0x60);
+static_assert(sizeof(FindContext) == 0x70);
+
+struct StackCollector {
+    void* (*item_lookup)(const void*, uint16_t, uint32_t, uint32_t) = nullptr;
+    InventoryItem* items[max_cash_stacks]{};
+    uint32_t count = 0u;
+};
+
+struct alignas(16) CollectContext {
+    StackCollector* collector;
+    uint8_t pad[0x48];
+    void* callback;
+    void* copy;
+    void* destroy;
+    uint64_t pad_tail;
+};
+static_assert(offsetof(CollectContext, callback) == 0x50);
+static_assert(offsetof(CollectContext, copy) == 0x58);
+static_assert(offsetof(CollectContext, destroy) == 0x60);
+static_assert(sizeof(CollectContext) == 0x70);
+
+uint32_t collect_cash_callback(void* payload, const void* element, uint32_t variant) noexcept
+{
+    if (!payload || !element)
+        return 1u;
+    StackCollector* collector = nullptr;
+    std::memcpy(&collector, payload, sizeof(collector));
+    if (!collector || !collector->item_lookup)
+        return 1u;
+    const void* list = nullptr;
+    uint16_t count = 0u;
+    std::memcpy(&list, static_cast<const uint8_t*>(element) + 0x08u, sizeof(list));
+    std::memcpy(&count, static_cast<const uint8_t*>(element) + 0x10u, sizeof(count));
+    void* const found = collector->item_lookup(list, count, currency_cash, variant);
+    if (found && collector->count < max_cash_stacks) {
+        auto* const item = static_cast<InventoryItem*>(found);
+        bool seen = false;
+        for (uint32_t i = 0u; i < collector->count; ++i) {
+            if (collector->items[i] == item) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            collector->items[collector->count++] = item;
+    }
+    return 1u;
+}
 
 struct ResolveCall {
     uintptr_t base = 0u;
     bool matches = false;
     int32_t script_memory_disp = 0;
+    bool has_callback_thunks = false;
+    bool has_item_lookup = false;
+    bool has_inventory_ready = false;
+    bool has_inventory_by_id = false;
+    bool has_pay_credit = false;
+    bool has_hud_notify = false;
 };
 
 void resolve_thunk(void* user)
 {
     auto& call = *static_cast<ResolveCall*>(user);
     for (const auto& check : code_checks) {
-        if (std::memcmp(reinterpret_cast<const void*>(call.base + check.rva), check.bytes,
-                        check.size) != 0)
+        if (!check_code_at(call.base, check))
             return;
     }
     std::memcpy(&call.script_memory_disp,
                 reinterpret_cast<const void*>(call.base + script_memory_check_rva + 3u),
                 sizeof(call.script_memory_disp));
+    call.has_callback_thunks =
+        check_code_at(call.base, check_callback_copy) &&
+        check_code_at(call.base, check_callback_destroy);
+    call.has_item_lookup = check_code_at(call.base, check_item_lookup);
+    call.has_inventory_ready = check_code_at(call.base, check_inventory_ready);
+    call.has_inventory_by_id = check_code_at(call.base, check_inventory_by_id);
+    call.has_pay_credit = check_code_at(call.base, check_pay_credit);
+    call.has_hud_notify =
+        check_code_at(call.base, check_bank_total) &&
+        check_code_at(call.base, check_stash_total) &&
+        check_code_at(call.base, check_cash_total) &&
+        check_code_at(call.base, check_all_total) &&
+        check_code_at(call.base, check_hud_wallet_updated);
     call.matches = true;
 }
 
 struct FindCall {
     const CashGame* game = nullptr;
     uint32_t pathset = 0u;
-    InventoryItem* item = nullptr;
+    void* inventory = nullptr;
+    InventoryItem* items[max_cash_stacks]{};
+    uint32_t item_count = 0u;
+    bool no_inventory = false;
+    bool not_ready = false;
+    bool no_definition = false;
 };
+
+void walk_inventory_for_cash(const CashGame& game,
+                             void* inventory,
+                             const void* definition,
+                             FindCall& call)
+{
+    if (game.item_lookup) {
+        StackCollector collector{};
+        collector.item_lookup = game.item_lookup;
+        CollectContext ctx{};
+        ctx.collector = &collector;
+        ctx.callback = reinterpret_cast<void*>(&collect_cash_callback);
+        ctx.copy = game.callback_copy;
+        ctx.destroy = game.callback_destroy;
+        game.for_each(inventory, definition, &ctx);
+        for (uint32_t i = 0u; i < collector.count; ++i)
+            call.items[i] = collector.items[i];
+        call.item_count = collector.count;
+        return;
+    }
+
+    InventoryItem* first = nullptr;
+    FindContext context{};
+    context.out_item = &first;
+    context.name_hash = currency_cash;
+    context.callback = game.find_first;
+    context.copy = game.callback_copy;
+    context.destroy = game.callback_destroy;
+    game.for_each(inventory, definition, &context);
+    if (first) {
+        call.items[0] = first;
+        call.item_count = 1u;
+    }
+}
 
 void find_thunk(void* user)
 {
     auto& call = *static_cast<FindCall*>(user);
     void* const inventory = call.game->local_inventory();
-    if (!inventory)
+    if (!inventory) {
+        call.no_inventory = true;
         return;
+    }
+    call.inventory = inventory;
+    if (call.game->inventory_ready) {
+        uint32_t inv_id = 0u;
+        uint64_t storage = 0u;
+        std::memcpy(&inv_id, static_cast<const uint8_t*>(inventory) + inventory_id_offset,
+                    sizeof(inv_id));
+        std::memcpy(&storage, static_cast<const uint8_t*>(inventory) + inventory_storage_offset,
+                    sizeof(storage));
+        if (!call.game->inventory_ready(inv_id, storage)) {
+            call.not_ready = true;
+            return;
+        }
+    }
     const void* const definition = call.game->item_definition(call.pathset);
-    if (!definition)
+    if (!definition) {
+        call.no_definition = true;
         return;
-    FindContext context{};
-    context.out_item = &call.item;
-    context.name_hash = currency_cash;
-    context.callback = call.game->find_first;
-    call.game->for_each(inventory, definition, &context);
+    }
+    walk_inventory_for_cash(*call.game, inventory, definition, call);
+
+    // Fallback: if the direct ped component pointer found 0 stacks, resolve
+    // through InventoryManager::GetInventory(inv->vtable[1]()) just like the
+    // game's INVENTORY_GET_ITEM_QUANTITY_IN_PATHSET native does.
+    if (call.item_count == 0u && call.game->inventory_manager && call.game->inventory_by_id) {
+        void* const mgr = *call.game->inventory_manager;
+        if (mgr) {
+            void* const* vtable = nullptr;
+            std::memcpy(&vtable, inventory, sizeof(vtable));
+            if (vtable && vtable[1]) {
+                using GetInvIdFn = uint32_t (*)(void*);
+                const uint32_t inv_id = reinterpret_cast<GetInvIdFn>(vtable[1])(inventory);
+                void* const mgr_inv = call.game->inventory_by_id(mgr, inv_id);
+                if (mgr_inv && mgr_inv != inventory) {
+                    call.inventory = mgr_inv;
+                    walk_inventory_for_cash(*call.game, mgr_inv, definition, call);
+                }
+            }
+        }
+    }
 }
 
 struct AddCall {
-    InventoryItem* item = nullptr;
+    InventoryItem* const* items = nullptr;
+    uint32_t item_count = 0u;
+    uint32_t pathset = 0u;
     int64_t delta = 0;
     int64_t balance = -1;
 };
@@ -122,15 +318,93 @@ struct AddCall {
 void add_thunk(void* user)
 {
     auto& call = *static_cast<AddCall*>(user);
-    const int64_t current = std::clamp<int64_t>(call.item->quantity, 0, cash_max_balance);
-    int64_t target = current;
+    if (!call.items || call.item_count == 0u)
+        return;
+
+    int64_t quantities[max_cash_stacks]{};
+    int64_t total = 0;
+    for (uint32_t i = 0u; i < call.item_count; ++i) {
+        const int64_t q = std::clamp<int64_t>(call.items[i]->quantity, 0, cash_max_balance);
+        quantities[i] = q;
+        total = (total > cash_max_balance - q) ? cash_max_balance : (total + q);
+    }
+
+    int64_t target = total;
     if (call.delta > 0)
-        target = current > cash_max_balance - call.delta ? cash_max_balance : current + call.delta;
+        target = total > cash_max_balance - call.delta ? cash_max_balance : total + call.delta;
     else if (call.delta < 0)
-        target = call.delta < -current ? 0 : current + call.delta;
-    if (call.delta != 0)
-        call.item->quantity = target;
-    call.balance = call.item->quantity;
+        target = call.delta < -total ? 0 : total + call.delta;
+
+    const int64_t applied = target - total;
+    if (applied > 0) {
+        // Bank uses tiered stacks (Tier 1 capped at $15k, etc.); add into the
+        // highest unlocked stack so BuckMe deposits/transfers never stall.
+        const uint32_t dst =
+            (call.pathset == pathset_bank) ? (call.item_count - 1u) : 0u;
+        const int64_t q = quantities[dst];
+        const int64_t updated = (q > cash_max_balance - applied) ? cash_max_balance : (q + applied);
+        call.items[dst]->quantity = updated;
+        quantities[dst] = updated;
+    } else if (applied < 0) {
+        int64_t remaining = -applied;
+        for (int i = static_cast<int>(call.item_count) - 1; i >= 0 && remaining > 0; --i) {
+            const int64_t take = std::min<int64_t>(quantities[i], remaining);
+            quantities[i] -= take;
+            call.items[i]->quantity = quantities[i];
+            remaining -= take;
+        }
+    }
+
+    int64_t after = 0;
+    for (uint32_t i = 0u; i < call.item_count; ++i) {
+        const int64_t q = std::clamp<int64_t>(call.items[i]->quantity, 0, cash_max_balance);
+        after = (after > cash_max_balance - q) ? cash_max_balance : (after + q);
+    }
+    call.balance = after;
+}
+
+struct PayCreditCall {
+    const CashGame* game = nullptr;
+    void* inventory = nullptr;
+    int64_t amount = 0;
+    bool accepted = false;
+};
+
+void pay_credit_thunk(void* user)
+{
+    auto& call = *static_cast<PayCreditCall*>(user);
+    if (!call.game->pay_credit || !call.game->no_transaction_id || !call.inventory ||
+        call.amount <= 0)
+        return;
+    uint64_t query = 0u;
+    std::memcpy(&query, static_cast<const uint8_t*>(call.inventory) + inventory_query_offset,
+                sizeof(query));
+    if (query < 0x10000u)
+        return;
+    const uint32_t none = *call.game->no_transaction_id;
+    uint32_t tx_id = none;
+    const uint8_t flags = 0u;
+    call.game->pay_credit(query, &tx_id, currency_cash, call.amount, pay_credit_reason, &flags);
+    call.accepted = (tx_id != none);
+}
+
+struct NativeHudCall {
+    const CashGame* game = nullptr;
+    bool ok = false;
+};
+
+void native_hud_thunk(void* user)
+{
+    auto& call = *static_cast<NativeHudCall*>(user);
+    if (!call.game->hud_wallet_updated || !call.game->get_cash_total ||
+        !call.game->get_bank_total || !call.game->get_stash_total || !call.game->get_all_total)
+        return;
+    const int64_t cash = call.game->get_cash_total();
+    const int64_t bank = call.game->get_bank_total();
+    const int64_t stash = call.game->get_stash_total();
+    const int64_t total = call.game->get_all_total();
+    call.game->hud_wallet_updated(total, cash, stash, bank);
+    call.ok = true;
 }
 
 struct TotalsCall {
@@ -346,6 +620,7 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
         return "the inventory code could not be read";
     if (!call.matches)
         return "the inventory code's bytes differ from 1.0.2.1";
+    out = {};
     out.local_inventory = reinterpret_cast<void* (*)()>(image_base + local_inventory_rva);
     out.item_definition = reinterpret_cast<const void* (*)(uint32_t)>(image_base + item_definition_rva);
     out.for_each = reinterpret_cast<void (*)(void*, const void*, void*)>(image_base + for_each_rva);
@@ -355,6 +630,38 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
     out.script_memory = reinterpret_cast<const uintptr_t*>(
         image_base + script_memory_check_rva + 7u + static_cast<int64_t>(call.script_memory_disp));
     out.script_memory_size = script_memory_size;
+    if (call.has_callback_thunks) {
+        out.callback_copy = reinterpret_cast<void*>(image_base + callback_copy_rva);
+        out.callback_destroy = reinterpret_cast<void*>(image_base + callback_destroy_rva);
+    }
+    if (call.has_item_lookup) {
+        out.item_lookup = reinterpret_cast<void* (*)(const void*, uint16_t, uint32_t, uint32_t)>(
+            image_base + item_lookup_rva);
+    }
+    if (call.has_inventory_ready) {
+        out.inventory_ready =
+            reinterpret_cast<uint32_t (*)(uint32_t, uint64_t)>(image_base + inventory_ready_rva);
+    }
+    if (call.has_inventory_by_id) {
+        out.inventory_manager =
+            reinterpret_cast<void* const*>(image_base + inventory_manager_rva);
+        out.inventory_by_id =
+            reinterpret_cast<void* (*)(void*, uint32_t)>(image_base + inventory_by_id_rva);
+    }
+    if (call.has_pay_credit) {
+        out.pay_credit = reinterpret_cast<void (*)(uint64_t, uint32_t*, uint32_t, int64_t, uint32_t,
+                                                   const uint8_t*)>(image_base + pay_credit_rva);
+        out.no_transaction_id = reinterpret_cast<const uint32_t*>(image_base + no_transaction_id_rva);
+    }
+    if (call.has_hud_notify) {
+        out.get_bank_total = reinterpret_cast<int64_t (*)()>(image_base + bank_total_rva);
+        out.get_stash_total = reinterpret_cast<int64_t (*)()>(image_base + stash_total_rva);
+        out.get_cash_total = reinterpret_cast<int64_t (*)()>(image_base + cash_total_rva);
+        out.get_all_total = reinterpret_cast<int64_t (*)()>(image_base + all_total_rva);
+        out.hud_wallet_updated =
+            reinterpret_cast<void (*)(int64_t, int64_t, int64_t, int64_t)>(
+                image_base + hud_wallet_updated_rva);
+    }
     return nullptr;
 }
 
@@ -374,12 +681,51 @@ vise_status_t cash_native(void* user, NativeCallContext& ctx) noexcept
                        money_totals(native->game, wallet_before, bank_before);
     FindCall find{&native->game, pathset};
     int64_t balance = -1;
-    if (!invoke_guarded(find_thunk, &find).faulted && find.item) {
-        AddCall add{find.item, delta};
+    const FaultReport find_fault = invoke_guarded(find_thunk, &find);
+    if (!find_fault.faulted && find.item_count > 0u) {
+        AddCall add{find.items, find.item_count, pathset, delta};
         if (!invoke_guarded(add_thunk, &add).faulted) {
             balance = add.balance;
             if (shown)
                 refresh_money_display(*native, wallet_before, bank_before);
+            if (delta != 0 && pathset == pathset_wallet && native->game.hud_wallet_updated) {
+                NativeHudCall hud{&native->game};
+                (void)invoke_guarded(native_hud_thunk, &hud);
+            }
+        } else if (delta != 0) {
+            log_line(*native, true, "VISE::_ADD_CASH: item write faulted (pathset 0x%llX, delta %lld)",
+                     static_cast<long long>(pathset), static_cast<long long>(delta));
+        }
+    } else if (!find_fault.faulted && find.inventory && !find.no_definition && !find.not_ready &&
+               delta > 0 && pathset == pathset_wallet && native->game.pay_credit &&
+               native->game.no_transaction_id) {
+        // An empty ($0) wallet has no CURRENCY_CASH item yet; submit the game's
+        // own credit transaction so Add Cash works even from $0.
+        const int64_t credit_amount = std::clamp<int64_t>(delta, 1, cash_max_balance);
+        PayCreditCall pay{&native->game, find.inventory, credit_amount};
+        if (!invoke_guarded(pay_credit_thunk, &pay).faulted && pay.accepted) {
+            balance = credit_amount;
+            if (shown)
+                refresh_money_display(*native, wallet_before, bank_before);
+            if (native->game.hud_wallet_updated) {
+                NativeHudCall hud{&native->game};
+                (void)invoke_guarded(native_hud_thunk, &hud);
+            }
+        } else {
+            log_line(*native, true, "VISE::_ADD_CASH: empty wallet credit failed (pathset 0x%llX, delta %lld)",
+                     static_cast<long long>(pathset), static_cast<long long>(delta));
+        }
+    } else if (delta != 0) {
+        const char* why = find_fault.faulted ? "inventory walk faulted"
+                        : find.no_inventory  ? "local player inventory null"
+                        : find.not_ready     ? "inventory not ready"
+                        : find.no_definition ? "pathset definition not found"
+                                             : "no cash item in bucket";
+        if (native->log) {
+            char line[160] = {};
+            std::snprintf(line, sizeof(line), "VISE::_ADD_CASH: %s (pathset 0x%08X, delta %lld)",
+                          why, pathset, static_cast<long long>(delta));
+            native->log(true, line);
         }
     }
     ctx.set_return_i64(balance);

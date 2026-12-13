@@ -47,6 +47,8 @@ constexpr uintptr_t kRvaLocalPlayerInventory = 0x02EDE700u;
 constexpr uintptr_t kRvaItemDefLookup        = 0x03338D40u;
 constexpr uintptr_t kRvaInventoryForEach     = 0x02EB7360u;
 constexpr uintptr_t kRvaInventoryFindFirst   = 0x02EB7310u;
+constexpr uintptr_t kRvaInventoryCbCopy      = 0x008D04C0u;
+constexpr uintptr_t kRvaInventoryCbDestroy   = 0x00004380u;
 constexpr uintptr_t kRvaWeaponTxSubmit       = 0x02EE4C60u;
 constexpr uintptr_t kRvaWeaponInvalidTx      = 0x0AB3CD80u;
 constexpr uintptr_t kRvaVehicleCreateSubmit  = 0x04ABE250u;
@@ -278,12 +280,16 @@ struct alignas(16) InventoryFindCtx {
     uint32_t name_hash;
     uint8_t pad[0x40];
     bool (*callback)(InventoryFindCtx*, void*, uint32_t);
+    void* copy;
+    void* destroy;
     uint64_t pad_tail;
 };
 static_assert(offsetof(InventoryFindCtx, out_item) == 0x00);
 static_assert(offsetof(InventoryFindCtx, name_hash) == 0x0C);
 static_assert(offsetof(InventoryFindCtx, callback) == 0x50);
-static_assert(sizeof(InventoryFindCtx) == 0x60);
+static_assert(offsetof(InventoryFindCtx, copy) == 0x58);
+static_assert(offsetof(InventoryFindCtx, destroy) == 0x60);
+static_assert(sizeof(InventoryFindCtx) == 0x70);
 
 bool seh_find_cash_item(uintptr_t base, uint32_t pathset_hash, InventoryItemLayout** out_item) noexcept {
     *out_item = nullptr;
@@ -306,6 +312,8 @@ bool seh_find_cash_item(uintptr_t base, uint32_t pathset_hash, InventoryItemLayo
         ctx.out_item = out_item;
         ctx.name_hash = kCurrencyCashHash;
         ctx.callback = reinterpret_cast<decltype(ctx.callback)>(base + kRvaInventoryFindFirst);
+        ctx.copy = reinterpret_cast<void*>(base + kRvaInventoryCbCopy);
+        ctx.destroy = reinterpret_cast<void*>(base + kRvaInventoryCbDestroy);
         for_each(inv, def, &ctx);
         return (*out_item != nullptr);
 #if defined(_MSC_VER)
