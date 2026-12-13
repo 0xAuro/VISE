@@ -9486,8 +9486,8 @@ bool game_ui_map_tests()
         const auto* const running = map_test_style(table.data(), 0x4D53544Cu);
         CHECK(dir.write("map.luau", R"(
             local GameUI = require("game_ui")
-            GameUI.map.style("vise_test", { sprite = 0x9386A142, sprite_color = 0x00FF00 })
-            GameUI.map.style("candidate_only", {})
+            assert(GameUI.map.style("vise_test", { sprite = 0x9386A142, sprite_color = 0x00FF00 }))
+            assert(GameUI.map.style("candidate_only", {}))
             error("this version does not start")
         )"));
         std::filesystem::last_write_time(dir.path / "map.luau",
@@ -9495,6 +9495,7 @@ bool game_ui_map_tests()
         for (int i = 0; i < 4 && host.logs.reload_failures == 0; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 1);
+        CHECK(host.logs.errors.back().find("this version does not start") != std::string::npos);
         CHECK(map_test_style(table.data(), 0x4D53544Cu) == running);
         CHECK(runtime.map_styles[0].holds == 1u);
         for (std::size_t i = 1; i < runtime.map_styles.size(); ++i)
@@ -9518,13 +9519,53 @@ bool game_ui_map_tests()
         CHECK(map_test_style(table.data(), 0x4D53544Cu) == running);
         CHECK(runtime.map_styles[0].holds == 1u);
 
+        // Clearing the bridge releases map-style holds, and a stale facade entry
+        // cannot remove a style acquired through a replacement bridge.
+        CHECK(bind(nullptr) == VISE_OK);
+        CHECK(runtime.map_styles[0].holds == 0u);
+        CHECK(bind(api) == VISE_OK);
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            local style_a = assert(GameUI.map.style("vise_test", { sprite = 0x9386A142 }))
+            local stage = 0
+            vise.on_tick(function()
+                stage += 1
+                if stage == 2 then
+                    local style_b = assert(vise.gameui.map.style_add("fresh_b", { sprite = 0x9386A142 }))
+                    assert(style_b == style_a)
+                    local ok, why = GameUI.map.remove_style("vise_test")
+                    assert(ok == false and why == "game ui bridge changed")
+                    vise.log("REBIND_OK")
+                end
+            end)
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(6), ec);
+        for (int i = 0; i < 4 && runtime.map_styles[0].holds == 0u; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(bind(nullptr) == VISE_OK);
+        vise::core::GameUiRuntime runtime2{};
+        runtime2.thread_ready = &map_test_thread;
+        runtime2.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
+        runtime2.game.map_sprite_vtable = &sprite_vtable;
+        runtime2.game.map_colour_vtable = &colour_vtable;
+        runtime2.map_symbols_ok = true;
+        vise::core::game_ui_set_map_ready(runtime2, true);
+        const auto* const api2 = vise::core::make_game_ui_api(runtime2);
+        CHECK(bind(api2) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "REBIND_OK"));
+        CHECK(runtime2.map_styles[0].holds == 1u);
+
         // Removing the script gives the style back.
         CHECK(std::filesystem::remove(dir.path / "map.luau"));
-        for (int i = 0; i < 4 && runtime.map_styles[0].holds != 0u; ++i)
+        for (int i = 0; i < 4 && runtime2.map_styles[0].holds != 0u; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
-        CHECK(runtime.map_styles[0].holds == 0u);
+        CHECK(runtime2.map_styles[0].holds == 0u);
         CHECK(map_test_style(table.data(), 0x4D53544Cu) == nullptr);
         CHECK(bind(nullptr) == VISE_OK);
+        CHECK(vise::core::game_ui_map_stop());
+        vise::core::game_ui_set_map_ready(runtime, true);
     }
 
     // A full bridge without map support and older bridges without style callbacks

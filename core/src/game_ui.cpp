@@ -9066,7 +9066,12 @@ vise_status_t VISE_CALL api_map_style_add(
     uint32_t* out_style) noexcept
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
-    return runtime ? map_style_add_impl(*runtime, style, out_style) : VISE_ERR_INVALID_ARG;
+    if (!runtime) {
+        if (out_style)
+            *out_style = 0u;
+        return VISE_ERR_INVALID_ARG;
+    }
+    return map_style_add_impl(*runtime, style, out_style);
 }
 
 vise_status_t VISE_CALL api_map_style_remove(void* ctx, uint32_t style) noexcept
@@ -11059,7 +11064,6 @@ void game_ui_set_map_ready(GameUiRuntime& runtime, bool hooks_installed) noexcep
 {
     runtime.map_ready.store(
         runtime.map_symbols_ok && hooks_installed, std::memory_order_release);
-    runtime.map_disabled.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> guard(runtime.map_mutex);
         for (auto& slot : runtime.map_styles)
@@ -11068,8 +11072,7 @@ void game_ui_set_map_ready(GameUiRuntime& runtime, bool hooks_installed) noexcep
             record.store(nullptr, std::memory_order_release);
     }
     refresh_game_ui_status(runtime);
-    g_map_runtime.store(
-        runtime.map_ready.load(std::memory_order_acquire) ? &runtime : nullptr);
+    g_map_runtime.store(map_usable(runtime) ? &runtime : nullptr);
 }
 
 bool game_ui_map_stop() noexcept
@@ -11955,7 +11958,39 @@ bool init_game_ui(
     if (!game_ui_map_stop()) {
         if (log)
             log(log_user, "game ui: map style detour still running during init");
+        // Leave runtime.game and runtime.log alone while a map detour is still
+        // in flight, but clear readiness and non-detour handles so make_game_ui_api
+        // cannot publish a stale worker's registry.
+        runtime.natives = nullptr;
+        runtime.hud_ready = false;
+        runtime.prompt_ready = false;
+        runtime.picture_ready.store(false, std::memory_order_release);
+        runtime.picture_override_symbols_ok = false;
+        runtime.picture_override.store(false, std::memory_order_release);
+        runtime.text_ready.store(false, std::memory_order_release);
+        runtime.page_symbols_ok = false;
+        runtime.page_ready.store(false, std::memory_order_release);
+        runtime.radio_symbols_ok = false;
+        runtime.radio_registry_ok = false;
+        runtime.radio_ready.store(false, std::memory_order_release);
+        runtime.pause_symbols_ok = false;
+        runtime.pause_ready.store(false, std::memory_order_release);
+        runtime.settings_symbols_ok = false;
+        runtime.settings_ready.store(false, std::memory_order_release);
+        runtime.phone_symbols_ok = false;
+        runtime.phone_contact_symbols_ok = false;
+        runtime.phone_item_source_symbols_ok = false;
+        runtime.phone_event_symbols_ok = false;
+        runtime.phone_ready.store(false, std::memory_order_release);
+        runtime.phone_contacts_ready.store(false, std::memory_order_release);
+        runtime.phone_item_source_ready.store(false, std::memory_order_release);
+        runtime.phone_events_ready.store(false, std::memory_order_release);
+        if (!runtime.archive_watch_on.load(std::memory_order_acquire))
+            runtime.archives_ready = false;
+        runtime.texture_sets_ready = false;
         runtime.map_symbols_ok = false;
+        runtime.map_ready.store(false, std::memory_order_release);
+        refresh_game_ui_status(runtime);
         return false;
     }
     release_texture_sets(runtime); // holds from an earlier init, with its calls
@@ -12052,7 +12087,6 @@ bool init_game_ui(
     }
     runtime.map_symbols_ok = false;
     runtime.map_ready.store(false, std::memory_order_release);
-    runtime.map_disabled.store(false, std::memory_order_release);
     runtime.hud_disabled.store(false, std::memory_order_release);
     runtime.prompt_disabled.store(false, std::memory_order_release);
     TextHook::instance().reset(true);

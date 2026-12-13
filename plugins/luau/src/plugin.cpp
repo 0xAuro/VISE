@@ -1097,7 +1097,7 @@ public:
         }
         gameui_setting_rows_.clear();
         gameui_text_keys_.clear();
-        gameui_map_styles_.clear();
+        release_gameui_map_styles();
     }
     // For a new version that failed to start, before it is destroyed.
     void discard_gameui_map_styles(const Script* running) noexcept;

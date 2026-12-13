@@ -4801,6 +4801,9 @@ bool test_map_style_validation()
     CHECK(api->map_style_remove(api->ctx, map_style_first) == VISE_ERR_NOT_SUPPORTED);
 
     configure_map(runtime, title);
+    style = 1u;
+    CHECK(api->map_style_add(nullptr, &good, &style) == VISE_ERR_INVALID_ARG);
+    CHECK(style == 0u);
     CHECK(api->map_style_add(api->ctx, nullptr, &style) == VISE_ERR_INVALID_ARG);
     CHECK(api->map_style_add(api->ctx, &good, nullptr) == VISE_ERR_INVALID_ARG);
     auto bad = good;
@@ -5083,6 +5086,13 @@ bool test_map_style_fault()
     CHECK(api->status(api->ctx, &status) == VISE_OK);
     CHECK(std::strstr(status, "map=disabled (verified 0 of 24)") != nullptr);
     CHECK(std::strstr(runtime.status_text.data(), "map=ready") != nullptr);
+
+    // Same-process core restart preserves the fault latch until game restart.
+    game_ui_set_map_ready(runtime, true);
+    CHECK(runtime.map_disabled.load());
+    again = 1u;
+    CHECK(api->map_style_add(api->ctx, &style, &again) == VISE_ERR_UNAVAILABLE);
+    CHECK(again == 0u);
     return true;
 }
 

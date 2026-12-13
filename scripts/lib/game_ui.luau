@@ -1213,8 +1213,13 @@ local categories: { [string]: MapCategory } = {
     custom = { style = BLIP_STYLE_WAYPOINT, color = COLOR_WHITE },
 }
 
+type HeldMapStyle = {
+    style: number,
+    remove: any,
+}
+
 local pois: { MapEntry } = {}
-local map_styles: { [string]: number } = {}
+local map_styles: { [string]: HeldMapStyle } = {}
 local next_poi_id = 1
 local poi_check = 29 -- check live blips about every 30 updates
 
@@ -1318,6 +1323,7 @@ function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
             return nil, key .. " is not a 0xRRGGBB colour"
         end
     end
+    local remove = provider_fn("map_style_remove")
     local style, err = provider_id("map_style_add", { name, {
         parent = o.parent,
         sprite = o.sprite,
@@ -1329,25 +1335,35 @@ function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
     end
     -- Each add holds the style once; this script keeps a single hold.
     local held = map_styles[name]
-    if held ~= nil then
-        provider_bool("map_style_remove", { held })
+    if held ~= nil and type(held.remove) == "function" then
+        pcall(held.remove, held.style)
     end
-    map_styles[name] = style
+    map_styles[name] = { style = style, remove = remove }
     return style, nil
 end
 
 -- Removes a style made by map.style, by its name. Remove its blips first: a
 -- blip of a removed style drops out of the pause map's filters.
 function map.remove_style(name: string): (boolean, string?)
-    local style = map_styles[name]
-    if style == nil then
+    local held = map_styles[name]
+    if held == nil then
         return false, string.format("no map style %q", tostring(name))
     end
-    local ok, err = provider_bool("map_style_remove", { style })
-    if ok then
+    local f = if type(held.remove) == "function" then held.remove else provider_fn("map_style_remove")
+    if f == nil then
+        return false, NOT_INSTALLED
+    end
+    local called, answer, err = pcall(f, held.style)
+    if not called then
+        return false, tostring(answer)
+    end
+    if type(answer) ~= "boolean" then
+        return false, err or "the native bridge returned no answer"
+    end
+    if answer or err == "game ui bridge changed" then
         map_styles[name] = nil
     end
-    return ok, err
+    return answer, err
 end
 
 -- Registers or overrides a category. `label` is a game text label name/hash;
