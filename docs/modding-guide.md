@@ -55,10 +55,10 @@ VISE's first-party Luau `0.748` runtime (`vise-luau.asi` with a **`KERNEL32.dll`
 
 ### Static Luau Script Validator & Offline Catalog Lookup (`validate-luau-scripts.py` / `vise-manage`)
 
-Before dropping a script into GTA VI, validate it statically against `profiles/natives.1.0.2.1.json` and `docs/ragetools-pr-patches.json` (backed by **31** unit tests in `scripts/test-validate-luau.py`), or query natives/assets offline via `vise-manage lookup`:
+Before dropping a script into GTA VI, validate it statically against `profiles/natives.1.0.2.1.json` and `docs/ragetools-pr-patches.json` (backed by the unit tests in `scripts/test-validate-luau.py`), or query natives/assets offline via `vise-manage lookup`:
 
 ```bash
-# Validate all 18 bundled scripts (runs in CI) — or via `vise-manage validate --strict --check`
+# Validate every bundled script (runs in CI) — or via `vise-manage validate --strict --check`
 python scripts/validate-luau-scripts.py --strict --check
 
 # Validate a single custom script or directory
@@ -68,7 +68,7 @@ python scripts/validate-luau-scripts.py ./my-luau-mod --strict
 python scripts/vise-manage.py lookup SET_PLAYER_WANTED_LEVEL
 ```
 
-The validator catches unknown/hallucinated 64-bit native hashes, typoed `NAMESPACE::NAME` identifiers (with suggestions), known crash/overflow ABI hazards and NOOP stubs, dead `PLAYER::SET_PLAYER_MODEL` calls, Wave 4/5 scale & misnaming traps (`SET_VEHICLE_ENGINE_HEALTH`/`DIRT_LEVEL` > `1.0`, `SET_PED_ARMOUR` timer trap, `NEW_LOAD_SCENE_STOP`, `SET_RAIN`/`SET_WIND_DIRECTION`), and degree-vs-radian conversion mistakes on `GET_ENTITY_HEADING` / `GET_GAMEPLAY_CAM_ROT`.
+The validator catches unknown/hallucinated 64-bit native hashes, typoed `NAMESPACE::NAME` identifiers (with suggestions), known crash/overflow ABI hazards and NOOP stubs, dead `PLAYER::SET_PLAYER_MODEL` calls, Wave 4/5 scale & misnaming traps (`SET_VEHICLE_ENGINE_HEALTH`/`DIRT_LEVEL` > `1.0`, `SET_PED_ARMOUR` timer trap, `NEW_LOAD_SCENE_STOP`, `SET_RAIN`/`SET_WIND_DIRECTION`), degree-vs-radian conversion mistakes on `GET_ENTITY_HEADING` / `GET_GAMEPLAY_CAM_ROT`, and `vise.*` names VISE does not have (`vise.input.was_pressed`, `vise.timers.after`, `vise.log.info`; rule `unknown-vise-api`, read from `sdk/luau/vise.d.luau`, with a suggestion). Such a call would otherwise fail only when it runs, with `attempt to call a nil value`.
 
 ### 18 Strict-Validated `.luau` Scripts (`scripts/examples/` & `scripts/lib/`)
 
@@ -186,7 +186,7 @@ end)
 
 ### Sandbox Limits
 
-The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `require`, `loadfile`, `dofile` are unavailable). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
+The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `loadfile`, `dofile` are unavailable; `require` is VISE's own and loads modules from `scripts/lib/`). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
 
 | Resource | Limit |
 | :--- | :--- |
