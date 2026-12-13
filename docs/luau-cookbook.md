@@ -1507,6 +1507,24 @@ end)
 
 Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
 
+### Creating an Object
+
+`VISE::_CREATE_OBJECT` asks the game to spawn one prop/object at a world position through `OBJECT::CREATE_OBJECT_NO_OFFSET` with the active script's object task token and a pinned async task holder:
+
+```luau
+local model = vise.mm3_64("prop_barrel_02a")
+-- 4-cell canonical signature (dynamic = true for physics prop, false for static):
+local ok = vise.native.call("VISE::_CREATE_OBJECT", "u64,v3,b->i32",
+                            model, x, y, z, true)
+-- Or 3-cell shorthand (defaults dynamic = true):
+-- local ok = vise.native.call("VISE::_CREATE_OBJECT", "u64,v3->i32", model, x, y, z)
+-- 1 = the game accepted the request; 0 / an error = it did not
+```
+
+- The call does not block and does not return the object handle. `STREAMING::REQUEST_MODEL` is called for you; a model that is still loading arrives asynchronously.
+- Coordinates must satisfy `|x| < 32768`, `|y| < 32768`, and `|z| < 2700`; out-of-range coordinates return `0`.
+- Offered only on build `1.0.2.1`, where `OBJECT::CREATE_OBJECT_NO_OFFSET` (`0x04C129C0`), `STREAMING::REQUEST_MODEL` (`0x04461060`), and the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_CREATE_OBJECT")`.
+
 ---
 
 ## Money

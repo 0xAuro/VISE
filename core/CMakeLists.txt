@@ -28,6 +28,7 @@ add_library(vise_offline_core STATIC
     src/objective_text.cpp
     src/native_registry.cpp
     src/native_tracer.cpp
+    src/object_spawn.cpp
     src/offline_core.cpp
     src/offline_plugin_manager.cpp
     src/plugin_binary.cpp

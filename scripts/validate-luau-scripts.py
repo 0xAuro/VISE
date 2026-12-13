@@ -323,10 +323,16 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE": "u32->b",
     "VISE::_GET_TIMECYCLE_VAR": "u32->f32",
     "VISE::_CREATE_PED": "u64,v3,f32->i32",
+    "VISE::_CREATE_OBJECT": "u64,v3,b->i32",
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
     "VISE::_ADD_CASH": "u32,i64->i64",
+}
+
+# Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
+VISE_BUILTIN_ALT_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "VISE::_CREATE_OBJECT": ("u64,v3->i32",),
 }
 
 # `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
@@ -351,6 +357,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534554435630": "VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE",
     "0X5649534554435647": "VISE::_GET_TIMECYCLE_VAR",
     "0X5649534550454431": "VISE::_CREATE_PED",
+    "0X5649534543524F31": "VISE::_CREATE_OBJECT",
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
@@ -467,8 +474,10 @@ def vise_builtin_diagnostic(
                 f"{', '.join(sorted(VISE_BUILTIN_NATIVES))}.{hint}"
             ),
         )
-    if luau_sig is not None and not vise_builtin_signature_matches(
-        expected, luau_sig, VISE_BUILTIN_OUT_BUFFERS.get(name, frozenset())
+    accepted = (expected, *VISE_BUILTIN_ALT_SIGNATURES.get(name, ()))
+    out_bufs = VISE_BUILTIN_OUT_BUFFERS.get(name, frozenset())
+    if luau_sig is not None and not any(
+        vise_builtin_signature_matches(sig, luau_sig, out_bufs) for sig in accepted
     ):
         return Diagnostic(
             file=file_label,

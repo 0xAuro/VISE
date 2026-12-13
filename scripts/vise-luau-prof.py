@@ -119,6 +119,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534550454431",
         "signature": "u64,v3,f32->i32",
     },
+    "VISE::_CREATE_OBJECT": {
+        "name": "VISE::_CREATE_OBJECT",
+        "hash": "0x5649534543524F31",
+        "signature": "u64,v3,b->i32",
+    },
     "VISE::_SHOW_OBJECTIVE": {
         "name": "VISE::_SHOW_OBJECTIVE",
         "hash": "0x564953454F424A31",
