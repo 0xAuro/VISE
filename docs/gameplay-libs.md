@@ -198,6 +198,12 @@ end)
 cast:cleanup("delete") -- or cast:release_all() to hand peds back to ambient traffic
 ```
 
+`spawn_async` finds the ped it created with `PED::GET_CLOSEST_PED`, which answers with one ped: the request times
+out when someone else stands nearer to the spawn point. A caller that can list the peds nearby (a native plugin's
+world enumeration, for example) can pass `async_candidates = function(x, y, z, radius) return handles end`. The
+director then remembers the handles that were there before it created the ped, and adopts the first new one with
+the requested model. `timeout_ms` counts from the create, not from the model request.
+
 ### Coroutine Spawning (`spawn_ped`)
 
 Inside a tick coroutine where `WAIT()` is permitted:

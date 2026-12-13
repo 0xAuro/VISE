@@ -71,6 +71,7 @@ export type SpawnOpts = {
     mission_entity: boolean?,
     visible: boolean?,
     search_radius: number?,
+    async_candidates: ((x: number, y: number, z: number, radius: number) -> { string })?,
     timeout_ms: number?,
     tag: string?,
     behavior: BehaviorPreset?,
@@ -786,6 +787,8 @@ type PendingSpawn = {
     elapsed_ms: number,
     timeout_ms: number,
     on_ready: ((ped: string?, err: string?) -> ())?,
+    before: { [string]: boolean }?,
+    next_scan: number?,
 }
 
 local Director = {}
@@ -943,6 +946,13 @@ function Director:tick(dt_seconds: number?)
             req.elapsed_ms += dt_ms
             if req.stage == "request_model" then
                 if has_model_loaded_hash(req.hash64) then
+                    local candidates = req.opts.async_candidates
+                    if candidates then
+                        req.before = {}
+                        for _, ped in ipairs(candidates(req.opts.x, req.opts.y, req.spawn_z, req.radius)) do
+                            req.before[ped] = true
+                        end
+                    end
                     local queued, qerr = queue_ped_create(
                         req.hash64,
                         req.opts.x,
@@ -952,6 +962,7 @@ function Director:tick(dt_seconds: number?)
                     )
                     if queued then
                         req.stage = "wait_ped"
+                        req.elapsed_ms = 0
                         table.insert(keep, req)
                     else
                         NpcDirector.release_model(req.hash64)
@@ -968,14 +979,27 @@ function Director:tick(dt_seconds: number?)
                     table.insert(keep, req)
                 end
             else
-                local ped = find_matching_ped(
-                    req.opts.x,
-                    req.opts.y,
-                    req.spawn_z,
-                    req.radius,
-                    req.hash64,
-                    self:_exclude_map()
-                )
+                local ped: string? = nil
+                local candidates = req.opts.async_candidates
+                if candidates then
+                    if req.elapsed_ms >= (req.next_scan or 0) then
+                        req.next_scan = req.elapsed_ms + 240
+                        local excluded = self:_exclude_map()
+                        for _, candidate in ipairs(candidates(req.opts.x, req.opts.y, req.spawn_z, req.radius)) do
+                            if not excluded[candidate] and not (req.before and req.before[candidate]) then
+                                local ok, model = pcall(vise.native.call, "ENTITY::GET_ENTITY_MODEL", "h->u64", candidate)
+                                if ok and normalize_hash64(model) == req.hash64 then
+                                    ped = candidate
+                                    break
+                                end
+                            end
+                        end
+                    end
+                else
+                    ped = find_matching_ped(
+                        req.opts.x, req.opts.y, req.spawn_z, req.radius, req.hash64, self:_exclude_map()
+                    )
+                end
                 if ped ~= nil then
                     NpcDirector.release_model(req.hash64)
                     configure_spawned_ped(ped, req.opts)
