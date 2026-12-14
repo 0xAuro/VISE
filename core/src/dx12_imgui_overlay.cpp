@@ -2207,6 +2207,54 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
 #endif
 }
 
+#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+namespace {
+
+void add_crisp_default_font(ImGuiIO& io)
+{
+    static constexpr ImWchar kDefaultRanges[] = {
+        0x0020, 0x024F, // Basic Latin + Latin Supplement + Latin Extended-A/B
+        0x0400, 0x04FF, // Cyrillic
+        0x2000, 0x206F, // General Punctuation
+        0,
+    };
+    wchar_t win_dir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        const std::filesystem::path segoe =
+            std::filesystem::path(win_dir) / L"Fonts" / L"segoeui.ttf";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(segoe, ec) && !ec) {
+            std::ifstream file(segoe, std::ios::binary);
+            if (file) {
+                file.seekg(0, std::ios::end);
+                const std::streamoff len = file.tellg();
+                file.seekg(0, std::ios::beg);
+                if (len > 0 && static_cast<uint64_t>(len) <= kMaxFontFileBytes) {
+                    void* owned = IM_ALLOC(static_cast<std::size_t>(len));
+                    if (owned != nullptr) {
+                        file.read(static_cast<char*>(owned), len);
+                        if (file) {
+                            ImFontConfig cfg{};
+                            cfg.RasterizerDensity = 2.0f;
+                            if (io.Fonts->AddFontFromMemoryTTF(
+                                    owned, static_cast<int>(len), 16.0f, &cfg, kDefaultRanges) != nullptr) {
+                                return;
+                            }
+                        } else {
+                            IM_FREE(owned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    io.Fonts->AddFontDefault();
+}
+
+} // namespace
+#endif
+
 void Dx12ImGuiOverlay::rebuild_custom_fonts()
 {
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
@@ -2229,7 +2277,7 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
 
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
-    io.Fonts->AddFontDefault();
+    add_crisp_default_font(io);
 
     {
         std::lock_guard<std::mutex> lock(font_mutex_);
@@ -2642,6 +2690,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         // answers WM_SETCURSOR and the runner's hidden pointer reappears.
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
         apply_vise_dark_theme();
+        add_crisp_default_font(io);
 
         if (!ImGui_ImplWin32_Init(sc_desc.OutputWindow)) {
             shutdown_renderer();
