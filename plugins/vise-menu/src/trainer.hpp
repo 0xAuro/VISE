@@ -783,7 +783,7 @@ private:
         bool infinite_fuel = false;
         bool handbrake = false;
         bool burnout = false;
-        bool hazards = false; // VEHICLE::_SET_VEHICLE_ALL_LIGHTS_ON (0x330984446DA4D737)
+        bool hazards = false; // both indicators: Trainer::set_hazard_lights
         bool interior_light = false;
         bool siren_on = false;
         bool siren_muted = false;
@@ -1225,6 +1225,7 @@ private:
     void run_criminal_profile_plan(uint32_t key, float current_value, const criminal_profile::ApplyPlan& plan);
     [[nodiscard]] bool apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset);
     void apply_vehicle_tick(vise::NativeHandle ped, double dt);
+    void set_hazard_lights(bool on);
     void apply_weapon_tick(vise::NativeHandle ped, double dt);
     void apply_carry_tick(vise::NativeHandle ped, double dt);
     [[nodiscard]] bool is_carry_protected_entity(vise::NativeHandle ent,

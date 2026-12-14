@@ -7,6 +7,7 @@
 #include "leonida_landmarks.hpp"
 #include "scenario_catalog.hpp"
 #include "vehicle_catalog.hpp"
+#include "vehicle_hazard_logic.hpp"
 #include "wardrobe_logic.hpp"
 #include "world_poi_catalog.hpp"
 
@@ -563,8 +564,14 @@ struct TrainerRuntimeExt {
     vise::NativeHandle burnout_veh{};
     vise::NativeHandle inf_fuel_veh{};
     vise::NativeHandle hazards_veh{};
+    hazard_logic::HazardReassertTimer hazard_reassert{};
     vise::NativeHandle light_override_veh{};
     uint32_t light_override_mask = 0u;
+    // The vehicle the Left/Right Turn Signal rows were last switched on in, and
+    // which sides are on there. Hazard Lights only hands a signal back to this vehicle.
+    vise::NativeHandle signal_veh{};
+    bool signal_left = false;
+    bool signal_right = false;
     vise::NativeHandle seatbelt_ped{};
     vise::NativeHandle prevent_auto_shuffle_ped{};
     vise::NativeHandle crimes_no_stars_ped{};
@@ -594,10 +601,38 @@ struct TrainerRuntimeExt {
         }
         if (handles_equal(burnout_veh, veh)) burnout_veh = {};
         if (handles_equal(inf_fuel_veh, veh)) inf_fuel_veh = {};
-        if (handles_equal(hazards_veh, veh)) hazards_veh = {};
+        if (handles_equal(hazards_veh, veh)) {
+            hazards_veh = {};
+            hazard_reassert.reset();
+        }
         if (handles_equal(light_override_veh, veh)) {
             light_override_veh = {};
             light_override_mask = 0u;
+        }
+        if (handles_equal(signal_veh, veh)) {
+            signal_veh = {};
+            signal_left = false;
+            signal_right = false;
+        }
+    }
+
+    // Records a Left/Right Turn Signal row change made in `veh`.
+    void note_turn_signal(vise::NativeHandle veh, bool left_side, bool on) noexcept {
+        if (!veh.valid()) {
+            return;
+        }
+        if (on) {
+            if (!handles_equal(signal_veh, veh)) {
+                signal_veh = veh;
+                signal_left = false;
+                signal_right = false;
+            }
+            (left_side ? signal_left : signal_right) = true;
+        } else if (handles_equal(signal_veh, veh)) {
+            (left_side ? signal_left : signal_right) = false;
+            if (!signal_left && !signal_right) {
+                signal_veh = {};
+            }
         }
     }
 };
@@ -750,6 +785,89 @@ void restore_veh_visibility_state(const natives::Invoker& inv, vise::NativeHandl
         return;
     }
     inv.call<void>(natives::hash::RESET_ENTITY_ALPHA, veh);
+}
+
+// Hazard Lights (1.0.2.1). _SET_VEHICLE_ALL_LIGHTS_ON (core 0x05BB2A30) and
+// SET_VEHICLE_INDICATOR_LIGHTS (0x04A9D340) both set the indicator groups
+// through the same per-group setter 0x0006BE10 (static finding). Played on
+// its own, the hazard native lit only the right indicator, so that path
+// appears to keep one side at a time. _SET_LIGHTS_STATE
+// sets each group through the override controller 0x019B8E40 instead, so the
+// hazards also force both indicator groups that way, re-applied at most twice
+// a second while the player stays in that vehicle, and release them with
+// _SET_LIGHTS_TO_CONTROL_INPUT_STATE as the light-group override rows do.
+// Both sides blinking through the override is unconfirmed on 1.0.2.1.
+constexpr std::array<uint32_t, 2> kHazardIndicatorGroups = {
+    scarlett::kLightGroupIndicatorLeft,
+    scarlett::kLightGroupIndicatorRight,
+};
+
+constexpr uint32_t light_group_override_bit(uint32_t group_hash) noexcept {
+    for (size_t i = 0u; i < scarlett::kVerifiedLightGroups.size(); ++i) {
+        if (scarlett::kVerifiedLightGroups[i].hash == group_hash) {
+            return 1u << static_cast<uint32_t>(i);
+        }
+    }
+    return 0u;
+}
+
+static_assert(light_group_override_bit(scarlett::kLightGroupIndicatorLeft) != 0u);
+static_assert(light_group_override_bit(scarlett::kLightGroupIndicatorRight) != 0u);
+
+void set_hazard_indicator_overrides(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    for (const uint32_t ghash : kHazardIndicatorGroups) {
+        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, true,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+    }
+}
+
+void apply_hazard_lights(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    inv.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, true);
+    inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, true); // right
+    inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, true);  // left
+    set_hazard_indicator_overrides(inv, veh);
+}
+
+// What the hazards hand back when they turn off: a side whose Left/Right Turn
+// Signal row was switched on in this same vehicle stays signalling, and an
+// indicator group the player overrode from its own light-group row on this
+// vehicle stays overridden. Everything else is switched off and handed back.
+struct HazardKeep {
+    bool left_signal = false;
+    bool right_signal = false;
+    uint32_t override_mask = 0u; // TrainerRuntimeExt::light_override_mask bits
+};
+
+void release_hazard_lights(const natives::Invoker& inv, vise::NativeHandle veh, const HazardKeep& keep) noexcept {
+    if (!veh.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
+        return;
+    }
+    inv.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, false);
+    if (!keep.left_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, false);
+    if (!keep.right_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, false);
+    if (keep.left_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, true);
+    if (keep.right_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, true);
+    for (const uint32_t ghash : kHazardIndicatorGroups) {
+        if ((keep.override_mask & light_group_override_bit(ghash)) != 0u) {
+            continue;
+        }
+        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, false,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+        inv.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, ghash, false,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+    }
+}
+
+HazardKeep hazard_keep_for(const TrainerRuntimeExt& ext, vise::NativeHandle veh) noexcept {
+    HazardKeep keep{};
+    if (handles_equal(ext.signal_veh, veh)) {
+        keep.left_signal = ext.signal_left;
+        keep.right_signal = ext.signal_right;
+    }
+    if (handles_equal(ext.light_override_veh, veh)) {
+        keep.override_mask = ext.light_override_mask;
+    }
+    return keep;
 }
 
 constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
@@ -3010,6 +3128,31 @@ bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::Veh
     return primary || secondary;
 }
 
+void Trainer::set_hazard_lights(bool on) {
+    { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = on; }
+    enqueue([this, on]() {
+        auto& ext = runtime_ext(this);
+        const auto veh = get_player_vehicle(get_player_ped());
+        // Switching on in another vehicle, or switching off, hands the old vehicle's indicators back.
+        const vise::NativeHandle old_veh = ext.hazards_veh;
+        if (old_veh.valid() && (!on || !handles_equal(old_veh, veh))) {
+            release_hazard_lights(inv_, old_veh, hazard_keep_for(ext, old_veh));
+        }
+        ext.hazards_veh = {};
+        ext.hazard_reassert.reset();
+        if (!veh.valid()) {
+            if (on || !old_veh.valid()) notify("Not in a vehicle");
+            return;
+        }
+        if (on) {
+            apply_hazard_lights(inv_, veh);
+            ext.hazards_veh = veh;
+        } else if (!old_veh.valid()) {
+            release_hazard_lights(inv_, veh, hazard_keep_for(ext, veh));
+        }
+    });
+}
+
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
     auto& ext = runtime_ext(this);
     const auto veh = get_player_vehicle(ped);
@@ -3152,6 +3295,11 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             }
             prev_veh_invisible_ = false;
         }
+    }
+
+    // Hazard Lights: keep both indicator overrides applied while the player stays in that vehicle.
+    if (ext.hazard_reassert.step(vst.hazards && veh.valid() && handles_equal(ext.hazards_veh, veh), dt)) {
+        set_hazard_indicator_overrides(inv_, veh);
     }
 
     if (!veh.valid()) {
@@ -7225,8 +7373,10 @@ void Trainer::shutdown_restore() {
     if (ext.burnout_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.burnout_veh)) {
         inv_.call<void>(natives::hash::SET_VEHICLE_BURNOUT, ext.burnout_veh, false);
     }
-    if (ext.hazards_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
-        inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, ext.hazards_veh, false);
+    if (ext.hazards_veh.valid()) {
+        // Unload hands everything back: both sides off, both groups released.
+        release_hazard_lights(inv_, ext.hazards_veh, HazardKeep{});
+        ext.hazard_reassert.reset();
     }
     if (ext.light_override_veh.valid() && ext.light_override_mask != 0u &&
         inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.light_override_veh)) {
@@ -7347,7 +7497,7 @@ void Trainer::shutdown_restore() {
             restore_lights = vehicle_.light_group_overrides;
         }
         if (restore_hazards && !handles_equal(v, ext.hazards_veh)) {
-            inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, v, false);
+            release_hazard_lights(inv_, v, HazardKeep{});
         }
         if (!handles_equal(v, ext.light_override_veh)) {
             for (size_t i = 0u; i < scarlett::kVerifiedLightGroups.size(); ++i) {
@@ -7428,6 +7578,8 @@ void Trainer::shutdown_restore() {
         vehicle_.no_gravity = false;
         vehicle_.god_mode = false;
         vehicle_.hazards = false;
+        vehicle_.indicator_left = false;
+        vehicle_.indicator_right = false;
         vehicle_.light_group_overrides.fill(false);
         fx_.night_vision = false;
         fx_.thermal_vision = false;
@@ -10242,18 +10394,9 @@ MenuPage Trainer::build_vehicle_page() {
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Toggles both left & right hazard indicators via _SET_VEHICLE_ALL_LIGHTS_ON (0x330984446DA4D737).",
+        "Turns on both indicators: _SET_VEHICLE_ALL_LIGHTS_ON, SET_VEHICLE_INDICATOR_LIGHTS per side, and the left (0xE91D4563) and right (0xF9C8D7FC) groups held on via _SET_LIGHTS_STATE while on. Release All Light Overrides also switches it off. (blinking unconfirmed on 1.0.2.1)",
         vst.hazards,
-        [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
-            enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
-                const auto veh = get_player_vehicle(get_player_ped());
-                if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, v);
-                ext.hazards_veh = v ? veh : vise::NativeHandle{};
-            });
-        }));
+        [this](bool v) { set_hazard_lights(v); }));
 
     p.rows.push_back(make_toggle("Interior Light", "Toggles cabin interior dome light.", vst.interior_light,
         [this](bool v) {
@@ -10702,18 +10845,9 @@ MenuPage Trainer::build_vehicle_extras_page() {
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Toggles both left (0xE91D4563) & right (0xF9C8D7FC) hazard indicators via _SET_VEHICLE_ALL_LIGHTS_ON.",
+        "Turns on both indicators: _SET_VEHICLE_ALL_LIGHTS_ON, SET_VEHICLE_INDICATOR_LIGHTS per side, and the left (0xE91D4563) and right (0xF9C8D7FC) groups held on via _SET_LIGHTS_STATE while on. Release All Light Overrides also switches it off. (blinking unconfirmed on 1.0.2.1)",
         vst.hazards,
-        [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
-            enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
-                const auto veh = get_player_vehicle(get_player_ped());
-                if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, v);
-                ext.hazards_veh = v ? veh : vise::NativeHandle{};
-            });
-        }));
+        [this](bool v) { set_hazard_lights(v); }));
 
     p.rows.push_back(make_toggle("Left Turn Signal",
         "Toggles left turn indicator via SET_VEHICLE_INDICATOR_LIGHTS.",
@@ -10724,6 +10858,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, v);
+                    runtime_ext(this).note_turn_signal(veh, true, v);
                 }
             });
         }));
@@ -10737,6 +10872,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, v);
+                    runtime_ext(this).note_turn_signal(veh, false, v);
                 }
             });
         }));
@@ -10802,19 +10938,34 @@ MenuPage Trainer::build_vehicle_extras_page() {
                             ext.light_override_veh = {};
                         }
                     }
+                    if (!v && handles_equal(ext.hazards_veh, veh) &&
+                        (ghash == scarlett::kLightGroupIndicatorLeft || ghash == scarlett::kLightGroupIndicatorRight)) {
+                        notify("Hazard Lights still holds this indicator; switch Hazard Lights off to release it");
+                    }
                 });
             }));
     }
 
     p.rows.push_back(make_action("Release All Light Overrides",
-        "Restores all overridden CVehicleECS_C1C light groups back to vehicle control input.",
+        "Restores all overridden CVehicleECS_C1C light groups back to vehicle control input, and switches Hazard Lights off.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.light_group_overrides.fill(false);
+                // The hazards hold both indicator groups, so releasing all overrides switches them off too.
+                vehicle_.hazards = false;
             }
             enqueue([this]() {
                 auto& ext = runtime_ext(this);
+                const bool hazards_were_on = ext.hazards_veh.valid();
+                if (hazards_were_on) {
+                    // Groups are released just below; only the signals are handed back here.
+                    HazardKeep keep = hazard_keep_for(ext, ext.hazards_veh);
+                    keep.override_mask = 0u;
+                    release_hazard_lights(inv_, ext.hazards_veh, keep);
+                    ext.hazards_veh = {};
+                    ext.hazard_reassert.reset();
+                }
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 for (const auto& grp : scarlett::kVerifiedLightGroups) {
@@ -10825,7 +10976,8 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 }
                 ext.light_override_veh = {};
                 ext.light_override_mask = 0u;
-                notify("Released all light-group overrides");
+                notify(hazards_were_on ? "Released all light-group overrides; Hazard Lights off"
+                                       : "Released all light-group overrides");
             });
         }));
 

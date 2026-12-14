@@ -24,6 +24,7 @@
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
+#include "vehicle_hazard_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 #include "wardrobe_random.hpp"
@@ -3758,8 +3759,67 @@ void test_kbd_nav_poller_text_input_and_repeat() {
     down[0xBF] = false;
 }
 
+void test_vehicle_hazard_reassert_timer() {
+    using vise_menu::hazard_logic::HazardReassertTimer;
+
+    // Inactive (toggle off or player not in the hazard vehicle): never fires.
+    {
+        HazardReassertTimer t{};
+        for (int i = 0; i < 600; ++i) CHECK(!t.step(false, 1.0 / 60.0));
+    }
+    // Fires once the interval has passed, then waits a full interval again.
+    {
+        HazardReassertTimer t{};
+        CHECK(!t.step(true, 0.2));
+        CHECK(!t.step(true, 0.2));
+        CHECK(t.step(true, 0.1));
+        CHECK(!t.step(true, 0.2));
+        CHECK(!t.step(true, 0.2));
+        CHECK(t.step(true, 0.1));
+    }
+    // At 60 FPS for 10 s it fires at most twice a second.
+    {
+        HazardReassertTimer t{};
+        int fired = 0;
+        for (int i = 0; i < 600; ++i) {
+            if (t.step(true, 1.0 / 60.0)) ++fired;
+        }
+        CHECK(fired >= 19 && fired <= 20);
+    }
+    // A long hitch counts as one capped step: no burst, no instant fire.
+    {
+        HazardReassertTimer t{};
+        CHECK(!t.step(true, 30.0));
+        CHECK(!t.step(true, 0.2));
+        CHECK(t.step(true, 0.1));
+    }
+    // Zero, negative and NaN frame times are ignored.
+    {
+        HazardReassertTimer t{};
+        CHECK(!t.step(true, 0.0));
+        CHECK(!t.step(true, -5.0));
+        CHECK(!t.step(true, std::numeric_limits<double>::quiet_NaN()));
+        CHECK(!t.step(true, 0.25));
+        CHECK(t.step(true, 0.25));
+    }
+    // Going inactive (left the vehicle) discards the partial count, as does reset().
+    {
+        HazardReassertTimer t{};
+        CHECK(!t.step(true, 0.25));
+        CHECK(!t.step(true, 0.2));
+        CHECK(!t.step(false, 0.016));
+        CHECK(!t.step(true, 0.25));
+        CHECK(t.step(true, 0.25));
+        CHECK(!t.step(true, 0.25));
+        t.reset();
+        CHECK(!t.step(true, 0.25)); // would fire without the reset
+        CHECK(t.step(true, 0.25));
+    }
+}
+
 int main() {
     test_vehicle_spawn_timing();
+    test_vehicle_hazard_reassert_timer();
     test_float_step_decimals();
     test_input_nav();
     test_kbd_nav_poller_text_input_and_repeat();
@@ -3806,6 +3866,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (40/40 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (43/43 suites)\n");
     return EXIT_SUCCESS;
 }

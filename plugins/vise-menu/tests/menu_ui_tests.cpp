@@ -4553,6 +4553,176 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
                   c_haz->args[0] == mock.veh.lo && c_haz->args[1] == mock.veh.hi && c_haz->args[2] == 1u);
         }
 
+        // Hazards drive both sides: each indicator via SET_VEHICLE_INDICATOR_LIGHTS and both
+        // indicator light groups held on via _SET_LIGHTS_STATE.
+        auto count_group = [&](uint64_t h, uint32_t group, uint64_t on) {
+            int n = 0;
+            for (const auto& c : mock.calls) {
+                if (c.hash == h && c.arg_count == 6u && c.args[0] == mock.veh.lo && c.args[1] == mock.veh.hi &&
+                    static_cast<uint32_t>(c.args[2]) == group && c.args[3] == on &&
+                    c.args[4] == 0u && c.args[5] == 0u) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        auto count_signal = [&](uint64_t left_side, uint64_t on) {
+            int n = 0;
+            for (const auto& c : mock.calls) {
+                if (c.hash == natives::hash::SET_VEHICLE_INDICATOR_LIGHTS && c.arg_count == 4u &&
+                    c.args[0] == mock.veh.lo && c.args[1] == mock.veh.hi &&
+                    c.args[2] == left_side && c.args[3] == on) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        constexpr uint32_t kLeftGroup = scarlett::kLightGroupIndicatorLeft;
+        constexpr uint32_t kRightGroup = scarlett::kLightGroupIndicatorRight;
+        CHECK(count_signal(1u, 1u) == 1);
+        CHECK(count_signal(0u, 1u) == 1);
+        CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kLeftGroup, 1u) == 1);
+        CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kRightGroup, 1u) == 1);
+
+        // Re-applied at most twice a second while the player stays in that vehicle.
+        mock.calls.clear();
+        for (int i = 0; i < 75; ++i) trainer.on_script_tick(1.0 / 60.0);
+        CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kLeftGroup, 1u) == 2);
+        CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kRightGroup, 1u) == 2);
+        CHECK(find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON) == nullptr);
+
+        // Not re-applied while the player is out of the vehicle; resumes on return.
+        mock.calls.clear();
+        mock.in_vehicle = false;
+        for (int i = 0; i < 75; ++i) trainer.on_script_tick(1.0 / 60.0);
+        CHECK(find_last(natives::hash::SET_LIGHTS_STATE) == nullptr);
+        mock.in_vehicle = true;
+        for (int i = 0; i < 75; ++i) trainer.on_script_tick(1.0 / 60.0);
+        CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kLeftGroup, 1u) >= 1);
+
+        // Switching off turns both sides off and releases both groups, except a group the
+        // player holds from its own light-group row (here the left one).
+        {
+            const MenuRow* lg_left_row = find_row(extras, "Light Group: Left Indicator");
+            CHECK(lg_left_row != nullptr && lg_left_row->on_toggle);
+            lg_left_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            mock.calls.clear();
+            hazard_row->on_toggle(false);
+            trainer.on_script_tick(0.016);
+            const auto* c_off = find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON);
+            CHECK(c_off != nullptr && c_off->arg_count == 3u && c_off->args[2] == 0u);
+            CHECK(count_signal(1u, 0u) == 1);
+            CHECK(count_signal(0u, 0u) == 1);
+            CHECK(count_signal(1u, 1u) == 0 && count_signal(0u, 1u) == 0);
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kRightGroup, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kRightGroup, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kLeftGroup, 0u) == 0);
+            CHECK(count_group(natives::hash::SET_LIGHTS_STATE, kLeftGroup, 0u) == 0);
+
+            // Off costs nothing per tick: no light-group call of any kind, on any vehicle.
+            mock.calls.clear();
+            for (int i = 0; i < 75; ++i) trainer.on_script_tick(1.0 / 60.0);
+            CHECK(find_last(natives::hash::SET_LIGHTS_STATE) == nullptr);
+            CHECK(find_last(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE) == nullptr);
+
+            lg_left_row->on_toggle(false);
+            trainer.on_script_tick(0.016);
+        }
+
+        // A Turn Signal row only survives the hazards in the vehicle it was switched on in.
+        {
+            const MenuRow* left_sig = find_row(extras, "Left Turn Signal");
+            CHECK(left_sig != nullptr && left_sig->on_toggle);
+            auto signal_on_calls = [&](vise::NativeHandle v) {
+                int n = 0;
+                for (const auto& c : mock.calls) {
+                    if (c.hash == natives::hash::SET_VEHICLE_INDICATOR_LIGHTS && c.arg_count == 4u &&
+                        c.args[0] == v.lo && c.args[1] == v.hi && c.args[3] == 1u) {
+                        ++n;
+                    }
+                }
+                return n;
+            };
+            const vise::NativeHandle veh_b = mock.veh;
+            const vise::NativeHandle veh_c{0x7777u, 0x8888u};
+
+            // (1) Left signal on in car C, never turned off; hazards on then off in car B.
+            mock.veh = veh_c;
+            left_sig->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            mock.veh = veh_b;
+            hazard_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            mock.calls.clear();
+            hazard_row->on_toggle(false);
+            trainer.on_script_tick(0.016);
+            CHECK(signal_on_calls(veh_b) == 0);
+            CHECK(signal_on_calls(veh_c) == 0);
+            CHECK(count_signal(1u, 0u) == 1 && count_signal(0u, 0u) == 1);
+
+            // (2) Hazards on in A (here C), move to B, Left signal on in B, hazards on in B:
+            //     releasing C must not light C's left indicator.
+            mock.veh = veh_c;
+            left_sig->on_toggle(false);
+            hazard_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            mock.veh = veh_b;
+            left_sig->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            mock.calls.clear();
+            hazard_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            CHECK(signal_on_calls(veh_c) == 0);
+            CHECK(find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON) != nullptr);
+
+            // (3) The same vehicle keeps the side its own Turn Signal row set.
+            mock.calls.clear();
+            hazard_row->on_toggle(false);
+            trainer.on_script_tick(0.016);
+            CHECK(count_signal(1u, 1u) == 1);
+            CHECK(count_signal(0u, 0u) == 1 && count_signal(0u, 1u) == 0);
+            left_sig->on_toggle(false);
+            trainer.on_script_tick(0.016);
+        }
+
+        // Release All Light Overrides also switches the hazards off, so the indicator groups
+        // are not re-held behind the "Released" message.
+        {
+            const MenuRow* release_all = find_row(extras, "Release All Light Overrides");
+            CHECK(release_all != nullptr && release_all->on_activate);
+            hazard_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            toasts.clear();
+            mock.calls.clear();
+            release_all->on_activate();
+            trainer.on_script_tick(0.016);
+            CHECK(!toasts.empty() && toasts.back().find("Hazard Lights off") != std::string::npos);
+            const auto* c_rel_haz = find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON);
+            CHECK(c_rel_haz != nullptr && c_rel_haz->args[2] == 0u);
+            mock.calls.clear();
+            for (int i = 0; i < 75; ++i) trainer.on_script_tick(1.0 / 60.0);
+            CHECK(find_last(natives::hash::SET_LIGHTS_STATE) == nullptr);
+            const MenuPage extras_rel = trainer.build_page("veh_extras");
+            const MenuRow* haz_rel = find_row(extras_rel, "Hazard Lights");
+            CHECK(haz_rel != nullptr && haz_rel->bool_val == false);
+
+            // Switching an indicator light-group row off while the hazards hold it says so.
+            const MenuRow* lg_right_row = find_row(extras, "Light Group: Right Indicator");
+            CHECK(lg_right_row != nullptr && lg_right_row->on_toggle);
+            hazard_row->on_toggle(true);
+            lg_right_row->on_toggle(true);
+            trainer.on_script_tick(0.016);
+            toasts.clear();
+            lg_right_row->on_toggle(false);
+            trainer.on_script_tick(0.016);
+            CHECK(!toasts.empty() && toasts.back().find("Hazard Lights still holds") != std::string::npos);
+        }
+
+        // Leave the hazards on for the shutdown_restore checks below.
+        hazard_row->on_toggle(true);
+        trainer.on_script_tick(0.016);
+
         // Toggle verified light groups (Headlights, Brake Lights, Left Indicator, Interior Cabin) via _SET_LIGHTS_STATE.
         const MenuRow* lg_head = find_row(extras, "Light Group: Headlights");
         const MenuRow* lg_brake = find_row(extras, "Light Group: Brake Lights");
@@ -4618,12 +4788,19 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
         }
 
         // (c) shutdown_restore() cleanly disables active Hazard Lights & Brake Light override!
+        //     A Left Turn Signal set in the same car is handed back too, not re-lit.
+        find_row(extras, "Left Turn Signal")->on_toggle(true);
+        trainer.on_script_tick(0.016);
         mock.calls.clear();
         trainer.shutdown_restore();
         {
+            CHECK(count_signal(1u, 1u) == 0 && count_signal(0u, 1u) == 0);
             const auto* c_haz_off = find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON);
             CHECK(c_haz_off != nullptr && c_haz_off->arg_count == 3u &&
                   c_haz_off->args[0] == mock.veh.lo && c_haz_off->args[1] == mock.veh.hi && c_haz_off->args[2] == 0u);
+            CHECK(count_signal(1u, 0u) == 1 && count_signal(0u, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kLeftGroup, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kRightGroup, 0u) == 1);
 
             const auto* c_brk_off = find_last(natives::hash::SET_LIGHTS_STATE);
             CHECK(c_brk_off != nullptr && c_brk_off->arg_count == 6u &&
@@ -4642,8 +4819,10 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
             const MenuPage extras_after = trainer.build_page("veh_extras");
             const MenuRow* haz_after = find_row(extras_after, "Hazard Lights");
             const MenuRow* brk_after = find_row(extras_after, "Light Group: Brake Lights");
+            const MenuRow* sig_after = find_row(extras_after, "Left Turn Signal");
             CHECK(haz_after != nullptr && haz_after->bool_val == false);
             CHECK(brk_after != nullptr && brk_after->bool_val == false);
+            CHECK(sig_after != nullptr && sig_after->bool_val == false);
         }
 
         trainer.detach_host();
