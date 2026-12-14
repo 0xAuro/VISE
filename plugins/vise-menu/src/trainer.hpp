@@ -979,6 +979,7 @@ private:
         bool queue_busy = false;
         std::optional<VehiclePreset> preset_to_apply;
         uint32_t factory_preset = 0u;
+        int factory_preset_wait_ticks = 0;
         std::optional<GarageRestore> garage;
     };
 

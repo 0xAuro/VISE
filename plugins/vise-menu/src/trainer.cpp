@@ -4278,7 +4278,21 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         abort_spawn(std::string("Vehicle spawn timed out (") + stage + "): " + pending_spawn_.display_name);
         return;
     }
-    if (!timing.poll(elapsed)) return;
+    if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult &&
+        pending_spawn_.result_vehicle.valid() &&
+        pending_spawn_.factory_preset != 0u &&
+        pending_spawn_.factory_preset_wait_ticks > 0) {
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_spawn_.result_vehicle)) {
+            abort_spawn("Vehicle disappeared before preset could be applied");
+            return;
+        }
+        --pending_spawn_.factory_preset_wait_ticks;
+        if (pending_spawn_.factory_preset_wait_ticks > 0) {
+            return;
+        }
+    } else if (!timing.poll(elapsed)) {
+        return;
+    }
 
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_spawn_.model_hash)) {
@@ -4354,9 +4368,16 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 return;
             }
 
-            if (pending_spawn_.garage) {
+            if (pending_spawn_.garage || pending_spawn_.factory_preset != 0u) {
                 pending_spawn_.result_vehicle = found;
                 inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+                if (pending_spawn_.factory_preset != 0u) {
+                    // GTA VI 1.0.2.1 populates default vehicle modkit/parts over the first
+                    // few script ticks after pool creation, overwriting presets applied on
+                    // frame 0. Wait 4 ticks before invoking APPLY_VEHICLE_PRESET_BY_HASH.
+                    pending_spawn_.factory_preset_wait_ticks = 4;
+                    return;
+                }
             }
         }
         if (pending_spawn_.garage) {
@@ -4398,7 +4419,14 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             scarlett::unlock_and_clear_hotwire(inv_, found);
         }
         if (spawn_upgraded && !pending_spawn_.garage) {
-            repair_vehicle_full(inv_, found);
+            if (pending_spawn_.factory_preset == 0u) {
+                repair_vehicle_full(inv_, found);
+            } else {
+                // SET_VEHICLE_FIXED resets vehicle presets in 1.0.2.1; top up health without wiping the preset.
+                inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, found, 1.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, found, 1.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, found, 1.0f);
+            }
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(6));
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(7));
             inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, found, true);
