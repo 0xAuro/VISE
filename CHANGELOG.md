@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Host log in the native console (SDK ABI 1.7, `read_log`, `"log_read"` capability, #251):** the core keeps a thread-safe history of the newest 512 lines it writes to `vise.log` (multi-line messages stored one line each; `Core::set_log_history` only changes while no plugin exists) (`core/include/vise/log_history.hpp`), and strictly append-only ABI 1.7 adds `read_log` (after ABI 1.6's `unregister_hook`) to `vise_host_api_v1` and `vise::Host` so plugins can read it by sequence from any thread. `vise-console` uses it to show `vise.log` lines in the console, colored by level, with a `log [on|off]` command and a `show_log` setting; on hosts before ABI 1.7 it follows `vise.log` on disk instead. Covered by `vise.offline.core.log_read_abi`, `vise.offline.c_abi` and `vise.offline.console_unit`; documented in [`docs/abi.md`](docs/abi.md) and [`docs/native-console.md`](docs/native-console.md).
+
 ### Fixed
 
 - **Empty cash balances.** `VISE::_ADD_CASH` returns 0 when reading or taking from an empty bucket, so the transfer menu can read a wallet at $0.
