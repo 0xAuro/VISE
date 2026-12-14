@@ -455,46 +455,15 @@ char filter_char_for(int vk, bool shift, bool altgr) noexcept {
     return altgr ? '\0' : fallback_filter_char_us(vk, shift);
 }
 
-// One key: true on the frame it goes down, then every `repeat_ms` while held.
-struct RepeatKey {
-    bool was_down = false;
-    std::int64_t last_ms = 0;
-
-    bool poll(bool down, std::int64_t now_ms, std::int64_t repeat_ms) noexcept {
-        bool fired = false;
-        if (down && !was_down) {
-            fired = true;
-            last_ms = now_ms;
-        } else if (down && repeat_ms > 0 && now_ms - last_ms >= repeat_ms) {
-            fired = true;
-            last_ms = now_ms;
-        }
-        was_down = down;
-        return fired;
+bool is_process_foreground() noexcept {
+    const HWND fg = GetForegroundWindow();
+    if (!fg) {
+        return false;
     }
-    void reset() noexcept { was_down = false; last_ms = 0; }
-};
-
-struct NavKeys {
-    RepeatKey toggle;
-    RepeatKey up;
-    RepeatKey down;
-    RepeatKey left;
-    RepeatKey right;
-    RepeatKey select;
-    RepeatKey back;
-    RepeatKey secondary;
-    RepeatKey page_up;
-    RepeatKey page_down;
-    RepeatKey home;
-    RepeatKey end;
-
-    void reset() noexcept {
-        up.reset(); down.reset(); left.reset(); right.reset();
-        select.reset(); back.reset(); secondary.reset();
-        page_up.reset(); page_down.reset(); home.reset(); end.reset();
-    }
-};
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
+}
 
 } // namespace
 
@@ -896,7 +865,7 @@ void OverlayDx12::render() {
 
     // Keyboard / gamepad navigation, once per frame, from the same thread that
     // presents (safe for GetAsyncKeyState and MenuUi).
-    static NavKeys keys{};
+    static KbdNavPoller kbd_nav{};
     static auto last = Clock::now();
     const auto now = Clock::now();
     const std::int64_t now_ms =
@@ -905,96 +874,41 @@ void OverlayDx12::render() {
     last = now;
 
     const MenuSettings cfg = ui_->settings();
-    const bool menu_open = ui_->is_open();
-    overlay_->set_input_swallow(menu_open);
-    overlay_->set_text_input_active(menu_open && ui_->is_filter_active());
-    static HostKeyIatGuard host_keys;
-    g_host_keys.store(&host_keys, std::memory_order_release);
-    host_keys.update(menu_open, menu_open && ui_->is_filter_active());
+    const bool fg = is_process_foreground();
     const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
-    const bool alt_down = key_down(VK_MENU);
-    if (keys.toggle.poll(!alt_down && (key_down(toggle_keys[0]) || key_down(toggle_keys[1])), now_ms, 0)) {
-        ui_->toggle_open();
-    }
+    const KbdNavActions kbd = kbd_nav.poll(
+        fg,
+        ui_->is_open(),
+        ui_->is_filter_active(),
+        ui_->is_page_searchable(),
+        !ui_->filter_text().empty(),
+        toggle_keys[0],
+        toggle_keys[1],
+        menu_home_key_is_free(cfg.toggle_vk),
+        now_ms,
+        [](int vk) noexcept { return key_down(vk); },
+        [](int vk, bool shift, bool altgr) noexcept { return filter_char_for(vk, shift, altgr); });
 
-    if (ui_->is_open() && !ui_->is_filter_active()) {
-        if (keys.up.poll(key_down(VK_UP) || key_down('W'), now_ms, 140)) {
-            g_last_input_was_gamepad = false;
-            ui_->nav_up();
-        }
-        if (keys.down.poll(key_down(VK_DOWN) || key_down('S'), now_ms, 140)) {
-            ui_->nav_down();
-        }
-        if (keys.left.poll(key_down(VK_LEFT) || key_down('A'), now_ms, 140)) {
-            ui_->nav_left();
-        }
-        if (keys.right.poll(key_down(VK_RIGHT) || key_down('D'), now_ms, 140)) {
-            ui_->nav_right();
-        }
-        if (keys.select.poll(key_down(VK_RETURN) || key_down(VK_SPACE), now_ms, 220)) {
-            ui_->nav_select();
-        }
-        if (keys.back.poll(key_down(VK_ESCAPE) || key_down(VK_BACK), now_ms, 0)) {
-            ui_->nav_back();
-        }
-        if (keys.secondary.poll(key_down(VK_TAB) || key_down(VK_F7), now_ms, 0)) {
-            ui_->nav_secondary();
-        }
-        if (keys.page_up.poll(key_down(VK_PRIOR), now_ms, 140)) {
-            ui_->nav_page_up();
-        }
-        if (keys.page_down.poll(key_down(VK_NEXT), now_ms, 140)) {
-            ui_->nav_page_down();
-        }
-        if (keys.home.poll(menu_home_key_is_free(cfg.toggle_vk) && key_down(VK_HOME), now_ms, 0)) {
-            ui_->nav_home();
-        }
-        if (keys.end.poll(key_down(VK_END), now_ms, 0)) {
-            ui_->nav_end();
-        }
-    } else {
-        keys.reset();
+    if (kbd.any()) {
+        g_last_input_was_gamepad = false;
     }
-
-    // Search: '/' or Ctrl+F opens the filter, typed characters go to the menu,
-    // Escape/Enter closes it. The game never sees the typed characters.
-    static bool key_was_down[256]{};
-    auto pressed_once = [&](int vk) {
-        const bool down = key_down(vk);
-        const bool edge = down && !key_was_down[vk & 0xFF];
-        key_was_down[vk & 0xFF] = down;
-        return edge;
-    };
-    const bool shift = key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
-    const bool ctrl = key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
-    const bool altgr = key_down(VK_RMENU) && key_down(VK_LCONTROL);
-    if (ui_->is_filter_active()) {
-        if (!ctrl || altgr) {
-            for (int vk : kPrintableFilterVks) {
-                if (pressed_once(vk)) {
-                    const char ch = filter_char_for(vk, shift, altgr);
-                    if (ch != '\0') {
-                        ui_->filter_push_char(ch);
-                    }
-                }
-            }
-        }
-        if (pressed_once(VK_BACK)) {
-            ui_->filter_backspace();
-        }
-        if (pressed_once(VK_RETURN)) {
-            // Submits a text prompt, or picks the highlighted row of a filter.
-            ui_->nav_select();
-        }
-        if (pressed_once(VK_ESCAPE)) {
-            ui_->end_filter(true);
-        }
-    } else if (ui_->is_open()) {
-        const bool slash = pressed_once(VK_OEM_2) && !shift && !ctrl;
-        const bool ctrl_f = ctrl && pressed_once('F');
-        if ((slash || ctrl_f) && ui_->is_page_searchable()) {
-            ui_->begin_filter();
-        }
+    if (kbd.toggle)           ui_->toggle_open();
+    if (kbd.begin_filter)     ui_->begin_filter();
+    if (kbd.clear_filter)     ui_->clear_filter();
+    if (kbd.up)               ui_->nav_up();
+    if (kbd.down)             ui_->nav_down();
+    if (kbd.left)             ui_->nav_left();
+    if (kbd.right)            ui_->nav_right();
+    if (kbd.page_up)          ui_->nav_page_up();
+    if (kbd.page_down)        ui_->nav_page_down();
+    if (kbd.home)             ui_->nav_home();
+    if (kbd.end)              ui_->nav_end();
+    if (kbd.select)           ui_->nav_select();
+    if (kbd.back)             ui_->nav_back();
+    if (kbd.secondary)        ui_->nav_secondary();
+    if (kbd.filter_backspace) ui_->filter_backspace();
+    for (int i = 0; i < kbd.filter_char_count; ++i) {
+        ui_->filter_push_char(kbd.filter_chars[i]);
     }
 
     // Gamepad: merges dynamic SDL3 (PlayStation DualSense/DualShock/Switch) with XInput (Xbox).
@@ -1008,7 +922,7 @@ void OverlayDx12::render() {
     const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap);
     ui_->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
 
-    if (cfg.gamepad_enabled && pad_connected) {
+    if (fg && cfg.gamepad_enabled && pad_connected) {
         const GamepadNavActions actions = pad_nav.poll_snapshot(
             pad_snap, ui_->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
         if (actions.any()) {
@@ -1030,6 +944,15 @@ void OverlayDx12::render() {
     } else {
         pad_nav.reset_all();
     }
+
+    // Publish final post-input open/filter flags to overlay swallow & IAT guard.
+    const bool menu_open = ui_->is_open();
+    const bool filter_now = menu_open && ui_->is_filter_active();
+    overlay_->set_input_swallow(menu_open);
+    overlay_->set_text_input_active(filter_now);
+    static HostKeyIatGuard host_keys;
+    g_host_keys.store(&host_keys, std::memory_order_release);
+    host_keys.update(menu_open, filter_now);
 
     // Keep the game from also acting on the menu's buttons.
     pad.set_suppress_mask(menu_open ? kXInputMenuSuppressMask : 0u);

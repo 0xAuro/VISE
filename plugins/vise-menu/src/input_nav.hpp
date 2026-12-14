@@ -2,6 +2,7 @@
 
 #include "sdl3_gamepad.hpp"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 
@@ -79,6 +80,12 @@ struct RepeatButtonState {
     void reset() noexcept {
         was_down = false;
         next_repeat_ms = 0;
+    }
+
+    void arm_held(std::int64_t now_ms) noexcept {
+        was_down = true;
+        constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+        next_repeat_ms = (now_ms > kMax - kInitialDelayMs) ? kMax : (now_ms + kInitialDelayMs);
     }
 
     [[nodiscard]] bool poll(bool is_down, std::int64_t now_ms, bool allow_repeat) noexcept {
@@ -418,5 +425,235 @@ inline constexpr int kPrintableFilterVks[] = {
         default: return '\0';
     }
 }
+
+struct KbdNavActions {
+    bool toggle           = false;
+    bool begin_filter     = false;
+    bool clear_filter     = false;
+    bool up               = false;
+    bool down             = false;
+    bool left             = false;
+    bool right            = false;
+    bool page_up          = false;
+    bool page_down        = false;
+    bool home             = false;
+    bool end              = false;
+    bool select           = false;
+    bool back             = false;
+    bool secondary        = false;
+    bool filter_backspace = false;
+    char filter_chars[16]{};
+    int  filter_char_count = 0;
+
+    [[nodiscard]] bool any() const noexcept {
+        return toggle || begin_filter || clear_filter || up || down || left || right ||
+               page_up || page_down || home || end || select || back || secondary ||
+               filter_backspace || filter_char_count > 0;
+    }
+};
+
+// Pure keyboard navigation + filter/text-input state machine used by the DX12 overlay.
+// Shares select/back/escape latches across normal navigation and text-input/filter modes so
+// Enter/Space opening a TextInput row never double-submits or injects a leading space,
+// Escape exiting text input never bleeds into nav_back(), Backspace repeats when held,
+// Up/Down/PageUp/PageDown still navigate filtered lists, and unfocused windows are ignored.
+class KbdNavPoller {
+public:
+    void reset_all() noexcept {
+        toggle_.reset();
+        reset_nav();
+    }
+
+    void reset_nav() noexcept {
+        up_.reset();
+        down_.reset();
+        left_.reset();
+        right_.reset();
+        page_up_.reset();
+        page_down_.reset();
+        home_.reset();
+        end_.reset();
+        select_.reset();
+        back_.reset();
+        secondary_.reset();
+        filter_activate_.reset();
+        filter_esc_.reset();
+        reset_filter_keys();
+    }
+
+    void reset_filter_keys() noexcept {
+        filter_bs_.reset();
+        for (auto& k : filter_keys_) {
+            k.reset();
+        }
+    }
+
+    template <typename KeyDownFn, typename CharMapFn>
+    [[nodiscard]] KbdNavActions poll(bool foreground,
+                                     bool menu_open,
+                                     bool filter_active,
+                                     bool page_searchable,
+                                     bool has_filter_text,
+                                     int toggle_vk_0,
+                                     int toggle_vk_1,
+                                     bool home_key_free,
+                                     std::int64_t now_ms,
+                                     KeyDownFn&& is_down,
+                                     CharMapFn&& map_char) noexcept {
+        KbdNavActions out{};
+        if (!foreground) {
+            reset_all();
+            return out;
+        }
+
+        constexpr int kVkBack      = 0x08;
+        constexpr int kVkTab       = 0x09;
+        constexpr int kVkReturn    = 0x0D;
+        constexpr int kVkShift     = 0x10;
+        constexpr int kVkControl   = 0x11;
+        constexpr int kVkMenu      = 0x12;
+        constexpr int kVkEscape    = 0x1B;
+        constexpr int kVkSpace     = 0x20;
+        constexpr int kVkPrior     = 0x21;
+        constexpr int kVkNext      = 0x22;
+        constexpr int kVkEnd       = 0x23;
+        constexpr int kVkHome      = 0x24;
+        constexpr int kVkLeft      = 0x25;
+        constexpr int kVkUp        = 0x26;
+        constexpr int kVkRight     = 0x27;
+        constexpr int kVkDown      = 0x28;
+        constexpr int kVkNumpad0   = 0x60;
+        constexpr int kVkNumpad2   = 0x62;
+        constexpr int kVkNumpad4   = 0x64;
+        constexpr int kVkNumpad5   = 0x65;
+        constexpr int kVkNumpad6   = 0x66;
+        constexpr int kVkNumpad8   = 0x68;
+        constexpr int kVkMultiply  = 0x6A;
+        constexpr int kVkDivide    = 0x6F;
+        constexpr int kVkF7        = 0x76;
+        constexpr int kVkLShift    = 0xA0;
+        constexpr int kVkRShift    = 0xA1;
+        constexpr int kVkLControl  = 0xA2;
+        constexpr int kVkRControl  = 0xA3;
+        constexpr int kVkRMenu     = 0xA5;
+        constexpr int kVkOem2      = 0xBF;
+
+        const bool alt_down = is_down(kVkMenu);
+        const bool toggle_down = !alt_down && (is_down(toggle_vk_0) || is_down(toggle_vk_1));
+        if (toggle_.poll(toggle_down, now_ms, false)) {
+            out.toggle = true;
+        }
+
+        if (!menu_open) {
+            reset_nav();
+            return out;
+        }
+
+        const bool shift = is_down(kVkShift) || is_down(kVkLShift) || is_down(kVkRShift);
+        const bool ctrl  = is_down(kVkControl) || is_down(kVkLControl) || is_down(kVkRControl);
+        const bool altgr = is_down(kVkRMenu) && is_down(kVkLControl);
+
+        // Activate interactive catalog search via '/' (or Numpad '/') or Ctrl+F.
+        const bool slash_chord  = (is_down(kVkOem2) && !shift && !ctrl) || is_down(kVkDivide);
+        const bool ctrl_f_chord = ctrl && is_down('F');
+        if (filter_activate_.poll(slash_chord || ctrl_f_chord, now_ms, false)) {
+            if (!filter_active && page_searchable) {
+                out.begin_filter = true;
+                reset_filter_keys();
+                // Pre-arm the activating key so it is never typed into the newly opened filter.
+                if (ctrl_f_chord) {
+                    filter_keys_[static_cast<std::size_t>('F')].arm_held(now_ms);
+                }
+                if (is_down(kVkOem2)) {
+                    filter_keys_[static_cast<std::size_t>(kVkOem2)].arm_held(now_ms);
+                }
+                if (is_down(kVkDivide)) {
+                    filter_keys_[static_cast<std::size_t>(kVkDivide)].arm_held(now_ms);
+                }
+                return out;
+            }
+        }
+
+        // Escape clears an active filter/text prompt (or non-empty filter query) without bleeding into nav_back.
+        const bool esc_down = is_down(kVkEscape);
+        if (filter_esc_.poll(esc_down, now_ms, false)) {
+            if (filter_active || has_filter_text) {
+                out.clear_filter = true;
+                reset_filter_keys();
+                // Keep back_ latched while Escape stays physically held so the next frame never fires nav_back().
+                back_.arm_held(now_ms);
+                return out;
+            }
+        }
+
+        if (filter_active) {
+            out.up        = up_.poll(is_down(kVkUp), now_ms, true);
+            out.down      = down_.poll(is_down(kVkDown), now_ms, true);
+            out.page_up   = page_up_.poll(is_down(kVkPrior), now_ms, true);
+            out.page_down = page_down_.poll(is_down(kVkNext), now_ms, true);
+            // Share select_ with normal nav so Enter opening a TextInput row never double-submits.
+            out.select = select_.poll(is_down(kVkReturn), now_ms, false);
+            if (out.select && (esc_down || is_down(kVkBack))) {
+                back_.arm_held(now_ms);
+            }
+            const bool bs_down = is_down(kVkBack);
+            out.filter_backspace = filter_bs_.poll(bs_down, now_ms, true);
+            // Keep back_ latched if Backspace/Escape is held so exiting filter never leaks into nav_back().
+            if (bs_down || esc_down) {
+                back_.arm_held(now_ms);
+            }
+            if (!ctrl || altgr) {
+                for (int vk : kPrintableFilterVks) {
+                    if (filter_keys_[static_cast<std::size_t>(vk)].poll(is_down(vk), now_ms, true)) {
+                        const char ch = map_char(vk, shift, altgr);
+                        if (ch != '\0' && out.filter_char_count < 16) {
+                            out.filter_chars[out.filter_char_count++] = ch;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
+        reset_filter_keys();
+
+        out.up        = up_.poll(is_down(kVkUp) || is_down('W') || is_down(kVkNumpad8), now_ms, true);
+        out.down      = down_.poll(is_down(kVkDown) || is_down('S') || is_down(kVkNumpad2), now_ms, true);
+        out.left      = left_.poll(is_down(kVkLeft) || is_down('A') || is_down(kVkNumpad4), now_ms, true);
+        out.right     = right_.poll(is_down(kVkRight) || is_down('D') || is_down(kVkNumpad6), now_ms, true);
+        out.page_up   = page_up_.poll(is_down(kVkPrior), now_ms, true);
+        out.page_down = page_down_.poll(is_down(kVkNext), now_ms, true);
+        out.home      = home_.poll(home_key_free && is_down(kVkHome), now_ms, false);
+        out.end       = end_.poll(is_down(kVkEnd), now_ms, false);
+        out.select    = select_.poll(is_down(kVkReturn) || is_down(kVkSpace) || is_down(kVkNumpad5), now_ms, false);
+        out.back      = back_.poll(esc_down || is_down(kVkBack) || is_down(kVkNumpad0), now_ms, false);
+        out.secondary = secondary_.poll(is_down(kVkTab) || is_down(kVkF7) || is_down(kVkMultiply), now_ms, false);
+
+        // If select fired while Space is held (e.g. opening a TextInput row with Space), pre-arm
+        // filter_keys_[VK_SPACE] so the next frame never injects a leading space into the prompt.
+        if (out.select && is_down(kVkSpace)) {
+            filter_keys_[static_cast<std::size_t>(kVkSpace)].arm_held(now_ms);
+        }
+        return out;
+    }
+
+private:
+    RepeatButtonState toggle_{};
+    RepeatButtonState up_{};
+    RepeatButtonState down_{};
+    RepeatButtonState left_{};
+    RepeatButtonState right_{};
+    RepeatButtonState page_up_{};
+    RepeatButtonState page_down_{};
+    RepeatButtonState home_{};
+    RepeatButtonState end_{};
+    RepeatButtonState select_{};
+    RepeatButtonState back_{};
+    RepeatButtonState secondary_{};
+    RepeatButtonState filter_activate_{};
+    RepeatButtonState filter_esc_{};
+    RepeatButtonState filter_bs_{};
+    std::array<RepeatButtonState, 256> filter_keys_{};
+};
 
 } // namespace vise_menu

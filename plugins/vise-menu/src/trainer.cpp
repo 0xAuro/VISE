@@ -229,7 +229,7 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
 // on GlobalECS_G15 (normalized [0.0f..1.0f], NEVER GTA V's 1000.0f!).
 void repair_vehicle_full(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
     inv.call<void>(natives::hash::SET_VEHICLE_FIXED, veh);
-    for (int32_t tyre = 0; tyre < 6; ++tyre) {
+    for (int32_t tyre = 0; tyre < 8; ++tyre) {
         inv.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, tyre);
     }
     inv.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, veh, 1.0f);
@@ -251,8 +251,10 @@ void apply_vehicle_godmode_flags(const natives::Invoker& inv, vise::NativeHandle
 // rejects mode >= 3 and ignores mode == 0.
 void apply_vehicle_headlights_mode(const natives::Invoker& inv, vise::NativeHandle veh, int mode) noexcept {
     if (mode == 1) {
+        inv.call<void>(natives::hash::SET_VEHICLE_FULLBEAM, veh, false);
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(1));
     } else if (mode == 2) {
+        inv.call<void>(natives::hash::SET_VEHICLE_FULLBEAM, veh, false);
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(2));
     } else if (mode == 3) {
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(2));
@@ -369,7 +371,8 @@ void park_story_protagonist(const natives::Invoker& inv, vise::NativeHandle ped)
     inv.call<void>(natives::hash::SET_ENTITY_VISIBLE, ped, false);
 }
 
-void unpark_story_protagonist(const natives::Invoker& inv, vise::NativeHandle ped) {
+void unpark_story_protagonist(const natives::Invoker& inv, vise::NativeHandle ped,
+                              bool keep_invincible = false) {
     if (!inv.ready() || !ped.valid()) {
         return;
     }
@@ -378,9 +381,47 @@ void unpark_story_protagonist(const natives::Invoker& inv, vise::NativeHandle pe
     (void)scarlett::clear_ped_script_lock(ped, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
     inv.call<void>(natives::hash::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, ped, false);
     inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ped, false);
-    inv.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, false);
+    if (!keep_invincible) {
+        inv.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, false);
+    }
     inv.call<void>(natives::hash::SET_ENTITY_COLLISION, ped, true, true, false);
+    inv.call<void>(natives::hash::SET_ENTITY_DYNAMIC, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, ped, true);
     (void)scarlett::set_entity_visibility_safe(inv, ped, true);
+    inv.call<void>(natives::hash::SET_PLAYER_CONTROL, static_cast<int32_t>(0), true, static_cast<int32_t>(0));
+}
+
+// Suppresses on-foot & vehicle locomotion/action controls while flying in Noclip or Freecam
+// so WASD / Space / Ctrl / E / Q / R never make the character walk, jump, reload, exit a
+// vehicle, or rev the engine in place. Camera look controls stay enabled.
+void disable_flight_controls(const natives::Invoker& inv) noexcept {
+    if (!inv.ready()) {
+        return;
+    }
+    static constexpr std::string_view kFlightControls[] = {
+        "INPUT_MOVE_LR", "INPUT_MOVE_UD",
+        "INPUT_MOVE_UP_ONLY", "INPUT_MOVE_DOWN_ONLY",
+        "INPUT_MOVE_LEFT_ONLY", "INPUT_MOVE_RIGHT_ONLY",
+        "INPUT_SPRINT", "INPUT_JUMP", "INPUT_DUCK",
+        "INPUT_ENTER", "INPUT_VEH_EXIT",
+        "INPUT_ATTACK", "INPUT_AIM", "INPUT_RELOAD",
+        "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY",
+        "INPUT_COVER", "INPUT_CONTEXT",
+        "INPUT_VEH_ACCELERATE", "INPUT_VEH_BRAKE",
+        "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD",
+        "INPUT_VEH_HANDBRAKE", "INPUT_VEH_HORN",
+        "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
+    };
+    static constexpr auto kFlightControlHashes = [] {
+        std::array<uint32_t, std::size(kFlightControls)> out{};
+        for (std::size_t i = 0u; i < out.size(); ++i) {
+            out[i] = natives::joaat32(kFlightControls[i]);
+        }
+        return out;
+    }();
+    for (const uint32_t control : kFlightControlHashes) {
+        inv.call<void>(natives::hash::DISABLE_CONTROL_ACTION, static_cast<int32_t>(0), control, true);
+    }
 }
 
 void delete_replaced_morph_ped(const natives::Invoker& inv, vise::NativeHandle ped) {
@@ -1531,6 +1572,7 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_VEHICLE_GRAVITY, target, false);
     }
     inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
+    disable_flight_controls(inv_);
 
     // Scarlett's GET_GAMEPLAY_CAM_ROT(2) returns Euler angles in RADIANS.
     const auto cam_rot = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
@@ -1542,7 +1584,8 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
 
     vise::Vec3 move{0.0f, 0.0f, 0.0f};
     float speed_mult = 1.0f;
-    if (!freecam_enabled && is_game_foreground()) {
+    const bool search_active = menu_search_active_.load(std::memory_order_acquire);
+    if (!freecam_enabled && !search_active && is_game_foreground()) {
         if (key_down('W')) {
             move.x += fwd.x; move.y += fwd.y; move.z += fwd.z;
         }
@@ -1965,6 +2008,7 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
     }
 
     const float dt_f = static_cast<float>(dt);
+    disable_flight_controls(inv_);
     const float desired_roll_deg = sanitize_freecam_roll_deg(cst.roll_deg);
     if (std::fabs(desired_roll_deg - last_freecam_roll_deg_) > 0.05f) {
         freecam_rot_.y = desired_roll_deg * kDegToRad;
@@ -2642,7 +2686,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
             clear_move_rate(ext.fast_run_ped);
             ext.fast_run_has_prev = false;
         }
-        const auto vel = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_VELOCITY, ped);
+        const auto vel = get_entity_root_velocity(inv_, ped);
         const bool airborne = inv_.call<bool>(natives::hash::IS_PED_FALLING, ped) ||
                               (finite_vec3(vel) && std::abs(vel.z) > 2.2f);
         const bool grounded_foot = !airborne &&
@@ -3141,7 +3185,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         if (veh_repair_timer_ >= 0.5) {
             veh_repair_timer_ = 0.0;
             bool any_burst = false;
-            for (int32_t tyre = 0; tyre < 6; ++tyre) {
+            for (int32_t tyre = 0; tyre < 8; ++tyre) {
                 if (inv_.call<bool>(natives::hash::IS_VEHICLE_TYRE_BURST, veh, tyre, false)) {
                     any_burst = true;
                     inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, tyre);
@@ -5056,6 +5100,7 @@ void Trainer::teleport_entity_safe(vise::NativeHandle ped, vise::Vec3 pos, float
 
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pos);
     inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF, target, pos, heading, false, false, 0.0f);
+    inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
     if (prev_noclip_) {
         noclip_pos_ = pos;
         noclip_has_pos_ = true;
@@ -5127,8 +5172,16 @@ void Trainer::begin_ground_sweep_teleport(vise::NativeHandle ped, float x, float
     pending_tp_.target_entity = target;
     pending_tp_.label = label;
 
-    inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target, true);
-    pending_tp_.froze_entity = true;
+    bool noclip_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        noclip_on = self_.noclip;
+    }
+    const bool skip_ped_freeze = noclip_on && handles_equal(target, ped);
+    if (!skip_ped_freeze) {
+        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target, true);
+        pending_tp_.froze_entity = true;
+    }
 
     const vise::Vec3 focus_pos{x, y, std::max(fallback_z, 50.0f)};
     inv_.call<void>(natives::hash::SET_FOCUS_POS_AND_VEL, focus_pos, vise::Vec3{0.0f, 0.0f, 0.0f});
@@ -5215,6 +5268,7 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
         const vise::Vec3 fallback{pending_tp_.target_x, pending_tp_.target_y, pending_tp_.fallback_z};
         inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF,
                         target, fallback, pending_tp_.target_heading, false, false, 0.0f);
+        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
         if (prev_noclip_) {
             noclip_pos_ = fallback;
             noclip_has_pos_ = true;
@@ -5225,6 +5279,10 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
 
     const vise::Vec3 probe{pending_tp_.target_x, pending_tp_.target_y, 1000.0f};
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, probe);
+    if (pending_tp_.need_ground) {
+        inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD,
+                        vise::Vec3{pending_tp_.target_x, pending_tp_.target_y, 25.0f});
+    }
 
     if (pending_tp_.load_scene_started && !pending_tp_.load_scene_ready) {
         if (inv_.call<bool>(natives::hash::IS_LOAD_SCENE_LOADED)) {
@@ -5242,9 +5300,40 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
         float gz = 0.0f;
         if (!inv_.call<bool>(natives::hash::GET_GROUND_Z_AND_NORMAL, probe, &gz, &normal) ||
             !std::isfinite(gz) || gz < -150.0f) {
+            // If initial high focus hasn't streamed low terrain yet, pull streaming focus
+            // down through ground-level bands (40m -> 8m -> 140m) so flat Leonida tiles load.
+            if (pending_tp_.elapsed_sec >= 1.2) {
+                static constexpr float kSweepHeights[3] = {40.0f, 8.0f, 140.0f};
+                const int band = static_cast<int>(pending_tp_.elapsed_sec / 1.5) % 3;
+                const vise::Vec3 low_focus{pending_tp_.target_x, pending_tp_.target_y, kSweepHeights[band]};
+                inv_.call<void>(natives::hash::SET_FOCUS_POS_AND_VEL, low_focus, vise::Vec3{0.0f, 0.0f, 0.0f});
+                inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, low_focus);
+            }
             return;
         }
-        ground_z = gz + (handles_equal(target, ped) ? 0.6f : 1.2f);
+        // Check water surface above ground so teleporting over rivers/canals/ocean never lands on the seabed.
+        float surface_z = gz;
+        bool on_water = false;
+        const float water_refs[2] = {gz + 3.0f, std::max(gz, 0.0f) + 40.0f};
+        for (const float ref_z : water_refs) {
+            alignas(16) float water_buf[4]{};
+            if (inv_.call<bool>(natives::hash::GET_WATER_HEIGHT_NO_WAVES,
+                                vise::Vec3{pending_tp_.target_x, pending_tp_.target_y, ref_z},
+                                water_buf)) {
+                const float w = water_buf[0];
+                if (std::isfinite(w) && w > gz + 0.3f && w < gz + 80.0f && w > -20.0f && w < 300.0f) {
+                    surface_z = w;
+                    on_water = true;
+                    break;
+                }
+            }
+        }
+        if (!on_water && gz < -0.5f) {
+            surface_z = 0.0f;
+            on_water = true;
+        }
+        const float lift = handles_equal(target, ped) ? (on_water ? 0.5f : 0.6f) : 1.2f;
+        ground_z = surface_z + lift;
     }
 
     const vise::Vec3 land{pending_tp_.target_x, pending_tp_.target_y, ground_z};
@@ -5258,6 +5347,7 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
 
     inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF,
                     target, land, pending_tp_.target_heading, false, false, 0.0f);
+    inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
     if (prev_noclip_) {
         noclip_pos_ = land;
         noclip_has_pos_ = true;
@@ -5910,8 +6000,8 @@ void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
         inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, target_ped, false, false);
         inv_.call<void>(natives::hash::SET_ENTITY_COORDS_NO_OFFSET,
                         target_ped,
-                        pre_swap_pos.x, pre_swap_pos.y, pre_swap_pos.z + 0.05f,
-                        false, false, false);
+                        vise::Vec3{pre_swap_pos.x, pre_swap_pos.y, pre_swap_pos.z + 0.05f},
+                        false, false, false, 0.0f);
         inv_.call<void>(natives::hash::SET_ENTITY_HEADING, target_ped, pre_swap_hdg);
 
         const auto after_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, target_ped, true);
@@ -6051,8 +6141,8 @@ void Trainer::advance_protag_bring(vise::NativeHandle ped) {
                     inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, target_ped, false, false);
                     inv_.call<void>(natives::hash::SET_ENTITY_COORDS_NO_OFFSET,
                                     target_ped,
-                                    want_pos.x, want_pos.y, want_pos.z + 0.05f,
-                                    false, false, false);
+                                    vise::Vec3{want_pos.x, want_pos.y, want_pos.z + 0.05f},
+                                    false, false, false, 0.0f);
                     inv_.call<void>(natives::hash::SET_ENTITY_HEADING, target_ped, want_hdg);
                 }
                 pending_protag_bring_.wait_ticks = 2;
@@ -8377,10 +8467,10 @@ MenuPage Trainer::build_self_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 auto read_one = [&](scarlett::CashBucket b, int64_t& out) -> bool {
-                    if (scarlett::read_cash_bucket(b, out)) {
+                    if (scarlett::read_cash_bucket_native(inv_, ped, b, out)) {
                         return true;
                     }
-                    return scarlett::read_cash_bucket_native(inv_, ped, b, out);
+                    return scarlett::read_cash_bucket(b, out);
                 };
                 int64_t wallet = 0, bank = 0, stash = 0;
                 const bool ok_w = read_one(scarlett::CashBucket::Wallet, wallet);
@@ -8408,8 +8498,8 @@ MenuPage Trainer::build_self_page() {
             enqueue([this, b]() {
                 const auto ped = get_player_ped();
                 int64_t bal = 0;
-                if (scarlett::read_cash_bucket(b, bal) ||
-                    scarlett::read_cash_bucket_native(inv_, ped, b, bal)) {
+                if (scarlett::read_cash_bucket_native(inv_, ped, b, bal) ||
+                    scarlett::read_cash_bucket(b, bal)) {
                     notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(bal));
                 } else {
                     notify(std::string(scarlett::cash_bucket_name(b)) + " cash inventory unavailable");
@@ -8444,6 +8534,23 @@ MenuPage Trainer::build_self_page() {
                     if (balance == change.target) {
                         notify(name + " Cash: " + format_cash(balance) + limit);
                         return;
+                    }
+                    // On live 1.0.2.1, Bank (BuckMe) deposits MUST go through the game's inventory
+                    // transaction pipeline so the funds are spendable, withdrawable, and never
+                    // desynchronize BuckMe's ledger.
+                    if (bucket == scarlett::CashBucket::Bank && change.native_delta > 0) {
+                        int64_t fits = 0;
+                        const auto tx_status = scarlett::credit_bank_transaction(change.native_delta, fits);
+                        if (tx_status == scarlett::BankCreditStatus::Submitted) {
+                            const std::string partial = (fits < change.native_delta)
+                                ? " (account limit reached)" : "";
+                            notify("BuckMe deposited +" + format_cash(fits) + partial);
+                            return;
+                        }
+                        if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                            notify(scarlett::bank_credit_status_text(tx_status));
+                            return;
+                        }
                     }
                     vise::NativeCall call{};
                     call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
@@ -8503,6 +8610,20 @@ MenuPage Trainer::build_self_page() {
                     if (change.native_delta == 0) {
                         notify(name + " Cash: " + format_cash(balance) + limit);
                         return;
+                    }
+                    if (bucket == scarlett::CashBucket::Bank && change.native_delta > 0) {
+                        int64_t fits = 0;
+                        const auto tx_status = scarlett::credit_bank_transaction(change.native_delta, fits);
+                        if (tx_status == scarlett::BankCreditStatus::Submitted) {
+                            const std::string partial = (fits < change.native_delta)
+                                ? " (account limit reached)" : "";
+                            notify("BuckMe deposited +" + format_cash(fits) + partial);
+                            return;
+                        }
+                        if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                            notify(scarlett::bank_credit_status_text(tx_status));
+                            return;
+                        }
                     }
                     const int64_t updated = add_cash_native(inv_, bucket, change.native_delta);
                     if (updated >= 0) {
@@ -8582,6 +8703,24 @@ MenuPage Trainer::build_self_page() {
                 if (plan.verdict != cash_logic::CashTransferVerdict::Ok) {
                     notify(std::string("Transfer refused: ") + cash_logic::cash_transfer_verdict_text(plan.verdict));
                     return;
+                }
+                if (to == scarlett::CashBucket::Bank) {
+                    int64_t fits = 0;
+                    const auto tx_status = scarlett::credit_bank_transaction(amount, fits);
+                    if (tx_status == scarlett::BankCreditStatus::Submitted && fits > 0) {
+                        const int64_t took = add_cash_native(inv_, from, -fits);
+                        if (took >= 0) {
+                            const std::string partial = (fits < amount) ? " (BuckMe limit reached)" : "";
+                            notify("Transferred " + format_cash(fits) + " from " + from_name + " to BuckMe" + partial);
+                        } else {
+                            notify("BuckMe deposited " + format_cash(fits) + " (could not debit " + from_name + ")");
+                        }
+                        return;
+                    }
+                    if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                        notify(std::string("Transfer refused: ") + scarlett::bank_credit_status_text(tx_status));
+                        return;
+                    }
                 }
                 auto step = cash_logic::CashTransferStep::Take;
                 while (!cash_logic::cash_transfer_step_is_final(step)) {
@@ -9926,7 +10065,7 @@ MenuPage Trainer::build_vehicle_page() {
 
     p.rows.push_back(make_section("BOOST & NITROUS"));
 
-    p.rows.push_back(make_action("Repair & Wash Now", "Repairs chassis, all 6 tyres, engine/body/petrol tank (1.0), and deep-washes dirt.",
+    p.rows.push_back(make_action("Repair & Wash Now", "Repairs chassis, all 8 tyres, engine/body/petrol tank (1.0), and deep-washes dirt.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
@@ -10091,10 +10230,14 @@ MenuPage Trainer::build_vehicle_page() {
         {"Off", "On"}, vst.lights_mode == 2 ? 1 : 0,
         [this](int idx) {
             const int32_t mode = (idx >= 1) ? 2 : 1;
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.lights_mode = mode; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.lights_mode = mode;
+                if (mode == 1) vehicle_.fullbeam = false;
+            }
             enqueue([this, mode]() {
                 const auto veh = get_player_vehicle(get_player_ped());
-                if (veh.valid()) inv_.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, mode);
+                if (veh.valid()) apply_vehicle_headlights_mode(inv_, veh, mode);
             });
         }));
 
@@ -10533,11 +10676,15 @@ MenuPage Trainer::build_vehicle_extras_page() {
         {"Off", "On"}, vst.lights_mode == 2 ? 1 : 0,
         [this](int idx) {
             const int32_t mode = (idx >= 1) ? 2 : 1;
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.lights_mode = mode; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.lights_mode = mode;
+                if (mode == 1) vehicle_.fullbeam = false;
+            }
             enqueue([this, mode]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
-                    inv_.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, mode);
+                    apply_vehicle_headlights_mode(inv_, veh, mode);
                 }
             });
         }));
@@ -16853,9 +17000,15 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
                             0.0f);
         }
 
-        // Unfreeze, re-enable collision, and re-assert full visibility after player handover.
+        // Clear any per-thread freeze/collision locks acquired in WaitingSpawnTask before
+        // unfreezing and re-enabling collision so the morphed ped never sticks frozen.
+        const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        (void)scarlett::clear_ped_script_lock(np, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+        (void)scarlett::clear_ped_script_lock(np, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
         inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, np, false);
         inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, np, true, true, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_DYNAMIC, np, true);
+        inv_.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, np, true);
         (void)scarlett::set_entity_visibility_safe(inv_, np, true);
 
         const uint64_t actual_model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, np);
@@ -17659,21 +17812,82 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
             notify("Already playing as a story protagonist");
         return true;
     }
+    bool god_mode_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        god_mode_on = self_.god_mode;
+    }
+
     if (!original_protagonist_ped_.valid() ||
         !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, original_protagonist_ped_)) {
-        original_protagonist_ped_ = {};
-        original_protagonist_model_hash_ = 0u;
-        original_protagonist_perschar_hash_ = 0u;
-        original_protagonist_hidden_ = false;
-        if (!quiet_if_not_morphed) {
-            notify(current_is_morph ? "Original protagonist is unavailable. Restore a story character before saving."
-                                    : "Already on story protagonist ped");
+        // If the parked protagonist despawned (e.g. far teleport or reload while morphed),
+        // recover the live protagonist ped through PersChar instead of stranding the player.
+        vise::NativeHandle recovered{};
+        uint32_t recovered_pc_hash = 0u;
+        const uint64_t cur_model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, cur_ped);
+        const bool need_perschar_recovery =
+            current_is_morph ||
+            (cur_model != 0u && story_protagonist_perschar_for_model(cur_model) == 0u);
+        if (need_perschar_recovery) {
+            std::array<uint32_t, 4> candidates{};
+            std::size_t cand_count = 0u;
+            auto push_pc = [&](uint32_t h) {
+                if (h != scarlett::kPersCharJason && h != scarlett::kPersCharLucia) {
+                    return;
+                }
+                for (std::size_t i = 0u; i < cand_count; ++i) {
+                    if (candidates[i] == h) return;
+                }
+                if (cand_count < candidates.size()) {
+                    candidates[cand_count++] = h;
+                }
+            };
+            push_pc(original_protagonist_perschar_hash_);
+            push_pc(inv_.call<uint32_t>(natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0)));
+            push_pc(scarlett::kPersCharJason);
+            push_pc(scarlett::kPersCharLucia);
+
+            for (std::size_t i = 0u; i < cand_count; ++i) {
+                const uint32_t pc_hash = candidates[i];
+                const auto perschar = inv_.call<vise::NativeHandle>(
+                    natives::hash::QUERY_PERSCHAR_INDEX_FROM_HASH, pc_hash);
+                if (!perschar.valid() ||
+                    !inv_.call<bool>(natives::hash::PERSCHAR_IS_PERSISTENT_CHAR_VALID, perschar)) {
+                    continue;
+                }
+                auto ped_idx = inv_.call<vise::NativeHandle>(natives::hash::GET_PERSCHAR_PED_INDEX, perschar);
+                if (!ped_idx.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped_idx)) {
+                    (void)inv_.call<vise::NativeHandle>(natives::hash::PERSCHAR_FORCE_SPAWN, perschar);
+                    ped_idx = inv_.call<vise::NativeHandle>(natives::hash::GET_PERSCHAR_PED_INDEX, perschar);
+                }
+                if (ped_idx.valid() &&
+                    !handles_equal(ped_idx, cur_ped) &&
+                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped_idx)) {
+                    recovered = ped_idx;
+                    recovered_pc_hash = pc_hash;
+                    break;
+                }
+            }
         }
-        return false;
+        if (recovered.valid()) {
+            original_protagonist_ped_ = recovered;
+            original_protagonist_perschar_hash_ = recovered_pc_hash;
+            original_protagonist_model_hash_ = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, recovered);
+        } else {
+            original_protagonist_ped_ = {};
+            original_protagonist_model_hash_ = 0u;
+            original_protagonist_perschar_hash_ = 0u;
+            original_protagonist_hidden_ = false;
+            if (!quiet_if_not_morphed) {
+                notify(current_is_morph ? "Original protagonist is unavailable. Restore a story character before saving."
+                                        : "Already on story protagonist ped");
+            }
+            return false;
+        }
     }
     if (handles_equal(cur_ped, original_protagonist_ped_)) {
         if (original_protagonist_hidden_) {
-            unpark_story_protagonist(inv_, original_protagonist_ped_);
+            unpark_story_protagonist(inv_, original_protagonist_ped_, god_mode_on);
             original_protagonist_hidden_ = false;
         }
         if (!quiet_if_not_morphed) {
@@ -17692,7 +17906,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
     const int32_t seat = veh.valid() ? find_ped_vehicle_seat(cur_ped, veh) : -2;
 
     const auto orig = original_protagonist_ped_;
-    unpark_story_protagonist(inv_, orig);
+    unpark_story_protagonist(inv_, orig, god_mode_on);
     original_protagonist_hidden_ = false;
 
     if (finite_vec3(pos)) {
@@ -17707,7 +17921,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         true,
         false,
         false);
-    if (!swapped || !handles_equal(get_player_ped(), orig)) {
+    if (!swapped) {
         park_story_protagonist(inv_, orig);
         original_protagonist_hidden_ = true;
         if (!quiet_if_not_morphed) {
@@ -17716,16 +17930,19 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         return false;
     }
 
+    // Never re-park `orig` once CHANGE_PLAYER_TO_PED succeeded, even if PLAYER_PED_ID()
+    // settles asynchronously on the next tick — re-parking would leave the player frozen
+    // and invisible after handover completes.
     if (veh.valid() && seat >= -1 && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
         inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, orig, veh, seat);
     }
 
-    // Only delete a ped owned by Model Changer.
-    morphed_temp_peds_.erase(
-        std::remove_if(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
-                       [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); }),
-        morphed_temp_peds_.end());
-    if (current_is_morph) {
+    // Only delete a ped owned by Model Changer once control has actually left it.
+    if (current_is_morph && !handles_equal(get_player_ped(), cur_ped)) {
+        morphed_temp_peds_.erase(
+            std::remove_if(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
+                           [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); }),
+            morphed_temp_peds_.end());
         delete_replaced_morph_ped(inv_, cur_ped);
     }
 
@@ -17777,6 +17994,59 @@ void Trainer::restore_protagonist(bool lucia) {
             }
         }
         try_swap_protagonist_path_a(target_hash);
+    });
+}
+
+void Trainer::restore_character_failsafe() {
+    bool god_mode_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        self_.noclip = false;
+        self_.invisible = false;
+        camera_.freecam = false;
+        god_mode_on = self_.god_mode;
+    }
+    enqueue([this, god_mode_on]() {
+        if (!inv_.ready()) {
+            notify("Natives unavailable");
+            return;
+        }
+        const auto start_ped = get_player_ped();
+        const auto start_target = start_ped.valid() ? get_move_target(start_ped) : vise::NativeHandle{};
+
+        // 1. Disarm any active flight/camera/morph overrides cleanly.
+        stop_freecam_unconditionally(start_ped);
+        stop_noclip_unconditionally(start_target, start_ped);
+        prev_noclip_ = false;
+        if (pending_ped_morph_.phase != PedMorphPhase::Idle) {
+            if (pending_ped_morph_.model_hash != 0u) {
+                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_ped_morph_.model_hash);
+            }
+            pending_ped_morph_ = {};
+        }
+
+        // 2. Recover story protagonist via preserved handle or PersChar fallback.
+        const bool restored_protag = restore_original_protagonist_internal(true);
+
+        // 3. Reset visibility, alpha, props, script locks, physics, tasks, and player control.
+        const auto ped = get_player_ped();
+        if (ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+            unpark_story_protagonist(inv_, ped, god_mode_on);
+            inv_.call<void>(natives::hash::RESET_ENTITY_ALPHA, ped);
+            inv_.call<void>(natives::hash::RESET_ALL_PED_PROPS_VISIBILITY, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_BLOOD_DAMAGE, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_WETNESS, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+        }
+        inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
+                        false, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
+        inv_.call<void>(natives::hash::CLEAR_FOCUS);
+        inv_.call<void>(natives::hash::SET_PLAYER_CONTROL,
+                        static_cast<int32_t>(0), true, static_cast<int32_t>(0));
+
+        notify(restored_protag
+                   ? "Character Failsafe: restored protagonist, visibility, physics & control"
+                   : "Character Failsafe: restored visibility, physics, props & control");
     });
 }
 

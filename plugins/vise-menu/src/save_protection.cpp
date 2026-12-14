@@ -77,6 +77,10 @@ void Trainer::add_save_protection_rows(MenuPage& page) {
         "Restore Original Protagonist",
         "Return to the Jason or Lucia ped preserved by Model Changer before saving.",
         [this]() { restore_original_protagonist(); }, "RESTORE"));
+    page.rows.push_back(make_action(
+        "Restore Character (Failsafe)",
+        "Emergency recovery if stuck invisible, frozen, missing control, or stuck as an NPC: recovers your story protagonist via PersChar and resets visibility, locks, and control.",
+        [this]() { restore_character_failsafe(); }, "FAILSAFE"));
 }
 
 } // namespace vise_menu

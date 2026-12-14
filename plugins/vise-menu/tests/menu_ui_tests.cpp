@@ -12303,9 +12303,347 @@ void test_training_and_sandbox_pages() {
     trainer.shutdown_restore();
 }
 
+void test_menu_audit_fixes() {
+    using namespace vise_menu;
+
+    struct AuditCall {
+        uint64_t hash = 0u;
+        uint32_t argc = 0u;
+        std::array<uint64_t, 12> args{};
+    };
+    struct AuditMock {
+        vise::NativeHandle jason{0x1010ULL, 0x2010ULL};
+        vise::NativeHandle lucia{0x1020ULL, 0x2020ULL};
+        vise::NativeHandle veh{0x5050ULL, 0x6060ULL};
+        vise::NativeHandle active_ped{0x1010ULL, 0x2010ULL};
+        bool in_vehicle = false;
+        vise::Vec3 jason_pos{100.0f, 200.0f, 15.0f};
+        vise::Vec3 lucia_pos{900.0f, 900.0f, 12.0f};
+        float ground_z = -12.0f; // sea bed
+        float water_z = 0.0f;    // sea surface
+        bool has_water = true;
+        std::vector<AuditCall> calls;
+
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static bool same_h(const vise_native_ctx_v1* nc, vise::NativeHandle h) noexcept {
+            return nc->arg_count >= 2u && nc->args[0] == h.lo && nc->args[1] == h.hi;
+        }
+        static void ret_vec3(vise_native_ctx_v1* nc, vise::Vec3 v) noexcept {
+            uint32_t bx = 0u, by = 0u, bz = 0u;
+            std::memcpy(&bx, &v.x, 4u);
+            std::memcpy(&by, &v.y, 4u);
+            std::memcpy(&bz, &v.z, 4u);
+            nc->returns[0] = static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u);
+            nc->returns[1] = static_cast<uint64_t>(bz);
+            nc->return_count = 2u;
+        }
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<AuditMock*>(ctx);
+            AuditCall rec{};
+            rec.hash = hash;
+            rec.argc = nc->arg_count;
+            for (uint32_t i = 0u; i < nc->arg_count && i < rec.args.size(); ++i) {
+                rec.args[i] = nc->args[i];
+            }
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+
+            if (hash == natives::hash::PLAYER_PED_ID || hash == natives::hash::GET_PLAYER_PED) {
+                nc->returns[0] = st->active_ped.lo;
+                nc->returns[1] = st->active_ped.hi;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::PLAYER_ID) {
+                nc->returns[0] = 0u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                const bool ok = same_h(nc, st->jason) || same_h(nc, st->lucia) ||
+                                (st->in_vehicle && same_h(nc, st->veh));
+                nc->returns[0] = ok ? 1u : 0u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_VEHICLE_PED_IS_USING) {
+                const auto h = st->in_vehicle ? st->veh : vise::NativeHandle{};
+                nc->returns[0] = h.lo;
+                nc->returns[1] = h.hi;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::GET_ENTITY_COORDS) {
+                if (same_h(nc, st->lucia)) {
+                    ret_vec3(nc, st->lucia_pos);
+                } else {
+                    ret_vec3(nc, st->jason_pos);
+                }
+            } else if (hash == natives::hash::GET_ENTITY_HEADING) {
+                float hdg = 0.5f;
+                uint32_t b = 0u;
+                std::memcpy(&b, &hdg, 4u);
+                nc->returns[0] = b;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_ENTITY_HEALTH) {
+                nc->returns[0] = 200u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_PED_MAX_HEALTH) {
+                nc->returns[0] = 200u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_PLAYER_CHARACTER_HASH) {
+                nc->returns[0] = (st->active_ped.lo == st->lucia.lo)
+                    ? scarlett::kPersCharLucia : scarlett::kPersCharJason;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::QUERY_PERSCHAR_INDEX_FROM_HASH) {
+                const uint32_t h = static_cast<uint32_t>(nc->args[0]);
+                nc->returns[0] = (h == scarlett::kPersCharLucia) ? 0xAA02ULL : 0xAA01ULL;
+                nc->returns[1] = 0xBB00ULL;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::PERSCHAR_IS_PERSISTENT_CHAR_VALID ||
+                       hash == natives::hash::IS_PERSISTENT_CHARACTER_ENTITY_READY ||
+                       hash == natives::hash::IS_PROTAGONIST_PED_READY_FOR_SWITCH ||
+                       hash == natives::hash::HAS_COLLISION_LOADED_AT_POS ||
+                       hash == natives::hash::IS_LOAD_SCENE_LOADED ||
+                       hash == natives::hash::LOAD_SCENE_START_SPHERE ||
+                       hash == natives::hash::IS_WAYPOINT_ACTIVE) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_PERSCHAR_PED_INDEX) {
+                const auto p = (nc->args[0] == 0xAA02ULL) ? st->lucia : st->jason;
+                nc->returns[0] = p.lo;
+                nc->returns[1] = p.hi;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::GET_WAYPOINT_COORDS) {
+                ret_vec3(nc, {450.0f, -320.0f, 0.0f});
+            } else if (hash == natives::hash::GET_GROUND_Z_AND_NORMAL) {
+                if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                    *reinterpret_cast<float*>(static_cast<uintptr_t>(nc->args[2])) = st->ground_z;
+                }
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_WATER_HEIGHT_NO_WAVES) {
+                if (st->has_water && nc->arg_count >= 3u && nc->args[2] != 0u) {
+                    *reinterpret_cast<float*>(static_cast<uintptr_t>(nc->args[2])) = st->water_z;
+                    nc->returns[0] = 1u;
+                } else {
+                    nc->returns[0] = 0u;
+                }
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::PATH_GET_APPROX_HEIGHT_FOR_POINT) {
+                float approx = 12.0f;
+                uint32_t b = 0u;
+                std::memcpy(&b, &approx, 4u);
+                nc->returns[0] = b;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_GAMEPLAY_CAM_ROT) {
+                ret_vec3(nc, {0.0f, 0.0f, 0.25f});
+            } else if (hash == natives::hash::CHANGE_PLAYER_TO_PED) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_ENTITY_VELOCITY) {
+                ret_vec3(nc, {1.0f, 0.0f, 0.0f});
+            }
+            return VISE_OK;
+        }
+    };
+
+    AuditMock mock{};
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &AuditMock::log_fn;
+    host.query_capability = &AuditMock::query_cap_fn;
+    host.invoke_native = &AuditMock::invoke_fn;
+
+    Trainer trainer;
+    trainer.attach_host(&host);
+    trainer.set_menu_input_state(false, false);
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) {
+            if (row.label == label) return &row;
+        }
+        return nullptr;
+    };
+
+    // 1. Fast Run must pass 3 cells to GET_ENTITY_VELOCITY with boneIdx = -1 (root).
+    {
+        const MenuPage self_pg = trainer.build_page("self");
+        const MenuRow* fr = find_row(self_pg, "Fast Run Speed");
+        CHECK(fr != nullptr && fr->on_float);
+        if (fr && fr->on_float) {
+            fr->on_float(2.0f);
+            mock.calls.clear();
+            trainer.on_script_tick(0.016);
+            bool saw_vel = false;
+            for (const auto& c : mock.calls) {
+                if (c.hash == natives::hash::GET_ENTITY_VELOCITY) {
+                    saw_vel = true;
+                    CHECK(c.argc == 3u);
+                    CHECK(static_cast<int32_t>(c.args[2] & 0xFFFFFFFFu) == -1);
+                }
+            }
+            CHECK(saw_vel);
+            fr->on_float(1.0f);
+            trainer.on_script_tick(0.016);
+        }
+    }
+
+    // 2. Path A pre-swap bring must call SET_ENTITY_COORDS_NO_OFFSET with 8 cells (packed Vec3 + f32).
+    {
+        mock.calls.clear();
+        trainer.restore_protagonist(true); // switch Jason -> Lucia while Lucia is 900m away
+        trainer.on_script_tick(0.016);
+        bool saw_bring = false;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::SET_ENTITY_COORDS_NO_OFFSET &&
+                c.args[0] == mock.lucia.lo && c.args[1] == mock.lucia.hi) {
+                saw_bring = true;
+                CHECK(c.argc == 8u);
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                const uint32_t ux = static_cast<uint32_t>(c.args[2] & 0xFFFFFFFFu);
+                const uint32_t uy = static_cast<uint32_t>(c.args[2] >> 32u);
+                const uint32_t uz = static_cast<uint32_t>(c.args[3] & 0xFFFFFFFFu);
+                std::memcpy(&x, &ux, 4u);
+                std::memcpy(&y, &uy, 4u);
+                std::memcpy(&z, &uz, 4u);
+                CHECK(std::fabs(x - 100.0f) < 0.01f);
+                CHECK(std::fabs(y - 200.0f) < 0.01f);
+                CHECK(std::fabs(z - 15.05f) < 0.01f);
+            }
+        }
+        CHECK(saw_bring);
+    }
+
+    // 3. Vehicle repair must fix all 8 tyres (0..7) and Headlights Off must clear fullbeam.
+    {
+        mock.in_vehicle = true;
+        mock.calls.clear();
+        const MenuPage veh_pg = trainer.build_page("vehicle");
+        const MenuRow* repair_row = find_row(veh_pg, "Repair & Wash Now");
+        CHECK(repair_row != nullptr && repair_row->on_activate);
+        if (repair_row && repair_row->on_activate) {
+            repair_row->on_activate();
+            trainer.on_script_tick(0.016);
+        }
+        int fixed_tyres = 0;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::SET_VEHICLE_TYRE_FIXED) {
+                ++fixed_tyres;
+            }
+        }
+        CHECK(fixed_tyres == 8);
+
+        const MenuRow* hl_row = find_row(veh_pg, "Headlights");
+        CHECK(hl_row != nullptr && hl_row->on_choice);
+        mock.calls.clear();
+        if (hl_row && hl_row->on_choice) {
+            hl_row->on_choice(1); // On
+            trainer.on_script_tick(0.016);
+            hl_row->on_choice(0); // Off (must clear fullbeam!)
+            trainer.on_script_tick(0.016);
+        }
+        bool saw_fullbeam_off = false;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::SET_VEHICLE_FULLBEAM && c.argc == 3u && c.args[2] == 0u) {
+                saw_fullbeam_off = true;
+            }
+        }
+        CHECK(saw_fullbeam_off);
+        mock.in_vehicle = false;
+    }
+
+    // 4. Noclip must disable movement controls while flying (even with menu closed).
+    {
+        const MenuPage self_pg = trainer.build_page("self");
+        const MenuRow* nc = find_row(self_pg, "Noclip");
+        CHECK(nc != nullptr && nc->on_toggle);
+        nc->on_toggle(true);
+        mock.calls.clear();
+        trainer.on_script_tick(0.016);
+        bool disabled_move = false;
+        const uint32_t move_lr = natives::joaat32("INPUT_MOVE_LR");
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::DISABLE_CONTROL_ACTION &&
+                c.argc == 3u && static_cast<uint32_t>(c.args[1]) == move_lr) {
+                disabled_move = true;
+            }
+        }
+        CHECK(disabled_move);
+        nc->on_toggle(false);
+        trainer.on_script_tick(0.016);
+    }
+
+    // 5. Ground-sweep waypoint teleport over water must land on the water surface (not seabed) and zero velocity.
+    {
+        mock.calls.clear();
+        const MenuPage tp_pg = trainer.build_page("teleport");
+        const MenuRow* wp = find_row(tp_pg, "Teleport to Waypoint");
+        CHECK(wp != nullptr && wp->on_activate);
+        wp->on_activate();
+        for (int i = 0; i < 8; ++i) {
+            trainer.on_script_tick(0.1);
+        }
+        bool checked_water = false;
+        bool landed_above_water = false;
+        bool zeroed_vel = false;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::GET_WATER_HEIGHT_NO_WAVES) {
+                checked_water = true;
+            }
+            if (c.hash == natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF && c.argc == 8u) {
+                float z = 0.0f;
+                const uint32_t uz = static_cast<uint32_t>(c.args[3] & 0xFFFFFFFFu);
+                std::memcpy(&z, &uz, 4u);
+                if (z >= 0.0f && z <= 2.0f) {
+                    landed_above_water = true;
+                }
+            }
+            if (c.hash == natives::hash::SET_ENTITY_VELOCITY && c.argc == 4u &&
+                c.args[2] == 0u && c.args[3] == 0u) {
+                zeroed_vel = true;
+            }
+        }
+        CHECK(checked_water);
+        CHECK(landed_above_water);
+        CHECK(zeroed_vel);
+    }
+
+    // 6. Restore Character (Failsafe) row exists in Model Changer and resets visibility/props/control.
+    {
+        const MenuPage mc = trainer.build_page("model_changer");
+        const MenuRow* fs = find_row(mc, "Restore Character (Failsafe)");
+        CHECK(fs != nullptr && fs->on_activate);
+        mock.calls.clear();
+        trainer.restore_character_failsafe();
+        trainer.on_script_tick(0.016);
+        bool reset_alpha = false;
+        bool reset_props = false;
+        bool set_ctrl = false;
+        for (const auto& c : mock.calls) {
+            if (c.hash == natives::hash::RESET_ENTITY_ALPHA) reset_alpha = true;
+            if (c.hash == natives::hash::RESET_ALL_PED_PROPS_VISIBILITY) reset_props = true;
+            if (c.hash == natives::hash::SET_PLAYER_CONTROL && c.argc == 3u && c.args[1] == 1u) set_ctrl = true;
+        }
+        CHECK(reset_alpha);
+        CHECK(reset_props);
+        CHECK(set_ctrl);
+    }
+
+    // 7. BuckMe credit_bank_transaction returns Unsupported cleanly off live 1.0.2.1 image.
+    {
+        int64_t fits = -1;
+        CHECK(scarlett::credit_bank_transaction(5000, fits) == scarlett::BankCreditStatus::Unsupported);
+        CHECK(fits == 0);
+        CHECK(scarlett::credit_bank_transaction(0, fits) == scarlett::BankCreditStatus::InvalidAmount);
+        CHECK(std::string(scarlett::bank_credit_status_text(scarlett::BankCreditStatus::AccountFull)).find("full") !=
+              std::string::npos);
+    }
+}
+
 int main() {
     test_save_protection_warning();
     test_training_and_sandbox_pages();
+    test_menu_audit_fixes();
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
     test_submenu_push_pop_and_memory();

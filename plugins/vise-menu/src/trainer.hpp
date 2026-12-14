@@ -608,6 +608,7 @@ public:
     [[nodiscard]] bool ped_show_all_models() const;
     void restore_original_protagonist();
     void restore_protagonist(bool lucia);
+    void restore_character_failsafe();
 
     [[nodiscard]] std::vector<NearbyPedEntry> nearby_npcs_snapshot() const;
     [[nodiscard]] std::vector<LiveModelEntry> live_ped_models_snapshot() const;

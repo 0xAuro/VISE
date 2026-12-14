@@ -135,11 +135,16 @@ void Trainer::advance_prop_set_playback(vise::NativeHandle ped, double dt) {
 
 void Trainer::finish_prop_set_spawn(bool spawned) {
     auto& set = prop_set_playback_;
-    if (spawned && set.cancelled) {
-        delete_spawned_object(spawned_objects_.back());
-        spawned_objects_.pop_back();
-        sync_spawned_objects_cache();
-    } else if (spawned) {
+    if (set.cancelled) {
+        if (spawned && !spawned_objects_.empty() && spawned_objects_.back().from_prop_set) {
+            delete_spawned_object(spawned_objects_.back());
+            spawned_objects_.pop_back();
+            sync_spawned_objects_cache();
+        }
+        set = {};
+        return;
+    }
+    if (spawned) {
         ++set.spawned;
     }
     set.delay = 0.15;

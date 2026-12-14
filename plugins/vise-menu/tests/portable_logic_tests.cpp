@@ -3661,10 +3661,102 @@ void test_vehicle_spawn_timing() {
     }
 }
 
+void test_kbd_nav_poller_text_input_and_repeat() {
+    using namespace vise_menu;
+
+    KbdNavPoller poller{};
+    std::array<bool, 256> down{};
+    auto is_down = [&](int vk) noexcept -> bool {
+        return vk >= 0 && vk < 256 && down[static_cast<std::size_t>(vk)];
+    };
+    auto map_char = [](int vk, bool shift, bool /*altgr*/) noexcept -> char {
+        return fallback_filter_char_us(vk, shift);
+    };
+
+    // 1. Unfocused window must suppress all keys and reset latches.
+    down[0x0D] = true; // VK_RETURN
+    {
+        const auto act = poller.poll(false, true, false, true, false, 0x73, 0x2D, true, 100, is_down, map_char);
+        CHECK(!act.any());
+    }
+    down.fill(false);
+
+    // 2. Pressing Enter on a TextInput row opens text input on Frame 1, and keeping Enter held
+    //    on Frame 2 (when filter_active is now true) MUST NOT double-submit!
+    down[0x0D] = true; // VK_RETURN
+    {
+        const auto f1 = poller.poll(true, true, false, true, false, 0x73, 0x2D, true, 200, is_down, map_char);
+        CHECK(f1.select);
+        const auto f2 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 216, is_down, map_char);
+        CHECK(!f2.select);
+        const auto f3 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 600, is_down, map_char);
+        CHECK(!f3.select);
+    }
+    down[0x0D] = false;
+    (void)poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 620, is_down, map_char);
+
+    // 3. Pressing Space to open a TextInput row MUST NOT inject a leading space on the next frame.
+    down[0x20] = true; // VK_SPACE
+    {
+        const auto f1 = poller.poll(true, true, false, true, false, 0x73, 0x2D, true, 700, is_down, map_char);
+        CHECK(f1.select);
+        const auto f2 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 716, is_down, map_char);
+        CHECK(f2.filter_char_count == 0);
+    }
+    down[0x20] = false;
+    (void)poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 740, is_down, map_char);
+
+    // 4. Holding VK_BACK repeats cleanly after initial delay (350ms) and repeat interval (75ms).
+    down[0x08] = true; // VK_BACK
+    {
+        const auto b1 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1000, is_down, map_char);
+        CHECK(b1.filter_backspace);
+        const auto b2 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1200, is_down, map_char);
+        CHECK(!b2.filter_backspace);
+        const auto b3 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1360, is_down, map_char);
+        CHECK(b3.filter_backspace);
+        const auto b4 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1440, is_down, map_char);
+        CHECK(b4.filter_backspace);
+    }
+    down[0x08] = false;
+    (void)poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1460, is_down, map_char);
+
+    // 5. Up/Down/PageUp/PageDown still work while filter_active is true.
+    down[0x28] = true; // VK_DOWN
+    {
+        const auto nav = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1500, is_down, map_char);
+        CHECK(nav.down);
+    }
+    down[0x28] = false;
+
+    // 6. Escape clears active filter and MUST NOT bleed into nav_back on the next frame while held.
+    down[0x1B] = true; // VK_ESCAPE
+    {
+        const auto e1 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1600, is_down, map_char);
+        CHECK(e1.clear_filter);
+        CHECK(!e1.back);
+        const auto e2 = poller.poll(true, true, false, true, false, 0x73, 0x2D, true, 1616, is_down, map_char);
+        CHECK(!e2.back);
+    }
+    down[0x1B] = false;
+    (void)poller.poll(true, true, false, true, false, 0x73, 0x2D, true, 1640, is_down, map_char);
+
+    // 7. '/' activates filter without typing '/' into the newly opened filter bar.
+    down[0xBF] = true; // VK_OEM_2 ('/')
+    {
+        const auto s1 = poller.poll(true, true, false, true, false, 0x73, 0x2D, true, 1700, is_down, map_char);
+        CHECK(s1.begin_filter);
+        const auto s2 = poller.poll(true, true, true, true, false, 0x73, 0x2D, true, 1716, is_down, map_char);
+        CHECK(s2.filter_char_count == 0);
+    }
+    down[0xBF] = false;
+}
+
 int main() {
     test_vehicle_spawn_timing();
     test_float_step_decimals();
     test_input_nav();
+    test_kbd_nav_poller_text_input_and_repeat();
     test_menu_settings();
     test_cash_adjustments();
     test_cash_amount_logic();

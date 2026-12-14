@@ -90,6 +90,36 @@ struct CashAdjustment {
 [[nodiscard]] bool set_wallet_cash(int64_t new_amount, int64_t& out_actual) noexcept;
 [[nodiscard]] bool add_wallet_cash(int64_t delta, int64_t& out_actual) noexcept;
 
+// Spendable BuckMe bank deposit transaction (1.0.2.1 inventory transaction pipeline).
+// Mutating PATHSET_PLAYER_CURRENCY_BANK's item quantity directly desynchronizes the
+// BuckMe ledger and causes the game to refuse bank transactions until reload; booking
+// deposits through the game's slot-search + transaction commit keeps funds spendable,
+// withdrawable, and transferable to family savings.
+enum class BankCreditStatus : int {
+    Submitted = 0,
+    Unsupported,
+    NotReady,
+    InvalidAmount,
+    AccountFull,
+    Refused,
+    Faulted,
+};
+
+[[nodiscard]] constexpr const char* bank_credit_status_text(BankCreditStatus st) noexcept {
+    switch (st) {
+        case BankCreditStatus::Submitted:     return "BuckMe deposit submitted";
+        case BankCreditStatus::Unsupported:   return "BuckMe transaction unavailable on this build";
+        case BankCreditStatus::NotReady:      return "Bank inventory not ready";
+        case BankCreditStatus::InvalidAmount: return "Invalid BuckMe deposit amount";
+        case BankCreditStatus::AccountFull:   return "BuckMe account is full (limit grows with story)";
+        case BankCreditStatus::Refused:       return "Game refused BuckMe deposit";
+        case BankCreditStatus::Faulted:       return "BuckMe transaction faulted (disabled for session)";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noexcept;
+
 // ---------------------------------------------------------------------------
 // Vehicle Spawner & Pool Inspection (GTA VI 1.0.2.1 async Scarlett spawner)
 // ---------------------------------------------------------------------------

@@ -1287,6 +1287,200 @@ bool add_wallet_cash(int64_t delta, int64_t& out_actual) noexcept {
     return add_cash_bucket(CashBucket::Wallet, delta, out_actual);
 }
 
+namespace {
+
+// Verified 1.0.2.1 BuckMe bank deposit transaction pipeline (MIT credit: ACDevkit/Kerosene src/wallet.cpp).
+constexpr uintptr_t kRvaBankInvReady       = 0x00129270u;
+constexpr uintptr_t kRvaBankNewTransaction = 0x02EC2410u;
+constexpr uintptr_t kRvaBankFindSlots      = 0x008F8C70u;
+constexpr uintptr_t kRvaBankMakeChange     = 0x02EBA520u;
+constexpr uintptr_t kRvaBankAddChange      = 0x015A4F20u;
+constexpr uintptr_t kRvaBankFreeChange     = 0x00BFE920u;
+constexpr uintptr_t kRvaBankCommit         = 0x00DAABA0u;
+constexpr uintptr_t kRvaBankFree           = 0x04D9C130u;
+constexpr uintptr_t kRvaBankNoItemId       = 0x0ABB6900u;
+constexpr uintptr_t kBankInvQueryOffset    = 0x198u;
+constexpr uintptr_t kBankTxChangesOffset   = 0x16Cu;
+constexpr uint32_t  kBankPayReasonHash     = 0xBC9403C8u;
+constexpr uint32_t  kBankSlotEntrySize     = 0x38u;
+
+struct alignas(16) BankSlotList {
+    uint32_t capacity;
+    uint32_t count;
+    uint8_t* data;
+    uint8_t own[4u * kBankSlotEntrySize];
+};
+static_assert(offsetof(BankSlotList, data) == 0x08u && offsetof(BankSlotList, own) == 0x10u,
+              "BankSlotList layout mismatch");
+
+struct BankPrologueSig {
+    uintptr_t rva;
+    uint8_t bytes[12];
+};
+
+constexpr BankPrologueSig kBankTxPrologues[] = {
+    {kRvaBankInvReady,       {0x48u, 0x89u, 0xD0u, 0x48u, 0x85u, 0xD2u, 0x74u, 0x0Au, 0x89u, 0xCAu, 0x48u, 0x89u}},
+    {kRvaItemDefLookup,      {0x56u, 0x48u, 0x8Bu, 0x05u, 0x58u, 0xE8u, 0x87u, 0x07u, 0x48u, 0x85u, 0xC0u, 0x74u}},
+    {kRvaBankNewTransaction, {0x48u, 0x83u, 0xECu, 0x28u, 0x89u, 0xD0u, 0x48u, 0x8Du, 0x54u, 0x24u, 0x27u, 0x44u}},
+    {kRvaBankFindSlots,      {0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x54u, 0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x81u}},
+    {kRvaBankMakeChange,     {0x41u, 0x57u, 0x41u, 0x56u, 0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x81u, 0xECu, 0x48u}},
+    {kRvaBankAddChange,      {0x41u, 0x56u, 0x56u, 0x57u, 0x53u, 0x48u, 0x81u, 0xECu, 0x18u, 0x02u, 0x00u, 0x00u}},
+    {kRvaBankFreeChange,     {0x41u, 0x57u, 0x41u, 0x56u, 0x56u, 0x57u, 0x53u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u}},
+    {kRvaBankCommit,         {0x56u, 0x57u, 0x53u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u, 0x89u, 0xD6u, 0x49u, 0x8Bu}},
+    {kRvaBankFree,           {0xE9u, 0x1Bu, 0x00u, 0x00u, 0x00u, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu}},
+};
+
+std::atomic<int> g_bank_tx_support_state{0}; // 0 unchecked, 1 supported, -1 unsupported
+std::atomic<bool> g_bank_tx_faulted{false};
+
+bool bank_tx_supported(uintptr_t base) noexcept {
+    const int cached = g_bank_tx_support_state.load(std::memory_order_acquire);
+    if (cached != 0) {
+        return cached > 0;
+    }
+    if (base == 0u || !is_exec_rva(kRvaLocalPlayerInventory)) {
+        g_bank_tx_support_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    for (const auto& sig : kBankTxPrologues) {
+        uint8_t actual[12]{};
+        if (!is_exec_rva(sig.rva) ||
+            !safe_read_bytes(base + sig.rva, actual, sizeof(actual)) ||
+            std::memcmp(actual, sig.bytes, sizeof(actual)) != 0) {
+            g_bank_tx_support_state.store(-1, std::memory_order_release);
+            return false;
+        }
+    }
+    if (!is_readable_region(base + kRvaWeaponInvalidTx, sizeof(uint32_t)) ||
+        !is_readable_region(base + kRvaBankNoItemId, 16u)) {
+        g_bank_tx_support_state.store(-1, std::memory_order_release);
+        return false;
+    }
+    g_bank_tx_support_state.store(1, std::memory_order_release);
+    return true;
+}
+
+// 0 submitted, 1 not ready, 2 refused, 3 faulted, 4 account full.
+int seh_credit_bank_transaction(uintptr_t base, int64_t amount, int64_t* out_fits) noexcept {
+    *out_fits = 0;
+#if defined(_MSC_VER)
+    __try {
+#endif
+        using GetLocalInvFn = uint64_t(__fastcall*)();
+        using ReadyFn = uint32_t(__fastcall*)(uint32_t id, uint64_t storage);
+        using ItemDefFn = void*(__fastcall*)(uint32_t hash);
+        using NewTxFn = uint64_t(__fastcall*)(uint64_t query, uint32_t reason, uint8_t flags, uint32_t zero);
+        using FindSlotsFn = uint8_t(__fastcall*)(uint64_t query, uint32_t item, int64_t amt,
+                                                 BankSlotList* out, void* def, void* snapshot);
+        using MakeChangeFn = void(__fastcall*)(void* change, uint32_t item, int64_t amt, const uint8_t* slot,
+                                               uint32_t slot_id, uint8_t p5, uint32_t reason, const uint8_t* id,
+                                               uint64_t p8, uint8_t p9);
+        using AddChangeFn = void(__fastcall*)(uint64_t tx, void* change, uint8_t flags);
+        using FreeChangeFn = void(__fastcall*)(void* change);
+        using CommitFn = void(__fastcall*)(uint64_t query, uint32_t* tx_id, uint64_t* tx);
+        using FreeFn = void(__fastcall*)(void* ptr);
+        using DeleteTxFn = void(__fastcall*)(uint64_t tx, uint32_t free_it);
+
+        const uint64_t inv = reinterpret_cast<GetLocalInvFn>(base + kRvaLocalPlayerInventory)();
+        if (inv < 0x10000u) {
+            return 1;
+        }
+        const uint32_t inv_id = *reinterpret_cast<const uint32_t*>(inv + 0x0Cu);
+        const uint64_t storage = *reinterpret_cast<const uint64_t*>(inv + 0x10u);
+        const uint64_t query = *reinterpret_cast<const uint64_t*>(inv + kBankInvQueryOffset);
+        if (query < 0x10000u) {
+            return 1;
+        }
+        if (reinterpret_cast<ReadyFn>(base + kRvaBankInvReady)(inv_id, storage) == 0u) {
+            return 1;
+        }
+        void* const bank_def = reinterpret_cast<ItemDefFn>(base + kRvaItemDefLookup)(kPathsetPlayerCurrencyBank);
+        if (!bank_def) {
+            return 2;
+        }
+
+        const uint32_t none_tx = *reinterpret_cast<const uint32_t*>(base + kRvaWeaponInvalidTx);
+        uint32_t tx_id = none_tx;
+        uint64_t tx = reinterpret_cast<NewTxFn>(base + kRvaBankNewTransaction)(query, kBankPayReasonHash, 0u, 0u);
+        if (tx < 0x10000u) {
+            return 2;
+        }
+
+        BankSlotList slots{};
+        slots.capacity = 4u;
+        slots.count = 0u;
+        slots.data = slots.own;
+        const bool found = reinterpret_cast<FindSlotsFn>(base + kRvaBankFindSlots)(
+            query, kCurrencyCashHash, amount, &slots, bank_def, nullptr) != 0u;
+
+        for (uint32_t k = 0u; found && slots.data != nullptr && k < slots.count && k < 64u; ++k) {
+            const uint8_t* slot = slots.data + static_cast<size_t>(k) * kBankSlotEntrySize;
+            const uint32_t slot_id = *reinterpret_cast<const uint32_t*>(slot + 0x30u);
+            const int64_t part = *reinterpret_cast<const int64_t*>(slot + 0x20u);
+            const uint64_t key0 = *reinterpret_cast<const uint64_t*>(slot + 0x00u);
+            const uint64_t key1 = *reinterpret_cast<const uint64_t*>(slot + 0x08u);
+            if (slot_id == 0u || key0 == 0u || key1 == 0u || part <= 0) {
+                continue;
+            }
+            alignas(16) uint8_t change[0x200]{};
+            alignas(16) uint8_t inst_id[16]{};
+            std::memcpy(inst_id, reinterpret_cast<const void*>(base + kRvaBankNoItemId), sizeof(inst_id));
+            reinterpret_cast<MakeChangeFn>(base + kRvaBankMakeChange)(
+                change, kCurrencyCashHash, part, slot, slot_id, 0u, kBankPayReasonHash, inst_id, 0u, 1u);
+            reinterpret_cast<AddChangeFn>(base + kRvaBankAddChange)(tx, change, 0u);
+            reinterpret_cast<FreeChangeFn>(base + kRvaBankFreeChange)(change);
+            *out_fits += part;
+        }
+
+        if (*reinterpret_cast<const uint32_t*>(tx + kBankTxChangesOffset) != 0u) {
+            reinterpret_cast<CommitFn>(base + kRvaBankCommit)(query, &tx_id, &tx);
+        } else {
+            (*reinterpret_cast<DeleteTxFn* const*>(tx))[3](tx, 1u);
+        }
+
+        if (slots.data != nullptr && slots.data != slots.own) {
+            reinterpret_cast<FreeFn>(base + kRvaBankFree)(slots.data);
+        }
+        if (tx_id != none_tx) {
+            return 0;
+        }
+        return (found && slots.count > 0u && *out_fits == 0) ? 4 : 2;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_fits = 0;
+        return 3;
+    }
+#endif
+}
+
+} // namespace
+
+BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noexcept {
+    out_fits = 0;
+    if (amount < 1 || amount > kMaxCashBalance) {
+        return BankCreditStatus::InvalidAmount;
+    }
+    if (g_bank_tx_faulted.load(std::memory_order_acquire)) {
+        return BankCreditStatus::Faulted;
+    }
+    const uintptr_t base = game_image_base();
+    if (!bank_tx_supported(base)) {
+        return BankCreditStatus::Unsupported;
+    }
+    const int rc = seh_credit_bank_transaction(base, amount, &out_fits);
+    switch (rc) {
+        case 0: return BankCreditStatus::Submitted;
+        case 1: return BankCreditStatus::NotReady;
+        case 4: return BankCreditStatus::AccountFull;
+        case 3:
+            g_bank_tx_faulted.store(true, std::memory_order_release);
+            return BankCreditStatus::Faulted;
+        case 2:
+        default:
+            return BankCreditStatus::Refused;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Vehicle Spawner
 // ---------------------------------------------------------------------------

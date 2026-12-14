@@ -721,9 +721,15 @@ struct InputPoller {
                 last_input_was_gamepad = false;
                 run_noexcept_action("kbd.begin_filter", [&]() { ui->begin_filter(); });
                 reset_filter_keys();
-                // Pre-arm 'F' if Ctrl+F was used so 'f' isn't typed immediately.
+                // Pre-arm activating keys so '/' or 'f' isn't typed immediately into the filter.
                 if (ctrl_f_chord) {
-                    filter_keys[static_cast<std::size_t>('F')].was_down = true;
+                    filter_keys[static_cast<std::size_t>('F')].arm_held(now_ms);
+                }
+                if (vk_down(VK_OEM_2)) {
+                    filter_keys[static_cast<std::size_t>(VK_OEM_2)].arm_held(now_ms);
+                }
+                if (vk_down(VK_DIVIDE)) {
+                    filter_keys[static_cast<std::size_t>(VK_DIVIDE)].arm_held(now_ms);
                 }
                 return;
             }

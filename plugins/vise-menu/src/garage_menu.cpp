@@ -186,12 +186,15 @@ bool Trainer::advance_garage_restore(vise::NativeHandle vehicle, double elapsed)
     restore.failed |= !exact_mods || style != saved.plate_style ||
         inv_.call<int32_t>(natives::hash::GET_VEHICLE_PLATE_TYPE, vehicle) != saved.plate_type;
 
+    auto clamp_unit = [](float value, float fallback) noexcept -> float {
+        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : fallback;
+    };
     if (!saved.plate_text.empty()) restore.failed |= !scarlett::set_vehicle_plate_text(vehicle, saved.plate_text);
-    inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, vehicle, saved.dirt);
-    inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, vehicle, saved.interior_dirt);
-    inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, vehicle, saved.engine_health);
-    inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, vehicle, saved.body_health);
-    inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, vehicle, saved.tank_health);
+    inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, vehicle, clamp_unit(saved.dirt, 0.0f));
+    inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, vehicle, clamp_unit(saved.interior_dirt, 0.0f));
+    inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, vehicle, clamp_unit(saved.engine_health, 1.0f));
+    inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, vehicle, clamp_unit(saved.body_health, 1.0f));
+    inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, vehicle, clamp_unit(saved.tank_health, 1.0f));
     const auto light_groups = scarlett::read_vehicle_light_groups();
     for (const auto& light : saved.lights) {
         if (has_item(light_groups, light.group)) {
