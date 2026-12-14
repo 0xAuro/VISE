@@ -1,6 +1,6 @@
 # Building Mods for VISE
 
-This guide covers writing, validating, and testing both **Luau scripts** (`.luau`) with the VS Code Modder Kit (`sdk/vscode/` + `sdk/luau/vise.d.luau`) and **native plugins** (`.asi` on Windows x64 or `.so` on Linux x64 in C++20 or C11) against VISE's public `C ABI 1.1`, invoking any of the **6,829** binary-audited `1.0.2.1` natives via `<vise_game.hpp>`, `<vise_natives.hpp>`, or `vise.native.*`, avoiding critical **GTA VI `1.0.2.1` Modder Gotchas**, building HUD/menu overlays, configuring `vise.ini`, and diagnosing plugin load or runtime faults.
+This guide covers writing, validating, and testing both **Luau scripts** (`.luau`) with the VS Code Modder Kit (`sdk/vscode/` + `sdk/luau/vise.d.luau`) and **native plugins** (`.asi` on Windows x64 or `.so` on Linux x64 in C++20 or C11) against VISE's public `C ABI 1.6`, invoking any of the **6,829** binary-audited `1.0.2.1` natives via `<vise_game.hpp>`, `<vise_natives.hpp>`, or `vise.native.*`, avoiding critical **GTA VI `1.0.2.1` Modder Gotchas**, building HUD/menu overlays, configuring `vise.ini`, and diagnosing plugin load or runtime faults.
 
 For deeper specifications, see the [Getting Started Guide](getting-started.md), [C ABI Specification](abi.md), [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md), [ViceHook & ScriptHook-VI Compatibility Layer](compat-layer.md), [GTA VI `1.0.2.1` ECS & Engine Reference](architecture/gta6-scarlett-ecs-reference.md), [Installer & Diagnostics CLI (`vise-manage`)](installer-cli.md), [Linux Compatibility Runner Guide (`LD_PRELOAD`)](linux-runner-guide.md), and [Luau Plugin Guide](../plugins/luau/README.md).
 
@@ -33,8 +33,8 @@ Scaffold a ready-to-build **C++20**, **strict C11**, or **hot-reloadable Luau** 
 
 | Template (`-Language` / `--lang`) | Generated Files | Highlights |
 | :--- | :--- | :--- |
-| `cpp` | `CMakeLists.txt`, `src/plugin.cpp`, `README.md` | C++20 ABI 1.1 plugin using `find_package(VISE 0.1 CONFIG)` or `VISE_ROOT/sdk/include`, compile-time `PLAYER`/`ENTITY`/`CLOCK` natives, offline-safe guard, `/W4 /WX` clean |
-| `c` | `CMakeLists.txt`, `src/plugin.c`, `README.md` | Strict C11 ABI 1.1 plugin using `VISE_PLUGIN_ENTRY`/`VISE_PLUGIN_SHUTDOWN`, `register_tick`, `log`, and `resolve_native_name` |
+| `cpp` | `CMakeLists.txt`, `src/plugin.cpp`, `README.md` | C++20 ABI 1.6 plugin using `find_package(VISE 0.1 CONFIG)` or `VISE_ROOT/sdk/include`, compile-time `PLAYER`/`ENTITY`/`CLOCK` natives, offline-safe guard, `/W4 /WX` clean |
+| `c` | `CMakeLists.txt`, `src/plugin.c`, `README.md` | Strict C11 ABI 1.6 plugin using `VISE_PLUGIN_ENTRY`/`VISE_PLUGIN_SHUTDOWN`, `register_tick`, `log`, and `resolve_native_name` |
 | `luau` | `<slug>.luau`, `.luaurc`, `.vscode/settings.json`, `README.md` | Offline-safe starter with `vise.native.available()`, `vise.on_tick`, `vise.input` edge detection, `vise.ui.on_hud` + `vise.ui.on_menu`, and `luau-lsp` pointing to `sdk/luau/vise.d.luau` |
 
 Both scaffolders validate the mod name, auto-detect the VISE SDK root (overridable via `-ViseRoot` / `--vise-root`), and refuse to overwrite a non-empty target directory unless `-Force` / `--force` is passed.
@@ -211,14 +211,15 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 
 ## 2. Building a Native `.asi` / `.so` Mod (C++20 & C11)
 
-Native plugins communicate with VISE strictly through the versioned C ABI (`sdk/include/vise.h`, currently **ABI 1.1**, strictly backward compatible with ABI 1.0 plugins). No C++ runtime objects, STL types, or exceptions cross the module boundary.
+Native plugins communicate with VISE strictly through the versioned C ABI (`sdk/include/vise.h`, currently **ABI 1.6**, strictly append-only and backward compatible with ABI 1.0–1.5 plugins). No C++ runtime objects, STL types, or exceptions cross the module boundary.
 
 ### Complete Standalone C++20 Examples (`examples/`)
 
-VISE ships **2** complete, standalone C++20 example mods that build cleanly out of the box against either the repository's `sdk/include` or an installed VISE SDK under `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (GCC/Clang):
+VISE ships standalone C++20 example mods (see [`examples/README.md`](../examples/README.md)) that build cleanly out of the box against either the repository's `sdk/include` or an installed VISE SDK under `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (GCC/Clang):
 
-- [`examples/cpp-native-mod/`](../examples/cpp-native-mod/) ([README](../examples/cpp-native-mod/README.md)) — Minimal ABI 1.1 `.asi`/`.so` template using `<vise_game.hpp>` and `<vise_natives.hpp>` with graceful offline execution and zero static `user32.dll` imports.
+- [`examples/cpp-native-mod/`](../examples/cpp-native-mod/) ([README](../examples/cpp-native-mod/README.md)) — Minimal C++20 ABI 1.6 `.asi`/`.so` template using `<vise_game.hpp>` and `<vise_natives.hpp>` with graceful offline execution and zero static `user32.dll` imports.
 - [`examples/cpp-telemetry-hud/`](../examples/cpp-telemetry-hud/) ([README](../examples/cpp-telemetry-hud/README.md)) — Standalone zero-ImGui C++20 telemetry HUD demonstrating `<vise_game.hpp>`, radian-to-compass conversion (`GET_ENTITY_HEADING`), protagonist detection (`Jason`/`Lucia`), Leonida region classification (`X ∈ [-10156, +4712], Y ∈ [-8574, +10742]`), mutex-guarded tick-to-UI snapshotting (`register_ui`), and standalone C++20 unit tests (`telemetry_math_tests`).
+- [`examples/cpp-fiber-hud-mod/`](../examples/cpp-fiber-hud-mod/) & [`examples/cpp-hook-mod/`](../examples/cpp-hook-mod/) — Cooperative fibers, 2D HUD draw, keyboard callbacks, bidirectional Luau events, and ABI 1.6 game function hooking (`register_hook`).
 
 ```powershell
 # Build & test examples/cpp-telemetry-hud directly against in-tree sdk/
@@ -243,7 +244,7 @@ Link one of the header-only CMake targets (no runtime `.lib` required):
 - `vise::luau_host_api` — Optional Luau cooperating-host header (`<vise_luau.h>`)
 
 > [!NOTE]
-> The CMake package version follows the `0.1` release line (`find_package(VISE 0.1 CONFIG REQUIRED)`), while the binary plugin contract is `C ABI 1.1` (`VISE_ABI_MAJOR == 1`, `VISE_ABI_MINOR == 1`). Compiled ABI `1.0` plugins remain compatible on `1.1` hosts.
+> The CMake package version follows the `0.1` release line (`find_package(VISE 0.1 CONFIG REQUIRED)`), while the binary plugin contract is `C ABI 1.6` (`VISE_ABI_MAJOR == 1`, `VISE_ABI_MINOR == 6`). Compiled ABI `1.0–1.5` plugins remain compatible on `1.6` hosts.
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)
@@ -424,7 +425,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1 *host)
   $mod = (Resolve-Path -LiteralPath '.\build\modules\Release\my_mod.asi').Path
   & 'C:\path\to\VISE-SDK\bin\vise-sdk-host.exe' $mod
   ```
-- **Linux x86_64 (`libvise_core.so`)**: Compile portable ABI 1.1 plugins directly to `.so` with no source changes:
+- **Linux x86_64 (`libvise_core.so`)**: Compile portable ABI 1.6 plugins directly to `.so` with no source changes:
   ```bash
   g++ -std=c++20 -O2 -shared -fPIC -I sdk/include my_plugin.cpp -o plugins/my_plugin.so
   LD_PRELOAD=./libvise_core.so ./xmem --game /path/to/game_scarlett_master.exe
@@ -656,9 +657,9 @@ Leave it off for normal play: with the watchdog stopped, a real hang no longer e
 | Diagnostic Pattern | Cause | Fix |
 | :--- | :--- | :--- |
 | `loaded plain ASI 'name.asi' (no vise_plugin_init, so VISE keeps it loaded but does not call it)` | Module does not export an unmangled `vise_plugin_init`. Plain ASI mods that do their work in `DllMain` are meant to look like this. | Nothing for a plain ASI. For a VISE plugin, define the entry point with `VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)`. |
-| `declared incompatible ABI X.Y (host ABI is 1.1; ABI major version must match 1)` | `info->abi_major` does not match `VISE_ABI_MAJOR` (`1`). | Rebuild against matching SDK headers and use `vise::fill_info` / `VISE_ABI_MAJOR`. |
-| `declared incompatible ABI 1.Y (host ABI is 1.1; plugin requires host ABI minor >= Y)` | Plugin requires a newer ABI minor than the host implements. | Upgrade the host, or compile against an older ABI minor header and gate optional features with `has_capability`. |
-| `rejected host ABI 1.1 (...; vise_plugin_init returned abi_mismatch)` | Plugin returned `VISE_ERR_ABI_MISMATCH` from init. | Verify `api.check()` / `vise_host_compatible()` against the headers you compiled with. |
+| `declared incompatible ABI X.Y (host ABI is 1.6; ABI major version must match 1)` | `info->abi_major` does not match `VISE_ABI_MAJOR` (`1`). | Rebuild against matching SDK headers and use `vise::fill_info` / `VISE_ABI_MAJOR`. |
+| `declared incompatible ABI 1.Y (host ABI is 1.6; plugin requires host ABI minor >= Y)` | Plugin requires a newer ABI minor than the host implements. | Upgrade the host, or compile against an older ABI minor header and gate optional features with `has_capability`. |
+| `rejected host ABI 1.6 (...; vise_plugin_init returned abi_mismatch)` | Plugin returned `VISE_ERR_ABI_MISMATCH` from init. | Verify `api.check()` / `vise_host_compatible()` against the headers you compiled with. |
 | `declared incompatible vise_plugin_info_v1 size N ...` | `info->size` left `0` or smaller than `sizeof(vise_plugin_info_v1)`. | Use `vise::fill_info(...)` in C++20 or set `info->size = sizeof(*info)` in C11. |
 | `returned invalid metadata in vise_plugin_info_v1` | Non-empty string view with `data == NULL`. | Pass valid static strings (or `{NULL, 0}` for empty fields). |
 | `failed to load plugin module '...' (Windows error ...)` | Architecture mismatch, missing DLL dependency, or bad path. | Compile for **x64** (not x86), link `/MT` for standalone distribution, and pass an absolute path to `vise-sdk-host.exe`. |

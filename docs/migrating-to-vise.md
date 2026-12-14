@@ -1,6 +1,6 @@
 # Migrating to VISE (from ViceHook, ScriptHook-VI, or Standalone `xinput1_4.dll` Mods)
 
-You do **not** have to rewrite working mods on day one. VISE runs existing **ViceHook** and **ScriptHook-VI** plugins out of the box, and provides a clean step-by-step path to native **VISE C++20 ABI 1.4** or live-reloading **Luau** whenever you want zero-dependency builds, VFS integration, or cross-mod events.
+You do **not** have to rewrite working mods on day one. VISE runs existing **ViceHook** and **ScriptHook-VI** plugins out of the box, and provides a clean step-by-step path to native **VISE C++20 ABI 1.6** or live-reloading **Luau** whenever you want zero-dependency builds, game function hooks, VFS integration, or cross-mod events.
 
 > Related guides: [compat-layer.md](compat-layer.md) · [modding-guide.md](modding-guide.md) · [luau-cookbook.md](luau-cookbook.md) · [vfs-modding-guide.md](vfs-modding-guide.md) · [linux-runner-guide.md](linux-runner-guide.md)
 
@@ -28,7 +28,7 @@ If you are ready to drop the `ViceHook.dll` import but want familiar helpers (`E
 
 ## 2. Side-by-Side API Cheat Sheet
 
-| Capability | ViceHook (`<vicehook/main.h>`) | ScriptHook-VI (`<shvi/shvi.hpp>`) | VISE C++20 ABI 1.4 (`<vise.hpp>`, `<vise_game.hpp>`) | VISE Luau (`scripts/*.luau`) |
+| Capability | ViceHook (`<vicehook/main.h>`) | ScriptHook-VI (`<shvi/shvi.hpp>`) | VISE C++20 ABI 1.6 (`<vise.hpp>`, `<vise_game.hpp>`) | VISE Luau (`scripts/*.luau`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Entry / Unload** | `DllMain(ATTACH / DETACH)` | `shvi_plugin_load(api)` / `shvi_plugin_unload()` | `vise_plugin_init(host, info)` / `vise_plugin_shutdown(host)` | Top-level chunk (auto-cleaned on reload) |
 | **Cooperative Fibers** | `scriptRegister(mod, fn)` + `WAIT(ms)` | `api->script_register(mod, fn, u)` + `shvi::wait(ms)` | `host.register_script(fn, u)` + `host.script_wait(ms)` | `vise.timer.after(ms, fn)` / `vise.timer.every(ms, fn)` |
@@ -41,7 +41,7 @@ If you are ready to drop the `ViceHook.dll` import but want familiar helpers (`E
 | **Cross-Mod Events** | *(none — globals/exports)* | *(none — globals/exports)* | `host.subscribe_event(name, fn, u)` / `host.emit_event(name, json)` | `vise.events.on(name, fn)` / `vise.events.emit(name, payload)` |
 | **Hot-Reload** | Restart or shadow-copy under VISE | Shadow-copy `.asi` reload under VISE | Shadow-copy `.asi` reload (`plugins/`) | Live 250 ms file watcher with automatic last-good rollback |
 
-> For a complete native ABI 1.4 starter (fibers + 2D HUD + keyboard + bidirectional Luau events), see [`examples/cpp-fiber-hud-mod/`](../examples/cpp-fiber-hud-mod/README.md).
+> For complete native C++20 starters, see [`examples/cpp-fiber-hud-mod/`](../examples/cpp-fiber-hud-mod/README.md) (fibers + 2D HUD + keyboard + bidirectional Luau events) and [`examples/cpp-hook-mod/`](../examples/cpp-hook-mod/README.md) (ABI 1.6 `register_hook` game function hooking).
 
 ---
 

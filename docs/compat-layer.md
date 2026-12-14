@@ -108,4 +108,4 @@ Mod authors can include VISE's MIT compatibility SDK headers directly via CMake 
 
 - **ViceHook source compatibility:** `#include <vicehook/main.h>`, `#include <vicehook/nativecaller.h>`, `#include <vicehook/types.h>` (link against `ViceHook.lib` from target `vise_compat_vicehook`).
 - **ScriptHook-VI source compatibility:** `#include <shvi/shvi.h>` (C11) or `#include <shvi/shvi.hpp>` (C++20).
-- **Migrating to native VISE ABI 1.4:** `#include <vise_compat.hpp>` provides `EntityRef`, `Vec3Cell`, `engine_hash()`, `wait_ms()`, and `invoke_hash<R>()` directly on top of `<vise.hpp>` with zero external DLL dependencies.
+- **Migrating to native VISE ABI 1.6:** `#include <vise_compat.hpp>` provides `EntityRef`, `Vec3Cell`, `engine_hash()`, `wait_ms()`, and `invoke_hash<R>()` directly on top of `<vise.hpp>` with zero external DLL dependencies.

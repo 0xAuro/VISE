@@ -1,6 +1,6 @@
 # Getting Started with VISE
 
-This guide walks you from a clean runner directory to running **VISE** (*VI Script Extender*) live on **GTA VI `1.0.2.1`** (`game_scarlett_master.exe`), navigating **`vise-menu.asi`** with keyboard or Xbox gamepad, hot-reloading **`.luau` scripts**, and scaffolding your first **Luau**, **C++20**, or **C11** mod.
+This guide walks you from a clean runner directory to running **VISE** (*VI Script Extender*) live on **GTA VI `1.0.2.1`** (`game_scarlett_master.exe`), navigating **`vise-menu.asi`** with keyboard, Xbox gamepad, or PlayStation DualSense (`SDL3`), hot-reloading **`.luau` scripts**, and scaffolding your first **Luau**, **C++20**, or **C11** mod.
 
 > [!NOTE]
 > VISE is MIT-licensed and strictly for **offline, single-player use**. It never statically patches `game_scarlett_master.exe` and includes no game binaries, assets, dumps, or compatibility runners.
@@ -11,9 +11,9 @@ This guide walks you from a clean runner directory to running **VISE** (*VI Scri
 
 ### Recommended: Zero-Dependency CLI (`vise-manage`)
 
-`vise-manage` ([`scripts/vise-manage.py`](../scripts/vise-manage.py) with thin PowerShell/Bash wrappers) installs or updates VISE safely while preserving your existing `vise.ini`, enforcing `enable_overlay = false`, backing up any pre-existing `xinput1_4.dll`, and never touching save files. Requires Python `3.8+` (standard library only).
+`vise-manage` ([`scripts/vise-manage.py`](../scripts/vise-manage.py) with thin PowerShell/Bash wrappers) installs or updates VISE safely while preserving your existing `vise.ini`, defaulting `enable_overlay = true` and `max_scripts = 32` on fresh installs, backing up any pre-existing `xinput1_4.dll`, and never touching save files. Requires Python `3.8+` (standard library only).
 
-#### Windows x64 (`ReVIctory` / `Vesper`)
+#### Windows x64 (`VODKA` / `LarpCity` / `CNF-Larp` / `Larp` / `LARPSLOP` / `ReVIctory` / `Vesper` / `VIctory`)
 
 ```powershell
 # 1. Preview what will be written (no disk modifications)
@@ -43,7 +43,7 @@ LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlet
 For all CLI subcommands (`install`, `doctor`, `plugins`, `scripts`, `new-mod`, `lookup`, `validate`, `--json`), see the [Installer & Mod Manager CLI Guide](installer-cli.md):
 
 ```powershell
-# Instant offline search across 6,829 natives, 329 vehicles, weapons, explosions, radio, and mods
+# Instant offline search across 6,829 natives, 329 base vehicles, 117 weapons, explosions, radio, and mods
 .\scripts\vise-manage.ps1 lookup SET_PLAYER_WANTED_LEVEL
 
 # Strict static ABI check on your .luau scripts before launching
@@ -59,15 +59,18 @@ If you prefer manual extraction or reversible staging from a local build:
   <runner_dir>/
   ├── xinput1_4.dll          # 7-ordinal proxy bootstrapping vise_core.dll
   ├── vise_core.dll          # Pure VISE runtime + SEH fault isolation
-  ├── vise.ini               # Optional config (enable_overlay = false by default)
+  ├── vise.ini               # Optional config (enable_overlay = true, max_scripts = 32 by default)
   ├── profiles/
   │   ├── 1.0.2.1.json       # Build fingerprint + script-thread hook (0x03DE2550)
   │   └── natives.1.0.2.1.json  # 6,829 binary-audited 1.0.2.1 natives
   ├── plugins/
-  │   ├── vise-menu.asi      # First-party trainer (D3D11 click-through overlay)
-  │   └── vise-luau.asi      # Sandboxed Luau 0.748 runtime (KERNEL32.dll-only)
+  │   ├── vise-menu.asi      # First-party trainer (D3D11/DX12 overlay, KERNEL32.dll-only)
+  │   ├── vise-luau.asi      # Sandboxed Luau 0.748 runtime (KERNEL32.dll-only)
+  │   ├── vise-vfs.asi       # Early Layer 1 + Layer 2 runtime VFS & mods/stream/ loader
+  │   ├── vise-mnk.asi       # Universal PC Mouse & Keyboard virtual gamepad plugin
+  │   └── vise-console.asi   # Optional ~ In-Game Native Console
   └── scripts/
-      └── *.luau             # Up to 8 active hot-reloadable scripts (256 KiB cap)
+      └── *.luau             # Up to 32 active hot-reloadable scripts by default (256 KiB cap)
   ```
 - **Reversible Staging from Source (Windows):**
   ```powershell
@@ -80,17 +83,17 @@ If you prefer manual extraction or reversible staging from a local build:
 
 ## 2. Using VISE Menu (`vise-menu.asi`) In-Game
 
-Launch the game normally. `vise-menu.asi` renders a click-through D3D11 overlay (`OverlayD3D11`) that never steals input focus and never hooks DX12 `Present` (so it works out of the box with `enable_overlay = false`).
+Launch the game normally. `vise-menu.asi` renders cleanly over both DX12 (including ReShade 6.8+ / RenoDX HDR / OptiScaler / AMD FSR Frame Generation via VISE's 8-slot frame ring) and D3D11 click-through overlays, and never steals game input focus when closed.
 
-### Controls (Keyboard & Xbox XInput Gamepad)
+### Controls (Keyboard, Xbox XInput & PlayStation DualSense SDL3)
 
-| Action | Keyboard | Xbox Controller (XInput) |
+| Action | Keyboard | Controller (Xbox / PlayStation DualSense) |
 | :--- | :--- | :--- |
-| **Open / Hide Menu** | `F4` or `Insert` (configurable) | `RB + D-Pad Left` (configurable: `RB + A`, `LB + D-Pad Left`) |
+| **Open / Hide Menu** | `F4` or `Insert` (configurable) | `LB / L1 + D-Pad Right` or `RB + D-Pad Left` (configurable) |
 | **Navigate Rows / Sliders** | `Arrow Keys` / `Numpad 8 2 4 6` | `D-Pad Up / Down / Left / Right` (hold-to-repeat) |
-| **Activate / Enter Submenu** | `Enter` / `Numpad 5` | `A` |
-| **Back / Close Menu** | `Backspace` / `Numpad 0` | `B` |
-| **Favorite / Secondary Action** | `F7` (or `Left` / `Right` on vehicles) | `X` |
+| **Activate / Enter Submenu** | `Enter` / `Numpad 5` | `A` / `Cross` |
+| **Back / Close Menu** | `Backspace` / `Numpad 0` | `B` / `Circle` |
+| **Favorite / Secondary Action** | `F7` (or `Left` / `Right` on vehicles) | `X` / `Square` |
 | **Quick Waypoint Teleport** | `F6` | *(via Teleport Menu)* |
 | **Noclip / Freecam Flight** | `W A S D` / `Space` / `Ctrl` / `Shift` / `Alt` | — |
 | **Freecam Look / Roll / Level** | `I J K L` / `Q E` / `R` | — |
@@ -99,8 +102,9 @@ Launch the game normally. `vise-menu.asi` renders a click-through D3D11 overlay 
 ### What's Inside `vise-menu.asi`
 
 - **Self, 6-Star Wanted, 6-Zone Armour, Ped Flags & Protagonist (`Jason <-> Lucia`)**: Safe Path A protagonist switching (`PLAYER::_CHANGE_PLAYER_TO_PED` with live switch-in-progress guard), **6-Star Wanted (`0..6`, Ped-handle ABI)** + Never Wanted, **real 6-zone body armour**, verified `1.0.2.1` **`ePedScriptConfigFlags`** (`6=Seatbelt`, `51=PreventAutoShuffle`, `209=NoCriticalHits`, `211=NeverDrown`, `540=InfiniteStamina`), **Wallet / Bank / Stash cash** (`PATHSET_PLAYER_CURRENCY*`), God Mode, Noclip, Invisible, Low/Zero Gravity, Super Jump, Fast Run, and Bodyguards/Companions.
-- **Vehicle Spawner, Physics & `1.0.2.1` Mod Shop**: **329** verified GTA VI vehicles across **25 classes** (+ `favorites.json`), **normalized `[0..1]` engine/body/petrol health & dirt** Repair/Wash, **Infinite Nitrous & Infinite Fuel**, Horn Boost, Auto-Flip, Vehicle God Mode, and **Mod Parts (`1.0.2.1`)** (`NITROUS_BOOST_BASIC`, `BASIC_TRACKER`, `ADVANCED_TRACKER`, `MILITARY_TRACKER`, live slot inspection).
-- **Weapons, Native Cheats, Outgoing One-Hit Kill & Explosions**: **106** single-weapon acquire/equip keys across **10 classes** via Scarlett inventory transactions, **Longarm Carry Limit (`2..50`)**, persistent native **Explosive Ammo & Fire Ammo** cheats, **Infinite Ammo / No Reload**, **true outgoing One-Hit Kill**, Teleport/Explosion/Airstrike Guns, and **59** dual-hash-verified `eExplosionTag` entries with friendly names.
+- **Vehicle Spawner, My Garage, Physics & `1.0.2.1` Mod Shop**: **402** spawnable GTA VI vehicles across **25 classes** (**329** base models + **73** Police, Service & Military variants + Spawn by Name/`0xHash` + `favorites.json`), persistent **My Garage** vehicle presets (paints, plates, mods, lights, handling/stance), **normalized `[0..1]` engine/body/petrol health & dirt** Repair/Wash, **Infinite Nitrous & Infinite Fuel**, Handling/Drift/Stance, Horn Boost, Auto-Flip, Vehicle God Mode, and **Mod Parts (`1.0.2.1`)**.
+- **Weapons, Native Cheats, Outgoing One-Hit Kill & Explosions**: **117** single-weapon acquire/equip keys across **10 classes** via Scarlett inventory transactions, **Longarm Carry Limit (`2..50`)**, persistent native **Explosive Ammo & Fire Ammo** cheats, **Infinite Ammo / No Reload**, **true outgoing One-Hit Kill**, Teleport/Explosion/Airstrike Guns, and **59** dual-hash-verified `eExplosionTag` entries with friendly names.
+- **Story Flow, Saved Prop Sets, Wardrobe & Save Protection**: **Story Flow** (`266` story graph nodes including **220** named missions across Chapters 1–5 + **105** Script Stage Catalog records), **Saved Prop Sets** for persistent multi-prop layouts, **2,319** peds + **6,311** Wardrobe items with Randomizer & slot locks, and default-on **Save Protection** while disguised as an NPC ped.
 - **Teleport & Leonida Landmarks**: Multi-frame Waypoint Teleport (`F6`), **27** verified Leonida landmarks & sky overlooks (within exact playable bounds `X ∈ [-10156, +4712], Y ∈ [-8574, +10742]`), and Saved Positions (`locations.json`).
 - **World, Flood Leonida Water, Radio/Audio & Visual FX**: Unified `SET_WEATHER_TYPE` presets, surface wetness override, 4-arg Time/Slow-Mo, **Beaufort Ocean Waves (`-1..12`) & Global Water Height Offset (Flood Leonida)**, Population & Traffic density controls, active **Radio/Audio** controls (station hash status, skip `+5 min`, turn off, runtime unlocked station cycling), and verified **AnimPostFX** stack toggles (`NightVision`, `ThermalVision`, `CamPushInNeutral`, `PlayerImpactFall`, `SwitchHUDIn`) + Timecycle controls.
 - **Live Telemetry HUD & In-Game Luau Script Manager**: Toggleable on-screen Telemetry HUD (speed, coordinates, heading/compass, `JASON`/`LUCIA` badge) and a built-in **Luau Scripts** submenu to enable/disable `.luau` scripts live (`scripts/` <-> `scripts/.disabled/`) and install bundled examples without leaving the game.
@@ -110,11 +114,11 @@ Launch the game normally. `vise-menu.asi` renders a click-through D3D11 overlay 
 
 ## 3. Running & Managing Luau Scripts
 
-VISE ships **18** strict-validated `.luau` scripts (`scripts/lib/vise_helpers.luau` + 17 scripts in [`scripts/examples/`](../scripts/examples/)), including `leonida_tour.luau`, `stunt_vehicle_plus.luau`, `storm_director.luau`, `gravity_sandbox.luau`, `native_inspector.luau`, `protagonist_switcher.luau`, `super_powers.luau`, `session_logger_hud.luau`, and `freecam.luau`.
+VISE ships **84** strict-validated `.luau` scripts (shared stdlib modules in [`scripts/lib/`](../scripts/lib/) + showcase scripts in [`scripts/examples/`](../scripts/examples/)), including `leonida_tour.luau`, `stunt_vehicle_plus.luau`, `storm_director.luau`, `gravity_sandbox.luau`, `native_inspector.luau`, `protagonist_switcher.luau`, `super_powers.luau`, `session_logger_hud.luau`, and `freecam.luau`.
 
 1. **Enable scripts live**:
    - Use **VISE Menu -> Luau Scripts**, **or**
-   - Copy `.luau` files into `<runner_dir>/scripts/` (up to **8** active scripts per watched directory, `256 KiB` max each), **or**
+   - Copy `.luau` files into `<runner_dir>/scripts/` (up to **32** active scripts by default per watched directory, `256 KiB` max each), **or**
    - Toggle via CLI:
      ```powershell
      .\scripts\vise-manage.ps1 scripts list --target "F:\gta6\ReVIctory"
@@ -159,8 +163,9 @@ For Luau IntelliSense and C++20/Luau code snippets in VS Code:
 ### Option C: Learn from Complete C++20 Examples
 
 Build and study VISE's two standalone C++20 example mods using header-only [`<vise_game.hpp>`](../sdk/include/vise_game.hpp):
-- [`examples/cpp-native-mod/`](../examples/cpp-native-mod/) — Minimal ABI 1.1 `.asi` / `.so` template with `<vise_game.hpp>` and `<vise_natives.hpp>`.
+- [`examples/cpp-native-mod/`](../examples/cpp-native-mod/) — Minimal C++20 ABI 1.6 `.asi` / `.so` template with `<vise_game.hpp>` and `<vise_natives.hpp>`.
 - [`examples/cpp-telemetry-hud/`](../examples/cpp-telemetry-hud/) — Zero-ImGui telemetry HUD demonstrating radian-to-compass conversion, Leonida region classification, protagonist detection (`Jason`/`Lucia`), thread-safe tick-to-UI snapshotting, and standalone C++20 unit tests.
+- [`examples/cpp-fiber-hud-mod/`](../examples/cpp-fiber-hud-mod/) & [`examples/cpp-hook-mod/`](../examples/cpp-hook-mod/) — Cooperative fibers, 2D HUD draw, keyboard callbacks, bidirectional Luau events, and ABI 1.6 game function hooking (`register_hook`).
 
 ### Test Offline Without Launching the Game
 
@@ -183,7 +188,9 @@ Run `vise-manage doctor` against your runner folder whenever something doesn't l
 
 ## Next Steps
 
-- [Modding Guide](modding-guide.md) — Full Luau (`events`/`storage`/`input`/`stats`/`version`/`platform`) & C++20 `<vise_game.hpp>` API reference, all **10 deep binary RE references**, and **GTA VI `1.0.2.1` Modder Gotchas** (radians, 6-star Ped-handle wanted ABI, `SET_PED_ARMOUR` timer trap, normalized `[0..1]` vehicle health/dirt, 2-longarm carry cap, incoming-only `_SET_TOTAL_PED_DAMAGE_MODIFIER`, unpacked-`f32` waypoint, `NEW_LOAD_SCENE_STOP` misnaming, orphaned `SET_RAIN` / wetness `SET_WIND_DIRECTION`, and renumbered `ePedScriptConfigFlags`).
+- [Live-Game Verification Matrix (`v0.6.0`)](live-verification.md) — Runner compatibility across Windows (`CNF-Larp`, `Larp`, `LarpCity`, `LARPSLOP`, `ReVIctory`, `Vesper`, `VIctory`, `Vodka`) and Linux (`xmem`), plus verified live-game features.
+- [Story Flow & Save Protection](story-flow.md) — 266 story graph nodes (`220` named missions), `vise.story.*` scripting API, and NPC disguise save protection.
+- [Modding Guide](modding-guide.md) — Full Luau & C++20 ABI 1.6 (`<vise_game.hpp>`) API reference, all **13 deep binary RE references**, and **GTA VI `1.0.2.1` Modder Gotchas**.
 - [Luau Mod Starter Pack](../scripts/examples/README.md) — Complete hotkey matrix for all bundled `.luau` mods.
 - [GTA VI `1.0.2.1` ECS & Engine Architecture Reference](architecture/gta6-scarlett-ecs-reference.md) — Deep engine internals for native & RE developers.
-- [Release Notes (`v0.2.0`)](releases/v0.2.0.md) — Full breakdown of verified features, RE breakthroughs, and test coverage (**48** CTests + **31** validator tests).
+- [Changelog](../CHANGELOG.md) — Complete release history and verification milestones.

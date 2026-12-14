@@ -20,8 +20,8 @@ Reads:
   - docs/re-deep/ped-spawning-population-1.0.2.1.json   (81 ped-spawning/group/population natives, 3x traffic cap breakthrough, 16B CPedGroup, eAcquaintanceType 0..5, 4-cell CLEAR_AREA)
   - docs/re-deep/zones-pathfind-scripts-1.0.2.1.json    (118 zones/PATH/SCRIPT/ANIMSCENE/AUDIO/telemetry natives, g_mapZones, mixed PATH:: heading units, scrVmContext/GtaThread layouts, SYSTEM::SETTIMERA trap)
   - docs/re-deep/promotion-candidates-v0.3.json         (648 deduplicated Pass 1–3 promotion candidates cross-checked against discovery passes)
-  - docs/releases/v*.md & GameUI / VISE::_ADD_TEXT_MESSAGE guides (v0.3.2 release metadata & doc index in site/data/meta.json)
-  - plugins/vise-menu/src/trainer.cpp                   (106 verified 32-bit weapon keys)
+  - docs/releases/v*.md & GameUI / VISE::_ADD_TEXT_MESSAGE guides (release metadata & doc index in site/data/meta.json)
+  - plugins/vise-menu/src/weapon_catalog.hpp            (117 verified 32-bit weapon keys)
   - plugins/vise-menu/src/leonida_landmarks.hpp         (27 verified Leonida landmarks)
   - docs/assets/* (and docs/images/* if present)
 
@@ -78,6 +78,8 @@ GAME_UI_DEMO_DOC = REPO_ROOT / "docs" / "game-ui-demo.md"
 LUAU_COOKBOOK_DOC = REPO_ROOT / "docs" / "luau-cookbook.md"
 ABI_DOC = REPO_ROOT / "docs" / "abi.md"
 COMPAT_LAYER_DOC = REPO_ROOT / "docs" / "compat-layer.md"
+LIVE_VERIFICATION_DOC = REPO_ROOT / "docs" / "live-verification.md"
+STORY_FLOW_DOC = REPO_ROOT / "docs" / "story-flow.md"
 MODDER_DX_DOC = REPO_ROOT / "docs" / "modder-dx.md"
 SDK_QUICKSTART_DOC = REPO_ROOT / "docs" / "sdk-quickstart.md"
 UI_KIT_DOC = REPO_ROOT / "docs" / "ui" / "kit.md"
@@ -85,7 +87,7 @@ UI_PHONE_DOC = REPO_ROOT / "docs" / "ui" / "phone.md"
 EXAMPLES_README_DOC = REPO_ROOT / "examples" / "README.md"
 VISE_H_PATH = REPO_ROOT / "sdk" / "include" / "vise.h"
 MENU_EXT_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "plugin_menu_registry.hpp"
-TRAINER_CPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "trainer.cpp"
+WEAPON_CATALOG_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "weapon_catalog.hpp"
 
 WORLD_SYSTEMS_RE_PATHS = (
     PLAYER_MODS_RE_PATH,
@@ -1056,13 +1058,21 @@ def build_index_payload(
     }
 
 
-def parse_weapons_from_trainer_cpp(src_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def parse_weapons_from_catalog(src_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     match = re.search(r"kWeaponCatalog\s*=\s*\{\{(.*?)\}\};", src_text, re.S)
     if not match:
-        raise ValueError("Could not locate kWeaponCatalog in plugins/vise-menu/src/trainer.cpp")
+        raise ValueError("Could not locate kWeaponCatalog in plugins/vise-menu/src/weapon_catalog.hpp")
+
+    const_keys = {
+        name: val
+        for name, val in re.findall(
+            r"\bconstexpr\s+uint32_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)u?\s*;",
+            src_text,
+        )
+    }
 
     raw_rows = re.findall(
-        r"\{(0x[0-9A-Fa-f]+)u?,\s*\"([^\"]+)\",\s*\"([^\"]+)\",\s*(\d+)u?\}",
+        r"\{(0x[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)u?,\s*\"([^\"]+)\",\s*\"([^\"]+)\",\s*(\d+)u?\}",
         match.group(1),
     )
     if not raw_rows:
@@ -1076,6 +1086,9 @@ def parse_weapons_from_trainer_cpp(src_text: str) -> tuple[list[dict[str, Any]],
 
     items: list[dict[str, Any]] = []
     for raw_key, display_name, raw_cat, ammo_str in raw_rows:
+        resolved_key = const_keys.get(raw_key, raw_key)
+        if not resolved_key.lower().startswith("0x"):
+            raise ValueError(f"Unresolved weapon key constant in kWeaponCatalog: {raw_key!r}")
         if raw_cat not in cat_map:
             short_id = raw_cat.replace("weap_cat_", "")
             label = short_id.replace("_", " ").title()
@@ -1085,7 +1098,7 @@ def parse_weapons_from_trainer_cpp(src_text: str) -> tuple[list[dict[str, Any]],
         ci = cat_map[raw_cat][0]
         categories[ci]["count"] += 1
         items.append({
-            "k": normalize_hex(raw_key),
+            "k": normalize_hex(resolved_key),
             "n": display_name,
             "c": ci,
             "a": int(ammo_str),
@@ -1125,7 +1138,7 @@ def parse_landmarks_from_hpp(src_text: str) -> list[dict[str, Any]]:
 
 def build_assets_payload(
     assets_re_doc: dict[str, Any],
-    trainer_cpp_text: str,
+    weapon_catalog_text: str,
     landmarks_hpp_text: str,
 ) -> dict[str, Any]:
     raw_vehicles = assets_re_doc.get("vehicles", {}).get("catalog", [])
@@ -1162,7 +1175,7 @@ def build_assets_payload(
 
     veh_items.sort(key=lambda x: (x["c"], x["d"].lower(), x["m"].lower()))
 
-    weapon_categories, weapon_items = parse_weapons_from_trainer_cpp(trainer_cpp_text)
+    weapon_categories, weapon_items = parse_weapons_from_catalog(weapon_catalog_text)
     landmarks = parse_landmarks_from_hpp(landmarks_hpp_text)
 
     # Extract playable map XY clamp bounds
@@ -3560,6 +3573,8 @@ def collect_docs_metadata(repo_root: Path) -> dict[str, Any]:
             "doc": COMPAT_LAYER_DOC.relative_to(repo_root).as_posix(),
             "headers": "sdk/compat",
         },
+        "live_verification": LIVE_VERIFICATION_DOC.relative_to(repo_root).as_posix(),
+        "story_flow": STORY_FLOW_DOC.relative_to(repo_root).as_posix(),
         "modder_dx": {
             "doc": MODDER_DX_DOC.relative_to(repo_root).as_posix(),
             "ui_kit": UI_KIT_DOC.relative_to(repo_root).as_posix(),
@@ -3684,6 +3699,8 @@ def run_build(check_only: bool) -> int:
         ("Luau cookbook", LUAU_COOKBOOK_DOC),
         ("C ABI guide", ABI_DOC),
         ("Compat layer guide", COMPAT_LAYER_DOC),
+        ("Live verification matrix", LIVE_VERIFICATION_DOC),
+        ("Story flow guide", STORY_FLOW_DOC),
         ("Modder DX guide", MODDER_DX_DOC),
         ("SDK quickstart guide", SDK_QUICKSTART_DOC),
         ("UI kit guide", UI_KIT_DOC),
@@ -3691,7 +3708,7 @@ def run_build(check_only: bool) -> int:
         ("Examples suite index", EXAMPLES_README_DOC),
         ("VISE public C ABI header", VISE_H_PATH),
         ("VISE menu extension ABI header", MENU_EXT_HPP_PATH),
-        ("trainer weapon catalog", TRAINER_CPP_PATH),
+        ("trainer weapon catalog", WEAPON_CATALOG_HPP_PATH),
         ("Leonida landmarks catalog", LANDMARKS_HPP_PATH),
     ]
     for label, path in required_inputs:
@@ -3730,7 +3747,7 @@ def run_build(check_only: bool) -> int:
             file=sys.stderr,
         )
         return 1
-    trainer_cpp_text = TRAINER_CPP_PATH.read_text(encoding="utf-8")
+    weapon_catalog_text = WEAPON_CATALOG_HPP_PATH.read_text(encoding="utf-8")
     landmarks_hpp_text = LANDMARKS_HPP_PATH.read_text(encoding="utf-8")
 
     deep_re_notes = build_deep_re_notes_map(
@@ -3754,7 +3771,7 @@ def run_build(check_only: bool) -> int:
         discoveries_pass3_doc=discoveries_pass3_doc,
         ecs_re_doc=ecs_re_doc,
     )
-    assets_payload = build_assets_payload(assets_re_doc, trainer_cpp_text, landmarks_hpp_text)
+    assets_payload = build_assets_payload(assets_re_doc, weapon_catalog_text, landmarks_hpp_text)
     ecs_payload = build_ecs_payload(ecs_re_doc)
     world_payload = build_world_systems_payload(
         natives_doc,

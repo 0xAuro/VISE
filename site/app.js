@@ -5877,14 +5877,46 @@
     }
   }
 
-  /* ---------- Modding Framework, ABI 1.4 & Compat Explorer ---------- */
+  /* ---------- Modding Framework, ABI 1.6 & Compat Explorer ---------- */
   const GH_BASE = "https://github.com/letilav0/VISE/blob/main/";
 
   const FRAMEWORK_CARDS = [
     {
+      id: "cpp-hooks",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.6",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: hooks",
+      title: "Native Game Function Hooking",
+      desc: "Detour any 1.0.2.1 game function by image RVA with automatic x64 trampoline generation, RIP-relative instruction rewriting, optional expected-byte checks, thread suspension, and automatic unload/quarantine cleanup.",
+      symbols: ["register_hook", "unregister_hook", "vise_hook_desc_v1", "has_hooks()"],
+      lang: "C++20",
+      snippet: "vise_hook_desc_v1 desc = { sizeof(desc), 0x03E91DB0u, &my_detour, &g_orig };\napi.register_hook(&desc, &g_hook);",
+      links: [
+        { label: "docs/hooks.md", href: GH_BASE + "docs/hooks.md" },
+        { label: "cpp-hook-mod", href: GH_BASE + "examples/cpp-hook-mod/README.md", muted: true },
+      ],
+    },
+    {
+      id: "cpp-pause-menu",
+      cat: "cpp-abi",
+      catLabel: "C++ SDK ABI 1.5",
+      badgeClass: "fw-badge-cpp",
+      cap: "capability: pause_menu",
+      title: "Native Pause Menu Callbacks",
+      desc: "Mount native pause-menu entries and pages from C/C++ plugins with fault isolation, active-page command routing, focus-loss return without unpausing, and clean shutdown draining.",
+      symbols: ["register_pause_entry", "unregister_pause_entry", "set_pause_page_active", "return_to_pause_entry"],
+      lang: "C++20",
+      snippet: "api.register_pause_entry(&entry_desc, &on_pause_cmd, nullptr, &g_pause_h);\napi.set_pause_page_active(g_pause_h, 1);",
+      links: [
+        { label: "docs/abi.md", href: GH_BASE + "docs/abi.md" },
+        { label: "docs/ui/c-abi.md", href: GH_BASE + "docs/ui/c-abi.md", muted: true },
+      ],
+    },
+    {
       id: "cpp-fibers",
       cat: "cpp-abi",
-      catLabel: "C++ SDK ABI 1.4",
+      catLabel: "C++ SDK ABI 1.4+",
       badgeClass: "fw-badge-cpp",
       cap: "capability: fibers",
       title: "Cooperative Script Fibers",
@@ -5900,7 +5932,7 @@
     {
       id: "cpp-overlay-draw",
       cat: "cpp-abi",
-      catLabel: "C++ SDK ABI 1.4",
+      catLabel: "C++ SDK ABI 1.4+",
       badgeClass: "fw-badge-cpp",
       cap: "capability: overlay_draw",
       title: "2D Immediate-Mode Overlay HUD",
@@ -5916,7 +5948,7 @@
     {
       id: "cpp-keyboard",
       cat: "cpp-abi",
-      catLabel: "C++ SDK ABI 1.4",
+      catLabel: "C++ SDK ABI 1.4+",
       badgeClass: "fw-badge-cpp",
       cap: "capability: keyboard",
       title: "Game-Window Keyboard Callbacks",
@@ -5980,12 +6012,12 @@
     {
       id: "compat-vicehook",
       cat: "compat",
-      catLabel: "ViceHook Compat",
+      catLabel: "ViceHook 0.9.1 Compat",
       badgeClass: "fw-badge-compat",
-      cap: "ViceHook.dll (26 exports)",
-      title: "Drop-In ViceHook .asi Compatibility",
-      desc: "Place VISE's clean-room MIT ViceHook.dll beside vise_core.dll (or compat/ / plugins/) and drop existing ViceHook .asi mods into plugins/. Full fiber, native, keyboard, XInput, HUD, and spawn bridge.",
-      symbols: ["scriptRegister", "scriptWait / WAIT", "nativeInit / nativeCall", "keyboardHandlerRegister", "drawRect / drawText", "spawnVehicle", "showNotification"],
+      cap: "ViceHook.dll (48 SDK exports)",
+      title: "Drop-In ViceHook 0.9.1 .asi Compatibility",
+      desc: "Clean-room MIT ViceHook.dll exporting all 48 ViceHook 0.9.1 SDK symbols (fibers, natives, keyboard, XInput/SDL3 pad, HUD, flowRun, holdGameSaves, vehicle parts, ViceHookOnLoad) plus automatic coexistence with external ViceHook.dll loaders.",
+      symbols: ["scriptRegister", "scriptWait / WAIT", "nativeInit / nativeCall", "flowRun", "holdGameSaves", "ViceHookOnLoad", "showNotification"],
       lang: "C++20 (ViceHook)",
       snippet: "scriptRegister(hModule, &script_main);\nconst Ped ped = vh::invoke<Ped>(0x6471F11FF69D8A77ULL);\ndrawText(\"ViceHook Compat\", 0.02f, 0.03f, 0.34f, 0xF06595FFu, 0);\nWAIT(0);",
       links: [
@@ -6016,10 +6048,10 @@
       badgeClass: "fw-badge-compat",
       cap: "sdk/compat/ (MIT)",
       title: "Recompile or Migrate with sdk/compat/",
-      desc: "Use CMake target vise::compat_sdk to compile ViceHook (<vicehook/main.h>) or ScriptHook-VI (<shvi/shvi.hpp>) mods directly, or migrate to native ABI 1.4 with <vise_compat.hpp> zero-DLL helpers.",
+      desc: "Use CMake target vise::compat_sdk to compile ViceHook 0.9.1 (<vicehook/main.h>) or ScriptHook-VI (<shvi/shvi.hpp>) mods directly, or migrate to native ABI 1.6 with <vise_compat.hpp> zero-DLL helpers.",
       symbols: ["vise::compat_sdk", "<vicehook/main.h>", "<shvi/shvi.hpp>", "<vise_compat.hpp>", "EntityRef", "engine_hash()", "invoke_hash<R>()"],
       lang: "C++20",
-      snippet: "#include <vise_compat.hpp>\n// Native ABI 1.4 with ViceHook-style ergonomics:\nauto ped = vise::compat::invoke_hash<vise::compat::EntityRef>(host, kPedHash);\nvise::compat::wait_ms(host, 16.0);",
+      snippet: "#include <vise_compat.hpp>\n// Native ABI 1.6 with ViceHook-style ergonomics:\nauto ped = vise::compat::invoke_hash<vise::compat::EntityRef>(host, kPedHash);\nvise::compat::wait_ms(host, 16.0);",
       links: [
         { label: "docs/compat-layer.md", href: GH_BASE + "docs/compat-layer.md" },
         { label: "vise_compat.hpp", href: GH_BASE + "sdk/compat/vise_compat.hpp", muted: true },
