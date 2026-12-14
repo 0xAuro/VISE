@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Empty cash balances.** `VISE::_ADD_CASH` returns 0 when reading or taking from an empty bucket, so the transfer menu can read a wallet at $0.
 - **Two patches at once.** A hook patch waits up to 2 s, not 100 ms, while another thread or module (vise-vfs) finishes its patch, so concurrent hooks no longer fail on a busy machine. The suspended waiter used to run out of time before it could take its turn; this made `vise.offline.core.entry_hook` fail under parallel test runs.
+- **Slow start with a streamed add-on (`vise-vfs`).** The stream detour asked Windows about the memory behind every read (`VirtualQuery`), several reads for each file the game registers. In a block of a gigabyte that takes milliseconds, so with any file in `mods/stream/` the game could sit on a black screen for minutes before its first loading screen. Regions found readable are now remembered and asked about again once a second; reads stay guarded.
 
 ---
 
