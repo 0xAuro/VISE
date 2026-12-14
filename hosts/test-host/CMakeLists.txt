@@ -101,8 +101,10 @@ if(BUILD_TESTING)
         add_test(NAME vise.offline.core.${hook} COMMAND vise_${hook}_tests)
         set_tests_properties(vise.offline.core.${hook} PROPERTIES TIMEOUT 15)
     endforeach()
-    # These two patch code a few hundred times, and every patch stops all the
-    # process's threads for a moment, so they need longer than the others.
+    # These patch code many times, and every patch stops all the process's
+    # threads for a moment, so they need longer than the 15s default.
+    set_tests_properties(vise.offline.core.call_hook
+                         PROPERTIES TIMEOUT 30)
     set_tests_properties(vise.offline.core.entry_hook vise.offline.core.plugin_hook
                          PROPERTIES TIMEOUT 60)
 
