@@ -158,6 +158,7 @@ struct TrainerPreferences {
     float noclip_speed = 35.0f;
     float freecam_speed = 30.0f;
     bool save_toggles = true;
+    bool save_protection = true;
     bool godmode = false;
     bool never_wanted = false;
     bool infinite_ammo = false;
@@ -913,6 +914,7 @@ public:
                       "    \"noclip_speed\": %.1f,\n"
                       "    \"freecam_speed\": %.1f,\n"
                       "    \"save_toggles\": %s,\n"
+                      "    \"save_protection\": %s,\n"
                       "    \"godmode\": %s,\n"
                       "    \"never_wanted\": %s,\n"
                       "    \"infinite_ammo\": %s,\n"
@@ -934,6 +936,7 @@ public:
                       static_cast<double>(pr.noclip_speed),
                       static_cast<double>(pr.freecam_speed),
                       pr.save_toggles ? "true" : "false",
+                      pr.save_protection ? "true" : "false",
                       pr.godmode ? "true" : "false",
                       pr.never_wanted ? "true" : "false",
                       pr.infinite_ammo ? "true" : "false",
@@ -1103,6 +1106,9 @@ public:
             }
             if (menu_settings_detail::find_json_bool(tuning_obj, "save_toggles", bval)) {
                 parsed.prefs.save_toggles = bval;
+            }
+            if (menu_settings_detail::find_json_bool(tuning_obj, "save_protection", bval)) {
+                parsed.prefs.save_protection = bval;
             }
             if (menu_settings_detail::find_json_bool(tuning_obj, "godmode", bval)) {
                 parsed.prefs.godmode = bval;

@@ -3,6 +3,8 @@
 #include "protagonist_stats.hpp"
 #include "scenario_catalog.hpp"
 
+#include <vise_story.hpp>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +83,30 @@ void test_mission_catalog_and_stage_parsing() {
     const auto* donnie = find_mission_by_script_hash(vise_menu::natives::joaat32("pilotrecoverstash"));
     CHECK(donnie != nullptr && !donnie->has_stage1);
     CHECK(resolve_selected_stage_hash(*donnie, StageSelectionMode::Stage1, 0u) == 0u);
+}
+
+void test_story_flow_catalog() {
+    using namespace vise::story;
+    std::unordered_set<uint32_t> seen;
+    std::size_t titles = 0;
+    uint8_t chapter = 1;
+    for (const auto& mission : vise::story::missions) {
+        CHECK(mission.node != 0u && seen.insert(mission.node).second);
+        CHECK(find(mission.node) == &mission);
+        CHECK(mission.chapter >= chapter && mission.chapter <= 5u);
+        chapter = mission.chapter;
+        if (mission.title[0] != '\0')
+            ++titles;
+    }
+    CHECK(seen.size() == 266u && titles == 220u && chapter == 5u);
+
+    bool ambiguous = false;
+    const auto* gone_fishing = find("Gone Fishing", ambiguous);
+    CHECK(gone_fishing && gone_fishing->node == 0x8584206Eu && !ambiguous);
+    CHECK(find("INT_CHASE", ambiguous) == gone_fishing && !ambiguous);
+    CHECK(find("0x8584206e", ambiguous) == gone_fishing && !ambiguous);
+    CHECK(find("Prologue", ambiguous) == nullptr && ambiguous);
+    CHECK(find("0x100000000", ambiguous) == nullptr && !ambiguous);
 }
 
 void test_mission_launch_guards_and_streamer() {
@@ -370,6 +396,7 @@ void test_protagonist_core_stats_clamping() {
 
 int main() {
     test_mission_catalog_and_stage_parsing();
+    test_story_flow_catalog();
     test_mission_launch_guards_and_streamer();
     test_anim_player_state_machine_and_catalog();
     test_protagonist_core_stats_clamping();

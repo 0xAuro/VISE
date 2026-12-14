@@ -10,6 +10,7 @@
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
 #include "menu_settings.hpp"
+#include "save_protection.hpp"
 #include "menu_ui.hpp"
 #include "mission_replay.hpp"
 #include "natives.hpp"
@@ -1345,6 +1346,14 @@ private:
     MenuPage build_self_anim_category_page(const std::string& category_id);
     MenuPage build_self_core_stats_page();
     MenuPage build_world_missions_page();
+    void add_story_flow_catalog_rows(MenuPage& page);
+    MenuPage build_story_flow_page(int chapter);
+    MenuPage build_story_flow_detail(std::size_t index);
+    void advance_story_flow_status();
+    [[nodiscard]] bool story_flow_pending() const;
+    void add_save_protection_rows(MenuPage& page);
+    void advance_save_protection(vise::NativeHandle ped);
+    [[nodiscard]] bool model_change_blocked_by_save() const;
     MenuPage build_world_missions_list_page(bool verified_only);
     MenuPage build_mission_detail_page(std::size_t mission_idx);
     MenuPage build_saved_locations_page();
@@ -1674,6 +1683,10 @@ private:
     std::vector<TrackedBookmarkBlip> bookmark_blips_;
     std::vector<TrackedVehicleBlip> spawned_vehicle_blips_;
     std::vector<SpawnedObjectEntry> spawned_objects_;
+    SaveProtection save_protection_{};
+    bool save_protection_enabled_ = true;
+    SaveWarning save_warning_ = SaveWarning::none;
+    uint32_t watched_story_node_ = 0;
     vise::NativeHandle original_protagonist_ped_{};
     uint64_t original_protagonist_model_hash_ = 0u;
     uint32_t original_protagonist_perschar_hash_ = 0u;

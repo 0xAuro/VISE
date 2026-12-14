@@ -464,6 +464,13 @@ $items.Add([PSCustomObject]@{
     IsPeX64    = $false
 })
 
+$items.Add([PSCustomObject]@{
+    RelPath    = 'licenses/vicehook.txt'
+    SourcePath = Join-Path $RepoRoot 'docs/licenses/vicehook.txt'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+
 if ($includeLuauBool) {
     $luauLicenseCandidates = @(
         (Join-Path $BuildRoot '_deps/vise_luau-src/LICENSE.txt'),

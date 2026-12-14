@@ -144,6 +144,26 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534543415331",
         "signature": "u32,i64->i64",
     },
+    "VISE::_FLOW_RUN": {
+        "name": "VISE::_FLOW_RUN",
+        "hash": "0x5649534553544F01",
+        "signature": "u32->b",
+    },
+    "VISE::_IS_MISSION_ACTIVE": {
+        "name": "VISE::_IS_MISSION_ACTIVE",
+        "hash": "0x5649534553544F02",
+        "signature": "->b",
+    },
+    "VISE::_FLOW_STATUS": {
+        "name": "VISE::_FLOW_STATUS",
+        "hash": "0x5649534553544F03",
+        "signature": "->u32,i32",
+    },
+    "VISE::_STORY_SAVE_WRITE_COUNT": {
+        "name": "VISE::_STORY_SAVE_WRITE_COUNT",
+        "hash": "0x5649534553544F04",
+        "signature": "->u64",
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()

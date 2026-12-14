@@ -281,6 +281,7 @@ SaveBlobLog g_log = nullptr;
 std::uint64_t g_image_base = 0u;
 void* g_object = nullptr;
 std::atomic<bool> g_installed{false};
+std::atomic<std::uint64_t> g_story_writes{0};
 
 struct Opened {
     std::string name;
@@ -291,7 +292,11 @@ struct Opened {
 // title's close of that provider waits for the read.
 std::mutex g_handles;
 std::unordered_map<void*, Opened> g_containers;
-std::unordered_map<void*, std::string> g_updates;
+struct Update {
+    std::string name;
+    bool wrote_story_data = false;
+};
+std::unordered_map<void*, Update> g_updates;
 void* g_load_provider = nullptr; // the provider of the last story save read
 
 void logf(bool warn, const char* format, ...)
@@ -483,7 +488,7 @@ HR __stdcall create_update(void* self, void* container, const char* display, voi
         std::lock_guard lock(g_handles);
         const auto it = g_containers.find(container);
         if (it != g_containers.end())
-            g_updates[*out] = it->second.name;
+            g_updates[*out] = {it->second.name, false};
     }
     return hr;
 }
@@ -497,14 +502,30 @@ void __stdcall close_update(void* self, void* update)
     g_close_update(self, update);
 }
 
+HR __stdcall write_blob(void* self, void* update, const char* blob,
+                        const std::uint8_t* data, std::size_t size)
+{
+    const HR hr = g_write_blob(self, update, blob, data, size);
+    if (hr >= 0 && blob && std::strcmp(blob, data_blob) == 0) {
+        std::lock_guard lock(g_handles);
+        const auto it = g_updates.find(update);
+        if (it != g_updates.end() && is_story(it->second.name))
+            it->second.wrote_story_data = true;
+    }
+    return hr;
+}
+
 HR __stdcall submit_async(void* self, void* update, void* block)
 {
     std::string name;
+    bool wrote_story_data = false;
     {
         std::lock_guard lock(g_handles);
         const auto it = g_updates.find(update);
-        if (it != g_updates.end())
-            name = it->second;
+        if (it != g_updates.end()) {
+            name = it->second.name;
+            wrote_story_data = it->second.wrote_story_data;
+        }
     }
     if (is_story(name)) {
         std::map<std::string, std::string> write;
@@ -524,7 +545,10 @@ HR __stdcall submit_async(void* self, void* update, void* block)
                  static_cast<unsigned long>(hr));
         }
     }
-    return g_submit_async(self, update, block);
+    const HR hr = g_submit_async(self, update, block);
+    if (hr >= 0 && wrote_story_data)
+        g_story_writes.fetch_add(1, std::memory_order_relaxed);
+    return hr;
 }
 
 // The table is the runtime's and stays for the process's life; the slots are
@@ -689,7 +713,7 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
     g_close_update = reinterpret_cast<CloseFn>(vtable[slot_close_update]);
     g_submit_async = reinterpret_cast<SubmitAsyncFn>(vtable[slot_submit_async]);
 
-    const std::array<std::pair<std::size_t, void*>, 8> slots = {{
+    const std::array<std::pair<std::size_t, void*>, 9> slots = {{
         {slot_close_provider, reinterpret_cast<void*>(&close_provider)},
         {slot_create_container, reinterpret_cast<void*>(&create_container)},
         {slot_close_container, reinterpret_cast<void*>(&close_container)},
@@ -697,6 +721,7 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
         {slot_close_update, reinterpret_cast<void*>(&close_update)},
         {slot_read_blobs, reinterpret_cast<void*>(&read_blobs)},
         {slot_read_async, reinterpret_cast<void*>(&read_async)},
+        {slot_write_blob, reinterpret_cast<void*>(&write_blob)},
         {slot_submit_async, reinterpret_cast<void*>(&submit_async)},
     }};
     std::size_t swapped = 0;
@@ -705,11 +730,12 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
             break;
     }
     if (swapped != slots.size()) {
-        const std::array<void*, 8> originals = {
+        const std::array<void*, 9> originals = {
             reinterpret_cast<void*>(g_close_provider), reinterpret_cast<void*>(g_create_container),
             reinterpret_cast<void*>(g_close_container), reinterpret_cast<void*>(g_create_update),
             reinterpret_cast<void*>(g_close_update), reinterpret_cast<void*>(g_read_blobs),
-            reinterpret_cast<void*>(g_read_async), reinterpret_cast<void*>(g_submit_async)};
+            reinterpret_cast<void*>(g_read_async), reinterpret_cast<void*>(g_write_blob),
+            reinterpret_cast<void*>(g_submit_async)};
         for (std::size_t i = 0; i < swapped; ++i)
             (void)swap_slot(vtable, slots[i].first, originals[i]);
         return "a game save slot could not be swapped";
@@ -724,6 +750,11 @@ bool save_blob_installed() noexcept
     return g_installed.load();
 }
 
+std::uint64_t save_blob_story_write_count() noexcept
+{
+    return g_story_writes.load(std::memory_order_relaxed);
+}
+
 #else
 
 const char* install_save_blob(std::uint64_t, SaveBlobLog, std::uint32_t) noexcept
@@ -734,6 +765,11 @@ const char* install_save_blob(std::uint64_t, SaveBlobLog, std::uint32_t) noexcep
 bool save_blob_installed() noexcept
 {
     return false;
+}
+
+std::uint64_t save_blob_story_write_count() noexcept
+{
+    return 0;
 }
 
 #endif

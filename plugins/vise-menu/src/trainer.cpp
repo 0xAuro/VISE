@@ -1,4 +1,5 @@
 #include "trainer.hpp"
+#include "menu_rows.hpp"
 
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
@@ -7,6 +8,8 @@
 #include "vehicle_catalog.hpp"
 #include "wardrobe_logic.hpp"
 #include "world_poi_catalog.hpp"
+
+#include <vise_story.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -915,35 +918,6 @@ constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
     return 0;
 }
 
-MenuRow make_action(std::string label, std::string desc, std::function<void()> fn, std::string right_text = {}) {
-    MenuRow r{};
-    r.kind = RowKind::Action;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.right_text = std::move(right_text);
-    r.on_activate = std::move(fn);
-    return r;
-}
-
-MenuRow make_submenu(std::string label, std::string desc, std::string target) {
-    MenuRow r{};
-    r.kind = RowKind::Submenu;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.target_menu = std::move(target);
-    return r;
-}
-
-MenuRow make_toggle(std::string label, std::string desc, bool val, std::function<void(bool)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::Toggle;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.bool_val = val;
-    r.on_toggle = std::move(fn);
-    return r;
-}
-
 MenuRow make_int_slider(std::string label, std::string desc, int val, int lo, int hi, int step,
                         std::function<void(int)> fn, std::function<void()> on_act = {},
                         std::string right_text = {}) {
@@ -985,13 +959,6 @@ MenuRow make_choice(std::string label, std::string desc, std::vector<std::string
     r.choices = std::move(choices);
     r.choice_index = idx;
     r.on_choice = std::move(fn);
-    return r;
-}
-
-MenuRow make_section(std::string label) {
-    MenuRow r{};
-    r.kind = RowKind::SectionHeader;
-    r.label = std::move(label);
     return r;
 }
 
@@ -1407,6 +1374,10 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
+    if (pending_ped_morph_.phase != PedMorphPhase::Idle || !morphed_temp_peds_.empty() ||
+        save_protection_.disguised()) {
+        advance_save_protection(get_player_ped());
+    }
     advance_bodyguard_spawn(ped, dt);
     if (!wardrobe_perschar_advanced) {
         advance_wardrobe_op(ped, dt);
@@ -1436,6 +1407,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     const auto misc_hud_t0 = std::chrono::steady_clock::now();
     advance_anim_player_tick(ped, dt);
     advance_mission_replay_tick(dt);
+    advance_story_flow_status();
     sample_core_stats_tick(ped, dt);
     perf_profiler_.record_section(PerfSection::MissionsAnimsHud, elapsed_ms_since(misc_hud_t0));
 
@@ -5736,11 +5708,13 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     int speedo_mode = 0;
     bool noclip_active = false;
     std::size_t active_luau = 0u;
+    SaveWarning save_warning = SaveWarning::none;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         speedo_mode = vehicle_.speedometer_mode;
         noclip_active = self_.noclip;
         active_luau = luau_snapshot_loaded_ ? luau_snapshot_.active_count : 0u;
+        save_warning = save_warning_;
     }
 
     const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
@@ -5912,6 +5886,7 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     hud_.zone_name = zone_name;
     hud_.street_hash = street_hash;
     hud_.on_road = on_road;
+    hud_.save_warning = save_warning;
 
     diag_.natives_ready = true;
     diag_.protagonist_hash = char_hash;
@@ -7628,6 +7603,7 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.noclip_speed = self_.noclip_speed;
     prof.prefs.freecam_speed = camera_.speed;
     prof.prefs.save_toggles = save_toggles_enabled_;
+    prof.prefs.save_protection = save_protection_enabled_;
     if (save_toggles_enabled_) {
         prof.prefs.godmode = self_.god_mode;
         prof.prefs.never_wanted = wanted_.never_wanted;
@@ -7692,6 +7668,7 @@ MenuSettings Trainer::load_settings() {
         self_.noclip_speed = clean_prefs.noclip_speed;
         camera_.speed = clean_prefs.freecam_speed;
         save_toggles_enabled_ = clean_prefs.save_toggles;
+        save_protection_enabled_ = clean_prefs.save_protection;
         self_.infinite_focus = clean_prefs.save_toggles && clean_prefs.infinite_focus;
         if (clean_prefs.save_toggles) {
             self_.god_mode = clean_prefs.godmode;
@@ -7758,6 +7735,7 @@ void Trainer::reset_settings_to_defaults() {
         self_.noclip_speed = default_prefs.noclip_speed;
         camera_.speed = default_prefs.freecam_speed;
         save_toggles_enabled_ = default_prefs.save_toggles;
+        save_protection_enabled_ = default_prefs.save_protection;
         self_.god_mode = default_prefs.godmode;
         wanted_.never_wanted = default_prefs.never_wanted;
         weapon_.infinite_ammo = default_prefs.infinite_ammo;
@@ -8057,6 +8035,14 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "camera")          return build_camera_page();
     if (menu_id == "camera_freecam")  return build_camera_freecam_page();
     if (menu_id == "world")           return build_world_page();
+    if (menu_id == "story_flow_all") return build_story_flow_page(0);
+    {
+        std::size_t index = 0;
+        if (parse_menu_suffix_index(menu_id, "story_flow_chapter_", index) && index >= 1u && index <= 5u)
+            return build_story_flow_page(static_cast<int>(index));
+        if (parse_menu_suffix_index(menu_id, "story_flow_node_", index))
+            return build_story_flow_detail(index);
+    }
     if (menu_id == "world_missions")          return build_world_missions_page();
     if (menu_id == "world_missions_verified") return build_world_missions_list_page(true);
     if (menu_id == "world_missions_all")      return build_world_missions_list_page(false);
@@ -16578,6 +16564,10 @@ void Trainer::begin_ped_morph_internal(uint64_t hash64, const std::string& label
         notify("Model morph already in progress");
         return;
     }
+    if (model_change_blocked_by_save()) {
+        notify("Save Protection: wait for the current save to finish");
+        return;
+    }
     const auto ped = get_player_ped();
     if (!ped.valid()) {
         notify("Local player not ready");
@@ -16823,6 +16813,13 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
         if (pending_ped_morph_.copy_outfit && pending_ped_morph_.source_outfit_ped.valid() &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_ped_morph_.source_outfit_ped)) {
             (void)copy_outfit_between_peds(pending_ped_morph_.source_outfit_ped, new_ped);
+        }
+
+        if (model_change_blocked_by_save()) {
+            natives::AlignedHandle spawned(new_ped);
+            inv_.call<void>(natives::hash::DELETE_PED, &spawned);
+            abort_morph("Save Protection: wait for the current save to finish");
+            return;
         }
 
         // 3. Preserve original story protagonist handle (NEVER delete Jason/Lucia!).
@@ -17684,12 +17681,40 @@ bool Trainer::ped_show_all_models() const {
 
 bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
     if (!inv_.ready()) {
-        if (!quiet_if_not_morphed) {
+        if (!quiet_if_not_morphed)
             notify("Natives unavailable");
-        }
         return false;
     }
     const auto cur_ped = get_player_ped();
+    if (!cur_ped.valid()) {
+        if (!quiet_if_not_morphed)
+            notify("Player unavailable. Wait before saving.");
+        return false;
+    }
+    const bool current_is_morph = handles_equal(pending_ped_morph_.new_ped, cur_ped) ||
+        std::any_of(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
+                    [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); });
+    if (original_protagonist_ped_.valid() && !handles_equal(cur_ped, original_protagonist_ped_) &&
+        !current_is_morph) {
+        const auto model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, cur_ped);
+        if (story_protagonist_perschar_for_model(model) == 0u) {
+            if (!quiet_if_not_morphed)
+                notify("Current player model changed outside Model Changer");
+            return false;
+        }
+        // Story switched protagonists itself. Clean up the disguise without touching
+        // the lead the game is now controlling or the former off-duty protagonist.
+        for (const auto& temp : morphed_temp_peds_)
+            delete_replaced_morph_ped(inv_, temp);
+        morphed_temp_peds_.clear();
+        original_protagonist_ped_ = {};
+        original_protagonist_model_hash_ = 0u;
+        original_protagonist_perschar_hash_ = 0u;
+        original_protagonist_hidden_ = false;
+        if (!quiet_if_not_morphed)
+            notify("Already playing as a story protagonist");
+        return true;
+    }
     if (!original_protagonist_ped_.valid() ||
         !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, original_protagonist_ped_)) {
         original_protagonist_ped_ = {};
@@ -17697,7 +17722,8 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         original_protagonist_perschar_hash_ = 0u;
         original_protagonist_hidden_ = false;
         if (!quiet_if_not_morphed) {
-            notify("Already on story protagonist ped");
+            notify(current_is_morph ? "Original protagonist is unavailable. Restore a story character before saving."
+                                    : "Already on story protagonist ped");
         }
         return false;
     }
@@ -17737,7 +17763,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         true,
         false,
         false);
-    if (!swapped) {
+    if (!swapped || !handles_equal(get_player_ped(), orig)) {
         park_story_protagonist(inv_, orig);
         original_protagonist_hidden_ = true;
         if (!quiet_if_not_morphed) {
@@ -17750,12 +17776,12 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, orig, veh, seat);
     }
 
-    // Delete the ped we just swapped away from. It is never the story protagonist.
+    // Only delete a ped owned by Model Changer.
     morphed_temp_peds_.erase(
         std::remove_if(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
                        [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); }),
         morphed_temp_peds_.end());
-    if (cur_ped.valid() && !handles_equal(cur_ped, orig)) {
+    if (current_is_morph) {
         delete_replaced_morph_ped(inv_, cur_ped);
     }
 
@@ -17786,6 +17812,10 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
 
 void Trainer::restore_original_protagonist() {
     enqueue([this]() {
+        if (pending_ped_morph_.phase != PedMorphPhase::Idle) {
+            notify("Wait for the current model change to finish");
+            return;
+        }
         (void)restore_original_protagonist_internal(false);
     });
 }
@@ -19331,6 +19361,8 @@ MenuPage Trainer::build_wardrobe_models_hub_page() {
         p.rows.push_back(std::move(wc_row));
     }
 
+    p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_section("QUICK ACTIONS"));
     p.rows.push_back(make_action(
         "Become Nearest NPC (1-Click)",
@@ -19463,11 +19495,7 @@ MenuPage Trainer::build_model_changer_page() {
         }));
 
     p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
-    p.rows.push_back(make_action(
-        "Restore Original Protagonist",
-        "Unhides and switches cleanly back to your saved original protagonist ped.",
-        [this]() { restore_original_protagonist(); },
-        "RESTORE"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_action(
         "Restore Jason",
         "1-click safe recovery back to Jason protagonist ped.",
@@ -19527,11 +19555,7 @@ MenuPage Trainer::build_model_quick_picks_page() {
     }
 
     p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
-    p.rows.push_back(make_action(
-        "Restore Original Protagonist",
-        "Unhides and switches cleanly back to your saved original protagonist ped.",
-        [this]() { restore_original_protagonist(); },
-        "RESTORE"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_action(
         "Restore Jason",
         "1-click safe recovery back to Jason protagonist ped.",
@@ -21241,7 +21265,11 @@ void Trainer::request_mission_stage_launch(std::size_t mission_idx, bool launch_
 
         if (launch_when_ready) {
             bool mflag = false;
-            (void)missions::read_mission_flag_1021(mflag);
+            if (!missions::read_mission_flag_1021(mflag) || story_flow_pending() ||
+                save_protection_.disguised()) {
+                notify("Mission launch requires free roam as a story protagonist");
+                return;
+            }
             const auto threads = missions::scan_active_mission_threads(inv_);
             double cooldown_rem = 0.0;
             {
@@ -21383,7 +21411,11 @@ void Trainer::advance_mission_replay_tick(double dt) {
     // On 1.0.2.1, calling START_NEW_SCRIPT with arg=0 on an entry that expects argCount >= 1
     // causes an immediate null-deref crash in the script VM (see script-engine-and-mission-starts-1.0.2.1.md).
     bool mflag = false;
-    (void)missions::read_mission_flag_1021(mflag);
+    if (!missions::read_mission_flag_1021(mflag) || story_flow_pending() ||
+        save_protection_.disguised()) {
+        notify("Mission launch requires free roam as a story protagonist");
+        return;
+    }
     const auto active_threads = missions::scan_active_mission_threads(inv_);
     bool allow_risky = false;
     double cooldown_rem = 0.0;
@@ -21401,7 +21433,9 @@ void Trainer::advance_mission_replay_tick(double dt) {
     gin.teardown_cooldown_remaining_sec = cooldown_rem;
     gin.script_exists_in_store = true;
     // Conservative default: if inspection didn't confirm argCount == 0 on 1.0.2.1, assume 1-arg descriptor is required.
-    gin.entry_arg_count = inspected ? pinfo.first_entry_arg_count : 1u;
+    gin.entry_arg_count = inspected && pinfo.has_first_entry ? pinfo.first_entry_arg_count : 1u;
+    if (stage_hash != 0u)
+        gin.entry_arg_count = std::max(gin.entry_arg_count, 1u);
     gin.has_managed_launch_descriptor = false;
 
     const auto gres = missions::evaluate_mission_launch_guard(gin);
@@ -21422,7 +21456,7 @@ void Trainer::advance_mission_replay_tick(double dt) {
     }
     inv_.call<void>(natives::hash::SET_PROGRAM_GUID_FOR_THREAD,
                     static_cast<int32_t>(tid),
-                    vise::NativeHandle{static_cast<uint64_t>(shash), static_cast<uint64_t>(stage_hash)},
+                    vise::NativeHandle{static_cast<uint64_t>(shash), 0u},
                     shash);
     inv_.call<void>(natives::hash::SETUP_SCRIPT_THREAD_PAUSED, static_cast<int32_t>(tid), false);
     mission_poll_timer_sec_ = 0.0;
@@ -21520,8 +21554,8 @@ MenuPage Trainer::build_world_missions_page() {
 
     p.rows.push_back(make_choice(
         "Default Launch Stage",
-        "Stage 1 skips open-world intro cutscenes that wait on launchers. Stage 0 starts from opening (Gone Fishing).",
-        {"Stage 1 (Recommended)", "Stage 0 (Opening)", "Custom Stage Hash"},
+        "Stage jumps require a managed launch descriptor. Use Story Flow for a story-controlled start.",
+        {"Stage 1", "Stage 0 (Opening)", "Custom Stage Hash"},
         static_cast<int>(stage_mode),
         [this](int idx) {
             const int clamped = std::clamp(idx, 0, 2);
@@ -21561,7 +21595,8 @@ MenuPage Trainer::build_world_missions_page() {
             notify(v ? "Warning: Known-risk missions unlocked" : "Known-risk missions protected");
         }));
 
-    p.rows.push_back(make_section("STORY MISSION CATALOG (1.0.2.1 STAGE TABLES)"));
+    add_story_flow_catalog_rows(p);
+    p.rows.push_back(make_section("SCRIPT STAGE TABLES (1.0.2.1)"));
 
     {
         const std::size_t verified_cnt = missions::count_missions_by_tier(missions::MissionTestTier::VerifiedWorking);
@@ -21575,8 +21610,8 @@ MenuPage Trainer::build_world_missions_page() {
 
     {
         MenuRow all_row = make_submenu(
-            "All Story Missions (Search with /)",
-            "Complete 105-entry 1.0.2.1 mission & Stage 1 catalog from stage-tables-1.0.2.1.md.",
+            "Script Stage Catalog (Search with /)",
+            "Browse the 105 documented mission scripts, Stage 1 hashes and available start warps.",
             "world_missions_all");
         all_row.right_text = std::to_string(missions::kMissionCatalog.size());
         p.rows.push_back(std::move(all_row));
@@ -21590,7 +21625,7 @@ MenuPage Trainer::build_world_missions_list_page(bool verified_only) {
     p.id = verified_only ? "world_missions_verified" : "world_missions_all";
     p.subtitle = verified_only
         ? "VERIFIED MISSIONS (1.0.2.1)  [/ SEARCH]"
-        : ("ALL STORY MISSIONS (" + std::to_string(missions::kMissionCatalog.size()) + ")  [/ SEARCH]");
+        : ("SCRIPT STAGES (" + std::to_string(missions::kMissionCatalog.size()) + ")  [/ SEARCH]");
     p.searchable = true;
 
     for (std::size_t i = 0u; i < missions::kMissionCatalog.size(); ++i) {
@@ -21653,7 +21688,7 @@ MenuPage Trainer::build_mission_detail_page(std::size_t mission_idx) {
 
     p.rows.push_back(make_choice(
         "Stage To Launch",
-        "Pick Stage 1 (verified first objective), Stage 0 (opening), or your Custom Stage Hash.",
+        "Pick the opening or inspect a stage hash. Non-opening starts require a managed launch descriptor.",
         {
             m.has_stage1 ? ("Stage 1 (" + format_hash32(m.stage1_hash) + ")") : "Stage 1 (N/A)",
             "Stage 0 (Opening)",
@@ -21668,7 +21703,7 @@ MenuPage Trainer::build_mission_detail_page(std::size_t mission_idx) {
 
     p.rows.push_back(make_action(
         "Launch Mission at Selected Stage",
-        "Runs active-mission & save-safety guards, streams script async, verifies entry argCount, and launches safely.",
+        "Checks mission state and inspects the script. Only an argument-free opening can launch directly.",
         [this, mission_idx]() { request_mission_stage_launch(mission_idx, true); },
         resolved_stage != 0u ? format_hash32(resolved_stage) : "STAGE 0"));
 

@@ -1,0 +1,52 @@
+#pragma once
+
+#include <vise/native_registry.hpp>
+#include <vise_story.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+
+namespace vise::core {
+
+class StoryFlow {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    void install(uintptr_t image, NativeRegistry& natives);
+    // Run before the title's interpreter, on the VM and TLS block supplied by that hook.
+    void tick(uintptr_t thread) noexcept;
+    // Sample on normal VISE ticks as well, even with no flow request pending.
+    void sample_mission_flag() noexcept;
+
+private:
+    struct Tick;
+    static void resolve(void* user);
+    static void run_on_story_thread(void* user);
+    static vise_status_t VISE_CALL run_native(void* user, NativeCallContext& ctx) noexcept;
+    static vise_status_t VISE_CALL active_native(void* user, NativeCallContext& ctx) noexcept;
+    static vise_status_t VISE_CALL status_native(void* user, NativeCallContext& ctx) noexcept;
+    static vise_status_t VISE_CALL save_writes_native(void* user, NativeCallContext& ctx) noexcept;
+
+    bool read_mission_flag(bool& active) noexcept;
+    bool update_mission_flag(Clock::time_point now, bool& active) noexcept;
+    void finish(story::FlowStatus result) noexcept;
+    void expire_request(Clock::time_point now) noexcept;
+
+    NativeRegistry* natives_ = nullptr;
+    uintptr_t image_ = 0;
+    uintptr_t mission_flag_ = 0;
+    bool jump_supported_ = false;
+    bool mission_was_active_ = false;
+    bool vm_faulted_ = false;
+    std::mutex mutex_;
+    std::atomic<bool> pending_{false};
+    uint32_t node_ = 0;
+    story::FlowStatus status_ = story::FlowStatus::idle;
+    Clock::time_point deadline_{};
+    Clock::time_point next_poll_{};
+    Clock::time_point cooldown_until_{};
+    uintptr_t controller_ = 0;
+};
+
+} // namespace vise::core

@@ -1101,7 +1101,8 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* body_font, const std::string& text,
                 double remaining_sec, const ThemePalette& pal,
                 float ui_scale = 1.0f,
-                const FallbackGlyphProvider* fb = nullptr) {
+                const FallbackGlyphProvider* fb = nullptr,
+                bool top = false) {
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -1120,8 +1121,9 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     const float pill_h = snap_px(sz.y + pad_y * 2.0f);
 
     const float x0 = snap_px((screen_w - pill_w) * 0.5f);
-    const float y1 = snap_px(screen_h - std::clamp(0.055f * screen_h, 32.0f, 64.0f));
-    const float y0 = y1 - pill_h;
+    const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
+    const float y0 = snap_px(top ? margin : screen_h - margin - pill_h);
+    const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
 
     dl->AddRectFilled(
@@ -1267,7 +1269,8 @@ void MenuUi::push_toast(std::string message, double duration_sec) {
 }
 
 bool MenuUi::has_visible_content(const HudState& hud) const noexcept {
-    if (open_ || settings_.show_telemetry_hud || settings_.show_perf_hud || (hud.show_speedometer && hud.in_vehicle)) {
+    if (open_ || settings_.show_telemetry_hud || settings_.show_perf_hud ||
+        hud.save_warning != SaveWarning::none || (hud.show_speedometer && hud.in_vehicle)) {
         return true;
     }
     std::lock_guard<std::mutex> lock(g_toast_mutex);
@@ -2842,6 +2845,14 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
     // Live toast notification pill (bottom-center, smooth fade-out).
     draw_toast(dl, screen_w, screen_h, f_body, toast_copy, toast_rem, pal, hud_scale, fb);
+    if (hud.save_warning != SaveWarning::none) {
+        auto warning_palette = pal;
+        warning_palette.accent = IM_COL32(255, 180, 62, 255);
+        const char* warning = hud.save_warning == SaveWarning::save_submitted
+            ? "Story save submitted while disguised. Restore your protagonist before saving again."
+            : "NPC disguise active. Restore your original protagonist before saving.";
+        draw_toast(dl, screen_w, screen_h, f_body, warning, 1.0, warning_palette, hud_scale, fb, true);
+    }
 }
 
 } // namespace vise_menu

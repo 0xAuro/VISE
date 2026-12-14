@@ -1,5 +1,7 @@
 #pragma once
 
+#include "save_protection.hpp"
+
 #include "menu_i18n.hpp"
 #include "sdl3_gamepad.hpp"
 
@@ -239,6 +241,7 @@ enum class ScriptTickStatus { Live, Waiting, Stalled };
 
 struct HudState {
     ScriptTickStatus script_tick_status = ScriptTickStatus::Live;
+    SaveWarning save_warning = SaveWarning::none;
     bool show_speedometer = false;
     bool use_mph = false;
     bool in_vehicle = false;

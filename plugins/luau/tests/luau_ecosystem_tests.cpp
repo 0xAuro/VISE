@@ -3,6 +3,7 @@
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
+#include <vise_story.hpp>
 
 #include "../src/directory_watch.hpp"
 #include "../src/guarded_read.hpp"
@@ -13186,9 +13187,54 @@ bool debug_draw_tests()
 }
 
 
+bool story_tests()
+{
+    uint32_t node = 0;
+    vise::core::NativeRegistry registry;
+    const auto run = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        *static_cast<uint32_t*>(user) = static_cast<uint32_t>(call.arg_u64(0));
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    const auto status = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        call.set_return_u64(*static_cast<uint32_t*>(user));
+        call.set_return_i32(static_cast<int32_t>(vise::story::FlowStatus::queued), 1);
+        return VISE_OK;
+    };
+    CHECK(registry.register_native(vise::story::flow_run_hash, run, &node) == VISE_OK);
+    CHECK(registry.register_native(vise::story::flow_status_hash, status, &node) == VISE_OK);
+    Host host;
+    host.core.set_native_registry(&registry);
+    CHECK(host.start());
+    CHECK(host.queue(R"luau(
+        local list = vise.story.list_missions()
+        assert(#list == 266 and list[1].title == "Prologue")
+        assert(vise.story.run_flow(list[1].node) == nil)
+        vise.on_tick(function()
+            local active, missing = vise.story.is_mission_active()
+            assert(active == nil and type(missing) == "string")
+            local result, reason = vise.story.run_flow("Prologue")
+            assert(result == nil and string.find(reason, "ambiguous"))
+            assert(vise.story.run_flow(0x100000000) == nil)
+            assert(vise.story.run_flow("INT_CHASE"))
+            local state, node = vise.story.flow_status()
+            assert(state == "queued" and node == 0x8584206E)
+            vise.log("story_ok")
+        end)
+    )luau") == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(host.logs.last_info() == "story_ok");
+    CHECK(node == 0x8584206Eu);
+    host.plugin.stop();
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
+    if (scenario == "story")
+        return story_tests() ? 0 : 1;
     if (scenario == "unit")
         return unit_storage_and_input() ? 0 : 1;
     if (scenario == "events")
@@ -13266,7 +13312,7 @@ int main(int argc, char** argv)
     if (scenario == "debug_draw")
         return debug_draw_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, or game_ui_map\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, or game_ui_map\n",
         stderr);
     return 2;
 }

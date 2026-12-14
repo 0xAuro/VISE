@@ -8,7 +8,7 @@
 // LoadLibraryExA("xgameruntime.dll") and GetProcAddress("QueryApiImpl") from
 // its import table, then one object per (provider, interface id) whose method
 // table follows the public API. VISE takes the object the same way and wraps
-// eight of its slots (Windows only): when the title reads a story save's data
+// nine of its slots (Windows only): when the title reads a story save's data
 // VISE reads the blob of every name scripts asked for from the same container
 // and starts a new generation; on each update of a story save it writes each
 // name's payload, or deletes its blob when it holds none.
@@ -54,6 +54,9 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
                               std::uint32_t import_wait_ms = save_blob_import_wait_ms) noexcept;
 
 bool save_blob_installed() noexcept;
+
+// Number of accepted asynchronous submissions containing the game's story data.
+std::uint64_t save_blob_story_write_count() noexcept;
 
 // 1..64 printable ASCII characters, not one of the title's own blob names.
 bool save_blob_name_ok(std::string_view name) noexcept;

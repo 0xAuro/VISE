@@ -188,7 +188,7 @@ inline constexpr std::array<MissionEntry, 105> kMissionCatalog = {{
 
 // Stage selector & custom stage hash parser.
 enum class StageSelectionMode : int {
-    Stage1     = 0, // Recommended: skips stage-0 open-world intro wait
+    Stage1     = 0, // First objective stage, requires the managed stage-jump entry
     Stage0     = 1, // Opening stage (no stage-jump entry; works directly for Gone Fishing)
     CustomHash = 2, // User-provided 32-bit stage hash or stage name
 };
@@ -254,6 +254,7 @@ enum class StageSelectionMode : int {
 // ---------------------------------------------------------------------------
 struct ScriptProgramInfo {
     bool     loaded = false;
+    bool     has_first_entry = false;
     uint32_t script_hash = 0u;
     uint32_t entry_count = 0u;
     uint32_t first_entry_hash = 0u;

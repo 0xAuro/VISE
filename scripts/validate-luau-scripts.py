@@ -328,6 +328,10 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
     "VISE::_ADD_CASH": "u32,i64->i64",
+    "VISE::_FLOW_RUN": "u32->b",
+    "VISE::_IS_MISSION_ACTIVE": "->b",
+    "VISE::_FLOW_STATUS": "->u32,i32",
+    "VISE::_STORY_SAVE_WRITE_COUNT": "->u64",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
@@ -362,6 +366,10 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
     "0X5649534543415331": "VISE::_ADD_CASH",
+    "0X5649534553544F01": "VISE::_FLOW_RUN",
+    "0X5649534553544F02": "VISE::_IS_MISSION_ACTIVE",
+    "0X5649534553544F03": "VISE::_FLOW_STATUS",
+    "0X5649534553544F04": "VISE::_STORY_SAVE_WRITE_COUNT",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.
@@ -3666,7 +3674,7 @@ def validate_source(
 
     # Exclude 64-bit hex arguments to vise.gameui.* (picture keys / page handles) and
     # vise.memory.* (addresses) from Pass 2's standalone native-hash sweep.
-    for m_non_native in re.finditer(r"\bvise\.(?:gameui|memory)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\s*\(", code):
+    for m_non_native in re.finditer(r"\bvise\.(?:gameui|memory|story)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\s*\(", code):
         open_idx = m_non_native.end() - 1
         close_idx = _find_matching_paren(code, open_idx)
         if close_idx != -1:

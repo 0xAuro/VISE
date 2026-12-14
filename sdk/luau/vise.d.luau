@@ -7142,6 +7142,10 @@ type ViseBuiltinNativeName =
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
     | "VISE::_ADD_CASH"
+    | "VISE::_FLOW_RUN"
+    | "VISE::_FLOW_STATUS"
+    | "VISE::_IS_MISSION_ACTIVE"
+    | "VISE::_STORY_SAVE_WRITE_COUNT"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').
@@ -7862,6 +7866,30 @@ type ViseSpawnApi = {
     clear: () -> number,
 }
 
+type ViseStoryMission = {
+    node: number,
+    title: string?,
+    id: string?,
+    category: "Story" | "Contact" | "Character" | "Task",
+    chapter: number,
+    self_start: boolean,
+}
+
+type ViseStoryFlowStatus =
+    "idle" | "queued" | "running" | "completed" | "blocked" | "unavailable" | "faulted"
+
+type ViseStoryApi = {
+    -- Queues a story flow jump during a script tick. Use a numeric flow node, 0x hash,
+    -- content ID or unique title. True means queued. The game may advance story progress.
+    run_flow: (hash_or_name: number | string) -> (boolean?, string?),
+    -- Returns the title mission flag or a running VISE story jump on 1.0.2.1.
+    is_mission_active: () -> (boolean?, string?),
+    -- All 266 Xbox Series 1.0.2.1 nodes in story order. Untitled nodes omit title.
+    list_missions: () -> { ViseStoryMission },
+    -- Returns the latest request's state and node, or nil, nil and a status message.
+    flow_status: () -> (ViseStoryFlowStatus?, number?, string?),
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -7900,6 +7928,7 @@ type ViseApi = {
     menu: ViseMenuApi,
     ui: ViseUiApi,
     gameui: ViseGameUiApi,
+    story: ViseStoryApi,
     spawn: ViseSpawnApi,
 }
 

@@ -24,6 +24,7 @@
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/gps_route.hpp>
+#include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
 #include <vise/object_spawn.hpp>
 #include <vise/offline_core.hpp>
@@ -145,6 +146,7 @@ struct LiveScriptBridge {
     vise::core::TextLabelsNative* text_labels = nullptr;
     vise::core::PedSpawnNative* ped_spawn = nullptr;
     vise::core::ObjectSpawnNative* object_spawn = nullptr;
+    vise::core::StoryFlow* story = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     vise::core::ScriptTickScheduler scheduler{};
@@ -2025,6 +2027,7 @@ void clear_script_bridge() noexcept
     g_script_bridge.ped_spawn = nullptr;
     g_script_bridge.object_spawn = nullptr;
     g_script_bridge.core = nullptr;
+    g_script_bridge.story = nullptr;
     g_script_bridge.text_labels = nullptr;
 }
 
@@ -2141,6 +2144,8 @@ void script_tick_detour(void* script_thread)
             } guard{in_vise_tick};
 
             if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+                if (g_script_bridge.story)
+                    g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
                 const auto now = std::chrono::steady_clock::now();
                 const bool due =
                     !g_script_bridge.scheduler.initialized_clock ||
@@ -2217,6 +2222,8 @@ void script_tick_detour(void* script_thread)
                                         vise::core::collect_ped_tasks(*g_script_bridge.ped_spawn);
                                     if (g_script_bridge.object_spawn)
                                         vise::core::collect_object_tasks(*g_script_bridge.object_spawn);
+                                    if (g_script_bridge.story)
+                                        g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -3691,6 +3698,7 @@ private:
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
+            vise::core::StoryFlow story_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             vise::core::NativeTracer::Names known_native_names;
@@ -4552,6 +4560,10 @@ private:
                         log(VISE_LOG_INFO, std::string(vise::core::cash_native_name) + " ready");
                 }
             }
+
+            const bool story_build = matched_profile->build == "1.0.2.1";
+            if (story_build)
+                story_state.install(static_cast<uintptr_t>(matched_base), native_registry);
 
             log(VISE_LOG_INFO,
                 "live native discovery complete: named=" + std::to_string(named_natives) +
@@ -5427,6 +5439,7 @@ private:
                 g_script_bridge.ped_spawn = &ped_spawn_state;
                 g_script_bridge.object_spawn = &object_spawn_state;
                 g_script_bridge.core = &core;
+                g_script_bridge.story = story_build ? &story_state : nullptr;
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;

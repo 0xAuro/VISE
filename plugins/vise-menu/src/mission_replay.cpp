@@ -126,14 +126,18 @@ bool inspect_loaded_program_seh(uintptr_t base, uint32_t script_hash, ScriptProg
             return false;
         }
         const uint32_t hdr_hash = *reinterpret_cast<const uint32_t*>(prog + 0x10u);
+        if (hdr_hash != script_hash) {
+            return false;
+        }
         const uint32_t entry_count = *reinterpret_cast<const uint32_t*>(prog + 0xC8u);
         const uintptr_t entry_table = *reinterpret_cast<const uintptr_t*>(prog + 0x100u);
         out_info.loaded = true;
-        out_info.script_hash = (hdr_hash != 0u) ? hdr_hash : script_hash;
+        out_info.script_hash = hdr_hash;
         out_info.entry_count = entry_count;
         if (entry_count > 0u && entry_count <= 4096u &&
             entry_table != 0u && is_readable_range(entry_table, sizeof(ProgramEntryRecord))) {
             const auto* first = reinterpret_cast<const ProgramEntryRecord*>(entry_table);
+            out_info.has_first_entry = true;
             out_info.first_entry_hash = first->hash;
             out_info.first_entry_pc = first->pc;
             out_info.first_entry_arg_count = first->arg_count;

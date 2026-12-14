@@ -1,4 +1,5 @@
 #include <vise.hpp>
+#include <vise_story.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise_luau.h>
@@ -1432,6 +1433,10 @@ private:
     static int native_resolve(lua_State*);
     static int native_handle_valid(lua_State*);
     static int native_call(lua_State*);
+    static int story_run_flow(lua_State*);
+    static int story_is_mission_active(lua_State*);
+    static int story_list_missions(lua_State*);
+    static int story_flow_status(lua_State*);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -2009,6 +2014,18 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "interface_call");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "native");
+
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, story_run_flow, "vise.story.run_flow");
+    lua_setfield(vm, -2, "run_flow");
+    lua_pushcfunction(vm, story_is_mission_active, "vise.story.is_mission_active");
+    lua_setfield(vm, -2, "is_mission_active");
+    lua_pushcfunction(vm, story_list_missions, "vise.story.list_missions");
+    lua_setfield(vm, -2, "list_missions");
+    lua_pushcfunction(vm, story_flow_status, "vise.story.flow_status");
+    lua_setfield(vm, -2, "flow_status");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "story");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -2881,6 +2898,105 @@ int Script::native_call(lua_State* vm)
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(status));
 
     return push_native_returns(vm, sig, call);
+}
+
+namespace {
+
+int story_error(lua_State* vm, const char* message)
+{
+    lua_pushnil(vm);
+    lua_pushstring(vm, message);
+    return 2;
+}
+
+} // namespace
+
+int Script::story_run_flow(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (self.loading_ || (!self.current_ && !self.in_tick_event_))
+        return story_error(vm, "run_flow requires a script tick");
+
+    const vise::story::Mission* mission = nullptr;
+    if (lua_type(vm, 1) == LUA_TNUMBER) {
+        const double node = lua_tonumber(vm, 1);
+        if (!std::isfinite(node) || node <= 0.0 || node > 4294967295.0 || std::trunc(node) != node)
+            return story_error(vm, "expected a uint32 flow node");
+        mission = vise::story::find(static_cast<uint32_t>(node));
+    } else if (lua_type(vm, 1) == LUA_TSTRING) {
+        std::size_t size = 0;
+        const char* name = lua_tolstring(vm, 1, &size);
+        bool ambiguous = false;
+        mission = vise::story::find(std::string_view(name, size), ambiguous);
+        if (ambiguous)
+            return story_error(vm, "ambiguous mission name; use the flow node hash");
+    }
+    if (!mission)
+        return story_error(vm, "unknown story flow node");
+
+    vise::NativeCall call{};
+    call.push_u32(mission->node);
+    const auto status = self.host_.invoke_native(vise::story::flow_run_hash, call);
+    if (status != VISE_OK)
+        return story_error(vm, vise_status_name(status));
+    lua_pushboolean(vm, call.return_bool());
+    if (!call.return_bool()) {
+        lua_pushliteral(vm, "active mission, flow request or teardown cooldown");
+        return 2;
+    }
+    return 1;
+}
+
+int Script::story_is_mission_active(lua_State* vm)
+{
+    vise::NativeCall call{};
+    const auto status = script(vm).host_.invoke_native(vise::story::mission_active_hash, call);
+    if (status != VISE_OK)
+        return story_error(vm, vise_status_name(status));
+    lua_pushboolean(vm, call.return_bool());
+    return 1;
+}
+
+int Script::story_flow_status(lua_State* vm)
+{
+    vise::NativeCall call{};
+    const auto status = script(vm).host_.invoke_native(vise::story::flow_status_hash, call);
+    if (status != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(status));
+        return 3;
+    }
+    lua_pushstring(vm, vise::story::status_name(static_cast<vise::story::FlowStatus>(call.return_i32(1))));
+    lua_pushnumber(vm, static_cast<double>(call.return_u64()));
+    return 2;
+}
+
+int Script::story_list_missions(lua_State* vm)
+{
+    lua_createtable(vm, static_cast<int>(vise::story::missions.size()), 0);
+    int index = 1;
+    for (const auto& mission : vise::story::missions) {
+        lua_createtable(vm, 0, 6);
+        lua_pushnumber(vm, mission.node);
+        lua_setfield(vm, -2, "node");
+        if (mission.title[0] != '\0') {
+            lua_pushstring(vm, mission.title);
+            lua_setfield(vm, -2, "title");
+        }
+        if (mission.id[0] != '\0') {
+            lua_pushstring(vm, mission.id);
+            lua_setfield(vm, -2, "id");
+        }
+        lua_pushstring(vm, vise::story::category_name(mission.category));
+        lua_setfield(vm, -2, "category");
+        lua_pushinteger(vm, mission.chapter);
+        lua_setfield(vm, -2, "chapter");
+        lua_pushboolean(vm, mission.self_start);
+        lua_setfield(vm, -2, "self_start");
+        lua_rawseti(vm, -2, index++);
+    }
+    return 1;
 }
 
 int Script::native_interface_call(lua_State* vm)

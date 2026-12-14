@@ -53,6 +53,7 @@ install(FILES
     include/vise.hpp
     include/vise_natives.hpp
     include/vise_game.hpp
+    include/vise_story.hpp
     "${PROJECT_SOURCE_DIR}/plugins/luau/include/vise_luau.h"
     DESTINATION include
 )
@@ -66,3 +67,4 @@ install(FILES
     DESTINATION examples/sdk-consumer
 )
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME VISE.txt)
+install(FILES "${PROJECT_SOURCE_DIR}/docs/licenses/vicehook.txt" DESTINATION licenses)

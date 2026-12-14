@@ -92,6 +92,8 @@ add_library(vise_menu_asi SHARED
     src/menu_ui.cpp
     src/menu_overlay.cpp
     src/mission_replay.cpp
+    src/mission_catalog.cpp
+    src/save_protection.cpp
     src/overlay_d3d11.cpp
     src/overlay_dx12.cpp
     src/scarlett_runtime.cpp
@@ -166,6 +168,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         src/menu_i18n.cpp
         src/menu_ui.cpp
         src/mission_replay.cpp
+        src/mission_catalog.cpp
+        src/save_protection.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
         src/vehicle_handling.cpp

@@ -78,6 +78,10 @@ VISE_BUILTIN_NATIVE_NAMES: frozenset[str] = frozenset(
         "VISE::_CLEAR_OBJECTIVE",
         "VISE::_START_GPS_ROUTE",
         "VISE::_ADD_CASH",
+        "VISE::_FLOW_RUN",
+        "VISE::_IS_MISSION_ACTIVE",
+        "VISE::_FLOW_STATUS",
+        "VISE::_STORY_SAVE_WRITE_COUNT",
     }
 )
 

@@ -8045,11 +8045,13 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
             R"({"schema_version":1,"settings":{"theme":1},"trainer":{"auto_save":false},"bookmarks":[]})",
             old_profile));
         CHECK(old_profile.prefs.save_toggles == true);
+        CHECK(old_profile.prefs.save_protection);
         CHECK(old_profile.prefs.godmode == false);
         CHECK(old_profile.prefs.never_wanted == false);
 
         MenuProfileData saved{};
         saved.prefs.save_toggles = true;
+        saved.prefs.save_protection = false;
         saved.prefs.godmode = true;
         saved.prefs.never_wanted = true;
         saved.prefs.infinite_ammo = true;
@@ -8062,6 +8064,7 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         MenuProfileData reloaded{};
         CHECK(MenuSettingsStore::parse_json(json, reloaded));
         CHECK(reloaded.prefs.save_toggles == true);
+        CHECK(!reloaded.prefs.save_protection);
         CHECK(reloaded.prefs.godmode == true);
         CHECK(reloaded.prefs.never_wanted == true);
         CHECK(reloaded.prefs.infinite_ammo == true);
@@ -12181,7 +12184,22 @@ void test_playstation_hints_and_controller_diagnostics() {
     }
 }
 
+void test_save_protection_warning() {
+    using namespace vise_menu;
+    SaveProtection protection;
+    protection.observe(false, 4);
+    protection.observe(true, 4);
+    CHECK(protection.warning() == SaveWarning::disguised);
+    protection.observe(true, 5);
+    CHECK(protection.warning() == SaveWarning::save_submitted);
+    protection.observe(false, 5);
+    CHECK(protection.warning() == SaveWarning::none);
+    protection.observe(true, std::nullopt);
+    CHECK(protection.warning() == SaveWarning::disguised);
+}
+
 int main() {
+    test_save_protection_warning();
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
     test_submenu_push_pop_and_memory();
