@@ -1351,30 +1351,20 @@ HWND Dx12ImGuiOverlay::window() const noexcept
     return hwnd_;
 }
 
-bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
-                                          float x, float y, float w, float h,
-                                          float r, float g, float b, float a)
+bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
+                                           float x, float y, float w, float h,
+                                           float r, float g, float b, float a)
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
-    (void)relative_path; (void)x; (void)y; (void)w; (void)h;
+    (void)target; (void)x; (void)y; (void)w; (void)h;
     (void)r; (void)g; (void)b; (void)a;
     return false;
 #else
-    if (!srv_heap_ || !device_ || ImGui::GetCurrentContext() == nullptr)
+    if (!srv_heap_ || !device_ || !command_list_ || ImGui::GetCurrentContext() == nullptr)
         return false;
-    if (!are_finite_floats({x, y, w, h, r, g, b, a}))
+    if (!are_finite_floats({x, y, w, h, r, g, b, a}) || w <= 0.0f)
         return false;
-
-    std::filesystem::path asset_root_copy;
-    {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        asset_root_copy = asset_root_;
-    }
-
-    std::filesystem::path target;
-    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target))
-        return false;
-    if (!has_allowed_extension(target, {".png", ".jpg", ".jpeg", ".bmp", ".gif"}))
+    if (!has_allowed_extension(target, {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}))
         return false;
 
     const std::u8string key_u8 = target.u8string();
@@ -1538,14 +1528,71 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
         command_list_->ResourceBarrier(1u, &barrier);
     }
 
+    float draw_h = h;
+    if (draw_h <= 0.0f && found->second.width > 0 && found->second.height > 0) {
+        draw_h = w * (static_cast<float>(found->second.height) /
+                      static_cast<float>(found->second.width));
+    }
+    if (!(draw_h > 0.0f) || !std::isfinite(draw_h))
+        return false;
+
     ImDrawList* draw_list = ImGui::GetForegroundDrawList();
     if (draw_list == nullptr)
         return false;
     draw_list->AddImage(static_cast<ImTextureID>(found->second.gpu.ptr),
-                        ImVec2(x, y), ImVec2(x + w, y + h),
+                        ImVec2(x, y), ImVec2(x + w, y + draw_h),
                         ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                         ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a)));
     return true;
+#endif
+}
+
+bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
+                                          float x, float y, float w, float h,
+                                          float r, float g, float b, float a)
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)relative_path; (void)x; (void)y; (void)w; (void)h;
+    (void)r; (void)g; (void)b; (void)a;
+    return false;
+#else
+    if (!srv_heap_ || !device_ || ImGui::GetCurrentContext() == nullptr)
+        return false;
+    if (!are_finite_floats({x, y, w, h, r, g, b, a}))
+        return false;
+
+    std::filesystem::path asset_root_copy;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        asset_root_copy = asset_root_;
+    }
+
+    std::filesystem::path target;
+    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target))
+        return false;
+    return draw_image_resolved(target, x, y, w, h, r, g, b, a);
+#endif
+}
+
+bool Dx12ImGuiOverlay::draw_image_file(const std::filesystem::path& abs_path,
+                                       float x, float y, float w, float h,
+                                       float r, float g, float b, float a)
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)abs_path; (void)x; (void)y; (void)w; (void)h;
+    (void)r; (void)g; (void)b; (void)a;
+    return false;
+#else
+    if (abs_path.empty() || !abs_path.is_absolute())
+        return false;
+    std::error_code ec;
+    std::filesystem::path target = std::filesystem::weakly_canonical(abs_path, ec);
+    if (ec || target.empty())
+        target = abs_path.lexically_normal();
+    ec.clear();
+    if (!std::filesystem::is_regular_file(target, ec) || ec)
+        return false;
+    return draw_image_resolved(target, x, y, w, h, r, g, b, a);
 #endif
 }
 

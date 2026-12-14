@@ -1,16 +1,26 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_host.hpp>
+#include <vise/object_spawn.hpp>
+#include <vise/ped_spawn.hpp>
 #include <vise/story_save_hold.hpp>
+#include <vise/vehicle_create.hpp>
 #include <vise_natives.hpp>
 #include <vise_story.hpp>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -342,5 +352,289 @@ int test_vicehook_091()
     CHECK(!gameStoryKnown() && getGameBuildName(text, sizeof(text)) == 0 && text[0] == '\0');
     attachment.detach();
     CHECK(holdGameSaves(0) == UINT32_MAX && autosaveRunning() == -1);
+
+    // Kerosene compatibility checks:
+    // 1. Backwards-compatible smaller vise_vh_compat_services_v1 (pre-draw_image size)
+    {
+        vise_vh_compat_services_v1 legacy_services = services;
+        legacy_services.size = static_cast<uint32_t>(
+            offsetof(vise_vh_compat_services_v1, autosave_running) +
+            sizeof(legacy_services.autosave_running));
+        int unexpected_draw_calls = 0;
+        legacy_services.draw_image = [](void* ctx, vise_str_view_t,
+                                        float, float, float, float,
+                                        float, float, float, float) -> int {
+            ++*static_cast<int*>(ctx);
+            return 1;
+        };
+        legacy_services.ctx = &unexpected_draw_calls;
+        CHECK(attachment.attach_from_path(file, &legacy_services));
+        const auto dll_dir = std::filesystem::path(file).parent_path();
+        const auto legacy_tex = dll_dir / L"vh_legacy_compat_probe.png";
+        {
+            std::ofstream out(legacy_tex, std::ios::binary);
+            out << "PNG";
+        }
+        const int tid = createTexture("vh_legacy_compat_probe.png");
+        CHECK(tid > 0);
+        drawImage(tid, 0.1f, 0.1f, 0.2f, 0.0f, 1.0f);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        int outline_hits = 0;
+        vise_draw_api_v1 draw_api{};
+        draw_api.size = sizeof(draw_api);
+        draw_api.ctx = &outline_hits;
+        draw_api.viewport_width = 1920.0f;
+        draw_api.viewport_height = 1080.0f;
+        draw_api.draw_rect_outline = [](void* ctx, float, float, float, float,
+                                        float, float, float, float, float, float) noexcept {
+            ++*static_cast<int*>(ctx);
+        };
+        CHECK(core.dispatch_hud(&draw_api) == VISE_OK);
+        CHECK(unexpected_draw_calls == 0 && outline_hits == 1);
+        attachment.detach();
+        std::error_code ec;
+        std::filesystem::remove(legacy_tex, ec);
+    }
+
+    // 2. Relative createTexture() resolution under plugins/ and mods/, deduplication,
+    //    real draw_image callback with h == 0.0f preservation, multi-fiber same-HMODULE
+    //    scriptRegister, and live-game spawnObject / spawnVehicle / spawnPed handle resolution.
+    {
+        constexpr uint64_t kObjModel = 0x1111000000000001ull;
+        constexpr uint64_t kVehModel = 0x2222000000000002ull;
+        constexpr uint64_t kPedModel = 0x3333000000000003ull;
+        constexpr uint64_t kWrongModel = 0x9999000000000009ull;
+
+        struct KeroseneLiveState {
+            struct DrawImageHit {
+                std::string path;
+                float x, y, w, h, a;
+            };
+            std::vector<DrawImageHit> image_hits;
+            int request_model_calls = 0;
+            int has_model_checks = 0;
+            bool model_ready = false;
+            int obj_create_calls = 0;
+            int obj_find_calls = 0;
+            int veh_create_calls = 0;
+            int veh_find_calls = 0;
+            int ped_create_calls = 0;
+            int ped_find_calls = 0;
+            int fiber_a_ticks = 0;
+            int fiber_b_ticks = 0;
+            bool spawns_ok = false;
+            bool spawns_done = false;
+        };
+
+        static KeroseneLiveState* live = nullptr;
+        KeroseneLiveState ls{};
+        live = &ls;
+
+        vise::core::NativeRegistry live_natives;
+        CHECK(live_natives.register_native(
+            vise::natives::STREAMING::REQUEST_MODEL,
+            [](void* user, NativeCallContext&) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.request_model_calls;
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::natives::STREAMING::HAS_MODEL_LOADED,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.has_model_checks;
+                // Ready after at least one REQUEST_MODEL + one wait tick.
+                if (s.request_model_calls > 0 && s.has_model_checks >= 2)
+                    s.model_ready = true;
+                call.set_return_u64(s.model_ready ? 1u : 0u, 0);
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::core::object_spawn_native_hash,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.obj_create_calls;
+                call.set_return_i32(1); // 1-cell status code, NOT an Entity handle
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::natives::OBJECT::GET_CLOSEST_OBJECT_OF_TYPE,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.obj_find_calls;
+                if (call.arg_count == 6u && call.arg_u64(3) == kObjModel &&
+                    call.arg_u64(4) == 0u && s.obj_find_calls >= 2) {
+                    call.set_return_u64(0xA1A1A1A1u, 0);
+                    call.set_return_u64(0xA2A2A2A2u, 1);
+                } else {
+                    call.set_return_u64(0u, 0);
+                    call.set_return_u64(0u, 1);
+                }
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::core::vehicle_create_native_hash,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.veh_create_calls;
+                // First call busy (0), second call taken (1).
+                call.set_return_i32(s.veh_create_calls >= 2 ? 1 : 0);
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::natives::VEHICLE::GET_CLOSEST_VEHICLE,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.veh_find_calls;
+                if (call.arg_count == 5u && call.arg_u64(3) == kVehModel &&
+                    call.arg_u64(4) == 71u && s.veh_find_calls >= 2) {
+                    call.set_return_u64(0xB1B1B1B1u, 0);
+                    call.set_return_u64(0xB2B2B2B2u, 1);
+                } else {
+                    call.set_return_u64(0u, 0);
+                    call.set_return_u64(0u, 1);
+                }
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::core::ped_spawn_native_hash,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.ped_create_calls;
+                call.set_return_i32(1); // 1-cell status code
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::natives::PED::GET_CLOSEST_PED,
+            [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
+                auto& s = *static_cast<KeroseneLiveState*>(user);
+                ++s.ped_find_calls;
+                auto* out_ped = reinterpret_cast<Entity*>(static_cast<uintptr_t>(call.arg_u64(5)));
+                if (call.arg_count == 10u && out_ped &&
+                    (reinterpret_cast<uintptr_t>(out_ped) % 16u) == 0u) {
+                    if (s.ped_find_calls == 1) {
+                        *out_ped = Entity{0xC0C0C0C0u, 0xC0C0C0C0u}; // wrong model on tick 1
+                    } else {
+                        *out_ped = Entity{0xC1C1C1C1u, 0xC2C2C2C2u}; // right model on tick 2
+                    }
+                    call.set_return_u64(1u, 0);
+                } else {
+                    call.set_return_u64(0u, 0);
+                }
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+        CHECK(live_natives.register_native(
+            vise::natives::ENTITY::GET_ENTITY_MODEL,
+            [](void*, NativeCallContext& call) noexcept -> vise_status_t {
+                if (call.arg_u64(0) == 0xC1C1C1C1u && call.arg_u64(1) == 0xC2C2C2C2u)
+                    call.set_return_u64(kPedModel, 0);
+                else
+                    call.set_return_u64(kWrongModel, 0);
+                return VISE_OK;
+            }, &ls) == VISE_OK);
+
+        vise::offline::Core live_core(nullptr, nullptr, true);
+        live_core.set_native_registry(&live_natives);
+
+        vise_vh_compat_services_v1 live_services{};
+        live_services.size = sizeof(live_services);
+        live_services.live_game = 1;
+        live_services.ctx = &ls;
+        live_services.draw_image = [](void* ctx, vise_str_view_t utf8_path,
+                                      float x, float y, float w, float h,
+                                      float, float, float, float a) -> int {
+            auto& s = *static_cast<KeroseneLiveState*>(ctx);
+            s.image_hits.push_back({
+                utf8_path.data ? std::string(utf8_path.data, utf8_path.len) : std::string{},
+                x, y, w, h, a});
+            return 1;
+        };
+
+        vise::compat::ViceHookHostAttachment live_att(live_core);
+        CHECK(live_att.attach_from_path(file, &live_services));
+
+        const auto dll_dir = std::filesystem::path(file).parent_path();
+        const auto plugins_art = dll_dir / L"plugins" / L"Kerosene" / L"art";
+        const auto mods_art = dll_dir / L"mods" / L"Kerosene" / L"art";
+        std::error_code ec;
+        std::filesystem::create_directories(plugins_art, ec);
+        std::filesystem::create_directories(mods_art, ec);
+        {
+            std::ofstream out(plugins_art / L"logo.png", std::ios::binary);
+            out << "PNG";
+        }
+        {
+            std::ofstream out(mods_art / L"banner.png", std::ios::binary);
+            out << "PNG";
+        }
+
+        const int t_logo = createTexture("Kerosene/art/logo.png");
+        const int t_logo_dup = createTexture("Kerosene/art/logo.png");
+        const int t_banner = createTexture("Kerosene/art/banner.png");
+        CHECK(t_logo > 0 && t_logo_dup == t_logo && t_banner > 0 && t_banner != t_logo);
+
+        drawImage(t_logo, 0.1f, 0.2f, 0.25f, 0.0f, 0.8f);
+        drawImage(t_banner, 0.1f, 0.5f, 0.30f, 0.15f, 1.0f);
+        CHECK(live_core.dispatch(0.016) == VISE_OK);
+
+        vise_draw_api_v1 draw_api{};
+        draw_api.size = sizeof(draw_api);
+        draw_api.viewport_width = 1920.0f;
+        draw_api.viewport_height = 1080.0f;
+        CHECK(live_core.dispatch_hud(&draw_api) == VISE_OK);
+        CHECK(ls.image_hits.size() == 2u);
+        CHECK(ls.image_hits[0].path.find("logo.png") != std::string::npos &&
+              std::fabs(ls.image_hits[0].w - (0.25f * 1920.0f)) < 0.5f &&
+              ls.image_hits[0].h == 0.0f &&
+              std::fabs(ls.image_hits[0].a - 0.8f) < 0.02f);
+        CHECK(ls.image_hits[1].path.find("banner.png") != std::string::npos &&
+              std::fabs(ls.image_hits[1].w - (0.30f * 1920.0f)) < 0.5f &&
+              std::fabs(ls.image_hits[1].h - (0.15f * 1080.0f)) < 0.5f);
+
+        // Dual scriptRegister(same_module, fn1) + scriptRegister(same_module, fn2) + live spawns.
+        const HMODULE fake_kerosene = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x7777u));
+        scriptRegister(fake_kerosene, []() {
+            auto& s = *live;
+            for (;;) {
+                ++s.fiber_a_ticks;
+                WAIT(0);
+            }
+        });
+        scriptRegister(fake_kerosene, []() {
+            auto& s = *live;
+            ++s.fiber_b_ticks;
+            Object obj{};
+            Vehicle veh{};
+            Ped ped{};
+            const BOOL ok_obj = spawnObject(kObjModel, Vector3{1.f, 2.f, 3.f}, &obj);
+            const BOOL ok_veh = spawnVehicle(kVehModel, Vector3{4.f, 5.f, 6.f}, 1.0f, &veh);
+            const BOOL ok_ped = spawnPed(kPedModel, Vector3{7.f, 8.f, 9.f}, 0.5f, &ped);
+            s.spawns_ok = (ok_obj == TRUE && obj.a == 0xA1A1A1A1u && obj.b == 0xA2A2A2A2u &&
+                           ok_veh == TRUE && veh.a == 0xB1B1B1B1u && veh.b == 0xB2B2B2B2u &&
+                           ok_ped == TRUE && ped.a == 0xC1C1C1C1u && ped.b == 0xC2C2C2C2u);
+            s.spawns_done = true;
+            for (;;) {
+                ++s.fiber_b_ticks;
+                WAIT(0);
+            }
+        });
+        for (int tick = 0; tick < 20 && !ls.spawns_done; ++tick)
+            CHECK(live_core.dispatch(0.016) == VISE_OK);
+        CHECK(ls.spawns_done && ls.spawns_ok);
+        CHECK(ls.fiber_a_ticks >= 5 && ls.fiber_b_ticks >= 1);
+        CHECK(ls.request_model_calls >= 1 && ls.veh_create_calls == 2 &&
+              ls.obj_find_calls == 2 && ls.veh_find_calls == 2 && ls.ped_find_calls == 2);
+
+        scriptUnregister(fake_kerosene);
+        CHECK(live_core.dispatch(0.016) == VISE_OK);
+        vise_vh_compat_stats_v1 st{};
+        CHECK(live_att.query_stats(st) && st.active_scripts == 0u && st.pending_scripts == 0u);
+
+        live_att.detach();
+        live = nullptr;
+        std::filesystem::remove_all(dll_dir / L"plugins" / L"Kerosene", ec);
+        std::filesystem::remove_all(dll_dir / L"mods" / L"Kerosene", ec);
+    }
+
     return 0;
 }

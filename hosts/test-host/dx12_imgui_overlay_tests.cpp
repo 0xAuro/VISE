@@ -310,6 +310,8 @@ struct PluginTestState {
     unsigned cpp_render_callbacks = 0u;
     bool image_drawn = false; // temporary local image smoke test
     bool utf8_image_drawn = false;
+    bool abs_image_drawn = false;
+    bool abs_image_rel_rejected = false;
     bool font_available = false;
     uint32_t font_id = 0;
     uint32_t font_id_big = 0;
@@ -485,7 +487,9 @@ int run()
         if (ec)
             return fail("could not stage the UTF-8 image fixture");
     }
-    overlay.set_render_fn([&state, &overlay]() {
+    static_assert(Dx12ImGuiOverlay::srv_heap_capacity >= 1024u);
+    const std::filesystem::path abs_image_path = asset_root / "vise-menu-preview.png";
+    overlay.set_render_fn([&state, &overlay, abs_image_path]() {
         ++state.cpp_render_callbacks;
         ImGui::Separator();
         ImGui::Text("C++ callback frame #%u", state.cpp_render_callbacks);
@@ -496,6 +500,13 @@ int run()
         if (state.image_drawn && !state.utf8_image_drawn)
             state.utf8_image_drawn = overlay.draw_image_texture(kUtf8Image, 0.0f, 32.0f,
                                                                 32.0f, 32.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (state.image_drawn && !state.abs_image_drawn) {
+            state.abs_image_drawn = overlay.draw_image_file(abs_image_path, 0.0f, 64.0f,
+                                                            48.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+            state.abs_image_rel_rejected = !overlay.draw_image_file(
+                std::filesystem::path("vise-menu-preview.png"), 0.0f, 64.0f,
+                48.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        }
         if (state.font_available) {
             if (state.font_id == 0u)
                 state.font_id = overlay.load_font("fonts/custom.ttf", 18.0f);
@@ -640,7 +651,7 @@ int run()
         if (s.frames_rendered != 1u || FAILED(s.last_hr) ||
             state.c_render_callbacks != 1u || state.cpp_render_callbacks != 1u ||
             state.observed_offline_ui != 1u || state.frame_logs != 1u || !state.image_drawn ||
-            !state.utf8_image_drawn) {
+            !state.utf8_image_drawn || !state.abs_image_drawn || !state.abs_image_rel_rejected) {
             std::fprintf(stderr,
                          "frame1: frames=%llu last_hr=0x%08lX c=%u cpp=%u offline=%u logs=%u image=%d utf8=%d\n",
                          static_cast<unsigned long long>(s.frames_rendered),

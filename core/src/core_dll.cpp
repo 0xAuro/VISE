@@ -5297,6 +5297,23 @@ private:
             vicehook_options.hold_saves = [](void*, uint32_t ms) { return g_story_save_hold.hold(ms); };
             vicehook_options.drop_saves = [](void*, uint32_t bits) { g_story_save_hold.drop(bits); };
             vicehook_options.autosave_running = [](void*) { return autosave_running(); };
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+            vicehook_options.draw_image = [](void*, vise_str_view_t utf8_path,
+                                             float x, float y, float w, float h,
+                                             float r, float g, float b, float a) -> int {
+                if (!utf8_path.data || utf8_path.len == 0u)
+                    return 0;
+                vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
+                {
+                    std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                    active_overlay = g_active_dx12_overlay;
+                }
+                if (!active_overlay)
+                    return 0;
+                const auto path = utf8_to_path(std::string_view(utf8_path.data, utf8_path.len));
+                return active_overlay->draw_image_file(path, x, y, w, h, r, g, b, a) ? 1 : 0;
+            };
+#endif
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
             using vise::offline::detail::inspect_vicehook_binary;
             using vise::offline::detail::ViceHookBinary;

@@ -21,9 +21,13 @@ namespace vise::compat {
 // through VISE's ABI 1.4 vise_draw_api_v1 callback.
 class CompatOverlayState {
 public:
-    static constexpr std::size_t max_draw_commands = 4096u;
+    static constexpr std::size_t max_draw_commands = 8192u;
     static constexpr std::size_t max_notifications = 5u;
-    static constexpr std::size_t max_textures = 256u;
+    static constexpr std::size_t max_textures = 1024u;
+
+    using DrawImageFn = int (VISE_CALL *)(void* ctx, vise_str_view_t utf8_path,
+                                          float x, float y, float w, float h,
+                                          float r, float g, float b, float a);
 
     enum class CommandKind : uint8_t {
         rect = 0,
@@ -53,6 +57,7 @@ public:
         uint32_t id = 0u;
         void* owner_module = nullptr;
         std::filesystem::path resolved_path;
+        std::string resolved_utf8;
         uint32_t width = 0u;
         uint32_t height = 0u;
     };
@@ -84,7 +89,9 @@ public:
 
     void push_notification(std::string_view utf8, int32_t duration_ms = 4500) noexcept;
 
-    void render(const vise_draw_api_v1* draw) const noexcept;
+    void render(const vise_draw_api_v1* draw,
+                DrawImageFn draw_image_cb = nullptr,
+                void* draw_image_ctx = nullptr) const noexcept;
 
     Stats stats() const noexcept;
     std::vector<DrawCommand> snapshot_commands() const;

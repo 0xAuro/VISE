@@ -130,7 +130,7 @@ bool CompatOverlayState::add_image(uint32_t texture_id, float x, float y, float 
         cmd.x = x;
         cmd.y = y;
         cmd.w = w;
-        cmd.h = h > 0.0f ? h : w;
+        cmd.h = h > 0.0f ? h : 0.0f;
         cmd.rgba = rgba;
         pending_.push_back(std::move(cmd));
         return true;
@@ -153,13 +153,24 @@ uint32_t CompatOverlayState::register_texture(void* owner_module,
         if (!std::filesystem::is_regular_file(candidate, ec) || ec)
             return 0u;
 
+        std::filesystem::path normalized = std::filesystem::weakly_canonical(candidate, ec);
+        if (ec || normalized.empty())
+            normalized = candidate.lexically_normal();
+        const std::u8string u8 = normalized.u8string();
+        std::string utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+
         std::scoped_lock lock(mutex_);
+        for (const auto& existing : textures_) {
+            if (existing.owner_module == owner_module && existing.resolved_path == normalized)
+                return existing.id;
+        }
         if (textures_.size() >= max_textures)
             return 0u;
         const uint32_t id = next_texture_id_++;
         if (next_texture_id_ == 0u)
             next_texture_id_ = 1u;
-        textures_.push_back(TextureRecord{id, owner_module, std::move(candidate), 0u, 0u});
+        textures_.push_back(TextureRecord{
+            id, owner_module, std::move(normalized), std::move(utf8), 0u, 0u});
         return id;
     } catch (...) {
         return 0u;
@@ -202,7 +213,9 @@ void CompatOverlayState::push_notification(std::string_view utf8, int32_t durati
     }
 }
 
-void CompatOverlayState::render(const vise_draw_api_v1* draw) const noexcept
+void CompatOverlayState::render(const vise_draw_api_v1* draw,
+                                DrawImageFn draw_image_cb,
+                                void* draw_image_ctx) const noexcept
 {
     if (!draw || draw->size < sizeof(vise_draw_api_v1))
         return;
@@ -215,6 +228,18 @@ void CompatOverlayState::render(const vise_draw_api_v1* draw) const noexcept
     {
         std::scoped_lock lock(mutex_);
         commands = published_.empty() ? pending_ : published_;
+        if (draw_image_cb) {
+            for (auto& cmd : commands) {
+                if (cmd.kind != CommandKind::image)
+                    continue;
+                const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                             [id = cmd.texture_id](const TextureRecord& rec) {
+                                                 return rec.id == id;
+                                             });
+                if (it != textures_.end())
+                    cmd.text = it->resolved_utf8;
+            }
+        }
         for (const auto& note : notifications_) {
             if (note.expires_at > now)
                 active_toasts.push_back(note.text);
@@ -236,11 +261,21 @@ void CompatOverlayState::render(const vise_draw_api_v1* draw) const noexcept
             const vise_str_view_t view{cmd.text.data(), cmd.text.size()};
             draw->draw_text(draw->ctx, cmd.x * vw, cmd.y * vh, view, font_scale,
                             r, g, b, a, cmd.align);
-        } else if (cmd.kind == CommandKind::image && draw->draw_rect_outline) {
-            // VISE ABI 1.4 draw_api_v1 exposes 2D vector primitives; draw a
-            // subtle placeholder frame when an image command is queued offline.
-            draw->draw_rect_outline(draw->ctx, cmd.x * vw, cmd.y * vh, cmd.w * vw, cmd.h * vh,
-                                    r, g, b, a, 0.0f, 1.0f);
+        } else if (cmd.kind == CommandKind::image) {
+            if (draw_image_cb) {
+                if (!cmd.text.empty()) {
+                    const vise_str_view_t path_view{cmd.text.data(), cmd.text.size()};
+                    const float draw_h = cmd.h > 0.0f ? cmd.h * vh : 0.0f;
+                    (void)draw_image_cb(draw_image_ctx, path_view,
+                                        cmd.x * vw, cmd.y * vh, cmd.w * vw, draw_h,
+                                        r, g, b, a);
+                }
+            } else if (draw->draw_rect_outline) {
+                // Offline fallback when no GPU image callback is attached.
+                const float fallback_h = (cmd.h > 0.0f ? cmd.h : cmd.w) * vh;
+                draw->draw_rect_outline(draw->ctx, cmd.x * vw, cmd.y * vh, cmd.w * vw, fallback_h,
+                                        r, g, b, a, 0.0f, 1.0f);
+            }
         }
     }
 

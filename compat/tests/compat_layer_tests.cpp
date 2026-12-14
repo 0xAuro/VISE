@@ -188,7 +188,10 @@ int test_overlay_unit()
     if (rec.texts.empty() || rec.texts[0] != "Hello Overlay")
         return fail("overlay text content mismatch");
 
-    // Texture registration against a real file + module cleanup.
+    // Texture registration against a real file + deduplication + draw_image callback + >256 textures.
+    static_assert(CompatOverlayState::max_textures >= 1024u);
+    static_assert(CompatOverlayState::max_draw_commands >= 8192u);
+
     ScopedTempDir tmp;
     if (!tmp.create("vise-compat-tex"))
         return fail("could not create temp dir for texture test");
@@ -204,11 +207,76 @@ int test_overlay_unit()
     const uint32_t good_id = overlay.register_texture(&dummy_mod, tmp.path(), "sample.png");
     if (good_id == 0u || !overlay.has_texture(good_id))
         return fail("existing texture file failed registration");
-    if (!overlay.add_image(good_id, 0.1f, 0.1f, 0.2f, 0.2f, 0xFFFFFFFFu))
-        return fail("add_image failed for registered texture");
+    // Repeated registration of the same normalized path must deduplicate.
+    const uint32_t dup_id = overlay.register_texture(&dummy_mod, tmp.path(), "./sample.png");
+    if (dup_id != good_id || overlay.stats().loaded_textures != 1u)
+        return fail("duplicate texture registration did not deduplicate");
+
+    // Verify draw_image callback preserves h == 0.0f for aspect-ratio auto height,
+    // and offline fallback still renders an outline when draw_image_cb is null.
+    overlay.begin_frame();
+    if (!overlay.add_image(good_id, 0.1f, 0.2f, 0.25f, 0.0f, 0xFFFFFF80u))
+        return fail("add_image failed for auto-height image");
+    if (!overlay.add_image(good_id, 0.3f, 0.4f, 0.20f, 0.15f, 0xFFFFFFFFu))
+        return fail("add_image failed for explicit-height image");
+    overlay.commit_frame();
+
+    struct ImageCall {
+        std::string path;
+        float x, y, w, h, r, g, b, a;
+    };
+    struct ImageRecorder {
+        std::vector<ImageCall> calls;
+    } img_rec{};
+    const auto record_img = [](void* ctx, vise_str_view_t utf8_path,
+                               float x, float y, float w, float h,
+                               float r, float g, float b, float a) -> int {
+        auto& ir = *static_cast<ImageRecorder*>(ctx);
+        ir.calls.push_back(ImageCall{
+            utf8_path.data ? std::string(utf8_path.data, utf8_path.len) : std::string{},
+            x, y, w, h, r, g, b, a});
+        return 1;
+    };
+    MockHudRecorder img_hud{};
+    const auto img_draw_api = make_mock_draw_api(img_hud);
+    overlay.render(&img_draw_api, record_img, &img_rec);
+    if (img_rec.calls.size() != 2u || img_hud.outline_calls != 0)
+        return fail("draw_image callback was not used exclusively when provided");
+    if (img_rec.calls[0].path.find("sample.png") == std::string::npos ||
+        std::fabs(img_rec.calls[0].x - (0.1f * 1920.0f)) > 0.5f ||
+        std::fabs(img_rec.calls[0].y - (0.2f * 1080.0f)) > 0.5f ||
+        std::fabs(img_rec.calls[0].w - (0.25f * 1920.0f)) > 0.5f ||
+        img_rec.calls[0].h != 0.0f) {
+        return fail("auto-height draw_image callback did not preserve h == 0.0f");
+    }
+    if (std::fabs(img_rec.calls[1].w - (0.20f * 1920.0f)) > 0.5f ||
+        std::fabs(img_rec.calls[1].h - (0.15f * 1080.0f)) > 0.5f) {
+        return fail("explicit-height draw_image callback dimensions mismatch");
+    }
+
+    // Offline fallback without draw_image callback renders placeholder outlines.
+    MockHudRecorder offline_hud{};
+    const auto offline_draw_api = make_mock_draw_api(offline_hud);
+    overlay.render(&offline_draw_api);
+    if (offline_hud.outline_calls != 2)
+        return fail("offline render without draw_image callback did not draw fallback outlines");
+
+    // Verify >256 textures can be registered (Kerosene loads 200+ glyphs + theme art).
+    for (int i = 0; i < 300; ++i) {
+        const std::string fname = "glyph_" + std::to_string(i) + ".png";
+        {
+            std::ofstream out(tmp.path() / fname, std::ios::binary);
+            out << "PNG";
+        }
+        if (overlay.register_texture(&dummy_mod, tmp.path(), fname) == 0u)
+            return fail("failed to register >256 textures in CompatOverlayState");
+    }
+    if (overlay.stats().loaded_textures != 301u)
+        return fail("loaded_textures count mismatch after registering 301 textures");
+
     overlay.unregister_module_textures(&dummy_mod);
-    if (overlay.has_texture(good_id))
-        return fail("unregister_module_textures did not remove texture");
+    if (overlay.has_texture(good_id) || overlay.stats().loaded_textures != 0u)
+        return fail("unregister_module_textures did not remove all module textures");
 
     return 0;
 }

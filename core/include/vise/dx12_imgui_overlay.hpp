@@ -135,7 +135,7 @@ public:
     static constexpr uint32_t max_buffers = Dx12OverlayHost::max_buffers;
     static constexpr uint32_t frame_ring_size = 8u;
     static_assert(frame_ring_size <= max_buffers, "frame_ring_size must fit within max_buffers");
-    static constexpr uint32_t srv_heap_capacity = 128u;
+    static constexpr uint32_t srv_heap_capacity = 1024u;
     static constexpr std::size_t present_vtable_slot = Dx12SwapChainHook::present_vtable_slot;
     static constexpr std::size_t present1_vtable_slot = 22u;
     static constexpr std::size_t resize_buffers_vtable_slot = Dx12SwapChainHook::resize_buffers_vtable_slot;
@@ -231,6 +231,11 @@ public:
     // Loads (once) and draws a texture from a path relative to the asset root.
     bool draw_image_texture(const std::string& relative_path, float x, float y,
                             float w, float h, float r, float g, float b, float a);
+
+    // Loads (once) and draws a texture from an absolute file path.
+    // Intended for trusted native compatibility layers (e.g. ViceHook.dll).
+    bool draw_image_file(const std::filesystem::path& abs_path, float x, float y,
+                         float w, float h, float r, float g, float b, float a);
 
     // Registers a .ttf/.otf under the asset root. Handle is 1-based. The atlas
     // rebuilds on the render thread before the next NewFrame. 0 means rejected.
@@ -359,6 +364,8 @@ private:
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     void release_pinned_modules() noexcept;
     bool matches_swap_chain(IDXGISwapChain* swap_chain) const noexcept;
+    bool draw_image_resolved(const std::filesystem::path& target, float x, float y,
+                             float w, float h, float r, float g, float b, float a);
     void rebuild_custom_fonts();
     void* find_custom_font(uint32_t font_id);
     struct LiveCanvas {

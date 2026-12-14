@@ -57,6 +57,10 @@ typedef struct vise_vh_compat_services_v1 {
     uint32_t (VISE_CALL *hold_saves)(void* ctx, uint32_t ms);
     void (VISE_CALL *drop_saves)(void* ctx, uint32_t bits);
     int (VISE_CALL *autosave_running)(void* ctx);
+    /* Optional GPU image draw callback (called on the HUD render thread). */
+    int (VISE_CALL *draw_image)(void* ctx, vise_str_view_t utf8_path,
+                                float x, float y, float w, float h,
+                                float r, float g, float b, float a);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

@@ -1,6 +1,7 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
 #include <vise/cash.hpp>
+#include <vise/object_spawn.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise_natives.hpp>
@@ -15,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +27,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#endif
 
 namespace {
 
@@ -177,6 +183,69 @@ uint32_t f32_to_bits(float value) noexcept
     return bits;
 }
 
+uint64_t pack_vec3_xy(Vector3 pos) noexcept
+{
+    return static_cast<uint64_t>(f32_to_bits(pos.x)) |
+           (static_cast<uint64_t>(f32_to_bits(pos.y)) << 32u);
+}
+
+uint64_t pack_vec3_z(Vector3 pos) noexcept
+{
+    return static_cast<uint64_t>(f32_to_bits(pos.z));
+}
+
+bool is_live_game_session() noexcept
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.services.live_game != 0u;
+}
+
+bool ensure_model_loaded_live(const vise_host_api_v1* host, uint64_t model_key) noexcept
+{
+    if (!host || !host->invoke_native || model_key == 0u)
+        return false;
+
+    const auto check_loaded = [host, model_key](bool& out_missing) noexcept -> bool {
+        out_missing = false;
+        vise_native_ctx_v1 call{};
+        call.size = sizeof(call);
+        call.arg_count = 1u;
+        call.args[0] = model_key;
+        const vise_status_t st =
+            host->invoke_native(host->ctx, vise::natives::STREAMING::HAS_MODEL_LOADED, &call);
+        if (st == VISE_ERR_NOT_FOUND) {
+            out_missing = true;
+            return false;
+        }
+        return st == VISE_OK && call.return_count >= 1u && call.returns[0] != 0u;
+    };
+
+    bool missing = false;
+    if (check_loaded(missing))
+        return true;
+    if (missing)
+        return true;
+
+    vise_native_ctx_v1 req{};
+    req.size = sizeof(req);
+    req.arg_count = 1u;
+    req.args[0] = model_key;
+    (void)host->invoke_native(host->ctx, vise::natives::STREAMING::REQUEST_MODEL, &req);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        scriptWait(0);
+        if (check_loaded(missing))
+            return true;
+        if (missing)
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+    }
+    return false;
+}
+
 bool is_extended_vk(uint32_t vk) noexcept
 {
 #if defined(_WIN32)
@@ -315,7 +384,20 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 
 void VISE_CALL bridge_hud(void* /*user*/, const vise_draw_api_v1* draw) noexcept
 {
-    runtime().overlay.render(draw);
+    auto& rt = runtime();
+    vise::compat::CompatOverlayState::DrawImageFn draw_image_cb = nullptr;
+    void* draw_image_ctx = nullptr;
+    {
+        std::scoped_lock lock(rt.mutex);
+        constexpr uint32_t kDrawImageEnd =
+            static_cast<uint32_t>(offsetof(vise_vh_compat_services_v1, draw_image) +
+                                  sizeof(rt.services.draw_image));
+        if (rt.services.size >= kDrawImageEnd && rt.services.draw_image) {
+            draw_image_cb = rt.services.draw_image;
+            draw_image_ctx = rt.services.ctx;
+        }
+    }
+    rt.overlay.render(draw, draw_image_cb, draw_image_ctx);
 }
 
 bool invoke_keyboard_handler(KeyboardHandler handler, DWORD key, WORD repeats, BYTE scan_code,
@@ -697,7 +779,10 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         rt.patterns.clear();
         return 1;
     }
-    if (services->size < sizeof(*services) || !control || control->size < sizeof(*control))
+    constexpr uint32_t kMinServicesSize =
+        static_cast<uint32_t>(offsetof(vise_vh_compat_services_v1, autosave_running) +
+                              sizeof(services->autosave_running));
+    if (services->size < kMinServicesSize || !control || control->size < sizeof(*control))
         return 0;
     const auto text = [](vise_str_view_t view) {
         return view.data ? std::string(view.data, view.len) : std::string{};
@@ -709,7 +794,15 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     } catch (...) {
         return 0;
     }
-    rt.services = *services;
+    rt.services = {};
+    const size_t copy_bytes = std::min<size_t>(services->size, sizeof(rt.services));
+    std::memcpy(&rt.services, services, copy_bytes);
+    rt.services.size = static_cast<uint32_t>(copy_bytes);
+    constexpr uint32_t kDrawImageEnd =
+        static_cast<uint32_t>(offsetof(vise_vh_compat_services_v1, draw_image) +
+                              sizeof(rt.services.draw_image));
+    if (services->size < kDrawImageEnd)
+        rt.services.draw_image = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -940,8 +1033,46 @@ VH_API int createTexture(const char* utf8Path)
     if (!utf8Path || utf8Path[0] == '\0')
         return -1;
     auto& rt = runtime();
-    const uint32_t id = rt.overlay.register_texture(nullptr, rt.self_dir, utf8Path);
-    return id == 0u ? -1 : static_cast<int>(id);
+    uint32_t id = rt.overlay.register_texture(nullptr, rt.self_dir, utf8Path);
+    if (id != 0u)
+        return static_cast<int>(id);
+
+    try {
+        const std::string_view raw(utf8Path);
+        const auto* begin = reinterpret_cast<const char8_t*>(raw.data());
+        const std::filesystem::path probe(std::u8string_view(begin, raw.size()));
+        if (probe.is_relative()) {
+#if defined(_WIN32) && defined(_MSC_VER)
+            HMODULE caller = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller) &&
+                caller != nullptr) {
+                wchar_t caller_buf[MAX_PATH * 2]{};
+                const DWORD caller_len = GetModuleFileNameW(
+                    caller, caller_buf, static_cast<DWORD>(std::size(caller_buf)));
+                if (caller_len > 0 && caller_len < std::size(caller_buf)) {
+                    const std::filesystem::path caller_dir =
+                        std::filesystem::path(caller_buf, caller_buf + caller_len).parent_path();
+                    if (!caller_dir.empty() && caller_dir != rt.self_dir) {
+                        id = rt.overlay.register_texture(nullptr, caller_dir, raw);
+                        if (id != 0u)
+                            return static_cast<int>(id);
+                    }
+                }
+            }
+#endif
+            if (!rt.self_dir.empty()) {
+                for (const wchar_t* subdir : {L"plugins", L"mods"}) {
+                    id = rt.overlay.register_texture(nullptr, rt.self_dir / subdir, raw);
+                    if (id != 0u)
+                        return static_cast<int>(id);
+                }
+            }
+        }
+    } catch (...) {
+    }
+    return -1;
 }
 
 VH_API void drawImage(int texture, float x, float y, float w, float h, float opacity)
@@ -985,32 +1116,80 @@ VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out)
         return FALSE;
 
     const auto* host = game_host();
-    if (!host || !host->resolve_native_name || !host->invoke_native)
+    if (!host || !host->invoke_native)
         return FALSE;
 
-    static constexpr char kNativeName[] = "OBJECT::CREATE_OBJECT";
-    uint64_t hash = 0u;
-    if (host->resolve_native_name(host->ctx, {kNativeName, sizeof(kNativeName) - 1u}, &hash) !=
-            VISE_OK ||
-        hash == 0u) {
+    const uint64_t pos_xy = pack_vec3_xy(pos);
+    const uint64_t pos_z = pack_vec3_z(pos);
+
+    if (!is_live_game_session()) {
+        if (!host->resolve_native_name)
+            return FALSE;
+        static constexpr char kNativeName[] = "OBJECT::CREATE_OBJECT";
+        uint64_t hash = 0u;
+        if (host->resolve_native_name(host->ctx, {kNativeName, sizeof(kNativeName) - 1u}, &hash) !=
+                VISE_OK ||
+            hash == 0u) {
+            return FALSE;
+        }
+
+        vise_native_ctx_v1 call{};
+        call.size = sizeof(call);
+        call.arg_count = 4u;
+        call.args[0] = modelKey;
+        call.args[1] = pos_xy;
+        call.args[2] = pos_z;
+        call.args[3] = 1ull;
+        if (host->invoke_native(host->ctx, hash, &call) != VISE_OK)
+            return FALSE;
+
+        if (call.return_count >= 2u && (call.returns[0] != 0u || call.returns[1] != 0u)) {
+            if (out)
+                *out = Entity{call.returns[0], call.returns[1]};
+            return TRUE;
+        }
         return FALSE;
     }
 
-    vise_native_ctx_v1 call{};
-    call.size = sizeof(call);
-    call.arg_count = 4u;
-    call.args[0] = modelKey;
-    call.args[1] = static_cast<uint64_t>(f32_to_bits(pos.x)) |
-                   (static_cast<uint64_t>(f32_to_bits(pos.y)) << 32u);
-    call.args[2] = static_cast<uint64_t>(f32_to_bits(pos.z));
-    call.args[3] = 1ull;
-    if (host->invoke_native(host->ctx, hash, &call) != VISE_OK)
+    if (!ensure_model_loaded_live(host, modelKey))
         return FALSE;
 
-    if (call.return_count >= 2u && (call.returns[0] != 0u || call.returns[1] != 0u)) {
-        if (out)
-            *out = Entity{call.returns[0], call.returns[1]};
-        return TRUE;
+    vise_native_ctx_v1 create_call{};
+    create_call.size = sizeof(create_call);
+    create_call.arg_count = 4u;
+    create_call.args[0] = modelKey;
+    create_call.args[1] = pos_xy;
+    create_call.args[2] = pos_z;
+    create_call.args[3] = 1ull;
+    if (host->invoke_native(host->ctx, vise::core::object_spawn_native_hash, &create_call) !=
+        VISE_OK) {
+        return FALSE;
+    }
+    const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(create_call.returns[0]));
+    if (rc <= 0)
+        return FALSE;
+
+    for (int frame = 0; frame < 30; ++frame) {
+        scriptWait(0);
+        vise_native_ctx_v1 find_call{};
+        find_call.size = sizeof(find_call);
+        find_call.arg_count = 6u;
+        find_call.args[0] = pos_xy;
+        find_call.args[1] = pos_z;
+        find_call.args[2] = static_cast<uint64_t>(f32_to_bits(8.0f));
+        find_call.args[3] = modelKey;
+        find_call.args[4] = 0ull; // mandatory unread padding cell
+        find_call.args[5] = 0ull; // mission = false
+        if (host->invoke_native(host->ctx, vise::natives::OBJECT::GET_CLOSEST_OBJECT_OF_TYPE,
+                                &find_call) == VISE_OK &&
+            find_call.return_count >= 2u) {
+            const Entity found{find_call.returns[0], find_call.returns[1]};
+            if (found.valid()) {
+                if (out)
+                    *out = found;
+                return TRUE;
+            }
+        }
     }
     return FALSE;
 }
@@ -1028,24 +1207,77 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
     if (!host || !host->invoke_native)
         return FALSE;
 
-    vise_native_ctx_v1 call{};
-    call.size = sizeof(call);
-    call.arg_count = vise::core::vehicle_create_native_args;
-    call.args[0] = modelKey;
-    call.args[1] = static_cast<uint64_t>(f32_to_bits(pos.x)) |
-                   (static_cast<uint64_t>(f32_to_bits(pos.y)) << 32u);
-    call.args[2] = static_cast<uint64_t>(f32_to_bits(pos.z));
-    call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+    const uint64_t pos_xy = pack_vec3_xy(pos);
+    const uint64_t pos_z = pack_vec3_z(pos);
 
-    if (host->invoke_native(host->ctx, vise::core::vehicle_create_native_hash, &call) != VISE_OK)
+    if (!is_live_game_session()) {
+        vise_native_ctx_v1 call{};
+        call.size = sizeof(call);
+        call.arg_count = vise::core::vehicle_create_native_args;
+        call.args[0] = modelKey;
+        call.args[1] = pos_xy;
+        call.args[2] = pos_z;
+        call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+
+        if (host->invoke_native(host->ctx, vise::core::vehicle_create_native_hash, &call) !=
+            VISE_OK) {
+            return FALSE;
+        }
+
+        const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(call.returns[0]));
+        if (rc <= 0)
+            return FALSE;
+        if (out && call.return_count >= 2u)
+            *out = Entity{call.returns[0], call.returns[1]};
+        return TRUE;
+    }
+
+    if (!ensure_model_loaded_live(host, modelKey))
         return FALSE;
 
-    const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(call.returns[0]));
+    int32_t rc = 0;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        vise_native_ctx_v1 create_call{};
+        create_call.size = sizeof(create_call);
+        create_call.arg_count = vise::core::vehicle_create_native_args;
+        create_call.args[0] = modelKey;
+        create_call.args[1] = pos_xy;
+        create_call.args[2] = pos_z;
+        create_call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+        if (host->invoke_native(host->ctx, vise::core::vehicle_create_native_hash, &create_call) !=
+            VISE_OK) {
+            return FALSE;
+        }
+        rc = static_cast<int32_t>(static_cast<uint32_t>(create_call.returns[0]));
+        if (rc > 0 || rc < 0)
+            break;
+        scriptWait(0);
+    }
     if (rc <= 0)
         return FALSE;
-    if (out && call.return_count >= 2u)
-        *out = Entity{call.returns[0], call.returns[1]};
-    return TRUE;
+
+    for (int frame = 0; frame < 40; ++frame) {
+        scriptWait(0);
+        vise_native_ctx_v1 find_call{};
+        find_call.size = sizeof(find_call);
+        find_call.arg_count = 5u;
+        find_call.args[0] = pos_xy;
+        find_call.args[1] = pos_z;
+        find_call.args[2] = static_cast<uint64_t>(f32_to_bits(12.0f));
+        find_call.args[3] = modelKey;
+        find_call.args[4] = 71ull;
+        if (host->invoke_native(host->ctx, vise::natives::VEHICLE::GET_CLOSEST_VEHICLE,
+                                &find_call) == VISE_OK &&
+            find_call.return_count >= 2u) {
+            const Entity found{find_call.returns[0], find_call.returns[1]};
+            if (found.valid()) {
+                if (out)
+                    *out = found;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out)
@@ -1061,22 +1293,77 @@ VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out)
     if (!host || !host->invoke_native)
         return FALSE;
 
-    vise_native_ctx_v1 call{};
-    call.size = sizeof(call);
-    call.arg_count = vise::core::ped_spawn_native_args;
-    call.args[0] = modelKey;
-    call.args[1] = static_cast<uint64_t>(f32_to_bits(pos.x)) |
-                   (static_cast<uint64_t>(f32_to_bits(pos.y)) << 32u);
-    call.args[2] = static_cast<uint64_t>(f32_to_bits(pos.z));
-    call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+    const uint64_t pos_xy = pack_vec3_xy(pos);
+    const uint64_t pos_z = pack_vec3_z(pos);
 
-    if (host->invoke_native(host->ctx, vise::core::ped_spawn_native_hash, &call) != VISE_OK)
+    if (!is_live_game_session()) {
+        vise_native_ctx_v1 call{};
+        call.size = sizeof(call);
+        call.arg_count = vise::core::ped_spawn_native_args;
+        call.args[0] = modelKey;
+        call.args[1] = pos_xy;
+        call.args[2] = pos_z;
+        call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+
+        if (host->invoke_native(host->ctx, vise::core::ped_spawn_native_hash, &call) != VISE_OK)
+            return FALSE;
+        if (call.returns[0] == 0u)
+            return FALSE;
+        if (out && call.return_count >= 2u)
+            *out = Entity{call.returns[0], call.returns[1]};
+        return TRUE;
+    }
+
+    if (!ensure_model_loaded_live(host, modelKey))
         return FALSE;
-    if (call.returns[0] == 0u)
+
+    vise_native_ctx_v1 create_call{};
+    create_call.size = sizeof(create_call);
+    create_call.arg_count = vise::core::ped_spawn_native_args;
+    create_call.args[0] = modelKey;
+    create_call.args[1] = pos_xy;
+    create_call.args[2] = pos_z;
+    create_call.args[3] = static_cast<uint64_t>(f32_to_bits(heading));
+    if (host->invoke_native(host->ctx, vise::core::ped_spawn_native_hash, &create_call) != VISE_OK)
         return FALSE;
-    if (out && call.return_count >= 2u)
-        *out = Entity{call.returns[0], call.returns[1]};
-    return TRUE;
+    const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(create_call.returns[0]));
+    if (rc <= 0)
+        return FALSE;
+
+    for (int frame = 0; frame < 40; ++frame) {
+        scriptWait(0);
+        alignas(16) Entity found{};
+        vise_native_ctx_v1 find_call{};
+        find_call.size = sizeof(find_call);
+        find_call.arg_count = 10u;
+        find_call.args[0] = pos_xy;
+        find_call.args[1] = pos_z;
+        find_call.args[2] = static_cast<uint64_t>(f32_to_bits(10.0f));
+        find_call.args[3] = 1ull;
+        find_call.args[4] = 1ull;
+        find_call.args[5] = reinterpret_cast<uint64_t>(&found);
+        find_call.args[6] = 0ull;
+        find_call.args[7] = 0ull;
+        find_call.args[8] = static_cast<uint64_t>(static_cast<int64_t>(-1));
+        find_call.args[9] = 0ull;
+        if (host->invoke_native(host->ctx, vise::natives::PED::GET_CLOSEST_PED, &find_call) ==
+                VISE_OK &&
+            find_call.return_count >= 1u && find_call.returns[0] != 0u && found.valid()) {
+            vise_native_ctx_v1 model_call{};
+            model_call.size = sizeof(model_call);
+            model_call.arg_count = 2u;
+            model_call.args[0] = found.a;
+            model_call.args[1] = found.b;
+            if (host->invoke_native(host->ctx, vise::natives::ENTITY::GET_ENTITY_MODEL,
+                                    &model_call) == VISE_OK &&
+                model_call.return_count >= 1u && model_call.returns[0] == modelKey) {
+                if (out)
+                    *out = found;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey)
@@ -1476,10 +1763,106 @@ VH_API void setPerfLog(BOOL on)
     }
 }
 
+namespace {
+
+bool is_dwm_cloaked(HWND hwnd) noexcept
+{
+    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static const auto fn = []() noexcept -> DwmGetWindowAttributeFn {
+        if (const HMODULE mod = GetModuleHandleW(L"dwmapi.dll")) {
+            return reinterpret_cast<DwmGetWindowAttributeFn>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "DwmGetWindowAttribute")));
+        }
+        return nullptr;
+    }();
+    if (!fn)
+        return false;
+    constexpr DWORD kDwmwaCloaked = 14u;
+    DWORD cloaked = 0u;
+    return SUCCEEDED(fn(hwnd, kDwmwaCloaked, &cloaked, sizeof(cloaked))) && cloaked != 0u;
+}
+
+bool is_opaque_occluder(HWND hwnd) noexcept
+{
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || is_dwm_cloaked(hwnd))
+        return false;
+    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex_style & WS_EX_LAYERED) {
+        if (ex_style & WS_EX_TRANSPARENT)
+            return false;
+        BYTE alpha = 255u;
+        DWORD flags = 0u;
+        if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) &&
+            (flags & LWA_ALPHA) != 0u && alpha < 255u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 VH_API BOOL gameInView(void)
 {
-    DWORD pid = 0;
+    const DWORD self_pid = GetCurrentProcessId();
+    DWORD fg_pid = 0u;
     const HWND foreground = GetForegroundWindow();
-    return foreground && GetWindowThreadProcessId(foreground, &pid) && pid == GetCurrentProcessId()
-        ? TRUE : FALSE;
+    if (foreground && GetWindowThreadProcessId(foreground, &fg_pid) && fg_pid == self_pid)
+        return TRUE;
+
+    struct GameWindowSearch {
+        DWORD pid = 0u;
+        HWND best = nullptr;
+        RECT best_rect{};
+        int64_t best_area = 0;
+    } search{self_pid};
+
+    (void)EnumWindows(
+        [](HWND hwnd, LPARAM lparam) -> BOOL {
+            auto& st = *reinterpret_cast<GameWindowSearch*>(lparam);
+            DWORD pid = 0u;
+            if (!GetWindowThreadProcessId(hwnd, &pid) || pid != st.pid)
+                return TRUE;
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || is_dwm_cloaked(hwnd))
+                return TRUE;
+            const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((ex_style & WS_EX_TOOLWINDOW) != 0)
+                return TRUE;
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc))
+                return TRUE;
+            const int64_t w = static_cast<int64_t>(rc.right) - static_cast<int64_t>(rc.left);
+            const int64_t h = static_cast<int64_t>(rc.bottom) - static_cast<int64_t>(rc.top);
+            if (w < 64 || h < 64)
+                return TRUE;
+            const int64_t area = w * h;
+            if (area > st.best_area) {
+                st.best = hwnd;
+                st.best_rect = rc;
+                st.best_area = area;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&search));
+
+    if (!search.best)
+        return FALSE;
+
+    for (HWND above = GetWindow(search.best, GW_HWNDPREV); above != nullptr;
+         above = GetWindow(above, GW_HWNDPREV)) {
+        DWORD above_pid = 0u;
+        if (GetWindowThreadProcessId(above, &above_pid) && above_pid == self_pid)
+            continue;
+        if (!is_opaque_occluder(above))
+            continue;
+        RECT above_rc{};
+        if (!GetWindowRect(above, &above_rc))
+            continue;
+        if (above_rc.right <= above_rc.left || above_rc.bottom <= above_rc.top)
+            continue;
+        RECT overlap{};
+        if (IntersectRect(&overlap, &search.best_rect, &above_rc))
+            return FALSE;
+    }
+    return TRUE;
 }
