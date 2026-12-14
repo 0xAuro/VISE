@@ -6,6 +6,11 @@ set "VISE_BUNDLE_DIR=%~dp0"
 set "VISE_ARG1=%~1"
 set "VISE_ARG2=%~2"
 set "VISE_ARG3=%~3"
+set "VISE_ARG4=%~4"
+set "VISE_ARG5=%~5"
+set "VISE_ARG6=%~6"
+set "VISE_ARG7=%~7"
+set "VISE_ARG8=%~8"
 set "VISE_NONINTERACTIVE=0"
 if /I "%~1"=="/install" set "VISE_NONINTERACTIVE=1"
 if /I "%~1"=="--install" set "VISE_NONINTERACTIVE=1"
@@ -39,8 +44,10 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------------------
 # Constants & Configuration
 # ---------------------------------------------------------------------------
-$FLUXER_URL    = 'https://fluxer.gg/qVj9nZUv'
-$NATIVE_DB_URL = 'https://letilav0.github.io/VISE/'
+$FLUXER_URL               = 'https://fluxer.gg/qVj9nZUv'
+$NATIVE_DB_URL            = 'https://letilav0.github.io/VISE/'
+$KEROSENE_RELEASE_API_URL = 'https://api.github.com/repos/ACDevkit/Kerosene/releases/latest'
+$KEROSENE_USER_AGENT      = 'VISE-Installer'
 
 $RUNNER_PATTERNS = @(
     'larp*.exe',
@@ -1148,6 +1155,7 @@ function Test-ManagedPayload {
         $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
                    'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt') -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
+        $Rel -match '^plugins/Kerosene/.+$' -or
         $Rel -match '^profiles/[^/]+\.json$' -or
         $Rel -match '^tools/[^/]+\.(py|ps1|sh|json)$' -or
         $Rel -match '^scripts/.+\.(luau|png|wav)$'
@@ -1296,6 +1304,426 @@ function Copy-DirectoryRecursiveTracked {
 }
 
 # ---------------------------------------------------------------------------
+# Trainer Menu Selection & Kerosene GitHub Release Helpers
+# ---------------------------------------------------------------------------
+function Resolve-MenuChoiceValue {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    switch ($Raw.Trim().ToLowerInvariant()) {
+        'vise'      { return 'vise' }
+        'vise-menu' { return 'vise' }
+        'default'   { return 'vise' }
+        'kerosene'  { return 'kerosene' }
+        'none'      { return 'none' }
+        'off'       { return 'none' }
+        default     { return $null }
+    }
+}
+
+function Parse-InstallOptions {
+    param([string[]]$Arguments)
+    $result = @{
+        MenuChoice     = ''
+        KeroseneSource = ''
+        Error          = ''
+    }
+    $i = 0
+    while ($i -lt $Arguments.Count) {
+        $arg = $Arguments[$i]
+        if ([string]::IsNullOrWhiteSpace($arg)) { $i++; continue }
+        $lower = $arg.ToLowerInvariant()
+        if ($lower -in @('--no-trainer', '--without-menu')) {
+            $result.MenuChoice = 'none'
+            $i++
+            continue
+        }
+        if ($lower -match '^(?:/|\-\-?)menu=(.+)$') {
+            $parsed = Resolve-MenuChoiceValue -Raw $Matches[1]
+            if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed)) {
+                $result.Error = "Invalid menu option '$($Matches[1])'. Expected: vise, kerosene, or none."
+                return $result
+            }
+            $result.MenuChoice = $parsed
+            $i++
+            continue
+        }
+        if ($lower -in @('-menu', '--menu', '/menu')) {
+            if (($i + 1) -ge $Arguments.Count -or [string]::IsNullOrWhiteSpace($Arguments[$i + 1])) {
+                $result.Error = "Missing value for $arg. Expected: vise, kerosene, or none."
+                return $result
+            }
+            $val = $Arguments[$i + 1]
+            $parsed = Resolve-MenuChoiceValue -Raw $val
+            if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed)) {
+                $result.Error = "Invalid menu option '$val'. Expected: vise, kerosene, or none."
+                return $result
+            }
+            $result.MenuChoice = $parsed
+            $i += 2
+            continue
+        }
+        if ($lower -match '^(?:/|\-\-?)(?:kerosene-url|keroseneurl|kerosene-zip|kerosenezip)=(.+)$') {
+            $result.KeroseneSource = $Matches[1].Trim()
+            $i++
+            continue
+        }
+        if ($lower -in @('-keroseneurl', '--kerosene-url', '/keroseneurl', '-kerosenezip', '--kerosene-zip', '/kerosenezip')) {
+            if (($i + 1) -ge $Arguments.Count -or [string]::IsNullOrWhiteSpace($Arguments[$i + 1])) {
+                $result.Error = "Missing value for $arg."
+                return $result
+            }
+            $result.KeroseneSource = $Arguments[$i + 1].Trim()
+            $i += 2
+            continue
+        }
+        $result.Error = "Unknown install option: $arg"
+        return $result
+    }
+    return $result
+}
+
+function Select-TrainerMenuChoice {
+    if (-not [string]::IsNullOrWhiteSpace($env:VISE_MENU)) {
+        $envChoice = Resolve-MenuChoiceValue -Raw $env:VISE_MENU
+        if ($null -eq $envChoice) {
+            Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, or none."
+            return $null
+        }
+        Write-Info "Using trainer menu from VISE_MENU: $envChoice"
+        return $envChoice
+    }
+
+    $options = @(
+        @{
+            Key    = 'vise'
+            Num    = '1'
+            Label  = 'VISE Menu (Recommended)'
+            Detail = 'Bundled plugins/vise-menu.asi + locales'
+            Color  = 'Green'
+        },
+        @{
+            Key    = 'kerosene'
+            Num    = '2'
+            Label  = 'Kerosene (GitHub Latest)'
+            Detail = 'ACDevkit/Kerosene via VISE ViceHook.dll'
+            Color  = 'Cyan'
+        },
+        @{
+            Key    = 'none'
+            Num    = '3'
+            Label  = 'None'
+            Detail = 'Core + Luau/VFS/MnK/Console only'
+            Color  = 'Gray'
+        }
+    )
+
+    if (Test-IsInteractiveConsole) {
+        $selected = 0
+        try {
+            Write-Host ''
+            Write-Host '  Select trainer menu to install (Up/Down + Enter, or press 1/2/3):' -ForegroundColor White
+            $drawMenu = {
+                param([int]$TopRow, [int]$Index)
+                $maxWidth = 78
+                try {
+                    if ([Console]::BufferWidth -gt 2) {
+                        $maxWidth = [Math]::Min(78, [Console]::BufferWidth - 1)
+                    }
+                } catch {}
+                for ($idx = 0; $idx -lt $options.Count; $idx++) {
+                    if ($TopRow -ge 0) {
+                        [Console]::SetCursorPosition(0, $TopRow + $idx)
+                    }
+                    $opt = $options[$idx]
+                    $isSel = ($idx -eq $Index)
+                    $prefix = if ($isSel) { '  > ' } else { '    ' }
+                    $line = "{0}[{1}] {2,-25} - {3}" -f $prefix, $opt.Num, $opt.Label, $opt.Detail
+                    if ($line.Length -gt $maxWidth) {
+                        $line = $line.Substring(0, $maxWidth)
+                    } else {
+                        $line = $line.PadRight($maxWidth)
+                    }
+                    if ($isSel) {
+                        Write-Host $line -ForegroundColor $opt.Color
+                    } else {
+                        Write-Host $line -ForegroundColor DarkGray
+                    }
+                }
+            }
+
+            $prevCursorVisible = $true
+            try { $prevCursorVisible = [Console]::CursorVisible } catch {}
+            try {
+                try { [Console]::CursorVisible = $false } catch {}
+                # Draw once first so any scrolling happens before recording TopRow.
+                & $drawMenu -1 $selected
+                $topRow = [Console]::CursorTop - $options.Count
+                if ($topRow -lt 0) { $topRow = 0 }
+
+                $confirmed = $false
+                while (-not $confirmed) {
+                    $keyInfo = [Console]::ReadKey($true)
+                    switch ($keyInfo.Key) {
+                        'UpArrow'   { $selected = ($selected + $options.Count - 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'DownArrow' { $selected = ($selected + 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'K'         { $selected = ($selected + $options.Count - 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'W'         { $selected = ($selected + $options.Count - 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'J'         { $selected = ($selected + 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'S'         { $selected = ($selected + 1) % $options.Count; & $drawMenu $topRow $selected }
+                        'D1'        { $selected = 0; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'NumPad1'   { $selected = 0; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'D2'        { $selected = 1; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'NumPad2'   { $selected = 1; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'D3'        { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'NumPad3'   { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'Y'         { $selected = 0; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'N'         { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'Enter'     { $confirmed = $true }
+                        'Spacebar'  { $confirmed = $true }
+                    }
+                }
+                [Console]::SetCursorPosition(0, $topRow + $options.Count)
+                Write-Host ''
+                return $options[$selected].Key
+            } finally {
+                try { [Console]::CursorVisible = $prevCursorVisible } catch {}
+            }
+        } catch {
+            # Console does not support raw key reads or cursor positioning; fall through to numbered prompt.
+        }
+    }
+
+    Write-Host ''
+    Write-Host '  Select trainer menu to install:' -ForegroundColor White
+    foreach ($opt in $options) {
+        Write-Host ("    [{0}] {1,-25} - {2}" -f $opt.Num, $opt.Label, $opt.Detail) -ForegroundColor $opt.Color
+    }
+    Write-Host ''
+    while ($true) {
+        $trainerChoice = Read-PromptLine '  [Y/n] Install built-in trainer menu? [1=VISE (default), 2=Kerosene, 3/n=None]: '
+        if ($null -eq $trainerChoice) { return 'vise' }
+        $norm = $trainerChoice.Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($norm) -or $norm -in @('1', 'y', 'yes', 'vise', 'vise-menu')) {
+            return 'vise'
+        }
+        if ($norm -in @('2', 'k', 'kerosene')) {
+            return 'kerosene'
+        }
+        if ($norm -in @('3', 'n', 'no', 'none')) {
+            return 'none'
+        }
+        Write-Warn "Unknown selection '$trainerChoice'. Enter 1 (VISE Menu), 2 (Kerosene), or 3 (None)."
+    }
+}
+
+function Enable-Tls12Safe {
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol =
+            [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch {}
+}
+
+function Get-KeroseneZipEntryTargetRel {
+    param([Parameter(Mandatory = $true)][string]$EntryFullName)
+    $norm = ($EntryFullName -replace '\\', '/').TrimStart('/')
+    if ([string]::IsNullOrWhiteSpace($norm) -or $norm.EndsWith('/')) { return '' }
+    if ($norm -match '[:\x00-\x1f]|(^|/)(\.{1,2})(/|$)|//|[. ](/|$)') { return '' }
+
+    $leaf = $norm.Substring($norm.LastIndexOf('/') + 1)
+    # Never extract Kerosene's own hook/proxy/runtime DLLs; VISE provides xinput1_4.dll and ViceHook.dll.
+    if ($leaf -in @('ViceHook.dll', 'xinput1_4.dll', 'SDL3.dll')) { return '' }
+
+    if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene\.asi$' -or $norm -ieq 'Kerosene.asi') {
+        return 'plugins/Kerosene.asi'
+    }
+    if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene/(.+)$' -or $norm -imatch '^Kerosene/(.+)$') {
+        $sub = $Matches[1]
+        if ([string]::IsNullOrWhiteSpace($sub) -or $sub -match '(^|/)(\.data)(/|$)') { return '' }
+        return "plugins/Kerosene/$sub"
+    }
+    return ''
+}
+
+function Test-KeroseneArchiveContainsPlugin {
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ((Get-KeroseneZipEntryTargetRel -EntryFullName $entry.FullName) -ieq 'plugins/Kerosene.asi') {
+                return $true
+            }
+        }
+        return $false
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Download-FileToPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    if ([System.IO.File]::Exists($Source)) {
+        [System.IO.File]::Copy($Source, $Destination, $true)
+        return
+    }
+    $uri = $null
+    if ([System.Uri]::TryCreate($Source, [System.UriKind]::Absolute, [ref]$uri) -and $uri.IsFile) {
+        if (-not [System.IO.File]::Exists($uri.LocalPath)) {
+            throw "Local Kerosene archive not found: $($uri.LocalPath)"
+        }
+        [System.IO.File]::Copy($uri.LocalPath, $Destination, $true)
+        return
+    }
+    Enable-Tls12Safe
+    $prevProgress = if (Test-Path Variable:ProgressPreference) { $ProgressPreference } else { 'Continue' }
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -Uri $Source -OutFile $Destination -Headers @{ 'User-Agent' = $KEROSENE_USER_AGENT } -UseBasicParsing -TimeoutSec 120
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
+}
+
+function Fetch-KeroseneArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$TempDir,
+        [string]$DirectSource = '',
+        [string]$ApiUrl = ''
+    )
+    Ensure-Directory -DirPath $TempDir
+
+    if (-not [string]::IsNullOrWhiteSpace($DirectSource)) {
+        Write-Info "Fetching Kerosene archive from: $DirectSource"
+        $zipPath = Join-Path $TempDir 'kerosene.zip'
+        Download-FileToPath -Source $DirectSource -Destination $zipPath
+        if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath)) {
+            throw 'Archive does not contain mods/Kerosene.asi.'
+        }
+        $assetName = try { [System.IO.Path]::GetFileName($DirectSource) } catch { 'kerosene.zip' }
+        Write-Ok "Fetched Kerosene archive ($assetName)"
+        return @{ ZipPath = $zipPath; Tag = 'custom'; AssetName = $assetName }
+    }
+
+    $releaseUrl = if (-not [string]::IsNullOrWhiteSpace($ApiUrl)) { $ApiUrl } else { $KEROSENE_RELEASE_API_URL }
+    Write-Info 'Querying latest Kerosene release from ACDevkit/Kerosene on GitHub...'
+    Enable-Tls12Safe
+    $headers = @{
+        'User-Agent' = $KEROSENE_USER_AGENT
+        'Accept'     = 'application/vnd.github+json'
+    }
+    $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers -TimeoutSec 30
+    if ($null -eq $release -or -not $release.PSObject.Properties['assets']) {
+        throw 'GitHub release response did not include an assets list.'
+    }
+    $tag = if ($release.PSObject.Properties['tag_name'] -and -not [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
+        [string]$release.tag_name
+    } else {
+        'latest'
+    }
+
+    $zipAssets = @($release.assets | Where-Object {
+        $null -ne $_ -and
+        $_.PSObject.Properties['name'] -and
+        $_.PSObject.Properties['browser_download_url'] -and
+        ([string]$_.name) -ilike '*.zip' -and
+        -not [string]::IsNullOrWhiteSpace([string]$_.browser_download_url)
+    })
+    if ($zipAssets.Count -eq 0) {
+        throw "No .zip release assets found for ACDevkit/Kerosene ($tag)."
+    }
+
+    # Prefer *-larp.zip first, then try remaining .zip assets until one contains Kerosene.asi.
+    $orderedAssets = @(
+        @($zipAssets | Where-Object { ([string]$_.name) -ilike '*-larp.zip' }) +
+        @($zipAssets | Where-Object { ([string]$_.name) -inotlike '*-larp.zip' })
+    )
+
+    $attempt = 0
+    foreach ($asset in $orderedAssets) {
+        $attempt++
+        $assetName = [string]$asset.name
+        $assetUrl  = [string]$asset.browser_download_url
+        $zipPath   = Join-Path $TempDir ("kerosene-$attempt.zip")
+        Write-Info "Downloading Kerosene $tag ($assetName) from GitHub..."
+        Download-FileToPath -Source $assetUrl -Destination $zipPath
+        if (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath) {
+            Write-Ok "Downloaded Kerosene $tag ($assetName)"
+            return @{ ZipPath = $zipPath; Tag = $tag; AssetName = $assetName }
+        }
+        Write-Warn "Asset '$assetName' does not contain Kerosene.asi; checking next .zip asset..."
+    }
+    throw "No .zip asset in ACDevkit/Kerosene ($tag) contained Kerosene.asi."
+}
+
+function Install-KeroseneFromArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$TempDir,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles,
+        [Parameter(Mandatory = $true)][hashtable]$OldHashes,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $pluginsRoot = [System.IO.Path]::GetFullPath((Join-Path $TargetDir 'plugins')).TrimEnd('\') + '\'
+    $stageDir = Join-Path $TempDir 'stage'
+    Ensure-Directory -DirPath $stageDir
+
+    $extractedAsi = $false
+    $assetCount = 0
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $relTarget = Get-KeroseneZipEntryTargetRel -EntryFullName $entry.FullName
+            if ([string]::IsNullOrWhiteSpace($relTarget)) { continue }
+            if (-not (Test-ManagedPayload -Rel $relTarget)) { continue }
+
+            $destFile = [System.IO.Path]::GetFullPath((Join-Path $TargetDir ($relTarget -replace '/', '\')))
+            if (-not $destFile.StartsWith($pluginsRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to extract Kerosene entry outside plugins/: $($entry.FullName)"
+            }
+
+            $stagedFile = Join-Path $stageDir ([System.IO.Path]::GetRandomFileName())
+            try {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $stagedFile, $true)
+                $srcHash = Get-FileSha256Lower -LiteralPath $stagedFile
+                $oldHash = $OldHashes[$relTarget]
+                if ($relTarget -ieq 'plugins/Kerosene.asi' -and [System.IO.File]::Exists($destFile)) {
+                    $current = Get-FileSha256Lower -LiteralPath $destFile
+                    if ($current -cne $srcHash -and (-not $oldHash -or $current -cne $oldHash)) {
+                        $bak = Backup-PreVise -LiteralPath $destFile
+                        Write-Info "Backed up existing $relTarget to $bak"
+                    }
+                }
+                Write-InstallFile -Source $stagedFile -Destination $destFile -Journal $Journal
+                $NewHashes[$relTarget] = $srcHash
+                $TrackedFiles.Add($relTarget)
+                if ($relTarget -ieq 'plugins/Kerosene.asi') {
+                    $extractedAsi = $true
+                } else {
+                    $assetCount++
+                }
+            } finally {
+                if ([System.IO.File]::Exists($stagedFile)) {
+                    [System.IO.File]::Delete($stagedFile)
+                }
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    if (-not $extractedAsi) {
+        throw 'Kerosene archive did not contain mods/Kerosene.asi.'
+    }
+    return $assetCount
+}
+
+# ---------------------------------------------------------------------------
 # Core Install / Upgrade Implementation (returns integer exit code)
 # ---------------------------------------------------------------------------
 function Invoke-InstallCore {
@@ -1303,7 +1731,8 @@ function Invoke-InstallCore {
         [Parameter(Mandatory = $true)][string]$TargetDir,
         [string[]]$RunnerExes = @(),
         [bool]$Interactive = $true,
-        [bool]$InstallTrainer = $true
+        [ValidateSet('vise', 'kerosene', 'none')][string]$MenuChoice = 'vise',
+        [string]$KeroseneSource = ''
     )
 
     if (-not (Test-BundleReady)) {
@@ -1328,9 +1757,42 @@ function Invoke-InstallCore {
     $iniStatus = 'created'
     $journal = [System.Collections.Stack]::new()
     $committed = $false
+    $effectiveMenu = $MenuChoice
+    $keroseneTempDir = $null
+    $keroseneArchive = $null
 
     try {
         if (-not $sameFolder) { Assert-BundleChecksums }
+
+        if ($effectiveMenu -eq 'kerosene') {
+            $keroseneTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('vise-kerosene-' + [System.IO.Path]::GetRandomFileName())
+            $directSrc = $KeroseneSource
+            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
+            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_ZIP }
+            $apiOverride = $env:VISE_KEROSENE_API_URL
+            try {
+                $keroseneArchive = Fetch-KeroseneArchive -TempDir $keroseneTempDir -DirectSource $directSrc -ApiUrl $apiOverride
+            } catch {
+                Write-Host ''
+                Write-Err "Could not download Kerosene from ACDevkit/Kerosene GitHub Releases: $($_.Exception.Message)"
+                Write-Host '      (Check your internet connection, or GitHub API rate limits.)' -ForegroundColor Yellow
+                if ($Interactive) {
+                    $fallbackChoice = Read-PromptLine '  [Y/n] Install bundled VISE Menu (vise-menu.asi) instead? (N = no trainer menu): '
+                    if ($null -eq $fallbackChoice -or $fallbackChoice.Trim() -notmatch '^n(o)?$') {
+                        $effectiveMenu = 'vise'
+                        Write-Info 'Falling back to bundled VISE Menu (vise-menu.asi).'
+                    } else {
+                        $effectiveMenu = 'none'
+                        Write-Info 'Continuing VISE installation without a trainer menu.'
+                    }
+                } else {
+                    $effectiveMenu = 'vise'
+                    Write-Warn 'Falling back to bundled VISE Menu (vise-menu.asi) so VISE installation completes cleanly.'
+                }
+            }
+        }
+
+        $installViseMenu = ($effectiveMenu -eq 'vise')
         $record = Read-InstallRecord -Dir $TargetDir
         $listed = @{}
         $hasChecksumInventory = $false
@@ -1391,6 +1853,9 @@ function Invoke-InstallCore {
             $newHashes[$dll] = if ($sameFolder) { $record.Hashes[$dll] } else { Get-FileSha256Lower -LiteralPath $src }
             Write-Ok "Installed $liveDll"
         }
+        if ($effectiveMenu -eq 'kerosene' -and -not [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
+            Write-Warn "ViceHook.dll was not found in the bundle or target folder; Kerosene requires VISE's ViceHook.dll bridge at the runner root."
+        }
 
         # 2b. Machine-readable bundle manifest (when present in bundle).
         $srcBundleManifest = Join-Path $BundleDir 'vise-bundle.json'
@@ -1436,29 +1901,77 @@ function Invoke-InstallCore {
         $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
-        $skipPlugin = if ($InstallTrainer) { '' } else { $TRAINER_PLUGIN }
-        if (-not $InstallTrainer -and $sameFolder) {
+        $skipPlugin = if ($installViseMenu) { '' } else { $TRAINER_PLUGIN }
+        if (-not $installViseMenu) {
             $activeTrainer = Join-Path $TargetDir $TRAINER_PLUGIN
-            if ([System.IO.File]::Exists($activeTrainer)) {
-                $disabledTrainer = Join-Path $TargetDir 'plugins/.disabled/vise-menu.asi'
-                if ([System.IO.File]::Exists($disabledTrainer)) {
-                    throw 'Both active and disabled copies of vise-menu.asi exist. Move one copy before opting out.'
+            $disabledTrainer = Join-Path $TargetDir 'plugins/.disabled/vise-menu.asi'
+            if ($sameFolder) {
+                if ([System.IO.File]::Exists($activeTrainer)) {
+                    if ([System.IO.File]::Exists($disabledTrainer)) {
+                        throw 'Both active and disabled copies of vise-menu.asi exist. Move one copy before opting out.'
+                    }
+                    if (-not $hasChecksumInventory -and -not $record.Hashes[$TRAINER_PLUGIN]) {
+                        $record.Hashes[$TRAINER_PLUGIN] = Get-FileSha256Lower -LiteralPath $activeTrainer
+                    }
+                    Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
+                    [System.IO.File]::Move($activeTrainer, $disabledTrainer)
+                    $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
+                    Write-Ok 'Moved the bundled trainer to plugins/.disabled/vise-menu.asi'
                 }
-                if (-not $hasChecksumInventory -and -not $record.Hashes[$TRAINER_PLUGIN]) {
-                    $record.Hashes[$TRAINER_PLUGIN] = Get-FileSha256Lower -LiteralPath $activeTrainer
+                if ($record.Hashes[$TRAINER_PLUGIN]) {
+                    $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
+                    $trackedFiles.Add($TRAINER_PLUGIN)
                 }
-                Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
-                [System.IO.File]::Move($activeTrainer, $disabledTrainer)
-                $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
-                Write-Ok 'Moved the bundled trainer to plugins/.disabled/vise-menu.asi'
+            } else {
+                if ([System.IO.File]::Exists($activeTrainer)) {
+                    $currentTrainerHash = Get-FileSha256Lower -LiteralPath $activeTrainer
+                    $isRecordedTrainer = ($record.Hashes[$TRAINER_PLUGIN] -and $currentTrainerHash -ceq $record.Hashes[$TRAINER_PLUGIN])
+                    if ($isRecordedTrainer) {
+                        $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+                        [System.IO.File]::Move($activeTrainer, $retired)
+                        $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
+                        Write-Ok 'Removed previous plugins/vise-menu.asi to avoid F4 hotkey conflict'
+                    } elseif ($effectiveMenu -eq 'kerosene') {
+                        $bak = Backup-PreVise -LiteralPath $activeTrainer
+                        Write-Info "Backed up existing plugins/vise-menu.asi to $bak"
+                        if (-not [System.IO.File]::Exists($disabledTrainer)) {
+                            Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
+                            [System.IO.File]::Move($activeTrainer, $disabledTrainer)
+                            $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
+                            Write-Ok 'Disabled existing plugins/vise-menu.asi (moved to plugins/.disabled/vise-menu.asi) to avoid F4 conflict with Kerosene'
+                        } else {
+                            $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+                            [System.IO.File]::Move($activeTrainer, $retired)
+                            $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
+                            Write-Ok "Removed active plugins/vise-menu.asi (backup saved as $bak) to avoid F4 conflict with Kerosene"
+                        }
+                    }
+                } elseif ([System.IO.File]::Exists($disabledTrainer) -and $record.Hashes[$TRAINER_PLUGIN]) {
+                    $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
+                    $trackedFiles.Add($TRAINER_PLUGIN)
+                }
             }
-        }
-        if (-not $InstallTrainer -and $record.Hashes[$TRAINER_PLUGIN]) {
-            $newHashes[$TRAINER_PLUGIN] = $record.Hashes[$TRAINER_PLUGIN]
-            $trackedFiles.Add($TRAINER_PLUGIN)
+        } elseif ($record.Hashes['plugins/Kerosene.asi']) {
+            $activeKerosene = Join-Path $TargetDir 'plugins\Kerosene.asi'
+            $disabledKerosene = Join-Path $TargetDir 'plugins\.disabled\Kerosene.asi'
+            if ([System.IO.File]::Exists($activeKerosene) -and
+                (Get-FileSha256Lower -LiteralPath $activeKerosene) -ceq $record.Hashes['plugins/Kerosene.asi'] -and
+                -not [System.IO.File]::Exists($disabledKerosene)) {
+                Ensure-Directory -DirPath (Split-Path -Parent $disabledKerosene)
+                [System.IO.File]::Move($activeKerosene, $disabledKerosene)
+                $journal.Push(@{ Path = $activeKerosene; Backup = $null; MovedTo = $disabledKerosene })
+                $newHashes['plugins/Kerosene.asi'] = $record.Hashes['plugins/Kerosene.asi']
+                $trackedFiles.Add('plugins/Kerosene.asi')
+                Write-Ok 'Moved previous VISE-installed Kerosene.asi to plugins/.disabled/Kerosene.asi to avoid F4 hotkey conflict'
+            }
         }
         $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
+
+        if ($effectiveMenu -eq 'kerosene' -and $null -ne $keroseneArchive) {
+            $kAssetsCount = Install-KeroseneFromArchive -ZipPath $keroseneArchive.ZipPath -TargetDir $TargetDir -TempDir $keroseneTempDir -TrackedFiles $trackedFiles -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
+            Write-Ok "Installed Kerosene $($keroseneArchive.Tag) -> plugins/Kerosene.asi + plugins/Kerosene/ ($kAssetsCount asset file(s); using VISE ViceHook.dll bridge)"
+        }
 
         $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
@@ -1536,6 +2049,7 @@ function Invoke-InstallCore {
             schema                      = 'vise.installer_manifest.v1'
             installed_at_utc            = [DateTime]::UtcNow.ToString('o')
             bundle_name                 = $BundleFolderName
+            trainer_menu                = $effectiveMenu
             runner_exes                 = @($RunnerExes)
             backed_up_existing_xinput   = $hasXinputBackup
             backed_up_existing_vicehook = $hasViceHookBackup
@@ -1569,6 +2083,8 @@ function Invoke-InstallCore {
         Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
         if ($installedPlugins -contains 'vise-menu.asi') {
             Write-Host '    2. Press F4 in-game to open the VISE Trainer Menu.' -ForegroundColor Gray
+        } elseif ($installedPlugins -contains 'Kerosene.asi') {
+            Write-Host '    2. Press F4 in-game to open Kerosene (powered by VISE ViceHook.dll bridge).' -ForegroundColor Gray
         }
         if ($installedPlugins -contains 'vise-mnk.asi') {
             Write-Host '    3. PC Mouse & Keyboard (vise-mnk.asi) is active by default (F2 = Mouse Look).' -ForegroundColor Gray
@@ -1597,6 +2113,9 @@ function Invoke-InstallCore {
         return 1
     } finally {
         Complete-InstallJournal -Journal $journal -Committed $committed
+        if (-not [string]::IsNullOrWhiteSpace($keroseneTempDir) -and [System.IO.Directory]::Exists($keroseneTempDir)) {
+            try { [System.IO.Directory]::Delete($keroseneTempDir, $true) } catch {}
+        }
     }
 }
 
@@ -1807,6 +2326,21 @@ function Invoke-UninstallCore {
         }
 
         # Remove VISE directories ONLY if completely empty (never touch user files!).
+        $keroseneDir = Join-Path $TargetDir 'plugins\Kerosene'
+        if ([System.IO.Directory]::Exists($keroseneDir)) {
+            $kSubDirs = @(Get-ChildItem -LiteralPath $keroseneDir -Directory -Recurse -ErrorAction SilentlyContinue |
+                Sort-Object { $_.FullName.Length } -Descending)
+            foreach ($kd in $kSubDirs) {
+                $kChildren = @(Get-ChildItem -LiteralPath $kd.FullName -Force -ErrorAction SilentlyContinue)
+                if ($kChildren.Count -eq 0) {
+                    [System.IO.Directory]::Delete($kd.FullName, $false)
+                }
+            }
+            $kRootChildren = @(Get-ChildItem -LiteralPath $keroseneDir -Force -ErrorAction SilentlyContinue)
+            if ($kRootChildren.Count -eq 0) {
+                [System.IO.Directory]::Delete($keroseneDir, $false)
+            }
+        }
         $dirsToPrune = @(
             'mods\stream',
             'mods',
@@ -1873,9 +2407,12 @@ function Invoke-InstallViseInteractive {
         return
     }
 
-    $trainerChoice = Read-PromptLine '  [Y/n] Install built-in trainer menu (vise-menu.asi)? '
-    $installTrainer = $trainerChoice -notmatch '^\s*n(o)?\s*$'
-    $null = Invoke-InstallCore -TargetDir $selection.DirPath -RunnerExes $selection.RunnerExes -Interactive $true -InstallTrainer $installTrainer
+    $menuChoice = Select-TrainerMenuChoice
+    if ($null -eq $menuChoice) {
+        Wait-ForEnter
+        return
+    }
+    $null = Invoke-InstallCore -TargetDir $selection.DirPath -RunnerExes $selection.RunnerExes -Interactive $true -MenuChoice $menuChoice
     Wait-ForEnter
 }
 
@@ -1898,10 +2435,11 @@ function Invoke-UninstallViseInteractive {
 function Show-CliUsage {
     Write-Host 'VISE 1-Click Installer CLI Usage:' -ForegroundColor Cyan
     Write-Host '  Install-VISE.cmd                           Launch interactive installer menu'
-    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [--no-trainer] Install / upgrade'
+    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|none | --no-trainer]'
     Write-Host '  Install-VISE.cmd /uninstall "<runner_dir>" Non-interactive clean uninstall'
     Write-Host '  Install-VISE.cmd /help                     Show this help text'
     Write-Host ''
+    Write-Host 'Environment overrides: VISE_MENU=vise|kerosene|none'
     Write-Host 'Exit codes: 0=OK, 1=Error/Bad args, 2=Missing bundle DLLs, 3=Runner running/locked, 4=Nothing to uninstall'
 }
 
@@ -1923,16 +2461,36 @@ if (-not [string]::IsNullOrWhiteSpace($arg1)) {
                 Show-CliUsage
                 exit 1
             }
-            $trainerFlag = $env:VISE_ARG3
-            if ($trainerFlag -and $trainerFlag -notin @('--no-trainer', '--without-menu')) {
-                Write-Err "Unknown install option: $trainerFlag"
+            $extraArgs = [System.Collections.Generic.List[string]]::new()
+            foreach ($idx in 3..8) {
+                $val = [Environment]::GetEnvironmentVariable("VISE_ARG$idx")
+                if (-not [string]::IsNullOrWhiteSpace($val)) {
+                    $extraArgs.Add($val.Trim())
+                }
+            }
+            $opts = Parse-InstallOptions -Arguments $extraArgs.ToArray()
+            if (-not [string]::IsNullOrWhiteSpace($opts.Error)) {
+                Write-Err $opts.Error
                 exit 1
+            }
+            $menuChoice = $opts.MenuChoice
+            if ([string]::IsNullOrWhiteSpace($menuChoice)) {
+                if (-not [string]::IsNullOrWhiteSpace($env:VISE_MENU)) {
+                    $envMenu = Resolve-MenuChoiceValue -Raw $env:VISE_MENU
+                    if ($null -eq $envMenu) {
+                        Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, or none."
+                        exit 1
+                    }
+                    $menuChoice = $envMenu
+                } else {
+                    $menuChoice = 'vise'
+                }
             }
             $sel = Resolve-ExplicitTargetPath -RawPath $arg2 -Mode 'install'
             if ($null -eq $sel) {
                 exit 1
             }
-            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -InstallTrainer (-not $trainerFlag)
+            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -MenuChoice $menuChoice -KeroseneSource $opts.KeroseneSource
             exit $code
         }
         '^(/|\-\-?)uninstall$' {

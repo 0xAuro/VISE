@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
@@ -12,7 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 from pathlib import Path
 
 INSTALLER = Path(__file__).resolve().parent / "Install-VISE.cmd"
@@ -911,6 +914,227 @@ class InstallViseCmdTests(unittest.TestCase):
         # Listed among the detected folders, so found through the launcher's config.
         self.assertRegex(output, r"\[\d+\] " + re.escape(str(vodka_dir)) + r"  \[")
         self.assertTrue((vodka_dir / "xinput1_4.dll").is_file())
+
+    def make_mock_kerosene_zip(self, zip_path: Path, version: str = "0.12.0") -> None:
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("install.bat", "@echo off\n")
+            zf.writestr("INSTALL.txt", "instructions\n")
+            zf.writestr("bin/xinput1_4.dll", f"kerosene foreign xinput {version}")
+            zf.writestr("sdl3/SDL3.dll", f"kerosene foreign sdl3 {version}")
+            zf.writestr("mods/ViceHook.dll", f"kerosene foreign vicehook {version}")
+            zf.writestr("mods/Kerosene.asi", f"kerosene asi {version}")
+            zf.writestr("mods/Kerosene/banner.png", f"banner {version}")
+            zf.writestr("mods/Kerosene/themes/dark.ini", f"[theme]\nname=dark-{version}\n")
+            zf.writestr("mods/Kerosene/ViceHook.dll", "nested foreign vicehook")
+            zf.writestr("mods/Kerosene/../escaped.dll", "zipslip")
+
+    def test_menu_default_and_none_cli_flags(self) -> None:
+        self.make_bundle("1")
+        out_default = self.run_installer("/install")
+        self.assertTrue(self.exists("plugins/vise-menu.asi"))
+        self.assertIn("Press F4 in-game to open the VISE Trainer Menu", out_default)
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertEqual(manifest.get("trainer_menu"), "vise")
+
+        # Switching to -Menu none cleanly removes the VISE-installed vise-menu.asi.
+        out_none = self.run_installer("/install", 0, "-Menu", "none")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertTrue(self.exists("xinput1_4.dll"))
+        self.assertTrue(self.exists("vise_core.dll"))
+        self.assertNotIn("Press F4", out_none)
+        manifest_none = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertEqual(manifest_none.get("trainer_menu"), "none")
+
+        # Fresh install with -Menu none also skips vise-menu.asi.
+        self.run_installer("/uninstall")
+        out_fresh_none = self.run_installer("/install", 0, "-Menu", "none")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertTrue(self.exists("xinput1_4.dll"))
+        self.assertNotIn("Press F4", out_fresh_none)
+
+        # Invalid menu choice fails fast with exit code 1.
+        out_bad = self.run_installer("/install", 1, "-Menu", "bogus")
+        self.assertIn("Invalid menu option", out_bad)
+
+    def test_menu_kerosene_local_zip_and_mock_github_release(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook bridge 1")
+        mock_zip = self.root / "Kerosene-0.12.0-larp.zip"
+        self.make_mock_kerosene_zip(mock_zip, "0.12.0")
+
+        # Part A: -Menu kerosene with a local ZIP path extracts ONLY Kerosene.asi + Kerosene/.
+        out = self.run_installer("/install", 0, "-Menu", "kerosene", "-KeroseneUrl", str(mock_zip))
+        self.assertIn("Press F4 in-game to open Kerosene", out)
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.12.0")
+        self.assertEqual(self.read("plugins/Kerosene/banner.png"), "banner 0.12.0")
+        self.assertEqual(self.read("plugins/Kerosene/themes/dark.ini"), "[theme]\nname=dark-0.12.0\n")
+        # Never extract Kerosene's own ViceHook.dll, xinput1_4.dll, SDL3.dll, or batch scripts.
+        self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
+        self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("plugins/ViceHook.dll"))
+        self.assertFalse(self.exists("plugins/Kerosene/ViceHook.dll"))
+        self.assertFalse(self.exists("plugins/escaped.dll"))
+        self.assertFalse(self.exists("mods/ViceHook.dll"))
+        self.assertFalse(self.exists("install.bat"))
+        self.assertFalse(self.exists("SDL3.dll"))
+
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertEqual(manifest.get("trainer_menu"), "kerosene")
+        self.assertIn("plugins/Kerosene.asi", manifest["installed_files"])
+        self.assertIn("plugins/Kerosene/banner.png", manifest["installed_files"])
+        self.assertIn("ViceHook.dll", manifest["installed_files"])
+
+        # User-created files under plugins/Kerosene/ survive uninstall; installer files are cleaned up.
+        self.write("plugins/Kerosene/user_custom.ini", "keep=1\n")
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+        self.assertFalse(self.exists("plugins/Kerosene/banner.png"))
+        self.assertFalse(self.exists("plugins/Kerosene/themes/dark.ini"))
+        self.assertFalse(self.exists("plugins/Kerosene/themes"))
+        self.assertEqual(self.read("plugins/Kerosene/user_custom.ini"), "keep=1\n")
+        (self.runner / "plugins" / "Kerosene" / "user_custom.ini").unlink()
+        (self.runner / "plugins" / "Kerosene").rmdir()
+        (self.runner / "plugins").rmdir()
+
+        # Part B: Prior VISE install with vise-menu.asi -> switch to Kerosene via mock GitHub Releases API.
+        self.run_installer("/install")
+        self.assertTrue(self.exists("plugins/vise-menu.asi"))
+
+        mock_zip_v2 = self.root / "Kerosene-0.13.0-larp.zip"
+        self.make_mock_kerosene_zip(mock_zip_v2, "0.13.0")
+        zip_bytes = mock_zip_v2.read_bytes()
+        requests_seen: list[tuple[str, str]] = []
+
+        class MockGitHubHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                ua = self.headers.get("User-Agent", "")
+                requests_seen.append((self.path, ua))
+                if self.path == "/releases/latest":
+                    base = f"http://127.0.0.1:{self.server.server_port}"
+                    payload = json.dumps({
+                        "tag_name": "v0.13.0-alpha",
+                        "assets": [
+                            {"name": "Kerosene-0.13.0-SHA256SUMS.txt", "browser_download_url": f"{base}/sums.txt"},
+                            {"name": "Kerosene-0.13.0-victory-darner.zip", "browser_download_url": f"{base}/darner.zip"},
+                            {"name": "Kerosene-0.13.0-larp.zip", "browser_download_url": f"{base}/larp.zip"},
+                        ],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/larp.zip":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(zip_bytes)))
+                    self.end_headers()
+                    self.wfile.write(zip_bytes)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGitHubHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        api_url = f"http://127.0.0.1:{server.server_port}/releases/latest"
+        res = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(self.runner), "-Menu", "kerosene"],
+            env=dict(os.environ, VISE_KEROSENE_API_URL=api_url),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        output = (res.stdout + res.stderr).decode("utf-8", "replace")
+        self.assertEqual(res.returncode, 0, output)
+        self.assertIn(("/releases/latest", "VISE-Installer"), requests_seen)
+        self.assertIn(("/larp.zip", "VISE-Installer"), requests_seen)
+        self.assertNotIn("/darner.zip", [p for p, _ in requests_seen])
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.13.0")
+        self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
+        self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+
+    def test_menu_kerosene_interactive_and_download_failure_fallback(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook bridge 1")
+        mock_zip = self.root / "Kerosene-interactive-larp.zip"
+        self.make_mock_kerosene_zip(mock_zip, "0.14.0")
+
+        # Interactive fallback picker: enter "2" to pick Kerosene.
+        res = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
+            env=dict(os.environ, VISE_KEROSENE_URL=str(mock_zip)),
+            input="2\n\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 0, output)
+        self.assertIn("Kerosene", output)
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.14.0")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
+
+        # Clean runner for download-failure tests.
+        self.run_installer("/uninstall")
+
+        class RateLimitHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b'{"message":"API rate limit exceeded"}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RateLimitHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        fail_api = f"http://127.0.0.1:{server.server_port}/releases/latest"
+
+        # Non-interactive download failure prints clear error and falls back to VISE Menu cleanly.
+        res_ni = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(self.runner), "-Menu", "kerosene"],
+            env=dict(os.environ, VISE_KEROSENE_API_URL=fail_api),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        out_ni = (res_ni.stdout + res_ni.stderr).decode("utf-8", "replace")
+        self.assertEqual(res_ni.returncode, 0, out_ni)
+        self.assertIn("Could not download Kerosene", out_ni)
+        self.assertIn("Falling back to bundled VISE Menu", out_ni)
+        self.assertTrue(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+
+        # Interactive download failure: pick Kerosene ("2"), then decline VISE Menu fallback ("n").
+        self.run_installer("/uninstall")
+        res_int = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
+            env=dict(os.environ, VISE_KEROSENE_API_URL=fail_api),
+            input="2\nn\n\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        out_int = res_int.stdout + res_int.stderr
+        self.assertEqual(res_int.returncode, 0, out_int)
+        self.assertIn("Could not download Kerosene", out_int)
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+        self.assertTrue(self.exists("xinput1_4.dll"))
+        self.assertTrue(self.exists("ViceHook.dll"))
 
 
 if __name__ == "__main__":
