@@ -1,0 +1,406 @@
+#include "sandbox_toys.hpp"
+#include "training_levels.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] kerosene_ports_tests.cpp:%d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+bool approx(float a, float b, float eps = 1e-3f) noexcept {
+    return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= eps;
+}
+
+// ---------------------------------------------------------------------------
+// Training Levels unit tests (bounds, rewards, appearance, and VM ArenaScanner)
+// ---------------------------------------------------------------------------
+
+struct FakeArena {
+    std::vector<uint8_t> mem;
+    std::uintptr_t map_type = 0x123456789ABCDEF0ull;
+    bool fail_body_write = false;
+    std::uintptr_t body_addr_to_fail = 0u;
+
+    explicit FakeArena(std::size_t size = 65536u) : mem(size, 0u) {}
+
+    [[nodiscard]] std::uintptr_t base() const noexcept {
+        return reinterpret_cast<std::uintptr_t>(mem.data());
+    }
+
+    [[nodiscard]] vise_menu::training::ArenaBounds bounds() const noexcept {
+        return {base(), mem.size(), map_type};
+    }
+
+    static vise_menu::training::ArenaBounds query_cb(void* ctx) noexcept {
+        return static_cast<const FakeArena*>(ctx)->bounds();
+    }
+
+    static bool read_cb(void* ctx, std::uintptr_t addr, void* out, std::size_t n) noexcept {
+        const auto* self = static_cast<const FakeArena*>(ctx);
+        if (!self->bounds().contains(addr, n)) {
+            return false;
+        }
+        std::memcpy(out, reinterpret_cast<const void*>(addr), n);
+        return true;
+    }
+
+    static bool replace_cb(void* ctx, std::uintptr_t addr, const void* before, const void* after, std::size_t n) noexcept {
+        auto* self = static_cast<FakeArena*>(ctx);
+        if (!self->bounds().contains(addr, n)) {
+            return false;
+        }
+        if (self->fail_body_write && addr == self->body_addr_to_fail) {
+            return false;
+        }
+        if (std::memcmp(reinterpret_cast<const void*>(addr), before, n) != 0) {
+            return false;
+        }
+        std::memcpy(reinterpret_cast<void*>(addr), after, n);
+        return true;
+    }
+
+    [[nodiscard]] vise_menu::training::ArenaOps ops() noexcept {
+        return {this, &query_cb, &read_cb, &replace_cb};
+    }
+};
+
+void test_training_bounds_and_math() {
+    using namespace vise_menu::training;
+
+    CHECK(is_valid_character(0));
+    CHECK(is_valid_character(1));
+    CHECK(!is_valid_character(-1));
+    CHECK(!is_valid_character(2));
+
+    CHECK(character_index_from_perschar(kCharacterHashes[0]) == 0);
+    CHECK(character_index_from_perschar(kCharacterHashes[1]) == 1);
+    CHECK(character_index_from_perschar(0xDEADBEEFu) == -1);
+
+    // Jason caps at index 3 (level 4) for all skills; Lucia Strength reaches index 4 (level 5).
+    CHECK(highest_level_index(0, Skill::Strength) == 3);
+    CHECK(highest_level_index(0, Skill::Cardio) == 3);
+    CHECK(highest_level_index(0, Skill::Focus) == 3);
+    CHECK(highest_level_index(1, Skill::Strength) == 4);
+    CHECK(highest_level_index(1, Skill::Cardio) == 3);
+    CHECK(highest_level_index(1, Skill::Focus) == 3);
+
+    CHECK(max_sessions(Skill::Strength) == 3);
+    CHECK(max_sessions(Skill::Cardio) == 3);
+    CHECK(max_sessions(Skill::Focus) == 0);
+
+    CHECK(is_allowed_value(1, Skill::Strength, {4, 0, 0}));
+    CHECK(!is_allowed_value(0, Skill::Strength, {4, 0, 0}));
+    CHECK(!is_allowed_value(0, Skill::Focus, {2, 10, 1}));
+    CHECK(!is_allowed_value(0, Skill::Cardio, {1, -5, 0}));
+    CHECK(!is_allowed_value(0, Skill::Cardio, {1, 0, 4}));
+
+    const SkillValue clamped = clamp_skill_value(0, Skill::Strength, {9, -10, 99});
+    CHECK(clamped.level == 3 && clamped.points == 0 && clamped.sessions == 3);
+
+    // Body type presentation: 4 * strength + weight, capped at 16 for Lucia's level 5.
+    CHECK(body_type_for_strength_weight(0, 0) == 0);
+    CHECK(body_type_for_strength_weight(3, 3) == 15);
+    CHECK(body_type_for_strength_weight(4, 0) == 16);
+    CHECK(body_type_for_strength_weight(4, 3) == 16);
+
+    // Muscle ranks: Jason 40/60/80/100; Lucia 40/60/80/90/100.
+    CHECK(muscle_rank_for_strength(0, 0) == 40);
+    CHECK(muscle_rank_for_strength(0, 1) == 60);
+    CHECK(muscle_rank_for_strength(0, 2) == 80);
+    CHECK(muscle_rank_for_strength(0, 3) == 100);
+    CHECK(muscle_rank_for_strength(1, 3) == 90);
+    CHECK(muscle_rank_for_strength(1, 4) == 100);
+    CHECK(weight_rank_for_tier(0) == 40);
+    CHECK(weight_rank_for_tier(3) == 100);
+
+    // Rewards: +10 per regular Strength/Cardio level, 0 for Focus, 0 for Lucia special 3 <-> 4.
+    CHECK(reward_steps_delta(Skill::Strength, 0, 3) == 3);
+    CHECK(reward_steps_delta(Skill::Strength, 3, 4) == 0);
+    CHECK(reward_steps_delta(Skill::Strength, 4, 2) == -1);
+    CHECK(reward_steps_delta(Skill::Cardio, 1, 3) == 2);
+    CHECK(reward_steps_delta(Skill::Focus, 0, 3) == 0);
+
+    CHECK(compute_reward_target(100, Skill::Strength, 0, 3) == 130);
+    CHECK(compute_reward_target(100, Skill::Strength, 3, 4) == -1);
+    CHECK(compute_reward_target(15, Skill::Cardio, 3, 0) == 1); // clamped at 1
+    CHECK(compute_reward_target(995, Skill::Strength, 0, 3) == kAttrMaxRank);
+    CHECK(compute_reward_target(-1, Skill::Strength, 0, 3) == -1);
+    CHECK(compute_reward_target(1001, Skill::Strength, 0, 3) == -1);
+
+    CHECK(clamp_fitness_attr(kAttrMuscle, 150) == 100);
+    CHECK(clamp_fitness_attr(kAttrWeight, -10) == 0);
+    CHECK(clamp_fitness_attr(kAttrMaxHealth, 0) == 1);
+    CHECK(clamp_fitness_attr(kAttrMaxStamina, 2000) == kAttrMaxRank);
+
+    // Whole-number text parser.
+    int32_t parsed = -1;
+    CHECK(parse_non_negative_int("  420  ", parsed) && parsed == 420);
+    CHECK(parse_non_negative_int("0", parsed) && parsed == 0);
+    CHECK(!parse_non_negative_int("-1", parsed));
+    CHECK(!parse_non_negative_int("12abc", parsed));
+    CHECK(!parse_non_negative_int("   ", parsed));
+
+    CharacterSnapshot snap{};
+    CHECK(format_levels_summary(snap).empty());
+    snap.vm_ready = true;
+    snap.skills[0].level = 3;
+    snap.skills[1].level = 2;
+    snap.skills[2].level = 1;
+    CHECK(format_levels_summary(snap) == "4 / 3 / 2");
+}
+
+void test_training_arena_scanner() {
+    using namespace vise_menu::training;
+
+    FakeArena arena(65536u);
+    const std::uintptr_t base = arena.base();
+
+    // Place a MapHeader + 4 MapEntry slots at +0x100, Owners at +0x400 / +0x500, Physiques at +0x800 / +0x900.
+    const std::uintptr_t map_addr = base + 0x100u;
+    const std::uintptr_t jason_owner_addr = base + 0x400u;
+    const std::uintptr_t lucia_owner_addr = base + 0x500u;
+    const std::uintptr_t jason_phys_addr = base + 0x800u;
+    const std::uintptr_t lucia_phys_addr = base + 0x900u;
+
+    MapHeader hdr{};
+    hdr.type = arena.map_type;
+    hdr.count = 2u;
+    hdr.capacity = 4u;
+    hdr.stride = sizeof(MapEntry);
+    std::memcpy(reinterpret_cast<void*>(map_addr), &hdr, sizeof(hdr));
+
+    MapEntry e0{1u, kCharacterHashes[0], jason_owner_addr};
+    MapEntry e1{2u, kCharacterHashes[1], lucia_owner_addr};
+    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 0u * sizeof(MapEntry)), &e0, sizeof(e0));
+    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 1u * sizeof(MapEntry)), &e1, sizeof(e1));
+
+    Owner jason_owner{};
+    jason_owner.character = kCharacterHashes[0];
+    jason_owner.index = 0u;
+    jason_owner.scope = kScopeHashes[0];
+    jason_owner.physique = jason_phys_addr;
+    std::memcpy(reinterpret_cast<void*>(jason_owner_addr), &jason_owner, sizeof(jason_owner));
+
+    Owner lucia_owner{};
+    lucia_owner.character = kCharacterHashes[1];
+    lucia_owner.index = 1u;
+    lucia_owner.scope = kScopeHashes[1];
+    lucia_owner.physique = lucia_phys_addr;
+    std::memcpy(reinterpret_cast<void*>(lucia_owner_addr), &lucia_owner, sizeof(lucia_owner));
+
+    Record jason_rec{};
+    jason_rec.character = kCharacterHashes[0];
+    jason_rec.weight = 1;
+    jason_rec.strength = {1, 50, 2};
+    jason_rec.cardio = {0, 10, 1};
+    jason_rec.focus_level = 2;
+    jason_rec.focus_points = 75;
+    jason_rec.body = body_type_for_strength_weight(1, 1);
+    std::memcpy(reinterpret_cast<void*>(jason_phys_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
+
+    Record lucia_rec{};
+    lucia_rec.character = kCharacterHashes[1];
+    lucia_rec.weight = 2;
+    lucia_rec.strength = {3, 0, 0};
+    lucia_rec.cardio = {2, 30, 1};
+    lucia_rec.focus_level = 1;
+    lucia_rec.focus_points = 20;
+    lucia_rec.body = body_type_for_strength_weight(3, 2);
+    std::memcpy(reinterpret_cast<void*>(lucia_phys_addr + sizeof(std::uintptr_t)), &lucia_rec, sizeof(lucia_rec));
+
+    ArenaScanner scanner;
+    const ArenaOps ops = arena.ops();
+
+    // Idle check: wanted_mask == 0 scans 0 bytes!
+    CHECK(scanner.poll(1.0, 0u, true, ops) == 0u);
+    CHECK(scanner.total_scanned_bytes() == 0u);
+
+    // Locate both characters.
+    const unsigned mask = scanner.poll(1.0, 0x3u, true, ops);
+    CHECK(mask == 0x3u);
+    CHECK(scanner.total_scanned_bytes() == 65536u);
+
+    // Subsequent poll when both are already bound scans 0 additional bytes!
+    scanner.reset_scanned_bytes();
+    CHECK(scanner.poll(2.0, 0x3u, true, ops) == 0x3u);
+    CHECK(scanner.total_scanned_bytes() == 0u);
+
+    // Read skills back accurately.
+    SkillValue sv{};
+    CHECK(scanner.read_skill(0, Skill::Strength, sv, ops) && (sv == SkillValue{1, 50, 2}));
+    CHECK(scanner.read_skill(0, Skill::Focus, sv, ops) && (sv == SkillValue{2, 75, 0}));
+    CHECK(scanner.read_skill(1, Skill::Strength, sv, ops) && (sv == SkillValue{3, 0, 0}));
+
+    // Write Lucia special strength index 4 -> updates body type to 16!
+    const WriteResult w1 = scanner.write_skill(1, Skill::Strength, {4, 0, 0}, ops);
+    CHECK(w1.ok && w1.level_changed && w1.old_value.level == 3 && w1.new_value.level == 4);
+    Record after_lucia{};
+    std::memcpy(&after_lucia, reinterpret_cast<const void*>(lucia_phys_addr + sizeof(std::uintptr_t)), sizeof(after_lucia));
+    CHECK(after_lucia.strength.level == 4);
+    CHECK(after_lucia.body == 16);
+
+    // Write rollback test: if body write fails, strength field must roll back cleanly.
+    arena.fail_body_write = true;
+    arena.body_addr_to_fail = jason_phys_addr + sizeof(std::uintptr_t) + offsetof(Record, body);
+    const WriteResult w_fail = scanner.write_skill(0, Skill::Strength, {3, 0, 0}, ops);
+    CHECK(!w_fail.ok);
+    CHECK(scanner.read_skill(0, Skill::Strength, sv, ops) && (sv == SkillValue{1, 50, 2}));
+    arena.fail_body_write = false;
+
+    // Ambiguity rejection: add a second distinct Owner/Physique for Jason in slot 2 and rescan.
+    const std::uintptr_t jason_owner2_addr = base + 0x600u;
+    const std::uintptr_t jason_phys2_addr = base + 0xA00u;
+    Owner jason_owner2 = jason_owner;
+    jason_owner2.physique = jason_phys2_addr;
+    std::memcpy(reinterpret_cast<void*>(jason_owner2_addr), &jason_owner2, sizeof(jason_owner2));
+    std::memcpy(reinterpret_cast<void*>(jason_phys2_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
+    MapEntry e2{3u, kCharacterHashes[0], jason_owner2_addr};
+    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 2u * sizeof(MapEntry)), &e2, sizeof(e2));
+
+    scanner.forget();
+    const unsigned mask_ambig = scanner.poll(5.0, 0x3u, true, ops);
+    CHECK((mask_ambig & 1u) == 0u); // Jason rejected as ambiguous
+    CHECK((mask_ambig & 2u) != 0u); // Lucia still cleanly bound
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox Toys unit tests (physics impulses, tornado, black hole, dash, clamps)
+// ---------------------------------------------------------------------------
+
+void test_sandbox_physics_and_clamps() {
+    using namespace vise_menu::sandbox;
+
+    // 1. Push-away impulse attenuation & zero-distance safety.
+    const vise::Vec3 imp_near = compute_push_away_impulse({1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 10.0f, 40.0f, 0.5f);
+    CHECK(approx(imp_near.x, 38.0f, 0.1f));
+    CHECK(approx(imp_near.y, 0.0f, 0.01f));
+    CHECK(approx(imp_near.z, 19.0f, 0.1f));
+
+    const vise::Vec3 imp_edge = compute_push_away_impulse({10.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 10.0f, 40.0f, 0.25f);
+    CHECK(approx(imp_edge.x, 20.0f, 0.1f)); // 50% attenuation at radius edge
+    CHECK(approx(imp_edge.z, 5.0f, 0.1f));
+
+    const vise::Vec3 imp_same = compute_push_away_impulse({5.0f, 5.0f, 0.0f}, {5.0f, 5.0f, 0.0f}, 10.0f, 20.0f, 0.5f);
+    CHECK(approx(imp_same.x, 0.0f) && approx(imp_same.y, 20.0f) && approx(imp_same.z, 10.0f));
+
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    const vise::Vec3 imp_nan = compute_push_away_impulse({nan_val, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 10.0f, 20.0f, 0.5f);
+    CHECK(approx(imp_nan.x, 0.0f) && approx(imp_nan.y, 0.0f) && approx(imp_nan.z, 0.0f));
+
+    // 2. Tornado steering, top fling, and PTFX arm scaling.
+    CHECK(compute_tornado_arm_count(5.0f) == 5);
+    CHECK(compute_tornado_arm_count(10.0f) == 15);
+    CHECK(compute_tornado_arm_count(50.0f) == kMaxTornadoArms);
+    CHECK(compute_tornado_arm_count(1.0f) >= kMinTornadoArms);
+    CHECK(approx(compute_tornado_level_share(0), 0.04f));
+    CHECK(approx(compute_tornado_level_share(3), 0.90f));
+
+    const TornadoSteerResult ts_mid = compute_tornado_velocity(
+        {10.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 0.0f}, 20.0f, 40.0f, 25.0f, 12.0f, {2.0f, 0.0f, 0.0f});
+    CHECK(!ts_mid.escaped && !ts_mid.flung_out_top);
+    CHECK(approx(ts_mid.velocity.y, 25.0f, 0.5f)); // tangential spin (+Y at +X)
+    CHECK(approx(ts_mid.velocity.z, 12.0f, 0.01f));
+
+    const TornadoSteerResult ts_top = compute_tornado_velocity(
+        {5.0f, 0.0f, 50.0f}, {0.0f, 0.0f, 0.0f}, 20.0f, 40.0f, 25.0f, 12.0f, {});
+    CHECK(ts_top.escaped && ts_top.flung_out_top);
+    CHECK(approx(ts_top.velocity.x, 20.0f, 0.1f));
+    CHECK(approx(ts_top.velocity.z, 4.0f, 0.01f));
+
+    const TornadoSteerResult ts_far = compute_tornado_velocity(
+        {100.0f, 0.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, 20.0f, 40.0f, 25.0f, 12.0f, {});
+    CHECK(ts_far.escaped && !ts_far.flung_out_top);
+
+    // 3. Black hole pull, swirl, core capture, and escape.
+    const BlackHoleSteerResult bh_pull = compute_black_hole_velocity(
+        {20.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 10.0f}, 40.0f, 20.0f, 0.3f, 3.0f);
+    CHECK(!bh_pull.in_core && !bh_pull.escaped);
+    CHECK(bh_pull.velocity.x < -10.0f); // pulls toward -X
+    CHECK(bh_pull.velocity.y < -2.0f);  // swirl perpendicular component
+
+    const BlackHoleSteerResult bh_core = compute_black_hole_velocity(
+        {1.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 10.0f}, 40.0f, 20.0f, 0.3f, 3.0f);
+    CHECK(bh_core.in_core && !bh_core.escaped);
+
+    const BlackHoleSteerResult bh_esc = compute_black_hole_velocity(
+        {60.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 10.0f}, 40.0f, 20.0f, 0.3f, 3.0f);
+    CHECK(bh_esc.escaped && !bh_esc.in_core);
+
+    // 4. Low-gravity downward impulse calibration.
+    CHECK(approx(compute_low_grav_down_impulse(25, 0.04), 9.8f * 0.25f * 0.04f, 1e-4f));
+    CHECK(approx(compute_low_grav_down_impulse(0, 0.05), 0.0f));
+    CHECK(approx(compute_low_grav_down_impulse(200, 1.0), 9.8f * 0.1f, 1e-3f)); // clamped pct=100, dt=0.1
+
+    // 5. Ejector speed ramp.
+    CHECK(approx(compute_eject_speed_ramp(0.0, 40.0f), 16.0f, 0.05f));
+    CHECK(approx(compute_eject_speed_ramp(0.05, 40.0f), 28.0f, 0.05f));
+    CHECK(approx(compute_eject_speed_ramp(0.20, 40.0f), 40.0f, 0.05f));
+
+    // 6. Dash wall stop & min-distance guard.
+    const DashPlan d_clear = compute_dash_target({0.0f, 0.0f, 5.0f}, {0.0f, 2.0f, 0.0f}, 12.0f, false, 0.0f);
+    CHECK(d_clear.valid && !d_clear.stopped_by_wall && approx(d_clear.distance, 12.0f) && approx(d_clear.target.y, 12.0f));
+
+    const DashPlan d_wall = compute_dash_target({0.0f, 0.0f, 5.0f}, {1.0f, 0.0f, 0.0f}, 12.0f, true, 5.0f);
+    CHECK(d_wall.valid && d_wall.stopped_by_wall && approx(d_wall.distance, 4.4f) && approx(d_wall.target.x, 4.4f));
+
+    const DashPlan d_blocked = compute_dash_target({0.0f, 0.0f, 5.0f}, {1.0f, 0.0f, 0.0f}, 12.0f, true, 0.8f);
+    CHECK(!d_blocked.valid);
+
+    // 7. Ring spawn offset (safe inner radius respected).
+    const vise::Vec3 off_min = compute_ring_spawn_offset(0.0f, 0.0f, 12.0f, 60.0f);
+    const vise::Vec3 off_max = compute_ring_spawn_offset(0.0f, 1.0f, 12.0f, 60.0f);
+    CHECK(approx(off_min.x, 12.0f, 0.05f) && approx(off_max.x, 60.0f, 0.05f));
+
+    // 8. Config sanitizer & active toggle counter.
+    SandboxConfig bad{};
+    bad.wave_radius = nan_val;
+    bad.hole_swirl = 999.0f;
+    bad.meteor_radius = 20.0f;
+    bad.meteor_safe_radius = 50.0f;
+    bad.freeze_gun = true;
+    bad.gravity_gun = true;
+    bad.tornado = true;
+    bad.black_hole = true;
+    const SandboxConfig clean = sanitize_sandbox_config(bad);
+    CHECK(approx(clean.wave_radius, 15.0f));
+    CHECK(approx(clean.hole_swirl, 1.5f));
+    CHECK(clean.meteor_safe_radius <= clean.meteor_radius - 5.0f);
+    CHECK(clean.freeze_gun && !clean.gravity_gun); // mutually exclusive
+    CHECK(count_active_toggles(clean) == 3);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string_view suite = (argc >= 2 && argv[1] != nullptr) ? std::string_view(argv[1]) : std::string_view("all");
+    if (suite == "all" || suite == "training") {
+        test_training_bounds_and_math();
+        test_training_arena_scanner();
+    }
+    if (suite == "all" || suite == "sandbox") {
+        test_sandbox_physics_and_clamps();
+    }
+    if (g_failures != 0) {
+        std::fprintf(stderr, "vise_menu_kerosene_ports_tests FAILED (%d failure(s))\n", g_failures);
+        return 1;
+    }
+    std::printf("vise_menu_kerosene_ports_tests (%.*s) PASS\n",
+                static_cast<int>(suite.size()), suite.data());
+    return 0;
+}

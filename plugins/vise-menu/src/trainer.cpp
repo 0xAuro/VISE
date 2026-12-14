@@ -791,50 +791,6 @@ constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
 }
 
 
-MenuRow make_int_slider(std::string label, std::string desc, int val, int lo, int hi, int step,
-                        std::function<void(int)> fn, std::function<void()> on_act = {},
-                        std::string right_text = {}) {
-    MenuRow r{};
-    r.kind = RowKind::IntSlider;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.right_text = std::move(right_text);
-    r.int_val = val;
-    r.int_min = lo;
-    r.int_max = hi;
-    r.int_step = step;
-    r.on_int = std::move(fn);
-    r.on_activate = std::move(on_act);
-    return r;
-}
-
-MenuRow make_float_slider(std::string label, std::string desc, float val, float lo, float hi, float step,
-                          std::string fmt, std::function<void(float)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::FloatSlider;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.float_val = val;
-    r.float_min = lo;
-    r.float_max = hi;
-    r.float_step = step;
-    r.float_fmt = std::move(fmt);
-    r.on_float = std::move(fn);
-    return r;
-}
-
-MenuRow make_choice(std::string label, std::string desc, std::vector<std::string> choices, int idx,
-                    std::function<void(int)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::Choice;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.choices = std::move(choices);
-    r.choice_index = idx;
-    r.on_choice = std::move(fn);
-    return r;
-}
-
 MenuRow make_search_trigger(std::string label, std::string desc) {
     MenuRow r{};
     r.kind = RowKind::SearchTrigger;
@@ -1262,6 +1218,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     apply_wanted_tick(ped);
     apply_criminal_profile_tick(ped, dt);
     apply_carry_tick(ped, dt);
+    apply_sandbox_toys_tick(ped, dt);
     apply_bodyguards_tick(ped);
     apply_blips_tick();
     perf_profiler_.record_section(PerfSection::WorldAndPop, elapsed_ms_since(world_pop_t0));
@@ -1276,6 +1233,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_mission_replay_tick(dt);
     advance_story_flow_status();
     sample_core_stats_tick(ped, dt);
+    apply_training_levels_tick(ped, dt);
     perf_profiler_.record_section(PerfSection::MissionsAnimsHud, elapsed_ms_since(misc_hud_t0));
 
     perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
@@ -6780,6 +6738,8 @@ void Trainer::shutdown_restore() {
     pending_kit_granted_ = 0;
     prop_set_playback_ = {};
     reset_garage_handling();
+    shutdown_training_levels();
+    shutdown_sandbox_toys();
 
     auto& ext = runtime_ext(this);
 
@@ -7904,6 +7864,18 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
 // Hierarchical Menu Page Builders
 // ---------------------------------------------------------------------------
 
+bool Trainer::is_tracked_bodyguard(vise::NativeHandle h) const noexcept {
+    if (!h.valid()) {
+        return false;
+    }
+    for (const auto& bg : bodyguards_) {
+        if (handles_equal(bg.handle, h)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "main")            return build_main_page();
     if (menu_id == "self")            return build_self_page();
@@ -7928,6 +7900,9 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "self_anim_all")       return build_self_anim_all_page();
     if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
     if (menu_id == "self_core_stats")     return build_self_core_stats_page();
+    if (menu_id == "self_training" || menu_id == "self_training_jason" || menu_id == "self_training_lucia") {
+        return build_training_page(menu_id);
+    }
     if (menu_id == "wanted")          return build_wanted_page();
     if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
@@ -7976,6 +7951,9 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     }
     if (menu_id == "obj_sets" || menu_id.starts_with("obj_sets/")) return build_prop_sets_page(menu_id);
     if (menu_id == "world_carry")     return build_world_carry_page();
+    if (menu_id == "world_sandbox" || menu_id.starts_with("world_sandbox_")) {
+        return build_sandbox_page(menu_id);
+    }
     if (menu_id == "world_zones")     return build_world_zones_page();
     if (menu_id == "world_audio")     return build_world_audio_page();
     if (menu_id == "world_weather")   return build_weather_page();
@@ -8224,6 +8202,26 @@ MenuPage Trainer::build_self_page() {
             core_row.right_text = stats::format_core_summary(csnap);
         }
         p.rows.push_back(std::move(core_row));
+    }
+
+    {
+        MenuRow train_row = make_submenu(
+            "Training & Fitness",
+            "Jason & Lucia Strength/Cardio/Focus levels, workouts, points, locks, Max Out, and Max Health/Stamina/Muscle/Weight.",
+            "self_training");
+        const int active_idx = training::character_index_from_perschar(cur_protag);
+        if (active_idx >= 0) {
+            training::CharacterSnapshot tsnap{};
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                tsnap = training_state_.snapshots[static_cast<std::size_t>(active_idx)];
+            }
+            const std::string sum = training::format_levels_summary(tsnap);
+            if (!sum.empty()) {
+                train_row.right_text = sum;
+            }
+        }
+        p.rows.push_back(std::move(train_row));
     }
 
     p.rows.push_back(make_toggle("God Mode", "Applies both player and entity invincibility.", st.god_mode,
@@ -11548,6 +11546,21 @@ MenuPage Trainer::build_weapon_page() {
         }
         p.rows.push_back(std::move(carry_sub));
     }
+    {
+        int active_sandbox = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            active_sandbox = sandbox::count_active_toggles(sandbox_cfg_);
+        }
+        MenuRow sbx_row = make_submenu(
+            "Sandbox Toys",
+            "Shockwave, Force Field, Gravity Inverter, Tornado, Black Hole, Super Punch, Ground Slam, Ejector Seat, Earthquake & more.",
+            "world_sandbox");
+        if (active_sandbox > 0) {
+            sbx_row.right_text = std::to_string(active_sandbox) + " ON";
+        }
+        p.rows.push_back(std::move(sbx_row));
+    }
 
     p.rows.push_back(make_toggle("Explosion Gun", "Detonates an explosion at your weapon impact point.", wst.explosion_gun,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); weapon_.explosion_gun = v; }));
@@ -13034,6 +13047,21 @@ MenuPage Trainer::build_world_page() {
             carry_sub.right_text = cst.is_vehicle ? "HOLDING VEH" : "HOLDING NPC";
         }
         p.rows.push_back(std::move(carry_sub));
+    }
+    {
+        int active_sandbox = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            active_sandbox = sandbox::count_active_toggles(sandbox_cfg_);
+        }
+        MenuRow sbx_row = make_submenu(
+            "Sandbox Toys",
+            "Shockwave, Force Field, Gravity Inverter, Tornado, Black Hole, Super Punch, Ground Slam, Ejector Seat, Earthquake & more.",
+            "world_sandbox");
+        if (active_sandbox > 0) {
+            sbx_row.right_text = std::to_string(active_sandbox) + " ON";
+        }
+        p.rows.push_back(std::move(sbx_row));
     }
 
     p.rows.push_back(make_section("ATMOSPHERE PRESETS"));

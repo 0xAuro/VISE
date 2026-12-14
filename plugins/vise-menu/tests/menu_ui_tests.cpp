@@ -12250,8 +12250,62 @@ void test_save_protection_warning() {
     CHECK(protection.warning() == SaveWarning::disguised);
 }
 
+void test_training_and_sandbox_pages() {
+    vise_menu::Trainer trainer;
+    const auto self_page = trainer.build_page("self");
+    bool has_training_link = false;
+    for (const auto& row : self_page.rows) {
+        if (row.target_menu == "self_training") {
+            has_training_link = true;
+        }
+    }
+    CHECK(has_training_link);
+
+    const auto train_hub = trainer.build_page("self_training");
+    CHECK(train_hub.id == "self_training");
+    bool has_jason = false;
+    bool has_lucia = false;
+    for (const auto& row : train_hub.rows) {
+        if (row.target_menu == "self_training_jason") has_jason = true;
+        if (row.target_menu == "self_training_lucia") has_lucia = true;
+    }
+    CHECK(has_jason && has_lucia);
+
+    const auto jason_page = trainer.build_page("self_training_jason");
+    const auto lucia_page = trainer.build_page("self_training_lucia");
+    CHECK(jason_page.id == "self_training_jason" && !jason_page.rows.empty());
+    CHECK(lucia_page.id == "self_training_lucia" && !lucia_page.rows.empty());
+
+    const auto world_page = trainer.build_page("world");
+    bool has_sandbox_link = false;
+    for (const auto& row : world_page.rows) {
+        if (row.target_menu == "world_sandbox") {
+            has_sandbox_link = true;
+        }
+    }
+    CHECK(has_sandbox_link);
+
+    for (const char* pid : {
+             "world_sandbox",
+             "world_sandbox_wave",
+             "world_sandbox_tornado",
+             "world_sandbox_blackhole",
+             "world_sandbox_gravity",
+             "world_sandbox_combat",
+             "world_sandbox_chaos",
+         }) {
+        const auto sp = trainer.build_page(pid);
+        CHECK(sp.id == pid && sp.rows.size() >= 6u);
+    }
+
+    // Offline tick + shutdown must remain clean with zero native host attached.
+    trainer.on_script_tick(0.016);
+    trainer.shutdown_restore();
+}
+
 int main() {
     test_save_protection_warning();
+    test_training_and_sandbox_pages();
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
     test_submenu_push_pop_and_memory();

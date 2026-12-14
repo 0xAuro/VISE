@@ -61,6 +61,30 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
         NAME vise.offline.menu_missions_anims_stats
         COMMAND vise_menu_missions_anims_stats_tests
     )
+
+    add_executable(vise_menu_kerosene_ports_tests
+        tests/kerosene_ports_tests.cpp
+    )
+    target_include_directories(vise_menu_kerosene_ports_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(vise_menu_kerosene_ports_tests PRIVATE
+        vise::sdk
+    )
+    target_compile_features(vise_menu_kerosene_ports_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_kerosene_ports_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_kerosene_ports_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.menu_training_levels_unit
+        COMMAND vise_menu_kerosene_ports_tests training
+    )
+    add_test(
+        NAME vise.offline.menu_sandbox_toys_unit
+        COMMAND vise_menu_kerosene_ports_tests sandbox
+    )
 endif()
 
 if(NOT WIN32 OR NOT VISE_BUILD_MENU_PLUGIN)
@@ -117,8 +141,10 @@ add_library(vise_menu_asi SHARED
     src/save_protection.cpp
     src/overlay_d3d11.cpp
     src/overlay_dx12.cpp
+    src/sandbox_toys.cpp
     src/scarlett_runtime.cpp
     src/trainer.cpp
+    src/training_levels.cpp
     src/vehicle_handling.cpp
 )
 
@@ -194,8 +220,10 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         src/mission_replay.cpp
         src/mission_catalog.cpp
         src/save_protection.cpp
+        src/sandbox_toys.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
+        src/training_levels.cpp
         src/vehicle_handling.cpp
     )
     target_compile_definitions(vise_menu_ui_tests PRIVATE

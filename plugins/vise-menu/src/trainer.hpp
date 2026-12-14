@@ -22,9 +22,11 @@
 #include "prop_sets.hpp"
 #include "protagonist_stats.hpp"
 #include "relationship_logic.hpp"
+#include "sandbox_toys.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
+#include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "vehicle_handling.hpp"
@@ -1234,6 +1236,11 @@ private:
     void advance_anim_player_tick(vise::NativeHandle ped, double dt);
     void advance_mission_replay_tick(double dt);
     void sample_core_stats_tick(vise::NativeHandle ped, double dt);
+    void apply_training_levels_tick(vise::NativeHandle ped, double dt);
+    void shutdown_training_levels();
+    void apply_sandbox_toys_tick(vise::NativeHandle ped, double dt);
+    void shutdown_sandbox_toys();
+    [[nodiscard]] bool is_tracked_bodyguard(vise::NativeHandle h) const noexcept;
     void request_custom_anim_playback(const std::string& dict_input, const std::string& clip_input);
     void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
@@ -1369,6 +1376,8 @@ private:
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
     MenuPage build_self_core_stats_page();
+    MenuPage build_training_page(const std::string& menu_id);
+    MenuPage build_sandbox_page(const std::string& menu_id);
     MenuPage build_world_missions_page();
     void add_story_flow_catalog_rows(MenuPage& page);
     MenuPage build_story_flow_page(int chapter);
@@ -1540,6 +1549,8 @@ private:
     std::string anim_last_played_label_;
     stats::CoreStatsState core_stats_{};
     stats::CoreStatsSnapshot core_stats_snap_{};
+    training::TrainingState training_state_{};
+    sandbox::SandboxConfig sandbox_cfg_{};
     bool mission_allow_risky_ = false;
     missions::StageSelectionMode mission_stage_mode_ = missions::StageSelectionMode::Stage1;
     uint32_t mission_custom_stage_hash_ = 0u;
@@ -1732,6 +1743,8 @@ private:
     missions::MissionStreamState mission_stream_{};
     double mission_poll_timer_sec_ = 0.0;
     double core_stats_poll_timer_sec_ = 0.0;
+    training::TrainingRuntime training_rt_{};
+    sandbox::SandboxRuntime sandbox_rt_{};
 
     double uptime_seconds_ = 0.0;
     bool crash_guard_active_ = false;
