@@ -69,7 +69,7 @@ struct RichThreadPin {
         return (scaled > floor) ? scaled : floor;
     }
 
-    // `due` is the same predicate the hook uses (`!initialized || now >= next_tick`).
+    // `due` is the same predicate the hook uses (`ScriptTickScheduler::is_due`).
     Gate observe(TimePoint now, Duration tick_interval, uintptr_t thread, bool due) noexcept
     {
         if (pinned != 0u && thread == pinned) {
@@ -154,7 +154,7 @@ constexpr bool is_dispatch_decision(ScriptTickDecision decision) noexcept
 
 // Frame-rate-independent deferral state machine for script-thread tick dispatch.
 //
-// When a tick is due (`now >= next_tick`), a full rich script (running VM with
+// When a tick is due (`is_due`: at or just before `next_tick`), a full rich script (running VM with
 // ped, object, and vehicle task tokens) dispatches immediately. Non-rich scripts
 // start a burst deferral window anchored at `first_deferred_at` (the first
 // due call of the current burst, independent of the inter-frame gap). This
@@ -197,6 +197,26 @@ struct ScriptTickScheduler {
         rich_pin.reset();
     }
 
+    // How early a tick may run before `next_tick`. Script threads run once per
+    // game frame, and frame times jitter around the frame interval. Without this
+    // slack, a frame that arrives a fraction of a millisecond before `next_tick`
+    // is skipped, so with tick_hz equal to the frame rate (the default 60 Hz at
+    // 60 fps) roughly one frame in four got no tick. A quarter interval absorbs
+    // that jitter but still lets a game running at 2x tick_hz tick only every
+    // other frame.
+    Duration early_slack() const noexcept
+    {
+        return (tick_interval > Duration::zero()) ? tick_interval / 4 : Duration::zero();
+    }
+
+    // The due predicate shared by `evaluate` and the script-thread hook.
+    bool is_due(TimePoint now) const noexcept
+    {
+        if (!initialized_clock || now >= next_tick)
+            return true;
+        return (next_tick - now) <= early_slack();
+    }
+
     ScriptTickDecision evaluate(TimePoint now,
                                 bool vm_running,
                                 bool has_ped_task,
@@ -217,7 +237,7 @@ struct ScriptTickScheduler {
             initialized_clock = true;
         }
 
-        if (now < next_tick)
+        if (!is_due(now))
             return ScriptTickDecision::not_due;
 
         if (vm_running && has_ped_task && has_obj_task && has_veh_task) {
@@ -257,7 +277,8 @@ struct ScriptTickScheduler {
         return ScriptTickDecision::defer;
     }
 
-    // Records a completed dispatch at `now`, advances `last_tick` / `next_tick`,
+    // Records a completed dispatch at `now`, advances `last_tick` / `next_tick`
+    // (on the fixed cadence, see below),
     // and returns the clamped frame delta in seconds `[0.001, 0.25]`.
     double commit_dispatch(TimePoint now) noexcept
     {
@@ -272,8 +293,23 @@ struct ScriptTickScheduler {
         }
         const Duration step =
             (tick_interval > Duration::zero()) ? tick_interval : Duration::zero();
+        // Keep a fixed cadence: while ticks land less than half an interval past
+        // their deadline, the next deadline follows the previous one, not `now`,
+        // so a late frame does not make the next (on-time) frame look early and
+        // get skipped, and the average rate stays tick_hz. The next tick may not
+        // become due sooner than half an interval after this one, so a late tick
+        // is never followed by a catch-up burst. Further behind (low frame rate,
+        // a hitch, deferral, the first tick), restart the cadence from `now`.
+        const Duration half = step / 2;
+        const bool on_cadence = initialized_clock && step > Duration::zero() &&
+                                next_tick <= TimePoint::max() - step &&
+                                now <= TimePoint::max() - step &&
+                                now < next_tick + half;
         last_tick = now;
-        next_tick = (now <= TimePoint::max() - step) ? (now + step) : TimePoint::max();
+        if (on_cadence)
+            next_tick = std::max(next_tick + step, now + half + early_slack());
+        else
+            next_tick = (now <= TimePoint::max() - step) ? (now + step) : TimePoint::max();
         initialized_clock = true;
         clear_deferral();
         return std::clamp(raw_dt, 0.001, 0.25);

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -965,6 +966,83 @@ bool test_core_plugin_tick_perf()
     return true;
 }
 
+// Feeds `frames` rich script-thread visits spaced `frame_us` apart, each shifted by a
+// repeating jitter pattern, and returns how many of them dispatched a tick.
+int count_rich_ticks(ScriptTickScheduler& sched, int frames, int64_t frame_us)
+{
+    static constexpr int64_t kJitterUs[] = {0, -400, 300, -150, 450, -300, 100, -450};
+    const TimePoint base = TimePoint{} + ms(1000);
+    int ticks = 0;
+    for (int i = 0; i < frames; ++i) {
+        const int64_t jitter = kJitterUs[static_cast<std::size_t>(i) % std::size(kJitterUs)];
+        const TimePoint now = base + std::chrono::microseconds(i * frame_us + jitter);
+        if (sched.evaluate(now, true, true, true) == ScriptTickDecision::dispatch_rich) {
+            (void)sched.commit_dispatch(now);
+            ++ticks;
+        }
+    }
+    return ticks;
+}
+
+bool test_scheduler_frame_jitter_at_tick_rate()
+{
+    // tick_hz 60 with the game at 60 fps and frame times jittering by under half a
+    // millisecond: every frame must tick. Requiring a full interval since the last
+    // tick skipped about one frame in four here.
+    auto sched = make_60hz_scheduler();
+    CHECK(count_rich_ticks(sched, 600, 16667) == 600);
+
+    // A frame that comes a little early still ticks; the deadline after it stays on
+    // the cadence instead of moving with the early tick.
+    auto s2 = make_60hz_scheduler();
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    CHECK(s2.evaluate(t0, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(t0);
+    CHECK(s2.evaluate(t0 + us(16000), true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(t0 + us(16000));
+    CHECK(s2.next_tick > t0 + us(33300) && s2.next_tick < t0 + us(33400));
+
+    // A frame 6 ms late, then the next one on time: both tick (the late one does not
+    // move the cadence), and they are still more than half an interval apart.
+    auto s3 = make_60hz_scheduler();
+    CHECK(s3.evaluate(t0, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(t0);
+    const TimePoint late6 = t0 + us(16667 + 6000);
+    CHECK(s3.evaluate(late6, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(late6);
+    CHECK(s3.evaluate(t0 + us(33333), true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(t0 + us(33333));
+    // Ticks never become due within half an interval of the last one.
+    CHECK(s3.evaluate(t0 + us(33333 + 8000), true, true, true) == ScriptTickDecision::not_due);
+
+    // A tick well past its deadline (a hitch) restarts the cadence from that tick,
+    // so the next one is a full interval later rather than a catch-up tick at once.
+    const TimePoint late = t0 + us(33333 + 12000);
+    CHECK(s2.evaluate(late, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(late);
+    CHECK(s2.evaluate(late + ms(8), true, true, true) == ScriptTickDecision::not_due);
+    CHECK(s2.next_tick > late + us(16600) && s2.next_tick < late + us(16700));
+    return true;
+}
+
+bool test_scheduler_rate_cap_with_slack()
+{
+    // Game at 120 fps, tick_hz 60: every other frame ticks, never more.
+    auto sched = make_60hz_scheduler();
+    const int at_120 = count_rich_ticks(sched, 1200, 8333);
+    CHECK(at_120 >= 595 && at_120 <= 601);
+
+    // Script threads visited every 1 ms for 10 s: the average stays at tick_hz.
+    auto s2 = make_60hz_scheduler();
+    const int at_1000 = count_rich_ticks(s2, 10000, 1000);
+    CHECK(at_1000 >= 595 && at_1000 <= 601);
+
+    // Game slower than tick_hz (40 fps): every frame ticks, no catch-up bursts.
+    auto s3 = make_60hz_scheduler();
+    CHECK(count_rich_ticks(s3, 400, 25000) == 400);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -979,6 +1057,8 @@ int main()
         {"scheduler_60fps", test_scheduler_60fps},
         {"scheduler_20fps", test_scheduler_20fps},
         {"scheduler_5fps", test_scheduler_5fps},
+        {"scheduler_frame_jitter_at_tick_rate", test_scheduler_frame_jitter_at_tick_rate},
+        {"scheduler_rate_cap_with_slack", test_scheduler_rate_cap_with_slack},
         {"scheduler_ped_only_deferral", test_scheduler_ped_only_deferral},
         {"scheduler_veh_task_preference", test_scheduler_veh_task_preference},
         {"scheduler_main_menu_time_fallback", test_scheduler_main_menu_time_fallback},

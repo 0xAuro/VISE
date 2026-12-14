@@ -2155,9 +2155,7 @@ void script_tick_detour(void* script_thread)
                 if (g_script_bridge.story)
                     g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
                 const auto now = std::chrono::steady_clock::now();
-                const bool due =
-                    !g_script_bridge.scheduler.initialized_clock ||
-                    now >= g_script_bridge.scheduler.next_tick;
+                const bool due = g_script_bridge.scheduler.is_due(now);
                 // While a full rich thread is pinned and still inside the fallback
                 // window, every other thread is one pointer compare and nothing else.
                 const auto thread_key = reinterpret_cast<uintptr_t>(script_thread);
