@@ -418,8 +418,9 @@ says where each one is.
   game takes a texture's memory as one block), so keep big pictures to that
   size or smaller.
 - **Every frame.** Sprites last one frame. If VISE ticks slower than the game
-  draws, a frame without a tick has no UI (a flicker); keep `tick_hz` at 60 or
-  more.
+  draws, a frame without a tick has no UI (a flicker). The default
+  `game_tick = frame` ticks on every game frame; with `game_tick = fixed`, keep
+  `tick_hz` at the game's frame rate or more.
 - **Fallback.** Where the game's draw is not there (another game build, the
   offline host, a VISE without the 64-byte handler check), the kit draws with
   the VISE overlay instead (when `enable_overlay` is on), or records.

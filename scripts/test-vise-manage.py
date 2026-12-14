@@ -319,6 +319,33 @@ class ViseManageTests(unittest.TestCase):
                 ti.size = len(payload)
                 tf.addfile(ti, io.BytesIO(payload))
 
+    def test_game_tick_config_key(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_game_tick", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_game_tick"] = mod
+        spec.loader.exec_module(mod)
+
+        # A vise.ini from before game_tick: the default, frame.
+        old = mod.parse_vise_ini_text("[vise]\ntick_hz = 60\n")
+        self.assertTrue(old.ok, old.errors)
+        self.assertEqual(old.config["game_tick"], "frame")
+        for value, want in (("frame", "frame"), ("FIXED", "fixed")):
+            parsed = mod.parse_vise_ini_text(f"[vise]\ngame_tick = {value}\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertEqual(parsed.config["game_tick"], want)
+        bad = mod.parse_vise_ini_text("[vise]\ngame_tick = 60\n")
+        self.assertFalse(bad.ok)
+        self.assertIn("invalid game_tick", " ".join(bad.errors))
+        # New installs write it out, and it validates.
+        default = mod.parse_vise_ini_text(mod.DEFAULT_VISE_INI)
+        self.assertTrue(default.ok, default.errors)
+        self.assertIn("game_tick = frame", mod.DEFAULT_VISE_INI)
+        # A likely typo points at the key.
+        self.assertEqual(mod.INI_KEY_ALIAS_HINTS.get("tick_mode"), "game_tick")
+
     def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

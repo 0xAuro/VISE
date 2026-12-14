@@ -16,7 +16,16 @@
           "minimum": 1,
           "maximum": 240,
           "default": 60,
-          "description": "Target script tick frequency in Hz (1..240)."
+          "description": "Script tick frequency in Hz (1..240): the worker-thread loop of hosts without the in-game hook, and the in-game rate when game_tick = fixed."
+        },
+        "game_tick": {
+          "type": "string",
+          "enum": [
+            "frame",
+            "fixed"
+          ],
+          "default": "frame",
+          "description": "When script ticks run in the game: frame (once per game frame, at whatever rate the game runs) or fixed (at tick_hz)."
         },
         "poll_interval_ms": {
           "type": "integer",

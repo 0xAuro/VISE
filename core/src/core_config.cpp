@@ -286,6 +286,14 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.tick_hz = hz;
+        } else if (key == "game_tick") {
+            const std::string mode = to_ascii_lower(value);
+            if (mode == "frame")
+                parsed.game_tick = GameTick::frame;
+            else if (mode == "fixed")
+                parsed.game_tick = GameTick::fixed;
+            else
+                note(line_number, "game_tick must be frame or fixed");
         } else if (key == "poll_interval_ms") {
             uint32_t ms = 0u;
             if (!parse_u32_in_range(value, min_poll_interval_ms, max_poll_interval_ms, ms)) {

@@ -11,6 +11,7 @@
 namespace {
 
 using vise::core::CoreConfig;
+using vise::core::GameTick;
 using vise::core::load_core_config_file;
 using vise::core::parse_core_config;
 
@@ -80,6 +81,7 @@ bool write_text_file(const std::filesystem::path& path, std::string_view text)
 bool has_default_values(const CoreConfig& cfg) noexcept
 {
     return cfg.tick_hz == 60u &&
+           cfg.game_tick == GameTick::frame &&
            cfg.poll_interval_ms == 25u &&
            cfg.min_log_level == VISE_LOG_INFO &&
            cfg.enable_luau_watch &&
@@ -259,6 +261,34 @@ bool test_valid_full_ini_parsing()
         CHECK(save_blob_bad.config.enable_save_blob);
     }
 
+    return true;
+}
+
+bool test_core_config_game_tick()
+{
+    // Missing key (every vise.ini written before game_tick existed): frame.
+    CHECK(parse_core_config("[vise]\ntick_hz = 60\n").config.game_tick == GameTick::frame);
+
+    const auto fixed = parse_core_config("[vise]\ngame_tick = fixed\ntick_hz = 90\n");
+    CHECK(fixed.ok);
+    CHECK(fixed.config.game_tick == GameTick::fixed);
+    CHECK(fixed.config.tick_hz == 90u);
+
+    const auto frame = parse_core_config("[vise]\ngame_tick = Frame ; every game frame\n");
+    CHECK(frame.ok);
+    CHECK(frame.config.game_tick == GameTick::frame);
+
+    // Bad values are reported and leave the default; the other settings still apply.
+    for (std::string_view bad : {"game_tick = 0", "game_tick = every", "game_tick = fixed60"}) {
+        const auto result = parse_core_config(bad);
+        CHECK(!result.ok);
+        CHECK(!result.error.empty());
+        CHECK(has_default_values(result.config));
+    }
+    const auto mixed = parse_core_config("[vise]\ngame_tick = sometimes\ntick_hz = 30\n");
+    CHECK(!mixed.ok);
+    CHECK(mixed.config.game_tick == GameTick::frame);
+    CHECK(mixed.config.tick_hz == 30u);
     return true;
 }
 
@@ -452,6 +482,8 @@ int main()
     if (!test_valid_full_ini_parsing())
         return 1;
     if (!test_reject_out_of_range_numbers())
+        return 1;
+    if (!test_core_config_game_tick())
         return 1;
     if (!test_reject_invalid_booleans_and_log_levels())
         return 1;

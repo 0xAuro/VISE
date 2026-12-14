@@ -9,8 +9,19 @@
 
 namespace vise::core {
 
+// When script ticks run inside the game (the script-thread hook).
+//   frame: once per game frame, at whatever rate the game runs.
+//   fixed: at tick_hz, as before game_tick existed.
+// tick_hz always sets the worker-thread loop of hosts without the hook, and
+// the hook's rate while it looks for the game's gameplay script thread.
+enum class GameTick : uint8_t {
+    frame,
+    fixed,
+};
+
 struct CoreConfig {
     uint32_t tick_hz = 60;
+    GameTick game_tick = GameTick::frame;
     uint32_t poll_interval_ms = 25;
     vise_log_level_t min_log_level = VISE_LOG_INFO;
     bool enable_luau_watch = true;

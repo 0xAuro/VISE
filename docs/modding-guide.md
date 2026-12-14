@@ -571,7 +571,8 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 
 | Key | Default | Valid Values | Purpose |
 | :--- | :--- | :--- | :--- |
-| `tick_hz` | `60` | Integer in `[1, 240]` | Steady-clock host tick frequency (Hz) on the fallback worker loop (`dt_seconds` clamped to `[0.001, 0.25]`). |
+| `tick_hz` | `60` | Integer in `[1, 240]` | Steady-clock host tick frequency (Hz) on the fallback worker loop, and the in-game rate when `game_tick = fixed` (`dt_seconds` clamped to `[0.001, 0.25]`). |
+| `game_tick` | `frame` | `frame`, `fixed` | When script ticks run in the game (script-thread hook): `frame` ticks once per game frame at whatever rate the game runs; `fixed` ticks at `tick_hz`. Hosts without the hook always use `tick_hz`. |
 | `poll_interval_ms` | `25` | Integer in `[5, 1000]` | Milliseconds between address-space scans (`VirtualQuery` / `/proc/self/maps`) while waiting for a target PE matching `profiles/*.json`. |
 | `log_level` | `info` | `trace`, `debug`, `info`, `warn`, `error` | Minimum severity logged for plugin messages in `vise.log` (core lifecycle messages are always logged). |
 | `enable_luau_watch` | `true` | `true`, `false`, `1`, `0` | Automatically attaches `vise-luau.asi` / `libvise-luau.so` directory watching to `<root_dir>/<scripts_dir>`. |
@@ -589,6 +590,7 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 ```ini
 [vise]
 tick_hz = 60
+game_tick = frame
 poll_interval_ms = 25
 log_level = info
 enable_luau_watch = true

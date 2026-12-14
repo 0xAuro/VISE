@@ -155,6 +155,7 @@ $includeViceHookBool = [bool]$IncludeViceHook
 $viseIniText = @(
     '[vise]'
     'tick_hz = 60'
+    'game_tick = frame'
     'log_level = info'
     'enable_luau_watch = true'
 ) -join "`n"

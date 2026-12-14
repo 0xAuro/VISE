@@ -2,6 +2,7 @@
 #  define _GNU_SOURCE
 #endif
 
+#include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
 #include "proc_maps_parser.hpp"
@@ -99,7 +100,28 @@ struct LiveScriptBridge {
     std::chrono::steady_clock::time_point next_tick{};
     std::atomic<uint64_t> total_ticks{0u};
     bool initialized_clock = false;
+    // game_tick = frame: tick once per game frame number instead of at tick_hz.
+    bool every_frame = false;
+    vise::linux_preload::FrameTickState frame_tick{};
 };
+
+constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
+// Script threads of one frame run within a few milliseconds; after the first tick a new
+// frame number only counts once this long has passed since the last tick.
+constexpr auto kMinFrameGap = std::chrono::milliseconds(1);
+
+// The game's frame number through the core's native registry (the live native
+// path is fault-guarded). Empty when the native is not registered or fails.
+std::optional<uint32_t> read_game_frame_count(const vise::offline::Core& core) noexcept
+{
+    const auto* registry = core.native_registry();
+    if (!registry || !registry->contains(kGetFrameCountHash))
+        return std::nullopt;
+    vise::core::NativeCallContext ctx{};
+    if (registry->invoke(kGetFrameCountHash, ctx) != VISE_OK || ctx.return_count < 1u)
+        return std::nullopt;
+    return static_cast<uint32_t>(ctx.returns[0]);
+}
 
 LiveScriptBridge g_script_bridge{};
 
@@ -492,7 +514,27 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
             g_script_bridge.next_tick = now;
             g_script_bridge.initialized_clock = true;
         }
-        if (now >= g_script_bridge.next_tick && has_valid_title_thread_tls()) {
+        bool due = now >= g_script_bridge.next_tick;
+        std::optional<uint32_t> game_frame;
+        // game_tick = frame: due when the game's frame number has moved on since the
+        // last tick, whether or not tick_interval has passed. Without a frame number
+        // (native missing or failed) the tick_interval deadline above still applies.
+        // The first tick reads it too, so a second visit in that frame does not tick.
+        const bool gap_ok = now - g_script_bridge.last_tick >= kMinFrameGap;
+        if (g_script_bridge.every_frame && (gap_ok || !g_script_bridge.frame_tick.frame_known) &&
+            has_valid_title_thread_tls()) {
+            // Under the dispatch mutex, as the dispatch below: shutdown clears `core`
+            // under it, so a detour that outlives shutdown's drain wait never reads
+            // through a released Core. Released before the dispatch block takes it.
+            std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+            if (auto* frame_core = g_script_bridge.core.load(std::memory_order_acquire);
+                g_script_bridge.active.load(std::memory_order_acquire) && frame_core != nullptr) {
+                game_frame = read_game_frame_count(*frame_core);
+                due = vise::linux_preload::frame_tick_due(due, game_frame,
+                                                          g_script_bridge.frame_tick, gap_ok);
+            }
+        }
+        if (due && has_valid_title_thread_tls()) {
             const double raw_dt =
                 std::chrono::duration<double>(now - g_script_bridge.last_tick).count();
             g_script_bridge.last_tick = now;
@@ -514,6 +556,7 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
             g_tick_count.store(ticks, std::memory_order_relaxed);
             g_script_bridge.next_tick = now + g_script_bridge.tick_interval;
+            vise::linux_preload::note_frame_tick(g_script_bridge.frame_tick, game_frame);
         }
     }
 }
@@ -615,6 +658,7 @@ bool read_text_file_bounded(const std::filesystem::path& path,
 std::string format_config_summary(const vise::core::CoreConfig& config)
 {
     return "tick_hz=" + std::to_string(config.tick_hz) +
+           " game_tick=" + std::string(config.game_tick == vise::core::GameTick::frame ? "frame" : "fixed") +
            " enable_plugin_watch=" + (config.enable_plugin_watch ? "true" : "false") +
            " poll_interval_ms=" + std::to_string(config.poll_interval_ms) +
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
@@ -1193,6 +1237,9 @@ private:
                 g_script_bridge.tick_interval = tick_interval;
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.initialized_clock = false;
+                g_script_bridge.every_frame =
+                    (config.game_tick == vise::core::GameTick::frame);
+                g_script_bridge.frame_tick = {};
                 g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
 
                 if (script_hook.install(target_addr,

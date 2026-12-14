@@ -130,6 +130,7 @@ $PRESERVED_PLUGIN_FILES = @(
 $DEFAULT_VISE_INI = @(
     '[vise]'
     'tick_hz = 60'
+    'game_tick = frame'
     'log_level = info'
     'enable_luau_watch = true'
     'enable_overlay = true'

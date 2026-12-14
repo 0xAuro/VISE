@@ -37,6 +37,7 @@ CLI_VERSION = "0.1.0"
 DEFAULT_VISE_INI = (
     "[vise]\n"
     "tick_hz = 60\n"
+    "game_tick = frame\n"
     "poll_interval_ms = 25\n"
     "log_level = info\n"
     "enable_luau_watch = true\n"
@@ -51,6 +52,7 @@ DEFAULT_VISE_INI = (
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "tick_hz": 60,
+    "game_tick": "frame",
     "poll_interval_ms": 25,
     "log_level": "info",
     "enable_luau_watch": True,
@@ -67,6 +69,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
+VALID_GAME_TICKS = frozenset({"frame", "fixed"})
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
@@ -96,6 +99,7 @@ CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
 }
 ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "tick_hz",
+    "game_tick",
     "poll_interval_ms",
     "log_level",
     "enable_luau_watch",
@@ -114,6 +118,8 @@ INI_KEY_ALIAS_HINTS: Dict[str, str] = {
     "tick_rate": "tick_hz",
     "tickrate": "tick_hz",
     "tick_fps": "tick_hz",
+    "tick_mode": "game_tick",
+    "frame_tick": "game_tick",
     "poll_ms": "poll_interval_ms",
     "poll_interval": "poll_interval_ms",
     "max_script_bytes": "max_source_bytes",
@@ -562,6 +568,18 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                     f"Set {key} in vise.ini to a plain integer between {min_v} and {max_v} (default {DEFAULT_CONFIG[key]}).",
                     key=key,
                 )
+        elif key == "game_tick":
+            lower = value.lower()
+            if lower not in VALID_GAME_TICKS:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid game_tick '{value}' (must be frame or fixed)",
+                    "Set game_tick in vise.ini to frame (tick on every game frame) or fixed (tick at tick_hz).",
+                    key=key,
+                )
+            else:
+                result.config["game_tick"] = lower
         elif key == "log_level":
             lower = value.lower()
             if lower not in VALID_LOG_LEVELS:

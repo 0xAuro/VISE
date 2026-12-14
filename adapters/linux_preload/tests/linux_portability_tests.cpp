@@ -1,3 +1,4 @@
+#include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
 #include "proc_maps_parser.hpp"
@@ -1579,6 +1580,37 @@ void test_hardening_regressions()
     }
 }
 
+// game_tick = frame in the Linux script-thread hook: one tick per game frame number, including
+// the first visit (ensuring the first tick records its frame so a second visit in that frame
+// does not tick again).
+void test_frame_tick_once_per_frame()
+{
+    using vise::linux_preload::frame_tick_due;
+    using vise::linux_preload::FrameTickState;
+    using vise::linux_preload::note_frame_tick;
+
+    FrameTickState st{};
+    // First visit: ticks at once, before the 1 ms gap, and records its frame.
+    EXPECT(frame_tick_due(true, 500u, st, false));
+    note_frame_tick(st, 500u);
+    // A second visit in that frame, past the gap and past the deadline: no tick.
+    EXPECT(!frame_tick_due(true, 500u, st, true));
+    // The next frame: ticks once the gap has passed, not before.
+    EXPECT(!frame_tick_due(false, 501u, st, false));
+    EXPECT(frame_tick_due(false, 501u, st, true));
+    note_frame_tick(st, 501u);
+    EXPECT(!frame_tick_due(false, 501u, st, true));
+    // The counter wrapping round is just another new frame.
+    note_frame_tick(st, 0xFFFFFFFFu);
+    EXPECT(frame_tick_due(false, 0u, st, true));
+    // No frame number (native missing or failed): the tick_interval deadline decides.
+    EXPECT(frame_tick_due(true, std::nullopt, st, true));
+    EXPECT(!frame_tick_due(false, std::nullopt, st, true));
+    // A tick without a frame number leaves the last known frame in place.
+    note_frame_tick(st, std::nullopt);
+    EXPECT(st.frame_known && st.last_frame == 0xFFFFFFFFu);
+}
+
 } // namespace
 
 int main()
@@ -1592,6 +1624,7 @@ int main()
     test_inline_hook_edge_cases();
     test_inline_hook_atomic_trampoline_publication();
     test_hardening_regressions();
+    test_frame_tick_once_per_frame();
 #if defined(__linux__) && defined(__x86_64__)
     test_live_x64_inline_hook_lifecycle();
 #endif

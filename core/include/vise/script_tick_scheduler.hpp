@@ -177,6 +177,20 @@ struct ScriptTickScheduler {
     Duration fallback_defer_wait = kDefaultFallbackDeferWait;
     uint32_t fallback_max_deferred_calls = kDefaultFallbackMaxDeferredCalls;
 
+    // game_tick = frame: once a full rich script thread is pinned, every visit
+    // of that thread is a tick, because the game runs each script thread once
+    // per frame. Until a thread is pinned, and whenever the pin lapses (loading
+    // screens, the main menu), the time-based `tick_interval` path picks the
+    // thread as before. Set from the config after `reset`, which keeps it.
+    bool every_frame = false;
+    // A cheap first filter for a pinned thread entered twice in one frame. The
+    // game does enter it twice in some frames, sometimes just over 1 ms apart,
+    // so the hook also compares the game's frame number (`ticked_in_frame`).
+    static constexpr auto kMinFrameGap = std::chrono::milliseconds(1);
+    // The game frame number (MISC::GET_FRAME_COUNT) of the last tick, if known.
+    uint32_t last_tick_frame = 0u;
+    bool tick_frame_known = false;
+
     TimePoint last_tick{};
     TimePoint next_tick{};
     TimePoint first_deferred_at{};
@@ -194,27 +208,54 @@ struct ScriptTickScheduler {
         deferred_calls = 0u;
         deferring = false;
         initialized_clock = false;
+        last_tick_frame = 0u;
+        tick_frame_known = false;
         rich_pin.reset();
     }
 
-    // How early a tick may run before `next_tick`. Script threads run once per
-    // game frame, and frame times jitter around the frame interval. Without this
-    // slack, a frame that arrives a fraction of a millisecond before `next_tick`
-    // is skipped, so with tick_hz equal to the frame rate (the default 60 Hz at
-    // 60 fps) roughly one frame in four got no tick. A quarter interval absorbs
-    // that jitter but still lets a game running at 2x tick_hz tick only every
-    // other frame.
+    // How early a tick may run before `next_tick` in fixed mode (`game_tick = fixed`).
+    // Script threads run once per game frame, and frame times jitter around the frame
+    // interval. Without this slack, a frame that arrives a fraction of a millisecond
+    // before `next_tick` is skipped, so with tick_hz equal to the frame rate (60 Hz at
+    // 60 fps) roughly one frame in four got no tick. A quarter interval absorbs that
+    // jitter but still lets a game running at 2x tick_hz tick only every other frame.
+    // Disabled when `every_frame` is active so frame-mode ticks never drift `next_tick`.
     Duration early_slack() const noexcept
     {
-        return (tick_interval > Duration::zero()) ? tick_interval / 4 : Duration::zero();
+        if (every_frame || tick_interval <= Duration::zero())
+            return Duration::zero();
+        return tick_interval / 4;
     }
 
-    // The due predicate shared by `evaluate` and the script-thread hook.
+    // game_tick = frame: a tick already ran in game frame `frame`.
+    bool ticked_in_frame(uint32_t frame) const noexcept
+    {
+        return tick_frame_known && frame == last_tick_frame;
+    }
+
+    // Records the game frame a committed tick ran in.
+    void note_tick_frame(uint32_t frame) noexcept
+    {
+        last_tick_frame = frame;
+        tick_frame_known = true;
+    }
+
+    // Time-based due predicate shared by `evaluate` and the script-thread hook.
     bool is_due(TimePoint now) const noexcept
     {
         if (!initialized_clock || now >= next_tick)
             return true;
         return (next_tick - now) <= early_slack();
+    }
+
+    // game_tick = frame: `thread` is the pinned rich thread, still held, and
+    // this is a new visit of it (not a second entry in the same frame).
+    bool is_frame_visit(TimePoint now, uintptr_t thread) const noexcept
+    {
+        if (!every_frame || !initialized_clock || thread == 0u || thread != rich_pin.pinned ||
+            !rich_pin.held(now, tick_interval))
+            return false;
+        return now >= last_tick && (now - last_tick) >= kMinFrameGap;
     }
 
     ScriptTickDecision evaluate(TimePoint now,
@@ -229,7 +270,8 @@ struct ScriptTickScheduler {
                                 bool vm_running,
                                 bool has_ped_task,
                                 bool has_obj_task,
-                                bool has_veh_task) noexcept
+                                bool has_veh_task,
+                                bool frame_visit = false) noexcept
     {
         if (!initialized_clock) {
             last_tick = now;
@@ -237,8 +279,12 @@ struct ScriptTickScheduler {
             initialized_clock = true;
         }
 
-        if (!is_due(now))
-            return ScriptTickDecision::not_due;
+        if (!is_due(now)) {
+            // Between time-based ticks only a frame visit of a still fully rich
+            // pinned thread ticks; anything else waits without starting a deferral.
+            if (!(frame_visit && vm_running && has_ped_task && has_obj_task && has_veh_task))
+                return ScriptTickDecision::not_due;
+        }
 
         if (vm_running && has_ped_task && has_obj_task && has_veh_task) {
             clear_deferral();
@@ -301,7 +347,7 @@ struct ScriptTickScheduler {
         // is never followed by a catch-up burst. Further behind (low frame rate,
         // a hitch, deferral, the first tick), restart the cadence from `now`.
         const Duration half = step / 2;
-        const bool on_cadence = initialized_clock && step > Duration::zero() &&
+        const bool on_cadence = !every_frame && initialized_clock && step > Duration::zero() &&
                                 next_tick <= TimePoint::max() - step &&
                                 now <= TimePoint::max() - step &&
                                 now < next_tick + half;

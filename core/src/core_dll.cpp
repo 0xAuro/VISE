@@ -2111,8 +2111,11 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
         try {
             char rate_buf[48]{};
             const double actual_hz = static_cast<double>(g_script_bridge.window_ticks) / 10.0;
-            std::snprintf(rate_buf, sizeof(rate_buf), "%.1f Hz / target %u Hz", actual_hz,
-                          target_hz);
+            if (target_hz == 0u)
+                std::snprintf(rate_buf, sizeof(rate_buf), "%.1f Hz, every game frame", actual_hz);
+            else
+                std::snprintf(rate_buf, sizeof(rate_buf), "%.1f Hz / target %u Hz", actual_hz,
+                              target_hz);
             log_runtime_message(
                 low_rate ? VISE_LOG_WARN : VISE_LOG_INFO,
                 std::string(low_rate ? "script ticks below configured tick_hz: "
@@ -2126,6 +2129,45 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_start = now;
     g_script_bridge.window_ticks = 0u;
     g_script_bridge.window_passed = 0u;
+}
+
+constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
+
+struct FrameCountRead {
+    const vise::core::NativeRegistry* registry = nullptr;
+    bool ok = false;
+    uint32_t frame = 0u;
+};
+
+void read_frame_count_thunk(void* user)
+{
+    auto& read = *static_cast<FrameCountRead*>(user);
+    vise::core::NativeCallContext ctx{};
+    if (read.registry->invoke(kGetFrameCountHash, ctx) == VISE_OK && ctx.return_count >= 1u) {
+        read.frame = static_cast<uint32_t>(ctx.returns[0]);
+        read.ok = true;
+    }
+}
+
+// The game's frame number, from the script thread about to run (TLS and script
+// context already checked). Empty when the native is not there or faults, or
+// once shutdown has begun. Under g_core_dispatch_mutex, as the dispatch is:
+// clear_script_bridge() clears `core` under it, so a visit that outlives its
+// drain wait never reads through a released Core or registry. The caller does
+// not hold the mutex (the dispatch block takes it after this returns).
+std::optional<uint32_t> read_game_frame_count() noexcept
+{
+    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+    if (!g_script_bridge.active.load(std::memory_order_acquire))
+        return std::nullopt;
+    const auto* registry = g_script_bridge.core ? g_script_bridge.core->native_registry() : nullptr;
+    if (!registry || !registry->contains(kGetFrameCountHash))
+        return std::nullopt;
+    FrameCountRead read{};
+    read.registry = registry;
+    if (vise::core::invoke_guarded(read_frame_count_thunk, &read).faulted || !read.ok)
+        return std::nullopt;
+    return read.frame;
 }
 
 void script_tick_detour(void* script_thread)
@@ -2155,10 +2197,14 @@ void script_tick_detour(void* script_thread)
                 if (g_script_bridge.story)
                     g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
                 const auto now = std::chrono::steady_clock::now();
-                const bool due = g_script_bridge.scheduler.is_due(now);
+                const auto thread_key = reinterpret_cast<uintptr_t>(script_thread);
+                // game_tick = frame: each visit of the pinned rich thread is a game
+                // frame, so it ticks whether or not tick_interval has passed.
+                const bool frame_visit =
+                    g_script_bridge.scheduler.is_frame_visit(now, thread_key);
+                const bool due = g_script_bridge.scheduler.is_due(now) || frame_visit;
                 // While a full rich thread is pinned and still inside the fallback
                 // window, every other thread is one pointer compare and nothing else.
-                const auto thread_key = reinterpret_cast<uintptr_t>(script_thread);
                 const auto pin_gate = g_script_bridge.scheduler.rich_pin.observe(
                     now, g_script_bridge.scheduler.tick_interval, thread_key, due);
                 // A due tick also waits for a game script that has a resource container
@@ -2168,9 +2214,15 @@ void script_tick_detour(void* script_thread)
                 // the rich gameplay script among them. The pinned thread is always
                 // among those that get checked, so a reused scrThread* cannot stay pinned.
                 if (pin_gate == vise::core::RichThreadPin::Gate::proceed && due) {
+                    std::optional<uint32_t> game_frame;
                     if (!has_valid_title_thread_tls() || !script_context_ready(now)) {
                         g_script_bridge.scheduler.rich_pin.note_context_blocked(
                             now, g_script_bridge.scheduler.tick_interval, thread_key);
+                    } else if (g_script_bridge.scheduler.every_frame &&
+                               (game_frame = read_game_frame_count()).has_value() &&
+                               g_script_bridge.scheduler.ticked_in_frame(*game_frame)) {
+                        // game_tick = frame: this game frame already had its tick (the
+                        // game enters some script threads twice in a frame).
                     } else {
                         ScriptThreadProbeContext probe{};
                         probe.script_thread = script_thread;
@@ -2195,7 +2247,7 @@ void script_tick_detour(void* script_thread)
                         const bool has_veh = (task_flags & kScriptTaskFlagVehicle) != 0u;
 
                         const auto decision = g_script_bridge.scheduler.evaluate(
-                            now, vm_running, has_ped, has_obj, has_veh);
+                            now, vm_running, has_ped, has_obj, has_veh, frame_visit);
                         const bool full_rich =
                             (decision == vise::core::ScriptTickDecision::dispatch_rich) &&
                             vm_running && has_ped && has_obj && has_veh;
@@ -2219,6 +2271,8 @@ void script_tick_detour(void* script_thread)
                             }
 
                             const double dt_seconds = g_script_bridge.scheduler.commit_dispatch(now);
+                            if (game_frame.has_value())
+                                g_script_bridge.scheduler.note_tick_frame(*game_frame);
 
                             in_vise_tick = true;
                             try {
@@ -3152,6 +3206,7 @@ std::string_view log_level_label(vise_log_level_t level) noexcept
 std::string format_config_summary(const vise::core::CoreConfig& config)
 {
     return "tick_hz=" + std::to_string(config.tick_hz) +
+           " game_tick=" + std::string(config.game_tick == vise::core::GameTick::frame ? "frame" : "fixed") +
            " enable_plugin_watch=" + (config.enable_plugin_watch ? "true" : "false") +
            " poll_interval_ms=" + std::to_string(config.poll_interval_ms) +
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
@@ -5611,6 +5666,8 @@ private:
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;
                 g_script_bridge.scheduler.reset(tick_interval);
+                g_script_bridge.scheduler.every_frame =
+                    (config.game_tick == vise::core::GameTick::frame);
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
                 g_script_bridge.program_cache.clear();
@@ -5627,7 +5684,9 @@ private:
                 g_script_bridge.window_start = {};
                 g_script_bridge.reports = 0u;
                 g_script_bridge.low_rate_warnings = 0u;
-                g_script_bridge.configured_tick_hz = config.tick_hz;
+                // 0: game_tick = frame, no fixed rate to warn against.
+                g_script_bridge.configured_tick_hz =
+                    (config.game_tick == vise::core::GameTick::frame) ? 0u : config.tick_hz;
                 g_script_bridge.waiting = false;
                 g_script_bridge.warned_waiting = false;
                 if (script_context_cfg.has_value()) {
