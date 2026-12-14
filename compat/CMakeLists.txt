@@ -37,6 +37,8 @@ target_link_libraries(vise_compat_vicehook_headers INTERFACE
 if(WIN32)
     add_library(vise_compat_vicehook SHARED
         vicehook/src/vicehook_dll.cpp
+        vicehook/src/vicehook_flow.cpp
+        vicehook/src/vicehook_pad.cpp
         vicehook/vicehook.def
     )
     add_library(vise::compat_vicehook ALIAS vise_compat_vicehook)
@@ -47,7 +49,17 @@ if(WIN32)
     )
     target_include_directories(vise_compat_vicehook PRIVATE
         "${PROJECT_SOURCE_DIR}/core/include"
+        "${PROJECT_SOURCE_DIR}/plugins/vise-menu/src"
     )
+    execute_process(COMMAND git describe --always --dirty "--exclude=*"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _vise_vicehook_revision OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(NOT _vise_vicehook_revision MATCHES "^[0-9a-f]+(-dirty)?$")
+        set(_vise_vicehook_revision "unknown")
+    endif()
+    target_compile_definitions(vise_compat_vicehook PRIVATE
+        VICEHOOK_BUILDING=1 VISE_VH_REVISION="${_vise_vicehook_revision}")
     target_link_libraries(vise_compat_vicehook
         PUBLIC
             vise::compat_vicehook_headers

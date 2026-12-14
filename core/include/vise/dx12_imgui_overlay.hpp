@@ -218,7 +218,7 @@ public:
     void set_render_callback(RenderCallback callback, void* user = nullptr) noexcept;
     void set_render_fn(RenderFn fn);
     void set_hud_fn(RenderFn fn);
-    void set_key_fn(KeyFn fn);
+    void set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked = {});
     void set_core(vise::offline::Core* core,
                   vise::offline::Core::UiTabObserver observer = nullptr,
                   void* observer_ctx = nullptr) noexcept;
@@ -442,6 +442,7 @@ private:
     RenderFn render_fn_{};
     RenderFn hud_fn_{};
     KeyFn key_fn_{};
+    std::function<bool(uint32_t)> key_blocked_{};
     std::atomic<bool> has_hud_fn_{false};
     std::atomic<bool> has_key_fn_{false};
     std::atomic<bool> use_default_window_{true};

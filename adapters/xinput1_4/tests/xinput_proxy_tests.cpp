@@ -183,6 +183,8 @@ int main(int argc, char** argv)
     XInputGetKeystrokeFn get_keystroke = nullptr;
     XInputGetAudioDeviceIdsFn get_audio = nullptr;
     SetSuppressMaskFn set_suppress_mask = nullptr;
+    SetSuppressMaskFn set_compat_suppress_mask = nullptr;
+    XInputGetStateFn get_compat_state = nullptr;
     GetSuppressMaskFn get_suppress_mask = nullptr;
     GetRawStateFn get_raw_state = nullptr;
     SetVirtualPadFn set_virtual_pad = nullptr;
@@ -198,6 +200,8 @@ int main(int argc, char** argv)
         !resolve_export(proxy.handle, "XInputGetKeystroke", get_keystroke) ||
         !resolve_export(proxy.handle, "XInputGetAudioDeviceIds", get_audio) ||
         !resolve_export(proxy.handle, "vise_xinput_set_suppress_mask", set_suppress_mask) ||
+        !resolve_export(proxy.handle, "vise_xinput_set_compat_suppress_mask", set_compat_suppress_mask) ||
+        !resolve_export(proxy.handle, "vise_xinput_get_compat_state", get_compat_state) ||
         !resolve_export(proxy.handle, "vise_xinput_get_suppress_mask", get_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_get_raw_state", get_raw_state) ||
         !resolve_export(proxy.handle, "vise_xinput_set_virtual_pad", set_virtual_pad) ||
@@ -439,6 +443,15 @@ int main(int argc, char** argv)
             return fail("partial suppress mask must preserve unmasked triggers and sticks");
         if (st_partial.dwPacketNumber == pkt_before_mask)
             return fail("changing suppress mask must advance dwPacketNumber");
+
+        set_compat_suppress_mask(kBtnY);
+        XInputStateRaw compat{};
+        if (get_state(0u, &st_partial) != ERROR_SUCCESS || st_partial.Gamepad.wButtons != 0 ||
+            get_compat_state(0u, &compat) != ERROR_SUCCESS ||
+            compat.Gamepad.wButtons != full_pad.wButtons ||
+            get_suppress_mask() != kMenuSuppressMask)
+            return fail("ViceHook input mask must compose with UI capture and leave pad reads unblocked");
+        set_compat_suppress_mask(0u);
 
         set_suppress_mask(0xFFFFu);
         if (get_suppress_mask() != 0xFFFFu)

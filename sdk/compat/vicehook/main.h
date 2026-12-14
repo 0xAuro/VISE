@@ -18,7 +18,7 @@
 #  include <windows.h>
 #else
 typedef void* HMODULE;
-typedef unsigned long DWORD;
+typedef unsigned int DWORD;
 typedef unsigned short WORD;
 typedef unsigned char BYTE;
 typedef short SHORT;
@@ -28,6 +28,7 @@ typedef short SHORT;
 #  include <cstdint>
 #else
 #  include <stdint.h>
+#  include <stdbool.h>
 #endif
 
 #include "types.h"
@@ -80,6 +81,7 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler);
 #define VH_BLOCK_KEYBOARD 1u
 #define VH_BLOCK_PAD_NAV  2u
 VH_API void blockGameInput(uint32_t what);
+VH_API void blockGameKey(int vk);
 
 typedef struct VhPad {
     WORD buttons;
@@ -105,15 +107,46 @@ VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out);
 VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle* out);
 VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out);
 VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey);
+VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap);
+VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part);
+VH_API BOOL removeVehiclePart(Vehicle vehicle, uint32_t part);
 
 /* Story helpers */
 VH_API BOOL addStoryCash(void);
 VH_API int flowRun(const char* line, char* out, int cap);
+VH_API uint32_t holdGameSaves(DWORD ms);
+VH_API void dropHeldSaves(uint32_t bits);
+VH_API int autosaveRunning(void);
 
 /* Host metadata and logging */
 VH_API uint32_t getGameVersion(void);
+VH_API int getGameBuildName(char* out, int cap);
+VH_API bool gameStoryKnown(void);
 VH_API uint32_t getHookVersion(void);
 VH_API void logLine(const char* utf8);
 VH_API void* getGameBase(void);
+VH_API int getNativeCount(void);
+VH_API int getLayerName(char* out, int cap);
+VH_API int getLogPath(char* out, int cap);
+VH_API int getPatterns(char* out, int cap);
+VH_API int getHookBuild(char* out, int cap);
+
+/* Plugin inventory and deferred reload */
+VH_API void pluginsReload(void);
+VH_API int getPluginCount(void);
+VH_API int getPluginInfo(int index, char* name, int cap, uint32_t* error);
+VH_API void requestPluginReload(void);
+
+/* Host hotkeys and diagnostics */
+#define VH_KEY_CONSOLE 0
+#define VH_KEY_RELOAD  1
+#define VH_KEY_COUNT   2
+VH_API int getHookKey(int which);
+VH_API BOOL setHookKey(int which, int vk);
+VH_API void setPerfLog(BOOL on);
+VH_API BOOL gameInView(void);
+
+/* Optional plugin export: extern "C" __declspec(dllexport) void ViceHookOnLoad(void);
+ * Called outside the loader lock. Register a script fiber for native calls. */
 
 #endif /* VISE_COMPAT_VICEHOOK_MAIN_H */

@@ -41,6 +41,42 @@ typedef void (VISE_CALL *vise_compat_vicehook_set_native_exists_fn)(
 typedef int (VISE_CALL *vise_compat_vicehook_get_stats_fn)(
     vise_vh_compat_stats_v1* out_stats);
 
+typedef struct vise_vh_compat_services_v1 {
+    uint32_t size;
+    uint32_t live_game;
+    void* ctx;
+    vise_str_view_t layer;
+    vise_str_view_t log_path;
+    vise_str_view_t patterns;
+    int (VISE_CALL *native_count)(void* ctx);
+    void (VISE_CALL *wake_reload_worker)(void* ctx);
+    /* Optional platform services. Called on the script thread. */
+    int (VISE_CALL *mission_flag)(void* ctx);
+    int (VISE_CALL *script_entry)(void* ctx, uint32_t script, uint32_t* entry, uint32_t* argc);
+    int (VISE_CALL *vehicle_parts)(void* ctx, uint64_t a, uint64_t b, uint32_t* out, int cap);
+    uint32_t (VISE_CALL *hold_saves)(void* ctx, uint32_t ms);
+    void (VISE_CALL *drop_saves)(void* ctx, uint32_t bits);
+    int (VISE_CALL *autosave_running)(void* ctx);
+} vise_vh_compat_services_v1;
+
+typedef void (VISE_CALL *vise_vh_on_load_fn)(void);
+
+typedef struct vise_vh_compat_control_v1 {
+    uint32_t size;
+    int (VISE_CALL *take_reload)(void);
+    void (VISE_CALL *finish_reload)(void);
+    void (VISE_CALL *clear_plugins)(void);
+    void (VISE_CALL *record_plugin)(vise_str_view_t filename, uint32_t error);
+    void (VISE_CALL *on_load)(vise_vh_on_load_fn callback);
+    int (VISE_CALL *key_blocked)(uint32_t vk);
+    void (VISE_CALL *before_unload)(void* module);
+} vise_vh_compat_control_v1;
+
+/* Configure before plugin loading. A null services pointer unbinds the table.
+ * The bridge copies the views and the table. The host owns the context until unbound. */
+typedef int (VISE_CALL *vise_compat_vicehook_configure_fn)(
+    const vise_vh_compat_services_v1* services, vise_vh_compat_control_v1* control);
+
 #ifdef __cplusplus
 }
 #endif

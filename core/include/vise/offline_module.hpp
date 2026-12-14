@@ -119,6 +119,8 @@ public:
         return module_ != nullptr;
     }
 
+    void* native_handle() const noexcept { return module_; }
+
     explicit operator bool() const noexcept
     {
         return loaded();

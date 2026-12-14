@@ -1310,11 +1310,12 @@ void Dx12ImGuiOverlay::set_hud_fn(RenderFn fn)
     has_hud_fn_.store(has_fn, std::memory_order_release);
 }
 
-void Dx12ImGuiOverlay::set_key_fn(KeyFn fn)
+void Dx12ImGuiOverlay::set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked)
 {
     std::lock_guard<std::mutex> lock(config_mutex_);
     const bool has_fn = static_cast<bool>(fn);
     key_fn_ = std::move(fn);
+    key_blocked_ = std::move(blocked);
     has_key_fn_.store(has_fn, std::memory_order_release);
 }
 
@@ -3255,9 +3256,11 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
          message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
         has_key_fn_.load(std::memory_order_acquire)) {
         KeyFn key_cb;
+        std::function<bool(uint32_t)> blocked;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             key_cb = key_fn_;
+            blocked = key_blocked_;
         }
         if (key_cb) {
             const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
@@ -3272,6 +3275,8 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 mods |= VISE_KEY_MOD_REPEAT;
             key_cb(static_cast<uint32_t>(wparam), down, mods);
         }
+        if (blocked && blocked(static_cast<uint32_t>(wparam)))
+            return 1;
     }
 
     if (swallow_keys_.load(std::memory_order_acquire)) {

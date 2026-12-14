@@ -1,20 +1,24 @@
-#define VICEHOOK_BUILDING 1
-
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
 #include <vise/cash.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise_natives.hpp>
 
 #include "compat_overlay.hpp"
+#include "vicehook_flow.hpp"
+#include "vicehook_pad.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -24,7 +28,8 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x000600u;
+constexpr uint32_t kCompatHookVersion = 0x000901u;
+constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
 
@@ -36,6 +41,7 @@ struct NativeStage {
 };
 
 thread_local NativeStage g_tls_stage{};
+thread_local bool g_in_on_load = false;
 
 struct ScriptRecord {
     HMODULE module = nullptr;
@@ -43,30 +49,20 @@ struct ScriptRecord {
     vise_handle_t fiber_handle{};
     bool pending_spawn = true;
     bool unregister_requested = false;
+    void* running_fiber = nullptr;
 };
 
-#if defined(_WIN32)
-struct XInputGamepadLayout {
-    WORD wButtons;
-    BYTE bLeftTrigger;
-    BYTE bRightTrigger;
-    SHORT sThumbLX;
-    SHORT sThumbLY;
-    SHORT sThumbRX;
-    SHORT sThumbRY;
+struct KeyEvent {
+    uint32_t vk;
+    int32_t down;
+    uint32_t modifiers;
 };
-
-struct XInputStateLayout {
-    DWORD dwPacketNumber;
-    XInputGamepadLayout Gamepad;
-};
-
-using XInputGetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, XInputStateLayout* pState);
-#endif
 
 struct ViceHookRuntime {
     std::mutex mutex;
+    std::recursive_mutex key_dispatch_mutex;
     const vise_host_api_v1* host = nullptr;
+    HANDLE process_token = nullptr;
     vise_handle_t tick_handle{};
     vise_handle_t hud_handle{};
     vise_handle_t key_handle{};
@@ -74,16 +70,104 @@ struct ViceHookRuntime {
     void* native_exists_ctx = nullptr;
     std::vector<std::unique_ptr<ScriptRecord>> scripts;
     std::vector<KeyboardHandler> key_handlers;
+    std::array<KeyEvent, 256> key_events{};
+    size_t key_event_count = 0;
+    std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
+    WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
+    std::array<std::atomic_bool, 256> blocked_keys{};
+    std::array<int, VH_KEY_COUNT> hook_keys{VK_OEM_3, VK_INSERT};
+    bool perf_log = false;
+    std::chrono::steady_clock::time_point perf_since{};
+    std::chrono::nanoseconds perf_ticks{};
+    unsigned perf_frames = 0;
+    bool reload_queued = false;
+    bool reloading = false;
+    vise_vh_compat_services_v1 services{};
+    std::string layer;
+    std::string log_path;
+    std::string patterns;
+    std::vector<std::pair<std::string, uint32_t>> plugins;
+    vise::compat::ViceHookFlow flow{};
     vise::compat::CompatOverlayState overlay{};
     std::filesystem::path self_dir;
+    bool canonical_name = false;
 };
 
 ViceHookRuntime& runtime() noexcept
 {
     static ViceHookRuntime instance;
     return instance;
+}
+
+int copy_text(std::string_view text, char* out, int cap) noexcept
+{
+    if (out && cap > 0) {
+        const auto count = std::min(text.size(), static_cast<size_t>(cap - 1));
+        if (count)
+            std::memmove(out, text.data(), count);
+        out[count] = '\0';
+    }
+    return static_cast<int>(text.size());
+}
+
+void log_to_host(vise_log_level_t level, std::string_view text) noexcept;
+void dispatch_key(uint32_t vk, int32_t down, uint32_t modifiers) noexcept;
+
+void poll_pad_keys(ViceHookRuntime& rt) noexcept
+{
+    VhPad pad{};
+    (void)vise::compat::read_vicehook_pad(pad);
+    struct PadKey {
+        WORD bit;
+        DWORD vk;
+    };
+    constexpr PadKey mapping[]{
+        {0x0001, VK_GAMEPAD_DPAD_UP}, {0x0002, VK_GAMEPAD_DPAD_DOWN},
+        {0x0004, VK_GAMEPAD_DPAD_LEFT}, {0x0008, VK_GAMEPAD_DPAD_RIGHT},
+        {0x0010, VK_GAMEPAD_MENU}, {0x0020, VK_GAMEPAD_VIEW},
+        {0x0040, VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON}, {0x0080, VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON},
+        {0x0100, VK_GAMEPAD_LEFT_SHOULDER}, {0x0200, VK_GAMEPAD_RIGHT_SHOULDER},
+        {0x0400, VK_GAMEPAD_LEFT_TRIGGER}, {0x0800, VK_GAMEPAD_RIGHT_TRIGGER},
+        {0x1000, VK_GAMEPAD_A}, {0x2000, VK_GAMEPAD_B},
+        {0x4000, VK_GAMEPAD_X}, {0x8000, VK_GAMEPAD_Y},
+    };
+    WORD keys = pad.buttons & 0xF3FF;
+    if (pad.leftTrigger > 30)
+        keys |= 0x0400;
+    if (pad.rightTrigger > 30)
+        keys |= 0x0800;
+    const WORD changed = keys ^ rt.pad_keys;
+    rt.pad_keys = keys;
+    for (const auto& [bit, vk] : mapping) {
+        if (changed & bit)
+            dispatch_key(vk, (keys & bit) != 0, VISE_KEY_MOD_NONE);
+    }
+}
+
+bool valid_hook_key(int vk) noexcept
+{
+    return vk == 0 || vk == VK_CANCEL || (vk > VK_XBUTTON2 && vk < 255 &&
+                       (vk < VK_GAMEPAD_A || vk > VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT));
+}
+
+bool on_script_fiber(const ViceHookRuntime& rt) noexcept
+{
+    if (g_in_on_load || !IsThreadAFiber())
+        return false;
+    return std::ranges::any_of(rt.scripts, [](const auto& script) {
+        return !script->unregister_requested && script->running_fiber == GetCurrentFiber();
+    });
+}
+
+const vise_host_api_v1* game_host() noexcept
+{
+    if (g_in_on_load)
+        return nullptr;
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.host;
 }
 
 uint32_t f32_to_bits(float value) noexcept
@@ -126,52 +210,107 @@ void VISE_CALL script_fiber_trampoline(void* user) noexcept
     auto* record = static_cast<ScriptRecord*>(user);
     if (!record || !record->entry)
         return;
+    {
+        std::scoped_lock lock(runtime().mutex);
+        record->running_fiber = GetCurrentFiber();
+    }
     record->entry();
+    {
+        std::scoped_lock lock(runtime().mutex);
+        record->running_fiber = nullptr;
+    }
 }
 
 void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 {
     auto& rt = runtime();
+    const auto started = std::chrono::steady_clock::now();
     rt.overlay.commit_frame();
-    rt.input_block_flags.store(0u, std::memory_order_release);
+    if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
+        vise::compat::block_vicehook_pad_navigation(false);
+    for (auto& key : rt.blocked_keys)
+        key.store(false, std::memory_order_relaxed);
 
     const vise_host_api_v1* host = nullptr;
-    std::vector<vise_handle_t> to_cancel;
-    std::vector<ScriptRecord*> to_spawn;
+    vise_vh_compat_services_v1 services{};
+    std::vector<std::unique_ptr<ScriptRecord>> to_cancel;
+    std::array<KeyEvent, 256> keys;
+    size_t key_count = 0;
+    bool poll_pad = false;
+    std::vector<std::string> notifications;
     {
         std::scoped_lock lock(rt.mutex);
         host = rt.host;
         if (!host)
             return;
+        services = rt.services;
+        if (services.live_game && gameInView()) {
+            key_count = rt.key_event_count;
+            std::copy_n(rt.key_events.begin(), key_count, keys.begin());
+            notifications.swap(rt.queued_notifications);
+            poll_pad = !rt.key_handlers.empty();
+        } else {
+            rt.pad_keys = 0;
+            if (services.live_game)
+                rt.key_down_state.fill(false);
+        }
+        rt.key_event_count = 0;
 
         for (auto it = rt.scripts.begin(); it != rt.scripts.end();) {
             auto& rec = *it;
             if (rec->unregister_requested) {
-                if (vise_handle_valid(rec->fiber_handle))
-                    to_cancel.push_back(rec->fiber_handle);
+                to_cancel.push_back(std::move(rec));
                 it = rt.scripts.erase(it);
             } else {
-                if (rec->pending_spawn && rec->entry)
-                    to_spawn.push_back(rec.get());
+                if (rec->pending_spawn && rec->entry && host->register_script) {
+                    vise_handle_t handle{};
+                    if (host->register_script(host->ctx, &script_fiber_trampoline,
+                                              rec.get(), &handle) == VISE_OK) {
+                        rec->fiber_handle = handle;
+                        rec->pending_spawn = false;
+                    }
+                }
                 ++it;
             }
         }
     }
 
-    for (const auto handle : to_cancel) {
-        if (host->unregister_script)
-            (void)host->unregister_script(host->ctx, handle);
+    for (const auto& record : to_cancel) {
+        if (host->unregister_script && vise_handle_valid(record->fiber_handle))
+            (void)host->unregister_script(host->ctx, record->fiber_handle);
+    }
+    for (size_t i = 0; i < key_count; ++i)
+        dispatch_key(keys[i].vk, keys[i].down, keys[i].modifiers);
+    if (poll_pad)
+        poll_pad_keys(rt);
+    for (const auto& notification : notifications)
+        rt.overlay.push_notification(notification);
+
+    try {
+        rt.flow.tick(*host, services);
+    } catch (...) {
+        rt.flow.stop(*host);
+        log_to_host(VISE_LOG_ERROR, "[ViceHook] mission replay update failed");
     }
 
-    for (auto* rec : to_spawn) {
-        vise_handle_t handle{};
-        if (host->register_script &&
-            host->register_script(host->ctx, &script_fiber_trampoline, rec, &handle) == VISE_OK) {
-            std::scoped_lock lock(rt.mutex);
-            rec->fiber_handle = handle;
-            rec->pending_spawn = false;
+    char report[128]{};
+    {
+        std::scoped_lock lock(rt.mutex);
+        if (rt.perf_log) {
+            const auto now = std::chrono::steady_clock::now();
+            rt.perf_ticks += now - started;
+            ++rt.perf_frames;
+            if (now - rt.perf_since >= std::chrono::seconds(10)) {
+                const double micros = std::chrono::duration<double, std::micro>(rt.perf_ticks).count();
+                std::snprintf(report, sizeof(report), "[ViceHook] bridge tick %.1f us/frame (%u frames)",
+                              micros / rt.perf_frames, rt.perf_frames);
+                rt.perf_since = now;
+                rt.perf_ticks = {};
+                rt.perf_frames = 0;
+            }
         }
     }
+    log_to_host(VISE_LOG_INFO, report);
 }
 
 void VISE_CALL bridge_hud(void* /*user*/, const vise_draw_api_v1* draw) noexcept
@@ -179,19 +318,63 @@ void VISE_CALL bridge_hud(void* /*user*/, const vise_draw_api_v1* draw) noexcept
     runtime().overlay.render(draw);
 }
 
-void VISE_CALL bridge_key(void* /*user*/, uint32_t vk_code, int32_t down,
-                          uint32_t modifiers) noexcept
+bool invoke_keyboard_handler(KeyboardHandler handler, DWORD key, WORD repeats, BYTE scan_code,
+                             BOOL extended, BOOL alt, BOOL was_down, BOOL up)
+{
+#ifdef _MSC_VER
+    __try {
+#endif
+        handler(key, repeats, scan_code, extended, alt, was_down, up);
+        return true;
+#ifdef _MSC_VER
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 {
     auto& rt = runtime();
+    std::scoped_lock dispatch_lock(rt.key_dispatch_mutex);
     std::vector<KeyboardHandler> handlers;
     bool was_down = false;
+    bool reload = false;
+    bool console = false;
     {
         std::scoped_lock lock(rt.mutex);
         if (vk_code < rt.key_down_state.size()) {
             was_down = rt.key_down_state[vk_code];
             rt.key_down_state[vk_code] = (down != 0);
         }
-        handlers = rt.key_handlers;
+        if (rt.services.live_game && !gameInView())
+            return;
+        if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD])) {
+            reload = down && !was_down && !(modifiers & VISE_KEY_MOD_REPEAT);
+        } else if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE])) {
+            console = down && !was_down && !(modifiers & VISE_KEY_MOD_REPEAT);
+        } else {
+            try {
+                handlers = rt.key_handlers;
+            } catch (...) {
+                return;
+            }
+        }
+    }
+
+    if (reload)
+        requestPluginReload();
+    if (console) {
+        const auto* host = game_host();
+        if (host && host->emit_event) {
+            constexpr std::string_view event = "vise.console.compat-toggle";
+            char payload[3]{};
+            const auto result = std::to_chars(payload, payload + sizeof(payload), vk_code);
+            if (result.ec == std::errc{}) {
+                (void)host->emit_event(host->ctx, {event.data(), event.size()},
+                                       {payload, static_cast<size_t>(result.ptr - payload)}, 0);
+            }
+        }
     }
 
     if (handlers.empty())
@@ -211,9 +394,31 @@ void VISE_CALL bridge_key(void* /*user*/, uint32_t vk_code, int32_t down,
     const BOOL is_up_now = (down == 0) ? TRUE : FALSE;
 
     for (auto handler : handlers) {
-        if (handler)
-            handler(key, repeats, scan_code, is_extended, is_with_alt, was_down_before, is_up_now);
+        bool ok = false;
+        try {
+            ok = invoke_keyboard_handler(handler, key, repeats, scan_code, is_extended, is_with_alt,
+                                         was_down_before, is_up_now);
+        } catch (...) {
+        }
+        if (!ok) {
+            keyboardHandlerUnregister(handler);
+            log_to_host(VISE_LOG_ERROR, "[ViceHook] removed faulting keyboard handler");
+        }
     }
+}
+
+void VISE_CALL bridge_key(void*, uint32_t vk, int32_t down, uint32_t modifiers) noexcept
+{
+    auto& rt = runtime();
+    {
+        std::scoped_lock lock(rt.mutex);
+        if (rt.services.live_game) {
+            if (rt.key_event_count < rt.key_events.size())
+                rt.key_events[rt.key_event_count++] = {vk, down, modifiers};
+            return;
+        }
+    }
+    dispatch_key(vk, down, modifiers);
 }
 
 void log_to_host(vise_log_level_t level, std::string_view text) noexcept
@@ -229,6 +434,123 @@ void log_to_host(vise_log_level_t level, std::string_view text) noexcept
     host->log(host->ctx, level, {text.data(), text.size()});
 }
 
+int VISE_CALL take_reload()
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (!rt.reload_queued || rt.reloading)
+        return 0;
+    rt.reload_queued = false;
+    rt.reloading = true;
+    return 1;
+}
+
+void VISE_CALL finish_reload()
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    rt.reloading = false;
+}
+
+void VISE_CALL clear_plugins()
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    rt.plugins.clear();
+}
+
+void VISE_CALL record_plugin(vise_str_view_t filename, uint32_t error)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    try {
+        const std::string_view name(filename.data, filename.len);
+        const auto item = std::ranges::find_if(rt.plugins, [name](const auto& plugin) {
+            return plugin.first == name;
+        });
+        if (item != rt.plugins.end())
+            item->second = error;
+        else
+            rt.plugins.emplace_back(name, error);
+    } catch (...) {
+    }
+}
+
+bool invoke_on_load(vise_vh_on_load_fn callback)
+{
+#ifdef _MSC_VER
+    __try {
+#endif
+        callback();
+        return true;
+#ifdef _MSC_VER
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+void VISE_CALL on_load(vise_vh_on_load_fn callback)
+{
+    if (!callback)
+        return;
+    g_in_on_load = true;
+    bool ok = false;
+    try {
+        ok = invoke_on_load(callback);
+    } catch (...) {
+    }
+    g_in_on_load = false;
+    if (!ok)
+        log_to_host(VISE_LOG_ERROR, "[ViceHook] ViceHookOnLoad faulted");
+}
+
+int VISE_CALL key_blocked(uint32_t vk)
+{
+    auto& rt = runtime();
+    if (vk >= rt.blocked_keys.size())
+        return 0;
+    if (rt.blocked_keys[vk].load(std::memory_order_relaxed) ||
+        (rt.input_block_flags.load(std::memory_order_acquire) & VH_BLOCK_KEYBOARD))
+        return 1;
+    std::scoped_lock lock(rt.mutex);
+    return vk && (vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE]) ||
+                  vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]));
+}
+
+void VISE_CALL before_unload(void* module)
+{
+    auto& rt = runtime();
+    std::scoped_lock dispatch_lock(rt.key_dispatch_mutex);
+    scriptUnregister(static_cast<HMODULE>(module));
+    std::scoped_lock lock(rt.mutex);
+    std::erase_if(rt.key_handlers, [module](KeyboardHandler handler) {
+        HMODULE owner = nullptr;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(handler), &owner) && owner == module;
+    });
+}
+
+constexpr const wchar_t* kHookKeyNames[VH_KEY_COUNT]{L"console_key", L"reload_key"};
+
+void read_hook_settings(ViceHookRuntime& rt)
+{
+    const auto path = rt.self_dir / L"ViceHook.ini";
+    std::array<int, VH_KEY_COUNT> keys{VK_OEM_3, VK_INSERT};
+    for (int which = 0; which < VH_KEY_COUNT; ++which) {
+        const int value = static_cast<int>(
+            GetPrivateProfileIntW(L"keys", kHookKeyNames[which], keys[which], path.c_str()));
+        if (valid_hook_key(value))
+            keys[which] = value;
+    }
+    if (keys[VH_KEY_CONSOLE] != 0 && keys[VH_KEY_CONSOLE] == keys[VH_KEY_RELOAD])
+        keys[VH_KEY_RELOAD] = 0;
+    rt.hook_keys = keys;
+    rt.perf_log = GetPrivateProfileIntW(L"debug", L"perf_log", 0, path.c_str()) != 0;
+    rt.perf_since = std::chrono::steady_clock::now();
+}
+
 } // namespace
 
 #if defined(_WIN32)
@@ -241,7 +563,11 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/)
                                              static_cast<DWORD>(std::size(path_buf)));
         if (len > 0 && len < std::size(path_buf)) {
             try {
-                runtime().self_dir = std::filesystem::path(path_buf, path_buf + len).parent_path();
+                const std::filesystem::path path(path_buf, path_buf + len);
+                auto& rt = runtime();
+                rt.self_dir = path.parent_path();
+                rt.canonical_name = CompareStringOrdinal(path.filename().c_str(), -1,
+                                                          L"ViceHook.dll", -1, TRUE) == CSTR_EQUAL;
             } catch (...) {
             }
         }
@@ -262,7 +588,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.6.0-compat";
+    static constexpr char kVersion[] = "0.9.1-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -273,12 +599,33 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
     info->author = {kAuthor, sizeof(kAuthor) - 1u};
 
     auto& rt = runtime();
+    if (!rt.canonical_name) {
+        constexpr std::string_view message = "[ViceHook] bridge must be loaded as ViceHook.dll";
+        if (host->log)
+            host->log(host->ctx, VISE_LOG_WARN, {message.data(), message.size()});
+        return VISE_ERR_INVALID_ARG;
+    }
     vise_handle_t tick_h{};
     vise_handle_t hud_h{};
     vise_handle_t key_h{};
 
-    if (host->register_tick(host->ctx, &bridge_tick, nullptr, &tick_h) != VISE_OK)
+    wchar_t token_name[64]{};
+    std::swprintf(token_name, std::size(token_name), L"Local\\VISE.ViceHook.%lu", GetCurrentProcessId());
+    const HANDLE token = CreateMutexW(nullptr, FALSE, token_name);
+    if (!token)
+        return VISE_ERR_UNAVAILABLE;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(token);
+        constexpr std::string_view message = "[ViceHook] another VISE bridge is already attached";
+        if (host->log)
+            host->log(host->ctx, VISE_LOG_WARN, {message.data(), message.size()});
+        return VISE_ERR_ALREADY_REGISTERED;
+    }
+
+    if (host->register_tick(host->ctx, &bridge_tick, nullptr, &tick_h) != VISE_OK) {
+        CloseHandle(token);
         return VISE_ERR_INTERNAL;
+    }
     if (host->register_hud)
         (void)host->register_hud(host->ctx, &bridge_hud, nullptr, &hud_h);
     if (host->register_key)
@@ -286,13 +633,19 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
 
     std::scoped_lock lock(rt.mutex);
     rt.host = host;
+    rt.process_token = token;
     rt.tick_handle = tick_h;
     rt.hud_handle = hud_h;
     rt.key_handle = key_h;
+    try {
+        read_hook_settings(rt);
+    } catch (...) {
+    }
     for (auto& rec : rt.scripts) {
         if (!rec->unregister_requested) {
             rec->fiber_handle = {};
             rec->pending_spawn = true;
+            rec->running_fiber = nullptr;
         }
     }
     return VISE_OK;
@@ -302,6 +655,9 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
 {
     auto& rt = runtime();
     std::scoped_lock lock(rt.mutex);
+    if (rt.host)
+        rt.flow.stop(*rt.host);
+    rt.flow = {};
     rt.host = nullptr;
     rt.tick_handle = {};
     rt.hud_handle = {};
@@ -309,10 +665,57 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     for (auto& rec : rt.scripts) {
         rec->fiber_handle = {};
         rec->pending_spawn = true;
+        rec->running_fiber = nullptr;
     }
-    rt.input_block_flags.store(0u, std::memory_order_release);
+    if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
+        vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
     rt.key_down_state.fill(false);
+    rt.key_event_count = 0;
+    rt.pad_keys = 0;
+    rt.queued_notifications.clear();
+    for (auto& key : rt.blocked_keys)
+        key.store(false, std::memory_order_relaxed);
+    rt.reload_queued = false;
+    rt.reloading = false;
+    rt.plugins.clear();
+    if (rt.process_token) {
+        CloseHandle(rt.process_token);
+        rt.process_token = nullptr;
+    }
+}
+
+VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
+    const vise_vh_compat_services_v1* services, vise_vh_compat_control_v1* control)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (!services) {
+        rt.services = {};
+        rt.layer.clear();
+        rt.log_path.clear();
+        rt.patterns.clear();
+        return 1;
+    }
+    if (services->size < sizeof(*services) || !control || control->size < sizeof(*control))
+        return 0;
+    const auto text = [](vise_str_view_t view) {
+        return view.data ? std::string(view.data, view.len) : std::string{};
+    };
+    try {
+        rt.layer = text(services->layer);
+        rt.log_path = text(services->log_path);
+        rt.patterns = text(services->patterns);
+    } catch (...) {
+        return 0;
+    }
+    rt.services = *services;
+    rt.services.layer = {};
+    rt.services.log_path = {};
+    rt.services.patterns = {};
+    *control = {sizeof(*control), take_reload, finish_reload, clear_plugins,
+                record_plugin, on_load, key_blocked, before_unload};
+    return 1;
 }
 
 VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_set_native_exists(
@@ -449,12 +852,7 @@ VH_API void nativePush64(uint64_t cell)
 VH_API uint64_t* nativeCall(void)
 {
     g_tls_stage.returns.fill(0u);
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->invoke_native || g_tls_stage.hash == 0u)
         return g_tls_stage.returns.data();
 
@@ -514,64 +912,15 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler)
 
 VH_API void blockGameInput(uint32_t what)
 {
-    runtime().input_block_flags.fetch_or(what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV),
-                                         std::memory_order_acq_rel);
+    const uint32_t previous = runtime().input_block_flags.fetch_or(
+        what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV), std::memory_order_acq_rel);
+    if ((what & VH_BLOCK_PAD_NAV) && !(previous & VH_BLOCK_PAD_NAV))
+        vise::compat::block_vicehook_pad_navigation(true);
 }
 
 VH_API BOOL getPadState(VhPad* out)
 {
-    if (!out)
-        return FALSE;
-    std::memset(out, 0, sizeof(*out));
-
-#if defined(_WIN32)
-    static const wchar_t* const kModules[] = {
-        L"xinput1_4.dll",
-        L"xinput1_3.dll",
-        L"xinput9_1_0.dll",
-    };
-    XInputGetStateFn get_state = nullptr;
-    for (const wchar_t* name : kModules) {
-        if (HMODULE mod = GetModuleHandleW(name)) {
-            get_state = reinterpret_cast<XInputGetStateFn>(GetProcAddress(mod, "XInputGetState"));
-            if (get_state)
-                break;
-        }
-    }
-    if (!get_state)
-        return FALSE;
-
-    bool any_connected = false;
-    int lx = 0, ly = 0, rx = 0, ry = 0;
-    for (DWORD idx = 0; idx < 4u; ++idx) {
-        XInputStateLayout state{};
-        if (get_state(idx, &state) != ERROR_SUCCESS)
-            continue;
-        any_connected = true;
-        out->buttons |= state.Gamepad.wButtons;
-        if (state.Gamepad.bLeftTrigger > out->leftTrigger)
-            out->leftTrigger = state.Gamepad.bLeftTrigger;
-        if (state.Gamepad.bRightTrigger > out->rightTrigger)
-            out->rightTrigger = state.Gamepad.bRightTrigger;
-        if (std::abs(static_cast<int>(state.Gamepad.sThumbLX)) > std::abs(lx))
-            lx = state.Gamepad.sThumbLX;
-        if (std::abs(static_cast<int>(state.Gamepad.sThumbLY)) > std::abs(ly))
-            ly = state.Gamepad.sThumbLY;
-        if (std::abs(static_cast<int>(state.Gamepad.sThumbRX)) > std::abs(rx))
-            rx = state.Gamepad.sThumbRX;
-        if (std::abs(static_cast<int>(state.Gamepad.sThumbRY)) > std::abs(ry))
-            ry = state.Gamepad.sThumbRY;
-    }
-    if (!any_connected)
-        return FALSE;
-    out->thumbLX = static_cast<SHORT>(lx);
-    out->thumbLY = static_cast<SHORT>(ly);
-    out->thumbRX = static_cast<SHORT>(rx);
-    out->thumbRY = static_cast<SHORT>(ry);
-    return TRUE;
-#else
-    return FALSE;
-#endif
+    return out && vise::compat::read_vicehook_pad(*out) ? TRUE : FALSE;
 }
 
 VH_API void drawRect(float x, float y, float w, float h, uint32_t rgba)
@@ -609,8 +958,20 @@ VH_API void showNotification(const char* utf8)
 {
     if (!utf8 || utf8[0] == '\0')
         return;
-    runtime().overlay.push_notification(utf8, 4500);
     try {
+        auto& rt = runtime();
+        bool queued = false;
+        {
+            std::scoped_lock lock(rt.mutex);
+            if (rt.services.live_game && !gameInView()) {
+                if (rt.queued_notifications.size() == vise::compat::CompatOverlayState::max_notifications)
+                    rt.queued_notifications.erase(rt.queued_notifications.begin());
+                rt.queued_notifications.emplace_back(utf8);
+                queued = true;
+            }
+        }
+        if (!queued)
+            rt.overlay.push_notification(utf8);
         log_to_host(VISE_LOG_INFO, std::string("[ViceHook notify] ") + utf8);
     } catch (...) {
     }
@@ -623,12 +984,7 @@ VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out)
     if (modelKey == 0u || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
         return FALSE;
 
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->resolve_native_name || !host->invoke_native)
         return FALSE;
 
@@ -668,12 +1024,7 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
         return FALSE;
     }
 
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->invoke_native)
         return FALSE;
 
@@ -706,12 +1057,7 @@ VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out)
         return FALSE;
     }
 
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->invoke_native)
         return FALSE;
 
@@ -738,12 +1084,7 @@ VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey)
     if (!ped.valid() || weaponKey == 0u)
         return FALSE;
 
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->resolve_native_name || !host->invoke_native)
         return FALSE;
 
@@ -768,12 +1109,7 @@ VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey)
 
 VH_API BOOL addStoryCash(void)
 {
-    const vise_host_api_v1* host = nullptr;
-    {
-        auto& rt = runtime();
-        std::scoped_lock lock(rt.mutex);
-        host = rt.host;
-    }
+    const auto* host = game_host();
     if (!host || !host->invoke_native)
         return FALSE;
 
@@ -787,16 +1123,37 @@ VH_API BOOL addStoryCash(void)
     return static_cast<int64_t>(call.returns[0]) >= 0 ? TRUE : FALSE;
 }
 
-VH_API int flowRun(const char* /*line*/, char* out, int cap)
+VH_API int flowRun(const char* line, char* out, int cap)
 {
-    if (out && cap > 0) {
-        static constexpr char kMsg[] = "flowRun is unavailable in the VISE ViceHook compat bridge";
-        const std::size_t copy_len =
-            std::min<std::size_t>(sizeof(kMsg) - 1u, static_cast<std::size_t>(cap - 1));
-        std::memcpy(out, kMsg, copy_len);
-        out[copy_len] = '\0';
+    auto& rt = runtime();
+    const vise_host_api_v1* host = nullptr;
+    vise_vh_compat_services_v1 services{};
+    {
+        std::scoped_lock lock(rt.mutex);
+        if (on_script_fiber(rt)) {
+            host = rt.host;
+            services = rt.services;
+        }
     }
-    return 0;
+
+    try {
+        int result = 0;
+        std::string output;
+        if (!host)
+            output = "error: flowRun requires a ViceHook script fiber";
+        else if (!gameStoryKnown())
+            output = "error: flow only knows build 1.0.2.1";
+        else
+            result = rt.flow.run(*host, services, line ? line : "", output);
+        copy_text(output, out, cap);
+        if (!result)
+            log_to_host(VISE_LOG_WARN, output);
+        return result;
+    } catch (...) {
+        copy_text("error: flow command failed", out, cap);
+        log_to_host(VISE_LOG_ERROR, "[ViceHook] flow command failed");
+        return 0;
+    }
 }
 
 VH_API uint32_t getGameVersion(void)
@@ -846,4 +1203,283 @@ VH_API void* getGameBase(void)
     if (host->target_image(host->ctx, &info) != VISE_OK || info.base_address == 0u)
         return nullptr;
     return reinterpret_cast<void*>(static_cast<uintptr_t>(info.base_address));
+}
+
+VH_API void blockGameKey(int vk)
+{
+    auto& rt = runtime();
+    if (vk > 0 && static_cast<size_t>(vk) < rt.blocked_keys.size())
+        rt.blocked_keys[vk].store(true, std::memory_order_relaxed);
+}
+
+namespace {
+
+namespace vehicle_native = vise::natives::VEHICLE;
+
+bool invoke_game(uint64_t hash, std::initializer_list<uint64_t> args, uint64_t* result = nullptr)
+{
+    const auto* host = game_host();
+    if (!host || !host->invoke_native)
+        return false;
+    vise_native_ctx_v1 call{};
+    call.size = sizeof(call);
+    call.arg_count = static_cast<uint32_t>(args.size());
+    std::copy(args.begin(), args.end(), call.args);
+    if (host->invoke_native(host->ctx, hash, &call) != VISE_OK)
+        return false;
+    if (result) {
+        if (!call.return_count)
+            return false;
+        *result = call.returns[0];
+    }
+    return true;
+}
+
+bool is_vehicle(Vehicle vehicle)
+{
+    uint64_t result = 0;
+    return vehicle.valid() &&
+        invoke_game(vise::natives::ENTITY::IS_ENTITY_A_VEHICLE, {vehicle.a, vehicle.b}, &result) &&
+        result != 0;
+}
+
+int live_vehicle_parts(uintptr_t base, Vehicle vehicle, uint32_t* out) noexcept
+{
+#ifdef _MSC_VER
+    // Both helpers are from the verified 1.0.2.1 vehicle ECS path. The
+    // component owns an array of pointers to installed catalog entries.
+    constexpr uintptr_t resolve_vehicle = 0x00D35050u;
+    constexpr uintptr_t get_mod_component = 0x04E68150u;
+    alignas(16) const Vehicle reference = vehicle;
+    __try {
+        const auto resolve = reinterpret_cast<uintptr_t (*)(const Vehicle*)>(base + resolve_vehicle);
+        const auto component = reinterpret_cast<uintptr_t (*)(uint32_t)>(base + get_mod_component);
+        const uintptr_t entity = resolve(&reference);
+        if (!entity)
+            return -1;
+        const auto id = *reinterpret_cast<const uint32_t*>(entity + 0x9Cu);
+        const uintptr_t mods = component(id);
+        if (!mods)
+            return -1;
+        const auto count = *reinterpret_cast<const uint32_t*>(mods + 0x304u);
+        const auto* table = *reinterpret_cast<const uintptr_t* const*>(mods + 0x308u);
+        if (count > 512 || (!table && count))
+            return -1;
+        int written = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (table[i]) {
+                const uint32_t part = *reinterpret_cast<const uint32_t*>(table[i] + 0x20u);
+                if (part)
+                    out[written++] = part;
+            }
+        }
+        return written;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+#else
+    (void)base;
+    (void)vehicle;
+    (void)out;
+    return -1;
+#endif
+}
+
+vise_vh_compat_services_v1 get_services()
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.services;
+}
+
+BOOL change_vehicle_part(Vehicle vehicle, uint32_t part, bool add)
+{
+    uint64_t slot = 0;
+    if (!part || !is_vehicle(vehicle) ||
+        !invoke_game(vehicle_native::_GET_VEHICLE_MOD_ITEM_SLOT, {part}, &slot) ||
+        !slot || static_cast<uint32_t>(slot) == UINT32_MAX)
+        return FALSE;
+    const bool changed = add
+        ? invoke_game(vehicle_native::_ADD_MOD_ITEM_TO_VEHICLE, {vehicle.a, vehicle.b, part, 0})
+        : invoke_game(vehicle_native::_REMOVE_MOD_ITEM_FROM_VEHICLE, {vehicle.a, vehicle.b, part});
+    return changed ? TRUE : FALSE;
+}
+
+} // namespace
+
+VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap)
+{
+    if (cap < 0 || !is_vehicle(vehicle))
+        return -1;
+    const auto services = get_services();
+    if (services.vehicle_parts)
+        return services.vehicle_parts(services.ctx, vehicle.a, vehicle.b, out, cap);
+    std::array<uint32_t, 512> parts{};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    const int count = services.live_game && getGameVersion() == kStoryBuild && base
+        ? live_vehicle_parts(base, vehicle, parts.data()) : -1;
+    if (count < 0)
+        log_to_host(VISE_LOG_WARN, "[ViceHook] installed vehicle parts unavailable");
+    else if (out && cap)
+        std::copy_n(parts.begin(), std::min(cap, count), out);
+    return count;
+}
+
+VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part)
+{
+    return change_vehicle_part(vehicle, part, true);
+}
+
+VH_API BOOL removeVehiclePart(Vehicle vehicle, uint32_t part)
+{
+    return change_vehicle_part(vehicle, part, false);
+}
+
+VH_API uint32_t holdGameSaves(DWORD ms)
+{
+    const auto services = get_services();
+    if (!g_in_on_load && services.hold_saves)
+        return services.hold_saves(services.ctx, ms);
+    log_to_host(VISE_LOG_WARN, "[ViceHook] game save interception is unavailable");
+    return UINT32_MAX;
+}
+
+VH_API void dropHeldSaves(uint32_t bits)
+{
+    const auto services = get_services();
+    if (!g_in_on_load && services.drop_saves)
+        services.drop_saves(services.ctx, bits & 7u);
+}
+
+VH_API int autosaveRunning(void)
+{
+    const auto services = get_services();
+    return !g_in_on_load && services.autosave_running ? services.autosave_running(services.ctx) : -1;
+}
+
+VH_API bool gameStoryKnown(void)
+{
+    return getGameVersion() == kStoryBuild;
+}
+
+VH_API int getGameBuildName(char* out, int cap)
+{
+    return copy_text(gameStoryKnown() ? "Xbox Series 1.0.2.1" : "", out, cap);
+}
+
+VH_API int getNativeCount(void)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.services.native_count ? rt.services.native_count(rt.services.ctx) : 0;
+}
+
+VH_API int getLayerName(char* out, int cap)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return copy_text(rt.layer, out, cap);
+}
+
+VH_API int getLogPath(char* out, int cap)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return copy_text(rt.log_path, out, cap);
+}
+
+VH_API int getPatterns(char* out, int cap)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return copy_text(rt.patterns.empty() ? "VISE engine pattern inventory unavailable" : rt.patterns,
+                     out, cap);
+}
+
+VH_API int getHookBuild(char* out, int cap)
+{
+    return copy_text("0.9.1 dev " VISE_VH_REVISION " (VISE)", out, cap);
+}
+
+VH_API void pluginsReload(void)
+{
+    requestPluginReload();
+}
+
+VH_API void requestPluginReload(void)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (rt.services.wake_reload_worker && !rt.reload_queued && !rt.reloading) {
+        rt.reload_queued = true;
+        rt.services.wake_reload_worker(rt.services.ctx);
+    }
+}
+
+VH_API int getPluginCount(void)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return static_cast<int>(rt.plugins.size());
+}
+
+VH_API int getPluginInfo(int index, char* name, int cap, uint32_t* error)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (index < 0 || static_cast<size_t>(index) >= rt.plugins.size())
+        return -1;
+    const auto& plugin = rt.plugins[index];
+    if (error)
+        *error = plugin.second;
+    return copy_text(plugin.first, name, cap);
+}
+
+VH_API int getHookKey(int which)
+{
+    if (which < 0 || which >= VH_KEY_COUNT)
+        return -1;
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.hook_keys[which];
+}
+
+VH_API BOOL setHookKey(int which, int vk)
+{
+    if (which < 0 || which >= VH_KEY_COUNT || !valid_hook_key(vk))
+        return FALSE;
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (vk && rt.hook_keys[1 - which] == vk)
+        return FALSE;
+    try {
+        const auto ini = rt.self_dir / L"ViceHook.ini";
+        if (!WritePrivateProfileStringW(L"keys", kHookKeyNames[which], std::to_wstring(vk).c_str(),
+                                        ini.c_str()))
+            return FALSE;
+        rt.hook_keys[which] = vk;
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
+}
+
+VH_API void setPerfLog(BOOL on)
+{
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    if (rt.perf_log != (on != FALSE)) {
+        rt.perf_log = on != FALSE;
+        rt.perf_since = std::chrono::steady_clock::now();
+        rt.perf_ticks = {};
+        rt.perf_frames = 0;
+    }
+}
+
+VH_API BOOL gameInView(void)
+{
+    DWORD pid = 0;
+    const HWND foreground = GetForegroundWindow();
+    return foreground && GetWindowThreadProcessId(foreground, &pid) && pid == GetCurrentProcessId()
+        ? TRUE : FALSE;
 }

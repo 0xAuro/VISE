@@ -1,33 +1,56 @@
 LIBRARY ViceHook
 EXPORTS
-    scriptRegister
-    scriptRegisterAdditionalThread
-    scriptUnregister
-    scriptWait
-    nativeInit
-    nativePush64
-    nativeCall
-    nativeExists
-    keyboardHandlerRegister
-    keyboardHandlerUnregister
-    blockGameInput
-    getPadState
-    drawRect
-    drawText
-    createTexture
-    drawImage
-    showNotification
-    spawnObject
-    spawnVehicle
-    spawnPed
-    giveWeapon
-    addStoryCash
-    flowRun
-    getGameVersion
-    getHookVersion
-    logLine
-    getGameBase
-    vise_compat_vicehook_init
-    vise_compat_vicehook_shutdown
-    vise_compat_vicehook_set_native_exists
-    vise_compat_vicehook_get_stats
+    scriptRegister @20
+    scriptRegisterAdditionalThread @21
+    scriptUnregister @22
+    scriptWait @23
+    nativeInit @18
+    nativePush64 @19
+    nativeCall @16
+    nativeExists @17
+    keyboardHandlerRegister @13
+    keyboardHandlerUnregister @14
+    blockGameInput @2
+    getPadState @11
+    drawRect @5
+    drawText @6
+    createTexture @3
+    drawImage @4
+    showNotification @24
+    spawnObject @25
+    spawnVehicle @27
+    spawnPed @26
+    giveWeapon @12
+    addStoryCash @1
+    flowRun @7
+    getGameVersion @9
+    getHookVersion @10
+    logLine @15
+    getGameBase @8
+    vise_compat_vicehook_init @29
+    vise_compat_vicehook_shutdown @31
+    vise_compat_vicehook_set_native_exists @30
+    vise_compat_vicehook_get_stats @28
+    blockGameKey
+    getVehicleParts
+    addVehiclePart
+    removeVehiclePart
+    holdGameSaves
+    dropHeldSaves
+    autosaveRunning
+    getGameBuildName
+    gameStoryKnown
+    getNativeCount
+    getLayerName
+    getLogPath
+    getPatterns
+    pluginsReload
+    getPluginCount
+    getPluginInfo
+    getHookBuild
+    getHookKey
+    setHookKey
+    requestPluginReload
+    setPerfLog
+    gameInView
+    vise_compat_vicehook_configure

@@ -32,6 +32,9 @@ public:
         // Runs after staging and before loading a candidate generation.
         std::function<bool(const std::filesystem::path&, const std::filesystem::path&)>
             prepare_load = {};
+        std::function<void(const PluginLoadDiagnostic&)> record_load = {};
+        std::function<void(void (*)())> vicehook_on_load = {};
+        std::function<void(void*)> vicehook_before_unload = {};
     };
 
     struct DirectoryLoadReport {
@@ -51,6 +54,7 @@ public:
     DirectoryLoadReport load_directory(const std::filesystem::path& directory);
     PluginLoadDiagnostic reload_plugin(const std::filesystem::path& name_or_path);
     void reload_all_eligible();
+    void reload_vicehook();
     void poll(Clock::time_point now = Clock::now());
     void unload_all() noexcept;
 
@@ -99,6 +103,7 @@ private:
         std::string display_name;
         bool protected_bridge = false;
         bool plain = false;
+        bool vicehook = false;
         std::unique_ptr<Generation> generation;
     };
 
@@ -135,6 +140,9 @@ private:
     const std::u8string extension_;
     std::mutex* const dispatch_mutex_;
     const decltype(Options::prepare_load) prepare_load_;
+    const decltype(Options::record_load) record_load_;
+    const decltype(Options::vicehook_on_load) vicehook_on_load_;
+    const decltype(Options::vicehook_before_unload) vicehook_before_unload_;
     std::filesystem::path watch_directory_;
     std::vector<std::filesystem::path> cleaned_directories_;
     std::vector<LoadedPlugin> plugins_;

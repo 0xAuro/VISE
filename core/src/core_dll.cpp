@@ -26,6 +26,8 @@
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
+#include <vise/story_save_hold.hpp>
+#include <vise_natives.hpp>
 #include <vise/object_spawn.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
@@ -106,6 +108,12 @@ struct Gta6NativeCallCtx {
 };
 
 using Gta6NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
+
+vise::core::StorySaveHold g_story_save_hold;
+std::atomic<uintptr_t> g_autosave_job_slot{0};
+std::atomic<uintptr_t> g_story_save_operation{0};
+std::atomic<uintptr_t> g_story_autosave{0};
+void replay_held_story_saves() noexcept;
 
 vise::core::NativeTracer g_tracer;
 using HandlerHashes = std::unordered_map<void*, uint64_t>;
@@ -395,7 +403,7 @@ void guarded_compare_thunk(void* user)
 }
 
 // True when the code at `address` holds exactly `expected`; a fault reads as no match.
-bool code_bytes_match(const void* address, const std::vector<uint8_t>& expected) noexcept
+bool code_bytes_match(const void* address, std::span<const uint8_t> expected) noexcept
 {
     if (!address || expected.empty())
         return false;
@@ -2225,6 +2233,7 @@ void script_tick_detour(void* script_thread)
                                     if (g_script_bridge.story)
                                         g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
+                                    replay_held_story_saves();
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
                                     // at those words again if the game reloaded its
@@ -2496,10 +2505,43 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
 }
 
 #if VISE_NEAR_HOOK_WIN64
+bool hold_story_save(uint64_t hash, Gta6NativeCallCtx* ctx) noexcept
+{
+    unsigned index = 2;
+    Gta6NativeCallCtx frame{};
+    if (watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
+        !frame.result)
+        return false;
+    if (hash == vise::natives::MISC::_PLM_QUEUE_SAVEGAME_OPERATION) {
+        uint32_t op = 0;
+        if (frame.arg_count != 1 ||
+            watch_read(reinterpret_cast<uintptr_t>(frame.args), &op, sizeof(op)) != sizeof(op) ||
+            op > 1)
+            return false;
+        index = op;
+    } else if (frame.arg_count != 0) {
+        return false;
+    }
+    if (!g_story_save_hold.intercept(index))
+        return false;
+    const uint64_t accepted = 1;
+    GuardedCopy result{&accepted, frame.result, sizeof(accepted)};
+    return !vise::core::invoke_guarded(guarded_copy_thunk, &result).faulted;
+}
+
 // The interpreter has already prepared RCX and the Win64 shadow space.
 // Only tracer reads are guarded. The original handler retains its normal fault semantics.
 void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
 {
+    if (g_story_save_hold.enabled()) {
+        const auto address = reinterpret_cast<uintptr_t>(handler);
+        const uint64_t hash = address == g_story_save_operation.load(std::memory_order_relaxed)
+            ? vise::natives::MISC::_PLM_QUEUE_SAVEGAME_OPERATION
+            : address == g_story_autosave.load(std::memory_order_relaxed)
+                ? vise::natives::MISC::_REQUEST_SCRIPT_SAVE : 0;
+        if (hash && hold_story_save(hash, ctx))
+            return;
+    }
     if (!g_tracer.is_enabled())
         return handler(ctx);
     vise_native_trace_event_v1 event{};
@@ -2534,6 +2576,7 @@ struct ScriptTraceHook {
     std::array<uint8_t, 14> patched = expected;
     bool installed = false;
     bool ready = false;
+    std::mutex mutex;
 
     bool prepare() noexcept
     {
@@ -2570,6 +2613,8 @@ struct ScriptTraceHook {
 
     bool toggle(bool on) noexcept
     {
+        std::scoped_lock lock(mutex);
+        on = on || g_story_save_hold.enabled();
         if (installed == on || !site)
             return installed;
         const auto& before = on ? expected : patched;
@@ -2588,6 +2633,37 @@ struct ScriptTraceHook {
 
 ScriptTraceHook g_script_trace;
 #endif
+
+// 1.0.2.1 checks job->state == 1 before accepting another free-roam autosave.
+// The job slot is bound only when the game's RIP-relative check matches.
+int autosave_running() noexcept
+{
+    const auto slot = g_autosave_job_slot.load(std::memory_order_acquire);
+    uintptr_t job = 0;
+    if (!slot || watch_read(slot, &job, sizeof(job)) != sizeof(job))
+        return -1;
+    if (!job)
+        return 0;
+    uint32_t state = 0;
+    return watch_read(job + 8, &state, sizeof(state)) == sizeof(state) ? state == 1u : -1;
+}
+
+void replay_held_story_saves() noexcept
+{
+    if (!g_story_save_hold.enabled())
+        return;
+    g_story_save_hold.tick([](unsigned index) {
+        const auto address = index < 2 ? g_story_save_operation.load(std::memory_order_relaxed)
+                                       : g_story_autosave.load(std::memory_order_relaxed);
+        vise::core::NativeCallContext ctx{};
+        if (index < 2) {
+            ctx.arg_count = 1;
+            ctx.args[0] = index;
+        }
+        return live_gta6_native_trampoline(reinterpret_cast<void*>(address), ctx) == VISE_OK &&
+               ctx.returns[0] != 0;
+    });
+}
 
 std::string format_hex_compact(uint64_t value)
 {
@@ -3216,7 +3292,12 @@ struct TraceSession {
     const TraceConfig& config;
     ~TraceSession()
     {
+        g_story_save_hold.enable(0);
+        g_autosave_job_slot.store(0, std::memory_order_release);
         g_tracer.set_enabled(false);
+#if VISE_NEAR_HOOK_WIN64
+        (void)g_script_trace.toggle(false);
+#endif
         g_handler_hashes.store(nullptr, std::memory_order_release);
         if (config.dump) {
             const auto format = config.file.ends_with(".jsonl")
@@ -5163,6 +5244,56 @@ private:
             }
             const std::filesystem::path plugins_dir =
                 root_path / utf8_to_path(config.plugins_dir);
+            struct ViceHookServices {
+                vise::offline::Core& core;
+                const vise_gameui_api_v1* game_ui;
+                std::mutex& wait_mutex;
+                std::condition_variable& wait_cv;
+                std::atomic_bool reload_requested{false};
+            } vicehook_services{core, game_ui_api, wait_mutex_, wait_cv_};
+            wchar_t launcher_path[MAX_PATH]{};
+            const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
+            const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
+                ? "VISE (" + path_to_utf8(std::filesystem::path(launcher_path).filename()) + ")"
+                : "VISE";
+            const std::string vicehook_log = path_to_utf8(root_path / L"vise.log");
+            constexpr std::array<uint8_t, 13> autosave_job_check{
+                0x48, 0x8B, 0x0D, 0x8D, 0x71, 0xFF, 0x04, 0xB0, 0x01, 0x83, 0x79, 0x08, 0x01};
+            const bool autosave_verified = matched_profile->build == "1.0.2.1" &&
+                code_bytes_match(reinterpret_cast<void*>(matched_base + 0x028BB4ECu), autosave_job_check);
+            if (autosave_verified)
+                g_autosave_job_slot.store(matched_base + 0x078B2680u, std::memory_order_release);
+            const std::string vicehook_patterns = std::string(autosave_verified ? "1" : "0") +
+                " of 7 engine patterns resolved; not found: pin, unpin, script_call, newobj, "
+                "gc_heap_base, gc_heap_size" + (autosave_verified ? "" : ", autosave_job");
+            vise_vh_compat_services_v1 vicehook_options{};
+            vicehook_options.size = sizeof(vicehook_options);
+            vicehook_options.live_game = 1;
+            vicehook_options.ctx = &vicehook_services;
+            vicehook_options.layer = vise::view(vicehook_layer);
+            vicehook_options.log_path = vise::view(vicehook_log);
+            vicehook_options.patterns = vise::view(vicehook_patterns);
+            vicehook_options.native_count = [](void* ctx) -> int {
+                const auto& services = *static_cast<ViceHookServices*>(ctx);
+                return vise::compat::ViceHookHostAttachment::query_native_count(&services.core);
+            };
+            vicehook_options.wake_reload_worker = [](void* ctx) {
+                auto& services = *static_cast<ViceHookServices*>(ctx);
+                {
+                    std::lock_guard lock(services.wait_mutex);
+                    services.reload_requested.store(true, std::memory_order_relaxed);
+                }
+                services.wait_cv.notify_one();
+            };
+            vicehook_options.mission_flag = [](void* ctx) -> int {
+                const auto* ui = static_cast<ViceHookServices*>(ctx)->game_ui;
+                int32_t flag = 0;
+                return ui && ui->mission_flag_get && ui->mission_flag_get(ui->ctx, &flag) == VISE_OK
+                    ? flag : -1;
+            };
+            vicehook_options.hold_saves = [](void*, uint32_t ms) { return g_story_save_hold.hold(ms); };
+            vicehook_options.drop_saves = [](void*, uint32_t bits) { g_story_save_hold.drop(bits); };
+            vicehook_options.autosave_running = [](void*) { return autosave_running(); };
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
             using vise::offline::detail::inspect_vicehook_binary;
             using vise::offline::detail::ViceHookBinary;
@@ -5170,7 +5301,7 @@ private:
                 for (const auto& dir : {root_path, root_path / "compat", plugins_dir}) {
                     const auto candidate = dir / "ViceHook.dll";
                     if (inspect_vicehook_binary(candidate) == ViceHookBinary::vise_bridge &&
-                        vicehook_compat.attach_from_path(candidate)) {
+                        vicehook_compat.attach_from_path(candidate, &vicehook_options)) {
                         log(VISE_LOG_INFO, "attached ViceHook compatibility bridge from '" +
                                                path_to_utf8(vicehook_compat.path()) + "'");
                         return true;
@@ -5205,6 +5336,21 @@ private:
                         return false;
                     }
                     return attach_vicehook();
+                },
+                .record_load = [&](const auto& result) {
+                    if (const auto record = vicehook_compat.control().record_plugin) {
+                        const uint32_t error = result.status == VISE_OK ? 0u :
+                            result.os_error ? result.os_error : ERROR_BAD_EXE_FORMAT;
+                        record(vise::view(result.plugin_name), error);
+                    }
+                },
+                .vicehook_on_load = [&](auto entry) {
+                    if (const auto invoke = vicehook_compat.control().on_load)
+                        invoke(entry);
+                },
+                .vicehook_before_unload = [&](void* module) {
+                    if (const auto unload = vicehook_compat.control().before_unload)
+                        unload(module);
                 },
             });
 
@@ -5386,6 +5532,9 @@ private:
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
                     if (core.key_count() > 0u)
                         (void)core.dispatch_key(vk, down, mods);
+                }, [&vicehook_compat](uint32_t vk) {
+                    const auto blocked = vicehook_compat.control().key_blocked;
+                    return blocked && blocked(vk);
                 });
                 const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
                 if (overlay.wrapper_detected())
@@ -5563,15 +5712,42 @@ private:
                         std::to_string(kNativeWatchMaxDumps) + " calls each)");
             }
 
+#if VISE_NEAR_HOOK_WIN64
+            if (vicehook_compat.attached() && using_script_thread_hook &&
+                g_script_trace.site == reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva)) {
+                const auto op = matched_base + 0x03E8EB30u;
+                const auto autosave = matched_base + 0x04461180u;
+                const bool has_op = traced_hash(reinterpret_cast<void*>(op)) ==
+                    vise::natives::MISC::_PLM_QUEUE_SAVEGAME_OPERATION;
+                const bool has_autosave = traced_hash(reinterpret_cast<void*>(autosave)) ==
+                    vise::natives::MISC::_REQUEST_SCRIPT_SAVE;
+                g_story_save_operation.store(has_op ? op : 0, std::memory_order_relaxed);
+                g_story_autosave.store(has_autosave ? autosave : 0, std::memory_order_relaxed);
+                const uint32_t supported = (has_op ? 3u : 0u) | (has_autosave ? 4u : 0u);
+                if (supported && g_script_trace.toggle(true))
+                    g_story_save_hold.enable(supported);
+            }
+#endif
             auto total_ticks = vise::offline::run_plugin_worker(
-                manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_},
+                manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_,
+                          &vicehook_services.reload_requested},
                 config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
                 [&core](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
                     g_tick_count.store(ticks, std::memory_order_relaxed);
                 },
-                publish_plugin_counts);
+                publish_plugin_counts, [&] {
+                    const auto& control = vicehook_compat.control();
+                    if (control.take_reload && control.take_reload()) {
+                        try {
+                            manager.reload_vicehook();
+                        } catch (...) {
+                            log(VISE_LOG_ERROR, "ViceHook plugin reload failed");
+                        }
+                        control.finish_reload();
+                    }
+                });
             if (using_script_thread_hook) {
                 ped_spawn_state.stopping.store(true, std::memory_order_release);
                 object_spawn_state.stopping.store(true, std::memory_order_release);

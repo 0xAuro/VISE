@@ -19,15 +19,15 @@ VISE includes an official, clean-room MIT compatibility layer so existing **Vice
    - `<vise_root>/compat/ViceHook.dll`, or
    - `<vise_root>/plugins/ViceHook.dll`.
 2. Drop your ViceHook `.asi` plugin into VISE's `plugins/` folder.
-3. On startup, `vise_core.dll` preloads and binds `ViceHook.dll` to VISE Core ABI 1.4 before scanning `plugins/`, so Windows resolves every `.asi`'s `ViceHook.dll` import table directly to VISE's bridge.
+3. On startup, `vise_core.dll` preloads and binds `ViceHook.dll` to VISE Core ABI 1.6 before scanning `plugins/`, so Windows resolves every `.asi`'s `ViceHook.dll` import table directly to VISE's bridge.
 
 ---
 
 ## Architecture Overview
 
-Both bridges are implemented from scratch in MIT-licensed C++20 on top of **VISE Core ABI 1.4** (`vise.h`):
+Both bridges are implemented from scratch in MIT-licensed C++20. The ViceHook bridge uses VISE Core ABI 1.6 and the ScriptHook-VI bridge uses ABI 1.4 (`vise.h`).
 
-| Subsystem | VISE Core ABI 1.4 Primitive | ViceHook Bridge (`ViceHook.dll`) | ScriptHook-VI Bridge (`ShviPluginBridge`) |
+| Subsystem | VISE Core service | ViceHook Bridge (`ViceHook.dll`) | ScriptHook-VI Bridge (`ShviPluginBridge`) |
 | :--- | :--- | :--- | :--- |
 | Script Fibers | `register_script` / `unregister_script` / `script_wait` | `scriptRegister`, `scriptRegisterAdditionalThread`, `scriptUnregister`, `scriptWait` (`WAIT`) — loader-lock safe queue drained on script tick | `script_register`, `module_unregister`, `script_wait` |
 | Per-Frame Ticks | `register_tick` / `unregister_tick` | Internal housekeeping tick | `tick_register`, `module_unregister` |
@@ -43,19 +43,41 @@ Both bridges are implemented from scratch in MIT-licensed C++20 on top of **VISE
 
 ### 1. ViceHook (`ViceHook.dll` + `ViceHook.lib`)
 
-All 26 ViceHook 0.6.0 C exports (plus `scriptRegisterAdditionalThread` alias) are exported with exact unmangled C names and x64 calling conventions:
+The Windows x64 DLL exports all 48 names declared in the ViceHook 0.9.1 SDK, the `scriptRegisterAdditionalThread` compatibility alias, and five VISE host binding functions. The 31 exports from the VISE 0.6.0 bridge retain their signatures and ordinals. `getHookVersion` reports `0x000901`. ViceHook tags 0.6.0 and 0.6.1 each declared 26 functions. The 0.9.0 SDK declared 37 and includes interfaces first documented as 0.7.0. [ViceHook 0.9.1 SDK](https://github.com/0x000NULL/vicehook/blob/v0.9.1/sdk/inc/main.h) ? [ViceHook 0.9.1 release](https://github.com/0x000NULL/vicehook/releases/tag/v0.9.1)
 
-| Export | Status | Notes |
+| Exports | First documented release | Behavior in VISE |
 | :--- | :--- | :--- |
-| `scriptRegister`, `scriptRegisterAdditionalThread`, `scriptUnregister`, `scriptWait` | Full | Safe to call inside `DllMain`; fibers run on VISE's cooperative fiber scheduler. Waits >60s are chunked cleanly. |
-| `nativeInit`, `nativePush64`, `nativeCall`, `nativeExists` | Full | Thread-local staging buffer (up to 32 arg cells, 16 zero-padded return cells). Supports 16-byte `Entity` and `Vector3` cells. |
-| `keyboardHandlerRegister`, `keyboardHandlerUnregister` | Full | Translates VISE `register_key` events into Win32 `KeyboardHandler` parameters (`scanCode`, `isExtended`, `isWithAlt`, `wasDownBefore`, `isUpNow`). |
-| `blockGameInput`, `getPadState` | Full | Tracks per-frame block flags; `getPadState` merges connected XInput controllers dynamically without a hard import on `xinput1_4.dll`. |
-| `drawRect`, `drawText`, `createTexture`, `drawImage`, `showNotification` | Full | Normalized `0..1` coordinates and `0xRRGGBBAA` colors rendered through VISE's `register_hud` callback; up to 5 stacked corner notifications. |
-| `spawnVehicle`, `spawnPed`, `addStoryCash` | Full | Bridged to VISE's verified `VISE::_CREATE_VEHICLE`, `VISE::_CREATE_PED`, and `VISE::_ADD_CASH` natives. |
-| `spawnObject`, `giveWeapon` | Conditional | Bridged to `OBJECT::CREATE_OBJECT` / `WEAPON::GIVE_WEAPON_TO_PED` when resolved in the active build's native map. |
-| `getGameVersion`, `getHookVersion`, `getGameBase`, `logLine` | Full | Reports target PE COFF timestamp (e.g. `1794606036` for 1.0.2.1), `0x000600`, mapped image base, and forwards logs to VISE. |
-| `flowRun` | Safe stub | Writes a clear diagnostic string to `out` and returns `0`. |
+| `scriptRegister`, `scriptUnregister`, `scriptWait` | 0.6.0 or earlier | Loader-lock-safe registration and cooperative fibers on the script tick. Waits longer than 60 seconds are split into smaller waits. |
+| `scriptRegisterAdditionalThread` | VISE alias | Registers another fiber for the module. |
+| `nativeInit`, `nativePush64`, `nativeCall`, `nativeExists` | 0.6.0 or earlier | VISE native registry and dispatch, with 64-bit staging cells and support for 16-byte entities and vectors. |
+| `keyboardHandlerRegister`, `keyboardHandlerUnregister`, `blockGameInput`, `getPadState` | 0.6.0 or earlier | Win32 transitions are delivered on the live script tick. Frame flags are tracked independently. Controller state merges XInput and already-open SDL 3 gamepads. The VISE XInput proxy suppresses the navigation buttons for the current frame. |
+| `drawRect`, `drawText`, `createTexture`, `drawImage`, `showNotification` | 0.6.0 or earlier | Normalized coordinates, RGBA colors, textures and up to five notifications via VISE HUD. Notifications created while the live game is in the background wait for focus. |
+| `spawnObject`, `spawnVehicle`, `spawnPed`, `giveWeapon`, `addStoryCash` | 0.6.0 or earlier | VISE creation and cash services and mapped game natives. Weapon and object fallback paths require the corresponding native bindings. |
+| `flowRun` | 0.6.0 | Guarded 1.0.2.1 story-controller jumps and mission replay. See the command table below for supported syntax. |
+| `getGameVersion`, `getHookVersion`, `logLine`, `getGameBase` | 0.6.0 or earlier | Reports the game PE timestamp, the bridge SDK version and the matched image base. Logs go to VISE. |
+| `blockGameKey` | 0.7.0 | Suppresses an individual Win32 key in VISE's window input path until the next tick. |
+| `getNativeCount`, `getLayerName`, `getLogPath`, `getPatterns` | 0.7.0 | Reports the VISE native registry count, host process, `vise.log` path and engine-pattern diagnostics. Availability is reported for patterns VISE has verified. |
+| `getVehicleParts`, `addVehiclePart`, `removeVehiclePart` | 0.9.0 | Enumerates installed 1.0.2.1 vehicle parts. Changes use the vehicle natives, so parts those natives refuse remain unsupported. |
+| `pluginsReload`, `getPluginCount`, `getPluginInfo` | 0.9.0 | Lists VISE loader attempts with Windows load status. Reload requests are coalesced and handled by the VISE worker after dispatch. The VISE-managed ViceHook plugins are reloaded. |
+| `holdGameSaves`, `dropHeldSaves`, `autosaveRunning` | 0.9.1 | When the 1.0.2.1 script dispatch and save natives bind, holds story operations 0 and 1 and free-roam autosaves. The hold expires automatically. Released requests retry for up to 10 seconds. Manual pause saves and plugin native calls use their usual paths. |
+| `getGameBuildName`, `gameStoryKnown`, `getHookBuild` | 0.9.1 | Reports the recognized 1.0.2.1 build and the VISE bridge build identifier. Text getters return the full byte length and NUL-terminate the part that fits. |
+| `getHookKey`, `setHookKey`, `requestPluginReload`, `setPerfLog`, `gameInView` | 0.9.1 | Reads and persists reserved console and reload keys in `ViceHook.ini`, requests reload, logs bridge tick timings and checks foreground process ownership. The reserved keys toggle VISE Console and request a VISE-managed reload. |
+| `vise_compat_vicehook_init`, `vise_compat_vicehook_shutdown`, `vise_compat_vicehook_set_native_exists`, `vise_compat_vicehook_get_stats`, `vise_compat_vicehook_configure` | VISE host ABI | Binds VISE services and exposes diagnostics and loader controls. |
+
+An optional `ViceHookOnLoad` export in a ViceHook plugin runs once per VISE-managed load, outside the Windows loader lock. The VISE loader worker runs it on initial loads and reloads. Native calls are refused inside the callback. Use a registered script fiber for game natives.
+
+#### Story flow and mission replay through `flowRun`
+
+Call `flowRun(line, out, cap)` from a ViceHook script fiber on Xbox Series 1.0.2.1. It returns `1` for a successful query or an accepted request and `0` for an error. When `out` and `cap` permit, it writes a NUL-terminated diagnostic. The same loader runs against offline native and engine-service fixtures.
+
+| Input | Result |
+| :--- | :--- |
+| Empty string, `status`, or `ctl` | Reports the story-controller status, the live mission flag, and replay progress. |
+| `active [COUNT]` | Lists active VISE mission replay script hashes and thread IDs, capped by `COUNT`. |
+| `jump NODE` | Queues a single hexadecimal story node through `VISE::_FLOW_RUN`. The VISE story controller checks free roam, cooldown and VM readiness before running the request. Query `status` for the outcome. |
+| `launch SCRIPT [STAGE_HASH]` | Streams the named mission or `0x`-prefixed script hash. It verifies free roam, checks the program's entry arguments, starts the thread, sets the program GUID, and unpauses it. The stage defaults to the catalog entry. Query `status` for the outcome of an asynchronous launch. |
+
+Mission replay refuses known-crashing scripts, concurrent missions and entries that require a managed launch descriptor. The VISE story controller accepts one jump target with its default settings. The remaining runner commands `node`, `guid`, `finished`, `post`, `pass`, `arm`, `start` and `stop` return a diagnostic. Replay script hashes are distinct from story graph node IDs.
 
 ### 2. ScriptHook-VI (`shvi_api` ABI 1.0 - 1.14)
 

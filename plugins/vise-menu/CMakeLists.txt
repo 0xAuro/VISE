@@ -149,6 +149,7 @@ target_link_libraries(vise_menu_asi PRIVATE
 )
 
 target_compile_features(vise_menu_asi PRIVATE cxx_std_20)
+target_include_directories(vise_menu_asi PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
 
 if(MSVC)
     target_compile_options(vise_menu_asi PRIVATE /W4 /permissive- /utf-8 /bigobj)
@@ -205,6 +206,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
     )
     target_link_libraries(vise_menu_ui_tests PRIVATE vise::sdk vise::dx12_overlay vise_menu_dx11_backend)
     target_compile_features(vise_menu_ui_tests PRIVATE cxx_std_20)
+    target_include_directories(vise_menu_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
     if(MSVC)
         target_compile_options(vise_menu_ui_tests PRIVATE /W4 /permissive- /utf-8 /bigobj)
     else()

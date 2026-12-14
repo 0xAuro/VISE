@@ -73,7 +73,8 @@ public:
     ViceHookHostAttachment& operator=(const ViceHookHostAttachment&) = delete;
 
     // Attempts to load ViceHook.dll from an explicit path and bind it to Core.
-    bool attach_from_path(const std::filesystem::path& dll_path) noexcept
+    bool attach_from_path(const std::filesystem::path& dll_path,
+                          const vise_vh_compat_services_v1* supplied_services = nullptr) noexcept
     {
         detach();
         if (dll_path.empty() || is_external_vicehook_loaded_in_process())
@@ -97,15 +98,31 @@ public:
                 "vise_compat_vicehook_set_native_exists");
             get_stats_fn_ = module->symbol<vise_compat_vicehook_get_stats_fn>(
                 "vise_compat_vicehook_get_stats");
-
-            if (set_native_exists_fn_)
-                set_native_exists_fn_(&ViceHookHostAttachment::query_native_exists, &core_);
+            configure_fn_ = module->symbol<vise_compat_vicehook_configure_fn>(
+                "vise_compat_vicehook_configure");
 
             module_ = std::move(module);
             session_ = std::move(session);
             if (session_->start(init_fn, shutdown_fn) != VISE_OK) {
+                set_native_exists_fn_ = nullptr;
+                configure_fn_ = nullptr;
                 detach();
                 return false;
+            }
+            if (set_native_exists_fn_)
+                set_native_exists_fn_(&ViceHookHostAttachment::query_native_exists, &core_);
+            if (configure_fn_) {
+                constexpr char offline[] = "VISE offline host";
+                vise_vh_compat_services_v1 services{};
+                services.size = sizeof(services);
+                services.ctx = &core_;
+                services.layer = {offline, sizeof(offline) - 1};
+                services.native_count = &ViceHookHostAttachment::query_native_count;
+                control_.size = sizeof(control_);
+                if (!configure_fn_(supplied_services ? supplied_services : &services, &control_)) {
+                    detach();
+                    return false;
+                }
             }
             attached_path_ = std::move(attached_path);
             return true;
@@ -144,6 +161,11 @@ public:
             set_native_exists_fn_ = nullptr;
         }
         get_stats_fn_ = nullptr;
+        if (configure_fn_) {
+            (void)configure_fn_(nullptr, nullptr);
+            configure_fn_ = nullptr;
+        }
+        control_ = {};
         module_.reset();
         attached_path_.clear();
     }
@@ -151,6 +173,14 @@ public:
     bool attached() const noexcept { return session_ != nullptr && module_ != nullptr; }
 
     const std::filesystem::path& path() const noexcept { return attached_path_; }
+    const vise_vh_compat_control_v1& control() const noexcept { return control_; }
+
+    static int VISE_CALL query_native_count(void* ctx) noexcept
+    {
+        const auto* core = static_cast<const vise::offline::Core*>(ctx);
+        const auto* registry = core ? core->native_registry() : nullptr;
+        return registry ? static_cast<int>(registry->count()) : 0;
+    }
 
     bool query_stats(vise_vh_compat_stats_v1& out) const noexcept
     {
@@ -176,6 +206,8 @@ private:
     std::unique_ptr<vise::offline::Core::Plugin> session_;
     vise_compat_vicehook_set_native_exists_fn set_native_exists_fn_ = nullptr;
     vise_compat_vicehook_get_stats_fn get_stats_fn_ = nullptr;
+    vise_compat_vicehook_configure_fn configure_fn_ = nullptr;
+    vise_vh_compat_control_v1 control_{};
     std::filesystem::path attached_path_;
 };
 

@@ -26,6 +26,8 @@ struct MockViceHookState {
     BOOL last_is_up = FALSE;
     BOOL last_with_alt = FALSE;
     BOOL last_extended = FALSE;
+    int on_load_calls = 0;
+    uint64_t on_load_native = 0;
 };
 
 namespace {
@@ -112,4 +114,10 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/)
 extern "C" __declspec(dllexport) const MockViceHookState* mock_vh_get_state(void)
 {
     return &g_state;
+}
+
+extern "C" __declspec(dllexport) void ViceHookOnLoad()
+{
+    ++g_state.on_load_calls;
+    g_state.on_load_native = vh::invoke<uint64_t>(kHashAdd, uint64_t{1}, uint64_t{2});
 }

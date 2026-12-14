@@ -130,7 +130,10 @@ PluginManager::PluginManager(Core& core)
 PluginManager::PluginManager(Core& core, Options options)
     : core_(core), shadow_copy_(options.shadow_copy || options.watch), watch_(options.watch),
       extension_(options.extension), dispatch_mutex_(options.dispatch_mutex),
-      prepare_load_(std::move(options.prepare_load))
+      prepare_load_(std::move(options.prepare_load)),
+      record_load_(std::move(options.record_load)),
+      vicehook_on_load_(std::move(options.vicehook_on_load)),
+      vicehook_before_unload_(std::move(options.vicehook_before_unload))
 {
 }
 
@@ -214,8 +217,8 @@ PluginManager::LoadedPlugin* PluginManager::find_path(const std::filesystem::pat
 
 PluginManager::LoadedPlugin& PluginManager::add_plugin(const std::filesystem::path& path)
 {
-    return plugins_.emplace_back(LoadedPlugin{path, plugin_display_name(path), is_bridge(path),
-                                             false, nullptr});
+    return plugins_.emplace_back(LoadedPlugin{
+        .path = path, .display_name = plugin_display_name(path), .protected_bridge = is_bridge(path)});
 }
 
 std::filesystem::path PluginManager::shadow_directory(const std::filesystem::path& plugins_dir)
@@ -326,6 +329,10 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
                                 : nullptr;
     const auto shvi_shutdown =
         shvi_entry ? module->own_symbol<shvi_plugin_unload_fn>("shvi_plugin_unload") : nullptr;
+    const auto on_load = !entry && !shvi_entry && vicehook_on_load_
+        ? module->own_symbol<void (*)()>("ViceHookOnLoad") : nullptr;
+    plugin.vicehook = !entry && !shvi_entry &&
+        (on_load || (vicehook_before_unload_ && detail::imports_vicehook(target, source)));
     auto candidate = std::make_unique<Generation>(core_, std::move(module));
     if (shvi_entry) {
         candidate->shvi_bridge = std::make_unique<vise::compat::ShviPluginBridge>(
@@ -352,6 +359,8 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
         return make_start_error(*generation.module, generation.session.start_diagnostic(), source);
     if (shvi_entry && generation.shvi_bridge->start(generation.session) != VISE_OK)
         return make_start_error(*generation.module, generation.session.start_diagnostic(), source);
+    if (on_load)
+        vicehook_on_load_(on_load);
     result.start = generation.session.start_diagnostic();
     return result;
 }
@@ -401,6 +410,8 @@ DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& d
     DirectoryLoadReport report{};
     for (const auto& path : scan(root)) {
         auto result = load_plugin(path);
+        if (record_load_)
+            record_load_(result);
         if (result.plain)
             report.plain.push_back(std::move(result.plugin_name));
         else if (result.status == VISE_OK)
@@ -471,6 +482,25 @@ void PluginManager::reload_all_eligible()
     }
 }
 
+void PluginManager::reload_vicehook()
+{
+    for (auto& plugin : plugins_) {
+        if (!plugin.vicehook)
+            continue;
+        {
+            const auto lock = lock_dispatch();
+            if (plugin.generation && vicehook_before_unload_)
+                vicehook_before_unload_(plugin.generation->module->native_handle());
+            plugin.generation.reset();
+        }
+        const auto result = load(plugin, false, true, std::nullopt);
+        if (record_load_)
+            record_load_(result);
+        if (result.status != VISE_OK)
+            core_.log(VISE_LOG_WARN, "ViceHook plugin reload failed: " + result.message);
+    }
+}
+
 void PluginManager::poll(Clock::time_point now)
 {
     if (!watch_ || watch_directory_.empty())
@@ -530,8 +560,11 @@ void PluginManager::unload_all() noexcept
     {
         const auto lock = lock_dispatch();
         for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
-            if (it->generation)
+            if (it->generation) {
+                if (it->vicehook && vicehook_before_unload_)
+                    vicehook_before_unload_(it->generation->module->native_handle());
                 it->generation->session.stop();
+            }
         }
     }
     for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {

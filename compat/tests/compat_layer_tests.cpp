@@ -528,6 +528,8 @@ struct MockViceHookStateMirror {
     BOOL last_is_up;
     BOOL last_with_alt;
     BOOL last_extended;
+    int on_load_calls;
+    uint64_t on_load_native;
 };
 
 int test_vicehook_asi_integration()
@@ -581,6 +583,9 @@ int test_vicehook_asi_integration()
     }
 
     vise::compat::ViceHookHostAttachment vh_host(core);
+    const auto renamed = root_dir / "RenamedHook.dll";
+    if (!std::filesystem::copy_file(vh_dll_dest, renamed, ec) || vh_host.attach_from_path(renamed))
+        return fail("ViceHook host accepted a renamed bridge");
     const auto mods_dir = root_dir / "mods";
     const auto external_path = mods_dir / "ViceHook.dll";
     if (!std::filesystem::create_directory(mods_dir, ec) ||
@@ -603,7 +608,15 @@ int test_vicehook_asi_integration()
     }
 
     {
-        PluginManager manager(core);
+        const auto& control = vh_host.control();
+        PluginManager manager(core, {
+            .record_load = [&](const auto& result) {
+                control.record_plugin({result.plugin_name.data(), result.plugin_name.size()},
+                                      static_cast<uint32_t>(result.os_error));
+            },
+            .vicehook_on_load = control.on_load,
+            .vicehook_before_unload = control.before_unload,
+        });
         const auto report = manager.load_directory(plugins_dir);
         if (!report.failures.empty() || report.plain.size() != 1u)
             return fail("expected mock ViceHook .asi to load cleanly without failures");
@@ -644,9 +657,11 @@ int test_vicehook_asi_integration()
             return fail("mock_vh_get_state returned null");
         if (st->attach_called != 1)
             return fail("ViceHook DllMain attach not recorded");
+        if (st->on_load_calls != 1 || st->on_load_native != 0)
+            return fail("ViceHookOnLoad did not run once with native calls refused");
         if (st->primary_iterations != 2 || st->aux_iterations != 3)
             return fail("ViceHook fiber scheduling counts mismatch");
-        if (st->game_version != 1794606036u || st->hook_version != 0x000600u ||
+        if (st->game_version != 1794606036u || st->hook_version != 0x000901u ||
             st->game_base_nonnull != 1) {
             return fail("ViceHook metadata getters mismatch");
         }
@@ -663,7 +678,7 @@ int test_vicehook_asi_integration()
             return fail("ViceHook spawnVehicle/spawnPed/addStoryCash bridge failed");
         }
         if (st->flow_rc != 0 || st->flow_wrote_msg != 1)
-            return fail("ViceHook flowRun safe fallback failed");
+            return fail("ViceHook flowRun unavailable-host diagnostics failed");
         if (st->key_events != 2 || st->last_key != VK_RIGHT || st->last_was_down != TRUE ||
             st->last_is_up != TRUE || st->last_with_alt != TRUE || st->last_extended != TRUE) {
             return fail("ViceHook KeyboardHandler transition fields mismatch");
@@ -676,6 +691,15 @@ int test_vicehook_asi_integration()
             stats.keyboard_handlers != 1u) {
             return fail("ViceHook stats did not reflect 2 active scripts and 1 key handler");
         }
+
+        manager.reload_vicehook();
+        mod = GetModuleHandleW(L"01-mock-vicehook.asi");
+        const auto reloaded = reinterpret_cast<GetStateFn>(
+            mod ? GetProcAddress(mod, "mock_vh_get_state") : nullptr);
+        if (!reloaded || reloaded()->on_load_calls != 1 || reloaded()->primary_iterations != 0 ||
+            core.dispatch(0.016) != VISE_OK || reloaded()->primary_iterations != 1 ||
+            !vh_host.query_stats(stats) || stats.active_scripts != 2u || stats.keyboard_handlers != 1u)
+            return fail("ViceHook reload did not replace the script generation");
 
         // Unload .asi -> DllMain(DLL_PROCESS_DETACH) calls scriptUnregister + keyboardHandlerUnregister.
         manager.unload_all();

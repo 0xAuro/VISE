@@ -1,7 +1,11 @@
 #include <shvi/shvi.h>
-#include <vicehook/types.h>
+#include <vicehook/main.h>
 
 #include <stddef.h>
+
+_Static_assert(sizeof(VhPad) == 12, "0.9.1 controller layout");
+_Static_assert(offsetof(VhPad, thumbRX) == 8, "0.9.1 right stick offset");
+_Static_assert(sizeof(DWORD) == 4, "0.9.1 DWORD width");
 
 /* Compile-time C11 verification of clean-room compat headers. */
 int vise_compat_c11_header_check(void)

@@ -103,6 +103,7 @@ RealXInput g_real_xinput{};
 
 std::atomic<bool> g_detaching{false};
 std::atomic<std::uint16_t> g_suppress_button_mask{0u};
+std::atomic<std::uint16_t> g_compat_suppress_button_mask{0u};
 std::atomic<std::uint32_t> g_suppress_epoch{0u};
 std::atomic<bool> g_xinput_enabled{true};
 std::atomic<std::uint32_t> g_enable_epoch{0u};
@@ -478,7 +479,8 @@ void apply_suppress_mask(XInputStateRaw* state) noexcept
     if (state == nullptr) {
         return;
     }
-    const std::uint16_t mask = g_suppress_button_mask.load(std::memory_order_acquire);
+    const std::uint16_t mask = g_suppress_button_mask.load(std::memory_order_acquire) |
+        g_compat_suppress_button_mask.load(std::memory_order_acquire);
     if (mask == kSuppressAllMask) {
         state->Gamepad = XInputGamepadRaw{};
     } else if (mask != 0u) {
@@ -526,7 +528,8 @@ DWORD query_xinput_state_impl(
     XInputGetStateFn real_fn,
     DWORD dwUserIndex,
     void* pState,
-    bool allow_guide) noexcept
+    bool allow_guide,
+    bool suppress = true) noexcept
 {
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -547,7 +550,8 @@ DWORD query_xinput_state_impl(
     if (res == ERROR_SUCCESS) {
         auto* out_state = static_cast<XInputStateRaw*>(pState);
         const std::uint32_t merged_packet = (dwUserIndex == 0u) ? merge_virtual_pad(out_state, allow_guide) : 0u;
-        apply_suppress_mask(out_state);
+        if (suppress)
+            apply_suppress_mask(out_state);
         out_state->dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire) + merged_packet;
         return ERROR_SUCCESS;
     }
@@ -571,7 +575,8 @@ DWORD query_xinput_state_impl(
                     out.Gamepad.wButtons = static_cast<std::uint16_t>(
                         out.Gamepad.wButtons & static_cast<std::uint16_t>(~kXInputButtonGuide));
                 }
-                apply_suppress_mask(&out);
+                if (suppress)
+                    apply_suppress_mask(&out);
             }
             out.dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire) +
                                   g_enable_epoch.load(std::memory_order_acquire);
@@ -643,6 +648,21 @@ void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
 std::uint32_t __cdecl vise_proxy_get_suppress_mask(void)
 {
     return static_cast<std::uint32_t>(g_suppress_button_mask.load(std::memory_order_acquire));
+}
+
+void WINAPI vise_proxy_set_compat_suppress_mask(std::uint16_t mask)
+{
+    const auto previous = g_compat_suppress_button_mask.exchange(mask, std::memory_order_acq_rel);
+    if (previous != mask)
+        g_suppress_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+DWORD WINAPI vise_proxy_get_compat_state(DWORD index, void* state)
+{
+    if (g_detaching.load(std::memory_order_acquire))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    ensure_real_xinput_loaded();
+    return query_xinput_state_impl(g_real_xinput.get_state, index, state, true, false);
 }
 
 DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
@@ -909,6 +929,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
         g_detaching.store(true, std::memory_order_release);
         g_virtual_pad_enabled.store(false, std::memory_order_release);
         g_suppress_button_mask.store(0u, std::memory_order_release);
+        g_compat_suppress_button_mask.store(0u, std::memory_order_release);
 
         HMODULE core_mod = g_core_module.exchange(nullptr, std::memory_order_acq_rel);
         if (core_mod != nullptr) {

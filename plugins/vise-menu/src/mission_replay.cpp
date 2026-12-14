@@ -2,6 +2,8 @@
 
 #include "scarlett_runtime.hpp"
 
+#include <vise/script_program_1021.hpp>
+
 #include <cstring>
 
 #if defined(_WIN32)
@@ -20,8 +22,6 @@ namespace {
 
 #if defined(_WIN32)
 constexpr uintptr_t kMissionFlagSetterRva        = 0x03E95DE0u; // MISC::SET_MISSION_FLAG core setter
-constexpr uintptr_t kLoadedScrProgramsArrayRva   = 0x0AB76980u; // sorted 16B { u32 hash, scrProgram* }
-constexpr uintptr_t kLoadedScrProgramsCountRva   = 0x0AB76988u; // u16 count
 
 [[nodiscard]] bool is_readable_range(uintptr_t addr, size_t len) noexcept {
     if (addr < 0x10000u || len == 0u) {
@@ -75,79 +75,7 @@ bool read_mission_flag_seh(uintptr_t setter_addr, bool& out_active) noexcept {
     }
 }
 
-struct LoadedProgramSlot {
-    uint32_t hash;
-    uint32_t pad;
-    uintptr_t program_ptr;
-};
-static_assert(sizeof(LoadedProgramSlot) == 16u);
 
-struct ProgramEntryRecord {
-    uint32_t hash;
-    uint32_t pc;
-    uint32_t arg_count;
-};
-static_assert(sizeof(ProgramEntryRecord) == 12u);
-
-bool inspect_loaded_program_seh(uintptr_t base, uint32_t script_hash, ScriptProgramInfo& out_info) noexcept {
-    __try {
-        const uintptr_t table_ptr_addr = base + kLoadedScrProgramsArrayRva;
-        const uintptr_t count_addr = base + kLoadedScrProgramsCountRva;
-        if (!is_readable_range(table_ptr_addr, sizeof(uintptr_t)) ||
-            !is_readable_range(count_addr, sizeof(uint16_t))) {
-            return false;
-        }
-        const uintptr_t table_ptr = *reinterpret_cast<const uintptr_t*>(table_ptr_addr);
-        const uint16_t count = *reinterpret_cast<const uint16_t*>(count_addr);
-        if (table_ptr == 0u || count == 0u || count > 4096u) {
-            return false;
-        }
-        if (!is_readable_range(table_ptr, static_cast<size_t>(count) * sizeof(LoadedProgramSlot))) {
-            return false;
-        }
-        const auto* slots = reinterpret_cast<const LoadedProgramSlot*>(table_ptr);
-        uint32_t lo = 0u;
-        uint32_t hi = count;
-        uintptr_t prog = 0u;
-        while (lo < hi) {
-            const uint32_t mid = lo + ((hi - lo) >> 1u);
-            const uint32_t h = slots[mid].hash;
-            if (h == script_hash) {
-                prog = slots[mid].program_ptr;
-                break;
-            }
-            if (h < script_hash) {
-                lo = mid + 1u;
-            } else {
-                hi = mid;
-            }
-        }
-        if (prog == 0u || !is_readable_range(prog, 0x108u)) {
-            return false;
-        }
-        const uint32_t hdr_hash = *reinterpret_cast<const uint32_t*>(prog + 0x10u);
-        if (hdr_hash != script_hash) {
-            return false;
-        }
-        const uint32_t entry_count = *reinterpret_cast<const uint32_t*>(prog + 0xC8u);
-        const uintptr_t entry_table = *reinterpret_cast<const uintptr_t*>(prog + 0x100u);
-        out_info.loaded = true;
-        out_info.script_hash = hdr_hash;
-        out_info.entry_count = entry_count;
-        if (entry_count > 0u && entry_count <= 4096u &&
-            entry_table != 0u && is_readable_range(entry_table, sizeof(ProgramEntryRecord))) {
-            const auto* first = reinterpret_cast<const ProgramEntryRecord*>(entry_table);
-            out_info.has_first_entry = true;
-            out_info.first_entry_hash = first->hash;
-            out_info.first_entry_pc = first->pc;
-            out_info.first_entry_arg_count = first->arg_count;
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out_info = {};
-        return false;
-    }
-}
 #endif
 
 } // namespace
@@ -175,7 +103,18 @@ bool inspect_loaded_script_program_1021(uint32_t script_hash, ScriptProgramInfo&
     if (base == 0u) {
         return false;
     }
-    return inspect_loaded_program_seh(base, script_hash, out_info);
+    vise::core::ScriptProgramInfo result{};
+    if (!vise::core::inspect_loaded_program_1021(base, script_hash, result)) {
+        return false;
+    }
+    out_info.loaded = result.loaded;
+    out_info.has_first_entry = result.first_entry_valid;
+    out_info.script_hash = result.script_hash;
+    out_info.entry_count = result.entry_count;
+    out_info.first_entry_hash = result.first_entry_hash;
+    out_info.first_entry_pc = result.first_entry_pc;
+    out_info.first_entry_arg_count = result.first_entry_arg_count;
+    return true;
 #else
     (void)script_hash;
     return false;
