@@ -11051,6 +11051,237 @@ bool phone_home_apps_tests()
     CHECK(has_info(host.logs, "PHONE_APP_CLOSED") && !phone.present);
     host.plugin.stop();
     CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+
+    // End-to-end multipage phone home apps wired to the real GameUiRuntime.
+    {
+        struct FakePhoneGrid {
+            uint64_t lock_obj = 0u;
+            std::array<uint8_t, 64u * 0x40u> pool{};
+            uint32_t pool_used = 0u;
+        };
+        static FakePhoneGrid s_grid;
+        s_grid = {};
+
+        vise::core::game_ui_text_reset();
+        vise::core::GameUiRuntime runtime{};
+        runtime.thread_ready = +[]() noexcept -> bool { return true; };
+        runtime.game.phone_lock_object = &s_grid.lock_obj;
+        runtime.game.phone_lock = +[](void*) {};
+        runtime.game.phone_unlock = +[](void*) {};
+        runtime.game.phone_notify_field = +[](void*) {};
+        runtime.game.phone_notify_appended = +[](void*) {};
+        runtime.game.phone_notify_removed = +[](void*, uint32_t) {};
+        runtime.game.phone_new = +[](void** out, void* klass) {
+            if (!out || s_grid.pool_used >= 64u) {
+                if (out)
+                    *out = nullptr;
+                return;
+            }
+            uint8_t* const slot = s_grid.pool.data() + s_grid.pool_used * 0x40u;
+            ++s_grid.pool_used;
+            std::memset(slot, 0, 0x40u);
+            *reinterpret_cast<void**>(slot) = klass;
+            *out = slot;
+        };
+        runtime.game.phone_array_store = +[](void* arr, uint32_t index, void* value) {
+            if (!arr || index >= 64u)
+                return;
+            *reinterpret_cast<void**>(static_cast<uint8_t*>(arr) + 0x28u + index * 8u) = value;
+        };
+        runtime.phone_symbols_ok = true;
+        runtime.phone_event_symbols_ok = true;
+        const auto noop_orig = +[](void*) {};
+        vise::core::game_ui_phone_hook_install(
+            reinterpret_cast<void*>(noop_orig),
+            reinterpret_cast<void*>(noop_orig),
+            reinterpret_cast<void*>(noop_orig),
+            reinterpret_cast<void*>(noop_orig),
+            reinterpret_cast<void*>(noop_orig));
+        vise::core::game_ui_set_phone_ready(runtime, true);
+        vise::core::game_ui_set_phone_events_ready(runtime, true);
+        const auto peek_orig = +[](uint32_t, void*) -> uint8_t { return 1u; };
+        vise::core::game_ui_phone_event_original().store(reinterpret_cast<void*>(peek_orig));
+        const auto* api = vise::core::make_game_ui_api(runtime);
+        CHECK(api && api->available == 1u);
+
+        constexpr uint32_t channel = 0xC44A10D7u;
+        constexpr uint32_t stock_count = 12u;
+        constexpr uint32_t grid_room = 16u;
+        alignas(8) uint8_t home[0x100]{};
+        alignas(8) uint8_t home_class[0x80]{};
+        alignas(8) uint8_t list[0x20]{};
+        alignas(8) uint8_t array[0x200]{};
+        alignas(8) uint8_t wrappers[16][0x20]{};
+        alignas(8) uint8_t items[16][0x30]{};
+        alignas(8) uint8_t wrapper_class[0x80]{};
+        alignas(8) uint8_t item_class[0x80]{};
+        *reinterpret_cast<void**>(home) = home_class;
+        *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
+        *reinterpret_cast<void**>(home + 8u + 0x28u) = list;
+        *reinterpret_cast<void**>(list + 8u) = array;
+        *reinterpret_cast<void**>(array + 0x20u) = wrapper_class;
+        *reinterpret_cast<uint32_t*>(wrapper_class + 0x18u) = 0x3300F2B0u;
+        *reinterpret_cast<uint32_t*>(item_class + 0x18u) = 0x5E564F80u;
+        uint8_t* fields = home + 8u;
+        fields[0x40u] = 1u;
+        *reinterpret_cast<uint32_t*>(fields + 0x44u) = 111u;
+        *reinterpret_cast<uint32_t*>(fields + 0x48u) = 222u;
+        fields[0x98u] = 1u;
+
+        auto reset_grid = [&]() {
+            s_grid.pool_used = 0u;
+            std::memset(array + 0x28u, 0, grid_room * 8u);
+            *reinterpret_cast<uint32_t*>(list + 0x10u) = stock_count;
+            *reinterpret_cast<uint32_t*>(list + 0x14u) = 1u;
+            *reinterpret_cast<uint32_t*>(array + 0x8u) = stock_count;
+            *reinterpret_cast<uint32_t*>(array + 0xCu) = grid_room;
+            *reinterpret_cast<uint32_t*>(array + 0x10u) = 8u;
+            *reinterpret_cast<uint32_t*>(array + 0x14u) = 1u;
+            for (uint32_t i = 0u; i < stock_count; ++i) {
+                *reinterpret_cast<void**>(wrappers[i]) = wrapper_class;
+                *reinterpret_cast<void**>(wrappers[i] + 8u) = items[i];
+                *reinterpret_cast<void**>(items[i]) = item_class;
+                *reinterpret_cast<uint32_t*>(items[i] + 8u) = 0x1000u + i;
+                *reinterpret_cast<uint32_t*>(items[i] + 0xCu) = 0x2000u + i;
+                *reinterpret_cast<uint64_t*>(items[i] + 0x10u) = 0x3000u + i;
+                *reinterpret_cast<void**>(array + 0x28u + i * 8u) = wrappers[i];
+            }
+        };
+        auto fill_grid = [&]() {
+            uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
+            void* clear_cell[1] = {clear_args};
+            vise::core::game_ui_phone_array_cleared(clear_cell, nullptr);
+            uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+            void* text_cell[1] = {text_args};
+            vise::core::game_ui_phone_text_created(text_cell, nullptr);
+        };
+        auto tile_id = [&](uint32_t idx) -> uint32_t {
+            auto* const w = *reinterpret_cast<uint8_t**>(array + 0x28u + idx * 8u);
+            auto* const it = w ? *reinterpret_cast<uint8_t**>(w + 8u) : nullptr;
+            return it ? *reinterpret_cast<uint32_t*>(it + 8u) : 0u;
+        };
+        auto focus_and_click = [&](uint32_t idx, uint32_t id) -> bool {
+            uint32_t f[6] = {0x984750E7u, idx, id};
+            uint32_t a[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
+            return vise::core::game_ui_phone_event_peek(channel, f) == 1u && f[0] == 0u &&
+                   vise::core::game_ui_phone_event_peek(channel, a) == 1u && a[0] == 0u;
+        };
+
+        reset_grid();
+        uint64_t reg_args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
+        void* reg_cell[1] = {reg_args};
+        vise::core::game_ui_phone_register_object(reg_cell, nullptr);
+
+        TempDir mp_dir("phone-home-multipage");
+        CHECK(!mp_dir.path.empty());
+        std::error_code mp_ec;
+        CHECK(std::filesystem::create_directories(mp_dir.path / "lib", mp_ec) && !mp_ec);
+        for (const char* name : {"game_ui", "game_ui_native", "phone_app", "prompt_helpers",
+                                 "list_menu_helpers"}) {
+            std::string source;
+            const auto path = std::string(name) + ".luau";
+            CHECK(read_file_text(lib / path, source));
+            CHECK(mp_dir.write(("lib/" + path).c_str(), source));
+        }
+        CHECK(mp_dir.write("phone-multipage.luau", R"lua(
+            local GameUI = require("game_ui")
+            local tick = 0
+            local ids = {}
+            local opened = {}
+            local function register_app(n: number)
+                local id, err = GameUI.phone.app({
+                    id = string.format("mp_%d", n),
+                    label = string.format("MP %d", n),
+                    icon_key = string.format("0x%X", 0x5000 + n),
+                    on_open = function(app_id)
+                        opened[n] = (opened[n] or 0) + 1
+                        assert(app_id == ids[n])
+                    end,
+                })
+                assert(type(id) == "number", tostring(err))
+                ids[n] = id
+            end
+            vise.on_tick(function()
+                tick += 1
+                GameUI.update()
+                if tick == 1 then
+                    for i = 1, 4 do register_app(i) end
+                    vise.log("MP_SINGLE_READY")
+                elseif tick == 2 then
+                    assert(opened[3] == 1)
+                    for i = 5, 10 do register_app(i) end
+                    vise.log("MP_TEN_READY")
+                elseif tick == 3 then
+                    assert(opened[5] == 1 and opened[10] == 1 and opened[1] == nil)
+                    -- Remove 6 apps (down to 4: #1, #2, #3, #4) to collapse pager cleanly
+                    for i = 5, 10 do
+                        assert(GameUI.phone.remove("app", ids[i]))
+                    end
+                    vise.log("MP_COLLAPSED")
+                elseif tick == 4 then
+                    -- Register up to 32 apps total and confirm 33rd is bounded
+                    for i = 5, 32 do register_app(i) end
+                    local extra, why = GameUI.phone.app({
+                        id = "mp_overflow", label = "Overflow", icon_key = "0x9999",
+                    })
+                    assert(extra == nil or extra == false)
+                    assert(why == "out_of_memory")
+                    GameUI.close_all()
+                    vise.log("MP_CAP_AND_CLOSE_OK")
+                end
+            end)
+        )lua"));
+
+        Host mp_host(false);
+        CHECK(mp_host.start() && mp_host.set_gameui_bridge != nullptr);
+        CHECK(mp_host.set_gameui_bridge(api) == VISE_OK);
+        CHECK(mp_host.watch(mp_dir.path) == VISE_OK);
+
+        // Tick 1: 4 apps -> single-page mode, no pager tile.
+        for (int i = 0; i < 4 && !has_info(mp_host.logs, "MP_SINGLE_READY"); ++i)
+            CHECK(mp_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(mp_host.logs, "MP_SINGLE_READY"));
+        fill_grid();
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
+        CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
+        CHECK(focus_and_click(14u, tile_id(14u))); // app #3
+
+        // Tick 2: app #3 callback fired; Luau registers apps #5..#10 (10 total -> 4 pages).
+        CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(mp_host.logs, "MP_TEN_READY"));
+        reset_grid();
+        fill_grid();
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
+        CHECK(tile_id(12u) == vise::core::phone_pager_app_id);
+        const uint32_t pool_fixed = s_grid.pool_used;
+        // Page 1 -> Page 2, launch app #5 (middle slot 14)
+        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
+        CHECK(s_grid.pool_used == pool_fixed);
+        CHECK(focus_and_click(14u, tile_id(14u)));
+        // Page 2 -> Page 3 -> Page 4 (partial: 14 tiles), launch app #10 (slot 13)
+        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
+        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 14u);
+        CHECK(s_grid.pool_used == pool_fixed);
+        CHECK(focus_and_click(13u, tile_id(13u)));
+
+        // Tick 3: app #5 & #10 callbacks fired; Luau removes #5..#10 -> collapses back to single-page!
+        CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(mp_host.logs, "MP_COLLAPSED"));
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
+        CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
+
+        // Tick 4: 32 apps cap + 33rd rejected + GameUI.close_all() cleans everything up.
+        CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(mp_host.logs, "MP_CAP_AND_CLOSE_OK"));
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == stock_count);
+
+        mp_host.plugin.stop();
+        CHECK(mp_host.logs.reload_failures == 0u && mp_host.logs.tick_failures == 0u);
+        vise::core::game_ui_phone_event_original().store(nullptr);
+        vise::core::game_ui_set_phone_ready(runtime, false);
+    }
+
     return true;
 }
 

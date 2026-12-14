@@ -7675,6 +7675,8 @@ type ViseGameUiPhoneCallState = {
 }
 
 type ViseGameUiPhoneApi = {
+    -- Registers up to 32 custom home-screen apps; automatically paginates when
+    -- active apps exceed the home grid's single-page free slots.
     app_add: (id: string, label: string?, icon_key: ViseGameUiKey?, stock_id: number?) -> (number | boolean, string?),
     app_remove: (id: number) -> (boolean, string?),
     app_poll: (id: number) -> (number | boolean, string?),

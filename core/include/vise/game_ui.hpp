@@ -283,9 +283,12 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* page_poll)(void* ctx, uint64_t handle, int32_t* out_slot);
 
     /* Home-grid apps require a nonzero icon key. app_add allocates a synthetic
-     * id and inserts the tile during the title's grid fill. When the home is
-     * closed, it returns VISE_ERR_UNAVAILABLE with the queued id in out_id.
-     * wallpaper_set keeps the key and re-applies it at each phone open. */
+     * id and inserts the tile during the title's grid fill (up to 32 custom
+     * apps; when more custom apps are registered than fit in the home grid's
+     * free slots, VISE automatically pages them with a "Next Page (2/N)" tile).
+     * When the home is closed, it returns VISE_ERR_UNAVAILABLE with the queued
+     * id in out_id. wallpaper_set keeps the key and re-applies it at each phone
+     * open. */
     vise_status_t (VISE_CALL* phone_app_add)(
         void* ctx,
         const char* name,

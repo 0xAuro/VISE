@@ -119,7 +119,18 @@ the phone's own fill window**.
   most 64; the storage length is raised with the count, never used as a second capacity bound. The
   template scan is bounded by count (at most 64). `new_array` `0x140AEB590` is byte-checked but not
   called. `_REGISTER_TYPE` is not called (the script registers the type and fields at each open), and
-  no GC handle is made (the notify makes its own). At most 8 apps of ours are tracked.
+  no GC handle is made (the notify makes its own). At most 32 custom apps of ours are tracked.
+- **Automatic multipage pagination.** When total eligible custom apps fit in the home grid's free
+  slots (`room - stock_count`), VISE places every app directly in deterministic registration order
+  with no extra tiles or UI chrome. When more custom apps are registered than fit in a single page
+  (and at least 2 free slots exist), VISE reserves the first custom slot for a native
+  `Next Page (2/N)` switcher tile (reusing a valid stock icon key) and pages the remaining
+  `free_slots - 1` slots per page across up to 32 custom apps. All `free_slots` VM tile wrappers are
+  allocated once inside the fill window (unused slots on a partial page stay parked in the GC-scanned
+  array storage), so clicking the pager tile cycles `1 -> 2 -> ... -> N -> 1` in place with zero VM
+  allocations outside the fill window, preserving app icons, labels, lock state, notification dots,
+  and launch callbacks. Dynamically removing apps clamps the active page index and collapses back to
+  single-page mode (removing the pager tile) once the count fits on one page again.
 - **API.** `phone.app_add(name, label, icon_key)` returns a stable synthetic ID. Pass a
   nonzero key from `picture_load` or a known title asset. The C bridge returns
   `UNAVAILABLE` with the assigned ID if the home is closed. The Lua bridge returns

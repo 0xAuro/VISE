@@ -307,8 +307,12 @@ bool init_game_ui(
     uint32_t& out_hud_verified,
     uint32_t& out_hud_missing) noexcept;
 
+// Reserved synthetic id for the automatic multipage switcher tile.
+inline constexpr uint32_t phone_pager_app_id = 0x4C415000u;
 // Our phone apps' ids count up from here.
 inline constexpr uint32_t phone_first_app_id = 0x4C415001u;
+// Maximum simultaneously registered custom phone home apps across all pages.
+inline constexpr std::size_t phone_max_apps = 32u;
 
 struct GameUiRuntime {
     GameUiGame game{};
@@ -384,15 +388,30 @@ struct GameUiRuntime {
         uint32_t name_hash = 0u;
         uint32_t label_hash = 0u;
         uint64_t icon_key = 0u;
+        uint64_t order = 0u;
         uint32_t pending_launches = 0u;
         // A clone carries this stock app's id, so the phone opens that app
         // from our tile; 0 = the tile carries `id`.
         uint32_t clone_of = 0u;
         uint32_t landed_clone_of = 0u;
         uint32_t landed_label_hash = 0u;
+        uint8_t dot = 0u;
         bool locked = false;
         bool active = false;
         bool added = false;
+    };
+    struct PhonePagination {
+        uint32_t stock_count = 0u;      // stock tiles present at the start of fill
+        uint32_t grid_room = 0u;        // live grid storage room captured at fill
+        uint32_t allocated_slots = 0u;  // custom tile wrappers allocated in this grid
+        uint32_t visible_slots = 0u;    // currently visible custom tiles in list.count
+        uint32_t page_index = 0u;       // 0-based active page index
+        uint32_t page_count = 1u;       // total pages (>= 1)
+        uint32_t page_size = 0u;        // apps per page on this grid
+        uint32_t pager_label_hash = 0u; // active pager tile label hash (0 if unpaged)
+        uint64_t pager_icon_key = 0u;   // stock icon key reused for the pager tile
+        bool paged = false;             // true while the pager tile is active
+        bool grid_filled = false;       // true once flush_phone_apps filled this home
     };
     struct PhoneFocus {
         uint32_t id = 0u;
@@ -443,9 +462,11 @@ struct GameUiRuntime {
     static constexpr uint32_t first_phone_call_id = 0x4C414301u;
     PhoneCallState phone_call{};
     uint32_t next_phone_call_id = first_phone_call_id;
-    std::array<PhoneApp, 8> phone_apps{};
+    std::array<PhoneApp, phone_max_apps> phone_apps{};
+    PhonePagination phone_pages{};
     PhoneFocus phone_focus{};
     uint32_t next_phone_app_id = phone_first_app_id;
+    uint64_t next_phone_app_order = 1u;
     struct PhoneContact {
         uint32_t id = 0u;
         uint32_t label_hash = 0u;
