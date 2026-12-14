@@ -3058,13 +3058,15 @@ void test_community_locale_packs() {
         const char* filename;
         const char* expected_name;
         bool require_cyrillic;
+        bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 5> kPacks = {{
-        {"es",    "es.json",    "Español",        false},
-        {"pt-BR", "pt-BR.json", "Português (BR)", false},
-        {"de",    "de.json",    "Deutsch",        false},
-        {"fr",    "fr.json",    "Français",       false},
-        {"ru",    "ru.json",    "Русский",        true},
+    static constexpr std::array<PackExpect, 6> kPacks = {{
+        {"es",    "es.json",    "Español",        false, false},
+        {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
+        {"de",    "de.json",    "Deutsch",        false, false},
+        {"fr",    "fr.json",    "Français",       false, false},
+        {"ru",    "ru.json",    "Русский",        true,  false},
+        {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
 
     static constexpr std::array<const char*, 16> kRequiredKeys = {{
@@ -3105,6 +3107,7 @@ void test_community_locale_packs() {
 
         bool saw_cyrillic = false;
         bool saw_non_ascii = false;
+        bool saw_cjk = false;
         for (const auto& [k, v] : strings) {
             CHECK(!k.empty() && !v.empty());
             CHECK(is_valid_utf8(k) && is_valid_utf8(v));
@@ -3117,11 +3120,17 @@ void test_community_locale_packs() {
                 if (cp >= 0x0400u && cp <= 0x04FFu) {
                     saw_cyrillic = true;
                 }
+                if (is_cjk_codepoint(cp)) {
+                    saw_cjk = true;
+                }
             }
         }
         CHECK(saw_non_ascii);
         if (pack.require_cyrillic) {
             CHECK(saw_cyrillic);
+        }
+        if (pack.require_cjk) {
+            CHECK(saw_cjk);
         }
         for (const char* req : kRequiredKeys) {
             const auto it = strings.find(req);
@@ -3129,10 +3138,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 5 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 6 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 7u); // en, zh-CN, de, es, fr, pt-BR, ru
+    CHECK(avail.size() >= 8u); // en, zh-CN, de, es, fr, pt-BR, ru, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
@@ -3142,7 +3151,20 @@ void test_community_locale_packs() {
         const std::string corpus = i18n.collect_active_utf8_corpus();
         CHECK(is_valid_utf8(corpus));
         CHECK(corpus.find(pack.expected_name) != std::string::npos);
+        // Every pack carries non-ASCII glyphs, so the font atlas must widen its
+        // range for all of them (see active_language_needs_cjk).
+        CHECK(i18n.active_language_needs_cjk());
     }
+
+    // zh-TW ships Traditional forms, so it must not collide with the built-in
+    // Simplified catalog even though both are Chinese.
+    CHECK(i18n.set_language("zh-TW"));
+    CHECK(i18n.translate("MAIN MENU") == "主選單");
+    CHECK(i18n.translate("Vehicle Menu") == "載具選單");
+    CHECK(i18n.translate_in("zh-CN", "MAIN MENU") == "主菜单");
+    CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
+    // A key the pack does not carry still falls back to English, not to zh-CN.
+    CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
 }
 
 void test_freecam_photo_math() {
