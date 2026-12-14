@@ -133,6 +133,8 @@ struct Dx12ImGuiStats {
 class Dx12ImGuiOverlay {
 public:
     static constexpr uint32_t max_buffers = Dx12OverlayHost::max_buffers;
+    static constexpr uint32_t frame_ring_size = 8u;
+    static_assert(frame_ring_size <= max_buffers, "frame_ring_size must fit within max_buffers");
     static constexpr uint32_t srv_heap_capacity = 128u;
     static constexpr std::size_t present_vtable_slot = Dx12SwapChainHook::present_vtable_slot;
     static constexpr std::size_t present1_vtable_slot = 22u;
@@ -262,9 +264,7 @@ public:
 private:
     struct FrameSlot {
         Microsoft::WRL::ComPtr<ID3D12Resource> render_target;
-        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> command_allocator;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle{};
-        UINT64 fence_value = 0u;
     };
 
     struct CachedTexture {
@@ -419,7 +419,8 @@ private:
     std::bitset<srv_heap_capacity> srv_used_mask_{};
     DXGI_FORMAT rtv_format_ = DXGI_FORMAT_UNKNOWN;
     std::array<FrameSlot, max_buffers> buffers_{};
-    std::array<UINT64, max_buffers> imgui_frame_fences_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, frame_ring_size> frame_allocators_{};
+    std::array<UINT64, frame_ring_size> imgui_frame_fences_{};
     uint32_t buffer_count_ = 0u;
     uint32_t imgui_frames_in_flight_ = 0u;
     uint64_t imgui_render_index_ = 0u;
@@ -467,6 +468,7 @@ private:
     mutable std::mutex font_mutex_{};
     std::vector<FontEntry> fonts_{};
     bool fonts_dirty_ = false;
+    bool keep_font_srv_slot_ = false;
     bool imgui_in_frame_ = false;
     float ui_scale_ = 1.0f;
     int font_push_depth_ = 0;

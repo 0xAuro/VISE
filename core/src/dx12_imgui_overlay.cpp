@@ -2172,7 +2172,13 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
     if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
         return;
     ImGui::SetCurrentContext(imgui_ctx_);
+    // Dear ImGui 1.91.6 calls SrvDescriptorFreeFn on the font SRV inside
+    // InvalidateDeviceObjects() but reuses the same handle without reallocating
+    // in CreateDeviceObjects(). Keep the slot marked occupied across the rebuild
+    // so subsequent textures/canvases never overwrite the font atlas SRV.
+    keep_font_srv_slot_ = true;
     ImGui_ImplDX12_InvalidateDeviceObjects();
+    keep_font_srv_slot_ = false;
 
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
@@ -2302,6 +2308,8 @@ void Dx12ImGuiOverlay::free_srv_descriptor(ImGui_ImplDX12_InitInfo* info,
         return;
 
     auto* self = static_cast<Dx12ImGuiOverlay*>(info->UserData);
+    if (self->keep_font_srv_slot_)
+        return;
     if (!self->srv_heap_ || self->srv_descriptor_size_ == 0u)
         return;
 
@@ -2374,17 +2382,6 @@ HRESULT Dx12ImGuiOverlay::create_render_targets(uint32_t new_buffer_count) noexc
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
     for (uint32_t i = 0u; i < new_buffer_count; ++i) {
-        if (!buffers_[i].command_allocator) {
-            const HRESULT alloc_hr = device_->CreateCommandAllocator(
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                IID_PPV_ARGS(&buffers_[i].command_allocator));
-            if (FAILED(alloc_hr)) {
-                for (auto& slot : buffers_)
-                    slot.render_target.Reset();
-                return alloc_hr;
-            }
-        }
-
         buffers_[i].render_target.Reset();
         const HRESULT buf_hr = swap_chain_->GetBuffer(i, IID_PPV_ARGS(&buffers_[i].render_target));
         if (FAILED(buf_hr)) {
@@ -2404,15 +2401,12 @@ HRESULT Dx12ImGuiOverlay::create_render_targets(uint32_t new_buffer_count) noexc
             device_->CreateRenderTargetView(buffers_[i].render_target.Get(), nullptr, rtv_handle);
         }
         buffers_[i].rtv_handle = rtv_handle;
-        buffers_[i].fence_value = 0u;
         rtv_handle.ptr += static_cast<SIZE_T>(rtv_descriptor_size_);
     }
 
     for (uint32_t i = new_buffer_count; i < max_buffers; ++i) {
         buffers_[i].render_target.Reset();
-        buffers_[i].command_allocator.Reset();
         buffers_[i].rtv_handle.ptr = 0u;
-        buffers_[i].fence_value = 0u;
     }
 
     buffer_count_ = new_buffer_count;
@@ -2536,6 +2530,16 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         return hr;
     }
 
+    for (uint32_t i = 0u; i < frame_ring_size; ++i) {
+        hr = device_->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            IID_PPV_ARGS(&frame_allocators_[i]));
+        if (FAILED(hr)) {
+            shutdown_renderer();
+            return hr;
+        }
+    }
+
     hr = create_render_targets(desc1.BufferCount);
     if (FAILED(hr)) {
         shutdown_renderer();
@@ -2545,7 +2549,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     hr = device_->CreateCommandList(
         0u,
         D3D12_COMMAND_LIST_TYPE_DIRECT,
-        buffers_[0].command_allocator.Get(),
+        frame_allocators_[0].Get(),
         nullptr,
         IID_PPV_ARGS(&command_list_));
     if (FAILED(hr)) {
@@ -2602,7 +2606,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         ImGui_ImplDX12_InitInfo init_info{};
         init_info.Device = device_.Get();
         init_info.CommandQueue = command_queue_.Get();
-        init_info.NumFramesInFlight = static_cast<int>(desc1.BufferCount);
+        init_info.NumFramesInFlight = static_cast<int>(frame_ring_size);
         init_info.RTVFormat = normalized_fmt;
         init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
         init_info.UserData = this;
@@ -2618,7 +2622,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     }
 
     rtv_format_ = normalize_rtv_format(desc1.Format);
-    imgui_frames_in_flight_ = desc1.BufferCount;
+    imgui_frames_in_flight_ = frame_ring_size;
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
     next_fence_value_.store(0u, std::memory_order_release);
@@ -2655,7 +2659,7 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
         return hr;
 
     const DXGI_FORMAT normalized_fmt = normalize_rtv_format(desc1.Format);
-    if (normalized_fmt != rtv_format_ || desc1.BufferCount != imgui_frames_in_flight_) {
+    if (normalized_fmt != rtv_format_) {
         CriticalSectionGuard imgui_guard(imgui_lock_);
         ImGui::SetCurrentContext(imgui_ctx_);
         if (imgui_dx12_init_) {
@@ -2666,7 +2670,7 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
         ImGui_ImplDX12_InitInfo init_info{};
         init_info.Device = device_.Get();
         init_info.CommandQueue = command_queue_.Get();
-        init_info.NumFramesInFlight = static_cast<int>(desc1.BufferCount);
+        init_info.NumFramesInFlight = static_cast<int>(frame_ring_size);
         init_info.RTVFormat = normalized_fmt;
         init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
         init_info.UserData = this;
@@ -2679,7 +2683,7 @@ HRESULT Dx12ImGuiOverlay::recreate_render_targets() noexcept
 
         imgui_dx12_init_ = true;
         rtv_format_ = normalized_fmt;
-        imgui_frames_in_flight_ = desc1.BufferCount;
+        imgui_frames_in_flight_ = frame_ring_size;
         imgui_render_index_ = 0u;
     }
 
@@ -2906,18 +2910,24 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     }
 
     FrameSlot& slot = buffers_[back_buffer_index];
-    if (!slot.render_target || !slot.command_allocator)
+    if (!slot.render_target)
         return E_UNEXPECTED;
 
     const uint32_t imgui_slot =
         (imgui_frames_in_flight_ > 0u)
             ? static_cast<uint32_t>(imgui_render_index_ % imgui_frames_in_flight_)
             : 0u;
+    ID3D12CommandAllocator* allocator = frame_allocators_[imgui_slot].Get();
+    if (allocator == nullptr)
+        return E_UNEXPECTED;
+
     // Never make Present wait for work queued behind a game's loading fence.
+    // Decoupled 8-slot allocator/ImGui ring prevents frame-drop flickering when
+    // frame generation (e.g. AMD FSR FG) queues deeper than swapchain BufferCount.
     const auto completed = fence_->GetCompletedValue();
     if (completed == (std::numeric_limits<UINT64>::max)())
         return DXGI_ERROR_DEVICE_REMOVED;
-    if (completed < slot.fence_value || completed < imgui_frame_fences_[imgui_slot])
+    if (completed < imgui_frame_fences_[imgui_slot])
         return S_FALSE;
 
     for (auto& item : images_) {
@@ -2925,11 +2935,11 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             item.second.upload.Reset();
     }
 
-    HRESULT hr = slot.command_allocator->Reset();
+    HRESULT hr = allocator->Reset();
     if (FAILED(hr))
         return hr;
 
-    hr = command_list_->Reset(slot.command_allocator.Get(), nullptr);
+    hr = command_list_->Reset(allocator, nullptr);
     if (FAILED(hr))
         return hr;
 
@@ -3062,7 +3072,6 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     if (FAILED(hr))
         return hr;
 
-    slot.fence_value = signal_value;
     imgui_frame_fences_[imgui_slot] = signal_value;
     ++imgui_render_index_;
     frames_rendered_.fetch_add(1u, std::memory_order_relaxed);
@@ -3119,12 +3128,13 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
 
     for (auto& slot : buffers_) {
         slot.render_target.Reset();
-        slot.command_allocator.Reset();
         slot.rtv_handle.ptr = 0u;
-        slot.fence_value = 0u;
     }
+    for (auto& allocator : frame_allocators_)
+        allocator.Reset();
 
     imgui_frame_fences_.fill(0u);
+    keep_font_srv_slot_ = false;
     release_canvas_gpu_resources();
     images_.clear();
     rtv_heap_.Reset();
