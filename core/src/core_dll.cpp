@@ -3159,6 +3159,7 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
+           (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            " profiles_dir='" + config.profiles_dir +
            "' plugins_dir='" + config.plugins_dir +
@@ -4278,11 +4279,13 @@ private:
                 }
             }
 
-            if (const char* refused = vise::core::install_save_blob(
-                    matched_base,
-                    [](bool warn, const char* line) {
-                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
-                    })) {
+            if (!config.enable_save_blob) {
+                log(VISE_LOG_INFO, "save blob disabled by vise.ini (enable_save_blob = false)");
+            } else if (const char* refused = vise::core::install_save_blob(
+                           matched_base,
+                           [](bool warn, const char* line) {
+                               log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                           })) {
                 log(VISE_LOG_WARN, std::string("save blob not installed: ") + refused);
             } else {
                 log(VISE_LOG_INFO, "save blob installed (story saves carry the scripts' blobs)");

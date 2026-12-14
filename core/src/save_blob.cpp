@@ -263,6 +263,7 @@ using WriteBlobFn = HR(__stdcall*)(void*, void*, const char*, const std::uint8_t
 using DeleteBlobFn = HR(__stdcall*)(void*, void*, const char*);
 using SubmitAsyncFn = HR(__stdcall*)(void*, void*, void*);
 using LoadLibraryExAFn = void*(__stdcall*)(const char*, void*, DWORD);
+using GetModuleHandleAFn = void*(__stdcall*)(const char*);
 using GetProcAddressFn = void*(__stdcall*)(void*, const char*);
 using QueryApiImplFn = HR(__stdcall*)(const GUID*, const GUID*, void**);
 
@@ -688,7 +689,17 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
     }
     const auto load = reinterpret_cast<LoadLibraryExAFn>(load_import.address);
     const auto proc = reinterpret_cast<GetProcAddressFn>(proc_import.address);
-    void* runtime = load("xgameruntime.dll", nullptr, 0u);
+    // Prefer the title's GetModuleHandleA when bound so we avoid invoking
+    // LoadLibraryExA("xgameruntime.dll") from VISE's background boot thread if
+    // the runner already mapped xgameruntime.dll (issue #272).
+    void* runtime = nullptr;
+    const Import mod_import = find_import(image_base, "GetModuleHandleA");
+    if (mod_import.address) {
+        const auto get_mod = reinterpret_cast<GetModuleHandleAFn>(mod_import.address);
+        runtime = get_mod("xgameruntime.dll");
+    }
+    if (!runtime)
+        runtime = load("xgameruntime.dll", nullptr, 0u);
     if (!runtime)
         return "xgameruntime.dll did not load through the title's loader";
     const auto query = reinterpret_cast<QueryApiImplFn>(proc(runtime, "QueryApiImpl"));

@@ -56,6 +56,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_luau_watch": True,
     "enable_plugin_watch": False,
     "enable_overlay": True,
+    "enable_save_blob": True,
     "stop_game_watchdog": False,
     "profiles_dir": "profiles",
     "plugins_dir": "plugins",
@@ -100,6 +101,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "enable_luau_watch",
     "enable_plugin_watch",
     "enable_overlay",
+    "enable_save_blob",
     "stop_game_watchdog",
     "profiles_dir",
     "plugins_dir",
@@ -572,7 +574,13 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
-        elif key in ("enable_luau_watch", "enable_plugin_watch", "enable_overlay", "stop_game_watchdog"):
+        elif key in (
+            "enable_luau_watch",
+            "enable_plugin_watch",
+            "enable_overlay",
+            "enable_save_blob",
+            "stop_game_watchdog",
+        ):
             lower = value.lower()
             if lower in ("true", "1"):
                 result.config[key] = True

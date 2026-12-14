@@ -16,6 +16,9 @@ struct CoreConfig {
     bool enable_luau_watch = true;
     bool enable_plugin_watch = false;
     bool enable_overlay = true;
+    // Set false in vise.ini to disable hooking xgameruntime.dll story-save blobs
+    // (workaround for runners whose save subsystem rejects external runtime hooks).
+    bool enable_save_blob = true;
     // For debugging plugins: stop the game's own 30 s hang check (see
     // vise/game_watchdog.hpp), so a breakpoint does not end the game.
     bool stop_game_watchdog = false;

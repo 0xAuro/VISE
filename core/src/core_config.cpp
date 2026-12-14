@@ -319,6 +319,13 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.enable_overlay = enabled;
+        } else if (key == "enable_save_blob") {
+            bool enabled = true;
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "enable_save_blob must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.enable_save_blob = enabled;
         } else if (key == "stop_game_watchdog") {
             bool enabled = false;
             if (!parse_bool(value, enabled)) {

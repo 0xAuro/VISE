@@ -85,6 +85,7 @@ bool has_default_values(const CoreConfig& cfg) noexcept
            cfg.enable_luau_watch &&
            !cfg.enable_plugin_watch &&
            cfg.enable_overlay &&
+           cfg.enable_save_blob &&
            !cfg.stop_game_watchdog &&
            cfg.profiles_dir == "profiles" &&
            cfg.plugins_dir == "plugins" &&
@@ -238,6 +239,24 @@ bool test_valid_full_ini_parsing()
         const auto watchdog_off = parse_core_config("stop_game_watchdog = false\n");
         CHECK(watchdog_off.ok);
         CHECK(!watchdog_off.config.stop_game_watchdog);
+    }
+
+    {
+        const auto save_blob_off = parse_core_config("enable_save_blob = false\n");
+        CHECK(save_blob_off.ok);
+        CHECK(!save_blob_off.config.enable_save_blob);
+
+        const auto save_blob_zero = parse_core_config("Enable_Save_Blob = 0\n");
+        CHECK(save_blob_zero.ok);
+        CHECK(!save_blob_zero.config.enable_save_blob);
+
+        const auto save_blob_on = parse_core_config("enable_save_blob = true\n");
+        CHECK(save_blob_on.ok);
+        CHECK(save_blob_on.config.enable_save_blob);
+
+        const auto save_blob_bad = parse_core_config("enable_save_blob = maybe\n");
+        CHECK(!save_blob_bad.ok);
+        CHECK(save_blob_bad.config.enable_save_blob);
     }
 
     return true;
