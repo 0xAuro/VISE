@@ -260,6 +260,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("[Y/n] Install built-in trainer menu", output)
         self.assertIn("VISE INSTALLED SUCCESSFULLY", output)
+        self.assertNotIn("Press Insert", output)
         self.assertNotIn("Press F4", output)
         self.assertFalse(self.exists("plugins/vise-menu.asi"))
         self.assertTrue(self.exists("xinput1_4.dll"))
@@ -502,11 +503,12 @@ class InstallViseCmdTests(unittest.TestCase):
                 if install_trainer:
                     self.assertTrue(self.exists("plugins/vise-menu.asi"))
                     self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
-                    self.assertIn("Press F4", output)
+                    self.assertIn("Press Insert", output)
                 else:
                     self.assertIn("Moved the bundled trainer", output)
                     self.assertFalse(self.exists("plugins/vise-menu.asi"))
                     self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 0.5")
+                    self.assertNotIn("Press Insert", output)
                     self.assertNotIn("Press F4", output)
 
                     # Re-running in-place with --no-trainer and then default keeps trainer disabled & tracked.
@@ -525,6 +527,7 @@ class InstallViseCmdTests(unittest.TestCase):
                 self.assertFalse(self.exists("xinput1_4.dll"))
                 self.assertFalse(self.exists("vise_core.dll"))
                 self.assertFalse(self.exists("ViceHook.dll"))
+                self.assertFalse(self.exists("ViceHook.ini"))
                 self.assertFalse(self.exists("vise-bundle.json"))
                 self.assertFalse(self.exists("plugins/vise-luau.asi"))
                 self.assertFalse(self.exists("plugins/vise-menu.asi"))
@@ -930,31 +933,79 @@ class InstallViseCmdTests(unittest.TestCase):
 
     def test_menu_default_and_none_cli_flags(self) -> None:
         self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
         out_default = self.run_installer("/install")
         self.assertTrue(self.exists("plugins/vise-menu.asi"))
-        self.assertIn("Press F4 in-game to open the VISE Trainer Menu", out_default)
+        self.assertFalse(self.exists("plugins/vise-menu-settings.json"))
+        self.assertIn("Press Insert in-game to open the VISE Trainer Menu", out_default)
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertEqual(manifest.get("trainer_menu"), "vise")
+        self.assertIn("ViceHook.ini", manifest["installed_files"])
 
         # Switching to -Menu none cleanly removes the VISE-installed vise-menu.asi.
         out_none = self.run_installer("/install", 0, "-Menu", "none")
         self.assertFalse(self.exists("plugins/vise-menu.asi"))
         self.assertTrue(self.exists("xinput1_4.dll"))
         self.assertTrue(self.exists("vise_core.dll"))
+        self.assertNotIn("Press Insert", out_none)
         self.assertNotIn("Press F4", out_none)
         manifest_none = json.loads(self.read(".vise-install-manifest.json"))
         self.assertEqual(manifest_none.get("trainer_menu"), "none")
 
         # Fresh install with -Menu none also skips vise-menu.asi.
         self.run_installer("/uninstall")
+        self.assertFalse(self.exists("ViceHook.ini"))
         out_fresh_none = self.run_installer("/install", 0, "-Menu", "none")
         self.assertFalse(self.exists("plugins/vise-menu.asi"))
         self.assertTrue(self.exists("xinput1_4.dll"))
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
+        self.assertNotIn("Press Insert", out_fresh_none)
         self.assertNotIn("Press F4", out_fresh_none)
 
         # Invalid menu choice fails fast with exit code 1.
         out_bad = self.run_installer("/install", 1, "-Menu", "bogus")
         self.assertIn("Invalid menu option", out_bad)
+
+    def test_upgrade_preserves_f4_toggle_key_and_vicehook_ini_edits(self) -> None:
+        # Pre-existing vise-menu.asi without settings file -> upgrade writes toggle_vk: 115 (F4).
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 1")
+        self.write("plugins/vise-menu.asi", "older menu 0.5")
+        out_upgrade = self.run_installer("/install")
+        self.assertIn("Press F4 in-game to open the VISE Trainer Menu", out_upgrade)
+        self.assertTrue(self.exists("plugins/vise-menu-settings.json"))
+        settings = json.loads(self.read("plugins/vise-menu-settings.json"))
+        self.assertEqual(settings["ui"]["toggle_vk"], 115)
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
+
+        # User customizes vise-menu-settings.json and ViceHook.ini -> both survive upgrade and uninstall.
+        custom_settings = json.dumps({"version": 1, "ui": {"theme": 2, "toggle_vk": 116}}, indent=2) + "\n"
+        self.write("plugins/vise-menu-settings.json", custom_settings)
+        custom_vh_ini = "[keys]\nconsole_key=192\nreload_key=120\n"
+        self.write("ViceHook.ini", custom_vh_ini)
+
+        self.make_bundle("2")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook 2")
+        out_v2 = self.run_installer("/install")
+        self.assertIn("Press F5 in-game to open the VISE Trainer Menu", out_v2)
+        self.assertEqual(self.read("plugins/vise-menu-settings.json"), custom_settings)
+        self.assertEqual(self.read("ViceHook.ini"), custom_vh_ini)
+
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("plugins/vise-menu-settings.json"), custom_settings)
+        self.assertEqual(self.read("ViceHook.ini"), custom_vh_ini)
+
+        # Pre-existing ViceHook.ini without reload_key gets reload_key=145 inserted and survives uninstall.
+        self.write("ViceHook.ini", "[keys]\nconsole_key=192\n[debug]\nperf_log=1\n")
+        self.run_installer("/install")
+        vh_updated = self.read("ViceHook.ini")
+        self.assertIn("console_key=192", vh_updated)
+        self.assertIn("reload_key=145", vh_updated)
+        self.assertIn("perf_log=1", vh_updated)
+        self.run_installer("/uninstall")
+        self.assertTrue(self.exists("ViceHook.ini"))
+        self.assertIn("reload_key=145", self.read("ViceHook.ini"))
 
     def test_menu_kerosene_local_zip_and_mock_github_release(self) -> None:
         self.make_bundle("1")
@@ -962,16 +1013,18 @@ class InstallViseCmdTests(unittest.TestCase):
         mock_zip = self.root / "Kerosene-0.12.0-larp.zip"
         self.make_mock_kerosene_zip(mock_zip, "0.12.0")
 
-        # Part A: -Menu kerosene with a local ZIP path extracts ONLY Kerosene.asi + Kerosene/.
+        # Part A: -Menu kerosene installs Kerosene + keeps vise-menu.asi enabled (Insert) + sets ViceHook.ini reload_key=145.
         out = self.run_installer("/install", 0, "-Menu", "kerosene", "-KeroseneUrl", str(mock_zip))
-        self.assertIn("Press F4 in-game to open Kerosene", out)
+        self.assertIn("Press Insert in-game to open VISE Menu, and F4 to open Kerosene", out)
         self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.12.0")
         self.assertEqual(self.read("plugins/Kerosene/banner.png"), "banner 0.12.0")
         self.assertEqual(self.read("plugins/Kerosene/themes/dark.ini"), "[theme]\nname=dark-0.12.0\n")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/vise-menu-settings.json"))
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
         # Never extract Kerosene's own ViceHook.dll, xinput1_4.dll, SDL3.dll, or batch scripts.
         self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
         self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
-        self.assertFalse(self.exists("plugins/vise-menu.asi"))
         self.assertFalse(self.exists("plugins/ViceHook.dll"))
         self.assertFalse(self.exists("plugins/Kerosene/ViceHook.dll"))
         self.assertFalse(self.exists("plugins/escaped.dll"))
@@ -983,12 +1036,16 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(manifest.get("trainer_menu"), "kerosene")
         self.assertIn("plugins/Kerosene.asi", manifest["installed_files"])
         self.assertIn("plugins/Kerosene/banner.png", manifest["installed_files"])
+        self.assertIn("plugins/vise-menu.asi", manifest["installed_files"])
         self.assertIn("ViceHook.dll", manifest["installed_files"])
+        self.assertIn("ViceHook.ini", manifest["installed_files"])
 
         # User-created files under plugins/Kerosene/ survive uninstall; installer files are cleaned up.
         self.write("plugins/Kerosene/user_custom.ini", "keep=1\n")
         self.run_installer("/uninstall")
         self.assertFalse(self.exists("plugins/Kerosene.asi"))
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("ViceHook.ini"))
         self.assertFalse(self.exists("plugins/Kerosene/banner.png"))
         self.assertFalse(self.exists("plugins/Kerosene/themes/dark.ini"))
         self.assertFalse(self.exists("plugins/Kerosene/themes"))
@@ -998,6 +1055,7 @@ class InstallViseCmdTests(unittest.TestCase):
         (self.runner / "plugins").rmdir()
 
         # Part B: Prior VISE install with vise-menu.asi -> switch to Kerosene via mock GitHub Releases API.
+        # Keeps BOTH Kerosene.asi and vise-menu.asi enabled, leaves vise-menu on fresh Insert default (no F4 settings file written).
         self.run_installer("/install")
         self.assertTrue(self.exists("plugins/vise-menu.asi"))
 
@@ -1057,10 +1115,28 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertIn(("/releases/latest", "VISE-Installer"), requests_seen)
         self.assertIn(("/larp.zip", "VISE-Installer"), requests_seen)
         self.assertNotIn("/darner.zip", [p for p, _ in requests_seen])
-        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertTrue(self.exists("plugins/vise-menu.asi"))
+        self.assertFalse(self.exists("plugins/vise-menu-settings.json"))
         self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.13.0")
         self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
         self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+
+        # Part C: Existing vise-menu-settings.json with F4 (115) + -Menu kerosene warns without clobbering.
+        f4_settings = json.dumps({"version": 1, "ui": {"toggle_vk": 115}}, indent=2) + "\n"
+        self.write("plugins/vise-menu-settings.json", f4_settings)
+        out_warn = self.run_installer("/install", 0, "-Menu", "kerosene", "-KeroseneUrl", str(mock_zip_v2))
+        self.assertIn("overlaps with Kerosene (F4)", out_warn)
+        self.assertEqual(self.read("plugins/vise-menu-settings.json"), f4_settings)
+
+        # Part D: -Menu kerosene-only installs Kerosene and disables/removes vise-menu.asi.
+        out_only = self.run_installer("/install", 0, "-Menu", "kerosene-only", "-KeroseneUrl", str(mock_zip_v2))
+        self.assertIn("Press F4 in-game to open Kerosene", out_only)
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.13.0")
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
+        manifest_only = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertEqual(manifest_only.get("trainer_menu"), "kerosene-only")
 
     def test_menu_kerosene_interactive_and_download_failure_fallback(self) -> None:
         self.make_bundle("1")
@@ -1068,7 +1144,7 @@ class InstallViseCmdTests(unittest.TestCase):
         mock_zip = self.root / "Kerosene-interactive-larp.zip"
         self.make_mock_kerosene_zip(mock_zip, "0.14.0")
 
-        # Interactive fallback picker: enter "2" to pick Kerosene.
+        # Interactive fallback picker: enter "2" to pick Kerosene + VISE Menu.
         res = subprocess.run(
             ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
             env=dict(os.environ, VISE_KEROSENE_URL=str(mock_zip)),
@@ -1081,8 +1157,23 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, output)
         self.assertIn("Kerosene", output)
         self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.14.0")
-        self.assertFalse(self.exists("plugins/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
         self.assertEqual(self.read("ViceHook.dll"), "vise vicehook bridge 1")
+        self.assertEqual(self.read("ViceHook.ini"), "[keys]\nreload_key=145\n")
+
+        # Interactive fallback picker: enter "3" to pick Kerosene only (skips/removes vise-menu.asi).
+        res_only = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
+            env=dict(os.environ, VISE_KEROSENE_URL=str(mock_zip)),
+            input="3\n\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        out_only = res_only.stdout + res_only.stderr
+        self.assertEqual(res_only.returncode, 0, out_only)
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.14.0")
+        self.assertFalse(self.exists("plugins/vise-menu.asi"))
 
         # Clean runner for download-failure tests.
         self.run_installer("/uninstall")

@@ -149,6 +149,7 @@ public:
 
     struct Config {
         bool prefer_warp = false;
+        bool enable_insert_toggle = true;
         bool enable_f2_toggle = true;
         bool use_default_window = true;
     };

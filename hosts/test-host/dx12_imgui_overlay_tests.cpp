@@ -739,6 +739,19 @@ int run()
     if (overlay.stats().frames_rendered != 2u || state.c_render_callbacks != 2u)
         return fail("overlay rendered while hidden after VK_F2");
 
+    // Disabling Insert toggle lets VK_INSERT pass straight through without toggling visibility.
+    {
+        auto no_insert_cfg = overlay.config();
+        no_insert_cfg.enable_insert_toggle = false;
+        overlay.set_config(no_insert_cfg);
+        const uint32_t before_insert = g_msg_counts.keydown_insert;
+        (void)SendMessageW(window.hwnd, WM_KEYDOWN, VK_INSERT, 0);
+        if (overlay.visible() || g_msg_counts.keydown_insert != before_insert + 1u)
+            return fail("VK_INSERT was unexpectedly swallowed or toggled visibility when disabled");
+        no_insert_cfg.enable_insert_toggle = true;
+        overlay.set_config(no_insert_cfg);
+    }
+
     // A busy allocator skips overlay work. Make frame 3 deterministic.
     hr = dx12.wait_for_gpu();
     if (FAILED(hr))

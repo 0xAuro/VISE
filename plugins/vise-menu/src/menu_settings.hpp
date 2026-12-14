@@ -41,16 +41,17 @@ inline constexpr std::uintmax_t kMaxSettingsFileBytes = 512u * 1024u;
 inline constexpr std::wstring_view kSettingsFileName = L"vise-menu-settings.json";
 
 inline constexpr std::array<int, 4> kAllowedToggleKeyVks = {
-    0x73, // VK_F4
     0x2D, // VK_INSERT
+    0x73, // VK_F4
     0x74, // VK_F5
     0x24, // VK_HOME
 };
 
-// The keys that open and close the menu for a toggle_vk setting: Insert is a
-// second key for the default F4 only, so a chosen key is the only one.
+// The keys that open and close the menu for a toggle_vk setting.
+// Fresh installs default to Insert (0x2D) so F4 stays free for Kerosene.
+// Users who explicitly keep F4 (0x73) also keep Insert as a secondary key.
 [[nodiscard]] constexpr std::array<int, 2> menu_toggle_keys(int toggle_vk) noexcept {
-    const int vk = toggle_vk > 0 ? toggle_vk : 0x73;
+    const int vk = toggle_vk > 0 ? toggle_vk : 0x2D;
     return {vk, vk == 0x73 ? 0x2D : vk};
 }
 
@@ -61,10 +62,11 @@ inline constexpr std::array<int, 4> kAllowedToggleKeyVks = {
 
 [[nodiscard]] constexpr std::string_view menu_toggle_key_label(int toggle_vk) noexcept {
     switch (toggle_vk) {
-    case 0x2D: return "Insert";
+    case 0x73: return "F4 or Insert";
     case 0x74: return "F5";
     case 0x24: return "Home";
-    default:   return "F4 or Insert";
+    case 0x2D:
+    default:   return "Insert";
     }
 }
 

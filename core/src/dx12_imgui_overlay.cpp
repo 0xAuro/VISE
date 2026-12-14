@@ -1266,7 +1266,7 @@ void Dx12ImGuiOverlay::set_config(const Config& config) noexcept
 {
     prefer_warp_cfg_.store(config.prefer_warp, std::memory_order_relaxed);
     use_default_window_.store(config.use_default_window, std::memory_order_relaxed);
-    primary_toggle_vk_.store(VK_INSERT, std::memory_order_relaxed);
+    primary_toggle_vk_.store(config.enable_insert_toggle ? VK_INSERT : 0u, std::memory_order_relaxed);
     secondary_toggle_vk_.store(config.enable_f2_toggle ? VK_F2 : 0u, std::memory_order_relaxed);
 }
 
@@ -1274,6 +1274,7 @@ Dx12ImGuiOverlay::Config Dx12ImGuiOverlay::config() const noexcept
 {
     Config out{};
     out.prefer_warp = prefer_warp_cfg_.load(std::memory_order_relaxed);
+    out.enable_insert_toggle = (primary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     out.enable_f2_toggle = (secondary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     out.use_default_window = use_default_window_.load(std::memory_order_relaxed);
     return out;
@@ -2872,7 +2873,13 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
     ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(560.0f, 340.0f), ImGuiCond_FirstUseEver);
 
+    const bool insert_enabled = (primary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     const bool f2_enabled = (secondary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
+    const char* toggle_text =
+        (insert_enabled && f2_enabled) ? "INSERT / F2"
+        : insert_enabled               ? "INSERT"
+        : f2_enabled                   ? "F2"
+                                       : "Off";
     bool open = true;
     const ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoCollapse;
     const bool show_status = status_visible_.load(std::memory_order_acquire);
@@ -2902,13 +2909,12 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
         ImGui::Text("Natives: %u", status_snapshot.verified_natives);
 
         ImGui::TextDisabled(
-            f2_enabled
-                ? "Backbuffer: %ux%u (%u buffers) | Overlay Frames: %llu | Toggle: INSERT / F2"
-                : "Backbuffer: %ux%u (%u buffers) | Overlay Frames: %llu | Toggle: INSERT",
+            "Backbuffer: %ux%u (%u buffers) | Overlay Frames: %llu | Toggle: %s",
             width_.load(std::memory_order_relaxed),
             height_.load(std::memory_order_relaxed),
             reported_buffer_count_.load(std::memory_order_relaxed),
-            static_cast<unsigned long long>(frames_rendered_.load(std::memory_order_relaxed)));
+            static_cast<unsigned long long>(frames_rendered_.load(std::memory_order_relaxed)),
+            toggle_text);
 
         if (ui_scale_ > 1.001f) {
             const ImGuiIO& io = ImGui::GetIO();

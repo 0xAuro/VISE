@@ -741,6 +741,7 @@ bool OverlayDx12::start(MenuUi* ui,
     });
 
     vise::core::Dx12ImGuiOverlay::Config cfg{};
+    cfg.enable_insert_toggle = false;
     cfg.enable_f2_toggle = false;
     cfg.use_default_window = true;
     overlay_->set_config(cfg);
@@ -752,8 +753,8 @@ bool OverlayDx12::start(MenuUi* ui,
         return false;
     }
 
-    // MenuUi owns the open/closed state and draws nothing when closed, so the
-    // overlay itself stays visible; Insert still toggles it as an escape hatch.
+    // MenuUi owns the open/closed state (Insert by default) and draws nothing
+    // when closed, so the DX12 overlay stays visible with its own toggle keys off.
     overlay_->set_toggle_keys(0, 0);
 
     // Optional, off by default: a key that hides the overlay's status window.

@@ -148,6 +148,10 @@ $DEFAULT_VISE_INI = @(
 ) -join "`n"
 $DEFAULT_VISE_INI += "`n"
 
+$DEFAULT_VICEHOOK_INI = "[keys]`r`nreload_key=145`r`n"
+
+$UPGRADE_F4_MENU_SETTINGS_JSON = "{`n  `"version`": 1,`n  `"ui`": {`n    `"toggle_vk`": 115`n  }`n}`n"
+
 $DEFAULT_MODS_README = "Drop loose override files into subfolders matching RAGE mounts:`r`n" +
     "  mods/common/data/handling.meta  ->  common:/data/handling.meta`r`n" +
     "  mods/platform/data/...          ->  platform:/data/...`r`n" +
@@ -1152,7 +1156,7 @@ function Test-ManagedPayload {
     if ($Rel -match '[:\x00-\x1f]|(^|/)(\.{1,2}|\.data)(/|$)|//|[. ](/|$)' -or
         [System.IO.Path]::IsPathRooted($Rel)) { return $false }
     return (
-        $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'vise-bundle.json', 'vise.ini', 'vise.log',
+        $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'ViceHook.ini', 'vise-bundle.json', 'vise.ini', 'vise.log',
                    'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt') -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
         $Rel -match '^plugins/Kerosene/.+$' -or
@@ -1172,6 +1176,7 @@ function Get-InPlaceFallbackFiles {
         'xinput1_4.dll',
         'vise_core.dll',
         'ViceHook.dll',
+        'ViceHook.ini',
         'vise-bundle.json',
         'profiles/1.0.2.1.json',
         'profiles/natives.1.0.2.1.json',
@@ -1304,19 +1309,107 @@ function Copy-DirectoryRecursiveTracked {
 }
 
 # ---------------------------------------------------------------------------
+# ViceHook.ini & VISE Menu Keybind Helpers
+# ---------------------------------------------------------------------------
+function Get-ViseMenuToggleVkFromSettings {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $settingsPath = Join-Path $TargetDir 'plugins\vise-menu-settings.json'
+    if (-not [System.IO.File]::Exists($settingsPath)) { return 0 }
+    try {
+        $data = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+        if ($null -ne $data) {
+            if ($data.PSObject.Properties['ui'] -and $null -ne $data.ui -and $data.ui.PSObject.Properties['toggle_vk']) {
+                return [int]$data.ui.toggle_vk
+            }
+            if ($data.PSObject.Properties['toggle_vk']) {
+                return [int]$data.toggle_vk
+            }
+        }
+    } catch {}
+    return 0
+}
+
+function Get-ViseMenuToggleKeyLabel {
+    param([int]$ToggleVk)
+    switch ($ToggleVk) {
+        115 { return 'F4' }
+        116 { return 'F5' }
+        36  { return 'Home' }
+        default { return 'Insert' }
+    }
+}
+
+# Returns updated ViceHook.ini text with reload_key=145 (VK_SCROLL) added under
+# [keys] when missing, or $null if [keys] already defines reload_key.
+function Get-UpdatedViceHookIniText {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+    $rawLines = @($Text -split '\r?\n')
+    # Trim a single trailing empty element produced by a final newline.
+    if ($rawLines.Count -gt 0 -and $rawLines[$rawLines.Count - 1] -eq '') {
+        if ($rawLines.Count -eq 1) {
+            $rawLines = @()
+        } else {
+            $rawLines = @($rawLines[0..($rawLines.Count - 2)])
+        }
+    }
+
+    $inKeys = $false
+    $keysHeaderIndex = -1
+    for ($idx = 0; $idx -lt $rawLines.Count; $idx++) {
+        $line = $rawLines[$idx]
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') {
+            $sec = $Matches[1].Trim()
+            if ($sec -ieq 'keys') {
+                $inKeys = $true
+                if ($keysHeaderIndex -lt 0) { $keysHeaderIndex = $idx }
+            } else {
+                $inKeys = $false
+            }
+            continue
+        }
+        if ($inKeys -and $line -match '^\s*reload_key\s*=') {
+            return $null
+        }
+    }
+
+    $outLines = [System.Collections.Generic.List[string]]::new()
+    if ($keysHeaderIndex -ge 0) {
+        for ($idx = 0; $idx -lt $rawLines.Count; $idx++) {
+            $outLines.Add($rawLines[$idx])
+            if ($idx -eq $keysHeaderIndex) {
+                $outLines.Add('reload_key=145')
+            }
+        }
+    } else {
+        foreach ($l in $rawLines) { $outLines.Add($l) }
+        if ($outLines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($outLines[$outLines.Count - 1])) {
+            $outLines.Add('')
+        }
+        $outLines.Add('[keys]')
+        $outLines.Add('reload_key=145')
+    }
+    return (($outLines.ToArray()) -join "`r`n") + "`r`n"
+}
+
+# ---------------------------------------------------------------------------
 # Trainer Menu Selection & Kerosene GitHub Release Helpers
 # ---------------------------------------------------------------------------
 function Resolve-MenuChoiceValue {
     param([string]$Raw)
     if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
     switch ($Raw.Trim().ToLowerInvariant()) {
-        'vise'      { return 'vise' }
-        'vise-menu' { return 'vise' }
-        'default'   { return 'vise' }
-        'kerosene'  { return 'kerosene' }
-        'none'      { return 'none' }
-        'off'       { return 'none' }
-        default     { return $null }
+        'vise'          { return 'vise' }
+        'vise-menu'     { return 'vise' }
+        'default'       { return 'vise' }
+        'kerosene'      { return 'kerosene' }
+        'kerosene+vise' { return 'kerosene' }
+        'both'          { return 'kerosene' }
+        'kerosene-only' { return 'kerosene-only' }
+        'kerosene_only' { return 'kerosene-only' }
+        'keroseneonly'  { return 'kerosene-only' }
+        'none'          { return 'none' }
+        'off'           { return 'none' }
+        default         { return $null }
     }
 }
 
@@ -1340,7 +1433,7 @@ function Parse-InstallOptions {
         if ($lower -match '^(?:/|\-\-?)menu=(.+)$') {
             $parsed = Resolve-MenuChoiceValue -Raw $Matches[1]
             if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed)) {
-                $result.Error = "Invalid menu option '$($Matches[1])'. Expected: vise, kerosene, or none."
+                $result.Error = "Invalid menu option '$($Matches[1])'. Expected: vise, kerosene, kerosene-only, or none."
                 return $result
             }
             $result.MenuChoice = $parsed
@@ -1349,13 +1442,13 @@ function Parse-InstallOptions {
         }
         if ($lower -in @('-menu', '--menu', '/menu')) {
             if (($i + 1) -ge $Arguments.Count -or [string]::IsNullOrWhiteSpace($Arguments[$i + 1])) {
-                $result.Error = "Missing value for $arg. Expected: vise, kerosene, or none."
+                $result.Error = "Missing value for $arg. Expected: vise, kerosene, kerosene-only, or none."
                 return $result
             }
             $val = $Arguments[$i + 1]
             $parsed = Resolve-MenuChoiceValue -Raw $val
             if ($null -eq $parsed -or [string]::IsNullOrWhiteSpace($parsed)) {
-                $result.Error = "Invalid menu option '$val'. Expected: vise, kerosene, or none."
+                $result.Error = "Invalid menu option '$val'. Expected: vise, kerosene, kerosene-only, or none."
                 return $result
             }
             $result.MenuChoice = $parsed
@@ -1386,7 +1479,7 @@ function Select-TrainerMenuChoice {
     if (-not [string]::IsNullOrWhiteSpace($env:VISE_MENU)) {
         $envChoice = Resolve-MenuChoiceValue -Raw $env:VISE_MENU
         if ($null -eq $envChoice) {
-            Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, or none."
+            Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, kerosene-only, or none."
             return $null
         }
         Write-Info "Using trainer menu from VISE_MENU: $envChoice"
@@ -1397,20 +1490,27 @@ function Select-TrainerMenuChoice {
         @{
             Key    = 'vise'
             Num    = '1'
-            Label  = 'VISE Menu (Recommended)'
-            Detail = 'Bundled plugins/vise-menu.asi + locales'
+            Label  = 'VISE Menu (Default)'
+            Detail = 'Insert on fresh install (preserves F4 on upgrade)'
             Color  = 'Green'
         },
         @{
             Key    = 'kerosene'
             Num    = '2'
-            Label  = 'Kerosene (GitHub Latest)'
-            Detail = 'ACDevkit/Kerosene via VISE ViceHook.dll'
+            Label  = 'Kerosene + VISE Menu'
+            Detail = 'Latest ACDevkit/Kerosene (F4) + VISE Menu (Insert)'
             Color  = 'Cyan'
         },
         @{
-            Key    = 'none'
+            Key    = 'kerosene-only'
             Num    = '3'
+            Label  = 'Kerosene only'
+            Detail = 'Latest ACDevkit/Kerosene (F4); skips vise-menu.asi'
+            Color  = 'Yellow'
+        },
+        @{
+            Key    = 'none'
+            Num    = '4'
             Label  = 'None'
             Detail = 'Core + Luau/VFS/MnK/Console only'
             Color  = 'Gray'
@@ -1421,7 +1521,7 @@ function Select-TrainerMenuChoice {
         $selected = 0
         try {
             Write-Host ''
-            Write-Host '  Select trainer menu to install (Up/Down + Enter, or press 1/2/3):' -ForegroundColor White
+            Write-Host '  Select trainer menu to install (Up/Down + Enter, or press 1/2/3/4):' -ForegroundColor White
             $drawMenu = {
                 param([int]$TopRow, [int]$Index)
                 $maxWidth = 78
@@ -1437,7 +1537,7 @@ function Select-TrainerMenuChoice {
                     $opt = $options[$idx]
                     $isSel = ($idx -eq $Index)
                     $prefix = if ($isSel) { '  > ' } else { '    ' }
-                    $line = "{0}[{1}] {2,-25} - {3}" -f $prefix, $opt.Num, $opt.Label, $opt.Detail
+                    $line = "{0}[{1}] {2,-22} - {3}" -f $prefix, $opt.Num, $opt.Label, $opt.Detail
                     if ($line.Length -gt $maxWidth) {
                         $line = $line.Substring(0, $maxWidth)
                     } else {
@@ -1476,8 +1576,10 @@ function Select-TrainerMenuChoice {
                         'NumPad2'   { $selected = 1; & $drawMenu $topRow $selected; $confirmed = $true }
                         'D3'        { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
                         'NumPad3'   { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'D4'        { $selected = 3; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'NumPad4'   { $selected = 3; & $drawMenu $topRow $selected; $confirmed = $true }
                         'Y'         { $selected = 0; & $drawMenu $topRow $selected; $confirmed = $true }
-                        'N'         { $selected = 2; & $drawMenu $topRow $selected; $confirmed = $true }
+                        'N'         { $selected = 3; & $drawMenu $topRow $selected; $confirmed = $true }
                         'Enter'     { $confirmed = $true }
                         'Spacebar'  { $confirmed = $true }
                     }
@@ -1496,23 +1598,26 @@ function Select-TrainerMenuChoice {
     Write-Host ''
     Write-Host '  Select trainer menu to install:' -ForegroundColor White
     foreach ($opt in $options) {
-        Write-Host ("    [{0}] {1,-25} - {2}" -f $opt.Num, $opt.Label, $opt.Detail) -ForegroundColor $opt.Color
+        Write-Host ("    [{0}] {1,-22} - {2}" -f $opt.Num, $opt.Label, $opt.Detail) -ForegroundColor $opt.Color
     }
     Write-Host ''
     while ($true) {
-        $trainerChoice = Read-PromptLine '  [Y/n] Install built-in trainer menu? [1=VISE (default), 2=Kerosene, 3/n=None]: '
+        $trainerChoice = Read-PromptLine '  [Y/n] Install built-in trainer menu? [1=VISE (default), 2=Kerosene+VISE, 3=Kerosene only, 4/n=None]: '
         if ($null -eq $trainerChoice) { return 'vise' }
         $norm = $trainerChoice.Trim().ToLowerInvariant()
         if ([string]::IsNullOrWhiteSpace($norm) -or $norm -in @('1', 'y', 'yes', 'vise', 'vise-menu')) {
             return 'vise'
         }
-        if ($norm -in @('2', 'k', 'kerosene')) {
+        if ($norm -in @('2', 'k', 'kerosene', 'kerosene+vise', 'both')) {
             return 'kerosene'
         }
-        if ($norm -in @('3', 'n', 'no', 'none')) {
+        if ($norm -in @('3', 'kerosene-only', 'kerosene_only', 'keroseneonly')) {
+            return 'kerosene-only'
+        }
+        if ($norm -in @('4', 'n', 'no', 'none')) {
             return 'none'
         }
-        Write-Warn "Unknown selection '$trainerChoice'. Enter 1 (VISE Menu), 2 (Kerosene), or 3 (None)."
+        Write-Warn "Unknown selection '$trainerChoice'. Enter 1 (VISE Menu), 2 (Kerosene + VISE Menu), 3 (Kerosene only), or 4 (None)."
     }
 }
 
@@ -1731,7 +1836,7 @@ function Invoke-InstallCore {
         [Parameter(Mandatory = $true)][string]$TargetDir,
         [string[]]$RunnerExes = @(),
         [bool]$Interactive = $true,
-        [ValidateSet('vise', 'kerosene', 'none')][string]$MenuChoice = 'vise',
+        [ValidateSet('vise', 'kerosene', 'kerosene-only', 'none')][string]$MenuChoice = 'vise',
         [string]$KeroseneSource = ''
     )
 
@@ -1764,7 +1869,7 @@ function Invoke-InstallCore {
     try {
         if (-not $sameFolder) { Assert-BundleChecksums }
 
-        if ($effectiveMenu -eq 'kerosene') {
+        if ($effectiveMenu -in @('kerosene', 'kerosene-only')) {
             $keroseneTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('vise-kerosene-' + [System.IO.Path]::GetRandomFileName())
             $directSrc = $KeroseneSource
             if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
@@ -1792,8 +1897,12 @@ function Invoke-InstallCore {
             }
         }
 
-        $installViseMenu = ($effectiveMenu -eq 'vise')
+        $installKerosene = ($effectiveMenu -in @('kerosene', 'kerosene-only')) -and ($null -ne $keroseneArchive)
+        $installViseMenu = ($effectiveMenu -in @('vise', 'kerosene'))
         $record = Read-InstallRecord -Dir $TargetDir
+        $priorViseMenuPath = Join-Path $TargetDir 'plugins\vise-menu.asi'
+        $hadPriorViseMenu = (-not $sameFolder -and [System.IO.File]::Exists($priorViseMenuPath)) -or
+            ($sameFolder -and $record.Found -and [System.IO.File]::Exists($priorViseMenuPath))
         $listed = @{}
         $hasChecksumInventory = $false
         if ($sameFolder) {
@@ -1853,8 +1962,37 @@ function Invoke-InstallCore {
             $newHashes[$dll] = if ($sameFolder) { $record.Hashes[$dll] } else { Get-FileSha256Lower -LiteralPath $src }
             Write-Ok "Installed $liveDll"
         }
-        if ($effectiveMenu -eq 'kerosene' -and -not [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
+        if ($installKerosene -and -not [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
             Write-Warn "ViceHook.dll was not found in the bundle or target folder; Kerosene requires VISE's ViceHook.dll bridge at the runner root."
+        }
+
+        # 2a. Configure ViceHook.ini reload_key=145 (VK_SCROLL / Scroll Lock) beside ViceHook.dll
+        # so ViceHook's default Insert reload key never conflicts with VISE Menu's Insert toggle.
+        if (($coreDlls -contains 'ViceHook.dll') -or [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
+            $targetVhIni = Join-Path $TargetDir 'ViceHook.ini'
+            if (-not [System.IO.File]::Exists($targetVhIni)) {
+                Write-InstallFile -Destination $targetVhIni -Text $DEFAULT_VICEHOOK_INI -Journal $journal
+                $newHashes['ViceHook.ini'] = Get-FileSha256Lower -LiteralPath $targetVhIni
+                $trackedFiles.Add('ViceHook.ini')
+                Write-Ok 'Configured ViceHook.ini (reload_key=145 / Scroll Lock; keeps Insert free for VISE Menu)'
+            } else {
+                $existingVhText = [System.IO.File]::ReadAllText($targetVhIni)
+                $updatedVhText = Get-UpdatedViceHookIniText -Text $existingVhText
+                if ($null -ne $updatedVhText) {
+                    Write-InstallFile -Destination $targetVhIni -Text $updatedVhText -Journal $journal
+                    if ($record.Hashes['ViceHook.ini']) {
+                        $newHashes['ViceHook.ini'] = $record.Hashes['ViceHook.ini']
+                        $trackedFiles.Add('ViceHook.ini')
+                    }
+                    Write-Ok 'Added reload_key=145 (Scroll Lock) to ViceHook.ini to keep Insert free for VISE Menu'
+                } else {
+                    if ($record.Hashes['ViceHook.ini']) {
+                        $newHashes['ViceHook.ini'] = $record.Hashes['ViceHook.ini']
+                        $trackedFiles.Add('ViceHook.ini')
+                    }
+                    Write-Ok 'Preserved existing ViceHook.ini'
+                }
+            }
         }
 
         # 2b. Machine-readable bundle manifest (when present in bundle).
@@ -1930,20 +2068,20 @@ function Invoke-InstallCore {
                         $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
                         [System.IO.File]::Move($activeTrainer, $retired)
                         $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
-                        Write-Ok 'Removed previous plugins/vise-menu.asi to avoid F4 hotkey conflict'
-                    } elseif ($effectiveMenu -eq 'kerosene') {
+                        Write-Ok 'Removed previous plugins/vise-menu.asi per selected menu option'
+                    } elseif ($effectiveMenu -eq 'kerosene-only') {
                         $bak = Backup-PreVise -LiteralPath $activeTrainer
                         Write-Info "Backed up existing plugins/vise-menu.asi to $bak"
                         if (-not [System.IO.File]::Exists($disabledTrainer)) {
                             Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
                             [System.IO.File]::Move($activeTrainer, $disabledTrainer)
                             $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
-                            Write-Ok 'Disabled existing plugins/vise-menu.asi (moved to plugins/.disabled/vise-menu.asi) to avoid F4 conflict with Kerosene'
+                            Write-Ok 'Disabled existing plugins/vise-menu.asi (moved to plugins/.disabled/vise-menu.asi) for Kerosene-only mode'
                         } else {
                             $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
                             [System.IO.File]::Move($activeTrainer, $retired)
                             $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
-                            Write-Ok "Removed active plugins/vise-menu.asi (backup saved as $bak) to avoid F4 conflict with Kerosene"
+                            Write-Ok "Removed active plugins/vise-menu.asi (backup saved as $bak) for Kerosene-only mode"
                         }
                     }
                 } elseif ([System.IO.File]::Exists($disabledTrainer) -and $record.Hashes[$TRAINER_PLUGIN]) {
@@ -1951,7 +2089,7 @@ function Invoke-InstallCore {
                     $trackedFiles.Add($TRAINER_PLUGIN)
                 }
             }
-        } elseif ($record.Hashes['plugins/Kerosene.asi']) {
+        } elseif (-not $installKerosene -and $record.Hashes['plugins/Kerosene.asi']) {
             $activeKerosene = Join-Path $TargetDir 'plugins\Kerosene.asi'
             $disabledKerosene = Join-Path $TargetDir 'plugins\.disabled\Kerosene.asi'
             if ([System.IO.File]::Exists($activeKerosene) -and
@@ -1962,15 +2100,32 @@ function Invoke-InstallCore {
                 $journal.Push(@{ Path = $activeKerosene; Backup = $null; MovedTo = $disabledKerosene })
                 $newHashes['plugins/Kerosene.asi'] = $record.Hashes['plugins/Kerosene.asi']
                 $trackedFiles.Add('plugins/Kerosene.asi')
-                Write-Ok 'Moved previous VISE-installed Kerosene.asi to plugins/.disabled/Kerosene.asi to avoid F4 hotkey conflict'
+                Write-Ok 'Moved previous VISE-installed Kerosene.asi to plugins/.disabled/Kerosene.asi'
             }
         }
         $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
-        if ($effectiveMenu -eq 'kerosene' -and $null -ne $keroseneArchive) {
+        if ($installKerosene) {
             $kAssetsCount = Install-KeroseneFromArchive -ZipPath $keroseneArchive.ZipPath -TargetDir $TargetDir -TempDir $keroseneTempDir -TrackedFiles $trackedFiles -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
             Write-Ok "Installed Kerosene $($keroseneArchive.Tag) -> plugins/Kerosene.asi + plugins/Kerosene/ ($kAssetsCount asset file(s); using VISE ViceHook.dll bridge)"
+        }
+
+        # Preserve F4 for upgrading existing VISE Menu users who had no settings file yet
+        # (unless Kerosene is selected, in which case VISE Menu stays on its fresh Insert default).
+        if ($installViseMenu) {
+            $menuSettingsPath = Join-Path $TargetDir 'plugins\vise-menu-settings.json'
+            if (-not [System.IO.File]::Exists($menuSettingsPath)) {
+                if ($hadPriorViseMenu -and -not $installKerosene) {
+                    Write-InstallFile -Destination $menuSettingsPath -Text $UPGRADE_F4_MENU_SETTINGS_JSON -Journal $journal
+                    Write-Ok 'Preserved F4 toggle key for upgrading VISE Menu user (plugins/vise-menu-settings.json)'
+                }
+            } elseif ($installKerosene) {
+                $existingToggleVk = Get-ViseMenuToggleVkFromSettings -TargetDir $TargetDir
+                if ($existingToggleVk -eq 115) {
+                    Write-Warn 'Existing plugins/vise-menu-settings.json uses F4 (toggle_vk=115), which overlaps with Kerosene (F4). Change Toggle Key to Insert in VISE Menu -> Settings if you want separate keys.'
+                }
+            }
         }
 
         $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
@@ -2081,8 +2236,11 @@ function Invoke-InstallCore {
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
         Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
-        if ($installedPlugins -contains 'vise-menu.asi') {
-            Write-Host '    2. Press F4 in-game to open the VISE Trainer Menu.' -ForegroundColor Gray
+        $viseMenuKeyLabel = Get-ViseMenuToggleKeyLabel -ToggleVk (Get-ViseMenuToggleVkFromSettings -TargetDir $TargetDir)
+        if (($installedPlugins -contains 'vise-menu.asi') -and ($installedPlugins -contains 'Kerosene.asi')) {
+            Write-Host "    2. Press $viseMenuKeyLabel in-game to open VISE Menu, and F4 to open Kerosene (powered by VISE ViceHook.dll bridge)." -ForegroundColor Gray
+        } elseif ($installedPlugins -contains 'vise-menu.asi') {
+            Write-Host "    2. Press $viseMenuKeyLabel in-game to open the VISE Trainer Menu." -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'Kerosene.asi') {
             Write-Host '    2. Press F4 in-game to open Kerosene (powered by VISE ViceHook.dll bridge).' -ForegroundColor Gray
         }
@@ -2147,6 +2305,7 @@ function Invoke-UninstallCore {
         'xinput1_4.dll',
         'vise_core.dll',
         'ViceHook.dll',
+        'ViceHook.ini',
         'vise-bundle.json',
         'vise.ini',
         'vise.log',
@@ -2204,7 +2363,7 @@ function Invoke-UninstallCore {
         $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
-        if (($normRel -ieq 'vise.ini' -or $normRel -like 'mods/*') -and
+        if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or $normRel -like 'mods/*') -and
             (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
             $keptEdited.Add($liveRel)
             continue
@@ -2435,11 +2594,11 @@ function Invoke-UninstallViseInteractive {
 function Show-CliUsage {
     Write-Host 'VISE 1-Click Installer CLI Usage:' -ForegroundColor Cyan
     Write-Host '  Install-VISE.cmd                           Launch interactive installer menu'
-    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|none | --no-trainer]'
+    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|kerosene-only|none | --no-trainer]'
     Write-Host '  Install-VISE.cmd /uninstall "<runner_dir>" Non-interactive clean uninstall'
     Write-Host '  Install-VISE.cmd /help                     Show this help text'
     Write-Host ''
-    Write-Host 'Environment overrides: VISE_MENU=vise|kerosene|none'
+    Write-Host 'Environment overrides: VISE_MENU=vise|kerosene|kerosene-only|none'
     Write-Host 'Exit codes: 0=OK, 1=Error/Bad args, 2=Missing bundle DLLs, 3=Runner running/locked, 4=Nothing to uninstall'
 }
 
@@ -2478,7 +2637,7 @@ if (-not [string]::IsNullOrWhiteSpace($arg1)) {
                 if (-not [string]::IsNullOrWhiteSpace($env:VISE_MENU)) {
                     $envMenu = Resolve-MenuChoiceValue -Raw $env:VISE_MENU
                     if ($null -eq $envMenu) {
-                        Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, or none."
+                        Write-Err "Invalid VISE_MENU value '$($env:VISE_MENU)'. Expected: vise, kerosene, kerosene-only, or none."
                         exit 1
                     }
                     $menuChoice = $envMenu

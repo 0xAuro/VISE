@@ -256,6 +256,7 @@ void test_menu_settings() {
     CHECK(std::string_view(quick_hotkey_vk_label(0)) == "Off");
 
     MenuSettings raw_ui{};
+    CHECK(raw_ui.toggle_vk == 0x2D);
     raw_ui.theme = 99;
     raw_ui.ui_scale = 5.0f;
     raw_ui.menu_opacity = -1.0f;
@@ -263,7 +264,12 @@ void test_menu_settings() {
     const MenuSettings clean_ui = sanitize_menu_settings(raw_ui);
     CHECK(clean_ui.theme == static_cast<int>(ThemeId::Count) - 1);
     CHECK(clean_ui.ui_scale <= 1.50f && clean_ui.menu_opacity >= 0.80f);
-    CHECK(clean_ui.toggle_vk == 0x73);
+    CHECK(clean_ui.toggle_vk == 0x2D);
+
+    // Minimal upgrade-preserved settings file keeps F4 (115 / 0x73) while leaving other fields default.
+    MenuProfileData upgraded_f4{};
+    CHECK(MenuSettingsStore::parse_json("{\n  \"version\": 1,\n  \"ui\": {\n    \"toggle_vk\": 115\n  }\n}\n", upgraded_f4));
+    CHECK(upgraded_f4.ui.toggle_vk == 0x73);
 
     ScopedTempDir tmp("settings");
     MenuSettingsStore store(tmp.path / "vise-menu-settings.json");

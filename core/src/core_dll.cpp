@@ -5808,8 +5808,12 @@ private:
                     manager.find_loaded_symbol<vise_luau_dispatch_ui_fn>(
                         "vise_luau_dispatch_ui", "vise-luau.asi");
 
+                const bool vise_menu_loaded =
+                    manager.find_loaded_symbol<const void*>("vise_menu_get_ext_v1", "vise-menu.asi") != nullptr;
+
                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                 overlay_cfg.prefer_warp = false;
+                overlay_cfg.enable_insert_toggle = !vise_menu_loaded;
                 overlay_cfg.enable_f2_toggle = false;
                 overlay_cfg.use_default_window = false;
                 overlay.set_render_fn([&core]() {
@@ -5883,7 +5887,10 @@ private:
                         g_active_dx12_overlay = &overlay;
                     }
                     overlay_installed = true;
-                    log(VISE_LOG_INFO, "DX12 ImGui overlay installed (toggle: Insert)");
+                    log(VISE_LOG_INFO,
+                        vise_menu_loaded
+                            ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
+                            : "DX12 ImGui overlay installed (toggle: Insert)");
                 } else {
                     if (luau_ui_bound) {
                         (void)luau_set_ui_bridge(nullptr);

@@ -152,7 +152,7 @@ struct MenuSettings {
     float ui_scale = 1.0f; // Global UI & HUD scale multiplier (0.85x..1.50x)
     float font_scale = 1.0f; // Menu text size multiplier on top of ui_scale (0.85x..1.30x)
     float menu_opacity = kMenuOpacityDefault; // Panel background opacity (0.80..1.00, default 0.95)
-    int toggle_vk = 0x73; // VK_F4 (also VK_INSERT accepted as secondary)
+    int toggle_vk = 0x2D; // VK_INSERT (fresh default; avoids F4 conflict with Kerosene)
     bool show_telemetry_hud = false; // Compact corner Telemetry HUD bar (default OFF)
     bool show_perf_hud = false;      // Compact corner FPS + Tick-ms profiler readout (default OFF)
     bool gamepad_enabled = true;     // Dynamic XInput & SDL3 PlayStation/Xbox gamepad navigation

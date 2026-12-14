@@ -50,6 +50,8 @@ DEFAULT_VISE_INI = (
     "max_scripts = 32\n"
 )
 
+DEFAULT_VICEHOOK_INI = b"[keys]\r\nreload_key=145\r\n"
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "tick_hz": 60,
     "game_tick": "frame",
@@ -1788,7 +1790,7 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     if low in ("vise.ini", "vise-bundle.json"):
         return True
     if platform == "windows":
-        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll", "plugins/locales/readme.txt"):
+        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll", "vicehook.ini", "plugins/locales/readme.txt"):
             return True
         if low.startswith("plugins/") and rel.count("/") == 1 and low.endswith(".asi"):
             return True
@@ -2192,6 +2194,34 @@ def _vicehook_importers(
     return [plugins[name] for name in sorted(plugins) if plugin_needs_bridge(name)]
 
 
+def _ensure_vicehook_ini_reload_key(raw: bytes) -> Optional[bytes]:
+    """Return updated ViceHook.ini bytes with reload_key=145 under [keys], or None if already set."""
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    in_keys = False
+    keys_header_idx = -1
+    for idx, line in enumerate(lines):
+        sec_match = re.match(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$", line)
+        if sec_match:
+            if sec_match.group(1).strip().lower() == "keys":
+                in_keys = True
+                if keys_header_idx < 0:
+                    keys_header_idx = idx
+            else:
+                in_keys = False
+            continue
+        if in_keys and re.match(r"^\s*reload_key\s*=", line, flags=re.IGNORECASE):
+            return None
+    if keys_header_idx >= 0:
+        out_lines = list(lines[: keys_header_idx + 1]) + ["reload_key=145"] + list(lines[keys_header_idx + 1 :])
+    else:
+        out_lines = list(lines)
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.extend(["[keys]", "reload_key=145"])
+    return ("\r\n".join(out_lines) + "\r\n").encode("utf-8")
+
+
 def _vicehook_conflict_message(importers: List[str]) -> str:
     return (
         f"Enabled plugins depend on ViceHook.dll ({', '.join(importers)}). "
@@ -2372,6 +2402,34 @@ def cmd_install(args: argparse.Namespace) -> int:
                     "detail": "external mods/ViceHook.dll detected; omitted root bridge for clean coexistence",
                 })
 
+    extra_manifest_hashes: Dict[str, str] = {}
+    extra_writes: List[Tuple[Path, bytes, bool]] = []
+    if platform == "windows" and "ViceHook.dll" in selected:
+        vh_ini_dest = ensure_safe_write_target(target_dir, target_dir / "ViceHook.ini")
+        if not vh_ini_dest.is_file():
+            selected["ViceHook.ini"] = DEFAULT_VICEHOOK_INI
+        else:
+            updated_vh_ini = _ensure_vicehook_ini_reload_key(vh_ini_dest.read_bytes())
+            if updated_vh_ini is not None:
+                extra_writes.append((vh_ini_dest, updated_vh_ini, False))
+                actions.append(
+                    {
+                        "action": "update",
+                        "path": "ViceHook.ini",
+                        "detail": "added reload_key=145 (Scroll Lock)",
+                    }
+                )
+            else:
+                actions.append(
+                    {
+                        "action": "keep",
+                        "path": "ViceHook.ini",
+                        "detail": "existing ViceHook.ini preserved",
+                    }
+                )
+            if "vicehook.ini" in installed:
+                extra_manifest_hashes["ViceHook.ini"] = installed["vicehook.ini"]
+
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
     backups: List[Tuple[Path, Path, str]] = []
@@ -2422,7 +2480,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         for sub in ("plugins", "profiles", "scripts")
     ]
 
-    writes: List[Tuple[Path, bytes, bool]] = []
+    writes: List[Tuple[Path, bytes, bool]] = list(extra_writes)
     manifest_files: List[Dict[str, str]] = []
     for rel, payload in sorted(selected.items()):
         digest = kept.get(rel) or sha256_bytes(payload)
@@ -2431,6 +2489,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             continue
         dest = target_dir / destinations.get(rel, rel)
         writes.append((dest, payload, platform == "linux" and rel.endswith(".so")))
+
+    for rel, digest in sorted(extra_manifest_hashes.items()):
+        if rel not in selected:
+            manifest_files.append({"path": rel, "sha256": digest})
 
     if args.no_trainer and TRAINER_PLUGIN in installed:
         manifest_files.append({"path": TRAINER_PLUGIN, "sha256": installed[TRAINER_PLUGIN]})

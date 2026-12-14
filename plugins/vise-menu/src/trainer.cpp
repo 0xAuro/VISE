@@ -348,8 +348,8 @@ constexpr uint32_t kDefaultScriptedCameraHash = 0x019286A9u; // joaat32("DEFAULT
 constexpr uint32_t kDefaultAnimatedCameraHash = 0x397ED48Cu; // joaat32("DEFAULT_ANIMATED_CAMERA"), binary-verified .text:0x04A1DEAF
 
 constexpr std::array<int, 4> kToggleKeyVks = {
-    VK_F4,
     VK_INSERT,
+    VK_F4,
     VK_F5,
     VK_HOME,
 };
@@ -15556,7 +15556,7 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_choice("Toggle Key", "Primary hotkey to open or hide the menu.",
-        {"F4", "Insert", "F5", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
+        {"Insert", "F4", "F5", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
         [this](int idx) {
             auto s = menu_settings();
             const size_t clamped = static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(kToggleKeyVks.size()) - 1));
