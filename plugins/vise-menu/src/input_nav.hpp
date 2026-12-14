@@ -355,8 +355,9 @@ inline constexpr std::uint16_t kXInputMenuSuppressMask =
     if (filter_active) {
         if ((vk >= 0x30u && vk <= 0x39u) || // '0'-'9'
             (vk >= 0x41u && vk <= 0x5Au) || // 'A'-'Z'
-            (vk >= 0x6Au && vk <= 0x6Fu) || // Numpad ops
+            (vk >= 0x60u && vk <= 0x6Fu) || // Numpad digits & ops
             (vk >= 0xBAu && vk <= 0xDFu) || // OEM punctuation
+            vk == 0xE2u ||                  // VK_OEM_102 (ISO <>|)
             vk == 0x20u ||                  // VK_SPACE
             vk == 0x1Bu ||                  // VK_ESCAPE
             vk == 0x2Eu) {                  // VK_DELETE
@@ -365,6 +366,57 @@ inline constexpr std::uint16_t kXInputMenuSuppressMask =
     }
 
     return false;
+}
+
+// Complete list of printable Win32 virtual keys polled by filter / text-input boxes.
+inline constexpr int kPrintableFilterVks[] = {
+    'A','B','C','D','E','F','G','H','I','J','K','L','M',
+    'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
+    '0','1','2','3','4','5','6','7','8','9',
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, // VK_NUMPAD0..9
+    0x6A, 0x6B, 0x6D, 0x6E, 0x6F,                               // VK_MULTIPLY/ADD/SUBTRACT/DECIMAL/DIVIDE
+    0x20,                                                       // VK_SPACE
+    0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0,                   // VK_OEM_1..3, PLUS, COMMA, MINUS, PERIOD
+    0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2,                         // VK_OEM_4..8, VK_OEM_102
+};
+
+// Portable US-QWERTY fallback mapping for printable ASCII (0x20..0x7E) including
+// shifted digits ('@', '!', '#', etc.) and OEM punctuation ('_', '+', '~', etc.).
+[[nodiscard]] inline char fallback_filter_char_us(int vk, bool shift) noexcept {
+    if (vk >= 'A' && vk <= 'Z') {
+        return shift ? static_cast<char>(vk) : static_cast<char>(vk + ('a' - 'A'));
+    }
+    if (vk >= '0' && vk <= '9') {
+        if (!shift) {
+            return static_cast<char>(vk);
+        }
+        static constexpr char kShiftedDigits[10] = {')', '!', '@', '#', '$', '%', '^', '&', '*', '('};
+        return kShiftedDigits[vk - '0'];
+    }
+    if (vk >= 0x60 && vk <= 0x69) {
+        return static_cast<char>('0' + (vk - 0x60));
+    }
+    switch (vk) {
+        case 0x6A: return '*';
+        case 0x6B: return '+';
+        case 0x6D: return '-';
+        case 0x6E: return '.';
+        case 0x6F: return '/';
+        case 0x20: return ' ';
+        case 0xBA: return shift ? ':' : ';';
+        case 0xBB: return shift ? '+' : '=';
+        case 0xBC: return shift ? '<' : ',';
+        case 0xBD: return shift ? '_' : '-';
+        case 0xBE: return shift ? '>' : '.';
+        case 0xBF: return shift ? '?' : '/';
+        case 0xC0: return shift ? '~' : '`';
+        case 0xDB: return shift ? '{' : '[';
+        case 0xDC: return shift ? '|' : '\\';
+        case 0xDD: return shift ? '}' : ']';
+        case 0xDE: return shift ? '"' : '\'';
+        case 0xE2: return shift ? '>' : '<';
+        default: return '\0';
+    }
 }
 
 } // namespace vise_menu

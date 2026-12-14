@@ -623,18 +623,34 @@ struct InputPoller {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
-    static char vk_to_filter_char(int vk, bool shift) noexcept {
-        if (vk >= 'A' && vk <= 'Z') {
-            return shift ? static_cast<char>(vk) : static_cast<char>(vk + ('a' - 'A'));
+    static char vk_to_filter_char(int vk, bool shift, bool altgr) noexcept {
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+            return static_cast<char>('0' + (vk - VK_NUMPAD0));
         }
-        if (vk >= '0' && vk <= '9' && !shift) {
-            return static_cast<char>(vk);
+        BYTE key_state[256]{};
+        if (shift) {
+            key_state[VK_SHIFT] = 0x80u;
+            key_state[VK_LSHIFT] = 0x80u;
         }
-        if (vk == VK_SPACE) return ' ';
-        if (vk == VK_OEM_MINUS) return shift ? '_' : '-';
-        if (vk == VK_OEM_PERIOD && !shift) return '.';
-        if (vk == VK_OEM_7 && !shift) return '\'';
-        return '\0';
+        if (altgr) {
+            key_state[VK_CONTROL] = 0x80u;
+            key_state[VK_LCONTROL] = 0x80u;
+            key_state[VK_MENU] = 0x80u;
+            key_state[VK_RMENU] = 0x80u;
+        }
+        if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
+            key_state[VK_CAPITAL] = 0x01u;
+        }
+        wchar_t buf[4]{};
+        const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 4, 0x04u);
+        if (n == 1 && buf[0] >= 0x20 && buf[0] <= 0x7E) {
+            return static_cast<char>(buf[0]);
+        }
+        if (n < 0) {
+            return '\0';
+        }
+        return altgr ? '\0' : fallback_filter_char_us(vk, shift);
     }
 
     void tick(MenuUi* ui,
@@ -748,16 +764,11 @@ struct InputPoller {
                 last_input_was_gamepad = false;
                 run_noexcept_action("kbd.filter_bs", [&]() { ui->filter_backspace(); });
             }
-            if (!ctrl_held) {
-                static constexpr int kPrintableVks[] = {
-                    'A','B','C','D','E','F','G','H','I','J','K','L','M',
-                    'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
-                    '0','1','2','3','4','5','6','7','8','9',
-                    VK_SPACE, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_7,
-                };
-                for (int vk : kPrintableVks) {
+            const bool altgr_held = vk_down(VK_RMENU) && vk_down(VK_LCONTROL);
+            if (!ctrl_held || altgr_held) {
+                for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {
-                        const char ch = vk_to_filter_char(vk, shift_held);
+                        const char ch = vk_to_filter_char(vk, shift_held, altgr_held);
                         if (ch != '\0') {
                             last_input_was_gamepad = false;
                             run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_char(ch); });

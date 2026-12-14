@@ -100,6 +100,18 @@ void test_input_nav() {
     CHECK(!poller.poll(kXInputDpadUp, false, true, 0, 1200).any());
     CHECK(should_suppress_game_vk(0x26u, /*menu_open=*/true, /*filter_active=*/false));
     CHECK(!should_suppress_game_vk(0x26u, /*menu_open=*/false, /*filter_active=*/false));
+    CHECK(should_suppress_game_vk(0xE2u, /*menu_open=*/true, /*filter_active=*/true));
+    CHECK(should_suppress_game_vk(0x61u, /*menu_open=*/true, /*filter_active=*/true));
+
+    // Printable ASCII fallback covers shifted digits ('@'), '_', and punctuation for Animation Player / search.
+    CHECK(fallback_filter_char_us('2', false) == '2');
+    CHECK(fallback_filter_char_us('2', true) == '@');
+    CHECK(fallback_filter_char_us(0xBD, false) == '-');
+    CHECK(fallback_filter_char_us(0xBD, true) == '_');
+    CHECK(fallback_filter_char_us(0xBB, false) == '=');
+    CHECK(fallback_filter_char_us(0xBB, true) == '+');
+    CHECK(fallback_filter_char_us(0xC0, true) == '~');
+    CHECK(fallback_filter_char_us(0x65, false) == '5');
 }
 
 void test_cash_adjustments() {

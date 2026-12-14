@@ -421,30 +421,38 @@ std::uint32_t g_pulse_until_ms = 0;
 std::uint16_t g_pulse_left = 0;
 std::uint16_t g_pulse_right = 0;
 
-// Printable character for a virtual key, as the D3D11 overlay's filter does.
-char filter_char_for(int vk, bool shift) noexcept {
-    if (vk >= 'A' && vk <= 'Z') {
-        return shift ? static_cast<char>(vk) : static_cast<char>(vk + ('a' - 'A'));
-    }
-    if (vk >= '0' && vk <= '9' && !shift) {
-        return static_cast<char>(vk);
-    }
-    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9 && !shift) {
+// Translate a virtual key using the active Windows keyboard layout (supporting
+// Shift, AltGr, CapsLock, '@' / '_', and international layouts), with a US-QWERTY
+// fallback when ToUnicode produces no character.
+char filter_char_for(int vk, bool shift, bool altgr) noexcept {
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
         return static_cast<char>('0' + (vk - VK_NUMPAD0));
     }
-    switch (vk) {
-        case VK_SPACE: return ' ';
-        case VK_OEM_MINUS: return shift ? '_' : '-';
-        case VK_OEM_PERIOD: return shift ? '>' : '.';
-        case VK_OEM_COMMA: return shift ? '<' : ',';
-        case VK_OEM_1: return shift ? ':' : ';';
-        case VK_OEM_2: return shift ? '?' : '/';
-        case VK_OEM_7: return shift ? '"' : '\'';
-        case VK_OEM_4: return shift ? '{' : '[';
-        case VK_OEM_6: return shift ? '}' : ']';
-        case VK_OEM_5: return shift ? '|' : '\\';
-        default: return '\0';
+    BYTE key_state[256]{};
+    if (shift) {
+        key_state[VK_SHIFT] = 0x80u;
+        key_state[VK_LSHIFT] = 0x80u;
     }
+    if (altgr) {
+        key_state[VK_CONTROL] = 0x80u;
+        key_state[VK_LCONTROL] = 0x80u;
+        key_state[VK_MENU] = 0x80u;
+        key_state[VK_RMENU] = 0x80u;
+    }
+    if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
+        key_state[VK_CAPITAL] = 0x01u;
+    }
+    wchar_t buf[4]{};
+    const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+    // Flag 0x04 preserves kernel dead-key state on Windows 10 1607+.
+    const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 4, 0x04u);
+    if (n == 1 && buf[0] >= 0x20 && buf[0] <= 0x7E) {
+        return static_cast<char>(buf[0]);
+    }
+    if (n < 0) {
+        return '\0';
+    }
+    return altgr ? '\0' : fallback_filter_char_us(vk, shift);
 }
 
 // One key: true on the frame it goes down, then every `repeat_ms` while held.
@@ -957,31 +965,17 @@ void OverlayDx12::render() {
         key_was_down[vk & 0xFF] = down;
         return edge;
     };
-    const bool shift = key_down(VK_SHIFT);
+    const bool shift = key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
     const bool ctrl = key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
+    const bool altgr = key_down(VK_RMENU) && key_down(VK_LCONTROL);
     if (ui_->is_filter_active()) {
-        for (int vk = 0x30; vk <= 0x5A; ++vk) {
-            if (pressed_once(vk)) {
-                const char ch = filter_char_for(vk, shift);
-                if (ch != '\0') {
-                    ui_->filter_push_char(ch);
-                }
-            }
-        }
-        for (int vk : {VK_SPACE, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_COMMA, VK_OEM_1,
-                       VK_OEM_2, VK_OEM_7, VK_OEM_4, VK_OEM_6, VK_OEM_5}) {
-            if (pressed_once(vk)) {
-                const char ch = filter_char_for(vk, shift);
-                if (ch != '\0') {
-                    ui_->filter_push_char(ch);
-                }
-            }
-        }
-        for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; ++vk) {
-            if (pressed_once(vk)) {
-                const char ch = filter_char_for(vk, shift);
-                if (ch != '\0') {
-                    ui_->filter_push_char(ch);
+        if (!ctrl || altgr) {
+            for (int vk : kPrintableFilterVks) {
+                if (pressed_once(vk)) {
+                    const char ch = filter_char_for(vk, shift, altgr);
+                    if (ch != '\0') {
+                        ui_->filter_push_char(ch);
+                    }
                 }
             }
         }
