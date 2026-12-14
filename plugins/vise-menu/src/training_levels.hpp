@@ -598,7 +598,7 @@ struct TrainingRuntime {
     if (!snap.vm_ready) {
         return "";
     }
-    char buf[32]{};
+    char buf[64]{};
     std::snprintf(buf, sizeof(buf), "%d / %d / %d",
                   snap.skills[0].level + 1,
                   snap.skills[1].level + 1,

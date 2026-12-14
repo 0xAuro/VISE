@@ -43,6 +43,14 @@ struct FakeArena {
         return reinterpret_cast<std::uintptr_t>(mem.data());
     }
 
+    [[nodiscard]] uint8_t* ptr_at(std::uintptr_t addr) noexcept {
+        return mem.data() + (addr - base());
+    }
+
+    [[nodiscard]] const uint8_t* ptr_at(std::uintptr_t addr) const noexcept {
+        return mem.data() + (addr - base());
+    }
+
     [[nodiscard]] vise_menu::training::ArenaBounds bounds() const noexcept {
         return {base(), mem.size(), map_type};
     }
@@ -56,7 +64,7 @@ struct FakeArena {
         if (!self->bounds().contains(addr, n)) {
             return false;
         }
-        std::memcpy(out, reinterpret_cast<const void*>(addr), n);
+        std::memcpy(out, self->ptr_at(addr), n);
         return true;
     }
 
@@ -68,10 +76,10 @@ struct FakeArena {
         if (self->fail_body_write && addr == self->body_addr_to_fail) {
             return false;
         }
-        if (std::memcmp(reinterpret_cast<const void*>(addr), before, n) != 0) {
+        if (std::memcmp(self->ptr_at(addr), before, n) != 0) {
             return false;
         }
-        std::memcpy(reinterpret_cast<void*>(addr), after, n);
+        std::memcpy(self->ptr_at(addr), after, n);
         return true;
     }
 
@@ -183,26 +191,26 @@ void test_training_arena_scanner() {
     hdr.count = 2u;
     hdr.capacity = 4u;
     hdr.stride = sizeof(MapEntry);
-    std::memcpy(reinterpret_cast<void*>(map_addr), &hdr, sizeof(hdr));
+    std::memcpy(arena.ptr_at(map_addr), &hdr, sizeof(hdr));
 
     MapEntry e0{1u, kCharacterHashes[0], jason_owner_addr};
     MapEntry e1{2u, kCharacterHashes[1], lucia_owner_addr};
-    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 0u * sizeof(MapEntry)), &e0, sizeof(e0));
-    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 1u * sizeof(MapEntry)), &e1, sizeof(e1));
+    std::memcpy(arena.ptr_at(map_addr + sizeof(MapHeader) + 0u * sizeof(MapEntry)), &e0, sizeof(e0));
+    std::memcpy(arena.ptr_at(map_addr + sizeof(MapHeader) + 1u * sizeof(MapEntry)), &e1, sizeof(e1));
 
     Owner jason_owner{};
     jason_owner.character = kCharacterHashes[0];
     jason_owner.index = 0u;
     jason_owner.scope = kScopeHashes[0];
     jason_owner.physique = jason_phys_addr;
-    std::memcpy(reinterpret_cast<void*>(jason_owner_addr), &jason_owner, sizeof(jason_owner));
+    std::memcpy(arena.ptr_at(jason_owner_addr), &jason_owner, sizeof(jason_owner));
 
     Owner lucia_owner{};
     lucia_owner.character = kCharacterHashes[1];
     lucia_owner.index = 1u;
     lucia_owner.scope = kScopeHashes[1];
     lucia_owner.physique = lucia_phys_addr;
-    std::memcpy(reinterpret_cast<void*>(lucia_owner_addr), &lucia_owner, sizeof(lucia_owner));
+    std::memcpy(arena.ptr_at(lucia_owner_addr), &lucia_owner, sizeof(lucia_owner));
 
     Record jason_rec{};
     jason_rec.character = kCharacterHashes[0];
@@ -212,7 +220,7 @@ void test_training_arena_scanner() {
     jason_rec.focus_level = 2;
     jason_rec.focus_points = 75;
     jason_rec.body = body_type_for_strength_weight(1, 1);
-    std::memcpy(reinterpret_cast<void*>(jason_phys_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
+    std::memcpy(arena.ptr_at(jason_phys_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
 
     Record lucia_rec{};
     lucia_rec.character = kCharacterHashes[1];
@@ -222,7 +230,7 @@ void test_training_arena_scanner() {
     lucia_rec.focus_level = 1;
     lucia_rec.focus_points = 20;
     lucia_rec.body = body_type_for_strength_weight(3, 2);
-    std::memcpy(reinterpret_cast<void*>(lucia_phys_addr + sizeof(std::uintptr_t)), &lucia_rec, sizeof(lucia_rec));
+    std::memcpy(arena.ptr_at(lucia_phys_addr + sizeof(std::uintptr_t)), &lucia_rec, sizeof(lucia_rec));
 
     ArenaScanner scanner;
     const ArenaOps ops = arena.ops();
@@ -251,7 +259,7 @@ void test_training_arena_scanner() {
     const WriteResult w1 = scanner.write_skill(1, Skill::Strength, {4, 0, 0}, ops);
     CHECK(w1.ok && w1.level_changed && w1.old_value.level == 3 && w1.new_value.level == 4);
     Record after_lucia{};
-    std::memcpy(&after_lucia, reinterpret_cast<const void*>(lucia_phys_addr + sizeof(std::uintptr_t)), sizeof(after_lucia));
+    std::memcpy(&after_lucia, arena.ptr_at(lucia_phys_addr + sizeof(std::uintptr_t)), sizeof(after_lucia));
     CHECK(after_lucia.strength.level == 4);
     CHECK(after_lucia.body == 16);
 
@@ -268,10 +276,10 @@ void test_training_arena_scanner() {
     const std::uintptr_t jason_phys2_addr = base + 0xA00u;
     Owner jason_owner2 = jason_owner;
     jason_owner2.physique = jason_phys2_addr;
-    std::memcpy(reinterpret_cast<void*>(jason_owner2_addr), &jason_owner2, sizeof(jason_owner2));
-    std::memcpy(reinterpret_cast<void*>(jason_phys2_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
+    std::memcpy(arena.ptr_at(jason_owner2_addr), &jason_owner2, sizeof(jason_owner2));
+    std::memcpy(arena.ptr_at(jason_phys2_addr + sizeof(std::uintptr_t)), &jason_rec, sizeof(jason_rec));
     MapEntry e2{3u, kCharacterHashes[0], jason_owner2_addr};
-    std::memcpy(reinterpret_cast<void*>(map_addr + sizeof(MapHeader) + 2u * sizeof(MapEntry)), &e2, sizeof(e2));
+    std::memcpy(arena.ptr_at(map_addr + sizeof(MapHeader) + 2u * sizeof(MapEntry)), &e2, sizeof(e2));
 
     scanner.forget();
     const unsigned mask_ambig = scanner.poll(5.0, 0x3u, true, ops);

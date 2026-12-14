@@ -5751,11 +5751,6 @@ bool phone_has_stock_tile_in_range(
     return false;
 }
 
-bool phone_has_stock_tile(const PhoneGrid& grid, uint32_t stock_id) noexcept
-{
-    return phone_has_stock_tile_in_range(grid, grid.count, stock_id);
-}
-
 bool phone_sync_live_page(
     GameUiRuntime& runtime,
     uint64_t home,
