@@ -135,6 +135,7 @@ struct SpawnedObjectEntry {
     bool visible = true;
     bool attached_to_player = false;
     bool dynamic = false;
+    bool from_prop_set = false;
 };
 
 struct LiveOutfitPresetEntry {

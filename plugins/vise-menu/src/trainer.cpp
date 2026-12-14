@@ -1,5 +1,6 @@
 #include "trainer.hpp"
 #include "menu_rows.hpp"
+#include "weapon_catalog.hpp"
 
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
@@ -303,135 +304,6 @@ void refill_vehicle_nitrous_and_fuel(const natives::Invoker& inv, vise::NativeHa
     const float total = inv.call<float>(natives::hash::GET_PED_TOTAL_ARMOUR, ped);
     return (std::isfinite(total) && total > 0.0f) ? total : 0.0f;
 }
-
-struct WeaponKeyEntry {
-    uint32_t key;
-    const char* display;
-    const char* category;
-    uint32_t default_ammo;
-};
-
-// Verified GTA VI 1.0.2.1 32-bit weapon keys (validated via IS_WEAPON_VALID and
-// granted individually via Scarlett's weapon inventory transaction).
-constexpr uint32_t kCoilShocker = 0xF591E1D5u; // weaponspec_special_stungun_default
-constexpr std::array<WeaponKeyEntry, 106> kWeaponCatalog = {{
-    // Pistols (8)
-    {0x63701876u, "Duke 1922",                   "weap_cat_pistols",      120u},
-    {0x29EB8AE0u, "Fairview Kalinga .50",        "weap_cat_pistols",      120u},
-    {0xB46F4EFEu, "Girardi ES18",                "weap_cat_pistols",      150u},
-    {0x362C337Eu, "Girardi ES9",                 "weap_cat_pistols",      120u},
-    {0x5875B5DCu, "Klose K17",                   "weap_cat_pistols",      120u},
-    {0x58A6DAA2u, "Klose K17 MCD",               "weap_cat_pistols",      150u},
-    {0x9FCAD864u, "Schlamm DRX",                 "weap_cat_pistols",      120u},
-    {0xA0F6D6A7u, "Scorpio Nipper .38",          "weap_cat_pistols",      120u},
-    // Revolvers (5)
-    {0x63900E61u, "Duke Mustang .357",           "weap_cat_revolvers",     90u},
-    {0xB0942FB7u, "Hawk & Little .38",           "weap_cat_revolvers",     90u},
-    {0x796A1F2Au, "Hawk & Little Morgan",        "weap_cat_revolvers",     90u},
-    {0xA96D4140u, "Scorpio Akulus",              "weap_cat_revolvers",     90u},
-    {0x40C2BFB8u, "Wortham WCR1",                "weap_cat_revolvers",     90u},
-    // SMGs (8)
-    {0x78F78BADu, "AdB PD-90",                   "weap_cat_smgs",         250u},
-    {0x5EA6E528u, "BZI Vatra",                   "weap_cat_smgs",         250u},
-    {0x3B209582u, "Deever Tech DSG",             "weap_cat_smgs",         250u},
-    {0x42A2194Au, "Schlamm DW-9",                "weap_cat_smgs",         250u},
-    {0x9B877501u, "Vom Feuer VF5",               "weap_cat_smgs",         250u},
-    {0xEDDA1BF8u, "Vom Feuer VF5C",              "weap_cat_smgs",         250u},
-    {0x241C85A2u, "Wortham W-10",                "weap_cat_smgs",         250u},
-    {0x817F229Bu, "Zhang Wu Type 9",             "weap_cat_smgs",         250u},
-    // Shotguns (11)
-    {0x73C0E6BDu, "Fortune & Son Gorse 425",     "weap_cat_shotguns",      80u},
-    {0xF238661Cu, "Fortune & Son Moreland 850",  "weap_cat_shotguns",      80u},
-    {0x2E40179Cu, "Girardi AZ1200",              "weap_cat_shotguns",      80u},
-    {0xA4C51AAEu, "Girardi Super400",            "weap_cat_shotguns",      80u},
-    {0x218CBD7Du, "Girardi Verro",               "weap_cat_shotguns",      80u},
-    {0x8A47693Cu, "Goodwin Comshot 12",          "weap_cat_shotguns",      80u},
-    {0x62315124u, "Kozlov KVGA-12",              "weap_cat_shotguns",      80u},
-    {0x6EE185ACu, "Mason & Keen Longshot",       "weap_cat_shotguns",      80u},
-    {0xDD26FA33u, "Mason & Keen Shortstraw",     "weap_cat_shotguns",      80u},
-    {0x3A7F4DE1u, "Shrewsbury Drifter",          "weap_cat_shotguns",      80u},
-    {0xF6A49C8Cu, "Shrewsbury Hobo",             "weap_cat_shotguns",      80u},
-    // Assault & Tactical Rifles (11)
-    {0xD20C3144u, "AdB FRA",                     "weap_cat_rifles",       240u},
-    {0x298D4E30u, "Duke 556",                    "weap_cat_rifles",       240u},
-    {0x1CDD313Eu, "Hillinger Heathen",           "weap_cat_rifles",       240u},
-    {0x01B42DD9u, "Kozlov Hind",                 "weap_cat_rifles",       240u},
-    {0x5DD5E66Du, "Kozlov KZ-59",                "weap_cat_rifles",       240u},
-    {0xB371B958u, "Vom Feuer VF-G1",             "weap_cat_rifles",       240u},
-    {0xE685E32Fu, "Hawk & Little Mediator",      "weap_cat_rifles",       180u},
-    {0xACBF3E81u, "Hillinger M306",              "weap_cat_rifles",       180u},
-    {0xCF339C0Du, "Hillinger M306 TMR",          "weap_cat_rifles",       180u},
-    {0x77080F3Eu, "Wortham W-14",                "weap_cat_rifles",       180u},
-    {0x5694B416u, "Wortham W-22",                "weap_cat_rifles",       180u},
-    // Snipers (5)
-    {0xF6F083A9u, "Fairview FF-50",              "weap_cat_snipers",       60u},
-    {0x2F824957u, "Fairview FF-SR",              "weap_cat_snipers",       60u},
-    {0x13A8DC79u, "Fortune & Son Laird 350",     "weap_cat_snipers",       60u},
-    {0x3DB03763u, "Shrewsbury SM-69",            "weap_cat_snipers",       60u},
-    {0xC4E9D4EDu, "Shrewsbury SMS-01",           "weap_cat_snipers",       60u},
-    // Heavy, LMGs & Launchers (8)
-    {0xD1882243u, "AdB M350 Combat MG",          "weap_cat_heavy",        300u},
-    {0xF2FB85F4u, "Goodwin LMG 6",               "weap_cat_heavy",        300u},
-    {0x9C7767FEu, "Arras Bullhead",              "weap_cat_heavy",         20u},
-    {0x7115D13Au, "Deever Tech GLR40",           "weap_cat_heavy",         20u},
-    {0x1FEF3CBDu, "Hauners H-AT RPG",            "weap_cat_heavy",         20u},
-    {0x9A605B86u, "Hillinger Boomer",            "weap_cat_heavy",         20u},
-    {0xCECD88ABu, "Arras Flasher",               "weap_cat_heavy",         25u},
-    {kCoilShocker, "Coil Shocker",                "weap_cat_heavy",         25u},
-    // Explosives (4)
-    {0x82ACE2D4u, "Flash Grenade",               "weap_cat_explosives",    10u},
-    {0xC24E18BFu, "Frag Grenade",                "weap_cat_explosives",    10u},
-    {0x517AB3F0u, "Molotov",                     "weap_cat_explosives",    10u},
-    {0x25EAE03Cu, "Sticky Bomb",                 "weap_cat_explosives",    10u},
-    // Melee (28)
-    {0xA856495Au, "Aluminum Bat",                "weap_cat_melee",          1u},
-    {0x29E48687u, "Baseball Bat",                "weap_cat_melee",          1u},
-    {0x304358EDu, "Baton",                       "weap_cat_melee",          1u},
-    {0xE9578D10u, "Brass Knuckles",              "weap_cat_melee",          1u},
-    {0x8D6185FCu, "Bushcraft Knife",             "weap_cat_melee",          1u},
-    {0x98E79C22u, "Chef's Knife",                "weap_cat_melee",          1u},
-    {0xF59F9D17u, "Claw Hammer",                 "weap_cat_melee",          1u},
-    {0xD5B28DE0u, "Cleaver",                     "weap_cat_melee",          1u},
-    {0x92B24A47u, "Club Hammer",                 "weap_cat_melee",          1u},
-    {0x4969611Cu, "Combat Knife",                "weap_cat_melee",          1u},
-    {0xD39BACD9u, "Crowbar",                     "weap_cat_melee",          1u},
-    {0xEC26DA4Au, "Diving Knife",                "weap_cat_melee",          1u},
-    {0xBB98E9A9u, "EDC Knife",                   "weap_cat_melee",          1u},
-    {0x1F1A340Cu, "Fillet Knife",                "weap_cat_melee",          1u},
-    {0x6B992EEEu, "Hunting Knife",               "weap_cat_melee",          1u},
-    {0xED6E6008u, "Machete",                     "weap_cat_melee",          1u},
-    {0x72E7B75Cu, "Mallet",                      "weap_cat_melee",          1u},
-    {0x2EDAFB4Bu, "Pipe",                        "weap_cat_melee",          1u},
-    {0xDC972F17u, "Pipe Wrench",                 "weap_cat_melee",          1u},
-    {0x25DCBACCu, "Pool Cue",                    "weap_cat_melee",          1u},
-    {0xFB1F3128u, "Shovel",                      "weap_cat_melee",          1u},
-    {0x027DF103u, "Sledgehammer",                "weap_cat_melee",          1u},
-    {0x44B3E022u, "Spade",                       "weap_cat_melee",          1u},
-    {0xA17B7528u, "Survival Knife",              "weap_cat_melee",          1u},
-    {0x3DEF9F33u, "Switchblade",                 "weap_cat_melee",          1u},
-    {0xC64CC482u, "Torque Wrench",               "weap_cat_melee",          1u},
-    {0x8A545EC9u, "Vegetable Knife",             "weap_cat_melee",          1u},
-    {0x6531E559u, "Wrench",                      "weap_cat_melee",          1u},
-    // Tools & Sports (18)
-    {0x9B1C613Cu, "Binoculars",                  "weap_cat_tools_sports",   1u},
-    {0xA6023444u, "Camera",                      "weap_cat_tools_sports",   1u},
-    {0xCCCA787Du, "Fishing Rod",                 "weap_cat_tools_sports",   1u},
-    {0xEBA4BBDEu, "Flashlight",                  "weap_cat_tools_sports",   1u},
-    {0xA2FB1CAEu, "Gas Can",                     "weap_cat_tools_sports", 100u},
-    {0xD17E2826u, "Metal Detector",              "weap_cat_tools_sports",   1u},
-    {0x665A20B5u, "Basketball",                  "weap_cat_tools_sports",   1u},
-    {0x0208AC5Fu, "Driver",                      "weap_cat_tools_sports",   1u},
-    {0xB77A8708u, "Easter Egg",                  "weap_cat_tools_sports",   1u},
-    {0x300AEA9Fu, "Football",                    "weap_cat_tools_sports",   1u},
-    {0x2B14D923u, "Iron",                        "weap_cat_tools_sports",   1u},
-    {0x9BFBEA47u, "Mini Football",               "weap_cat_tools_sports",   1u},
-    {0x74FBF8D2u, "Mini Putter",                 "weap_cat_tools_sports",   1u},
-    {0x1D1EABBBu, "Putter",                      "weap_cat_tools_sports",   1u},
-    {0x7B806ACEu, "Tennis Racket",               "weap_cat_tools_sports",   1u},
-    {0xC35C9BF1u, "Volleyball",                  "weap_cat_tools_sports",   1u},
-    {0x6D3C24F6u, "Wedge",                       "weap_cat_tools_sports",   1u},
-    {0x48281305u, "Wheee Disc",                  "weap_cat_tools_sports",   1u},
-}};
 
 constexpr std::array<const char*, 14> kBeaufortLabels = {{
     "Auto",
@@ -918,6 +790,7 @@ constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
     return 0;
 }
 
+
 MenuRow make_int_slider(std::string label, std::string desc, int val, int lo, int hi, int step,
                         std::function<void(int)> fn, std::function<void()> on_act = {},
                         std::string right_text = {}) {
@@ -968,19 +841,6 @@ MenuRow make_search_trigger(std::string label, std::string desc) {
     r.label = std::move(label);
     r.description = std::move(desc);
     r.right_text = "/";
-    return r;
-}
-
-MenuRow make_text_input(std::string label, std::string desc, std::string prompt,
-                        std::function<void(const std::string&)> on_submit,
-                        std::string right_text = "TYPE...") {
-    MenuRow r{};
-    r.kind = RowKind::TextInput;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.input_prompt = std::move(prompt);
-    r.right_text = std::move(right_text);
-    r.on_text_submit = std::move(on_submit);
     return r;
 }
 
@@ -1039,6 +899,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     load_favorites();
     load_saved_locations();
     load_loadouts();
+    load_vehicle_and_prop_stores();
 }
 
 void Trainer::detach_host() {
@@ -1048,6 +909,7 @@ void Trainer::detach_host() {
         action_queue_.clear();
     }
     pending_spawn_ = {};
+    prop_set_playback_ = {};
     pending_weapon_ = {};
     pending_tp_ = {};
     nitrous_ = {};
@@ -1327,8 +1189,13 @@ void Trainer::on_script_tick(double dt_seconds) {
                 }
             }
         };
+        if (pending_spawn_.elapsed_sec + safe_dt > 8.0) discard_unfinished_garage_spawn();
         expire_pending(pending_spawn_, SpawnPhase::Idle);
-        expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
+        if (prop_set_playback_.active()) {
+            advance_object_spawn(ped, safe_dt);
+        } else {
+            expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
+        }
         expire_pending(pending_ped_morph_, PedMorphPhase::Idle);
         expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
         perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
@@ -3143,13 +3010,13 @@ bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::Veh
 
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
     auto& ext = runtime_ext(this);
+    const auto veh = get_player_vehicle(ped);
+    select_garage_handling(veh);
     VehicleState vst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         vst = vehicle_;
     }
-
-    const auto veh = get_player_vehicle(ped);
 
     if (!vst.no_gravity && (prev_veh_no_grav_ || ext.no_gravity_veh.valid())) {
         if (ext.no_gravity_veh.valid() && !handles_equal(ext.no_gravity_veh, veh)) {
@@ -3391,16 +3258,19 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         const VehicleHandlingTuning h = sanitize_vehicle_handling_tuning(vst.handling);
         const bool handling_active = !handling_tuning_is_stock(h);
         const bool legacy_top_speed = vst.top_speed_mult > 1.01f;
+        auto& stance = stance_controller_for(veh, ext.stance_ctrl);
 
         if (ext.handling_veh.valid() && !handles_equal(ext.handling_veh, veh)) {
             if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
                 if (ext.handling_handbrake_pulsed) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, ext.handling_veh, false);
                 }
-                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, ext.handling_veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 1.0f);
+                if (!garage_handling_for(ext.handling_veh)) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
+                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, ext.handling_veh, 0.0f);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 1.0f);
+                }
             }
             if (ext.stance_ctrl.has_binding() &&
                 handles_equal(ext.stance_ctrl.bound_handle(), ext.handling_veh)) {
@@ -3472,7 +3342,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 ext.stance_apply_requested = false;
                 ext.stance_poll_accum_sec = 0.0;
                 const StanceApplyResult sres =
-                    ext.stance_ctrl.apply(veh, h, scarlett::vehicle_stance_backend_ops());
+                    stance.apply(veh, h, scarlett::vehicle_stance_backend_ops());
                 const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.last_stance_result = sres;
@@ -3488,9 +3358,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 ext.handling_handbrake_pulsed = false;
                 ext.handling_veh = {};
             }
-            if (ext.stance_ctrl.has_binding()) {
+            if (stance.has_binding()) {
                 const StanceApplyResult rres =
-                    ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+                    stance.restore_stock(scarlett::vehicle_stance_backend_ops());
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.last_stance_result = rres;
             }
@@ -4385,11 +4255,16 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     auto& timing = pending_spawn_.timing;
 
     auto abort_spawn = [&](const std::string& msg) {
+        discard_unfinished_garage_spawn();
         if (pending_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         }
         pending_spawn_ = {};
         notify(msg);
+    };
+    const auto spawn_message = [&](const char* success) {
+        return std::string(success) + pending_spawn_.display_name +
+               ((pending_spawn_.garage && pending_spawn_.garage->failed) ? " (some customization could not be restored)" : "");
     };
 
     if (!handles_equal(ped, pending_spawn_.owner_ped)) {
@@ -4397,7 +4272,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         return;
     }
 
-    if (pending_spawn_.phase != SpawnPhase::PostProcessing && elapsed >= 20.0) {
+    if (pending_spawn_.phase != SpawnPhase::PostProcessing && !pending_spawn_.result_vehicle.valid() && elapsed >= 20.0) {
         const char* stage = pending_spawn_.phase == SpawnPhase::WaitingPoolResult
             ? "finding vehicle" : (pending_spawn_.queue_busy ? "queue busy" : "loading model");
         abort_spawn(std::string("Vehicle spawn timed out (") + stage + "): " + pending_spawn_.display_name);
@@ -4460,22 +4335,36 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     };
 
     if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult) {
-        vise::NativeHandle found{};
-        const int match = scarlett::find_spawned_vehicle(
-            inv_, pending_spawn_.pool_before,
-            pending_spawn_.model_hash, pending_spawn_.spawn_pos, found);
+        auto found = pending_spawn_.result_vehicle;
+        if (!found.valid()) {
+            const int match = scarlett::find_spawned_vehicle(
+                inv_, pending_spawn_.pool_before,
+                pending_spawn_.model_hash, pending_spawn_.spawn_pos, found);
 
-        if (match < 0) {
-            abort_spawn("Vehicle pool changed during spawn");
-            return;
+            if (match < 0) {
+                abort_spawn("Vehicle pool changed during spawn");
+                return;
+            }
+            if (match > 1) {
+                abort_spawn("Spawned " + pending_spawn_.display_name + " (multiple nearby matches)");
+                return;
+            }
+            if (match == 0) {
+                timing.back_off(elapsed);
+                return;
+            }
+
+            if (pending_spawn_.garage) {
+                pending_spawn_.result_vehicle = found;
+                inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+            }
         }
-        if (match > 1) {
-            abort_spawn("Spawned " + pending_spawn_.display_name + " (multiple nearby matches)");
-            return;
-        }
-        if (match == 0) {
-            timing.back_off(elapsed);
-            return;
+        if (pending_spawn_.garage) {
+            if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, found)) {
+                abort_spawn("Garage vehicle disappeared during customization");
+                return;
+            }
+            if (!advance_garage_restore(found, elapsed)) return;
         }
 
         bool spawn_inside = true;
@@ -4508,7 +4397,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         if (unlock_spawn) {
             scarlett::unlock_and_clear_hotwire(inv_, found);
         }
-        if (spawn_upgraded) {
+        if (spawn_upgraded && !pending_spawn_.garage) {
             repair_vehicle_full(inv_, found);
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(6));
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(7));
@@ -4589,7 +4478,8 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             timing.seating(elapsed);
         } else {
             cleanup_previous(get_player_vehicle(ped));
-            abort_spawn("Spawned " + pending_spawn_.display_name);
+            pending_spawn_.phase = SpawnPhase::PostProcessing;
+            abort_spawn(spawn_message("Spawned "));
         }
         return;
     }
@@ -4598,11 +4488,11 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         const auto cur_veh = get_player_vehicle(ped);
         if (handles_equal(cur_veh, pending_spawn_.result_vehicle)) {
             cleanup_previous(cur_veh);
-            abort_spawn("Spawned & entered " + pending_spawn_.display_name);
+            abort_spawn(spawn_message("Spawned & entered "));
             return;
         }
         if (elapsed >= timing.seat_deadline) {
-            abort_spawn("Spawned " + pending_spawn_.display_name);
+            abort_spawn(spawn_message("Spawned "));
         }
     }
 }
@@ -6860,6 +6750,8 @@ void Trainer::shutdown_restore() {
     pending_weapon_kit_queue_.clear();
     pending_kit_name_.clear();
     pending_kit_granted_ = 0;
+    prop_set_playback_ = {};
+    reset_garage_handling();
 
     auto& ext = runtime_ext(this);
 
@@ -6945,6 +6837,7 @@ void Trainer::shutdown_restore() {
         menu_control_suppressed_ = false;
     }
 
+    discard_unfinished_garage_spawn();
     if (pending_spawn_.phase != SpawnPhase::Idle && pending_spawn_.model_hash != 0u) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         pending_spawn_ = {};
@@ -8010,6 +7903,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "wanted")          return build_wanted_page();
     if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
+    if (menu_id == "veh_garage" || menu_id.starts_with("veh_garage/")) return build_garage_page(menu_id);
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
     if (menu_id == "veh_handling")    return build_vehicle_handling_page();
@@ -8052,6 +7946,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
             return build_mission_detail_page(mission_idx);
         }
     }
+    if (menu_id == "obj_sets" || menu_id.starts_with("obj_sets/")) return build_prop_sets_page(menu_id);
     if (menu_id == "world_carry")     return build_world_carry_page();
     if (menu_id == "world_zones")     return build_world_zones_page();
     if (menu_id == "world_audio")     return build_world_audio_page();
@@ -9917,6 +9812,7 @@ MenuPage Trainer::build_vehicle_page() {
         },
         "PIN"));
 
+    p.rows.push_back(make_submenu("My Garage", "Save and restore your customized vehicles.", "veh_garage"));
     p.rows.push_back(make_submenu("Vehicle Spawner",
         "Spawn " + std::to_string(kVehicleCatalog.size() + kVehicleVariants.size()) + " verified vehicle configurations across " +
         std::to_string(kVehicleCategories.size()) + " classes.",
@@ -11776,19 +11672,13 @@ MenuPage Trainer::build_weapon_loadouts_page() {
 MenuPage Trainer::build_weapon_give_page() {
     MenuPage p{};
     p.id = "weap_give";
-    p.subtitle = "ACQUIRE / EQUIP (106)";
+    p.subtitle = "ACQUIRE / EQUIP (" + std::to_string(kWeaponCatalog.size()) + ")";
 
     p.rows.push_back(make_section("SELECT ONE WEAPON AT A TIME"));
-    p.rows.push_back(make_submenu("Pistols (8)",                   "8 verified pistols.",                      "weap_cat_pistols"));
-    p.rows.push_back(make_submenu("Revolvers (5)",                 "5 verified revolvers.",                    "weap_cat_revolvers"));
-    p.rows.push_back(make_submenu("SMGs (8)",                      "8 verified submachine guns.",              "weap_cat_smgs"));
-    p.rows.push_back(make_submenu("Shotguns (11)",                 "11 verified shotguns.",                    "weap_cat_shotguns"));
-    p.rows.push_back(make_submenu("Assault & Tactical Rifles (11)","6 assault rifles + 5 tactical rifles.",    "weap_cat_rifles"));
-    p.rows.push_back(make_submenu("Snipers (5)",                   "5 verified sniper rifles.",                "weap_cat_snipers"));
-    p.rows.push_back(make_submenu("Heavy, LMGs & Launchers (8)",   "LMGs, launchers, flare & stun guns.",      "weap_cat_heavy"));
-    p.rows.push_back(make_submenu("Explosives (4)",                "Grenades, molotovs, sticky bombs.",        "weap_cat_explosives"));
-    p.rows.push_back(make_submenu("Melee (28)",                    "Knives, bats, hammers, machetes, tools.",  "weap_cat_melee"));
-    p.rows.push_back(make_submenu("Tools & Sports (18)",           "Camera, binoculars, fishing rod, sports.", "weap_cat_tools_sports"));
+    for (const auto& category : kWeaponCategories) {
+        p.rows.push_back(make_submenu(std::string(category.label) + " (" +
+            std::to_string(weapon_count_in_category(category.id)) + ")", {}, std::string(category.id)));
+    }
 
     return p;
 }
@@ -11797,16 +11687,8 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
     MenuPage p{};
     p.id = category_id;
     p.searchable = true;
-    if      (category_id == "weap_cat_pistols")     p.subtitle = "PISTOLS";
-    else if (category_id == "weap_cat_revolvers")   p.subtitle = "REVOLVERS";
-    else if (category_id == "weap_cat_smgs")        p.subtitle = "SMGS";
-    else if (category_id == "weap_cat_shotguns")    p.subtitle = "SHOTGUNS";
-    else if (category_id == "weap_cat_rifles")      p.subtitle = "ASSAULT & TACTICAL";
-    else if (category_id == "weap_cat_snipers")     p.subtitle = "SNIPERS";
-    else if (category_id == "weap_cat_heavy")       p.subtitle = "HEAVY & LAUNCHERS";
-    else if (category_id == "weap_cat_explosives")  p.subtitle = "EXPLOSIVES";
-    else if (category_id == "weap_cat_melee")       p.subtitle = "MELEE";
-    else                                            p.subtitle = "TOOLS & SPORTS";
+    const auto category = std::ranges::find(kWeaponCategories, category_id, &WeaponCategory::id);
+    p.subtitle = category != std::end(kWeaponCategories) ? category->subtitle : "WEAPONS";
 
     for (const auto& entry : kWeaponCatalog) {
         if (category_id != entry.category) {
@@ -13109,6 +12991,7 @@ MenuPage Trainer::build_world_page() {
     p.rows.push_back(make_submenu("Audio & Radio",          "Skip radio forward (+5 min), turn vehicle radio off, inspect hash.", "world_audio"));
     p.rows.push_back(make_submenu("Visual FX / PostFX",     "Verified 1.0.2.1 AnimPostFX stacks, vision modes, and timecycles.", "world_fx"));
     p.rows.push_back(make_submenu("Traffic & Population",   "Ghost Town 0x, Rush Hour 3x cap bypass, ped crowds, Clear Area.", "world_pop"));
+    p.rows.push_back(make_submenu("Object Spawner", "Place props and manage saved layouts.", "obj_spawner"));
     {
         CarryState cst{};
         {
@@ -16017,7 +15900,7 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
             notify("Natives unavailable");
             return;
         }
-        if (pending_obj_spawn_.phase != ObjectSpawnPhase::Idle) {
+        if (pending_obj_spawn_.phase != ObjectSpawnPhase::Idle || prop_set_playback_.active()) {
             notify("Object spawn already in progress");
             return;
         }
@@ -16070,19 +15953,25 @@ void Trainer::spawn_object_by_name(const std::string& name_or_hex) {
 }
 
 void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
-    (void)ped;
+    if (!std::isfinite(dt)) dt = 0.0;
+    if (prop_set_playback_.active() && !handles_equal(prop_set_playback_.owner, ped)) clear_prop_set_playback();
     if (pending_obj_spawn_.phase == ObjectSpawnPhase::Idle) {
+        advance_prop_set_playback(ped, dt);
         return;
     }
     pending_obj_spawn_.elapsed_sec += dt;
     pending_obj_spawn_.poll_timer_sec += dt;
 
-    auto abort_obj = [&](const std::string& msg) {
+    auto abort_obj = [&](const std::string& msg, bool spawned = false) {
+        const bool from_set = pending_obj_spawn_.rotation.has_value();
         if (pending_obj_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_obj_spawn_.model_hash);
         }
         pending_obj_spawn_ = {};
-        if (!msg.empty()) {
+        if (from_set) {
+            if (!spawned && !msg.empty()) log(VISE_LOG_WARN, msg);
+            finish_prop_set_spawn(spawned);
+        } else if (!msg.empty()) {
             notify(msg);
         }
     };
@@ -16186,10 +16075,13 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         if (pending_obj_spawn_.place_on_ground) {
             (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, true, false);
         }
+        if (pending_obj_spawn_.rotation) {
+            inv_.call<void>(natives::hash::SET_ENTITY_ROTATION, obj, *pending_obj_spawn_.rotation, int32_t{2}, true);
+        }
         if (pending_obj_spawn_.spawn_frozen) {
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, true);
         }
-        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, true, true, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, pending_obj_spawn_.collision, true, false);
 
         prune_invalid_spawned_objects();
         while (spawned_objects_.size() >= kMaxSpawnedObjects) {
@@ -16211,14 +16103,15 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         entry.model_hash64 = pending_obj_spawn_.model_hash;
         entry.label = pending_obj_spawn_.label;
         entry.frozen = pending_obj_spawn_.spawn_frozen;
-        entry.collision_enabled = true;
+        entry.collision_enabled = pending_obj_spawn_.collision;
+        entry.from_prop_set = pending_obj_spawn_.rotation.has_value();
         entry.visible = true;
         entry.attached_to_player = false;
         entry.dynamic = pending_obj_spawn_.dynamic;
         spawned_objects_.push_back(entry);
         sync_spawned_objects_cache();
 
-        abort_obj("Spawned prop: " + entry.label);
+        abort_obj("Spawned prop: " + entry.label, true);
     }
 }
 
@@ -16412,6 +16305,19 @@ void Trainer::object_detach(std::size_t idx) {
     });
 }
 
+void Trainer::delete_spawned_object(const SpawnedObjectEntry& entry) {
+    if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
+        if (entry.attached_to_player) {
+            inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
+        }
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
+        natives::delete_object_safe(inv_, entry.handle);
+        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
+        }
+    }
+}
+
 void Trainer::object_delete(std::size_t idx) {
     enqueue([this, idx]() {
         prune_invalid_spawned_objects();
@@ -16421,16 +16327,7 @@ void Trainer::object_delete(std::size_t idx) {
         }
         const auto entry = spawned_objects_[idx];
         spawned_objects_.erase(spawned_objects_.begin() + static_cast<std::ptrdiff_t>(idx));
-        if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-            if (entry.attached_to_player) {
-                inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
-            }
-            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
-            natives::delete_object_safe(inv_, entry.handle);
-            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
-            }
-        }
+        delete_spawned_object(entry);
         sync_spawned_objects_cache();
         notify("Deleted " + entry.label);
     });
@@ -16440,16 +16337,7 @@ void Trainer::object_delete_all() {
     enqueue([this]() {
         const std::size_t count = spawned_objects_.size();
         for (const auto& entry : spawned_objects_) {
-            if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                if (entry.attached_to_player) {
-                    inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
-                }
-                inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
-                natives::delete_object_safe(inv_, entry.handle);
-                if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                    inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
-                }
-            }
+            delete_spawned_object(entry);
         }
         spawned_objects_.clear();
         sync_spawned_objects_cache();
@@ -19039,6 +18927,7 @@ MenuPage Trainer::build_object_spawner_page() {
     MenuPage p{};
     p.id = "obj_spawner";
     p.subtitle = "OBJECT SPAWNER";
+    p.rows.push_back(make_submenu("Saved Prop Sets", "Save placed props and reload their layout.", "obj_sets"));
 
     p.rows.push_back(make_section("WORLD PROPS (HUMAN-SCALE)"));
 
@@ -21760,9 +21649,10 @@ void Trainer::reset_vehicle_handling_to_stock() {
         ext.handling_handbrake_pulsed = false;
         ext.handling_veh = {};
         ext.top_speed_veh = {};
-        if (ext.stance_ctrl.has_binding()) {
-            const StanceApplyResult r = ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
-            ext.stance_ctrl.clear_binding();
+        auto& stance = stance_controller_for(target, ext.stance_ctrl);
+        if (stance.has_binding()) {
+            const StanceApplyResult r = stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+            stance.clear_binding();
             std::lock_guard<std::mutex> lk(state_mutex_);
             vehicle_.last_stance_result = r;
         }
@@ -21805,7 +21695,7 @@ MenuPage Trainer::build_vehicle_handling_page() {
             ext.handling_veh = veh;
             ext.top_speed_veh = veh;
             const StanceApplyResult sres =
-                ext.stance_ctrl.apply(veh, cur, scarlett::vehicle_stance_backend_ops());
+                stance_controller_for(veh, ext.stance_ctrl).apply(veh, cur, scarlett::vehicle_stance_backend_ops());
             const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
             std::lock_guard<std::mutex> lk(state_mutex_);
             vehicle_.last_stance_result = sres;

@@ -6,6 +6,7 @@
 #include "explosion_catalog.hpp"
 #include "fast_run_hooks.hpp"
 #include "freecam_photo.hpp"
+#include "garage_store.hpp"
 #include "input_nav.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
@@ -18,6 +19,7 @@
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
+#include "prop_sets.hpp"
 #include "protagonist_stats.hpp"
 #include "relationship_logic.hpp"
 #include "saved_locations.hpp"
@@ -977,6 +979,7 @@ private:
         bool queue_busy = false;
         std::optional<VehiclePreset> preset_to_apply;
         uint32_t factory_preset = 0u;
+        std::optional<GarageRestore> garage;
     };
 
     struct AsyncWeaponAcquire {
@@ -1046,6 +1049,8 @@ private:
         bool place_on_ground = true;
         bool spawn_frozen = true;
         bool dynamic = false;
+        std::optional<vise::Vec3> rotation;
+        bool collision = true;
         bool use_task_spawner = false;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
@@ -1242,6 +1247,22 @@ private:
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
     void advance_teleport(vise::NativeHandle ped, double dt);
     void advance_object_spawn(vise::NativeHandle ped, double dt);
+    void load_vehicle_and_prop_stores();
+    void advance_prop_set_playback(vise::NativeHandle ped, double dt);
+    void finish_prop_set_spawn(bool spawned);
+    void clear_prop_set_playback();
+    void save_current_prop_set(const std::string& name);
+    void start_prop_set(const std::string& name, bool relative);
+    void clear_loaded_props();
+    void delete_spawned_object(const SpawnedObjectEntry& entry);
+    void save_current_garage_vehicle(const std::string& name, bool overwrite);
+    void start_garage_spawn(const std::string& name);
+    bool advance_garage_restore(vise::NativeHandle vehicle, double elapsed);
+    void discard_unfinished_garage_spawn();
+    void select_garage_handling(vise::NativeHandle vehicle);
+    void reset_garage_handling();
+    GarageHandling* garage_handling_for(vise::NativeHandle vehicle);
+    VehicleStanceController& stance_controller_for(vise::NativeHandle vehicle, VehicleStanceController& fallback);
     void advance_ped_morph(vise::NativeHandle ped, double dt);
     void advance_wardrobe_op(vise::NativeHandle ped, double dt);
     void advance_outfit_strip(vise::NativeHandle ped, double dt);
@@ -1319,6 +1340,8 @@ private:
     MenuPage build_vehicle_mods_page();
     MenuPage build_vehicle_extras_page();
     MenuPage build_vehicle_handling_page();
+    MenuPage build_garage_page(const std::string& menu_id);
+    MenuPage build_prop_sets_page(const std::string& menu_id);
     MenuPage build_vehicle_spawner_page();
     MenuPage build_vehicle_favorites_page();
     MenuPage build_vehicle_recent_page();
@@ -1487,6 +1510,8 @@ private:
     SavedLocationStore saved_locations_{};
     std::filesystem::path saved_locations_path_override_;
     LoadoutPresetStore loadouts_{};
+    GarageStore garage_{};
+    PropSetStore prop_sets_{};
     std::filesystem::path loadouts_path_override_;
     std::vector<uint32_t> saved_weapon_loadout_;
     uint32_t saved_weapon_loadout_active_ = 0u;
@@ -1687,6 +1712,11 @@ private:
     bool save_protection_enabled_ = true;
     SaveWarning save_warning_ = SaveWarning::none;
     uint32_t watched_story_node_ = 0;
+    PropSetPlayback prop_set_playback_;
+    std::vector<GarageHandling> garage_handling_;
+    vise::NativeHandle active_garage_vehicle_{};
+    VehicleHandlingTuning previous_handling_{};
+    float previous_top_speed_mult_ = 1.0f;
     vise::NativeHandle original_protagonist_ped_{};
     uint64_t original_protagonist_model_hash_ = 0u;
     uint32_t original_protagonist_perschar_hash_ = 0u;

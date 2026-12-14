@@ -2034,6 +2034,74 @@ void append_paint(const natives::Invoker& inv, std::vector<PaintModItem>& out, u
 
 } // namespace
 
+namespace {
+
+bool item_has_trait(uintptr_t item, uint32_t trait_id) noexcept {
+    uint32_t total = 0u;
+    uint8_t start = 0u;
+    uint8_t id_offset = 0u;
+    uintptr_t base = 0u;
+    if (!safe_read(item + 0x2Cu, total) || !safe_read(item + 0x70u, start) ||
+        !safe_read(item + 0x71u, id_offset) || !safe_read(item + 0x50u, base) ||
+        base < 0x10000u || total <= start || total - start > 64u) return false;
+
+    const uintptr_t traits = base + static_cast<uintptr_t>(id_offset) * sizeof(uint32_t);
+    for (uint32_t t = 0; t < total - start; ++t) {
+        uint32_t tid = 0u;
+        if (!safe_read(traits + t * sizeof(uint32_t), tid)) return false;
+        if (tid == trait_id) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool read_vehicle_mods(vise::NativeHandle vehicle, std::vector<uint32_t>& installed, uint32_t& plate_style) {
+    const auto base = game_image_base();
+    if (!vehicle.valid() || base == 0 || !is_exec_rva(kRvaVehicleResolve) || !is_exec_rva(kRvaVehicleModComp)) return false;
+
+    const auto entity = seh_resolve_entity(base, kRvaVehicleResolve, vehicle);
+    uint32_t id = 0;
+    if (entity == 0 || !safe_read(entity + 0x9Cu, id) || id == 0) return false;
+
+    // CVehicleModComponent's installed item array, documented in player-swap-and-mods-1.0.2.1.md.
+    const auto component = seh_call_u32_to_ptr(base, kRvaVehicleModComp, id);
+    uint32_t count = 0;
+    uintptr_t items = 0;
+    if (component != 0 && (!safe_read(component + 0x304u, count) || count > 256u ||
+        !safe_read(component + 0x308u, items))) return false;
+
+    std::vector<uint32_t> mods;
+    mods.reserve(count);
+    uint32_t style = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uintptr_t item = 0;
+        uint32_t hash = 0;
+        if (!safe_read(items + i * sizeof(uintptr_t), item) || item == 0 ||
+            !safe_read(item + 0x20u, hash) || hash == 0) return false;
+        if (std::ranges::find(mods, hash) == mods.end()) mods.push_back(hash);
+        if (item_has_trait(item, kTraitPlateStyle)) style = hash;
+    }
+    installed = std::move(mods);
+    plate_style = style;
+    return true;
+}
+
+std::vector<uint32_t> read_vehicle_light_groups() {
+    const auto base = game_image_base();
+    uint32_t count = 0;
+    uintptr_t hashes = 0;
+    // Reverse array of registered C1C light-group hashes (vehicle-paints-cosmetics-1.0.2.1.md).
+    if (base == 0 || !safe_read(base + 0x0763B514u, count) || count == 0 || count > 64u ||
+        !safe_read(base + 0x0763B528u, hashes)) return {};
+    std::vector<uint32_t> groups(count);
+    if (!safe_read_bytes(hashes, groups.data(), groups.size() * sizeof(uint32_t))) return {};
+    std::erase(groups, 0u);
+    std::ranges::sort(groups);
+    groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+    return groups;
+}
+
 std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
     std::vector<uint32_t> out;
     const auto index = read_mod_item_index();
@@ -2042,37 +2110,7 @@ std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
     try {
         for (uint32_t i = 0; i < index.count; ++i) {
             const uintptr_t item_ptr = read_mod_item(index, i, cache);
-            if (item_ptr == 0) {
-                continue;
-            }
-            uint32_t total = 0u;
-            uint8_t start = 0u;
-            uint8_t id_off_units = 0u;
-            uintptr_t trait_base = 0u;
-            if (!safe_read(item_ptr + 0x2Cu, total) ||
-                !safe_read(item_ptr + 0x70u, start) ||
-                !safe_read(item_ptr + 0x71u, id_off_units) ||
-                !safe_read(item_ptr + 0x50u, trait_base) ||
-                trait_base < 0x10000u) {
-                continue;
-            }
-            if (total <= start || (total - start) > 64u) {
-                continue;
-            }
-            const uint32_t n = total - start;
-            const uintptr_t trait_arr = trait_base + static_cast<uintptr_t>(id_off_units) * 4u;
-            bool has_trait = false;
-            for (uint32_t t = 0u; t < n; ++t) {
-                uint32_t tid = 0u;
-                if (!safe_read(trait_arr + static_cast<uintptr_t>(t) * sizeof(uint32_t), tid)) {
-                    break;
-                }
-                if (tid == trait_id) {
-                    has_trait = true;
-                    break;
-                }
-            }
-            if (!has_trait) {
+            if (item_ptr == 0 || !item_has_trait(item_ptr, trait_id)) {
                 continue;
             }
             uint32_t mod_hash = 0u;

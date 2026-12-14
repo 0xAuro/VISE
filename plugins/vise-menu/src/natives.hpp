@@ -340,6 +340,7 @@ inline constexpr uint64_t SET_VEHICLE_HAS_MUTED_SIRENS       = 0xA8F21F3C1960BF5
 inline constexpr uint64_t SET_VEHICLE_FULLBEAM               = 0x9408EC238C9C66B2ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_ALL_LIGHTS_ON          = 0x330984446DA4D737ULL; // (Vehicle, b) -> void (3 -> 0, HAZARD LIGHTS: toggles left 0xE91D4563 + right 0xF9C8D7FC indicators)
 inline constexpr uint64_t GET_LIGHTS_STATE                   = 0x67AB7A0838693A63ULL; // (Vehicle, u32 lightGroupHash) -> b (3 -> 1)
+inline constexpr uint64_t GET_LIGHTS_FLAG                    = 0x4D649D5A69C1BD17ULL; // (Vehicle, u32 lightGroupHash) -> b (3 -> 1)
 inline constexpr uint64_t SET_LIGHTS_STATE                   = 0x322DBCF7D628E999ULL; // (Vehicle, u32 lightGroupHash, b on, i32 mode 0..2, i32 p4) -> void (6 -> 0)
 inline constexpr uint64_t SET_LIGHTS_TO_CONTROL_INPUT_STATE  = 0xE4DD7ADCA161102BULL; // (Vehicle, u32 lightGroupHash, b on, i32 mode 0..2, i32 p4) -> void (6 -> 0, releases override)
 inline constexpr uint64_t SHIFT_VEHICLE_INTERIOR_LIGHT_INTENSITY = 0xAB0EAE71BC5183FCULL; // (Vehicle, f32) -> void (3 -> 0)

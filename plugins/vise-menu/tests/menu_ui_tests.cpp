@@ -7457,10 +7457,25 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
             return false;
         };
 
-        // Main -> Object Spawner -> Nearby / Live World Props (Human-Scale, Auto-Loaded)
+        CHECK(navigate_to_row_label("Vehicle Menu"));
+        ui.nav_select();
+        CHECK(navigate_to_row_label("My Garage"));
+        ui.nav_select();
+        CHECK(ui.current_menu_id() == "veh_garage");
+        CHECK(navigate_to_row_label("Save Current Vehicle"));
+        ui.nav_back();
+        ui.nav_back();
+
+        CHECK(navigate_to_row_label("World & Time"));
+        ui.nav_select();
         CHECK(navigate_to_row_label("Object Spawner"));
         ui.nav_select();
         CHECK(ui.current_menu_id() == "obj_spawner");
+        CHECK(navigate_to_row_label("Saved Prop Sets"));
+        ui.nav_select();
+        CHECK(ui.current_menu_id() == "obj_sets");
+        CHECK(navigate_to_row_label("Save Current Placed Props"));
+        ui.nav_back();
         CHECK(navigate_to_row_label("Nearby / Live World Props (Human-Scale)"));
         ui.nav_select();
         CHECK(ui.current_menu_id() == "obj_live");
@@ -7522,6 +7537,8 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(!trainer.build_page("wardrobe_cat_99").rows.empty());
 
         // Return to Main -> Wardrobe & Model Changer -> Model Changer (2,319 named peds across 9 categories)
+        ui.nav_back();
+        CHECK(ui.current_menu_id() == "world");
         ui.nav_back();
         CHECK(ui.current_menu_id() == "main");
         CHECK(navigate_to_row_label("Wardrobe & Model Changer"));
@@ -7800,6 +7817,11 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
 
     {
         Trainer trainer;
+        const auto prop_set_dir = std::filesystem::temp_directory_path() / "vise-menu-ui-wave7-prop-sets";
+        const auto prop_set_file = prop_set_dir / "vise-menu-propsets.json";
+        std::error_code file_error;
+        std::filesystem::remove(prop_set_file, file_error);
+        trainer.set_settings_file_path(prop_set_dir / "settings.json");
         trainer.attach_host(&host);
         trainer.on_script_tick(0.016);
 
@@ -7848,6 +7870,13 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(find_last_call(natives::hash::ATTACH_ENTITY_TO_ENTITY) != nullptr);
         CHECK(find_last_call(natives::hash::SET_ENTITY_ROTATION) != nullptr);
 
+        const auto sets = trainer.build_page("obj_sets");
+        const auto* save_props = find_row(sets, "Save Current Placed Props");
+        CHECK(save_props && save_props->on_text_submit);
+        if (save_props && save_props->on_text_submit) save_props->on_text_submit("Construction Layout");
+        trainer.on_script_tick(0.016);
+        CHECK(std::filesystem::is_regular_file(prop_set_file));
+
         // Detach then delete object cleanly.
         r_attach->on_toggle(false);
         r_del->on_activate();
@@ -7855,6 +7884,29 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(find_last_call(natives::hash::DETACH_ENTITY) != nullptr);
         CHECK(find_last_call(natives::hash::DELETE_OBJECT) != nullptr);
         CHECK(trainer.spawned_objects_snapshot().empty());
+
+        const auto saved_sets = trainer.build_page("obj_sets");
+        const auto* saved_layout = find_row(saved_sets, "Construction Layout");
+        CHECK(saved_layout);
+        if (saved_layout) {
+            const auto layout = trainer.build_page(saved_layout->target_menu);
+            const auto* spawn_set = find_row(layout, "Load / Spawn Set at Original World Coords");
+            const auto* clear_set = find_row(saved_sets, "Clear Loaded Props");
+            CHECK(spawn_set && clear_set);
+            if (spawn_set && clear_set) {
+                spawn_set->on_activate();
+                for (int tick = 0; tick < 5; ++tick) trainer.on_script_tick(0.10);
+                const auto loaded = trainer.spawned_objects_snapshot();
+                CHECK(loaded.size() == 1 && loaded.front().from_prop_set);
+                CHECK(loaded.size() == 1 && !loaded.front().frozen && !loaded.front().collision_enabled);
+                clear_set->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(trainer.spawned_objects_snapshot().empty());
+                CHECK(!mock.obj_exists);
+            }
+        }
+        std::filesystem::remove(prop_set_file, file_error);
+        std::filesystem::remove(prop_set_dir, file_error);
 
         // Grooming & wardrobe natives: dirt, wetness, hair, sweat, facial mood, knock off props (+0x10 pad=0).
         mock.calls.clear();

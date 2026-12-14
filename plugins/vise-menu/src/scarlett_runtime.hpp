@@ -308,6 +308,10 @@ inline constexpr std::array<VerifiedModPart, 6> kVerifiedModParts = {{
                                          uint32_t category_hash,
                                          uint32_t& out_part_hash) noexcept;
 
+[[nodiscard]] bool read_vehicle_mods(vise::NativeHandle vehicle, std::vector<uint32_t>& installed,
+                                    uint32_t& plate_style);
+[[nodiscard]] std::vector<uint32_t> read_vehicle_light_groups();
+
 // ---------------------------------------------------------------------------
 // Verified 1.0.2.1 Vehicle Paints, Window Tints & Cosmetic Trait Catalogs
 // ---------------------------------------------------------------------------

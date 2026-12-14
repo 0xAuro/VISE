@@ -1,4 +1,23 @@
+set(vise_menu_saved_entities_sources src/garage_store.cpp src/prop_sets.cpp)
+set(vise_menu_saved_entities_menu_sources src/garage_menu.cpp src/prop_sets_menu.cpp)
+
 if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+    add_executable(vise_menu_saved_entities_tests
+        tests/saved_entities_tests.cpp
+        ${vise_menu_saved_entities_sources}
+    )
+    target_include_directories(vise_menu_saved_entities_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(vise_menu_saved_entities_tests PRIVATE vise::sdk)
+    target_compile_features(vise_menu_saved_entities_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_saved_entities_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_saved_entities_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    foreach(feature IN ITEMS garage prop_sets weapon_catalog)
+        add_test(NAME vise.offline.menu_${feature}_unit COMMAND vise_menu_saved_entities_tests ${feature})
+    endforeach()
+
     add_executable(vise_menu_portable_tests
         tests/portable_logic_tests.cpp
         src/menu_i18n.cpp
@@ -87,6 +106,8 @@ else()
 endif()
 
 add_library(vise_menu_asi SHARED
+    ${vise_menu_saved_entities_sources}
+    ${vise_menu_saved_entities_menu_sources}
     src/plugin_entry.cpp
     src/menu_i18n.cpp
     src/menu_ui.cpp
@@ -164,6 +185,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
     )
 
     add_executable(vise_menu_ui_tests
+        ${vise_menu_saved_entities_sources}
+        ${vise_menu_saved_entities_menu_sources}
         tests/menu_ui_tests.cpp
         src/menu_i18n.cpp
         src/menu_ui.cpp
