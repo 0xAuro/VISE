@@ -14,6 +14,10 @@
 
 <br/>
 
+**English** | [Türkçe](README.tr.md)
+
+<br/>
+
 [Install](#install-30-seconds) &nbsp;&middot;&nbsp;
 [Menu Preview](#vise-menu-preview) &nbsp;&middot;&nbsp;
 [Controls](#controls) &nbsp;&middot;&nbsp;

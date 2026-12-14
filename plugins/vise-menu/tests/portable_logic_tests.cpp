@@ -3060,12 +3060,13 @@ void test_community_locale_packs() {
         bool require_cyrillic;
         bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 6> kPacks = {{
+    static constexpr std::array<PackExpect, 7> kPacks = {{
         {"es",    "es.json",    "Español",        false, false},
         {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
         {"de",    "de.json",    "Deutsch",        false, false},
         {"fr",    "fr.json",    "Français",       false, false},
         {"ru",    "ru.json",    "Русский",        true,  false},
+        {"tr",    "tr.json",    "Türkçe",         false, false},
         {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
 
@@ -3138,10 +3139,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 6 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 7 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 8u); // en, zh-CN, de, es, fr, pt-BR, ru, zh-TW
+    CHECK(avail.size() >= 9u); // en, zh-CN, de, es, fr, pt-BR, ru, tr, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
