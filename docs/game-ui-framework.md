@@ -105,6 +105,7 @@ partial bridge shows up in the detailed keys (`phone_apps`, `settings_rows`, ...
 | Free-text labels on blips and POIs (`text`) | - | **Native** (`text_keys`) | 10 |
 | Map blip styles (`map.style`, `map.remove_style`) | - | **Native** (`map_styles`) | 10 |
 | Map blip sprites (`map.sprite`, `map.remove_sprite`) | - | **Native** (`map_sprites`) | 10 |
+| Pause-map filter rows & groups (`map.row`, `map.remove_row`) | - | **Native** (`map_rows`) | 10 |
 | Overlay image (`image`) | **Luau**, if this build has `vise.ui.draw_image` | - | 8 |
 | Overlay sound (`sound`) | **Luau**, if this build has `vise.audio.play` | - | 9 |
 
@@ -115,7 +116,7 @@ hint box is not the tip/toast/banner/big/card/choice family and the native table
 has no hint kind. The detailed capability keys are
 `notice_kinds`, `phone_apps`, `phone_contacts`, `phone_reminders`, `phone_messages`, `phone_feed`,
 `phone_wallpaper`, `phone_pictures`, `pause_rows`, `settings_rows`,
-`radio_stations`, `text_keys`, `map_styles` and `map_sprites`. `capabilities.map` is `"luau"` while the blip
+`radio_stations`, `text_keys`, `map_styles`, `map_sprites` and `map_rows`. `capabilities.map` is `"luau"` while the blip
 natives are available and `false` otherwise.
 
 ### Why these surfaces need a bridge
@@ -408,23 +409,27 @@ GameUI.map.style(name, opts?) -> style?, err?        -- native
 GameUI.map.remove_style(name) -> boolean, err?       -- native
 GameUI.map.sprite(name, opts) -> sprite?, err?       -- native
 GameUI.map.remove_sprite(name) -> boolean, err?      -- native
+GameUI.map.row(name, opts) -> row?, err?             -- native
+GameUI.map.remove_row(name) -> boolean, err?         -- native
 ```
 
 `map.style` makes a blip style of the mod's own and returns its hash, to pass as
 `style` to `map.blip`, `GameUI.blip` or `map.category`: `parent` (a style of the
 title's, default `BLIP_STYLE_SAFEHOUSE`), `sprite` (a stock sprite hash or a
 custom sprite hash from `map.sprite`), `sprite_color` and `frame_color`
-(`0xRRGGBB`), and `size` (`0.5..2.0`, default `1.0`). `map.sprite` bakes an
+(`0xRRGGBB`), `size` or `scale` (`0.5..2.0`, default `1.0`), and an optional
+`category` hash from `map.row`. `map.sprite` bakes an
 image (`image` path under `scripts/` or raw `rgba`/`width`/`height`) into a
 built-in shape (`circle`, `rounded`, `diamond`, `hexagon`, `shield`, `pin`),
 custom PNG silhouette, stock frame (`safehouse`, `bank`), or bare square
 (`none`), with `fit`, `rim`, `rim_color` and `ground` options (`GameUI.capabilities.map_sprites`).
-The title's filters show such a blip where they show its parent. The same name
-in the same script gets the same hash back, also after a hot reload; another
-script's name of the same spelling is another style or sprite. `GameUI.close_all`
-removes the script's blips, then its styles, then its sprites, and whatever the
-script still holds is released when it unloads. At most 64 names and 256 looks a
-session each. See [docs/ui/map.md](ui/map.md).
+Use `map.row(name, { label = "Shops" })` for a pause-map filter row. Pass its hash
+as `parent` to another `map.row` to create a nested group. With a custom `category`
+and no explicit style parent, a blip appears only under its custom row or group.
+Each script keeps the same hash for a given name across hot reloads. Different
+scripts can reuse names independently. `GameUI.close_all` removes the script's
+blips, then its styles, rows and sprites. Unloading releases any remaining holds.
+Styles and sprites each have room for 64 names and 256 looks per session. See [docs/ui/map.md](ui/map.md).
 
 `map.blip` is `GameUI.blip` with `coords` first; `opts` takes the same
 `style`, `color`, `sprite`, `scale`, `label` and `text` options.

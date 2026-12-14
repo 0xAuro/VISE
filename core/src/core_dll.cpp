@@ -2174,6 +2174,8 @@ void script_tick_detour(void* script_thread)
 {
     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
 
+    vise::core::game_ui_map_rows_tick();
+
     // Dispatch VISE plugins BEFORE orig(script_thread) executes.
     // At entry to scrThread_interp (0x03DE2550), tls[0]+0x1478 == script_thread, m_vmState == 1,
     // and m_pCurrentFrame (+0x48) holds the live scrCodeFrame with a valid scrProgram*.
@@ -4742,6 +4744,16 @@ private:
             vise::core::CallHook map_style_test_hook{};
             vise::core::JumpHook map_sprite_lookup_hook{};
             vise::core::JumpHook map_sprite_set_hook{};
+            vise::core::JumpHook map_cat_setter_hook{};
+            vise::core::CallHook map_cat_test_hooks[2]{};
+            vise::core::CallHook map_row_first_search_hooks[3]{};
+            vise::core::CallHook map_row_second_search_hook{};
+            vise::core::CallHook map_row_record_search_hook{};
+            vise::core::CallHook map_row_push_hook{};
+            vise::core::CallHook map_row_colour_hook{};
+            vise::core::NearHook map_row_register_type_hook{};
+            vise::core::JumpHook map_row_event_deliver_hook{};
+            vise::core::CallHook map_row_invoke_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
@@ -5186,6 +5198,149 @@ private:
                     (g_game_ui.map_sprites_ready.load(std::memory_order_acquire) ? "ready"
                                                                                 : "unavailable"));
 
+            bool map_rows_ok = false;
+            bool map_row_colour_ok = false;
+            if (map_ok && phone_ok && text_hook_ok && g_game_ui.map_rows_symbols_ok) {
+                auto& tr = vise::core::game_ui_map_row_trampolines();
+                constexpr std::array<uint8_t, 10> cat_setter_prologue = {
+                    0x56, 0x57, 0x53, 0x4C, 0x8B, 0x0D, 0x3E, 0x1B, 0x64, 0x06,
+                };
+                constexpr std::array<uint8_t, 5> cat_test_0_call = {
+                    0xE8, 0xE3, 0xB4, 0xC6, 0xFA,
+                };
+                constexpr std::array<uint8_t, 5> cat_test_1_call = {
+                    0xE8, 0x1F, 0x46, 0x14, 0xFB,
+                };
+                constexpr std::array<uint8_t, 5> first_search_0_call = {
+                    0xE8, 0x9F, 0x5C, 0x7C, 0xFF,
+                };
+                constexpr std::array<uint8_t, 5> first_search_1_call = {
+                    0xE8, 0x34, 0x5C, 0x7C, 0xFF,
+                };
+                constexpr std::array<uint8_t, 5> first_search_2_call = {
+                    0xE8, 0xD6, 0x5B, 0x7C, 0xFF,
+                };
+                constexpr std::array<uint8_t, 5> second_search_call = {
+                    0xE8, 0x58, 0x5D, 0x7C, 0xFF,
+                };
+                constexpr std::array<uint8_t, 5> record_search_call = {
+                    0xE8, 0x67, 0x61, 0x44, 0x03,
+                };
+                constexpr std::array<uint8_t, 5> push_call = {
+                    0xE8, 0xFD, 0x52, 0xC8, 0xFE,
+                };
+                constexpr std::array<uint8_t, 18> register_type_prologue = {
+                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00,
+                    0x48, 0x89, 0xCE, 0x0F, 0x88, 0x8C, 0x00, 0x00, 0x00,
+                };
+                constexpr std::array<uint8_t, 10> event_deliver_prologue = {
+                    0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,
+                };
+                constexpr std::array<uint8_t, 5> invoke_call = {
+                    0xE8, 0x49, 0x7B, 0x87, 0xFE,
+                };
+                constexpr std::array<uint8_t, 5> row_colour_call = {
+                    0xE8, 0x4A, 0x00, 0x00, 0x00,
+                };
+                const auto addr = [matched_base](uint32_t rva) {
+                    return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
+                };
+                std::string hook_error;
+                const bool ok1 = map_cat_setter_hook.install(
+                    addr(0x1586310u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_cat_set),
+                    cat_setter_prologue, 10u, vise::core::JumpHook::RipRelative{3u, 7u},
+                    &hook_error, &tr.cat_setter);
+                const bool ok2 = ok1 && map_cat_test_hooks[0].install(
+                    addr(0x556AE58u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_cat_shown_0),
+                    cat_test_0_call, tr.cat_test_0, &hook_error);
+                const bool ok3 = ok2 && map_cat_test_hooks[1].install(
+                    addr(0x5091D1Cu),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_cat_shown_1),
+                    cat_test_1_call, tr.cat_test_1, &hook_error);
+                const bool ok4 = ok3 && map_row_first_search_hooks[0].install(
+                    addr(0x2B1822Cu),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_search_shown_0),
+                    first_search_0_call, tr.first_search_0, &hook_error);
+                const bool ok5 = ok4 && map_row_first_search_hooks[1].install(
+                    addr(0x2B18297u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_search_shown_1),
+                    first_search_1_call, tr.first_search_1, &hook_error);
+                const bool ok6 = ok5 && map_row_first_search_hooks[2].install(
+                    addr(0x2B182F5u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_search_shown_2),
+                    first_search_2_call, tr.first_search_2, &hook_error);
+                const bool ok7 = ok6 && map_row_second_search_hook.install(
+                    addr(0x2B18173u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_search_highlight),
+                    second_search_call, tr.second_search, &hook_error);
+                const bool ok8 = ok7 && map_row_record_search_hook.install(
+                    addr(0x22AD5A4u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_record_search),
+                    record_search_call, tr.record_search, &hook_error);
+                const bool ok9 = ok8 && map_row_push_hook.install(
+                    addr(0x3E9590Eu),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_push),
+                    push_call, tr.push, &hook_error);
+                const bool ok10 = ok9 && map_row_register_type_hook.install(
+                    addr(0x44CD140u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_register_type),
+                    nullptr, register_type_prologue, 5u, &hook_error, &tr.register_type);
+                const bool ok11 = ok10 && map_row_event_deliver_hook.install(
+                    addr(0xB449B0u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_event_deliver),
+                    event_deliver_prologue, 10u, std::nullopt, &hook_error, &tr.event_deliver);
+                const bool ok12 = ok11 && map_row_invoke_hook.install(
+                    addr(0x2303B62u),
+                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_invoke),
+                    invoke_call, tr.invoke, &hook_error);
+                if (ok12) {
+                    map_rows_ok = true;
+                    if (g_game_ui.map_row_colours_symbols_ok) {
+                        std::string colour_error;
+                        map_row_colour_ok = map_row_colour_hook.install(
+                            addr(0x591A21u),
+                            reinterpret_cast<void*>(&vise::core::game_ui_map_row_colour),
+                            row_colour_call, tr.row_colour, &colour_error);
+                        if (!map_row_colour_ok) {
+                            log(VISE_LOG_WARN,
+                                "game ui: map row colour hook not installed: " + colour_error);
+                        }
+                    }
+                    log(VISE_LOG_INFO,
+                        std::string("game ui: map filter row hooks installed (colour=") +
+                            (map_row_colour_ok ? "1" : "0") + ")");
+                } else {
+                    const bool r12 = !map_row_invoke_hook.installed() || map_row_invoke_hook.uninstall();
+                    const bool r11 = !map_row_event_deliver_hook.installed() ||
+                                     map_row_event_deliver_hook.uninstall();
+                    const bool r10 = !map_row_register_type_hook.installed() ||
+                                     map_row_register_type_hook.uninstall();
+                    const bool r9 = !map_row_push_hook.installed() || map_row_push_hook.uninstall();
+                    const bool r8 = !map_row_record_search_hook.installed() ||
+                                    map_row_record_search_hook.uninstall();
+                    const bool r7 = !map_row_second_search_hook.installed() ||
+                                    map_row_second_search_hook.uninstall();
+                    const bool r6 = !map_row_first_search_hooks[2].installed() ||
+                                    map_row_first_search_hooks[2].uninstall();
+                    const bool r5 = !map_row_first_search_hooks[1].installed() ||
+                                    map_row_first_search_hooks[1].uninstall();
+                    const bool r4 = !map_row_first_search_hooks[0].installed() ||
+                                    map_row_first_search_hooks[0].uninstall();
+                    const bool r3 = !map_cat_test_hooks[1].installed() ||
+                                    map_cat_test_hooks[1].uninstall();
+                    const bool r2 = !map_cat_test_hooks[0].installed() ||
+                                    map_cat_test_hooks[0].uninstall();
+                    const bool r1 = !map_cat_setter_hook.installed() ||
+                                    map_cat_setter_hook.uninstall();
+                    const bool all_removed =
+                        r12 && r11 && r10 && r9 && r8 && r7 && r6 && r5 && r4 && r3 && r2 && r1;
+                    log(VISE_LOG_WARN,
+                        "game ui: map filter row hooks not installed: error=" + hook_error +
+                            (all_removed ? "" : "; a patch could not be taken out"));
+                }
+            }
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +
                     " missing=" + std::to_string(game_ui_hud_missing) + "; pause verified=" +
@@ -5195,9 +5350,6 @@ private:
                     std::to_string(7u) +
                     " (no game call is made until every required byte matches); ready=" +
                     std::string(game_ui_ready ? "yes" : "no"));
-            const vise_gameui_api_v1* game_ui_api = vise::core::make_game_ui_api(g_game_ui);
-            log(VISE_LOG_INFO,
-                std::string("game ui surfaces: ") + g_game_ui.status_text.data());
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
             core.set_target_image(matched_base, match->identity.image_size,
@@ -5298,6 +5450,114 @@ private:
                     "native registry attached to core (count=" +
                         std::to_string(native_registry.count()) + ")");
             }
+
+            const uint32_t safe_tick_hz = std::max<uint32_t>(config.tick_hz, 1u);
+            const auto tick_interval =
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
+
+            vise::core::InlineHook script_hook{};
+            bool using_script_thread_hook = false;
+            if (matched_profile->script_tick.has_value() &&
+                matched_profile->script_tick->rva < match->identity.image_size) {
+                const auto& hook_cfg = *matched_profile->script_tick;
+                void* target_addr = reinterpret_cast<void*>(
+                    static_cast<uintptr_t>(matched_base + hook_cfg.rva));
+                std::string hook_error;
+
+                g_script_bridge.active.store(false, std::memory_order_relaxed);
+                g_script_bridge.ped_spawn = &ped_spawn_state;
+                g_script_bridge.object_spawn = &object_spawn_state;
+                g_script_bridge.core = &core;
+                g_script_bridge.story = story_build ? &story_state : nullptr;
+                g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
+                g_script_bridge.image_base = matched_base;
+                g_script_bridge.image_size = match->identity.image_size;
+                g_script_bridge.scheduler.reset(tick_interval);
+                g_script_bridge.scheduler.every_frame =
+                    (config.game_tick == vise::core::GameTick::frame);
+                g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
+                g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
+                g_script_bridge.program_cache.clear();
+                g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
+                g_script_bridge.region_cache_cursor = 0u;
+                g_script_bridge.cached_vtbl = 0u;
+                g_script_bridge.cached_get_program_fn = 0u;
+                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+
+                g_script_bridge.context_probe.store(nullptr, std::memory_order_relaxed);
+                g_script_bridge.context_probe_faulted.store(false, std::memory_order_relaxed);
+                g_script_bridge.window_ticks = 0u;
+                g_script_bridge.window_passed = 0u;
+                g_script_bridge.window_start = {};
+                g_script_bridge.reports = 0u;
+                g_script_bridge.low_rate_warnings = 0u;
+                // 0: game_tick = frame, no fixed rate to warn against.
+                g_script_bridge.configured_tick_hz =
+                    (config.game_tick == vise::core::GameTick::frame) ? 0u : config.tick_hz;
+                g_script_bridge.waiting = false;
+                g_script_bridge.warned_waiting = false;
+                if (script_context_cfg.has_value()) {
+                    const auto& probe_cfg = *script_context_cfg;
+                    void* probe_addr = nullptr;
+                    if (probe_cfg.rva < match->identity.image_size &&
+                        probe_cfg.prologue.size() <=
+                            static_cast<std::size_t>(match->identity.image_size - probe_cfg.rva)) {
+                        probe_addr = reinterpret_cast<void*>(
+                            static_cast<uintptr_t>(matched_base + probe_cfg.rva));
+                    }
+                    // A located function was matched by its code pattern instead.
+                    const bool located = !probe_cfg.locate.empty();
+                    if (probe_addr && (located || code_bytes_match(probe_addr, probe_cfg.prologue))) {
+                        g_script_bridge.context_probe.store(probe_addr, std::memory_order_relaxed);
+                        log(VISE_LOG_INFO,
+                            "script ticks wait for a game script with a resource container (check at " +
+                                format_hex_u64(matched_base + probe_cfg.rva) +
+                                ", rva=" + format_hex_u32(probe_cfg.rva) +
+                                (located ? ", found by the profile's code pattern)" : ")"));
+                    } else {
+                        log(VISE_LOG_WARN,
+                            "script-context check skipped: the code at rva=" +
+                                format_hex_u32(probe_cfg.rva) +
+                                " does not match the profile; ticks run in any script context");
+                    }
+                }
+
+                if (script_hook.install(target_addr,
+                                        reinterpret_cast<void*>(&script_tick_detour),
+                                        hook_cfg.prologue,
+                                        hook_cfg.patch_len,
+                                        &hook_error,
+                                        &g_script_bridge.original_interp)) {
+                    using_script_thread_hook = true;
+                    log(VISE_LOG_INFO,
+                        "script-thread inline hook installed at " +
+                            format_hex_u64(matched_base + hook_cfg.rva) +
+                            " (rva=" + format_hex_u32(hook_cfg.rva) +
+                            ", patch_len=" + std::to_string(hook_cfg.patch_len) + ")");
+                } else {
+                    g_script_bridge.ped_spawn = nullptr;
+                    g_script_bridge.object_spawn = nullptr;
+                    g_script_bridge.core = nullptr;
+                    g_script_bridge.story = nullptr;
+                    g_script_bridge.text_labels = nullptr;
+                    log(VISE_LOG_WARN,
+                        "script-thread inline hook skipped (" + hook_error +
+                            "); using worker tick loop");
+                }
+            }
+
+            g_game_ui.map_rows_peek_only = peek_hook_ok && !using_script_thread_hook;
+            vise::core::game_ui_set_map_rows_ready(
+                g_game_ui, map_rows_ok && (peek_hook_ok || using_script_thread_hook), map_row_colour_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui map rows: ") +
+                    (g_game_ui.map_rows_ready.load(std::memory_order_acquire) ? "ready"
+                                                                             : "unavailable"));
+            log(VISE_LOG_INFO,
+                std::string("game ui surfaces: ") + g_game_ui.status_text.data());
+            const vise_gameui_api_v1* game_ui_api = vise::core::make_game_ui_api(g_game_ui);
+
             const std::filesystem::path plugins_dir =
                 root_path / utf8_to_path(config.plugins_dir);
             struct ViceHookServices {
@@ -5638,106 +5898,12 @@ private:
             }
 #endif
 
-            const uint32_t safe_tick_hz = std::max<uint32_t>(config.tick_hz, 1u);
-            const auto tick_interval =
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                    std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
-
-            vise::core::InlineHook script_hook{};
-            // Declared after core and ped_spawn_state: an exception unwinding past
-            // here drops the bridge's pointers before those locals are destroyed.
+            // Stop dispatch before the plugin manager unwinds on an exception.
             struct ScriptBridgeTeardown {
                 ~ScriptBridgeTeardown() { clear_script_bridge(); }
             } script_bridge_teardown;
-            bool using_script_thread_hook = false;
-            if (matched_profile->script_tick.has_value() &&
-                matched_profile->script_tick->rva < match->identity.image_size) {
-                const auto& hook_cfg = *matched_profile->script_tick;
-                void* target_addr = reinterpret_cast<void*>(
-                    static_cast<uintptr_t>(matched_base + hook_cfg.rva));
-                std::string hook_error;
-
-                g_script_bridge.active.store(false, std::memory_order_relaxed);
-                g_script_bridge.ped_spawn = &ped_spawn_state;
-                g_script_bridge.object_spawn = &object_spawn_state;
-                g_script_bridge.core = &core;
-                g_script_bridge.story = story_build ? &story_state : nullptr;
-                g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
-                g_script_bridge.image_base = matched_base;
-                g_script_bridge.image_size = match->identity.image_size;
-                g_script_bridge.scheduler.reset(tick_interval);
-                g_script_bridge.scheduler.every_frame =
-                    (config.game_tick == vise::core::GameTick::frame);
-                g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
-                g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
-                g_script_bridge.program_cache.clear();
-                g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
-                g_script_bridge.region_cache_cursor = 0u;
-                g_script_bridge.cached_vtbl = 0u;
-                g_script_bridge.cached_get_program_fn = 0u;
-                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
-
-                g_script_bridge.context_probe.store(nullptr, std::memory_order_relaxed);
-                g_script_bridge.context_probe_faulted.store(false, std::memory_order_relaxed);
-                g_script_bridge.window_ticks = 0u;
-                g_script_bridge.window_passed = 0u;
-                g_script_bridge.window_start = {};
-                g_script_bridge.reports = 0u;
-                g_script_bridge.low_rate_warnings = 0u;
-                // 0: game_tick = frame, no fixed rate to warn against.
-                g_script_bridge.configured_tick_hz =
-                    (config.game_tick == vise::core::GameTick::frame) ? 0u : config.tick_hz;
-                g_script_bridge.waiting = false;
-                g_script_bridge.warned_waiting = false;
-                if (script_context_cfg.has_value()) {
-                    const auto& probe_cfg = *script_context_cfg;
-                    void* probe_addr = nullptr;
-                    if (probe_cfg.rva < match->identity.image_size &&
-                        probe_cfg.prologue.size() <=
-                            static_cast<std::size_t>(match->identity.image_size - probe_cfg.rva)) {
-                        probe_addr = reinterpret_cast<void*>(
-                            static_cast<uintptr_t>(matched_base + probe_cfg.rva));
-                    }
-                    // A located function was matched by its code pattern instead.
-                    const bool located = !probe_cfg.locate.empty();
-                    if (probe_addr && (located || code_bytes_match(probe_addr, probe_cfg.prologue))) {
-                        g_script_bridge.context_probe.store(probe_addr, std::memory_order_relaxed);
-                        log(VISE_LOG_INFO,
-                            "script ticks wait for a game script with a resource container (check at " +
-                                format_hex_u64(matched_base + probe_cfg.rva) +
-                                ", rva=" + format_hex_u32(probe_cfg.rva) +
-                                (located ? ", found by the profile's code pattern)" : ")"));
-                    } else {
-                        log(VISE_LOG_WARN,
-                            "script-context check skipped: the code at rva=" +
-                                format_hex_u32(probe_cfg.rva) +
-                                " does not match the profile; ticks run in any script context");
-                    }
-                }
-
-                if (script_hook.install(target_addr,
-                                        reinterpret_cast<void*>(&script_tick_detour),
-                                        hook_cfg.prologue,
-                                        hook_cfg.patch_len,
-                                        &hook_error,
-                                        &g_script_bridge.original_interp)) {
-                    g_script_bridge.active.store(true, std::memory_order_release);
-                    using_script_thread_hook = true;
-                    log(VISE_LOG_INFO,
-                        "script-thread inline hook installed at " +
-                            format_hex_u64(matched_base + hook_cfg.rva) +
-                            " (rva=" + format_hex_u32(hook_cfg.rva) +
-                            ", patch_len=" + std::to_string(hook_cfg.patch_len) + ")");
-                } else {
-                    g_script_bridge.ped_spawn = nullptr;
-                    g_script_bridge.object_spawn = nullptr;
-                    g_script_bridge.core = nullptr;
-                    g_script_bridge.text_labels = nullptr;
-                    log(VISE_LOG_WARN,
-                        "script-thread inline hook skipped (" + hook_error +
-                            "); using worker tick loop");
-                }
-            }
+            if (using_script_thread_hook)
+                g_script_bridge.active.store(true, std::memory_order_release);
 
             // Read-only watches on game natives the profile names. Each state
             // is immortal once its hook went live: a game thread may still be
@@ -5825,13 +5991,16 @@ private:
                         control.finish_reload();
                     }
                 });
+            if (!vise::core::game_ui_restore_map_strip(g_game_ui, std::chrono::milliseconds(500)))
+                log(VISE_LOG_WARN, "game ui: timed out restoring the stock map strip");
             if (using_script_thread_hook) {
                 ped_spawn_state.stopping.store(true, std::memory_order_release);
                 object_spawn_state.stopping.store(true, std::memory_order_release);
-                // Texture-set holds can only go back on the game thread: ask its
-                // next tick to do it while VISE still ticks there.
-                if (!vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
-                    log(VISE_LOG_WARN, "game ui: no game-thread tick to give texture sets back");
+            }
+            if ((using_script_thread_hook || g_game_ui.map_rows_peek_only) &&
+                !vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
+                log(VISE_LOG_WARN, "game ui: texture set and map row picture cleanup incomplete");
+            if (using_script_thread_hook) {
                 // Only a live script thread may drop completed task handles.
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                 while ((ped_spawn_state.pending.load(std::memory_order_acquire) ||
@@ -5895,6 +6064,40 @@ private:
                 luau_gameui_bound = false;
             }
             // Unpublish first so any remaining patch uses the title's code.
+            const bool map_rows_drained = vise::core::game_ui_map_rows_stop();
+            const bool mr_colour =
+                !map_row_colour_hook.installed() || map_row_colour_hook.uninstall();
+            const bool mr_invoke =
+                !map_row_invoke_hook.installed() || map_row_invoke_hook.uninstall();
+            const bool mr_deliver =
+                !map_row_event_deliver_hook.installed() || map_row_event_deliver_hook.uninstall();
+            const bool mr_regtype =
+                !map_row_register_type_hook.installed() || map_row_register_type_hook.uninstall();
+            const bool mr_push = !map_row_push_hook.installed() || map_row_push_hook.uninstall();
+            const bool mr_record =
+                !map_row_record_search_hook.installed() || map_row_record_search_hook.uninstall();
+            const bool mr_second =
+                !map_row_second_search_hook.installed() || map_row_second_search_hook.uninstall();
+            const bool mr_first2 = !map_row_first_search_hooks[2].installed() ||
+                                   map_row_first_search_hooks[2].uninstall();
+            const bool mr_first1 = !map_row_first_search_hooks[1].installed() ||
+                                   map_row_first_search_hooks[1].uninstall();
+            const bool mr_first0 = !map_row_first_search_hooks[0].installed() ||
+                                   map_row_first_search_hooks[0].uninstall();
+            const bool mr_cat1 =
+                !map_cat_test_hooks[1].installed() || map_cat_test_hooks[1].uninstall();
+            const bool mr_cat0 =
+                !map_cat_test_hooks[0].installed() || map_cat_test_hooks[0].uninstall();
+            const bool mr_setter =
+                !map_cat_setter_hook.installed() || map_cat_setter_hook.uninstall();
+            const bool map_rows_removed = mr_colour && mr_invoke && mr_deliver && mr_regtype &&
+                                          mr_push && mr_record && mr_second && mr_first2 &&
+                                          mr_first1 && mr_first0 && mr_cat1 && mr_cat0 && mr_setter;
+            if (!map_rows_drained || !map_rows_removed)
+                log(VISE_LOG_WARN,
+                    std::string("game ui: map row ") +
+                        (map_rows_removed ? "detour call still running" : "hooks left in place") +
+                        "; vise_core stays loaded until the game exits");
             const bool map_drained = vise::core::game_ui_map_stop();
             const bool sprites_drained = vise::core::game_ui_map_sprites_stop();
             const bool test_removed =
@@ -5932,6 +6135,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
         } catch (...) {
+            (void)vise::core::game_ui_map_rows_stop();
             (void)vise::core::game_ui_map_stop();
             (void)vise::core::game_ui_map_sprites_stop();
             clear_script_bridge();

@@ -36,8 +36,9 @@ bool test_requires_e8()
     return true;
 }
 
-bool test_refuses_split_operand()
+bool test_non_win64_accepts_split_validation()
 {
+#if !VISE_TEST_WIN64
     alignas(8) std::array<uint8_t, 16> code{};
     CallBytes detour{};
     for (std::size_t offset : {4u, 5u, 6u}) {
@@ -49,10 +50,11 @@ bool test_refuses_split_operand()
         std::span<const uint8_t, CallHook::patch_len> expected(code.data() + offset,
                                                                CallHook::patch_len);
         CHECK(!hook.install(code.data() + offset, detour.data(), expected, original, &error));
-        CHECK(error.find("aligned 8-byte word") != std::string::npos);
+        CHECK(error.find("only supported on Windows x64") != std::string::npos);
         CHECK(original.load() == detour.data());
         CHECK(!hook.installed());
     }
+#endif
     return true;
 }
 
@@ -200,28 +202,56 @@ bool test_far_call_uses_nearby_stub()
     return true;
 }
 
-bool test_win64_refuses_split_operand_preserves_state()
+bool test_win64_split_operand_alignments_and_page_boundary()
 {
+    for (std::size_t rem : {4u, 5u, 6u}) {
+        CodePage page;
+        CHECK(page.allocate());
+        auto* original = page.bytes + 64u;
+        auto* site = page.bytes + 128u + rem;
+        std::memcpy(original, sum_args, sizeof(sum_args));
+        const auto expected = write_caller(site, original);
+        const uint8_t before_byte = site[-1];
+        const uint8_t after_byte = site[CallHook::patch_len];
+        CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+
+        g_original = nullptr;
+        CallHook hook;
+        std::string error;
+        CHECK(hook.install(site, reinterpret_cast<void*>(&detour_forward), expected, g_original,
+                           &error));
+        CHECK(hook.installed());
+        CHECK(g_original.load() == original);
+        CHECK(site[-1] == before_byte && site[0] == 0xE8u &&
+              site[CallHook::patch_len] == after_byte);
+        const auto caller = reinterpret_cast<TargetFn>(site - 4u);
+        CHECK(caller(1, 2, 3) == 106);
+
+        CHECK(hook.uninstall());
+        CHECK(!hook.installed());
+        CHECK(site[-1] == before_byte && site[CallHook::patch_len] == after_byte);
+        CHECK(std::memcmp(site, expected.data(), expected.size()) == 0);
+        CHECK(caller(1, 2, 3) == 6);
+    }
+
+    // Only the first page changes protection. The second must stay writable.
     CodePage page;
     CHECK(page.allocate());
     auto* original = page.bytes + 64u;
-    auto* site = page.bytes + CodePage::size - 3u; // operand straddles word and page boundary
-    auto* detour = page.bytes + 256u;
+    auto* site = page.bytes + CodePage::size - 3u;
     std::memcpy(original, sum_args, sizeof(sum_args));
     const auto expected = write_caller(site, original);
     CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
-    // Page two keeps PAGE_EXECUTE_READWRITE for the check below, so flush it alone.
     CHECK(FlushInstructionCache(GetCurrentProcess(), page.bytes + CodePage::size,
                                 CodePage::size) != 0);
 
+    g_original = nullptr;
     CallHook hook;
     std::string error;
-    std::atomic<void*> published{detour};
-    CHECK(!hook.install(site, detour, expected, published, &error));
-    CHECK(error.find("aligned 8-byte word") != std::string::npos);
-    CHECK(!hook.installed());
-    CHECK(std::memcmp(site, expected.data(), expected.size()) == 0);
-    CHECK(published.load() == detour);
+    CHECK(hook.install(site, reinterpret_cast<void*>(&detour_forward), expected, g_original,
+                       &error));
+    CHECK(hook.installed());
+    CHECK(g_original.load() == original);
 
     MEMORY_BASIC_INFORMATION first{};
     MEMORY_BASIC_INFORMATION second{};
@@ -230,6 +260,15 @@ bool test_win64_refuses_split_operand_preserves_state()
     CHECK(first.Protect == PAGE_EXECUTE_READ);
     CHECK(second.Protect == PAGE_EXECUTE_READWRITE);
     const auto caller = reinterpret_cast<TargetFn>(site - 4u);
+    CHECK(caller(1, 2, 3) == 106);
+
+    CHECK(hook.uninstall());
+    CHECK(!hook.installed());
+    CHECK(std::memcmp(site, expected.data(), expected.size()) == 0);
+    CHECK(VirtualQuery(site, &first, sizeof(first)) != 0);
+    CHECK(VirtualQuery(site + 4u, &second, sizeof(second)) != 0);
+    CHECK(first.Protect == PAGE_EXECUTE_READ);
+    CHECK(second.Protect == PAGE_EXECUTE_READWRITE);
     CHECK(caller(1, 2, 3) == 6);
     return true;
 }
@@ -404,11 +443,12 @@ bool test_call_reports_restore_and_flush_failures()
 
 int main()
 {
-    if (!test_requires_e8() || !test_refuses_split_operand())
+    if (!test_requires_e8() || !test_non_win64_accepts_split_validation())
         return 1;
 #if VISE_TEST_WIN64
     if (!test_checks_every_call_byte() || !test_direct_call_retargets_only_operand() ||
-        !test_far_call_uses_nearby_stub() || !test_win64_refuses_split_operand_preserves_state() ||
+        !test_far_call_uses_nearby_stub() ||
+        !test_win64_split_operand_alignments_and_page_boundary() ||
         !test_call_refuses_threads_inside_patch() || !test_call_reports_restore_and_flush_failures())
         return 1;
 #else

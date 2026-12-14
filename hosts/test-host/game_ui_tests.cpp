@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -4893,22 +4894,40 @@ bool test_map_style_validation()
     CHECK(api->map_style_add(api->ctx, nullptr, &style) == VISE_ERR_INVALID_ARG);
     CHECK(api->map_style_add(api->ctx, &good, nullptr) == VISE_ERR_INVALID_ARG);
     auto bad = good;
+    static_assert(offsetof(vise_gameui_map_style_v1, scale) == 32u);
+    static_assert(offsetof(vise_gameui_map_style_v1, category) == 36u);
+    static_assert(sizeof(vise_gameui_map_style_v1) == 40u);
     bad.size = static_cast<uint32_t>(offsetof(vise_gameui_map_style_v1, scale)) - 4u;
     style = 1u;
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     CHECK(style == 0u);
-    // Legacy 32-byte struct succeeds without _SCALE and is rejected with _SCALE.
-    bad = good;
-    bad.size = static_cast<uint32_t>(offsetof(vise_gameui_map_style_v1, scale));
-    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_OK);
-    CHECK(api->map_style_remove(api->ctx, style) == VISE_OK);
-    bad.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
-    CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
-    CHECK(style == 0u);
+    struct LegacyMapStyle {
+        uint32_t size;
+        uint32_t flags;
+        const char* name;
+        uint32_t parent_style;
+        uint32_t sprite;
+        uint32_t sprite_color;
+        uint32_t frame_color;
+    };
+    static_assert(sizeof(LegacyMapStyle) == offsetof(vise_gameui_map_style_v1, scale));
+    LegacyMapStyle legacy{static_cast<uint32_t>(sizeof(LegacyMapStyle)), 0u, "legacy_v1", 0u,
+                          0x9386A142u, 0u, 0u};
+    uint32_t legacy_id = 0u;
+    CHECK(api->map_style_add(api->ctx, reinterpret_cast<const vise_gameui_map_style_v1*>(&legacy),
+                             &legacy_id) == VISE_OK);
+    CHECK(legacy_id == map_style_first);
+    CHECK(api->map_style_remove(api->ctx, legacy_id) == VISE_OK);
+    for (uint32_t flag : {VISE_GAMEUI_MAP_STYLE_SCALE, VISE_GAMEUI_MAP_STYLE_CATEGORY}) {
+        legacy.flags = flag;
+        CHECK(api->map_style_add(api->ctx, reinterpret_cast<const vise_gameui_map_style_v1*>(&legacy),
+                                 &style) == VISE_ERR_INVALID_ARG);
+        CHECK(style == 0u);
+    }
     bad = map_style("");
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     bad = good;
-    bad.flags = 8u;
+    bad.flags = 16u;
     CHECK(api->map_style_add(api->ctx, &bad, &style) == VISE_ERR_INVALID_ARG);
     bad = good;
     bad.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
@@ -4935,7 +4954,7 @@ bool test_map_style_validation()
     g_fake.thread_ok = true;
 
     CHECK(api->map_style_add(api->ctx, &good, &style) == VISE_OK);
-    CHECK(style == map_style_first);
+    CHECK(style == map_style_first + 1u);
     CHECK(api->map_style_remove(api->ctx, 0u) == VISE_ERR_INVALID_ARG);
     CHECK(api->map_style_remove(api->ctx, map_safehouse) == VISE_ERR_NOT_FOUND);
     return true;
@@ -5664,16 +5683,26 @@ bool test_map_sprites_and_sizing()
     std::memcpy(&plate, framed_rec->bytes.data() + 0x54u, sizeof(plate));
     CHECK(plate == 0x11111111u);
 
-    // Style using custom sprite gets auto-white glyph tint and optional scale multiplier.
+    runtime.phone_ready = true;
+    runtime.phone_item_source_symbols_ok = true;
+    runtime.text_ready = true;
+    runtime.map_rows_symbols_ok = true;
+    game_ui_set_map_rows_ready(runtime, true, false);
+    vise_gameui_map_row_v1 row{};
+    row.size = sizeof(row);
+    row.name = "pins";
+    row.label = "Pins";
     vise_gameui_map_style_v1 st = map_style("shaped_style");
     st.sprite = pin_key;
-    st.flags = VISE_GAMEUI_MAP_STYLE_SCALE;
+    CHECK(api->map_row_add(api->ctx, &row, &st.category) == VISE_OK);
+    st.flags = VISE_GAMEUI_MAP_STYLE_SCALE | VISE_GAMEUI_MAP_STYLE_CATEGORY;
     st.scale = 1.5f;
     uint32_t style_key = 0u;
     CHECK(api->map_style_add(api->ctx, &st, &style_key) == VISE_OK);
     const auto* const style_rec = searched(title, style_key);
-    CHECK(style_rec && style_rec->count == 2u); // sprite + auto-white glyph tint
-    const auto* const glyph = static_cast<const uint8_t*>(style_rec->components[1]);
+    CHECK(style_rec && style_rec->count == 3u);
+    CHECK(static_cast<const GameUiMapStyle::Component*>(style_rec->components[1])->key == st.category);
+    const auto* const glyph = static_cast<const uint8_t*>(style_rec->components[2]);
     uint32_t colour = 0u;
     std::memcpy(&colour, glyph + 0x10u, sizeof(colour));
     CHECK(glyph[8] == 0x08u && colour == 0xFFFFFFu);
@@ -5715,6 +5744,8 @@ bool test_map_sprites_and_sizing()
 
     // Releasing pin down to 0 holds drops primary lookup but keeps both secondary keys resolvable.
     CHECK(api->map_style_remove(api->ctx, style_key) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, st.category) == VISE_OK);
+    CHECK(game_ui_map_rows_stop());
     CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
     CHECK(api->map_sprite_remove(api->ctx, framed_key) == VISE_OK);
     CHECK(game_ui_map_sprite_lookup_from(pin_key, other_ret) == nullptr);
@@ -6051,6 +6082,808 @@ bool test_map_style_limits()
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Pause-map filter rows and nested groups tests.
+// ---------------------------------------------------------------------------
+
+bool test_map_row_list_state()
+{
+    MapRowListState state{};
+    const auto focus_row = [](uint32_t idx) -> std::array<uint32_t, 6> {
+        return {kMapRowItemFocused, idx, kMapRowEventList, 0u, 0u, 0u};
+    };
+    const auto focus_marker = [](uint32_t idx) -> std::array<uint32_t, 6> {
+        return {kMapRowItemFocused, idx, kMapRowEventMarkers, 0u, 0u, 0u};
+    };
+    const auto btn = [](uint32_t button) -> std::array<uint32_t, 6> {
+        return {kMapRowItemSelected, 1u, button, 0u, 0u, 0u};
+    };
+
+    CHECK(state.hear(focus_row(0u)) == MapRowHeard::Title);
+    CHECK(!state.due().has_value());
+    state.delivered();
+    auto d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Add);
+    state.added(std::make_pair(9u, 2u));
+
+    CHECK(state.hear(focus_row(9u)) == MapRowHeard::Ours);
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Focus && d->category == 0u);
+    state.showing(2u, 1u); // 2 markers + 1 group at entry 2
+
+    CHECK(state.hear(btn(kMapRowEventRight)) == MapRowHeard::Title);
+    state.delivered();
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && !d->open.has_value() &&
+          d->entry == 0u && d->shows.kind == MapRowShowsKind::Category);
+
+    CHECK(state.hear(focus_marker(2u)) == MapRowHeard::Marker);
+    CHECK(state.hear(focus_marker(1u)) == MapRowHeard::Marker);
+    d = state.due();
+    CHECK(d.has_value() && d->entry == 1u && d->shows.kind == MapRowShowsKind::Category);
+
+    CHECK(state.hear(focus_marker(2u)) == MapRowHeard::Marker);
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && !d->open.has_value() &&
+          d->entry == 2u && d->shows.kind == MapRowShowsKind::Group && d->shows.group == 0u);
+
+    CHECK(state.hear(btn(kMapRowEventRight)) == MapRowHeard::Group);
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && d->open == std::optional<std::size_t>(0u) &&
+          d->entry == 1u && d->shows.kind == MapRowShowsKind::Group && d->shows.group == 0u);
+
+    CHECK(state.hear(btn(kMapRowEventRight)) == MapRowHeard::Group);
+    CHECK(!state.due().has_value());
+
+    state.not_opened(0u);
+    CHECK(state.hear(btn(kMapRowEventRight)) == MapRowHeard::Group);
+    d = state.due();
+    CHECK(d.has_value() && d->open == std::optional<std::size_t>(0u));
+
+    CHECK(state.hear(btn(kMapRowEventLeft)) == MapRowHeard::Group);
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && !d->open.has_value() &&
+          d->entry == 2u && d->shows.kind == MapRowShowsKind::Group && d->shows.group == 0u);
+
+    CHECK(state.refilled());
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && d->entry == 2u);
+
+    CHECK(state.hear(btn(kMapRowEventBack)) == MapRowHeard::Title);
+    state.delivered();
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Keep && d->entry == 0u && d->moved);
+
+    CHECK(state.hear(focus_row(3u)) == MapRowHeard::Title);
+    CHECK(!state.due().has_value());
+    state.delivered();
+    d = state.due();
+    CHECK(d.has_value() && d->kind == MapRowDueKind::Restore && d->restore_index == 3u);
+    CHECK(state.due() == d);
+    state.restored(3u);
+    CHECK(!state.has_due());
+    CHECK(!state.refilled());
+    return true;
+}
+
+class FakeMapRowHeap final : public MapRowHeap {
+public:
+    struct Obj {
+        uint64_t addr = 0u;
+        uint32_t kind = 0u;
+        uint64_t klass = 0u;
+        uint64_t total_bytes = 0u;
+    };
+
+    std::map<uint64_t, uint64_t> words;
+    std::vector<Obj> objects;
+    std::map<uint32_t, uint64_t> handles;
+    uint64_t next_addr = 0x200000u;
+    int allocs_left = -1;
+    uint64_t fail_write = 0u;
+    uint64_t fail_notify = 0u;
+    std::vector<uint64_t> field_notifies;
+    std::vector<uint64_t> append_notifies;
+    std::vector<std::tuple<uint64_t, uint32_t, uint32_t>> rebuilds;
+    std::vector<std::tuple<uint64_t, uint32_t, uint32_t, uint32_t>> binds;
+
+    void add_object(uint64_t addr, uint32_t kind, uint64_t klass, uint64_t field_bytes)
+    {
+        objects.push_back({addr, kind, klass, kMapVmFields + field_bytes});
+        words[addr] = klass;
+    }
+
+    bool read_u64(uint64_t address, uint64_t& out) const noexcept override
+    {
+        const auto it = words.find(address);
+        if (it == words.end())
+            return false;
+        out = it->second;
+        return true;
+    }
+
+    bool read_u32(uint64_t address, uint32_t& out) const noexcept override
+    {
+        const uint64_t aligned = address & ~7ull;
+        const uint64_t shift = (address & 7ull) * 8u;
+        const auto it = words.find(aligned);
+        if (it == words.end())
+            return false;
+        out = static_cast<uint32_t>((it->second >> shift) & 0xFFFFFFFFull);
+        return true;
+    }
+
+    bool object_info(uint64_t object, uint32_t& out_kind, uint64_t& out_class,
+                     uint64_t& out_total_bytes) const noexcept override
+    {
+        for (const auto& o : objects) {
+            if (o.addr == object) {
+                out_kind = o.kind;
+                out_class = o.klass;
+                out_total_bytes = o.total_bytes;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool make_object(uint64_t klass, uint64_t& out_object) noexcept override
+    {
+        if (allocs_left == 0)
+            return false;
+        if (allocs_left > 0)
+            --allocs_left;
+        for (const auto& o : objects) {
+            if (o.klass == klass) {
+                const uint64_t addr = next_addr;
+                next_addr += 0x100u;
+                objects.push_back({addr, o.kind, klass, o.total_bytes});
+                words[addr] = klass;
+                out_object = addr;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool make_array(uint64_t element_class, uint32_t length, uint64_t& out_array) noexcept override
+    {
+        if (allocs_left == 0)
+            return false;
+        if (allocs_left > 0)
+            --allocs_left;
+        const uint64_t addr = next_addr;
+        next_addr += 0x200u + 8u * static_cast<uint64_t>(length);
+        objects.push_back({addr, kMapVmArrayType, 0x100500u, 0x20u + 8u * length});
+        words[addr] = 0x100500u;
+        words[addr + kMapVmArrayLength] = (static_cast<uint64_t>(length) << 32u) | length;
+        words[addr + kMapVmArrayRefTagOffset] = kMapVmArrayRefTag;
+        words[addr + kMapVmArrayClass] = element_class;
+        for (uint32_t i = 0u; i < length; ++i)
+            words[addr + kMapVmArrayElements + 8u * i] = 0u;
+        out_array = addr;
+        return true;
+    }
+
+    bool copy_fields(uint64_t from, uint64_t to, uint64_t total_bytes) noexcept override
+    {
+        const uint64_t count = (total_bytes - kMapVmFields + 7u) / 8u;
+        for (uint64_t i = 0u; i < count; ++i) {
+            const auto it = words.find(from + kMapVmFields + 8u * i);
+            if (it != words.end())
+                words[to + kMapVmFields + 8u * i] = it->second;
+        }
+        return true;
+    }
+
+    bool write_ref(uint64_t place, uint64_t value) noexcept override
+    {
+        words[place] = value;
+        if (place == fail_write) {
+            fail_write = 0u;
+            return false;
+        }
+        return true;
+    }
+
+    bool write_u32(uint64_t place, uint32_t value) noexcept override
+    {
+        if (place == fail_write) {
+            fail_write = 0u;
+            return false;
+        }
+        const uint64_t aligned = place & ~7ull;
+        const uint64_t shift = (place & 7ull) * 8u;
+        const uint64_t cur = words[aligned];
+        words[aligned] = (cur & ~(0xFFFFFFFFull << shift)) | (static_cast<uint64_t>(value) << shift);
+        return true;
+    }
+
+    bool set_element(uint64_t array, uint32_t index, uint64_t value) noexcept override
+    {
+        words[array + kMapVmArrayElements + 8u * index] = value;
+        return true;
+    }
+
+    bool notify_field(uint64_t field) noexcept override
+    {
+        if (field == fail_notify) {
+            fail_notify = 0u;
+            if (recovery) {
+                recovery->words.swap(words);
+                recovery->objects.swap(objects);
+            }
+            return false;
+        }
+        field_notifies.push_back(field);
+        return true;
+    }
+
+    FakeMapRowHeap* recovery = nullptr;
+
+    bool notify_appended(uint64_t field) noexcept override
+    {
+        if (recovery && !append_notifies.empty()) {
+            // After a fault only the independent adapter can access the live list.
+            recovery->words.swap(words);
+            recovery->objects.swap(objects);
+            return false;
+        }
+        append_notifies.push_back(field);
+        return true;
+    }
+
+    bool rebuild_items(uint64_t items, uint32_t count, uint32_t focus) noexcept override
+    {
+        rebuilds.emplace_back(items, count, focus);
+        (void)write_u32(items + kMapItemsFocus, focus);
+        // Simulate binding realized descriptors matching what is in the bound list.
+        uint64_t rows_ptr = 0u;
+        (void)read_u64(items + kMapItemsRows, rows_ptr);
+        (void)write_u32(items + kMapItemsRowCount, count);
+        if (rows_ptr != 0u && count > 0u) {
+            uint64_t list = 0u;
+            uint64_t storage = 0u;
+            if (read_u64(strip_addr_ + kMapStripSource, list) &&
+                read_u64(list + kMapVmListStorage, storage)) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    uint64_t entry = 0u;
+                    uint32_t tmpl = 0u;
+                    if (read_u64(storage + kMapVmArrayElements + 8u * i, entry) &&
+                        read_u32(entry + kMapEntryWord, tmpl)) {
+                        (void)bind_row(items, i, i, tmpl);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool bind_row(uint64_t items, uint32_t index, uint32_t relative,
+                  uint32_t template_hash) noexcept override
+    {
+        binds.emplace_back(items, index, relative, template_hash);
+        uint64_t rows_ptr = 0u;
+        if (!read_u64(items + kMapItemsRows, rows_ptr) || rows_ptr == 0u)
+            return false;
+        const uint64_t desc = rows_ptr + kMapItemRowBytes * relative;
+        words[desc + kMapItemRowPath] = 0x9999u;
+        (void)write_u32(desc + kMapItemRowTemplate, template_hash);
+        return true;
+    }
+
+    uint64_t resolve_handle(uint32_t handle) const noexcept override
+    {
+        const auto it = handles.find(handle);
+        return it == handles.end() ? 0u : it->second;
+    }
+
+    uint64_t strip_addr_ = 0u;
+};
+
+bool test_map_row_heap_ops()
+{
+    constexpr uint64_t source_at = 0x10000u;
+    constexpr uint64_t list_at = 0x11000u;
+    constexpr uint64_t storage_at = 0x12000u;
+    constexpr uint64_t strip_at = 0x13000u;
+    constexpr uint64_t items_at = 0x14000u;
+    constexpr uint64_t bound_at = 0x15000u;
+    constexpr uint64_t title_entries_at = 0x16000u;
+    constexpr uint64_t descriptors_at = 0x17000u;
+    constexpr uint64_t delegate_at = 0x18000u;
+    constexpr uint64_t wrapper_cls = 0x100100u;
+    constexpr uint64_t row_cls = 0x100200u;
+    constexpr uint64_t entry_cls = 0x100300u;
+    constexpr uint64_t group_cls = 0x100400u;
+    constexpr uint64_t heading_cls = 0x100600u;
+
+    auto make_fixture = [&]() {
+        FakeMapRowHeap h;
+        h.strip_addr_ = strip_at;
+        h.add_object(source_at, kMapRowSourceType, 0x100010u, 0x48u);
+        h.words[source_at + kMapSourceRows] = list_at;
+        h.words[source_at + kMapSourceStrip] = strip_at;
+        (void)h.write_u32(source_at + kMapSourceHeading, 0x1458B7E2u);
+
+        h.add_object(list_at, kMapRowListType, 0x100020u, 0x18u);
+        h.words[list_at + kMapVmListStorage] = storage_at;
+        h.words[list_at + kMapVmListCount] = (9ull << 32u) | 9ull;
+        h.add_object(storage_at, kMapVmArrayType, 0x100500u, 0x20u + 8u * 16u);
+        h.words[storage_at + kMapVmArrayLength] = (16ull << 32u) | 16ull;
+        h.words[storage_at + kMapVmArrayRefTagOffset] = kMapVmArrayRefTag;
+        h.words[storage_at + kMapVmArrayClass] = wrapper_cls;
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            const uint64_t w = 0x30000u + 0x100u * i;
+            const uint64_t r = 0x30080u + 0x100u * i;
+            h.add_object(w, kMapRowWrapperType, wrapper_cls, 0x10u);
+            h.words[w + kMapVmFields] = r;
+            h.add_object(r, kMapRowItemType, row_cls, 0x20u);
+            h.words[r + kMapVmFields] = static_cast<uint64_t>(i) << 32u;
+            h.words[r + kMapFilterRowPicture] = 0xAAA0u + i;
+            h.words[r + kMapFilterRowLabel] = (1ull << 32u) | (0x11110000u + i);
+            h.words[storage_at + kMapVmArrayElements + 8u * i] = w;
+        }
+        for (uint32_t i = 9u; i < 16u; ++i)
+            h.words[storage_at + kMapVmArrayElements + 8u * i] = 0u;
+
+        // Strip + items + bound list + class prototypes for make_object.
+        h.add_object(strip_at, kMapStripType, 0x100030u, 0x20u);
+        h.words[strip_at + kMapStripItems] = items_at;
+        h.words[strip_at + kMapStripSource] = bound_at;
+        h.add_object(items_at, kMapStripItemsType, 0x100040u, 0x150u);
+        (void)h.write_u32(items_at + kMapItemsFocus, 0u);
+        (void)h.write_u32(items_at + kMapItemsRowCount, 1u);
+        h.words[items_at + kMapItemsRows] = descriptors_at;
+        (void)h.write_u32(items_at + kMapItemsDelegate, 0x80000012u);
+        h.handles[0x80000012u] = delegate_at;
+
+        h.add_object(bound_at, kMapStripBoundType, 0x100050u, 0x18u);
+        h.words[bound_at + kMapVmListStorage] = title_entries_at;
+        h.words[bound_at + kMapVmListCount] = (1ull << 32u) | 1ull;
+        h.add_object(title_entries_at, kMapVmArrayType, 0x100500u, 0x20u + 8u * 4u);
+        h.words[title_entries_at + kMapVmArrayLength] = (4ull << 32u) | 4ull;
+        h.words[title_entries_at + kMapVmArrayRefTagOffset] = kMapVmArrayRefTag;
+        h.words[title_entries_at + kMapVmArrayClass] = entry_cls;
+        h.add_object(0x50000u, kMapEntryType, entry_cls, kMapEntryBytes);
+        h.add_object(0x50100u, kMapGroupType, group_cls, kMapGroupBytes);
+        h.add_object(0x50200u, kMapSubHeadingType, heading_cls, kMapSubHeadingBytes);
+        h.words[title_entries_at + kMapVmArrayElements] = 0x50000u;
+        return h;
+    };
+
+    // Filter row append + row_key + rollback on allocation failure + partial notify failure.
+    {
+        auto h = make_fixture();
+        h.allocs_left = 3; // fails on 2nd row object after staging 2nd wrapper
+        const std::vector<MapFilterRowSpec> specs = {{0x4C415300u, 0x11223344ull},
+                                                     {0x4C415301u, 0u}};
+        const auto fail_res = map_filter_rows_add(h, h, [&]() { return source_at + kMapSourceRows; }, specs);
+        CHECK(!fail_res.ok && fail_res.added == 0u);
+        CHECK(h.append_notifies.empty());
+        uint64_t slot9 = 1u;
+        uint64_t slot10 = 1u;
+        CHECK(h.read_u64(storage_at + kMapVmArrayElements + 8u * 9u, slot9) && slot9 == 0u);
+        CHECK(h.read_u64(storage_at + kMapVmArrayElements + 8u * 10u, slot10) && slot10 == 0u);
+    }
+    {
+        auto h = make_fixture();
+        FakeMapRowHeap recovery;
+        h.recovery = &recovery;
+        const std::vector<MapFilterRowSpec> specs = {{0x4C415300u, 0x11223344ull},
+                                                     {0x4C415301u, 0u}};
+        const auto part_res = map_filter_rows_add(
+            h, recovery, [&]() { return source_at + kMapSourceRows; }, specs);
+        CHECK(!part_res.ok && part_res.titles == 9u && part_res.added == 1u);
+        uint32_t vis_count = 0u;
+        CHECK(recovery.read_u32(list_at + kMapVmListCount, vis_count) && vis_count == 10u);
+        uint64_t slot9 = 0u;
+        uint64_t slot10 = 1u;
+        CHECK(recovery.read_u64(storage_at + kMapVmArrayElements + 8u * 9u, slot9) && slot9 != 0u);
+        CHECK(recovery.read_u64(storage_at + kMapVmArrayElements + 8u * 10u, slot10) && slot10 == 0u);
+    }
+    {
+        auto h = make_fixture();
+        const std::vector<MapFilterRowSpec> specs = {{0x4C415300u, 0x11223344ull},
+                                                     {0x4C415301u, 0u}};
+        const auto res = map_filter_rows_add(h, h, [&]() { return source_at + kMapSourceRows; }, specs);
+        CHECK(res.ok && res.titles == 9u && res.added == 2u);
+        CHECK(h.append_notifies.size() == 2u);
+        uint32_t key = 0u;
+        CHECK(map_filter_row_key(h, source_at, 8u, key) && key == 0x11110008u);
+        CHECK(map_filter_row_key(h, source_at, 9u, key) && key == 0x4C415300u);
+        CHECK(!map_filter_row_key(h, source_at, 11u, key));
+    }
+
+    // Strip show (markers + group), lay (including wraparound), give_back.
+    {
+        auto h = make_fixture();
+        std::optional<MapStripShown> shown;
+        const MapStripRow rows[3] = {
+            {MapStripRowKind::Marker, 0x00010203u},
+            {MapStripRowKind::Marker, 0x00040506u},
+            {MapStripRowKind::Group, 0x4C415310u},
+        };
+        MapStripRequest req{};
+        req.classes = {entry_cls, group_cls, heading_cls};
+        req.category = 0x4D524F57u;
+        req.heading = 0x4C415300u;
+        req.rows = rows;
+        req.row_count = 3u;
+        req.focus = 0u;
+        h.fail_write = bound_at + kMapVmListStorage;
+        CHECK(!map_marker_strip_show(h, h, [&]() { return source_at; }, shown, req).ok);
+        CHECK(h.words.at(bound_at + kMapVmListStorage) == title_entries_at);
+
+        auto fault = make_fixture();
+        FakeMapRowHeap recovery;
+        fault.recovery = &recovery;
+        fault.fail_notify = source_at + kMapSourceHeading;
+        recovery.fail_notify = source_at + kMapSourceHeading;
+        CHECK(!map_marker_strip_show(fault, recovery, [&]() { return source_at; }, shown, req).ok);
+        CHECK(recovery.words.at(bound_at + kMapVmListStorage) == title_entries_at);
+        CHECK(map_marker_strip_give_back(recovery, source_at, shown).back == MapStripBack::PutBack);
+
+        h.fail_write = bound_at + kMapVmListCount;
+        CHECK(!map_marker_strip_show(h, h, [&]() { return source_at; }, shown, req).ok);
+        CHECK(h.words.at(bound_at + kMapVmListStorage) == title_entries_at);
+
+        const auto show_res = map_marker_strip_show(h, h, [&]() { return source_at; }, shown, req);
+        CHECK(show_res.ok && show_res.changed && shown.has_value());
+
+        auto group = req;
+        const MapStripRow heading{MapStripRowKind::Heading, rows[2].value};
+        group.rows = &heading;
+        group.row_count = 1u;
+        h.allocs_left = 1;
+        CHECK(!map_marker_strip_show(h, h, [&]() { return source_at; }, shown, group).ok);
+
+        // Second show with same rows and focus_moved=false is a no-op.
+        const auto noop_res = map_marker_strip_show(h, h, [&]() { return source_at; }, shown, req);
+        CHECK(noop_res.ok && !noop_res.changed);
+
+        // Simulate script delegate clobbering slots [2, 0] (wraparound 2..1) with stock entry.
+        uint64_t our_storage = 0u;
+        CHECK(h.read_u64(bound_at + kMapVmListStorage, our_storage));
+        h.words[our_storage + kMapVmArrayElements + 8u * 2u] = 0x50000u;
+        h.words[our_storage + kMapVmArrayElements + 8u * 0u] = 0x50000u;
+        (void)h.write_u32(items_at + kMapItemsRowCount, 2u);
+        const auto lay_res = map_marker_strip_lay(h, source_at, delegate_at, 2u, 1u);
+        CHECK(lay_res.ok && lay_res.laid);
+        uint64_t restored2 = 0u;
+        uint64_t backup2 = 0u;
+        CHECK(h.read_u64(our_storage + kMapVmArrayElements + 8u * 2u, restored2));
+        CHECK(h.read_u64(our_storage + kMapVmArrayElements + 8u * 6u, backup2));
+        CHECK(restored2 == backup2);
+        uint64_t restored0 = 0u;
+        uint64_t backup0 = 0u;
+        CHECK(h.read_u64(our_storage + kMapVmArrayElements, restored0));
+        CHECK(h.read_u64(our_storage + kMapVmArrayElements + 8u * 4u, backup0));
+        CHECK(restored0 == backup0);
+
+        h.allocs_left = -1;
+        CHECK(map_marker_strip_show(h, h, [&]() { return source_at; }, shown, group).ok);
+        h.fail_notify = source_at + kMapSourceHeading;
+        h.field_notifies.clear();
+        CHECK(!map_marker_strip_give_back(h, source_at, shown).ok);
+        const auto back_res = map_marker_strip_give_back(h, source_at, shown);
+        CHECK(back_res.ok && back_res.back == MapStripBack::PutBack && !shown.has_value());
+        CHECK(h.field_notifies == std::vector<uint64_t>{source_at + kMapSourceHeading});
+        uint64_t cur_storage = 0u;
+        uint32_t cur_heading = 0u;
+        CHECK(h.read_u64(bound_at + kMapVmListStorage, cur_storage) && cur_storage == title_entries_at);
+        CHECK(h.read_u32(source_at + kMapSourceHeading, cur_heading) && cur_heading == 0x1458B7E2u);
+        CHECK(map_marker_strip_filled_by(h, source_at, delegate_at));
+
+        CHECK(map_marker_strip_show(h, h, [&]() { return source_at; }, shown, req).ok);
+        h.words[bound_at + kMapVmListStorage] = title_entries_at;
+        h.fail_notify = source_at + kMapSourceHeading;
+        CHECK(!map_marker_strip_give_back(h, source_at, shown).ok);
+        h.fail_write = source_at + kMapSourceHeading;
+        h.field_notifies.clear();
+        (void)map_marker_strip_give_back(h, source_at, shown);
+        CHECK(h.field_notifies == std::vector<uint64_t>{source_at + kMapSourceHeading});
+    }
+
+    // Row picture fit (full-colour + glyph) and colour filter.
+    {
+        const uint8_t src[16] = {
+            210u, 45u, 50u, 255u,  3u, 5u, 7u, 127u,
+            20u,  40u, 60u, 0u,    10u, 20u, 30u, 255u,
+        };
+        std::vector<uint8_t> fitted_img;
+        CHECK(map_row_fit_picture(src, 2u, 2u, false, fitted_img));
+        CHECK(fitted_img.size() == 128u * 128u * 4u);
+        CHECK(fitted_img[(25u * 128u + 26u) * 4u + 3u] == 0u);
+        CHECK(fitted_img[(26u * 128u + 26u) * 4u + 3u] == 255u);
+        CHECK(fitted_img[(26u * 128u + 26u) * 4u + 0u] == 210u);
+
+        std::vector<uint8_t> fitted_glyph;
+        CHECK(map_row_fit_picture(src, 2u, 2u, true, fitted_glyph));
+        CHECK(fitted_glyph[(26u * 128u + 26u) * 4u + 0u] == 255u);
+        CHECK(fitted_glyph[(26u * 128u + 26u) * 4u + 1u] == 255u);
+        CHECK(fitted_glyph[(26u * 128u + 26u) * 4u + 2u] == 255u);
+        CHECK(fitted_glyph[(26u * 128u + 26u) * 4u + 3u] == 255u);
+        CHECK(fitted_glyph[0u] == 255u && fitted_glyph[3u] == 0u);
+
+        const uint64_t kept[1] = {0x123456789ABCDEF0ull};
+        CHECK(map_row_filter_colour(true, kept[0], kept, 1u, 0x801E1E1Eu) == 0x80FFFFFFu);
+        CHECK(map_row_filter_colour(true, 0x999u, kept, 1u, 0x801E1E1Eu) == 0x801E1E1Eu);
+        CHECK(map_row_filter_colour(false, kept[0], kept, 1u, 0x801E1E1Eu) == 0x801E1E1Eu);
+    }
+    return true;
+}
+
+static uint32_t g_fake_cat_setter_arg = 0u;
+static void fake_cat_setter(void* blip, uint32_t hash)
+{
+    g_fake_cat_setter_arg = hash;
+    if (blip && hash == 0xA7BCE98Fu) {
+        std::memcpy(static_cast<uint8_t*>(blip) + 0x110u, &hash, sizeof(hash));
+    }
+}
+
+static uint32_t g_fake_cat_test_arg = 0u;
+static uint8_t fake_cat_test(const void*, uint32_t hash)
+{
+    g_fake_cat_test_arg = hash;
+    return hash == 0xA7BCE98Fu ? 1u : 0u;
+}
+
+static uint32_t g_fake_first_filter_calls = 0u;
+static uint32_t g_fake_second_filter_calls = 0u;
+static void fake_first_filter() { ++g_fake_first_filter_calls; }
+static void fake_second_filter() { ++g_fake_second_filter_calls; }
+static void fake_ctx_lock(void*) {}
+static void fake_colour_resolve(const void*, uint32_t* out) { *out = 0xFF1E1E1Eu; }
+static uint8_t fake_row_search_fallback(const void*, uint16_t, uint32_t, uint32_t, const void**)
+{
+    return 0u;
+}
+static const void* fake_record_search_fallback(const void*, uint16_t, uint32_t) { return nullptr; }
+static uint32_t g_fake_push_fallback = 0u;
+static void fake_push_fallback(const uint32_t* key) { g_fake_push_fallback = key ? *key : 0u; }
+
+bool test_map_row_registry_and_styles()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_item_source_symbols_ok = true;
+    runtime.phone_ready.store(true, std::memory_order_release);
+    runtime.text_ready.store(true, std::memory_order_release);
+    runtime.map_rows_symbols_ok = true;
+    runtime.map_row_colours_symbols_ok = true;
+
+    int fake_cat_vtable = 0;
+    int fake_img_vtable = 0;
+    uint32_t stack_room = 8u;
+    uint32_t stack_count = 1u;
+    uint32_t stack_keys_buf[8] = {0x1458B7E2u};
+    uint32_t* stack_keys_ptr = stack_keys_buf;
+    uint32_t pair_new = 0u;
+    uint32_t pair_old = 0u;
+    int pair_lock = 0;
+    runtime.game.map_category_vtable = &fake_cat_vtable;
+    runtime.game.map_image_element_vtable = &fake_img_vtable;
+    runtime.game.map_ctx_stack_room = &stack_room;
+    runtime.game.map_ctx_stack_count = &stack_count;
+    runtime.game.map_ctx_stack_keys = &stack_keys_ptr;
+    runtime.game.map_ctx_pair_lock = &pair_lock;
+    runtime.game.map_ctx_pair_new = &pair_new;
+    runtime.game.map_ctx_pair_old = &pair_old;
+    runtime.game.map_ctx_lock_enter = &fake_ctx_lock;
+    runtime.game.map_ctx_lock_leave = &fake_ctx_lock;
+    runtime.game.map_first_filter = &fake_first_filter;
+    runtime.game.map_second_filter = &fake_second_filter;
+    g_fake_first_filter_calls = 0u;
+    g_fake_second_filter_calls = 0u;
+    g_fake_push_fallback = 0u;
+
+    auto& tr = game_ui_map_row_trampolines();
+    tr.cat_setter.store(reinterpret_cast<void*>(&fake_cat_setter));
+    tr.cat_test_0.store(reinterpret_cast<void*>(&fake_cat_test));
+    tr.cat_test_1.store(reinterpret_cast<void*>(&fake_cat_test));
+    tr.first_search_0.store(reinterpret_cast<void*>(&fake_row_search_fallback));
+    tr.second_search.store(reinterpret_cast<void*>(&fake_row_search_fallback));
+    tr.record_search.store(reinterpret_cast<void*>(&fake_record_search_fallback));
+    tr.push.store(reinterpret_cast<void*>(&fake_push_fallback));
+    tr.row_colour.store(reinterpret_cast<void*>(&fake_colour_resolve));
+
+    runtime.map_rows_peek_only = true;
+    game_ui_set_map_rows_ready(runtime, true, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(std::strstr(runtime.status_text.data(), "map_rows=ready") != nullptr);
+
+    uint32_t top_id = 0u;
+    vise_gameui_map_row_v1 row{};
+    row.size = sizeof(row);
+    row.name = "spots";
+    row.label = "Spots";
+    CHECK(api->map_row_add(api->ctx, &row, &top_id) == VISE_OK);
+    CHECK(top_id == 0x4D524F57u);
+
+    uint32_t child_id = 0u;
+    vise_gameui_map_row_v1 child{};
+    child.size = sizeof(child);
+    child.name = "shapes";
+    child.label = "Shapes";
+    child.parent = top_id;
+    CHECK(api->map_row_add(api->ctx, &child, &child_id) == VISE_OK);
+    CHECK(child_id == top_id + 1u);
+
+    // Deeper nesting (child of child) and picture on child are refused.
+    uint32_t bad_id = 0u;
+    vise_gameui_map_row_v1 deep = child;
+    deep.name = "deeper";
+    deep.parent = child_id;
+    CHECK(api->map_row_add(api->ctx, &deep, &bad_id) == VISE_ERR_NOT_FOUND);
+    vise_gameui_map_row_v1 child_img = child;
+    const uint8_t px[4] = {255u, 0u, 0u, 255u};
+    child_img.rgba = px;
+    child_img.width = 1u;
+    child_img.height = 1u;
+    CHECK(api->map_row_add(api->ctx, &child_img, &bad_id) == VISE_ERR_INVALID_ARG);
+
+    // 7 top-level row cap: add 6 more, then 8th fails with OUT_OF_MEMORY.
+    uint32_t extra_ids[6]{};
+    for (int i = 0; i < 6; ++i) {
+        std::string n = "top_" + std::to_string(i);
+        vise_gameui_map_row_v1 r{};
+        r.size = sizeof(r);
+        r.name = n.c_str();
+        r.label = n.c_str();
+        CHECK(api->map_row_add(api->ctx, &r, &extra_ids[i]) == VISE_OK);
+    }
+    vise_gameui_map_row_v1 eighth{};
+    eighth.size = sizeof(eighth);
+    eighth.name = "eighth";
+    eighth.label = "Eighth";
+    CHECK(api->map_row_add(api->ctx, &eighth, &bad_id) == VISE_ERR_OUT_OF_MEMORY);
+    for (uint32_t id : extra_ids)
+        CHECK(api->map_row_remove(api->ctx, id) == VISE_OK);
+
+    // Without an explicit style parent, only the child and its parent row match.
+    uint32_t child_style_id = 0u;
+    auto cs = map_style("child_pin");
+    cs.flags = VISE_GAMEUI_MAP_STYLE_CATEGORY;
+    cs.category = child_id;
+    CHECK(api->map_style_add(api->ctx, &cs, &child_style_id) == VISE_OK);
+    const auto* rec = searched(title, child_style_id);
+    CHECK(rec != nullptr && rec->count == 2u);
+
+    // Category setter translates our hash to STAND_IN for original, then writes ours to +0x110.
+    alignas(8) uint8_t fake_blip[0x150]{};
+    game_ui_map_cat_set(fake_blip, child_id);
+    uint32_t stored_cat = 0u;
+    std::memcpy(&stored_cat, fake_blip + 0x110u, sizeof(stored_cat));
+    CHECK(g_fake_cat_setter_arg == 0xA7BCE98Fu && stored_cat == child_id);
+    CHECK(game_ui_map_cat_shown_0(nullptr, child_id) == 1u && g_fake_cat_test_arg == 0xA7BCE98Fu);
+
+    const void* node_ptr = nullptr;
+    CHECK(game_ui_map_row_search_shown_0(nullptr, 0u, 0u, top_id, &node_ptr) == 1u);
+    const auto* shown_node = static_cast<const GameUiMapFilterNode*>(node_ptr);
+    CHECK(shown_node->row == top_id && shown_node->node_count == 2u &&
+          shown_node->nodes[0].filter == 0x1C2B877Du && shown_node->nodes[1].filter == top_id);
+    const void* top_set = game_ui_map_row_record_search(nullptr, 0u, top_id);
+    const void* child_set = game_ui_map_row_record_search(nullptr, 0u, child_id);
+    CHECK(top_set != nullptr && child_set != nullptr);
+
+    CHECK(game_ui_map_style_shown(child_set, child_style_id) == 1u);
+    CHECK(game_ui_map_style_shown(top_set, child_style_id) == 1u);
+    g_set_asked.clear();
+    CHECK(game_ui_map_style_shown(top_set, map_safehouse) == 0u);
+    CHECK(g_set_asked.empty());
+    const std::vector<uint32_t> safehouses{map_safehouse};
+    CHECK(game_ui_map_style_shown(&safehouses, child_style_id) == 0u);
+
+    game_ui_map_row_push(&top_id);
+    CHECK(stack_count == 1u && stack_keys_buf[0] == top_id && pair_new == top_id &&
+          pair_old == 0x1458B7E2u && g_fake_first_filter_calls == 1u &&
+          g_fake_second_filter_calls == 1u);
+    const uint32_t stock_key = 0x1458B7E2u;
+    game_ui_map_row_push(&stock_key);
+    CHECK(g_fake_push_fallback == stock_key);
+
+    // Row colour hook keeps full colours for full-colour row picture keys.
+    alignas(8) uint8_t img_elem[0x180]{};
+    const void* vtbl = &fake_img_vtable;
+    std::memcpy(img_elem, &vtbl, sizeof(vtbl));
+    runtime.picture_ready = true;
+    runtime.picture_override = true;
+    const uint64_t store_vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &store_vtable, sizeof(store_vtable));
+    auto pictured = row;
+    pictured.width = pictured.height = 1u;
+    pictured.rgba = px;
+    CHECK(api->map_row_add(api->ctx, &pictured, &top_id) == VISE_OK);
+    const uint64_t kept_key = runtime.map_rows[0].picture_key;
+    runtime.map_rows_opening_holds.push_back({top_id, 0u, kept_key, false});
+    CHECK(api->map_row_add(api->ctx, &row, &top_id) == VISE_OK);
+    std::memcpy(img_elem + 0x178u, &kept_key, sizeof(kept_key));
+    uint32_t col = 0u;
+    game_ui_map_row_colour(img_elem, &col);
+    CHECK(col == 0xFFFFFFFFu);
+    CHECK(api->map_row_remove(api->ctx, top_id) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, top_id) == VISE_OK);
+
+    CHECK(api->map_row_remove(api->ctx, top_id) == VISE_ERR_INVALID_ARG);
+
+    // Moving a group to another parent updates live filter membership immediately.
+    uint32_t top2_id = 0u;
+    vise_gameui_map_row_v1 row2{};
+    row2.size = sizeof(row2);
+    row2.name = "second_top";
+    row2.label = "Second";
+    CHECK(api->map_row_add(api->ctx, &row2, &top2_id) == VISE_OK);
+    const void* top2_set = game_ui_map_row_record_search(nullptr, 0u, top2_id);
+    CHECK(top2_set != nullptr);
+    CHECK(game_ui_map_style_shown(top2_set, child_style_id) == 0u);
+    vise_gameui_map_row_v1 moved_child = child;
+    moved_child.parent = top2_id;
+    uint32_t moved_id = 0u;
+    CHECK(api->map_row_add(api->ctx, &moved_child, &moved_id) == VISE_OK && moved_id == child_id);
+    CHECK(game_ui_map_style_shown(top_set, child_style_id) == 0u);
+    CHECK(game_ui_map_style_shown(top2_set, child_style_id) == 1u);
+    CHECK(api->map_row_remove(api->ctx, child_id) == VISE_OK); // drop extra hold from move
+
+    CHECK(api->map_style_remove(api->ctx, child_style_id) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, child_id) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, top2_id) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, top_id) == VISE_OK);
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+    runtime.game.slot_holders = [](void*, uint32_t) -> uint32_t { return 2u; };
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.texture_set_release_done.load() != runtime.texture_set_release_asked.load());
+    game_ui_map_row_colour(img_elem, &col);
+    CHECK(col == 0xFF1E1E1Eu);
+    runtime.game.slot_holders = &fake_slot_holders;
+    game_ui_map_rows_tick();
+    CHECK(g_fake.remove_calls == 1);
+    CHECK(runtime.texture_set_release_done.load() == runtime.texture_set_release_asked.load());
+
+    runtime.pictures[0].key = kept_key;
+    runtime.pending_map_row_picture_releases.push_back(kept_key);
+    runtime.picture_ready = false;
+    (void)game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0));
+    game_ui_game_thread_tick(runtime);
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+
+    uint32_t source_class[7]{};
+    source_class[6] = kMapRowSourceType;
+    uint64_t source[kMapSourceRows / sizeof(uint64_t) + 1u]{reinterpret_cast<uint64_t>(source_class)};
+    runtime.map_rows_source = reinterpret_cast<uint64_t>(source);
+    auto& state = runtime.map_rows_list_state;
+    state.added(std::make_pair(9u, 1u));
+    state.hear({kMapRowItemFocused, 9u, kMapRowEventList});
+    state.hear({kMapRowItemFocused, 3u, kMapRowEventList});
+    state.delivered();
+    runtime.map_rows_due_pending = true;
+    game_ui_map_rows_tick();
+    CHECK(state.has_due());
+    runtime.map_rows_source = 0u;
+
+    runtime.map_rows_shown.emplace();
+    CHECK(!game_ui_restore_map_strip(runtime, std::chrono::milliseconds(0)));
+    game_ui_map_rows_tick();
+    CHECK(game_ui_map_rows_stop());
+    CHECK(runtime.map_rows_shown.has_value());
+    CHECK(game_ui_map_stop());
+
+    // Retained custom filter set token stays safe across both stops and never hits fake lookup.
+    g_set_asked.clear();
+    CHECK(game_ui_map_style_shown(top_set, map_safehouse) == 0u);
+    CHECK(game_ui_map_style_shown(top_set, child_style_id) == 0u);
+    CHECK(g_set_asked.empty());
+    std::array<uint8_t, 0x18> token_prefix{};
+    std::memcpy(token_prefix.data(), top_set, token_prefix.size());
+    for (const uint8_t b : token_prefix)
+        CHECK(b == 0u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -6115,7 +6948,9 @@ int main()
 #if defined(_WIN32) && defined(_M_X64)
         !test_map_sprite_jump_hooks_real_alignment() ||
 #endif
-        !test_map_style_limits()) {
+        !test_map_style_limits() ||
+        !test_map_row_list_state() || !test_map_row_heap_ops() ||
+        !test_map_row_registry_and_styles()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

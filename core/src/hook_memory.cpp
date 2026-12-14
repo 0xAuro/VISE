@@ -48,13 +48,90 @@ SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
     const auto address = reinterpret_cast<std::uintptr_t>(site);
     const auto word_addr = align_down(address, sizeof(uint64_t));
     const auto word_offset = address - word_addr;
-    const uint64_t current = read_code_word(word_addr);
-    uint64_t desired = current;
-    auto* bytes = reinterpret_cast<uint8_t*>(&desired) + word_offset;
-    if (std::memcmp(bytes, expected.data(), expected.size()) != 0)
+    if (word_offset + replacement.size() <= sizeof(uint64_t)) {
+        const uint64_t current = read_code_word(word_addr);
+        uint64_t desired = current;
+        auto* bytes = reinterpret_cast<uint8_t*>(&desired) + word_offset;
+        if (std::memcmp(bytes, expected.data(), expected.size()) != 0)
+            return {SwapStatus::changed, false};
+        std::memcpy(bytes, replacement.data(), replacement.size());
+        return swap_code_word(word_addr, current, desired);
+    }
+    if (replacement.size() != sizeof(int32_t))
         return {SwapStatus::changed, false};
-    std::memcpy(bytes, replacement.data(), replacement.size());
-    return swap_code_word(word_addr, current, desired);
+
+    const auto next_word_addr = word_addr + sizeof(uint64_t);
+    const std::size_t first_len = sizeof(uint64_t) - word_offset;
+    const std::size_t second_len = replacement.size() - first_len;
+
+    const uint64_t cur0 = read_code_word(word_addr);
+    const uint64_t cur1 = read_code_word(next_word_addr);
+    uint64_t des0 = cur0;
+    uint64_t des1 = cur1;
+    auto* bytes0 = reinterpret_cast<uint8_t*>(&des0) + word_offset;
+    auto* bytes1 = reinterpret_cast<uint8_t*>(&des1);
+    if (std::memcmp(bytes0, expected.data(), first_len) != 0 ||
+        std::memcmp(bytes1, expected.data() + first_len, second_len) != 0)
+        return {SwapStatus::changed, false};
+    std::memcpy(bytes0, replacement.data(), first_len);
+    std::memcpy(bytes1, replacement.data() + first_len, second_len);
+
+    // Other threads are already suspended outside the patched instruction by patch_code.
+    auto* const addr0 = reinterpret_cast<void*>(word_addr);
+    auto* const addr1 = reinterpret_cast<void*>(next_word_addr);
+    const bool same_page = word_addr / block_size == next_word_addr / block_size;
+    DWORD old0 = 0;
+    DWORD old1 = 0;
+    if (same_page) {
+        if (!VirtualProtect(addr0, 2u * sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &old0))
+            return {SwapStatus::protect_failed, false};
+    } else {
+        if (!VirtualProtect(addr0, sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &old0))
+            return {SwapStatus::protect_failed, false};
+        if (!VirtualProtect(addr1, sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &old1)) {
+            DWORD dummy = 0;
+            if (!VirtualProtect(addr0, sizeof(uint64_t), old0, &dummy))
+                return {SwapStatus::restore_protect_failed, false};
+            return {SwapStatus::protect_failed, false};
+        }
+    }
+
+    auto restore_prot = [&]() noexcept -> bool {
+        DWORD dummy = 0;
+        if (same_page)
+            return VirtualProtect(addr0, 2u * sizeof(uint64_t), old0, &dummy) != 0;
+        const bool ok1 = VirtualProtect(addr1, sizeof(uint64_t), old1, &dummy) != 0;
+        const bool ok0 = VirtualProtect(addr0, sizeof(uint64_t), old0, &dummy) != 0;
+        return ok0 && ok1;
+    };
+
+    const auto prior0 = static_cast<uint64_t>(InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONG64*>(word_addr), static_cast<LONG64>(des0),
+        static_cast<LONG64>(cur0)));
+    if (prior0 != cur0) {
+        const bool restored = restore_prot();
+        return {restored ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
+    }
+
+    const auto prior1 = static_cast<uint64_t>(InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONG64*>(next_word_addr), static_cast<LONG64>(des1),
+        static_cast<LONG64>(cur1)));
+    if (prior1 != cur1) {
+        (void)InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(word_addr), static_cast<LONG64>(cur0),
+            static_cast<LONG64>(des0));
+        const bool restored = restore_prot();
+        return {restored ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
+    }
+
+    const bool restored = restore_prot();
+    const bool flushed =
+        FlushInstructionCache(GetCurrentProcess(), addr0, 2u * sizeof(uint64_t)) != 0;
+    if (!restored)
+        return {SwapStatus::restore_protect_failed, true};
+    if (!flushed)
+        return {SwapStatus::flush_failed, true};
+    return {SwapStatus::ok, true};
 }
 
 } // namespace

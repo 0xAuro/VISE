@@ -1138,6 +1138,30 @@ local function build(g: NativeTable): any
         end
     end
 
+    if fn(g.map, "row_add") and fn(g.map, "row_remove") then
+        function provider.map_row_add(name: string, opts: any): (any, any)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local id, err = call(g.map.row_add, name, opts)
+            if id == false or id == nil then
+                return false, err or "the native bridge refused the map row"
+            end
+            return id, nil
+        end
+
+        function provider.map_row_remove(id: number): (boolean, string?)
+            if state_for(g) ~= state then
+                return false, "game ui bridge changed"
+            end
+            local ok, err = call(g.map.row_remove, id)
+            if ok ~= true then
+                return false, err or "the native bridge refused the map row removal"
+            end
+            return true, nil
+        end
+    end
+
     -- Surface truth from the native status line, so the facade does not claim a
     -- surface the native bridge still refuses. The status format is the core's
     -- own; only the tokens below are read.
@@ -1149,6 +1173,7 @@ local function build(g: NativeTable): any
                 phone_contacts = false,
                 phone_call = false,
                 map_sprites = false,
+                map_rows = false,
             }
         end
         local function has(token: string): boolean
@@ -1186,6 +1211,11 @@ local function build(g: NativeTable): any
             c.map_sprites = "native"
         else
             c.map_sprites = false
+        end
+        if fn(g.map, "row_add") and fn(g.map, "row_remove") and has("map_rows=ready") then
+            c.map_rows = "native"
+        else
+            c.map_rows = false
         end
         if has("phone=not_supported") then
             c.phone = false

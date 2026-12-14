@@ -72,13 +72,12 @@ private:
     void* data_;
 };
 
-// Checks all expected bytes while suspended, then writes only the replacement
-// at offset in one atomic 8-byte compare-exchange; the caller ensures
-// [site + offset, site + offset + replacement.size()) lies within one aligned
-// 8-byte word. Publishes the original or trampoline before making the patch
-// live. If the compare-exchange commits but restoring page protection or
-// flushing the instruction cache fails, returns committed=true with an error
-// message and leaves the published value intact.
+// Checks all expected bytes while suspended, then writes the replacement at
+// offset with one aligned 8-byte compare-exchange. A split rel32 takes two
+// exchanges and is atomic only with respect to the suspended threads.
+// Publishes the original or trampoline before making the patch live. If
+// restoring page protection or flushing the instruction cache fails after
+// commit, leaves the published value intact and returns committed=true.
 PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::size_t offset,
                        std::span<const uint8_t> replacement, std::atomic<void*>* published = nullptr,
                        void* value = nullptr) noexcept;

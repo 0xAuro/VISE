@@ -7,6 +7,7 @@
 #include <vise/game_files.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/kit_atlas.hpp>
+#include <vise/map_rows.hpp>
 #include <vise/native_registry.hpp>
 
 #include <array>
@@ -149,6 +150,7 @@ struct GameUiGame {
     void* (*phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
     void* (*phone_resolve_ui_handle)(uint32_t handle) = nullptr;
     uint32_t (*phone_vm_thread_id)() = nullptr;
+    uint64_t (*phone_vm_heap_id)() = nullptr;
     const void* phone_binding_registry = nullptr;
     const uint64_t* phone_young_base = nullptr;
     const uint64_t* phone_old_base = nullptr;
@@ -171,12 +173,43 @@ struct GameUiGame {
     // sorted style table here, and the entry count as the u16 after it.
     const uint8_t* const* map_style_table = nullptr;
     void* map_sprite_vtable = nullptr;
+    void* map_category_vtable = nullptr;
     void* map_colour_vtable = nullptr;
 
     // Map sprites (byte-checked before use). Sorted 16-byte entries {key, ptr}
     // at *map_sprite_table, count u16 at map_sprite_table + 1 (0x999A9C8/+8).
     const uint8_t* const* map_sprite_table = nullptr;
+
+    // Pause-map filter rows and nested groups (byte-checked before use).
+    const uint64_t* map_type_class_global = nullptr;
+    const void* const* map_blip_pool = nullptr;
+    void (*map_context_cmd)(void* cell) = nullptr;
+    const uint32_t* map_ctx_stack_room = nullptr;
+    uint32_t* map_ctx_stack_count = nullptr;
+    uint32_t* const* map_ctx_stack_keys = nullptr;
+    void* map_ctx_pair_lock = nullptr;
+    uint32_t* map_ctx_pair_new = nullptr;
+    uint32_t* map_ctx_pair_old = nullptr;
+    void (*map_ctx_lock_enter)(void* lock) = nullptr;
+    void (*map_ctx_lock_leave)(void* lock) = nullptr;
+    void (*map_first_filter)() = nullptr;
+    void (*map_second_filter)() = nullptr;
+    const void* map_image_element_vtable = nullptr;
 };
+
+struct GameUiMapFilterNode {
+    uint32_t row = 0u;
+    uint32_t filter = 0u;
+    const uint32_t* sprites = nullptr;
+    uint16_t sprite_count = 0u;
+    uint16_t sprite_room = 0u;
+    uint32_t padding = 0u;
+    const GameUiMapFilterNode* nodes = nullptr;
+    uint16_t node_count = 0u;
+    uint16_t node_room = 0u;
+    uint32_t padding_end = 0u;
+};
+static_assert(sizeof(GameUiMapFilterNode) == 0x28u, "map filter node is 0x28 bytes");
 
 struct GameUiRuntime;
 
@@ -207,10 +240,13 @@ struct GameUiMapStyle {
     };
 
     Record record{};
-    std::array<const void*, 3> components{};
+    std::array<const void*, 4> components{};
     Component sprite{};
+    Component category_comp{};
     std::array<Colour, 2> colours{};
     uint32_t sprite_key = 0u;
+    uint32_t category_key = 0u;
+    uint32_t asked = 0u;
     uint32_t flags = 0u;
     uint32_t sprite_color = 0u;
     uint32_t frame_color = 0u;
@@ -245,13 +281,11 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
 // drawing). Call it once the scripts have stopped, before the runtime goes.
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept;
 
-// Called on the game thread on every VISE tick there: does what shutdown asked
-// for on that thread (gives the texture-set holds back to the game).
+// Drain queued row pictures and answer shutdown requests on the game thread.
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
 
-// Before VISE stops ticking on the game thread: asks the next game-thread tick
-// to give every texture-set hold back (new ones are refused from then on) and
-// waits up to `wait` for it. True once that tick has run.
+// Ask the next game-thread tick to release texture sets and row pictures.
+// Returns false on timeout or a failed picture release.
 bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept;
 
 // Build the runtime against the running game. `build` is the matched
@@ -476,6 +510,61 @@ struct GameUiRuntime {
     std::size_t map_sprite_pending_release_count = 0u;
     uint32_t map_sprite_texture_seq = 0u;
 
+    // Pause-map filter rows and nested groups. Filter nodes and empty set tokens
+    // live in immutable process-lifetime storage in game_ui.cpp.
+    struct MapRowSlot {
+        std::string name;
+        std::string label;
+        uint32_t label_hash = 0u;
+        uint32_t parent = 0u;
+        uint32_t holds = 0u;
+        uint64_t picture_key = 0u;
+        uint64_t picture_checksum = 0u;
+        uint32_t picture_rev = 0u;
+        bool picture_glyph = false;
+        uint64_t order = 0u;
+    };
+    struct MapRowOpeningHold {
+        uint32_t hash = 0u;
+        uint32_t label_hash = 0u;
+        uint64_t picture_key = 0u;
+        bool picture_glyph = false;
+    };
+    bool map_rows_symbols_ok = false;
+    bool map_rows_peek_only = false;
+    bool map_row_colours_symbols_ok = false;
+    std::atomic<bool> map_rows_ready{false};
+    std::atomic<bool> map_rows_disabled{false};
+    std::atomic<bool> map_row_colours_ready{false};
+    std::atomic<bool> map_rows_due_pending{false};
+    std::atomic<bool> map_row_has_pending_releases{false};
+    std::atomic<bool> map_row_picture_release_failed{false};
+    std::atomic<uint64_t> map_rows_source{0u};
+    std::atomic<uint32_t> map_rows_script_thread{0u};
+    std::atomic<uint64_t> map_rows_script_heap{0u};
+    std::atomic<uint64_t> map_rows_entry_class{0u};
+    std::atomic<uint64_t> map_rows_group_class{0u};
+    std::atomic<uint64_t> map_rows_heading_class{0u};
+    std::mutex map_rows_mutex; // guards map_rows, map_rows_next_order, keep_colours, pending_pictures
+    std::array<MapRowSlot, 64> map_rows{};
+    std::array<std::atomic<bool>, 64> map_row_active{};
+    std::array<std::atomic<bool>, 64> map_row_assigned{};
+    std::array<std::atomic<uint32_t>, 64> map_row_parent{};
+    uint64_t map_rows_next_order = 1u;
+    std::array<uint64_t, 2u * kMapRowMaxTopLevel> map_row_keep_colours{};
+    std::atomic<uint32_t> map_row_keep_colour_count{0u};
+    std::vector<uint64_t> pending_map_row_picture_releases;
+    std::vector<MapRowOpeningHold> map_rows_opening_holds;
+    std::mutex map_rows_session_mutex; // guards list_state, shown, listed snapshots
+    std::atomic<uint64_t> map_rows_session_gen{0u};
+    MapRowListState map_rows_list_state{};
+    bool map_rows_closing = false;
+    bool map_rows_processing = false;
+    std::optional<MapStripShown> map_rows_shown;
+    std::vector<uint32_t> map_rows_listed;
+    std::vector<uint32_t> map_rows_listed_groups;
+    std::atomic<bool> map_rows_in_show{false};
+
     struct NoticeEntry {
         uint32_t id = 0u;
         uint32_t type = 0u;
@@ -643,6 +732,8 @@ struct GameUiRuntime {
     std::array<char, 1024> status_text_map_off{};
     std::array<char, 1024> status_text_sprites_off{};
     std::array<char, 1024> status_text_map_both_off{};
+    std::array<char, 1024> status_text_rows_off{};
+    std::array<char, 1024> status_text_rows_sprites_off{};
     uint32_t status_hud_verified = 0u;
     uint32_t status_hud_missing = 0u;
     uint32_t status_prompt_verified = 0u;
@@ -654,6 +745,7 @@ struct GameUiRuntime {
     uint32_t status_settings_verified = 0u;
     uint32_t status_map_verified = 0u;
     uint32_t status_map_sprites_verified = 0u;
+    uint32_t status_map_rows_verified = 0u;
     vise_gameui_api_v1 api{};
 
     GameUiRuntime() = default;
@@ -850,6 +942,49 @@ extern "C" uint64_t VISE_CALL game_ui_map_set_sprite(
 const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept;
 uint64_t game_ui_map_set_sprite_from(
     void* icon, uint32_t key, uint64_t a3, uint64_t a4, uintptr_t caller_ret) noexcept;
+
+// Pause-map filter rows and nested groups.
+struct GameUiMapRowTrampolines {
+    std::atomic<void*> cat_setter{nullptr};
+    std::atomic<void*> cat_test_0{nullptr};
+    std::atomic<void*> cat_test_1{nullptr};
+    std::atomic<void*> first_search_0{nullptr};
+    std::atomic<void*> first_search_1{nullptr};
+    std::atomic<void*> first_search_2{nullptr};
+    std::atomic<void*> second_search{nullptr};
+    std::atomic<void*> record_search{nullptr};
+    std::atomic<void*> push{nullptr};
+    std::atomic<void*> row_colour{nullptr};
+    std::atomic<void*> register_type{nullptr};
+    std::atomic<void*> event_deliver{nullptr};
+    std::atomic<void*> invoke{nullptr};
+};
+GameUiMapRowTrampolines& game_ui_map_row_trampolines() noexcept;
+void game_ui_set_map_rows_ready(
+    GameUiRuntime& runtime, bool hooks_installed, bool colour_hook_installed) noexcept;
+bool game_ui_restore_map_strip(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept;
+bool game_ui_map_rows_stop() noexcept;
+void game_ui_map_rows_tick() noexcept;
+
+extern "C" void VISE_CALL game_ui_map_cat_set(void* blip, uint32_t hash) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_0(const void* set, uint32_t hash) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_1(const void* set, uint32_t hash) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_0(
+    const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_1(
+    const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_2(
+    const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+extern "C" uint8_t VISE_CALL game_ui_map_row_search_highlight(
+    const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+extern "C" const void* VISE_CALL game_ui_map_row_record_search(
+    const void* records, uint16_t count, uint32_t key) noexcept;
+extern "C" void VISE_CALL game_ui_map_row_push(const uint32_t* key) noexcept;
+extern "C" void VISE_CALL game_ui_map_row_colour(const void* element, uint32_t* out_colour) noexcept;
+extern "C" void VISE_CALL game_ui_map_row_register_type(void* cell, void* context) noexcept;
+extern "C" void VISE_CALL game_ui_map_row_event_deliver(
+    const uint32_t* listener, const uint32_t* event) noexcept;
+extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept;
 
 } // namespace vise::core
 

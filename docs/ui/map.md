@@ -12,7 +12,8 @@ safehouse hiding ours with it (under the two rows tried, all of them stayed on t
 The title draws a blip from its style, not from the blip: adding a blip names a style, and the
 style supplies the sprite, the colours and the category that the pause map's filters test. A style
 of ours can override its parent's sprite, colours and icon size on the map and radar. The title's
-filters show the blip where they show its parent.
+filters show the blip where they show its parent unless you set a custom `category` and omit
+`parent`.
 
 ```luau
 local GameUI = require("game_ui")
@@ -37,7 +38,8 @@ vise.on_unload(function() GameUI.close_all() end)
   `sprite` is a custom sprite from `map.sprite`: its glyph colour defaults to white (`0xFFFFFF`) so
   the safehouse parent's dark glyph tint does not darken full-colour artwork.
 - `size` scales the blip icon on the pause map and radar (`0.5..2.0`, default `1.0`). Pause-map
-  list icons stay stock size.
+  list icons stay stock size. `GameUI.map.style` also accepts `scale` for this option. Use one spelling.
+- `category` takes the hash of a [custom row or group](#pause-map-filter-rows-and-nested-groups).
 
 ## Custom sprites, shapes and frames
 
@@ -107,7 +109,7 @@ The plugin also keeps each script's holds:
 
 The facade keeps one hold per name per script. Remove a style's blips before the style: a blip of a
 style with no holds drops out of the pause map's filters. `GameUI.close_all()` removes blips first,
-then styles, then sprites.
+then styles, nested groups, top-level rows and sprites.
 
 ## Limits and results
 
@@ -116,16 +118,16 @@ anything else while the game runs, core restarts included. That bounds a session
 
 - **64 names.** A name keeps its hash for the session, held or not. The 65th different name answers
   `OUT_OF_MEMORY`.
-- **256 looks.** A look is a parent, a sprite, its colours and its scale; the same look again
-  (another name, a reload, a colour put back) reuses its record. A mod that changes a style's colour
-  every tick uses up a look per new colour, and at the 257th different one `map_style_add` answers
-  `OUT_OF_MEMORY` and the style keeps its current look.
+- **256 looks.** A look includes the parent, sprite, colours, scale, category and style hash used
+  for filtering. Reapplying the same look reuses its record. Changing a colour every tick uses
+  one record per new colour. At the 257th distinct look, `map_style_add` answers `OUT_OF_MEMORY`
+  and the style keeps its current look.
 
 | Result | When |
 | --- | --- |
 | `OK` | the style hash is written to `out_style` (`map_style_add`), or one hold is released |
-| `INVALID_ARG` | a null style or output, `size` below `32` bytes (or below `40` with `VISE_GAMEUI_MAP_STYLE_SCALE`), an empty name or one with a control character (from Luau also a NUL inside the string), unknown flags, a colour above `0xFFFFFF`, a scale outside `0.5..2.0`, a parent that is a style of ours, a remove of `0` |
-| `NOT_FOUND` | a parent the title's table lacks; a remove of a hash with no hold (from Luau, one this script does not hold) |
+| `INVALID_ARG` | a null style or output, `size` below `32` bytes (or below `40` with `VISE_GAMEUI_MAP_STYLE_SCALE` or `VISE_GAMEUI_MAP_STYLE_CATEGORY`), an empty name or one with a control character (from Luau also a NUL inside the string), unknown flags, a colour above `0xFFFFFF`, a scale outside `0.5..2.0`, a parent that is a style of ours, an invalid category hash, a remove of `0` |
+| `NOT_FOUND` | a missing parent or inactive row or group, a remove of a hash with no hold (from Luau, one this script does not hold) |
 | `OUT_OF_MEMORY` | the 65th name or the 257th look; nothing changes |
 | `UNAVAILABLE` | off the script thread, the hooks are missing (including a non-default `scale` without the sizing hook), or an add follows a map fault. Removal still releases holds after a fault |
 | `NOT_SUPPORTED` | not build `1.0.2.1`, or a byte check failed (including a non-default `scale` when the sizing checks failed); from Luau also a core whose table has no style calls |
@@ -139,10 +141,10 @@ at `picture_bind` or at `text_key_release`, the Luau plugin still binds the brid
 - `vise_core` pins itself before the map detours go in and stays loaded until the game exits, so a
   title thread inside a detour or its stub never runs unloaded code. The hook classes never free a
   stub that went live.
-- The records a blip holds (the style record and its sprite and colour components) live in a fixed
+- The records a blip holds (the style record and its sprite, category and colour components) live in a fixed
   pool in `vise_core` and are never changed or reused until the game exits.
-- At shutdown, `game_ui_map_stop` and `game_ui_map_sprites_stop` each wait up to `500 ms` for
-  readers before the core removes the four patches. If removal fails (`game ui: map hooks left
+- At shutdown, `game_ui_map_rows_stop`, `game_ui_map_stop` and `game_ui_map_sprites_stop` each
+  wait up to `500 ms` for readers before the core removes the corresponding patches. If removal fails (`game ui: map hooks left
   in place`), the remaining detours use stock behaviour. A blip keeps its records but drops
   out of the filters.
 - A core restart in the same game keeps the names and the pool and drops the old start's holds:
@@ -174,8 +176,8 @@ Addresses for `1.0.2.1`, relative to the image base.
   moved): a hash of ours asked of the title's style table answers our record, every other search is
   the title's, ported in `title_style_search`. Hashes of ours are `0x4D53544C + slot`.
 - **The style set test's call of the set lookup** (`0x2A5D487`) is retargeted with a `CallHook`: a
-  style of ours is asked about as its parent, so a filter that shows the safehouse shows a style of
-  ours whose parent is the safehouse. Any other hash is asked as it is.
+  stock filters check the parent style unless a custom category has no explicit parent. In that
+  case they check the custom style itself. Custom filters match the category or its parent row.
 
 Both install after the phone hooks, all or none, with the other threads suspended, since title
 threads already run. 24 byte checks cover the search and its caller, the style apply, the sprite and
@@ -193,5 +195,50 @@ A warning names the operation that faulted.
 
 ## Threading
 
-Style and sprite calls run on the script thread and answer `UNAVAILABLE` elsewhere. The fault
+Style, sprite and row calls run on the script thread and answer `UNAVAILABLE` elsewhere. The fault
 guard covers the parent check in `map_style_add` and reads of the title's sprite table.
+
+## Pause-map filter rows and nested groups
+
+`map_row_add` and `map_row_remove` (Luau `vise.gameui.map.row_add/row_remove`, facade
+`GameUI.map.row` and `GameUI.map.remove_row`) add custom filter rows to the pause map's left filter
+list (`0x2E7CBED6 +0x18`, up to 7 active top-level rows alongside the title's 9) and 1-level-deep
+nested groups inside a custom row's marker list.
+
+```luau
+local GameUI = require("game_ui")
+local map = GameUI.map
+
+local row = map.row("my_mod", { label = "My Mod", image = "icons/my_mod.png" })
+local sub = if row then map.row("my_mod_sub", { label = "Subgroup", parent = row }) else nil
+local pin = map.sprite("my_mod_pin", { image = "icons/my_mod.png", shape = "pin" })
+local style = if sub and pin then map.style("my_mod_pin", {
+    sprite = pin, scale = 1.25, category = sub,
+}) else nil
+if style then
+    local placed = false
+    vise.on_tick(function()
+        if placed then
+            return
+        end
+        local blip = map.blip({ x = 1960.5, y = 1571.4, z = 5.5 }, { style = style, text = "My Marker" })
+        if blip then
+            placed = true
+        end
+    end)
+end
+vise.on_unload(function() GameUI.close_all() end)
+```
+
+- Pass the returned row or group hash as `category` in `GameUI.map.style` (C
+  `VISE_GAMEUI_MAP_STYLE_CATEGORY`). When `parent` style is omitted, blips of that style appear
+  only under their custom filter row (and parent row when nested) instead of stock `Safehouses`.
+- Optional `image` (PNG/JPEG/BMP/GIF inside `scripts/`) is fitted into a `128x128` texture with a
+  `26px` transparent inset. By default its colours stay intact when focused; set `glyph = true`
+  (`VISE_GAMEUI_MAP_ROW_GLYPH`) to keep only alpha and let the title tint it like stock glyphs.
+  Nested groups cannot set an image or glyph.
+- Changes to the top-level filter rows take effect the next time the pause map opens. A fault in
+  the core map-row detours turns `map_rows` off until the game restarts (`map_rows=disabled`,
+  `GameUI.capabilities.map_rows == false`). The optional row-colour hook degrades independently:
+  if it does not install or faults, `map_rows` stays active and full-colour row icons fall back
+  to the title's monochrome tinting.

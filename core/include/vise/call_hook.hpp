@@ -12,13 +12,12 @@ namespace vise::core {
 // Windows x64 hook for a single E8 rel32 call. Only its four displacement
 // bytes change. A detour outside rel32 range gets a nearby jump stub.
 //
-// The four displacement bytes (at site + 1) must lie within one aligned 8-byte
-// word; a split operand is refused without changing the bytes, page
-// protections, or out_original. Install and uninstall write them in one atomic
-// compare-exchange with the other threads in the process snapshot suspended,
-// retrying up to 50 times if any is inside the five bytes, past the opcode.
-// Threads started after the snapshot are outside the suspension guarantee.
-// The caller must serialize hook changes and keep the code mapped.
+// Install and uninstall write the four displacement bytes with one or two
+// aligned 8-byte compare-exchanges while keeping the other
+// threads in the process snapshot suspended, retrying up to 50 times if any is
+// inside the five bytes. Threads started after the snapshot are outside the
+// suspension guarantee. The caller must serialize hook changes and keep the
+// code mapped.
 class CallHook {
 public:
     static constexpr std::size_t patch_len = 5u;

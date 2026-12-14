@@ -9796,7 +9796,8 @@ bool game_ui_map_tests()
     uint8_t sprite_vtable = 0u;
     uint8_t colour_vtable = 0u;
 
-    vise::core::GameUiRuntime runtime{};
+    auto runtime_box = std::make_unique<vise::core::GameUiRuntime>();
+    auto& runtime = *runtime_box;
     runtime.thread_ready = &map_test_thread;
     runtime.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
     runtime.game.map_sprite_vtable = &sprite_vtable;
@@ -9980,7 +9981,8 @@ bool game_ui_map_tests()
         for (int i = 0; i < 4 && runtime.map_styles[0].holds == 0u; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(bind(nullptr) == VISE_OK);
-        vise::core::GameUiRuntime runtime2{};
+        auto runtime2_box = std::make_unique<vise::core::GameUiRuntime>();
+        auto& runtime2 = *runtime2_box;
         runtime2.thread_ready = &map_test_thread;
         runtime2.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
         runtime2.game.map_sprite_vtable = &sprite_vtable;
@@ -10097,7 +10099,8 @@ bool game_ui_map_tests()
         std::memcpy(sprite_globals.data(), &stable, sizeof(stable));
         std::memcpy(sprite_globals.data() + 8u, &scount, sizeof(scount));
 
-        vise::core::GameUiRuntime sruntime{};
+        auto sruntime_box = std::make_unique<vise::core::GameUiRuntime>();
+        auto& sruntime = *sruntime_box;
         sruntime.thread_ready = &map_test_thread;
         sruntime.image_base = 0x140000000ull;
         const uint64_t store_vtable = sruntime.image_base + 0x61CF7C0ull;
@@ -10132,9 +10135,16 @@ bool game_ui_map_tests()
         sruntime.map_sizing_symbols_ok = true;
         vise::core::game_ui_set_map_ready(sruntime, true);
         vise::core::game_ui_set_map_sprites_ready(sruntime, true, true, true);
+        sruntime.phone_ready = true;
+        sruntime.phone_item_source_symbols_ok = true;
+        sruntime.text_ready = true;
+        sruntime.game.text_exists = &map_labels_title_has;
+        sruntime.map_rows_symbols_ok = true;
+        vise::core::game_ui_set_map_rows_ready(sruntime, true, false);
         const vise_gameui_api_v1* const sapi = vise::core::make_game_ui_api(sruntime);
 
-        vise::core::GameUiRuntime sruntime2{};
+        auto sruntime2_box = std::make_unique<vise::core::GameUiRuntime>();
+        auto& sruntime2 = *sruntime2_box;
         sruntime2.thread_ready = &map_test_thread;
         sruntime2.image_base = 0x140000000ull;
         sruntime2.game = sruntime.game;
@@ -10152,7 +10162,8 @@ bool game_ui_map_tests()
                 rgba = px, width = 4, height = 4,
                 shape = "pin", fit = "inside", rim = 6, rim_color = 0xFFFFFF,
             })
-            local st, sterr = GameUI.map.style("shaped", { sprite = spr, size = 1.5 })
+            local row = assert(GameUI.map.row("pins", { label = "Pins" }))
+            local st, sterr = GameUI.map.style("shaped", { sprite = spr, scale = 1.5, category = row })
             local _, why = vise.gameui.map.style_add("rounded", { size = 2.00000001 })
             vise.log("SIZE " .. tostring(why))
             local bad_both, berr = GameUI.map.sprite("bad", {
@@ -10190,7 +10201,8 @@ bool game_ui_map_tests()
             const auto pin = pin_active->primary.bytes;
             const auto list = pin_active->list_primary.bytes;
             const auto* const style = sruntime.map_records[0].load();
-            CHECK(style && style->scale == 1.5f);
+            CHECK(style && style->scale == 1.5f && style->category_key == 0x4D524F57u &&
+                  style->sprite_key == 0x4D535052u);
 
             // Candidate mutating sprite to circle, releasing it to 0 holds, then failing reload
             // restores the previous immutable pin revision with zero extra textures.
@@ -10252,6 +10264,7 @@ bool game_ui_map_tests()
             CHECK(has_info(host.logs, "SPR_STAGE1 1297305682"));
 
             CHECK(bind(nullptr) == VISE_OK);
+            CHECK(vise::core::game_ui_map_rows_stop());
             CHECK(vise::core::game_ui_map_sprites_stop());
             CHECK(vise::core::game_ui_map_stop());
             vise::core::game_ui_set_map_ready(sruntime2, true);
@@ -10461,6 +10474,234 @@ bool game_ui_map_tests()
         CHECK(vise::core::game_ui_map_sprites_stop());
         CHECK(vise::core::game_ui_map_stop());
     }
+
+    // A bridge ending right after map_sprite_remove keeps styles and sprites and reports map_rows not_supported.
+    {
+        runtime.map_symbols_ok = true;
+        runtime.map_sprites_symbols_ok = true;
+        runtime.picture_ready = true;
+        runtime.map_rows_symbols_ok = true;
+        runtime.phone_ready = true;
+        runtime.phone_item_source_symbols_ok = true;
+        runtime.text_ready = true;
+        vise::core::game_ui_set_map_ready(runtime, true);
+        vise::core::game_ui_set_map_sprites_ready(runtime, true, true, true);
+        vise::core::game_ui_set_map_rows_ready(runtime, true, false);
+        const std::size_t pre_row_size =
+            offsetof(vise_gameui_api_v1, map_sprite_remove) + sizeof(api->map_sprite_remove);
+        std::vector<std::byte> pre_row_table(pre_row_size);
+        std::memcpy(pre_row_table.data(), api, pre_row_size);
+        const auto size32 = static_cast<uint32_t>(pre_row_size);
+        std::memcpy(pre_row_table.data() + offsetof(vise_gameui_api_v1, size), &size32,
+                    sizeof(size32));
+        CHECK(dir.write("map.luau", R"lua(
+            local GameUI = require("game_ui")
+            GameUI.update()
+            local sid, serr = vise.gameui.map.style_add("pre_row_style", { sprite = 0x9386A142 })
+            local _, rerr = vise.gameui.map.row_add("pre_row", { label = "No" })
+            local _, rmerr = vise.gameui.map.row_remove(0x4D524F57)
+            assert(GameUI.capabilities.map_sprites == "native")
+            assert(type(sid) == "number" and serr == nil)
+            assert(vise.gameui.map.style_remove(sid))
+            vise.log("PREROW " .. tostring(rerr) .. " " .. tostring(rmerr) .. " "
+                .. tostring(GameUI.capabilities.map_styles) .. " " .. tostring(GameUI.capabilities.map_rows))
+        )lua"));
+        Host host;
+        const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
+            "vise_luau_set_gameui_bridge");
+        CHECK(host.start());
+        CHECK(bind(reinterpret_cast<const vise_gameui_api_v1*>(pre_row_table.data())) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 4 && host.logs.infos.empty(); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0);
+        CHECK(has_info(host.logs, "PREROW not_supported not_supported native false"));
+        CHECK(bind(nullptr) == VISE_OK);
+        CHECK(vise::core::game_ui_map_rows_stop());
+        CHECK(vise::core::game_ui_map_sprites_stop());
+        CHECK(vise::core::game_ui_map_stop());
+    }
+
+    // Pause-map filter rows, nested groups, category-bound styles, and failed reload rollback.
+    {
+        auto row_rt_box = std::make_unique<vise::core::GameUiRuntime>();
+        auto& row_rt = *row_rt_box;
+        row_rt.thread_ready = &map_test_thread;
+        int cat_vtable = 0;
+        row_rt.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
+        row_rt.game.map_sprite_vtable = &sprite_vtable;
+        row_rt.game.map_category_vtable = &cat_vtable;
+        row_rt.game.map_colour_vtable = &colour_vtable;
+        row_rt.game.text_exists = &map_labels_title_has;
+        row_rt.map_symbols_ok = true;
+        row_rt.phone_symbols_ok = true;
+        row_rt.phone_item_source_symbols_ok = true;
+        row_rt.phone_ready.store(true, std::memory_order_release);
+        row_rt.text_ready.store(true, std::memory_order_release);
+        row_rt.map_rows_symbols_ok = true;
+        vise::core::game_ui_set_map_ready(row_rt, true);
+        vise::core::game_ui_set_map_rows_ready(row_rt, true, false);
+        const auto* const row_api = vise::core::make_game_ui_api(row_rt);
+
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            GameUI.update()
+            assert(GameUI.capabilities.map_rows == "native")
+            local parent_id, perr = GameUI.map.row("spots", { label = "Spots" })
+            assert(parent_id ~= nil and perr == nil)
+            local child_id, cerr = vise.gameui.map.row_add("shapes", { label = "Shapes", parent = parent_id })
+            assert(child_id ~= nil and cerr == nil)
+            assert(GameUI.map.row("shared", { label = "Shared", parent = parent_id }))
+            for i = 1, 6 do
+                assert(vise.gameui.map.row_add("top" .. i, { label = "Top" }))
+            end
+            local bad_child, berr = GameUI.map.row("bad_img", { label = "Bad", parent = parent_id, image = "a.png" })
+            assert(bad_child == nil and berr ~= nil)
+            local bad_glyph, gerr = GameUI.map.row("bad_glyph", { label = "Bad", glyph = true })
+            assert(bad_glyph == nil and gerr ~= nil)
+            local style_id, serr = GameUI.map.style("shape_pin", { sprite = 0x9386A142, category = child_id })
+            assert(style_id ~= nil and serr == nil)
+            vise.on_unload(function(reason)
+                if reason == "reload" then
+                    vise.gameui.map.row_add("spots", { label = "Retired" })
+                end
+            end)
+            vise.log("ROW_OK " .. tostring(parent_id) .. " " .. tostring(child_id) .. " " .. tostring(style_id))
+        )"));
+
+        Host host;
+        const auto bind = host.module.symbol<vise_luau_set_gameui_bridge_fn>(
+            "vise_luau_set_gameui_bridge");
+        CHECK(host.start());
+        CHECK(bind(row_api) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 4 && !has_info(host.logs, "ROW_OK 1297239895 1297239896 1297306700"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "ROW_OK 1297239895 1297239896 1297306700"));
+        CHECK(row_rt.map_rows[0].holds == 1u && row_rt.map_rows[0].label == "Spots");
+        CHECK(row_rt.map_rows[1].holds == 1u && row_rt.map_rows[1].label == "Shapes" &&
+              row_rt.map_rows[1].parent == 0x4D524F57u);
+        CHECK(row_rt.map_styles[0].holds == 1u);
+
+        // Failed reload that promotes the child row, attaches a candidate-only grandchild,
+        // mutates the style, and errors must release the grandchild first and restore the running state.
+        CHECK(dir.write("map.luau", R"(
+            local GameUI = require("game_ui")
+            local spots = assert(GameUI.map.row("spots", { label = "Spots" }))
+            assert(GameUI.map.row("top1", { label = "Moved", parent = spots }))
+            assert(GameUI.map.row("top2", { label = "Moved", parent = spots }))
+            local temporary = assert(GameUI.map.row("temporary", { label = "Temporary" }))
+            assert(GameUI.map.row("shared", { label = "Moved", parent = temporary }))
+            local promoted = assert(GameUI.map.row("shapes", { label = "Promoted Shapes" }))
+            assert(GameUI.map.row("top1", { label = "Moved", parent = promoted }))
+            assert(GameUI.map.row("top2", { label = "Moved", parent = promoted }))
+            assert(GameUI.map.row("spots", { label = "Moved", parent = promoted }))
+            assert(GameUI.map.row("top1", { label = "Top" }))
+            local grandchild = assert(GameUI.map.row("grandchild", { label = "Grandchild", parent = promoted }))
+            assert(GameUI.map.style("shape_pin", { sprite = 0x8A7166BC, category = grandchild }))
+            error("reject promoted map row reload")
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(8), ec);
+        for (int i = 0; i < 4 && host.logs.reload_failures == 0; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1);
+        CHECK(host.logs.errors.back().find("reject promoted map row reload") != std::string::npos);
+        CHECK(row_rt.map_rows[0].holds == 1u && row_rt.map_rows[0].label == "Spots");
+        CHECK(row_rt.map_rows[1].holds == 1u && row_rt.map_rows[1].label == "Shapes" &&
+              row_rt.map_rows[1].parent == 0x4D524F57u);
+        CHECK(row_rt.map_rows[2].parent == 0x4D524F57u);
+        CHECK(row_rt.map_rows[3].parent == 0u && row_rt.map_rows[4].parent == 0u);
+        CHECK(row_rt.map_rows[9].holds == 0u && row_rt.map_rows[10].holds == 0u);
+        CHECK(row_rt.map_styles[0].holds == 1u);
+        const auto* restored_record = row_rt.map_records[0].load(std::memory_order_acquire);
+        CHECK(restored_record != nullptr && restored_record->sprite_key == 0x9386A142u &&
+              restored_record->category_key == 0x4D524F58u);
+
+        CHECK(dir.write("map.luau", R"(
+            local map = require("game_ui").map
+            local spots = assert(map.row("spots", { label = "Spots" }))
+            local parent
+            for i = 1, 6 do
+                assert(map.row("top" .. i, { label = "Moved", parent = spots }))
+                parent = assert(map.row("new" .. i, { label = "New" }))
+                assert(map.row("top" .. i, { label = "Moved", parent = parent }))
+            end
+            assert(map.row("shapes", { label = "Moved", parent = parent }))
+            assert(map.row("shared", { label = "Moved", parent = parent }))
+            assert(map.row("spots", { label = "Moved", parent = parent }))
+            parent = assert(map.row("new7", { label = "New" }))
+            assert(map.row("spots", { label = "Moved", parent = parent }))
+            error("reject all new parents")
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(12), ec);
+        for (int i = 0; i < 4 && host.logs.reload_failures == 1; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.errors.back().find("reject all new parents") != std::string::npos);
+        CHECK(row_rt.map_rows[0].parent == 0u);
+
+        CHECK(dir.write("map.luau", R"(
+            local map = require("game_ui").map
+            local spots = assert(map.row("spots", { label = "Spots" }))
+            assert(map.row("top1", { label = "Moved", parent = spots }))
+            local shapes = assert(map.row("shapes", { label = "Promoted" }))
+            assert(map.row("top1", { label = "Moved", parent = shapes }))
+            assert(map.remove_row("top1"))
+            assert(map.remove_row("shapes"))
+            vise.log("ROWS_REPLACED")
+        )"));
+        std::filesystem::last_write_time(dir.path / "map.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(16), ec);
+        for (int i = 0; i < 4 && !has_info(host.logs, "ROWS_REPLACED"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "ROWS_REPLACED"));
+        CHECK(row_rt.map_rows[0].label == "Spots");
+        CHECK(row_rt.map_rows[1].holds == 0u);
+
+        CHECK(std::filesystem::remove(dir.path / "map.luau"));
+        for (int i = 0; i < 4 && (row_rt.map_rows[0].holds != 0u || row_rt.map_styles[0].holds != 0u); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(row_rt.map_styles[0].holds == 0u);
+        CHECK(row_rt.map_rows[0].holds == 0u && row_rt.map_rows[1].holds == 0u);
+        CHECK(bind(nullptr) == VISE_OK);
+        CHECK(vise::core::game_ui_map_rows_stop());
+        CHECK(vise::core::game_ui_map_stop());
+    }
+
+    std::string facade;
+    CHECK(read_file_text(lib / "game_ui.luau", facade));
+    CHECK(dir.write("lib/plain.luau", R"(
+        local provider = { holds = 0, busy = true }
+        function provider.map_row_add()
+            provider.holds += 1
+            return 1
+        end
+        function provider.map_row_remove()
+            if provider.busy then
+                provider.busy = false
+                return false, "busy"
+            end
+            provider.holds -= 1
+            return true
+        end
+        return provider
+    )"));
+    const std::string shim = "local vise = setmetatable({ gameui = require(\"plain\") }, { __index = vise })\n";
+    CHECK(dir.write("lib/game_ui.luau", shim + facade));
+    CHECK(dir.write("map.luau", R"(
+        local map = require("game_ui").map
+        assert(map.row("spots", { label = "Spots" }))
+        assert(map.row("spots", { label = "Updated" }))
+        assert(map.remove_row("spots"))
+        vise.log("remaining holds " .. require("plain").holds)
+    )"));
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 4 && host.logs.infos.empty(); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "remaining holds 0"));
     return true;
 }
 

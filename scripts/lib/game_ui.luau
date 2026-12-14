@@ -110,13 +110,16 @@ export type MapCategoryOptions = {
 
 -- `parent` is a style of the title's (default BLIP_STYLE_SAFEHOUSE), `sprite` a
 -- stock or custom sprite hash (default the parent's), `sprite_color` and
--- `frame_color` are 0xRRGGBB, and `size` is 0.5..2.0 (default 1.0).
+-- `frame_color` are 0xRRGGBB, and `size` (or `scale`) is 0.5..2.0 (default 1.0).
+-- `category` is a custom map row or group hash from map.row.
 export type MapStyleOptions = {
     parent: number?,
     sprite: number?,
     sprite_color: number?,
     frame_color: number?,
     size: number?,
+    scale: number?,
+    category: number?,
 }
 
 export type MapSpriteOptions = {
@@ -133,6 +136,15 @@ export type MapSpriteOptions = {
     mask_rgba: string?,
     mask_width: number?,
     mask_height: number?,
+}
+
+-- Pause-map filter row (`parent` nil, up to 7 active) or nested group inside a
+-- custom filter row (`parent` = row hash from map.row).
+export type MapRowOptions = {
+    label: string,
+    parent: number?,
+    image: string?,
+    glyph: boolean?,
 }
 
 export type MapPoiOptions = {
@@ -1251,11 +1263,18 @@ type HeldMapResource = {
     remove: any,
 }
 
+type HeldMapRow = {
+    id: number,
+    parent: number?,
+    remove: any,
+}
+
 local pois: { MapEntry } = {}
 local map_styles: { [string]: HeldMapResource } = {}
 local map_sprites: { [string]: HeldMapResource } = {}
 local pending_sprite_releases: { [string]: { HeldMapResource } } = {}
 local deferred_sprite_releases: { [number]: { HeldMapResource } } = {}
+local map_rows: { [string]: { HeldMapRow } } = {}
 local next_poi_id = 1
 local poi_check = 29 -- check live blips about every 30 updates
 
@@ -1400,9 +1419,11 @@ end
 
 -- Makes or changes a blip style of this mod's and returns its hash, to pass as
 -- `style` to map.blip, GameUI.blip or map.category. A blip of the style draws
--- its sprite and colours, and the pause map's filters show it where they show
--- the parent style. The same name gets the same hash back, also after a hot
--- reload. Needs GameUI.capabilities.map_styles.
+-- its sprite and colours; without `category` the pause map's filters show it
+-- where they show the parent style, while with `category` and no explicit
+-- `parent` it shows only under its custom row (and parent row when nested).
+-- The same name gets the same hash back, also after a hot reload. Needs
+-- GameUI.capabilities.map_styles.
 function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
     if type(name) ~= "string" then
         return nil, "name is not a string"
@@ -1421,13 +1442,20 @@ function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
     if o.sprite ~= nil and not is_u32(o.sprite) then
         return nil, "sprite is not a u32 hash"
     end
+    if o.category ~= nil and not is_u32(o.category) then
+        return nil, "category is not a u32 hash"
+    end
     for _, key in { "sprite_color", "frame_color" } do
         local colour = (o :: any)[key]
         if colour ~= nil and not (is_u32(colour) and colour <= 0xFFFFFF) then
             return nil, key .. " is not a 0xRRGGBB colour"
         end
     end
-    if o.size ~= nil and (type(o.size) ~= "number" or o.size ~= o.size or o.size < 0.5 or o.size > 2.0) then
+    if o.size ~= nil and o.scale ~= nil then
+        return nil, "size and scale cannot both be set"
+    end
+    local size = if o.scale ~= nil then o.scale else o.size
+    if size ~= nil and (type(size) ~= "number" or size ~= size or size < 0.5 or size > 2.0) then
         return nil, "size must be between 0.5 and 2.0"
     end
     local remove = provider_fn("map_style_remove")
@@ -1436,7 +1464,8 @@ function map.style(name: string, opts: MapStyleOptions?): (number?, string?)
         sprite = o.sprite,
         sprite_color = o.sprite_color,
         frame_color = o.frame_color,
-        size = o.size,
+        size = size,
+        category = o.category,
     } })
     if style == nil then
         return nil, err
@@ -1543,6 +1572,97 @@ function map.remove_sprite(name: string): (boolean, string?)
     end
     if not pending_ok then
         return false, pending_err
+    end
+    return true, nil
+end
+
+-- Registers or updates a pause-map filter row (`parent` omitted, up to 7 active)
+-- or nested group inside a custom filter row (`parent` = row hash from map.row).
+-- Pass the returned hash as `category` in GameUI.map.style. Needs
+-- GameUI.capabilities.map_rows.
+function map.row(name: string, opts: MapRowOptions): (number?, string?)
+    if type(name) ~= "string" then
+        return nil, "name is not a string"
+    end
+    local bad = text_error(name, 1)
+    if bad then
+        return nil, bad
+    end
+    if type(opts) ~= "table" then
+        return nil, "opts is not a table"
+    end
+    if type(opts.label) ~= "string" then
+        return nil, "label is not a string"
+    end
+    local label_bad = text_error(opts.label, 1)
+    if label_bad then
+        return nil, label_bad
+    end
+    if opts.parent ~= nil and not is_u32(opts.parent) then
+        return nil, "parent is not a u32 hash"
+    end
+    local parent: number? = if opts.parent == nil or opts.parent == 0 then nil else opts.parent
+    if opts.image ~= nil then
+        if type(opts.image) ~= "string" or opts.image == "" then
+            return nil, "image is not a non-empty path"
+        end
+    end
+    if opts.glyph ~= nil and type(opts.glyph) ~= "boolean" then
+        return nil, "glyph is not a boolean"
+    end
+    if parent ~= nil and (opts.image ~= nil or opts.glyph == true) then
+        return nil, "nested groups cannot set an image or glyph"
+    end
+    if opts.glyph == true and opts.image == nil then
+        return nil, "glyph requires image"
+    end
+    local remove = provider_fn("map_row_remove")
+    if remove == nil then
+        return nil, NOT_INSTALLED
+    end
+    local id, err = provider_id("map_row_add", { name, {
+        label = opts.label,
+        parent = parent,
+        image = opts.image,
+        glyph = opts.glyph,
+    } })
+    if id == nil then
+        return nil, err
+    end
+    if map_rows[name] then
+        map.remove_row(name)
+    end
+    local holds = map_rows[name] or {}
+    table.insert(holds, { id = id, parent = parent, remove = remove })
+    map_rows[name] = holds
+    return id, nil
+end
+
+-- Removes a filter row or nested group made by map.row, by its name.
+function map.remove_row(name: string): (boolean, string?)
+    local holds = map_rows[name]
+    if holds == nil then
+        return false, string.format("no map row %q", tostring(name))
+    end
+    local changed = false
+    for i = #holds, 1, -1 do
+        local held = holds[i]
+        local called, answer, err = pcall(held.remove, held.id)
+        if not called then
+            return false, tostring(answer)
+        end
+        if type(answer) ~= "boolean" then
+            return false, err or "the native bridge returned no answer"
+        end
+        if not answer and err ~= "game ui bridge changed" then
+            return false, err
+        end
+        changed = changed or not answer
+        table.remove(holds, i)
+    end
+    map_rows[name] = nil
+    if changed then
+        return false, "game ui bridge changed"
     end
     return true, nil
 end
@@ -2106,6 +2226,8 @@ local function refresh_capabilities(bridge: any)
         then "native" else false
     c.map_sprites = if has("map_sprite_add") and has("map_sprite_remove")
         then "native" else false
+    c.map_rows = if has("map_row_add") and has("map_row_remove")
+        then "native" else false
     c.label = "luau"
     c.text_keys = if has("text_key") and has("text_key_release")
         then "native" else false
@@ -2247,6 +2369,21 @@ function GameUI.close_all()
     end
     for _, name in ipairs(style_names) do
         map.remove_style(name)
+    end
+    local child_rows: { string } = {}
+    local parent_rows: { string } = {}
+    for name, holds in map_rows do
+        if holds[#holds].parent ~= nil then
+            table.insert(child_rows, name)
+        else
+            table.insert(parent_rows, name)
+        end
+    end
+    for _, name in child_rows do
+        map.remove_row(name)
+    end
+    for _, name in parent_rows do
+        map.remove_row(name)
     end
 
     local queued_sprites: { [number]: boolean } = {}

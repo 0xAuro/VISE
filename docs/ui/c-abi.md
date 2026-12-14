@@ -64,6 +64,9 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (*map_sprite_add)(void* ctx, const vise_gameui_map_sprite_v1* sprite,
                                     uint32_t* out_sprite);
     vise_status_t (*map_sprite_remove)(void* ctx, uint32_t sprite);
+    vise_status_t (*map_row_add)(void* ctx, const vise_gameui_map_row_v1* row,
+                                 uint32_t* out_id);
+    vise_status_t (*map_row_remove)(void* ctx, uint32_t id);
 } vise_gameui_api_v1;
 ```
 
@@ -108,8 +111,8 @@ script data in story saves. The phone label API adds `phone_label_watch`, `phone
 `phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place.
 
 `text_key` and `text_key_release` follow `page_update_buttons`.
-`map_style_add` and `map_style_remove` follow `phone_call_state`, followed by
-`map_sprite_add` and `map_sprite_remove`. Check that
+After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`,
+`map_sprite_add`, `map_sprite_remove`, `map_row_add` and `map_row_remove`, in that order. Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns
 `not_supported` when an entry is missing.
@@ -134,12 +137,26 @@ a parent the title does not have returns `VISE_ERR_NOT_FOUND`, and a style of ou
 `VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR` or `VISE_GAMEUI_MAP_STYLE_FRAME_COLOR` set, `sprite_color`
 or `frame_color` (`0xRRGGBB`) replaces the parent's colour for the sprite or the plate behind
 it; when `sprite` is a custom sprite and `_SPRITE_COLOR` is not set, glyph colour defaults to
-white (`0xFFFFFF`). With `VISE_GAMEUI_MAP_STYLE_SCALE` set (requires full 40-byte
-`sizeof(vise_gameui_map_style_v1)`), `scale` (`0.5..2.0`) scales the blip icon on the map and
-radar; 32-byte callers without `_SCALE` remain accepted. A colour above `0xFFFFFF`, out-of-range
-scale or an unknown flag returns `VISE_ERR_INVALID_ARG`. A second add of
+white (`0xFFFFFF`). `VISE_GAMEUI_MAP_STYLE_SCALE` (`0x4u`) reads the icon multiplier
+`scale` at byte 32. It accepts `0.5..2.0` and applies on the map and radar.
+`VISE_GAMEUI_MAP_STYLE_CATEGORY` (`0x8u`) reads `category` at byte 36, in the former reserved
+word. Pass an active row or group hash from `map_row_add`. With `parent_style == 0`, the blip
+appears under its custom row instead of the stock Safehouses filter. Both flags can be set
+together, including on a custom sprite. Either flag requires the full 40-byte style. Callers
+passing only the original 32 bytes must leave both flags clear. A colour above `0xFFFFFF`,
+an out-of-range scale or an unknown flag returns `VISE_ERR_INVALID_ARG`. A second add of
 a name takes another hold and replaces the style's look. `map_style_remove` releases one hold,
 and the style goes when the last is released.
+
+`map_row_add` registers or updates a pause-map filter row (`parent == 0`, at most 7 active
+top-level rows) or 1-level-deep nested group (`parent` = an active top-level row hash) on the game
+thread and returns its hash in `out_id`. `size` is `sizeof(vise_gameui_map_row_v1)`. `name` and
+`label` are non-empty NUL-terminated UTF-8 without control characters; the same `name` gets the
+same hash back. Top-level rows may supply either `image_path` (a picture under `scripts/`) or
+`rgba` + `width` + `height` (1..2048); set `VISE_GAMEUI_MAP_ROW_GLYPH` for a monochrome glyph
+tinted by the title. Nested groups cannot set an image or glyph. Each add increments the row's
+hold count; `map_row_remove` decrements it and rejects releasing the last hold of a top-level row
+that still has active child groups. Up to 64 row names live per session.
 
 Set `size` to `sizeof(vise_gameui_map_sprite_v1)`. Supply exactly one source for a new sprite.
 `map_sprite_add` bakes an image file (`image_path` inside `scripts/`) or tight RGBA8888 buffer

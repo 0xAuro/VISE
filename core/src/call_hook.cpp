@@ -34,12 +34,8 @@ bool CallHook::install(void* site, void* detour,
     if (expected_call.front() != 0xE8u)
         return fail(out_error, "call hook expected_call must start with E8");
 
-    const auto address = reinterpret_cast<std::uintptr_t>(site);
-    const auto operand_offset = ((address % sizeof(uint64_t)) + 1u) % sizeof(uint64_t);
-    if (operand_offset + (patch_len - 1u) > sizeof(uint64_t))
-        return fail(out_error, "call hook operand must lie within one aligned 8-byte word");
-
 #if VISE_NEAR_HOOK_WIN64
+    const auto address = reinterpret_cast<std::uintptr_t>(site);
     auto* site_bytes = static_cast<uint8_t*>(site);
     std::array<uint8_t, patch_len> original{};
     std::memcpy(original.data(), expected_call.data(), original.size());

@@ -104,19 +104,20 @@ typedef struct vise_gameui_phone_call_info {
 #define VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR 0x1u
 #define VISE_GAMEUI_MAP_STYLE_FRAME_COLOR 0x2u
 #define VISE_GAMEUI_MAP_STYLE_SCALE 0x4u
+#define VISE_GAMEUI_MAP_STYLE_CATEGORY 0x8u
 
 /* A blip style of the caller's: what the title draws a blip from. The style
- * applies its parent first, then its own sprite and colours. */
+ * applies its parent first, then its own sprite, category and colours. */
 typedef struct vise_gameui_map_style_v1 {
-    uint32_t size;         /* sizeof(vise_gameui_map_style_v1); 32-byte v1 callers accepted without _SCALE */
-    uint32_t flags;        /* VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR, _FRAME_COLOR, _SCALE */
+    uint32_t size;         /* sizeof(vise_gameui_map_style_v1); 32-byte v1 callers accepted without _SCALE or _CATEGORY */
+    uint32_t flags;        /* VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR, _FRAME_COLOR, _SCALE, _CATEGORY */
     const char* name;      /* the same name gets the same style hash back */
     uint32_t parent_style; /* a style of the title's; 0 is BLIP_STYLE_SAFEHOUSE */
     uint32_t sprite;       /* a stock or custom sprite hash; 0 keeps the parent's */
     uint32_t sprite_color; /* 0xRRGGBB for the sprite, with _SPRITE_COLOR */
     uint32_t frame_color;  /* 0xRRGGBB for the plate behind it, with _FRAME_COLOR */
     float scale;           /* 0.5..2.0 icon multiplier on map and radar, with _SCALE */
-    uint32_t reserved;
+    uint32_t category;     /* custom map row/group hash from map_row_add, with _CATEGORY */
 } vise_gameui_map_style_v1;
 
 /* map_sprite_add shapes / frames. */
@@ -165,6 +166,25 @@ typedef struct vise_gameui_map_sprite_v1 {
     uint32_t reserved;
     uint32_t* out_revision;    /* optional; receives the active 1-based revision on VISE_OK */
 } vise_gameui_map_sprite_v1;
+
+/* map_row_add flags. */
+#define VISE_GAMEUI_MAP_ROW_GLYPH 0x1u /* alpha-only tintable glyph instead of full-colour image */
+
+/* A custom pause-map filter row (parent == 0, at most 7 active top-level rows)
+ * or a nested group inside a custom filter row (parent == active top-level row
+ * hash, 1 level deep, at most 64 named slots total). */
+typedef struct vise_gameui_map_row_v1 {
+    uint32_t size;          /* sizeof(vise_gameui_map_row_v1) */
+    uint32_t flags;         /* VISE_GAMEUI_MAP_ROW_GLYPH */
+    const char* name;       /* 1..255 UTF-8 bytes; same name gets same hash */
+    const char* label;      /* 1..255 UTF-8 bytes; display label */
+    uint32_t parent;        /* 0 for top-level filter row; else active top-level row hash */
+    uint32_t reserved;
+    const char* image_path; /* optional top-level-only image inside scripts dir (NULL if nested, none, or rgba set) */
+    const uint8_t* rgba;    /* optional top-level-only tight RGBA8888 pixels (NULL if nested, none, or image_path set) */
+    uint32_t width;         /* 1..2048 when rgba != NULL (top-level rows only) */
+    uint32_t height;        /* 1..2048 when rgba != NULL (top-level rows only) */
+} vise_gameui_map_row_v1;
 
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
@@ -550,16 +570,16 @@ typedef struct vise_gameui_api_v1 {
 
     /* Map blip styles. map_style_add writes the style hash to pass as a
      * blip's style (MAP::BLIP_ADD_FOR_COORDS, MAP::BLIP_ADD_FOR_ENTITY); the
-     * title draws the blip with the style's sprite and colours, and its own
-     * map filters treat the blip as the parent style. Names are shared by all
-     * callers: the same name gets the same hash and replaces the style's
+     * title's filters treat the blip as its parent unless it has a custom
+     * category and no explicit parent. All callers share names. The same
+     * name gets the same hash and replaces the style's
      * fields. Each add holds the style and each map_style_remove releases one
      * hold; with none left the hash places no blips and drops out of the
      * filters, so remove a style's blips first. A blip keeps the look it was
      * given by address, so a name keeps its hash and a look its record for
-     * the life of the process: at most 64 names and 256 different looks
-     * (parent, sprite and colours). Past either limit map_style_add returns
-     * VISE_ERR_OUT_OF_MEMORY and the style stays as it was. */
+     * the life of the process: at most 64 names and 256 different looks.
+     * Past either limit map_style_add returns VISE_ERR_OUT_OF_MEMORY
+     * and the style stays as it was. */
     vise_status_t (VISE_CALL* map_style_add)(
         void* ctx,
         const vise_gameui_map_style_v1* style,
@@ -577,6 +597,22 @@ typedef struct vise_gameui_api_v1 {
         const vise_gameui_map_sprite_v1* sprite,
         uint32_t* out_sprite);
     vise_status_t (VISE_CALL* map_sprite_remove)(void* ctx, uint32_t sprite);
+
+    /* Pause-map filter rows and nested groups. map_row_add creates or updates
+     * a custom filter row (parent == 0, at most 7 active; only top-level rows
+     * may set image_path/rgba or VISE_GAMEUI_MAP_ROW_GLYPH) or nested group
+     * (parent == active top-level row hash) and writes its category hash to
+     * out_id (pass it as vise_gameui_map_style_v1::category with
+     * VISE_GAMEUI_MAP_STYLE_CATEGORY). Refcounted per name like map_style_add;
+     * changes to the top-level filter list take effect on the next map open.
+     * Callers must remove active child groups before releasing a parent's last
+     * hold; otherwise map_row_remove returns VISE_ERR_INVALID_ARG without
+     * decrementing the parent's hold. */
+    vise_status_t (VISE_CALL* map_row_add)(
+        void* ctx,
+        const vise_gameui_map_row_v1* row,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* map_row_remove)(void* ctx, uint32_t id);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

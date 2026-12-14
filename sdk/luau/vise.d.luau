@@ -7729,6 +7729,7 @@ type ViseGameUiMapStyle = {
     sprite_color: number?,
     frame_color: number?,
     size: number?,
+    category: number?,
 }
 
 -- vise.gameui.map.sprite_add options; shape and frame are mutually exclusive.
@@ -7748,11 +7749,21 @@ type ViseGameUiMapSprite = {
     mask_height: number?,
 }
 
+-- vise.gameui.map.row_add options.
+type ViseGameUiMapRow = {
+    label: string,
+    parent: number?,
+    image: string?,
+    glyph: boolean?,
+}
+
 type ViseGameUiMapApi = {
     style_add: (name: string, style: ViseGameUiMapStyle) -> (number | boolean, string?),
     style_remove: (style: number) -> (boolean, string?),
     sprite_add: (name: string, sprite: ViseGameUiMapSprite) -> (number | boolean, string?),
     sprite_remove: (sprite: number) -> (boolean, string?),
+    row_add: (name: string, row: ViseGameUiMapRow) -> (number | boolean, string?),
+    row_remove: (id: number) -> (boolean, string?),
 }
 
 -- Native Game UI bridge (present when host integrates vise::gameui).
