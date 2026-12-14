@@ -3,7 +3,7 @@
 
 Zero-dependency Python 3 standard library tool for installing, diagnosing,
 and managing VISE plugins and Luau scripts on Windows (ReVIctory/Vesper)
-and Linux (xmem/Linux Vesper).
+and Linux (PengVIn/xmem/Linux Vesper).
 """
 
 from __future__ import annotations
@@ -181,6 +181,7 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "leila.exe",
     "leonida.exe",
     "palmline.exe",
+    "pengvin*.exe",
     "port.exe",
     "ravana.exe",
     "revive-runtime.exe",
@@ -210,9 +211,11 @@ RUNNER_FOLDER_PATTERNS = (
 ) + tuple(pattern[:-4].rstrip("*") + "*" for pattern in WINDOWS_RUNNER_PATTERNS)
 LAUNCHER_FOLDERS = ("americaslauncher", "ignition", "xsemu", "vilauncher", "vicelauncher", "larplauncher", "larp-launcher")
 RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
-RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", ".larp-root")
+RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root")
 RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
+    "pengvin",
+    "pengvin-linux",
     "xmem",
     "vesper",
     "victory",
@@ -227,6 +230,7 @@ LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "foxhound",
     "oceandrive",
 )
+PENGVIN_PROTON_WINEDLLOVERRIDES = "mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d"
 
 # Layer 1 & Layer 2 VFS limits (mirrors plugins/vise-vfs/src/vfs_index.hpp & stream_index.hpp)
 VFS_MAX_LOCAL_PATH_BYTES = 250
@@ -1175,7 +1179,7 @@ def detect_platform(
         )
         linux_hints = (
             (target_dir / "libvise_core.so").is_file()
-            or (target_dir / "xmem").is_file()
+            or any(_is_linux_runner_bin(entry) for entry in _runner_dir_entries(target_dir))
             or any((target_dir / "plugins").glob("*.so"))
         )
         if win_hints and not linux_hints:
@@ -2201,6 +2205,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if target_dir.exists() and not target_dir.is_dir():
         raise CliError(f"Target path exists and is not a directory: '{target_dir}'")
 
+    runner_exes: List[str] = []
     if target_dir.is_dir():
         target_dir, _, _, runner_exes = resolve_runner_dir(str(target_dir))
         if not runner_exes and _is_game_data_folder(target_dir):
@@ -2472,6 +2477,8 @@ def cmd_install(args: argparse.Namespace) -> int:
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
         _apply_install(target_dir, writes)
 
+    pengvin_ctx = _detect_pengvin_context(target_dir, runner_exes, platform)
+
     result = {
         "schema": "vise.install.v1",
         "target": str(target_dir),
@@ -2481,6 +2488,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "verified_checksums": verified,
         "skipped_non_runtime_entries": skipped_unrecognized,
         "vise_ini_backup": str(ini_backup) if ini_backup is not None else None,
+        "pengvin": pengvin_ctx,
     }
 
     if args.json:
@@ -2507,9 +2515,17 @@ def cmd_install(args: argparse.Namespace) -> int:
             if platform == "windows":
                 print(f"Drop .asi mods into {plugins_dir}{os.sep}")
                 print("Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it.")
+                if pengvin_ctx is not None:
+                    print(f"PengVIn (Proton/Wine) launch hint: {pengvin_ctx['launch_hint']}")
             else:
                 print(f"Drop native .so plugins into {plugins_dir}{os.sep}")
-                print(f"Linux launch hint: LD_PRELOAD={target_dir / 'libvise_core.so'} ./xmem ...")
+                launch_bin = next((e for e in runner_exes if not e.lower().endswith(".exe")), "xmem")
+                print(f"Linux launch hint: LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" ./{launch_bin} ...")
+                if pengvin_ctx is not None and pengvin_ctx.get("run_sh"):
+                    print(
+                        "PengVIn wrapper note: set LD_PRELOAD on the runner exec invocation "
+                        "(or export VISE_LINUX_DISABLE=1 for helper subshells)."
+                    )
             print(f"Drop .luau scripts into {scripts_dir}{os.sep}")
     return 0
 
@@ -2588,11 +2604,24 @@ def _is_americas_build(directory: Path) -> bool:
                for root in _americas_sources(path / "AmericasLauncher"))
 
 
-def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> List[str]:
+def _is_linux_runner_bin(entry: Path) -> bool:
+    if entry.suffix != "" or not entry.is_file():
+        return False
+    low = entry.name.lower()
+    if _is_non_runner_exe(low):
+        return False
+    return low in LINUX_RUNNER_BINS or fnmatchcase(low, "pengvin*")
+
+
+def _find_runner_executables(
+    directory: Path, *, primary_only: bool = False, linux_only: bool = False
+) -> List[str]:
     """Prefer known runner names. Infer a renamed Windows runner only in a runner layout."""
     if not directory.is_dir():
         return []
     entries = _runner_dir_entries(directory)
+    if linux_only:
+        return [entry.name for entry in entries if _is_linux_runner_bin(entry)]
     windows_exes = [entry.name for entry in entries if entry.suffix.lower() == ".exe"
                     and not _is_non_runner_exe(entry.name) and entry.is_file()]
     known = {name.lower(): name for name in reversed(windows_exes)
@@ -2606,7 +2635,7 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
         ):
             return windows_exes
     if not primary_only:
-        return [entry.name for entry in entries if entry.name in LINUX_RUNNER_BINS and entry.is_file()]
+        return [entry.name for entry in entries if _is_linux_runner_bin(entry)]
     return []
 
 
@@ -2643,7 +2672,12 @@ def _runner_folders(root: Path) -> Iterable[Path]:
         yield root
         for subdir in ("bin", "engine", "runtime", *RUST_OUTPUT_FOLDERS):
             yield root / subdir
-        for build_root in (root / "target", root / "target" / "x86_64-pc-windows-msvc", root / "runtime" / "target"):
+        for build_root in (
+            root / "target",
+            root / "target" / "x86_64-pc-windows-msvc",
+            root / "target" / "x86_64-unknown-linux-gnu",
+            root / "runtime" / "target",
+        ):
             if build_root.is_dir():
                 yield from (build_root / output for output in RUST_OUTPUT_FOLDERS)
 
@@ -2696,7 +2730,7 @@ def _runner_packages(root: Path) -> Iterable[Path]:
             yield child
 
 
-def _runner_locations(root: Path) -> Iterable[Tuple[Path, List[str]]]:
+def _runner_locations(root: Path, *, linux_only: bool = False) -> Iterable[Tuple[Path, List[str]]]:
     for package in _runner_packages(root):
         packages = [package]
         if package != root:
@@ -2704,14 +2738,182 @@ def _runner_locations(root: Path) -> Iterable[Tuple[Path, List[str]]]:
                             if child.is_dir() and _is_runner_folder_name(child.name))
         for nested in packages:
             for folder in _runner_folders(nested):
-                exes = _find_runner_executables(folder, primary_only=True)
+                exes = _find_runner_executables(folder, primary_only=not linux_only, linux_only=linux_only)
                 if exes:
                     yield folder, exes
 
 
+def _bundle_platform_hint(bundle: Optional[str]) -> Optional[str]:
+    if not bundle:
+        return None
+    bundle_path = Path(bundle)
+    low = bundle_path.name.lower()
+    if low.endswith((".tar.gz", ".tgz")):
+        return "linux"
+    if low.endswith(".zip"):
+        return "windows"
+    if bundle_path.is_dir():
+        has_linux = (bundle_path / "libvise_core.so").is_file()
+        has_win = (bundle_path / "vise_core.dll").is_file() or (bundle_path / "xinput1_4.dll").is_file()
+        if has_linux and not has_win:
+            return "linux"
+        if has_win and not has_linux:
+            return "windows"
+    return None
+
+
+def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
+    """Yield (directory, direct_scan) pairs for Linux / SteamOS / PengVIn runner discovery."""
+    seen: set[Path] = set()
+
+    def _emit(candidate: Path, direct: bool) -> Optional[Tuple[Path, bool]]:
+        if not candidate.is_dir():
+            return None
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if resolved in seen:
+            return None
+        seen.add(resolved)
+        return resolved, direct
+
+    pengvin_env = os.environ.get("PENGVIN_DIR", "").strip()
+    if pengvin_env:
+        item = _emit(Path(pengvin_env), True)
+        if item is not None:
+            yield item
+
+    custom_dirs = os.environ.get("VISE_LINUX_RUNNERS_DIR", "").strip()
+    if custom_dirs:
+        for part in custom_dirs.split(os.pathsep):
+            part = part.strip()
+            if not part:
+                continue
+            base = Path(part)
+            item = _emit(base, True)
+            if item is not None:
+                yield item
+            for child in _runner_dir_entries(base):
+                if child.is_dir():
+                    child_item = _emit(child, True)
+                    if child_item is not None:
+                        yield child_item
+
+    containers: List[Path] = []
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        containers.append(Path(xdg_data))
+    home_env = os.environ.get("HOME", "").strip()
+    if home_env:
+        home = Path(home_env)
+        containers.extend(
+            [
+                home,
+                home / "Games",
+                home / "games",
+                home / "opt",
+                home / ".local" / "share",
+                home / ".local" / "opt",
+            ]
+        )
+    if os.name != "nt" and not os.environ.get("VISE_SKIP_SYSTEM_SCAN"):
+        containers.append(Path("/opt"))
+
+    for container in containers:
+        if not container.is_dir():
+            continue
+        for child in _runner_dir_entries(container):
+            if child.is_dir() and (child.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(child.name)):
+                item = _emit(child, False)
+                if item is not None:
+                    yield item
+
+
+def _detect_pengvin_context(
+    target_dir: Path, runner_exes: Sequence[str], platform: str
+) -> Optional[Dict[str, Any]]:
+    """Detect PengVIn runner installations (both Proton/Wine run.sh and native Linux ELF)."""
+    ancestors: List[Path] = [target_dir]
+    cur = target_dir
+    for _ in range(3):
+        parent = cur.parent
+        if parent == cur:
+            break
+        ancestors.append(parent)
+        cur = parent
+
+    has_pengvin_bin = any(fnmatchcase(exe.lower(), "pengvin*") for exe in runner_exes)
+    pengvin_root: Optional[Path] = None
+    run_sh: Optional[Path] = None
+
+    for anc in ancestors:
+        if (anc / "pengvin.toml").is_file() or fnmatchcase(anc.name.lower(), "pengvin*"):
+            pengvin_root = anc
+        if run_sh is None and (anc / "run.sh").is_file():
+            run_sh = anc / "run.sh"
+
+    if pengvin_root is None and has_pengvin_bin:
+        pengvin_root = target_dir
+
+    run_sh_text = ""
+    if run_sh is not None:
+        try:
+            run_sh_text = run_sh.read_text(encoding="utf-8", errors="replace")[:65536]
+        except OSError:
+            run_sh_text = ""
+        if pengvin_root is None and "pengvin" in run_sh_text.lower():
+            pengvin_root = run_sh.parent
+
+    if pengvin_root is None:
+        return None
+
+    win_exes = [e for e in runner_exes if e.lower().endswith(".exe")]
+    linux_bins = [e for e in runner_exes if not e.lower().endswith(".exe")]
+
+    if win_exes and not linux_bins:
+        runner_mode = "proton"
+        primary_bin = win_exes[0]
+    elif linux_bins and not win_exes:
+        runner_mode = "native"
+        primary_bin = linux_bins[0]
+    else:
+        runner_mode = "proton" if platform == "windows" else "native"
+        primary_bin = runner_exes[0] if runner_exes else ("pengvin.exe" if runner_mode == "proton" else "pengvin")
+
+    run_sh_has_xinput = "xinput1_4" in run_sh_text.lower() if run_sh_text else False
+    if runner_mode == "proton":
+        if run_sh is not None:
+            launch_hint = (
+                f"cd \"{run_sh.parent}\" && ./run.sh play "
+                f"'WINEDLLOVERRIDES={PENGVIN_PROTON_WINEDLLOVERRIDES}'"
+            )
+        else:
+            launch_hint = (
+                f"WINEDLLOVERRIDES=\"xinput1_4=n,b\" wine \"{target_dir / primary_bin}\""
+            )
+    else:
+        launch_hint = f"LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" \"{target_dir / primary_bin}\""
+
+    return {
+        "detected": True,
+        "mode": runner_mode,
+        "root": str(pengvin_root),
+        "binary": primary_bin,
+        "run_sh": str(run_sh) if run_sh is not None else None,
+        "run_sh_has_xinput_override": run_sh_has_xinput,
+        "launch_hint": launch_hint,
+    }
+
+
 def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
+    effective_platform = (
+        platform
+        if platform in ("windows", "linux")
+        else (_bundle_platform_hint(bundle) or ("windows" if os.name == "nt" else "linux"))
+    )
     found: set[Path] = set()
-    if platform != "linux":
+    if effective_platform != "linux":
         vodka_runner = _configured_vodka_runner()
         if vodka_runner is not None:
             found.add(vodka_runner)
@@ -2724,6 +2926,13 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                 for root in _runner_dir_entries(container):
                     if root.is_dir() and (root.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(root.name)):
                         found.update(folder.resolve() for folder, _ in _runner_locations(root))
+        if (
+            os.name != "nt"
+            or os.environ.get("PENGVIN_DIR")
+            or os.environ.get("VISE_LINUX_RUNNERS_DIR")
+        ):
+            for root, _ in _linux_runner_search_roots():
+                found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=False))
         if not found:
             roots = {Path.cwd()}
             if bundle:
@@ -2732,6 +2941,17 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                     roots.add(bundle_path.resolve().parent)
             for root in roots:
                 found.update(folder.resolve() for folder, _ in _runner_locations(root))
+    else:
+        for root, _ in _linux_runner_search_roots():
+            found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=True))
+        if not found:
+            roots = {Path.cwd()}
+            if bundle:
+                bundle_path = Path(bundle)
+                if bundle_path.exists():
+                    roots.add(bundle_path.resolve().parent)
+            for root in roots:
+                found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=True))
     candidates = sorted(found)
     if len(candidates) == 1:
         return candidates[0]
@@ -2750,17 +2970,18 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     if not requested_dir.is_dir():
         raise CliError(f"Target runner directory does not exist: '{requested_dir}'")
 
-    locations = _runner_locations(requested_dir)
-    first = next(locations, None)
-    if first:
-        candidate, exes = first
-        if candidate != requested_dir and _launcher_kind(requested_dir):
-            matches = {folder.resolve() for folder, _ in locations}
-            matches.add(candidate.resolve())
-            if len(matches) > 1:
-                choices = "\n  ".join(str(folder) for folder in sorted(matches))
-                raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {choices}")
-        return candidate.resolve(), requested_dir, candidate != requested_dir, exes
+    for linux_only in (False, True):
+        locations = _runner_locations(requested_dir, linux_only=linux_only)
+        first = next(locations, None)
+        if first:
+            candidate, exes = first
+            if candidate != requested_dir and _launcher_kind(requested_dir):
+                matches = {folder.resolve() for folder, _ in locations}
+                matches.add(candidate.resolve())
+                if len(matches) > 1:
+                    choices = "\n  ".join(str(folder) for folder in sorted(matches))
+                    raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {choices}")
+            return candidate.resolve(), requested_dir, candidate != requested_dir, exes
 
     fallback_exes = _find_runner_executables(requested_dir, primary_only=False)
     return requested_dir, requested_dir, False, fallback_exes
@@ -3804,6 +4025,52 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "ok",
             "No known runner executable found in target directory (isolated/staged folder)",
         )
+
+    pengvin_ctx = _detect_pengvin_context(target_dir, runner_exes, platform)
+    if pengvin_ctx is not None:
+        if pengvin_ctx["mode"] == "proton" and platform == "linux":
+            add_check(
+                "runner.pengvin",
+                "warn",
+                (
+                    f"PengVIn Proton/Wine runner ({pengvin_ctx['binary']}) detected, "
+                    "but Linux LD_PRELOAD mode was selected"
+                ),
+                (
+                    "Install VISE-Runner-Bundle-*-windows-x64.zip with '--platform windows' "
+                    f"and launch via: {pengvin_ctx['launch_hint']}"
+                ),
+            )
+        elif pengvin_ctx["mode"] == "native" and platform == "windows":
+            add_check(
+                "runner.pengvin",
+                "warn",
+                (
+                    f"PengVIn native Linux ELF runner ({pengvin_ctx['binary']}) detected, "
+                    "but Windows DLL mode was selected"
+                ),
+                (
+                    "Install VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz with '--platform linux' "
+                    f"and launch via: {pengvin_ctx['launch_hint']}"
+                ),
+            )
+        elif pengvin_ctx["mode"] == "proton":
+            detail = (
+                "run.sh includes xinput1_4 override"
+                if pengvin_ctx["run_sh_has_xinput_override"]
+                else f"launch with: {pengvin_ctx['launch_hint']}"
+            )
+            add_check(
+                "runner.pengvin",
+                "ok",
+                f"PengVIn (Proton/Wine) runner detected ({pengvin_ctx['binary']}; {detail})",
+            )
+        else:
+            add_check(
+                "runner.pengvin",
+                "ok",
+                f"PengVIn (native Linux) runner detected ({pengvin_ctx['binary']}; launch with: {pengvin_ctx['launch_hint']})",
+            )
 
     # 1. Core runtime binaries & VISE proxy state
     runtime_binaries: Dict[str, Any] = {}
@@ -4894,6 +5161,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "executables": runner_exes,
             "present": bool(runner_exes),
             "redirected": redirected,
+            "pengvin": pengvin_ctx,
         },
         "proxy_state": proxy_state,
         "bundle": bundle_info,

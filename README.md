@@ -34,7 +34,7 @@
 
 **VISE** (*VI Script Extender*) is an open-source mod loader, scripting framework (**hot-reloadable Luau** + **C++ `.asi`/`.so`** + **ViceHook & ScriptHook-VI mod compatibility**), and built-in trainer menu (`vise-menu.asi`) for offline single-player GTA VI (`1.0.2.1`).
 
-It works out of the box on **VODKA**, **LarpCity**, **CNF-Larp**, **DILIH**, **Jaxe**, **Sousa**, **LARPSLOP**, **ReVIctory**, **Vesper**, **VIctory**, and **Linux (`xmem`)** — including **VODKA Launcher** and **AmericasLauncher** builds — no patching the game exe, no extra dependencies, just drag and drop. Join the official [**VISE Fluxer Community**](https://fluxer.gg/qVj9nZUv) for mod releases, troubleshooting, and scripting discussion.
+It works out of the box on **VODKA**, **LarpCity**, **CNF-Larp**, **DILIH**, **Jaxe**, **Sousa**, **LARPSLOP**, **ReVIctory**, **Vesper**, **VIctory**, and **Linux (`PengVIn` / `xmem`)** — including **VODKA Launcher** and **AmericasLauncher** builds — no patching the game exe, no extra dependencies, just drag and drop. Join the official [**VISE Fluxer Community**](https://fluxer.gg/qVj9nZUv) for mod releases, troubleshooting, and scripting discussion.
 
 ---
 
@@ -61,7 +61,7 @@ Automatic detection includes VODKA Launcher, AmericasLauncher, Ignition, XSEmu, 
 | **LARPSLOP** | `LARPSLOP\` *(same folder as `larp.exe`)* |
 | **ReVIctory / VIctory** | Folder containing `revictory.exe` or `victory.exe` |
 | **Vesper** | `vesper\` *(same folder as `vesper.exe`)* |
-| **Linux (`xmem` / Linux Vesper)** | Next to your runner binary, launched via `LD_PRELOAD` *(see below)* |
+| **Linux (`PengVIn` / `xmem` / Linux Vesper)** | Run `./Install-VISE.sh` *(PengVIn Proton `run.sh` or native `LD_PRELOAD` — see below)* |
 
    Your runner folder should now have `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, `profiles/`, `plugins/`, and `scripts/` sitting next to the runner `.exe`.
 3. **Launch the game normally.** If you installed the trainer, wait for shader compilation to finish, then press **`F4`** or **`Insert`** to open VISE Menu.
@@ -76,15 +76,21 @@ Answer **N** at the trainer prompt or pass `--no-trainer` to either installer to
 
 > **Verify it worked:** After launching once, a `vise.log` file appears next to your runner `.exe`. You should see `matched target image: build='1.0.2.1'` and, if you installed the trainer, `loaded plugin 'vise-menu.asi'`.
 
-### Linux (`xmem` / Linux Vesper)
+### Linux (`PengVIn` / `xmem` / Linux Vesper)
 
-1. Download **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** from [**Releases**](https://github.com/letilav0/VISE/releases/latest) and copy the contents of its top-level folder next to your runner binary.
-2. Launch your runner with `LD_PRELOAD`:
+1. Extract **`VISE-Runner-Bundle-*-windows-x64.zip`** *(for **PengVIn** Proton/Wine `run.sh` with full DX12 overlay)* or **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** *(for native Linux ELF `pengvin` / `xmem`)* from [**Releases**](https://github.com/letilav0/VISE/releases/latest), then run the 1-step installer:
    ```bash
-   cd /path/to/native-runner
-   LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   ./Install-VISE.sh --install /path/to/runner   # or run ./Install-VISE.sh to auto-detect PengVIn / xmem
    ```
-   See [docs/linux-runner-guide.md](docs/linux-runner-guide.md) for Wine/Proton notes and troubleshooting.
+2. Launch your runner:
+   ```bash
+   # PengVIn (Proton / Wine run.sh):
+   cd ~/Games/PengVIn && ./run.sh play 'WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'
+
+   # Native Linux ELF (PengVIn native / xmem):
+   cd /path/to/native-runner && LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   ```
+   See [docs/linux-runner-guide.md](docs/linux-runner-guide.md) for PengVIn setup details, SteamOS launch options, and troubleshooting.
 
 ---
 
@@ -224,7 +230,7 @@ Use the zero-dependency Python 3 CLI (`scripts/vise-manage.py` via `vise-manage.
 ```
 
 ```bash
-# Linux (xmem / Linux Vesper) — install tarball, run diagnostics, and launch
+# Linux (PengVIn / xmem / Linux Vesper) — install tarball, run diagnostics, and launch
 ./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.5.2-linux-x64.tar.gz
 ./scripts/vise-manage.sh doctor  --target /opt/xmem
 LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlett_master.exe

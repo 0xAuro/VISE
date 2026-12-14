@@ -4240,6 +4240,252 @@ local api = require( --[[ shared API ]] "api")
                     if warnings:
                         self.assertIn("importer.asi", warnings[0]["detail"])
 
+    def test_install_autodetects_pengvin_and_linux_runners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            linux_tar = root / "VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz"
+            self._create_linux_bundle_tar(linux_tar)
+            win_zip = root / "VISE-Runner-Bundle-0.5.0-windows-x64.zip"
+            self._create_windows_bundle_zip(win_zip)
+
+            fake_home = root / "home"
+            fake_home.mkdir()
+            base_env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                XDG_DATA_HOME=str(fake_home / ".local" / "share"),
+                APPDATA=str(root / "empty-roaming"),
+                LOCALAPPDATA=str(root / "empty-local"),
+                VISE_SKIP_SYSTEM_SCAN="1",
+            )
+            base_env.pop("PENGVIN_DIR", None)
+            base_env.pop("VISE_LINUX_RUNNERS_DIR", None)
+
+            # 1. Native Linux PengVIn under ~/Games/PengVIn/bin/pengvin
+            pengvin_bin_dir = fake_home / "Games" / "PengVIn" / "bin"
+            pengvin_bin_dir.mkdir(parents=True)
+            pengvin_bin = pengvin_bin_dir / "pengvin"
+            pengvin_bin.write_bytes(b"\x7fELF-stub")
+
+            res = run_cli(
+                "install", "--bundle", str(linux_tar), "--platform", "auto", "--dry-run", "--json",
+                env=base_env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertEqual(Path(payload["target"]), pengvin_bin_dir)
+            self.assertEqual(payload["platform"], "linux")
+            self.assertIsNotNone(payload["pengvin"])
+            self.assertEqual(payload["pengvin"]["mode"], "native")
+
+            # Passing the PengVIn root folder redirects into bin/ automatically.
+            res_redir = run_cli(
+                "install", "--target", str(pengvin_bin_dir.parent), "--bundle", str(linux_tar),
+                "--dry-run", "--json", env=base_env,
+            )
+            self.assertEqual(res_redir.returncode, 0, res_redir.stdout + res_redir.stderr)
+            self.assertEqual(Path(json.loads(res_redir.stdout)["target"]), pengvin_bin_dir)
+
+            # Adding a second Linux runner triggers multi-runner disambiguation.
+            xmem_dir = fake_home / "opt" / "xmem"
+            xmem_dir.mkdir(parents=True)
+            (xmem_dir / "xmem").write_bytes(b"\x7fELF-stub")
+            res_multi = run_cli(
+                "install", "--bundle", str(linux_tar), "--platform", "linux", "--dry-run",
+                env=base_env,
+            )
+            self.assertNotEqual(res_multi.returncode, 0)
+            self.assertIn("Multiple runner folders found", res_multi.stderr)
+            self.assertIn(str(pengvin_bin_dir), res_multi.stderr)
+            self.assertIn(str(xmem_dir), res_multi.stderr)
+
+            # Clean up ~/Games/PengVIn and ~/opt/xmem, then test PENGVIN_DIR + Rust Linux target layout.
+            shutil.rmtree(fake_home / "Games")
+            shutil.rmtree(fake_home / "opt")
+
+            custom_pengvin = root / "custom-pengvin-linux"
+            rust_linux_rel = custom_pengvin / "target" / "x86_64-unknown-linux-gnu" / "release"
+            rust_linux_rel.mkdir(parents=True)
+            (rust_linux_rel / "pengvin-linux").write_bytes(b"\x7fELF-stub")
+            env_pengvin_dir = dict(base_env, PENGVIN_DIR=str(custom_pengvin))
+            res_env = run_cli(
+                "install", "--bundle", str(linux_tar), "--platform", "linux", "--dry-run", "--json",
+                env=env_pengvin_dir,
+            )
+            self.assertEqual(res_env.returncode, 0, res_env.stdout + res_env.stderr)
+            self.assertEqual(Path(json.loads(res_env.stdout)["target"]), rust_linux_rel)
+
+            # 2. Proton/Wine PengVIn layout: run.sh + target/x86_64-pc-windows-msvc/release/victory.exe
+            proton_pengvin = root / "PengVIn-Proton"
+            proton_rel = proton_pengvin / "target" / "x86_64-pc-windows-msvc" / "release"
+            proton_rel.mkdir(parents=True)
+            (proton_pengvin / "run.sh").write_text(
+                "#!/usr/bin/env bash\n# PengVIn Proton launcher\n", encoding="utf-8"
+            )
+            (proton_rel / "victory.exe").write_bytes(b"MZ-stub")
+
+            env_proton = dict(base_env, PENGVIN_DIR=str(proton_pengvin))
+            res_proton = run_cli(
+                "install", "--bundle", str(win_zip), "--platform", "auto", "--dry-run", "--json",
+                env=env_proton,
+            )
+            self.assertEqual(res_proton.returncode, 0, res_proton.stdout + res_proton.stderr)
+            proton_payload = json.loads(res_proton.stdout)
+            self.assertEqual(Path(proton_payload["target"]), proton_rel)
+            self.assertEqual(proton_payload["platform"], "windows")
+            self.assertIsNotNone(proton_payload["pengvin"])
+            self.assertEqual(proton_payload["pengvin"]["mode"], "proton")
+            self.assertIn("WINEDLLOVERRIDES=", proton_payload["pengvin"]["launch_hint"])
+            self.assertIn("xinput1_4=n,b", proton_payload["pengvin"]["launch_hint"])
+
+    def test_doctor_and_install_pengvin_guidance_and_mode_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            linux_tar = root / "VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz"
+            self._create_linux_bundle_tar(linux_tar)
+            win_zip = root / "VISE-Runner-Bundle-0.5.0-windows-x64.zip"
+            self._create_windows_bundle_zip(win_zip)
+
+            # Case 1: Native Linux PengVIn install + doctor
+            native_root = root / "PengVIn"
+            native_root.mkdir()
+            (native_root / "pengvin").write_bytes(b"\x7fELF-stub")
+            (native_root / "pengvin.toml").write_text("[runner]\n", encoding="utf-8")
+
+            res_native = run_cli(
+                "install", "--target", str(native_root), "--bundle", str(linux_tar), "--platform", "auto"
+            )
+            self.assertEqual(res_native.returncode, 0, res_native.stdout + res_native.stderr)
+            self.assertIn("./pengvin", res_native.stdout)
+            self.assertIn("LD_PRELOAD=", res_native.stdout)
+
+            doc_native_res = run_cli("doctor", "--target", str(native_root), "--platform", "auto", "--json")
+            self.assertEqual(doc_native_res.returncode, 0, doc_native_res.stdout + doc_native_res.stderr)
+            doc_native = json.loads(doc_native_res.stdout)
+            self.assertEqual(doc_native["platform"], "linux")
+            self.assertEqual(doc_native["status"], "healthy", doc_native["checks"])
+            self.assertEqual(doc_native["runner"]["pengvin"]["mode"], "native")
+            pengvin_chk = next(c for c in doc_native["checks"] if c["id"] == "runner.pengvin")
+            self.assertEqual(pengvin_chk["status"], "ok")
+            self.assertIn("LD_PRELOAD=", pengvin_chk["message"])
+
+            # Mode mismatch: running doctor --platform windows on native Linux PengVIn warns cleanly.
+            doc_native_mismatch = json.loads(
+                run_cli("doctor", "--target", str(native_root), "--platform", "windows", "--json").stdout
+            )
+            mismatch_chk = next(c for c in doc_native_mismatch["checks"] if c["id"] == "runner.pengvin")
+            self.assertEqual(mismatch_chk["status"], "warn")
+            self.assertIn("VISE-Linux-Runner-Bundle", mismatch_chk["fix"])
+
+            # Case 2: Proton/Wine PengVIn install + doctor
+            proton_root = root / "PengVIn-Wine"
+            proton_rel = proton_root / "target" / "x86_64-pc-windows-msvc" / "release"
+            proton_rel.mkdir(parents=True)
+            (proton_root / "run.sh").write_text(
+                "#!/usr/bin/env bash\n# PengVIn Proton runner\n", encoding="utf-8"
+            )
+            (proton_rel / "pengvin.exe").write_bytes(b"MZ-stub")
+
+            res_proton = run_cli(
+                "install", "--target", str(proton_root), "--bundle", str(win_zip), "--platform", "auto"
+            )
+            self.assertEqual(res_proton.returncode, 0, res_proton.stdout + res_proton.stderr)
+            self.assertIn("PengVIn (Proton/Wine) launch hint:", res_proton.stdout)
+            self.assertIn("xinput1_4=n,b", res_proton.stdout)
+
+            doc_proton_res = run_cli("doctor", "--target", str(proton_root), "--platform", "auto", "--json")
+            self.assertEqual(doc_proton_res.returncode, 0, doc_proton_res.stdout + doc_proton_res.stderr)
+            doc_proton = json.loads(doc_proton_res.stdout)
+            self.assertEqual(doc_proton["platform"], "windows")
+            self.assertTrue(doc_proton["redirected"])
+            self.assertEqual(doc_proton["status"], "healthy", doc_proton["checks"])
+            self.assertEqual(doc_proton["runner"]["pengvin"]["mode"], "proton")
+            proton_chk = next(c for c in doc_proton["checks"] if c["id"] == "runner.pengvin")
+            self.assertEqual(proton_chk["status"], "ok")
+            self.assertIn("./run.sh play", proton_chk["message"])
+
+            # Mode mismatch: running doctor --platform linux on Proton PengVIn warns cleanly.
+            doc_proton_mismatch = json.loads(
+                run_cli("doctor", "--target", str(proton_root), "--platform", "linux", "--json").stdout
+            )
+            pm_chk = next(c for c in doc_proton_mismatch["checks"] if c["id"] == "runner.pengvin")
+            self.assertEqual(pm_chk["status"], "warn")
+            self.assertIn("VISE-Runner-Bundle", pm_chk["fix"])
+
+    def test_install_vise_sh_end_to_end_on_pengvin(self) -> None:
+        bash_bin: Optional[str] = None
+        if os.name == "nt":
+            for candidate in (
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+            ):
+                if os.path.isfile(candidate):
+                    bash_bin = candidate
+                    break
+        else:
+            bash_bin = shutil.which("bash")
+
+        if not bash_bin:
+            self.skipTest("bash not available for Install-VISE.sh end-to-end test")
+
+        installer_src = SCRIPT_DIR / "Install-VISE.sh"
+        self.assertTrue(installer_src.is_file(), "scripts/Install-VISE.sh missing")
+        syntax = subprocess.run([bash_bin, "-n", str(installer_src)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stdout + syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tar_path = root / "VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz"
+            self._create_linux_bundle_tar(tar_path)
+
+            bundle_dir = root / "extracted-bundle"
+            bundle_dir.mkdir()
+            with tarfile.open(tar_path, "r:gz") as tf:
+                if sys.version_info >= (3, 12):
+                    tf.extractall(bundle_dir, filter="data")
+                else:
+                    tf.extractall(bundle_dir)
+            extracted_root = next(bundle_dir.iterdir())
+            tools_dir = extracted_root / "tools"
+            tools_dir.mkdir(exist_ok=True)
+            shutil.copy2(CLI_PATH, tools_dir / "vise-manage.py")
+            shutil.copy2(installer_src, extracted_root / "Install-VISE.sh")
+
+            pengvin_root = root / "PengVIn (Test)"
+            pengvin_bin_dir = pengvin_root / "bin"
+            pengvin_bin_dir.mkdir(parents=True)
+            (pengvin_bin_dir / "pengvin").write_bytes(b"\x7fELF-stub")
+
+            install_sh = str(extracted_root / "Install-VISE.sh")
+            res_install = subprocess.run(
+                [bash_bin, install_sh, "--install", str(pengvin_root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_install.returncode, 0, res_install.stdout + res_install.stderr)
+            self.assertTrue((pengvin_bin_dir / "libvise_core.so").is_file())
+            self.assertTrue((pengvin_bin_dir / "plugins" / "libvise-luau.so").is_file())
+            self.assertTrue((pengvin_bin_dir / "vise.ini").is_file())
+
+            res_doc = subprocess.run(
+                [bash_bin, install_sh, "--doctor", str(pengvin_root), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_doc.returncode, 0, res_doc.stdout + res_doc.stderr)
+            doc_data = json.loads(res_doc.stdout)
+            self.assertEqual(doc_data["status"], "healthy", doc_data["checks"])
+            self.assertEqual(doc_data["runner"]["pengvin"]["mode"], "native")
+
+            res_uninst = subprocess.run(
+                [bash_bin, install_sh, "--uninstall", str(pengvin_root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_uninst.returncode, 0, res_uninst.stdout + res_uninst.stderr)
+            self.assertFalse((pengvin_bin_dir / "libvise_core.so").exists())
+            self.assertTrue((pengvin_bin_dir / "pengvin").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2,6 +2,7 @@
 # Packages a self-contained Linux x64 VISE drop-in runner bundle tarball.
 #
 # Builds <out_dir>/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz containing:
+#   - Install-VISE.sh (1-step Linux / SteamOS / PengVIn installer)
 #   - libvise_core.so
 #   - plugins/libvise-luau.so (unless --no-luau)
 #   - plugins/hello.so (if built and unless --no-hello)
@@ -251,6 +252,7 @@ ABI_PATCHES="${REPO_ROOT}/docs/ragetools-pr-patches.json"
 MANAGE_PY="${REPO_ROOT}/scripts/vise-manage.py"
 MANAGE_SH="${REPO_ROOT}/scripts/vise-manage.sh"
 MANAGE_PS1="${REPO_ROOT}/scripts/vise-manage.ps1"
+INSTALL_SH="${REPO_ROOT}/scripts/Install-VISE.sh"
 
 # plugins/hello-asi/CMakeLists.txt builds hello.asi on all platforms (PREFIX "", OUTPUT_NAME "hello", SUFFIX ".asi"),
 # producing an ELF64 x86-64 shared object on Linux; also check .so variants in case the target suffix changes.
@@ -344,6 +346,7 @@ fi
 [ -f "$MANAGE_PY" ] || MISSING+=("tools/vise-manage.py (expected at '${MANAGE_PY}')")
 [ -f "$MANAGE_SH" ] || MISSING+=("tools/vise-manage.sh (expected at '${MANAGE_SH}')")
 [ -f "$MANAGE_PS1" ] || MISSING+=("tools/vise-manage.ps1 (expected at '${MANAGE_PS1}')")
+[ -f "$INSTALL_SH" ] || MISSING+=("Install-VISE.sh (expected at '${INSTALL_SH}')")
 
 if [ "${#MISSING[@]}" -gt 0 ]; then
     printf 'Error: Missing build or repository artifact(s) for build_dir=%s:\n' "$BUILD_ROOT" >&2
@@ -462,6 +465,8 @@ chmod 0755 "${BUNDLE_ROOT}/tools/vise-manage.py"
 copy_data "$MANAGE_SH" "tools/vise-manage.sh"
 chmod 0755 "${BUNDLE_ROOT}/tools/vise-manage.sh"
 copy_data "$MANAGE_PS1" "tools/vise-manage.ps1"
+copy_data "$INSTALL_SH" "Install-VISE.sh"
+chmod 0755 "${BUNDLE_ROOT}/Install-VISE.sh"
 
 if [ -n "$LUAU_LICENSE" ]; then
     copy_data "$LUAU_LICENSE" "licenses/Luau.txt"

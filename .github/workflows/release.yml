@@ -56,6 +56,7 @@ jobs:
             $prefix = "VISE-Runner-Bundle-$version-windows-x64/"
             $requiredRunnerEntries = @(
               'Install-VISE.cmd'
+              'Install-VISE.sh'
               'xinput1_4.dll'
               'vise_core.dll'
               'vise-bundle.json'
@@ -179,7 +180,7 @@ jobs:
           python3 scripts/sync-luau-stubs.py --check
           python3 scripts/build-docs-site.py --check
           node --check site/app.js
-          bash -n scripts/package-linux-bundle.sh scripts/create-vise-mod.sh scripts/vise-manage.sh
+          bash -n scripts/package-linux-bundle.sh scripts/create-vise-mod.sh scripts/vise-manage.sh scripts/Install-VISE.sh
       - name: Package and verify Linux runner bundle
         shell: bash
         run: |
@@ -194,6 +195,8 @@ jobs:
           tar -xzf "$archive" -C "$verify_dir"
           bundle_root="${verify_dir}/VISE-Linux-Runner-Bundle-${version}-linux-x64"
           test -d "$bundle_root"
+          test -f "$bundle_root/Install-VISE.sh"
+          test -x "$bundle_root/Install-VISE.sh"
           test -f "$bundle_root/libvise_core.so"
           test -f "$bundle_root/vise-bundle.json"
           test -f "$bundle_root/plugins/libvise-luau.so"
@@ -211,6 +214,16 @@ jobs:
           example_scripts=("$bundle_root/scripts/examples/"*.luau)
           test "${#example_scripts[@]}" -gt 0
           (cd "$bundle_root" && sha256sum -c SHA256SUMS.txt)
+          pengvin_root="${verify_dir}/PengVIn (CI)"
+          mkdir -p "${pengvin_root}/bin"
+          printf 'stub' > "${pengvin_root}/bin/pengvin"
+          "$bundle_root/Install-VISE.sh" --install "$pengvin_root"
+          test -x "${pengvin_root}/bin/libvise_core.so"
+          test -f "${pengvin_root}/bin/plugins/libvise-luau.so"
+          test -f "${pengvin_root}/bin/vise.ini"
+          "$bundle_root/Install-VISE.sh" --doctor "$pengvin_root"
+          "$bundle_root/Install-VISE.sh" --uninstall "$pengvin_root"
+          test ! -e "${pengvin_root}/bin/libvise_core.so"
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v4
         with:

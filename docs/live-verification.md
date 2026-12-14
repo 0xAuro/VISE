@@ -22,10 +22,11 @@ This matrix records live-game and runtime compatibility verification for **VISE 
 | **VIctory** | `<runner>\xinput1_4.dll` | Verified | Verified | Verified | Verified with `stage-victory-test.ps1` and drop-in runner bundle; `xinput1_4.dll` backup/rollback clean |
 | **Vodka** | `<vodka>\xinput1_4.dll` | Verified | Verified | Verified | Auto-detected via VODKA Launcher (`launcher-config.json`); ReShade/HDR/per-instance DXGI wrapper self-healing; `vise-mnk` auto-standby |
 
-### Linux x86_64 (`LD_PRELOAD=libvise_core.so`)
+### Linux x86_64 (`LD_PRELOAD=libvise_core.so` & Proton/Wine)
 
 | Runner | Attach Path | Target Match & Natives | Script Thread (`0x03DE2550`) | Plugins & Luau | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
+| **PengVIn** | `Install-VISE.sh` -> `./run.sh play 'WINEDLLOVERRIDES=...;xinput1_4=n,b'` *(Proton)* or `LD_PRELOAD="$PWD/libvise_core.so" ./pengvin` *(native ELF)* | Supported | Supported | Proton: `.asi` + DX12 overlay; Native: `.so` + `libvise-luau.so` | Auto-detected by `Install-VISE.sh` and `vise-manage` (`PENGVIN_DIR`, `~/Games/PengVIn`, `target/x86_64-pc-windows-msvc/release`, `bin/`); see [Linux Runner Guide](linux-runner-guide.md#pengvin-linux) |
 | **xmem** | `LD_PRELOAD="$PWD/libvise_core.so" ./xmem` | Verified | Verified | `plugins/*.so`, `libvise-luau.so` | `/proc/self/maps` executable PE64 scan, `.pdata` enumeration, `ms_abi` + 128B AVX2 bridge, W^X `mmap` detour, POSIX signal guard with `dladdr` telemetry; see [Linux Runner Guide](linux-runner-guide.md) |
 
 ---

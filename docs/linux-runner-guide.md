@@ -1,6 +1,6 @@
 # Linux & SteamOS Compatibility Runner Guide (`LD_PRELOAD`)
 
-This guide explains how to build, install, diagnose, and run VISE's native Linux `LD_PRELOAD` runtime adapter (`libvise_core.so`) with Linux/SteamOS x86_64 Xbox Series compatibility runners such as native Linux `xmem` or Linux Vesper.
+This guide explains how to build, install, diagnose, and run VISE on Linux and SteamOS — both with the native Linux `LD_PRELOAD` runtime (`libvise_core.so`) for **PengVIn** (native ELF), **`xmem`**, and Linux Vesper, and with **PengVIn** or Windows forks running under **Proton / Wine**.
 
 VISE is MIT-licensed and never patches or redistributes runner binaries or title assets. `libvise_core.so` attaches cleanly at process startup via the dynamic linker, discovers the mapped PE64 title image through `/proc/self/maps`, enumerates embedded `.pdata` native handlers, isolates plugin faults with POSIX signal telemetry, and hosts native ABI 1.6 plugins (`plugins/*.so`) alongside hot-reloadable Luau mods (`scripts/*.luau`).
 
@@ -20,7 +20,7 @@ VISE is MIT-licensed and never patches or redistributes runner binaries or title
 | Title TLS thread probe | `__readgsqword(0x58)` -> `slot0 + 0x1454` | `arch_prctl(ARCH_GET_GS)` -> `[gs_base + 0x58][0] + 0x1454` |
 | Plugin loading | `LoadLibraryExW` (`plugins/*.asi`) | `dlopen(..., RTLD_NOW \| RTLD_LOCAL)` (`plugins/*.so`) |
 | Luau scripting plugin | `plugins/vise-luau.asi` (`scripts/*.luau`) | `plugins/libvise-luau.so` (`scripts/*.luau`) |
-| Installer & diagnostics CLI | `tools/vise-manage.ps1` | `tools/vise-manage.sh` (`install`, `doctor`, `plugins`, `scripts`, `new-mod`) |
+| Installer & diagnostics CLI | `Install-VISE.cmd`, `tools/vise-manage.ps1` | `Install-VISE.sh`, `tools/vise-manage.sh` (`install`, `doctor`, `plugins`, `scripts`, `new-mod`) |
 
 ### Boot Lifecycle on Linux
 
@@ -58,6 +58,7 @@ The archive `VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz` extracts to one di
 
 ```text
 VISE-Linux-Runner-Bundle-0.5.0-linux-x64/
+|-- Install-VISE.sh
 |-- libvise_core.so
 |-- vise.ini
 |-- vise-bundle.json
@@ -146,7 +147,73 @@ The command writes `build-linux/dist/VISE-Linux-Runner-Bundle-0.5.0-linux-x64.ta
 
 ## 4. Install and launch
 
-### Native Linux or SteamOS runner
+### One-step Linux installer (`Install-VISE.sh`)
+
+Both `VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz` (for native Linux ELF runners) and `VISE-Runner-Bundle-*-windows-x64.zip` (for Proton/Wine runners such as PengVIn `run.sh`) ship **`Install-VISE.sh`** at the archive root. Extract the archive and run:
+
+```bash
+# Interactive menu (or press Enter at the prompt to auto-detect PengVIn / xmem / Vesper)
+./Install-VISE.sh
+
+# Non-interactive install, health check, and clean uninstall
+./Install-VISE.sh --install /path/to/runner
+./Install-VISE.sh --doctor /path/to/runner
+./Install-VISE.sh --uninstall /path/to/runner
+```
+
+`Install-VISE.sh` verifies `SHA256SUMS.txt`, automatically redirects into runner subfolders (`bin/`, `target/release/`, `target/x86_64-pc-windows-msvc/release/`, `target/x86_64-unknown-linux-gnu/release/`), preserves `vise.ini` and user edits, backs up pre-existing binaries, and prints the exact launch command for your runner. It requires Python 3.8+.
+
+### PengVIn (Linux)
+
+**PengVIn** installs appear in two layouts on Linux/SteamOS — pick the bundle that matches the executable inside your PengVIn directory (`vise-manage doctor` warns if the bundle and runner mode do not match):
+
+#### Option A: PengVIn via Proton / Wine (`run.sh` + `.exe` runner)
+
+If your PengVIn folder contains `run.sh` alongside a Windows runner binary (for example `target/x86_64-pc-windows-msvc/release/victory.exe` or `pengvin.exe`), use the **Windows runner bundle** so you get the full DX12 overlay trainer (`vise-menu.asi`), `vise-vfs.asi`, `vise-mnk.asi`, `vise-luau.asi`, and ViceHook/ScriptHook-VI compatibility:
+
+1. Download **`VISE-Runner-Bundle-<version>-windows-x64.zip`** from GitHub Releases and extract it to a separate folder.
+2. Run the one-step installer against your PengVIn root folder (it redirects into `target/x86_64-pc-windows-msvc/release/` or `bin/` automatically):
+
+   ```bash
+   bash ./Install-VISE.sh --install ~/Games/PengVIn
+   bash ./Install-VISE.sh --doctor ~/Games/PengVIn
+   ```
+
+3. Launch PengVIn with `xinput1_4=n,b` included in `WINEDLLOVERRIDES` alongside PengVIn's existing overrides:
+
+   ```bash
+   cd ~/Games/PengVIn
+   ./run.sh play 'WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'
+   ```
+
+   If you already pass custom overrides (such as `dxgi=n,b` for ultrawide fixes or `winmm=n,b`), keep them and append `;xinput1_4=n,b`.
+4. After launch, confirm `vise.log` next to the runner `.exe` reports `matched target image: build='1.0.2.1'` and press **F4** or **Insert** to open **VISE Menu**.
+
+#### Option B: PengVIn Native Linux ELF (`pengvin` / `pengvin-linux`)
+
+If your PengVIn build produces a native Linux x86_64 ELF binary (`pengvin` or `pengvin-linux`, directly in the folder, `bin/`, `target/release/`, or `target/x86_64-unknown-linux-gnu/release/`), use the **Linux runner bundle**:
+
+1. Download **`VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz`**, extract it, and install:
+
+   ```bash
+   tar -xzf VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz
+   cd VISE-Linux-Runner-Bundle-0.5.0-linux-x64
+   ./Install-VISE.sh --install /path/to/PengVIn
+   ./Install-VISE.sh --doctor /path/to/PengVIn
+   ```
+
+2. Launch with an absolute `LD_PRELOAD` path pointing to `libvise_core.so`:
+
+   ```bash
+   cd /path/to/PengVIn
+   LD_PRELOAD="$PWD/libvise_core.so" ./pengvin
+   ```
+
+   If a wrapper script spawns helper utilities before exec'ing the native runner, set `LD_PRELOAD` only on the final `exec` line (or export `VISE_LINUX_DISABLE=1` for helper subshells).
+
+> **Auto-detection tip:** `Install-VISE.sh` and `vise-manage.sh` automatically scan `~/PengVIn`, `~/Games/PengVIn`, `~/opt/`, `~/.local/share/`, and `/opt/` when `--target` is omitted. Set `PENGVIN_DIR=/path/to/PengVIn` (or `VISE_LINUX_RUNNERS_DIR`) to point directly at a custom location.
+
+### Native Linux or SteamOS runner (`xmem` / Linux Vesper)
 
 1. Download the Linux runner tarball or build it as shown above. Extract and verify it from the directory containing the archive.
 
@@ -208,6 +275,8 @@ Pass `--dry-run` to `install` to preview file changes. After launch, inspect `vi
 | `VISE_ROOT_DIR` | Directory of `libvise_core.so` (via `dladdr`) | Root directory for `vise.ini`, `vise.log`, `profiles/`, `plugins/`, and `scripts/` |
 | `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to keep `libvise_core.so` dormant (useful when wrapping shell launchers that spawn helper processes before `xmem`) |
 | `VISE_LINUX_SKIP_TLS_CHECK` | unset (`0`) | Set to `1` to bypass the `ARCH_GET_GS` / TEB `[gs:0x58][0]+0x1454` script-thread probe on experimental runners with custom TLS layouts |
+| `PENGVIN_DIR` | unset | Explicit PengVIn directory used by `Install-VISE.sh` and `vise-manage` when `--target` is omitted |
+| `VISE_LINUX_RUNNERS_DIR` | unset | Extra directory (or `:`-separated list) searched by `Install-VISE.sh` and `vise-manage` for Linux/PengVIn runners |
 
 ---
 

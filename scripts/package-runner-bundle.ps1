@@ -435,6 +435,12 @@ $items.Add([PSCustomObject]@{
     IsPeX64    = $false
 })
 $items.Add([PSCustomObject]@{
+    RelPath    = 'Install-VISE.sh'
+    SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.sh'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+$items.Add([PSCustomObject]@{
     RelPath    = 'vise.ini'
     SourcePath = $null
     Bytes      = $viseIniBytes

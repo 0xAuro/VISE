@@ -74,6 +74,7 @@ $RUNNER_PATTERNS = @(
     'leila.exe',
     'leonida.exe',
     'palmline.exe',
+    'pengvin*.exe',
     'port.exe',
     'ravana.exe',
     'revive-runtime.exe',
@@ -403,7 +404,7 @@ function Get-RunnerExesInDir {
 
 function Test-HasRunnerMarkers {
     param([string]$Dir)
-    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', '.larp-root')) {
+    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root')) {
         if ([System.IO.File]::Exists((Join-Path $Dir $name))) { return $true }
     }
     $assetCount = 0

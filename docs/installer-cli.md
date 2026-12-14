@@ -1,6 +1,6 @@
 # VISE Installer, Diagnostics Doctor & Mod Manager CLI (`vise-manage`)
 
-`vise-manage` is a zero-dependency Python 3 CLI (`scripts/vise-manage.py` with thin wrappers `scripts/vise-manage.ps1` and `scripts/vise-manage.sh`) for installing VISE, diagnosing runner health and `vise.log`, toggling `.asi`/`.so` plugins and `.luau` scripts, and scaffolding new mods on both **Windows** (`ReVIctory` / `Vesper`) and **Linux** (`xmem` / Linux Vesper).
+`vise-manage` is a zero-dependency Python 3 CLI (`scripts/vise-manage.py` with thin wrappers `scripts/vise-manage.ps1`, `scripts/vise-manage.sh`, and 1-step Linux installer `scripts/Install-VISE.sh`) for installing VISE, diagnosing runner health and `vise.log`, toggling `.asi`/`.so` plugins and `.luau` scripts, and scaffolding new mods on both **Windows** (`ReVIctory` / `Vesper`) and **Linux** (`PengVIn` / `xmem` / Linux Vesper).
 
 - **Requirements:** Python `3.8+` (standard library only — zero `pip` packages).
 - **Safety Guarantees:**
@@ -26,19 +26,19 @@
 .\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory-v0.5.0"
 ```
 
-### Linux (`xmem` / Linux Vesper)
+### Linux (`PengVIn` / `xmem` / Linux Vesper)
 
 ```bash
-# Preview installation from a Linux runner tarball
+# 1-step installer (from an extracted release bundle; auto-detects PengVIn / xmem / Vesper)
+./Install-VISE.sh --install ~/Games/PengVIn
+./Install-VISE.sh --doctor ~/Games/PengVIn
+
+# Or invoke vise-manage directly from a source checkout
 ./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.1.0-linux-x64.tar.gz --dry-run
-
-# Install or update libvise_core.so, plugins/*.so, profiles/, and vise.ini
 ./scripts/vise-manage.sh install --target /opt/xmem --bundle ./VISE-Linux-Runner-Bundle-0.1.0-linux-x64.tar.gz
-
-# Run read-only health & vise.log diagnostics
 ./scripts/vise-manage.sh doctor --target /opt/xmem
 
-# Launch xmem with LD_PRELOAD
+# Launch native ELF runner with LD_PRELOAD (or PengVIn Proton via ./run.sh play 'WINEDLLOVERRIDES=...;xinput1_4=n,b')
 LD_PRELOAD=/opt/xmem/libvise_core.so /opt/xmem/xmem --game /path/to/game_scarlett_master.exe
 ```
 

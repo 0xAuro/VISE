@@ -118,7 +118,7 @@ jobs:
           python3 scripts/sync-luau-stubs.py --check
           python3 scripts/build-docs-site.py --check
           node --check site/app.js
-          bash -n scripts/package-linux-bundle.sh scripts/create-vise-mod.sh scripts/vise-manage.sh
+          bash -n scripts/package-linux-bundle.sh scripts/create-vise-mod.sh scripts/vise-manage.sh scripts/Install-VISE.sh
       - name: Package and verify Linux runner bundle
         shell: bash
         run: |
@@ -137,6 +137,8 @@ jobs:
           tar -xzf "$archive" -C "$verify_dir"
           bundle_root="$(find "$verify_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
           test -d "$bundle_root"
+          test -f "$bundle_root/Install-VISE.sh"
+          test -x "$bundle_root/Install-VISE.sh"
           test -f "$bundle_root/libvise_core.so"
           test -f "$bundle_root/vise-bundle.json"
           test -f "$bundle_root/plugins/libvise-luau.so"
@@ -162,3 +164,11 @@ jobs:
           done
           cmp "$runner/scripts/lib/ui_kit_atlas.png" "$bundle_root/scripts/lib/ui_kit_atlas.png"
           cmp "$runner/scripts/examples/ui_kit_examples/banner.png" "$bundle_root/scripts/examples/ui_kit_examples/banner.png"
+          pengvin_runner="$verify_dir/PengVIn"
+          mkdir -p "$pengvin_runner/bin"
+          printf 'stub' > "$pengvin_runner/bin/pengvin"
+          "$bundle_root/Install-VISE.sh" --install "$pengvin_runner"
+          test -x "$pengvin_runner/bin/libvise_core.so"
+          "$bundle_root/Install-VISE.sh" --doctor "$pengvin_runner"
+          "$bundle_root/Install-VISE.sh" --uninstall "$pengvin_runner"
+          test ! -e "$pengvin_runner/bin/libvise_core.so"
