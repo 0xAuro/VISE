@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,9 +29,13 @@
 namespace vise_menu {
 
 // Matches vise-luau.asi DirectoryWatch limits and vise-manage.py constraints.
-inline constexpr std::size_t kLuauActiveScriptLimit = 8u;
-inline constexpr std::size_t kLuauMaxDirEntries     = 64u;
-inline constexpr std::uintmax_t kLuauMaxScriptBytes = 256u * 1024u;
+inline constexpr std::size_t kLuauMinActiveScriptLimit   = 1u;
+inline constexpr std::size_t kLuauActiveScriptLimit      = 32u;
+inline constexpr std::size_t kLuauUpperActiveScriptLimit = 64u;
+inline constexpr std::size_t kLuauMaxDirEntries          = 256u;
+inline constexpr std::uintmax_t kLuauMinScriptBytes      = 4u * 1024u;
+inline constexpr std::uintmax_t kLuauMaxScriptBytes      = 256u * 1024u;
+inline constexpr std::uintmax_t kLuauUpperScriptBytes    = 1024u * 1024u;
 
 struct LuauScriptEntry {
     std::string filename;       // Exact filename, e.g. "storm_director.luau"
@@ -56,6 +61,8 @@ struct LuauScriptSnapshot {
     std::vector<LuauExampleEntry> examples; // Alphabetical under examples/
     std::size_t active_count = 0u;
     std::size_t disabled_count = 0u;
+    std::size_t active_script_limit = kLuauActiveScriptLimit;
+    std::uintmax_t max_script_bytes = kLuauMaxScriptBytes;
 };
 
 struct LuauActionResult {
@@ -63,7 +70,47 @@ struct LuauActionResult {
     std::string message;
 };
 
+struct LuauScriptLimits {
+    std::size_t max_scripts = kLuauActiveScriptLimit;
+    std::uintmax_t max_source_bytes = kLuauMaxScriptBytes;
+};
+
 namespace luau_detail {
+
+[[nodiscard]] inline std::string_view trim_ascii_sv(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) {
+        s.remove_prefix(1u);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+        s.remove_suffix(1u);
+    }
+    return s;
+}
+
+[[nodiscard]] inline bool parse_uint_clamped(std::string_view s,
+                                             std::uint64_t min_val,
+                                             std::uint64_t max_val,
+                                             std::uint64_t& out) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    std::uint64_t val = 0u;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, 10);
+    if (ec == std::errc::result_out_of_range) {
+        out = max_val;
+        return true;
+    }
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        return false;
+    }
+    out = std::clamp(val, min_val, max_val);
+    return true;
+}
 
 [[nodiscard]] inline std::string to_lower_ascii(std::string_view s) {
     std::string out;
@@ -348,6 +395,98 @@ inline void module_anchor_symbol() noexcept {}
     return cand_exe;
 }
 
+[[nodiscard]] inline LuauScriptLimits parse_luau_limits_from_ini(std::string_view text) {
+    LuauScriptLimits limits{};
+    if (text.size() >= 3u &&
+        static_cast<unsigned char>(text[0]) == 0xEFu &&
+        static_cast<unsigned char>(text[1]) == 0xBBu &&
+        static_cast<unsigned char>(text[2]) == 0xBFu) {
+        text.remove_prefix(3u);
+    }
+    std::string section;
+    std::size_t pos = 0u;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+            ? text.substr(pos)
+            : text.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? text.size() : (nl + 1u);
+
+        const std::size_t comment = line.find_first_of("#;");
+        if (comment != std::string_view::npos) {
+            line = line.substr(0u, comment);
+        }
+        line = luau_detail::trim_ascii_sv(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (line.front() == '[' && line.back() == ']') {
+            section = luau_detail::to_lower_ascii(
+                luau_detail::trim_ascii_sv(line.substr(1u, line.size() - 2u)));
+            continue;
+        }
+        if (!section.empty() && section != "luau" && section != "vise") {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string key = luau_detail::to_lower_ascii(
+            luau_detail::trim_ascii_sv(line.substr(0u, eq)));
+        const std::string_view val = luau_detail::trim_ascii_sv(line.substr(eq + 1u));
+        std::uint64_t parsed = 0u;
+        if (key == "max_scripts") {
+            if (luau_detail::parse_uint_clamped(
+                    val, kLuauMinActiveScriptLimit, kLuauUpperActiveScriptLimit, parsed)) {
+                limits.max_scripts = static_cast<std::size_t>(parsed);
+            }
+        } else if (key == "max_source_bytes") {
+            if (luau_detail::parse_uint_clamped(
+                    val, kLuauMinScriptBytes, kLuauUpperScriptBytes, parsed)) {
+                limits.max_source_bytes = static_cast<std::uintmax_t>(parsed);
+            }
+        }
+    }
+    return limits;
+}
+
+[[nodiscard]] inline LuauScriptLimits load_luau_limits_for_scripts_dir(
+    const std::filesystem::path& scripts_dir) {
+    if (scripts_dir.empty()) {
+        return {};
+    }
+    std::array<std::filesystem::path, 2> candidates{};
+    std::size_t count = 0u;
+    if (scripts_dir.has_parent_path()) {
+        candidates[count++] = scripts_dir.parent_path() / "vise.ini";
+    }
+    candidates[count++] = scripts_dir / "vise.ini";
+
+    for (std::size_t i = 0u; i < count; ++i) {
+        const auto& path = candidates[i];
+        if (!luau_detail::is_real_regular_file(path)) {
+            continue;
+        }
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(path, ec);
+        if (ec || sz > 256u * 1024u) {
+            continue;
+        }
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) {
+            continue;
+        }
+        std::string content(static_cast<std::size_t>(sz), '\0');
+        if (sz > 0u) {
+            in.read(content.data(), static_cast<std::streamsize>(sz));
+            content.resize(static_cast<std::size_t>(in.gcount()));
+        }
+        return parse_luau_limits_from_ini(content);
+    }
+    return {};
+}
+
 [[nodiscard]] inline std::filesystem::path resolve_default_scripts_dir() {
 #ifdef _WIN32
     HMODULE self_mod = nullptr;
@@ -389,6 +528,9 @@ public:
     [[nodiscard]] LuauScriptSnapshot scan() const {
         LuauScriptSnapshot snap{};
         snap.scripts_dir = scripts_dir_;
+        const auto limits = load_luau_limits_for_scripts_dir(scripts_dir_);
+        snap.active_script_limit = limits.max_scripts;
+        snap.max_script_bytes = limits.max_source_bytes;
 
         if (scripts_dir_.empty()) {
             return snap;
@@ -452,7 +594,7 @@ public:
                 item.display_name = format_luau_display_name(name);
                 item.active = is_active;
                 item.size_bytes = sz_ec ? 0u : sz;
-                item.oversized = !sz_ec && (sz > kLuauMaxScriptBytes);
+                item.oversized = !sz_ec && (sz > snap.max_script_bytes);
                 snap.scripts.push_back(std::move(item));
                 if (is_active) {
                     ++snap.active_count;
@@ -547,8 +689,10 @@ public:
         }
 
         const auto snap = scan();
-        if (snap.active_count >= kLuauActiveScriptLimit) {
-            return {false, "Active script limit reached (8/8) - disable one first"};
+        if (snap.active_count >= snap.active_script_limit) {
+            return {false, "Active script limit reached (" + std::to_string(snap.active_count) +
+                               "/" + std::to_string(snap.active_script_limit) +
+                               ") - disable one first"};
         }
 
         std::error_code ec;
@@ -683,8 +827,10 @@ public:
         }
 
         const auto snap = scan();
-        if (snap.active_count >= kLuauActiveScriptLimit) {
-            return {false, "Active script limit reached (8/8) - disable one first"};
+        if (snap.active_count >= snap.active_script_limit) {
+            return {false, "Active script limit reached (" + std::to_string(snap.active_count) +
+                               "/" + std::to_string(snap.active_script_limit) +
+                               ") - disable one first"};
         }
 
         std::string chosen_name;
@@ -764,10 +910,13 @@ public:
             return {false, "Example script not found: " + std::string(filename)};
         }
 
+        const auto limits = load_luau_limits_for_scripts_dir(scripts_dir_);
         std::error_code sz_ec;
         const auto src_size = std::filesystem::file_size(src, sz_ec);
-        if (sz_ec || src_size > kLuauMaxScriptBytes) {
-            return {false, "Example exceeds 64 KB Luau script limit"};
+        if (sz_ec || src_size > limits.max_source_bytes) {
+            return {false, "Example exceeds " +
+                               std::to_string(limits.max_source_bytes / 1024u) +
+                               " KB Luau script limit"};
         }
 
         std::error_code dst_st_ec;
@@ -786,8 +935,10 @@ public:
                 return {false, "Already installed (disabled): " + std::string(filename)};
             }
             const auto snap = scan();
-            if (snap.active_count >= kLuauActiveScriptLimit) {
-                return {false, "Active script limit reached (8/8) - disable one first"};
+            if (snap.active_count >= snap.active_script_limit) {
+                return {false, "Active script limit reached (" + std::to_string(snap.active_count) +
+                                   "/" + std::to_string(snap.active_script_limit) +
+                                   ") - disable one first"};
             }
         }
 

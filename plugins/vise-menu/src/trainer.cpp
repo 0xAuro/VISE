@@ -5676,7 +5676,7 @@ std::string Trainer::format_telemetry_snapshot_line() const {
                   std::clamp(d.wanted_level, 0, kMaxWantedStars),
                   radio.c_str(),
                   d.active_luau_scripts,
-                  kLuauActiveScriptLimit);
+                  d.active_luau_limit);
     return line;
 }
 
@@ -5851,12 +5851,14 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     int speedo_mode = 0;
     bool noclip_active = false;
     std::size_t active_luau = 0u;
+    std::size_t active_luau_limit = kLuauActiveScriptLimit;
     SaveWarning save_warning = SaveWarning::none;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         speedo_mode = vehicle_.speedometer_mode;
         noclip_active = self_.noclip;
         active_luau = luau_snapshot_loaded_ ? luau_snapshot_.active_count : 0u;
+        active_luau_limit = luau_snapshot_loaded_ ? luau_snapshot_.active_script_limit : kLuauActiveScriptLimit;
         save_warning = save_warning_;
     }
 
@@ -6049,6 +6051,7 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     diag_.wanted_level = wanted_lvl;
     diag_.radio_station_hash = radio_hash;
     diag_.active_luau_scripts = active_luau;
+    diag_.active_luau_limit = active_luau_limit;
     diag_.zone_name = zone_name;
     diag_.street_hash = street_hash;
     diag_.crossing_hash = crossing_hash;
@@ -14700,7 +14703,7 @@ MenuPage Trainer::build_luau_scripts_page() {
     MenuPage p{};
     p.id = "luau_scripts";
     p.subtitle = "LUAU SCRIPTS (" + std::to_string(snap.active_count) + "/" +
-                 std::to_string(kLuauActiveScriptLimit) + ")";
+                 std::to_string(snap.active_script_limit) + ")";
 
     p.rows.push_back(make_action(
         "Refresh List",
@@ -15004,6 +15007,9 @@ MenuPage Trainer::build_live_diagnostics_page() {
     const std::size_t active_luau = luau_snap.scripts_dir_exists
         ? luau_snap.active_count
         : d.active_luau_scripts;
+    const std::size_t luau_limit = luau_snap.scripts_dir_exists
+        ? luau_snap.active_script_limit
+        : d.active_luau_limit;
 
     const char* region = classify_leonida_region(d.player_x, d.player_y);
     const float deg = normalize_heading_deg(d.heading_rad);
@@ -15071,7 +15077,7 @@ MenuPage Trainer::build_live_diagnostics_page() {
     const int wanted = std::clamp(d.wanted_level, 0, kMaxWantedStars);
     const std::string wanted_right = std::to_string(wanted) + " / 6 Stars";
     const std::string radio_right = format_radio_hash(d.radio_station_hash);
-    const std::string luau_right = std::to_string(active_luau) + " / " + std::to_string(kLuauActiveScriptLimit);
+    const std::string luau_right = std::to_string(active_luau) + " / " + std::to_string(luau_limit);
 
     MenuPage p{};
     p.id = "misc_diagnostics";
@@ -16010,10 +16016,10 @@ MenuPage Trainer::build_settings_perf_page() {
 
     p.rows.push_back(make_section("LUAU & EXTENSIONS BRIDGE"));
     const std::string luau_right =
-        std::to_string(luau_snap.active_count) + " / " + std::to_string(kLuauActiveScriptLimit);
+        std::to_string(luau_snap.active_count) + " / " + std::to_string(luau_snap.active_script_limit);
     p.rows.push_back(make_action(
         "Active Luau Scripts",
-        "Live scripts running in scripts/ out of vise-luau's 8-script limit.",
+        "Live scripts running in scripts/ out of vise-luau's configured active script limit.",
         {},
         luau_right));
 

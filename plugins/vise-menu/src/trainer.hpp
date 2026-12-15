@@ -449,6 +449,7 @@ struct LiveDiagnosticsSnapshot {
     int wanted_level = 0;
     uint32_t radio_station_hash = 0u;
     std::size_t active_luau_scripts = 0u;
+    std::size_t active_luau_limit = kLuauActiveScriptLimit;
     std::string zone_name;          // Live Leonida region / area name
     uint32_t street_hash = 0u;      // Live PATH::GET_STREET_NAME_AT_COORD street hash
     uint32_t crossing_hash = 0u;    // Live PATH::GET_STREET_NAME_AT_COORD crossing hash

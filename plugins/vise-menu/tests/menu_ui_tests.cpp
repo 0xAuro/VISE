@@ -1489,17 +1489,36 @@ void test_luau_script_manager() {
     CHECK(!bad_dis_mgr.disable_script("one.luau").ok);
     CHECK(fs::exists(bad_dis_root / L"one.luau", ec));
 
-    // Active script cap (8/8): enabling a 9th active script is blocked cleanly.
+    // Active script cap (default 32/32 and vise.ini [luau] max_scripts override).
     const fs::path cap_dir = temp_root / L"cap_scripts";
     for (int i = 1; i <= static_cast<int>(kLuauActiveScriptLimit); ++i) {
         CHECK(write_text(cap_dir / (L"mod_" + std::to_wstring(i) + L".luau"), "return 0\n"));
     }
-    CHECK(write_text(cap_dir / L".disabled" / L"ninth.luau", "return 9\n"));
+    CHECK(write_text(cap_dir / L".disabled" / L"extra_disabled.luau", "return 9\n"));
     CHECK(write_text(cap_dir / L"examples" / L"extra.luau", "return 10\n"));
     LuauScriptManager cap_mgr(cap_dir);
-    CHECK(cap_mgr.scan().active_count == kLuauActiveScriptLimit);
-    CHECK(!cap_mgr.enable_script("ninth.luau").ok);
+    const auto cap_snap = cap_mgr.scan();
+    CHECK(cap_snap.active_count == kLuauActiveScriptLimit);
+    CHECK(cap_snap.active_script_limit == kLuauActiveScriptLimit);
+    const auto blocked_enable = cap_mgr.enable_script("extra_disabled.luau");
+    CHECK(!blocked_enable.ok);
+    CHECK(blocked_enable.message.find("32/32") != std::string::npos);
     CHECK(!cap_mgr.install_example("extra.luau").ok);
+
+    // Raising max_scripts in ../vise.ini unlocks enabling additional scripts cleanly.
+    const fs::path ini_root = temp_root / L"ini_cap_root";
+    const fs::path ini_scripts = ini_root / L"scripts";
+    CHECK(write_text(ini_root / L"vise.ini", "[luau]\nmax_scripts = 64\nmax_source_bytes = 524288\n"));
+    for (int i = 1; i <= 33; ++i) {
+        CHECK(write_text(ini_scripts / (L"mod_" + std::to_wstring(i) + L".luau"), "return 0\n"));
+    }
+    CHECK(write_text(ini_scripts / L".disabled" / L"thirty_fourth.luau", "return 34\n"));
+    LuauScriptManager ini_mgr(ini_scripts);
+    const auto ini_snap = ini_mgr.scan();
+    CHECK(ini_snap.active_script_limit == 64u);
+    CHECK(ini_snap.max_script_bytes == 524288u);
+    CHECK(ini_mgr.enable_script("thirty_fourth.luau").ok);
+    CHECK(ini_mgr.scan().active_count == 34u);
 
     // 8. Symlink safety (exercised whenever the OS allows symlink creation).
     std::error_code sym_ec;
@@ -4307,7 +4326,8 @@ void test_menu_settings_and_bookmarks() {
         CHECK(r_vplate != nullptr && r_vplate->right_text == "N/A");
         CHECK(r_wanted != nullptr && r_wanted->right_text == "3 / 6 Stars");
         CHECK(r_radio != nullptr && r_radio->right_text == "0x12345678");
-        CHECK(r_luau != nullptr && r_luau->right_text.find("/ 8") != std::string::npos);
+        CHECK(r_luau != nullptr &&
+              r_luau->right_text.find("/ " + std::to_string(kLuauActiveScriptLimit)) != std::string::npos);
         CHECK(r_build != nullptr && r_build->right_text.find("1.0.2.1") != std::string::npos);
         CHECK(r_log != nullptr && r_log->on_activate);
         CHECK(r_savebm != nullptr && r_savebm->on_activate);
