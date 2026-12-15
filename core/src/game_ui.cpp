@@ -2936,7 +2936,8 @@ void picture_release_thunk(void* user)
     if (!game.picture_store || !game.slot_holders || !game.remove_slot)
         return;
     void* const store = game.picture_store;
-    const void* const vtable = *reinterpret_cast<void* const*>(store);
+    const void* vtable = nullptr;
+    std::memcpy(&vtable, store, sizeof(vtable));
     if (vtable != reinterpret_cast<const void*>(
                       static_cast<uintptr_t>(release.image_base + picture_store_vtable_rva)))
         return;
@@ -13024,8 +13025,10 @@ void archive_at_thunk(void* user)
 {
     auto& call = *static_cast<ArchiveCall*>(user);
     const uint64_t base = call.runtime->image_base;
-    void* const table =
-        *reinterpret_cast<void* const*>(static_cast<uintptr_t>(base + archive_table_global_rva));
+    void* table = nullptr;
+    std::memcpy(&table,
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(base + archive_table_global_rva)),
+                sizeof(table));
     call.more = false;
     call.archive = nullptr;
     if (!table)
@@ -14362,7 +14365,9 @@ void radio_parse_probe_thunk(void* user)
     auto& probe = *static_cast<RadioParseProbe*>(user);
     if (!probe.radio)
         return;
-    if (*reinterpret_cast<void* const*>(probe.radio) !=
+    const void* radio_vtable = nullptr;
+    std::memcpy(&radio_vtable, probe.radio, sizeof(radio_vtable));
+    if (radio_vtable !=
         reinterpret_cast<const void*>(static_cast<uintptr_t>(probe.image_base + radio_vtable_rva)))
         return;
     auto* const bytes = static_cast<uint8_t*>(probe.radio);
