@@ -10,9 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [0.6.1] - 2026-12-16
+## [0.6.2] - 2026-12-16
 
-Full release notes: [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md).
+Full release notes: [`docs/releases/v0.6.2.md`](docs/releases/v0.6.2.md).
 
 ### Added
 

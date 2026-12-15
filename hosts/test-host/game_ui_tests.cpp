@@ -4636,7 +4636,8 @@ void reset_registry()
 
 void fake_radio_parser(void*, void* storage_field)
 {
-    auto* const object = static_cast<uint8_t*>(storage_field) - 8u;
+    auto* const object = reinterpret_cast<uint8_t*>(
+        reinterpret_cast<uintptr_t>(storage_field) - 8u);
     const uint64_t vtable = 0x140000000ull + 0x61DA110ull;
     std::memcpy(object, &vtable, sizeof(vtable));
     uint8_t* const storage = g_fake_radio.storage;
