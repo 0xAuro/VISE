@@ -1,3 +1,4 @@
+#include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "carry_spawner_logic.hpp"
 #include "cash_amount_logic.hpp"
@@ -3817,6 +3818,55 @@ void test_vehicle_hazard_reassert_timer() {
     }
 }
 
+void test_sony_hid_reports() {
+    using namespace vise_menu;
+    const auto expect = [](uint16_t pid, std::span<const uint8_t> report, GamepadKind kind) {
+        GamepadSnapshot pad{};
+        CHECK(decode_sony_hid_report(pid, report, pad));
+        CHECK(pad.connected && pad.kind == kind && pad.backend == GamepadBackend::Hid);
+        CHECK(pad.left_x == -1.0f && pad.left_y == 1.0f);
+        CHECK(pad.right_x == 1.0f && pad.right_y == 0.0f);
+        CHECK(pad.left_trigger == 1.0f && std::fabs(pad.right_trigger - 128.0f / 255.0f) < 0.0001f);
+        CHECK(pad.buttons == (kPadBtnCross | kPadBtnL1 | kPadBtnOptions | kPadBtnTouchpad |
+                              kPadBtnDpadUp | kPadBtnDpadRight));
+        CHECK((gamepad_snapshot_to_nav_buttons(pad) & 0x1000u) != 0u);
+    };
+    constexpr std::array<uint8_t, 9> ds4{0, 0, 255, 128, 0x21, 0x21, 0x02, 255, 128};
+    constexpr std::array<uint8_t, 10> ds5{0, 0, 255, 128, 255, 128, 0xFF, 0x21, 0x21, 0x02};
+    std::array<uint8_t, 64> usb{};
+    std::array<uint8_t, 78> bt{};
+    usb[0] = 0x01;
+    bt[0] = 0x11;
+    bt[1] = 0x80;
+    std::copy(ds4.begin(), ds4.end(), usb.begin() + 1);
+    std::copy(ds4.begin(), ds4.end(), bt.begin() + 3);
+    for (const uint16_t pid : {uint16_t{0x05C4}, uint16_t{0x09CC}, uint16_t{0x0BA0}}) {
+        expect(pid, usb, GamepadKind::DualShock);
+        expect(pid, bt, GamepadKind::DualShock);
+    }
+    GamepadSnapshot pad{};
+    usb[32] = 4;
+    CHECK(!decode_sony_hid_report(0x0BA0u, usb, pad));
+    bt[1] = 0;
+    CHECK(!decode_sony_hid_report(0x09CCu, bt, pad));
+    usb.fill(0);
+    bt.fill(0);
+    usb[0] = 0x01;
+    bt[0] = 0x31;
+    std::copy(ds5.begin(), ds5.end(), usb.begin() + 1);
+    std::copy(ds5.begin(), ds5.end(), bt.begin() + 2);
+    const std::array<uint8_t, 10> basic{0x01, 0, 0, 255, 128, 0x21, 0x21, 0x02, 255, 128};
+    for (const uint16_t pid : {uint16_t{0x0CE6}, uint16_t{0x0DF2}}) {
+        expect(pid, usb, GamepadKind::DualSense);
+        expect(pid, bt, GamepadKind::DualSense);
+        expect(pid, basic, GamepadKind::DualSense);
+    }
+    CHECK(!decode_sony_hid_report(0xFFFFu, usb, pad));
+    CHECK(!decode_sony_hid_report(0x09CCu, bt, pad));
+    CHECK(!decode_sony_hid_report(0x0CE6u, std::span(bt).first(11), pad));
+    CHECK(!decode_sony_hid_report(0x0CE6u, {}, pad));
+}
+
 int main() {
     test_vehicle_spawn_timing();
     test_vehicle_hazard_reassert_timer();
@@ -3858,6 +3908,7 @@ int main() {
     test_freecam_photo_math();
     test_perf_profiler_rolling_stats();
     test_sdl3_gamepad_and_playstation_logic();
+    test_sony_hid_reports();
     test_criminal_record_logic();
     test_criminal_profile();
     test_relationship_logic();
@@ -3866,6 +3917,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (43/43 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS\n");
     return EXIT_SUCCESS;
 }

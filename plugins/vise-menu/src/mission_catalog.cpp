@@ -75,14 +75,18 @@ MenuPage Trainer::build_story_flow_detail(std::size_t index) {
                     notify("Restore the original protagonist before running Story Flow");
                     return;
                 }
-                bool active = false;
-                const bool readable = missions::read_mission_flag_1021(active);
+                vise::NativeCall mission_active{};
+                const bool readable = inv_.call_raw(vise::story::mission_active_hash, mission_active);
+                if (!readable) {
+                    notify("Story Flow is unavailable in this session");
+                    return;
+                }
                 double cooldown = 0.0;
                 {
                     std::lock_guard lock(state_mutex_);
                     cooldown = mission_teardown_cooldown_sec_;
                 }
-                if (!readable || active || cooldown > 0.0 ||
+                if (mission_active.return_bool() || cooldown > 0.0 ||
                     !missions::scan_active_mission_threads(inv_).empty() ||
                     mission_stream_.phase != missions::MissionStreamPhase::Idle) {
                     notify("Story Flow requires free roam and a settled mission teardown");

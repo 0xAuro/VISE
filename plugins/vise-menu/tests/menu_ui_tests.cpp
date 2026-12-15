@@ -1764,6 +1764,9 @@ void test_1021_native_abi_fixes() {
         int64_t cash_stash = 45000LL;
         uint32_t add_cash_fail_give_pathset = 0u; // VISE::_ADD_CASH returns -1 for a positive delta here
         bool in_vehicle = true;
+        bool falling = false;
+        bool ragdoll = false;
+        bool action_mode = false;
         bool waypoint_active = true;
         bool load_scene_active = false;
         bool load_scene_loaded = true;
@@ -1836,6 +1839,18 @@ void test_1021_native_abi_fixes() {
             };
 
             switch (h) {
+                case natives::hash::IS_PED_FALLING:
+                    ret_bool(st->falling);
+                    break;
+                case natives::hash::IS_PED_RAGDOLL:
+                    ret_bool(st->ragdoll);
+                    break;
+                case natives::hash::IS_PED_USING_ACTION_MODE:
+                    ret_bool(st->action_mode);
+                    break;
+                case natives::hash::SET_PED_USING_ACTION_MODE:
+                    st->action_mode = nc->args[2] != 0;
+                    break;
                 case natives::hash::GET_PLAYER_PED:
                 case natives::hash::PLAYER_PED_ID:
                     ret_handle(st->ped);
@@ -2276,6 +2291,36 @@ void test_1021_native_abi_fixes() {
         CHECK(c_einv != nullptr && c_einv->arg_count == 3u &&
               c_einv->args[0] == mock.ped.lo && c_einv->args[1] == mock.ped.hi && c_einv->args[2] == 1u);
         CHECK(find_last_call(natives::hash::SET_POLICE_IGNORE_PLAYER) == nullptr);
+    }
+
+    // A ragdoll from a protected fall clears only the action mode raised by that fall.
+    {
+        mock.falling = true;
+        trainer.on_script_tick(0.016);
+        mock.falling = false;
+        mock.ragdoll = true;
+        mock.action_mode = true;
+        trainer.on_script_tick(0.016);
+        mock.calls.clear();
+        mock.ragdoll = false;
+        trainer.on_script_tick(0.016);
+        const auto* clear_action = find_last_call(natives::hash::SET_PED_USING_ACTION_MODE);
+        CHECK(clear_action != nullptr && clear_action->arg_count == 4u &&
+              clear_action->args[0] == mock.ped.lo && clear_action->args[1] == mock.ped.hi &&
+              clear_action->args[2] == 0u && static_cast<int32_t>(clear_action->args[3]) == -1);
+        CHECK(!mock.action_mode && find_last_call(natives::hash::SET_ENTITY_INVINCIBLE) == nullptr);
+        mock.action_mode = true;
+        trainer.on_script_tick(0.016);
+        mock.falling = true;
+        trainer.on_script_tick(0.016);
+        mock.falling = false;
+        mock.ragdoll = true;
+        trainer.on_script_tick(0.016);
+        mock.calls.clear();
+        mock.ragdoll = false;
+        trainer.on_script_tick(0.016);
+        CHECK(mock.action_mode && find_last_call(natives::hash::SET_PED_USING_ACTION_MODE) == nullptr);
+        mock.action_mode = false;
     }
 
     // 3. Real 6-Zone Body Armour + exact 7-cell ENTITY::SET_ENTITY_HEALTH (never calls misnamed SET_PED_ARMOUR).

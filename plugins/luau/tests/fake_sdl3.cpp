@@ -40,6 +40,7 @@ std::uint32_t g_init_calls = 0u;
 std::uint32_t g_quit_calls = 0u;
 std::uint32_t g_update_calls = 0u;
 int g_open_handles = 0;
+std::uint32_t g_open_calls = 0;
 FakePad g_pad{};
 
 } // namespace
@@ -100,9 +101,22 @@ __declspec(dllexport) std::uint32_t* __cdecl SDL_GetGamepads(int* count)
     return out;
 }
 
+__declspec(dllexport) void __cdecl SDL_LockJoysticks() {}
+__declspec(dllexport) void __cdecl SDL_UnlockJoysticks() {}
+
+__declspec(dllexport) void* __cdecl SDL_GetGamepadFromID(std::uint32_t id)
+{
+    ::AcquireSRWLockShared(&g_lock);
+    void* handle = (g_init_flags & kSdlInitGamepad) && g_pad.connected && id == g_pad.instance_id
+        ? &g_pad : nullptr;
+    ::ReleaseSRWLockShared(&g_lock);
+    return handle;
+}
+
 __declspec(dllexport) void* __cdecl SDL_OpenGamepad(std::uint32_t instance_id)
 {
     ::AcquireSRWLockExclusive(&g_lock);
+    ++g_open_calls;
     void* handle = nullptr;
     if (g_pad.connected && instance_id != 0u && instance_id == g_pad.instance_id) {
         ++g_open_handles;
@@ -205,8 +219,24 @@ __declspec(dllexport) void __cdecl fake_sdl3_reset(int host_initialized)
     g_quit_calls = 0u;
     g_update_calls = 0u;
     g_open_handles = 0;
+    g_open_calls = 0;
     g_pad = FakePad{};
     ::ReleaseSRWLockExclusive(&g_lock);
+}
+
+__declspec(dllexport) void __cdecl fake_sdl3_host_init(int initialized)
+{
+    ::AcquireSRWLockExclusive(&g_lock);
+    g_init_flags = initialized ? kSdlInitGamepad : 0u;
+    ::ReleaseSRWLockExclusive(&g_lock);
+}
+
+__declspec(dllexport) std::uint32_t __cdecl fake_sdl3_open_calls()
+{
+    ::AcquireSRWLockShared(&g_lock);
+    const auto count = g_open_calls;
+    ::ReleaseSRWLockShared(&g_lock);
+    return count;
 }
 
 __declspec(dllexport) void __cdecl fake_sdl3_set_pad(

@@ -27,6 +27,7 @@ inline constexpr uint64_t GET_PLAYER_WANTED_LEVEL            = 0xF6740262543ACD0
 inline constexpr uint64_t SET_PLAYER_WANTED_LEVEL            = 0x88C97E5E37D82C5FULL; // (Ped, i32) -> void (3 -> 0, immediate, 0..6)
 inline constexpr uint64_t SET_POLICE_IGNORE_PLAYER           = 0x3CDC5451252F7504ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_EVERYONE_IGNORE_PLAYER         = 0x76DA47ADCB9CF589ULL; // (Ped, b) -> void (3 -> 0)
+inline constexpr uint64_t IS_PLAYER_FREE_AIMING              = 0xB41E31626C906982ULL; // (i32 player) -> bool
 inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL; // (i32, b) -> void (2 -> 0)
 inline constexpr uint64_t SET_WANTED_ACTION_IGNORED_FOR_PED  = 0xC6E004E4798B2EC7ULL; // (Ped, b) -> void (3 -> 0)
 // Criminal record & heat (LAW::, 1.0.2.1). Layouts from docs/re-shards rage.tools sweep;
@@ -171,6 +172,8 @@ inline constexpr uint64_t IS_PED_RUNNING                     = 0xE890D75D3AD7900
 inline constexpr uint64_t IS_PED_SPRINTING                   = 0xD3F03E97A81BA832ULL; // (Ped) -> b (2 -> 1, 0x044C14B0)
 inline constexpr uint64_t IS_PED_RAGDOLL                     = 0xA7E3A4AAB81B1688ULL; // (Ped) -> b (2 -> 1, 0x04BD1410)
 inline constexpr uint64_t IS_PED_FALLING                     = 0x0E3B205C046D5EFDULL; // (Ped) -> b (2 -> 1, 0x04BD0500)
+inline constexpr uint64_t IS_PED_USING_ACTION_MODE           = 0x2F7A08BAFF18CB97ULL; // (Ped) -> bool
+inline constexpr uint64_t SET_PED_USING_ACTION_MODE          = 0x1F04AC9828A5330AULL; // (Ped, bool, i32 durationMs)
 inline constexpr uint64_t IS_PED_SWIMMING                    = 0xED6A4B3D621CD89CULL; // (Ped) -> b (2 -> 1, 0x04BD1AB0)
 inline constexpr uint64_t IS_PED_FLEEING                     = 0xC7E07B7D44331FF4ULL; // (Ped) -> b (2 -> 1, 0x04BD05E0)
 inline constexpr uint64_t SET_PED_FLEE_ATTRIBUTES            = 0x837128368F5D2EECULL; // (Ped, i32, b) -> void (4 -> 0, 0x04BD8D60)

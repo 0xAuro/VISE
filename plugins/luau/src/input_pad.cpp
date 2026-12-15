@@ -274,6 +274,7 @@ struct Sdl3Runtime {
     void* module = nullptr;
 #endif
     void* active_gamepad = nullptr;
+    bool active_gamepad_owned = false;
     std::uint32_t active_id = 0u;
     PadType active_type = PadType::None;
     std::array<char, pad_name_capacity> active_name{};
@@ -305,6 +306,7 @@ bool g_has_sdl3_test_api = false;
 void clear_sdl3_gamepad_handles_only(Sdl3Runtime& rt) noexcept
 {
     rt.active_gamepad = nullptr;
+    rt.active_gamepad_owned = false;
     rt.active_id = 0u;
     rt.active_type = PadType::None;
     rt.active_name_len = 0u;
@@ -329,7 +331,7 @@ bool is_sdl3_module_alive(const Sdl3Runtime& rt) noexcept
 
 void close_sdl3_gamepad(Sdl3Runtime& rt) noexcept
 {
-    if (rt.active_gamepad != nullptr && is_sdl3_module_alive(rt) &&
+    if (rt.active_gamepad_owned && rt.active_gamepad != nullptr && is_sdl3_module_alive(rt) &&
         rt.api.was_init != nullptr &&
         (rt.api.was_init(sdl3::kInitGamepad) & sdl3::kInitGamepad) != 0u &&
         rt.api.close_gamepad != nullptr) {
@@ -388,23 +390,16 @@ bool resolve_sdl3_exports(Sdl3Runtime& rt) noexcept
 
     Sdl3GamepadApi resolved{};
 #ifdef _WIN32
-    // Always probe an already-loaded SDL3.dll first (LarpCity, Vodka, MiniXs, Jaxe, Dilih).
-    HMODULE mod = ::GetModuleHandleW(L"SDL3.dll");
-    bool owned = false;
-    if (!mod && !rt.load_attempted) {
-        rt.load_attempted = true;
-        mod = ::LoadLibraryW(L"SDL3.dll");
-        owned = (mod != nullptr);
-    }
+    const HMODULE mod = ::GetModuleHandleW(L"SDL3.dll");
     if (!mod)
         return false;
 
     const bool ok =
         resolve_win_proc(mod, "SDL_WasInit", resolved.was_init) &&
-        resolve_win_proc(mod, "SDL_InitSubSystem", resolved.init_subsystem) &&
         resolve_win_proc(mod, "SDL_GetGamepads", resolved.get_gamepads) &&
-        resolve_win_proc(mod, "SDL_OpenGamepad", resolved.open_gamepad) &&
-        resolve_win_proc(mod, "SDL_CloseGamepad", resolved.close_gamepad) &&
+        resolve_win_proc(mod, "SDL_GetGamepadFromID", resolved.get_gamepad_from_id) &&
+        resolve_win_proc(mod, "SDL_LockJoysticks", resolved.lock_joysticks) &&
+        resolve_win_proc(mod, "SDL_UnlockJoysticks", resolved.unlock_joysticks) &&
         resolve_win_proc(mod, "SDL_GetGamepadType", resolved.get_gamepad_type) &&
         resolve_win_proc(mod, "SDL_GetGamepadName", resolved.get_gamepad_name) &&
         resolve_win_proc(mod, "SDL_GetGamepadVendor", resolved.get_gamepad_vendor) &&
@@ -412,18 +407,11 @@ bool resolve_sdl3_exports(Sdl3Runtime& rt) noexcept
         resolve_win_proc(mod, "SDL_GetGamepadButton", resolved.get_gamepad_button) &&
         resolve_win_proc(mod, "SDL_GetGamepadAxis", resolved.get_gamepad_axis) &&
         resolve_win_proc(mod, "SDL_free", resolved.sdl_free);
-    (void)resolve_win_proc(mod, "SDL_QuitSubSystem", resolved.quit_subsystem);
-    (void)resolve_win_proc(mod, "SDL_UpdateGamepads", resolved.update_gamepads);
     (void)resolve_win_proc(mod, "SDL_GamepadConnected", resolved.gamepad_connected);
-
-    if (!ok) {
-        if (owned)
-            ::FreeLibrary(mod);
+    if (!ok)
         return false;
-    }
 
     rt.module = mod;
-    rt.owned_sdl_module = owned;
     rt.api = resolved;
     rt.api_ready = true;
     rt.using_test_api = false;
@@ -474,6 +462,9 @@ bool resolve_sdl3_exports(Sdl3Runtime& rt) noexcept
     (void)resolve_posix_sym(handle, "SDL_QuitSubSystem", resolved.quit_subsystem);
     (void)resolve_posix_sym(handle, "SDL_UpdateGamepads", resolved.update_gamepads);
     (void)resolve_posix_sym(handle, "SDL_GamepadConnected", resolved.gamepad_connected);
+    (void)resolve_posix_sym(handle, "SDL_GetGamepadFromID", resolved.get_gamepad_from_id);
+    (void)resolve_posix_sym(handle, "SDL_LockJoysticks", resolved.lock_joysticks);
+    (void)resolve_posix_sym(handle, "SDL_UnlockJoysticks", resolved.unlock_joysticks);
 
     if (global_handle != nullptr) {
         ::dlclose(global_handle);
@@ -508,7 +499,11 @@ bool ensure_sdl3_gamepad_subsystem(Sdl3Runtime& rt) noexcept
     clear_sdl3_gamepad_handles_only(rt);
     rt.owned_sdl_init = false;
 
-    if (!rt.api.init_subsystem(sdl3::kInitGamepad))
+#ifdef _WIN32
+    if (!rt.using_test_api)
+        return false;
+#endif
+    if (!rt.api.init_subsystem || !rt.api.init_subsystem(sdl3::kInitGamepad))
         return false;
 
     if ((rt.api.was_init(sdl3::kInitGamepad) & sdl3::kInitGamepad) == 0u)
@@ -518,11 +513,27 @@ bool ensure_sdl3_gamepad_subsystem(Sdl3Runtime& rt) noexcept
     return true;
 }
 
-void store_active_sdl3_metadata(Sdl3Runtime& rt, std::uint32_t id, void* gp, PadType type,
+struct SdlGamepadHandle {
+    void* pad = nullptr;
+    bool owned = false;
+};
+
+SdlGamepadHandle acquire_sdl3_gamepad(const Sdl3GamepadApi& api, std::uint32_t id) noexcept
+{
+    if (api.get_gamepad_from_id) {
+        if (void* borrowed = api.get_gamepad_from_id(id))
+            return {borrowed, false};
+    }
+    void* opened = api.open_gamepad ? api.open_gamepad(id) : nullptr;
+    return {opened, opened != nullptr};
+}
+
+void store_active_sdl3_metadata(Sdl3Runtime& rt, std::uint32_t id, SdlGamepadHandle handle, PadType type,
                                 std::string_view raw_name) noexcept
 {
     rt.active_id = id;
-    rt.active_gamepad = gp;
+    rt.active_gamepad = handle.pad;
+    rt.active_gamepad_owned = handle.owned;
     rt.active_type = type;
     rt.active_is_virtual = (raw_name == kViseVirtualPadName);
     const std::string_view display = raw_name.empty() ? default_name_for_type(type) : raw_name;
@@ -555,7 +566,7 @@ void select_best_sdl3_gamepad(Sdl3Runtime& rt) noexcept
         return;
     }
 
-    void* best_gp = nullptr;
+    SdlGamepadHandle best{};
     std::uint32_t best_id = 0u;
     PadType best_type = PadType::None;
     std::string_view best_raw_name{};
@@ -565,7 +576,8 @@ void select_best_sdl3_gamepad(Sdl3Runtime& rt) noexcept
         const std::uint32_t id = ids[i];
         if (id == 0u)
             continue;
-        void* gp = rt.api.open_gamepad(id);
+        const auto candidate = acquire_sdl3_gamepad(rt.api, id);
+        void* gp = candidate.pad;
         if (!gp)
             continue;
         const char* name_cstr = rt.api.get_gamepad_name(gp);
@@ -576,20 +588,20 @@ void select_best_sdl3_gamepad(Sdl3Runtime& rt) noexcept
         const PadType type = classify_sdl3_pad_type(sdl_type, vid, pid, raw_name);
         const int prio = sdl3_candidate_priority(type, raw_name);
         if (prio > best_prio) {
-            if (best_gp)
-                rt.api.close_gamepad(best_gp);
-            best_gp = gp;
+            if (best.owned)
+                rt.api.close_gamepad(best.pad);
+            best = candidate;
             best_id = id;
             best_type = type;
             best_raw_name = raw_name;
             best_prio = prio;
-        } else {
+        } else if (candidate.owned) {
             rt.api.close_gamepad(gp);
         }
     }
 
-    if (best_gp) {
-        store_active_sdl3_metadata(rt, best_id, best_gp, best_type, best_raw_name);
+    if (best.pad) {
+        store_active_sdl3_metadata(rt, best_id, best, best_type, best_raw_name);
     }
     rt.api.sdl_free(ids);
 }
@@ -609,13 +621,25 @@ bool poll_sdl3(PadState& out_state, bool& out_is_virtual) noexcept
         rt.api.update_gamepads();
     }
 
+    // Borrowed handles remain valid while SDL's joystick lock is held.
+    struct JoystickLock {
+        void (*unlock)();
+        ~JoystickLock() { if (unlock) unlock(); }
+    } joystick_lock{rt.api.lock_joysticks ? rt.api.unlock_joysticks : nullptr};
+    if (joystick_lock.unlock)
+        rt.api.lock_joysticks();
+
     const auto now = std::chrono::steady_clock::now();
 
     if (rt.active_gamepad != nullptr) {
         bool still_connected = true;
-        if (rt.api.gamepad_connected != nullptr) {
+        if (!rt.active_gamepad_owned) {
+            rt.active_gamepad = rt.api.get_gamepad_from_id(rt.active_id);
+            still_connected = rt.active_gamepad != nullptr;
+        }
+        if (still_connected && rt.api.gamepad_connected != nullptr) {
             still_connected = rt.api.gamepad_connected(rt.active_gamepad);
-        } else {
+        } else if (still_connected) {
             int count = 0;
             std::uint32_t* ids = rt.api.get_gamepads(&count);
             still_connected = sdl3_id_in_list(ids, count, rt.active_id);
@@ -636,7 +660,8 @@ bool poll_sdl3(PadState& out_state, bool& out_is_virtual) noexcept
                 for (int i = 0; i < count; ++i) {
                     if (ids[i] == 0u || ids[i] == rt.active_id)
                         continue;
-                    void* probe = rt.api.open_gamepad(ids[i]);
+                    const auto candidate = acquire_sdl3_gamepad(rt.api, ids[i]);
+                    void* probe = candidate.pad;
                     if (!probe)
                         continue;
                     const char* nm = rt.api.get_gamepad_name(probe);
@@ -649,10 +674,11 @@ bool poll_sdl3(PadState& out_state, bool& out_is_virtual) noexcept
                                                 std::string_view(rt.active_name.data(),
                                                                  rt.active_name_len))) {
                         close_sdl3_gamepad(rt);
-                        store_active_sdl3_metadata(rt, ids[i], probe, ptype, rname);
+                        store_active_sdl3_metadata(rt, ids[i], candidate, ptype, rname);
                         break;
                     }
-                    rt.api.close_gamepad(probe);
+                    if (candidate.owned)
+                        rt.api.close_gamepad(probe);
                 }
             }
             if (ids)

@@ -22,7 +22,7 @@ struct alignas(16) ScriptedAnimParams {
     uint32_t anim_dict_hash = 0u;      // +0x08: JOAAT32 anim dict hash
     uint32_t anim_clip_hash = 0u;      // +0x0C: JOAAT32 anim clip hash
     float    blend_in_delta = 4.0f;    // +0x10: blend-in rate
-    float    blend_out_delta = -4.0f;  // +0x14: blend-out rate
+    float    blend_out_delta = 4.0f;   // +0x14: blend-out rate
     float    playback_rate = 1.0f;     // +0x18: speed multiplier
     int32_t  duration_ms = -1;         // +0x1C: duration in ms (-1 = full/loop)
     float    start_phase = 0.0f;       // +0x20: initial phase [0..1]
@@ -34,7 +34,7 @@ struct alignas(16) ScriptedAnimParams {
     uint8_t  pad_50[0x08]{};           // +0x50..+0x57
     float    initial_pos[3]{};         // +0x58: optional world position
     uint32_t pad_64 = 0u;              // +0x64
-    float    initial_rot[3]{};         // +0x68: optional world rotation (radians)
+    float    initial_rot[3]{};         // +0x68: optional world rotation (degrees)
     uint8_t  pad_74[0x08]{};           // +0x74..+0x7B
     uint32_t filter_hash_lo = 0u;      // +0x7C: low 32 bits of filterHash (4-byte aligned!)
     uint32_t filter_hash_hi = 0u;      // +0x80: high 32 bits of filterHash
@@ -69,6 +69,7 @@ inline constexpr uint64_t kAnimFlagSecondary     = 1ULL << 5u; // Play on second
 inline constexpr float  kMinPlaybackRate = 0.25f;
 inline constexpr float  kMaxPlaybackRate = 2.50f;
 inline constexpr double kAnimDictLoadTimeoutSec = 5.0;
+inline constexpr double kAnimStartTimeoutSec = 2.0;
 
 struct AnimPlaybackOptions {
     bool  loop = true;
@@ -79,7 +80,7 @@ struct AnimPlaybackOptions {
     bool  use_at_position = false;
     float playback_rate = 1.0f;
     float blend_in = 4.0f;
-    float blend_out = -4.0f;
+    float blend_out = 4.0f;
 };
 
 [[nodiscard]] inline float sanitize_playback_rate(float rate) noexcept {
@@ -111,12 +112,13 @@ struct AnimPlaybackOptions {
     uint32_t clip_hash,
     const AnimPlaybackOptions& opts,
     vise::Vec3 pos = {},
-    vise::Vec3 rot_rad = {}) noexcept {
+    vise::Vec3 rot_deg = {}) noexcept {
     ScriptedAnimParams p{};
     p.anim_dict_hash = dict_hash;
     p.anim_clip_hash = clip_hash;
     p.blend_in_delta = std::isfinite(opts.blend_in) ? std::clamp(opts.blend_in, 0.5f, 16.0f) : 4.0f;
-    p.blend_out_delta = std::isfinite(opts.blend_out) ? std::clamp(opts.blend_out, -16.0f, -0.5f) : -4.0f;
+    // The title's scripted-animation task initializes the out rate to +1.0.
+    p.blend_out_delta = std::isfinite(opts.blend_out) ? std::clamp(std::fabs(opts.blend_out), 0.5f, 16.0f) : 4.0f;
     p.playback_rate = sanitize_playback_rate(opts.playback_rate);
     p.duration_ms = -1;
     p.start_phase = 0.0f;
@@ -127,9 +129,9 @@ struct AnimPlaybackOptions {
     p.initial_pos[0] = pos.x;
     p.initial_pos[1] = pos.y;
     p.initial_pos[2] = pos.z;
-    p.initial_rot[0] = rot_rad.x;
-    p.initial_rot[1] = rot_rad.y;
-    p.initial_rot[2] = rot_rad.z;
+    p.initial_rot[0] = rot_deg.x;
+    p.initial_rot[1] = rot_deg.y;
+    p.initial_rot[2] = rot_deg.z;
     return p;
 }
 
@@ -182,9 +184,10 @@ struct AnimPlaybackOptions {
 enum class AnimRequestPhase {
     Idle,
     WaitingDict,
+    WaitingPlayback,
     Playing,
     TimedOut,
-    DictMissing,
+    PlaybackFailed,
 };
 
 struct AnimRequestState {
@@ -196,6 +199,7 @@ struct AnimRequestState {
     AnimPlaybackOptions opts{};
     double elapsed_sec = 0.0;
     bool dict_requested = false;
+    vise::NativeHandle ped{};
 };
 
 enum class AnimTickOutcome {
@@ -203,35 +207,53 @@ enum class AnimTickOutcome {
     DictMissing,
     StartedPlaying,
     TimedOut,
+    PlaybackFailed,
 };
 
-// Pure testable state machine driver (takes predicates for dict-exists / dict-loaded / launch / cleanup).
-template <typename DictLoadedFn, typename LaunchFn, typename RemoveDictFn>
+inline void release_anim_dict(AnimRequestState& st, auto&& remove_dict) {
+    if (st.dict_requested) {
+        remove_dict(st.dict_hash);
+        st.dict_requested = false;
+    }
+}
+
+template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn>
 [[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
     AnimRequestState& st,
     double dt_sec,
     DictLoadedFn&& is_dict_loaded,
     LaunchFn&& launch_anim,
+    PlayingFn&& is_playing,
     RemoveDictFn&& remove_dict,
     double timeout_sec = kAnimDictLoadTimeoutSec) {
-    if (st.phase != AnimRequestPhase::WaitingDict) {
-        return AnimTickOutcome::NoChange;
-    }
     const double safe_dt = (std::isfinite(dt_sec) && dt_sec > 0.0) ? dt_sec : 0.0;
-    st.elapsed_sec += safe_dt;
-
-    if (is_dict_loaded(st.dict_hash)) {
-        launch_anim(st.dict_hash, st.clip_hash, st.opts);
-        st.phase = AnimRequestPhase::Playing;
-        return AnimTickOutcome::StartedPlaying;
-    }
-    if (st.elapsed_sec >= timeout_sec) {
-        if (st.dict_requested && st.dict_hash != 0u) {
-            remove_dict(st.dict_hash);
+    if (st.phase == AnimRequestPhase::WaitingDict) {
+        st.elapsed_sec += safe_dt;
+        if (is_dict_loaded(st.dict_hash)) {
+            if (launch_anim(st.dict_hash, st.clip_hash, st.opts)) {
+                st.phase = AnimRequestPhase::WaitingPlayback;
+                st.elapsed_sec = 0.0;
+                return AnimTickOutcome::NoChange;
+            }
+            st.phase = AnimRequestPhase::PlaybackFailed;
+        } else if (st.elapsed_sec >= timeout_sec) {
+            release_anim_dict(st, remove_dict);
+            st.phase = AnimRequestPhase::TimedOut;
+            return AnimTickOutcome::TimedOut;
         }
-        st.dict_requested = false;
-        st.phase = AnimRequestPhase::TimedOut;
-        return AnimTickOutcome::TimedOut;
+    } else if (st.phase == AnimRequestPhase::WaitingPlayback) {
+        if (is_playing(st.dict_hash, st.clip_hash)) {
+            st.phase = AnimRequestPhase::Playing;
+            return AnimTickOutcome::StartedPlaying;
+        }
+        st.elapsed_sec += safe_dt;
+        if (st.elapsed_sec >= kAnimStartTimeoutSec) {
+            st.phase = AnimRequestPhase::PlaybackFailed;
+        }
+    }
+    if (st.phase == AnimRequestPhase::PlaybackFailed && st.dict_requested) {
+        release_anim_dict(st, remove_dict);
+        return AnimTickOutcome::PlaybackFailed;
     }
     return AnimTickOutcome::NoChange;
 }
@@ -247,9 +269,15 @@ template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
     DictExistsFn&& dict_exists,
     RequestDictFn&& request_dict,
     RemoveDictFn&& remove_dict) {
-    if (st.dict_requested && st.dict_hash != 0u && st.dict_hash != dict_hash) {
-        remove_dict(st.dict_hash);
-        st.dict_requested = false;
+    if (dict_hash == 0u || clip_hash == 0u || !dict_exists(dict_hash)) {
+        return AnimTickOutcome::DictMissing;
+    }
+    if (st.dict_hash != dict_hash) {
+        release_anim_dict(st, remove_dict);
+    }
+    if (!st.dict_requested) {
+        request_dict(dict_hash);
+        st.dict_requested = true;
     }
     st.dict_hash = dict_hash;
     st.clip_hash = clip_hash;
@@ -257,14 +285,6 @@ template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
     st.clip_label = std::move(clip_label);
     st.opts = opts;
     st.elapsed_sec = 0.0;
-
-    if (dict_hash == 0u || clip_hash == 0u || !dict_exists(dict_hash)) {
-        st.phase = AnimRequestPhase::DictMissing;
-        st.dict_requested = false;
-        return AnimTickOutcome::DictMissing;
-    }
-    request_dict(dict_hash);
-    st.dict_requested = true;
     st.phase = AnimRequestPhase::WaitingDict;
     return AnimTickOutcome::NoChange;
 }
@@ -274,7 +294,8 @@ inline void stop_active_animation(const natives::Invoker& inv,
                                   vise::NativeHandle ped,
                                   AnimRequestState& st) noexcept {
     if (inv.ready() && ped.valid()) {
-        if (st.phase == AnimRequestPhase::Playing && st.dict_hash != 0u && st.clip_hash != 0u) {
+        if ((st.phase == AnimRequestPhase::Playing || st.phase == AnimRequestPhase::WaitingPlayback) &&
+            st.dict_hash != 0u && st.clip_hash != 0u) {
             inv.call<void>(natives::hash::STOP_ANIM_TASK, ped, st.dict_hash, st.clip_hash, -4.0f);
             inv.call<void>(natives::hash::STOP_ENTITY_ANIM, ped, st.dict_hash, st.clip_hash, -4.0f);
         }

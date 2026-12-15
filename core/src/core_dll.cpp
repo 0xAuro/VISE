@@ -2237,6 +2237,26 @@ void script_tick_detour(void* script_thread)
 {
     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
 
+    // Story work needs its own interpreter visit even when the trainer is
+    // dispatching on a different game script. VM calls can reenter this hook.
+    thread_local bool in_story_tick = false;
+    thread_local bool in_vise_tick = false;
+    if (in_story_tick) {
+        if (orig)
+            orig(script_thread);
+        return;
+    }
+    if (!in_vise_tick && g_script_bridge.active.load(std::memory_order_acquire)) {
+        g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+        if (g_script_bridge.active.load(std::memory_order_acquire) &&
+            g_script_bridge.story && g_script_bridge.story->pending()) {
+            in_story_tick = true;
+            g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
+            in_story_tick = false;
+        }
+        g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_release);
+    }
+
     vise::core::game_ui_map_rows_tick();
 
     // Dispatch VISE plugins BEFORE orig(script_thread) executes.
@@ -2245,7 +2265,6 @@ void script_tick_detour(void* script_thread)
     // After orig(script_thread) returns, a finished frame has already popped +0x48 below
     // m_pFrameStackBase (+0x40), causing vtable[4]() (GetProgram) to walk off the frame stack.
     if (g_script_bridge.active.load(std::memory_order_acquire)) {
-        thread_local bool in_vise_tick = false;
         if (!in_vise_tick && !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
             g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
             struct DispatchScopeGuard {
@@ -2259,8 +2278,6 @@ void script_tick_detour(void* script_thread)
             } guard{in_vise_tick};
 
             if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
-                if (g_script_bridge.story)
-                    g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
                 const auto now = std::chrono::steady_clock::now();
                 const auto thread_key = reinterpret_cast<uintptr_t>(script_thread);
                 // game_tick = frame: each visit of the pinned rich thread is a game
@@ -4788,9 +4805,6 @@ private:
             }
 
             const bool story_build = matched_profile->build == "1.0.2.1";
-            if (story_build)
-                story_state.install(static_cast<uintptr_t>(matched_base), native_registry);
-
             log(VISE_LOG_INFO,
                 "live native discovery complete: named=" + std::to_string(named_natives) +
                     ", pdata_total=" + std::to_string(pdata_discovered.size()) +
@@ -5635,6 +5649,13 @@ private:
                         "script-thread inline hook skipped (" + hook_error +
                             "); using worker tick loop");
                 }
+            }
+
+            if (story_build) {
+                story_state.install(static_cast<uintptr_t>(matched_base), native_registry,
+                                    using_script_thread_hook, [](bool warn, const char* message) {
+                    log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, message);
+                });
             }
 
             g_game_ui.map_rows_peek_only = peek_hook_ok && !using_script_thread_hook;

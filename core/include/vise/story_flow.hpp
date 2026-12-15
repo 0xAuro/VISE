@@ -13,7 +13,9 @@ class StoryFlow {
 public:
     using Clock = std::chrono::steady_clock;
 
-    void install(uintptr_t image, NativeRegistry& natives);
+    using Log = void (*)(bool warn, const char* message);
+    void install(uintptr_t image, NativeRegistry& natives, bool script_dispatch, Log log);
+    [[nodiscard]] bool pending() const noexcept { return pending_.load(std::memory_order_acquire); }
     // Run before the title's interpreter, on the VM and TLS block supplied by that hook.
     void tick(uintptr_t thread) noexcept;
     // Sample on normal VISE ticks as well, even with no flow request pending.
@@ -34,6 +36,10 @@ private:
     void expire_request(Clock::time_point now) noexcept;
 
     NativeRegistry* natives_ = nullptr;
+    Log log_ = nullptr;
+    const char* waiting_for_ = nullptr;
+    uintptr_t young_heap_ = 0;
+    uintptr_t old_heap_ = 0;
     uintptr_t image_ = 0;
     uintptr_t mission_flag_ = 0;
     bool jump_supported_ = false;

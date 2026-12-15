@@ -1,5 +1,6 @@
 #include "overlay_d3d11.hpp"
 
+#include "hid_gamepad.hpp"
 #include "input_nav.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
@@ -193,6 +194,9 @@ public:
     }
 
     void trigger_pulse(WORD left_motor, WORD right_motor, std::int64_t now_ms, std::int64_t duration_ms) noexcept {
+        if (active_backend_ == GamepadBackend::Hid) {
+            return;
+        }
         if (active_backend_ == GamepadBackend::Sdl3) {
             const auto dur = static_cast<std::uint32_t>(std::clamp<std::int64_t>(duration_ms, 1, 1000));
             sdl3_.rumble(left_motor, right_motor, dur);
@@ -236,7 +240,7 @@ private:
     bool vibrating_ = false;
     DWORD vib_slot_ = 4u;
     std::int64_t vib_until_ms_ = 0;
-    Sdl3GamepadPoller sdl3_{};
+    NativeGamepadPoller sdl3_{};
     GamepadBackend active_backend_ = GamepadBackend::None;
     GamepadBackend last_active_backend_ = GamepadBackend::None;
 };

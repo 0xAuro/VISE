@@ -51,6 +51,10 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
     target_link_libraries(vise_menu_missions_anims_stats_tests PRIVATE
         vise::sdk
     )
+    if(WIN32 AND TARGET vise_offline_core)
+        target_link_libraries(vise_menu_missions_anims_stats_tests PRIVATE vise::offline_core)
+        target_compile_definitions(vise_menu_missions_anims_stats_tests PRIVATE VISE_TEST_STORY_CORE)
+    endif()
     target_compile_features(vise_menu_missions_anims_stats_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(vise_menu_missions_anims_stats_tests PRIVATE /W4 /permissive- /utf-8)

@@ -35,6 +35,7 @@ enum class GamepadBackend : std::uint8_t {
     None   = 0,
     XInput = 1,
     Sdl3   = 2,
+    Hid    = 3,
 };
 
 [[nodiscard]] inline constexpr bool is_playstation_gamepad(GamepadKind kind) noexcept {
@@ -57,6 +58,7 @@ enum class GamepadBackend : std::uint8_t {
     switch (backend) {
         case GamepadBackend::XInput: return "XInput";
         case GamepadBackend::Sdl3:   return "SDL3";
+        case GamepadBackend::Hid:    return "HID";
         case GamepadBackend::None:
         default:                     return "None";
     }
@@ -401,7 +403,7 @@ inline void apply_gamepad_to_freecam_input(const GamepadSnapshot& snap,
     if (last_active_backend == GamepadBackend::XInput) {
         return xinput_pad;
     }
-    if (last_active_backend == GamepadBackend::Sdl3) {
+    if (last_active_backend == sdl_pad.backend) {
         return sdl_pad;
     }
     return sdl_ps ? sdl_pad : xinput_pad;
@@ -409,20 +411,12 @@ inline void apply_gamepad_to_freecam_input(const GamepadSnapshot& snap,
 
 #ifdef _WIN32
 
-// Dynamic zero-static-import SDL3 gamepad poller for Windows runners.
-// Probes GetModuleHandleW(L"SDL3.dll") FIRST to share the host runner's already-initialized
-// SDL3 instance without double-init, falling back to LoadLibraryW(L"SDL3.dll") only if absent.
-// NEVER calls SDL_Quit() or SDL_QuitSubSystem() unless this instance initialized SDL3 itself.
+// Read controller state from the runner's initialized SDL3 instance.
 class Sdl3GamepadPoller {
 public:
     using WasInitFn              = std::uint32_t(__cdecl*)(std::uint32_t flags);
-    using InitSubSystemFn        = bool(__cdecl*)(std::uint32_t flags);
-    using QuitSubSystemFn        = void(__cdecl*)(std::uint32_t flags);
-    using UpdateGamepadsFn       = void(__cdecl*)(void);
     using GetGamepadsFn          = std::uint32_t*(__cdecl*)(int* count);
     using GetGamepadFromIdFn     = void*(__cdecl*)(std::uint32_t instance_id);
-    using OpenGamepadFn          = void*(__cdecl*)(std::uint32_t instance_id);
-    using CloseGamepadFn         = void(__cdecl*)(void* gamepad);
     using GamepadConnectedFn     = bool(__cdecl*)(void* gamepad);
     using GetGamepadButtonFn     = bool(__cdecl*)(void* gamepad, int button);
     using GetGamepadAxisFn       = std::int16_t(__cdecl*)(void* gamepad, int axis);
@@ -440,8 +434,7 @@ public:
     using IsJoystickVirtualFn    = bool(__cdecl*)(std::uint32_t instance_id);
     using FreeFn                 = void(__cdecl*)(void* mem);
 
-    explicit Sdl3GamepadPoller(bool allow_load_library_fallback = true) noexcept
-        : allow_load_library_(allow_load_library_fallback) {}
+    Sdl3GamepadPoller() noexcept = default;
 
     ~Sdl3GamepadPoller() noexcept {
         shutdown();
@@ -450,103 +443,43 @@ public:
     Sdl3GamepadPoller(const Sdl3GamepadPoller&) = delete;
     Sdl3GamepadPoller& operator=(const Sdl3GamepadPoller&) = delete;
 
-    [[nodiscard]] bool poll(std::int64_t now_ms, GamepadSnapshot& out) {
+    [[nodiscard]] bool poll(std::int64_t /*now_ms*/, GamepadSnapshot& out) {
         out = GamepadSnapshot{};
         std::lock_guard<std::mutex> lk(mutex_);
 
-        if (!ensure_sdl_ready_locked(now_ms)) {
+        if (!ensure_sdl_ready_locked()) {
             return false;
-        }
-
-        if (owned_sdl_init_ && update_gamepads_ != nullptr) {
-            update_gamepads_();
         }
 
         JoyLockGuard joy_lock(lock_joysticks_, unlock_joysticks_);
-
         int count = 0;
         std::uint32_t* ids = get_gamepads_(&count);
         SdlFreeGuard ids_guard(sdl_free_, ids);
-        if (ids == nullptr || count <= 0) {
-            close_opened_pad_locked();
-            return false;
-        }
 
-        // Verify previously opened pad ID is still present; close cleanly on unplug.
-        bool opened_still_present = false;
-        if (opened_id_ != 0u) {
-            for (int i = 0; i < count; ++i) {
-                if (ids[i] == opened_id_) {
-                    opened_still_present = true;
-                    break;
-                }
-            }
-            if (!opened_still_present) {
-                close_opened_pad_locked();
-            }
-        }
-
-        // Pick first physical PlayStation controller if present; otherwise keep opened_id_
-        // or choose the first physical SDL3 gamepad (skipping virtual joysticks).
-        std::uint32_t chosen_id = 0u;
-        std::uint32_t first_physical_id = 0u;
-        for (int i = 0; i < count; ++i) {
-            const std::uint32_t id = ids[i];
-            if (id == 0u) {
-                continue;
-            }
-            if (is_joystick_virtual_ != nullptr && is_joystick_virtual_(id)) {
-                continue;
-            }
-            if (first_physical_id == 0u) {
-                first_physical_id = id;
-            }
-            if (is_playstation_id_locked(id)) {
-                chosen_id = id;
-                break;
-            }
-        }
-        if (chosen_id == 0u) {
-            chosen_id = opened_still_present ? opened_id_ : first_physical_id;
-        }
-        if (chosen_id == 0u) {
-            close_opened_pad_locked();
-            return false;
-        }
-
-        // Prefer borrowing an already-opened host SDL_Gamepad* under SDL_LockJoysticks(),
-        // or open cleanly via SDL_OpenGamepad() if the host has not opened it yet.
         void* pad = nullptr;
-        if (opened_pad_ != nullptr && opened_id_ == chosen_id) {
-            pad = opened_pad_;
-        } else {
-            if (get_gamepad_from_id_ != nullptr) {
-                pad = get_gamepad_from_id_(chosen_id);
+        std::uint32_t chosen_id = 0u;
+        for (int i = 0; ids != nullptr && i < count; ++i) {
+            const auto id = ids[i];
+            if (id == 0u || (is_joystick_virtual_ && is_joystick_virtual_(id))) {
+                continue;
             }
-            if (pad != nullptr) {
-                if (opened_pad_ != nullptr && opened_id_ != chosen_id) {
-                    close_opened_pad_locked();
-                }
-            } else if (open_gamepad_ != nullptr) {
-                close_opened_pad_locked();
-                opened_pad_ = open_gamepad_(chosen_id);
-                if (opened_pad_ != nullptr) {
-                    opened_id_ = chosen_id;
-                    pad = opened_pad_;
-                }
+            void* candidate = get_gamepad_from_id_(id);
+            if (!candidate || (gamepad_connected_ && !gamepad_connected_(candidate))) {
+                continue;
+            }
+            const bool playstation = is_playstation_id_locked(id);
+            if (playstation || !pad || id == last_active_id_) {
+                pad = candidate;
+                chosen_id = id;
+            }
+            if (playstation) {
+                break;
             }
         }
 
         if (pad == nullptr) {
             return false;
         }
-        if (gamepad_connected_ != nullptr && !gamepad_connected_(pad)) {
-            if (pad == opened_pad_) {
-                close_opened_pad_locked();
-            }
-            return false;
-        }
-
         last_active_id_ = chosen_id;
         read_pad_snapshot_locked(pad, out);
         return out.connected;
@@ -556,45 +489,19 @@ public:
                 std::uint16_t high_freq,
                 std::uint32_t duration_ms) noexcept {
         std::lock_guard<std::mutex> lk(mutex_);
-        if (!is_module_live_locked() || rumble_gamepad_ == nullptr || last_active_id_ == 0u) {
+        if (!ensure_sdl_ready_locked() || rumble_gamepad_ == nullptr || last_active_id_ == 0u) {
             return;
         }
         JoyLockGuard joy_lock(lock_joysticks_, unlock_joysticks_);
-        void* pad = (opened_pad_ != nullptr && opened_id_ == last_active_id_)
-            ? opened_pad_
-            : (get_gamepad_from_id_ != nullptr ? get_gamepad_from_id_(last_active_id_) : nullptr);
-        if (pad != nullptr) {
+        if (void* pad = get_gamepad_from_id_(last_active_id_)) {
             (void)rumble_gamepad_(pad, low_freq, high_freq, duration_ms);
         }
     }
 
     void shutdown() noexcept {
         std::lock_guard<std::mutex> lk(mutex_);
-        const bool alive = is_module_live_locked();
-        if (alive) {
-            close_opened_pad_locked();
-            // CRITICAL RUNNER SAFETY: never quit SDL subsystems we did not initialize.
-            if (owned_sdl_init_ && quit_subsystem_ != nullptr) {
-                quit_subsystem_(kSdlInitGamepad);
-            }
-        } else {
-            opened_pad_ = nullptr;
-            opened_id_ = 0u;
-        }
-        owned_sdl_init_ = false;
-        last_active_id_ = 0u;
-
-        HMODULE to_free = owned_sdl_module_ ? sdl_module_ : nullptr;
-        owned_sdl_module_ = false;
         clear_exports_locked();
-        if (to_free != nullptr) {
-            FreeLibrary(to_free);
-        }
-    }
-
-    [[nodiscard]] bool owns_sdl_init() const noexcept {
-        std::lock_guard<std::mutex> lk(mutex_);
-        return owned_sdl_init_;
+        last_active_id_ = 0u;
     }
 
 private:
@@ -639,24 +546,11 @@ private:
         return sdl_module_ != nullptr && GetModuleHandleW(L"SDL3.dll") == sdl_module_;
     }
 
-    void close_opened_pad_locked() noexcept {
-        if (opened_pad_ != nullptr && close_gamepad_ != nullptr && is_module_live_locked()) {
-            close_gamepad_(opened_pad_);
-        }
-        opened_pad_ = nullptr;
-        opened_id_ = 0u;
-    }
-
     void clear_exports_locked() noexcept {
         sdl_module_ = nullptr;
         was_init_ = nullptr;
-        init_subsystem_ = nullptr;
-        quit_subsystem_ = nullptr;
-        update_gamepads_ = nullptr;
         get_gamepads_ = nullptr;
         get_gamepad_from_id_ = nullptr;
-        open_gamepad_ = nullptr;
-        close_gamepad_ = nullptr;
         gamepad_connected_ = nullptr;
         get_gamepad_button_ = nullptr;
         get_gamepad_axis_ = nullptr;
@@ -681,24 +575,20 @@ private:
         const auto get_axis = resolve_proc<GetGamepadAxisFn>(mod, "SDL_GetGamepadAxis");
         const auto sdl_free = resolve_proc<FreeFn>(mod, "SDL_free");
         const auto from_id = resolve_proc<GetGamepadFromIdFn>(mod, "SDL_GetGamepadFromID");
-        const auto open_pad = resolve_proc<OpenGamepadFn>(mod, "SDL_OpenGamepad");
-        const auto close_pad = resolve_proc<CloseGamepadFn>(mod, "SDL_CloseGamepad");
 
-        if (was_init == nullptr || get_gamepads == nullptr || get_button == nullptr ||
+        const auto lock = resolve_proc<LockJoysticksFn>(mod, "SDL_LockJoysticks");
+        const auto unlock = resolve_proc<UnlockJoysticksFn>(mod, "SDL_UnlockJoysticks");
+
+        if (lock == nullptr || unlock == nullptr || was_init == nullptr || get_gamepads == nullptr || get_button == nullptr ||
             get_axis == nullptr || sdl_free == nullptr ||
-            (from_id == nullptr && (open_pad == nullptr || close_pad == nullptr))) {
+            from_id == nullptr) {
             return false;
         }
 
         sdl_module_ = mod;
         was_init_ = was_init;
-        init_subsystem_ = resolve_proc<InitSubSystemFn>(mod, "SDL_InitSubSystem");
-        quit_subsystem_ = resolve_proc<QuitSubSystemFn>(mod, "SDL_QuitSubSystem");
-        update_gamepads_ = resolve_proc<UpdateGamepadsFn>(mod, "SDL_UpdateGamepads");
         get_gamepads_ = get_gamepads;
         get_gamepad_from_id_ = from_id;
-        open_gamepad_ = open_pad;
-        close_gamepad_ = close_pad;
         gamepad_connected_ = resolve_proc<GamepadConnectedFn>(mod, "SDL_GamepadConnected");
         get_gamepad_button_ = get_button;
         get_gamepad_axis_ = get_axis;
@@ -710,73 +600,23 @@ private:
         get_gamepad_product_for_id_ = resolve_proc<GetGamepadProductForIdFn>(mod, "SDL_GetGamepadProductForID");
         get_gamepad_name_ = resolve_proc<GetGamepadNameFn>(mod, "SDL_GetGamepadName");
         rumble_gamepad_ = resolve_proc<RumbleGamepadFn>(mod, "SDL_RumbleGamepad");
-        lock_joysticks_ = resolve_proc<LockJoysticksFn>(mod, "SDL_LockJoysticks");
-        unlock_joysticks_ = resolve_proc<UnlockJoysticksFn>(mod, "SDL_UnlockJoysticks");
+        lock_joysticks_ = lock;
+        unlock_joysticks_ = unlock;
         is_joystick_virtual_ = resolve_proc<IsJoystickVirtualFn>(mod, "SDL_IsJoystickVirtual");
         sdl_free_ = sdl_free;
         return true;
     }
 
-    [[nodiscard]] bool ensure_sdl_ready_locked(std::int64_t now_ms) noexcept {
-        if (sdl_module_ != nullptr) {
-            if (!is_module_live_locked()) {
-                // Host unloaded SDL3.dll; drop dangling handles without calling into it.
-                opened_pad_ = nullptr;
-                opened_id_ = 0u;
-                last_active_id_ = 0u;
-                owned_sdl_init_ = false;
-                owned_sdl_module_ = false;
-                clear_exports_locked();
-            } else {
-                if ((was_init_(kSdlInitGamepad) & kSdlInitGamepad) != 0u) {
-                    return true;
-                }
-                // Host-loaded SDL3.dll has not initialized SDL_INIT_GAMEPAD yet; wait cleanly.
-                return false;
-            }
-        }
-
-        // Step 1: Probe already-loaded SDL3.dll first (zero double-init on LarpCity/Vodka).
-        HMODULE mod = GetModuleHandleW(L"SDL3.dll");
-        if (mod != nullptr) {
-            if (!resolve_exports_locked(mod)) {
-                return false;
-            }
-            owned_sdl_module_ = false;
-            owned_sdl_init_ = false;
-            return (was_init_(kSdlInitGamepad) & kSdlInitGamepad) != 0u;
-        }
-
-        // Step 2: Optional LoadLibraryW fallback if the runner did not load SDL3.dll.
-        // Rate-limited so missing SDL3.dll incurs zero per-frame filesystem churn.
-        if (!allow_load_library_ || (now_ms - last_load_attempt_ms_ < 2000)) {
-            return false;
-        }
-        last_load_attempt_ms_ = now_ms;
-
-        mod = LoadLibraryW(L"SDL3.dll");
-        if (mod == nullptr) {
-            return false;
-        }
-        if (!resolve_exports_locked(mod)) {
+    [[nodiscard]] bool ensure_sdl_ready_locked() noexcept {
+        if (!is_module_live_locked()) {
             clear_exports_locked();
-            FreeLibrary(mod);
-            return false;
-        }
-
-        owned_sdl_module_ = true;
-        if ((was_init_(kSdlInitGamepad) & kSdlInitGamepad) == 0u) {
-            if (init_subsystem_ == nullptr || !init_subsystem_(kSdlInitGamepad)) {
-                clear_exports_locked();
-                owned_sdl_module_ = false;
-                FreeLibrary(mod);
+            last_active_id_ = 0u;
+            const HMODULE mod = GetModuleHandleW(L"SDL3.dll");
+            if (!mod || !resolve_exports_locked(mod)) {
                 return false;
             }
-            owned_sdl_init_ = true;
-        } else {
-            owned_sdl_init_ = false;
         }
-        return true;
+        return (was_init_(kSdlInitGamepad) & kSdlInitGamepad) != 0u;
     }
 
     [[nodiscard]] bool is_playstation_id_locked(std::uint32_t id) const noexcept {
@@ -856,23 +696,12 @@ private:
     }
 
     mutable std::mutex mutex_{};
-    bool allow_load_library_ = true;
     HMODULE sdl_module_ = nullptr;
-    bool owned_sdl_module_ = false;
-    bool owned_sdl_init_ = false;
-    void* opened_pad_ = nullptr;
-    std::uint32_t opened_id_ = 0u;
     std::uint32_t last_active_id_ = 0u;
-    std::int64_t last_load_attempt_ms_ = -10000;
 
     WasInitFn was_init_ = nullptr;
-    InitSubSystemFn init_subsystem_ = nullptr;
-    QuitSubSystemFn quit_subsystem_ = nullptr;
-    UpdateGamepadsFn update_gamepads_ = nullptr;
     GetGamepadsFn get_gamepads_ = nullptr;
     GetGamepadFromIdFn get_gamepad_from_id_ = nullptr;
-    OpenGamepadFn open_gamepad_ = nullptr;
-    CloseGamepadFn close_gamepad_ = nullptr;
     GamepadConnectedFn gamepad_connected_ = nullptr;
     GetGamepadButtonFn get_gamepad_button_ = nullptr;
     GetGamepadAxisFn get_gamepad_axis_ = nullptr;
@@ -894,7 +723,7 @@ private:
 
 class Sdl3GamepadPoller {
 public:
-    explicit Sdl3GamepadPoller(bool /*allow_load_library_fallback*/ = true) noexcept {}
+    Sdl3GamepadPoller() noexcept = default;
     ~Sdl3GamepadPoller() noexcept = default;
     Sdl3GamepadPoller(const Sdl3GamepadPoller&) = delete;
     Sdl3GamepadPoller& operator=(const Sdl3GamepadPoller&) = delete;
@@ -907,7 +736,6 @@ public:
                 std::uint16_t /*high_freq*/,
                 std::uint32_t /*duration_ms*/) noexcept {}
     void shutdown() noexcept {}
-    [[nodiscard]] bool owns_sdl_init() const noexcept { return false; }
 };
 
 #endif

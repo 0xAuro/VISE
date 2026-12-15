@@ -25,7 +25,7 @@
 #include "sandbox_toys.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
-#include "sdl3_gamepad.hpp"
+#include "hid_gamepad.hpp"
 #include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
@@ -1570,7 +1570,7 @@ private:
     GamepadKind active_gamepad_kind_ = GamepadKind::None;
     GamepadBackend active_gamepad_backend_ = GamepadBackend::None;
     std::string active_gamepad_name_{};
-    Sdl3GamepadPoller freecam_sdl3_pad_{};
+    NativeGamepadPoller freecam_sdl3_pad_{};
     GamepadBackend freecam_last_pad_backend_ = GamepadBackend::None;
 
     // Script-thread-only runtime state.

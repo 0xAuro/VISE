@@ -4,9 +4,12 @@
 #include <vise/save_blob.hpp>
 #include <vise_natives.hpp>
 
+#include "story_flow_layout.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,16 +33,11 @@ constexpr auto teardown = 30s;
 constexpr auto request_timeout = 5s;
 #if defined(_WIN32)
 constexpr auto jump_timeout = 5min;
-constexpr uintptr_t flag_setter_rva = 0x3E95DE0u;
+using namespace story_flow_layout;
 
 // Story controller and VM layout from ViceHook v0.9.1 src/flow.cpp,
 // src/patterns.cpp and the linked jumpcall research. See docs/licenses/vicehook.txt.
-constexpr uintptr_t script_call_rva = 0x3DE1F10u;
-constexpr uintptr_t new_object_rva = 0x7CD470u;
-constexpr uintptr_t young_heap_rva = 0xABCE178u;
-constexpr uintptr_t old_heap_rva = 0xABCE1E8u;
 constexpr uintptr_t young_heap_size = 0x200000u;
-constexpr uintptr_t old_heap_size = 0x1000000u;
 constexpr uintptr_t header_mask = 0x00FFFFFFFFFFFFFFull;
 constexpr uint32_t jason = 0x072B3FF4u;
 constexpr uint32_t lucia = 0xD058819Fu;
@@ -140,6 +138,8 @@ struct RuntimeTypes {
     uintptr_t store;
     uintptr_t service;
     uintptr_t content_store;
+    uintptr_t context;
+    uintptr_t provider;
 };
 
 bool valid_controller(uintptr_t object, const RuntimeTypes& types)
@@ -156,25 +156,34 @@ struct HeapObjects {
     bool store_ready = false;
 };
 
-void scan_heap(uintptr_t start, uintptr_t size, const RuntimeTypes& types, HeapObjects& found)
+void scan_heap(uintptr_t start, uintptr_t& budget, const RuntimeTypes& types, HeapObjects& found)
 {
     if (!start || !types.controller)
         return;
     MEMORY_BASIC_INFORMATION initial{};
     if (!VirtualQuery(reinterpret_cast<const void*>(start), &initial, sizeof(initial)))
         return;
-    const auto end = start + size;
-    for (auto at = start; at < end;) {
+    for (auto at = reinterpret_cast<uintptr_t>(initial.AllocationBase); budget != 0;) {
         MEMORY_BASIC_INFORMATION region{};
         if (!VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) ||
             region.AllocationBase != initial.AllocationBase)
             return;
         const auto region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
-        if (region.State == MEM_COMMIT && (region.Protect & (PAGE_READWRITE | PAGE_GUARD)) == PAGE_READWRITE) {
-            const auto limit = std::min(region_end, end);
+        if (region.State == MEM_COMMIT && !(region.Protect & PAGE_GUARD) &&
+            (region.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
+            const auto size = std::min(region_end - at, budget);
+            budget -= size;
+            const auto limit = at + size;
             for (auto object = at; object + 8u <= limit; object += 8u) {
                 const auto type = read<uintptr_t>(object) & header_mask;
                 if (type == types.controller && valid_controller(object, types)) {
+                    const auto runner = read<uintptr_t>(object + 16u);
+                    if (!readable(runner, 0x21u) || !read<uint8_t>(runner + 0x20u))
+                        continue;
+                    const auto context = read<uintptr_t>(runner + 8u);
+                    if (!has_type(context, types.context) || !readable(context, 0x18u) ||
+                        !has_type(read<uintptr_t>(context + 0x10u), types.provider))
+                        continue;
                     found.duplicate |= found.controller != 0 && found.controller != object;
                     found.controller = object;
                 } else if (type == types.service && object + 69u <= limit &&
@@ -240,49 +249,60 @@ void StoryFlow::resolve(void* user)
 {
     auto& flow = *static_cast<StoryFlow*>(user);
 #if defined(_WIN32)
+    const auto resolve_rip = [&](uintptr_t address, std::size_t operand) {
+        return address + operand + sizeof(int32_t) + read<int32_t>(address + operand);
+    };
     const auto setter = flow.image_ + flag_setter_rva;
-    const auto* code = reinterpret_cast<const uint8_t*>(setter);
-    if (code[0] == 0x38u && code[1] == 0x0Du && code[6] == 0x74u && code[7] == 0x06u &&
-        code[8] == 0x88u && code[9] == 0x0Du && code[14] == 0xC3u) {
-        const auto cmp = setter + 6u + read<int32_t>(setter + 2u);
-        const auto mov = setter + 14u + read<int32_t>(setter + 10u);
-        if (cmp == mov && readable(cmp, 1u))
+    if (mission_setter_matches(reinterpret_cast<const uint8_t*>(setter))) {
+        const auto cmp = resolve_rip(setter, 2u);
+        if (cmp == resolve_rip(setter, 10u) && readable(cmp, 1u))
             flow.mission_flag_ = cmp;
     }
-
-    // Some runners replace the TLS load in script_call; both sides of that load
-    // and the allocator's complete prologue must still match.
-    constexpr uint8_t vm_prefix[] = {
-        0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x30,
-        0x48,0x8B,0x41,0x08,0x48,0x89,0xCE};
-    constexpr uint8_t vm_suffix[] = {
-        0x4C,0x89,0xCB,0x44,0x89,0xC5,0x49,0x89,0xD6,0x44,0x8B,0xB8,0x48,0x03,0x00,0x00};
-    constexpr uint8_t allocator[] = {
-        0x56,0x57,0x53,0x48,0x83,0xEC,0x30,0x48,0x8D,0x5C,0x24,0x28,0x48,0x89,0xCE,
-        0x48,0x89,0xD7,0x48,0x89,0xD1,0x4C,0x8D,0x44,0x24,0x20};
     const auto* vm = reinterpret_cast<const uint8_t*>(flow.image_ + script_call_rva);
-    flow.jump_supported_ = flow.mission_flag_ &&
-        std::memcmp(vm, vm_prefix, sizeof(vm_prefix)) == 0 &&
-        std::memcmp(vm + sizeof(vm_prefix) + 9u, vm_suffix, sizeof(vm_suffix)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(flow.image_ + new_object_rva),
-                    allocator, sizeof(allocator)) == 0;
+    const auto* allocator = reinterpret_cast<const uint8_t*>(flow.image_ + new_object_rva);
+    const auto gc = flow.image_ + new_object_rva + gc_check_offset;
+    if (vm_call_matches(vm) && allocator_matches(allocator) &&
+        gc_check_matches(reinterpret_cast<const uint8_t*>(gc))) {
+        const auto young = resolve_rip(gc, 3u);
+        const auto old = resolve_rip(gc, 39u);
+        if (young == flow.image_ + young_heap_rva && old == flow.image_ + old_heap_rva &&
+            readable(young, sizeof(uintptr_t)) && readable(old, sizeof(uintptr_t))) {
+            flow.young_heap_ = young;
+            flow.old_heap_ = old;
+        }
+    }
 #else
     (void)flow;
 #endif
 }
 
-void StoryFlow::install(uintptr_t image, NativeRegistry& natives)
+void StoryFlow::install(uintptr_t image, NativeRegistry& natives, bool script_dispatch, Log log)
 {
     image_ = image;
     natives_ = &natives;
-    if (invoke_guarded(resolve, this).faulted) {
+    log_ = log;
+    const bool resolved = !invoke_guarded(resolve, this).faulted;
+    if (!resolved)
         mission_flag_ = 0;
-        jump_supported_ = false;
-    }
-    (void)natives.register_native(story::mission_active_hash, active_native, this, "VISE::_IS_MISSION_ACTIVE");
-    (void)natives.register_native(story::flow_run_hash, run_native, this, "VISE::_FLOW_RUN");
-    (void)natives.register_native(story::flow_status_hash, status_native, this, "VISE::_FLOW_STATUS");
-    (void)natives.register_native(story::save_write_count_hash, save_writes_native, this, "VISE::_STORY_SAVE_WRITE_COUNT");
+    jump_supported_ = script_dispatch && mission_flag_ && young_heap_ && old_heap_ && resolved;
+
+    const auto offer = [&](uint64_t hash, NativeHandler handler, const char* name,
+                           const char* reason) {
+        const bool registered = natives.register_native(hash, handler, this, name) == VISE_OK;
+        if (log_) {
+            const auto message = std::string(name) + (registered && !reason ? " ready" :
+                std::string(" unavailable (") + (registered ? reason : "registration failed") + ")");
+            log_(!registered || reason, message.c_str());
+        }
+    };
+    const char* jump_reason = jump_supported_ ? nullptr :
+        !script_dispatch ? "script-thread hook not installed" : "story VM or mission flag did not resolve";
+    offer(story::mission_active_hash, active_native, "VISE::_IS_MISSION_ACTIVE",
+          mission_flag_ ? nullptr : "mission flag did not resolve");
+    offer(story::flow_run_hash, run_native, "VISE::_FLOW_RUN", jump_reason);
+    offer(story::flow_status_hash, status_native, "VISE::_FLOW_STATUS", jump_reason);
+    offer(story::save_write_count_hash, save_writes_native, "VISE::_STORY_SAVE_WRITE_COUNT",
+          save_blob_installed() ? nullptr : "story save tracking is inactive");
 }
 
 bool StoryFlow::read_mission_flag(bool& active) noexcept
@@ -329,8 +349,11 @@ void StoryFlow::finish(FlowStatus result) noexcept
 
 void StoryFlow::expire_request(Clock::time_point now) noexcept
 {
-    if (pending_.load(std::memory_order_relaxed) && now >= deadline_)
+    if (pending_.load(std::memory_order_relaxed) && now >= deadline_) {
+        if (log_)
+            log_(true, waiting_for_);
         finish(FlowStatus::unavailable);
+    }
 }
 
 vise_status_t VISE_CALL StoryFlow::run_native(void* user, NativeCallContext& ctx) noexcept
@@ -358,6 +381,7 @@ vise_status_t VISE_CALL StoryFlow::run_native(void* user, NativeCallContext& ctx
     flow.status_ = FlowStatus::queued;
     flow.deadline_ = now + request_timeout;
     flow.next_poll_ = {};
+    flow.waiting_for_ = "Story Flow: no story interpreter visit before deadline";
     flow.pending_.store(true, std::memory_order_release);
     ctx.set_return_i32(1);
     return VISE_OK;
@@ -413,7 +437,7 @@ void StoryFlow::tick(uintptr_t thread) noexcept
     if (!pending_.load(std::memory_order_relaxed) || now < next_poll_)
         return;
 
-    Tick call{*this, thread, {image_, thread}};
+    Tick call{*this, thread, {image_, thread, false, false}, 0};
     const auto report = invoke_guarded(run_on_story_thread, &call);
     if (report.faulted || call.vm.failed) {
         if (call.vm.entered) {
@@ -422,7 +446,11 @@ void StoryFlow::tick(uintptr_t thread) noexcept
                 *reinterpret_cast<volatile uint8_t*>(tick.thread + 0x10u) = tick.original_vm_state;
             }, &call);
         }
-        vm_faulted_ = true;
+        if (call.vm.entered)
+            vm_faulted_ = true;
+        if (log_)
+            log_(true, call.vm.entered ? "Story Flow: VM call did not complete" :
+                                       "Story Flow: fault while probing the script context");
         finish(FlowStatus::faulted);
     }
 #else
@@ -435,37 +463,36 @@ void StoryFlow::run_on_story_thread(void* user)
 #if defined(_WIN32)
     auto& tick = *static_cast<Tick*>(user);
     auto& flow = tick.flow;
-    if (!readable(tick.thread, 0x28u))
+    if (!readable(tick.thread, 0x98u) || read<uint8_t>(tick.thread + 0x10u) != 1u)
         return;
     const auto root = read<uintptr_t>(tick.thread + 0x20u);
     const auto story = imported(root, story_program);
-    if (!story || !imported(root, story_modes))
+    const auto shared = imported(root, shared_program);
+    if (!story || !shared || !imported(root, story_modes))
         return;
+
     const auto slots = static_cast<uintptr_t>(__readgsqword(0x58));
     const auto block = [&](uint32_t slot) -> uintptr_t {
         const auto address = slots + slot * sizeof(uintptr_t);
-        if (slot >= 128 || !readable(address, sizeof(uintptr_t)))
+        if (!readable(address, sizeof(uintptr_t)))
             return 0;
         const auto candidate = read<uintptr_t>(address);
         return readable(candidate + 0x1470u, 16u) &&
                read<uintptr_t>(candidate + 0x1478u) == tick.thread ? candidate : 0;
     };
-    const auto tls_index = read<uint32_t>(flow.image_ + 0x6E08B2Cu);
-    auto tls = block(tls_index);
-    if (!tls)
-        tls = block(0);
-    if (!tls)
+    const auto tls = find_story_tls(read<uint32_t>(flow.image_ + tls_index_rva), block);
+    if (!tls) {
+        flow.waiting_for_ = "Story Flow: story interpreter visited without its VM TLS block";
         return;
-    const auto shared = imported(root, shared_program);
-    if (!shared)
-        return;
+    }
     const auto now = Clock::now();
     flow.next_poll_ = now + 100ms;
     tick.original_vm_state = read<uint8_t>(tick.thread + 0x10u);
 
     const RuntimeTypes types{type_record(shared, 17881), type_record(shared, 15749),
                              type_record(shared, 3830), type_record(story, 3869),
-                             type_record(shared, 7817), type_record(shared, 11823)};
+                             type_record(shared, 7817), type_record(shared, 11823),
+                             type_record(shared, 19552), type_record(shared, 14843)};
     if (flow.status_ == FlowStatus::running) {
         if (!valid_controller(flow.controller_, types)) {
             flow.finish(FlowStatus::unavailable);
@@ -492,9 +519,15 @@ void StoryFlow::run_on_story_thread(void* user)
     }
 
     bool active = false;
-    NativeCallContext player;
-    player.push_i32(0);
-    NativeCallContext saving;
+    NativeCallContext player_id{};
+    if (flow.natives_->invoke(natives::PLAYER::PLAYER_ID, player_id) != VISE_OK ||
+        player_id.return_count == 0) {
+        flow.waiting_for_ = "Story Flow: local player index is unavailable on the story thread";
+        return;
+    }
+    NativeCallContext player{};
+    player.push_i32(static_cast<int32_t>(player_id.returns[0]));
+    NativeCallContext saving{};
     const auto player_status = flow.natives_->invoke(natives::PLAYER::_GET_PLAYER_CHARACTER_HASH, player);
     const auto save_status = flow.natives_->invoke(natives::MISC::_IS_SAVE_IN_PROGRESS, saving);
     const auto character = static_cast<uint32_t>(player.returns[0]);
@@ -506,7 +539,12 @@ void StoryFlow::run_on_story_thread(void* user)
     }
     const auto collections = imported(shared, collections_program);
     if (!collections || imported(root, collections_program) != collections) {
-        flow.finish(FlowStatus::unavailable);
+        flow.waiting_for_ = "Story Flow: collections program is not linked into the story VM";
+        return;
+    }
+    if (read<uint32_t>(shared + 0xF8u) <= jump_flow ||
+        read<uint32_t>(collections + 0xF8u) <= set_add) {
+        flow.waiting_for_ = "Story Flow: the linked VM programs lack the expected flow functions";
         return;
     }
     const auto set_type = type_record(collections, 8699);
@@ -514,17 +552,23 @@ void StoryFlow::run_on_story_thread(void* user)
     const auto gc_count = heap + 0x3978u;
     if (!set_type || read<uint64_t>(set_type + 0x10u) != 0xCA428A12394DDACCull ||
         read<int32_t>(set_type + 0x6Cu) < 0 || !heap || !readable(gc_count, 8u)) {
-        flow.finish(FlowStatus::unavailable);
+        flow.waiting_for_ = "Story Flow: the VM heap or target set type is not ready";
         return;
     }
 
-    const auto young = read<uintptr_t>(flow.image_ + young_heap_rva);
-    const auto old = read<uintptr_t>(flow.image_ + old_heap_rva);
+    const auto young = read<uintptr_t>(flow.young_heap_);
+    const auto old = read<uintptr_t>(flow.old_heap_);
     HeapObjects objects{};
-    scan_heap(old, old_heap_size, types, objects);
-    scan_heap(young, young_heap_size, types, objects);
-    if (!objects.controller || objects.duplicate || !objects.store_ready) {
-        flow.finish(FlowStatus::unavailable);
+    uintptr_t budget = 1u << 30;
+    scan_heap(old, budget, types, objects);
+    if (young != old)
+        scan_heap(young, budget, types, objects);
+    if (!objects.controller || objects.duplicate) {
+        flow.waiting_for_ = "Story Flow: could not identify a unique active story controller";
+        return;
+    }
+    if (!objects.store_ready) {
+        flow.waiting_for_ = "Story Flow: content store is not ready";
         return;
     }
     const auto controller = objects.controller;
@@ -584,6 +628,7 @@ void StoryFlow::run_on_story_thread(void* user)
         return;
     }
     flow.status_ = FlowStatus::running;
+    flow.waiting_for_ = "Story Flow: the story controller did not finish the jump";
     flow.deadline_ = now + jump_timeout;
 #else
     (void)user;

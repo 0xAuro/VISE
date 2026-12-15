@@ -1,5 +1,6 @@
 #include "overlay_dx12.hpp"
 
+#include "hid_gamepad.hpp"
 #include "input_nav.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
@@ -105,6 +106,9 @@ public:
     }
 
     void vibrate(std::uint16_t left, std::uint16_t right, std::uint32_t duration_ms = 32u) {
+        if (active_backend_ == GamepadBackend::Hid) {
+            return;
+        }
         if (active_backend_ == GamepadBackend::Sdl3) {
             if (left != 0u || right != 0u) {
                 sdl3_.rumble(left, right, duration_ms);
@@ -179,7 +183,7 @@ private:
     mutable DWORD active_slot_ = 0;
     mutable bool has_slot_ = false;
     bool raw_available_ = false;
-    Sdl3GamepadPoller sdl3_{};
+    NativeGamepadPoller sdl3_{};
     GamepadBackend active_backend_ = GamepadBackend::None;
     GamepadBackend last_active_backend_ = GamepadBackend::None;
 };

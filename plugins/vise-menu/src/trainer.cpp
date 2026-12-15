@@ -540,6 +540,9 @@ struct TrainerRuntimeExt {
     vise::NativeHandle no_gravity_ped{};
     vise::NativeHandle no_gravity_veh{};
     vise::NativeHandle god_mode_ped{};
+    bool god_mode_falling = false;
+    bool god_mode_ragdoll = false;
+    bool god_mode_action_before_fall = true;
     vise::NativeHandle god_mode_veh{};
     vise::NativeHandle no_critical_hits_ped{};
     vise::NativeHandle no_ragdoll_ped{};
@@ -2665,16 +2668,42 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         freecam = camera_.freecam || freecam_has_state_;
     }
 
-    // God mode: PLAYER::SET_PLAYER_INVINCIBLE (i32 playerIndex, bool) + ENTITY::SET_ENTITY_INVINCIBLE (Ped, bool)
     if (st.god_mode) {
+        const bool changed_ped = !handles_equal(ext.god_mode_ped, ped);
         if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
         }
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
         inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, true);
-        inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
-        ext.god_mode_ped = ped;
+        if (changed_ped) {
+            inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
+            ext.god_mode_ped = ped;
+            ext.god_mode_falling = false;
+            ext.god_mode_ragdoll = false;
+            ext.god_mode_action_before_fall = true;
+        }
+
+        // A protected fall can leave action mode latched after the get-up task.
+        // Restore the pre-fall state once, after a fall that reached ragdoll.
+        const bool falling = inv_.call<bool>(natives::hash::IS_PED_FALLING, ped);
+        const bool ragdoll = inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped);
+        if (falling || ragdoll) {
+            ext.god_mode_falling |= falling;
+            ext.god_mode_ragdoll |= ragdoll;
+        } else {
+            const bool action = inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped);
+            if (ext.god_mode_falling && ext.god_mode_ragdoll &&
+                !ext.god_mode_action_before_fall && action &&
+                !inv_.call<bool>(natives::hash::IS_PLAYER_FREE_AIMING, pid)) {
+                inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
+                ext.god_mode_action_before_fall = false;
+            } else {
+                ext.god_mode_action_before_fall = action;
+            }
+            ext.god_mode_falling = false;
+            ext.god_mode_ragdoll = false;
+        }
         prev_god_mode_ = true;
     } else if (prev_god_mode_ || ext.god_mode_ped.valid()) {
         if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
@@ -8466,7 +8495,7 @@ MenuPage Trainer::build_self_page() {
         p.rows.push_back(std::move(train_row));
     }
 
-    p.rows.push_back(make_toggle("God Mode", "Applies both player and entity invincibility.", st.god_mode,
+    p.rows.push_back(make_toggle("God Mode", "Protects the player and lets them recover from falls normally.", st.god_mode,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.god_mode = v; }
             maybe_auto_save_toggles();
@@ -15152,7 +15181,7 @@ MenuPage Trainer::build_live_diagnostics_page() {
     {
         const std::string ctrl_right = format_active_controller_diag(
             d.active_gamepad_kind, d.active_gamepad_backend);
-        std::string ctrl_desc = "Active gamepad controller & input backend (dynamic SDL3 PlayStation or Xbox XInput).";
+        std::string ctrl_desc = "Active gamepad controller & input backend (PlayStation via SDL3 or HID, Xbox via XInput).";
         if (!d.active_gamepad_name.empty()) {
             ctrl_desc += " Device: " + d.active_gamepad_name + ".";
         }
@@ -15805,7 +15834,7 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_toggle("Xbox Gamepad Navigation",
-        "Enables dynamic Xbox (XInput) and PlayStation DualSense/DualShock (SDL3) controller navigation.",
+        "Enables dynamic Xbox (XInput) and PlayStation DualSense/DualShock (SDL3 or HID) controller navigation.",
         cfg.gamepad_enabled,
         [this](bool v) {
             auto s = menu_settings();
@@ -15893,7 +15922,7 @@ MenuPage Trainer::build_settings_diagnostics_page() {
     const std::string ctrl_right = format_active_controller_diag(
         diag.active_gamepad_kind, diag.active_gamepad_backend);
     std::string ctrl_desc =
-        "Active controller & input backend (DualSense / DualShock via dynamic SDL3, Xbox via XInput, or None).";
+        "Active controller & input backend (DualSense / DualShock via SDL3 or HID, Xbox via XInput, or None).";
     if (!diag.active_gamepad_name.empty()) {
         ctrl_desc += " Device: " + diag.active_gamepad_name + ".";
     }
@@ -20842,12 +20871,23 @@ void Trainer::request_custom_anim_playback(const std::string& dict_input,
             notify("Anim dict not found in 1.0.2.1: " + format_hash32(dict_hash));
             return;
         }
+        anim_request_.ped = ped;
         notify("Streaming anim dict " + format_hash32(dict_hash) + "...");
     });
 }
 
 void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
-    if (anim_request_.phase != anims::AnimRequestPhase::WaitingDict) {
+    if (anim_request_.phase != anims::AnimRequestPhase::WaitingDict &&
+        anim_request_.phase != anims::AnimRequestPhase::WaitingPlayback) {
+        return;
+    }
+    const auto remove_dict = [this](uint32_t dh) {
+        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+    };
+    if (!handles_equal(ped, anim_request_.ped)) {
+        anims::release_anim_dict(anim_request_, remove_dict);
+        anim_request_ = {};
+        notify("Animation canceled because the player ped changed");
         return;
     }
     const auto outcome = anims::advance_anim_request_tick(
@@ -20855,12 +20895,22 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
         dt,
         [this](uint32_t dh) { return inv_.call<bool>(natives::hash::HAS_ANIM_DICT_LOADED, dh); },
         [this, ped](uint32_t dh, uint32_t ch, const anims::AnimPlaybackOptions& opts) {
-            const vise::Vec3 pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
-            const vise::Vec3 rot = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_ROTATION, ped, static_cast<int32_t>(2));
+            vise::Vec3 pos{};
+            vise::Vec3 rot{};
+            if (opts.use_at_position) {
+                pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+                rot = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_ROTATION, ped, int32_t{2});
+            }
             const auto params = anims::build_scripted_anim_params(dh, ch, opts, pos, rot);
-            inv_.call<void>(natives::hash::PLAY_ENTITY_SCRIPTED_ANIM, ped, &params);
+            vise::NativeCall call{};
+            call.push_handle(ped);
+            natives::Invoker::push_arg(call, &params);
+            return inv_.call_raw(natives::hash::PLAY_ENTITY_SCRIPTED_ANIM, call);
         },
-        [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); });
+        [this, ped](uint32_t dh, uint32_t ch) {
+            return inv_.call<bool>(natives::hash::IS_ENTITY_PLAYING_ANIM, ped, dh, ch, int32_t{1});
+        },
+        remove_dict);
 
     if (outcome == anims::AnimTickOutcome::StartedPlaying) {
         {
@@ -20870,6 +20920,8 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
         notify("Playing anim: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
     } else if (outcome == anims::AnimTickOutcome::TimedOut) {
         notify("Timed out loading anim dict " + format_hash32(anim_request_.dict_hash));
+    } else if (outcome == anims::AnimTickOutcome::PlaybackFailed) {
+        notify("Anim did not start: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
     }
 }
 

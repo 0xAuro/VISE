@@ -1417,15 +1417,18 @@ bool input_offline_and_invalid_keys()
         OfflineModule fake_sdl{luau_fake_sdl3_path};
         CHECK(fake_sdl.loaded());
         const auto sdl_reset = fake_sdl.symbol<FakeSdlResetFn>("fake_sdl3_reset");
+        const auto sdl_host_init = fake_sdl.symbol<FakeSdlResetFn>("fake_sdl3_host_init");
+        const auto sdl_open_calls = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_open_calls");
         const auto sdl_set = fake_sdl.symbol<FakeSdlSetPadFn>("fake_sdl3_set_pad");
         const auto sdl_inits = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_init_calls");
         const auto sdl_quits = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_quit_calls");
         const auto sdl_updates = fake_sdl.symbol<FakeSdlCountFn>("fake_sdl3_update_calls");
         const auto sdl_opens = fake_sdl.symbol<FakeSdlOpenFn>("fake_sdl3_open_handles");
-        CHECK(sdl_reset && sdl_set && sdl_inits && sdl_quits && sdl_updates && sdl_opens);
+        CHECK(sdl_reset && sdl_set && sdl_inits && sdl_quits && sdl_updates && sdl_opens &&
+              sdl_host_init && sdl_open_calls);
 
-        // Simulate host runner (LarpCity / Vodka) already owning SDL_INIT_GAMEPAD.
-        sdl_reset(1);
+        // The runner loads SDL3 before it initializes its gamepad subsystem.
+        sdl_reset(0);
         const std::uint32_t ds_buttons =
             (1u << vise::luau::sdl3::kButtonSouth) |
             (1u << vise::luau::sdl3::kButtonLeftShoulder) |
@@ -1459,7 +1462,13 @@ bool input_offline_and_invalid_keys()
             end)
         )") == VISE_OK);
 
-        // Tick 1: DualSense active with Cross/A, L1/LB, Touchpad (just pressed), L2, LY=+1, RY=-1.
+        CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(sdl_inits() == 0u && sdl_open_calls() == 0u);
+        CHECK(ds_host.logs.last_info() ==
+              "true|xbox|xinput|XInput Controller|false|false|false|false|false|false|0.00|0.00|true");
+        sdl_host_init(1);
+
+        // DualSense active with Cross/A, L1/LB, Touchpad (just pressed), L2, LY=+1, RY=-1.
         CHECK(ds_host.core.dispatch(0.016) == VISE_OK);
         CHECK(ds_host.logs.reload_failures == 0 && ds_host.logs.tick_failures == 0);
         CHECK(ds_host.logs.last_info() ==
@@ -1485,12 +1494,11 @@ bool input_offline_and_invalid_keys()
               "false|none|none|nil|false|false|false|false|false|false|0.00|0.00|false");
 
         ds_host.plugin.stop();
-        // Runner safety: never called InitSubSystem, QuitSubSystem, or UpdateGamepads on a
-        // host-initialized SDL3.dll, and closed our own SDL_Gamepad handle cleanly.
+        // The plugin just borrowed the runner's SDL_Gamepad handle.
         CHECK(sdl_inits() == 0u);
         CHECK(sdl_quits() == 0u);
         CHECK(sdl_updates() == 0u);
-        CHECK(sdl_opens() == 0);
+        CHECK(sdl_opens() == 0 && sdl_open_calls() == 0u);
     }
 #endif
     return true;

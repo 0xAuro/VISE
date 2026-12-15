@@ -112,7 +112,7 @@ inline constexpr std::uint16_t kProductDualShock3 = 0x0268u;
 } // namespace sdl3
 
 // Dynamic SDL3 gamepad C API dispatch table. Resolved at runtime from an already-loaded
-// SDL3 module (or LoadLibrary/dlopen fallback), or injected in offline tests via
+// SDL3 module on Windows (with a dlopen fallback on POSIX), or injected via
 // set_sdl3_test_api().
 struct Sdl3GamepadApi {
     std::uint32_t (*was_init)(std::uint32_t flags) = nullptr;
@@ -130,6 +130,9 @@ struct Sdl3GamepadApi {
     std::int16_t (*get_gamepad_axis)(void* gamepad, int axis) = nullptr;
     void (*sdl_free)(void* mem) = nullptr;
     bool (*gamepad_connected)(void* gamepad) = nullptr;
+    void* (*get_gamepad_from_id)(std::uint32_t instance_id) = nullptr;
+    void (*lock_joysticks)() = nullptr;
+    void (*unlock_joysticks)() = nullptr;
 };
 
 struct PadState {
