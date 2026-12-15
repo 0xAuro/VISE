@@ -10960,6 +10960,14 @@ bool phone_home_apps_tests()
     };
 
     const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    bridge.phone_messages = [](void*, vise_gameui_phone_message_v1* rows, uint32_t capacity,
+                               uint32_t* count) -> vise_status_t {
+        if (!rows || capacity == 0u)
+            return VISE_ERR_INVALID_ARG;
+        *count = 1u;
+        rows[0] = {23u, 0xFFEEDDCCu, 0xACEDu, 0x00102010u};
+        return VISE_OK;
+    };
     TempDir dir("phone-home-apps");
     CHECK(!dir.path.empty());
     std::error_code ec;
@@ -10985,6 +10993,9 @@ bool phone_home_apps_tests()
                     id = "eats", icon_path = "icons/eats.png", on_open = function() end,
                 })
                 assert(unavailable == nil and why == "not_supported")
+                local stored = vise.gameui.phone.messages()
+                assert(#stored == 1 and stored[1].slot == 23 and stored[1].message_hash == 0xFFEEDDCC)
+                assert(stored[1].thread_hash == 0xACED and stored[1].state == 0x00102010)
                 vise.log("PHONE_APP_UNSUPPORTED")
             elseif phase == 2 then
                 assert(GameUI.capabilities.phone_app_events == "native")
@@ -11028,6 +11039,14 @@ bool phone_home_apps_tests()
         CHECK(legacy_host.queue(R"lua(
             local opened, why = vise.gameui.phone.app_poll(19)
             assert(opened == false and why == "not_supported")
+            local phone = vise.gameui.phone
+            for _, read in { phone.selected_app, phone.home_apps, phone.home_status,
+                            phone.unlocked_apps, phone.messages, phone.reminders } do
+                local value, reason = read()
+                assert(value == false and reason == "not_supported")
+            end
+            local ok, reason = phone.open_app("missing")
+            assert(ok == false and reason == "not_supported")
             vise.log("PHONE_APP_LEGACY")
         )lua") == VISE_OK);
         CHECK(legacy_host.core.dispatch(0.016) == VISE_OK);
@@ -11105,7 +11124,7 @@ bool phone_home_apps_tests()
         CHECK(api && api->available == 1u);
 
         constexpr uint32_t channel = 0xC44A10D7u;
-        constexpr uint32_t stock_count = 12u;
+        uint32_t stock_count = 12u;
         constexpr uint32_t grid_room = 16u;
         alignas(8) uint8_t home[0x100]{};
         alignas(8) uint8_t home_class[0x80]{};
@@ -11188,6 +11207,8 @@ bool phone_home_apps_tests()
             local tick = 0
             local ids = {}
             local opened = {}
+            local counts = { 1, 2, 3, 10 }
+            local stage, slot = 1, 0
             local function register_app(n: number)
                 local id, err = GameUI.phone.app({
                     id = string.format("mp_%d", n),
@@ -11228,6 +11249,49 @@ bool phone_home_apps_tests()
                     assert(why == "out_of_memory")
                     GameUI.close_all()
                     vise.log("MP_CAP_AND_CLOSE_OK")
+                else
+                    local phone = vise.gameui.phone
+                    local count = counts[stage]
+                    if slot == 0 then
+                        opened = {}
+                        for i = 1, count do register_app(i) end
+                        slot = 1
+                        return
+                    end
+                    local home = phone.home_status()
+                    assert(home.free_slots == 1 and home.page_count == count)
+                    assert(home.overflow_mode == (count == 1 and "none" or "cycle"))
+                    local rows = phone.home_apps()
+                    assert(#rows == 16 and rows[1].id == 0x1000 and not rows[1].custom)
+                    assert(rows[1].locked and rows[1].label_hash == 0x2000)
+                    assert(#phone.unlocked_apps() == 1 and phone.unlocked_apps()[1].slot == 15)
+                    if slot <= count then
+                        local app = phone.selected_app()
+                        assert(app.id == ids[slot] and app.id == rows[16].id)
+                        assert(app.slot == 15 and app.tile_id == app.id and app.custom)
+                        assert(app.display_name == "MP " .. slot and not app.locked)
+                        assert(home.page_index == slot - 1 and opened[slot] == 1)
+                        if slot == count then
+                            local ok, why = phone.open_app(rows[1].id)
+                            assert(ok == false and why == "not_supported")
+                            assert(phone.open_app(ids[1]))
+                            assert(phone.open_app("mp_" .. count))
+                            assert(phone.open_app("") == false)
+                            assert(phone.messages() == false and phone.reminders() == false)
+                        end
+                        slot += 1
+                    else
+                        -- The provider consumes one event per app on each update.
+                        if count == 1 then GameUI.update() end
+                        assert(phone.selected_app() == false and home.page_index == 0)
+                        for i = 1, count do
+                            assert(opened[i] == 1 + (i == 1 and 1 or 0) + (i == count and 1 or 0))
+                        end
+                        GameUI.close_all()
+                        vise.log("ONE_SLOT_" .. count .. "_OK")
+                        stage += 1
+                        slot = 0
+                    end
                 end
             end)
         )lua"));
@@ -11275,6 +11339,28 @@ bool phone_home_apps_tests()
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_CAP_AND_CLOSE_OK"));
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == stock_count);
+
+        stock_count = 15u;
+        for (const uint32_t total : {1u, 2u, 3u, 10u}) {
+            CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+            reset_grid();
+            fill_grid();
+            const uint32_t first = tile_id(15u);
+            const uint32_t fixed = s_grid.pool_used;
+            for (uint32_t i = 0u; i < total; ++i) {
+                const uint32_t id = tile_id(15u);
+                CHECK(id && id != vise::core::phone_pager_app_id);
+                CHECK(focus_and_click(15u, id));
+                CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+                uint32_t lost[6] = {0xDA4D50F6u, 15u, id};
+                CHECK(vise::core::game_ui_phone_event_peek(channel, lost) == 1u);
+                CHECK(s_grid.pool_used == fixed);
+            }
+            CHECK(tile_id(15u) == first);
+            CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
+            CHECK(has_info(mp_host.logs, "ONE_SLOT_" + std::to_string(total) + "_OK"));
+            CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == stock_count);
+        }
 
         mp_host.plugin.stop();
         CHECK(mp_host.logs.reload_failures == 0u && mp_host.logs.tick_failures == 0u);

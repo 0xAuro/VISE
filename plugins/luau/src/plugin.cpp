@@ -1528,6 +1528,13 @@ private:
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
+    static int gameui_phone_home_apps(lua_State*);
+    static int gameui_phone_unlocked_apps(lua_State*);
+    static int gameui_phone_home_status(lua_State*);
+    static int gameui_phone_selected_app(lua_State*);
+    static int gameui_phone_open_app(lua_State*);
+    static int gameui_phone_messages(lua_State*);
+    static int gameui_phone_reminders(lua_State*);
     static int gameui_phone_app_lock(lua_State*);
     static int gameui_phone_label_watch(lua_State*);
     static int gameui_phone_label_show(lua_State*);
@@ -2259,13 +2266,27 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
     lua_setfield(vm, -2, "save_set");
 
-    lua_createtable(vm, 0, 19);
+    lua_createtable(vm, 0, 26);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
     lua_setfield(vm, -2, "app_remove");
     lua_pushcfunction(vm, gameui_phone_app_poll, "vise.gameui.phone.app_poll");
     lua_setfield(vm, -2, "app_poll");
+    lua_pushcfunction(vm, gameui_phone_home_apps, "vise.gameui.phone.home_apps");
+    lua_setfield(vm, -2, "home_apps");
+    lua_pushcfunction(vm, gameui_phone_unlocked_apps, "vise.gameui.phone.unlocked_apps");
+    lua_setfield(vm, -2, "unlocked_apps");
+    lua_pushcfunction(vm, gameui_phone_home_status, "vise.gameui.phone.home_status");
+    lua_setfield(vm, -2, "home_status");
+    lua_pushcfunction(vm, gameui_phone_selected_app, "vise.gameui.phone.selected_app");
+    lua_setfield(vm, -2, "selected_app");
+    lua_pushcfunction(vm, gameui_phone_open_app, "vise.gameui.phone.open_app");
+    lua_setfield(vm, -2, "open_app");
+    lua_pushcfunction(vm, gameui_phone_messages, "vise.gameui.phone.messages");
+    lua_setfield(vm, -2, "messages");
+    lua_pushcfunction(vm, gameui_phone_reminders, "vise.gameui.phone.reminders");
+    lua_setfield(vm, -2, "reminders");
     lua_pushcfunction(vm, gameui_phone_app_lock, "vise.gameui.phone.app_lock");
     lua_setfield(vm, -2, "app_lock");
     lua_pushcfunction(vm, gameui_phone_label_watch, "vise.gameui.phone.label_watch");
@@ -6791,6 +6812,158 @@ int Script::gameui_phone_app_poll(lua_State* vm)
     uint32_t opened_id = 0u;
     const auto status = bridge->phone_app_poll(bridge->ctx, id, &opened_id);
     return push_gameui_id(vm, status, opened_id);
+}
+
+void push_phone_app(lua_State* vm, const vise_gameui_phone_app_v1& row)
+{
+    lua_createtable(vm, 0, 7);
+    lua_pushnumber(vm, row.id);
+    lua_setfield(vm, -2, "id");
+    lua_pushnumber(vm, row.tile_id);
+    lua_setfield(vm, -2, "tile_id");
+    lua_pushnumber(vm, row.label_hash);
+    lua_setfield(vm, -2, "label_hash");
+    lua_pushnumber(vm, row.slot);
+    lua_setfield(vm, -2, "slot");
+    lua_pushboolean(vm, row.locked != 0u);
+    lua_setfield(vm, -2, "locked");
+    lua_pushboolean(vm, row.custom != 0u);
+    lua_setfield(vm, -2, "custom");
+    if (row.display_name[0]) {
+        const auto* end = std::find(std::begin(row.display_name), std::end(row.display_name), '\0');
+        lua_pushlstring(vm, row.display_name, static_cast<std::size_t>(end - row.display_name));
+        lua_setfield(vm, -2, "display_name");
+    }
+}
+
+enum class PhoneHomeView { all, unlocked, status };
+
+int push_phone_home(lua_State* vm, const vise_gameui_api_v1* bridge, PhoneHomeView view)
+{
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_home_apps),
+                           sizeof(bridge->phone_home_apps)) || !bridge->phone_home_apps)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    vise_gameui_phone_home_v1 home{};
+    const auto status = bridge->phone_home_apps(bridge->ctx, &home);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    if (home.count > VISE_GAMEUI_PHONE_HOME_MAX)
+        return push_gameui_status(vm, VISE_ERR_UNAVAILABLE);
+    if (view == PhoneHomeView::status) {
+        lua_createtable(vm, 0, 4);
+        lua_pushnumber(vm, home.free_slots);
+        lua_setfield(vm, -2, "free_slots");
+        lua_pushnumber(vm, home.page_index);
+        lua_setfield(vm, -2, "page_index");
+        lua_pushnumber(vm, home.page_count);
+        lua_setfield(vm, -2, "page_count");
+        lua_pushstring(vm, home.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_CYCLE ? "cycle" :
+                           home.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_PAGER ? "pager" : "none");
+        lua_setfield(vm, -2, "overflow_mode");
+        return 1;
+    }
+    lua_createtable(vm, static_cast<int>(home.count), 0);
+    int index = 0;
+    for (uint32_t i = 0u; i < home.count; ++i) {
+        if (view == PhoneHomeView::unlocked && home.apps[i].locked)
+            continue;
+        push_phone_app(vm, home.apps[i]);
+        lua_rawseti(vm, -2, ++index);
+    }
+    return 1;
+}
+
+int Script::gameui_phone_home_apps(lua_State* vm)
+{
+    return push_phone_home(vm, gameui_bridge(vm), PhoneHomeView::all);
+}
+
+int Script::gameui_phone_unlocked_apps(lua_State* vm)
+{
+    return push_phone_home(vm, gameui_bridge(vm), PhoneHomeView::unlocked);
+}
+
+int Script::gameui_phone_home_status(lua_State* vm)
+{
+    return push_phone_home(vm, gameui_bridge(vm), PhoneHomeView::status);
+}
+
+int Script::gameui_phone_selected_app(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_selected_app),
+                           sizeof(bridge->phone_selected_app)) || !bridge->phone_selected_app)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    vise_gameui_phone_app_v1 row{};
+    const auto status = bridge->phone_selected_app(bridge->ctx, &row);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    push_phone_app(vm, row);
+    return 1;
+}
+
+int Script::gameui_phone_open_app(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_open_app),
+                           sizeof(bridge->phone_open_app)) || !bridge->phone_open_app)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    const char* name = nullptr;
+    if (lua_type(vm, 1) == LUA_TSTRING) {
+        std::size_t length = 0u;
+        name = lua_tolstring(vm, 1, &length);
+        if (!length || std::memchr(name, '\0', length))
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    } else if (!read_gameui_id(vm, 1, id)) {
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    }
+    return push_gameui_ok(vm, bridge->phone_open_app(bridge->ctx, id, name));
+}
+
+int Script::gameui_phone_messages(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_messages),
+                           sizeof(bridge->phone_messages)) || !bridge->phone_messages)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t count = 0u;
+    // Keep temporary storage on the VM stack so errors release it too.
+    constexpr uint32_t capacity = 4096u;
+    auto* rows = static_cast<vise_gameui_phone_message_v1*>(
+        lua_newuserdata(vm, sizeof(vise_gameui_phone_message_v1) * capacity));
+    const auto status = bridge->phone_messages(bridge->ctx, rows, capacity, &count);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    if (count > capacity)
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        lua_createtable(vm, 0, 4);
+        lua_pushnumber(vm, rows[i].thread_hash);
+        lua_setfield(vm, -2, "thread_hash");
+        lua_pushnumber(vm, rows[i].slot);
+        lua_setfield(vm, -2, "slot");
+        lua_pushnumber(vm, rows[i].message_hash);
+        lua_setfield(vm, -2, "message_hash");
+        lua_pushnumber(vm, rows[i].state);
+        lua_setfield(vm, -2, "state");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::gameui_phone_reminders(lua_State* vm)
+{
+    return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
 }
 
 // vise.gameui.phone.app_lock(id, locked) -> true | false, reason

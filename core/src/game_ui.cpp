@@ -3,6 +3,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/map_shapes.hpp>
 #include <vise/save_blob.hpp>
+#include <vise/text_messages.hpp>
 
 #include <algorithm>
 #include <array>
@@ -5123,6 +5124,8 @@ void phone_flush_thunk(void* user)
     call.any = flush_phone_apps(*call.runtime, call.home);
 }
 
+void restore_phone_focus(GameUiRuntime& runtime, uint64_t home);
+
 void phone_cleared_checked(void* user)
 {
     auto& call = *static_cast<PhoneFillCall*>(user);
@@ -5157,6 +5160,7 @@ void phone_cleared_checked(void* user)
         report(*call.runtime, line);
     }
     call.runtime->phone_fill_active.store(true, std::memory_order_release);
+    restore_phone_focus(*call.runtime, home);
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     {
         const uint32_t keep_page = call.runtime->phone_pages.page_index;
@@ -5274,7 +5278,7 @@ constexpr uint64_t phone_item_dot = 0x10u;
 constexpr uint64_t phone_item_enabled = 0x11u;
 constexpr uint64_t phone_item_pulse = 0x12u;
 constexpr uint64_t phone_item_fields = 0x20u;
-constexpr uint32_t phone_grid_max_items = 64u;
+constexpr uint32_t phone_grid_max_items = VISE_GAMEUI_PHONE_HOME_MAX;
 
 struct PhoneGrid {
     uint64_t list = 0u;
@@ -5717,7 +5721,8 @@ bool read_phone_grid_bounds(uint64_t home, PhoneGrid& grid) noexcept
     return true;
 }
 
-bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32_t& label) noexcept
+bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32_t& label,
+                     uint8_t* enabled = nullptr) noexcept
 {
     uint64_t wrapper = 0u;
     uint64_t item = 0u;
@@ -5734,7 +5739,8 @@ bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32
            phone_read(item, item_class) &&
            phone_read(item_class + 0x18u, item_type) && item_type == phone_class_grid_item &&
            phone_read(item + 8u + phone_item_id, id) &&
-           phone_read(item + 8u + phone_item_label, label);
+           phone_read(item + 8u + phone_item_label, label) &&
+           (!enabled || phone_read(item + 8u + phone_item_enabled, *enabled));
 }
 
 bool phone_has_stock_tile_in_range(
@@ -5847,6 +5853,18 @@ bool phone_focus_field_written(GameUiRuntime& runtime, uint64_t home, uint64_t f
     return true;
 }
 
+const char* phone_display_name(uint32_t hash) noexcept
+{
+    const auto* entry = static_cast<const TextEntry*>(TextHook::instance().lookup(hash));
+    return entry ? entry->text.load(std::memory_order_acquire) : nullptr;
+}
+
+void phone_queue_launch(GameUiRuntime::PhoneApp& app) noexcept
+{
+    if (app.pending_launches != (std::numeric_limits<uint32_t>::max)())
+        ++app.pending_launches;
+}
+
 void phone_event_checked(void* user)
 {
     const auto& call = *static_cast<PhoneEventCall*>(user);
@@ -5887,8 +5905,7 @@ void phone_event_checked(void* user)
                             const uint32_t ignored_type = 0u;
                             std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
                         }
-                        if (app.pending_launches != (std::numeric_limits<uint32_t>::max)())
-                            ++app.pending_launches;
+                        phone_queue_launch(app);
                         return;
                     }
                 }
@@ -5903,21 +5920,36 @@ void phone_event_checked(void* user)
         return;
     }
 
-    if (type == phone_event_focus_lost) {
-        bool lost = false;
-        {
-            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-            lost = runtime.phone_focus.id != 0u && parameter == runtime.phone_focus.tile_id;
-        }
-        if (lost)
-            restore_phone_focus(runtime, home);
-        return;
-    }
-    if (type != phone_event_focus)
+    if (type != phone_event_focus_lost && type != phone_event_focus)
         return;
 
+    // Some transitions deliver the next focus before the loss. Advance
+    // exactly once, and ignore a repeated focus or a stale loss.
+    uint32_t next = 0u;
+    bool cycle = false;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        const auto& old = runtime.phone_focus;
+        const auto& pages = runtime.phone_pages;
+        if (type == phone_event_focus_lost &&
+            (old.slot != event[1] || parameter != old.tile_id))
+            return;
+        cycle = pages.cycling && old.id != 0u && pages.page_count > 1u &&
+                (type == phone_event_focus_lost || event[1] != old.slot);
+        if (cycle)
+            next = (pages.page_index + 1u) % pages.page_count;
+    }
     restore_phone_focus(runtime, home);
+    if (cycle)
+        (void)phone_sync_live_page(runtime, home, next, 0u, call.holds_ui_lock);
+    if (type == phone_event_focus_lost)
+        return;
+
     GameUiRuntime::PhoneFocus focus{};
+    focus.slot = event[1];
+    focus.tile_id = parameter;
+    uint32_t cycle_page = 0u;
+    uint32_t cycle_count = 0u;
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         if (parameter == phone_pager_app_id && runtime.phone_pages.paged &&
@@ -5937,20 +5969,31 @@ void phone_event_checked(void* user)
                     focus.clone = app.landed_clone_of != 0u;
                     focus.label_hash = focus.clone ? app.landed_label_hash : app.label_hash;
                     focus.locked = app.locked;
+                    if (runtime.phone_pages.cycling) {
+                        cycle_page = runtime.phone_pages.page_index + 1u;
+                        cycle_count = runtime.phone_pages.page_count;
+                    }
                     break;
                 }
             }
         }
     }
-    if (focus.id == 0u)
-        return;
-    if (focus.clone) {
+    if (focus.id == 0u || focus.clone) {
         PhoneGrid grid{};
         uint32_t id = 0u;
         uint32_t label = 0u;
         if (!read_phone_grid_bounds(home, grid) || !read_phone_tile(grid, event[1], id, label) ||
-            id != focus.tile_id || label != focus.label_hash)
+            id != parameter)
             return;
+        if (!focus.clone || label != focus.label_hash) {
+            // A stock tile and its clone share the event hash. Stock focus
+            // never owns the pill or consumes a script event.
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            runtime.phone_focus.slot = event[1];
+            runtime.phone_focus.tile_id = id;
+            runtime.phone_focus.label_hash = label;
+            return;
+        }
     }
     const uint64_t label = home + phone_field_focused_label;
     const uint64_t narration = home + phone_field_narration_label;
@@ -5962,6 +6005,17 @@ void phone_event_checked(void* user)
         (focus.locked && !phone_read(enabled, focus.previous_open)))
         return;
     focus.shown_labels = {phone_focus_shown(focus, 0u), phone_focus_shown(focus, 1u)};
+    if (cycle_count > 1u && !focus.locked) {
+        if (const char* name = phone_display_name(focus.label_hash)) {
+            char caption[text_max + 1u]{};
+            const int length = std::snprintf(caption, sizeof(caption), "%s (%u/%u)", name,
+                                             cycle_page, cycle_count);
+            if (length > 0 && static_cast<std::size_t>(length) < sizeof(caption)) {
+                if (const uint32_t hash = TextHook::instance().add(caption))
+                    focus.shown_labels = {hash, hash};
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_focus = focus;
@@ -6133,6 +6187,7 @@ struct PhoneTileSpec {
 
 struct PhonePagePlan {
     bool paged = false;
+    bool cycling = false;
     uint32_t page_size = 0u;
     uint32_t page_count = 1u;
     uint32_t page_index = 0u;
@@ -6249,7 +6304,7 @@ void phone_build_page_plan(
         return spec;
     };
 
-    if (eligible_count <= free_slots || free_slots == 1u) {
+    if (eligible_count <= free_slots) {
         const std::size_t shown = std::min<std::size_t>(eligible_count, free_slots);
         plan.paged = false;
         plan.page_size = free_slots;
@@ -6259,6 +6314,18 @@ void phone_build_page_plan(
         plan.alloc_slots = static_cast<uint32_t>(shown);
         for (std::size_t i = 0u; i < shown; ++i)
             plan.tiles[i] = make_app_spec(eligible[i]);
+        return;
+    }
+
+    if (free_slots == 1u) {
+        // Keep Accept bound to the real app. Leaving the slot brings the
+        // next app into the same wrapper, including its icon and badge.
+        plan.paged = true;
+        plan.cycling = true;
+        plan.page_count = static_cast<uint32_t>(eligible_count);
+        plan.page_index = std::min(requested_page, plan.page_count - 1u);
+        plan.page_size = plan.visible_slots = plan.alloc_slots = 1u;
+        plan.tiles[0] = make_app_spec(eligible[plan.page_index]);
         return;
     }
 
@@ -6350,7 +6417,8 @@ void phone_commit_page_state(
     uint32_t allocated_slots,
     uint64_t pager_icon_key) noexcept
 {
-    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    std::unique_lock<std::mutex> guard(runtime.phone_mutex);
+    const bool was_cycling = runtime.phone_pages.cycling;
     for (auto& app : runtime.phone_apps)
         app.added = false;
     const uint32_t shown = std::min(landed_visible, plan.visible_slots);
@@ -6378,7 +6446,12 @@ void phone_commit_page_state(
         (plan.paged && shown > 0u) ? plan.pager_label_hash : 0u;
     runtime.phone_pages.pager_icon_key = pager_icon_key;
     runtime.phone_pages.paged = plan.paged && shown > 0u;
+    runtime.phone_pages.cycling = plan.cycling && shown == 1u;
     runtime.phone_pages.grid_filled = true;
+    if (!was_cycling && runtime.phone_pages.cycling) {
+        guard.unlock();
+        report(runtime, "game ui phone: one free slot, move focus away and back to cycle apps");
+    }
 }
 
 const char* append_phone_tile(
@@ -6754,7 +6827,7 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
         read_phone_grid_bounds(home, final_grid) ? final_grid.room : grid.room;
     phone_commit_page_state(runtime, plan, landed_visible, stock_count, final_room, allocated_slots,
                             pager_icon_key);
-    if (plan.paged && landed_visible == plan.visible_slots) {
+    if (plan.paged && !plan.cycling && landed_visible == plan.visible_slots) {
         char line[180] = {};
         std::snprintf(line, sizeof(line),
                       "game ui phone: multipage active page=%u/%u page_size=%u visible=%u",
@@ -6859,7 +6932,9 @@ vise_status_t phone_app_add_impl(
         target->label_hash = label_hash;
         target->icon_key = icon_key;
         target->clone_of = stock_id;
-        live_paged = runtime.phone_pages.grid_filled && runtime.phone_pages.paged;
+        const auto& pages = runtime.phone_pages;
+        live_paged = pages.grid_filled && (pages.paged ||
+            (pages.allocated_slots == 1u && pages.grid_room == pages.stock_count + 1u));
         current_page = runtime.phone_pages.page_index;
     }
 
@@ -8092,6 +8167,358 @@ vise_status_t VISE_CALL api_phone_app_poll(void* ctx, uint32_t id, uint32_t* out
             }
             return VISE_OK;
         }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+// These instructions address the same tables, heap and array class as
+// the text_messages profile. The reader needs no allocator or write barrier.
+constexpr uint32_t phone_message_tables_rva = 0x092DFB80u;
+constexpr uint32_t phone_array_type_rva = 0x0ABC4750u;
+constexpr SymbolSpec phone_message_symbols[] = {
+    {"phone.find_message", 0x01027E50u,
+     "56 48 8B 05 28 7D 2B 08 48 85 C0 0F 84 C7 00 00 00 8B 50 20 85 D2 74 75 "
+     "41 89 C9 48 8B 40 28 41 89 C8 FF CA 41 80 E1 7F 41 C1 E8 07 C4 C1 79 6E C1 "
+     "C4 E2 79 78 C0 41 21 D0 4D 69 D0 90 03 00 00"},
+    {"phone.find_thread", 0x0127A4B1u,
+     "48 8B 05 C8 56 06 08 48 85 C0 74 56 0F B7 50 18 48 85 D2 74 4D 4C 8B 40 10 "
+     "49 89 D1 4C 89 C0 4D 89 CA 49 D1 EA 4F 8D 1C 92 4C 89 D6 48 F7 D6 "
+     "4E 8D 5C D8 28 4C 01 CE 41 39 4B D8"},
+    {"phone.array_type", 0x03DFDA60u,
+     "89 C8 48 83 E1 F8 4C 8D 05 E3 6C DC 06 83 E0 03 83 F8 01 4C 0F 45 C1 89 D1 "
+     "E9 12 DB CE FC"},
+    {"phone.heap_base", 0x03DFDABAu,
+     "48 8D 4C 24 28 48 2B 0D 22 07 DD 06 41 0F 92 C0 48 81 F9 00 00 00 01"},
+};
+
+std::size_t phone_readable_span(uint64_t base, std::size_t limit) noexcept
+{
+#ifdef _WIN32
+    const void* allocation = nullptr;
+    std::size_t size = 0u;
+    while (size < limit) {
+        const auto at = static_cast<uintptr_t>(base + size);
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
+            (allocation && allocation != info.AllocationBase))
+            break;
+        allocation = info.AllocationBase;
+        const auto end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+        if (end <= at)
+            break;
+        size += std::min<std::size_t>(limit - size, end - at);
+    }
+    return size;
+#else
+    (void)base;
+    (void)limit;
+    return 0u;
+#endif
+}
+
+struct PhoneMessageRead {
+    const GameUiRuntime::PhoneMessageSource& source;
+    vise_gameui_phone_message_v1* rows;
+    uint32_t capacity;
+    uint32_t count = 0u;
+    bool valid = false;
+};
+
+void phone_messages_checked(void* user)
+{
+    namespace heap = script_heap;
+    namespace save = text_message_save;
+    namespace tables = text_message_tables;
+    auto& read = *static_cast<PhoneMessageRead*>(user);
+    const auto& source = read.source;
+    uint64_t base = 0u;
+    uint64_t root = 0u;
+    int32_t version = 0;
+    uint32_t slots = 0u;
+    if (!phone_read(source.heap_base, base) || base < 0x10000u || (base & 7u) ||
+        base > 0x0000800000000000ull - heap::span ||
+        !phone_read(source.tables, root) || !root ||
+        !phone_read(root + tables::version, version) ||
+        !phone_read(root + tables::save_slots, slots) || !slots ||
+        slots > static_cast<uint32_t>(tables::max_save_slots))
+        return;
+
+    const auto span = source.readable(base, heap::span);
+    const uint64_t bytes = heap::array_elements + uint64_t{slots} * save::slot_size;
+    if (span < bytes || span > heap::span)
+        return;
+
+    // As in the delivery native, require a unique typed save owner. Old
+    // copies may survive a reload until the collector reclaims them.
+    const auto matches = [&](uint64_t at, uint64_t& array) {
+        int32_t saved = 0;
+        uint64_t type = 0u;
+        uint64_t size = 0u;
+        uint32_t length = 0u;
+        uint32_t capacity = 0u;
+        uint64_t klass = 0u;
+        uint64_t element = 0u;
+        return phone_read(at + save::owner_version, saved) && saved == version &&
+               phone_read(at + save::owner_slots, array) && !(array & 7u) &&
+               array >= base && array <= base + span - bytes &&
+               phone_read(array, type) && type == source.array_type &&
+               phone_read(array + heap::array_element_size, size) && size == save::slot_size &&
+               phone_read(array + heap::array_length, length) && length == slots &&
+               phone_read(array + heap::array_capacity, capacity) && capacity >= length &&
+               phone_read(at, klass) && klass && !(klass & 7u) &&
+               phone_read(array + heap::array_element_class, element) && element && !(element & 7u) &&
+               phone_read(klass + heap::class_type_id, type) && type == text_message_save_owner_type &&
+               phone_read(element + heap::class_type_id, type) && type == text_message_save_type;
+    };
+    uint64_t owner = 0u;
+    uint64_t array = 0u;
+    for (uint64_t at = base; at <= base + span - save::owner_bytes; at += 8u) {
+        uint64_t candidate = 0u;
+        if (!matches(at, candidate))
+            continue;
+        if (owner)
+            return;
+        owner = at;
+        array = candidate;
+    }
+    if (!owner)
+        return;
+    for (uint32_t i = 0u; i < slots; ++i) {
+        const uint64_t at = array + heap::array_elements + uint64_t{i} * save::slot_size;
+        vise_gameui_phone_message_v1 row{};
+        row.slot = i;
+        if (!phone_read(at + save::slot_message, row.message_hash) ||
+            !phone_read(at + save::slot_state, row.state))
+            return;
+        if (!row.message_hash)
+            continue;
+        if (read.count < read.capacity)
+            read.rows[read.count] = row;
+        ++read.count;
+    }
+    // Saved slots are in ascending order. Match occupied slots against
+    // the same per-thread runs used when the delivery native appends.
+    if (read.rows && read.count && read.count <= read.capacity) {
+        uint64_t records = 0u;
+        uint16_t threads = 0u;
+        if (!phone_read(root + tables::thread_data, records) || !records ||
+            !phone_read(root + tables::thread_count, threads))
+            return;
+        auto* const end = read.rows + read.count;
+        uint32_t assigned = 0u;
+        for (uint32_t i = 0u; i < threads; ++i) {
+            const uint64_t record = records + uint64_t{i} * tables::thread_entry_size;
+            uint32_t first = 0u;
+            uint32_t length = 0u;
+            uint32_t key = 0u;
+            uint32_t hash = 0u;
+            if (!phone_read(record + tables::thread_first_slot, first) ||
+                !phone_read(record + tables::thread_slot_count, length))
+                return;
+            if (!length)
+                continue;
+            if (first >= slots || length > slots - first ||
+                !phone_read(record + tables::thread_key, key) || !key ||
+                !phone_read(record + tables::thread_hash, hash) || hash != key)
+                return;
+            auto* row = std::lower_bound(read.rows, end, first,
+                [](const auto& entry, uint32_t slot) { return entry.slot < slot; });
+            for (; row != end && row->slot < first + length; ++row) {
+                if (row->thread_hash)
+                    return;
+                row->thread_hash = hash;
+                ++assigned;
+            }
+        }
+        if (assigned != read.count)
+            return;
+    }
+    uint64_t check = 0u;
+    read.valid = matches(owner, check) && check == array &&
+                 phone_read(source.heap_base, check) && check == base &&
+                 phone_read(source.tables, check) && check == root;
+}
+
+vise_status_t VISE_CALL api_phone_messages(void* ctx, vise_gameui_phone_message_v1* rows,
+                                          uint32_t capacity, uint32_t* count) noexcept
+{
+    if (!count)
+        return VISE_ERR_INVALID_ARG;
+    *count = 0u;
+    if (!ctx || (!rows && capacity))
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_messages.readable)
+        return VISE_ERR_NOT_SUPPORTED;
+    if (!runtime.thread_ready || !runtime.thread_ready() ||
+        !runtime.script_ready || !runtime.script_ready())
+        return VISE_ERR_UNAVAILABLE;
+    PhoneMessageRead read{runtime.phone_messages, rows, capacity};
+    if (invoke_guarded(phone_messages_checked, &read).faulted || !read.valid)
+        return VISE_ERR_UNAVAILABLE;
+    *count = read.count;
+    return rows && read.count > capacity ? VISE_ERR_OUT_OF_MEMORY : VISE_OK;
+}
+
+struct PhoneHomeRead {
+    GameUiRuntime& runtime;
+    vise_gameui_phone_home_v1& home;
+    GameUiRuntime::PhoneFocus focus{};
+    bool inputs = false;
+    bool valid = false;
+};
+
+void phone_home_read_checked(void* user)
+{
+    auto& read = *static_cast<PhoneHomeRead*>(user);
+    auto& runtime = read.runtime;
+    const uint64_t home = runtime.phone_home.load(std::memory_order_acquire);
+    PhoneGrid grid{};
+    uint8_t inputs = 0u;
+    if (!home || runtime.phone_fill_active.load(std::memory_order_acquire) ||
+        !phone_read(home + phone_field_enable_inputs, inputs) || inputs > 1u ||
+        !read_phone_grid_bounds(home, grid))
+        return;
+
+    auto& result = read.home;
+    for (uint32_t slot = 0u; slot < grid.count; ++slot) {
+        auto& row = result.apps[slot];
+        uint8_t enabled = 0u;
+        if (!read_phone_tile(grid, slot, row.tile_id, row.label_hash, &enabled) || enabled > 1u)
+            return;
+        row.slot = slot;
+        row.id = row.tile_id;
+        row.locked = enabled == 0u;
+        if (const char* name = phone_display_name(row.label_hash))
+            std::memcpy(row.display_name, name, std::strlen(name) + 1u);
+    }
+
+    PhoneGrid after{};
+    if (runtime.phone_home.load(std::memory_order_acquire) != home ||
+        runtime.phone_fill_active.load(std::memory_order_acquire) ||
+        !read_phone_grid_bounds(home, after) || after.list != grid.list ||
+        after.storage != grid.storage || after.count != grid.count || after.changes != grid.changes)
+        return;
+
+    // All reads from VM storage precede the mutex. A bad pointer must not
+    // leave the registry locked when the fault guard returns.
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    const auto& pages = runtime.phone_pages;
+    const uint32_t stock = pages.grid_filled ? pages.stock_count : grid.count;
+    if (stock > grid.count || grid.count - stock != pages.visible_slots)
+        return;
+    result.count = grid.count;
+    result.free_slots = grid.room - stock;
+    result.page_index = pages.page_index;
+    result.page_count = pages.page_count;
+    result.overflow_mode = pages.cycling ? VISE_GAMEUI_PHONE_OVERFLOW_CYCLE :
+                           pages.paged ? VISE_GAMEUI_PHONE_OVERFLOW_PAGER :
+                                         VISE_GAMEUI_PHONE_OVERFLOW_NONE;
+    for (uint32_t i = stock; i < grid.count; ++i) {
+        auto& row = result.apps[i];
+        row.custom = 1u;
+        if (row.id == phone_pager_app_id && pages.paged && !pages.cycling)
+            continue;
+        const auto match = std::find_if(runtime.phone_apps.begin(), runtime.phone_apps.end(),
+            [&row](const auto& app) {
+                return app.active && app.added && app.landed_label_hash == row.label_hash &&
+                       (app.landed_clone_of ? app.landed_clone_of : app.id) == row.tile_id;
+            });
+        if (match == runtime.phone_apps.end())
+            return;
+        row.id = match->id;
+        row.locked = row.locked || match->locked;
+    }
+    read.focus = runtime.phone_focus;
+    read.inputs = inputs != 0u;
+    read.valid = true;
+}
+
+vise_status_t phone_read_home(PhoneHomeRead& read) noexcept
+{
+    auto& runtime = read.runtime;
+    if (!runtime.phone_ready.load(std::memory_order_acquire))
+        return runtime.phone_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    if (!runtime.thread_ready || !runtime.thread_ready() ||
+        runtime.phone_disabled.load(std::memory_order_acquire) || !phone_take_lock(runtime, true))
+        return VISE_ERR_UNAVAILABLE;
+    const auto fault = invoke_guarded(phone_home_read_checked, &read);
+    if (!phone_take_lock(runtime, false) || fault.faulted || !read.valid)
+        return VISE_ERR_UNAVAILABLE;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_home_apps(void* ctx, vise_gameui_phone_home_v1* out) noexcept
+{
+    if (!ctx || !out)
+        return VISE_ERR_INVALID_ARG;
+    *out = {};
+    PhoneHomeRead read{*static_cast<GameUiRuntime*>(ctx), *out};
+    const auto status = phone_read_home(read);
+    if (status != VISE_OK)
+        *out = {};
+    return status;
+}
+
+vise_status_t VISE_CALL api_phone_selected_app(void* ctx, vise_gameui_phone_app_v1* out) noexcept
+{
+    if (!ctx || !out)
+        return VISE_ERR_INVALID_ARG;
+    *out = {};
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_events_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    vise_gameui_phone_home_v1 home{};
+    PhoneHomeRead read{runtime, home};
+    const auto status = phone_read_home(read);
+    if (status != VISE_OK)
+        return status;
+    const auto& focus = read.focus;
+    if (!read.inputs || focus.slot >= home.count)
+        return VISE_ERR_NOT_FOUND;
+    const auto& row = home.apps[focus.slot];
+    if (row.tile_id != focus.tile_id || row.label_hash != focus.label_hash ||
+        (row.custom && row.id != focus.id))
+        return VISE_ERR_NOT_FOUND;
+    *out = row;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_open_app(void* ctx, uint32_t id, const char* name) noexcept
+{
+    std::string key;
+    if (!ctx || (id == 0u) != (name != nullptr) ||
+        (name && (!read_text(name, key) || key.empty())))
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_events_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    vise_gameui_phone_home_v1 home{};
+    PhoneHomeRead read{runtime, home};
+    const auto status = phone_read_home(read);
+    if (status != VISE_OK || !read.inputs)
+        return status == VISE_OK ? VISE_ERR_UNAVAILABLE : status;
+
+    const uint32_t hash = name ? joaat(key) : 0u;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    for (auto& app : runtime.phone_apps) {
+        if (!app.active || (name ? app.name_hash != hash : app.id != id))
+            continue;
+        if (app.clone_of || (app.added && app.landed_clone_of))
+            return VISE_ERR_NOT_SUPPORTED;
+        if (app.locked || app.pending_launches == (std::numeric_limits<uint32_t>::max)())
+            return VISE_ERR_UNAVAILABLE;
+        phone_queue_launch(app);
+        return VISE_OK;
+    }
+    // A stock launch depends on the script's focused controller.
+    // Do not synthesize queue entries.
+    for (uint32_t i = 0u; i < home.count; ++i) {
+        if (!name && home.apps[i].id == id)
+            return VISE_ERR_NOT_SUPPORTED;
     }
     return VISE_ERR_NOT_FOUND;
 }
@@ -16158,6 +16585,10 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.map_sprite_remove = &api_map_sprite_remove;
     api.map_row_add = &api_map_row_add;
     api.map_row_remove = &api_map_row_remove;
+    api.phone_home_apps = &api_phone_home_apps;
+    api.phone_selected_app = &api_phone_selected_app;
+    api.phone_open_app = &api_phone_open_app;
+    api.phone_messages = &api_phone_messages;
     return &api;
 }
 
@@ -16200,6 +16631,7 @@ bool init_game_ui(
         runtime.pause_ready.store(false, std::memory_order_release);
         runtime.settings_symbols_ok = false;
         runtime.settings_ready.store(false, std::memory_order_release);
+        runtime.phone_messages = {};
         runtime.phone_symbols_ok = false;
         runtime.phone_contact_symbols_ok = false;
         runtime.phone_item_source_symbols_ok = false;
@@ -16228,6 +16660,7 @@ bool init_game_ui(
     }
     release_texture_sets(runtime); // holds from an earlier init, with its calls
     runtime.game = {};
+    runtime.phone_messages = {};
     runtime.natives = natives;
     runtime.scripts_dir.assign(scripts_dir.begin(), scripts_dir.end());
     runtime.image_base = image_base;
@@ -16593,6 +17026,16 @@ bool init_game_ui(
                            image_base, image_size);
     if (runtime.phone_item_source_symbols_ok)
         fill_phone_item_source_symbols(image_base, runtime.game);
+
+    uint32_t message_verified = 0u;
+    uint32_t message_missing = 0u;
+    if (phone_old_base_rva + sizeof(uint64_t) <= image_size &&
+        verify_symbols(phone_message_symbols, std::size(phone_message_symbols), image_base,
+                       image_size, message_verified, message_missing)) {
+        runtime.phone_messages = {image_base + phone_message_tables_rva,
+                                  image_base + phone_old_base_rva,
+                                  image_base + phone_array_type_rva, &phone_readable_span};
+    }
 
     uint32_t event_verified = 0u;
     uint32_t event_missing = 0u;

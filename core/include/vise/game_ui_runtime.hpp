@@ -410,11 +410,13 @@ struct GameUiRuntime {
         uint32_t page_size = 0u;        // apps per page on this grid
         uint32_t pager_label_hash = 0u; // active pager tile label hash (0 if unpaged)
         uint64_t pager_icon_key = 0u;   // stock icon key reused for the pager tile
-        bool paged = false;             // true while the pager tile is active
+        bool paged = false;             // pager or one-slot cycling
+        bool cycling = false;
         bool grid_filled = false;       // true once flush_phone_apps filled this home
     };
     struct PhoneFocus {
         uint32_t id = 0u;
+        uint32_t slot = VISE_GAMEUI_PHONE_HOME_MAX;
         uint32_t tile_id = 0u; // the id the focused tile carries
         uint32_t label_hash = 0u;
         bool clone = false;
@@ -424,6 +426,12 @@ struct GameUiRuntime {
         uint8_t previous_visible = 0u;
         uint8_t previous_open = 0u;
     };
+    struct PhoneMessageSource {
+        uint64_t tables = 0u;
+        uint64_t heap_base = 0u;
+        uint64_t array_type = 0u;
+        std::size_t (*readable)(uint64_t, std::size_t) noexcept = nullptr;
+    } phone_messages{};
     bool phone_symbols_ok = false;
     bool phone_event_symbols_ok = false;
     std::atomic<bool> phone_ready{false};

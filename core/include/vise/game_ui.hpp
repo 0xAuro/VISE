@@ -186,6 +186,39 @@ typedef struct vise_gameui_map_row_v1 {
     uint32_t height;        /* 1..2048 when rgba != NULL (top-level rows only) */
 } vise_gameui_map_row_v1;
 
+/* Phone home snapshots use zero-based slots. A clone's id is its registration
+ * handle and tile_id is the stock id carried by the tile. */
+#define VISE_GAMEUI_PHONE_HOME_MAX 64u
+#define VISE_GAMEUI_PHONE_OVERFLOW_NONE 0u
+#define VISE_GAMEUI_PHONE_OVERFLOW_PAGER 1u
+#define VISE_GAMEUI_PHONE_OVERFLOW_CYCLE 2u
+
+typedef struct vise_gameui_phone_app_v1 {
+    uint32_t id;
+    uint32_t tile_id;
+    uint32_t label_hash;
+    uint32_t slot;
+    uint32_t custom;
+    uint32_t locked;
+    char display_name[256]; /* empty if unknown */
+} vise_gameui_phone_app_v1;
+
+typedef struct vise_gameui_phone_home_v1 {
+    uint32_t free_slots; /* before inserting custom apps */
+    uint32_t page_index;
+    uint32_t page_count;
+    uint32_t overflow_mode;
+    uint32_t count;
+    vise_gameui_phone_app_v1 apps[VISE_GAMEUI_PHONE_HOME_MAX];
+} vise_gameui_phone_home_v1;
+
+typedef struct vise_gameui_phone_message_v1 {
+    uint32_t slot;
+    uint32_t message_hash;
+    uint32_t thread_hash;
+    uint32_t state; /* raw saved state */
+} vise_gameui_phone_message_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -616,6 +649,18 @@ typedef struct vise_gameui_api_v1 {
         const vise_gameui_map_row_v1* row,
         uint32_t* out_id);
     vise_status_t (VISE_CALL* map_row_remove)(void* ctx, uint32_t id);
+
+    /* Script thread only. Check size before using these appended entries.
+     * selected_app returns NOT_FOUND without a current focus event.
+     * open_app accepts exactly one of id or registration name. Only regular
+     * custom apps have a verified direct launch path. */
+    vise_status_t (VISE_CALL* phone_home_apps)(void* ctx, vise_gameui_phone_home_v1* out);
+    vise_status_t (VISE_CALL* phone_selected_app)(void* ctx, vise_gameui_phone_app_v1* out);
+    vise_status_t (VISE_CALL* phone_open_app)(void* ctx, uint32_t id, const char* name);
+    /* All occupied save slots, across phones. NULL with capacity 0 queries
+     * the count. A short buffer returns OUT_OF_MEMORY and the required count. */
+    vise_status_t (VISE_CALL* phone_messages)(
+        void* ctx, vise_gameui_phone_message_v1* rows, uint32_t capacity, uint32_t* count);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

@@ -5,6 +5,7 @@
 #include "gfx_test_files.hpp"
 
 #include <vise/game_ui_runtime.hpp>
+#include <vise/text_messages.hpp>
 #include <vise/jump_hook.hpp>
 
 #include <algorithm>
@@ -3453,10 +3454,18 @@ bool test_phone_app_clone()
     CHECK(game_ui_phone_event_peek(channel, stock_focus) == 1u && stock_focus[0] == 0x984750E7u);
     CHECK(label() == 111u);
 
+    vise_gameui_phone_app_v1 selected{};
+    CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
+    CHECK(!selected.custom && selected.id == stock_id && selected.slot == 1u);
+
     // Our tile: the event goes on to the script, the pill names our app.
     uint32_t focus[6] = {0x984750E7u, 2u, stock_id};
     CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0x984750E7u);
     CHECK(label() == our_label && fields[0x90u] == 1u);
+    CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
+    CHECK(selected.custom && selected.id == id && selected.tile_id == stock_id &&
+          selected.label_hash == our_label && selected.slot == 2u);
+    CHECK(api->phone_open_app(api->ctx, id, nullptr) == VISE_ERR_NOT_SUPPORTED);
     // The script names the stock app it found; ours goes back.
     *reinterpret_cast<uint32_t*>(fields + 0x44u) = 333u;
     script_writes(0x44u);
@@ -3502,6 +3511,67 @@ bool test_phone_app_clone()
     CHECK(*reinterpret_cast<void**>(array + 0x28u + 1u * 8u) == wrappers[1]);
     CHECK(*reinterpret_cast<void**>(array + 0x28u + 2u * 8u) == nullptr);
     CHECK(g_fake.phone_removed_index == 2u);
+    return true;
+}
+
+bool test_phone_stored_messages()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t count = 99u;
+    CHECK(api->phone_messages(api->ctx, nullptr, 0u, &count) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(count == 0u);
+    std::array<uint64_t, 64> heap{};
+    std::array<uint64_t, 3> owner_class{0u, 0u, text_message_save_owner_type};
+    std::array<uint64_t, 3> slot_class{0u, 0u, text_message_save_type};
+    std::array<uint64_t, 10> threads{0xABC, 0u, 0xABC, 0u, uint64_t{2u} << 32u,
+                                     0xDEF, 0u, 0xDEF, 0u, (uint64_t{1u} << 32u) | 2u};
+    std::array<uint64_t, 4> tables{(uint64_t{3u} << 32u) | 7u, 0u,
+                                   reinterpret_cast<uint64_t>(threads.data()), 2u};
+    uint64_t root = reinterpret_cast<uint64_t>(tables.data());
+    uint64_t base = reinterpret_cast<uint64_t>(heap.data());
+    runtime.phone_messages = {reinterpret_cast<uint64_t>(&root), reinterpret_cast<uint64_t>(&base),
+                              0x12340000u, +[](uint64_t, std::size_t) noexcept -> std::size_t {
+                                  return 64u * sizeof(uint64_t);
+                              }};
+    heap[0] = reinterpret_cast<uint64_t>(owner_class.data());
+    heap[1] = 7u;
+    heap[2] = reinterpret_cast<uint64_t>(&heap[8]);
+    heap[8] = runtime.phone_messages.array_type;
+    heap[9] = (uint64_t{3u} << 32u) | 3u;
+    heap[10] = 8u;
+    heap[12] = reinterpret_cast<uint64_t>(slot_class.data());
+    heap[13] = (uint64_t{text_message_shown_state} << 32u) | 0xFFEEDDCCu;
+    heap[15] = (uint64_t{2u} << 32u) | 0x1234u;
+    const auto saved = heap;
+    vise_gameui_phone_message_v1 rows[2]{};
+    CHECK(api->phone_messages(api->ctx, nullptr, 0u, &count) == VISE_OK && count == 2u);
+    CHECK(api->phone_messages(api->ctx, rows, 1u, &count) == VISE_ERR_OUT_OF_MEMORY && count == 2u);
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_OK && count == 2u);
+    CHECK(rows[0].slot == 0u && rows[0].message_hash == 0xFFEEDDCCu &&
+          rows[0].state == text_message_shown_state);
+    CHECK(rows[1].slot == 2u && rows[1].message_hash == 0x1234u && rows[1].state == 2u);
+    CHECK(rows[0].thread_hash == 0xABCu && rows[1].thread_hash == 0xDEFu);
+    CHECK(heap == saved);
+    threads[9] = uint64_t{1u} << 32u; // overlapping runs
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE);
+    threads[9] |= 2u;
+    heap[10] = 4u;
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE && !count);
+    heap = saved;
+    heap[1] = 6u;
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE);
+    heap = saved;
+    slot_class[2] = 0u;
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE);
+    slot_class[2] = text_message_save_type;
+    std::copy_n(heap.begin(), 3u, heap.begin() + 24);
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE);
+    heap = saved;
+    g_fake.script_ok = false;
+    CHECK(api->phone_messages(api->ctx, rows, 2u, &count) == VISE_ERR_UNAVAILABLE);
     return true;
 }
 
@@ -3801,6 +3871,81 @@ bool test_phone_app_multipage()
     }
     CHECK(seen == phone_max_apps);
     CHECK(tile_id(13u) == all_ids[0]); // wrapped cleanly to page 1
+
+    vise_gameui_phone_home_v1 snapshot{};
+    vise_gameui_phone_app_v1 selected{};
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
+    CHECK(snapshot.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_PAGER && snapshot.free_slots == 4u);
+    CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
+    CHECK(selected.id == phone_pager_app_id && selected.slot == 12u);
+
+    // One free wrapper must serve every registered app without another allocation.
+    for (const uint32_t total : {32u, 10u, 3u, 2u, 1u}) {
+        while (all_ids.size() > total) {
+            CHECK(api->phone_app_remove(api->ctx, all_ids.back()) == VISE_OK);
+            all_ids.pop_back();
+        }
+        reset_stock_grid(15u);
+        items[1][0x19u] = 1u;
+        trigger_fill();
+        const uint32_t fixed = g_fake.phone_pool_used;
+        CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_ERR_NOT_FOUND);
+        uint32_t stock[6] = {0x984750E7u, 1u, 0x1001u};
+        CHECK(game_ui_phone_event_peek(channel, stock) && stock[0] == 0x984750E7u);
+        CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
+        CHECK(selected.id == 0x1001u && !selected.custom && selected.slot == 1u &&
+              selected.label_hash == 0x2001u && !selected.locked && !selected.display_name[0]);
+        CHECK(api->phone_open_app(api->ctx, selected.id, nullptr) == VISE_ERR_NOT_SUPPORTED);
+        CHECK(api->phone_open_app(api->ctx, all_ids.back(), nullptr) == VISE_OK);
+        CHECK(api->phone_app_poll(api->ctx, all_ids.back(), &opened) == VISE_OK &&
+              opened == all_ids.back());
+        tile_item(15u)[0x18u] = 1u;
+        for (uint32_t i = 0u; i < total; ++i) {
+            CHECK(grid_count() == 16u && tile_id(15u) == all_ids[i]);
+            CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
+            CHECK(snapshot.free_slots == 1u && snapshot.page_count == total &&
+                  snapshot.page_index == i && snapshot.count == 16u);
+            CHECK(snapshot.overflow_mode == (total == 1u ? VISE_GAMEUI_PHONE_OVERFLOW_NONE :
+                                                            VISE_GAMEUI_PHONE_OVERFLOW_CYCLE));
+            CHECK(snapshot.apps[0].locked && !snapshot.apps[1].locked);
+            CHECK(snapshot.apps[15].custom && snapshot.apps[15].id == all_ids[i]);
+            CHECK(focus_tile(15u, all_ids[i]));
+            CHECK(focus_tile(15u, all_ids[i]));
+            CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
+            CHECK(selected.slot == 15u && selected.id == all_ids[i] && selected.custom);
+            CHECK(lookup_text(tile_label(15u)) == selected.display_name);
+            CHECK(launch_focused());
+            uint32_t lost[6] = {0xDA4D50F6u, 15u, all_ids[i]};
+            CHECK(game_ui_phone_event_peek(channel, lost));
+            CHECK(game_ui_phone_event_peek(channel, lost));
+            CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_ERR_NOT_FOUND);
+            CHECK(api->phone_app_poll(api->ctx, all_ids[i], &opened) == VISE_OK &&
+                  opened == all_ids[i]);
+            CHECK(api->phone_app_poll(api->ctx, all_ids[i], &opened) == VISE_OK && !opened);
+            CHECK(g_fake.phone_pool_used == fixed);
+        }
+        CHECK(tile_id(15u) == all_ids.front() && tile_item(15u)[0x18u] == 1u);
+    }
+    uint32_t added = 0u;
+    CHECK(api->phone_app_add(api->ctx, "last", "Last", 0x1122u, &added) == VISE_OK);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 2u);
+    CHECK(api->phone_open_app(api->ctx, 0u, "last") == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, added, &opened) == VISE_OK && opened == added);
+    CHECK(api->phone_app_lock(api->ctx, added, 1) == VISE_OK);
+    CHECK(api->phone_open_app(api->ctx, added, nullptr) == VISE_ERR_UNAVAILABLE);
+    CHECK(focus_tile(15u, all_ids.front()));
+    uint32_t other[6] = {0x984750E7u, 1u, 0x1001u};
+    CHECK(game_ui_phone_event_peek(channel, other) && tile_id(15u) == added);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
+    CHECK(snapshot.apps[15].slot == 15u && snapshot.apps[15].locked);
+    CHECK(api->phone_app_remove(api->ctx, added) == VISE_OK);
+    CHECK(tile_id(15u) == all_ids.front());
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 1u);
+    CHECK(api->phone_open_app(api->ctx, added, nullptr) == VISE_ERR_NOT_FOUND);
+    fields[0x40u] = 0u;
+    CHECK(api->phone_open_app(api->ctx, all_ids.front(), nullptr) == VISE_ERR_UNAVAILABLE);
+    *reinterpret_cast<uint32_t*>(list + 0x10u) = 17u;
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_ERR_UNAVAILABLE && !snapshot.count);
 
     game_ui_phone_event_original().store(nullptr);
     game_ui_set_phone_ready(runtime, false);
@@ -7221,6 +7366,7 @@ int main()
         !test_phone_wallpaper() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid() || !test_phone_app_clone() || !test_phone_app_multipage() ||
+        !test_phone_stored_messages() ||
         !test_phone_label_watch_show_rows() || !test_thread_gate() ||
         !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||

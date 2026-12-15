@@ -15,6 +15,11 @@ an unregistered object and no draw.
 | Surface | State | Missing piece |
 |---|---|---|
 | `phone.app_add` / `app_remove` | implemented | Tiles use an explicit picture key and land during the title?s fill window. |
+| `phone.home_apps` / `unlocked_apps` / `home_status` | implemented | Current grid, unlocked subset and paging state. |
+| `phone.selected_app` | implemented | Current home focus while inputs are enabled. |
+| `phone.open_app` | custom only | Queues an ordinary custom app's launch by registration name or ID. |
+| `phone.messages` | read-only | Stored message hashes, thread hashes, slot numbers and raw state. |
+| `phone.reminders` | NOT_SUPPORTED | No verified reminder record layout. |
 | `phone.app_poll` | implemented | Consumes pending launches for a registered home tile. |
 | `phone.app_add(..., stock_id)` | implemented | Clone tile: opens a stock app, named with the mod's label. |
 | `phone.app_lock` | implemented | The game's "not available" line in the pill. |
@@ -30,6 +35,70 @@ an unregistered object and no draw.
 Icons and wallpaper pictures are ready on the native side once the object layer exists: `picture_load`
 returns an asset id and the asset override/gate above answers it. The Lua names, argument checks and
 offline error paths are live.
+
+### Reading the phone from a script tick
+
+Use the raw `vise.gameui.phone` table. Calls return `false, reason` on failure.
+A closed or rebuilding home can return `unavailable`.
+
+```luau
+local phone = vise.gameui.phone
+local function focused_name()
+    local app, reason = phone.selected_app()
+    if not app then return nil, reason end
+    return app.display_name or string.format("0x%08X", app.label_hash)
+end
+```
+
+- `home_apps()` returns the populated slots in grid order, including locked
+  tiles and the pager when present. `unlocked_apps()` filters out locked rows.
+  Both return dense Luau arrays. Each row has `id`, `tile_id`, `label_hash`,
+  zero-based `slot`, `custom`, `locked` and optional `display_name`. A clone's
+  registration ID distinguishes it from the stock tile with the same `tile_id`.
+  Names are available for labels known to the bridge. Stock names may be absent.
+  Neither list includes apps on other pages.
+- `selected_app()` returns one such row. The bridge tracks focus records on
+  channel `0xC44A10D7` and checks the current slot, ID and label before returning
+  it. Before the first focus event, after focus loss or Back, or while inputs
+  are disabled, the result is `false, "not_found"` on a readable grid.
+- `home_status()` reports `free_slots` before custom tiles, zero-based
+  `page_index`, `page_count` and `overflow_mode` (`"none"`, `"cycle"` or `"pager"`).
+- `open_app(id_or_name)` accepts a numeric registration ID or the string key
+  passed to `app_add`. With home inputs active it queues one launch for an
+  unlocked ordinary custom app, including one on another page. The registering
+  script consumes it with `app_poll` or `GameUI.update()`. The caller gains no
+  ownership. An unknown key returns `not_found`. A locked app returns `unavailable`.
+  Stock tiles, the pager and clones return `not_supported` by ID. Manual clone
+  launches still work. The verified event reader at RVA `0x044D1130` copies a
+  record via `0x04035E90`. The select producer at `0x02325920` uses hash
+  `0x26D96F23`. The home launch delegate expects `0xE15DE0A1` and reads the
+  controller's focused ID at `+0xB8`. A safe direct stock dispatch has yet to
+  be verified. The bridge leaves the controller and queue untouched.
+- `messages()` reads occupied save slots across phones in slot order. Each
+  row has `slot`, `message_hash`, `thread_hash` and raw `state`. These are stored
+  records, with no inference about sender, read status or localized text.
+  Request a snapshot on demand because it scans the readable script heap.
+  The Luau limit is 4,096 occupied slots. Larger results return `out_of_memory`.
+  A missing or ambiguous save returns `unavailable`. An unsupported build or
+  byte mismatch returns `not_supported`.
+- `reminders()` returns `false, "not_supported"`. The candidate home list at
+  `+0x30` and item hash `0x3233D6B0` do not establish its fields or ownership.
+
+The append-only C entries are `phone_home_apps` (includes status),
+`phone_selected_app`, `phone_open_app` and `phone_messages`. Check the table
+size before accessing an entry. For messages, pass a null buffer and zero
+capacity to query the count. Retry with a larger buffer on `VISE_ERR_OUT_OF_MEMORY`.
+Only consume rows on success.
+
+The 1.0.2.1 message reader checks the message and thread table references
+at RVAs `0x01027E50` and `0x0127A4B1` (root pointer `0x092DFB80`), array class
+reference at `0x03DFDA60` (`0x0ABC4750`) and heap reference at `0x03DFDABA`
+(`0x0ABCE1E8`). It uses the same saved data as `VISE::_ADD_TEXT_MESSAGE`.
+A unique owner of type `0x01822F87B44ADA98` must match the loaded version
+and slot count. Its array at `+0x10` holds eight-byte elements of type
+`0xE9D21738E920CF31`. The reader matches occupied slots to the thread runs
+in the 40-byte thread records and rejects ambiguous matches. It never writes
+the save or calls the delivery native.
 
 ### Phone script-object writer (M0: wallpaper)
 
@@ -115,11 +184,17 @@ the phone's own fill window**.
 - **Tell the UI.** Notifies in the script's order: item `+0x0`, `+0x8`, `+0x10`, `+0x4`, then count
   and changes +1, then `_EVENTS_UI_NOTIFY_ARRAY_APPENDED(&home+0x28)`. The four field notifies use
   `0x141517F10`; append uses `0x1444D1310`; all under the scripts' UI lock.
-- **Bounds.** The list is not grown: `count < room` (the title's grid is 14 in room 16) and room is at
+- **Bounds.** The list is not grown: `count < room` (stock tiles can occupy 15 of 16 slots) and room is at
   most 64; the storage length is raised with the count, never used as a second capacity bound. The
   template scan is bounded by count (at most 64). `new_array` `0x140AEB590` is byte-checked but not
   called. `_REGISTER_TYPE` is not called (the script registers the type and fields at each open), and
   no GC handle is made (the notify makes its own). At most 32 custom apps of ours are tracked.
+- **One free slot.** One eligible app gets a normal tile. With two or more,
+  move focus off the tile and back to see the next app. The focus label shows
+  the position when it fits, for example `Courier (2/3)`. Accept opens that
+  app as usual. The same wrapper cycles through registration order and wraps
+  to the first app. Removing apps down to one restores the ordinary tile.
+  With zero free slots the bridge leaves the stock grid intact.
 - **Automatic multipage pagination.** When total eligible custom apps fit in the home grid's free
   slots (`room - stock_count`), VISE places every app directly in deterministic registration order
   with no extra tiles or UI chrome. When more custom apps are registered than fit in a single page

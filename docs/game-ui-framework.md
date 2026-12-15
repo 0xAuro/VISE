@@ -310,6 +310,17 @@ GameUI.phone.remove(kind, id) -> boolean, err?
 `kind` for `remove` is `"app"`, `"contact"`, `"reminder"`, `"message"`,
 `"post"` or `"picture"`. Option shapes are in the provider contract below.
 
+With 15 stock tiles in a 16-slot grid, move focus away from the custom
+tile and back to cycle through up to 32 apps. Accept launches the shown app
+through its existing `on_open` callback. With two or more free slots the
+existing Next Page tile handles overflow.
+
+For a companion device, use `vise.gameui.phone.home_apps()`, `unlocked_apps()`,
+`selected_app()` and `home_status()` on a script tick. Use `open_app(id_or_name)`
+for ordinary custom apps while home inputs are enabled. `messages()` reads
+saved message and thread hashes. Direct stock launch and reminder reads
+remain unavailable on 1.0.2.1. See the [phone API and verification notes](ui/phone.md#reading-the-phone-from-a-script-tick).
+
 Check `GameUI.capabilities.phone_contacts == "native"` before registering a
 contact. The bridge advertises `phone_contacts=ready` only when the required
 symbols and hooks are available. Otherwise registration can return
