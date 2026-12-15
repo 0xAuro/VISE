@@ -682,6 +682,24 @@ function Backup-PreVise {
     return (Split-Path -Leaf $candidate)
 }
 
+function Find-ViceHookBackup {
+    param([string]$Destination)
+    $parent = Split-Path -Parent $Destination
+    if (-not [System.IO.Directory]::Exists($parent)) { return '' }
+    $best = 0
+    $backup = ''
+    foreach ($file in Get-ChildItem -LiteralPath $parent -File -Filter 'ViceHook.dll.pre-vise.bak*') {
+        if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or
+            $file.Name -notmatch '^ViceHook\.dll\.pre-vise\.bak(?:-(\d+))?$') { continue }
+        $n = if ($Matches[1]) { [int]$Matches[1] } else { 1 }
+        if ($n -gt $best) {
+            $best = $n
+            $backup = $file.FullName
+        }
+    }
+    return $backup
+}
+
 function Get-RunningRunners {
     param([string]$TargetDir)
     $processNames = @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4) })
@@ -1932,8 +1950,19 @@ function Invoke-InstallCore {
         $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
         $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
         $coreDlls = @('xinput1_4.dll', 'vise_core.dll')
+        $retiredViceHooks = [System.Collections.Generic.List[string]]::new()
         if ([System.IO.File]::Exists((Join-Path $BundleDir 'ViceHook.dll'))) {
             $coreDlls += 'ViceHook.dll'
+            $pluginViceHook = Join-Path $TargetDir 'plugins/ViceHook.dll'
+            if ([System.IO.File]::Exists($pluginViceHook) -and
+                (Get-FileSha256Lower -LiteralPath $pluginViceHook) -cne
+                (Get-FileSha256Lower -LiteralPath (Join-Path $BundleDir 'ViceHook.dll'))) {
+                $bak = Backup-PreVise -LiteralPath $pluginViceHook
+                $retiredViceHooks.Add("plugins/ViceHook.dll to plugins/$bak")
+                $retired = Join-Path (Split-Path -Parent $pluginViceHook) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+                [System.IO.File]::Move($pluginViceHook, $retired)
+                $journal.Push(@{ Path = $pluginViceHook; Backup = $retired })
+            }
         }
         foreach ($dll in $coreDlls) {
             $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
@@ -1943,7 +1972,11 @@ function Invoke-InstallCore {
             if ($current -cne $record.Hashes[$dll] -and
                 $current -cne (Get-FileSha256Lower -LiteralPath (Join-Path $BundleDir $dll))) {
                 $bak = Backup-PreVise -LiteralPath $dst
-                Write-Info "Backed up pre-existing $liveDll to $bak"
+                if ($dll -eq 'ViceHook.dll') {
+                    $retiredViceHooks.Add("$liveDll to $bak")
+                } else {
+                    Write-Info "Backed up pre-existing $liveDll to $bak"
+                }
             }
         }
         $hasXinputBackup = [System.IO.File]::Exists($xinputBak)
@@ -2216,6 +2249,9 @@ function Invoke-InstallCore {
         Write-InstallFile -Destination $manifestPath -Text $manifestJson -Journal $journal
 
         $committed = $true
+        foreach ($location in $retiredViceHooks) {
+            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.9.1 / Kerosene-compatible bridge. Uninstall restores the backup."
+        }
 
         # 7. Summary banner.
         $installedPlugins = @()
@@ -2408,8 +2444,13 @@ function Invoke-UninstallCore {
     $hasManifest = $record.HasCli -or [System.IO.File]::Exists($manifestPath)
     $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
     $hasBackup = [System.IO.File]::Exists($xinputBak)
-    $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
-    $hasViceHookBackup = [System.IO.File]::Exists($vicehookBak)
+    $targetViceHook = Join-Path $TargetDir 'ViceHook.dll'
+    $vicehookBak = Find-ViceHookBackup -Destination $targetViceHook
+    $hasViceHookBackup = -not [string]::IsNullOrEmpty($vicehookBak)
+    $pluginViceHook = Join-Path $TargetDir 'plugins/ViceHook.dll'
+    $pluginViceHookBak = if ($record.Hashes['ViceHook.dll'] -and -not (Test-Path -LiteralPath $pluginViceHook)) {
+        Find-ViceHookBackup -Destination $pluginViceHook
+    } else { '' }
 
     if ($existingTargets.Count -eq 0 -and -not $hasManifest -and -not $hasBackup -and -not $hasViceHookBackup) {
         Write-Host ''
@@ -2434,7 +2475,7 @@ function Invoke-UninstallCore {
     if ($keepViceHook) {
         Write-Warn 'ViceHook.dll is not the one VISE installed, so it will be kept.'
     } elseif ($hasViceHookBackup) {
-        Write-Host '  Backup to restore: ViceHook.dll.pre-vise.bak -> ViceHook.dll' -ForegroundColor Cyan
+        Write-Host "  Backup to restore: $(Split-Path -Leaf $vicehookBak) -> ViceHook.dll" -ForegroundColor Cyan
     }
     Write-Host ''
     Write-Host '  Your runner .exe, SDL3.dll, game saves, and custom mods/scripts/plugins will NOT be touched.' -ForegroundColor Green
@@ -2475,13 +2516,13 @@ function Invoke-UninstallCore {
         }
 
         # Restore the pre-existing non-VISE ViceHook.dll, unless another one has since taken its place.
-        $targetViceHook = Join-Path $TargetDir 'ViceHook.dll'
-        if (-not $keepViceHook -and [System.IO.File]::Exists($vicehookBak)) {
-            if ([System.IO.File]::Exists($targetViceHook)) {
-                [System.IO.File]::Delete($targetViceHook)
-            }
+        if (-not $keepViceHook -and $hasViceHookBackup -and -not (Test-Path -LiteralPath $targetViceHook)) {
             [System.IO.File]::Move($vicehookBak, $targetViceHook)
-            Write-Ok 'Restored pre-existing ViceHook.dll from ViceHook.dll.pre-vise.bak'
+            Write-Ok "Restored pre-existing ViceHook.dll from $(Split-Path -Leaf $vicehookBak)"
+        }
+        if ($pluginViceHookBak) {
+            [System.IO.File]::Move($pluginViceHookBak, $pluginViceHook)
+            Write-Ok 'Restored pre-existing plugins/ViceHook.dll'
         }
 
         # Remove VISE directories ONLY if completely empty (never touch user files!).

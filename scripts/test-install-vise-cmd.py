@@ -858,6 +858,22 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("ViceHook.dll"), "third foreign vicehook")
         self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
 
+    def test_standalone_plugins_vicehook_is_backed_up_and_restored(self) -> None:
+        self.write("plugins/ViceHook.dll", "standalone plugin bridge")
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"bundled compatibility bridge")
+        result = self.run_installer("/install")
+        self.assertIn("Kerosene-compatible bridge", result)
+        self.assertEqual(self.read("ViceHook.dll"), "bundled compatibility bridge")
+        self.assertFalse(self.exists("plugins/ViceHook.dll"))
+        self.assertEqual(self.read("plugins/ViceHook.dll.pre-vise.bak"), "standalone plugin bridge")
+        self.run_installer("/install")
+        self.assertFalse(self.exists("plugins/ViceHook.dll.pre-vise.bak-2"))
+        self.run_installer("/uninstall")
+        self.assertFalse(self.exists("ViceHook.dll"))
+        self.assertEqual(self.read("plugins/ViceHook.dll"), "standalone plugin bridge")
+        self.assertFalse(self.exists("plugins/ViceHook.dll.pre-vise.bak"))
+
     def test_setup_and_uninstall_programs_are_not_runners(self) -> None:
         self.make_bundle("1")
         sources = self.root / "local" / "AmericasLauncher" / "sources"

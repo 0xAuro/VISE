@@ -1887,7 +1887,7 @@ def _atomic_write(dest: Path, data: bytes, *, executable: bool = False) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None:
+def _apply_install(target: Path, writes: List[Tuple[Path, Optional[bytes], bool]]) -> None:
     """Snapshot changed files beside their destinations. Commit the manifest last."""
     snapshots: Dict[Path, Optional[Path]] = {}
     committed: List[Path] = []
@@ -1919,7 +1919,10 @@ def _apply_install(target: Path, writes: List[Tuple[Path, bytes, bool]]) -> None
             if interrupted:
                 raise CliError("cancelled by user")
             ensure_safe_write_target(target, dest)
-            _atomic_write(dest, payload, executable=executable)
+            if payload is None:
+                dest.unlink()
+            else:
+                _atomic_write(dest, payload, executable=executable)
             committed.append(dest)
         if interrupted:
             raise CliError("cancelled by user")
@@ -2077,6 +2080,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
     actions: List[Dict[str, str]] = []
     removals: List[Tuple[Path, str]] = []  # (file, name it was installed as)
+    restores: List[Tuple[Path, Path]] = []
     for rel, installed_sha in sorted(recorded.items()):
         # The record is a file on disk: only act on names VISE itself installs.
         if not any(_is_installable_vise_file(rel, p) for p in ("windows", "linux")):
@@ -2084,6 +2088,10 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             continue
         dest = ensure_safe_write_target(target_dir, target_dir / _install_rel(target_dir, rel))
         if not dest.is_file():
+            if rel.lower() == "vicehook.dll" and not dest.exists():
+                if backup := _newest_pre_vise_backup(dest):
+                    restores.append((backup, dest))
+                    actions.append({"action": "restore", "path": rel, "detail": f"from {backup.name}"})
             continue
         if sha256_file(dest) != installed_sha:
             actions.append({"action": "keep", "path": rel, "detail": "changed since install"})
@@ -2093,6 +2101,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         backup = _newest_pre_vise_backup(dest)
         if backup is not None:
             actions.append({"action": "restore", "path": rel, "detail": f"from {backup.name}"})
+
+    if any(rel.lower() == "vicehook.dll" for rel in recorded):
+        plugin_bridge = ensure_safe_write_target(target_dir, target_dir / "plugins" / "ViceHook.dll")
+        if not plugin_bridge.exists() and (backup := _newest_pre_vise_backup(plugin_bridge)):
+            restores.append((backup, plugin_bridge))
+            actions.append({"action": "restore", "path": "plugins/ViceHook.dll", "detail": f"from {backup.name}"})
 
     if not args.dry_run:
         if os.name == "nt":  # a running game keeps its DLLs open; find out before changing anything
@@ -2106,9 +2120,19 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                     ) from exc
         for dest, rel in removals:
             backup = _newest_pre_vise_backup(dest)
-            dest.unlink()
-            if backup is not None:
-                os.replace(backup, ensure_safe_write_target(target_dir, target_dir / rel))
+            if backup is not None and dest == target_dir / rel:
+                os.replace(backup, dest)
+            else:
+                dest.unlink()
+                if backup is not None:
+                    os.replace(backup, ensure_safe_write_target(target_dir, target_dir / rel))
+        for backup, dest in restores:
+            # Restore atomically while preserving any newly installed standalone DLL.
+            if os.name == "nt":
+                backup.rename(dest)
+            else:
+                os.link(backup, dest)
+                backup.unlink()
         for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
             (target_dir / name).unlink(missing_ok=True)
         # Drop folders the removal emptied, never the target itself.
@@ -2362,6 +2386,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RecursionError):
         installed = {}
 
+    plugin_bridge = target_dir / "plugins" / "ViceHook.dll"
+    root_bridge = target_dir / "ViceHook.dll"
+    local_bridge_present = root_bridge.is_file() or plugin_bridge.is_file()
     if platform == "windows" and "ViceHook.dll" in selected and _find_external_mods_vicehook(target_dir):
         effective_config = (
             load_vise_ini(ini_dest)
@@ -2383,24 +2410,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "path": "ViceHook.dll",
                 "detail": _vicehook_conflict_message(importers),
             })
-        else:
-            # Keep upgrading an existing VISE bridge so it stays in the install record.
-            root_bridge = next(
-                (target_dir / name for name in ("ViceHook.dll", "vicehook.dll")
-                 if (target_dir / name).is_file() and not (target_dir / name).is_symlink()),
-                None,
-            )
-            keep_bridge = root_bridge is not None and (
-                sha256_file(root_bridge) == installed.get("vicehook.dll")
-                or inspect_binary_file(root_bridge).exports_vise_vicehook_bind
-            )
-            if not keep_bridge:
-                selected.pop("ViceHook.dll")
-                actions.append({
-                    "action": "skip",
-                    "path": "ViceHook.dll",
-                    "detail": "external mods/ViceHook.dll detected; omitted root bridge for clean coexistence",
-                })
+        elif not local_bridge_present:
+            selected.pop("ViceHook.dll")
+            actions.append({
+                "action": "skip",
+                "path": "ViceHook.dll",
+                "detail": "external mods/ViceHook.dll detected; omitted root bridge for clean coexistence",
+            })
 
     extra_manifest_hashes: Dict[str, str] = {}
     extra_writes: List[Tuple[Path, bytes, bool]] = []
@@ -2433,6 +2449,23 @@ def cmd_install(args: argparse.Namespace) -> int:
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
     backups: List[Tuple[Path, Path, str]] = []
+
+    retired_bridge: Optional[Path] = None
+    if platform == "windows" and "ViceHook.dll" in selected and plugin_bridge.is_file():
+        ensure_safe_write_target(target_dir, plugin_bridge)
+        if not inspect_binary_file(plugin_bridge).exports_vise_vicehook_bind:
+            current = sha256_file(plugin_bridge)
+            retired_bridge = plugin_bridge
+            backup = _pre_vise_backup_path(target_dir, retired_bridge, current)
+            backups.append((retired_bridge, backup, current))
+            actions.append({
+                "action": "backup", "path": "plugins/ViceHook.dll",
+                "detail": f"standalone DLL saved as {backup.name}; uninstall restores it",
+            })
+            actions.append({
+                "action": "remove", "path": "plugins/ViceHook.dll",
+                "detail": "using the bundled ViceHook 0.9.1 / Kerosene-compatible bridge at the runner root",
+            })
 
     for rel, payload in sorted(selected.items()):
         if rel == "vise.ini":
@@ -2469,9 +2502,11 @@ def cmd_install(args: argparse.Namespace) -> int:
         ):
             backup = _pre_vise_backup_path(target_dir, dest, current)
             backups.append((dest, backup, current))
-            actions.append(
-                {"action": "backup", "path": rel, "detail": f"existing {dest.name} -> {backup.name}"}
-            )
+            detail = f"existing {dest.name} -> {backup.name}"
+            if rel == "ViceHook.dll" and not inspect_binary_file(dest).exports_vise_vicehook_bind:
+                detail = (f"replacing standalone ViceHook.dll with the bundled ViceHook 0.9.1 / "
+                          f"Kerosene-compatible bridge; uninstall restores {backup.name}")
+            actions.append({"action": "backup", "path": rel, "detail": detail})
         actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})
 
     # Validate manifest and standard subdir paths before any filesystem mutation (also catches in --dry-run)
@@ -2480,7 +2515,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         for sub in ("plugins", "profiles", "scripts")
     ]
 
-    writes: List[Tuple[Path, bytes, bool]] = list(extra_writes)
+    writes: List[Tuple[Path, Optional[bytes], bool]] = list(extra_writes)
+    if retired_bridge is not None:
+        writes.append((retired_bridge, None, False))
     manifest_files: List[Dict[str, str]] = []
     for rel, payload in sorted(selected.items()):
         digest = kept.get(rel) or sha256_bytes(payload)

@@ -3938,6 +3938,9 @@ local api = require( --[[ shared API ]] "api")
 
             foreign_vh = build_minimal_pe64(["scriptRegister", "nativeCall"])
             (target / "ViceHook.dll").write_bytes(foreign_vh)
+            plugin_bridge = target / "plugins" / "ViceHook.dll"
+            plugin_backup = plugin_bridge.with_name("ViceHook.dll.pre-vise.bak")
+            plugin_bridge.write_bytes(foreign_vh)
             user_locale = target / "plugins" / "locales" / "es.json"
             user_locale.write_text('{"_name": "Espanol", "Player": "Jugador"}\n', encoding="utf-8")
 
@@ -3968,6 +3971,8 @@ local api = require( --[[ shared API ]] "api")
             res1 = run_cli("install", "--platform", "windows", "--target", str(target), "--bundle", str(b1), "--json")
             self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
             self.assertEqual((target / "ViceHook.dll.pre-vise.bak").read_bytes(), foreign_vh)
+            self.assertFalse(plugin_bridge.exists())
+            self.assertEqual(plugin_backup.read_bytes(), foreign_vh)
             vh_v1 = (target / "ViceHook.dll").read_bytes()
             self.assertNotEqual(vh_v1, foreign_vh)
             manifest = json.loads((target / mod.MANIFEST_FILE_NAME).read_text(encoding="utf-8"))
@@ -3983,6 +3988,8 @@ local api = require( --[[ shared API ]] "api")
             self.assertNotEqual(vh_v2, vh_v1)
             self.assertFalse((target / "ViceHook.dll.pre-vise.bak-2").exists())
             self.assertEqual(user_locale.read_text(encoding="utf-8"), '{"_name": "Espanol", "Player": "Jugador"}\n')
+
+            plugin_bridge.write_bytes(foreign_vh)
 
             # Rollback on manifest failure during v3 upgrade restores v2 ViceHook.dll
             b3 = make_vh_bundle("3")
@@ -4001,11 +4008,18 @@ local api = require( --[[ shared API ]] "api")
                     mod.cmd_install(args)
             self.assertEqual((target / "ViceHook.dll").read_bytes(), vh_v2)
 
+            self.assertEqual(plugin_bridge.read_bytes(), foreign_vh)
+            good = run_cli("install", "--platform", "windows", "--target", str(target), "--bundle", str(b3))
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertFalse(plugin_bridge.exists())
+
             # Uninstall removes VISE's ViceHook.dll, restores foreign backup, preserves plugins/locales/
             res_un = run_cli("uninstall", "--target", str(target), "--json")
             self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
             self.assertEqual((target / "ViceHook.dll").read_bytes(), foreign_vh)
             self.assertFalse((target / "ViceHook.dll.pre-vise.bak").exists())
+            self.assertEqual(plugin_bridge.read_bytes(), foreign_vh)
+            self.assertFalse(plugin_backup.exists())
             self.assertTrue(user_locale.is_file())
 
     def test_doctor_classifies_vicehook_and_shvi_compat_plugins(self) -> None:
