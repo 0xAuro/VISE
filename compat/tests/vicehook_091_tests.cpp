@@ -212,22 +212,28 @@ int test_vicehook_091()
     wchar_t file[MAX_PATH]{};
     CHECK(dll && GetModuleFileNameW(dll, file, MAX_PATH) > 0);
     constexpr const char* exports[] = {
-        "scriptRegister", "scriptRegisterAdditionalThread", "scriptUnregister", "scriptWait",
-        "nativeInit", "nativePush64", "nativeCall", "nativeExists", "keyboardHandlerRegister",
-        "keyboardHandlerUnregister", "blockGameInput", "blockGameKey", "getPadState", "drawRect",
-        "drawText", "createTexture", "drawImage", "showNotification", "spawnObject",
-        "spawnVehicle", "spawnPed", "giveWeapon", "getVehicleParts", "addVehiclePart",
-        "removeVehiclePart", "addStoryCash", "flowRun", "holdGameSaves", "dropHeldSaves",
-        "autosaveRunning", "getGameVersion", "getGameBuildName", "gameStoryKnown", "getHookVersion",
-        "logLine", "getGameBase", "getNativeCount", "getLayerName", "getLogPath", "getPatterns",
-        "pluginsReload", "getPluginCount", "getPluginInfo", "getHookBuild", "getHookKey", "setHookKey",
-        "requestPluginReload", "setPerfLog", "gameInView", "vise_compat_vicehook_init",
-        "vise_compat_vicehook_shutdown", "vise_compat_vicehook_set_native_exists",
-        "vise_compat_vicehook_get_stats", "vise_compat_vicehook_configure",
+        "addStoryCash", "blockGameInput", "createTexture", "drawImage",
+        "drawRect", "drawText", "flowRun", "getGameBase",
+        "getGameVersion", "getHookVersion", "getPadState", "giveWeapon",
+        "keyboardHandlerRegister", "keyboardHandlerUnregister", "logLine", "nativeCall",
+        "nativeExists", "nativeInit", "nativePush64", "scriptRegister",
+        "scriptRegisterAdditionalThread", "scriptUnregister", "scriptWait", "showNotification",
+        "spawnObject", "spawnPed", "spawnVehicle", "vise_compat_vicehook_get_stats",
+        "vise_compat_vicehook_init", "vise_compat_vicehook_set_native_exists", "vise_compat_vicehook_shutdown", "addVehiclePart",
+        "autosaveRunning", "blockGameKey", "dropHeldSaves", "gameInView",
+        "gameStoryKnown", "getGameBuildName", "getHookBuild", "getHookKey",
+        "getLayerName", "getLogPath", "getNativeCount", "getPatterns",
+        "getPluginCount", "getPluginInfo", "getVehicleParts", "holdGameSaves",
+        "pluginsReload", "removeVehiclePart", "requestPluginReload", "setHookKey",
+        "setPerfLog", "vise_compat_vicehook_configure", "drawTextFont", "drawPoly",
+        "drawLine", "beginMask", "endMask", "drawImageAdd",
+        "preloadTextures", "releaseTexture",
     };
-    static_assert(std::size(exports) == 54);
-    for (const char* name : exports)
-        CHECK(GetProcAddress(dll, name) != nullptr);
+    static_assert(std::size(exports) == 62);
+    for (WORD ordinal = 1; ordinal <= std::size(exports); ++ordinal) {
+        const auto address = GetProcAddress(dll, exports[ordinal - 1]);
+        CHECK(address != nullptr && address == GetProcAddress(dll, MAKEINTRESOURCEA(ordinal)));
+    }
 
     State state;
     CHECK(state.register_natives());

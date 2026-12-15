@@ -31,26 +31,34 @@ EXPORTS
     vise_compat_vicehook_shutdown @31
     vise_compat_vicehook_set_native_exists @30
     vise_compat_vicehook_get_stats @28
-    blockGameKey
-    getVehicleParts
-    addVehiclePart
-    removeVehiclePart
-    holdGameSaves
-    dropHeldSaves
-    autosaveRunning
-    getGameBuildName
-    gameStoryKnown
-    getNativeCount
-    getLayerName
-    getLogPath
-    getPatterns
-    pluginsReload
-    getPluginCount
-    getPluginInfo
-    getHookBuild
-    getHookKey
-    setHookKey
-    requestPluginReload
-    setPerfLog
-    gameInView
-    vise_compat_vicehook_configure
+    blockGameKey @34
+    getVehicleParts @47
+    addVehiclePart @32
+    removeVehiclePart @50
+    holdGameSaves @48
+    dropHeldSaves @35
+    autosaveRunning @33
+    getGameBuildName @38
+    gameStoryKnown @37
+    getNativeCount @43
+    getLayerName @41
+    getLogPath @42
+    getPatterns @44
+    pluginsReload @49
+    getPluginCount @45
+    getPluginInfo @46
+    getHookBuild @39
+    getHookKey @40
+    setHookKey @52
+    requestPluginReload @51
+    setPerfLog @53
+    gameInView @36
+    vise_compat_vicehook_configure @54
+    drawTextFont @55
+    drawPoly @56
+    drawLine @57
+    beginMask @58
+    endMask @59
+    drawImageAdd @60
+    preloadTextures @61
+    releaseTexture @62
