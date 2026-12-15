@@ -2830,6 +2830,7 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "page_poll",
         "page_close",
         "picture_load",
+        "picture_rgba",
         "picture_release",
         "picture_bind",
         "mission_flag",
