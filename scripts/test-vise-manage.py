@@ -4150,6 +4150,48 @@ local api = require( --[[ shared API ]] "api")
             zf.writestr(f"VISE-Runner-Bundle-{version}-windows-x64/SHA256SUMS.txt", sums)
         return vh_bytes
 
+    def test_kerosene_upgrade_preserves_menu_and_reload_keys_and_replaces_loaders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "runner"
+            plugins = runner / "plugins"
+            plugins.mkdir(parents=True)
+            (runner / "larp-amd.exe").touch()
+            (runner / "xinput1_4.dll").write_bytes(b"foreign proxy")
+            (runner / "ViceHook.dll").write_bytes(b"foreign bridge")
+            stale = build_minimal_pe64(["scriptRegister", "nativeCall", "vise_compat_vicehook_init", "old"])
+            (plugins / "ViceHook.dll").write_bytes(stale)
+            (plugins / "Kerosene.asi").write_bytes(build_minimal_pe64([], imports=["ViceHook.dll"]))
+            settings = b'{"ui":{"toggle_vk":116}}'
+            (plugins / "vise-menu-settings.json").write_bytes(settings)
+            (runner / "ViceHook.ini").write_bytes(b"[keys]\r\nconsole_key=192\r\n")
+            bundle = root / "bundle.zip"
+            menu = build_minimal_pe64(["vise_plugin_init"])
+            bridge = self._make_vicehook_bundle_zip(bundle, extra_files={
+                "plugins/vise-menu.asi": menu,
+                "ViceHook.ini": b"[keys]\r\nreload_key=45\r\n",
+            })
+            args = ("install", "--bundle", str(bundle), "--target", str(runner), "--platform", "windows")
+            result = run_cli(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((runner / "ViceHook.dll").read_bytes(), bridge)
+            self.assertFalse((plugins / "ViceHook.dll").exists())
+            self.assertEqual((runner / "xinput1_4.dll").read_bytes(), build_minimal_pe64(["XInputGetState"]))
+            self.assertEqual((plugins / "vise-menu.asi").read_bytes(), menu)
+            self.assertEqual((plugins / "vise-menu-settings.json").read_bytes(), settings)
+            self.assertEqual((runner / "ViceHook.ini").read_bytes(), b"[keys]\r\nreload_key=145\r\nconsole_key=192\r\n")
+            custom = b"[keys]\r\nreload_key=120\r\n"
+            (runner / "ViceHook.ini").write_bytes(custom)
+            result = run_cli(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((runner / "ViceHook.ini").read_bytes(), custom)
+            result = run_cli("uninstall", "--target", str(runner))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((runner / "ViceHook.dll").read_bytes(), b"foreign bridge")
+            self.assertEqual((runner / "xinput1_4.dll").read_bytes(), b"foreign proxy")
+            self.assertEqual((plugins / "ViceHook.dll").read_bytes(), stale)
+            self.assertEqual((runner / "ViceHook.ini").read_bytes(), custom)
+
     def test_external_mods_vicehook_coexistence_omits_root_bridge_and_uninstalls_cleanly(self) -> None:
         mod = self._load_manager()
         with tempfile.TemporaryDirectory() as tmp:

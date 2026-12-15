@@ -847,7 +847,6 @@ function Resolve-SubfolderRedirect {
 function Find-CandidateRunnerFolders {
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $candidates = [System.Collections.Generic.List[object]]::new()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     $addCandidate = {
         param([string]$Dir, [string]$ExeName, [bool]$IsRunning, [string]$Source)
@@ -901,6 +900,9 @@ function Find-CandidateRunnerFolders {
 
     # 3. Bundle directory, its parent, and sibling directories.
     & $inspectDir $BundleDir 'bundle folder'
+    # Process and launcher discovery can be slow on a busy runner. Give the
+    # nearby folder scan its own time budget so sibling bin/ installs still appear.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $bundleParent = Split-Path -Parent $BundleDir
     if (-not [string]::IsNullOrWhiteSpace($bundleParent) -and [System.IO.Directory]::Exists($bundleParent)) {
         & $inspectDir $bundleParent 'parent folder'
@@ -1946,6 +1948,26 @@ function Invoke-InstallCore {
         }
         $newHashes = [ordered]@{}
 
+        if ($installKerosene) {
+            # Never mistake a standalone loader already in the runner for the bundled bridge.
+            $required = @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll')
+            if ($installViseMenu) { $required += $TRAINER_PLUGIN }
+            foreach ($rel in $required) {
+                $sourceRel = if ($sameFolder) { Resolve-DisabledRel -Dir $BundleDir -Rel $rel } else { $rel }
+                $source = Join-Path $BundleDir $sourceRel
+                if (-not [System.IO.File]::Exists($source)) {
+                    throw "Kerosene requires the bundled $rel. Extract the complete VISE runner ZIP and retry."
+                }
+                if ($sameFolder -and $hasChecksumInventory -and
+                    (Get-FileSha256Lower -LiteralPath $source) -cne $listed[$rel]) {
+                    throw "SHA256SUMS.txt mismatch for $rel. Install from a clean VISE bundle in a separate folder."
+                }
+            }
+            if ([System.IO.File]::Exists((Join-Path $TargetDir 'mods/ViceHook.dll'))) {
+                Write-Warn 'An external mods/ViceHook.dll may load before the VISE bridge. Disable the standalone loader if Kerosene fails to start.'
+            }
+        }
+
         # 1. Preserve third-party proxies, compatibility bridges, and local core builds before replacing DLLs.
         $xinputBak = Join-Path $TargetDir 'xinput1_4.dll.pre-vise.bak'
         $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
@@ -1995,10 +2017,6 @@ function Invoke-InstallCore {
             $newHashes[$dll] = if ($sameFolder) { $record.Hashes[$dll] } else { Get-FileSha256Lower -LiteralPath $src }
             Write-Ok "Installed $liveDll"
         }
-        if ($installKerosene -and -not [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
-            Write-Warn "ViceHook.dll was not found in the bundle or target folder; Kerosene requires VISE's ViceHook.dll bridge at the runner root."
-        }
-
         # 2a. Configure ViceHook.ini reload_key=145 (VK_SCROLL / Scroll Lock) beside ViceHook.dll
         # so ViceHook's default Insert reload key never conflicts with VISE Menu's Insert toggle.
         if (($coreDlls -contains 'ViceHook.dll') -or [System.IO.File]::Exists((Join-Path $TargetDir 'ViceHook.dll'))) {
@@ -2140,6 +2158,18 @@ function Invoke-InstallCore {
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
         if ($installKerosene) {
+            # Normal upgrades preserve disabled plugins. Choosing both menus explicitly
+            # enables the just-verified trainer, with the move covered by rollback.
+            if ($installViseMenu -and -not [System.IO.File]::Exists($priorViseMenuPath)) {
+                $disabledTrainer = Join-Path $TargetDir 'plugins/.disabled/vise-menu.asi'
+                if (-not $newHashes[$TRAINER_PLUGIN] -or
+                    (Get-FileSha256Lower -LiteralPath $disabledTrainer) -cne $newHashes[$TRAINER_PLUGIN]) {
+                    throw 'Cannot verify disabled vise-menu.asi. Install from a clean VISE bundle in a separate folder.'
+                }
+                [System.IO.File]::Move($disabledTrainer, $priorViseMenuPath)
+                $journal.Push(@{ Path = $disabledTrainer; Backup = $null; MovedTo = $priorViseMenuPath })
+                Write-Ok 'Enabled vise-menu.asi for Kerosene + VISE Menu'
+            }
             $kAssetsCount = Install-KeroseneFromArchive -ZipPath $keroseneArchive.ZipPath -TargetDir $TargetDir -TempDir $keroseneTempDir -TrackedFiles $trackedFiles -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
             Write-Ok "Installed Kerosene $($keroseneArchive.Tag) -> plugins/Kerosene.asi + plugins/Kerosene/ ($kAssetsCount asset file(s); using VISE ViceHook.dll bridge)"
         }
@@ -2271,9 +2301,14 @@ function Invoke-InstallCore {
         Write-Host "  Config        : vise.ini ($iniStatus)" -ForegroundColor White
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
-        Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
+        if ([System.IO.File]::Exists((Join-Path $TargetDir 'xinput1_4.dll'))) {
+            Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
+        } else {
+            Write-Warn 'VISE is disabled. Rename xinput1_4.dll.off to xinput1_4.dll before launching your runner.'
+        }
         $viseMenuKeyLabel = Get-ViseMenuToggleKeyLabel -ToggleVk (Get-ViseMenuToggleVkFromSettings -TargetDir $TargetDir)
         if (($installedPlugins -contains 'vise-menu.asi') -and ($installedPlugins -contains 'Kerosene.asi')) {
+            if ($viseMenuKeyLabel -eq 'F4') { $viseMenuKeyLabel = 'Insert' }
             Write-Host "    2. Press $viseMenuKeyLabel in-game to open VISE Menu, and F4 to open Kerosene (powered by VISE ViceHook.dll bridge)." -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'vise-menu.asi') {
             Write-Host "    2. Press $viseMenuKeyLabel in-game to open the VISE Trainer Menu." -ForegroundColor Gray

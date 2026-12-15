@@ -2299,6 +2299,10 @@ def cmd_install(args: argparse.Namespace) -> int:
         }
     )
     for rel, payload in sorted(raw_entries.items()):
+        # ViceHook.ini is managed below. Copying a bundled INI afterwards can
+        # overwrite custom bindings and put the reload key back on Insert.
+        if platform == "windows" and rel.lower() == "vicehook.ini":
+            continue
         if args.no_trainer and rel.lower() == TRAINER_PLUGIN:
             continue
         if _is_installable_vise_file(rel, platform):
@@ -2453,14 +2457,14 @@ def cmd_install(args: argparse.Namespace) -> int:
     retired_bridge: Optional[Path] = None
     if platform == "windows" and "ViceHook.dll" in selected and plugin_bridge.is_file():
         ensure_safe_write_target(target_dir, plugin_bridge)
-        if not inspect_binary_file(plugin_bridge).exports_vise_vicehook_bind:
-            current = sha256_file(plugin_bridge)
+        current = sha256_file(plugin_bridge)
+        if current != sha256_bytes(selected["ViceHook.dll"]):
             retired_bridge = plugin_bridge
             backup = _pre_vise_backup_path(target_dir, retired_bridge, current)
             backups.append((retired_bridge, backup, current))
             actions.append({
                 "action": "backup", "path": "plugins/ViceHook.dll",
-                "detail": f"standalone DLL saved as {backup.name}; uninstall restores it",
+                "detail": f"conflicting DLL saved as {backup.name}; uninstall restores it",
             })
             actions.append({
                 "action": "remove", "path": "plugins/ViceHook.dll",

@@ -1023,6 +1023,76 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue(self.exists("ViceHook.ini"))
         self.assertIn("reload_key=145", self.read("ViceHook.ini"))
 
+    def test_kerosene_combo_reenables_menu_and_replaces_standalone_loaders(self) -> None:
+        (self.runner / "larp.exe").rename(self.runner / "larp-amd.exe")
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        archive = self.root / "kerosene-larp.zip"
+        self.make_mock_kerosene_zip(archive)
+        self.write("plugins/.disabled/vise-menu.asi", "older menu")
+        self.write("plugins/.disabled/other.asi", "keep disabled")
+        self.write("plugins/ViceHook.dll", "old plugin bridge")
+        self.write("ViceHook.dll", "old bridge")
+        self.write("xinput1_4.dll", "old proxy")
+        self.write("ViceHook.ini", "[keys]\nconsole_key=192\n")
+
+        out = self.run_installer("/install", 0, "-Menu", "kerosene", "-KeroseneZip", str(archive))
+        self.assertIn("Press Insert in-game to open VISE Menu", out)
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+        self.assertEqual(self.read("plugins/.disabled/vise-menu.asi.pre-vise.bak"), "older menu")
+        self.assertEqual(self.read("plugins/.disabled/other.asi"), "keep disabled")
+        self.assertFalse(self.exists("plugins/vise-menu-settings.json"))
+        self.assertIn("reload_key=145", self.read("ViceHook.ini"))
+        self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+        self.assertEqual(self.read("ViceHook.dll"), "vise bridge")
+        self.assertFalse(self.exists("plugins/ViceHook.dll"))
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("xinput1_4.dll"), "old proxy")
+        self.assertEqual(self.read("ViceHook.dll"), "old bridge")
+        self.assertEqual(self.read("plugins/ViceHook.dll"), "old plugin bridge")
+
+    def test_kerosene_combo_requires_bundle_bridge_and_menu(self) -> None:
+        self.make_bundle("1")
+        archive = self.root / "kerosene-larp.zip"
+        self.make_mock_kerosene_zip(archive)
+        self.write("ViceHook.dll", "foreign bridge")
+        args = ("-Menu", "kerosene", "-KeroseneZip", str(archive))
+        self.assertIn("ViceHook.dll", self.run_installer("/install", 1, *args))
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        (self.bundle / "plugins/vise-menu.asi").unlink()
+        self.assertIn("vise-menu.asi", self.run_installer("/install", 1, *args))
+        self.assertEqual(self.read("ViceHook.dll"), "foreign bridge")
+        self.assertFalse(self.exists("xinput1_4.dll"))
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+
+    def test_kerosene_in_place_checks_loaders_before_reenabling_menu(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        sums = "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+            for p in self.bundle.rglob("*") if p.is_file()
+        )
+        (self.bundle / "SHA256SUMS.txt").write_text(sums, encoding="utf-8")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        archive = self.root / "kerosene-larp.zip"
+        self.make_mock_kerosene_zip(archive)
+        self.run_installer("/install", 0, "--no-trainer")
+        args = ("-Menu", "kerosene", "-KeroseneZip", str(archive))
+        for dll in ("xinput1_4.dll", "ViceHook.dll"):
+            original = self.read(dll)
+            self.write(dll, "standalone")
+            out = self.run_installer("/install", 1, *args)
+            self.assertIn(f"SHA256SUMS.txt mismatch for {dll}", out)
+            self.assertEqual(self.read(dll), "standalone")
+            self.assertFalse(self.exists("plugins/Kerosene.asi"))
+            self.assertTrue(self.exists("plugins/.disabled/vise-menu.asi"))
+            self.write(dll, original)
+        self.run_installer("/install", 0, *args)
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/.disabled/vise-menu.asi"))
+
     def test_menu_kerosene_local_zip_and_mock_github_release(self) -> None:
         self.make_bundle("1")
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook bridge 1")
