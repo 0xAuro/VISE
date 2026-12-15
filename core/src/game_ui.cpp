@@ -2827,7 +2827,8 @@ void picture_insert_thunk(void* user)
 
     // The store is constructed during boot; its final vtable pins the object.
     void* const store = game.picture_store;
-    const void* const vtable = *reinterpret_cast<void* const*>(store);
+    const void* vtable = nullptr;
+    std::memcpy(&vtable, store, sizeof(vtable));
     if (vtable != reinterpret_cast<const void*>(
                       static_cast<uintptr_t>(insert.image_base + picture_store_vtable_rva)))
         return;

@@ -820,15 +820,21 @@ vise_status_t NativeRegistry::invoke(uint64_t hash, NativeCallContext& ctx) cons
 {
     if (hash == 0)
         return VISE_ERR_NOT_FOUND;
-    const auto it = hash_index_.find(hash);
-    if (it == hash_index_.end())
-        return VISE_ERR_NOT_FOUND;
+    decltype(NativeDescriptor::handler) handler = nullptr;
+    void* user = nullptr;
+    {
+        const auto it = hash_index_.find(hash);
+        if (it == hash_index_.end())
+            return VISE_ERR_NOT_FOUND;
 
-    const auto& slot = descriptors_[it->second];
-    if (!slot.has_value() || slot->handler == nullptr)
-        return VISE_ERR_NOT_FOUND;
+        const auto& slot = descriptors_[it->second];
+        if (!slot.has_value() || slot->handler == nullptr)
+            return VISE_ERR_NOT_FOUND;
+        handler = slot->handler;
+        user = slot->user;
+    }
 
-    return slot->handler(slot->user, ctx);
+    return handler(user, ctx);
 }
 
 vise_status_t NativeRegistry::invoke_interface(InterfaceMethodKey key,
@@ -836,15 +842,21 @@ vise_status_t NativeRegistry::invoke_interface(InterfaceMethodKey key,
 {
     if (key.type_id == 0)
         return VISE_ERR_NOT_FOUND;
-    const auto it = interface_index_.find(key);
-    if (it == interface_index_.end())
-        return VISE_ERR_NOT_FOUND;
+    decltype(NativeDescriptor::handler) handler = nullptr;
+    void* user = nullptr;
+    {
+        const auto it = interface_index_.find(key);
+        if (it == interface_index_.end())
+            return VISE_ERR_NOT_FOUND;
 
-    const auto& slot = descriptors_[it->second];
-    if (!slot.has_value() || slot->handler == nullptr)
-        return VISE_ERR_NOT_FOUND;
+        const auto& slot = descriptors_[it->second];
+        if (!slot.has_value() || slot->handler == nullptr)
+            return VISE_ERR_NOT_FOUND;
+        handler = slot->handler;
+        user = slot->user;
+    }
 
-    return slot->handler(slot->user, ctx);
+    return handler(user, ctx);
 }
 
 std::optional<uint64_t> NativeRegistry::find_hash_by_name(std::string_view name) const noexcept
