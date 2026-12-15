@@ -7696,7 +7696,8 @@ type ViseGameUiPhoneApi = {
     selected_app: () -> (ViseGameUiPhoneApp | boolean, string?),
     open_app: (id_or_name: number | string) -> (boolean, string?),
     messages: () -> ({ViseGameUiPhoneMessage} | boolean, string?),
-    reminders: () -> (boolean, string?), -- unavailable on 1.0.2.1
+    -- Unavailable on 1.0.2.1; returns (false, "not_supported").
+    reminders: () -> (boolean, string?),
     app_lock: (id: number, locked: boolean) -> (boolean, string?),
     label_watch: (hash: number, on: boolean?) -> (boolean, string?),
     label_show: (hash: number, shown: number) -> (boolean, string?),

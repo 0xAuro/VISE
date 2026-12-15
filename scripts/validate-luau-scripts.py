@@ -2864,6 +2864,13 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "call_update",
             "call_end",
             "call_state",
+            "selected_app",
+            "home_apps",
+            "unlocked_apps",
+            "home_status",
+            "open_app",
+            "messages",
+            "reminders",
         }
     ),
     "pause": frozenset({"row_add", "row_remove"}),
