@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <filesystem>
 #include <iterator>
 #include <chrono>
@@ -224,8 +225,12 @@ constexpr SymbolSpec picture_symbols[] = {
      "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"},
     {"picture.make_dictionary", picture_make_dictionary_rva,
      "56 48 83 EC 20 48 89 CE E8"},
+    {"picture.dictionary_arrays", picture_make_dictionary_rva + 0x2Eu,
+     "48 89 46 20 89 46 28 48 89 46 30 89 46 38"},
     {"picture.add_texture", picture_add_texture_rva,
-     "56 57 53 48 83 EC 30 48 89 CF 89 54 24 24"},
+     "56 57 53 48 83 EC 30 48 89 CF 89 54 24 24 4C 89 C6 48 83 C1 20 31 DB 0F B7 47 28"},
+    {"picture.texture_array", picture_add_texture_rva + 0x2Bu,
+     "48 83 C7 30 4C 8D 44 24 28 89 DA 48 89 F9 49 89 30"},
     {"picture.register_dictionary", picture_register_dictionary_rva,
      "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CF 48 8B 09"},
     {"picture.key_exists", picture_key_exists_rva,
@@ -808,7 +813,7 @@ constexpr std::size_t settings_data_check_count = std::size(settings_data_checks
 static_assert(hud_symbol_count == 15u, "the HUD table must cover manager, post, allocator, "
                                       "string setter, lock, unlock and nine constructors");
 static_assert(prompt_symbol_count == 2u, "the prompt table covers lookup and plain-text setter");
-static_assert(picture_symbol_count == 8u, "the picture table covers create, dictionary, register, "
+static_assert(picture_symbol_count == 10u, "the picture table covers create, dictionary, register, "
                                           "exists, slot holders/remove and texture release");
 static_assert(override_symbol_count == 5u, "the override table covers store lookup, its wrap call, "
                                            "the wrapper, ready test and natural size");
@@ -2778,7 +2783,8 @@ struct PictureInsert {
     uint32_t texture_hash = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
-    const std::vector<uint8_t>* pixels = nullptr;
+    std::span<const uint8_t> pixels;
+    const GameUiRuntime::PictureEntry* replacing = nullptr;
     bool store_ok = false;
     bool created = false;
     bool collision = false;
@@ -2790,10 +2796,28 @@ struct PictureInsert {
     uint32_t slot = 0x3FFFFFu;
 };
 
+// A bridge dictionary has one hash at +0x20 and one owned texture at +0x30.
+// Check both arrays before touching the texture cell. The UI lock protects
+// the exchange, and any existing image reference retains its own texture hold.
+void** picture_texture_slot(const GameUiRuntime::PictureEntry& entry) noexcept
+{
+    if (!entry.dictionary || !entry.texture)
+        return nullptr;
+    const auto* dictionary = static_cast<const uint8_t*>(entry.dictionary);
+    auto* const hashes = *reinterpret_cast<const uint32_t* const*>(dictionary + 0x20u);
+    auto* const textures = *reinterpret_cast<void** const*>(dictionary + 0x30u);
+    if (!hashes || !textures ||
+        *reinterpret_cast<const uint16_t*>(dictionary + 0x28u) != 1u ||
+        *reinterpret_cast<const uint16_t*>(dictionary + 0x38u) != 1u ||
+        hashes[0] != entry.texture_hash || textures[0] != entry.texture)
+        return nullptr;
+    return textures;
+}
+
 void picture_insert_thunk(void* user)
 {
     auto& insert = *static_cast<PictureInsert*>(user);
-    if (!insert.game || !insert.pixels)
+    if (!insert.game || insert.pixels.empty())
         return;
     GameUiGame& game = *insert.game;
     if (!game.picture_store || !game.key_exists || !game.create_texture || !game.allocate ||
@@ -2809,7 +2833,15 @@ void picture_insert_thunk(void* user)
         return;
     insert.store_ok = true;
 
-    if (game.key_exists(store, insert.key)) {
+    void** texture_slot = nullptr;
+    if (insert.replacing) {
+        if (game.key_exists(store, insert.key))
+            texture_slot = picture_texture_slot(*insert.replacing);
+        if (!texture_slot) {
+            insert.refused = "could not find the existing picture texture";
+            return;
+        }
+    } else if (game.key_exists(store, insert.key)) {
         insert.collision = true;
         return;
     }
@@ -2819,8 +2851,8 @@ void picture_insert_thunk(void* user)
     desc.height = static_cast<uint16_t>(insert.height);
 
     TextureSourceBytes source{};
-    source.pixels = insert.pixels->data();
-    source.size = static_cast<uint64_t>(insert.pixels->size());
+    source.pixels = insert.pixels.data();
+    source.size = static_cast<uint64_t>(insert.pixels.size());
 
     std::array<uint8_t, 0x30> extra{};
     insert.texture = game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(),
@@ -2831,6 +2863,15 @@ void picture_insert_thunk(void* user)
         return;
     }
     insert.created = true;
+
+    if (texture_slot) {
+        *texture_slot = insert.texture;
+        insert.dictionary = insert.replacing->dictionary;
+        insert.slot = insert.replacing->slot;
+        insert.registered = true;
+        game.release_texture(insert.replacing->texture);
+        return;
+    }
 
     auto* dictionary = static_cast<uint8_t*>(game.allocate(0x40u));
     if (!dictionary) {
@@ -2964,8 +3005,9 @@ vise_status_t insert_txd_pixels(
     const std::string& name,
     uint32_t width,
     uint32_t height,
-    const std::vector<uint8_t>& pixels,
-    PictureInsert& out_insert) noexcept
+    std::span<const uint8_t> pixels,
+    PictureInsert& out_insert,
+    const GameUiRuntime::PictureEntry* replacing = nullptr) noexcept
 {
     if (!call_lock(runtime, true)) {
         disable_pictures(runtime,
@@ -2980,7 +3022,8 @@ vise_status_t insert_txd_pixels(
     out_insert.texture_hash = texture_hash;
     out_insert.width = width;
     out_insert.height = height;
-    out_insert.pixels = &pixels;
+    out_insert.pixels = pixels;
+    out_insert.replacing = replacing;
     const auto insert_report = invoke_guarded(picture_insert_thunk, &out_insert);
 
     if (!call_lock(runtime, false)) {
@@ -3056,8 +3099,9 @@ vise_status_t picture_insert_pixels(
     const std::string& path,
     uint32_t width,
     uint32_t height,
-    std::vector<uint8_t>& pixels,
-    bool internal) noexcept
+    std::span<const uint8_t> pixels,
+    bool internal,
+    bool replace = false) noexcept
 {
     GameUiRuntime::PictureEntry entry{};
     try {
@@ -3066,13 +3110,24 @@ vise_status_t picture_insert_pixels(
     } catch (...) {
         return VISE_ERR_OUT_OF_MEMORY;
     }
+    std::lock_guard<std::mutex> write_guard(runtime.picture_write_mutex);
+    if (!runtime.picture_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+
     std::size_t reserved_slot = runtime.pictures.size();
+    const GameUiRuntime::PictureEntry* replacing = nullptr;
     {
         std::lock_guard<std::mutex> guard(runtime.picture_mutex);
         for (std::size_t i = 0u; i < runtime.pictures.size(); ++i) {
-            if (runtime.pictures[i].key == key)
-                return VISE_ERR_INVALID_ARG;
-            if (runtime.pictures[i].key == 0u && reserved_slot == runtime.pictures.size())
+            const auto& picture = runtime.pictures[i];
+            if (picture.key == key) {
+                if (!replace || picture.internal || picture.name != name)
+                    return VISE_ERR_INVALID_ARG;
+                reserved_slot = i;
+                replacing = &picture;
+                break;
+            }
+            if (picture.key == 0u && reserved_slot == runtime.pictures.size())
                 reserved_slot = i;
         }
         if (reserved_slot == runtime.pictures.size())
@@ -3082,11 +3137,12 @@ vise_status_t picture_insert_pixels(
     }
     PictureInsert insert{};
     const vise_status_t status =
-        insert_txd_pixels(runtime, key, joaat(name), name, width, height, pixels, insert);
+        insert_txd_pixels(runtime, key, joaat(name), name, width, height, pixels, insert, replacing);
     {
         std::lock_guard<std::mutex> guard(runtime.picture_mutex);
         if (status != VISE_OK) {
-            runtime.pictures[reserved_slot] = {};
+            if (!replacing)
+                runtime.pictures[reserved_slot] = {};
             return status;
         }
         entry.key = key;
@@ -3103,6 +3159,35 @@ vise_status_t picture_insert_pixels(
 }
 
 } // namespace
+
+vise_status_t picture_rgba_impl(
+    GameUiRuntime& runtime, const char* name, uint32_t width, uint32_t height,
+    const uint8_t* pixels, std::size_t byte_len, uint64_t* out_key) noexcept
+{
+    if (!out_key)
+        return VISE_ERR_INVALID_ARG;
+    *out_key = 0u;
+    TextProbe probe{};
+    if (!pixels || !valid_picture_rgba(width, height, byte_len) ||
+        !probe_text(name, probe) || probe.length == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+
+    try {
+        const std::string picture_name(probe.bytes.data(), probe.length);
+        const uint64_t key = picture_key_for_name(picture_name);
+        if (key == 0u)
+            return VISE_ERR_INVALID_ARG;
+        const auto status = picture_insert_pixels(
+            runtime, key, picture_name, {}, width, height, {pixels, byte_len}, false, true);
+        if (status == VISE_OK)
+            *out_key = key;
+        return status;
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
 
 vise_status_t picture_load_impl(
     GameUiRuntime& runtime,
@@ -3209,28 +3294,27 @@ vise_status_t picture_release_entry_impl(
     if (!runtime.thread_ready || !runtime.thread_ready())
         return VISE_ERR_UNAVAILABLE;
 
-    GameUiRuntime::PictureEntry entry{};
-    bool found = false;
+    std::lock_guard<std::mutex> write_guard(runtime.picture_write_mutex);
+    const GameUiRuntime::PictureEntry* entry = nullptr;
     {
         std::lock_guard<std::mutex> guard(runtime.picture_mutex);
         for (const auto& picture : runtime.pictures) {
             if (picture.key == key) {
-                entry = picture;
-                found = true;
+                entry = &picture;
                 break;
             }
         }
     }
-    if (!found)
+    if (!entry)
         return VISE_ERR_NOT_FOUND;
-    if (entry.internal && !allow_internal)
+    if (entry->internal && !allow_internal)
         return VISE_ERR_INVALID_ARG; // VISE's own (the kit atlas or row picture)
     if (!runtime.picture_ready.load(std::memory_order_acquire))
         return VISE_ERR_NOT_SUPPORTED;
 
     PictureRelease release{};
     const vise_status_t release_status =
-        release_txd_picture(runtime, entry.texture, entry.dictionary, entry.slot, release);
+        release_txd_picture(runtime, entry->texture, entry->dictionary, entry->slot, release);
     if (release_status != VISE_OK)
         return release_status;
 
@@ -9661,6 +9745,15 @@ vise_status_t VISE_CALL api_picture_load(
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
     return picture_load_impl(*runtime, path, name, out_key);
+}
+
+vise_status_t VISE_CALL api_picture_rgba(
+    void* ctx, const char* name, uint32_t width, uint32_t height,
+    const uint8_t* pixels, std::size_t byte_len, uint64_t* out_key) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? picture_rgba_impl(*runtime, name, width, height, pixels, byte_len, out_key)
+                   : VISE_ERR_INVALID_ARG;
 }
 
 vise_status_t VISE_CALL api_picture_release(void* ctx, uint64_t key) noexcept
@@ -16493,6 +16586,10 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
 {
+    {
+        std::lock_guard<std::mutex> guard(runtime.picture_write_mutex);
+        runtime.picture_ready.store(false, std::memory_order_release);
+    }
     stop_opened_poller(runtime);
     join_game_atlas(runtime.game_atlas);
     release_texture_sets(runtime);
@@ -16589,6 +16686,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_home_apps = &api_phone_home_apps;
     api.phone_selected_app = &api_phone_selected_app;
     api.phone_open_app = &api_phone_open_app;
+    api.picture_rgba = &api_picture_rgba;
     api.phone_messages = &api_phone_messages;
     return &api;
 }

@@ -6,6 +6,7 @@
 // The exit code is 0 when every test passed, 1 when one failed, 2 when the run could not start.
 
 #include <vise/cash.hpp>
+#include <vise/game_ui_runtime.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/hud_hint.hpp>
 #include <vise/interaction_text.hpp>
@@ -456,6 +457,8 @@ struct Result {
 // can be tested, and faked.
 constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::cash_native_hash, vise::core::cash_native_name},
+    {vise::core::bank_balance_native_hash, vise::core::bank_balance_native_name},
+    {vise::core::lx_bank_native_hash, vise::core::lx_bank_native_name},
     {vise::core::gps_route_native_hash, vise::core::gps_route_native_name},
     {vise::core::hud_hint_native_hash, vise::core::hud_hint_native_name},
     {vise::core::interaction_text_native_hash, vise::core::interaction_text_native_name},
@@ -485,7 +488,13 @@ constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "
                                        "vise_test:fake_seq", "vise_test:events", "vise_test:clear_events",
                                        "vise_test:reload",   "vise_test:storage_seed", "vise_test:storage_read"};
 
+struct FakePicture {
+    std::string name;
+    fs::path file;
+};
+
 struct Game {
+    std::map<uint64_t, FakePicture> pictures;
     std::vector<std::unique_ptr<FakeNative>> natives;
     std::map<std::string, FakeNative*, std::less<>> by_name;
     std::vector<std::string> logs;
@@ -531,6 +540,84 @@ struct Game {
 };
 
 Game* active_game = nullptr;
+
+vise_status_t fake_picture_store(Game& game, std::string_view name, fs::path file,
+                                 uint64_t* out_key)
+{
+    if (name.empty() || name.size() > 255u ||
+        std::any_of(name.begin(), name.end(), [](unsigned char ch) {
+            return ch < 0x20u || ch == 0x7Fu;
+        }))
+        return VISE_ERR_INVALID_ARG;
+    const uint64_t key = vise::core::game_ui_picture_key(name);
+    if (key == 0u)
+        return VISE_ERR_INVALID_ARG;
+
+    const auto existing = game.pictures.find(key);
+    if (existing != game.pictures.end()) {
+        if (existing->second.name != name || (!file.empty() && existing->second.file != file))
+            return VISE_ERR_INVALID_ARG;
+        existing->second.file = std::move(file);
+    } else {
+        if (game.pictures.size() >= 16u)
+            return VISE_ERR_OUT_OF_MEMORY;
+        if (!file.empty() && std::any_of(game.pictures.begin(), game.pictures.end(), [&](const auto& entry) {
+                return entry.second.file == file;
+            }))
+            return VISE_ERR_INVALID_ARG;
+        game.pictures.emplace(key, FakePicture{std::string(name), std::move(file)});
+    }
+    *out_key = key;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL fake_picture_rgba(
+    void* ctx, const char* name, uint32_t width, uint32_t height,
+    const uint8_t* pixels, std::size_t byte_len, uint64_t* out_key) noexcept
+{
+    *out_key = 0u;
+    if (!name || !pixels || !vise::core::valid_picture_rgba(width, height, byte_len))
+        return VISE_ERR_INVALID_ARG;
+    try {
+        return fake_picture_store(*static_cast<Game*>(ctx), name, {}, out_key);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
+vise_status_t VISE_CALL fake_picture_load(
+    void* ctx, const char* path, const char* name, uint64_t* out_key) noexcept
+{
+    *out_key = 0u;
+    if (!path || !*path)
+        return VISE_ERR_INVALID_ARG;
+    try {
+        auto& game = *static_cast<Game*>(ctx);
+        const auto root = fs::canonical(game.workspace);
+        auto file = fs::canonical(root / from_utf8(path));
+        const auto relative = file.lexically_relative(root);
+        if (relative.empty() || *relative.begin() == ".." || !fs::is_regular_file(file))
+            return VISE_ERR_INVALID_ARG;
+        auto extension = utf8(file.extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](char ch) {
+            return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+        });
+        if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" &&
+            extension != ".bmp" && extension != ".gif")
+            return VISE_ERR_INVALID_ARG;
+        const std::string picture_name = name && *name ? std::string(name) : utf8(file.stem());
+        return fake_picture_store(game, picture_name, std::move(file), out_key);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (const fs::filesystem_error&) {
+        return VISE_ERR_INVALID_ARG;
+    }
+}
+
+vise_status_t VISE_CALL fake_picture_release(void* ctx, uint64_t key) noexcept
+{
+    return static_cast<Game*>(ctx)->pictures.erase(key) != 0u ? VISE_OK : VISE_ERR_NOT_FOUND;
+}
 
 vise_status_t fake_native(void* user, vise::core::NativeCallContext& ctx) noexcept
 {
@@ -1505,6 +1592,19 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     const auto diagnostic = vise::offline::start_offline_plugin(module, luau);
     if (diagnostic.error != vise::offline::PluginLoadError::none) {
         fail_file(diagnostic.message);
+        return finish_outcome();
+    }
+    vise_gameui_api_v1 gameui{};
+    gameui.size = sizeof(gameui);
+    gameui.version = VISE_GAMEUI_API_VERSION;
+    gameui.ctx = &game;
+    gameui.picture_load = &fake_picture_load;
+    gameui.picture_rgba = &fake_picture_rgba;
+    gameui.picture_release = &fake_picture_release;
+    const auto bind_gameui = module.symbol<vise_luau_set_gameui_bridge_fn>("vise_luau_set_gameui_bridge");
+    if (bind_gameui && bind_gameui(&gameui) != VISE_OK) {
+        luau.stop();
+        fail_file("the Luau plugin could not bind the fake Game UI");
         return finish_outcome();
     }
     active_game = &game;

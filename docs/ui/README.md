@@ -31,7 +31,7 @@ required by this bridge.
 | `notice_cancel` / `hud_poll` | implemented | Cancel calls `HUD::_CLEAR_MESSAGE_REQUEST(type, id)` and hides any choice prompts; poll reports a type 7 answer press (1..4). |
 | Prompts (`prompt_show`, `prompt_pressed`, `prompt_hide`) | implemented | The title's prompt manager: register, types 7/17, `INPUT_CONTEXT_A`, standard mode, plain-string label, end registration. |
 | Interaction groups (`group_show`, `group_poll`, `group_close`) | implemented as prompts | The handbook's group menu never drew; the observed behavior was one plain prompt per choice. Each label is `heading choice`; poll returns 1..count and hides the group, or 0 while none is pressed. |
-| Pictures (`picture_load`, `picture_release`) | implemented | WIC decode, the title's texture/dictionary/TxdStore insertion, card picture pair and holder-guarded release; see the Pictures section. |
+| Pictures (`picture_load`, `picture_rgba`, `picture_release`) | implemented | Image files and RGBA8 uploads, TxdStore insertion, card picture keys and holder-guarded release. |
 | Pages (`page_show`, `page_update`, `page_poll`, `page_close`) | implemented | Alert screen with our text-hook heading and button labels, a literal body, stock background presets and A/B/X/Y/fifth polling. |
 | Phone (app, reminder, message, feed, wallpaper, picture) | partial | Wallpaper (M0) and one grid app (M1) are implemented; the rest need their own item writers. |
 | Radio station/tile (`radio.station_add/remove/tile_set`) | implemented | Replaces a visible stock slot in the wheel's registry with a station of ours (WKTT index 20 first) and sets its text label and tile picture; byte-checked. |

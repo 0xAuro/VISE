@@ -1564,6 +1564,7 @@ private:
     static int gameui_radio_station_remove(lua_State*);
     static int gameui_radio_tile_set(lua_State*);
     static int gameui_picture_load(lua_State*);
+    static int gameui_picture_rgba(lua_State*);
     static int gameui_picture_release(lua_State*);
     static int gameui_picture_bind(lua_State*);
     static int gameui_game_atlas(lua_State*);
@@ -2354,6 +2355,8 @@ int Script::install_api(lua_State* vm)
 
     lua_pushcfunction(vm, gameui_picture_load, "vise.gameui.picture_load");
     lua_setfield(vm, -2, "picture_load");
+    lua_pushcfunction(vm, gameui_picture_rgba, "vise.gameui.picture_rgba");
+    lua_setfield(vm, -2, "picture_rgba");
     lua_pushcfunction(vm, gameui_picture_release, "vise.gameui.picture_release");
     lua_setfield(vm, -2, "picture_release");
     lua_pushcfunction(vm, gameui_picture_bind, "vise.gameui.picture_bind");
@@ -7784,6 +7787,15 @@ int Script::gameui_radio_tile_set(lua_State* vm)
     return push_gameui_ok(vm, bridge->radio_tile_set(bridge->ctx, station, picture));
 }
 
+int push_gameui_picture_key(lua_State* vm, uint64_t key)
+{
+    std::array<char, 19> text{};
+    std::snprintf(text.data(), text.size(), "0x%016llX",
+                  static_cast<unsigned long long>(key));
+    lua_pushstring(vm, text.data());
+    return 1;
+}
+
 int Script::gameui_picture_load(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -7803,11 +7815,53 @@ int Script::gameui_picture_load(lua_State* vm)
     }
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
-    std::array<char, 19> text{};
-    std::snprintf(text.data(), text.size(), "0x%016llX",
-                  static_cast<unsigned long long>(key));
-    lua_pushstring(vm, text.data());
-    return 1;
+    return push_gameui_picture_key(vm, key);
+}
+
+int Script::gameui_picture_rgba(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, picture_rgba),
+                           sizeof(bridge->picture_rgba)) || !bridge->picture_rgba)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    std::size_t name_len = 0u;
+    const char* name = lua_type(vm, 1) == LUA_TSTRING ? lua_tolstring(vm, 1, &name_len) : nullptr;
+    if (!name || name_len == 0u || name_len > 255u || std::memchr(name, '\0', name_len)) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "name must be a non-empty string of at most 255 bytes without NUL");
+        return 2;
+    }
+
+    const double width = lua_tonumber(vm, 2);
+    const double height = lua_tonumber(vm, 3);
+    if (lua_type(vm, 2) != LUA_TNUMBER || lua_type(vm, 3) != LUA_TNUMBER ||
+        !(width >= 1.0 && width <= 4096.0 && height >= 1.0 && height <= 4096.0) ||
+        std::trunc(width) != width || std::trunc(height) != height) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "width and height must be integers in 1..4096");
+        return 2;
+    }
+    const auto w = static_cast<uint32_t>(width);
+    const auto h = static_cast<uint32_t>(height);
+    std::size_t byte_len = 0u;
+    const void* pixels = nullptr;
+    if (lua_type(vm, 4) == LUA_TBUFFER)
+        pixels = lua_tobuffer(vm, 4, &byte_len);
+    else if (lua_type(vm, 4) == LUA_TSTRING)
+        pixels = lua_tolstring(vm, 4, &byte_len);
+    if (!pixels || byte_len != static_cast<std::size_t>(w) * h * 4u) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "pixels must be a buffer or string of width * height * 4 RGBA8 bytes");
+        return 2;
+    }
+
+    uint64_t key = 0u;
+    const auto status = bridge->picture_rgba(
+        bridge->ctx, name, w, h, static_cast<const uint8_t*>(pixels), byte_len, &key);
+    return status == VISE_OK ? push_gameui_picture_key(vm, key) : push_gameui_status(vm, status);
 }
 
 int Script::gameui_picture_release(lua_State* vm)

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -42,6 +43,7 @@ constexpr uintptr_t inventory_by_id_rva = 0x00B44D50u;
 constexpr uintptr_t pay_credit_rva = 0x011FC930u;
 constexpr uintptr_t no_transaction_id_rva = 0x0AB3CD80u;
 constexpr uintptr_t bank_total_rva = 0x00B7C910u;
+constexpr uintptr_t bank_sum_rva = 0x00B7C940u;
 constexpr uintptr_t stash_total_rva = 0x00B7C990u;
 constexpr uintptr_t cash_total_rva = 0x00B7C9E0u;
 constexpr uintptr_t all_total_rva = 0x00B7CA30u;
@@ -56,6 +58,7 @@ constexpr std::size_t max_cash_stacks = 8u;
 constexpr uint32_t currency_cash = 0x7C407083u;
 constexpr uint32_t pathset_wallet = 0x96F2DE61u;
 constexpr uint32_t pathset_bank = 0x545AA73Au;
+constexpr uint32_t pathset_bank_secondary = 0x3CC9BCDCu;
 constexpr uint32_t money_class_type = 0x8DEBFB98u;
 constexpr std::size_t class_type_offset = 0x18u;
 
@@ -88,6 +91,11 @@ constexpr CodeCheck check_pay_credit = {
     pay_credit_rva, 8, {0x4D, 0x85, 0xC9, 0x0F, 0x8F, 0xA7, 0x7E, 0xCC}};
 constexpr CodeCheck check_bank_total = {
     bank_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x1D}};
+// Both CURRENCY_CASH pathsets, both calls to quantity_sum, and the 64-bit add.
+constexpr char bank_sum_code[] =
+    "\xBA\x83\x70\x40\x7C\x41\xB8\x3A\xA7\x5A\x54\x48\x89\xCE\xE8\xA2\x25\xFA\xFF"
+    "\x48\x89\xF1\xBA\x83\x70\x40\x7C\x41\xB8\xDC\xBC\xC9\x3C\x48\x89\xC7"
+    "\xE8\x8C\x25\xFA\xFF\x48\x01\xF8";
 constexpr CodeCheck check_stash_total = {
     stash_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x9D}};
 constexpr CodeCheck check_cash_total = {
@@ -184,6 +192,7 @@ struct ResolveCall {
     bool has_inventory_ready = false;
     bool has_inventory_by_id = false;
     bool has_pay_credit = false;
+    bool has_bank_total = false;
     bool has_hud_notify = false;
 };
 
@@ -204,8 +213,12 @@ void resolve_thunk(void* user)
     call.has_inventory_ready = check_code_at(call.base, check_inventory_ready);
     call.has_inventory_by_id = check_code_at(call.base, check_inventory_by_id);
     call.has_pay_credit = check_code_at(call.base, check_pay_credit);
-    call.has_hud_notify =
+    call.has_bank_total =
         check_code_at(call.base, check_bank_total) &&
+        std::memcmp(reinterpret_cast<const void*>(call.base + bank_sum_rva + 0xBu),
+                    bank_sum_code, sizeof(bank_sum_code) - 1u) == 0;
+    call.has_hud_notify =
+        call.has_bank_total &&
         check_code_at(call.base, check_stash_total) &&
         check_code_at(call.base, check_cash_total) &&
         check_code_at(call.base, check_all_total) &&
@@ -412,6 +425,7 @@ struct TotalsCall {
     int64_t wallet = 0;
     int64_t bank = 0;
     bool ok = false;
+    bool read_wallet = true;
 };
 
 void totals_thunk(void* user)
@@ -420,8 +434,13 @@ void totals_thunk(void* user)
     void* const inventory = call.game->local_inventory();
     if (!inventory)
         return;
-    call.wallet = call.game->quantity_sum(inventory, currency_cash, pathset_wallet);
-    call.bank = call.game->quantity_sum(inventory, currency_cash, pathset_bank);
+    if (call.read_wallet)
+        call.wallet = call.game->quantity_sum(inventory, currency_cash, pathset_wallet);
+    const int64_t primary = call.game->quantity_sum(inventory, currency_cash, pathset_bank);
+    const int64_t secondary = call.game->quantity_sum(inventory, currency_cash, pathset_bank_secondary);
+    if (primary < 0 || secondary < 0 || primary > std::numeric_limits<int64_t>::max() - secondary)
+        return;
+    call.bank = primary + secondary;
     call.ok = true;
 }
 
@@ -477,6 +496,7 @@ struct SearchCall {
     int32_t wallet = 0;
     int32_t bank = 0;
     uint64_t field = 0u;
+    bool match_wallet_only = false;
 };
 
 // Walks the script memory for the money object holding these totals.
@@ -499,10 +519,19 @@ void search_thunk(void* user)
             const std::size_t count = (end - at) / sizeof(int32_t);
             // The wallet is 8-byte aligned, after the 8-byte class pointer.
             for (std::size_t i = 2u; i + 1u < count; i += 2u) {
-                if (cells[i] == call.wallet && cells[i + 1u] == call.bank && money_object(cells + i)) {
-                    call.field = reinterpret_cast<uintptr_t>(cells + i + 1u);
+                if (cells[i] != call.wallet ||
+                    (call.match_wallet_only ? (cells[i + 1u] < 0 || cells[i + 1u] > cash_max_balance)
+                                            : cells[i + 1u] != call.bank) ||
+                    !money_object(cells + i))
+                    continue;
+                if (call.field != 0u) {
+                    call.field = 0u; // ambiguous HUD object
                     return;
                 }
+                call.field = reinterpret_cast<uintptr_t>(cells + i + 1u);
+                if (!call.match_wallet_only)
+                    return;
+                call.bank = cells[i + 1u];
             }
         }
         at = end;
@@ -609,6 +638,27 @@ void refresh_money_display(CashNative& native, int64_t wallet_before, int64_t ba
         log_line(native, true, "VISE::_ADD_CASH: money display refresh failed (%lld / %lld)", wallet, bank);
 }
 
+void sync_bank_display(CashNative& native, int64_t wallet, int64_t bank) noexcept
+{
+    NativeHudCall hud{&native.game};
+    (void)invoke_guarded(native_hud_thunk, &hud);
+    if (!native.game.script_memory || wallet < 0 || wallet > cash_max_balance ||
+        bank < 0 || bank > cash_max_balance)
+        return;
+
+    // HUD values can lag an inventory change. Find the unique money object
+    // whose wallet already agrees with the inventory and recheck before writing.
+    SearchCall search{&native.game, static_cast<int32_t>(wallet), 0, 0u, true};
+    if (invoke_guarded(search_thunk, &search).faulted || search.field == 0u ||
+        search.bank == bank)
+        return;
+    DisplayCall display{&native.game, search.field, search.wallet, search.bank,
+                        search.wallet, static_cast<int32_t>(bank)};
+    if (!invoke_guarded(write_display_thunk, &display).faulted && display.matched &&
+        native.notify_field)
+        (void)native.notify_field(search.field);
+}
+
 } // namespace
 
 const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
@@ -653,8 +703,9 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
                                                    const uint8_t*)>(image_base + pay_credit_rva);
         out.no_transaction_id = reinterpret_cast<const uint32_t*>(image_base + no_transaction_id_rva);
     }
-    if (call.has_hud_notify) {
+    if (call.has_bank_total)
         out.get_bank_total = reinterpret_cast<int64_t (*)()>(image_base + bank_total_rva);
+    if (call.has_hud_notify) {
         out.get_stash_total = reinterpret_cast<int64_t (*)()>(image_base + stash_total_rva);
         out.get_cash_total = reinterpret_cast<int64_t (*)()>(image_base + cash_total_rva);
         out.get_all_total = reinterpret_cast<int64_t (*)()>(image_base + all_total_rva);
@@ -733,6 +784,26 @@ vise_status_t cash_native(void* user, NativeCallContext& ctx) noexcept
                           why, pathset, static_cast<long long>(delta));
             native->log(true, line);
         }
+    }
+    ctx.set_return_i64(balance);
+    return VISE_OK;
+}
+
+vise_status_t bank_balance_native(void* user, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 1u)
+        return VISE_ERR_INVALID_ARG;
+    auto* const native = static_cast<CashNative*>(user);
+    if (!native || !native->game.local_inventory || !native->game.quantity_sum)
+        return VISE_ERR_UNAVAILABLE;
+
+    TotalsCall totals{&native->game};
+    totals.read_wallet = static_cast<uint32_t>(ctx.arg_u64(0)) != 0u;
+    int64_t balance = -1;
+    if (!invoke_guarded(totals_thunk, &totals).faulted && totals.ok) {
+        balance = totals.bank;
+        if (totals.read_wallet)
+            sync_bank_display(*native, totals.wallet, balance);
     }
     ctx.set_return_i64(balance);
     return VISE_OK;

@@ -4801,6 +4801,20 @@ private:
                                                         &vise::core::cash_native, &cash_state,
                                                         vise::core::cash_native_name) == VISE_OK)
                         log(VISE_LOG_INFO, std::string(vise::core::cash_native_name) + " ready");
+
+                    if (cash_state.game.get_bank_total) {
+                        using namespace vise::core;
+                        if (native_registry.register_native(bank_balance_native_hash,
+                                                            &bank_balance_native, &cash_state,
+                                                            bank_balance_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_balance_native_name) + " ready");
+                        if (native_registry.register_native(lx_bank_native_hash,
+                                                            &bank_balance_native, &cash_state,
+                                                            lx_bank_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(lx_bank_native_name) + " ready");
+                    } else {
+                        log(VISE_LOG_WARN, "VISE::_GET_BANK_BALANCE and VISE::_LX_BANK unavailable: bank sum differs from 1.0.2.1");
+                    }
                 }
             }
 

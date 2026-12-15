@@ -59,6 +59,13 @@ struct Fake {
     std::array<uint8_t, 0x200> record{};
     std::array<uint8_t, 0x40> dictionary{};
     std::array<uint8_t, 0x100> texture{};
+    std::array<uint8_t, 0x100> replacement_texture{};
+    bool replace_pictures = false;
+    uint32_t picture_hash = 0u;
+    void* dictionary_texture = nullptr;
+    std::array<uint8_t, 8> uploaded_pixels{};
+    uint64_t uploaded_size = 0u;
+    int texture_release_calls = 0;
     std::array<uint8_t, 0x40> store{};
     RecordSnapshot posted{};
     std::map<std::size_t, std::string> strings;
@@ -230,7 +237,7 @@ void* fake_create_texture(
     const void* desc,
     uint32_t,
     uint32_t,
-    const void*,
+    const void* source,
     uint32_t,
     uint8_t,
     void*,
@@ -252,9 +259,18 @@ void* fake_create_texture(
     if (g_fake.refuse_texture ||
         (g_fake.refuse_on_create_call != 0 && g_fake.create_calls == g_fake.refuse_on_create_call))
         return nullptr;
-    g_fake.texture.fill(0);
-    *reinterpret_cast<uint16_t*>(g_fake.texture.data() + 0x46u) = 1u;
-    return g_fake.texture.data();
+    auto& texture = g_fake.dictionary_texture == g_fake.texture.data()
+        ? g_fake.replacement_texture : g_fake.texture;
+    texture.fill(0);
+    *reinterpret_cast<uint16_t*>(texture.data() + 0x46u) = 1u;
+    if (g_fake.replace_pictures) {
+        const uint8_t* pixels = nullptr;
+        std::memcpy(&pixels, source, sizeof(pixels));
+        std::memcpy(&g_fake.uploaded_size, static_cast<const uint8_t*>(source) + 8u, 8u);
+        std::memcpy(g_fake.uploaded_pixels.data(), pixels,
+                    std::min<uint64_t>(g_fake.uploaded_pixels.size(), g_fake.uploaded_size));
+    }
+    return texture.data();
 }
 
 void* fake_make_dictionary(void* dictionary)
@@ -264,9 +280,18 @@ void* fake_make_dictionary(void* dictionary)
     return dictionary;
 }
 
-bool fake_add_texture(void*, uint32_t hash, void*)
+bool fake_add_texture(void* dictionary, uint32_t hash, void* texture)
 {
     g_fake.added_tex_hashes.push_back(hash);
+    if (g_fake.replace_pictures) {
+        auto* const bytes = static_cast<uint8_t*>(dictionary);
+        g_fake.picture_hash = hash;
+        g_fake.dictionary_texture = texture;
+        *reinterpret_cast<uint32_t**>(bytes + 0x20u) = &g_fake.picture_hash;
+        *reinterpret_cast<uint16_t*>(bytes + 0x28u) = 1u;
+        *reinterpret_cast<void***>(bytes + 0x30u) = &g_fake.dictionary_texture;
+        *reinterpret_cast<uint16_t*>(bytes + 0x38u) = 1u;
+    }
     return true;
 }
 
@@ -277,9 +302,11 @@ void fake_register_dictionary(void*, uint32_t* out_slot, uint64_t key, void*)
     *out_slot = g_fake.registered_slot;
 }
 
-bool fake_key_exists(void*, uint64_t)
+bool fake_key_exists(void*, uint64_t key)
 {
-    return g_fake.key_exists;
+    return g_fake.key_exists ||
+           (g_fake.replace_pictures && g_fake.registered_keys.size() >
+                static_cast<std::size_t>(g_fake.remove_calls) && g_fake.registered_keys.back() == key);
 }
 
 uint32_t fake_slot_holders(void*, uint32_t)
@@ -295,6 +322,7 @@ void fake_remove_slot(void*, uint32_t)
 void fake_release_texture(void*)
 {
     ++g_fake.dict_dtor_calls;
+    ++g_fake.texture_release_calls;
 }
 
 void* fake_alert_manager()
@@ -1170,6 +1198,65 @@ bool test_picture_key()
     CHECK(game_ui_picture_key("larp_test") == 0x816FDEA548FC0DDBull);
     CHECK(game_ui_picture_key("app_icon_settings") == 0x6FC7906F07CE87BAull);
     CHECK(game_ui_picture_key("Phone_Home_Background_01") == 0xC58E8A5D46542B25ull);
+    return true;
+}
+
+bool test_picture_rgba()
+{
+    g_fake = {};
+    g_fake.replace_pictures = true;
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    const uint64_t vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &vtable, sizeof(vtable));
+    const auto* api = make_game_ui_api(runtime);
+
+    const std::array<uint8_t, 8> pixels{0, 1, 2, 255, 4, 5, 6, 127};
+    uint64_t key = 123u;
+    const auto rgba = [&](const char* name, uint32_t w, uint32_t h, std::size_t len) {
+        return api->picture_rgba(api->ctx, name, w, h, pixels.data(), len, &key);
+    };
+    CHECK(rgba("chart", 1, 2, 8) == VISE_ERR_NOT_SUPPORTED && key == 0u);
+    runtime.picture_ready = true;
+    CHECK(rgba("", 1, 2, 8) == VISE_ERR_INVALID_ARG);
+    CHECK(rgba("chart", 0, 2, 8) == VISE_ERR_INVALID_ARG);
+    CHECK(rgba("chart", 1, 4097, 8) == VISE_ERR_INVALID_ARG);
+    CHECK(rgba("chart", UINT32_MAX, UINT32_MAX, SIZE_MAX) == VISE_ERR_INVALID_ARG);
+    CHECK(rgba("chart", 1, 2, 7) == VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_rgba(api->ctx, "chart", 1, 2, nullptr, 8, &key) == VISE_ERR_INVALID_ARG);
+    CHECK(g_fake.create_calls == 0 && key == 0u);
+
+    CHECK(rgba("chart", 1, 2, 8) == VISE_OK);
+    const auto chart = key;
+    CHECK(chart == game_ui_picture_key("chart"));
+    CHECK(g_fake.uploaded_pixels == pixels && g_fake.uploaded_size == 8u);
+    CHECK(g_fake.lock_depth == 0);
+    CHECK(rgba("CHART", 1, 2, 8) == VISE_ERR_INVALID_ARG);
+
+    g_fake.refuse_texture = true;
+    auto* const old_texture = g_fake.dictionary_texture;
+    CHECK(rgba("chart", 1, 1, 4) == VISE_ERR_INTERNAL && key == 0u);
+    CHECK(g_fake.dictionary_texture == old_texture && runtime.pictures[0].height == 2u);
+    CHECK(g_fake.texture_release_calls == 0);
+    g_fake.refuse_texture = false;
+
+    for (int frame = 0; frame < 60; ++frame) {
+        CHECK(rgba("chart", 1, 1, 4) == VISE_OK && key == chart);
+        CHECK(g_fake.register_calls == 1 && g_fake.remove_calls == 0);
+        CHECK(g_fake.texture_release_calls == frame + 1);
+        CHECK(runtime.pictures[0].height == 1u && runtime.pictures[0].texture == g_fake.dictionary_texture);
+    }
+    g_fake.slot_holders_return = 2;
+    CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_UNAVAILABLE);
+    g_fake.slot_holders_return = 1;
+    CHECK(api->picture_release(api->ctx, chart) == VISE_OK);
+    CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_NOT_FOUND);
+    CHECK(g_fake.remove_calls == 1);
+    CHECK(rgba("chart", 1, 2, 8) == VISE_OK && key == chart);
+    game_ui_shutdown(runtime);
+    CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(g_fake.remove_calls == 1);
     return true;
 }
 
@@ -7338,7 +7425,7 @@ int main()
     if (!test_tip_notice() || !test_card_notice() || !test_banner_and_big() ||
         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
         !test_notice_table_reuses_oldest() ||
-        !test_group_prompts() || !test_picture_key() || !test_picture_gate() ||
+        !test_group_prompts() || !test_picture_key() || !test_picture_gate() || !test_picture_rgba() ||
 #ifdef _WIN32
         !test_picture_insertion() || !test_atlas_one_build_per_session() ||
         !test_atlas_failure_is_sticky() || !test_atlas_draws_on_a_worker() ||

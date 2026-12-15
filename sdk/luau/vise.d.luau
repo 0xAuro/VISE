@@ -7143,6 +7143,8 @@ type ViseBuiltinNativeName =
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
     | "VISE::_ADD_CASH"
+    | "VISE::_GET_BANK_BALANCE"
+    | "VISE::_LX_BANK"
     | "VISE::_FLOW_RUN"
     | "VISE::_FLOW_STATUS"
     | "VISE::_IS_MISSION_ACTIVE"
@@ -7807,6 +7809,7 @@ type ViseGameUiApi = {
     page_poll: (handle: ViseGameUiKey) -> (number | boolean, string?),
     page_close: (handle: ViseGameUiKey) -> (boolean, string?),
     picture_load: (path: string, name: string?) -> (string | boolean, string?),
+    picture_rgba: (name: string, width: number, height: number, pixels: buffer | string) -> (string | boolean, string?),
     picture_release: (key: ViseGameUiKey) -> (boolean, string?),
     picture_bind: (asset_key: ViseGameUiKey, picture_key: ViseGameUiKey?) -> (boolean, string?),
     mission_flag: () -> (boolean?, string?),

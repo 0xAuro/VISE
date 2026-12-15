@@ -1571,6 +1571,20 @@ end)
 - The money on the HUD, the map and the wheel menu is the HUD script's own copy of the wallet and bank totals. After a booking VISE puts the new totals there too, when the display still shows the totals from before it; otherwise the display catches up at the game's next own booking or save load.
 - Registered only on build `1.0.2.1`, after the inventory code it calls is checked byte for byte; else absent. Check `vise.native.resolve("VISE::_ADD_CASH")`.
 
+`VISE::_GET_BANK_BALANCE` reads the combined BuckMe bank balance from the
+local player's inventory on verified build `1.0.2.1`. The two inventory
+buckets contribute to this display total. Use `_ADD_CASH` with the bank
+pathset and a zero delta to read the spendable stack when validating a debit.
+
+```lua
+local total = vise.native.call("VISE::_GET_BANK_BALANCE", "u32->i64", 0)
+```
+
+The last argument is zero for a read or nonzero to also refresh the HUD and its
+script state when available. The read returns `-1` when the inventory cannot
+be read. `VISE::_LX_BANK` accepts the same signature and remains available to
+existing Leonida Exchange scripts.
+
 ## Data in the Player's Saves
 
 `vise.storage` keeps one file for every playthrough. Data that belongs to one playthrough, such as a career's totals, goes into the player's story saves instead: `vise.gameui.save_get` and `save_set` keep up to 4096 bytes under a name of your own in every story save the player makes, and give them back when that save loads.

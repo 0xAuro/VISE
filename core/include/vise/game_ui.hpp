@@ -661,6 +661,13 @@ typedef struct vise_gameui_api_v1 {
      * the count. A short buffer returns OUT_OF_MEMORY and the required count. */
     vise_status_t (VISE_CALL* phone_messages)(
         void* ctx, vise_gameui_phone_message_v1* rows, uint32_t capacity, uint32_t* count);
+
+    /* Script thread only. Check size before use. Inserts or replaces the
+     * picture with this name. Pixels are tight RGBA8, 1..4096 per axis. The
+     * caller owns the bytes and can reuse them when this call returns. */
+    vise_status_t (VISE_CALL* picture_rgba)(
+        void* ctx, const char* name, uint32_t width, uint32_t height,
+        const uint8_t* pixels, size_t byte_len, uint64_t* out_key);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

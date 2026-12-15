@@ -78,3 +78,13 @@ endif()
 
 add_test(NAME vise.core.item_give COMMAND vise_item_give_tests)
 set_tests_properties(vise.core.item_give PROPERTIES TIMEOUT 15)
+
+add_executable(vise_bank_balance_tests bank_balance_tests.cpp)
+target_link_libraries(vise_bank_balance_tests PRIVATE vise::offline_core)
+if(MSVC)
+    target_compile_options(vise_bank_balance_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_bank_balance_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.bank_balance COMMAND vise_bank_balance_tests)
+set_tests_properties(vise.core.bank_balance PROPERTIES TIMEOUT 15)

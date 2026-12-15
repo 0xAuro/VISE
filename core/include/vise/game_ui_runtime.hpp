@@ -726,6 +726,7 @@ struct GameUiRuntime {
     std::mutex texture_set_mutex;                  // guards `texture_sets`
     std::array<HeldTextureSet, max_texture_sets> texture_sets{};
     std::mutex picture_mutex; // guards `pictures` and `aliases`
+    std::mutex picture_write_mutex; // serializes store changes across script and map calls
     std::array<PictureEntry, 16> pictures{};
     std::array<PictureAlias, 16> aliases{};
     std::mutex track_mutex;
@@ -804,6 +805,13 @@ inline constexpr std::array<uint32_t, 4> gameui_group_control_actions = {
 // of MurmurHash3 x64-128 (seed 0, lowercased). Exposed for the test host's
 // known-key check.
 uint64_t game_ui_picture_key(std::string_view name) noexcept;
+inline constexpr uint32_t picture_rgba_max_side = 4096u;
+constexpr bool valid_picture_rgba(uint32_t width, uint32_t height, std::size_t byte_len) noexcept
+{
+    return width > 0u && height > 0u && width <= picture_rgba_max_side &&
+           height <= picture_rgba_max_side &&
+           byte_len == static_cast<std::size_t>(width) * height * 4u;
+}
 
 // Page text hook. Every label is a hash; our range starts at 0x4C415250 and
 // holds at most 256 strings. game_ui_text_add returns the hash (0 when the

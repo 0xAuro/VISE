@@ -6,7 +6,24 @@
 
 `picture_load(path, name?)` decodes a PNG/JPEG/BMP/GIF inside the scripts folder, inserts a texture
 dictionary into the title's TxdStore and returns a 64-bit key that `notice_show`/`hud_show` accept as
-`picture_key`. `picture_release(key)` removes only an entry the bridge inserted.
+`picture_key`.
+
+`picture_rgba(name, width, height, pixels)` takes a Luau buffer or binary string of
+`width * height * 4` RGBA8 bytes. Rows run top to bottom with no padding, and each
+dimension must be an integer from 1 to 4096. Use a non-empty name of at most 255
+bytes. The call returns the same kind of 64-bit key as `picture_load`, or
+`false, reason` on failure.
+
+Uploading again under the same name replaces the texture in its existing
+dictionary and keeps the key and its aliases. An image that already holds the
+previous texture can continue displaying it until it resolves the key again.
+If texture creation fails, the previous picture remains usable. Both kinds of
+picture share the 16 slots.
+
+`picture_release(key)` returns true when it removes a picture. The first
+result is false for an unknown key, an internal picture, or a picture still
+held by the game. If the reason is `unavailable`, detach the picture from its
+consumer and retry on a subsequent frame.
 
 **Implemented and byte-checked** (still not seen in a game run):
 

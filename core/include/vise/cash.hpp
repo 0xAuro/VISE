@@ -38,6 +38,10 @@ namespace vise::core {
 inline constexpr uint64_t cash_native_hash = 0x5649534543415331ull; // "VISECAS1"
 inline constexpr const char* cash_native_name = "VISE::_ADD_CASH";
 inline constexpr uint32_t cash_native_args = 2u; // pathset, delta
+inline constexpr uint64_t bank_balance_native_hash = 0x5649534542414E4Bull; // "VISEBANK"
+inline constexpr const char* bank_balance_native_name = "VISE::_GET_BANK_BALANCE";
+inline constexpr uint64_t lx_bank_native_hash = 0x4C5842414E4B3031ull; // "LXBANK01"
+inline constexpr const char* lx_bank_native_name = "VISE::_LX_BANK";
 inline constexpr int64_t cash_max_balance = 999999999;
 
 // The game code the native calls. `for_each` hands every item of a
@@ -90,5 +94,7 @@ struct CashNative {
 };
 
 vise_status_t cash_native(void* user, NativeCallContext& ctx) noexcept;
+// u32 sync -> i64 combined bank balance, or -1 without a readable inventory.
+vise_status_t bank_balance_native(void* user, NativeCallContext& ctx) noexcept;
 
 } // namespace vise::core
