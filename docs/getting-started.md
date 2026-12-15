@@ -83,7 +83,9 @@ If you prefer manual extraction or reversible staging from a local build:
 
 ## 2. Using VISE Menu (`vise-menu.asi`) In-Game
 
-Launch the game normally. `vise-menu.asi` renders cleanly over both DX12 (including ReShade 6.8+ / RenoDX HDR / OptiScaler / AMD FSR Frame Generation via VISE's 8-slot frame ring) and D3D11 click-through overlays, and never steals game input focus when closed.
+Launch the game normally. On Windows, the F4 menu renders in a click-through D3D11 window with a native DirectComposition surface. Its frames go directly to the compositor, bypassing the composition swapchain factory that AMD-NR, OptiScaler and ReShade can wrap. The `using a native DirectComposition surface` message in `vise.log` confirms this path. If native composition fails, the menu tries a compact HWND swapchain and logs the reason. Wine uses the HWND path when running the D3D11 backend.
+
+`enable_overlay` controls the core's separate DX12 overlay for plugin UI and HUD drawing. The F4 menu can use its D3D11 window with either setting.
 
 ### Controls (Keyboard, Xbox XInput & PlayStation DualSense SDL3)
 

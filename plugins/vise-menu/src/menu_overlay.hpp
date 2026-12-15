@@ -21,7 +21,8 @@ public:
     bool start(MenuUi* ui,
                std::function<HudState()> hud_provider,
                std::function<void()> on_quick_waypoint = {},
-               std::function<void()> on_worker_exit = {});
+               std::function<void()> on_worker_exit = {},
+               const vise_host_api_v1* host = nullptr);
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept {

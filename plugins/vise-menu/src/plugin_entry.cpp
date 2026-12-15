@@ -163,7 +163,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             };
 
             rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint),
-                                                    std::move(on_overlay_exit));
+                                                    std::move(on_overlay_exit), host);
             if (rt->overlay_started) {
                 api.log(VISE_LOG_INFO, std::string("vise-menu loaded (live ") + rt->overlay.backend() + " overlay active; press " +
                                             std::string(vise_menu::menu_toggle_key_label(rt->ui.settings().toggle_vk)) + ")");

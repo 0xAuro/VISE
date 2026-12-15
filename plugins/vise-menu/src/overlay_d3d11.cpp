@@ -17,10 +17,12 @@
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
+#include <wrl/client.h>
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
+#include <vise.hpp>
 
 #include <algorithm>
 #include <array>
@@ -49,6 +51,7 @@ constexpr DWORD kSndMemory    = 0x0004u;
 std::mutex g_overlay_lifecycle_mutex;
 
 using Clock = std::chrono::steady_clock;
+using Microsoft::WRL::ComPtr;
 
 // Clean-room documented Windows XInput ABI layouts (zero static import).
 struct XInputGamepadRaw {
@@ -1196,6 +1199,7 @@ enum class RenderMode {
 };
 
 using DCompositionCreateDeviceFn = HRESULT(STDAPICALLTYPE*)(IDXGIDevice*, REFIID, void**);
+constexpr DXGI_FORMAT kOverlayFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 HWND create_overlay_window(HINSTANCE hinst,
                            bool use_noredirection_bitmap,
@@ -1241,6 +1245,10 @@ struct D3D11State {
     IDCompositionDevice* dcomp_device = nullptr;
     IDCompositionTarget* dcomp_target = nullptr;
     IDCompositionVisual* dcomp_visual = nullptr;
+    ComPtr<IDCompositionSurface> dcomp_surface;
+    ComPtr<ID3D11Texture2D> render_texture;
+    ComPtr<ID3D11Device> composition_d3d_device;
+    ComPtr<ID3D11DeviceContext> composition_context;
     UINT width = 0;
     UINT height = 0;
 
@@ -1248,7 +1256,8 @@ struct D3D11State {
                 HWND& io_hwnd,
                 std::atomic<std::uintptr_t>& overlay_hwnd_atom,
                 int init_x, int init_y,
-                UINT init_w, UINT init_h) {
+                UINT init_w, UINT init_h,
+                bool allow_composition, HRESULT& composition_hr) {
         release();
         if (init_w == 0 || init_h == 0 ||
             init_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -1294,18 +1303,6 @@ struct D3D11State {
             return false;
         }
 
-        IDXGIDevice* dxgi_device = nullptr;
-        IDXGIAdapter* dxgi_adapter = nullptr;
-        IDXGIFactory2* dxgi_factory = nullptr;
-
-        hr = device->QueryInterface(IID_PPV_ARGS(&dxgi_device));
-        if (SUCCEEDED(hr) && dxgi_device) {
-            hr = dxgi_device->GetAdapter(&dxgi_adapter);
-        }
-        if (SUCCEEDED(hr) && dxgi_adapter) {
-            hr = dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory));
-        }
-
         auto destroy_hwnd = [&]() {
             if (io_hwnd) {
                 overlay_hwnd_atom.store(0, std::memory_order_release);
@@ -1317,100 +1314,37 @@ struct D3D11State {
             }
         };
 
-        auto release_dcomp_only = [&]() {
-            if (dcomp_visual) {
-                dcomp_visual->Release();
-                dcomp_visual = nullptr;
+        if (allow_composition) {
+            if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
+                destroy_hwnd();
+                io_hwnd = create_overlay_window(
+                    hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
+                overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
             }
-            if (dcomp_target) {
-                dcomp_target->Release();
-                dcomp_target = nullptr;
+            composition_hr = E_FAIL;
+            if (io_hwnd) {
+                (void)run_guarded_phase("composition.create", [&]() {
+                    composition_hr = create_composition(io_hwnd, init_w, init_h);
+                });
             }
-            if (dcomp_device) {
-                dcomp_device->Release();
-                dcomp_device = nullptr;
+            if (SUCCEEDED(composition_hr)) {
+                mode = RenderMode::DirectComposition;
+                return true;
             }
-            if (dcomp_mod) {
-                FreeLibrary(dcomp_mod);
-                dcomp_mod = nullptr;
-            }
-            if (swap_chain) {
-                swap_chain->Release();
-                swap_chain = nullptr;
-            }
-        };
-
-        // Path 1: Native Windows DirectComposition (per-pixel premultiplied alpha).
-        // Skipped under Wine/Proton where dcomp.dll stubs can yield opaque frames;
-        // Wine/DXVK goes directly to the compact click-through HwndFallback path.
-        bool created_swapchain = false;
-        const bool wine_runtime = is_running_under_wine();
-        if (!wine_runtime && SUCCEEDED(hr) && dxgi_factory && dxgi_device) {
-            dcomp_mod = LoadLibraryW(L"dcomp.dll");
-            auto dcomp_create = dcomp_mod
-                ? reinterpret_cast<DCompositionCreateDeviceFn>(
-                      GetProcAddress(dcomp_mod, "DCompositionCreateDevice"))
-                : nullptr;
-
-            if (dcomp_create) {
-                if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
-                    destroy_hwnd();
-                    io_hwnd = create_overlay_window(
-                        hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
-                    overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
-                }
-
-                if (io_hwnd) {
-                    DXGI_SWAP_CHAIN_DESC1 sd{};
-                    sd.Width = init_w;
-                    sd.Height = init_h;
-                    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    sd.Stereo = FALSE;
-                    sd.SampleDesc.Count = 1;
-                    sd.SampleDesc.Quality = 0;
-                    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                    sd.BufferCount = 2;
-                    sd.Scaling = DXGI_SCALING_STRETCH;
-                    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-                    sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-                    sd.Flags = 0;
-
-                    HRESULT dc_hr = dxgi_factory->CreateSwapChainForComposition(
-                        device, &sd, nullptr, &swap_chain);
-                    if (SUCCEEDED(dc_hr) && swap_chain) {
-                        dc_hr = dcomp_create(dxgi_device, IID_PPV_ARGS(&dcomp_device));
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_device) {
-                        dc_hr = dcomp_device->CreateTargetForHwnd(io_hwnd, TRUE, &dcomp_target);
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_device) {
-                        dc_hr = dcomp_device->CreateVisual(&dcomp_visual);
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_visual && dcomp_target) {
-                        dc_hr = dcomp_visual->SetContent(swap_chain);
-                        if (SUCCEEDED(dc_hr)) {
-                            dc_hr = dcomp_target->SetRoot(dcomp_visual);
-                        }
-                        if (SUCCEEDED(dc_hr)) {
-                            dc_hr = dcomp_device->Commit();
-                        }
-                    }
-
-                    if (SUCCEEDED(dc_hr) && swap_chain && dcomp_device && dcomp_target && dcomp_visual) {
-                        mode = RenderMode::DirectComposition;
-                        created_swapchain = true;
-                    } else {
-                        release_dcomp_only();
-                    }
-                }
-            } else {
-                release_dcomp_only();
-            }
+            release_rtv();
+            release_composition();
         }
 
-        // Path 2: Standard HWND swapchain fallback for Wine / DXVK where
-        // CreateSwapChainForComposition is unimplemented.
-        if (!created_swapchain && SUCCEEDED(hr) && dxgi_factory) {
+        // The compact HWND path works on Wine/DXVK and when native composition fails.
+        ComPtr<IDXGIDevice> dxgi_device;
+        ComPtr<IDXGIAdapter> dxgi_adapter;
+        ComPtr<IDXGIFactory2> dxgi_factory;
+        hr = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
+        if (SUCCEEDED(hr))
+            hr = dxgi_device->GetAdapter(dxgi_adapter.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = dxgi_adapter->GetParent(IID_PPV_ARGS(dxgi_factory.GetAddressOf()));
+        if (SUCCEEDED(hr)) {
             if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
@@ -1427,7 +1361,7 @@ struct D3D11State {
                     DXGI_SWAP_CHAIN_DESC1 sd{};
                     sd.Width = init_w;
                     sd.Height = init_h;
-                    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    sd.Format = kOverlayFormat;
                     sd.Stereo = FALSE;
                     sd.SampleDesc.Count = 1;
                     sd.SampleDesc.Quality = 0;
@@ -1443,7 +1377,6 @@ struct D3D11State {
                     if (SUCCEEDED(hw_hr) && swap_chain) {
                         (void)dxgi_factory->MakeWindowAssociation(io_hwnd, DXGI_MWA_NO_ALT_ENTER);
                         mode = RenderMode::HwndFallback;
-                        created_swapchain = true;
                         break;
                     }
                     if (swap_chain) {
@@ -1454,17 +1387,7 @@ struct D3D11State {
             }
         }
 
-        if (dxgi_factory) {
-            dxgi_factory->Release();
-        }
-        if (dxgi_adapter) {
-            dxgi_adapter->Release();
-        }
-        if (dxgi_device) {
-            dxgi_device->Release();
-        }
-
-        if (!created_swapchain || !swap_chain || !io_hwnd) {
+        if (!swap_chain || !io_hwnd) {
             release();
             return false;
         }
@@ -1476,6 +1399,129 @@ struct D3D11State {
             return false;
         }
         return true;
+    }
+
+    HRESULT create_composition(HWND hwnd, UINT w, UINT h) {
+        // Resolve the owning device through a DXGI resource. The device returned
+        // by D3D11CreateDevice itself can also be a graphics middleware proxy.
+        ComPtr<ID3D11Texture2D> probe;
+        HRESULT hr = create_render_texture(device, 1u, 1u, probe.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        ComPtr<IDXGISurface> dxgi_surface;
+        hr = probe.As(&dxgi_surface);
+        if (FAILED(hr))
+            return hr;
+        hr = dxgi_surface->GetDevice(IID_PPV_ARGS(composition_d3d_device.GetAddressOf()));
+        if (FAILED(hr))
+            return hr;
+        composition_d3d_device->GetImmediateContext(composition_context.GetAddressOf());
+        ComPtr<IDXGIDevice> dxgi_device;
+        hr = composition_d3d_device.As(&dxgi_device);
+        if (FAILED(hr))
+            return hr;
+
+        dcomp_mod = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dcomp_mod)
+            return HRESULT_FROM_WIN32(GetLastError());
+        const auto create_device = reinterpret_cast<DCompositionCreateDeviceFn>(
+            GetProcAddress(dcomp_mod, "DCompositionCreateDevice"));
+        if (!create_device)
+            return HRESULT_FROM_WIN32(GetLastError());
+
+        hr = create_device(dxgi_device.Get(), IID_PPV_ARGS(&dcomp_device));
+        if (SUCCEEDED(hr))
+            hr = dcomp_device->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target);
+        if (SUCCEEDED(hr))
+            hr = dcomp_device->CreateVisual(&dcomp_visual);
+        if (SUCCEEDED(hr))
+            hr = dcomp_target->SetRoot(dcomp_visual);
+        if (SUCCEEDED(hr))
+            hr = create_composition_surface(w, h);
+        if (FAILED(hr))
+            return hr;
+
+        const float transparent[4]{};
+        composition_context->ClearRenderTargetView(rtv, transparent);
+        return present_composition();
+    }
+
+    static HRESULT create_render_texture(ID3D11Device* owner, UINT w, UINT h, ID3D11Texture2D** texture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1u;
+        desc.ArraySize = 1u;
+        desc.Format = kOverlayFormat;
+        desc.SampleDesc.Count = 1u;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        return owner->CreateTexture2D(&desc, nullptr, texture);
+    }
+
+    HRESULT create_composition_surface(UINT w, UINT h) {
+        ComPtr<IDCompositionSurface> surface;
+        HRESULT hr = dcomp_device->CreateSurface(
+            w, h, kOverlayFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, surface.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+
+        ComPtr<ID3D11Texture2D> texture;
+        hr = create_render_texture(composition_d3d_device.Get(), w, h, texture.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        ComPtr<ID3D11RenderTargetView> view;
+        hr = composition_d3d_device->CreateRenderTargetView(texture.Get(), nullptr, view.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        hr = dcomp_visual->SetContent(surface.Get());
+        if (FAILED(hr))
+            return hr;
+
+        composition_context->OMSetRenderTargets(0, nullptr, nullptr);
+        release_rtv();
+        rtv = view.Detach();
+        render_texture = std::move(texture);
+        dcomp_surface = std::move(surface);
+        width = w;
+        height = h;
+        return S_OK;
+    }
+
+    HRESULT present_composition() {
+        ComPtr<IDXGISurface2> surface;
+        POINT offset{};
+        HRESULT hr = dcomp_surface->BeginDraw(nullptr, IID_PPV_ARGS(surface.GetAddressOf()), &offset);
+        if (FAILED(hr))
+            return hr;
+
+        // The target may be a tile within a larger texture. Copy just this
+        // frame at the compositor's offset and leave neighboring pixels alone.
+        ComPtr<ID3D11Texture2D> destination;
+        UINT subresource = 0u;
+        hr = surface->GetResource(IID_PPV_ARGS(destination.GetAddressOf()), &subresource);
+        if (SUCCEEDED(hr)) {
+            const D3D11_BOX frame{0u, 0u, 0u, width, height, 1u};
+            composition_context->OMSetRenderTargets(0, nullptr, nullptr);
+            composition_context->CopySubresourceRegion(
+                destination.Get(), subresource, static_cast<UINT>(offset.x),
+                static_cast<UINT>(offset.y), 0u, render_texture.Get(), 0u, &frame);
+        }
+        const HRESULT end_hr = dcomp_surface->EndDraw();
+        if (FAILED(hr))
+            return hr;
+        return FAILED(end_hr) ? end_hr : dcomp_device->Commit();
+    }
+
+    HRESULT present() {
+        return mode == RenderMode::DirectComposition ? present_composition() : swap_chain->Present(1, 0);
+    }
+
+    ID3D11Device* render_device() const noexcept {
+        return composition_d3d_device ? composition_d3d_device.Get() : device;
+    }
+
+    ID3D11DeviceContext* render_context() const noexcept {
+        return composition_context ? composition_context.Get() : context;
     }
 
     bool create_rtv() {
@@ -1500,41 +1546,31 @@ struct D3D11State {
         }
     }
 
-    bool resize(UINT new_w, UINT new_h, bool& out_device_lost) {
-        out_device_lost = false;
-        if (!swap_chain || !context || !device || new_w == 0 || new_h == 0 ||
+    HRESULT resize(UINT new_w, UINT new_h) {
+        if (!context || !device || new_w == 0 || new_h == 0 ||
             new_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             new_h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
-            return false;
+            return E_INVALIDARG;
         }
         if (new_w == width && new_h == height && rtv != nullptr) {
-            return true;
+            return S_OK;
         }
+        if (mode == RenderMode::DirectComposition)
+            return create_composition_surface(new_w, new_h);
+
         context->OMSetRenderTargets(0, nullptr, nullptr);
         release_rtv();
-        const HRESULT hr = swap_chain->ResizeBuffers(0, new_w, new_h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-        if (FAILED(hr)) {
-            out_device_lost = is_device_lost_hr(hr) ||
-                              is_device_lost_hr(device->GetDeviceRemovedReason());
-            return false;
-        }
+        const HRESULT hr = swap_chain->ResizeBuffers(0, new_w, new_h, kOverlayFormat, 0);
+        if (FAILED(hr))
+            return hr;
         width = new_w;
         height = new_h;
-        if (!create_rtv()) {
-            out_device_lost = is_device_lost_hr(device->GetDeviceRemovedReason());
-            return false;
-        }
-        if (dcomp_device) {
-            (void)dcomp_device->Commit();
-        }
-        return true;
+        return create_rtv() ? S_OK : E_FAIL;
     }
 
-    void release() noexcept {
-        if (context) {
-            context->OMSetRenderTargets(0, nullptr, nullptr);
-        }
-        release_rtv();
+    void release_composition() noexcept {
+        dcomp_surface.Reset();
+        render_texture.Reset();
         if (dcomp_visual) {
             dcomp_visual->Release();
             dcomp_visual = nullptr;
@@ -1551,6 +1587,15 @@ struct D3D11State {
             FreeLibrary(dcomp_mod);
             dcomp_mod = nullptr;
         }
+        composition_context.Reset();
+        composition_d3d_device.Reset();
+    }
+
+    void release() noexcept {
+        if (auto* active_context = render_context())
+            active_context->OMSetRenderTargets(0, nullptr, nullptr);
+        release_rtv();
+        release_composition();
         if (swap_chain) {
             swap_chain->Release();
             swap_chain = nullptr;
@@ -1580,7 +1625,8 @@ OverlayD3D11::~OverlayD3D11() {
 bool OverlayD3D11::start(MenuUi* ui,
                          std::function<HudState()> hud_provider,
                          std::function<void()> on_quick_waypoint,
-                         std::function<void()> on_worker_exit) {
+                         std::function<void()> on_worker_exit,
+                         const vise_host_api_v1* host) {
     if (!ui) {
         return false;
     }
@@ -1599,6 +1645,7 @@ bool OverlayD3D11::start(MenuUi* ui,
     hud_provider_ = std::move(hud_provider);
     on_quick_waypoint_ = std::move(on_quick_waypoint);
     on_worker_exit_ = std::move(on_worker_exit);
+    host_ = host;
     stop_requested_.store(false, std::memory_order_release);
     overlay_hwnd_.store(0, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -1714,12 +1761,17 @@ void OverlayD3D11::thread_main() {
         d3d.release();
     };
 
+    const bool wine_runtime = is_running_under_wine();
+    bool allow_composition = !wine_runtime;
+    HRESULT composition_hr = S_OK;
+    RenderMode logged_mode = RenderMode::None;
     auto init_graphics = [&](int init_x, int init_y, UINT init_w, UINT init_h) -> bool {
         shutdown_d3d_backends();
         if (!ensure_imgui_context()) {
             return false;
         }
-        if (!d3d.create(hinst, hwnd, overlay_hwnd_, init_x, init_y, init_w, init_h) || !hwnd) {
+        if (!d3d.create(hinst, hwnd, overlay_hwnd_, init_x, init_y, init_w, init_h,
+                        allow_composition, composition_hr) || !hwnd) {
             return false;
         }
         imgui_win32_inited = ImGui_ImplWin32_Init(hwnd);
@@ -1727,10 +1779,25 @@ void OverlayD3D11::thread_main() {
             shutdown_d3d_backends();
             return false;
         }
-        imgui_dx11_inited = ImGui_ImplDX11_Init(d3d.device, d3d.context);
+        imgui_dx11_inited = ImGui_ImplDX11_Init(d3d.render_device(), d3d.render_context());
         if (!imgui_dx11_inited) {
             shutdown_d3d_backends();
             return false;
+        }
+        if (d3d.mode != logged_mode) {
+            const vise::Host host(host_);
+            if (d3d.mode == RenderMode::DirectComposition) {
+                host.log(VISE_LOG_INFO, "vise-menu: using a native DirectComposition surface for the D3D11 overlay");
+            } else if (wine_runtime) {
+                host.log(VISE_LOG_INFO, "vise-menu: using the D3D11 HWND swapchain under Wine");
+            } else {
+                char message[160]{};
+                std::snprintf(message, sizeof(message),
+                              "vise-menu: using the D3D11 HWND swapchain after DirectComposition failed (0x%08lX)",
+                              static_cast<unsigned long>(composition_hr));
+                host.log(VISE_LOG_WARN, message);
+            }
+            logged_mode = d3d.mode;
         }
         return true;
     };
@@ -2032,13 +2099,20 @@ void OverlayD3D11::thread_main() {
         }
 
         if (desired_w != d3d.width || desired_h != d3d.height || d3d.rtv == nullptr) {
-            bool resize_device_lost = false;
-            bool resize_ok = false;
+            HRESULT resize_hr = E_FAIL;
             const bool resize_no_fault = run_guarded_phase("frame.resize", [&]() {
-                resize_ok = d3d.resize(desired_w, desired_h, resize_device_lost);
+                resize_hr = d3d.resize(desired_w, desired_h);
             });
-            if (!resize_no_fault || !resize_ok) {
-                if (!resize_no_fault || resize_device_lost) {
+            if (!resize_no_fault || FAILED(resize_hr)) {
+                const bool device_lost = resize_no_fault &&
+                    (is_device_lost_hr(resize_hr) ||
+                     is_device_lost_hr(d3d.render_device()->GetDeviceRemovedReason()));
+                const bool composition_failed = d3d.mode == RenderMode::DirectComposition && !device_lost;
+                if (composition_failed) {
+                    composition_hr = resize_hr;
+                    allow_composition = false;
+                }
+                if (!resize_no_fault || device_lost || composition_failed) {
                     run_guarded_phase("frame.resize_reset", [&]() { shutdown_d3d_backends(); });
                     graphics_ready = false;
                     if (overlay_visible && hwnd) {
@@ -2055,7 +2129,7 @@ void OverlayD3D11::thread_main() {
         RECT ov_client{};
         if (!hwnd || !GetClientRect(hwnd, &ov_client) ||
             ov_client.right <= ov_client.left || ov_client.bottom <= ov_client.top ||
-            d3d.rtv == nullptr || d3d.context == nullptr || d3d.swap_chain == nullptr) {
+            d3d.rtv == nullptr || d3d.context == nullptr) {
             Sleep(16);
             continue;
         }
@@ -2140,7 +2214,8 @@ void OverlayD3D11::thread_main() {
                 d3d.mode == RenderMode::HwndFallback ? 0.105f : 0.0f,
                 d3d.mode == RenderMode::HwndFallback ? 1.0f : 0.0f,
             };
-            d3d.context->OMSetRenderTargets(1, &d3d.rtv, nullptr);
+            auto* const context = d3d.render_context();
+            context->OMSetRenderTargets(1, &d3d.rtv, nullptr);
             D3D11_VIEWPORT vp{};
             vp.TopLeftX = 0.0f;
             vp.TopLeftY = 0.0f;
@@ -2148,15 +2223,22 @@ void OverlayD3D11::thread_main() {
             vp.Height = static_cast<float>(d3d.height);
             vp.MinDepth = 0.0f;
             vp.MaxDepth = 1.0f;
-            d3d.context->RSSetViewports(1, &vp);
-            d3d.context->ClearRenderTargetView(d3d.rtv, bg_rgba);
+            context->RSSetViewports(1, &vp);
+            context->ClearRenderTargetView(d3d.rtv, bg_rgba);
             if (draw_data) {
                 ImGui_ImplDX11_RenderDrawData(draw_data);
             }
-            present_hr = d3d.swap_chain->Present(1, 0);
+            present_hr = d3d.present();
         });
 
-        if (!present_ok || is_device_lost_hr(present_hr)) {
+        if (!present_ok || FAILED(present_hr)) {
+            const bool device_lost = present_ok &&
+                (is_device_lost_hr(present_hr) ||
+                 is_device_lost_hr(d3d.render_device()->GetDeviceRemovedReason()));
+            if (d3d.mode == RenderMode::DirectComposition && !device_lost) {
+                composition_hr = present_ok ? present_hr : E_FAIL;
+                allow_composition = false;
+            }
             run_guarded_phase("frame.present_reset", [&]() { shutdown_d3d_backends(); });
             graphics_ready = false;
             if (overlay_visible && hwnd) {
@@ -2166,6 +2248,9 @@ void OverlayD3D11::thread_main() {
             next_device_retry = Clock::now() + std::chrono::milliseconds(present_ok ? 150 : 250);
         } else if (present_hr == DXGI_STATUS_OCCLUDED) {
             Sleep(16);
+        } else if (d3d.mode == RenderMode::DirectComposition) {
+            // Commit queues the update without the pacing of Present(1, 0).
+            std::this_thread::sleep_until(now + std::chrono::milliseconds(16));
         }
     }
     } catch (const std::exception& e) {

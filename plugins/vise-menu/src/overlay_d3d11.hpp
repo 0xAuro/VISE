@@ -2,6 +2,8 @@
 
 #include "menu_ui.hpp"
 
+#include <vise.h>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -30,7 +32,8 @@ public:
     bool start(MenuUi* ui,
                std::function<HudState()> hud_provider,
                std::function<void()> on_quick_waypoint = {},
-               std::function<void()> on_worker_exit = {});
+               std::function<void()> on_worker_exit = {},
+               const vise_host_api_v1* host = nullptr);
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -42,6 +45,7 @@ private:
     std::function<HudState()> hud_provider_;
     std::function<void()> on_quick_waypoint_;
     std::function<void()> on_worker_exit_;
+    const vise_host_api_v1* host_ = nullptr;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};

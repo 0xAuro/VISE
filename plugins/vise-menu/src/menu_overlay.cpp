@@ -21,7 +21,8 @@ bool running_under_wine() noexcept {
 bool MenuOverlay::start(MenuUi* ui,
                         std::function<HudState()> hud_provider,
                         std::function<void()> on_quick_waypoint,
-                        std::function<void()> on_worker_exit) {
+                        std::function<void()> on_worker_exit,
+                        const vise_host_api_v1* host) {
     if (started_) {
         return false;
     }
@@ -35,7 +36,7 @@ bool MenuOverlay::start(MenuUi* ui,
         return true;
     };
     auto start_d3d11 = [&]() {
-        if (!d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit)) {
+        if (!d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit, host)) {
             return false;
         }
         using_dx12_ = false;
