@@ -1276,6 +1276,16 @@ void Trainer::on_script_tick(double dt_seconds) {
         return;
     }
 
+    if (vehicle_spawn_task_.active && pending_spawn_.phase != SpawnPhase::WaitingTaskResult) {
+        // A cancelled spawn can still finish. Keep its task pinned until then.
+        vise::NativeHandle abandoned{};
+        bool refused = false;
+        if (scarlett::poll_async_entity_task(vehicle_spawn_task_, abandoned, refused) > 0 &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, abandoned)) {
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, abandoned);
+        }
+    }
+
     for (auto& fn : pending) {
         if (fn) {
             fn();
@@ -4359,11 +4369,11 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
         notify("Natives unavailable");
         return;
     }
-    if (!scarlett::vehicle_spawner_ready()) {
+    if (!scarlett::async_task_spawner_ready()) {
         notify("Vehicle spawner unavailable (game image not ready)");
         return;
     }
-    if (pending_spawn_.phase != SpawnPhase::Idle) {
+    if (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
         notify("Vehicle spawn already in progress");
         return;
     }
@@ -4452,12 +4462,16 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     }
 
     if (pending_spawn_.phase != SpawnPhase::PostProcessing && !pending_spawn_.result_vehicle.valid() && elapsed >= 20.0) {
-        const char* stage = pending_spawn_.phase == SpawnPhase::WaitingPoolResult
-            ? "finding vehicle" : (pending_spawn_.queue_busy ? "queue busy" : "loading model");
+        const char* stage = "loading model";
+        if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult) {
+            stage = "waiting for vehicle creation";
+        } else if (pending_spawn_.waiting_for_task_token) {
+            stage = "waiting for script context";
+        }
         abort_spawn(std::string("Vehicle spawn timed out (") + stage + "): " + pending_spawn_.display_name);
         return;
     }
-    if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult &&
+    if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult &&
         pending_spawn_.result_vehicle.valid() &&
         pending_spawn_.factory_preset != 0u &&
         pending_spawn_.factory_preset_wait_ticks > 0) {
@@ -4475,41 +4489,31 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_spawn_.model_hash)) {
-            pending_spawn_.queue_busy = false;
+            pending_spawn_.waiting_for_task_token = false;
             if (timing.refresh_model(elapsed)) {
                 inv_.call<void>(natives::hash::REQUEST_MODEL, pending_spawn_.model_hash);
             }
             return;
         }
 
-        if (!scarlett::snapshot_vehicle_pool(pending_spawn_.pool_before)) {
-            abort_spawn("Vehicle pool unavailable");
-            return;
-        }
-
-        uint32_t req_id = 0xFFFFFFFFu;
-        int status = -1;
-        const bool accepted = scarlett::submit_vehicle_create(
+        std::string reason;
+        if (!scarlett::submit_vehicle_create_task(
+            inv_,
             pending_spawn_.model_hash,
             pending_spawn_.spawn_pos,
             pending_spawn_.spawn_heading,
-            req_id,
-            status);
-
-        if (status == 1 && req_id == 0xFFFFFFFFu) {
-            // Queue temporarily busy; retry next poll.
-            pending_spawn_.queue_busy = true;
-            timing.back_off(elapsed);
-            return;
-        }
-        if (!accepted) {
-            abort_spawn("Vehicle spawn rejected (status=" + std::to_string(status) + ")");
+            vehicle_spawn_task_, &reason)) {
+            if (scarlett::is_transient_task_token_reason(reason)) {
+                pending_spawn_.waiting_for_task_token = true;
+                timing.back_off(elapsed);
+                return;
+            }
+            abort_spawn("Vehicle spawn failed: " + pending_spawn_.display_name + " (" + reason + ")");
             return;
         }
 
-        pending_spawn_.request_id = req_id;
         timing.submitted(elapsed);
-        pending_spawn_.phase = SpawnPhase::WaitingPoolResult;
+        pending_spawn_.phase = SpawnPhase::WaitingTaskResult;
         notify("Spawning " + pending_spawn_.display_name + "...");
         return;
     }
@@ -4527,25 +4531,17 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
     };
 
-    if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult) {
+    if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult) {
         auto found = pending_spawn_.result_vehicle;
         if (!found.valid()) {
-            const int match = scarlett::find_spawned_vehicle(
-                inv_, pending_spawn_.pool_before,
-                pending_spawn_.model_hash, pending_spawn_.spawn_pos, found);
-
-            if (match < 0) {
-                abort_spawn("Vehicle pool changed during spawn");
+            bool refused = false;
+            const int result = scarlett::poll_async_entity_task(vehicle_spawn_task_, found, refused);
+            if (result < 0) {
+                abort_spawn(std::string(refused ? "Vehicle spawn rejected: " : "Vehicle spawn failed: ") +
+                            pending_spawn_.display_name);
                 return;
             }
-            if (match > 1) {
-                abort_spawn("Spawned " + pending_spawn_.display_name + " (multiple nearby matches)");
-                return;
-            }
-            if (match == 0) {
-                timing.back_off(elapsed);
-                return;
-            }
+            if (result == 0) return;
 
             if (pending_spawn_.garage || pending_spawn_.factory_preset != 0u) {
                 pending_spawn_.result_vehicle = found;

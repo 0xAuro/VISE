@@ -962,7 +962,7 @@ private:
     enum class SpawnPhase {
         Idle,
         WaitingModel,
-        WaitingPoolResult,
+        WaitingTaskResult,
         PostProcessing,
     };
 
@@ -974,13 +974,11 @@ private:
         vise::Vec3 spawn_pos{};
         float spawn_heading = 0.0f;
         vise::NativeHandle owner_ped{};
-        scarlett::VehiclePoolSnapshot pool_before{};
         vise::NativeHandle result_vehicle{};
-        uint32_t request_id = 0xFFFFFFFFu;
         double elapsed_sec = 0.0;
         VehicleSpawnTiming timing{};
         vise::NativeHandle previous_vehicle{};
-        bool queue_busy = false;
+        bool waiting_for_task_token = false;
         std::optional<VehiclePreset> preset_to_apply;
         uint32_t factory_preset = 0u;
         int factory_preset_wait_ticks = 0;
@@ -1690,6 +1688,7 @@ private:
     double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
+    scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
     std::string pending_kit_name_;

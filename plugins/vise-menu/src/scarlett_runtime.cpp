@@ -3602,6 +3602,71 @@ bool is_transient_task_token_reason(std::string_view reason) noexcept {
            reason.substr(0u, kNoTokenPrefix.size()) == kNoTokenPrefix;
 }
 
+namespace {
+
+bool pin_async_entity_task(uintptr_t base, uintptr_t task, int32_t slot,
+                           AsyncEntityTask& out_task, std::string* out_reason) noexcept {
+    if (task < 0x10000u || !is_readable_region(task, 0x40u)) {
+        format_bad_task_ptr_reason(out_reason, task);
+        return false;
+    }
+    if (!seh_pin_task(base, out_task.holder, task)) {
+        assign_diag_reason(out_reason, "pin_failed");
+        return false;
+    }
+    const uint32_t strong = static_cast<uint32_t>(out_task.holder[0]);
+    if (strong == 0u) {
+        out_task = {};
+        assign_diag_reason(out_reason, "zero_strong_handle");
+        return false;
+    }
+    out_task.active = true;
+    out_task.strong_handle = strong;
+    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    return true;
+}
+
+} // namespace
+
+bool submit_vehicle_create_task(const natives::Invoker& inv,
+                                uint64_t model,
+                                vise::Vec3 pos,
+                                float heading_rad,
+                                AsyncEntityTask& out_task,
+                                std::string* out_reason) noexcept {
+    out_task = {};
+    assign_diag_reason(out_reason, "");
+    if (!inv.ready() || model == 0u || !finite_vec3(pos) || !std::isfinite(heading_rad)) {
+        assign_diag_reason(out_reason, "invalid_args");
+        return false;
+    }
+    const uintptr_t base = game_image_base();
+    if (base == 0u || !is_exec_rva(kRvaTaskPin) || !is_exec_rva(kRvaTaskUnpin)) {
+        assign_diag_reason(out_reason, "task_spawner_unavailable");
+        return false;
+    }
+    int32_t slot = -1;
+    uintptr_t prog = 0u;
+    uint32_t ranges = 0u;
+    const uint32_t token = find_script_task_token_diag(base, kVehicleTaskTypeHash, slot, prog, ranges);
+    if (token == 0u) {
+        format_no_token_reason(out_reason, slot, prog, ranges);
+        return false;
+    }
+
+    auto call = make_vehicle_create_task_call(model, pos, heading_rad, token);
+    if (!inv.call_raw(natives::hash::CREATE_VEHICLE_ASYNC, call)) {
+        assign_diag_reason(out_reason, "native_call_failed");
+        return false;
+    }
+    const uintptr_t task = static_cast<uintptr_t>(call.return_u64());
+    if (!pin_async_entity_task(base, task, slot, out_task, out_reason)) {
+        return false;
+    }
+    out_task.max_frames = 0;
+    return true;
+}
+
 bool submit_ped_create_task(const natives::Invoker& inv,
                             uint64_t model64,
                             vise::Vec3 pos,
@@ -3657,28 +3722,7 @@ bool submit_ped_create_task(const natives::Invoker& inv,
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
-    const uintptr_t task = static_cast<uintptr_t>(nc.return_u64());
-    if (task < 0x10000u || !is_readable_region(task, 0x40u)) {
-        format_bad_task_ptr_reason(out_reason, task);
-        return false;
-    }
-    if (!seh_pin_task(base, out_task.holder, task)) {
-        assign_diag_reason(out_reason, "pin_failed");
-        return false;
-    }
-    const uint32_t strong = static_cast<uint32_t>(out_task.holder[0]);
-    if (strong == 0u) {
-        out_task = {};
-        assign_diag_reason(out_reason, "zero_strong_handle");
-        return false;
-    }
-    out_task.active = true;
-    out_task.is_item_task = false;
-    out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
-    out_task.frames_polled = 0;
-    out_task.max_frames = 300;
-    return true;
+    return pin_async_entity_task(base, static_cast<uintptr_t>(nc.return_u64()), slot, out_task, out_reason);
 }
 
 bool submit_object_create_task(const natives::Invoker& inv,
@@ -3905,8 +3949,7 @@ int poll_async_entity_task(AsyncEntityTask& task,
         }
     }
 
-    ++task.frames_polled;
-    if (task.frames_polled >= task.max_frames) {
+    if (task.max_frames > 0 && ++task.frames_polled >= task.max_frames) {
         // Never unpin a still-running task (releasing an in-flight task corrupts the script heap).
         task.active = false;
         return -1;

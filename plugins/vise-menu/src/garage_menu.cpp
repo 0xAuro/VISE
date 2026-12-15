@@ -229,7 +229,7 @@ VehicleStanceController& Trainer::stance_controller_for(vise::NativeHandle vehic
 }
 
 void Trainer::discard_unfinished_garage_spawn() {
-    if (pending_spawn_.garage && pending_spawn_.phase == SpawnPhase::WaitingPoolResult &&
+    if (pending_spawn_.garage && pending_spawn_.phase == SpawnPhase::WaitingTaskResult &&
         pending_spawn_.result_vehicle.valid() &&
         inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_spawn_.result_vehicle)) {
         inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, pending_spawn_.result_vehicle);

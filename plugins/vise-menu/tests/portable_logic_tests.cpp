@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -3669,6 +3670,21 @@ void test_vehicle_spawn_timing() {
     }
 }
 
+void test_vehicle_spawn_task_arguments() {
+    constexpr uint64_t model = 0xEED924E131E0F119ull;
+    constexpr uint32_t token = 43842u;
+    const auto call = vise_menu::scarlett::make_vehicle_create_task_call(
+        model, {1.5f, -2.0f, 3.25f}, -0.5f, token);
+    const uint64_t expected[] = {
+        model, 0u, 0u, 0xFFFFFFFF00000000ull,
+        (uint64_t{std::bit_cast<uint32_t>(-2.0f)} << 32u) | std::bit_cast<uint32_t>(1.5f),
+        std::bit_cast<uint32_t>(3.25f), std::bit_cast<uint32_t>(-0.5f), 0x10100u,
+        0u, 0u, 0xBF80000000000000ull, 0u, 0u, token,
+    };
+    CHECK(call.ctx.arg_count == std::size(expected));
+    CHECK(std::equal(std::begin(expected), std::end(expected), call.ctx.args));
+}
+
 void test_kbd_nav_poller_text_input_and_repeat() {
     using namespace vise_menu;
 
@@ -3869,6 +3885,7 @@ void test_sony_hid_reports() {
 
 int main() {
     test_vehicle_spawn_timing();
+    test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();
     test_float_step_decimals();
     test_input_nav();
