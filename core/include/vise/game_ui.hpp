@@ -100,6 +100,25 @@ typedef struct vise_gameui_phone_call_info {
     uint32_t reserved;
 } vise_gameui_phone_call_info_t;
 
+/* Read-only grid for the currently registered home page. Copies only. */
+typedef struct vise_gameui_phone_tile_v1 {
+    uint32_t app_id;        /* raw tile id, may repeat for clones */
+    uint32_t label_hash;
+    uint64_t icon_key;
+    uint32_t enabled;
+    uint32_t notification_visible;
+} vise_gameui_phone_tile_v1;
+
+typedef struct vise_gameui_phone_grid_v1 {
+    uint32_t size;          /* caller sets sizeof(vise_gameui_phone_grid_v1) */
+    uint32_t count;
+    uint32_t list_changes;  /* list mutation count, not a global revision */
+    int32_t focused_index;  /* zero-based, -1 if unresolved or inputs disabled */
+    uint32_t inputs_enabled;
+    uint32_t reserved;
+    vise_gameui_phone_tile_v1 tiles[64];
+} vise_gameui_phone_grid_v1;
+
 /* map_style_add flags: which optional fields the style sets. */
 #define VISE_GAMEUI_MAP_STYLE_SPRITE_COLOR 0x1u
 #define VISE_GAMEUI_MAP_STYLE_FRAME_COLOR 0x2u
@@ -668,6 +687,12 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* picture_rgba)(
         void* ctx, const char* name, uint32_t width, uint32_t height,
         const uint8_t* pixels, size_t byte_len, uint64_t* out_key);
+
+    /* Script thread only. Non-consuming. Check table size before use.
+     * UNAVAILABLE during rebuild, off thread, or without a stable home.
+     * On any failure ignore out_grid. No game pointers are returned. */
+    vise_status_t (VISE_CALL* phone_grid_snapshot)(
+        void* ctx, vise_gameui_phone_grid_v1* out_grid);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

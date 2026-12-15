@@ -2933,7 +2933,7 @@ bool test_pause_settings_validation()
     CHECK(api->settings_row_add_ex(api->ctx, section, "Row", 0, 2, &id) ==
           VISE_ERR_INVALID_ARG);
     for (int i = 0; i < 8; ++i) {
-        char label[16] = {};
+        char label[32] = {};
         std::snprintf(label, sizeof(label), "Setting %d", i);
         CHECK(api->settings_row_add(api->ctx, section, label, &id) == VISE_OK);
         if (i == 0)
@@ -3240,8 +3240,38 @@ bool test_phone_app_grid()
 
     uint64_t args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
     void* cell[1] = {args};
+    vise_gameui_phone_grid_v1 grid{};
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_grid_snapshot) +
+                       sizeof(api->phone_grid_snapshot));
+    const char* status = nullptr;
+    CHECK(api->status(api->ctx, &status) == VISE_OK);
+    CHECK(status && std::strstr(status, "phone_grid_v1=ready") != nullptr);
+    CHECK(api->phone_grid_snapshot != nullptr);
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_ERR_INVALID_ARG);
+    grid.size = sizeof(grid);
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_ERR_UNAVAILABLE);
     game_ui_phone_register_object(cell, nullptr);
     CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home) + 8u);
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_OK);
+    CHECK(grid.count == 2u && grid.list_changes == 1u && grid.focused_index == -1);
+    CHECK(grid.inputs_enabled == 0u);
+    CHECK(grid.tiles[0].app_id == 0x1000u && grid.tiles[0].label_hash == 0x2000u);
+    CHECK(grid.tiles[0].icon_key == 0x3000u && grid.tiles[0].notification_visible == 0u);
+    home[8 + 0x40] = home[8 + 0x90] = 1u;
+    auto* const selected = reinterpret_cast<uint32_t*>(home + 8u + 0x44u);
+    *selected = 0x2001u;
+    items[1][0x18] = items[1][0x19] = 1u;
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_OK);
+    CHECK(grid.inputs_enabled == 1u && grid.focused_index == 1);
+    CHECK(grid.tiles[1].app_id == 0x1001u && grid.tiles[1].label_hash == 0x2001u);
+    CHECK(grid.tiles[1].icon_key == 0x3001u && grid.tiles[1].enabled == 1u);
+    CHECK(grid.tiles[1].notification_visible == 1u);
+    *reinterpret_cast<uint32_t*>(items[0] + 0xCu) = 0x2001u;
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_OK && grid.focused_index == -1);
+    *reinterpret_cast<uint32_t*>(items[0] + 0xCu) = 0x2000u;
+    home[8 + 0x40] = home[8 + 0x90] = 0u;
+    *selected = 0u;
+    items[1][0x18] = items[1][0x19] = 0u;
 
     uint32_t id = 0u;
     CHECK(api->phone_app_add(api->ctx, "vise_demo", "VISE", 0xABCull, &id) == VISE_OK);
@@ -3252,6 +3282,7 @@ bool test_phone_app_grid()
     uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
     void* clear_cell[1] = {clear_args};
     game_ui_phone_array_cleared(clear_cell, nullptr);
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_ERR_UNAVAILABLE);
     uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
     void* text_cell[1] = {text_args};
     game_ui_phone_text_created(text_cell, nullptr);
@@ -3298,6 +3329,9 @@ bool test_phone_app_grid()
           *reinterpret_cast<uint32_t*>(item + 0xCu));
     CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == 0u);
     CHECK(launch(0u));
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_OK);
+    CHECK(grid.count == 3u && grid.tiles[2].app_id == id && grid.focused_index == 2);
+    // Reading the grid must not consume the pending open event.
     CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == id);
     CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_OK && opened == 0u);
     uint32_t back[6] = {0xBB5C7348u, 0u, 0xDE4D21CBu};
@@ -4529,9 +4563,12 @@ bool test_phone_call_screen_gc_guard_and_validation()
 }
 
 struct FakeRadio {
+    // Exercise byte-addressed radio fields with a deliberately misaligned object.
+    alignas(void*) uint8_t padding = 0u;
     uint8_t object[0x20]{};
     uint8_t storage[0x100]{};
 };
+static_assert(offsetof(FakeRadio, object) == 1u);
 
 FakeRadio g_fake_radio;
 
@@ -4602,9 +4639,11 @@ void fake_radio_parser(void*, void* storage_field)
     auto* const object = static_cast<uint8_t*>(storage_field) - 8u;
     const uint64_t vtable = 0x140000000ull + 0x61DA110ull;
     std::memcpy(object, &vtable, sizeof(vtable));
-    *reinterpret_cast<void**>(object + 8u) = g_fake_radio.storage;
-    *reinterpret_cast<uint16_t*>(object + 0x10u) = 2u;
-    *reinterpret_cast<uint16_t*>(object + 0x12u) = 2u;
+    uint8_t* const storage = g_fake_radio.storage;
+    const uint16_t count = 2u;
+    std::memcpy(object + 8u, &storage, sizeof(storage));
+    std::memcpy(object + 0x10u, &count, sizeof(count));
+    std::memcpy(object + 0x12u, &count, sizeof(count));
     std::memset(g_fake_radio.storage, 0, sizeof(g_fake_radio.storage));
     for (uint32_t i = 0; i < 2u; ++i) {
         uint32_t station = 0x11110000u + i;
@@ -4639,8 +4678,11 @@ bool test_radio()
     uint32_t id = 0u;
     CHECK(api->radio_station_add(api->ctx, "VISE Radio", 0u, &id) == VISE_OK);
     CHECK(id != 0u);
-    CHECK(*reinterpret_cast<uint16_t*>(g_fake_radio.object + 0x10u) == 3u);
-    auto* const storage = *reinterpret_cast<uint8_t**>(g_fake_radio.object + 8u);
+    uint16_t listed = 0u;
+    std::memcpy(&listed, g_fake_radio.object + 0x10u, sizeof(listed));
+    CHECK(listed == 3u);
+    uint8_t* storage = nullptr;
+    std::memcpy(&storage, g_fake_radio.object + 8u, sizeof(storage));
     uint32_t display = 0u;
     std::memcpy(&display, storage + 2u * 0x18u + 4u, sizeof(display));
     CHECK(display == game_ui_text_add("VISE Radio"));
@@ -4677,7 +4719,8 @@ bool test_radio()
     CHECK(api->radio_tile_set(api->ctx, id, 0u) == VISE_OK);
     CHECK(api->radio_station_remove(api->ctx, id) == VISE_OK);
     CHECK(api->radio_station_remove(api->ctx, second_id) == VISE_OK);
-    CHECK(*reinterpret_cast<uint16_t*>(g_fake_radio.object + 0x10u) == 2u);
+    std::memcpy(&listed, g_fake_radio.object + 0x10u, sizeof(listed));
+    CHECK(listed == 2u);
 
     CHECK(api->radio_station_add(api->ctx, "", 0u, &id) == VISE_ERR_INVALID_ARG);
     CHECK(api->radio_station_remove(api->ctx, 0u) == VISE_ERR_INVALID_ARG);
@@ -4709,9 +4752,11 @@ void fake_radio_parser_null_storage(void*, void* storage_field)
     auto* const object = static_cast<uint8_t*>(storage_field) - 8u;
     const uint64_t vtable = 0x140000000ull + 0x61DA110ull;
     std::memcpy(object, &vtable, sizeof(vtable));
-    *reinterpret_cast<void**>(object + 8u) = g_radio_null_storage ? nullptr : g_fake_radio.storage;
-    *reinterpret_cast<uint16_t*>(object + 0x10u) = 2u;
-    *reinterpret_cast<uint16_t*>(object + 0x12u) = 2u;
+    uint8_t* const storage = g_radio_null_storage ? nullptr : g_fake_radio.storage;
+    const uint16_t count = 2u;
+    std::memcpy(object + 8u, &storage, sizeof(storage));
+    std::memcpy(object + 0x10u, &count, sizeof(count));
+    std::memcpy(object + 0x12u, &count, sizeof(count));
 }
 
 void* fake_allocate_fail(uint64_t)

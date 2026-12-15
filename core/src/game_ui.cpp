@@ -1837,7 +1837,7 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
                       settings_state);
     }
 
-    const char* phone_call_screen_state =
+    const char* phone_surface_state =
         runtime.phone_ready.load(std::memory_order_acquire)
             ? "ready"
             : (runtime.phone_symbols_ok ? "symbols_ok" : "not_supported");
@@ -1849,7 +1849,7 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
             "prompt=%s (verified %u of %u); groups=prompts; "
             "pictures=%s (verified %u of %u, override=%s); text=%s; pages=%s (verified %u of %u); "
             "radio=%s (verified %u of %u); phone=%s (verified %u of %u); "
-            "phone_app_events=%s; phone_contacts=%s; phone_call_screen=%s; "
+            "phone_app_events=%s; phone_contacts=%s; phone_call_screen=%s; phone_grid_v1=%s; "
             "map=%s (verified %u of %u); map_sprites=%s (verified %u of %u); "
             "map_rows=%s (verified %u of %u); %s",
             runtime.hud_ready ? "ready" : "unavailable", runtime.status_hud_verified,
@@ -1868,7 +1868,8 @@ void refresh_game_ui_status(GameUiRuntime& runtime) noexcept
             runtime.status_phone_verified, static_cast<unsigned>(phone_symbol_count),
             runtime.phone_events_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
             runtime.phone_contacts_ready.load(std::memory_order_acquire) ? "ready" : "not_supported",
-            phone_call_screen_state,
+            phone_surface_state,
+            phone_surface_state,
             map_state,
             runtime.status_map_verified, static_cast<unsigned>(map_symbol_count),
             map_sprites_state,
@@ -5808,7 +5809,7 @@ bool read_phone_grid_bounds(uint64_t home, PhoneGrid& grid) noexcept
 }
 
 bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32_t& label,
-                     uint8_t* enabled = nullptr) noexcept
+                     uint8_t* enabled = nullptr, uint64_t* out_item = nullptr) noexcept
 {
     uint64_t wrapper = 0u;
     uint64_t item = 0u;
@@ -5816,7 +5817,7 @@ bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32
     uint64_t item_class = 0u;
     uint32_t wrapper_type = 0u;
     uint32_t item_type = 0u;
-    return index < grid.count &&
+    const bool ok = index < grid.count &&
            phone_read(grid.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
                       wrapper) &&
            phone_read(wrapper, wrapper_class) &&
@@ -5827,6 +5828,90 @@ bool read_phone_tile(const PhoneGrid& grid, uint32_t index, uint32_t& id, uint32
            phone_read(item + 8u + phone_item_id, id) &&
            phone_read(item + 8u + phone_item_label, label) &&
            (!enabled || phone_read(item + 8u + phone_item_enabled, *enabled));
+    if (ok && out_item)
+        *out_item = item + 8u;
+    return ok;
+}
+
+struct PhoneGridRead {
+    GameUiRuntime& runtime;
+    vise_gameui_phone_grid_v1 out{};
+    bool done = false;
+};
+
+void phone_grid_read_checked(void* user)
+{
+    auto& read = *static_cast<PhoneGridRead*>(user);
+    auto& rt = read.runtime;
+    const auto home = rt.phone_home.load(std::memory_order_acquire);
+    if (!home || rt.phone_fill_active.load(std::memory_order_acquire))
+        return;
+
+    PhoneGrid grid{};
+    auto& out = read.out;
+    uint8_t inputs{}, shown{};
+    uint32_t focus{};
+    if (!read_phone_grid_bounds(home, grid) || grid.count > std::size(out.tiles) ||
+        !phone_read(home + phone_field_enable_inputs, inputs) || inputs > 1u ||
+        !phone_read(home + phone_field_show_app_name, shown) || shown > 1u ||
+        !phone_read(home + phone_field_focused_label, focus))
+        return;
+
+    out.size = sizeof(out);
+    out.count = grid.count;
+    out.list_changes = grid.changes;
+    out.inputs_enabled = inputs;
+    out.focused_index = -1;
+    unsigned matches = 0u;
+    for (uint32_t i = 0; i < grid.count; ++i) {
+        uint64_t item{};
+        uint8_t enabled{}, dot{};
+        auto& tile = out.tiles[i];
+        if (!read_phone_tile(grid, i, tile.app_id, tile.label_hash, &enabled, &item) ||
+            !phone_read(item + phone_item_icon, tile.icon_key) ||
+            enabled > 1u ||
+            !phone_read(item + phone_item_dot, dot) || dot > 1u)
+            return;
+        tile.enabled = enabled;
+        tile.notification_visible = dot;
+        if (inputs && shown && focus && tile.label_hash == focus) {
+            ++matches;
+            out.focused_index = static_cast<int32_t>(i);
+        }
+    }
+    // A label can be shared by multiple tiles, including clones.
+    if (matches != 1u)
+        out.focused_index = -1;
+
+    PhoneGrid end{};
+    uint32_t final_focus{};
+    uint8_t final_inputs{}, final_shown{};
+    if (!read_phone_grid_bounds(home, end) || end.list != grid.list ||
+        end.storage != grid.storage || end.count != grid.count || end.changes != grid.changes ||
+        !phone_read(home + phone_field_focused_label, final_focus) || final_focus != focus ||
+        !phone_read(home + phone_field_enable_inputs, final_inputs) || final_inputs != inputs ||
+        !phone_read(home + phone_field_show_app_name, final_shown) || final_shown != shown ||
+        rt.phone_home.load(std::memory_order_acquire) != home ||
+        rt.phone_fill_active.load(std::memory_order_acquire))
+        return;
+    read.done = true;
+}
+
+vise_status_t VISE_CALL api_phone_grid_snapshot(void* ctx, vise_gameui_phone_grid_v1* out) noexcept
+{
+    auto* rt = static_cast<GameUiRuntime*>(ctx);
+    if (!rt || !out || out->size < sizeof(*out))
+        return VISE_ERR_INVALID_ARG;
+    if (!rt->phone_ready.load(std::memory_order_acquire) ||
+        rt->phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    if (!rt->thread_ready || !rt->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    PhoneGridRead read{*rt};
+    if (invoke_guarded(&phone_grid_read_checked, &read).faulted || !read.done)
+        return VISE_ERR_UNAVAILABLE;
+    *out = read.out;
+    return VISE_OK;
 }
 
 bool phone_has_stock_tile_in_range(
@@ -14321,9 +14406,10 @@ void radio_rebuild_thunk(void* user)
     }
 
     auto* const radio = static_cast<uint8_t*>(runtime.radio_object);
-    *reinterpret_cast<void**>(radio + 8u) = storage;
-    *reinterpret_cast<uint16_t*>(radio + 0x10u) = static_cast<uint16_t>(call.total);
-    *reinterpret_cast<uint16_t*>(radio + 0x12u) = static_cast<uint16_t>(call.total);
+    const auto count = static_cast<uint16_t>(call.total);
+    std::memcpy(radio + 8u, &storage, sizeof(storage));
+    std::memcpy(radio + 0x10u, &count, sizeof(count));
+    std::memcpy(radio + 0x12u, &count, sizeof(count));
     call.ok = true;
 }
 
@@ -14371,8 +14457,8 @@ void radio_parse_probe_thunk(void* user)
         reinterpret_cast<const void*>(static_cast<uintptr_t>(probe.image_base + radio_vtable_rva)))
         return;
     auto* const bytes = static_cast<uint8_t*>(probe.radio);
-    probe.count = *reinterpret_cast<uint16_t*>(bytes + 0x10u);
-    probe.storage = *reinterpret_cast<uint8_t**>(bytes + 8u);
+    std::memcpy(&probe.count, bytes + 0x10u, sizeof(probe.count));
+    std::memcpy(&probe.storage, bytes + 8u, sizeof(probe.storage));
     probe.valid = true;
 }
 
@@ -16694,6 +16780,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_open_app = &api_phone_open_app;
     api.picture_rgba = &api_picture_rgba;
     api.phone_messages = &api_phone_messages;
+    api.phone_grid_snapshot = &api_phone_grid_snapshot;
     return &api;
 }
 
