@@ -10,6 +10,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.1] - 2026-12-16
+
+Full release notes: [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md).
+
+### Added
+
+- **ViceHook Direct2D Overlay Parity (`compat/vicehook/`, `core/`, #281 by @ssyst3mfr):** renders ViceHook overlays with Direct2D, preserves all 54 existing export ordinals, and adds 8 overlay extension exports (**62 exports** total: `drawTextFont`, `drawPoly`, `drawLine`, `beginMask`, `endMask`, `drawImageAdd`, `preloadTextures`, `releaseTexture`).
+- **`VISE::_GIVE_ITEM_TO_PED` (`core/`, `sdk/luau/`, #277 by @keiranross):** adds tracked inventory item grant requests for giving weapons and items to the player or script-spawned peds, with synced Luau declarations and offline tests.
+- **Cross-Platform Mod Test Kit 2.0 (`hosts/mod-test/`, `scripts/vise-manage.py`, `scripts/lib/vise_test.luau`, #276 by @iWebbIO):** runs offline Luau mod tests on Windows and Linux with richer fakes, hot-reload and storage fixtures, JSON/JUnit reports, watch mode, and CTest coverage for core Luau libraries.
+- **VISE Menu Row Key Bindings (`plugins/vise-menu/`, #273 by @hajrs):** press `Ctrl+K` on any bindable menu row to bind a keyboard chord with Always / On-Foot / In-Vehicle conditions (`Settings > Key Bindings`, stored in `vise-menu-settings.json`, disabled by default), backed by unique locale-independent row IDs across 594 reachable pages.
+- **Dynamic RGBA Pictures & BuckMe Bank Balance (`core/`, `plugins/luau/`, `hosts/mod-test/`):** adds `vise.gameui.picture_rgba(name, width, height, pixels)`, `vise.gameui.picture_release(key)`, and `VISE::_GET_BANK_BALANCE` (plus backwards-compatible `VISE::_LX_BANK` alias) so mods like Leonida Exchange run natively on stock VISE.
+- **Phone Grid Snapshot C ABI, Luau Phone Inspection & Single-Slot Paging (`core/src/game_ui.cpp`, `core/include/vise/game_ui.hpp`, `plugins/luau/`, #282):** integrates Ethanfel's non-consuming `phone_grid_snapshot` C ABI (`phone_grid_v1=ready`), adds `selected_app`, `home_apps`, `unlocked_apps`, `home_status`, `open_app`, and `messages` to `vise.gameui.phone`, and cycles all 32 custom apps cleanly when only 1 free phone grid slot is available (#282).
+- **Title Map Sprite Swapping (`core/`, `plugins/luau/`, `scripts/lib/game_ui.luau`, #288 by @keiranross):** adds `map_sprite_swap` across the C ABI, Luau bridge, and `GameUI.map` facade to override title map and HUD blip sprite hashes non-destructively.
+- **Configurable Text Label Override Limits (`core/`, `scripts/vise-manage.py`, #287 by @xreyuk):** raises default `VISE::_SET_TEXT_LABEL` limits from `64 / 64 KiB` to **`256 overrides / 256 KiB`**, configurable via `text_label_max_overrides` and `text_label_store_kib` under `[vise]` in `vise.ini` (clamped and logged at startup).
+- **Kelvaroq Script-Hook Adapter & Bundle Packager (`adapters/kelvaroq/`, `docs/kelvaroq.md`, `scripts/package-kelvaroq-bundle.ps1`, #285 by @5TXdYWK):** adds `vise_kelvaroq_hook.dll`, offline CTest coverage, documentation, and a shared bundle packager.
+
+### Fixed
+
+- **AMD-NR OptiScaler & ReShade Invisible Menu Overlay (`plugins/vise-menu/src/overlay_d3d11.cpp`, #280, #283):** presents `vise-menu`'s D3D11 overlay through a native `IDCompositionSurface` instead of `CreateSwapChainForComposition`, preventing third-party DXGI swapchain COM wrappers from hiding the overlay while keeping the HWND fallback and logging the chosen mode in `vise.log`.
+- **Story Flow Unavailable on Live `1.0.2.1` (`core/src/story_flow.cpp`, `core/src/core_dll.cpp`, #284):** dispatches queued story flow work on the story interpreter's TLS context and verifies/logs all four `VISE::_FLOW_*` entry points at startup.
+- **DualSense Adaptive Triggers & Sony HID Controller Support (`plugins/luau/src/input_pad.cpp`, `plugins/vise-menu/src/sdl3_gamepad.hpp`, `plugins/vise-menu/src/hid_gamepad.hpp`):** borrows runner-owned SDL3 handles via `SDL_GetGamepadFromID` without loading `SDL3.dll` on runners that do not ship it, and adds a strictly read-only USB/Bluetooth HID fallback for DualShock 4, DualSense, and DualSense Edge.
+- **Async Vehicle Spawn Completion (`plugins/vise-menu/`, #286 by @itzdaimy):** polls the pinned vehicle creation task directly for the spawned vehicle handle and releases pins safely after cancellation, fixing `Vehicle spawn timed out (finding vehicle)` and wait-time FPS drops on VODKA.
+- **VISE Menu Hardcoded `8/8` Luau Script Cap (`plugins/vise-menu/src/luau_script_manager.hpp`, `trainer.cpp`):** reads `[luau] max_scripts` and `max_source_bytes` from `vise.ini` (default `32`, max `64`) instead of rejecting enables past `8` scripts.
+- **Custom Animation Player & God Mode Fall Alert State (`plugins/vise-menu/`, #275):** confirms live game animation playback before reporting success and clears lingering combat/action mode after protected God Mode falls.
+- **Kerosene + VISE Installer & Standalone `ViceHook.dll` Backup (`scripts/Install-VISE.cmd`, `scripts/vise-manage.py`, #289):** backs up and replaces conflicting standalone `ViceHook.dll` copies at runner root or in `plugins/`, reactivates both menus cleanly on Kerosene + VISE installs, and preserves existing keybindings.
+- **Runtime & CI Reliability (`core/src/native_registry.cpp`, `core/src/game_ui.cpp`):** scopes `NativeRegistry::invoke` / `invoke_interface` map iterators prior to handler dispatch to prevent Debug SEH iterator corruption, and eliminates misaligned pointer reads in `game_ui.cpp` under UBSan.
+
+---
+
 ## [0.6.0] - 2026-12-15
 
 Full release notes: [`docs/releases/v0.6.0.md`](docs/releases/v0.6.0.md).
