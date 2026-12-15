@@ -20,6 +20,18 @@ First-party, clean-room MIT trainer plugin for **GTA VI (1.0.2.1)** built strict
 | `W A S D` / `Space` / `Ctrl` / `Shift` / `Alt` | Noclip or Freecam flight (works even while menu is open) |
 | `I J K L` / `Q E` / `R` | Freecam pitch/yaw look, roll tilt, and level horizon |
 | `E` (in vehicle) | Horn Boost when enabled |
+| `Ctrl+K` (menu open) | Bind the highlighted row to a key |
+
+## Row Key Bindings
+
+Action, toggle, slider, and choice rows can run from a key or a `Ctrl` / `Alt` / `Shift` chord while the menu is closed. Bindings are **empty and off by default**.
+
+- Highlight a row, press `Ctrl+K`, and press the key or chord. Use `Esc` to cancel or `Delete` to remove the binding. The prompt stays open until the key is released to prevent accidental menu navigation. Binding a row again replaces its key. The per-object and nearby-NPC pages use positions in changing lists, so their rows are unavailable for binding.
+- Turn on bindings in **Settings → Key Bindings**. Press `Enter` on a binding to cycle **Always / On foot only / In a vehicle only**. Use `F7`, `X`, or `Square` to remove it. Press **Remove All Key Bindings** twice to clear the list.
+- A binding performs the same action as `Enter` on the row. Toggles flip, sliders apply their current value, and choices step to the next option. Submenus, searches, and text prompts are unavailable for binding.
+- Bindings run once per press when the menu and prompts are closed, the game has focus, and the script thread is live. A bare `F9` binding works while holding `Shift`, and `Ctrl+F9` takes precedence over `F9` while `Ctrl` is held. `Alt` must match the binding exactly. The game also receives the keystroke.
+- `Alt+F4`, keys used by Quick Hotkeys, and chords assigned to another row are reserved. The menu opens with `Insert` by default. Choosing `F4` keeps `Insert` as a secondary key. Menu keys require `Alt` in a row binding, with a warning. `Esc`, `Enter`, and `Delete` are reserved for prompts. Plain letters, digits, `Space`, `Tab`, supported mouse buttons, and `F2` (vise-mnk) are allowed with a warning.
+- `vise-menu-settings.json` stores up to 64 bindings under `"row_key_bindings"`, using text chords such as `"Ctrl+F9"`. Stable row IDs such as `"self/god_mode"` use the page ID and untranslated label. Bindings survive language changes, and missing rows appear as `N/A`.
 
 ## Menu Tree
 

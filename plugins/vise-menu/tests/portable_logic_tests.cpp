@@ -18,6 +18,7 @@
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
 #include "relationship_logic.hpp"
+#include "row_key_bindings.hpp"
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
@@ -32,6 +33,7 @@
 #include "world_poi_catalog.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -3645,6 +3647,545 @@ void test_relationship_logic() {
     }
 }
 
+// Row key bindings (issue #219): ids, chords, conflicts, firing, capture, persistence.
+void test_row_key_bindings_portable() {
+    using namespace vise_menu;
+
+    // --- Stable row ids ---------------------------------------------------
+    CHECK(make_row_slug("Godmode") == "godmode");
+    CHECK(make_row_slug("Heal & Repair") == "heal_repair");
+    CHECK(make_row_slug("  Teleport to Waypoint!  ") == "teleport_to_waypoint");
+    CHECK(make_row_slug("Recently Spawned Vehicles (3)") == "recently_spawned_vehicles");
+    CHECK(make_row_slug("Recently Spawned Vehicles (10)") == "recently_spawned_vehicles");
+    CHECK(make_row_slug("Bookmarks (12/64)") == "bookmarks");
+    CHECK(make_row_slug("Fast Run (45%)") == "fast_run");
+    CHECK(make_row_slug("Godmode (On)") == "godmode_on");     // Not a counter: kept.
+    CHECK(make_row_slug("Protagonist (Jason <-> Lucia)") == "protagonist_jason_lucia");
+    CHECK(make_row_slug("(5)") == "5");                        // Nothing before it: kept.
+    CHECK(make_row_slug("") == "row");
+    CHECK(make_row_slug(" -- ") == "row");
+    CHECK(make_row_slug("Caf\xC3\xA9") == "cafc3a9");          // Non-ASCII: hex bytes.
+    CHECK(make_row_slug(std::string(300, 'a')).size() == kMaxRowSlugLen);
+    CHECK(make_row_slug("A_B") == make_row_slug("a b"));       // Documented: same slug.
+    CHECK(make_row_slug("Speed x2 (2x)") == "speed_x2");
+
+    CHECK(make_row_id("self", "Godmode") == "self/godmode");
+    CHECK(make_row_id("", "Godmode").empty());
+    CHECK(make_row_id("bad page", "Godmode").empty());
+    CHECK(make_row_id("ext_my.plugin:page", "Do It") == "ext_my.plugin:page/do_it");
+    CHECK(is_valid_row_id("self/godmode"));
+    CHECK(is_valid_row_id("ext_a/b/c"));
+    CHECK(!is_valid_row_id("godmode"));
+    CHECK(!is_valid_row_id("/godmode"));
+    CHECK(!is_valid_row_id("self/"));
+    CHECK(!is_valid_row_id("self/god mode"));
+    CHECK(!is_valid_row_id("self/\"x\""));
+    CHECK(!is_valid_row_id(std::string(kMaxRowIdLen + 1u, 'a') + "/x"));
+    CHECK(row_id_page("self/godmode") == "self");
+    CHECK(row_id_page("ext_a/b/c") == "ext_a/b");
+    CHECK(row_id_page("nopage").empty());
+
+    {
+        struct FakeRow {
+            std::string id;
+            std::string label;
+            bool header = false;
+        };
+        std::vector<FakeRow> rows = {
+            {"", "PLAYER", true},
+            {"", "Godmode", false},
+            {"", "Godmode", false},
+            {"", "godmode!", false},
+            {"self/custom_heal", "Heal (live label 42 HP)", false},
+            {"", "PLAYER", true},
+            {"bad id", "Fix", false},
+        };
+        assign_row_ids("self", rows, [](const FakeRow& r) { return r.header; });
+        CHECK(rows[0].id.empty());
+        CHECK(rows[1].id == "self/godmode");
+        CHECK(rows[2].id == "self/godmode~2");
+        CHECK(rows[3].id == "self/godmode~3");
+        CHECK(rows[4].id == "self/custom_heal"); // Explicit id wins.
+        CHECK(rows[5].id.empty());
+        CHECK(rows[6].id == "self/fix");         // Invalid explicit id: derived instead.
+        // Same input, same ids (deterministic), whatever ran before.
+        std::vector<FakeRow> again = {{"", "PLAYER", true}, {"", "Godmode", false}, {"", "Godmode", false}};
+        assign_row_ids("self", again, [](const FakeRow& r) { return r.header; });
+        CHECK(again[1].id == "self/godmode" && again[2].id == "self/godmode~2");
+
+        std::vector<FakeRow> collisions = {
+            {"", "Godmode", false},
+            {"other/fix", "Godmode", false},
+            {"self/godmode~2", "Independent Row", false},
+        };
+        assign_row_ids("self", collisions, [](const FakeRow& r) { return r.header; });
+        CHECK(collisions[0].id == "self/godmode");
+        CHECK(collisions[1].id == "self/godmode~3");
+        CHECK(collisions[2].id == "self/godmode~2");
+    }
+
+    CHECK(sanitize_row_binding_label("Caf\xC3\xA9") == "Caf\xC3\xA9");
+    const std::string full_label(kMaxRowBindingLabelLen - 2u, 'a');
+    CHECK(sanitize_row_binding_label(full_label + "\xC3\xA9x") == full_label + "\xC3\xA9");
+    CHECK(sanitize_row_binding_label(full_label + "a\xC3\xA9") == full_label + "a");
+
+    // --- Chords -----------------------------------------------------------
+    {
+        int named = 0;
+        for (const auto& e : kKeyNames) {
+            ++named;
+            CHECK(e.name != nullptr && std::string_view(e.name).find('+') == std::string_view::npos);
+            CHECK(vk_for_key_name(e.name) == e.vk);
+            if (!is_bindable_vk(e.vk)) {
+                CHECK(!parse_key_chord(e.name).has_value());
+                continue;
+            }
+            for (int m = 0; m < 8; ++m) {
+                KeyChord c{};
+                c.vk = e.vk;
+                c.ctrl = (m & 1) != 0;
+                c.alt = (m & 2) != 0;
+                c.shift = (m & 4) != 0;
+                const std::string text = format_key_chord(c);
+                const auto back = parse_key_chord(text);
+                CHECK(back.has_value() && *back == c);
+            }
+        }
+        CHECK(named > 100);
+    }
+    {
+        const auto c = parse_key_chord("  shift + ctrl+f9 ");
+        CHECK(c.has_value() && c->vk == 0x78 && c->ctrl && c->shift && !c->alt);
+        CHECK(c.has_value() && format_key_chord(*c) == "Ctrl+Shift+F9");
+        const auto ck = parse_key_chord("Control+Alt+K");
+        CHECK(ck.has_value() && ck->ctrl && ck->alt && ck->vk == 'K');
+        CHECK(parse_key_chord("NumAdd").has_value());
+        CHECK(parse_key_chord("Mouse5").has_value());
+        CHECK(!parse_key_chord("").has_value());
+        CHECK(!parse_key_chord("Ctrl+").has_value());
+        CHECK(!parse_key_chord("+F9").has_value());
+        CHECK(!parse_key_chord("Ctrl+Ctrl+F9").has_value());
+        CHECK(!parse_key_chord("F9+F10").has_value());
+        CHECK(!parse_key_chord("Shift").has_value());
+        CHECK(!parse_key_chord("Esc").has_value());
+        CHECK(!parse_key_chord("Escape").has_value());
+        CHECK(!parse_key_chord("Enter").has_value());
+        CHECK(!parse_key_chord("Delete").has_value());
+        CHECK(!parse_key_chord("Hyper+F9").has_value());
+        CHECK(!parse_key_chord(std::string(100, 'F')).has_value());
+        CHECK(format_key_chord(KeyChord{}).empty());
+        CHECK(format_key_chord(KeyChord{0x07, false, false, false}).empty());
+        CHECK(is_modifier_vk(0x10) && is_modifier_vk(0xA3) && is_modifier_vk(0x5B) && !is_modifier_vk('K'));
+        CHECK(!is_bindable_vk(0x01) && !is_bindable_vk(0x02) && !is_bindable_vk(0x10));
+    }
+
+    // --- Conditions -------------------------------------------------------
+    CHECK(bind_condition_allows(BindCondition::Always, false) && bind_condition_allows(BindCondition::Always, true));
+    CHECK(bind_condition_allows(BindCondition::OnFoot, false) && !bind_condition_allows(BindCondition::OnFoot, true));
+    CHECK(!bind_condition_allows(BindCondition::InVehicle, false) && bind_condition_allows(BindCondition::InVehicle, true));
+    CHECK(next_bind_condition(BindCondition::Always) == BindCondition::OnFoot);
+    CHECK(next_bind_condition(BindCondition::OnFoot) == BindCondition::InVehicle);
+    CHECK(next_bind_condition(BindCondition::InVehicle) == BindCondition::Always);
+    for (BindCondition c : {BindCondition::Always, BindCondition::OnFoot, BindCondition::InVehicle}) {
+        CHECK(parse_bind_condition(bind_condition_token(c)) == c);
+    }
+    CHECK(parse_bind_condition("whatever") == BindCondition::Always);
+
+    // --- Conflicts --------------------------------------------------------
+    {
+        RowBindingConflictContext ctx{};
+        ctx.menu_toggle_vks = menu_toggle_keys(0x73); // F4 + Insert
+        ctx.quick_hotkey_vks = {0x78, 0};             // F9 is a Quick Hotkey
+        std::vector<RowKeyBinding> existing;
+        RowKeyBinding heal{};
+        heal.row_id = "self/heal";
+        heal.chord = *parse_key_chord("Ctrl+F10");
+        heal.label = "Heal";
+        existing.push_back(heal);
+
+        auto verdict = [&](std::string_view key, std::string_view row = "self/godmode") {
+            return check_row_binding(*parse_key_chord(key), row, existing, ctx).verdict;
+        };
+        CHECK(verdict("F4") == RowBindVerdict::Refuse);
+        CHECK(verdict("Ctrl+F4") == RowBindVerdict::Refuse);
+        CHECK(verdict("Insert") == RowBindVerdict::Refuse);
+        CHECK(verdict("Alt+F4") == RowBindVerdict::Refuse);      // Windows closes the game.
+        CHECK(verdict("Ctrl+Alt+F4") == RowBindVerdict::Refuse);
+        CHECK(check_row_binding(*parse_key_chord("Alt+F4"), "self/godmode", existing, ctx).reason.find("closes") !=
+              std::string::npos);
+        CHECK(verdict("Alt+Insert") == RowBindVerdict::Warn);      // Menu key without Alt opens the menu.
+        CHECK(verdict("Shift+F4") == RowBindVerdict::Refuse);
+        CHECK(is_forbidden_row_chord(*parse_key_chord("Alt+F4")));
+        CHECK(!is_forbidden_row_chord(*parse_key_chord("Alt+F5")));
+        CHECK(verdict("F9") == RowBindVerdict::Refuse);
+        CHECK(verdict("Ctrl+F9") == RowBindVerdict::Refuse); // Quick Hotkeys ignore modifiers.
+        const RowBindCheck dup = check_row_binding(*parse_key_chord("Ctrl+F10"), "self/godmode", existing, ctx);
+        CHECK(dup.verdict == RowBindVerdict::Refuse && dup.conflict_index == 0u &&
+              dup.reason.find("Heal") != std::string::npos);
+        CHECK(verdict("Ctrl+F10", "self/heal") == RowBindVerdict::Ok); // Same row, same key.
+        CHECK(verdict("F10") == RowBindVerdict::Ok);                   // Different modifiers.
+        CHECK(verdict("F2") == RowBindVerdict::Warn);
+        CHECK(verdict("G") == RowBindVerdict::Warn);
+        CHECK(verdict("Ctrl+G") == RowBindVerdict::Ok);
+        CHECK(verdict("Space") == RowBindVerdict::Warn);
+        CHECK(verdict("Num7") == RowBindVerdict::Ok);
+        CHECK(check_row_binding(*parse_key_chord("F11"), "nope", existing, ctx).verdict == RowBindVerdict::Refuse);
+        CHECK(check_row_binding(KeyChord{0x0D, false, false, false}, "self/x", existing, ctx).verdict ==
+              RowBindVerdict::Refuse);
+
+        RowBindingConflictContext home_ctx{};
+        home_ctx.menu_toggle_vks = menu_toggle_keys(0x24); // Home only
+        CHECK(check_row_binding(*parse_key_chord("F4"), "self/godmode", {}, home_ctx).verdict == RowBindVerdict::Ok);
+        CHECK(check_row_binding(*parse_key_chord("Home"), "self/godmode", {}, home_ctx).verdict == RowBindVerdict::Refuse);
+        CHECK(check_row_binding(*parse_key_chord("Alt+Home"), "self/godmode", {}, home_ctx).verdict == RowBindVerdict::Warn);
+        CHECK(check_row_binding(*parse_key_chord("Alt+F4"), "self/godmode", {}, home_ctx).verdict == RowBindVerdict::Refuse);
+
+        std::vector<RowKeyBinding> full;
+        for (std::size_t i = 0u; i < kMaxRowKeyBindings; ++i) {
+            RowKeyBinding b{};
+            b.row_id = "page/row" + std::to_string(i);
+            b.chord = KeyChord{0x70 + static_cast<int>(i % 24u), (i / 24u) == 1u, (i / 24u) == 2u, false};
+            full.push_back(b);
+        }
+        CHECK(check_row_binding(*parse_key_chord("Ctrl+Alt+Shift+Num1"), "page/new", full, home_ctx).verdict ==
+              RowBindVerdict::Refuse);
+        CHECK(check_row_binding(*parse_key_chord("Ctrl+Alt+Shift+Num1"), "page/row3", full, home_ctx).verdict ==
+              RowBindVerdict::Ok); // Rebinding an existing row is fine at the cap.
+    }
+
+    // --- Firing -----------------------------------------------------------
+    {
+        std::array<bool, 256> keys{};
+        auto down = [&](int vk) { return vk > 0 && vk < 256 && keys[static_cast<std::size_t>(vk)]; };
+        std::vector<RowKeyBinding> b(4);
+        b[0].row_id = "self/godmode";  b[0].chord = *parse_key_chord("F9");
+        b[1].row_id = "self/heal";     b[1].chord = *parse_key_chord("Ctrl+F9");
+        b[2].row_id = "veh/fix";       b[2].chord = *parse_key_chord("F10"); b[2].condition = BindCondition::InVehicle;
+        b[3].row_id = "self/jump";     b[3].chord = *parse_key_chord("F11"); b[3].condition = BindCondition::OnFoot;
+
+        RowBindingFireContext live{};
+        live.enabled = true;
+        live.foreground = true;
+        live.natives_ready = true;
+        RowBindingPoller poller{};
+
+        CHECK(poller.poll(b, live, down).fired.empty());
+        keys[0x78] = true;                                   // F9 down
+        auto r = poller.poll(b, live, down);
+        CHECK(r.fired.size() == 1u && r.fired[0] == 0u);
+        CHECK(poller.poll(b, live, down).fired.empty());     // Held: no repeat.
+        CHECK(poller.poll(b, live, down).fired.empty());
+        keys[0x78] = false;
+        CHECK(poller.poll(b, live, down).fired.empty());     // Release: nothing.
+        keys[0x11] = true;                                   // Ctrl held
+        keys[0x78] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.size() == 1u && r.fired[0] == 1u);     // Only the exact chord.
+        keys[0x11] = false;
+        keys[0x78] = false;
+        (void)poller.poll(b, live, down);
+
+        // Most specific match: a bare-key binding still fires while Shift (sprint)
+        // is held; Ctrl+F9 wins over F9 while Ctrl+Shift is held; Alt must match.
+        keys[0x10] = true;
+        keys[0x78] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.size() == 1u && r.fired[0] == 0u);
+        keys[0x78] = false;
+        (void)poller.poll(b, live, down);
+        keys[0x11] = true;                                   // Ctrl+Shift+F9
+        keys[0x78] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.size() == 1u && r.fired[0] == 1u);
+        keys = {};
+        (void)poller.poll(b, live, down);
+        keys[0x12] = true;                                   // Alt+F9: nothing bound with Alt.
+        keys[0x78] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.empty() && r.wrong_state.empty());
+        keys = {};
+        (void)poller.poll(b, live, down);
+        {
+            std::vector<RowKeyBinding> alt_only(2);
+            alt_only[0].row_id = "self/a"; alt_only[0].chord = *parse_key_chord("F8");
+            alt_only[1].row_id = "self/b"; alt_only[1].chord = *parse_key_chord("Alt+F8");
+            RowBindingPoller p2{};
+            keys[0x12] = true;
+            keys[0x10] = true;                               // Alt+Shift+F8 -> Alt+F8
+            keys[0x77] = true;
+            r = p2.poll(alt_only, live, down);
+            CHECK(r.fired.size() == 1u && r.fired[0] == 1u);
+            keys = {};
+            (void)p2.poll(alt_only, live, down);
+            keys[0x10] = true;                               // Shift+F8 -> F8
+            keys[0x77] = true;
+            r = p2.poll(alt_only, live, down);
+            CHECK(r.fired.size() == 1u && r.fired[0] == 0u);
+            keys = {};
+        }
+
+        // F10 in a vehicle only: on foot it reports, but does not fire.
+        keys[0x79] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.empty() && r.wrong_state.size() == 1u && r.wrong_state[0] == 2u);
+        keys[0x79] = false;
+        (void)poller.poll(b, live, down);
+        live.in_vehicle = true;
+        keys[0x79] = true;
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.size() == 1u && r.fired[0] == 2u);
+        keys[0x79] = false;
+        keys[0x7A] = true; // F11 on foot only, but in a vehicle
+        r = poller.poll(b, live, down);
+        CHECK(r.fired.empty() && r.wrong_state.size() == 1u && r.wrong_state[0] == 3u);
+        keys[0x7A] = false;
+        live.in_vehicle = false;
+        (void)poller.poll(b, live, down);
+
+        // Suppressed states latch the key: a key held when the menu closes does not fire.
+        for (int which = 0; which < 5; ++which) {
+            RowBindingFireContext blocked = live;
+            if (which == 0) blocked.menu_open = true;
+            if (which == 1) blocked.text_prompt_open = true;
+            if (which == 2) blocked.foreground = false;
+            if (which == 3) blocked.enabled = false;
+            if (which == 4) blocked.natives_ready = false;
+            CHECK(row_bindings_suppressed(blocked));
+            keys[0x78] = true;
+            CHECK(poller.poll(b, blocked, down).fired.empty());
+            CHECK(poller.poll(b, live, down).fired.empty()); // Still the same press.
+            keys[0x78] = false;
+            (void)poller.poll(b, live, down);
+            keys[0x78] = true;
+            CHECK(poller.poll(b, live, down).fired.size() == 1u); // A new press fires.
+            keys[0x78] = false;
+            (void)poller.poll(b, live, down);
+        }
+        CHECK(!row_bindings_suppressed(live));
+        CHECK(poller.poll({}, live, down).fired.empty());
+
+        // Keys that are not bound are never even queried.
+        int queried = 0;
+        auto counting = [&](int vk) { ++queried; return down(vk); };
+        RowBindingFireContext off = live;
+        off.enabled = false;
+        (void)poller.poll(b, off, counting);
+        CHECK(queried == 3); // F9, F10, F11 (latching only, no modifiers)
+    }
+
+    // --- Capture ----------------------------------------------------------
+    {
+        std::array<bool, 256> keys{};
+        auto down = [&](int vk) { return vk > 0 && vk < 256 && keys[static_cast<std::size_t>(vk)]; };
+        KeyCaptureMachine cap{};
+        KeyChord got{};
+
+        bool was = false;
+        keys[0x11] = true;
+        keys['K'] = true;
+        CHECK(poll_capture_trigger(was, down(0x11), down('K')));
+        CHECK(!poll_capture_trigger(was, down(0x11), down('K'))); // Held: one trigger.
+
+        cap.start();
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::None); // Ctrl+K still down: not armed.
+        CHECK(!cap.armed());
+        keys['K'] = false;                                    // Ctrl still held is fine.
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::None);
+        CHECK(cap.armed());
+        keys[0x0D] = true;                                    // Enter is ignored.
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::None);
+        keys[0x0D] = false;
+        keys[0x10] = true;                                    // Modifiers alone are ignored.
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::None);
+        keys[0x78] = true;
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Bound);
+        CHECK(got.vk == 0x78 && got.ctrl && got.shift && !got.alt);
+        CHECK(format_key_chord(got) == "Ctrl+Shift+F9");
+
+        keys = {};
+        cap.start();
+        (void)cap.poll(down, got);
+        keys[0x1B] = true;
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Cancelled);
+        keys = {};
+        cap.start();
+        (void)cap.poll(down, got);
+        keys[0x2E] = true;
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Cleared);
+        keys = {};
+        cap.start();
+        (void)cap.poll(down, got);
+        keys[0x06] = true; // Mouse5
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Bound && got.vk == 0x06 && !got.has_modifier());
+
+        // After an event the machine drains until every key is released, and
+        // reports no second event while the key is held.
+        keys = {};
+        cap.start();
+        CHECK(!cap.draining() && cap.poll_drain(down));
+        (void)cap.poll(down, got);
+        keys[0x20] = true; // Space
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Bound && got.vk == 0x20);
+        CHECK(cap.draining());
+        CHECK(!cap.poll_drain(down));
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::None); // No second Bound while held.
+        keys[0x11] = true;                                   // Modifiers alone do not hold it open.
+        keys[0x20] = false;
+        CHECK(cap.poll_drain(down));
+        CHECK(!cap.draining());
+        keys = {};
+        cap.start();
+        (void)cap.poll(down, got);
+        keys[0x1B] = true;
+        CHECK(cap.poll(down, got) == KeyCaptureEvent::Cancelled);
+        CHECK(!cap.poll_drain(down));
+        keys = {};
+        CHECK(cap.poll_drain(down));
+    }
+
+    // --- Availability refresh planning -----------------------------------
+    {
+        using clock = std::chrono::steady_clock;
+        const clock::time_point t0{};
+        const auto age = std::chrono::seconds(3);
+        std::vector<RowKeyBinding> items(4);
+        items[0].row_id = "veh_cat_super/a";
+        items[1].row_id = "veh_cat_super/b";
+        items[2].row_id = "self/godmode";
+        items[3].row_id = "model_all/x";
+        RowAvailabilityCache cache;
+        // Nothing checked yet: every page once, in list order.
+        auto pages = row_availability_pages_to_check(items, cache, t0, age, 1u);
+        CHECK((pages == std::vector<std::string>{"veh_cat_super", "self", "model_all"}));
+        for (const auto& b : items) cache[b.row_id] = RowAvailabilityEntry{true, t0};
+        CHECK(row_availability_pages_to_check(items, cache, t0 + std::chrono::seconds(1), age, 1u).empty());
+        // All stale: one page per call, oldest first.
+        cache["model_all/x"].checked = t0 - std::chrono::seconds(1);
+        pages = row_availability_pages_to_check(items, cache, t0 + std::chrono::seconds(10), age, 1u);
+        CHECK((pages == std::vector<std::string>{"model_all"}));
+        cache["model_all/x"].checked = t0 + std::chrono::seconds(10);
+        pages = row_availability_pages_to_check(items, cache, t0 + std::chrono::seconds(10), age, 1u);
+        CHECK((pages == std::vector<std::string>{"veh_cat_super"}));
+        // A new binding is checked at once, besides the one stale page.
+        items.push_back(RowKeyBinding{});
+        items.back().row_id = "world/new";
+        pages = row_availability_pages_to_check(items, cache, t0 + std::chrono::seconds(10), age, 1u);
+        CHECK((pages == std::vector<std::string>{"world", "veh_cat_super"}));
+    }
+
+    // --- Sanitising and persistence ---------------------------------------
+    {
+        RowKeyBindingSet raw{};
+        raw.enabled = true;
+        auto add = [&](std::string id, std::string_view key, std::string label = {}) {
+            RowKeyBinding b{};
+            b.row_id = std::move(id);
+            if (auto c = parse_key_chord(key)) b.chord = *c;
+            b.label = std::move(label);
+            raw.items.push_back(std::move(b));
+        };
+        add("self/godmode", "F9", "God\x01mode");
+        add("self/godmode", "F10");         // Same row twice: first wins.
+        add("self/heal", "F9");             // Same chord twice: first wins.
+        add("broken", "F11");               // Bad id: dropped.
+        add("self/x", "Esc");               // Bad key: dropped.
+        add("gone/row_from_old_version", "Ctrl+F12", "Old Row");
+        RowKeyBinding odd{};
+        odd.row_id = "self/odd";
+        odd.chord = *parse_key_chord("Alt+F12");
+        odd.condition = static_cast<BindCondition>(9);
+        raw.items.push_back(odd);
+        add("self/long", "Alt+F11", std::string(200, 'L'));
+        const RowKeyBindingSet clean = sanitize_row_key_bindings(raw);
+        CHECK(clean.enabled);
+        CHECK(clean.items.size() == 4u);
+        CHECK(clean.items[0].row_id == "self/godmode" && clean.items[0].label == "Godmode");
+        CHECK(clean.items[1].row_id == "gone/row_from_old_version"); // Unknown ids are kept.
+        CHECK(clean.items[2].condition == BindCondition::Always);
+        CHECK(clean.items[3].label.size() == kMaxRowBindingLabelLen);
+
+        RowKeyBindingSet many{};
+        for (int i = 0; i < 100; ++i) {
+            RowKeyBinding b{};
+            b.row_id = "p/r" + std::to_string(i);
+            b.chord = KeyChord{0x70 + (i % 24), (i / 24) % 2 == 1, (i / 48) == 1, (i / 72) == 1};
+            many.items.push_back(b);
+        }
+        CHECK(sanitize_row_key_bindings(many).items.size() <= kMaxRowKeyBindings);
+        RowKeyBindingSet alt_f4{};
+        RowKeyBinding af{};
+        af.row_id = "self/heal";
+        af.chord = KeyChord{0x73, false, true, false};
+        alt_f4.items.push_back(af);
+        CHECK(sanitize_row_key_bindings(alt_f4).items.empty()); // A saved Alt+F4 is dropped.
+
+        // Defaults: off and empty, written to and read back from the settings file.
+        MenuSettingsStore store{std::filesystem::path{}};
+        MenuProfileData def{};
+        CHECK(!def.row_bindings.enabled && def.row_bindings.items.empty());
+        MenuProfileData parsed{};
+        CHECK(MenuSettingsStore::parse_json(store.serialize_json(), parsed));
+        CHECK(!parsed.row_bindings.enabled && parsed.row_bindings.items.empty());
+
+        MenuProfileData prof{};
+        prof.row_bindings = clean;
+        prof.row_bindings.items[1].condition = BindCondition::InVehicle;
+        prof.row_bindings.items[0].label = "Quote \" and \\ backslash";
+        store.set_data(prof);
+        const std::string json = store.serialize_json();
+        CHECK(json.find("\"row_key_bindings\"") != std::string::npos);
+        CHECK(json.find("\"key\": \"Ctrl+F12\"") != std::string::npos);
+        CHECK(json.find("\"when\": \"in_vehicle\"") != std::string::npos);
+        MenuProfileData back{};
+        CHECK(MenuSettingsStore::parse_json(json, back));
+        CHECK(back.row_bindings.enabled);
+        CHECK(back.row_bindings.items.size() == clean.items.size());
+        for (std::size_t i = 0u; i < back.row_bindings.items.size() && i < prof.row_bindings.items.size(); ++i) {
+            CHECK(back.row_bindings.items[i].row_id == prof.row_bindings.items[i].row_id);
+            CHECK(back.row_bindings.items[i].chord == prof.row_bindings.items[i].chord);
+            CHECK(back.row_bindings.items[i].condition == prof.row_bindings.items[i].condition);
+            CHECK(back.row_bindings.items[i].label == prof.row_bindings.items[i].label);
+        }
+        // Other settings and bookmarks still round-trip next to it.
+        CHECK(back.ui.toggle_vk == prof.ui.toggle_vk);
+
+        // Hand-edited / older / damaged files never throw and never lose good items.
+        MenuProfileData hand{};
+        CHECK(MenuSettingsStore::parse_json(
+            "{\"ui\": {\"theme\": 1}, \"row_key_bindings\": {\"enabled\": true, \"items\": ["
+            "{\"row\": \"self/godmode\", \"key\": \"ctrl + f9\"},"
+            "{\"row\": \"self/heal\", \"key\": \"NotAKey\"},"
+            "{\"key\": \"F8\"},"
+            "{\"row\": \"world/clear_area\", \"key\": \"Num5\", \"when\": \"on_foot\", \"label\": \"Clear Area\"},"
+            "42, \"junk\"]}}",
+            hand));
+        CHECK(hand.row_bindings.enabled && hand.row_bindings.items.size() == 2u);
+        CHECK(hand.row_bindings.items.size() == 2u && hand.row_bindings.items[0].chord == *parse_key_chord("Ctrl+F9") &&
+              hand.row_bindings.items[1].condition == BindCondition::OnFoot);
+        MenuProfileData old_file{};
+        CHECK(MenuSettingsStore::parse_json("{\"ui\": {\"theme\": 2}}", old_file));
+        CHECK(!old_file.row_bindings.enabled && old_file.row_bindings.items.empty());
+        MenuProfileData bad_member{};
+        CHECK(MenuSettingsStore::parse_json("{\"ui\": {\"theme\": 2}, \"row_key_bindings\": {\"items\": 7}}", bad_member));
+        CHECK(!bad_member.row_bindings.enabled && bad_member.row_bindings.items.empty());
+        MenuProfileData truncated{};
+        CHECK(MenuSettingsStore::parse_json(
+            "{\"row_key_bindings\": {\"enabled\": true, \"items\": [{\"row\": \"self/a\", \"key\": \"F9\"}, {\"row\": ]}}",
+            truncated) || true); // Must not crash; result may be either.
+        std::string big = "{\"row_key_bindings\": {\"enabled\": true, \"items\": [";
+        for (int i = 0; i < 200; ++i) {
+            big += (i ? "," : "");
+            big += "{\"row\": \"p/r" + std::to_string(i) + "\", \"key\": \"" +
+                   format_key_chord(KeyChord{0x70 + (i % 24), (i / 24) % 2 == 1, (i / 48) % 2 == 1, (i / 96) % 2 == 1}) +
+                   "\"}";
+        }
+        big += "]}}";
+        MenuProfileData capped{};
+        CHECK(MenuSettingsStore::parse_json(big, capped));
+        CHECK(capped.row_bindings.items.size() == kMaxRowKeyBindings);
+    }
+}
+
 void test_vehicle_spawn_timing() {
     vise_menu::VehicleSpawnTiming t{};
     for (int spawn = 0; spawn < 2; ++spawn) {
@@ -3929,6 +4470,7 @@ int main() {
     test_criminal_record_logic();
     test_criminal_profile();
     test_relationship_logic();
+    test_row_key_bindings_portable();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

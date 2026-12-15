@@ -510,6 +510,19 @@ public:
     [[nodiscard]] QuickHotkeyBindings quick_hotkeys() const;
     void set_quick_hotkeys(const QuickHotkeyBindings& bindings);
 
+    // Row key bindings (issue #219): a key or Ctrl/Alt/Shift chord runs any
+    // action or toggle row. Off and empty by default; stored in
+    // vise-menu-settings.json. The overlay thread fires them (see plugin_entry).
+    [[nodiscard]] RowKeyBindingSet row_key_bindings() const;
+    [[nodiscard]] std::uint64_t row_key_bindings_revision() const noexcept;
+    void set_row_key_bindings_enabled(bool enabled);
+    // Checks conflicts (menu key, Quick Hotkeys, other rows), then stores or refuses.
+    RowBindCheck bind_row_key(const std::string& row_id, const std::string& label, const KeyChord& chord);
+    bool clear_row_key_binding(const std::string& row_id);
+    void cycle_row_key_binding_condition(const std::string& row_id);
+    void clear_all_row_key_bindings();
+    [[nodiscard]] bool is_game_foreground() const noexcept;
+
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
@@ -1196,7 +1209,6 @@ private:
     [[nodiscard]] vise::NativeHandle get_player_ped() const noexcept;
     [[nodiscard]] vise::NativeHandle get_player_vehicle(vise::NativeHandle ped) const noexcept;
     [[nodiscard]] vise::NativeHandle get_move_target(vise::NativeHandle ped) const noexcept;
-    [[nodiscard]] bool is_game_foreground() const noexcept;
 
     void apply_self_tick(vise::NativeHandle ped, double dt);
     void poll_quick_hotkeys();
@@ -1416,6 +1428,10 @@ private:
     MenuPage build_settings_page();
     MenuPage build_settings_diagnostics_page();
     MenuPage build_settings_perf_page();
+    MenuPage build_settings_key_bindings_page();
+    // One flag per binding: does its row still exist (and is it bindable)?
+    [[nodiscard]] std::vector<bool> row_bindings_availability(const std::vector<RowKeyBinding>& items);
+    void on_row_key_bindings_changed();
     MenuPage build_object_spawner_page();
     MenuPage build_object_verified_page();
     MenuPage build_object_live_page();
@@ -1492,6 +1508,14 @@ private:
     MiscState misc_{};
     MenuSettings settings_{};
     QuickHotkeyBindings quick_hotkeys_{};
+    RowKeyBindingSet row_bindings_{};
+    std::atomic<std::uint64_t> row_bindings_rev_{1u};
+    // Whether each bound row still exists. Each answer is refreshed after a few
+    // seconds, at most one stale page per Key Bindings page build, so an open
+    // Key Bindings page never rebuilds every bound page in one frame.
+    std::mutex row_binding_avail_mutex_;
+    RowAvailabilityCache row_binding_avail_;
+    std::chrono::steady_clock::time_point row_bindings_clear_armed_until_{};
     MenuSettingsStore settings_store_{};
     bool auto_save_enabled_ = false;
     bool save_toggles_enabled_ = true;

@@ -18,6 +18,7 @@
 
 #include <imgui.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -8089,6 +8090,16 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(r_item != nullptr && r_item->target_menu == "obj_inspect_0");
 
         const MenuPage insp = trainer.build_page("obj_inspect_0");
+        // Addressed by list position: its rows cannot be bound to a key (#219).
+        CHECK(!insp.bindable);
+        CHECK(manage_page.bindable);
+        {
+            MenuUi ui{};
+            ui.set_page_builder([&trainer](const std::string& id) { return trainer.build_page(id); });
+            CHECK(ui.find_row_by_id("obj_inspect_0/delete_object").has_value());
+            CHECK(ui.run_row_by_id("obj_inspect_0/delete_object").status == RowRunOutcome::Status::NotBindable);
+            CHECK(trainer.spawned_objects_snapshot().size() == 1u); // Not deleted.
+        }
         const MenuRow* r_bring  = find_row(insp, "Bring To Me");
         const MenuRow* r_tp     = find_row(insp, "Teleport To Object");
         const MenuRow* r_ground = find_row(insp, "Place On Ground");
@@ -10432,6 +10443,13 @@ void test_wave10_blips_firstperson_hotkey_and_npc_inspector() {
         TrainerTestAccess::seed_nearby_npcs(trainer, seeded_npcs, {{120, 250}, {250, 250}, {250, 250}, {250, 250}});
 
         const MenuPage npc_page = trainer.build_page("model_nearby_act_0");
+        CHECK(!npc_page.bindable); // Addressed by list position (#219).
+        {
+            MenuUi ui{};
+            ui.set_page_builder([&trainer](const std::string& id) { return trainer.build_page(id); });
+            CHECK(ui.run_row_by_id("model_nearby_act_0/become_this_npc").status ==
+                  RowRunOutcome::Status::NotBindable);
+        }
         CHECK(find_row(npc_page, "Model Name") != nullptr);
         CHECK(find_row(npc_page, "MM3-64 Hash") != nullptr);
         const MenuRow* dist_hp_row = find_row(npc_page, "Distance & Health");
@@ -12356,6 +12374,445 @@ void test_handling_submenu_and_i18n_ui_rendering() {
     ImGui::DestroyContext(ctx);
 }
 
+// Row key bindings (issue #219): ids on real pages, capture UX, run-by-id, Trainer store.
+void test_row_key_bindings_menu_ui() {
+    using namespace vise_menu;
+
+    // --- MenuUi: ids, capture, run by id -----------------------------------
+    {
+        bool god = false;
+        int heal_runs = 0;
+        int weather = 0;
+        int slider_applied = -1;
+        MenuUi ui{};
+        ui.set_page_builder([&](const std::string& id) {
+            MenuPage p{};
+            p.id = id;
+            if (id != "main") {
+                return p;
+            }
+            p.rows.push_back(make_header("PLAYER"));
+            MenuRow t{};
+            t.kind = RowKind::Toggle;
+            t.label = "Godmode";
+            t.bool_val = god;
+            t.on_toggle = [&](bool v) { god = v; };
+            p.rows.push_back(t);
+            p.rows.push_back(make_action("Heal & Repair", [&] { ++heal_runs; }));
+            p.rows.push_back(make_submenu("Vehicles", "veh"));
+            MenuRow c{};
+            c.kind = RowKind::Choice;
+            c.label = "Weather";
+            c.choices = {"Sunny", "Rain", "Storm"};
+            c.choice_index = weather;
+            c.on_choice = [&](int i) { weather = i; };
+            p.rows.push_back(c);
+            MenuRow s{};
+            s.kind = RowKind::IntSlider;
+            s.label = "Wanted Level";
+            s.int_val = 3;
+            s.int_max = 5;
+            s.on_int = [&](int v) { slider_applied = v; };
+            p.rows.push_back(s);
+            MenuRow ti{};
+            ti.kind = RowKind::TextInput;
+            ti.label = "Spawn by Name";
+            p.rows.push_back(ti);
+            p.rows.push_back(make_action("Heal & Repair")); // Duplicate label.
+            return p;
+        });
+        ui.set_open(true);
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "main/godmode");
+        ui.nav_down();
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "main/heal_repair");
+        ui.nav_end();
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "main/heal_repair~2");
+        ui.nav_home();
+
+        std::array<bool, 256> keys{};
+        const std::function<bool(int)> down = [&](int vk) {
+            return vk > 0 && vk < 256 && keys[static_cast<std::size_t>(vk)];
+        };
+
+        // Ctrl+K on Godmode starts the capture; it blocks navigation and typing.
+        keys[0x11] = true;
+        keys['K'] = true;
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None);
+        CHECK(ui.is_key_capture_active());
+        CHECK(ui.is_filter_active() && ui.is_text_input_active()); // Overlays route keys to it.
+        CHECK(ui.footer_nav_hint().find("Esc") != std::string::npos);
+        ui.nav_down();
+        ui.filter_push_char('x');
+        ui.filter_backspace();
+        ui.nav_select(); // Enter does not end the capture.
+        ui.toggle_open(); // The menu key is handled by capture's conflict check.
+        CHECK(ui.is_open());
+        CHECK(ui.is_key_capture_active());
+        CHECK(ui.text_input_text().empty());
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None); // Still held.
+        keys['K'] = false;
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None); // Armed.
+        keys[0x78] = true; // Ctrl+F9
+        KeyCaptureResult res = ui.poll_row_binding_keys(down);
+        CHECK(res.event == KeyCaptureEvent::Bound);
+        CHECK(res.row_id == "main/godmode" && res.label == "Godmode");
+        CHECK(res.chord == *parse_key_chord("Ctrl+F9"));
+        // The prompt stays up until F9 is released, so the overlays keep the
+        // key away from menu navigation.
+        CHECK(ui.is_key_capture_active() && ui.is_filter_active());
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None); // No re-trigger while held.
+        CHECK(ui.is_key_capture_active() && ui.is_filter_active());
+        keys = {};
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None);
+        CHECK(!ui.is_key_capture_active() && !ui.is_filter_active());
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "main/godmode");
+        CHECK(!god);
+
+        // The bound key held after the capture never reaches the row (review:
+        // Space is the overlay's select key, Right steps a slider, Backspace is
+        // Back). One simulated overlay frame per poll: while the prompt is up
+        // the overlay routes keys to the prompt; once it is gone, a key that is
+        // still held is not a new press (both overlays reset or latch it).
+        ui.nav_down(); // Heal & Repair
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "main/heal_repair");
+        auto overlay_frame = [&](bool fresh_press) {
+            if (ui.is_filter_active()) {
+                if (keys[0x20]) ui.filter_push_char(' ');
+                if (keys[0x08]) ui.filter_backspace();
+                if (keys[0x0D]) ui.nav_select();
+                return;
+            }
+            if (!fresh_press) return;
+            if (keys[0x20] || keys[0x0D]) ui.nav_select();
+            if (keys[0x08]) ui.nav_back();
+        };
+        keys = {};
+        keys[0x11] = true;
+        keys['K'] = true;
+        (void)ui.poll_row_binding_keys(down);
+        keys = {};
+        (void)ui.poll_row_binding_keys(down); // Armed.
+        keys[0x20] = true;                    // Space: allowed, with a warning.
+        res = ui.poll_row_binding_keys(down);
+        overlay_frame(true);
+        CHECK(res.event == KeyCaptureEvent::Bound && res.row_id == "main/heal_repair" && res.chord.vk == 0x20);
+        for (int frame = 0; frame < 3; ++frame) { // Space still held.
+            CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::None);
+            overlay_frame(false);
+            CHECK(ui.is_filter_active());
+        }
+        CHECK(heal_runs == 0);
+        keys[0x20] = false;
+        (void)ui.poll_row_binding_keys(down);
+        overlay_frame(false);
+        CHECK(!ui.is_filter_active() && heal_runs == 0);
+        CHECK(ui.is_open() && ui.current_menu_id() == "main");
+        // Esc ends a capture the same way: Back is not run while it is held.
+        keys[0x11] = true;
+        keys['K'] = true;
+        (void)ui.poll_row_binding_keys(down);
+        keys = {};
+        (void)ui.poll_row_binding_keys(down);
+        keys[0x1B] = true;
+        ui.clear_filter();  // D3D11 Esc path runs first: it leaves the capture to the poll.
+        ui.end_filter(true); // DX12 Esc path.
+        CHECK(ui.is_key_capture_active());
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::Cancelled);
+        ui.nav_back(); // A gamepad Back while draining does nothing either.
+        CHECK(ui.is_key_capture_active() && ui.is_open());
+        keys = {};
+        (void)ui.poll_row_binding_keys(down);
+        CHECK(!ui.is_key_capture_active() && ui.is_open());
+        ui.nav_home();
+
+        // Esc / Delete / Back / closing the menu.
+        auto start_capture = [&]() {
+            keys = {};
+            (void)ui.poll_row_binding_keys(down);
+            keys[0x11] = true;
+            keys['K'] = true;
+            (void)ui.poll_row_binding_keys(down);
+            keys = {};
+            (void)ui.poll_row_binding_keys(down);
+        };
+        start_capture();
+        CHECK(ui.is_key_capture_active());
+        keys[0x1B] = true;
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::Cancelled);
+        start_capture();
+        keys[0x2E] = true;
+        res = ui.poll_row_binding_keys(down);
+        CHECK(res.event == KeyCaptureEvent::Cleared && res.row_id == "main/godmode");
+        start_capture();
+        ui.nav_back(); // Backspace / B / Circle
+        CHECK(!ui.is_key_capture_active());
+        CHECK(ui.is_open());
+        start_capture();
+        ui.clear_filter(); // D3D11 Esc path: the capture handles Esc itself.
+        CHECK(ui.is_key_capture_active());
+        ui.end_filter(true); // DX12 Esc path
+        CHECK(ui.is_key_capture_active());
+        keys[0x1B] = true;
+        CHECK(ui.poll_row_binding_keys(down).event == KeyCaptureEvent::Cancelled);
+        start_capture();
+        ui.set_open(false);
+        CHECK(!ui.is_key_capture_active());
+        ui.set_open(true);
+
+        // Rows that open something cannot be bound.
+        ui.nav_home();
+        ui.nav_down();
+        ui.nav_down(); // Vehicles (submenu)
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->kind == RowKind::Submenu);
+        start_capture();
+        CHECK(!ui.is_key_capture_active());
+        ui.nav_end();
+        ui.nav_up(); // Spawn by Name (text input)
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->kind == RowKind::TextInput);
+        start_capture();
+        CHECK(!ui.is_key_capture_active());
+        // No capture while searching.
+        ui.nav_home();
+        ui.begin_text_input("NAME", "", {});
+        start_capture();
+        CHECK(!ui.is_key_capture_active() && ui.is_text_input_active());
+        ui.cancel_text_input();
+        // Nothing happens while the menu is closed.
+        ui.set_open(false);
+        start_capture();
+        CHECK(!ui.is_key_capture_active());
+
+        // Pages addressed by list position (MenuPage::bindable = false) refuse
+        // a capture and never run a bound row.
+        {
+            int deletes = 0;
+            MenuUi listed{};
+            listed.set_page_builder([&](const std::string& id) {
+                MenuPage p{};
+                p.id = id;
+                p.bindable = false; // e.g. obj_inspect_<n>, model_nearby_act_<n>
+                p.rows.push_back(make_action("Delete Object", [&] { ++deletes; }));
+                return p;
+            });
+            listed.set_open(true);
+            CHECK(listed.selected_row() != nullptr && listed.selected_row()->id == "main/delete_object");
+            keys = {};
+            (void)listed.poll_row_binding_keys(down);
+            keys[0x11] = true;
+            keys['K'] = true;
+            (void)listed.poll_row_binding_keys(down);
+            CHECK(!listed.is_key_capture_active() && !listed.is_filter_active());
+            keys = {};
+            listed.set_open(false);
+            CHECK(listed.find_row_by_id("main/delete_object").has_value());
+            CHECK(listed.run_row_by_id("main/delete_object").status == RowRunOutcome::Status::NotBindable);
+            CHECK(deletes == 0);
+        }
+
+        // run_row_by_id works with the menu closed and does what Enter does.
+        RowRunOutcome out = ui.run_row_by_id("main/godmode");
+        CHECK(out.status == RowRunOutcome::Status::Ran && out.kind == RowKind::Toggle && out.toggle_state && god);
+        out = ui.run_row_by_id("main/godmode");
+        CHECK(out.status == RowRunOutcome::Status::Ran && !out.toggle_state && !god);
+        out = ui.run_row_by_id("main/heal_repair");
+        CHECK(out.status == RowRunOutcome::Status::Ran && heal_runs == 1 && out.label == "Heal & Repair");
+        out = ui.run_row_by_id("main/weather");
+        CHECK(out.status == RowRunOutcome::Status::Ran && weather == 1 && out.choice_label == "Rain");
+        (void)ui.run_row_by_id("main/weather");
+        (void)ui.run_row_by_id("main/weather");
+        CHECK(weather == 0); // Wraps around.
+        out = ui.run_row_by_id("main/wanted_level");
+        CHECK(out.status == RowRunOutcome::Status::Ran && slider_applied == 3);
+        CHECK(ui.run_row_by_id("main/vehicles").status == RowRunOutcome::Status::NotBindable);
+        CHECK(ui.run_row_by_id("main/spawn_by_name").status == RowRunOutcome::Status::NotBindable);
+        CHECK(ui.run_row_by_id("main/removed_row").status == RowRunOutcome::Status::NotFound);
+        CHECK(ui.run_row_by_id("nopage/godmode").status == RowRunOutcome::Status::NotFound);
+        CHECK(ui.run_row_by_id("not an id").status == RowRunOutcome::Status::NotFound);
+        CHECK(!ui.is_open());
+        CHECK(heal_runs == 1);
+
+        MenuUi bare{};
+        CHECK(bare.run_row_by_id("main/godmode").status == RowRunOutcome::Status::NoBuilder);
+        CHECK(!bare.find_row_by_id("main/godmode").has_value());
+    }
+
+    // --- Every reachable page: ids unique, language-independent ------------
+    {
+        Trainer trainer{};
+        auto walk = [&trainer](std::size_t& pages, std::size_t& bindable) {
+            std::vector<std::string> ids;
+            std::unordered_set<std::string> visited;
+            std::vector<std::string> queue{"main"};
+            pages = 0u;
+            bindable = 0u;
+            while (!queue.empty() && pages < 4000u) {
+                const std::string page_id = queue.back();
+                queue.pop_back();
+                if (!visited.insert(page_id).second) {
+                    continue;
+                }
+                ++pages;
+                MenuPage page = trainer.build_page(page_id);
+                assign_menu_row_ids(page, page_id);
+                for (const auto& row : page.rows) {
+                    if (row.kind == RowKind::SectionHeader) {
+                        CHECK(row.id.empty());
+                        continue;
+                    }
+                    CHECK(is_valid_row_id(row.id));
+                    CHECK(row_id_page(row.id) == page_id);
+                    ids.push_back(row.id);
+                    if (is_row_kind_bindable(row.kind)) {
+                        ++bindable;
+                    }
+                    if (row.kind == RowKind::Submenu && !row.target_menu.empty()) {
+                        queue.push_back(row.target_menu);
+                    }
+                }
+            }
+            return ids;
+        };
+        std::size_t pages_en = 0u;
+        std::size_t bindable_en = 0u;
+        auto& i18n = global_menu_i18n();
+        const std::string prev_lang = i18n.language();
+        (void)i18n.set_language("en");
+        std::vector<std::string> ids_en = walk(pages_en, bindable_en);
+        CHECK(pages_en >= 309u);
+        CHECK(bindable_en > 200u);
+        std::unordered_set<std::string> unique(ids_en.begin(), ids_en.end());
+        CHECK(unique.size() == ids_en.size());
+        CHECK(unique.count("settings/key_bindings") == 1u);
+        CHECK(unique.count("settings_key_bindings/enable_key_bindings") == 1u);
+        CHECK(unique.count("self_animations/play_custom_dict_clip") == 1u);
+        CHECK(unique.count("luau_scripts/reload_all_active_scripts") == 1u);
+        CHECK(unique.count("settings_diagnostics/active_controller") == 1u);
+
+        (void)i18n.set_language("zh-CN");
+        std::size_t pages_zh = 0u;
+        std::size_t bindable_zh = 0u;
+        std::vector<std::string> ids_zh = walk(pages_zh, bindable_zh);
+        (void)i18n.set_language(prev_lang);
+        CHECK(pages_zh == pages_en);
+        CHECK(ids_zh == ids_en); // Same rows, same ids, whatever the language.
+        std::printf("row key bindings: %zu pages, %zu rows with ids, %zu bindable\n",
+                    pages_en, ids_en.size(), bindable_en);
+    }
+
+    // --- Trainer: conflicts, storage, settings page ------------------------
+    {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / "vise_menu_row_key_bindings_test";
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path cfg = dir / "vise-menu-settings.json";
+
+        Trainer trainer{};
+        trainer.set_settings_file_path(cfg);
+        (void)trainer.load_settings(); // Missing file: defaults, auto-save on.
+        RowKeyBindingSet set = trainer.row_key_bindings();
+        CHECK(!set.enabled && set.items.empty()); // Off and empty by default.
+
+        const MenuPage kb_empty = trainer.build_page("settings_key_bindings");
+        CHECK(kb_empty.rows.size() >= 3u);
+        CHECK(!kb_empty.rows.empty() && kb_empty.rows[0].kind == RowKind::Toggle && !kb_empty.rows[0].bool_val);
+
+        // A real toggle row from the Self page.
+        MenuPage self_page = trainer.build_page("self");
+        assign_menu_row_ids(self_page, "self");
+        std::string toggle_id;
+        std::string toggle_label;
+        for (const auto& r : self_page.rows) {
+            if (r.kind == RowKind::Toggle) {
+                toggle_id = r.id;
+                toggle_label = r.label;
+                break;
+            }
+        }
+        CHECK(!toggle_id.empty());
+
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("Insert")).verdict == RowBindVerdict::Refuse);
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("F4")).verdict == RowBindVerdict::Ok);
+        CHECK(trainer.clear_row_key_binding(toggle_id));
+        MenuSettings legacy_keys = trainer.menu_settings();
+        legacy_keys.toggle_vk = 0x73; // F4 with Insert as the secondary menu key.
+        trainer.set_menu_settings(legacy_keys);
+        const std::uint64_t rev0 = trainer.row_key_bindings_revision();
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("F4")).verdict == RowBindVerdict::Refuse);
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("Insert")).verdict == RowBindVerdict::Refuse);
+        QuickHotkeyBindings hk = trainer.quick_hotkeys();
+        hk.heal_vk = 0x78; // F9
+        trainer.set_quick_hotkeys(hk);
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("Shift+F9")).verdict == RowBindVerdict::Refuse);
+        CHECK(trainer.row_key_bindings().items.empty());
+        CHECK(trainer.row_key_bindings_revision() == rev0); // Refusals change nothing.
+
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("Ctrl+F10")).verdict == RowBindVerdict::Ok);
+        CHECK(trainer.row_key_bindings_revision() != rev0);
+        CHECK(trainer.bind_row_key("self/another_row", "Another", *parse_key_chord("Ctrl+F10")).verdict ==
+              RowBindVerdict::Refuse); // Duplicate key.
+        CHECK(trainer.bind_row_key(toggle_id, toggle_label, *parse_key_chord("Ctrl+F11")).verdict == RowBindVerdict::Ok);
+        set = trainer.row_key_bindings();
+        CHECK(set.items.size() == 1u && set.items[0].chord == *parse_key_chord("Ctrl+F11")); // One key per row.
+        CHECK(trainer.bind_row_key("gone/row_from_old_version", "Old Row", *parse_key_chord("Alt+F12")).verdict ==
+              RowBindVerdict::Ok);
+        trainer.cycle_row_key_binding_condition(toggle_id);
+        trainer.set_row_key_bindings_enabled(true);
+
+        // The Key Bindings page lists both; the missing row is marked, not dropped.
+        const MenuPage kb = trainer.build_page("settings_key_bindings");
+        CHECK(kb.rows[0].bool_val);
+        const MenuRow* live_row = nullptr;
+        const MenuRow* gone_row = nullptr;
+        for (const auto& r : kb.rows) {
+            if (r.label == toggle_label) live_row = &r;
+            if (r.label == "Old Row") gone_row = &r;
+        }
+        CHECK(live_row != nullptr && live_row->right_text.find("Ctrl+F11") != std::string::npos &&
+              live_row->right_text.find("Foot") != std::string::npos &&
+              live_row->right_text.find("N/A") == std::string::npos && static_cast<bool>(live_row->on_secondary));
+        CHECK(gone_row != nullptr && gone_row->right_text.find("N/A") != std::string::npos &&
+              gone_row->description.find("Unavailable") != std::string::npos);
+
+        // Saved in vise-menu-settings.json and read back by a fresh Trainer.
+        CHECK(std::filesystem::exists(cfg));
+        Trainer reloaded{};
+        reloaded.set_settings_file_path(cfg);
+        (void)reloaded.load_settings();
+        const RowKeyBindingSet back = reloaded.row_key_bindings();
+        CHECK(back.enabled && back.items.size() == 2u);
+        CHECK(back.items.size() == 2u && back.items[0].row_id == toggle_id &&
+              back.items[0].condition == BindCondition::OnFoot && back.items[1].row_id == "gone/row_from_old_version");
+
+        // Remove one, reset keeps the list but switches it off, remove-all needs two presses.
+        CHECK(reloaded.clear_row_key_binding("gone/row_from_old_version"));
+        CHECK(!reloaded.clear_row_key_binding("gone/row_from_old_version"));
+        reloaded.reset_settings_to_defaults();
+        CHECK(!reloaded.row_key_bindings().enabled && reloaded.row_key_bindings().items.size() == 1u);
+        MenuPage kb2 = reloaded.build_page("settings_key_bindings");
+        const MenuRow* remove_all = nullptr;
+        for (const auto& r : kb2.rows) {
+            if (r.label == "Remove All Key Bindings") remove_all = &r;
+        }
+        CHECK(remove_all != nullptr);
+        if (remove_all != nullptr && remove_all->on_activate) {
+            remove_all->on_activate();
+            CHECK(reloaded.row_key_bindings().items.size() == 1u);
+            remove_all->on_activate();
+            CHECK(reloaded.row_key_bindings().items.empty());
+        }
+
+        // The Settings page links to the Key Bindings page.
+        const MenuPage settings = trainer.build_page("settings");
+        bool linked = false;
+        for (const auto& r : settings.rows) {
+            linked = linked || (r.kind == RowKind::Submenu && r.target_menu == "settings_key_bindings");
+        }
+        CHECK(linked);
+        std::filesystem::remove_all(dir, ec);
+    }
+}
+
 void test_playstation_hints_and_controller_diagnostics() {
     using namespace vise_menu;
 
@@ -12942,6 +13399,7 @@ int main() {
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
     test_playstation_hints_and_controller_diagnostics();
+    test_row_key_bindings_menu_ui();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

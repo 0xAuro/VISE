@@ -54,7 +54,95 @@ struct PluginRuntime {
     std::mutex ui_bridge_mutex;
     std::deque<std::string> pending_toasts;
     std::optional<vise_menu::MenuSettings> pending_settings;
+
+    // Row key bindings (overlay thread only).
+    vise_menu::RowBindingPoller row_binding_poller;
+    vise_menu::RowKeyBindingSet row_bindings_cache;
+    std::uint64_t row_bindings_seen_rev = 0u;
 };
+
+#ifdef _WIN32
+bool async_key_down(int vk) noexcept {
+    return vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+// Ctrl+K capture while the menu is open. Runs on the overlay thread.
+void handle_row_key_capture(PluginRuntime& rt) {
+    if (!rt.ui.is_open()) {
+        (void)rt.ui.poll_row_binding_keys([](int) { return false; });
+        return;
+    }
+    if (!rt.trainer.is_game_foreground()) {
+        return;
+    }
+    const vise_menu::KeyCaptureResult cap = rt.ui.poll_row_binding_keys(&async_key_down);
+    switch (cap.event) {
+        case vise_menu::KeyCaptureEvent::Bound:
+            (void)rt.trainer.bind_row_key(cap.row_id, cap.label, cap.chord);
+            break;
+        case vise_menu::KeyCaptureEvent::Cleared:
+            rt.ui.push_toast(rt.trainer.clear_row_key_binding(cap.row_id)
+                                 ? "Key binding removed: " + vise_menu::tr(cap.label)
+                                 : "No key is bound to " + vise_menu::tr(cap.label));
+            break;
+        case vise_menu::KeyCaptureEvent::Cancelled:
+            rt.ui.push_toast("Key binding cancelled");
+            break;
+        case vise_menu::KeyCaptureEvent::None:
+        default:
+            break;
+    }
+}
+
+// Fires bound rows: one run per press, only while the menu and every prompt are
+// closed, the game window has focus and the script thread is live. Rows run on
+// this thread through MenuUi, exactly as a menu press would (their callbacks
+// queue native work for the script tick).
+void fire_row_key_bindings(PluginRuntime& rt, const vise_menu::HudState& hud) {
+    const std::uint64_t rev = rt.trainer.row_key_bindings_revision();
+    if (rev != rt.row_bindings_seen_rev) {
+        rt.row_bindings_cache = rt.trainer.row_key_bindings();
+        rt.row_bindings_seen_rev = rev;
+    }
+    vise_menu::RowBindingFireContext ctx{};
+    ctx.enabled = rt.row_bindings_cache.enabled;
+    ctx.menu_open = rt.ui.is_open();
+    ctx.text_prompt_open = rt.ui.is_filter_active();
+    ctx.natives_ready = hud.natives_ready && hud.script_tick_status == vise_menu::ScriptTickStatus::Live;
+    ctx.in_vehicle = hud.in_vehicle;
+    ctx.foreground = ctx.enabled && !rt.row_bindings_cache.items.empty() && rt.trainer.is_game_foreground();
+    const vise_menu::RowBindingPollResult res =
+        rt.row_binding_poller.poll(rt.row_bindings_cache.items, ctx, &async_key_down);
+    for (const std::size_t i : res.fired) {
+        const vise_menu::RowKeyBinding& b = rt.row_bindings_cache.items[i];
+        const vise_menu::RowRunOutcome out = rt.ui.run_row_by_id(b.row_id);
+        switch (out.status) {
+            case vise_menu::RowRunOutcome::Status::Ran:
+                if (out.kind == vise_menu::RowKind::Toggle) {
+                    rt.ui.push_toast(vise_menu::tr(out.label) + ": " + vise_menu::tr(out.toggle_state ? "ON" : "OFF"));
+                } else if (!out.choice_label.empty()) {
+                    rt.ui.push_toast(vise_menu::tr(out.label) + ": " + vise_menu::tr(out.choice_label));
+                } else {
+                    rt.ui.push_toast(vise_menu::tr(out.label));
+                }
+                break;
+            case vise_menu::RowRunOutcome::Status::NotFound:
+            case vise_menu::RowRunOutcome::Status::NotBindable:
+                rt.ui.push_toast("Key binding unavailable: " +
+                                 vise_menu::tr(b.label.empty() ? b.row_id : b.label));
+                break;
+            case vise_menu::RowRunOutcome::Status::NoBuilder:
+            default:
+                break;
+        }
+    }
+    for (const std::size_t i : res.wrong_state) {
+        const vise_menu::RowKeyBinding& b = rt.row_bindings_cache.items[i];
+        rt.ui.push_toast(vise_menu::tr(b.label.empty() ? b.row_id : b.label) + ": " +
+                         vise_menu::tr(vise_menu::bind_condition_label(b.condition)));
+    }
+}
+#endif
 
 std::unique_ptr<PluginRuntime> g_runtime;
 
@@ -140,6 +228,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 for (auto& t : toasts) {
                     raw->ui.push_toast(std::move(t));
                 }
+#ifdef _WIN32
+                handle_row_key_capture(*raw);
+#endif
                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
                 raw->trainer.set_active_gamepad_info(
                     raw->ui.active_gamepad_kind(),
@@ -147,7 +238,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                     raw->ui.active_gamepad_name());
                 vise_menu::global_plugin_menu_registry().set_menu_open(raw->ui.is_open());
                 notify_core_menu_open(raw->ui.is_open());
-                return raw->trainer.hud_snapshot();
+                vise_menu::HudState hud = raw->trainer.hud_snapshot();
+#ifdef _WIN32
+                fire_row_key_bindings(*raw, hud);
+#endif
+                return hud;
             };
 
             auto on_quick_waypoint = [raw = rt.get()]() {

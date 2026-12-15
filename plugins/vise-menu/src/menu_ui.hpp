@@ -3,6 +3,7 @@
 #include "save_protection.hpp"
 
 #include "menu_i18n.hpp"
+#include "row_key_bindings.hpp"
 #include "sdl3_gamepad.hpp"
 
 #include <algorithm>
@@ -12,7 +13,9 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -197,6 +200,10 @@ enum class RowKind {
 
 struct MenuRow {
     RowKind kind = RowKind::Action;
+    // Stable, untranslated row id ("<page id>/<slug>"). Builders may leave it
+    // empty: MenuUi derives it from the English label before translating (see
+    // row_key_bindings.hpp). Set it explicitly when a label changes with state.
+    std::string id;
     std::string label;
     std::string description;
     std::string target_menu;
@@ -235,6 +242,55 @@ struct MenuPage {
     std::string subtitle;
     std::vector<MenuRow> rows;
     bool searchable = false;
+    // False on pages addressed by a position in a list that changes (the page
+    // for spawned object #N, nearby NPC #N): a key bound there would later act
+    // on whatever entity is at that position, so their rows cannot be bound.
+    bool bindable = true;
+};
+
+// Gives every row of a freshly built (still English) page its stable id.
+inline void assign_menu_row_ids(MenuPage& page, std::string_view page_id) {
+    assign_row_ids(page_id, page.rows, [](const MenuRow& r) { return r.kind == RowKind::SectionHeader; });
+}
+
+// Rows a key can run: the same thing Enter does on them. Rows that open
+// something (a submenu, a text prompt, the search bar) are not bindable.
+[[nodiscard]] inline bool is_row_kind_bindable(RowKind kind) noexcept {
+    switch (kind) {
+        case RowKind::Action:
+        case RowKind::Toggle:
+        case RowKind::IntSlider:
+        case RowKind::FloatSlider:
+        case RowKind::Choice:
+            return true;
+        case RowKind::Submenu:
+        case RowKind::SectionHeader:
+        case RowKind::SearchTrigger:
+        case RowKind::TextInput:
+        default:
+            return false;
+    }
+}
+
+struct RowRunOutcome {
+    enum class Status : std::uint8_t {
+        Ran,         // The row's callback ran (or the row had none).
+        NotFound,    // No row with that id on its page right now.
+        NotBindable, // The row exists but opens something; see is_row_kind_bindable().
+        NoBuilder,   // No page builder installed.
+    };
+    Status status = Status::NotFound;
+    RowKind kind = RowKind::Action;
+    std::string label;        // English label of the row.
+    bool toggle_state = false; // New state, for toggle rows.
+    std::string choice_label; // New option, for choice rows that cycle.
+};
+
+struct KeyCaptureResult {
+    KeyCaptureEvent event = KeyCaptureEvent::None;
+    std::string row_id;
+    std::string label; // English label of the row being bound.
+    KeyChord chord{};
 };
 
 enum class ScriptTickStatus { Live, Waiting, Stalled };
@@ -339,7 +395,7 @@ public:
 
     void set_open(bool open) noexcept;
     [[nodiscard]] bool is_open() const noexcept { return open_; }
-    void toggle_open() noexcept { set_open(!open_); }
+    void toggle_open() noexcept { if (!key_capture_active_) set_open(!open_); }
     [[nodiscard]] bool has_visible_content(const HudState& hud) const noexcept;
     [[nodiscard]] MenuPanelBounds menu_panel_bounds(float screen_w, float screen_h) const noexcept;
 
@@ -404,6 +460,28 @@ public:
     [[nodiscard]] const std::string& text_input_text() const noexcept { return text_input_text_; }
     [[nodiscard]] const std::string& text_input_prompt() const noexcept { return text_input_prompt_; }
 
+    // Row key bindings (issue #219). Ctrl+K on a highlighted action/toggle row
+    // starts "press a key to bind"; the capture rides on the text prompt, so the
+    // overlays already route keys to it and keep them from the game. Call
+    // poll_row_binding_keys() once per frame on the overlay thread. The prompt
+    // stays up (draining) after the bound key, Esc or Delete until every key is
+    // released, so the held key never reaches menu navigation; the search/Esc
+    // paths of the overlays (clear_filter, end_filter) leave a capture alone.
+    bool begin_key_capture();
+    [[nodiscard]] bool is_key_capture_active() const noexcept { return key_capture_active_; }
+    [[nodiscard]] KeyCaptureResult poll_row_binding_keys(const std::function<bool(int vk)>& key_down);
+
+    // Builds the row's page fresh (English, ids assigned) and returns that row.
+    // OVERLAY THREAD ONLY (same as run_row_by_id).
+    [[nodiscard]] std::optional<MenuRow> find_row_by_id(std::string_view row_id);
+    // Runs a row by id exactly like Enter would, without opening the menu.
+    // OVERLAY THREAD ONLY: it calls the page builder and touches MenuUi state
+    // (page_builder_, action_observer_, page_dirty_ consumers) without a lock,
+    // just as a menu press does. A caller on another thread (a pipe, a
+    // menu-ext call from another plugin) must queue the row id and let the
+    // overlay thread call this, never call it directly.
+    RowRunOutcome run_row_by_id(std::string_view row_id);
+
     // Rebuilds the current page rows from the trainer builder before drawing.
     void set_action_observer(std::function<void()> observer) { action_observer_ = std::move(observer); }
     [[nodiscard]] const char* script_status_banner(ScriptTickStatus status) const noexcept;
@@ -428,6 +506,7 @@ private:
     void enter_submenu(const std::string& target_id);
     void step_row_horizontal(int delta);
     void emit_feedback(MenuSoundEvent ev) noexcept;
+    [[nodiscard]] std::optional<MenuRow> find_row_by_id_impl(std::string_view row_id, bool* page_bindable);
 
     MenuSettings settings_{};
     bool open_ = false;
@@ -452,6 +531,13 @@ private:
     std::string text_input_prompt_;
     std::string text_input_text_;
     std::function<void(const std::string&)> text_input_submit_;
+
+    bool key_capture_active_ = false;
+    bool capture_trigger_was_down_ = false;
+    std::string key_capture_row_id_;
+    std::string key_capture_label_;   // English
+    std::string key_capture_display_; // As shown (translated)
+    KeyCaptureMachine key_capture_{};
 
     std::function<MenuPage(const std::string&)> page_builder_;
     std::function<void(MenuSoundEvent)> feedback_cb_;

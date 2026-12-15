@@ -1343,6 +1343,10 @@ std::string MenuUi::footer_back_hint() const {
 }
 
 std::string MenuUi::footer_nav_hint(bool show_fast_scroll_hint) const {
+    if (key_capture_active_) {
+        return global_menu_i18n().translate(
+            "Press a key or Ctrl/Alt/Shift + key | Del: Remove binding | Esc: Cancel");
+    }
     if (text_input_active_) {
         return global_menu_i18n().translate(
             "Type name or 0xHash | Enter: Confirm | Backspace: Del | Esc: Cancel");
@@ -1442,6 +1446,11 @@ void MenuUi::begin_filter() {
 }
 
 void MenuUi::end_filter(bool clear_query) {
+    if (key_capture_active_) {
+        // Esc during "press a key to bind" belongs to poll_row_binding_keys
+        // (it cancels with a toast and waits for the key to be released).
+        return;
+    }
     if (clear_query) {
         clear_filter();
         return;
@@ -1507,6 +1516,9 @@ void MenuUi::filter_backspace() {
 }
 
 void MenuUi::clear_filter() {
+    if (key_capture_active_) {
+        return; // See end_filter().
+    }
     if (text_input_active_) {
         cancel_text_input();
         return;
@@ -1538,7 +1550,8 @@ void MenuUi::begin_text_input(std::string prompt,
 }
 
 void MenuUi::submit_text_input() {
-    if (!text_input_active_) {
+    if (!text_input_active_ || key_capture_active_) {
+        // Enter does nothing while a key is being captured (Esc cancels).
         return;
     }
     std::string submitted = std::move(text_input_text_);
@@ -1557,10 +1570,180 @@ void MenuUi::cancel_text_input() {
     text_input_prompt_.clear();
     text_input_text_.clear();
     text_input_submit_ = {};
+    key_capture_active_ = false;
+    key_capture_row_id_.clear();
+    key_capture_label_.clear();
+    key_capture_display_.clear();
+}
+
+bool MenuUi::begin_key_capture() {
+    if (!open_ || text_input_active_ || filter_active_) {
+        return false;
+    }
+    ensure_page_loaded(false);
+    const MenuRow* row = selected_row();
+    if (row == nullptr || row->id.empty() || !is_row_kind_bindable(row->kind)) {
+        push_toast("Highlight an action, toggle, slider, or choice to bind a key");
+        return false;
+    }
+    if (!active_page_.bindable) {
+        push_toast("Rows on this page follow a changing list and cannot be bound to a key");
+        return false;
+    }
+    const std::string row_id = row->id;
+    const std::string display = row->label;
+    std::string english = display;
+    if (auto fresh = find_row_by_id(row_id)) {
+        english = fresh->label;
+    }
+    text_input_active_ = true;
+    text_input_prompt_ = global_menu_i18n().translate("Press a key to bind");
+    text_input_text_.clear();
+    text_input_submit_ = {};
+    key_capture_active_ = true;
+    key_capture_row_id_ = row_id;
+    key_capture_label_ = english;
+    key_capture_display_ = display;
+    key_capture_.start();
+    filter_blink_sec_ = 0.0f;
+    emit_feedback(MenuSoundEvent::Select);
+    return true;
+}
+
+KeyCaptureResult MenuUi::poll_row_binding_keys(const std::function<bool(int vk)>& key_down) {
+    KeyCaptureResult result{};
+    if (!key_down) {
+        return result;
+    }
+    if (!open_) {
+        capture_trigger_was_down_ = false;
+        return result;
+    }
+    if (key_capture_active_) {
+        if (key_capture_.draining()) {
+            // Keep the prompt up until the key that ended the capture is
+            // released, so the overlays keep routing it here and it never
+            // reaches nav_select/left/right/back/secondary as a fresh press.
+            if (key_capture_.poll_drain(key_down)) {
+                cancel_text_input();
+                // Every non-modifier key (K included) is up now, so the next
+                // Ctrl+K is a fresh press.
+                capture_trigger_was_down_ = false;
+            }
+            return result;
+        }
+        KeyChord chord{};
+        const KeyCaptureEvent ev = key_capture_.poll(key_down, chord);
+        if (ev == KeyCaptureEvent::None) {
+            return result;
+        }
+        result.event = ev;
+        result.row_id = key_capture_row_id_;
+        result.label = key_capture_label_;
+        result.chord = chord;
+        emit_feedback(ev == KeyCaptureEvent::Cancelled ? MenuSoundEvent::Back : MenuSoundEvent::Select);
+        return result;
+    }
+    const bool ctrl = key_down(kRowBindVkControl);
+    const bool k = ctrl && key_down(kRowBindCaptureVk);
+    if (poll_capture_trigger(capture_trigger_was_down_, ctrl, k)) {
+        (void)begin_key_capture();
+    }
+    return result;
+}
+
+std::optional<MenuRow> MenuUi::find_row_by_id(std::string_view row_id) {
+    return find_row_by_id_impl(row_id, nullptr);
+}
+
+std::optional<MenuRow> MenuUi::find_row_by_id_impl(std::string_view row_id, bool* page_bindable) {
+    if (!page_builder_ || !is_valid_row_id(row_id)) {
+        return std::nullopt;
+    }
+    const std::string page_id(row_id_page(row_id));
+    MenuPage page{};
+    try {
+        page = page_builder_(page_id);
+        assign_menu_row_ids(page, page_id);
+    } catch (...) {
+        return std::nullopt;
+    }
+    if (page_bindable != nullptr) {
+        *page_bindable = page.bindable;
+    }
+    for (auto& row : page.rows) {
+        if (row.id == row_id) {
+            return std::move(row);
+        }
+    }
+    return std::nullopt;
+}
+
+RowRunOutcome MenuUi::run_row_by_id(std::string_view row_id) {
+    RowRunOutcome out{};
+    if (!page_builder_) {
+        out.status = RowRunOutcome::Status::NoBuilder;
+        return out;
+    }
+    bool page_bindable = true;
+    std::optional<MenuRow> found = find_row_by_id_impl(row_id, &page_bindable);
+    if (!found) {
+        out.status = RowRunOutcome::Status::NotFound;
+        return out;
+    }
+    const MenuRow& row = *found;
+    out.kind = row.kind;
+    out.label = row.label;
+    if (!page_bindable || !is_row_kind_bindable(row.kind)) {
+        out.status = RowRunOutcome::Status::NotBindable;
+        return out;
+    }
+    switch (row.kind) {
+        case RowKind::Toggle:
+            out.toggle_state = !row.bool_val;
+            invoke_row_callback(row.on_toggle, out.toggle_state);
+            break;
+        case RowKind::Action:
+            invoke_row_callback(row.on_activate);
+            break;
+        case RowKind::IntSlider:
+            if (row.on_activate) {
+                invoke_row_callback(row.on_activate);
+            } else {
+                invoke_row_callback(row.on_int, row.int_val);
+            }
+            break;
+        case RowKind::FloatSlider:
+            if (row.on_activate) {
+                invoke_row_callback(row.on_activate);
+            } else {
+                invoke_row_callback(row.on_float, row.float_val);
+            }
+            break;
+        case RowKind::Choice:
+            if (row.on_activate) {
+                invoke_row_callback(row.on_activate);
+            } else if (!row.choices.empty()) {
+                const int count = static_cast<int>(row.choices.size());
+                const int next = ((row.choice_index + 1) % count + count) % count;
+                out.choice_label = row.choices[static_cast<std::size_t>(next)];
+                invoke_row_callback(row.on_choice, next);
+            }
+            break;
+        case RowKind::Submenu:
+        case RowKind::SectionHeader:
+        case RowKind::SearchTrigger:
+        case RowKind::TextInput:
+        default:
+            break;
+    }
+    out.status = RowRunOutcome::Status::Ran;
+    page_dirty_.store(true, std::memory_order_release);
+    return out;
 }
 
 void MenuUi::text_input_push_char(char ch) {
-    if (!text_input_active_) {
+    if (!text_input_active_ || key_capture_active_) {
         return;
     }
     const auto uc = static_cast<unsigned char>(ch);
@@ -1575,7 +1758,7 @@ void MenuUi::text_input_push_char(char ch) {
 }
 
 void MenuUi::text_input_backspace() {
-    if (!text_input_active_ || text_input_text_.empty()) {
+    if (!text_input_active_ || key_capture_active_ || text_input_text_.empty()) {
         return;
     }
     text_input_text_.pop_back();
@@ -1645,6 +1828,8 @@ void MenuUi::ensure_page_loaded(bool force) {
             loaded_i18n_rev_ = i18n_rev;
             try {
                 active_page_ = page_builder_(current_menu_id_);
+                // Ids come from the English labels, before translation.
+                assign_menu_row_ids(active_page_, current_menu_id_);
                 localize_menu_page(active_page_, global_menu_i18n());
             } catch (...) {
                 // Keep the last valid page snapshot rather than aborting the overlay thread.
@@ -2096,6 +2281,9 @@ void MenuUi::nav_secondary() {
 }
 
 void MenuUi::nav_back() {
+    if (key_capture_active_ && key_capture_.draining()) {
+        return; // The capture already ended; it closes once its key is released.
+    }
     if (text_input_active_) {
         cancel_text_input();
         emit_feedback(MenuSoundEvent::Back);
@@ -2419,7 +2607,9 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
             const float f_font_sz = std::clamp(body_ref * 0.82f, 12.5f, 15.5f) * text_scale;
             const std::string right_badge_str = global_menu_i18n().translate(
-                text_input_active_
+                key_capture_active_
+                    ? "DEL / ESC"
+                    : text_input_active_
                     ? "ENTER / ESC"
                     : (filter_active_
                         ? "ESC: CLEAR"
@@ -2435,7 +2625,10 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
             std::string display_filter;
             ImU32 filter_col = IM_COL32(148, 163, 184, 185);
-            if (text_input_active_) {
+            if (key_capture_active_) {
+                display_filter = text_input_prompt_ + ": " + key_capture_display_;
+                filter_col = IM_COL32(244, 248, 255, 255);
+            } else if (text_input_active_) {
                 const bool caret_on = filter_blink_sec_ < 0.55f;
                 const std::string prompt_lbl = text_input_prompt_.empty()
                     ? global_menu_i18n().translate("INPUT")

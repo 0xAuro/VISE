@@ -3,6 +3,7 @@
 #include "input_nav.hpp"
 #include "leonida_landmarks.hpp"
 #include "menu_ui.hpp"
+#include "row_key_bindings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -197,6 +198,7 @@ struct MenuProfileData {
     MenuSettings ui{};
     TrainerPreferences prefs{};
     std::vector<CustomBookmark> bookmarks;
+    RowKeyBindingSet row_bindings{}; // Off and empty by default (issue #219).
 };
 
 [[nodiscard]] inline MenuSettings sanitize_menu_settings(MenuSettings s) {
@@ -738,6 +740,86 @@ inline void module_anchor_symbol() noexcept {}
 #endif
 }
 
+// "row_key_bindings" member of vise-menu-settings.json (issue #219):
+//   "row_key_bindings": {
+//     "enabled": false,
+//     "items": [ {"row": "self/godmode", "key": "Ctrl+F9", "when": "always", "label": "Godmode"} ]
+//   },
+// Keys use the names in row_key_bindings.hpp; "when" is always / on_foot /
+// in_vehicle. Ids of rows that no longer exist are kept as they are.
+[[nodiscard]] inline std::string serialize_row_key_bindings_json(const RowKeyBindingSet& raw) {
+    const RowKeyBindingSet set = sanitize_row_key_bindings(raw);
+    std::string out;
+    out += "  \"row_key_bindings\": {\n";
+    out += "    \"enabled\": ";
+    out += set.enabled ? "true" : "false";
+    out += ",\n    \"items\": [";
+    for (std::size_t i = 0u; i < set.items.size(); ++i) {
+        const RowKeyBinding& b = set.items[i];
+        out += (i == 0u) ? "\n" : ",\n";
+        out += "      {\"row\": \"";
+        out += menu_settings_detail::escape_json(b.row_id);
+        out += "\", \"key\": \"";
+        out += menu_settings_detail::escape_json(format_key_chord(b.chord));
+        out += "\", \"when\": \"";
+        out += bind_condition_token(b.condition);
+        out += "\", \"label\": \"";
+        out += menu_settings_detail::escape_json(b.label);
+        out += "\"}";
+    }
+    out += set.items.empty() ? "]\n" : "\n    ]\n";
+    out += "  },\n";
+    return out;
+}
+
+// Never fails: bad items are skipped, the rest is sanitised.
+[[nodiscard]] inline RowKeyBindingSet parse_row_key_bindings_json(std::string_view obj) {
+    RowKeyBindingSet set{};
+    bool bval = false;
+    if (menu_settings_detail::find_json_bool(obj, "enabled", bval)) {
+        set.enabled = bval;
+    }
+    std::string_view arr;
+    if (!menu_settings_detail::find_json_array(obj, "items", arr)) {
+        return sanitize_row_key_bindings(std::move(set));
+    }
+    std::size_t pos = 1u;
+    const std::size_t arr_end = arr.size() - 1u;
+    // Read a few past the cap so duplicates or bad items do not hide good ones.
+    while (pos < arr_end && set.items.size() < kMaxRowKeyBindings * 2u) {
+        while (pos < arr_end && arr[pos] != '{') {
+            ++pos;
+        }
+        if (pos >= arr_end) {
+            break;
+        }
+        const std::size_t close = menu_settings_detail::find_matching_delim(arr, pos, '{', '}');
+        if (close == std::string_view::npos || close >= arr_end) {
+            break;
+        }
+        const std::string_view item = arr.substr(pos, close - pos + 1u);
+        pos = close + 1u;
+        RowKeyBinding b{};
+        std::string key;
+        if (!menu_settings_detail::find_json_string(item, "row", b.row_id) ||
+            !menu_settings_detail::find_json_string(item, "key", key)) {
+            continue;
+        }
+        const auto chord = parse_key_chord(key);
+        if (!chord) {
+            continue;
+        }
+        b.chord = *chord;
+        std::string when;
+        if (menu_settings_detail::find_json_string(item, "when", when)) {
+            b.condition = parse_bind_condition(when);
+        }
+        (void)menu_settings_detail::find_json_string(item, "label", b.label);
+        set.items.push_back(std::move(b));
+    }
+    return sanitize_row_key_bindings(std::move(set));
+}
+
 // Persistent, dependency-free JSON profile store for VISE Menu settings, favorite
 // tuning sliders, and up to 64 custom Leonida teleport bookmarks.
 class MenuSettingsStore {
@@ -785,6 +867,7 @@ public:
             clean_bms.push_back(std::move(bm));
         }
         profile.bookmarks = std::move(clean_bms);
+        profile.row_bindings = sanitize_row_key_bindings(std::move(profile.row_bindings));
         data_ = std::move(profile);
     }
 
@@ -956,6 +1039,7 @@ public:
            << "  \"version\": 1,\n"
            << ui_buf
            << tuning_buf
+           << serialize_row_key_bindings_json(data_.row_bindings)
            << "  \"bookmarks\": [\n";
 
         const std::size_t count = std::min<std::size_t>(data_.bookmarks.size(), kMaxBookmarks);
@@ -1196,6 +1280,12 @@ public:
                 }
                 parsed.bookmarks.push_back(std::move(bm));
             }
+        }
+
+        std::string_view rkb_obj;
+        if (menu_settings_detail::find_json_object(root, "row_key_bindings", rkb_obj)) {
+            recognized = true;
+            parsed.row_bindings = parse_row_key_bindings_json(rkb_obj);
         }
 
         if (!recognized) {

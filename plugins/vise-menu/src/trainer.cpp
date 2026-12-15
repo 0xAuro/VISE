@@ -32,6 +32,7 @@
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace vise_menu {
 
@@ -6825,6 +6826,272 @@ void Trainer::set_quick_hotkeys(const QuickHotkeyBindings& bindings) {
     maybe_auto_save_profile();
 }
 
+// ---------------------------------------------------------------------------
+// Row key bindings (issue #219)
+// ---------------------------------------------------------------------------
+
+RowKeyBindingSet Trainer::row_key_bindings() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return row_bindings_;
+}
+
+std::uint64_t Trainer::row_key_bindings_revision() const noexcept {
+    return row_bindings_rev_.load(std::memory_order_acquire);
+}
+
+void Trainer::on_row_key_bindings_changed() {
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
+    maybe_auto_save_profile();
+}
+
+void Trainer::set_row_key_bindings_enabled(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        row_bindings_.enabled = enabled;
+    }
+    on_row_key_bindings_changed();
+}
+
+RowBindCheck Trainer::bind_row_key(const std::string& row_id, const std::string& label, const KeyChord& chord) {
+    RowBindCheck check{};
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        RowBindingConflictContext ctx{};
+        ctx.menu_toggle_vks = menu_toggle_keys(settings_.toggle_vk);
+        ctx.quick_hotkey_vks = {quick_hotkeys_.noclip_vk, quick_hotkeys_.freecam_vk,
+                                quick_hotkeys_.waypoint_tp_vk, quick_hotkeys_.heal_vk,
+                                quick_hotkeys_.firstperson_vk};
+        check = check_row_binding(chord, row_id, row_bindings_.items, ctx);
+        if (check.verdict != RowBindVerdict::Refuse) {
+            const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+            if (idx < row_bindings_.items.size()) {
+                row_bindings_.items[idx].chord = chord;
+                row_bindings_.items[idx].label = sanitize_row_binding_label(label);
+            } else {
+                RowKeyBinding b{};
+                b.row_id = row_id;
+                b.chord = chord;
+                b.label = sanitize_row_binding_label(label);
+                row_bindings_.items.push_back(std::move(b));
+            }
+            row_bindings_ = sanitize_row_key_bindings(std::move(row_bindings_));
+        }
+        enabled = row_bindings_.enabled;
+    }
+    if (check.verdict == RowBindVerdict::Refuse) {
+        notify("Not bound: " + check.reason);
+        return check;
+    }
+    on_row_key_bindings_changed();
+    std::string msg = format_key_chord(chord) + " -> " + tr(label);
+    if (check.verdict == RowBindVerdict::Warn) {
+        msg += " (" + check.reason + ")";
+    }
+    if (!enabled) {
+        msg += " - turn on Settings > Key Bindings";
+    }
+    notify(std::move(msg));
+    return check;
+}
+
+bool Trainer::clear_row_key_binding(const std::string& row_id) {
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+        if (idx < row_bindings_.items.size()) {
+            row_bindings_.items.erase(row_bindings_.items.begin() + static_cast<std::ptrdiff_t>(idx));
+            removed = true;
+        }
+    }
+    if (removed) {
+        on_row_key_bindings_changed();
+    }
+    return removed;
+}
+
+void Trainer::cycle_row_key_binding_condition(const std::string& row_id) {
+    BindCondition next = BindCondition::Always;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+        if (idx < row_bindings_.items.size()) {
+            next = next_bind_condition(row_bindings_.items[idx].condition);
+            row_bindings_.items[idx].condition = next;
+            found = true;
+        }
+    }
+    if (found) {
+        on_row_key_bindings_changed();
+        notify(std::string("When: ") + bind_condition_label(next));
+    }
+}
+
+void Trainer::clear_all_row_key_bindings() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        row_bindings_.items.clear();
+    }
+    on_row_key_bindings_changed();
+}
+
+std::vector<bool> Trainer::row_bindings_availability(const std::vector<RowKeyBinding>& items) {
+    constexpr auto kMaxAge = std::chrono::seconds(3);
+    constexpr std::size_t kStalePagesPerCall = 1u;
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::string> pages;
+    {
+        std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+        for (auto it = row_binding_avail_.begin(); it != row_binding_avail_.end();) {
+            if (find_row_binding(items, it->first) >= items.size()) {
+                it = row_binding_avail_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        pages = row_availability_pages_to_check(items, row_binding_avail_, now, kMaxAge, kStalePagesPerCall);
+    }
+    // Build each page outside the lock (builders may take their own locks), once
+    // for all the bindings on it.
+    for (const std::string& page_id : pages) {
+        std::unordered_set<std::string> present;
+        if (page_id == "settings_key_bindings") {
+            // This page lists the bindings themselves; building it here would recurse.
+            for (const auto& b : items) {
+                if (row_id_page(b.row_id) == page_id) {
+                    present.insert(b.row_id);
+                }
+            }
+        } else {
+            try {
+                MenuPage page = build_page(page_id);
+                assign_menu_row_ids(page, page_id);
+                if (page.bindable) {
+                    for (const auto& row : page.rows) {
+                        if (!row.id.empty() && is_row_kind_bindable(row.kind)) {
+                            present.insert(row.id);
+                        }
+                    }
+                }
+            } catch (...) {
+                present.clear();
+            }
+        }
+        std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+        for (const auto& b : items) {
+            if (row_id_page(b.row_id) == page_id) {
+                row_binding_avail_[b.row_id] = RowAvailabilityEntry{present.count(b.row_id) != 0u, now};
+            }
+        }
+    }
+    std::vector<bool> out;
+    out.reserve(items.size());
+    std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+    for (const auto& b : items) {
+        const auto it = row_binding_avail_.find(b.row_id);
+        out.push_back(it != row_binding_avail_.end() && it->second.available);
+    }
+    return out;
+}
+
+MenuPage Trainer::build_settings_key_bindings_page() {
+    const RowKeyBindingSet set = row_key_bindings();
+    const QuickHotkeyBindings hk = quick_hotkeys();
+    const auto toggle_keys = menu_toggle_keys(menu_settings().toggle_vk);
+
+    MenuPage p{};
+    p.id = "settings_key_bindings";
+    p.subtitle = "KEY BINDINGS";
+
+    p.rows.push_back(make_toggle("Enable Key Bindings",
+        "Master switch (default Off). Bound keys never fire while the menu, a search or a text prompt "
+        "is open, or while the game window is not focused. One press runs the row once.",
+        set.enabled,
+        [this](bool v) {
+            set_row_key_bindings_enabled(v);
+            notify(v ? "Key Bindings ON" : "Key Bindings OFF");
+        }));
+
+    p.rows.push_back(make_action("How to Bind a Row",
+        "Highlight any action or toggle row and press Ctrl+K, then press a key or Ctrl/Alt/Shift + key. "
+        "Esc cancels; Delete removes that row's binding. A bound key does what Enter does on the row "
+        "(toggles flip, sliders apply their value, choices step to the next option). "
+        "Submenus, text prompts and search rows cannot be bound.",
+        [this]() { notify("Highlight a row, press Ctrl+K, then press a key"); }));
+
+    p.rows.push_back(make_section("BOUND ROWS"));
+    if (set.items.empty()) {
+        p.rows.push_back(make_action("No Key Bindings Yet",
+            "Highlight a row anywhere in the menu and press Ctrl+K to bind it.", {}));
+        return p;
+    }
+
+    const std::vector<bool> availability = row_bindings_availability(set.items);
+    for (std::size_t bi = 0u; bi < set.items.size(); ++bi) {
+        const RowKeyBinding& b = set.items[bi];
+        const bool available = bi < availability.size() && availability[bi];
+        const bool clashes =
+            std::find(toggle_keys.begin(), toggle_keys.end(), b.chord.vk) != toggle_keys.end() ||
+            b.chord.vk == hk.noclip_vk || b.chord.vk == hk.freecam_vk || b.chord.vk == hk.waypoint_tp_vk ||
+            b.chord.vk == hk.heal_vk || b.chord.vk == hk.firstperson_vk;
+
+        std::string right = format_key_chord(b.chord);
+        if (b.condition == BindCondition::OnFoot) {
+            right += " | Foot";
+        } else if (b.condition == BindCondition::InVehicle) {
+            right += " | Vehicle";
+        }
+        if (!available) {
+            right += " | N/A";
+        }
+
+        std::string desc;
+        if (!available) {
+            desc += "Unavailable: this row is not on its page right now. The binding is kept and works again "
+                    "if the row comes back. ";
+        }
+        if (clashes) {
+            desc += "Conflict: this key is now also the menu key or a Quick Hotkey. ";
+        }
+        desc += std::string("When: ") + bind_condition_label(b.condition) +
+                ". Enter cycles Always / On foot only / In a vehicle only. "
+                "Secondary (F7, X / Square) removes this binding. Row id: " + b.row_id;
+
+        MenuRow row = make_action(b.label.empty() ? b.row_id : b.label, std::move(desc),
+            [this, id = b.row_id]() { cycle_row_key_binding_condition(id); },
+            std::move(right));
+        row.on_secondary = [this, id = b.row_id, label = b.label]() {
+            if (clear_row_key_binding(id)) {
+                notify("Key binding removed: " + tr(label.empty() ? id : label));
+            }
+        };
+        p.rows.push_back(std::move(row));
+    }
+
+    p.rows.push_back(make_section("MANAGE"));
+    p.rows.push_back(make_action("Remove All Key Bindings",
+        "Removes every row key binding. Press twice within 3 seconds to confirm.",
+        [this]() {
+            const auto now = std::chrono::steady_clock::now();
+            bool confirmed = false;
+            {
+                std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+                confirmed = now < row_bindings_clear_armed_until_;
+                row_bindings_clear_armed_until_ = confirmed ? std::chrono::steady_clock::time_point{}
+                                                            : now + std::chrono::seconds(3);
+            }
+            if (confirmed) {
+                clear_all_row_key_bindings();
+                notify("All key bindings removed");
+            } else {
+                notify("Press again to remove all key bindings");
+            }
+        }));
+    return p;
+}
+
 void Trainer::poll_quick_hotkeys_with_state(bool foreground,
                                             bool suppressed,
                                             bool noclip_down,
@@ -7770,6 +8037,7 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.firstperson_hotkey_vk = quick_hotkeys_.firstperson_vk;
     prof.prefs = sanitize_trainer_prefs(prof.prefs);
     prof.bookmarks = settings_store_.bookmarks();
+    prof.row_bindings = row_bindings_;
     return prof;
 }
 
@@ -7833,8 +8101,10 @@ MenuSettings Trainer::load_settings() {
         quick_hotkeys_.waypoint_tp_vk = clean_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = clean_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = clean_prefs.firstperson_hotkey_vk;
+        row_bindings_ = sanitize_row_key_bindings(profile.row_bindings);
         auto_save_enabled_ = true;
     }
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
 
     if (loaded_ok) {
         log(VISE_LOG_INFO, "vise-menu: loaded profile settings & " +
@@ -7897,8 +8167,11 @@ void Trainer::reset_settings_to_defaults() {
         quick_hotkeys_.waypoint_tp_vk = default_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = default_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = default_prefs.firstperson_hotkey_vk;
+        // Like bookmarks, the bound rows are kept; only the master switch goes back to Off.
+        row_bindings_.enabled = false;
         settings_store_.reset_settings_to_defaults(true);
     }
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
 
     (void)global_menu_i18n().set_language(defaults.language);
 
@@ -8244,6 +8517,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "settings")             return build_settings_page();
     if (menu_id == "settings_diagnostics") return build_settings_diagnostics_page();
     if (menu_id == "settings_perf")        return build_settings_perf_page();
+    if (menu_id == "settings_key_bindings") return build_settings_key_bindings_page();
     if (menu_id == "obj_spawner")     return build_object_spawner_page();
     if (menu_id == "obj_verified")    return build_object_verified_page();
     if (menu_id == "obj_live")        return build_object_live_page();
@@ -15814,6 +16088,11 @@ MenuPage Trainer::build_settings_page() {
             }));
     }
 
+    p.rows.push_back(make_submenu("Key Bindings",
+        "Bind a key or Ctrl/Alt/Shift + key to any action or toggle row (default Off). "
+        "Highlight a row and press Ctrl+K to bind it.",
+        "settings_key_bindings"));
+
     p.rows.push_back(make_section("HUD, GAMEPAD & FEEDBACK"));
 
     p.rows.push_back(make_toggle("Live Telemetry HUD",
@@ -19651,6 +19930,7 @@ MenuPage Trainer::build_object_inspector_page(std::size_t idx) {
 
     MenuPage p{};
     p.id = "obj_inspect_" + std::to_string(idx);
+    p.bindable = false; // Addressed by list position, not by entity: see MenuPage::bindable.
     p.subtitle = "OBJECT INSPECTOR";
 
     if (idx >= spawned.size()) {
@@ -20148,6 +20428,7 @@ MenuPage Trainer::build_model_nearby_action_page(std::size_t idx) {
 
     MenuPage p{};
     p.id = "model_nearby_act_" + std::to_string(idx);
+    p.bindable = false; // Addressed by list position, not by entity: see MenuPage::bindable.
     p.subtitle = "NEARBY NPC INSPECTOR";
 
     if (idx >= nearby.size()) {
