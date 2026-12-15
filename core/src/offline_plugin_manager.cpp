@@ -217,8 +217,11 @@ PluginManager::LoadedPlugin* PluginManager::find_path(const std::filesystem::pat
 
 PluginManager::LoadedPlugin& PluginManager::add_plugin(const std::filesystem::path& path)
 {
-    return plugins_.emplace_back(LoadedPlugin{
-        .path = path, .display_name = plugin_display_name(path), .protected_bridge = is_bridge(path)});
+    LoadedPlugin plugin{};
+    plugin.path = path;
+    plugin.display_name = plugin_display_name(path);
+    plugin.protected_bridge = is_bridge(path);
+    return plugins_.emplace_back(std::move(plugin));
 }
 
 std::filesystem::path PluginManager::shadow_directory(const std::filesystem::path& plugins_dir)
