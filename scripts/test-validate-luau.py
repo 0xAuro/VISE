@@ -1602,10 +1602,11 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             vise.gameui.phone.not_a_phone_fn()
             vise.gameui.settings.bad_row()
             vise.gameui.radio.bad_station()
+            vise.gameui.map.swap_sprite("BLIP_FACE", 1)
         end)
         """
         diags, _, _ = self._validate(bad_src)
-        self.assertEqual([d.rule for d in diags], ["unknown-gameui-api"] * 5)
+        self.assertEqual([d.rule for d in diags], ["unknown-gameui-api"] * 6)
         self.assertTrue(all(d.severity == "error" for d in diags))
         self.assertIn("vise.gameui", diags[0].message)
 
@@ -1626,6 +1627,8 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 vise.gameui.settings.row_add(sec, "Flag", "bool", true)
                 local st = vise.gameui.radio.station_add("VISE FM")
                 vise.gameui.radio.tile_set(st, "0x1")
+                vise.gameui.map.sprite_swap("BLIP_FACE", 1)
+                vise.gameui.map.sprite_swap(0x21E7915E)
             end
         end)
         """

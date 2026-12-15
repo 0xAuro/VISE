@@ -486,7 +486,7 @@ bool read_gameui_kind(lua_State* vm, int idx) {
 """
         ).replace(
             '    lua_setreadonly(vm, -1, true);\n    lua_setglobal(vm, "vise");',
-            """    lua_createtable(vm, 0, 2);
+            """    lua_createtable(vm, 0, 3);
     lua_pushcfunction(vm, gameui_notice, "vise.gameui.notice");
     lua_setfield(vm, -2, "notice");
     lua_createtable(vm, 0, 1);
@@ -494,6 +494,11 @@ bool read_gameui_kind(lua_State* vm, int idx) {
     lua_setfield(vm, -2, "app_add");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "phone");
+    lua_createtable(vm, 0, 1);
+    lua_pushcfunction(vm, gameui_map_sprite_swap, "vise.gameui.map.sprite_swap");
+    lua_setfield(vm, -2, "sprite_swap");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "map");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "gameui");
 
@@ -511,7 +516,12 @@ type ViseGameUiPhoneApi = {
     app_add: (id: string, label: string?) -> (number | boolean, string?),
 }
 
+type ViseGameUiMapApi = {
+    sprite_swap: (stock: string | number, sprite: number?) -> (boolean, string?),
+}
+
 type ViseGameUiApi = {
+    map: ViseGameUiMapApi,
     notice: (kind: ViseGameUiNoticeKind, title: string, body: string) -> (number | boolean, string?),
     phone: ViseGameUiPhoneApi,
 }
@@ -529,6 +539,7 @@ type ViseTimerApi = {""",
                     "body": [
                         'vise.gameui.notice("tip", "T", "B")',
                         'vise.gameui.phone.app_add("demo", "Demo")',
+                        'vise.gameui.map.sprite_swap("BLIP_FACE", 123)',
                         '-- "VISE::_ADD_TEXT_MESSAGE"',
                     ],
                 }
@@ -544,8 +555,8 @@ type ViseTimerApi = {""",
             )
             report = MOD.audit_luau_stubs(**p)
             self.assertEqual(report.errors, [], msg=str(report.errors))
-            self.assertEqual(report.runtime_vise_count, 7)
-            self.assertEqual(report.stub_vise_count, 7)
+            self.assertEqual(report.runtime_vise_count, 8)
+            self.assertEqual(report.stub_vise_count, 8)
 
             # Missing nested export and drifted notice kind are caught.
             broken_stub = stub_with_nested.replace(
