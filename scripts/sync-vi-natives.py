@@ -597,26 +597,7 @@ def build_luau_definitions(
             "-- text_messages, outfit_collections, model_outfits, outfit_items, vehicle_create,",
             "-- ped_create, objective_text).",
             "type ViseBuiltinNativeName =",
-            '    | "VISE::_SHOW_HINT"',
-            '    | "VISE::_SET_INTERACTION_PROMPT_TEXT"',
-            '    | "VISE::_SET_TEXT_LABEL"',
-            '    | "VISE::_CLEAR_TEXT_LABEL"',
-            '    | "VISE::_GET_TEXT_LABEL"',
-            '    | "VISE::_ADD_TEXT_MESSAGE"',
-            '    | "VISE::_LOAD_OUTFIT_COLLECTION"',
-            '    | "VISE::_REQUEST_MODEL_OUTFIT"',
-            '    | "VISE::_GET_OUTFIT_COLLECTION_ITEM"',
-            '    | "VISE::_CREATE_VEHICLE"',
-            '    | "VISE::_CREATE_PED"',
-            '    | "VISE::_CREATE_OBJECT"',
-            '    | "VISE::_SHOW_OBJECTIVE"',
-            '    | "VISE::_CLEAR_OBJECTIVE"',
-            '    | "VISE::_START_GPS_ROUTE"',
-            '    | "VISE::_ADD_CASH"',
-            '    | "VISE::_FLOW_RUN"',
-            '    | "VISE::_FLOW_STATUS"',
-            '    | "VISE::_IS_MISSION_ACTIVE"',
-            '    | "VISE::_STORY_SAVE_WRITE_COUNT"',
+            *(f'    | "{name}"' for name in VISE_BUILTIN_NATIVE_NAMES),
             "",
             "-- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,",
             "-- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').",
@@ -1366,6 +1347,30 @@ def build_luau_definitions(
             "    clear: () -> number,",
             "}",
             "",
+            "type ViseStoryMission = {",
+            "    node: number,",
+            "    title: string?,",
+            "    id: string?,",
+            "    category: \"Story\" | \"Contact\" | \"Character\" | \"Task\",",
+            "    chapter: number,",
+            "    self_start: boolean,",
+            "}",
+            "",
+            "type ViseStoryFlowStatus =",
+            "    \"idle\" | \"queued\" | \"running\" | \"completed\" | \"blocked\" | \"unavailable\" | \"faulted\"",
+            "",
+            "type ViseStoryApi = {",
+            "    -- Queues a story flow jump during a script tick. Use a numeric flow node, 0x hash,",
+            "    -- content ID or unique title. True means queued. The game may advance story progress.",
+            "    run_flow: (hash_or_name: number | string) -> (boolean?, string?),",
+            "    -- Returns the title mission flag or a running VISE story jump on 1.0.2.1.",
+            "    is_mission_active: () -> (boolean?, string?),",
+            "    -- All 266 Xbox Series 1.0.2.1 nodes in story order. Untitled nodes omit title.",
+            "    list_missions: () -> { ViseStoryMission },",
+            "    -- Returns the latest request's state and node, or nil, nil and a status message.",
+            "    flow_status: () -> (ViseStoryFlowStatus?, number?, string?),",
+            "}",
+            "",
             "type ViseApi = {",
             "    -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.",
             "    log: (message: string) -> (),",
@@ -1404,6 +1409,7 @@ def build_luau_definitions(
             "    menu: ViseMenuApi,",
             "    ui: ViseUiApi,",
             "    gameui: ViseGameUiApi,",
+            "    story: ViseStoryApi,",
             "    spawn: ViseSpawnApi,",
             "}",
             "",
@@ -1453,6 +1459,7 @@ VISE_BUILTIN_NATIVE_NAMES: tuple[str, ...] = (
     "VISE::_CREATE_VEHICLE",
     "VISE::_CREATE_PED",
     "VISE::_CREATE_OBJECT",
+    "VISE::_GIVE_ITEM_TO_PED",
     "VISE::_SHOW_OBJECTIVE",
     "VISE::_CLEAR_OBJECTIVE",
     "VISE::_START_GPS_ROUTE",
@@ -1598,11 +1605,11 @@ def verify_committed_outputs(
         raise ValueError(
             f"{out_luau}: contains {len(unknown_luau_names)} names absent from {out_json.name} (e.g. {sample})"
         )
-    missing_luau_names = json_names - luau_names
+    missing_luau_names = (json_names | set(VISE_BUILTIN_NATIVE_NAMES)) - luau_names
     if missing_luau_names:
         sample = sorted(missing_luau_names)[:5]
         raise ValueError(
-            f"{out_luau}: missing {len(missing_luau_names)} natives from {out_json.name} (e.g. {sample})"
+            f"{out_luau}: missing {len(missing_luau_names)} catalog or built-in natives (e.g. {sample})"
         )
 
     return len(entries), const_count, len(luau_names)
