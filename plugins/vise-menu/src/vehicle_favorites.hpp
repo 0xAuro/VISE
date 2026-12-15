@@ -360,9 +360,7 @@ public:
         if (key.empty()) {
             return false;
         }
-        const auto it = std::find(favorites_.begin(), favorites_.end(), key);
-        if (it != favorites_.end()) {
-            favorites_.erase(it);
+        if (std::erase(favorites_, key) != 0u) {
             return false;
         }
         if (favorites_.size() >= kMaxFavorites) {

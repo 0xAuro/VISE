@@ -12595,41 +12595,42 @@ void map_rows_drain_due(GameUiRuntime& runtime) noexcept
     for (int step = 0; step < 4; ++step) {
         if (!map_rows_usable(runtime))
             break;
-        std::optional<MapRowDue> due;
+        MapRowDue due{};
         std::optional<MapStripShown> shown;
         uint64_t gen = 0u;
         {
             std::lock_guard<std::mutex> guard(runtime.map_rows_session_mutex);
             if (runtime.map_rows_processing)
                 break;
-            if (runtime.map_rows_closing) {
-                if (runtime.map_rows_shown)
-                    due.emplace().kind = MapRowDueKind::Restore;
+            if (runtime.map_rows_closing && runtime.map_rows_shown) {
+                due.kind = MapRowDueKind::Restore;
             } else {
-                due = runtime.map_rows_list_state.due();
+                const auto next = runtime.map_rows_closing ? std::nullopt
+                                                           : runtime.map_rows_list_state.due();
+                if (!next) {
+                    runtime.map_rows_due_pending.store(false, std::memory_order_release);
+                    break;
+                }
+                due = *next;
             }
-            if (!due) {
-                runtime.map_rows_due_pending.store(false, std::memory_order_release);
-                break;
-            }
-            if (due->kind != MapRowDueKind::Add)
+            if (due.kind != MapRowDueKind::Add)
                 shown = std::exchange(runtime.map_rows_shown, std::nullopt);
             runtime.map_rows_processing = true;
             gen = runtime.map_rows_session_gen.load(std::memory_order_acquire);
         }
         try {
-            map_rows_process_due(runtime, *due, gen, shown);
+            map_rows_process_due(runtime, due, gen, shown);
         } catch (...) {
         }
         std::lock_guard<std::mutex> guard(runtime.map_rows_session_mutex);
-        if (due->kind != MapRowDueKind::Add &&
+        if (due.kind != MapRowDueKind::Add &&
             runtime.map_rows_session_gen.load(std::memory_order_acquire) == gen)
             runtime.map_rows_shown = std::move(shown);
         runtime.map_rows_processing = false;
         const bool pending = runtime.map_rows_closing ? runtime.map_rows_shown.has_value()
                                                       : runtime.map_rows_list_state.has_due();
         runtime.map_rows_due_pending.store(pending, std::memory_order_release);
-        if (!pending || due->kind == MapRowDueKind::Restore)
+        if (!pending || due.kind == MapRowDueKind::Restore)
             break;
     }
 }

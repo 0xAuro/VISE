@@ -2880,6 +2880,15 @@ int push_native_returns(lua_State* vm, const ParsedSignature& sig, const vise::N
     return static_cast<int>(sig.ret_lua_count);
 }
 
+// Only expose typed argument spans during the synchronous host call.
+struct TestCall {
+    uint64_t hash;
+    const ParsedSignature& signature;
+    const vise_native_ctx_v1& ctx;
+    const BufferCopies& copies;
+};
+thread_local const TestCall* current_test_call = nullptr;
+
 int Script::native_call(lua_State* vm)
 {
     auto& self = script(vm);
@@ -2933,7 +2942,11 @@ int Script::native_call(lua_State* vm)
             luaL_argerror(vm, 5, "text label size must be within the output buffer length");
     }
 
+    const TestCall active{hash, sig, call.ctx, copies};
+    const auto* previous = current_test_call;
+    current_test_call = &active;
     const vise_status_t status = self.host_.invoke_native(hash, call);
+    current_test_call = previous;
     copies.copy_back();
     if (status != VISE_OK)
         luaL_errorL(vm, "vise.native.call failed: %s", vise_status_name(status));
@@ -9433,6 +9446,36 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
     }
     runtime->ui_bridge = stored;
     return VISE_OK;
+}
+
+VISE_LUAU_TEST_ARG(uint64_t hash, uint32_t slot, vise_luau_test_span* out)
+{
+    const auto* active = current_test_call;
+    if (!out || !active || active->hash != hash || slot >= active->ctx.arg_count)
+        return 0;
+    uint32_t cell = 0;
+    for (std::size_t i = 0; i < active->signature.arg_type_count; ++i) {
+        const auto type = active->signature.args[i];
+        if (cell == slot) {
+            auto* data = reinterpret_cast<void*>(static_cast<std::uintptr_t>(active->ctx.args[slot]));
+            if (type == NativeSlotType::string) {
+                *out = {data, std::strlen(static_cast<const char*>(data)), 0};
+                return 1;
+            }
+            if (type == NativeSlotType::buffer || type == NativeSlotType::script_struct) {
+                for (std::size_t j = 0; j < active->copies.count; ++j) {
+                    const auto& copy = active->copies.items[j];
+                    if (copy.passed == data) {
+                        *out = {data, copy.len, 1};
+                        return 1;
+                    }
+                }
+            }
+            return 0;
+        }
+        cell += type == NativeSlotType::handle || type == NativeSlotType::vec3 ? 2u : 1u;
+    }
+    return 0;
 }
 
 VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)

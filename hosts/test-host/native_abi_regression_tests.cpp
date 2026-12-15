@@ -1995,7 +1995,13 @@ bool test_sdk_vise_hpp_hardening()
 
         // Exact ABI 1.0 vtable prefix: ends right before invoke_native (64 bytes on x64).
         constexpr std::size_t kAbi10Size = offsetof(vise_host_api_v1, invoke_native);
-        std::vector<std::byte> abi10_buf(kAbi10Size, std::byte{0});
+        // Model the runtime allocation size across the plugin boundary. Keep
+        // the allocation exact so sanitizers still catch any overread.
+        const auto host_prefix = [](std::size_t length) {
+            volatile std::size_t runtime_length = length;
+            return std::vector<std::byte>(runtime_length, std::byte{0});
+        };
+        auto abi10_buf = host_prefix(kAbi10Size);
 
         vise_host_api_v1 staging{};
         staging.size = static_cast<uint32_t>(kAbi10Size);
@@ -2030,7 +2036,7 @@ bool test_sdk_vise_hpp_hardening()
         CHECK(abi10_host.resolve_native_name("FOO", &hash) == VISE_ERR_NOT_SUPPORTED);
 
         // Minimal 4-byte truncated struct (size == sizeof(uint32_t)): all slots safely rejected.
-        std::vector<std::byte> tiny_buf(sizeof(uint32_t), std::byte{0});
+        auto tiny_buf = host_prefix(sizeof(uint32_t));
         const uint32_t tiny_size = sizeof(uint32_t);
         std::memcpy(tiny_buf.data(), &tiny_size, sizeof(tiny_size));
         const auto* tiny_ptr = reinterpret_cast<const vise_host_api_v1*>(tiny_buf.data());

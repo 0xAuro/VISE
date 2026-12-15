@@ -239,6 +239,20 @@ typedef vise_status_t (VISE_CALL *vise_luau_dispatch_ui_fn)(int overlay_open);
 #define VISE_LUAU_DISPATCH_UI \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_dispatch_ui
 
+/* Synchronous offline native tests only. Returns the extent of a str or buf
+ * cell in the current call. The pointer expires when the native returns.
+ * Only buf and sbuf cells allow writes. Scalars have no associated span. */
+typedef struct vise_luau_test_span {
+    void* data;
+    size_t size;
+    int writable;
+} vise_luau_test_span;
+
+typedef int (VISE_CALL *vise_luau_test_arg_fn)(uint64_t hash, uint32_t slot, vise_luau_test_span* out);
+
+#define VISE_LUAU_TEST_ARG \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT int VISE_CALL vise_luau_test_arg
+
 /* For offline test hosts (vise-mod-test): holds a keyboard key down (down != 0) or lets it
  * go, by the names vise.input takes ("F9", "E", "SHIFT"; case does not matter). The first
  * call switches vise.input to test keys for the rest of the process: the real keyboard is no

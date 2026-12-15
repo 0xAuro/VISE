@@ -29,6 +29,11 @@ install(FILES ${_vise_mod_test_libs} DESTINATION scripts/lib)
 install(FILES "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json" DESTINATION profiles)
 
 if(BUILD_TESTING AND TARGET vise_luau_plugin)
+    if(WIN32)
+        set(_vise_mod_test_scaffold "${PROJECT_SOURCE_DIR}/scripts/create-vise-mod.ps1")
+    else()
+        set(_vise_mod_test_scaffold "${PROJECT_SOURCE_DIR}/scripts/create-vise-mod.sh")
+    endif()
     add_test(
         NAME vise.offline.mod_test.runner
         COMMAND "${CMAKE_COMMAND}"
@@ -36,7 +41,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             "-DSAMPLES=${CMAKE_CURRENT_SOURCE_DIR}/samples"
             "-DLIB=${PROJECT_SOURCE_DIR}/scripts/lib"
             "-DNATIVES=${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
-            "-DSCAFFOLD=${PROJECT_SOURCE_DIR}/scripts/create-vise-mod.ps1"
+            "-DSCAFFOLD=${_vise_mod_test_scaffold}"
             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/starter-mod"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_mod_test.cmake"
     )
@@ -50,4 +55,13 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.body_prop PROPERTIES TIMEOUT 60)
+
+    add_test(
+        NAME vise.offline.luau_lib.core_libs
+        COMMAND "$<TARGET_FILE:vise_mod_test>"
+            "${PROJECT_SOURCE_DIR}/tests/luau-lib/core_libs"
+            --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
+            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+    )
+    set_tests_properties(vise.offline.luau_lib.core_libs PROPERTIES TIMEOUT 60)
 endif()
