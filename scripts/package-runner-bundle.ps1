@@ -32,7 +32,10 @@ param(
 
     [switch]$IncludeMnk = $true,
 
-    [switch]$IncludeViceHook = $true
+    [switch]$IncludeViceHook = $true,
+
+    # Used by package-kelvaroq-bundle.ps1 for script-hook installs.
+    [switch]$Kelvaroq
 )
 
 Set-StrictMode -Version Latest
@@ -62,7 +65,17 @@ if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$') {
     throw "Invalid -Version '$Version': expected 1-64 characters from [0-9A-Za-z._-]."
 }
 
-$BundleName = "VISE-Runner-Bundle-$Version-windows-x64"
+if ($Kelvaroq) {
+    $BundleName = "VISE-Kelvaroq-$Version-windows-x64"
+    $adapter = 'kelvaroq'
+    $entryDll = 'vise_kelvaroq_hook.dll'
+    $readme = 'docs/kelvaroq.md'
+} else {
+    $BundleName = "VISE-Runner-Bundle-$Version-windows-x64"
+    $adapter = 'xinput1_4'
+    $entryDll = 'xinput1_4.dll'
+    $readme = 'docs/runner-integration.md'
+}
 $BundlePrefix = $BundleName + '/'
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
@@ -129,7 +142,7 @@ function Read-ZipEntryBytes {
         } finally {
             $stream.Dispose()
         }
-        return $ms.ToArray()
+        return ,$ms.ToArray()
     } finally {
         $ms.Dispose()
     }
@@ -160,12 +173,16 @@ $viseIniText = @(
     'enable_luau_watch = true'
 ) -join "`n"
 $viseIniText += "`n"
+if ($Kelvaroq) {
+    # These are normally added by Install-VISE.cmd.
+    $viseIniText += "enable_overlay = true`n`n[luau]`nmax_scripts = 32`n"
+}
 $viseIniBytes = $Utf8NoBom.GetBytes($viseIniText)
 
 $items = [System.Collections.Generic.List[object]]::new()
 $items.Add([PSCustomObject]@{
-    RelPath    = 'xinput1_4.dll'
-    SourcePath = Join-Path $BuildRoot "adapters/xinput1_4/$Config/xinput1_4.dll"
+    RelPath    = $entryDll
+    SourcePath = Join-Path $BuildRoot "adapters/$adapter/$Config/$entryDll"
     Bytes      = $null
     IsPeX64    = $true
 })
@@ -410,36 +427,38 @@ $items.Add([PSCustomObject]@{
     Bytes      = $null
     IsPeX64    = $false
 })
-$items.Add([PSCustomObject]@{
-    RelPath    = 'tools/vise-manage.py'
-    SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.py'
-    Bytes      = $null
-    IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'tools/vise-manage.ps1'
-    SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.ps1'
-    Bytes      = $null
-    IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'tools/vise-manage.sh'
-    SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.sh'
-    Bytes      = $null
-    IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'Install-VISE.cmd'
-    SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.cmd'
-    Bytes      = $null
-    IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'Install-VISE.sh'
-    SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.sh'
-    Bytes      = $null
-    IsPeX64    = $false
-})
+if (-not $Kelvaroq) {
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'tools/vise-manage.py'
+        SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.py'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'tools/vise-manage.ps1'
+        SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.ps1'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'tools/vise-manage.sh'
+        SourcePath = Join-Path $RepoRoot 'scripts/vise-manage.sh'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'Install-VISE.cmd'
+        SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.cmd'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'Install-VISE.sh'
+        SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.sh'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+}
 $items.Add([PSCustomObject]@{
     RelPath    = 'vise.ini'
     SourcePath = $null
@@ -448,7 +467,7 @@ $items.Add([PSCustomObject]@{
 })
 $items.Add([PSCustomObject]@{
     RelPath    = 'README.md'
-    SourcePath = Join-Path $RepoRoot 'docs/runner-integration.md'
+    SourcePath = Join-Path $RepoRoot $readme
     Bytes      = $null
     IsPeX64    = $false
 })
@@ -502,6 +521,20 @@ if ($includeLuauBool) {
     }
 }
 
+if ($Kelvaroq) {
+    # Keep Insert available for VISE Menu on installs without the runner installer.
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'ViceHook.ini'
+        SourcePath = $null
+        Bytes      = $Utf8NoBom.GetBytes("[keys]`r`nreload_key=145`r`n")
+        IsPeX64    = $false
+    })
+    foreach ($required in @('plugins/vise-menu.asi', 'plugins/vise-luau.asi', 'plugins/vise-mnk.asi',
+                            'plugins/vise-vfs.asi', 'licenses/Luau.txt', 'ViceHook.dll')) {
+        if ($items.RelPath -notcontains $required) { throw "Missing Kelvaroq bundle file: $required" }
+    }
+}
+
 $bundledPlugins = @(
     $items |
         Where-Object { $_.RelPath -match '^plugins/[^/]+\.asi$' } |
@@ -538,7 +571,12 @@ $bundleManifestText = @(
     '  "platform": "windows-x64",'
     '  "target_build": "1.0.2.1",'
     '  "abi": "1.1",'
-    '  "entry_proxy": "xinput1_4.dll",'
+    if ($Kelvaroq) {
+        '  "entry_hook": "vise_kelvaroq_hook.dll",'
+        '  "entry_export": "kelvaroq_on_title_mapped",'
+    } else {
+        '  "entry_proxy": "xinput1_4.dll",'
+    }
     '  "core_library": "vise_core.dll",'
     "  `"compat_libraries`": $compatLibrariesJson,"
     "  `"bundled_plugins`": $bundledPluginsJson,"
@@ -568,10 +606,11 @@ if ($missingSources.Count -gt 0) {
 # Load payloads, verify x64 PE headers on source binaries, and compute SHA-256 checksums.
 $preparedEntries = [System.Collections.Generic.List[object]]::new()
 foreach ($item in ($items | Sort-Object -Property RelPath)) {
-    $payload = if ($null -ne $item.SourcePath) {
-        [System.IO.File]::ReadAllBytes($item.SourcePath)
+    # Assign directly so PowerShell does not enumerate multi-megabyte byte arrays.
+    if ($null -ne $item.SourcePath) {
+        $payload = [System.IO.File]::ReadAllBytes($item.SourcePath)
     } else {
-        [byte[]]$item.Bytes
+        $payload = [byte[]]$item.Bytes
     }
 
     if ($item.IsPeX64) {
@@ -667,7 +706,11 @@ try {
 $archiveSha256 = Get-FileSha256Hex -LiteralPath $ZipPath
 $verifiedBinaries = @($preparedEntries | Where-Object { $_.IsPeX64 } | ForEach-Object { $_.RelPath })
 
-Write-Output "Packaged VISE runner bundle ZIP:"
+if ($Kelvaroq) {
+    Write-Output "Packaged VISE Kelvaroq bundle ZIP:"
+} else {
+    Write-Output "Packaged VISE runner bundle ZIP:"
+}
 Write-Output "  Archive : $ZipPath"
 Write-Output "  Config  : $Config (IncludeLuau=$includeLuauBool, IncludeMenu=$includeMenuBool, IncludeVfs=$includeVfsBool, IncludeMnk=$includeMnkBool, IncludeViceHook=$includeViceHookBool)"
 Write-Output "  Files   : $($preparedEntries.Count)"
