@@ -1,5 +1,6 @@
 #include <vise/text_labels.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -107,13 +108,13 @@ bool read_words(const void* source, TextRead& read) noexcept
     return is_valid_utf8_printable(read.bytes.data(), read.length);
 }
 
-char* allocate_store() noexcept
+char* allocate_store(std::size_t capacity) noexcept
 {
 #if defined(_WIN32)
     return static_cast<char*>(
-        VirtualAlloc(nullptr, text_label_store_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        VirtualAlloc(nullptr, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-    return static_cast<char*>(std::calloc(text_label_store_cap, 1u));
+    return static_cast<char*>(std::calloc(capacity, 1u));
 #endif
 }
 
@@ -141,7 +142,7 @@ struct Work {
 
 Override* slot_of(TextLabelsNative& native, uint32_t label) noexcept
 {
-    for (auto& slot : native.overrides) {
+    for (auto& slot : native.overrides()) {
         if (slot.used && slot.label == label)
             return &slot;
     }
@@ -150,7 +151,7 @@ Override* slot_of(TextLabelsNative& native, uint32_t label) noexcept
 
 Override* free_slot(TextLabelsNative& native) noexcept
 {
-    for (auto& slot : native.overrides) {
+    for (auto& slot : native.overrides()) {
         if (!slot.used)
             return &slot;
     }
@@ -230,7 +231,7 @@ void work_thunk(void* user)
         return;
     }
     case Op::keep:
-        for (auto& slot : native.overrides) {
+        for (auto& slot : native.overrides()) {
             if (!slot.used)
                 continue;
             TextEntry* const entry = find(game, slot.label);
@@ -289,6 +290,17 @@ bool is_set_up(const TextLabelsNative* native) noexcept
 
 } // namespace
 
+TextLabelWords::TextLabelWords(uint32_t store_kib) noexcept
+    : capacity_(std::clamp(store_kib, text_label_min_store_kib, text_label_max_store_kib) * 1024u)
+{
+}
+
+TextLabelsNative::TextLabelsNative(uint32_t max_overrides, uint32_t store_kib) noexcept
+    : words(store_kib),
+      max_overrides_(std::clamp(max_overrides, text_label_min_overrides, text_label_max_overrides_upper))
+{
+}
+
 TextLabelWords::~TextLabelWords() noexcept
 {
 #if !defined(_WIN32)
@@ -311,10 +323,10 @@ const char* TextLabelWords::keep(std::string_view words) noexcept
         at += length + 1u;
     }
     const std::size_t need = words.size() + 1u;
-    if (used_ + need > text_label_store_cap)
+    if (need > capacity_ - used_)
         return nullptr;
     if (!store_) {
-        store_ = allocate_store(); // never freed (see the class comment)
+        store_ = allocate_store(capacity_); // never freed (see the class comment)
         if (!store_)
             return nullptr;
     }
@@ -471,7 +483,7 @@ void keep_text_labels(TextLabelsNative& native, std::chrono::steady_clock::time_
     if (native.kept_once && now - native.last_keep < text_label_keep_every)
         return;
     bool any = false;
-    for (const auto& slot : native.overrides)
+    for (const auto& slot : native.overrides())
         any = any || slot.used;
     if (!any || !native.thread_ready())
         return;

@@ -19,6 +19,13 @@ enum class GameTick : uint8_t {
     fixed,
 };
 
+inline constexpr uint32_t text_label_default_overrides = 256u;
+inline constexpr uint32_t text_label_min_overrides = 1u;
+inline constexpr uint32_t text_label_max_overrides_upper = 1024u;
+inline constexpr uint32_t text_label_default_store_kib = 256u;
+inline constexpr uint32_t text_label_min_store_kib = 64u;
+inline constexpr uint32_t text_label_max_store_kib = 1024u;
+
 struct CoreConfig {
     uint32_t tick_hz = 60;
     GameTick game_tick = GameTick::frame;
@@ -33,6 +40,8 @@ struct CoreConfig {
     // For debugging plugins: stop the game's own 30 s hang check (see
     // vise/game_watchdog.hpp), so a breakpoint does not end the game.
     bool stop_game_watchdog = false;
+    uint32_t text_label_max_overrides = text_label_default_overrides;
+    uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";
     std::string plugins_dir = "plugins";
     std::string scripts_dir = "scripts";

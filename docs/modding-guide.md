@@ -578,6 +578,8 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `enable_luau_watch` | `true` | `true`, `false`, `1`, `0` | Automatically attaches `vise-luau.asi` / `libvise-luau.so` directory watching to `<root_dir>/<scripts_dir>`. |
 | `enable_plugin_watch` | `false` | `true`, `false`, `1`, `0` | Shadow-copy and watch eligible native plugins in `<root_dir>/<plugins_dir>`. |
 | `enable_overlay` | `true` | `true`, `false`, `1`, `0` | Enables the core overlay hook. The F4 trainer uses its own D3D11 overlay. |
+| `text_label_max_overrides` | `256` | `1 .. 1024` | Maximum active text label overrides across all scripts. VISE clamps values to the allowed range. |
+| `text_label_store_kib` | `256` | `64 .. 1024` | Process-wide storage for distinct text label words in KiB. VISE clamps values to the allowed range. |
 | `stop_game_watchdog` | `false` | `true`, `false`, `1`, `0` | For debugging plugins only: stops the game's own watchdog thread, which otherwise ends the game after 30 s without progress (see [The game's own 30 s watchdog](#the-games-own-30-s-watchdog)). There is no way back until the game restarts: a real hang then lasts until you close the game. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
 | `plugins_dir` | `plugins` | Safe relative subdirectory | Directory under `<root_dir>` containing `.asi` / `.so` plugins, loaded in deterministic filename order. |

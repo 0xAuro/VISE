@@ -1,5 +1,6 @@
 #include <vise/core_config.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -86,6 +87,19 @@ bool parse_u32_in_range(std::string_view text, uint32_t min_value, uint32_t max_
         return false;
 
     out_value = value;
+    return true;
+}
+
+bool parse_clamped_u32(std::string_view text, uint32_t min_value, uint32_t max_value,
+                       uint32_t& out_value) noexcept
+{
+    uint32_t value = 0u;
+    const char* const end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (ptr != end || ec == std::errc::invalid_argument)
+        return false;
+    out_value = ec == std::errc::result_out_of_range
+        ? max_value : std::clamp(value, min_value, max_value);
     return true;
 }
 
@@ -341,6 +355,14 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.stop_game_watchdog = enabled;
+        } else if (key == "text_label_max_overrides") {
+            if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
+                                   parsed.text_label_max_overrides))
+                note(line_number, "text_label_max_overrides must be an unsigned integer");
+        } else if (key == "text_label_store_kib") {
+            if (!parse_clamped_u32(value, text_label_min_store_kib, text_label_max_store_kib,
+                                   parsed.text_label_store_kib))
+                note(line_number, "text_label_store_kib must be an unsigned integer");
         } else if (key == "profiles_dir") {
             if (!is_safe_relative_subdir(value)) {
                 note(line_number, "profiles_dir must be a safe relative subdirectory");

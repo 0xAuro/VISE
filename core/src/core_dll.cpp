@@ -3900,7 +3900,8 @@ private:
             // VISE::_CREATE_VEHICLE's registrations point here.
             vise::core::HudHintNative hud_hint_state{};
             vise::core::InteractionTextNative interaction_text_state{};
-            vise::core::TextLabelsNative text_labels_state{};
+            vise::core::TextLabelsNative text_labels_state{
+                config.text_label_max_overrides, config.text_label_store_kib};
             vise::core::TextMessagesNative text_messages_state{};
             vise::core::OutfitCollectionsNative outfit_collections_state{};
             vise::core::ModelOutfitsNative model_outfits_state{};
@@ -4481,7 +4482,11 @@ private:
                     text_labels_offered = true;
                     log(VISE_LOG_INFO, std::string(vise::core::text_label_set_native_name) + " and " +
                                            vise::core::text_label_clear_native_name +
-                                           " ready (found by the profile's code patterns)");
+                                           " ready (found by the profile's code patterns), " +
+                                           std::to_string(text_labels_state.overrides().size()) +
+                                           " overrides, " +
+                                           std::to_string(text_labels_state.words.capacity() / 1024u) +
+                                           " KiB word store");
                 } else {
                     log(VISE_LOG_WARN, std::string(vise::core::text_label_set_native_name) +
                                            " not offered: " + refused);

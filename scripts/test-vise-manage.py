@@ -346,6 +346,33 @@ class ViseManageTests(unittest.TestCase):
         # A likely typo points at the key.
         self.assertEqual(mod.INI_KEY_ALIAS_HINTS.get("tick_mode"), "game_tick")
 
+    def test_text_label_limits_in_vise_ini(self) -> None:
+        spec = importlib.util.spec_from_file_location("vise_manage_text_labels", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        default = mod.parse_vise_ini_text("[vise]\n")
+        self.assertEqual(default.config["text_label_max_overrides"], 256)
+        self.assertEqual(default.config["text_label_store_kib"], 256)
+        custom = mod.parse_vise_ini_text(
+            "[vise]\ntext_label_max_overrides = 512\ntext_label_store_kib = 128\n"
+        )
+        self.assertTrue(custom.ok, custom.errors)
+        self.assertEqual(custom.config["text_label_max_overrides"], 512)
+        self.assertEqual(custom.config["text_label_store_kib"], 128)
+
+        clamped = mod.parse_vise_ini_text(
+            "[vise]\ntext_label_max_overrides = 0\ntext_label_store_kib = 99999999999999\n"
+        )
+        self.assertTrue(clamped.ok, clamped.errors)
+        self.assertEqual(clamped.config["text_label_max_overrides"], 1)
+        self.assertEqual(clamped.config["text_label_store_kib"], 1024)
+        self.assertEqual(len(clamped.clamped_limits), 2)
+        bad = mod.parse_vise_ini_text("[vise]\ntext_label_store_kib = 1MiB\n")
+        self.assertFalse(bad.ok)
+
     def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

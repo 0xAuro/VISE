@@ -369,55 +369,101 @@ bool test_repeated_set_reuses_words()
     return true;
 }
 
-bool test_store_cap()
+bool check_store_cap(TextLabelsNative& native, std::size_t capacity)
 {
     reset_fake();
-    TextLabelsNative native;
     make_native(native);
-    int stored = 0;
-    for (int i = 0; i < 1000; ++i) {
-        std::string words(200, 'a');
-        std::snprintf(words.data(), words.size(), "%05d", i);
+    CHECK(native.words.capacity() == capacity);
+    std::string words(text_label_max, 'a');
+    const auto set_words = [&](std::size_t i) {
+        std::snprintf(words.data(), words.size(), "%05zu", i);
         words[5] = 'a';
-        const Result result = set_label(native, taunt, words.c_str());
-        CHECK(result.status == VISE_OK);
-        CHECK(native.words.used() <= text_label_store_cap);
-        if (result.value == 0)
-            break;
-        ++stored;
-    }
-    CHECK(stored == static_cast<int>(text_label_store_cap / 201u));
-    // Words already stored still work once it is full.
-    std::string first(200, 'a');
-    std::snprintf(first.data(), first.size(), "%05d", 0);
-    first[5] = 'a';
-    CHECK(shown(set_label(native, taunt, first.c_str())));
+        return set_label(native, taunt, words.c_str());
+    };
+    const std::size_t count = capacity / (text_label_max + 1u);
+    for (std::size_t i = 0; i < count; ++i)
+        CHECK(shown(set_words(i)));
+    CHECK(native.words.used() == capacity);
+    const auto previous = words_of(taunt);
+    CHECK(refused(set_words(count)));
+    CHECK(native.words.used() == capacity && words_of(taunt) == previous);
+
+    // Deduplication works at capacity, even after clearing an override.
     CHECK(shown(clear_label(native, taunt)));
     CHECK(words_of(taunt) == "Taunt");
+    CHECK(shown(set_words(0u)));
+    CHECK(native.words.used() == capacity);
     return true;
 }
 
-bool test_override_slots_bounded()
+bool check_override_slots(TextLabelsNative& native, uint32_t limit)
 {
     reset_fake();
     Table& table = g_fake.tables.back();
-    table.entries.reserve(text_label_max_overrides + 8u);
-    for (uint32_t i = 0; i < text_label_max_overrides + 1u; ++i) {
+    table.entries.reserve(limit + 1u);
+    for (uint32_t i = 0; i <= limit; ++i) {
         table.strings.emplace_back("w");
         table.index[0x1000u + i] = table.entries.size();
         table.entries.push_back(TextEntry{plain_vtable, table.strings.back().c_str()});
     }
-    TextLabelsNative native;
     make_native(native);
-    for (uint32_t i = 0; i < text_label_max_overrides; ++i)
+    CHECK(native.overrides().size() == limit);
+    for (uint32_t i = 0; i < limit; ++i)
         CHECK(shown(set_label(native, 0x1000u + i, "x")));
-    CHECK(refused(set_label(native, 0x1000u + text_label_max_overrides, "x")));
-    CHECK(std::strcmp(entry_in(table, 0x1000u + text_label_max_overrides)->words, "w") == 0);
-    // A label that already has a slot can still change; a cleared slot is reused.
+    CHECK(refused(set_label(native, 0x1000u + limit, "x")));
+    CHECK(std::strcmp(entry_in(table, 0x1000u + limit)->words, "w") == 0);
     CHECK(shown(set_label(native, 0x1000u, "y")));
-    CHECK(shown(clear_label(native, 0x1001u)));
-    CHECK(shown(set_label(native, 0x1000u + text_label_max_overrides, "x")));
+    CHECK(shown(clear_label(native, 0x1000u)));
+    CHECK(shown(set_label(native, 0x1000u + limit, "x")));
     return true;
+}
+
+bool test_default_limits()
+{
+    const auto parsed = parse_core_config("");
+    CHECK(parsed.ok && parsed.error.empty());
+    CHECK(parsed.config.text_label_max_overrides == 256u);
+    CHECK(parsed.config.text_label_store_kib == 256u);
+    TextLabelsNative slots;
+    TextLabelsNative store;
+    static_assert(text_label_max_overrides == 256u && text_label_store_cap == 256u * 1024u);
+    return check_override_slots(slots, text_label_max_overrides) &&
+           check_store_cap(store, text_label_store_cap);
+}
+
+bool test_configured_limits()
+{
+    const auto parsed = parse_core_config(
+        "[vise]\ntext_label_max_overrides = 2\ntext_label_store_kib = 65\n"
+        "[luau]\ntext_label_max_overrides = 19\ntext_label_store_kib = 99\n");
+    CHECK(parsed.ok && parsed.error.empty());
+    CHECK(parsed.config.text_label_max_overrides == 2u);
+    CHECK(parsed.config.text_label_store_kib == 65u);
+    TextLabelsNative slots{parsed.config.text_label_max_overrides, parsed.config.text_label_store_kib};
+    TextLabelsNative store{parsed.config.text_label_max_overrides, parsed.config.text_label_store_kib};
+    return check_override_slots(slots, 2u) && check_store_cap(store, 65u * 1024u);
+}
+
+bool test_clamped_limits()
+{
+    const auto low = parse_core_config(
+        "[vise]\ntext_label_max_overrides = 0\ntext_label_store_kib = 1\n");
+    CHECK(low.ok && low.error.empty());
+    CHECK(low.config.text_label_max_overrides == 1u && low.config.text_label_store_kib == 64u);
+    const auto high = parse_core_config(
+        "[vise]\ntext_label_max_overrides = 999999999999999999999\ntext_label_store_kib = 1025\n");
+    CHECK(high.ok && high.error.empty());
+    CHECK(high.config.text_label_max_overrides == 1024u && high.config.text_label_store_kib == 1024u);
+    const auto invalid = parse_core_config(
+        "[vise]\ntext_label_max_overrides = -1\ntext_label_store_kib = 1024KiB\n");
+    CHECK(!invalid.ok);
+    CHECK(invalid.error.find("text_label_max_overrides") != std::string::npos);
+    CHECK(invalid.error.find("text_label_store_kib") != std::string::npos);
+    CHECK(invalid.config.text_label_max_overrides == 256u && invalid.config.text_label_store_kib == 256u);
+    TextLabelsNative slots{high.config.text_label_max_overrides, high.config.text_label_store_kib};
+    TextLabelsNative store{low.config.text_label_max_overrides, low.config.text_label_store_kib};
+    CHECK(slots.words.capacity() == 1024u * 1024u && store.overrides().size() == 1u);
+    return check_override_slots(slots, 1024u) && check_store_cap(store, 64u * 1024u);
 }
 
 bool test_keep_waits_a_second()
@@ -725,19 +771,19 @@ bool test_full_override_slots_preserve_word_store()
 {
     reset_fake();
     Table& table = g_fake.tables.back();
-    table.entries.reserve(text_label_max_overrides + 4u);
-    for (uint32_t i = 0; i < text_label_max_overrides + 1u; ++i) {
+    table.entries.reserve(text_label_default_overrides + 4u);
+    for (uint32_t i = 0; i < text_label_default_overrides + 1u; ++i) {
         table.strings.emplace_back("w");
         table.index[0x2000u + i] = table.entries.size();
         table.entries.push_back(TextEntry{plain_vtable, table.strings.back().c_str()});
     }
     TextLabelsNative native;
     make_native(native);
-    for (uint32_t i = 0; i < text_label_max_overrides; ++i)
+    for (uint32_t i = 0; i < text_label_default_overrides; ++i)
         CHECK(shown(set_label(native, 0x2000u + i, "slot")));
     const std::size_t used_before = native.words.used();
     g_fake.calls.clear();
-    CHECK(refused(set_label(native, 0x2000u + text_label_max_overrides, "brand-new-unused-words")));
+    CHECK(refused(set_label(native, 0x2000u + text_label_default_overrides, "brand-new-unused-words")));
     CHECK(native.words.used() == used_before);
     CHECK(g_fake.calls.empty());
     return true;
@@ -760,8 +806,9 @@ int main()
         {"other_entry_type_refused", test_other_entry_type_refused},
         {"bad_words_refused", test_bad_words_refused},
         {"repeated_set_reuses_words", test_repeated_set_reuses_words},
-        {"store_cap", test_store_cap},
-        {"override_slots_bounded", test_override_slots_bounded},
+        {"default_limits", test_default_limits},
+        {"configured_limits", test_configured_limits},
+        {"clamped_limits", test_clamped_limits},
         {"keep_waits_a_second", test_keep_waits_a_second},
         {"keep_reapplies_after_reload", test_keep_reapplies_after_reload},
         {"keep_drops_gone_label", test_keep_drops_gone_label},

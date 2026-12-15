@@ -62,6 +62,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_overlay": True,
     "enable_save_blob": True,
     "stop_game_watchdog": False,
+    "text_label_max_overrides": 256,
+    "text_label_store_kib": 256,
     "profiles_dir": "profiles",
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
@@ -99,6 +101,10 @@ CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "tick_hz": (1, 240),
     "poll_interval_ms": (5, 1000),
 }
+TEXT_LABEL_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "text_label_max_overrides": (1, 1024),
+    "text_label_store_kib": (64, 1024),
+}
 ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "tick_hz",
     "game_tick",
@@ -109,6 +115,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "enable_overlay",
     "enable_save_blob",
     "stop_game_watchdog",
+    *TEXT_LABEL_LIMIT_BOUNDS,
     "profiles_dir",
     "plugins_dir",
     "scripts_dir",
@@ -572,6 +579,33 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                     line_no,
                     f"invalid integer for {key}: '{value}' (expected integer in [{min_v}, {max_v}])",
                     f"Set {key} in vise.ini to a plain integer between {min_v} and {max_v} (default {DEFAULT_CONFIG[key]}).",
+                    key=key,
+                )
+        elif key in TEXT_LABEL_LIMIT_BOUNDS:
+            min_v, max_v = TEXT_LABEL_LIMIT_BOUNDS[key]
+            if re.fullmatch(r"[0-9]+", value):
+                digits = value.lstrip("0") or "0"
+                # Very long decimal integers still clamp to the ceiling.
+                configured = int(digits) if len(digits) <= 10 else digits
+                clamped = max(min_v, min(max_v, configured)) if isinstance(configured, int) else max_v
+                result.config[key] = clamped
+                if configured != clamped:
+                    result.clamped_limits.append(
+                        {
+                            "key": key,
+                            "line": line_no,
+                            "configured": configured,
+                            "clamped": clamped,
+                            "min": min_v,
+                            "max": max_v,
+                        }
+                    )
+            else:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid integer for {key}: '{value}' (expected unsigned integer)",
+                    f"Set {key} in vise.ini to a plain integer in [{min_v}, {max_v}].",
                     key=key,
                 )
         elif key == "game_tick":
@@ -4436,13 +4470,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     for clamped in cfg_result.clamped_limits:
+        key = clamped["key"]
+        is_text_label_limit = key in TEXT_LABEL_LIMIT_BOUNDS
+        check = "text_label_limit_clamped" if is_text_label_limit else "luau_limit_clamped"
+        component = "VISE core" if is_text_label_limit else "vise-luau"
         add_check(
-            f"config.luau_limit_clamped.{clamped['key']}",
+            f"config.{check}.{key}",
             "warn",
             (
                 f"vise.ini {clamped['key']}={clamped['configured']} is outside "
                 f"[{clamped['min']}, {clamped['max']}] and will be clamped to "
-                f"{clamped['clamped']} by vise-luau"
+                f"{clamped['clamped']} by {component}"
             ),
             f"Set {clamped['key']} in vise.ini to an integer in [{clamped['min']}, {clamped['max']}].",
             path=str(ini_path),

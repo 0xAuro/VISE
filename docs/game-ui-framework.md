@@ -701,8 +701,8 @@ mints an id for the facade and `phone.remove("picture", id)` returns a reason.
 - **Text bytes.** Every title text is UTF-8, at most 255 bytes, with no control
   characters. The facade rejects the call before a native sees it.
 - **Menu rows of your words** borrow labels from `ListMenu.LABEL_POOL` while the
-  list is open. One label per row; long or changing words fill VISE's 64 KiB
-  text store, so keep row words fixed.
+  list is open. Each row borrows one label. Long or changing words can fill the
+  configured text store, so keep row words fixed.
 
 ---
 
