@@ -4670,5 +4670,227 @@ local api = require( --[[ shared API ]] "api")
             self.assertTrue((pengvin_bin_dir / "pengvin").is_file())
 
 
+    def _bogdy_env(self, root: Path) -> dict[str, str]:
+        env = dict(os.environ, APPDATA=str(root / "roaming"), LOCALAPPDATA=str(root / "local data"))
+        for name in ("XSEMU_RUNNERS_DIR", "PENGVIN_DIR", "VISE_LINUX_RUNNERS_DIR"):
+            env.pop(name, None)
+        return env
+
+    def _write_bogdy_tree(self, root: Path, *, selected: str | None = "v2.5.0", versions: tuple[str, ...] = ("v2.5.0", "v2.4.0")) -> Path:
+        local = root / "local data"
+        launcher = local / "VIctoryBogdy" / "launcher"
+        versions_dir = launcher / "versions"
+        versions_dir.mkdir(parents=True)
+        for name in versions:
+            folder = versions_dir / name
+            folder.mkdir()
+            exe = "victory-amd.exe" if name == "v2.5.0" else "victory.exe"
+            (folder / exe).write_bytes(b"MZ-stub")
+        if selected is not None:
+            (launcher / "config.json").write_text(
+                json.dumps({"selected": selected, "channel": "stable"}),
+                encoding="utf-8",
+            )
+        decoy = local / "Programs" / "VIctory Bogdy"
+        decoy.mkdir(parents=True)
+        (decoy / "VIctory-Bogdy-Launcher.exe").write_bytes(b"launcher")
+        (decoy / "victory-bogdy-launcher-1.8.0.exe").write_bytes(b"setup")
+        return versions_dir / "v2.5.0"
+
+    def test_install_autodetects_victory_bogdy_launcher_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            runtime = self._write_bogdy_tree(root)
+            env = self._bogdy_env(root)
+            args = ("install", "--bundle", str(bundle), "--dry-run", "--json")
+            result = run_cli(*args, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(Path(report["target"]), runtime)
+            self.assertEqual(report["runner_label"], "VIctory-Bogdy Launcher (v2.5.0)")
+
+            launcher_dir = root / "local data" / "Programs" / "VIctory Bogdy"
+            redirected = run_cli(*args, "--target", str(launcher_dir), env=env)
+            self.assertEqual(redirected.returncode, 0, redirected.stdout + redirected.stderr)
+            self.assertEqual(Path(json.loads(redirected.stdout)["target"]), runtime)
+            exe_target = run_cli(*args, "--target", str(launcher_dir / "VIctory-Bogdy-Launcher.exe"), env=env)
+            self.assertEqual(exe_target.returncode, 0, exe_target.stdout + exe_target.stderr)
+            self.assertEqual(Path(json.loads(exe_target.stdout)["target"]), runtime)
+            self.assertFalse((launcher_dir / "xinput1_4.dll").exists())
+
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "victory-amd.exe").write_bytes(b"MZ-stub")
+            config = root / "local data" / "VIctoryBogdy" / "launcher" / "config.json"
+            config.write_text(json.dumps({"selected": "..\\..\\outside"}), encoding="utf-8")
+            escaped = run_cli(*args, env=env)
+            self.assertNotEqual(escaped.returncode, 0, escaped.stdout + escaped.stderr)
+            escaped_text = json.loads(escaped.stdout)["error"] if escaped.stdout.lstrip().startswith("{") else (escaped.stdout + escaped.stderr)
+            self.assertIn("Multiple runner folders found", escaped_text)
+            self.assertIn(str(runtime), escaped_text)
+            self.assertIn(str(runtime.parent / "v2.4.0"), escaped_text)
+            self.assertNotIn(str(outside), escaped_text)
+
+            config.write_text("{", encoding="utf-8")
+            malformed = run_cli(*args, env=env)
+            self.assertNotEqual(malformed.returncode, 0)
+            malformed_text = json.loads(malformed.stdout)["error"] if malformed.stdout.lstrip().startswith("{") else (malformed.stdout + malformed.stderr)
+            self.assertIn(str(runtime), malformed_text)
+            config.unlink()
+            missing = run_cli(*args, env=env)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Multiple runner folders found", missing.stdout + missing.stderr)
+
+            only = runtime.parent / "v2.4.0"
+            runtime.rename(root / "held-runtime")
+            config.write_text(json.dumps({"selected": "missing-version"}), encoding="utf-8")
+            fallback = run_cli(*args, env=env)
+            self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
+            self.assertEqual(Path(json.loads(fallback.stdout)["target"]), only)
+
+            empty_root = root / "empty local"
+            (empty_root / "VIctoryBogdy" / "launcher" / "versions").mkdir(parents=True)
+            (empty_root / "VIctoryBogdy" / "launcher" / "config.json").write_text(
+                json.dumps({"selected": "v2.5.0"}),
+                encoding="utf-8",
+            )
+            empty_env = dict(env, LOCALAPPDATA=str(empty_root))
+            empty = run_cli(*args, env=empty_env)
+            self.assertNotEqual(empty.returncode, 0)
+            self.assertIn("No runner folder was auto-detected", empty.stdout + empty.stderr)
+            lonely = run_cli("install", "--target", str(launcher_dir), "--bundle", str(bundle), env=empty_env)
+            self.assertNotEqual(lonely.returncode, 0)
+            self.assertIn("victory-amd.exe", lonely.stdout + lonely.stderr)
+            self.assertFalse((launcher_dir / "xinput1_4.dll").exists())
+
+    def test_disable_bundled_bogdymenu_vicehook_and_doctor_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            expected = self._make_vicehook_bundle_zip(bundle)
+            ext = build_minimal_pe64(["scriptRegister", "nativeCall"])
+
+            def plant(folder: Path, *, bogdy: bool) -> None:
+                mods = folder / "mods"
+                mods.mkdir(parents=True)
+                (folder / "victory-amd.exe").write_bytes(b"MZ-stub")
+                (mods / "ViceHook.dll").write_bytes(ext)
+                (mods / "keep.txt").write_text("stay", encoding="utf-8")
+                if bogdy:
+                    (mods / "BogdyMenu.asi").write_bytes(b"bogdy asi")
+                    menu = mods / "BogdyMenu" / "assets"
+                    menu.mkdir(parents=True)
+                    for index in range(42):
+                        (menu / f"asset-{index:02d}.txt").write_text(f"asset {index}", encoding="utf-8")
+
+            plain = root / "plain vicehook"
+            plant(plain, bogdy=False)
+            plain_res = run_cli(
+                "install", "--platform", "windows", "--target", str(plain), "--bundle", str(bundle), "--json",
+            )
+            self.assertEqual(plain_res.returncode, 0, plain_res.stdout + plain_res.stderr)
+            self.assertFalse((plain / "ViceHook.dll").exists())
+            self.assertEqual((plain / "mods" / "ViceHook.dll").read_bytes(), ext)
+            self.assertNotIn("BogdyMenu", plain_res.stdout)
+
+            opted = root / "opted plain"
+            plant(opted, bogdy=False)
+            opted_res = run_cli(
+                "install", "--platform", "windows", "--target", str(opted), "--bundle", str(bundle),
+                "--disable-bundled-vicehook", "--json",
+            )
+            self.assertEqual(opted_res.returncode, 0, opted_res.stdout + opted_res.stderr)
+            self.assertEqual((opted / "ViceHook.dll").read_bytes(), expected)
+            self.assertFalse((opted / "mods" / "ViceHook.dll").exists())
+            self.assertEqual((opted / "mods_disabled_external" / "ViceHook.dll").read_bytes(), ext)
+
+            blocked = root / "bogdy blocked"
+            plant(blocked, bogdy=True)
+            blocked_res = run_cli(
+                "install", "--platform", "windows", "--target", str(blocked), "--bundle", str(bundle), "--json",
+            )
+            self.assertEqual(blocked_res.returncode, 0, blocked_res.stdout + blocked_res.stderr)
+            blocked_actions = json.loads(blocked_res.stdout)["actions"]
+            self.assertIn(("skip", "ViceHook.dll"), [(item["action"], item["path"]) for item in blocked_actions])
+            warning = next(item for item in blocked_actions if item["path"] == "mods/BogdyMenu.asi")
+            self.assertEqual(warning["action"], "warn")
+            self.assertIn("F4", warning["detail"])
+            self.assertIn("Insert", warning["detail"])
+            self.assertIn("--disable-bundled-vicehook", warning["detail"])
+            self.assertFalse((blocked / "ViceHook.dll").exists())
+            self.assertEqual((blocked / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+            self.assertEqual(len(list((blocked / "mods" / "BogdyMenu" / "assets").glob("asset-*.txt"))), 42)
+
+            doc = json.loads(run_cli("doctor", "--platform", "windows", "--target", str(blocked), "--json").stdout)
+            checks = {item["id"]: item for item in doc["checks"]}
+            self.assertEqual(doc["status"], "warnings", doc["checks"])
+            self.assertEqual(checks["mods.bogdymenu_vicehook"]["status"], "warn")
+            self.assertIn("F4", checks["mods.bogdymenu_vicehook"]["message"])
+            self.assertIn("Insert", checks["mods.bogdymenu_vicehook"]["message"])
+            self.assertIn("--disable-bundled-vicehook", checks["mods.bogdymenu_vicehook"]["message"])
+            self.assertIn("Install-VISE.cmd", checks["mods.bogdymenu_vicehook"]["message"])
+            self.assertIn("mods_disabled_external", checks["mods.bogdymenu_vicehook"]["message"])
+
+            disabled_root = root / "bogdy move"
+            plant(disabled_root, bogdy=True)
+            (disabled_root / "mods_disabled_external").mkdir()
+            (disabled_root / "mods_disabled_external" / "ViceHook.dll").write_bytes(b"keep-me")
+            preview = run_cli(
+                "install", "--platform", "windows", "--target", str(disabled_root), "--bundle", str(bundle),
+                "--disable-bundled-vicehook", "--dry-run", "--json",
+            )
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            self.assertTrue((disabled_root / "mods" / "BogdyMenu.asi").is_file())
+            self.assertFalse((disabled_root / "ViceHook.dll").exists())
+            moved = run_cli(
+                "install", "--platform", "windows", "--target", str(disabled_root), "--bundle", str(bundle),
+                "--disable-bundled-vicehook", "--json",
+            )
+            self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+            move_actions = {(item["action"], item["path"]) for item in json.loads(moved.stdout)["actions"]}
+            self.assertIn(("move", "mods/ViceHook.dll"), move_actions)
+            self.assertIn(("move", "mods/BogdyMenu.asi"), move_actions)
+            self.assertIn(("move", "mods/BogdyMenu"), move_actions)
+            self.assertNotIn(("skip", "ViceHook.dll"), move_actions)
+            self.assertEqual((disabled_root / "ViceHook.dll").read_bytes(), expected)
+            self.assertEqual((disabled_root / "mods" / "keep.txt").read_text(encoding="utf-8"), "stay")
+            self.assertFalse((disabled_root / "mods" / "BogdyMenu.asi").exists())
+            self.assertFalse((disabled_root / "mods" / "BogdyMenu").exists())
+            self.assertFalse((disabled_root / "mods" / "ViceHook.dll").exists())
+            parked = disabled_root / "mods_disabled_external"
+            self.assertEqual((parked / "ViceHook.dll").read_bytes(), b"keep-me")
+            stamped = list(parked.glob("ViceHook.dll.*"))
+            self.assertEqual(len(stamped), 1)
+            self.assertEqual(stamped[0].read_bytes(), ext)
+            self.assertEqual((parked / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+            self.assertEqual(len(list((parked / "BogdyMenu" / "assets").glob("asset-*.txt"))), 42)
+            doc_clean = json.loads(
+                run_cli("doctor", "--platform", "windows", "--target", str(disabled_root), "--json").stdout
+            )
+            self.assertNotIn("mods.bogdymenu_vicehook", {item["id"] for item in doc_clean["checks"]})
+            self.assertEqual(doc_clean["status"], "healthy", doc_clean["checks"])
+
+            symlinks_supported = True
+            linked = root / "bogdy link"
+            plant(linked, bogdy=True)
+            (linked / "mods" / "BogdyMenu").rename(root / "bogdy-menu-real")
+            try:
+                os.symlink(root / "bogdy-menu-real", linked / "mods" / "BogdyMenu", target_is_directory=True)
+            except OSError:
+                symlinks_supported = False
+            if symlinks_supported:
+                refused = run_cli(
+                    "install", "--platform", "windows", "--target", str(linked), "--bundle", str(bundle),
+                    "--disable-bundled-vicehook", "--json",
+                )
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("symlink", (refused.stdout + refused.stderr).lower())
+                self.assertEqual((linked / "mods" / "ViceHook.dll").read_bytes(), ext)
+                self.assertEqual((linked / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+                self.assertFalse((linked / "ViceHook.dll").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

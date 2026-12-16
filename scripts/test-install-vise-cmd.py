@@ -1313,6 +1313,188 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue(self.exists("xinput1_4.dll"))
         self.assertTrue(self.exists("ViceHook.dll"))
 
+    def _bogdy_env(self, local: Path) -> dict[str, str]:
+        env = dict(os.environ, LOCALAPPDATA=str(local), APPDATA=str(self.root / "roaming"))
+        for name in ("XSEMU_RUNNERS_DIR", "PENGVIN_DIR", "VISE_LINUX_RUNNERS_DIR"):
+            env.pop(name, None)
+        return env
+
+    def test_victory_bogdy_launcher_discovery_and_bundled_mods(self) -> None:
+        self.make_bundle("1")
+        (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook bridge")
+        local = self.root / "local data"
+        launcher_root = local / "VIctoryBogdy" / "launcher"
+        selected = launcher_root / "versions" / "v2.5.0"
+        selected.mkdir(parents=True)
+        (selected / "victory-amd.exe").write_bytes(b"runtime")
+        mods = selected / "mods"
+        mods.mkdir()
+        (mods / "ViceHook.dll").write_bytes(b"bogdy vh")
+        (mods / "BogdyMenu.asi").write_bytes(b"bogdy asi")
+        (mods / "keep.txt").write_text("stay", encoding="utf-8")
+        menu = mods / "BogdyMenu" / "assets"
+        menu.mkdir(parents=True)
+        for index in range(42):
+            (menu / f"asset-{index:02d}.txt").write_text(f"asset {index}", encoding="utf-8")
+        old = launcher_root / "versions" / "v2.4.0"
+        old.mkdir()
+        (old / "victory.exe").write_bytes(b"old")
+        (launcher_root / "config.json").write_text(
+            json.dumps({"selected": "v2.5.0", "channel": "stable"}),
+            encoding="utf-8",
+        )
+        decoy = self.root / "Bogdy Launcher"
+        decoy.mkdir()
+        (decoy / "VIctory-Bogdy-Launcher.exe").write_bytes(b"launcher")
+        (decoy / "victory-bogdy-launcher-1.8.0.exe").write_bytes(b"setup")
+
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=self._bogdy_env(local),
+            input=f"1\n{selected}\n\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(
+            f"] {selected}  [victory-amd.exe | VIctory-Bogdy Launcher (v2.5.0)]",
+            output,
+        )
+        self.assertIn(f"] {old}  [victory.exe | VIctory-Bogdy Launcher (v2.4.0)]", output)
+        self.assertLess(output.index(str(selected)), output.index(str(old)))
+        self.assertNotIn("[VIctory-Bogdy-Launcher.exe]", output)
+        self.assertNotIn("[victory-bogdy-launcher", output)
+        self.assertIn("[Y/n] Move mods\\ViceHook.dll, mods\\BogdyMenu.asi, and mods\\BogdyMenu", output)
+        self.assertIn("steal F4 and Insert", output)
+        self.assertEqual((selected / "ViceHook.dll").read_bytes(), b"vise vicehook bridge")
+        self.assertFalse((mods / "ViceHook.dll").exists())
+        self.assertFalse((mods / "BogdyMenu.asi").exists())
+        self.assertFalse((mods / "BogdyMenu").exists())
+        self.assertEqual((mods / "keep.txt").read_text(encoding="utf-8"), "stay")
+        parked = selected / "mods_disabled_external"
+        self.assertEqual((parked / "ViceHook.dll").read_bytes(), b"bogdy vh")
+        self.assertEqual((parked / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+        self.assertEqual(len(list((parked / "BogdyMenu" / "assets").glob("asset-*.txt"))), 42)
+        self.assertFalse((decoy / "xinput1_4.dll").exists())
+
+        declined = self.root / "declined bogdy"
+        declined.mkdir()
+        (declined / "victory-amd.exe").write_bytes(b"runtime")
+        (declined / "mods").mkdir()
+        (declined / "mods" / "ViceHook.dll").write_bytes(b"bogdy vh")
+        (declined / "mods" / "BogdyMenu.asi").write_bytes(b"bogdy asi")
+        declined_run = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(declined)],
+            env=self._bogdy_env(local),
+            input="\nn\n\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        declined_out = declined_run.stdout + declined_run.stderr
+        self.assertEqual(declined_run.returncode, 0, declined_out)
+        self.assertIn("Leaving bundled BogdyMenu files in mods", declined_out)
+        self.assertEqual((declined / "mods" / "ViceHook.dll").read_bytes(), b"bogdy vh")
+        self.assertEqual((declined / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+        self.assertEqual((declined / "ViceHook.dll").read_bytes(), b"vise vicehook bridge")
+        self.assertFalse((declined / "mods_disabled_external").exists())
+
+        plain = self.root / "plain vicehook"
+        plain.mkdir()
+        (plain / "larp.exe").write_bytes(b"stub")
+        (plain / "mods").mkdir()
+        (plain / "mods" / "ViceHook.dll").write_bytes(b"external only")
+        plain_run = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(plain)],
+            env=self._bogdy_env(local),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        plain_out = (plain_run.stdout + plain_run.stderr).decode("utf-8", "replace")
+        self.assertEqual(plain_run.returncode, 0, plain_out)
+        self.assertEqual((plain / "mods" / "ViceHook.dll").read_bytes(), b"external only")
+        self.assertEqual((plain / "ViceHook.dll").read_bytes(), b"vise vicehook bridge")
+        self.assertFalse((plain / "mods_disabled_external").exists())
+        self.assertNotIn("BogdyMenu", plain_out)
+
+        both = self.root / "both bundled"
+        both.mkdir()
+        (both / "victory-amd.exe").write_bytes(b"runtime")
+        (both / "mods").mkdir()
+        (both / "mods" / "ViceHook.dll").write_bytes(b"bogdy vh")
+        (both / "mods" / "BogdyMenu.asi").write_bytes(b"bogdy asi")
+        (both / "mods" / "BogdyMenu").mkdir()
+        (both / "mods" / "BogdyMenu" / "icon.txt").write_text("icon", encoding="utf-8")
+        warned = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(both)],
+            env=self._bogdy_env(local),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        warned_out = (warned.stdout + warned.stderr).decode("utf-8", "replace")
+        self.assertEqual(warned.returncode, 0, warned_out)
+        self.assertIn("-DisableExternalViceHook", warned_out)
+        self.assertIn("F4", warned_out)
+        self.assertEqual((both / "mods" / "ViceHook.dll").read_bytes(), b"bogdy vh")
+        self.assertEqual((both / "ViceHook.dll").read_bytes(), b"vise vicehook bridge")
+
+        (both / "mods_disabled_external").mkdir()
+        (both / "mods_disabled_external" / "ViceHook.dll").write_bytes(b"keep-me")
+        moved = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(both), "-DisableExternalViceHook"],
+            env=self._bogdy_env(local),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        moved_out = (moved.stdout + moved.stderr).decode("utf-8", "replace")
+        self.assertEqual(moved.returncode, 0, moved_out)
+        self.assertIn("Moved mods\\ViceHook.dll to mods_disabled_external\\", moved_out)
+        self.assertEqual((both / "mods_disabled_external" / "ViceHook.dll").read_bytes(), b"keep-me")
+        stamped = list((both / "mods_disabled_external").glob("ViceHook.dll.*"))
+        self.assertEqual(len(stamped), 1)
+        self.assertEqual(stamped[0].read_bytes(), b"bogdy vh")
+        self.assertEqual((both / "mods_disabled_external" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+        self.assertEqual((both / "mods_disabled_external" / "BogdyMenu" / "icon.txt").read_text(encoding="utf-8"), "icon")
+        self.assertFalse((both / "mods" / "BogdyMenu").exists())
+
+        redirect = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(decoy / "VIctory-Bogdy-Launcher.exe"), "--no-trainer"],
+            env=self._bogdy_env(local),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        redirect_out = (redirect.stdout + redirect.stderr).decode("utf-8", "replace")
+        self.assertEqual(redirect.returncode, 0, redirect_out)
+        self.assertIn("is not the game runtime", redirect_out)
+        self.assertTrue((selected / "xinput1_4.dll").is_file())
+        self.assertFalse((decoy / "xinput1_4.dll").exists())
+
+        broken = self.root / "broken config"
+        broken_local = broken / "local"
+        only = broken_local / "VIctoryBogdy" / "launcher" / "versions" / "v9"
+        only.mkdir(parents=True)
+        (only / "victory-amd.exe").write_bytes(b"runtime")
+        (broken_local / "VIctoryBogdy" / "launcher" / "versions").mkdir(exist_ok=True)
+        (broken_local / "VIctoryBogdy" / "launcher" / "config.json").write_text("{", encoding="utf-8")
+        found = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=self._bogdy_env(broken_local),
+            input=f"1\n{only}\n\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        found_out = found.stdout + found.stderr
+        self.assertEqual(found.returncode, 0, found_out)
+        self.assertIn(f"] {only}  [victory-amd.exe | VIctory-Bogdy Launcher (v9)]", found_out)
+        self.assertTrue((only / "xinput1_4.dll").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -218,7 +218,17 @@ RUNNER_FOLDER_PATTERNS = (
     "smoothlarp*", "darlinglucia*", "delusion*", "project*kovak*", "project*revive*", "revive*", "mandy*",
     "hitman-v7*", "longroad*", "kilo-nvidia*", "cool_fox*", "oldwolf*", "razda4a*",
 ) + tuple(pattern[:-4].rstrip("*") + "*" for pattern in WINDOWS_RUNNER_PATTERNS)
-LAUNCHER_FOLDERS = ("americaslauncher", "ignition", "xsemu", "vilauncher", "vicelauncher", "larplauncher", "larp-launcher")
+LAUNCHER_FOLDERS = (
+    "americaslauncher", "ignition", "xsemu", "vilauncher", "vicelauncher",
+    "larplauncher", "larp-launcher", "victorybogdy",
+)
+BOGDY_CONFLICT_MESSAGE = (
+    "Bundled mods/BogdyMenu.asi and mods/ViceHook.dll steal F4 and Insert and conflict "
+    "with VISE's ViceHook.dll bridge and the VFS mods/ folder. "
+    "Re-run with --disable-bundled-vicehook or use Install-VISE.cmd to move "
+    "mods/ViceHook.dll, mods/BogdyMenu.asi, and mods/BogdyMenu into mods_disabled_external/."
+)
+BUNDLED_BOGDY_NAMES = ("ViceHook.dll", "BogdyMenu.asi", "BogdyMenu")
 RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
 RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root")
 RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
@@ -2313,13 +2323,18 @@ def _vicehook_conflict_message(importers: List[str]) -> str:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    target_dir = Path(args.target).resolve() if args.target else _detect_install_runner(args.platform, args.bundle)
+    if args.target and _is_bogdy_launcher_exe(Path(args.target).name) and Path(args.target).is_file():
+        target_dir = Path(args.target).resolve().parent
+    else:
+        target_dir = Path(args.target).resolve() if args.target else _detect_install_runner(args.platform, args.bundle)
     if target_dir.exists() and not target_dir.is_dir():
         raise CliError(f"Target path exists and is not a directory: '{target_dir}'")
 
     runner_exes: List[str] = []
     if target_dir.is_dir():
         target_dir, _, _, runner_exes = resolve_runner_dir(str(target_dir))
+        if not runner_exes and _folder_has_bogdy_launcher(target_dir):
+            target_dir, _, _, runner_exes = resolve_runner_dir(str(_resolve_bogdy_launcher_redirect()))
         if not runner_exes and _is_game_data_folder(target_dir):
             raise CliError(
                 f"Raw GTA VI game data folder selected: '{target_dir}'. "
@@ -2451,7 +2466,32 @@ def cmd_install(args: argparse.Namespace) -> int:
     plugin_bridge = target_dir / "plugins" / "ViceHook.dll"
     root_bridge = target_dir / "ViceHook.dll"
     local_bridge_present = root_bridge.is_file() or plugin_bridge.is_file()
-    if platform == "windows" and "ViceHook.dll" in selected and _find_external_mods_vicehook(target_dir):
+    bundled_moves: List[Tuple[Path, Path]] = []
+    disable_bundled = platform == "windows" and bool(getattr(args, "disable_bundled_vicehook", False))
+    if disable_bundled:
+        bundled_moves = _plan_disable_bundled_bogdy(target_dir)
+        target_resolved = target_dir.resolve()
+        for src, dest in bundled_moves:
+            actions.append({
+                "action": "move",
+                "path": src.resolve().relative_to(target_resolved).as_posix(),
+                "detail": f"moved to {dest.resolve().relative_to(target_resolved).as_posix()}",
+            })
+    elif platform == "windows":
+        conflict = _bundled_bogdy_conflict(target_dir)
+        if conflict is not None:
+            actions.append({
+                "action": "warn",
+                "path": "mods/BogdyMenu.asi",
+                "detail": BOGDY_CONFLICT_MESSAGE,
+            })
+    moved_external_vicehook = any(src.name.lower() == "vicehook.dll" for src, _dest in bundled_moves)
+    if (
+        platform == "windows"
+        and "ViceHook.dll" in selected
+        and not moved_external_vicehook
+        and _find_external_mods_vicehook(target_dir)
+    ):
         effective_config = (
             load_vise_ini(ini_dest)
             if ini_dest.is_file() and not args.force_config
@@ -2636,9 +2676,17 @@ def cmd_install(args: argparse.Namespace) -> int:
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
-        _apply_install(target_dir, writes)
+        if bundled_moves:
+            _move_bundled_bogdy(target_dir, bundled_moves)
+        try:
+            _apply_install(target_dir, writes)
+        except Exception:
+            if bundled_moves:
+                _restore_bundled_bogdy(bundled_moves)
+            raise
 
     pengvin_ctx = _detect_pengvin_context(target_dir, runner_exes, platform)
+    bogdy_label = _bogdy_launcher_label(target_dir) if platform == "windows" else ""
 
     result = {
         "schema": "vise.install.v1",
@@ -2651,12 +2699,16 @@ def cmd_install(args: argparse.Namespace) -> int:
         "vise_ini_backup": str(ini_backup) if ini_backup is not None else None,
         "pengvin": pengvin_ctx,
     }
+    if bogdy_label:
+        result["runner_label"] = bogdy_label
 
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         prefix = "[dry-run] " if args.dry_run else ""
         print(f"{prefix}VISE install ({platform}) -> {target_dir}")
+        if bogdy_label:
+            print(f"Detected {bogdy_label}")
         if verified is not None:
             print(f"Verified {verified} bundle SHA-256 checksums.")
         else:
@@ -2703,8 +2755,311 @@ def _runner_dir_entries(directory: Path) -> List[Path]:
         return []
 
 
+def _is_bogdy_launcher_exe(name: str) -> bool:
+    """VIctory-Bogdy-Launcher.exe downloads the runtime. It is not victory-amd.exe."""
+    return fnmatchcase(Path(name).name.lower(), "victory-bogdy-launcher*.exe")
+
+
 def _is_non_runner_exe(name: str) -> bool:
+    if _is_bogdy_launcher_exe(name):
+        return True
     return any(fnmatchcase(Path(name).stem.lower(), pattern) for pattern in NOT_RUNNER_PATTERNS)
+
+
+def _is_reparse_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        return bool(isjunction and isjunction(path))
+    except OSError:
+        return True
+
+
+def _is_safe_version_token(name: str) -> bool:
+    if not name or name in (".", "..") or name.startswith("."):
+        return False
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+
+
+def _env_bogdy_launcher_root() -> Optional[Path]:
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local:
+        return None
+    root = Path(local) / "VIctoryBogdy" / "launcher"
+    if root.is_dir() and not _is_reparse_path(root):
+        return root
+    return None
+
+
+def _bogdy_launcher_root_from(root: Path) -> Optional[Path]:
+    if not root.is_dir() or _is_reparse_path(root):
+        return None
+    if root.name.lower() == "victorybogdy":
+        nested = root / "launcher"
+        versions = nested / "versions"
+        if versions.is_dir() and not _is_reparse_path(nested) and not _is_reparse_path(versions):
+            return nested
+    versions = root / "versions"
+    if versions.is_dir() and not _is_reparse_path(versions):
+        parent_name = root.parent.name.lower() if root.parent != root else ""
+        if root.name.lower() == "launcher" or parent_name == "victorybogdy":
+            return root
+    return None
+
+
+def _is_bogdy_version_dir(directory: Path) -> bool:
+    versions = directory.parent
+    launcher = versions.parent
+    bogdy = launcher.parent
+    return (
+        versions.name.lower() == "versions"
+        and launcher.name.lower() == "launcher"
+        and bogdy.name.lower() == "victorybogdy"
+    )
+
+
+def _bogdy_launcher_label(directory: Path) -> str:
+    if not _is_bogdy_version_dir(directory) or not _is_safe_version_token(directory.name):
+        return ""
+    return f"VIctory-Bogdy Launcher ({directory.name})"
+
+
+def _read_bogdy_selected_name(launcher_root: Path) -> str:
+    config_path = launcher_root / "config.json"
+    if not config_path.is_file() or _is_reparse_path(config_path):
+        return ""
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    selected = data.get("selected")
+    if not isinstance(selected, str):
+        return ""
+    name = selected.strip()
+    return name if _is_safe_version_token(name) else ""
+
+
+def _bogdy_runner_exe(directory: Optional[Path]) -> Optional[str]:
+    if directory is None or not directory.is_dir() or _is_reparse_path(directory):
+        return None
+    for name in _find_runner_executables(directory, primary_only=True):
+        low = name.lower()
+        if _is_bogdy_launcher_exe(name):
+            continue
+        if low == "victory-amd.exe" or fnmatchcase(low, "victory*.exe"):
+            return name
+    return None
+
+
+def _contained_version_dir(versions: Path, name: str) -> Optional[Path]:
+    if not _is_safe_version_token(name):
+        return None
+    candidate = versions / name
+    if _is_reparse_path(candidate):
+        return None
+    try:
+        resolved = candidate.resolve()
+        versions_resolved = versions.resolve()
+        resolved.relative_to(versions_resolved)
+    except (OSError, ValueError):
+        return None
+    if resolved == versions_resolved or versions_resolved not in resolved.parents:
+        return None
+    return candidate
+
+
+def _iter_bogdy_versions(launcher_root: Path) -> List[Tuple[Path, str, str, bool]]:
+    """Return (directory, exe, version, preferred). The selected version is first."""
+    versions = launcher_root / "versions"
+    if not versions.is_dir() or _is_reparse_path(launcher_root) or _is_reparse_path(versions):
+        return []
+    found: List[Tuple[Path, str, str, bool]] = []
+    seen: set[Path] = set()
+    selected_name = _read_bogdy_selected_name(launcher_root)
+    if selected_name:
+        candidate = _contained_version_dir(versions, selected_name)
+        exe = _bogdy_runner_exe(candidate) if candidate is not None else None
+        if candidate is not None and exe:
+            resolved = candidate.resolve()
+            found.append((resolved, exe, selected_name, True))
+            seen.add(resolved)
+    try:
+        children = sorted(versions.iterdir(), key=lambda path: path.name.lower())
+    except OSError:
+        children = []
+    for child in children:
+        if _is_reparse_path(child) or not child.is_dir():
+            continue
+        try:
+            resolved = child.resolve()
+            if versions.resolve() not in resolved.parents:
+                continue
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        exe = _bogdy_runner_exe(child)
+        if not exe:
+            continue
+        found.append((resolved, exe, child.name, False))
+        seen.add(resolved)
+    return found
+
+
+def _apply_bogdy_discovery_preference(found: set[Path]) -> None:
+    """Keep config.json's selected runtime when several version folders exist."""
+    root = _env_bogdy_launcher_root()
+    if root is None:
+        return
+    entries = _iter_bogdy_versions(root)
+    if not entries:
+        return
+    preferred = [folder for folder, _exe, _version, pref in entries if pref]
+    if preferred:
+        bogdy_dirs = {folder for folder, _exe, _version, _pref in entries}
+        found.difference_update(bogdy_dirs)
+        found.add(preferred[0])
+        return
+    for folder, _exe, _version, _pref in entries:
+        found.add(folder)
+
+
+def _folder_has_bogdy_launcher(directory: Path) -> bool:
+    try:
+        for entry in directory.iterdir():
+            if entry.is_file() and not entry.is_symlink() and _is_bogdy_launcher_exe(entry.name):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_bogdy_launcher_redirect() -> Path:
+    root = _env_bogdy_launcher_root()
+    entries = _iter_bogdy_versions(root) if root is not None else []
+    if not entries:
+        raise CliError(
+            "Select the VIctory-Bogdy runtime folder containing victory-amd.exe. "
+            "No runtime was found in %LOCALAPPDATA%\\VIctoryBogdy\\launcher\\versions."
+        )
+    preferred = [folder for folder, _exe, _version, pref in entries if pref]
+    if preferred:
+        return preferred[0]
+    if len(entries) == 1:
+        return entries[0][0]
+    choices = "\n  ".join(str(folder) for folder, _exe, _version, _pref in entries)
+    raise CliError(f"Multiple VIctory-Bogdy runtimes were found. Choose one with --target:\n  {choices}")
+
+
+def _narrow_bogdy_locations(
+    requested: Path, located: List[Tuple[Path, List[str]]]
+) -> List[Tuple[Path, List[str]]]:
+    if not located or _is_bogdy_version_dir(requested):
+        return located
+    if _bogdy_launcher_root_from(requested) is None:
+        return located
+    if not all(_is_bogdy_version_dir(folder) for folder, _exes in located):
+        return located
+    root = _env_bogdy_launcher_root() or _bogdy_launcher_root_from(requested)
+    if root is None:
+        return located
+    preferred = [folder for folder, _exe, _version, pref in _iter_bogdy_versions(root) if pref]
+    if not preferred:
+        return located
+    chosen = [item for item in located if item[0].resolve() == preferred[0]]
+    return chosen or located
+
+
+def _bundled_bogdy_conflict(target_dir: Path) -> Optional[Tuple[Path, Path, bool]]:
+    """Return (asi, vicehook, symlink_blocked) when both bundled Bogdy names exist."""
+    mods = target_dir / "mods"
+    asi = mods / "BogdyMenu.asi"
+    vh = mods / "ViceHook.dll"
+    try:
+        asi_exists = asi.is_symlink() or asi.is_file()
+        vh_exists = vh.is_symlink() or vh.is_file()
+    except OSError:
+        return None
+    if not (asi_exists and vh_exists):
+        return None
+    blocked = _is_reparse_path(mods) or _is_reparse_path(asi) or _is_reparse_path(vh)
+    return asi, vh, blocked
+
+
+def _unique_disabled_dest(dest_root: Path, name: str) -> Path:
+    candidate = dest_root / name
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = dest_root / f"{name}.{stamp}"
+    counter = 2
+    while candidate.exists() or candidate.is_symlink():
+        candidate = dest_root / f"{name}.{stamp}-{counter}"
+        counter += 1
+        if counter > 1000:
+            raise CliError(f"Could not find a free backup name for '{name}' in '{dest_root}'.")
+    return candidate
+
+
+def _plan_disable_bundled_bogdy(target_dir: Path) -> List[Tuple[Path, Path]]:
+    mods = target_dir / "mods"
+    if not mods.exists() and not mods.is_symlink():
+        return []
+    if _is_reparse_path(mods) or not mods.is_dir():
+        raise CliError(f"Refusing to move symlink '{mods}'.")
+    ensure_safe_write_target(target_dir, mods)
+    dest_root = target_dir / "mods_disabled_external"
+    if _is_reparse_path(dest_root):
+        raise CliError(f"Refusing to move symlink '{dest_root}'.")
+    planned: List[Tuple[Path, Path]] = []
+    for name in BUNDLED_BOGDY_NAMES:
+        src = mods / name
+        if not src.exists() and not src.is_symlink():
+            continue
+        if _is_reparse_path(src):
+            raise CliError(f"Refusing to move symlink '{src}'.")
+        if name == "BogdyMenu":
+            if not (src.is_file() or src.is_dir()):
+                continue
+        elif not src.is_file():
+            continue
+        ensure_safe_write_target(target_dir, src)
+        dest = _unique_disabled_dest(dest_root, name)
+        ensure_safe_write_target(target_dir, dest)
+        planned.append((ensure_safe_write_target(target_dir, src), dest))
+    return planned
+
+
+def _restore_bundled_bogdy(planned: Sequence[Tuple[Path, Path]]) -> None:
+    for src, dest in reversed(planned):
+        try:
+            if (dest.exists() or dest.is_symlink()) and not (src.exists() or src.is_symlink()):
+                os.rename(dest, src)
+        except OSError:
+            pass
+
+
+def _move_bundled_bogdy(target_dir: Path, planned: Sequence[Tuple[Path, Path]]) -> None:
+    done: List[Tuple[Path, Path]] = []
+    try:
+        for src, dest in planned:
+            if _is_reparse_path(src) or (dest.parent.exists() and _is_reparse_path(dest.parent)):
+                raise CliError(f"Refusing to move symlink '{src}'.")
+            ensure_safe_write_target(target_dir, src)
+            ensure_safe_write_target(target_dir, dest)
+            if dest.exists() or dest.is_symlink():
+                raise CliError(f"Refusing to overwrite '{dest}'.")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dest)
+            done.append((src, dest))
+    except Exception:
+        _restore_bundled_bogdy(done)
+        raise
 
 
 def _has_raw_game_files(directory: Path) -> bool:
@@ -2861,6 +3216,11 @@ def _launcher_kind(root: Path) -> str:
 
 
 def _runner_packages(root: Path) -> Iterable[Path]:
+    bogdy_root = _bogdy_launcher_root_from(root)
+    if bogdy_root is not None:
+        for folder, _exe, _version, _pref in _iter_bogdy_versions(bogdy_root):
+            yield folder
+        return
     yield root
     launcher = _launcher_kind(root)
     if launcher == "americaslauncher":
@@ -3087,6 +3447,7 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                 for root in _runner_dir_entries(container):
                     if root.is_dir() and (root.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(root.name)):
                         found.update(folder.resolve() for folder, _ in _runner_locations(root))
+        _apply_bogdy_discovery_preference(found)
         if (
             os.name != "nt"
             or os.environ.get("PENGVIN_DIR")
@@ -3132,17 +3493,23 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
         raise CliError(f"Target runner directory does not exist: '{requested_dir}'")
 
     for linux_only in (False, True):
-        locations = _runner_locations(requested_dir, linux_only=linux_only)
-        first = next(locations, None)
-        if first:
-            candidate, exes = first
-            if candidate != requested_dir and _launcher_kind(requested_dir):
-                matches = {folder.resolve() for folder, _ in locations}
-                matches.add(candidate.resolve())
-                if len(matches) > 1:
-                    choices = "\n  ".join(str(folder) for folder in sorted(matches))
-                    raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {choices}")
-            return candidate.resolve(), requested_dir, candidate != requested_dir, exes
+        iterator = _runner_locations(requested_dir, linux_only=linux_only)
+        launcher_like = bool(_launcher_kind(requested_dir) or _bogdy_launcher_root_from(requested_dir))
+        if launcher_like:
+            located = _narrow_bogdy_locations(requested_dir, list(iterator))
+        else:
+            first = next(iterator, None)
+            located = [first] if first else []
+        if not located:
+            continue
+        candidate, exes = located[0]
+        resolved = candidate.resolve()
+        if resolved != requested_dir and launcher_like:
+            matches = {item[0].resolve() for item in located}
+            if len(matches) > 1:
+                choices = "\n  ".join(str(folder) for folder in sorted(matches))
+                raise CliError(f"Multiple runner folders found. Choose one with --target:\n  {choices}")
+        return resolved, requested_dir, resolved != requested_dir, exes
 
     fallback_exes = _find_runner_executables(requested_dir, primary_only=False)
     return requested_dir, requested_dir, False, fallback_exes
@@ -4826,6 +5193,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "Install VISE's ViceHook.dll next to vise_core.dll via 'vise-manage install' or Install-VISE.cmd.",
                         path=str(target_dir / "ViceHook.dll"),
                     )
+        bogdy_conflict = _bundled_bogdy_conflict(target_dir)
+        if bogdy_conflict is not None:
+            bogdy_asi, _bogdy_vh, bogdy_symlink = bogdy_conflict
+            bogdy_message = BOGDY_CONFLICT_MESSAGE
+            if bogdy_symlink:
+                bogdy_message += " Refusing to follow symlinks; remove the links manually."
+            add_check(
+                "mods.bogdymenu_vicehook",
+                "warn",
+                bogdy_message,
+                (
+                    "vise-manage install --disable-bundled-vicehook --target <runner_dir>"
+                ),
+                path=str(bogdy_asi),
+            )
 
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
@@ -7581,6 +7963,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-config",
         action="store_true",
         help="Overwrite existing vise.ini using the current defaults.",
+    )
+    p_install.add_argument(
+        "--disable-bundled-vicehook",
+        action="store_true",
+        help=(
+            "Move bundled mods/ViceHook.dll, mods/BogdyMenu.asi, and mods/BogdyMenu into "
+            "mods_disabled_external/ before installing VISE's root ViceHook.dll."
+        ),
     )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
