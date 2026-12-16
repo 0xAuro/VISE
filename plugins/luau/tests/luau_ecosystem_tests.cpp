@@ -14323,6 +14323,218 @@ bool v070_api_tests()
     return true;
 }
 
+bool gameui_script_resource_release()
+{
+    struct State {
+        uint32_t next_row = 0;
+        std::vector<uint32_t> live_rows;
+        std::vector<uint32_t> removed_rows;
+        std::map<uint64_t, uint32_t> picture_holds;
+        std::vector<uint64_t> released_pictures;
+        std::map<uint32_t, std::string> texts;
+        std::vector<uint32_t> cleared_texts;
+    } state;
+    constexpr uint32_t text_hash = 0x7100ABCDu;
+    constexpr uint64_t file_key = 0xA1u;
+    constexpr uint64_t rgba_key = 0xC1u;
+
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &state;
+    bridge.settings_row_add_ex = [](void* ctx, uint32_t, const char*, int32_t, int32_t,
+                                    uint32_t* id) -> vise_status_t {
+        auto& live = *static_cast<State*>(ctx);
+        *id = ++live.next_row;
+        live.live_rows.push_back(*id);
+        return VISE_OK;
+    };
+    bridge.settings_row_remove = [](void* ctx, uint32_t id) -> vise_status_t {
+        auto& live = *static_cast<State*>(ctx);
+        live.removed_rows.push_back(id);
+        const auto it = std::find(live.live_rows.begin(), live.live_rows.end(), id);
+        if (it == live.live_rows.end())
+            return VISE_ERR_NOT_FOUND;
+        live.live_rows.erase(it);
+        return VISE_OK;
+    };
+    bridge.picture_load = [](void* ctx, const char* path, const char*, uint64_t* out) -> vise_status_t {
+        if (!path || std::strcmp(path, "a.png") != 0)
+            return VISE_ERR_NOT_FOUND;
+        auto& live = *static_cast<State*>(ctx);
+        *out = 0xA1u;
+        ++live.picture_holds[0xA1u];
+        return VISE_OK;
+    };
+    bridge.picture_rgba = [](void* ctx, const char* name, uint32_t, uint32_t, const uint8_t*,
+                             size_t, uint64_t* out) -> vise_status_t {
+        if (!name || std::strcmp(name, "dot") != 0)
+            return VISE_ERR_INVALID_ARG;
+        auto& live = *static_cast<State*>(ctx);
+        *out = 0xC1u;
+        ++live.picture_holds[0xC1u];
+        return VISE_OK;
+    };
+    bridge.picture_release = [](void* ctx, uint64_t key) -> vise_status_t {
+        auto& live = *static_cast<State*>(ctx);
+        live.released_pictures.push_back(key);
+        const auto it = live.picture_holds.find(key);
+        if (it == live.picture_holds.end() || it->second == 0u)
+            return VISE_ERR_NOT_FOUND;
+        if (--it->second == 0u)
+            live.picture_holds.erase(it);
+        return VISE_OK;
+    };
+    bridge.text_set = [](void* ctx, uint32_t hash, const char* text) -> vise_status_t {
+        static_cast<State*>(ctx)->texts[hash] = text ? text : "";
+        return VISE_OK;
+    };
+    bridge.text_clear = [](void* ctx, uint32_t hash) -> vise_status_t {
+        auto& live = *static_cast<State*>(ctx);
+        live.cleared_texts.push_back(hash);
+        live.texts.erase(hash);
+        return VISE_OK;
+    };
+
+    TempDir dir("gameui-release");
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("owner.luau", R"lua(
+        local step = 0
+        vise.on_tick(function()
+            if step ~= 0 then
+                return
+            end
+            step = 1
+            local keep = assert(vise.gameui.settings.row_add(1, "Keep"))
+            local drop = assert(vise.gameui.settings.row_add(1, "Drop"))
+            assert(keep ~= drop)
+            assert(vise.gameui.settings.row_remove(drop) == true)
+            local first = assert(vise.gameui.picture_load("a.png"))
+            local second = assert(vise.gameui.picture_load("a.png"))
+            assert(first == second)
+            assert(vise.gameui.picture_release(first) == true)
+            assert(vise.gameui.picture_rgba("dot", 1, 1, string.char(1, 2, 3, 4)))
+            assert(vise.gameui.text_set(0x7100ABCD, "from-a") == true)
+            vise.log("OWN_READY")
+        end)
+    )lua"));
+    CHECK(dir.write("writer.luau", R"lua(
+        local step = 0
+        vise.on_tick(function()
+            if step ~= 0 then
+                return
+            end
+            step = 1
+            assert(vise.gameui.text_set(0x7100ABCD, "from-b") == true)
+            vise.log("WRITER_READY")
+        end)
+    )lua"));
+
+    Host host;
+    CHECK(host.start() && host.set_gameui_bridge);
+    CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    for (int i = 0; i < 8 && !(has_info(host.logs, "OWN_READY") && has_info(host.logs, "WRITER_READY"));
+         ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "OWN_READY") && has_info(host.logs, "WRITER_READY"));
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(state.live_rows == std::vector<uint32_t>({1u}));
+    CHECK(state.removed_rows == std::vector<uint32_t>({2u}));
+    CHECK(state.picture_holds[file_key] == 1u);
+    CHECK(state.picture_holds[rgba_key] == 1u);
+    CHECK(state.released_pictures == std::vector<uint64_t>({file_key}));
+    CHECK(state.texts[text_hash] == "from-b");
+    CHECK(state.cleared_texts.empty());
+
+    // Reloading the first writer must drop its rows and pictures, and must not
+    // clear the hash the second script has since overwritten.
+    CHECK(dir.write("owner.luau", "vise.log('OWNER_RELOADED')\n"));
+    std::error_code ec;
+    std::filesystem::last_write_time(
+        dir.path / "owner.luau",
+        std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+    CHECK(!ec);
+    for (int i = 0; i < 8 && !has_info(host.logs, "OWNER_RELOADED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "OWNER_RELOADED"));
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 &&
+          host.logs.unload_failures == 0);
+    CHECK(state.live_rows.empty());
+    CHECK(state.removed_rows == std::vector<uint32_t>({2u, 1u}));
+    CHECK(state.picture_holds.empty());
+    CHECK(std::count(state.released_pictures.begin(), state.released_pictures.end(), file_key) == 2);
+    CHECK(std::count(state.released_pictures.begin(), state.released_pictures.end(), rgba_key) == 1);
+    CHECK(state.texts[text_hash] == "from-b");
+    CHECK(state.cleared_texts.empty());
+
+    CHECK(std::filesystem::remove(dir.path / "writer.luau"));
+    for (int i = 0; i < 8 && state.cleared_texts.empty(); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(state.texts.empty());
+    CHECK(state.cleared_texts == std::vector<uint32_t>({text_hash}));
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    host.plugin.stop();
+    CHECK(state.cleared_texts == std::vector<uint32_t>({text_hash}));
+    CHECK(state.removed_rows == std::vector<uint32_t>({2u, 1u}));
+
+    // A subtitle clear that returns false keeps the handle so unload can retry.
+    {
+        struct Subtitles {
+            uint32_t shows = 0;
+            uint32_t clears = 0;
+            uint32_t cleared_handle = 0;
+        } subtitles;
+        vise::core::NativeRegistry registry;
+        const auto show = [](void* user, vise::core::NativeCallContext& call) noexcept {
+            ++static_cast<Subtitles*>(user)->shows;
+            call.set_return_u64(11u);
+            return VISE_OK;
+        };
+        const auto clear = [](void* user, vise::core::NativeCallContext& call) noexcept {
+            auto& live = *static_cast<Subtitles*>(user);
+            live.cleared_handle = static_cast<uint32_t>(call.arg_u64(0));
+            ++live.clears;
+            call.set_return_i32(live.clears == 1u ? 0 : 1);
+            return VISE_OK;
+        };
+        CHECK(registry.register_native(vise::core::subtitle_show_native_hash, show, &subtitles) ==
+              VISE_OK);
+        CHECK(registry.register_native(vise::core::subtitle_clear_native_hash, clear, &subtitles) ==
+              VISE_OK);
+        Host sub_host;
+        sub_host.core.set_native_registry(&registry);
+        CHECK(sub_host.start());
+        CHECK(sub_host.queue(R"lua(
+            local step = 0
+            vise.on_tick(function()
+                if step ~= 0 then
+                    return
+                end
+                step = 1
+                local handle = vise.subtitle.show("Stay")
+                assert(handle == 11)
+                assert(vise.subtitle.clear(handle) == false)
+                vise.log("STILL_HELD")
+            end)
+        )lua") == VISE_OK);
+        CHECK(sub_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(sub_host.logs, "STILL_HELD"));
+        CHECK(subtitles.shows == 1u && subtitles.clears == 1u);
+        CHECK(subtitles.cleared_handle == 11u);
+        CHECK(sub_host.queue("vise.log('SUB_RELOADED')\n") == VISE_OK);
+        CHECK(sub_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(sub_host.logs, "SUB_RELOADED"));
+        CHECK(subtitles.clears == 2u && subtitles.cleared_handle == 11u);
+        CHECK(sub_host.logs.reload_failures == 0 && sub_host.logs.tick_failures == 0 &&
+              sub_host.logs.unload_failures == 0);
+        sub_host.plugin.stop();
+        CHECK(subtitles.clears == 2u);
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -14353,7 +14565,10 @@ int main(int argc, char** argv)
     if (scenario == "gameui_pages")
         return gameui_pages() ? 0 : 1;
     if (scenario == "gameui_cleanup")
-        return gameui_partial_bridge() && gameui_cleanup() && gameui_radio_owners() ? 0 : 1;
+        return gameui_partial_bridge() && gameui_cleanup() && gameui_radio_owners() &&
+                       gameui_script_resource_release()
+                   ? 0
+                   : 1;
     if (scenario == "settings_callbacks")
         return settings_callbacks() ? 0 : 1;
     if (scenario == "module_reload")

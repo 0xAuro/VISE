@@ -281,6 +281,8 @@ std::uint64_t current_thread_token() noexcept
 }
 
 std::atomic<std::uint64_t> g_next_spawn_owner_id{1u};
+// 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
+std::atomic<std::uint64_t> g_next_text_owner_id{1u};
 
 class ScopedLock {
 public:
@@ -1243,6 +1245,7 @@ public:
         hud_handlers_.fill(LUA_NOREF);
         unload_handlers_.fill(LUA_NOREF);
         spawn_owner_id_ = g_next_spawn_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
         } else if (owned_storage_path) {
@@ -1258,7 +1261,7 @@ public:
     {
         // Failed initializers never enter unload().
         release_texture_sets();
-        release_owned_subtitles();
+        release_owned_subtitles(true);
         release_gameui_entries();
         release_spawn_entries();
         release_owned_canvases();
@@ -1292,7 +1295,13 @@ public:
     void release_gameui_entries() noexcept;
     void release_gameui_text_keys() noexcept;
     void release_gameui_text_sets() noexcept;
-    void release_owned_subtitles() noexcept;
+    void release_gameui_settings_rows() noexcept;
+    void release_gameui_pictures() noexcept;
+    // `teardown` drops a handle even when clear returns false: the script is
+    // going away and nothing will retry it. Unload keeps a failed handle so the
+    // destructor can try once more.
+    void release_owned_subtitles(bool teardown) noexcept;
+    bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
     void detach_spawn() noexcept { release_spawn_entries(); }
@@ -1727,12 +1736,24 @@ private:
         int callback = LUA_NOREF;
     };
     std::vector<GameUiSettingCallback> gameui_setting_rows_;
+    // Settings rows this script added and has not successfully removed.
+    // Section removal retires the rows of that section; the rest go on unload.
+    struct OwnedSettingsRow {
+        uint32_t section = 0u;
+        uint32_t id = 0u;
+    };
+    std::vector<OwnedSettingsRow> owned_settings_rows_;
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
     vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::map<uint32_t, uint32_t> gameui_text_keys_;
-    // Hashes this script passed to text_set. Cleared on unload so a reload
-    // does not leave the last words it served.
+    // Hashes this script passed to text_set. Unload clears one only while this
+    // script is still the last writer (see Runtime::text_set_owners).
     std::vector<uint32_t> gameui_text_sets_;
+    // This instance's id in Runtime::text_set_owners. 0 is not a live owner.
+    uint64_t text_owner_id_ = 0u;
+    // Picture keys this script loaded, and how many holds it still has.
+    // Loading the same key again counts again; picture_release drops one.
+    std::map<uint64_t, uint32_t> gameui_pictures_;
     // Non-zero subtitle handles this script showed, oldest first.
     std::vector<uint32_t> owned_subtitles_;
     // A map style this script holds: its holds, and the name and fields of its
@@ -3323,10 +3344,14 @@ int Script::subtitle_clear(lua_State* vm)
     const auto status = self.host_.invoke_native(vise::core::subtitle_clear_native_hash, call);
     if (status != VISE_OK)
         return story_error(vm, vise_status_name(status));
-    auto& owned = self.owned_subtitles_;
-    const auto it = std::find(owned.begin(), owned.end(), handle);
-    if (it != owned.end())
-        owned.erase(it);
+    // False means the subtitle is still up (unknown handle, or RemoveSubtitle
+    // refused it). Keep the handle so a later clear or unload can retry.
+    if (call.return_bool()) {
+        auto& owned = self.owned_subtitles_;
+        const auto it = std::find(owned.begin(), owned.end(), handle);
+        if (it != owned.end())
+            owned.erase(it);
+    }
     lua_pushboolean(vm, call.return_bool());
     return 1;
 }
@@ -3413,18 +3438,42 @@ int Script::wardrobe_add(lua_State* vm)
     return 1;
 }
 
-void Script::release_owned_subtitles() noexcept
+void Script::release_owned_subtitles(bool teardown) noexcept
 {
-    if (owned_subtitles_.empty())
-        return;
-    std::vector<uint32_t> handles;
-    handles.swap(owned_subtitles_);
-    for (const uint32_t handle : handles) {
-        vise::NativeCall call{};
-        if (!call.push_u32(handle))
-            continue;
-        (void)host_.invoke_native(vise::core::subtitle_clear_native_hash, call);
+    // A clear that reenters show can publish a new handle. A few passes cover
+    // that without following a callback that shows again forever.
+    for (int pass = 0; pass < 8 && !owned_subtitles_.empty(); ++pass) {
+        std::vector<uint32_t> handles;
+        handles.swap(owned_subtitles_);
+        std::vector<uint32_t> keep;
+        for (const uint32_t handle : handles) {
+            vise::NativeCall call{};
+            bool cleared = false;
+            if (call.push_u32(handle)) {
+                const auto status =
+                    host_.invoke_native(vise::core::subtitle_clear_native_hash, call);
+                cleared = status == VISE_OK && call.return_bool();
+            }
+            if (cleared || teardown)
+                continue;
+            try {
+                keep.push_back(handle);
+            } catch (...) {
+                // Cannot remember it. The destructor still runs one last pass.
+            }
+        }
+        if (!teardown) {
+            if (keep.empty())
+                return;
+            try {
+                owned_subtitles_.insert(owned_subtitles_.end(), keep.begin(), keep.end());
+            } catch (...) {
+            }
+            return;
+        }
     }
+    if (teardown)
+        owned_subtitles_.clear();
 }
 
 int Script::native_interface_call(lua_State* vm)
@@ -4947,7 +4996,7 @@ void Script::unload(UnloadReason reason)
     }
     unload_handler_count_ = 0;
     release_gameui_entries();
-    release_owned_subtitles();
+    release_owned_subtitles(false);
     release_texture_sets();
     release_spawn_entries();
     release_gameui_map_styles();
@@ -5615,6 +5664,9 @@ struct Runtime {
     // script may both hold the same ID. Access is serialized by runtime_mutex.
     using StationOwner = std::pair<const Script*, uint32_t>;
     mutable std::vector<StationOwner> station_owners;
+    // Last text_set writer of each hash (Script::text_owner_id_). Unload calls
+    // text_clear only for hashes this script still owns. Same lock as above.
+    std::map<uint32_t, uint64_t> text_set_owners;
     MenuRegistry menus;
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
@@ -7627,14 +7679,86 @@ void Script::release_gameui_text_keys() noexcept
 
 void Script::release_gameui_text_sets() noexcept
 {
-    if (gameui_text_sets_.empty())
-        return;
     const auto* bridge = bound_gameui();
-    if (bridge && gameui_has_text_set(*bridge)) {
-        for (const uint32_t hash : gameui_text_sets_)
-            (void)bridge->text_clear(bridge->ctx, hash);
+    const bool can_clear = bridge && gameui_has_text_set(*bridge);
+    auto* owners = runtime_ ? &runtime_->text_set_owners : nullptr;
+    // Swap each pass so a text_clear that reenters text_set appends to an
+    // empty list. A few passes cover that callback; the last one stops.
+    for (int pass = 0; pass < 4 && !gameui_text_sets_.empty(); ++pass) {
+        std::vector<uint32_t> hashes;
+        hashes.swap(gameui_text_sets_);
+        const bool last = pass == 3;
+        for (const uint32_t hash : hashes) {
+            if (!owners)
+                continue;
+            const auto it = owners->find(hash);
+            if (it == owners->end() || it->second != text_owner_id_)
+                continue;
+            if (can_clear)
+                (void)bridge->text_clear(bridge->ctx, hash);
+            const bool reclaimed =
+                !last && std::find(gameui_text_sets_.begin(), gameui_text_sets_.end(), hash) !=
+                             gameui_text_sets_.end();
+            if (reclaimed)
+                continue;
+            const auto live = owners->find(hash);
+            if (live != owners->end() && live->second == text_owner_id_)
+                owners->erase(live);
+        }
     }
     gameui_text_sets_.clear();
+}
+
+void Script::release_gameui_settings_rows() noexcept
+{
+    if (owned_settings_rows_.empty())
+        return;
+    std::vector<OwnedSettingsRow> rows;
+    rows.swap(owned_settings_rows_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->settings_row_remove)
+        return;
+    for (const auto& row : rows)
+        (void)bridge->settings_row_remove(bridge->ctx, row.id);
+}
+
+void Script::release_gameui_pictures() noexcept
+{
+    if (gameui_pictures_.empty())
+        return;
+    std::map<uint64_t, uint32_t> held;
+    held.swap(gameui_pictures_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->picture_release)
+        return;
+    for (const auto& [key, count] : held) {
+        for (uint32_t n = 0; n < count; ++n)
+            (void)bridge->picture_release(bridge->ctx, key);
+    }
+}
+
+bool Script::hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept
+{
+    if (key == 0u)
+        return true;
+    try {
+        const auto it = gameui_pictures_.find(key);
+        if (it == gameui_pictures_.end()) {
+            gameui_pictures_.emplace(key, 1u);
+            return true;
+        }
+        if (it->second == (std::numeric_limits<uint32_t>::max)()) {
+            if (bridge.picture_release)
+                (void)bridge.picture_release(bridge.ctx, key);
+            return false;
+        }
+        ++it->second;
+        return true;
+    } catch (...) {
+        if (bridge.picture_release)
+            (void)bridge.picture_release(bridge.ctx, key);
+        return false;
+    }
 }
 
 void Script::release_gameui_entries() noexcept
@@ -7643,6 +7767,8 @@ void Script::release_gameui_entries() noexcept
     // release_gameui_entries used to return before touching them.
     release_gameui_text_keys();
     release_gameui_text_sets();
+    release_gameui_settings_rows();
+    release_gameui_pictures();
     if (runtime_ && vm_) {
         const auto& owners = runtime_->station_owners;
         for (std::size_t i = owners.size(); i-- > 0;) {
@@ -8209,6 +8335,11 @@ int Script::gameui_settings_section_remove(lua_State* vm)
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        // The core drops every row of a removed section. Forget those ids so
+        // unload does not call settings_row_remove for rows that are already gone.
+        std::erase_if(script(vm).owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+            return row.section == id;
+        });
         for (auto& entry : script(vm).gameui_setting_rows_) {
             if (entry.section == id && entry.callback != LUA_NOREF)
                 lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
@@ -8252,6 +8383,13 @@ int Script::gameui_settings_row_add(lua_State* vm)
         }
     }
 
+    auto& self = script(vm);
+    try {
+        self.owned_settings_rows_.reserve(self.owned_settings_rows_.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
+
     int callback_ref = LUA_NOREF;
     if (!lua_isnoneornil(vm, 5)) {
         if (lua_type(vm, 5) != LUA_TFUNCTION) {
@@ -8259,7 +8397,7 @@ int Script::gameui_settings_row_add(lua_State* vm)
             lua_pushliteral(vm, "on_change must be a function");
             return 2;
         }
-        auto& rows = script(vm).gameui_setting_rows_;
+        auto& rows = self.gameui_setting_rows_;
         try {
             rows.reserve(rows.size() + 1u);
         } catch (...) {
@@ -8278,8 +8416,10 @@ int Script::gameui_settings_row_add(lua_State* vm)
             lua_unref(vm, callback_ref);
         return push_gameui_status(vm, status);
     }
+    if (id != 0u)
+        self.owned_settings_rows_.push_back(OwnedSettingsRow{section, id});
     if (callback_ref != LUA_NOREF)
-        script(vm).gameui_setting_rows_.push_back({section, id, callback_ref});
+        self.gameui_setting_rows_.push_back({section, id, callback_ref});
     return push_gameui_id(vm, status, id);
 }
 
@@ -8293,6 +8433,9 @@ int Script::gameui_settings_row_remove(lua_State* vm)
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_row_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        std::erase_if(script(vm).owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+            return row.id == id;
+        });
         for (auto& entry : script(vm).gameui_setting_rows_) {
             if (entry.id == id && entry.callback != LUA_NOREF)
                 lua_unref(vm, std::exchange(entry.callback, LUA_NOREF));
@@ -8418,6 +8561,8 @@ int Script::gameui_picture_load(lua_State* vm)
     }
     if (status != VISE_OK)
         return push_gameui_status(vm, status);
+    if (!script(vm).hold_gameui_picture(*bridge, key))
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
     return push_gameui_picture_key(vm, key);
 }
 
@@ -8464,7 +8609,11 @@ int Script::gameui_picture_rgba(lua_State* vm)
     uint64_t key = 0u;
     const auto status = bridge->picture_rgba(
         bridge->ctx, name, w, h, static_cast<const uint8_t*>(pixels), byte_len, &key);
-    return status == VISE_OK ? push_gameui_picture_key(vm, key) : push_gameui_status(vm, status);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    if (!script(vm).hold_gameui_picture(*bridge, key))
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    return push_gameui_picture_key(vm, key);
 }
 
 int Script::gameui_picture_release(lua_State* vm)
@@ -8480,7 +8629,19 @@ int Script::gameui_picture_release(lua_State* vm)
         lua_pushliteral(vm, "key must be a non-zero 64-bit key (number or 0x string)");
         return 2;
     }
-    return push_gameui_ok(vm, bridge->picture_release(bridge->ctx, key));
+    const vise_status_t status = bridge->picture_release(bridge->ctx, key);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        auto& held = script(vm).gameui_pictures_;
+        const auto it = held.find(key);
+        if (it != held.end()) {
+            // NOT_FOUND means the key is already gone, so every local hold is stale.
+            if (status == VISE_ERR_NOT_FOUND || it->second <= 1u)
+                held.erase(it);
+            else
+                --it->second;
+        }
+    }
+    return push_gameui_ok(vm, status);
 }
 
 // vise.gameui.mission_flag() -> true while a mission holds the flag
@@ -8862,8 +9023,19 @@ int Script::gameui_text_key(lua_State* vm)
     uint32_t hash = 0u;
     const vise_status_t status = bridge->text_key(bridge->ctx, text, &hash);
     if (status == VISE_OK && hash != 0u) {
+        auto& held = script(vm).gameui_text_keys_;
         try {
-            ++script(vm).gameui_text_keys_[hash];
+            const auto it = held.find(hash);
+            if (it == held.end()) {
+                held.emplace(hash, 1u);
+            } else if (it->second == (std::numeric_limits<uint32_t>::max)()) {
+                // Refuse the extra hold. Incrementing would wrap the count to 0
+                // and unload would release nothing.
+                (void)bridge->text_key_release(bridge->ctx, hash);
+                return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+            } else {
+                ++it->second;
+            }
         } catch (...) {
             (void)bridge->text_key_release(bridge->ctx, hash);
             return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
@@ -8916,18 +9088,47 @@ int Script::gameui_text_set(lua_State* vm)
     const char* text = luaL_checklstring(vm, 2, &length);
     if (!served_text_ok(text, length))
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& self = script(vm);
+    auto& owned = self.gameui_text_sets_;
+    const bool already = std::find(owned.begin(), owned.end(), hash) != owned.end();
+    if (!already) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+    }
+    // Reserve the owner slot before text_set. A failed set puts the previous
+    // writer back; 0 means the slot was new and must be dropped on failure.
+    bool inserted = false;
+    if (self.runtime_) {
+        try {
+            inserted = self.runtime_->text_set_owners.try_emplace(hash, 0u).second;
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+    }
     const vise_status_t status = bridge->text_set(bridge->ctx, hash, text);
-    if (status == VISE_OK) {
-        auto& owned = script(vm).gameui_text_sets_;
-        if (std::find(owned.begin(), owned.end(), hash) == owned.end()) {
+    if (status != VISE_OK) {
+        if (inserted)
+            self.runtime_->text_set_owners.erase(hash);
+        return push_gameui_ok(vm, status);
+    }
+    if (self.runtime_) {
+        const auto it = self.runtime_->text_set_owners.find(hash);
+        if (it != self.runtime_->text_set_owners.end())
+            it->second = self.text_owner_id_;
+        else {
             try {
-                owned.push_back(hash);
+                self.runtime_->text_set_owners.emplace(hash, self.text_owner_id_);
             } catch (...) {
                 (void)bridge->text_clear(bridge->ctx, hash);
                 return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
             }
         }
     }
+    if (!already)
+        owned.push_back(hash);
     return push_gameui_ok(vm, status);
 }
 
@@ -8944,13 +9145,34 @@ int Script::gameui_text_clear(lua_State* vm)
         lua_pushliteral(vm, "hash must be a non-zero u32");
         return 2;
     }
-    auto& owned = script(vm).gameui_text_sets_;
-    const auto it = std::find(owned.begin(), owned.end(), hash);
-    if (it == owned.end())
+    auto& self = script(vm);
+    auto& owned = self.gameui_text_sets_;
+    if (std::find(owned.begin(), owned.end(), hash) == owned.end())
         return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    auto* owners = self.runtime_ ? &self.runtime_->text_set_owners : nullptr;
+    if (owners) {
+        const auto owner = owners->find(hash);
+        if (owner == owners->end() || owner->second != self.text_owner_id_) {
+            // A later text_set replaced these words. Drop the stale claim and
+            // leave the current writer's text alone.
+            const auto stale = std::find(owned.begin(), owned.end(), hash);
+            if (stale != owned.end())
+                owned.erase(stale);
+            return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+        }
+    }
     const vise_status_t status = bridge->text_clear(bridge->ctx, hash);
-    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
-        owned.erase(it);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        // Re-find: text_clear can reenter and grow the vector.
+        const auto live = std::find(owned.begin(), owned.end(), hash);
+        if (live != owned.end())
+            owned.erase(live);
+        if (owners) {
+            const auto owner = owners->find(hash);
+            if (owner != owners->end() && owner->second == self.text_owner_id_)
+                owners->erase(owner);
+        }
+    }
     return push_gameui_ok(vm, status);
 }
 
