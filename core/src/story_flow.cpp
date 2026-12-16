@@ -77,6 +77,11 @@ constexpr ContentTypeInfo content_types[] = {
     {4424u, 0xB5DACFE6u, 4},
 };
 
+constexpr bool vm_bool(uint64_t cell) noexcept
+{
+    return static_cast<uint8_t>(cell) != 0u;
+}
+
 template <class T>
 T read(uintptr_t at)
 {
@@ -806,7 +811,7 @@ void StoryFlow::run_on_story_thread(void* user)
             uint64_t running = 0;
             if (!tick.vm.call(shared, is_running, {controller}, &running))
                 return false;
-            flow.flow_running_ = running != 0u;
+            flow.flow_running_ = vm_bool(running);
         } else {
             flow.flow_running_ = ticking;
         }
@@ -1099,8 +1104,9 @@ void StoryFlow::run_on_story_thread(void* user)
             return;
         const auto runner = read<uintptr_t>(flow.controller_ + 16u);
         const auto context = read<uintptr_t>(runner + 8u);
-        flow.flow_running_ = running != 0u;
-        if (running == 0) {
+        const bool is_flow_running = vm_bool(running);
+        flow.flow_running_ = is_flow_running;
+        if (!is_flow_running) {
             (void)tick.vm.call(shared, start_flow, {flow.controller_});
             if (flow.log_)
                 flow.log_(true, "Story Flow blocked (completion): flow stopped after jump; restarted flow");
@@ -1228,7 +1234,7 @@ void StoryFlow::run_on_story_thread(void* user)
     std::memcpy(reinterpret_cast<void*>(set + 8u), &fields, sizeof(fields));
     if (!tick.vm.call(collections, set_add, {set, flow.node_}, &added))
         return;
-    if (!added || read<uint64_t>(gc_count) != gc_before) {
+    if (!vm_bool(added) || read<uint64_t>(gc_count) != gc_before) {
         flow.finish(FlowStatus::unavailable);
         return;
     }
@@ -1245,19 +1251,21 @@ void StoryFlow::run_on_story_thread(void* user)
         }
         return;
     }
+    const bool still_running = vm_bool(running);
     const bool gc_changed = read<uint64_t>(gc_count) != gc_before || !has_type(set, set_type) ||
                             read<uint64_t>(set + 24u) != comparer;
-    const bool jump_refused = !running && !gc_changed &&
+    const bool jump_refused = !still_running && !gc_changed &&
                               (!tick.vm.call(shared, jump_flow, {controller, set, 30, 0, 1}, &task) || !task);
-    if (running || gc_changed || jump_refused) {
+    if (still_running || gc_changed || jump_refused) {
         if (!tick.vm.failed) {
             (void)tick.vm.call(shared, start_flow, {controller});
             if (flow.log_) {
-                const char* why = running ? "StopFlow left story flow still running"
+                const char* why = still_running ? "StopFlow left story flow still running"
                                 : gc_changed ? "VM GC invalidated target set before Jump"
                                              : "Jump returned no task";
                 char msg[192]{};
-                std::snprintf(msg, sizeof(msg), "Story Flow blocked (jump): %s", why);
+                std::snprintf(msg, sizeof(msg), "Story Flow blocked (jump): %s (raw=0x%llX)",
+                              why, static_cast<unsigned long long>(running));
                 flow.log_(true, msg);
             }
             flow.finish(FlowStatus::blocked);
@@ -1379,14 +1387,15 @@ void StoryFlow::toggle_on_story_thread(void* user)
         return;
 
     const auto now = Clock::now();
+    const bool was_running = vm_bool(running);
     flow.cached_controller_ = controller;
-    flow.flow_running_ = running != 0u;
+    flow.flow_running_ = was_running;
     if (dictionary_collect_nodes(read<uintptr_t>(context + 0x18u), toggle.active_nodes))
         flow.active_nodes_ = toggle.active_nodes;
     flow.snapshot_valid_ = true;
     flow.snapshot_next_auto_refresh_ = now + auto_refresh_interval;
 
-    if ((running != 0u) == toggle.desired) {
+    if (was_running == toggle.desired) {
         toggle.succeeded = true;
         return;
     }
@@ -1398,12 +1407,13 @@ void StoryFlow::toggle_on_story_thread(void* user)
     if (!toggle.vm.call(shared, is_running, {controller}, &running))
         return;
 
-    flow.flow_running_ = running != 0u;
+    const bool now_running = vm_bool(running);
+    flow.flow_running_ = now_running;
     if (dictionary_collect_nodes(read<uintptr_t>(context + 0x18u), toggle.active_nodes))
         flow.active_nodes_ = toggle.active_nodes;
     flow.snapshot_valid_ = true;
     flow.snapshot_next_auto_refresh_ = now + auto_refresh_interval;
-    toggle.succeeded = ((running != 0u) == toggle.desired);
+    toggle.succeeded = (now_running == toggle.desired);
 #else
     (void)user;
 #endif
