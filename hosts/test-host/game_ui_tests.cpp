@@ -6860,12 +6860,13 @@ bool test_map_sprite_faults_and_picture_disable()
     // 2. Protected sprite table page: lookup catches the fault, latches map_sprites_disabled,
     //    logs once, keeps catching after latch and after stop; valid stock table still resolves
     //    when only map_sprites_disabled is set.
+    constexpr std::size_t page_size = 4096u;
 #if defined(_WIN32) && defined(_MSC_VER)
-    void* const page = VirtualAlloc(nullptr, 4096u, MEM_RESERVE, PAGE_NOACCESS);
-    CHECK(page != nullptr);
+    void* const pages = VirtualAlloc(nullptr, 2u * page_size, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(pages != nullptr);
 #else
-    void* const page = mmap(nullptr, 4096u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    CHECK(page != MAP_FAILED);
+    void* const pages = mmap(nullptr, 2u * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED);
 #endif
     struct FreePage {
         void* p;
@@ -6874,10 +6875,16 @@ bool test_map_sprite_faults_and_picture_disable()
 #if defined(_WIN32) && defined(_MSC_VER)
             VirtualFree(p, 0u, MEM_RELEASE);
 #else
-            munmap(p, 4096u);
+            munmap(p, 2u * page_size);
 #endif
         }
-    } guard{page};
+    } guard{pages};
+#if defined(_WIN32) && defined(_MSC_VER)
+    CHECK(VirtualAlloc(pages, page_size, MEM_COMMIT, PAGE_READWRITE) == pages);
+#else
+    CHECK(mprotect(pages, page_size, PROT_READ | PROT_WRITE) == 0);
+#endif
+    auto* const page = static_cast<uint8_t*>(pages) + page_size;
 
     runtime.picture_ready.store(true, std::memory_order_release);
     runtime.picture_disabled.store(false, std::memory_order_release);
@@ -6891,17 +6898,22 @@ bool test_map_sprite_faults_and_picture_disable()
     const void* const kept_second = game_ui_map_sprite_lookup_from(kept_second_ref, 0u);
     CHECK(kept_second != nullptr);
     auto unreadable = spec;
-    unreadable.rgba = static_cast<const uint8_t*>(page);
+    unreadable.rgba = page;
     CHECK(api->map_sprite_add(api->ctx, &unreadable, &out) == VISE_ERR_INVALID_ARG);
     unreadable.rgba = nullptr;
-    unreadable.image_path = static_cast<const char*>(page);
+    unreadable.image_path = reinterpret_cast<const char*>(page);
     runtime.scripts_dir = ".";
     CHECK(api->map_sprite_add(api->ctx, &unreadable, &out) == VISE_ERR_INVALID_ARG);
 
-    runtime.game.map_sprite_table = static_cast<const uint8_t* const*>(page);
+    constexpr uintptr_t setter_lookup_ret = 0x140000000ull + 0x13017C2u;
+    CHECK(game_ui_map_sprite_lookup_from(0u, setter_lookup_ret) == nullptr);
+    runtime.game.map_sprite_table = reinterpret_cast<const uint8_t* const*>(page);
     game_ui_set_map_sprites_ready(runtime, true, true, true);
     log_count = 0;
-    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) == nullptr);
+    const auto* const empty = static_cast<const GameUiMapSpriteRecord*>(
+        game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, setter_lookup_ret));
+    CHECK(empty && std::all_of(empty->bytes.begin(), empty->bytes.end(),
+                               [](uint8_t byte) { return byte == 0u; }));
     CHECK(runtime.map_sprites_disabled.load() && log_count == 1);
     // Second lookup still catches the fault and does not spam logs.
     CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) == nullptr);
@@ -6922,6 +6934,28 @@ bool test_map_sprite_faults_and_picture_disable()
     CHECK(runtime.map_sprites_disabled.load());
     CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, 0u) ==
           &sprites.safehouse_rec);
+
+    // The final readable slot contains a real entry. A count that includes the
+    // protected page must fail even when the requested key is in the first slot.
+    uint8_t* const edge = page - 16u;
+    std::memcpy(edge, sprites.entries.data(), 16u);
+    const uint8_t* table = edge;
+    std::memcpy(sprites.globals.data(), &table, sizeof(table));
+    uint16_t count = 2u;
+    std::memcpy(sprites.globals.data() + sizeof(table), &count, sizeof(count));
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::bank_key, setter_lookup_ret) == empty);
+
+    count = 1u;
+    std::memcpy(sprites.globals.data() + sizeof(table), &count, sizeof(count));
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::bank_key, setter_lookup_ret) ==
+          &sprites.bank_rec);
+
+    // A readable record prefix is insufficient. The setter also reads dimensions
+    // farther into the record, which would land in the protected page here.
+    const void* const truncated_record = edge;
+    std::memcpy(edge + 8u, &truncated_record, sizeof(truncated_record));
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::bank_key, setter_lookup_ret) == empty);
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::bank_key, 0u) == nullptr);
     CHECK(game_ui_map_sprites_stop());
     CHECK(game_ui_map_stop());
     return true;

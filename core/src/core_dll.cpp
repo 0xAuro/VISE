@@ -76,6 +76,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -203,38 +204,13 @@ struct PedSpawnInterceptHook {
 };
 
 struct VehicleSpawnInterceptHook {
-    vise::core::InlineHook hook;
+    vise::core::JumpHook hook;
     std::atomic<void*> original{nullptr};
     std::atomic<bool> disabled{false};
 };
 
 // Never freed after hook installation so any game thread exiting a detour stays valid.
-VehicleSpawnInterceptHook* g_vehicle_spawn_hook = nullptr;
-
-struct SpawnInterceptHooksRemoval {
-    PedSpawnInterceptHook*& ped_outfit;
-    PedSpawnInterceptHook*& ped_variant;
-    VehicleSpawnInterceptHook*& vehicle_submit;
-    ~SpawnInterceptHooksRemoval() noexcept
-    {
-        g_spawn_interceptor.set_game_hooks_active(false, false);
-        if (ped_outfit) {
-            ped_outfit->disabled.store(true, std::memory_order_release);
-            if (ped_outfit->hook.installed())
-                (void)ped_outfit->hook.uninstall();
-        }
-        if (ped_variant) {
-            ped_variant->disabled.store(true, std::memory_order_release);
-            if (ped_variant->hook.installed())
-                (void)ped_variant->hook.uninstall();
-        }
-        if (vehicle_submit) {
-            vehicle_submit->disabled.store(true, std::memory_order_release);
-            if (vehicle_submit->hook.installed())
-                (void)vehicle_submit->hook.uninstall_keep_trampoline();
-        }
-    }
-};
+std::atomic<VehicleSpawnInterceptHook*> g_vehicle_spawn_hook{nullptr};
 
 struct PedInterceptEvalCtx {
     Gta6NativeCallCtx* call_ctx = nullptr;
@@ -287,14 +263,13 @@ void ped_spawn_intercept_detour(Gta6NativeCallCtx* ctx, PedSpawnInterceptHook* s
     if (!original)
         return;
     if (!state->disabled.load(std::memory_order_acquire) && ctx &&
-        g_spawn_interceptor.enabled()) {
+        g_spawn_interceptor.should_intercept_game_spawn()) {
         PedInterceptEvalCtx eval{ctx, false};
         const vise::core::FaultReport report =
             vise::core::invoke_guarded(&ped_intercept_eval_thunk, &eval);
         if (report.faulted) {
             state->disabled.store(true, std::memory_order_release);
-            g_spawn_interceptor.set_game_hooks_active(
-                false, g_vehicle_spawn_hook && !g_vehicle_spawn_hook->disabled.load(std::memory_order_acquire));
+            g_spawn_interceptor.set_ped_game_hook_active(false);
             try {
                 log_runtime_fault(
                     std::string("spawn intercept (") + state->label +
@@ -353,21 +328,20 @@ uint32_t vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
                                         int32_t* status)
 {
     using SubmitFn = uint32_t (*)(vise::core::VehicleCreateRequest*, const void*, int32_t*);
-    auto* const state = g_vehicle_spawn_hook;
+    auto* const state = g_vehicle_spawn_hook.load(std::memory_order_acquire);
     const auto original = state ? reinterpret_cast<SubmitFn>(
                                       state->original.load(std::memory_order_acquire))
                                 : nullptr;
     if (!original)
         return vise::core::vehicle_create_no_request;
     if (!state->disabled.load(std::memory_order_acquire) && req &&
-        g_spawn_interceptor.enabled()) {
+        g_spawn_interceptor.should_intercept_game_spawn()) {
         VehicleInterceptEvalCtx eval{req, status, false};
         const vise::core::FaultReport report =
             vise::core::invoke_guarded(&vehicle_intercept_eval_thunk, &eval);
         if (report.faulted) {
             state->disabled.store(true, std::memory_order_release);
-            g_spawn_interceptor.set_game_hooks_active(
-                g_spawn_interceptor.stats().game_ped_hook_active != 0u, false);
+            g_spawn_interceptor.set_vehicle_game_hook_active(false);
             try {
                 log_runtime_fault(
                     "spawn intercept (vehicle_create.submit) faulted; hook auto-disabled until game restart",
@@ -422,6 +396,7 @@ struct ReadTitleTlsContext {
 };
 
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
+bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
 
 void read_title_tls_thunk(void* user)
@@ -1447,7 +1422,8 @@ struct ProgramGetterCall {
 void program_getter_thunk(void* user)
 {
     auto& call = *static_cast<ProgramGetterCall*>(user);
-    call.program = reinterpret_cast<uintptr_t (*)(uintptr_t)>(call.fn)(call.ctx);
+    if (has_readable_script_frame_stack(call.ctx))
+        call.program = reinterpret_cast<uintptr_t (*)(uintptr_t)>(call.fn)(call.ctx);
 }
 
 uintptr_t program_via_tls_slot(int32_t slot) noexcept
@@ -1458,12 +1434,6 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
     uintptr_t ctx = 0u;
     std::memcpy(&ctx, reinterpret_cast<const void*>(block + 0x1478u), sizeof(ctx));
     if (ctx < 0x10000u || !is_readable_addr(ctx + 0x40u, 2u * sizeof(uintptr_t)))
-        return 0u;
-    uintptr_t frame_base = 0u;
-    uintptr_t cur_frame = 0u;
-    std::memcpy(&frame_base, reinterpret_cast<const void*>(ctx + 0x40u), sizeof(frame_base));
-    std::memcpy(&cur_frame, reinterpret_cast<const void*>(ctx + 0x48u), sizeof(cur_frame));
-    if (frame_base < 0x10000u || cur_frame < frame_base)
         return 0u;
     uintptr_t vtbl = 0u;
     std::memcpy(&vtbl, reinterpret_cast<const void*>(ctx), sizeof(vtbl));
@@ -1894,6 +1864,24 @@ bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept
     return (addr + bytes) <= region_end;
 }
 
+bool has_readable_script_frame_stack(uintptr_t thread) noexcept
+{
+    // GetProgram walks backward from m_pCurrentFrame to m_pFrameStackBase.
+    // The title advances scrCodeFrame by 0x38 at 0x03DE1FE9.
+    constexpr uintptr_t frame_stride = 0x38u;
+    constexpr uintptr_t max_frame_stack_span = 64u * 0x1000u;
+    uintptr_t frame_base = 0u;
+    uintptr_t cur_frame = 0u;
+    std::memcpy(&frame_base, reinterpret_cast<const void*>(thread + 0x40u), sizeof(frame_base));
+    std::memcpy(&cur_frame, reinterpret_cast<const void*>(thread + 0x48u), sizeof(cur_frame));
+    if (cur_frame < frame_base)
+        return false;
+    const uintptr_t span = cur_frame - frame_base;
+    return frame_base % alignof(uintptr_t) == 0u &&
+           span <= max_frame_stack_span && span % frame_stride == 0u &&
+           is_readable_addr(frame_base, span + frame_stride);
+}
+
 // How far memory can be read from `address` on, `max` at most: the committed,
 // readable pages of the allocation `address` is in, up to the first gap. The
 // script heap is one such run; what the game maps after it is not searched.
@@ -1970,11 +1958,119 @@ bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_siz
            (mbi.Protect & kExecMask) != 0u;
 }
 
+struct SpawnInterceptHooks {
+    static constexpr std::array<uint8_t, 11> outfit_prologue{
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x83, 0x79, 0x10, 0x00,
+    };
+    static constexpr std::array<uint8_t, 15> variant_prologue{
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x88,
+        0x00, 0x00, 0x00, 0x83, 0x79, 0x10, 0x00,
+    };
+    static constexpr std::array<uint8_t, 21> submit_prologue{
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
+        0x68, 0x08, 0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC,
+        0x24, 0x50, 0x08, 0x00, 0x00,
+    };
+
+    void* outfit_target = nullptr;
+    void* variant_target = nullptr;
+    void* submit_target = nullptr;
+    PedSpawnInterceptHook* outfit = nullptr;
+    PedSpawnInterceptHook* variant = nullptr;
+    VehicleSpawnInterceptHook* submit = nullptr;
+
+    void locate(uint64_t image_base, uint32_t image_size, uintptr_t submit_addr) noexcept
+    {
+        const auto verified = [=](uintptr_t address, std::span<const uint8_t> prologue) -> void* {
+            if (!is_exec_in_image_bounds(address, image_base, image_size) ||
+                prologue.size() > image_base + image_size - address ||
+                !is_readable_addr(address, prologue.size()))
+                return nullptr;
+            auto* const code = reinterpret_cast<void*>(address);
+            return std::memcmp(code, prologue.data(), prologue.size()) == 0 ? code : nullptr;
+        };
+        outfit_target = verified(image_base + 0x04BC8DC0u, outfit_prologue);
+        variant_target = verified(image_base + 0x04BC8CF0u, variant_prologue);
+        submit_target = verified(submit_addr, submit_prologue);
+        g_spawn_interceptor.set_game_hook_installer(&SpawnInterceptHooks::install, this);
+    }
+
+    static PedSpawnInterceptHook* install_ped(void* target, const char* label,
+                                             std::span<const uint8_t> prologue,
+                                             std::size_t move_len) noexcept
+    {
+        if (!target)
+            return nullptr;
+        auto state = std::unique_ptr<PedSpawnInterceptHook>(
+            new (std::nothrow) PedSpawnInterceptHook());
+        if (state) {
+            state->label = label;
+            if (state->hook.install(target, reinterpret_cast<void*>(&ped_spawn_intercept_detour),
+                                    state.get(), prologue, move_len, nullptr, &state->original))
+                return state.release();
+        }
+        return nullptr;
+    }
+
+    static void install(void* user) noexcept
+    {
+        auto& self = *static_cast<SpawnInterceptHooks*>(user);
+        self.outfit = install_ped(
+            self.outfit_target, "PED::_CREATE_PED_OUTFIT", outfit_prologue, 7u);
+        self.variant = install_ped(
+            self.variant_target, "PED::_CREATE_PED_OUTFIT_VARIANT", variant_prologue, 11u);
+        if (self.submit_target) {
+            auto state = std::unique_ptr<VehicleSpawnInterceptHook>(
+                new (std::nothrow) VehicleSpawnInterceptHook());
+            if (state) {
+                auto* const previous = g_vehicle_spawn_hook.exchange(
+                    state.get(), std::memory_order_acq_rel);
+                // The first four pushes occupy exactly five bytes. Patch that word
+                // atomically while the title may already be submitting vehicles.
+                if (state->hook.install(
+                        self.submit_target, reinterpret_cast<void*>(&vehicle_spawn_intercept_detour),
+                        submit_prologue, 5u, std::nullopt, nullptr, &state->original)) {
+                    self.submit = state.release();
+                } else {
+                    g_vehicle_spawn_hook.store(previous, std::memory_order_release);
+                }
+            }
+        }
+        g_spawn_interceptor.set_game_hooks_active(self.outfit || self.variant, self.submit != nullptr);
+        log_runtime_message(self.outfit ? VISE_LOG_INFO : VISE_LOG_WARN,
+            self.outfit ? "spawn intercept: outfit hook installed"
+                        : "spawn intercept: outfit hook unavailable");
+        log_runtime_message(self.variant ? VISE_LOG_INFO : VISE_LOG_WARN,
+            self.variant ? "spawn intercept: variant hook installed"
+                         : "spawn intercept: variant hook unavailable");
+        log_runtime_message(self.submit ? VISE_LOG_INFO : VISE_LOG_WARN,
+            self.submit ? "spawn intercept: vehicle submit hook installed"
+                        : "spawn intercept: vehicle submit hook unavailable");
+    }
+
+    ~SpawnInterceptHooks() noexcept
+    {
+        g_spawn_interceptor.set_game_hook_installer(nullptr, nullptr);
+        for (auto* const ped : {outfit, variant}) {
+            if (ped) {
+                ped->disabled.store(true, std::memory_order_release);
+                (void)ped->hook.uninstall();
+            }
+        }
+        if (submit) {
+            submit->disabled.store(true, std::memory_order_release);
+            (void)submit->hook.uninstall();
+        }
+        g_spawn_interceptor.set_game_hooks_active(false, false);
+    }
+};
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
     uint32_t img_size = 0u;
     bool want_script_hash = false;
+    bool usable = false;
     uint8_t vm_state = 0u;
     uintptr_t program = 0u;
     uint32_t range_count = 0u;
@@ -2000,17 +2096,10 @@ void probe_script_thread_thunk(void* user)
         }
     }
 
-    if (ctx.vm_state != 1u)
+    if (ctx.vm_state != 1u) {
+        ctx.usable = true;
         return;
-
-    // Verify frame stack is non-empty (m_pCurrentFrame >= m_pFrameStackBase) before calling
-    // vtable[4] (scrVmContext::GetProgram @ 0x003DD2E0), which walks backwards from +0x48.
-    uintptr_t frame_base = 0u;
-    uintptr_t cur_frame = 0u;
-    std::memcpy(&frame_base, reinterpret_cast<const void*>(thread_addr + 0x40u), sizeof(frame_base));
-    std::memcpy(&cur_frame, reinterpret_cast<const void*>(thread_addr + 0x48u), sizeof(cur_frame));
-    if (frame_base < 0x10000u || cur_frame < frame_base)
-        return;
+    }
 
     uintptr_t vtbl = 0u;
     std::memcpy(&vtbl, reinterpret_cast<const void*>(thread_addr), sizeof(vtbl));
@@ -2031,6 +2120,8 @@ void probe_script_thread_thunk(void* user)
     }
 
     using GetProgramFn = uintptr_t (*)(void*);
+    if (!has_readable_script_frame_stack(thread_addr))
+        return;
     const uintptr_t prog = reinterpret_cast<GetProgramFn>(fn4)(ctx.script_thread);
     if (!is_readable_addr_cached_locked(prog, 0x150u))
         return;
@@ -2044,6 +2135,7 @@ void probe_script_thread_thunk(void* user)
 
     ctx.program = prog;
     ctx.range_count = count;
+    ctx.usable = true;
 }
 
 struct ScanProgramTaskFlagsContext {
@@ -2116,16 +2208,19 @@ void scan_program_task_flags_thunk(void* user)
     ctx.flags = flags;
 }
 
-uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count) noexcept
+uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
+                                        bool& faulted) noexcept
 {
     return g_script_bridge.program_cache.lookup_or_scan(
         prog,
         range_count,
-        [](uintptr_t program, uint32_t ranges) noexcept -> std::optional<uint8_t> {
+        [&faulted](uintptr_t program, uint32_t ranges) noexcept -> std::optional<uint8_t> {
             ScanProgramTaskFlagsContext scan_ctx{program, ranges, 0u};
             const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &scan_ctx);
-            if (report.faulted)
+            if (report.faulted) {
+                faulted = true;
                 return std::nullopt;
+            }
             return scan_ctx.flags;
         });
 }
@@ -2382,26 +2477,33 @@ void script_tick_detour(void* script_thread)
                             g_script_bridge.cached_vtbl = 0u;
                             g_script_bridge.cached_get_program_fn = 0u;
                         }
-                        const uint8_t task_flags =
-                            (!probe_report.faulted && probe.vm_state == 1u && probe.program != 0u)
-                                ? lookup_program_task_flags_locked(probe.program, probe.range_count)
-                                : 0u;
-
-                        const bool vm_running = (!probe_report.faulted && probe.vm_state == 1u);
+                        bool scan_faulted = false;
+                        const bool vm_running =
+                            !probe_report.faulted && probe.usable && probe.vm_state == 1u;
+                        const uint8_t task_flags = vm_running
+                            ? lookup_program_task_flags_locked(probe.program, probe.range_count,
+                                                               scan_faulted)
+                            : 0u;
                         const bool has_ped = (task_flags & kScriptTaskFlagPed) != 0u;
                         const bool has_obj = (task_flags & kScriptTaskFlagObject) != 0u;
                         const bool has_veh = (task_flags & kScriptTaskFlagVehicle) != 0u;
 
-                        const auto decision = g_script_bridge.scheduler.evaluate(
-                            now, vm_running, has_ped, has_obj, has_veh, frame_visit);
+                        const bool clean = !probe_report.faulted && probe.usable && !scan_faulted;
+                        const auto decision = clean
+                            ? g_script_bridge.scheduler.evaluate(
+                                now, vm_running, has_ped, has_obj, has_veh, frame_visit)
+                            : vise::core::ScriptTickDecision::defer;
                         const bool full_rich =
                             (decision == vise::core::ScriptTickDecision::dispatch_rich) &&
                             vm_running && has_ped && has_obj && has_veh;
-                        g_script_bridge.scheduler.rich_pin.note_probed(
-                            now, thread_key, full_rich);
+                        auto& pin = g_script_bridge.scheduler.rich_pin;
+                        if (full_rich && thread_key != pin.pinned &&
+                            !g_script_bridge.scheduler.every_frame)
+                            game_frame = read_game_frame_count();
+                        pin.note_probed(now, thread_key, full_rich, game_frame);
 
                         if (vise::core::is_dispatch_decision(decision)) {
-                            if (vm_running && has_ped && has_veh &&
+                            if (full_rich && pin.pinned == thread_key &&
                                 !g_script_bridge.logged_rich_program.exchange(true, std::memory_order_acq_rel)) {
                                 try {
                                     log_runtime_info(
@@ -4142,12 +4244,7 @@ private:
             vise::core::VehicleCreateNative vehicle_create_state{};
             TimecycleUpdateHook* timecycle_hook_state = nullptr;
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
-            PedSpawnInterceptHook* ped_outfit_intercept_hook = nullptr;
-            PedSpawnInterceptHook* ped_variant_intercept_hook = nullptr;
-            VehicleSpawnInterceptHook* vehicle_submit_intercept_hook = nullptr;
-            SpawnInterceptHooksRemoval spawn_intercept_hooks_removal{
-                ped_outfit_intercept_hook, ped_variant_intercept_hook,
-                vehicle_submit_intercept_hook};
+            SpawnInterceptHooks spawn_intercept_hooks{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -4904,95 +5001,12 @@ private:
                                        " not offered: only verified for build 1.0.2.1");
             }
 
-            // Byte-verified game-level spawn interception hooks (1.0.2.1):
-            // intercept PED::_CREATE_PED_OUTFIT, PED::_CREATE_PED_OUTFIT_VARIANT,
-            // and the profile-located vehicle_create.submit queue so filters see
-            // both VISE::_CREATE_* and game/script spawns.
-            {
-                bool ped_game_hook_active = false;
-                bool vehicle_game_hook_active = false;
-                if (matched_profile->build == "1.0.2.1") {
-                    constexpr uint32_t kCreatePedOutfitRva = 0x04BC8DC0u;
-                    constexpr uint32_t kCreatePedVariantRva = 0x04BC8CF0u;
-                    constexpr std::array<uint8_t, 11> kPedOutfitPrologue = {
-                        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x83, 0x79, 0x10, 0x00,
-                    };
-                    constexpr std::array<uint8_t, 15> kPedVariantPrologue = {
-                        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x88,
-                        0x00, 0x00, 0x00, 0x83, 0x79, 0x10, 0x00,
-                    };
-
-                    const uint64_t ped_outfit_addr = matched_base + kCreatePedOutfitRva;
-                    if (is_exec_in_image_bounds(ped_outfit_addr, matched_base,
-                                                match->identity.image_size)) {
-                        ped_outfit_intercept_hook = new PedSpawnInterceptHook();
-                        ped_outfit_intercept_hook->label = "PED::_CREATE_PED_OUTFIT";
-                        std::string err;
-                        if (ped_outfit_intercept_hook->hook.install(
-                                reinterpret_cast<void*>(ped_outfit_addr),
-                                reinterpret_cast<void*>(&ped_spawn_intercept_detour),
-                                ped_outfit_intercept_hook, kPedOutfitPrologue, 7u, &err,
-                                &ped_outfit_intercept_hook->original)) {
-                            ped_game_hook_active = true;
-                        } else {
-                            delete ped_outfit_intercept_hook;
-                            ped_outfit_intercept_hook = nullptr;
-                            log(VISE_LOG_WARN,
-                                "spawn intercept: PED::_CREATE_PED_OUTFIT hook skipped: " + err);
-                        }
-                    }
-
-                    const uint64_t ped_variant_addr = matched_base + kCreatePedVariantRva;
-                    if (is_exec_in_image_bounds(ped_variant_addr, matched_base,
-                                                match->identity.image_size)) {
-                        ped_variant_intercept_hook = new PedSpawnInterceptHook();
-                        ped_variant_intercept_hook->label = "PED::_CREATE_PED_OUTFIT_VARIANT";
-                        std::string err;
-                        if (ped_variant_intercept_hook->hook.install(
-                                reinterpret_cast<void*>(ped_variant_addr),
-                                reinterpret_cast<void*>(&ped_spawn_intercept_detour),
-                                ped_variant_intercept_hook, kPedVariantPrologue, 11u, &err,
-                                &ped_variant_intercept_hook->original)) {
-                            ped_game_hook_active = true;
-                        } else {
-                            delete ped_variant_intercept_hook;
-                            ped_variant_intercept_hook = nullptr;
-                            log(VISE_LOG_WARN,
-                                "spawn intercept: PED::_CREATE_PED_OUTFIT_VARIANT hook skipped: " +
-                                    err);
-                        }
-                    }
-
-                    if (vehicle_create_state.game.submit != nullptr) {
-                        constexpr std::array<uint8_t, 21> kVehicleSubmitPrologue = {
-                            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
-                            0x68, 0x08, 0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC,
-                            0x24, 0x50, 0x08, 0x00, 0x00,
-                        };
-                        vehicle_submit_intercept_hook = new VehicleSpawnInterceptHook();
-                        g_vehicle_spawn_hook = vehicle_submit_intercept_hook;
-                        std::string err;
-                        if (vehicle_submit_intercept_hook->hook.install(
-                                reinterpret_cast<void*>(vehicle_create_state.game.submit),
-                                reinterpret_cast<void*>(&vehicle_spawn_intercept_detour),
-                                kVehicleSubmitPrologue, 21u, &err,
-                                &vehicle_submit_intercept_hook->original)) {
-                            vehicle_game_hook_active = true;
-                        } else {
-                            g_vehicle_spawn_hook = nullptr;
-                            delete vehicle_submit_intercept_hook;
-                            vehicle_submit_intercept_hook = nullptr;
-                            log(VISE_LOG_WARN,
-                                "spawn intercept: vehicle_create.submit hook skipped: " + err);
-                        }
-                    }
-                }
-                g_spawn_interceptor.set_game_hooks_active(ped_game_hook_active,
-                                                          vehicle_game_hook_active);
-                log(VISE_LOG_INFO,
-                    std::string("spawn interception ready (game_ped_hook=") +
-                        (ped_game_hook_active ? "yes" : "no") + ", game_vehicle_hook=" +
-                        (vehicle_game_hook_active ? "yes" : "no") + ")");
+            // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule
+            // installs the hooks after rechecking the prologues.
+            if (matched_profile->build == "1.0.2.1") {
+                spawn_intercept_hooks.locate(
+                    matched_base, match->identity.image_size,
+                    reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
             }
 
             if (objective_text_cfg.has_value()) {

@@ -690,6 +690,7 @@ constexpr SymbolSpec map_sizing_symbols[] = {
 
 constexpr uint32_t map_sprite_table_rva = 0x999A9C8u;
 constexpr uint32_t map_list_sprite_return_rva = 0x5A05D8Du + 5u;
+constexpr uint32_t map_sprite_setter_lookup_return_rva = 0x13017C2u;
 constexpr uint32_t map_sizing_return_rva = 0x13016FCu + 5u;
 constexpr std::size_t map_sprite_entry_size = 0x10u;
 constexpr uint32_t map_sprite_first = 0x4D535052u; // "MSPR"
@@ -8602,7 +8603,7 @@ constexpr SymbolSpec phone_message_symbols[] = {
      "48 8D 4C 24 28 48 2B 0D 22 07 DD 06 41 0F 92 C0 48 81 F9 00 00 00 01"},
 };
 
-std::size_t phone_readable_span(uint64_t base, std::size_t limit) noexcept
+std::size_t readable_allocation_span(uint64_t base, std::size_t limit) noexcept
 {
 #ifdef _WIN32
     const void* allocation = nullptr;
@@ -11031,9 +11032,18 @@ uint32_t map_title_colour(uint32_t rgb) noexcept
 std::atomic<GameUiRuntime*> g_map_sprite_runtime{nullptr};
 std::atomic<uint32_t> g_map_sprite_in_flight{0u};
 std::atomic<const uint8_t* const*> g_map_sprite_table{nullptr};
+std::atomic<uintptr_t> g_map_sprite_setter_lookup_return_addr{0u};
 std::atomic<bool> g_map_sizing_active{false};
 // Swaps in use (map_sprite_swap): the lookup hook reads the swap table only when non-zero.
 std::atomic<uint32_t> g_map_sprite_swaps_live{0u};
+
+void publish_map_sprite_table(const uint8_t* const* table, uint64_t image_base) noexcept
+{
+    g_map_sprite_setter_lookup_return_addr.store(
+        image_base ? static_cast<uintptr_t>(image_base + map_sprite_setter_lookup_return_rva) : 0u,
+        std::memory_order_release);
+    g_map_sprite_table.store(table, std::memory_order_release);
+}
 
 struct MapSpriteDetourCall {
     GameUiRuntime* runtime = nullptr;
@@ -11083,11 +11093,51 @@ void clear_map_sprite_swaps(GameUiRuntime& runtime, uint32_t sprite) noexcept
     }
 }
 
-// Port of 0x1CC3750: sorted 16-byte entries {u32 key, u32 pad, const void* ptr}.
-const void* title_sprite_search(const uint8_t* table, uint16_t count, uint32_t key) noexcept
+// Called inside the guarded lookup. The table length is the title's 16-bit
+// count times the entry size, and the full range must fit in readable memory.
+bool title_sprite_range_readable(const void* ptr, std::size_t bytes) noexcept
 {
-    if (!table || count == 0u)
+    const auto address = reinterpret_cast<uintptr_t>(ptr);
+    if (address < 0x10000u || address > (std::numeric_limits<uintptr_t>::max)() - bytes)
+        return false;
+#ifdef _WIN32
+    return readable_allocation_span(address, bytes) == bytes;
+#else
+    // The portable fixtures use the fault guard for these probes and for each
+    // table entry read. A sprite record spans at most two pages.
+    (void)*reinterpret_cast<const volatile uint8_t*>(address);
+    (void)*reinterpret_cast<const volatile uint8_t*>(address + bytes - 1u);
+    return true;
+#endif
+}
+
+struct TitleSpriteTable {
+    const uint8_t* data = nullptr;
+    uint16_t count = 0u;
+
+    bool operator==(const TitleSpriteTable&) const noexcept = default;
+};
+
+std::optional<TitleSpriteTable> read_title_sprite_table(const uint8_t* const* globals) noexcept
+{
+    if (!title_sprite_range_readable(globals, sizeof(void*) + sizeof(uint16_t)))
+        return std::nullopt;
+    TitleSpriteTable table;
+    std::memcpy(&table.data, globals, sizeof(table.data));
+    std::memcpy(&table.count, globals + 1, sizeof(table.count));
+    return table;
+}
+
+// Port of 0x1CC3750: sorted 16-byte entries {u32 key, u32 pad, const void* ptr}.
+// An empty optional requests a new snapshot. A null record is a valid miss.
+std::optional<const void*> title_sprite_search(TitleSpriteTable snapshot, uint32_t key) noexcept
+{
+    const auto [table, count] = snapshot;
+    if (count == 0u)
         return nullptr;
+    if (reinterpret_cast<uintptr_t>(table) % alignof(void*) != 0u ||
+        !title_sprite_range_readable(table, count * map_sprite_entry_size))
+        return std::nullopt;
     std::size_t first = 0u;
     std::size_t length = count;
     while (length > 0u) {
@@ -11102,6 +11152,9 @@ const void* title_sprite_search(const uint8_t* table, uint16_t count, uint32_t k
     if (first < count && read_u32(table, first * map_sprite_entry_size) == key) {
         const void* ptr = nullptr;
         std::memcpy(&ptr, table + first * map_sprite_entry_size + 8u, sizeof(ptr));
+        if (ptr && (reinterpret_cast<uintptr_t>(ptr) % alignof(GameUiMapSpriteRecord) != 0u ||
+                    !title_sprite_range_readable(ptr, sizeof(GameUiMapSpriteRecord))))
+            return std::nullopt;
         return ptr;
     }
     return nullptr;
@@ -11113,7 +11166,8 @@ struct MapSpriteModelCall {
     const uint8_t* const* table_ptr = nullptr;
     uint32_t model_key = 0u;
     bool found = false;
-    uint8_t pad[3]{};
+    bool valid = false;
+    uint8_t pad[2]{};
 };
 static_assert(sizeof(MapSpriteModelCall) == 0xF0u,
               "keep MapSpriteModelCall free of MSVC C4324 alignment padding");
@@ -11121,23 +11175,24 @@ static_assert(sizeof(MapSpriteModelCall) == 0xF0u,
 void map_sprite_model_thunk(void* user)
 {
     auto& call = *static_cast<MapSpriteModelCall*>(user);
-    if (!call.table_ptr)
+    const auto table = read_title_sprite_table(call.table_ptr);
+    if (!table)
         return;
-    const uint8_t* const table = *call.table_ptr;
-    uint16_t count = 0u;
-    std::memcpy(&count, call.table_ptr + 1, sizeof(count));
-    const void* const p = title_sprite_search(table, count, call.model_key);
-    if (!p)
+    const auto primary = title_sprite_search(*table, call.model_key);
+    if (!primary)
         return;
-    std::memcpy(call.primary.bytes.data(), p, call.primary.bytes.size());
-    uint32_t second_key = 0u;
-    std::memcpy(&second_key, call.primary.bytes.data() + map_sprite_second_offset,
-                sizeof(second_key));
-    const void* const s = title_sprite_search(table, count, second_key);
-    if (!s)
-        return;
-    std::memcpy(call.second.bytes.data(), s, call.second.bytes.size());
-    call.found = true;
+    if (*primary) {
+        std::memcpy(call.primary.bytes.data(), *primary, call.primary.bytes.size());
+        const uint32_t second_key = read_u32(call.primary.bytes.data(), map_sprite_second_offset);
+        const auto second = title_sprite_search(*table, second_key);
+        if (!second)
+            return;
+        if (*second) {
+            std::memcpy(call.second.bytes.data(), *second, call.second.bytes.size());
+            call.found = true;
+        }
+    }
+    call.valid = table == read_title_sprite_table(call.table_ptr);
 }
 
 void patch_sprite_record(
@@ -11587,7 +11642,14 @@ vise_status_t map_sprite_add_impl(
         MapSpriteModelCall model_call{};
         model_call.table_ptr = runtime.game.map_sprite_table;
         model_call.model_key = baked.model_sprite;
-        if (invoke_guarded(map_sprite_model_thunk, &model_call).faulted) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            model_call.found = false;
+            model_call.valid = false;
+            if (!invoke_guarded(map_sprite_model_thunk, &model_call).faulted && model_call.valid)
+                break;
+            model_call.valid = false;
+        }
+        if (!model_call.valid) {
             disable_map_sprites(runtime, "game ui map: reading the title's sprite table faulted; "
                                          "map sprites are off until the game restarts");
             return VISE_ERR_UNAVAILABLE;
@@ -14202,7 +14264,7 @@ void fill_map_sprite_symbols(uint64_t image_base, GameUiGame& game) noexcept
     const auto* const table = reinterpret_cast<const uint8_t* const*>(
         static_cast<uintptr_t>(image_base + map_sprite_table_rva));
     game.map_sprite_table = table;
-    g_map_sprite_table.store(table, std::memory_order_release);
+    publish_map_sprite_table(table, image_base);
 }
 
 void fill_map_rows_symbols(uint64_t image_base, GameUiGame& game) noexcept
@@ -16116,18 +16178,18 @@ std::atomic<uintptr_t> g_map_setter_return_addr{0u};
 struct MapSpriteTableSearchCall {
     const uint8_t* const* table_ptr = nullptr;
     uint32_t key = 0u;
-    const void* result = nullptr;
+    std::optional<const void*> result;
 };
 
 void map_sprite_table_search_thunk(void* user)
 {
     auto& call = *static_cast<MapSpriteTableSearchCall*>(user);
-    if (!call.table_ptr)
+    const auto table = read_title_sprite_table(call.table_ptr);
+    if (!table)
         return;
-    const uint8_t* const table = *call.table_ptr;
-    uint16_t count = 0u;
-    std::memcpy(&count, call.table_ptr + 1, sizeof(count));
-    call.result = title_sprite_search(table, count, call.key);
+    const auto result = title_sprite_search(*table, call.key);
+    if (result && table == read_title_sprite_table(call.table_ptr))
+        call.result = result;
 }
 
 struct MapSetSpriteCall {
@@ -16237,21 +16299,25 @@ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) n
             }
         }
     }
-    const auto* const table_ptr = g_map_sprite_table.load(std::memory_order_acquire);
-    if (!table_ptr)
-        return nullptr;
-    MapSpriteTableSearchCall search{table_ptr, key, nullptr};
-    if (invoke_guarded(map_sprite_table_search_thunk, &search).faulted) {
-        const MapSpriteDetourCall detour;
-        if (auto* const runtime = detour.runtime) {
-            if (!runtime->map_sprites_disabled.exchange(true, std::memory_order_acq_rel)) {
-                report(*runtime, "game ui map: reading the title's sprite table faulted; "
-                                 "map sprites are off until the game restarts");
-            }
-        }
-        return nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        MapSpriteTableSearchCall search{
+            g_map_sprite_table.load(std::memory_order_acquire), key, {}};
+        if (!invoke_guarded(map_sprite_table_search_thunk, &search).faulted && search.result)
+            return *search.result;
     }
-    return search.result;
+    const MapSpriteDetourCall detour;
+    if (auto* const runtime = detour.runtime) {
+        if (!runtime->map_sprites_disabled.exchange(true, std::memory_order_acq_rel)) {
+            report(*runtime, "game ui map: reading the title's sprite table faulted; "
+                             "map sprites are off until the game restarts");
+        }
+    }
+    // The 1.0.2.1 setter stores the lookup result at icon+0x20 and reads
+    // the record's dimensions. On a failed read it needs a live, empty record
+    // that can outlast the blip. A completed search keeps the stock miss result.
+    static constexpr GameUiMapSpriteRecord empty_record{};
+    const auto setter_ret = g_map_sprite_setter_lookup_return_addr.load(std::memory_order_acquire);
+    return setter_ret != 0u && caller_ret == setter_ret ? &empty_record : nullptr;
 }
 
 extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcept
@@ -16305,7 +16371,7 @@ void game_ui_set_map_sprites_ready(
     bool sizing_hook_installed) noexcept
 {
     if (runtime.game.map_sprite_table)
-        g_map_sprite_table.store(runtime.game.map_sprite_table, std::memory_order_release);
+        publish_map_sprite_table(runtime.game.map_sprite_table, runtime.image_base);
     const bool ready = runtime.map_sprites_symbols_ok && sprite_hook_installed;
     const bool list_ready = ready && runtime.map_list_sprites_symbols_ok && list_hook_installed;
     const bool sizing_ready = ready && runtime.map_sizing_symbols_ok && sizing_hook_installed;
@@ -17708,7 +17774,7 @@ bool init_game_ui(
                        image_size, message_verified, message_missing)) {
         runtime.phone_messages = {image_base + phone_message_tables_rva,
                                   image_base + phone_old_base_rva,
-                                  image_base + phone_array_type_rva, &phone_readable_span};
+                                  image_base + phone_array_type_rva, &readable_allocation_span};
     }
 
     uint32_t event_verified = 0u;
