@@ -373,6 +373,56 @@ class ViseManageTests(unittest.TestCase):
         bad = mod.parse_vise_ini_text("[vise]\ntext_label_store_kib = 1MiB\n")
         self.assertFalse(bad.ok)
 
+    def test_official_locale_packs_are_installable_on_windows_and_linux(self) -> None:
+        spec = importlib.util.spec_from_file_location("vise_manage_locales", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        official = (
+            "plugins/locales/de.json",
+            "plugins/locales/es.json",
+            "plugins/locales/fr.json",
+            "plugins/locales/pt-BR.json",
+            "plugins/locales/ru.json",
+            "plugins/locales/tr.json",
+            "plugins/locales/zh-TW.json",
+            "plugins/locales/readme.txt",
+            "plugins/locales/README.txt",
+        )
+        rejected = (
+            "plugins/locales/custom.json",
+            "plugins/locales/en.json",
+            "plugins/locales/../de.json",
+            "plugins/locales/../../vise_core.dll",
+            "plugins/locales/de.json/../../xinput1_4.dll",
+            "plugins/locales/foo/de.json",
+            "plugins/locales/./de.json",
+            "plugins/locales//de.json",
+            "plugins\\locales\\de.json",
+            "../plugins/locales/de.json",
+            "/plugins/locales/de.json",
+            "plugins/locales/de.json ",
+            "plugins/locales/pt-BR.json.bak",
+            "de.json",
+        )
+        for platform in ("windows", "linux"):
+            for rel in official:
+                self.assertTrue(
+                    mod._is_installable_vise_file(rel, platform),
+                    f"{platform} should install {rel}",
+                )
+            for rel in rejected:
+                self.assertFalse(
+                    mod._is_installable_vise_file(rel, platform),
+                    f"{platform} should reject {rel}",
+                )
+            self.assertTrue(mod._is_installable_vise_file(
+                "vise_core.dll" if platform == "windows" else "libvise_core.so", platform))
+            self.assertFalse(mod._is_installable_vise_file(
+                "libvise_core.so" if platform == "windows" else "vise_core.dll", platform))
+
     def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

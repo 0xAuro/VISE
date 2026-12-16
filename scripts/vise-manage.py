@@ -1818,13 +1818,37 @@ def load_bundle_entries(bundle_arg: Optional[str], platform_hint: str) -> Dict[s
     )
 
 
+# Official menu locale packs shipped in the bundle. Matched case-insensitively.
+# A custom JSON, a nested path, or ".." is not an installable VISE file.
+_OFFICIAL_LOCALE_FILES = frozenset({
+    "plugins/locales/de.json",
+    "plugins/locales/es.json",
+    "plugins/locales/fr.json",
+    "plugins/locales/pt-br.json",
+    "plugins/locales/ru.json",
+    "plugins/locales/tr.json",
+    "plugins/locales/zh-tw.json",
+    "plugins/locales/readme.txt",
+})
+
+
+def _is_official_locale_pack(rel: str) -> bool:
+    """True only for a bundled plugins/locales pack. Rejects traversal and nested paths."""
+    if not rel or "\\" in rel or "\x00" in rel or rel.startswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return rel.lower() in _OFFICIAL_LOCALE_FILES
+
+
 def _is_installable_vise_file(rel: str, platform: str) -> bool:
     """Strict allowlist of VISE runtime files so install NEVER touches user save files or runner binaries."""
     low = rel.lower()
-    if low in ("vise.ini", "vise-bundle.json"):
+    if low in ("vise.ini", "vise-bundle.json") or _is_official_locale_pack(rel):
         return True
     if platform == "windows":
-        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll", "vicehook.ini", "plugins/locales/readme.txt"):
+        if low in ("vise_core.dll", "xinput1_4.dll", "vicehook.dll", "vicehook.ini"):
             return True
         if low.startswith("plugins/") and rel.count("/") == 1 and low.endswith(".asi"):
             return True

@@ -1549,27 +1549,41 @@ local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PI
 
 These built-ins are registered on build `1.0.2.1`. Call them with `vise.native.call` on a script tick. Resolve first when the host might be offline.
 
-Bottom-center subtitles go through the game's `SubtitleData` renderer:
+Bottom-center subtitles go through the game's `SubtitleData` renderer. The built-in and the `vise.subtitle` helper take the same text and duration:
 
 ```luau
 local handle = vise.native.call("VISE::_SHOW_SUBTITLE", "buf,i32->u32", text, duration_ms)
 local cleared = vise.native.call("VISE::_CLEAR_SUBTITLE", "u32->b", handle)
+
+-- vise.subtitle.show(text: string, duration_ms: number?) -> (number?, string?)
+-- vise.subtitle.clear(handle: number?) -> (boolean?, string?)
+local handle2, show_err = vise.subtitle.show(text, duration_ms)
+local cleared2, clear_err = vise.subtitle.clear(handle2)
 ```
 
-`duration_ms <= 0` becomes 4000 ms and values above 30000 ms clamp to 30000. Text is printable UTF-8, at most 512 bytes. Handle `0` on `_CLEAR_SUBTITLE` clears the last handle VISE tracked.
+`duration_ms <= 0` (or omitted on `vise.subtitle.show`) becomes 4000 ms and values above 30000 ms clamp to 30000. Text is printable UTF-8, at most 512 bytes. Both calls require a script tick. `vise.subtitle.show` returns the handle, or `0` when the text was refused. `vise.subtitle.clear` with an omitted handle, `nil`, or `0` clears the latest handle this script showed. Handle `0` on `_CLEAR_SUBTITLE` clears the last handle VISE tracked. C++ plugins use `vise::subtitle::show` / `vise::subtitle::clear`.
 
-Wardrobe clothing is the protagonist's `CInventory::Ext4` container. Grants persist with the save. Pass ped `0` for the local protagonist. A 16-byte ped handle is two cells (`ped_lo`, `ped_hi`) before the other arguments.
+Wardrobe clothing is the protagonist's `CInventory::Ext4` container. Grants persist with the save. Pass ped `0` for the local protagonist. A 16-byte ped handle is two cells (`ped_lo`, `ped_hi`) before the other arguments on the built-in. The helper also accepts a `u32`, a hex string, or a 16-byte handle.
 
 ```luau
 local n = vise.native.call("VISE::_WARDROBE_ITEM_COUNT", "u32->u32", 0)
 local hash = vise.native.call("VISE::_WARDROBE_GET_ITEM", "u32,u32->u32", 0, 0)
 local owned = vise.native.call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, item_hash)
 local added = vise.native.call("VISE::_WARDROBE_ADD_ITEM", "u32,u32,u32->b", 0, item_hash, 0)
+
+-- vise.wardrobe.count(ped: (number | string)?) -> (number?, string?)
+-- vise.wardrobe.get(ped_or_index: number | string, index: number?) -> (number?, string?)
+-- vise.wardrobe.has(item_hash: number, ped: (number | string)?) -> (boolean?, string?)
+-- vise.wardrobe.add(item_hash: number, slot_hash: number?, ped: (number | string)?) -> (boolean?, string?)
+local n2, count_err = vise.wardrobe.count()
+local hash2, get_err = vise.wardrobe.get(0)
+local owned2, has_err = vise.wardrobe.has(item_hash)
+local added2, add_err = vise.wardrobe.add(item_hash, 0, 0)
 ```
 
-`slot_hash` `0` means `0xA1212100` (`SLOTID_NONE`). At most 6 new grants run per tick.
+`vise.wardrobe.count` with no ped, or ped `0`, reads the local inventory. `vise.wardrobe.get` with one argument reads the local inventory at a 0-based index; two arguments read `ped` at `index`. `slot_hash` `0` means `0xA1212100` (`SLOTID_NONE`); pass `0` explicitly to name a ped without a slot. At most 6 new grants run per tick. Every wardrobe call requires a script tick. C++ plugins use `vise::wardrobe::item_count` / `get_item` / `has_item` / `add_item`.
 
-Active story nodes (see [story-flow.md](story-flow.md)):
+Active story nodes (see [story-flow.md](story-flow.md)). The `vise.story.flow_*` helpers wrap the same built-ins and require a script tick. A failure returns `nil` or `false` plus a reason string.
 
 ```luau
 local running = vise.native.call("VISE::_FLOW_IS_RUNNING", "->b")
@@ -1577,9 +1591,22 @@ local count = vise.native.call("VISE::_FLOW_ACTIVE_COUNT", "->u32")
 local node = vise.native.call("VISE::_FLOW_ACTIVE_NODE", "u32->u32", 0)
 vise.native.call("VISE::_FLOW_REFRESH", "->b")
 local passed = vise.native.call("VISE::_FLOW_PASS_NODE", "u32,i32->b", node, 0)
+
+-- vise.story.flow_status() -> (ViseStoryFlowStatus?, number?, string?)
+-- vise.story.flow_is_running() -> (boolean?, string?)
+-- vise.story.flow_active_count() -> (number?, string?)
+-- vise.story.flow_active_node(index: number) -> (number?, string?)
+-- vise.story.flow_refresh() -> (boolean?, string?)
+-- vise.story.flow_pass_node(node_hash: number, result_code: number?) -> (boolean?, string?)
+local status, status_node, status_err = vise.story.flow_status()
+local running2, run_err = vise.story.flow_is_running()
+local count2, count_err = vise.story.flow_active_count()
+local node2, node_err = vise.story.flow_active_node(0)
+local refreshed, refresh_err = vise.story.flow_refresh()
+local passed2, pass_err = vise.story.flow_pass_node(node2, 0)
 ```
 
-`_FLOW_PASS_NODE` queues result code `0..4` (`0` = completed) for an active waiting content node.
+`flow_active_node` takes a 0-based index and returns `0` when the index is past the end. `flow_pass_node` / `_FLOW_PASS_NODE` queues result code `0..4` (`0` = completed, the default when the code is omitted) for an active waiting content node. `flow_status` returns the latest request's state and node.
 
 ## Money
 
