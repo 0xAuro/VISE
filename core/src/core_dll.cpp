@@ -24,6 +24,7 @@
 #include "hook_memory.hpp"
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
+#include <vise/subtitle.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
@@ -1162,6 +1163,66 @@ std::string offer_objective_text(const vise::core::ObjectiveTextHook& hook,
                                  &vise::core::objective_clear_native, &state,
                                  vise::core::objective_clear_native_name) != VISE_OK) {
         (void)registry.unregister_native(vise::core::objective_show_native_hash);
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+void log_subtitle_fault(const char* step,
+                        const void* target,
+                        const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::subtitle_show_native_name) + ": game " + step +
+                              " faulted; subtitles are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
+std::string offer_subtitle(uint64_t image_base,
+                           uint32_t image_size,
+                           vise::core::SubtitleNative& state,
+                           vise::core::NativeRegistry& registry)
+{
+    if (const char* refused =
+            vise::core::resolve_subtitle(static_cast<uintptr_t>(image_base), image_size,
+                                         state.game)) {
+        state.game = {};
+        return refused;
+    }
+    const std::pair<const char*, const void*> functions[] = {
+        {"get_data", reinterpret_cast<const void*>(state.game.get_data)},
+        {"add", reinterpret_cast<const void*>(state.game.add)},
+        {"remove", reinterpret_cast<const void*>(state.game.remove)},
+    };
+    for (const auto& [name, address] : functions) {
+        if (!is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(address), image_base,
+                                     image_size)) {
+            state.game = {};
+            return std::string("its ") + name + " address is not executable game code";
+        }
+    }
+    if (state.game.add_speaker &&
+        !is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(state.game.add_speaker), image_base,
+                                 image_size)) {
+        state.game.add_speaker = nullptr;
+    }
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.on_fault = &log_subtitle_fault;
+    if (registry.contains(vise::core::subtitle_show_native_hash) ||
+        registry.contains(vise::core::subtitle_clear_native_hash) ||
+        registry.register_native(vise::core::subtitle_show_native_hash,
+                                 &vise::core::subtitle_show_native, &state,
+                                 vise::core::subtitle_show_native_name) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    if (registry.register_native(vise::core::subtitle_clear_native_hash,
+                                 &vise::core::subtitle_clear_native, &state,
+                                 vise::core::subtitle_clear_native_name) != VISE_OK) {
+        (void)registry.unregister_native(vise::core::subtitle_show_native_hash);
         state.game = {};
         return "it could not be registered";
     }
@@ -3919,6 +3980,7 @@ private:
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
+            vise::core::SubtitleNative subtitle_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
             vise::core::StoryFlow story_state{};
@@ -4820,6 +4882,20 @@ private:
                     } else {
                         log(VISE_LOG_WARN, "VISE::_GET_BANK_BALANCE and VISE::_LX_BANK unavailable: bank sum differs from 1.0.2.1");
                     }
+                }
+            }
+
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_subtitle(matched_base, match->identity.image_size, subtitle_state,
+                                   native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::subtitle_show_native_name) +
+                                           " and " + vise::core::subtitle_clear_native_name +
+                                           " ready (1.0.2.1 SubtitleData verified)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::subtitle_show_native_name) +
+                                           " not offered: " + refused);
                 }
             }
 

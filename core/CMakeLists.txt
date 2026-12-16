@@ -42,6 +42,7 @@ add_library(vise_offline_core STATIC
     src/process_scanner.cpp
     src/profile.cpp
     src/spawn_intercept.cpp
+    src/subtitle.cpp
     src/text_labels.cpp
     src/text_messages.cpp
     src/thread_suspend.cpp
