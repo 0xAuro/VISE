@@ -2609,6 +2609,24 @@ vise::core::LocatorResult locate_in_game(std::span<const vise::core::LocatorStep
     return std::move(call.result);
 }
 
+// ViceHook nativeWatch delivery. The bridge passes a post-call trampoline.
+// Game-script calls reach it only through the verified interpreter hook below
+// (ScriptTraceHook, build 1.0.2.1). No watch is reported as installed unless
+// that hook is actually on.
+struct VhNativeTap {
+    std::mutex mutex;
+    vise_vh_native_post_fn post = nullptr;
+    void* post_ctx = nullptr;
+    std::vector<uint64_t> ids;
+    std::atomic<uint32_t> count{0u};
+};
+
+VhNativeTap g_vh_native_tap;
+
+void vh_native_tap_after(void* handler, Gta6NativeCallCtx* ctx) noexcept;
+int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void* post_ctx) noexcept;
+void vh_native_tap_shutdown() noexcept;
+
 // ---------------------------------------------------------------------------
 // Native watch: read-only logging of selected game natives.
 //
@@ -2703,6 +2721,57 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
 }
 
 #if VISE_NEAR_HOOK_WIN64
+void vh_native_tap_after(void* handler, Gta6NativeCallCtx* ctx) noexcept
+{
+    if (!handler || !ctx || g_vh_native_tap.count.load(std::memory_order_acquire) == 0u)
+        return;
+    const uint64_t hash = traced_hash(handler);
+    if (hash == 0u)
+        return;
+
+    vise_vh_native_post_fn post = nullptr;
+    void* post_ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
+        if (!g_vh_native_tap.post ||
+            std::find(g_vh_native_tap.ids.begin(), g_vh_native_tap.ids.end(), hash) ==
+                g_vh_native_tap.ids.end()) {
+            return;
+        }
+        post = g_vh_native_tap.post;
+        post_ctx = g_vh_native_tap.post_ctx;
+    }
+
+    Gta6NativeCallCtx frame{};
+    if (watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
+        frame.arg_count < 0)
+        return;
+    const uint32_t argc = std::min<uint32_t>(static_cast<uint32_t>(frame.arg_count),
+                                             VISE_NATIVE_MAX_ARGS);
+    uint64_t args[VISE_NATIVE_MAX_ARGS]{};
+    if (argc != 0u) {
+        const std::size_t bytes = static_cast<std::size_t>(argc) * sizeof(uint64_t);
+        if (watch_read(reinterpret_cast<uintptr_t>(frame.args), args, bytes) != bytes)
+            return;
+    }
+    uint64_t ret = 0u;
+    if (frame.result)
+        (void)watch_read(reinterpret_cast<uintptr_t>(frame.result), &ret, sizeof(ret));
+
+    struct Delivery {
+        vise_vh_native_post_fn post;
+        void* post_ctx;
+        uint64_t hash;
+        const uint64_t* args;
+        uint32_t argc;
+        uint64_t ret;
+    } delivery{post, post_ctx, hash, argc != 0u ? args : nullptr, argc, ret};
+    (void)vise::core::invoke_guarded([](void* user) {
+        const auto& call = *static_cast<const Delivery*>(user);
+        call.post(call.post_ctx, call.hash, call.args, call.argc, call.ret);
+    }, &delivery);
+}
+
 bool hold_story_save(uint64_t hash, Gta6NativeCallCtx* ctx) noexcept
 {
     unsigned index = 2;
@@ -2740,25 +2809,30 @@ void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
         if (hash && hold_story_save(hash, ctx))
             return;
     }
+    const auto call_handler = [&]() {
+        handler(ctx);
+        vh_native_tap_after(reinterpret_cast<void*>(handler), ctx);
+    };
     if (!g_tracer.is_enabled())
-        return handler(ctx);
+        return call_handler();
     vise_native_trace_event_v1 event{};
     event.hash = traced_hash(reinterpret_cast<void*>(handler));
     Gta6NativeCallCtx frame{};
     if (!event.hash ||
         watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
         frame.arg_count < 0)
-        return handler(ctx);
+        return call_handler();
 
     event.source = VISE_NATIVE_TRACE_GAME_SCRIPT;
     event.arg_count = static_cast<uint32_t>(frame.arg_count);
     const auto bytes = std::min(event.arg_count, 4u) * sizeof(uint64_t);
     if (bytes && watch_read(reinterpret_cast<uintptr_t>(frame.args), event.args, bytes) != bytes)
-        return handler(ctx);
+        return call_handler();
     handler(ctx);
     if (frame.result)
         (void)watch_read(reinterpret_cast<uintptr_t>(frame.result), &event.result, sizeof(event.result));
     g_tracer.record_event(event);
+    vh_native_tap_after(reinterpret_cast<void*>(handler), ctx);
 }
 
 // Reuse NearHook's suspended, atomic patch primitive. The jump covers five
@@ -2812,7 +2886,8 @@ struct ScriptTraceHook {
     bool toggle(bool on) noexcept
     {
         std::scoped_lock lock(mutex);
-        on = on || g_story_save_hold.enabled();
+        on = on || g_story_save_hold.enabled() ||
+             g_vh_native_tap.count.load(std::memory_order_acquire) != 0u;
         if (installed == on || !site)
             return installed;
         const auto& before = on ? expected : patched;
@@ -2830,6 +2905,80 @@ struct ScriptTraceHook {
 };
 
 ScriptTraceHook g_script_trace;
+#endif
+
+int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void* post_ctx) noexcept
+{
+    if (id == 0u)
+        return 0;
+#if !VISE_NEAR_HOOK_WIN64
+    (void)add;
+    (void)post;
+    (void)post_ctx;
+    return 0;
+#else
+    if (add) {
+        if (!post || !g_script_trace.site || !g_script_trace.toggle(true))
+            return 0;
+        bool armed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
+            g_vh_native_tap.post = post;
+            g_vh_native_tap.post_ctx = post_ctx;
+            const auto found = std::find(g_vh_native_tap.ids.begin(), g_vh_native_tap.ids.end(), id);
+            if (found == g_vh_native_tap.ids.end()) {
+                try {
+                    g_vh_native_tap.ids.push_back(id);
+                    armed = true;
+                } catch (...) {
+                    armed = false;
+                }
+            } else {
+                armed = true;
+            }
+            g_vh_native_tap.count.store(static_cast<uint32_t>(g_vh_native_tap.ids.size()),
+                                        std::memory_order_release);
+        }
+        if (!armed && g_vh_native_tap.count.load(std::memory_order_acquire) == 0u)
+            (void)g_script_trace.toggle(g_tracer.is_enabled());
+        return armed ? 1 : 0;
+    }
+
+    bool empty = false;
+    {
+        std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
+        const auto found = std::find(g_vh_native_tap.ids.begin(), g_vh_native_tap.ids.end(), id);
+        if (found != g_vh_native_tap.ids.end())
+            g_vh_native_tap.ids.erase(found);
+        if (g_vh_native_tap.ids.empty())
+            g_vh_native_tap.post = nullptr;
+        g_vh_native_tap.count.store(static_cast<uint32_t>(g_vh_native_tap.ids.size()),
+                                    std::memory_order_release);
+        empty = g_vh_native_tap.ids.empty();
+    }
+    if (empty)
+        (void)g_script_trace.toggle(g_tracer.is_enabled());
+    return 1;
+#endif
+}
+
+void vh_native_tap_shutdown() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
+        g_vh_native_tap.ids.clear();
+        g_vh_native_tap.post = nullptr;
+        g_vh_native_tap.post_ctx = nullptr;
+        g_vh_native_tap.count.store(0u, std::memory_order_release);
+    }
+#if VISE_NEAR_HOOK_WIN64
+    if (g_script_trace.site)
+        (void)g_script_trace.toggle(g_tracer.is_enabled());
+#endif
+}
+
+#if !VISE_NEAR_HOOK_WIN64
+void vh_native_tap_after(void*, Gta6NativeCallCtx*) noexcept {}
 #endif
 
 // 1.0.2.1 checks job->state == 1 before accepting another free-roam autosave.
@@ -5855,6 +6004,16 @@ private:
             vicehook_options.get_gameui_api = [](void*, void* out_api, uint32_t api_size) -> int {
                 return vise_core_get_gameui_api(out_api, api_size);
             };
+            // StartFlow/StopFlow in story_flow.cpp are shared-program PCs (0x38B381 /
+            // 0x38B3B8), not prologue-checked binary RVAs. Leave set_flow_running null.
+            vicehook_options.native_watch_tap =
+                [](void*, uint64_t id, int add, vise_vh_native_post_fn post, void* post_ctx) -> int {
+                    return vh_native_watch_bind(id, add, post, post_ctx);
+                };
+            struct VhNativeTapGuard {
+                ~VhNativeTapGuard() noexcept { vh_native_tap_shutdown(); }
+            } vh_native_tap_guard;
+            (void)vh_native_tap_guard;
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             vicehook_options.draw_image = [](void*, vise_str_view_t utf8_path,
                                              float x, float y, float w, float h,

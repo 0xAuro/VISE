@@ -152,6 +152,7 @@ struct ViceHookRuntime {
     std::vector<uint32_t> pending_phone_removals;
     bool flow_stopped_while_ticking = false;
     bool logged_flow_toggle_unsupported = false;
+    bool logged_native_watch_refused = false;
 };
 
 ViceHookRuntime& runtime() noexcept
@@ -1011,6 +1012,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     rt.pending_phone_removals.clear();
     rt.flow_stopped_while_ticking = false;
     rt.logged_flow_toggle_unsupported = false;
+    rt.logged_native_watch_refused = false;
     for (auto& rec : rt.scripts) {
         rec->fiber_handle = {};
         rec->pending_spawn = true;
@@ -1090,6 +1092,11 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
                               sizeof(rt.services.native_watch));
     if (services->size < kNativeWatchEnd)
         rt.services.native_watch = nullptr;
+    constexpr uint32_t kNativeTapEnd =
+        static_cast<uint32_t>(offsetof(vise_vh_compat_services_v1, native_watch_tap) +
+                              sizeof(rt.services.native_watch_tap));
+    if (services->size < kNativeTapEnd)
+        rt.services.native_watch_tap = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -2556,6 +2563,174 @@ void refresh_phone_apps_shown(ViceHookRuntime& rt) noexcept
     }
 }
 
+void VISE_CALL vh_native_post(void* post_ctx, uint64_t native_id, const uint64_t* args,
+                              uint32_t argc, uint64_t ret);
+
+bool service_has_native_tap(const vise_vh_compat_services_v1& services) noexcept
+{
+    constexpr uint32_t kTapEnd =
+        static_cast<uint32_t>(offsetof(vise_vh_compat_services_v1, native_watch_tap) +
+                              sizeof(services.native_watch_tap));
+    return services.size >= kTapEnd && services.native_watch_tap != nullptr;
+}
+
+void unbind_native_watch(const vise_vh_compat_services_v1& services, uint64_t id) noexcept
+{
+    if (id == 0u)
+        return;
+    if (service_has_native_tap(services))
+        (void)services.native_watch_tap(services.ctx, id, 0, nullptr, nullptr);
+    else if (services.native_watch)
+        (void)services.native_watch(services.ctx, id, 0);
+}
+
+int bind_native_watch(const vise_vh_compat_services_v1& services, uint64_t id) noexcept
+{
+    if (service_has_native_tap(services))
+        return services.native_watch_tap(services.ctx, id, 1, &vh_native_post, nullptr);
+    if (services.native_watch)
+        return services.native_watch(services.ctx, id, 1);
+    return 0;
+}
+
+bool invoke_native_watcher_seh(NativeWatcher fn, uint64_t id, const uint64_t* args,
+                               int argc, const uint64_t* ret) noexcept
+{
+#ifdef _MSC_VER
+    __try {
+#endif
+        fn(id, args, argc, ret);
+        return true;
+#ifdef _MSC_VER
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+void drop_native_watchers(ViceHookRuntime& rt, uint64_t id,
+                          const NativeWatcher* bad, size_t bad_count) noexcept
+{
+    bool unhook = false;
+    vise_vh_compat_services_v1 services{};
+    {
+        std::scoped_lock lock(rt.mutex);
+        services = rt.services;
+        for (auto it = rt.native_watchers.begin(); it != rt.native_watchers.end(); ++it) {
+            if (it->id != id)
+                continue;
+            size_t kept = 0u;
+            for (size_t i = 0u; i < it->count; ++i) {
+                bool drop = false;
+                for (size_t b = 0u; b < bad_count; ++b) {
+                    if (it->slots[i].fn == bad[b]) {
+                        drop = true;
+                        break;
+                    }
+                }
+                if (!drop)
+                    it->slots[kept++] = it->slots[i];
+            }
+            for (size_t i = kept; i < it->count; ++i)
+                it->slots[i] = {};
+            it->count = kept;
+            if (it->count == 0u) {
+                unhook = true;
+                rt.native_watchers.erase(it);
+            }
+            break;
+        }
+    }
+    if (unhook)
+        unbind_native_watch(services, id);
+}
+
+void log_native_watch_refused(ViceHookRuntime& rt) noexcept
+{
+    bool log_now = false;
+    {
+        std::scoped_lock lock(rt.mutex);
+        if (!rt.logged_native_watch_refused) {
+            rt.logged_native_watch_refused = true;
+            log_now = true;
+        }
+    }
+    if (log_now) {
+        log_to_host(VISE_LOG_WARN,
+                    "[ViceHook] nativeWatch refused: host cannot deliver game-script post-calls");
+    }
+}
+
+void forget_native_watcher(ViceHookRuntime& rt, uint64_t id, NativeWatcher watcher) noexcept
+{
+    std::scoped_lock lock(rt.mutex);
+    std::erase_if(rt.native_watchers, [id, watcher](NativeWatchEntry& entry) {
+        if (entry.id != id)
+            return false;
+        size_t kept = 0u;
+        for (size_t i = 0u; i < entry.count; ++i) {
+            if (entry.slots[i].fn != watcher)
+                entry.slots[kept++] = entry.slots[i];
+        }
+        for (size_t i = kept; i < entry.count; ++i)
+            entry.slots[i] = {};
+        entry.count = kept;
+        return entry.count == 0u;
+    });
+}
+
+void VISE_CALL vh_native_post(void* /*post_ctx*/, uint64_t native_id, const uint64_t* args,
+                              uint32_t argc, uint64_t ret)
+{
+    if (native_id == 0u || (argc > 0u && !args))
+        return;
+
+    auto& rt = runtime();
+    std::array<NativeWatcher, kMaxWatchersPerNative> fns{};
+    size_t count = 0u;
+    {
+        std::scoped_lock lock(rt.mutex);
+        for (const auto& entry : rt.native_watchers) {
+            if (entry.id != native_id)
+                continue;
+            count = std::min(entry.count, fns.size());
+            for (size_t i = 0u; i < count; ++i)
+                fns[i] = entry.slots[i].fn;
+            break;
+        }
+    }
+    if (count == 0u)
+        return;
+
+    uint64_t ret_cell = ret;
+    const uint64_t* ret_ptr = &ret_cell;
+    std::array<NativeWatcher, kMaxWatchersPerNative> faulted{};
+    size_t fault_count = 0u;
+    {
+        struct Guard {
+            bool previous;
+            Guard() noexcept : previous(g_in_native_watcher) { g_in_native_watcher = true; }
+            ~Guard() noexcept { g_in_native_watcher = previous; }
+        } guard;
+        for (size_t i = 0u; i < count; ++i) {
+            if (!fns[i])
+                continue;
+            bool ok = false;
+            try {
+                ok = invoke_native_watcher_seh(fns[i], native_id, args, static_cast<int>(argc), ret_ptr);
+            } catch (...) {
+                ok = false;
+            }
+            if (!ok && fault_count < faulted.size()) {
+                faulted[fault_count++] = fns[i];
+                log_to_host(VISE_LOG_ERROR, "[ViceHook] native watcher faulted and was dropped");
+            }
+        }
+    }
+    if (fault_count != 0u)
+        drop_native_watchers(rt, native_id, faulted.data(), fault_count);
+}
+
 void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules) noexcept
 {
     std::vector<int> marker_ids;
@@ -2621,7 +2796,7 @@ void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modu
         vise_native_ctx_v1 remove_call{};
         const vise_status_t st = invoke_game_status(
             vise::natives::MAP::REMOVE_BLIP, {reinterpret_cast<uint64_t>(&cell)}, remove_call);
-        if (st == VISE_ERR_UNAVAILABLE && !all_modules) {
+        if (st != VISE_OK && !all_modules) {
             std::scoped_lock lock(rt.mutex);
             try {
                 rt.pending_blip_removals.push_back(blip_id);
@@ -2648,10 +2823,8 @@ void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modu
         }
     }
 
-    if (services.native_watch) {
-        for (const uint64_t native_id : unwatched_natives)
-            (void)services.native_watch(services.ctx, native_id, 0);
-    }
+    for (const uint64_t native_id : unwatched_natives)
+        unbind_native_watch(services, native_id);
 }
 
 } // namespace
@@ -2760,7 +2933,9 @@ VH_API BOOL nativeWatch(uint64_t id, NativeWatcher watcher)
     if (!nativeExists(id))
         return FALSE;
 
+    const bool host_can_hook = service_has_native_tap(services) || services.native_watch != nullptr;
     bool need_hook = false;
+    bool refused = false;
     {
         std::scoped_lock lock(rt.mutex);
         NativeWatchEntry* entry = nullptr;
@@ -2777,7 +2952,13 @@ VH_API BOOL nativeWatch(uint64_t id, NativeWatcher watcher)
             }
             if (entry->count >= kMaxWatchersPerNative)
                 return FALSE;
-            entry->slots[entry->count++] = NativeWatchSlot{watcher, owner};
+            if (!host_can_hook) {
+                refused = true;
+            } else {
+                entry->slots[entry->count++] = NativeWatchSlot{watcher, owner};
+            }
+        } else if (!host_can_hook) {
+            refused = true;
         } else {
             try {
                 NativeWatchEntry created{};
@@ -2792,29 +2973,21 @@ VH_API BOOL nativeWatch(uint64_t id, NativeWatcher watcher)
         }
     }
 
-    if (need_hook && services.native_watch) {
-        if (!services.native_watch(services.ctx, id, 1)) {
-            std::scoped_lock lock(rt.mutex);
-            std::erase_if(rt.native_watchers, [id, watcher](NativeWatchEntry& entry) {
-                if (entry.id != id)
-                    return false;
-                size_t kept = 0u;
-                for (size_t i = 0u; i < entry.count; ++i) {
-                    if (entry.slots[i].fn != watcher)
-                        entry.slots[kept++] = entry.slots[i];
-                }
-                entry.count = kept;
-                return entry.count == 0u;
-            });
-            return FALSE;
-        }
+    if (refused) {
+        log_native_watch_refused(rt);
+        return FALSE;
+    }
+    if (need_hook && !bind_native_watch(services, id)) {
+        forget_native_watcher(rt, id, watcher);
+        log_native_watch_refused(rt);
+        return FALSE;
     }
     return TRUE;
 }
 
 VH_API BOOL phoneAppAdd(uint32_t id, uint64_t icon)
 {
-    if (id == 0u || icon == 0u)
+    if (id == 0u)
         return FALSE;
 
     auto& rt = runtime();
@@ -2926,10 +3099,9 @@ VH_API BOOL phoneAppRemove(uint32_t id)
             return FALSE;
         services = rt.services;
         bool found = false;
-        for (auto it = rt.phone_apps.begin(); it != rt.phone_apps.end(); ++it) {
-            if (it->vh_id == id) {
-                vise_id = it->vise_id;
-                rt.phone_apps.erase(it);
+        for (const auto& app : rt.phone_apps) {
+            if (app.vh_id == id) {
+                vise_id = app.vise_id;
                 found = true;
                 break;
             }
@@ -2938,15 +3110,30 @@ VH_API BOOL phoneAppRemove(uint32_t id)
             return FALSE;
     }
 
-    vise_gameui_api_v1 api{};
-    if (vise_id != 0u && fetch_gameui_api(services, api)) {
+    bool queue = false;
+    if (vise_id != 0u) {
+        vise_gameui_api_v1 api{};
+        if (!fetch_gameui_api(services, api))
+            return FALSE;
         const vise_status_t st = api.phone_app_remove(api.ctx, vise_id);
         if (st == VISE_ERR_UNAVAILABLE) {
-            std::scoped_lock lock(rt.mutex);
-            try {
-                rt.pending_phone_removals.push_back(vise_id);
-            } catch (...) {
-            }
+            queue = true;
+        } else if (st != VISE_OK && st != VISE_ERR_NOT_FOUND) {
+            return FALSE;
+        }
+    }
+
+    std::scoped_lock lock(rt.mutex);
+    for (auto it = rt.phone_apps.begin(); it != rt.phone_apps.end(); ++it) {
+        if (it->vh_id == id) {
+            rt.phone_apps.erase(it);
+            break;
+        }
+    }
+    if (queue) {
+        try {
+            rt.pending_phone_removals.push_back(vise_id);
+        } catch (...) {
         }
     }
     return TRUE;
@@ -3079,15 +3266,9 @@ VH_API BOOL mapMarkerMove(int id, Vector3 pos)
         std::scoped_lock lock(rt.mutex);
         if (!on_script_context(rt))
             return FALSE;
-        bool found = false;
-        for (auto& marker : rt.map_markers) {
-            if (marker.id == id) {
-                marker.following = false;
-                marker.entity = {};
-                found = true;
-                break;
-            }
-        }
+        const bool found = std::ranges::any_of(rt.map_markers, [id](const MapMarkerRecord& marker) {
+            return marker.id == id;
+        });
         if (!found)
             return FALSE;
     }
@@ -3096,10 +3277,20 @@ VH_API BOOL mapMarkerMove(int id, Vector3 pos)
     if (!invoke_game_ctx(vise::natives::MAP::SET_BLIP_COORDS,
                          {static_cast<uint64_t>(static_cast<uint32_t>(id)),
                           pack_vec3_xy(pos), pack_vec3_z(pos)},
-                         move_call)) {
+                         move_call) ||
+        (move_call.return_count != 0u && move_call.returns[0] == 0u)) {
         return FALSE;
     }
-    return (move_call.return_count == 0u || move_call.returns[0] != 0u) ? TRUE : FALSE;
+
+    std::scoped_lock lock(rt.mutex);
+    for (auto& marker : rt.map_markers) {
+        if (marker.id == id) {
+            marker.following = false;
+            marker.entity = {};
+            break;
+        }
+    }
+    return TRUE;
 }
 
 VH_API BOOL mapMarkerRemove(int id)
@@ -3112,14 +3303,9 @@ VH_API BOOL mapMarkerRemove(int id)
         std::scoped_lock lock(rt.mutex);
         if (!on_script_context(rt))
             return FALSE;
-        bool found = false;
-        for (auto it = rt.map_markers.begin(); it != rt.map_markers.end(); ++it) {
-            if (it->id == id) {
-                rt.map_markers.erase(it);
-                found = true;
-                break;
-            }
-        }
+        const bool found = std::ranges::any_of(rt.map_markers, [id](const MapMarkerRecord& marker) {
+            return marker.id == id;
+        });
         if (!found)
             return FALSE;
     }
@@ -3128,17 +3314,19 @@ VH_API BOOL mapMarkerRemove(int id)
     vise_native_ctx_v1 remove_call{};
     const vise_status_t st = invoke_game_status(
         vise::natives::MAP::REMOVE_BLIP, {reinterpret_cast<uint64_t>(&cell)}, remove_call);
-    if (st == VISE_OK)
-        return TRUE;
-    if (st == VISE_ERR_UNAVAILABLE && g_in_unload_handler) {
-        std::scoped_lock lock(rt.mutex);
+    const bool defer = st == VISE_ERR_UNAVAILABLE || (g_in_unload_handler && st != VISE_OK);
+    if (st != VISE_OK && !defer)
+        return FALSE;
+
+    std::scoped_lock lock(rt.mutex);
+    std::erase_if(rt.map_markers, [id](const MapMarkerRecord& marker) { return marker.id == id; });
+    if (defer) {
         try {
             rt.pending_blip_removals.push_back(id);
         } catch (...) {
         }
-        return TRUE;
     }
-    return FALSE;
+    return TRUE;
 }
 
 VH_API BOOL mapMarkerName(int id, uint32_t label)

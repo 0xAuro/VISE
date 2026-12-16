@@ -61,6 +61,7 @@ struct MockGameUi {
     int add_calls = 0;
     int remove_calls = 0;
     bool refuse_add = false;
+    bool accept_zero_icon = false;
 
     vise_gameui_api_v1 make_api() noexcept
     {
@@ -73,7 +74,8 @@ struct MockGameUi {
                                uint64_t icon_key, uint32_t* out_id) noexcept -> vise_status_t {
             auto& self = *static_cast<MockGameUi*>(ctx);
             ++self.add_calls;
-            if (!out_id || !name || name[0] == '\0' || icon_key == 0u)
+            if (!out_id || !name || name[0] == '\0' ||
+                (icon_key == 0u && !self.accept_zero_icon))
                 return VISE_ERR_INVALID_ARG;
             *out_id = 0u;
             if (self.refuse_add)
@@ -134,9 +136,11 @@ struct V010Fixture {
     Vector3 last_blip_pos{};
     int add_blip_calls = 0;
     int move_blip_calls = 0;
+    bool fail_blip_move = false;
     int last_moved_blip = 0;
     Vector3 last_moved_pos{};
     int remove_blip_calls = 0;
+    bool fail_blip_remove = false;
     std::vector<int> removed_blips;
     int name_blip_calls = 0;
     int last_named_blip = 0;
@@ -202,6 +206,8 @@ struct V010Fixture {
                 [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
                     auto& s = *static_cast<V010Fixture*>(user);
                     ++s.move_blip_calls;
+                    if (s.fail_blip_move)
+                        return VISE_ERR_NOT_SUPPORTED;
                     if (call.arg_count != 3u)
                         return VISE_ERR_INVALID_ARG;
                     s.last_moved_blip = static_cast<int>(static_cast<uint32_t>(call.arg_u64(0)));
@@ -223,6 +229,8 @@ struct V010Fixture {
                 [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
                     auto& s = *static_cast<V010Fixture*>(user);
                     ++s.remove_blip_calls;
+                    if (s.fail_blip_remove)
+                        return VISE_ERR_NOT_SUPPORTED;
                     if (call.arg_count != 1u || call.arg_u64(0) == 0u)
                         return VISE_ERR_INVALID_ARG;
                     auto* ptr = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(call.arg_u64(0)));
@@ -380,6 +388,13 @@ int run_fiber_checks(V010Fixture& fx)
     // --- Phone apps ---
     CHECK(phoneAppAdd(0u, 0xC25D6A6B7CA1E49Full) == FALSE);
     CHECK(phoneAppAdd(0x1001u, 0u) == FALSE);
+    fx.phone.accept_zero_icon = true;
+    const int zero_icon_adds = fx.phone.add_calls;
+    CHECK(phoneAppAdd(0x10A0u, 0ull) == TRUE);
+    CHECK(fx.phone.add_calls == zero_icon_adds + 1);
+    CHECK(!fx.phone.apps.empty() && fx.phone.apps.back().icon == 0ull);
+    CHECK(phoneAppRemove(0x10A0u) == TRUE);
+    fx.phone.accept_zero_icon = false;
     CHECK(phoneAppRemove(0u) == FALSE);
     CHECK(phoneAppRemove(0x1001u) == FALSE);
     CHECK(phoneAppShown(0u) == -1);
@@ -451,6 +466,21 @@ int run_fiber_checks(V010Fixture& fx)
     fx.unload_marker_id = mapMarkerAdd(Vector3{5.f, 5.f, 5.f}, VH_MARKER_OBJECTIVE);
     fx.leftover_blip_id = mapMarkerAdd(Vector3{6.f, 6.f, 6.f}, VH_MARKER_FRIENDLY);
     CHECK(fx.unload_marker_id == 42 && fx.leftover_blip_id == 43);
+
+    // A failed native must keep the marker so a later call can still move or remove it.
+    fx.fail_blip_move = true;
+    const int sticky = mapMarkerAdd(Vector3{4.f, 5.f, 6.f}, VH_MARKER_FRIENDLY);
+    CHECK(sticky != 0);
+    CHECK(mapMarkerMove(sticky, Vector3{1.f, 1.f, 1.f}) == FALSE);
+    CHECK(mapMarkerMove(sticky, Vector3{1.f, 1.f, 1.f}) == FALSE);
+    fx.fail_blip_move = false;
+    CHECK(mapMarkerMove(sticky, Vector3{4.f, 5.f, 6.f}) == TRUE);
+    fx.fail_blip_remove = true;
+    CHECK(mapMarkerRemove(sticky) == FALSE);
+    CHECK(mapMarkerRemove(sticky) == FALSE);
+    fx.fail_blip_remove = false;
+    CHECK(mapMarkerRemove(sticky) == TRUE);
+    CHECK(mapMarkerRemove(sticky) == FALSE);
 
     // --- Story flow ---
     CHECK(getFlowState(nullptr) == FALSE);
@@ -530,6 +560,92 @@ void v010_script()
         return;
     }
     fx.stage = 2;
+    for (;;)
+        WAIT(100);
+}
+
+struct NativeWatchProbe {
+    vise_vh_native_post_fn post = nullptr;
+    void* post_ctx = nullptr;
+    int taps = 0;
+    int unbinds = 0;
+    int stage = 0;
+    bool null_refused = false;
+    bool wired = false;
+    bool marker_blocked = false;
+    bool nested_refused = false;
+    int good_hits = 0;
+    int fault_hits = 0;
+    int seen_argc = -1;
+    uint64_t seen_arg = 0;
+    uint64_t seen_ret = 0;
+    bool survivor = false;
+};
+
+NativeWatchProbe* g_watch_probe = nullptr;
+
+void watch_probe_good(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret)
+{
+    auto* probe = g_watch_probe;
+    if (!probe)
+        return;
+    ++probe->good_hits;
+    probe->seen_argc = argc;
+    if (args && argc > 0)
+        probe->seen_arg = args[0];
+    if (ret)
+        probe->seen_ret = *ret;
+    probe->marker_blocked = (mapMarkerAdd(Vector3{1.f, 2.f, 3.f}, VH_MARKER_FRIENDLY) == 0);
+    probe->nested_refused = (nativeWatch(id, &watch_probe_good) == FALSE);
+}
+
+void watch_probe_fault(uint64_t, const uint64_t*, int, const uint64_t*)
+{
+    if (g_watch_probe)
+        ++g_watch_probe->fault_hits;
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+}
+
+int VISE_CALL probe_native_tap(void*, uint64_t, int add, vise_vh_native_post_fn post, void* post_ctx)
+{
+    auto* probe = g_watch_probe;
+    if (!probe)
+        return add ? 0 : 1;
+    if (add) {
+        probe->post = post;
+        probe->post_ctx = post_ctx;
+        ++probe->taps;
+        return 1;
+    }
+    ++probe->unbinds;
+    probe->post = nullptr;
+    probe->post_ctx = nullptr;
+    return 1;
+}
+
+void watch_probe_script()
+{
+    auto* probe = g_watch_probe;
+    probe->null_refused = (nativeWatch(V010Fixture::kWatchableNativeA, &watch_probe_good) == FALSE);
+    probe->stage = 1;
+    WAIT(0);
+
+    const BOOL added_good = nativeWatch(V010Fixture::kWatchableNativeA, &watch_probe_good);
+    const BOOL added_fault = nativeWatch(V010Fixture::kWatchableNativeA, &watch_probe_fault);
+    probe->wired = (added_good == TRUE && added_fault == TRUE && probe->taps == 1 && probe->post != nullptr);
+    if (probe->post) {
+        const uint64_t arg = 0xA11CE5ull;
+        probe->post(probe->post_ctx, V010Fixture::kWatchableNativeA, &arg, 1u, 0xBEEFull);
+        const int good_after = probe->good_hits;
+        const int fault_after = probe->fault_hits;
+        probe->post(probe->post_ctx, V010Fixture::kWatchableNativeA, &arg, 1u, 0xCAFEull);
+        probe->survivor = (good_after == 1 && fault_after == 1 && probe->good_hits == 2 &&
+                           probe->fault_hits == 1 && probe->unbinds == 0 && probe->taps == 1);
+    }
+    probe->survivor = probe->survivor &&
+                      (nativeWatch(V010Fixture::kWatchableNativeA, &watch_probe_good) == TRUE) &&
+                      probe->taps == 1 && probe->unbinds == 0;
+    probe->stage = 2;
     for (;;)
         WAIT(100);
 }
@@ -755,6 +871,48 @@ int test_vicehook_010()
     // Calling before_unload(mod_a) a second time does NOT re-run handlers.
     control.before_unload(mod_a);
     CHECK(fx.unload_order == (std::vector<int>{1, 2, 3}));
+
+    // nativeWatch returns FALSE and stores nothing when the host cannot deliver posts.
+    // Reconfigure without shutdown so a leaked watcher would show up as a duplicate.
+    {
+        NativeWatchProbe probe{};
+        g_watch_probe = &probe;
+        vise_vh_compat_services_v1 null_hooks = services;
+        null_hooks.native_watch = nullptr;
+        null_hooks.native_watch_tap = nullptr;
+        using ConfigureFn = int (VISE_CALL *)(const vise_vh_compat_services_v1*, vise_vh_compat_control_v1*);
+        const auto configure = reinterpret_cast<ConfigureFn>(
+            GetProcAddress(dll, "vise_compat_vicehook_configure"));
+        CHECK(configure != nullptr);
+        vise_vh_compat_control_v1 probe_control{};
+        probe_control.size = sizeof(probe_control);
+        CHECK(configure(&null_hooks, &probe_control) == 1);
+
+        const HMODULE mod_probe = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0xD404u));
+        scriptRegister(mod_probe, &watch_probe_script);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(probe.stage == 1 && probe.null_refused && probe.taps == 0 && probe.post == nullptr);
+
+        vise_vh_compat_services_v1 tap_hooks = null_hooks;
+        tap_hooks.native_watch_tap = &probe_native_tap;
+        CHECK(configure(&tap_hooks, &probe_control) == 1);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        CHECK(probe.stage == 2);
+        CHECK(probe.wired);
+        CHECK(probe.marker_blocked);
+        CHECK(probe.nested_refused);
+        CHECK(probe.good_hits == 2);
+        CHECK(probe.fault_hits == 1);
+        CHECK(probe.seen_argc == 1);
+        CHECK(probe.seen_arg == 0xA11CE5ull);
+        CHECK(probe.seen_ret == 0xCAFEull);
+        CHECK(probe.survivor);
+        CHECK(probe.taps == 1 && probe.unbinds == 0);
+
+        scriptUnregister(mod_probe);
+        g_watch_probe = nullptr;
+        CHECK(configure(&services, &probe_control) == 1);
+    }
 
     // 7. Unknown game build refusal for flow APIs (inside a fiber).
     core.clear_target_image();
