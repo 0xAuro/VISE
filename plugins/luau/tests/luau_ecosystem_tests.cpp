@@ -1,4 +1,6 @@
+#include <vise/clothing_inventory.hpp>
 #include <vise/game_ui_runtime.hpp>
+#include <vise/subtitle.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
@@ -9645,7 +9647,9 @@ bool game_ui_labels_tests()
         const uint32_t kept = key_of("Kept");
         CHECK(kept != 0u && vise::core::game_ui_text_is_ours(kept));
 
-        // Reload gives back the key of the blip it removes and keeps the refused key.
+        // Reload releases every text key this script still holds. The library
+        // gives back the blip it removes and used to leave the refused key;
+        // unload now drops that hold too.
         CHECK(dir.write("labels.luau", "vise.log('RELOADED')\n"));
         std::filesystem::last_write_time(dir.path / "labels.luau",
             std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2), ec);
@@ -9653,7 +9657,7 @@ bool game_ui_labels_tests()
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(has_info(host.logs, "RELOADED"));
         CHECK(!vise::core::game_ui_text_is_ours(kept));
-        CHECK(vise::core::game_ui_text_is_ours(stuck));
+        CHECK(!vise::core::game_ui_text_is_ours(stuck));
 
         CHECK(dir.write("labels.luau", R"(
             local UI = require("game_ui")
@@ -14037,6 +14041,288 @@ bool story_tests()
     return true;
 }
 
+uint32_t v070_parse_u32(std::string_view text)
+{
+    uint32_t value = 0;
+    if (text.empty())
+        return 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9')
+            return 0;
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (value > (UINT32_MAX - digit) / 10u)
+            return 0;
+        value = value * 10u + digit;
+    }
+    return value;
+}
+
+bool v070_saw(const uint32_t* values, uint32_t count, uint32_t want)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        if (values[i] == want)
+            return true;
+    }
+    return false;
+}
+
+bool v070_api_tests()
+{
+    constexpr uint32_t served_hash = 0x7100ABCDu;
+    vise::core::game_ui_text_reset();
+    vise::core::GameUiRuntime runtime{};
+    runtime.thread_ready = &map_labels_thread;
+    runtime.game.text_exists = &map_labels_title_has;
+    vise::core::game_ui_set_text_ready(runtime, true);
+    const vise_gameui_api_v1* api = vise::core::make_game_ui_api(runtime);
+    CHECK(api && api->text_set && api->text_clear && api->text_key);
+
+    TempDir dir("v070-text");
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("held.luau", R"lua(
+        local step = 0
+        vise.on_tick(function()
+            if step ~= 0 then
+                return
+            end
+            step = 1
+            local zero, zero_why = vise.gameui.text_set(0, "nope")
+            assert(zero == false and type(zero_why) == "string")
+            local empty, empty_why = vise.gameui.text_set(0x7100ABCD, "")
+            assert(empty == false and empty_why == "invalid_arg")
+            local bad, bad_why = vise.gameui.text_set(0x7100ABCD, string.char(255))
+            assert(bad == false and bad_why == "invalid_arg")
+            local broken, broken_why = vise.gameui.text_set(0x7100ABCD, string.char(194))
+            assert(broken == false and broken_why == "invalid_arg")
+            local hash, hash_why = vise.gameui.text_key("Held words")
+            assert(type(hash) == "number" and hash_why == nil)
+            local again = vise.gameui.text_key("Held words")
+            assert(again == hash)
+            local set_ok, set_why = vise.gameui.text_set(0x7100ABCD, "Night Drive")
+            assert(set_ok == true, tostring(set_why))
+            assert(vise.gameui.text_set(0x7100ABCD, "Night Drive 2") == true)
+            local missing, missing_why = vise.gameui.text_clear(0x7100ABCE)
+            assert(missing == false and missing_why == "not_found")
+            assert(vise.gameui.text_clear(0x7100ABCD) == true)
+            local stays, stays_why = vise.gameui.text_set(0x7100ABCD, "Stays")
+            assert(stays == true, tostring(stays_why))
+            vise.log("KEY " .. string.format("%d", hash))
+            vise.log("TEXT_OK")
+        end)
+    )lua"));
+
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.set_gameui_bridge(api) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        for (int i = 0; i < 8 && !has_info(host.logs, "TEXT_OK"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "TEXT_OK"));
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        uint32_t held_hash = 0;
+        for (const auto& line : host.logs.infos) {
+            constexpr std::string_view prefix = "KEY ";
+            if (line.compare(0, prefix.size(), prefix) == 0)
+                held_hash = v070_parse_u32(std::string_view(line).substr(prefix.size()));
+        }
+        CHECK(held_hash != 0u && held_hash != served_hash);
+        CHECK(vise::core::game_ui_text_is_ours(held_hash));
+        CHECK(vise::core::game_ui_text_is_ours(served_hash));
+        CHECK(vise::core::game_ui_text_lookup_entry(served_hash) != nullptr);
+
+        std::error_code ec;
+        CHECK(dir.write("held.luau", "vise.log('RELOADED')\n"));
+        std::filesystem::last_write_time(
+            dir.path / "held.luau",
+            std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2), ec);
+        CHECK(!ec);
+        for (int i = 0; i < 8 && !has_info(host.logs, "RELOADED"); ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "RELOADED"));
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 &&
+              host.logs.unload_failures == 0);
+        CHECK(!vise::core::game_ui_text_is_ours(held_hash));
+        CHECK(!vise::core::game_ui_text_is_ours(served_hash));
+        CHECK(vise::core::game_ui_text_lookup_entry(served_hash) == nullptr);
+        host.plugin.stop();
+    }
+    vise::core::game_ui_text_reset();
+
+    struct State {
+        uint64_t count_cell[2]{};
+        uint32_t count_calls = 0;
+        uint64_t get_ped = 99;
+        uint32_t get_index = 99;
+        uint32_t has_item = 0;
+        uint64_t has_ped = 99;
+        uint32_t add_item = 0;
+        uint32_t add_slot = 99;
+        uint64_t add_ped = 99;
+        std::pair<uint32_t, int32_t> passes[4]{};
+        uint32_t pass_count = 0;
+        int32_t durations[2]{-1, -1};
+        uint32_t shows = 0;
+        uint32_t cleared[4]{};
+        uint32_t clear_count = 0;
+    } state;
+
+    vise::core::NativeRegistry registry;
+    const auto is_running = [](void*, vise::core::NativeCallContext& call) noexcept {
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    const auto active_count = [](void*, vise::core::NativeCallContext& call) noexcept {
+        call.set_return_u64(2);
+        return VISE_OK;
+    };
+    const auto active_node = [](void*, vise::core::NativeCallContext& call) noexcept {
+        const uint32_t index = static_cast<uint32_t>(call.arg_u64(0));
+        const uint32_t nodes[] = {0x11111111u, 0x22222222u};
+        call.set_return_u64(index < 2u ? nodes[index] : 0u);
+        return VISE_OK;
+    };
+    const auto refresh = [](void*, vise::core::NativeCallContext& call) noexcept {
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    const auto pass_node = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        if (live.pass_count < 4u) {
+            live.passes[live.pass_count++] = {
+                static_cast<uint32_t>(call.arg_u64(0)),
+                static_cast<int32_t>(call.arg_u64(1)),
+            };
+        }
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    const auto show = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        if (live.shows < 2u)
+            live.durations[live.shows] = static_cast<int32_t>(call.arg_u64(1));
+        ++live.shows;
+        call.set_return_u64(live.shows == 1u ? 7u : 8u);
+        return VISE_OK;
+    };
+    const auto clear = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        if (live.clear_count < 4u)
+            live.cleared[live.clear_count++] = static_cast<uint32_t>(call.arg_u64(0));
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    const auto count = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        if (live.count_calls < 2u)
+            live.count_cell[live.count_calls] = call.arg_u64(0);
+        ++live.count_calls;
+        call.set_return_u64(3);
+        return VISE_OK;
+    };
+    const auto get_item = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        live.get_ped = call.arg_u64(0);
+        live.get_index = static_cast<uint32_t>(call.arg_u64(1));
+        call.set_return_u64(0xABCu);
+        return VISE_OK;
+    };
+    const auto has_item = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        live.has_ped = call.arg_u64(0);
+        live.has_item = static_cast<uint32_t>(call.arg_u64(1));
+        call.set_return_i32(0);
+        return VISE_OK;
+    };
+    const auto add_item = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& live = *static_cast<State*>(user);
+        live.add_ped = call.arg_u64(0);
+        live.add_item = static_cast<uint32_t>(call.arg_u64(1));
+        live.add_slot = static_cast<uint32_t>(call.arg_u64(2));
+        call.set_return_i32(1);
+        return VISE_OK;
+    };
+    CHECK(registry.register_native(vise::story::flow_is_running_hash, is_running, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::story::flow_active_count_hash, active_count, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::story::flow_active_node_hash, active_node, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::story::flow_refresh_hash, refresh, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::story::flow_pass_node_hash, pass_node, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::subtitle_show_native_hash, show, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::subtitle_clear_native_hash, clear, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::wardrobe_item_count_native_hash, count, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::wardrobe_get_item_native_hash, get_item, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::wardrobe_has_item_native_hash, has_item, &state) == VISE_OK);
+    CHECK(registry.register_native(vise::core::wardrobe_add_item_native_hash, add_item, &state) == VISE_OK);
+
+    TempDir flow_dir("v070-flow");
+    CHECK(!flow_dir.path.empty());
+    CHECK(flow_dir.write("flow.luau", R"lua(
+        assert(vise.story.flow_is_running() == nil)
+        local step = 0
+        vise.on_tick(function()
+            if step ~= 0 then
+                return
+            end
+            step = 1
+            assert(vise.story.flow_is_running() == true)
+            assert(vise.story.flow_active_count() == 2)
+            assert(vise.story.flow_active_node(0) == 0x11111111)
+            assert(vise.story.flow_active_node(1) == 0x22222222)
+            assert(vise.story.flow_active_node(2) == 0)
+            assert(vise.story.flow_active_node(-1) == nil)
+            assert(vise.story.flow_refresh() == true)
+            assert(vise.story.flow_pass_node(0x11111111) == true)
+            assert(vise.story.flow_pass_node(0x22222222, 4) == true)
+            assert(vise.story.flow_pass_node(0) == nil)
+            assert(vise.story.flow_pass_node(0x11111111, 5) == nil)
+            local hello = vise.subtitle.show("Hello", 1500)
+            assert(hello == 7)
+            assert(vise.subtitle.clear(hello) == true)
+            local stay = vise.subtitle.show("Stay")
+            assert(stay == 8)
+            assert(vise.wardrobe.count() == 3)
+            assert(vise.wardrobe.count(0) == 3)
+            assert(vise.wardrobe.get(1) == 0xABC)
+            assert(vise.wardrobe.has(0xABC) == false)
+            assert(vise.wardrobe.add(0xABC, 0, 0) == true)
+            vise.log("V070_OK")
+        end)
+    )lua"));
+    Host host;
+    host.core.set_native_registry(&registry);
+    CHECK(host.start());
+    CHECK(host.watch(flow_dir.path) == VISE_OK);
+    // Directory watch confirms a file on the second 0.25s poll.
+    for (int i = 0; i < 8 && host.logs.last_info() != "V070_OK"; ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(host.logs.last_info() == "V070_OK");
+    CHECK(state.count_calls == 2u && state.count_cell[0] == 0u && state.count_cell[1] == 0u);
+    CHECK(state.get_ped == 0u && state.get_index == 1u);
+    CHECK(state.has_ped == 0u && state.has_item == 0xABCu);
+    CHECK(state.add_ped == 0u && state.add_item == 0xABCu && state.add_slot == 0u);
+    CHECK(state.pass_count == 2u);
+    CHECK(state.passes[0].first == 0x11111111u && state.passes[0].second == 0);
+    CHECK(state.passes[1].first == 0x22222222u && state.passes[1].second == 4);
+    CHECK(state.durations[0] == 1500 && state.durations[1] == 0);
+    CHECK(state.shows == 2u);
+    CHECK(v070_saw(state.cleared, state.clear_count, 7u));
+    CHECK(!v070_saw(state.cleared, state.clear_count, 8u));
+    std::error_code flow_ec;
+    CHECK(flow_dir.write("flow.luau", "vise.log('FLOW_RELOADED')\n"));
+    std::filesystem::last_write_time(
+        flow_dir.path / "flow.luau",
+        std::filesystem::file_time_type::clock::now() + std::chrono::seconds(2), flow_ec);
+    CHECK(!flow_ec);
+    for (int i = 0; i < 8 && !has_info(host.logs, "FLOW_RELOADED"); ++i)
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(has_info(host.logs, "FLOW_RELOADED"));
+    CHECK(v070_saw(state.cleared, state.clear_count, 8u));
+    CHECK(host.logs.tick_failures == 0 && host.logs.unload_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -14118,8 +14404,10 @@ int main(int argc, char** argv)
         return exports_tests() ? 0 : 1;
     if (scenario == "debug_draw")
         return debug_draw_tests() ? 0 : 1;
+    if (scenario == "v070")
+        return v070_api_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, or game_ui_map\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, or v070\n",
         stderr);
     return 2;
 }

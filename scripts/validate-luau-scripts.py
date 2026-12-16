@@ -324,6 +324,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_GET_TIMECYCLE_VAR": "u32->f32",
     "VISE::_CREATE_PED": "u64,v3,f32->i32",
     "VISE::_CREATE_OBJECT": "u64,v3,b->i32",
+    "VISE::_GIVE_ITEM_TO_PED": "h,u32,i32->i32",
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
@@ -350,6 +351,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
 VISE_BUILTIN_ALT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "VISE::_CREATE_OBJECT": ("u64,v3->i32",),
+    "VISE::_GIVE_ITEM_TO_PED": ("h,u32,i32,i32->i32",),
     "VISE::_WARDROBE_ITEM_COUNT": ("i32->u32", "u32->u32"),
     "VISE::_WARDROBE_GET_ITEM": ("i32,u32->u32", "u32,u32->u32"),
     "VISE::_WARDROBE_HAS_ITEM": ("i32,u32->b", "u32,u32->b"),
@@ -379,6 +381,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534554435647": "VISE::_GET_TIMECYCLE_VAR",
     "0X5649534550454431": "VISE::_CREATE_PED",
     "0X5649534543524F31": "VISE::_CREATE_OBJECT",
+    "0X5649534547495631": "VISE::_GIVE_ITEM_TO_PED",
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
@@ -2868,6 +2871,8 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "phone_contact_poll",
         "text_key",
         "text_key_release",
+        "text_set",
+        "text_clear",
         "save_get",
         "save_set",
     }
@@ -2895,6 +2900,8 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "call_update",
             "call_end",
             "call_state",
+            "screen_state",
+            "overlay_set",
             "selected_app",
             "home_apps",
             "unlocked_apps",

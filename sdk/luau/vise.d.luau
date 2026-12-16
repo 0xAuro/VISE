@@ -7863,6 +7863,11 @@ type ViseGameUiApi = {
     phone_contact_poll: (id: number) -> (number | boolean, string?),
     text_key: (text: string) -> (number | boolean, string?),
     text_key_release: (hash: number) -> (boolean, string?),
+    -- Serves UTF-8 text (1..255 bytes, no controls) under a caller-chosen hash, or replaces it.
+    -- The hash is cleared when this script unloads.
+    text_set: (hash: number, text: string) -> (boolean, string?),
+    -- Stops serving a hash this script set.
+    text_clear: (hash: number) -> (boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
@@ -7957,6 +7962,36 @@ type ViseStoryApi = {
     list_missions: () -> { ViseStoryMission },
     -- Returns the latest request's state and node, or nil, nil and a status message.
     flow_status: () -> (ViseStoryFlowStatus?, number?, string?),
+    -- True while a VISE story flow is running. Requires a script tick.
+    flow_is_running: () -> (boolean?, string?),
+    -- How many story nodes are active. Requires a script tick.
+    flow_active_count: () -> (number?, string?),
+    -- Active node hash at a 0-based index, or 0 when the index is past the end.
+    flow_active_node: (index: number) -> (number?, string?),
+    -- Refreshes the story flow snapshot. Requires a script tick.
+    flow_refresh: () -> (boolean?, string?),
+    -- Passes a node with result_code 0..4 (default 0). False means the game refused.
+    flow_pass_node: (node_hash: number, result_code: number?) -> (boolean?, string?),
+}
+
+type ViseSubtitleApi = {
+    -- Bottom-center subtitle. duration_ms <= 0 uses the native default (4000, clamped to 30000).
+    -- Returns the handle, or 0 when the text was refused. Requires a script tick.
+    show: (text: string, duration_ms: number?) -> (number?, string?),
+    -- Clears a handle this script showed. Omitted, nil, or 0 clears this script's latest handle.
+    clear: (handle: number?) -> (boolean?, string?),
+}
+
+type ViseWardrobeApi = {
+    -- Clothing item count. Omit ped, or pass 0, for the local inventory.
+    -- A ped is a u32, a hex string, or a 16-byte handle. Requires a script tick.
+    count: (ped: (number | string)?) -> (number?, string?),
+    -- One argument reads the local inventory at a 0-based index.
+    -- Two arguments read `ped` at `index`.
+    get: (ped_or_index: number | string, index: number?) -> (number?, string?),
+    has: (item_hash: number, ped: (number | string)?) -> (boolean?, string?),
+    -- slot_hash 0 uses the native default slot. Pass 0 explicitly to name a ped without a slot.
+    add: (item_hash: number, slot_hash: number?, ped: (number | string)?) -> (boolean?, string?),
 }
 
 type ViseApi = {
@@ -7998,6 +8033,8 @@ type ViseApi = {
     ui: ViseUiApi,
     gameui: ViseGameUiApi,
     story: ViseStoryApi,
+    subtitle: ViseSubtitleApi,
+    wardrobe: ViseWardrobeApi,
     spawn: ViseSpawnApi,
 }
 
