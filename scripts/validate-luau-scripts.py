@@ -334,6 +334,11 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_IS_MISSION_ACTIVE": "->b",
     "VISE::_FLOW_STATUS": "->u32,i32",
     "VISE::_STORY_SAVE_WRITE_COUNT": "->u64",
+    "VISE::_FLOW_IS_RUNNING": "->b",
+    "VISE::_FLOW_ACTIVE_COUNT": "->u32",
+    "VISE::_FLOW_ACTIVE_NODE": "u32->u32",
+    "VISE::_FLOW_REFRESH": "->b",
+    "VISE::_FLOW_PASS_NODE": "u32,i32->b",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
@@ -374,6 +379,11 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534553544F02": "VISE::_IS_MISSION_ACTIVE",
     "0X5649534553544F03": "VISE::_FLOW_STATUS",
     "0X5649534553544F04": "VISE::_STORY_SAVE_WRITE_COUNT",
+    "0X5649534553544F05": "VISE::_FLOW_IS_RUNNING",
+    "0X5649534553544F06": "VISE::_FLOW_ACTIVE_COUNT",
+    "0X5649534553544F07": "VISE::_FLOW_ACTIVE_NODE",
+    "0X5649534553544F08": "VISE::_FLOW_REFRESH",
+    "0X5649534553544F09": "VISE::_FLOW_PASS_NODE",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

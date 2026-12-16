@@ -8475,13 +8475,10 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "camera")          return build_camera_page();
     if (menu_id == "camera_freecam")  return build_camera_freecam_page();
     if (menu_id == "world")           return build_world_page();
-    if (menu_id == "story_flow_all") return build_story_flow_page(0);
     {
-        std::size_t index = 0;
-        if (parse_menu_suffix_index(menu_id, "story_flow_chapter_", index) && index >= 1u && index <= 5u)
-            return build_story_flow_page(static_cast<int>(index));
-        if (parse_menu_suffix_index(menu_id, "story_flow_node_", index))
-            return build_story_flow_detail(index);
+        MenuPage story_page{};
+        if (try_build_story_flow_page(menu_id, story_page))
+            return story_page;
     }
     if (menu_id == "world_missions")          return build_world_missions_page();
     if (menu_id == "world_missions_verified") return build_world_missions_list_page(true);

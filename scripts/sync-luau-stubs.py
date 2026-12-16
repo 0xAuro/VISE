@@ -85,6 +85,11 @@ VISE_BUILTIN_NATIVE_NAMES: frozenset[str] = frozenset(
         "VISE::_IS_MISSION_ACTIVE",
         "VISE::_FLOW_STATUS",
         "VISE::_STORY_SAVE_WRITE_COUNT",
+        "VISE::_FLOW_IS_RUNNING",
+        "VISE::_FLOW_ACTIVE_COUNT",
+        "VISE::_FLOW_ACTIVE_NODE",
+        "VISE::_FLOW_REFRESH",
+        "VISE::_FLOW_PASS_NODE",
     }
 )
 

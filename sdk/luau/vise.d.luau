@@ -7147,6 +7147,11 @@ type ViseBuiltinNativeName =
     | "VISE::_LX_BANK"
     | "VISE::_FLOW_RUN"
     | "VISE::_FLOW_STATUS"
+    | "VISE::_FLOW_IS_RUNNING"
+    | "VISE::_FLOW_ACTIVE_COUNT"
+    | "VISE::_FLOW_ACTIVE_NODE"
+    | "VISE::_FLOW_REFRESH"
+    | "VISE::_FLOW_PASS_NODE"
     | "VISE::_IS_MISSION_ACTIVE"
     | "VISE::_STORY_SAVE_WRITE_COUNT"
 

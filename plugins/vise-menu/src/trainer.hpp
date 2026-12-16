@@ -1393,8 +1393,13 @@ private:
     MenuPage build_sandbox_page(const std::string& menu_id);
     MenuPage build_world_missions_page();
     void add_story_flow_catalog_rows(MenuPage& page);
+    [[nodiscard]] bool try_build_story_flow_page(const std::string& menu_id, MenuPage& out);
     MenuPage build_story_flow_page(int chapter);
     MenuPage build_story_flow_detail(std::size_t index);
+    MenuPage build_story_flow_active_page();
+    MenuPage build_story_flow_active_node_detail(uint32_t node);
+    void refresh_story_flow_active_snapshot(bool force_core_refresh);
+    void request_pass_active_story_node(uint32_t node, const std::string& label);
     void advance_story_flow_status();
     [[nodiscard]] bool story_flow_pending() const;
     void add_save_protection_rows(MenuPage& page);
@@ -1586,6 +1591,11 @@ private:
     double mission_teardown_cooldown_sec_ = 0.0;
     std::vector<missions::ActiveMissionThread> active_mission_threads_cache_;
     missions::ScriptProgramInfo last_inspected_mission_prog_{};
+    bool story_flow_available_ = false;
+    bool story_flow_running_live_ = false;
+    std::vector<uint32_t> active_story_nodes_cache_;
+    uint32_t story_pass_confirm_node_ = 0u;
+    std::chrono::steady_clock::time_point story_pass_confirm_until_{};
 
     // Thread-safe HUD & live diagnostics snapshots.
     mutable std::mutex hud_mutex_;
@@ -1751,6 +1761,8 @@ private:
     bool save_protection_enabled_ = true;
     SaveWarning save_warning_ = SaveWarning::none;
     uint32_t watched_story_node_ = 0;
+    bool watched_story_is_pass_ = false;
+    std::chrono::steady_clock::time_point next_story_active_poll_{};
     PropSetPlayback prop_set_playback_;
     std::vector<GarageHandling> garage_handling_;
     vise::NativeHandle active_garage_vehicle_{};
