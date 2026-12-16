@@ -1,6 +1,8 @@
 # Native picture reader
 
 `src/ttpf.cpp` and `src/ttpf.h` come from [Kerosene](https://github.com/ACDevkit/Kerosene/tree/v0.13.0-alpha/src).
+The extended catalogs use ACDevkit/Kerosene 61d9170 data/objects.txt, data/peds.txt,
+data/vehicles.txt, data/vehicle_parts.txt, data/weapons.txt and vehicle body part lists from src/vehpresets.cpp.
 The native preview mappings use Kerosene's vehicle picture research and the game catalog.
 The reader includes a port of [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs) by Ahmet Dedeler
 (used under MIT), rANS tables from Microsoft's silicon-rans and Austin Appleby's public-domain MurmurHash3.

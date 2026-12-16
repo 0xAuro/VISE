@@ -1,4 +1,5 @@
 #include "preview_cache.hpp"
+#include "extra_catalog_data.hpp"
 #include "preview_data.hpp"
 #include "preview_paths.hpp"
 #include "vehicle_catalog.hpp"
@@ -54,11 +55,25 @@ int main(){
     }
     for(const auto& e:kWeaponCatalog)inv+=pic::inventory_icon(e.key).key!=0;
     for(const auto& e:wardrobe_catalog::kWardrobeItems)cl+=pic::clothing(e.item_hash).key!=0;
-    printf("vehicles %d/329 + %d/73, animals %d/305, inventory %d/117, wardrobe %d/6311\n",vc,va,an,inv,cl);
-    assert(vc==279&&va==73&&an==270&&inv==113&&cl==1191);
+    printf("vehicles %d/329 + %d/80, animals %d/305, inventory %d/117, wardrobe %d/6311\n",vc,va,an,inv,cl);
+    assert(vc==279&&va==80&&an==270&&inv==113&&cl==1191);
     assert(!pic::vehicle(natives::model_hash64("wheelchair")).key);
     assert(pic::vehicle(natives::model_hash64("inflatableflamingo")).key==ttpf::name64("GRID_SML_L_VEH_FLAMINGO"));
     assert(pic::object(natives::model_hash64("prop_am_basketball_01a")).key);
+    std::set<uint64_t> ids;
+    size_t pictured=0,offset=0;
+    for (const auto& group:extra_catalog::groups) {
+        assert(group.first==offset && group.count);
+        offset+=group.count;
+    }
+    assert(offset==std::size(extra_catalog::props));
+    for (const auto& prop:extra_catalog::props) {
+        assert(ids.insert(prop.hash).second && natives::model_hash64(prop.model)==prop.hash);
+        if (pic::object(prop.hash).key) ++pictured;
+    }
+    assert(pictured==26 && pictured==std::size(extra_catalog::pictured));
+    for(const auto& variant:extra_catalog::variants) assert(pic::inventory_icon(variant.base).key);
+    printf("props %zu/%zu, variants %zu with base art\n",pictured,ids.size(),std::size(extra_catalog::variants));
     std::string why;
     assert(ttpf::open(file,&why));
     verify(pic::cars);verify(pic::animals);verify(pic::props);verify(pic::inventory);

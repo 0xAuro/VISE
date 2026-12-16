@@ -18,6 +18,7 @@
 #include "../src/preview_dx11.hpp"
 #include "../src/vehicle_catalog.hpp"
 #include "../src/ped_catalog_data.hpp"
+#include "../src/extra_catalog_data.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -254,6 +255,29 @@ vise_menu::MenuPage build_sample_page(const std::string& menu_id, int theme_inde
                 row.label = ped.display_name ? ped.display_name : ped.name;
                 row.description = std::string(ped.name) + " | Animals";
                 row.picture = art::animal(ped.model_hash64);
+                page.rows.push_back(std::move(row));
+            }
+        } else if (std::string_view(mode) == "props") {
+            page.subtitle = "WITH PICTURES (26)";
+            page.searchable = true;
+            for (auto index : extra_catalog::pictured) {
+                const auto& prop = extra_catalog::props[index];
+                MenuRow row{};
+                row.label = prop.title;
+                row.description = prop.model;
+                row.picture = art::object(prop.hash);
+                page.rows.push_back(std::move(row));
+            }
+        } else if (std::string_view(mode) == "variant") {
+            page.subtitle = "SUPER";
+            page.searchable = true;
+            for (const auto& vehicle : kVehicleVariants) {
+                if (std::string_view(vehicle.category) != "veh_cat_super") continue;
+                MenuRow row{};
+                row.label = vehicle.display;
+                row.right_text = vehicle.model;
+                row.description = "Preview of the base model.";
+                row.picture = art::vehicle(natives::model_hash64(vehicle.model), true);
                 page.rows.push_back(std::move(row));
             }
         } else {

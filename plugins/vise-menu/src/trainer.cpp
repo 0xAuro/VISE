@@ -1,5 +1,7 @@
 #include "trainer.hpp"
 #include "menu_rows.hpp"
+#include "extra_catalog_data.hpp"
+#include "factory_versions.hpp"
 #include "weapon_catalog.hpp"
 
 #include "carry_spawner_logic.hpp"
@@ -4630,7 +4632,11 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             vise::NativeCall preset_call{};
             preset_call.push_handle(found);
             preset_call.push_u32(pending_spawn_.factory_preset);
-            if (!inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call)) {
+            const bool fitted = apply_vehicle_kit(pending_spawn_.factory_preset,
+                [&](uint32_t part) { return inv_.call<bool>(natives::hash::IS_MOD_INSTALLED_ON_VEHICLE, found, part); },
+                [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
+                [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, found, part, false); });
+            if (!fitted) {
                 inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
                 abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
                 return;
@@ -8521,6 +8527,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
     if (menu_id == "veh_handling")    return build_vehicle_handling_page();
     if (menu_id == "veh_spawner")     return build_vehicle_spawner_page();
+    if (menu_id == "veh_versions" || menu_id.starts_with("veh_versions_")) return build_vehicle_versions_page(menu_id);
     if (menu_id == "veh_favorites")   return build_vehicle_favorites_page();
     if (menu_id == "veh_recent")      return build_vehicle_recent_page();
     if (menu_id == "veh_search")      return build_vehicle_search_page();
@@ -8584,6 +8591,8 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "settings_key_bindings") return build_settings_key_bindings_page();
     if (menu_id == "obj_spawner")     return build_object_spawner_page();
     if (menu_id == "obj_verified")    return build_object_verified_page();
+    if (menu_id == "obj_catalog" || menu_id == "obj_all" || menu_id == "obj_pictures" ||
+        menu_id.rfind("obj_group_", 0) == 0) return build_prop_catalog_page(menu_id);
     if (menu_id == "obj_live")        return build_object_live_page();
     if (menu_id == "obj_manage")      return build_object_manage_page();
     {
@@ -10554,7 +10563,7 @@ MenuPage Trainer::build_vehicle_page() {
 
     p.rows.push_back(make_submenu("My Garage", "Save and restore your customized vehicles.", "veh_garage"));
     p.rows.push_back(make_submenu("Vehicle Spawner",
-        "Spawn " + std::to_string(kVehicleCatalog.size() + kVehicleVariants.size()) + " verified vehicle configurations across " +
+        "Spawn " + std::to_string(kVehicleCatalog.size() + kVehicleVariants.size()) + " vehicle configurations across " +
         std::to_string(kVehicleCategories.size()) + " classes.",
         "veh_spawner"));
     p.rows.push_back(make_submenu(
@@ -11654,6 +11663,45 @@ MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::str
     return r;
 }
 
+MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
+    MenuPage page{};
+    page.id = id;
+    page.searchable = true;
+    page.subtitle = "FACTORY VERSIONS";
+    if (id == "veh_versions") {
+        page.rows.reserve(std::size(factory::models) + 1);
+        page.rows.push_back(make_search_trigger("Find Vehicle (/ or Ctrl+F)", "Search model names and codes."));
+        for (const auto& model : factory::models) {
+            auto row = make_submenu(model.display, std::string(model.model) + " | Choose a factory preset.",
+                                    "veh_versions_" + std::string(model.model));
+            row.right_text = std::to_string(model.count);
+            row.picture = art::vehicle(natives::model_hash64(model.model));
+            page.rows.push_back(std::move(row));
+        }
+        return page;
+    }
+    const auto* model = factory::find_model(std::string_view(id).substr(std::string_view("veh_versions_").size()));
+    if (!model) return page;
+    page.subtitle = std::string(model->display) + " (" + std::to_string(model->count) + ")";
+    bool favorite = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        favorite = favorites_.is_favorite(model->model);
+    }
+    page.rows.reserve(model->count + 2);
+    page.rows.push_back(make_search_trigger("Filter Versions (/ or Ctrl+F)", "Search by name or preset ID."));
+    page.rows.push_back(make_vehicle_spawn_row(model->model, model->display, favorite));
+    for (size_t i = model->first; i < model->first + model->count; ++i) {
+        const auto& version = factory::versions[i];
+        auto row = make_vehicle_spawn_row(model->model, version.display, favorite, version.preset);
+        const auto code = format_hash32(version.preset);
+        row.id = make_row_id(id, code);
+        row.description = code + " | Spawn this factory preset. The picture shows the base model.";
+        page.rows.push_back(std::move(row));
+    }
+    return page;
+}
+
 MenuPage Trainer::build_vehicle_spawner_page() {
     std::vector<std::string> favs;
     size_t preset_count = 0u;
@@ -11702,6 +11750,8 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "Quick Search & Filter",
         "Filter all " + std::to_string(spawn_count) + " vehicle configurations by first letter, brand/make, type, or favorites.",
         "veh_search"));
+    p.rows.push_back(make_submenu("Factory Versions (" + std::to_string(std::size(factory::versions)) + ")",
+        "Browse factory presets by model. The pictures show the base vehicles.", "veh_versions"));
 
     p.rows.push_back(make_text_input(
         "Spawn by Name / 0xHash",
@@ -11833,6 +11883,11 @@ MenuPage Trainer::build_vehicle_recent_page() {
         if (const auto* variant = find_vehicle_variant(item.model, item.factory_preset)) {
             p.rows.push_back(make_vehicle_spawn_row(variant->model, variant->display,
                 fav_snapshot.is_favorite(variant->model), variant->preset_hash));
+            continue;
+        }
+        if (const auto* version = factory::find_version(item.model, item.factory_preset)) {
+            p.rows.push_back(make_vehicle_spawn_row(item.model, version->display,
+                fav_snapshot.is_favorite(item.model), version->preset));
             continue;
         }
         const auto* entry = find_catalog_vehicle_by_model(item.model);
@@ -12481,6 +12536,11 @@ MenuPage Trainer::build_weapon_give_page() {
             std::to_string(weapon_count_in_category(category.id)) + ")", {}, std::string(category.id)));
     }
 
+    p.rows.push_back(make_section("CATALOG ONLY"));
+    p.rows.push_back(make_submenu("Unique Variants (" + std::to_string(std::size(extra_catalog::variants)) + ")",
+        "Browse the game's variant names with base icons. Preview only.", "weap_cat_variants"));
+    p.rows.push_back(make_submenu("Hidden & Unused (" + std::to_string(std::size(extra_catalog::unused)) + ")",
+        "Catalog names only. These entries have no matching picture.", "weap_cat_unused"));
     return p;
 }
 
@@ -12488,6 +12548,25 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
     MenuPage p{};
     p.id = category_id;
     p.searchable = true;
+    if (category_id == "weap_cat_variants" || category_id == "weap_cat_unused") {
+        const bool variants = category_id == "weap_cat_variants";
+        p.bindable = false;
+        p.subtitle = variants ? "UNIQUE VARIANTS" : "HIDDEN & UNUSED";
+        p.rows.push_back(make_search_trigger("Filter Catalog (/ or Ctrl+F)", "Search names in this list."));
+        if (variants) {
+            for (const auto& entry : extra_catalog::variants) {
+                auto row = make_action(entry.name, "Preview only. The game provides an icon for the base item.", {});
+                row.picture = art::inventory_icon(entry.base);
+                row.picture.badge = "BASE ICON";
+                p.rows.push_back(std::move(row));
+            }
+        } else {
+            for (const char* name : extra_catalog::unused) {
+                p.rows.push_back(make_action(name, "Catalog only. Unavailable in this menu.", {}));
+            }
+        }
+        return p;
+    }
     const auto category = std::ranges::find(kWeaponCategories, category_id, &WeaponCategory::id);
     p.subtitle = category != std::end(kWeaponCategories) ? category->subtitle : "WEAPONS";
     p.show_preview_status = true;
@@ -19906,6 +19985,8 @@ MenuPage Trainer::build_object_spawner_page() {
     p.subtitle = "OBJECT SPAWNER";
     p.rows.push_back(make_submenu("Saved Prop Sets", "Save placed props and reload their layout.", "obj_sets"));
 
+    p.rows.push_back(make_submenu("Prop Catalog (" + std::to_string(std::size(extra_catalog::props)) + ")",
+        "Search by name or browse categories. Some props are large. Pictures appear where available.", "obj_catalog"));
     p.rows.push_back(make_section("WORLD PROPS (HUMAN-SCALE)"));
 
     {
@@ -19992,6 +20073,64 @@ MenuPage Trainer::build_object_spawner_page() {
         }));
 
     return p;
+}
+
+MenuPage Trainer::build_prop_catalog_page(const std::string& id) {
+    namespace catalog = extra_catalog;
+    MenuPage page{};
+    page.id = id;
+    page.searchable = true;
+    page.subtitle = "PROP CATALOG";
+    if (id == "obj_catalog") {
+        page.rows.push_back(make_submenu("With Pictures (" + std::to_string(std::size(catalog::pictured)) + ")",
+            "Only props with artwork in the game.", "obj_pictures"));
+        page.rows.push_back(make_submenu("Search All Props", "Use / to filter by name, model, or category.", "obj_all"));
+        for (size_t index = 0; index < std::size(catalog::groups); ++index) {
+            const auto& group = catalog::groups[index];
+            auto row = make_submenu(group.name, "Browse this prop category.", "obj_group_" + std::to_string(index));
+            row.right_text = std::to_string(group.count);
+            page.rows.push_back(std::move(row));
+        }
+        return page;
+    }
+
+    const bool pictured = id == "obj_pictures";
+    const bool all = id == "obj_all";
+    size_t selected = 0;
+    if (!all && !pictured && (!parse_menu_suffix_index(id, "obj_group_", selected) ||
+                             selected >= std::size(catalog::groups))) return page;
+    const size_t count = all ? std::size(catalog::props) :
+        pictured ? std::size(catalog::pictured) : catalog::groups[selected].count;
+    const std::string title = all ? "ALL PROPS" : pictured ? "WITH PICTURES" : catalog::groups[selected].name;
+    page.subtitle = title + " (" + std::to_string(count) + ")";
+    page.rows.reserve(count + 1);
+    page.rows.push_back(make_search_trigger("Filter Props (/ or Ctrl+F)", "Search by display name, model, or category."));
+    const auto add = [&](const catalog::Prop& prop, const char* category) {
+        const auto hash = prop.hash;
+        const auto* model = prop.model;
+        auto row = make_action(prop.title, std::string(category) + " | " + model + " | Enter to spawn.",
+            [this, hash, model]() {
+                const auto opts = object_spawn_options();
+                spawn_object_by_hash(hash, model, opts.place_on_ground, opts.dynamic, opts.spawn_frozen);
+            });
+        row.id = make_row_id(id, model);
+        row.picture = art::object(hash);
+        page.rows.push_back(std::move(row));
+    };
+    if (pictured) {
+        size_t group = 0;
+        for (auto index : catalog::pictured) {
+            while (group + 1 < std::size(catalog::groups) && index >= catalog::groups[group + 1].first) ++group;
+            add(catalog::props[index], catalog::groups[group].name);
+        }
+    } else {
+        for (size_t index = 0; index < std::size(catalog::groups); ++index) {
+            if (!all && index != selected) continue;
+            const auto& group = catalog::groups[index];
+            for (size_t i = group.first; i < group.first + group.count; ++i) add(catalog::props[i], group.name);
+        }
+    }
+    return page;
 }
 
 MenuPage Trainer::build_object_verified_page() {

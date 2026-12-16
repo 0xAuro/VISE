@@ -6678,7 +6678,23 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
     // 3c. Vehicle Menu: Pin/Unpin Current Vehicle, Quick-Spawn Top Favorite, Recently Spawned submenu & Spawn Options
     {
         const MenuPage spawner = trainer.build_page("veh_spawner");
-        CHECK(spawner.subtitle == "VEHICLE SPAWNER (402)");
+        CHECK(spawner.subtitle == "VEHICLE SPAWNER (409)");
+        const auto versions = trainer.build_page("veh_versions");
+        CHECK(versions.searchable && versions.rows.size() == 305u);
+        size_t presets_seen = 0, previews_seen = 0;
+        for (const auto& model : versions.rows) {
+            if (model.kind != RowKind::Submenu) continue;
+            const auto list = trainer.build_page(model.target_menu);
+            CHECK(list.searchable && list.rows.size() >= 3u);
+            for (size_t i = 2; i < list.rows.size(); ++i) {
+                const auto& row = list.rows[i];
+                CHECK(row.on_activate && !row.id.empty());
+                ++presets_seen;
+                if (row.picture.key) ++previews_seen;
+            }
+        }
+        CHECK(presets_seen == 3344u && previews_seen == 3253u);
+        CHECK(trainer.build_page("veh_versions_nonexistent").rows.empty());
         const auto super_page = trainer.build_page("veh_cat_super");
         const auto* model_row = find_row(super_page, "Progen Emerus");
         CHECK(model_row && model_row->picture.key == vise_menu::art::vehicle(vise_menu::natives::model_hash64("emerus")).key);
@@ -6708,6 +6724,20 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(find_row(military_page, "Military Patriot 4") != nullptr);
         const MenuPage search_page = trainer.build_page("veh_search");
         CHECK(find_row(search_page, "Police Montagne") != nullptr);
+        for (const auto* name : {"Pegassi Tempesta (Black)", "Gruppe Sechs Stockade",
+                                 "Del Perro Scorcher (Version 2)", "Invetero Coquette D10 (Wrapped 2)"}) {
+            const auto* row = find_row(search_page, name);
+            CHECK(row && row->picture.key && row->picture.badge && row->on_activate);
+        }
+        const auto variants = trainer.build_page("weap_cat_variants");
+        CHECK(!variants.bindable && variants.searchable && variants.rows.size() == 131u);
+        for (const auto& row : variants.rows) {
+            if (row.kind == RowKind::SearchTrigger) continue;
+            CHECK(row.picture.key && row.picture.badge && !row.on_activate);
+        }
+        const auto unused = trainer.build_page("weap_cat_unused");
+        CHECK(!unused.bindable && unused.rows.size() == 14u);
+        for (const auto& row : unused.rows) CHECK(!row.picture.key && !row.on_activate);
 
         trainer.record_recent_vehicle_spawn(kVehicleCatalog[0].model, kVehicleCatalog[0].display);
         trainer.record_recent_vehicle_spawn(kVehicleCatalog[1].model, kVehicleCatalog[1].display);
@@ -7758,6 +7788,38 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         ui.nav_select();
         CHECK(ui.current_menu_id() == "obj_live");
         CHECK(ui.is_page_searchable());
+        ui.nav_back();
+        CHECK(ui.current_menu_id() == "obj_spawner");
+
+        CHECK(navigate_to_row_label("Prop Catalog (4774)"));
+        ui.nav_select();
+        CHECK(ui.current_menu_id() == "obj_catalog");
+        const auto hub = trainer.build_page("obj_catalog");
+        CHECK(hub.rows.size() == 21u);
+        size_t grouped = 0;
+        for (const auto& cat : hub.rows) {
+            if (!cat.target_menu.starts_with("obj_group_")) continue;
+            const auto sub = trainer.build_page(cat.target_menu);
+            CHECK(sub.id == cat.target_menu && sub.searchable && sub.rows.size() > 1u);
+            grouped += sub.rows.size() - 1u;
+        }
+        CHECK(grouped == 4774u);
+        CHECK(trainer.build_page("obj_group_99").rows.empty());
+        CHECK(navigate_to_row_label("With Pictures (26)"));
+        ui.nav_select();
+        const auto prop_pictures = trainer.build_page("obj_pictures");
+        CHECK(prop_pictures.rows.size() == 27u);
+        for (const auto& row : prop_pictures.rows) {
+            if (row.kind != RowKind::SearchTrigger) CHECK(row.picture.key && row.on_activate);
+        }
+        ui.nav_back();
+        CHECK(navigate_to_row_label("Search All Props"));
+        ui.nav_select();
+        CHECK(ui.current_menu_id() == "obj_all");
+        ui.set_filter_text("prop_am_basketball_01a");
+        CHECK(ui.filtered_row_count() == 1);
+        ui.clear_filter();
+        ui.nav_back();
         ui.nav_back();
         CHECK(ui.current_menu_id() == "obj_spawner");
 

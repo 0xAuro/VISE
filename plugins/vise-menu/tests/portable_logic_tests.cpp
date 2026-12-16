@@ -395,7 +395,25 @@ void test_vehicle_catalog() {
         CHECK(find_vehicle_category(v.category) != nullptr);
         CHECK(models.insert(v.model).second);
     }
-    CHECK(kVehicleVariants.size() == 73u);
+    CHECK(kVehicleVariants.size() == 80u);
+    // A body must be present before a kit swap. Restore only the missing parts.
+    {
+        std::unordered_set<uint32_t> fitted{0xD4F4F125u, 0x88201601u, 123u};
+        const auto has = [&](uint32_t part) { return fitted.contains(part); };
+        unsigned int restored = 0;
+        const auto repair = [&](uint32_t part) { fitted.insert(part); ++restored; };
+        CHECK(apply_vehicle_kit(0x526BC3A0u, has, [&] {
+            fitted.erase(0xD4F4F125u); fitted.erase(123u); return true;
+        }, repair));
+        CHECK(restored == 1u && fitted.size() == 2u && has(0xD4F4F125u) && !has(123u));
+        bool applied = false;
+        CHECK(!apply_vehicle_kit(0x691E2C3Bu, has, [&] { applied = true; return true; }, repair));
+        CHECK(!applied);
+        fitted = {0x5CB36189u, 0xF4594156u};
+        CHECK(!apply_vehicle_kit(0x691E2C3Bu, has, [&] { fitted.clear(); return true; }, [](uint32_t) {}));
+        CHECK(apply_vehicle_kit(0x07A85E2Cu, has, [&] { applied = true; return true; }, repair));
+        CHECK(applied && restored == 1u);
+    }
     std::unordered_set<uint32_t> presets;
     for (const auto& variant : kVehicleVariants) {
         CHECK(models.contains(variant.model));
