@@ -129,7 +129,9 @@ $CLI_MANIFEST_NAME = '.vise-manage-manifest.json'
 $UTF8_NO_BOM   = [System.Text.UTF8Encoding]::new($false)
 
 # User config files inside plugins/ that must NEVER be overwritten on upgrade or removed on uninstall.
-# Note: user locale JSONs under plugins/locales/ are also preserved automatically (never matched by Test-ManagedPayload).
+# Official plugins/locales/*.json packs that ship in the bundle are managed payload: install and upgrade
+# replace those names, and uninstall removes them only when the bytes still match. A custom .json the user
+# created that is not in the bundle is never copied over and is not deleted.
 $PRESERVED_PLUGIN_FILES = @(
     'plugins/vise-menu-settings.json',
     'plugins/vise-mnk.ini'
@@ -1178,6 +1180,7 @@ function Test-ManagedPayload {
     return (
         $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'ViceHook.ini', 'vise-bundle.json', 'vise.ini', 'vise.log',
                    'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt') -or
+        $Rel -match '^plugins/locales/[^/]+\.json$' -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
         $Rel -match '^plugins/Kerosene/.+$' -or
         $Rel -match '^profiles/[^/]+\.json$' -or
@@ -1203,6 +1206,13 @@ function Get-InPlaceFallbackFiles {
         'plugins/.disabled/hello.asi',
         'plugins/.disabled/vise-console.asi',
         'plugins/locales/README.txt',
+        'plugins/locales/de.json',
+        'plugins/locales/es.json',
+        'plugins/locales/fr.json',
+        'plugins/locales/pt-BR.json',
+        'plugins/locales/ru.json',
+        'plugins/locales/tr.json',
+        'plugins/locales/zh-TW.json',
         'tools/vise-manage.py',
         'tools/vise-manage.ps1',
         'tools/vise-manage.sh',
@@ -2413,6 +2423,17 @@ function Invoke-UninstallCore {
         }
     }
 
+    # Official menu locale packs shipped beside this installer. Custom JSON that is
+    # not in the bundle is absent from this list, so uninstall leaves it alone.
+    $localeBundle = Join-Path $BundleDir 'plugins\locales'
+    if ([System.IO.Directory]::Exists($localeBundle)) {
+        foreach ($lf in @(Get-ChildItem -LiteralPath $localeBundle -File -ErrorAction SilentlyContinue)) {
+            if ($lf.Name -like '*.json' -or $lf.Name -ieq 'README.txt') {
+                [void]$filesToRemove.Add('plugins/locales/' + $lf.Name)
+            }
+        }
+    }
+
     # Protected files that must NEVER be deleted by uninstall.
     $protectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     [void]$protectedSet.Add('SDL3.dll')
@@ -2582,6 +2603,7 @@ function Invoke-UninstallCore {
             'scripts\lib',
             'scripts\examples',
             'scripts',
+            'plugins\locales',
             'plugins',
             'profiles',
             'tools'
