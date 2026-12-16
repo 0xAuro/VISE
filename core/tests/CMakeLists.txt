@@ -99,3 +99,16 @@ else()
 endif()
 add_test(NAME vise.core.subtitle COMMAND vise_subtitle_tests)
 set_tests_properties(vise.core.subtitle PROPERTIES TIMEOUT 15)
+
+add_executable(vise_clothing_inventory_tests
+    clothing_inventory_tests.cpp
+)
+target_link_libraries(vise_clothing_inventory_tests PRIVATE vise::offline_core)
+target_compile_features(vise_clothing_inventory_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_clothing_inventory_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_clothing_inventory_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.clothing_inventory COMMAND vise_clothing_inventory_tests)
+set_tests_properties(vise.core.clothing_inventory PROPERTIES TIMEOUT 15)

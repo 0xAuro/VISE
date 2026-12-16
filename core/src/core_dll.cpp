@@ -28,6 +28,7 @@
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
+#include <vise/clothing_inventory.hpp>
 #include <vise/story_save_hold.hpp>
 #include <vise_natives.hpp>
 #include <vise/item_give.hpp>
@@ -3983,6 +3984,7 @@ private:
             vise::core::SubtitleNative subtitle_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
+            vise::core::ClothingInventoryNative clothing_inventory_state{};
             vise::core::StoryFlow story_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
@@ -4896,6 +4898,40 @@ private:
                 } else {
                     log(VISE_LOG_WARN, std::string(vise::core::subtitle_show_native_name) +
                                            " not offered: " + refused);
+                }
+            }
+
+            // VISE::_WARDROBE_*: 1.0.2.1 only, verified byte-for-byte against game_scarlett_master.exe.
+            if (matched_profile->build == "1.0.2.1" &&
+                !native_registry.contains(vise::core::wardrobe_item_count_native_hash)) {
+                if (const char* refused = vise::core::resolve_clothing_inventory(
+                        static_cast<uintptr_t>(matched_base), match->identity.image_size,
+                        clothing_inventory_state.game)) {
+                    log(VISE_LOG_WARN, std::string("VISE::_WARDROBE_* not offered: ") + refused);
+                } else {
+                    clothing_inventory_state.thread_ready = &has_valid_title_thread_tls;
+                    clothing_inventory_state.current_tick = []() noexcept {
+                        return g_tick_count.load(std::memory_order_acquire);
+                    };
+                    clothing_inventory_state.log = [](bool warn, const char* line) {
+                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                    };
+                    clothing_inventory_state.on_fault =
+                        [](const char* step, const void* target,
+                           const vise::core::FaultReport& report) noexcept {
+                            try {
+                                log_runtime_fault(
+                                    std::string("VISE::_WARDROBE: ") + (step ? step : "call") +
+                                        " faulted; wardrobe natives disabled until restart",
+                                    target, report);
+                            } catch (...) {
+                            }
+                        };
+                    if (vise::core::register_clothing_inventory_natives(
+                            native_registry, clothing_inventory_state) == VISE_OK) {
+                        log(VISE_LOG_INFO,
+                            "VISE::_WARDROBE_ITEM_COUNT / _GET_ITEM / _HAS_ITEM / _ADD_ITEM ready");
+                    }
                 }
             }
 
