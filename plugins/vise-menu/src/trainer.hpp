@@ -30,6 +30,7 @@
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "vehicle_handling.hpp"
+#include "hover_preview.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_random.hpp"
 
@@ -529,6 +530,7 @@ public:
     // Overlay thread publishes the page currently on screen. The script thread
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
+    void set_hover_preview_selection(HoverPreviewSelection selection);
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
     [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
@@ -1739,6 +1741,8 @@ private:
     AsyncPedMorph pending_ped_morph_{};
     AsyncBodyguardSpawn pending_bg_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
+    HoverPreview hover_preview_;
+    HoverPreviewSelection hover_preview_selection_{}; // Protected by state_mutex_.
     PendingOutfitStrip pending_outfit_strip_{};
     PendingLiveDressCleanup pending_live_dress_cleanup_{};
     PendingProtagBring pending_protag_bring_{};

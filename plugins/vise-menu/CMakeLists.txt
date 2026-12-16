@@ -137,6 +137,7 @@ add_library(vise_menu_asi SHARED
     ${vise_menu_saved_entities_sources}
     ${vise_menu_saved_entities_menu_sources}
     src/plugin_entry.cpp
+    src/hover_preview.cpp
     src/menu_i18n.cpp
     src/menu_ui.cpp
     src/menu_overlay.cpp
@@ -221,6 +222,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         ${vise_menu_saved_entities_sources}
         ${vise_menu_saved_entities_menu_sources}
         tests/menu_ui_tests.cpp
+        tests/hover_preview_tests.cpp
+        src/hover_preview.cpp
         src/menu_i18n.cpp
         src/menu_ui.cpp
         src/mission_replay.cpp

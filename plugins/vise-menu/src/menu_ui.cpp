@@ -1216,6 +1216,7 @@ void MenuUi::set_open(bool open) noexcept {
         return;
     }
     open_ = open;
+    ++hover_page_revision_;
     if (open_) {
         smooth_sel_y_ = -1.0f;
         smooth_scroll_frac_ = -1.0f;
@@ -1387,6 +1388,7 @@ void MenuUi::set_page_builder(std::function<MenuPage(const std::string& menu_id)
 }
 
 void MenuUi::reset_to_root() {
+    ++hover_page_revision_;
     nav_stack_.clear();
     nav_titles_.clear();
     current_menu_id_ = "main";
@@ -1428,6 +1430,17 @@ const MenuRow* MenuUi::selected_row() const noexcept {
         return nullptr;
     }
     return &active_page_.rows[static_cast<std::size_t>(raw_idx)];
+}
+
+HoverPreviewSelection MenuUi::hover_preview_selection() const noexcept {
+    if (open_ && !is_filter_active()) {
+        const auto* row = selected_row();
+        if (row && row->hover_preview.kind != HoverPreviewKind::None) {
+            return {row->hover_preview, hover_page_revision_,
+                    filtered_indices_[static_cast<std::size_t>(selected_index_)]};
+        }
+    }
+    return {};
 }
 
 void MenuUi::begin_filter() {
@@ -1924,6 +1937,7 @@ void MenuUi::enter_submenu(const std::string& target_id) {
     nav_stack_.push_back(current_menu_id_);
     nav_titles_.push_back(compact_crumb_label(current_menu_id_, active_page_.subtitle));
     current_menu_id_ = target_id;
+    ++hover_page_revision_;
 
     const auto it = last_selected_.find(current_menu_id_);
     selected_index_ = (it != last_selected_.end()) ? it->second : 0;
@@ -2284,6 +2298,7 @@ void MenuUi::nav_back() {
     if (key_capture_active_ && key_capture_.draining()) {
         return; // The capture already ended; it closes once its key is released.
     }
+    ++hover_page_revision_;
     if (text_input_active_) {
         cancel_text_input();
         emit_feedback(MenuSoundEvent::Back);
@@ -2508,7 +2523,14 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         const ImVec2 cnt_sz = f_bold->CalcTextSizeA(sub_size, FLT_MAX, 0.0f, counter_buf);
         const float cnt_text_y = snap_px(sub_y + (sub_h - cnt_sz.y) * 0.5f);
-        const float sub_clip_max = std::max(menu_x + pad_x + 40.0f, menu_x + menu_w - pad_x - cnt_sz.x - 10.0f);
+        const float counter_x = menu_x + menu_w - pad_x - cnt_sz.x;
+        const std::string preview_status = active_page_.show_preview_status
+            ? global_menu_i18n().translate(settings_.live_hover_previews ? "PREVIEW ON" : "PREVIEW OFF")
+            : std::string{};
+        const float status_w = measure_utf8_text(f_bold, sub_size, preview_status.c_str(), 0.0f, fb).x;
+        const float status_x = counter_x - status_w - 9.0f;
+        const float sub_clip_max = std::max(menu_x + pad_x + 12.0f,
+            (preview_status.empty() ? counter_x : status_x) - 10.0f);
         const float avail_sub_w = sub_clip_max - (menu_x + pad_x);
 
         dl->PushClipRect(ImVec2(menu_x + pad_x, sub_y), ImVec2(sub_clip_max, sub_y + sub_h), true);
@@ -2562,7 +2584,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         }
         dl->PopClipRect();
 
-        dl->AddText(f_bold, sub_size, ImVec2(menu_x + menu_w - pad_x - cnt_sz.x, cnt_text_y),
+        if (!preview_status.empty()) {
+            draw_utf8_text(dl, f_bold, sub_size, ImVec2(status_x, cnt_text_y),
+                           settings_.live_hover_previews ? pal.accent : IM_COL32(158, 174, 196, 215),
+                           preview_status.c_str(), 0.0f, fb);
+        }
+        dl->AddText(f_bold, sub_size, ImVec2(counter_x, cnt_text_y),
                     IM_COL32(240, 244, 248, 250), counter_buf);
 
         if (script_banner != nullptr) {

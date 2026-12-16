@@ -3853,6 +3853,34 @@ bool submit_vehicle_create_task(const natives::Invoker& inv,
     return true;
 }
 
+bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
+                               vise::Vec3 pos, float heading_rad,
+                               AsyncEntityTask& out_task) noexcept {
+    out_task = {};
+    if (!inv.ready() || key == 0u || !finite_vec3(pos) || !std::isfinite(heading_rad) ||
+        !async_task_spawner_ready()) {
+        return false;
+    }
+    const uintptr_t base = game_image_base();
+    int32_t slot = -1;
+    uintptr_t program = 0u;
+    uint32_t ranges = 0u;
+    // The standalone weapon callback (0x04AB7510 / 0x04AB8120) writes the
+    // same entity result as the object spawner through 0x01F7B090.
+    const auto token = find_script_task_token_diag(base, kObjectTaskTypeHash, slot, program, ranges);
+    if (token == 0u) {
+        return false;
+    }
+
+    auto call = make_weapon_object_task_call(key, pos, heading_rad, token);
+    if (!inv.call_raw(vise::natives::WEAPON::_CREATE_WEAPON_OBJECT_ASYNC, call) ||
+        !pin_async_entity_task(base, static_cast<uintptr_t>(call.return_u64()), slot, out_task, nullptr)) {
+        return false;
+    }
+    out_task.max_frames = 0;
+    return true;
+}
+
 bool submit_ped_create_task(const natives::Invoker& inv,
                             uint64_t model64,
                             vise::Vec3 pos,

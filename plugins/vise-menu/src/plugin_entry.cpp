@@ -232,6 +232,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 handle_row_key_capture(*raw);
 #endif
                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
+                raw->trainer.set_hover_preview_selection(raw->ui.hover_preview_selection());
                 if (raw->ui.is_open()) {
                     raw->trainer.set_open_menu_page(raw->ui.current_menu_id());
                 } else {
@@ -258,6 +259,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             // from outside), nothing reports the menu as open any more.
             auto on_overlay_exit = [raw = rt.get()]() {
                 raw->trainer.set_menu_input_state(false, false);
+                raw->trainer.set_hover_preview_selection({});
                 raw->trainer.set_open_menu_page({});
                 vise_menu::global_plugin_menu_registry().set_menu_open(false);
                 notify_core_menu_open(false);

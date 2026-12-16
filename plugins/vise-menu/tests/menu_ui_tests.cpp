@@ -13750,7 +13750,10 @@ void test_story_flow_page_gate_and_pass() {
     trainer.detach_host();
 }
 
+int run_hover_preview_tests();
+
 int main() {
+    g_failures += run_hover_preview_tests();
     test_save_protection_warning();
     test_training_and_sandbox_pages();
     test_menu_audit_fixes();

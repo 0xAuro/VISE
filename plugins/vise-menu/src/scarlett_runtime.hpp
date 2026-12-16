@@ -590,6 +590,34 @@ struct AsyncEntityTask {
                                               AsyncEntityTask& out_task,
                                               std::string* out_reason = nullptr) noexcept;
 
+// WEAPON::_CREATE_WEAPON_OBJECT_ASYNC copies a 0x90-byte setup block, then
+// reads the cancellation token and script result type from cells 18 and 19.
+[[nodiscard]] inline vise::NativeCall make_weapon_object_task_call(uint32_t key, vise::Vec3 pos,
+                                                                   float heading_rad,
+                                                                   uint32_t token) noexcept {
+    vise::NativeCall call{};
+    call.push_handle({});             // No owning ped or inventory transaction.
+    call.push_u32(key);                // +0x10 weapon key, +0x14 item-spec key (zero).
+    for (int i = 3; i < 8; ++i) {
+        call.push_u64(0u);
+    }
+    call.push_vec3(pos);               // +0x40
+    call.push_vec3({0.0f, 0.0f, heading_rad}); // +0x50
+    call.push_i32(2);                  // +0x60 rotation order.
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_bool(true);              // +0x78 enables standalone object creation.
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_u64(0u);                 // No script cancellation token.
+    call.push_u32(token);
+    return call;
+}
+
+[[nodiscard]] bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
+                                              vise::Vec3 pos, float heading_rad,
+                                              AsyncEntityTask& out_task) noexcept;
+
 // Submits PED::_CREATE_PED_OUTFIT_VARIANT (0x84FAC91ED5FE7B56, 14 cells) with the active script
 // program's kPedTaskTypeHash token and pins the returned task handle. Never blocks.
 [[nodiscard]] bool submit_ped_create_task(const natives::Invoker& inv,

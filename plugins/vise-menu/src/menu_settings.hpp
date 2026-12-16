@@ -970,6 +970,7 @@ public:
                       "    \"gamepad_enabled\": %s,\n"
                       "    \"gamepad_combo\": %d,\n"
                       "    \"sound_haptics\": %s,\n"
+                      "    \"live_hover_previews\": %s,\n"
                       "    \"language\": \"%s\"\n"
                       "  },\n",
                       ui.theme,
@@ -985,6 +986,7 @@ public:
                       ui.gamepad_enabled ? "true" : "false",
                       ui.gamepad_combo,
                       ui.sound_haptics ? "true" : "false",
+                      ui.live_hover_previews ? "true" : "false",
                       esc_lang.c_str());
 
         char tuning_buf[1024]{};
@@ -1143,6 +1145,10 @@ public:
             }
             if (menu_settings_detail::find_json_bool(obj, "sound_haptics", bval)) {
                 parsed.ui.sound_haptics = bval;
+                recognized = true;
+            }
+            if (menu_settings_detail::find_json_bool(obj, "live_hover_previews", bval)) {
+                parsed.ui.live_hover_previews = bval;
                 recognized = true;
             }
             std::string sval;

@@ -1299,6 +1299,15 @@ void Trainer::on_script_tick(double dt_seconds) {
         }
     }
 
+    HoverPreviewSelection hover_selection{};
+    if (menu_open_.load(std::memory_order_acquire) && !is_menu_search_active()) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (settings_.live_hover_previews) {
+            hover_selection = hover_preview_selection_;
+        }
+    }
+    hover_preview_.select(inv_, hover_selection);
+
     for (auto& fn : pending) {
         if (fn) {
             fn();
@@ -1316,6 +1325,16 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     const auto ped = get_player_ped();
+    const auto hover_kind = hover_selection.target.kind;
+    const bool preview_blocked =
+        (hover_kind == HoverPreviewKind::Vehicle &&
+         (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active)) ||
+        (hover_kind == HoverPreviewKind::Weapon &&
+         (pending_weapon_.active || !pending_weapon_kit_queue_.empty())) ||
+        (hover_kind == HoverPreviewKind::Wardrobe &&
+         (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active ||
+          pending_outfit_strip_.phase != OutfitStripPhase::Idle));
+    hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
     advance_outfit_strip(ped, dt);
     if (!ped.valid()) {
         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
@@ -3096,7 +3115,7 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         prev_suppress_witness_reports_ = false;
     }
 
-    if (uptime_seconds_ >= next_law_pursuers_poll_) {
+    if (uptime_seconds_ >= next_law_pursuers_poll_ && gameplay_ped_ready(inv_, ped)) {
         law_pursuers_cached_.store(inv_.call<uint32_t>(natives::hash::GET_NUM_LAW_PURSUERS, ped),
                                    std::memory_order_release);
         next_law_pursuers_poll_ = uptime_seconds_ + 0.5;
@@ -4391,6 +4410,7 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
                                           bool spawn_beside, uint32_t factory_preset) {
+    hover_preview_.activate(inv_, HoverPreviewKind::Vehicle);
     if (!inv_.ready()) {
         notify("Natives unavailable");
         return;
@@ -4728,6 +4748,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
 void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                                    const std::string& display_name, uint32_t ammo_qty) {
+    hover_preview_.activate(inv_, HoverPreviewKind::Weapon);
     if (!inv_.ready() || !ped.valid() || weapon_key == 0u) {
         notify("Player or natives unavailable");
         return;
@@ -5870,6 +5891,9 @@ void Trainer::apply_bodyguards_tick(vise::NativeHandle ped) {
 }
 
 void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
+    if (!entity_guid_callable(ped) || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        return;
+    }
     int speedo_mode = 0;
     bool noclip_active = false;
     std::size_t active_luau = 0u;
@@ -5947,10 +5971,11 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
 
     const std::string zone_name = classify_leonida_region(pos.x, pos.y);
     const bool veh_changed = !handles_equal(veh, diag_last_veh_);
-    diag_last_veh_ = veh;
 
-    hud_clock_timer_ += 1.0;
-    const bool slow_refresh = (hud_clock_timer_ >= 15.0);
+    hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
+    const bool refresh_due = hud_clock_timer_ >= 15.0;
+    const bool can_refresh = (refresh_due || veh_changed) && gameplay_ped_ready(inv_, ped);
+    const bool slow_refresh = refresh_due && can_refresh;
     if (slow_refresh) {
         hud_clock_timer_ = 0.0;
         clock_h = inv_.call<int32_t>(natives::hash::GET_CLOCK_HOURS);
@@ -6002,12 +6027,14 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     }
 
     if (!in_veh) {
+        diag_last_veh_ = {};
         veh_model_hash = 0u;
         veh_display.clear();
         engine_pct = 0.0f;
         fuel_pct = -1.0f;
         plate_text.clear();
-    } else if (slow_refresh || veh_changed) {
+    } else if (can_refresh) {
+        diag_last_veh_ = veh;
         veh_model_hash = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, veh);
         veh_display = lookup_vehicle_display_name(veh_model_hash);
         const float raw_eng = inv_.call<float>(natives::hash::GET_VEHICLE_ENGINE_HEALTH, veh);
@@ -7238,6 +7265,11 @@ void Trainer::set_open_menu_page(std::string_view page_id) {
     open_menu_page_.assign(page_id.begin(), page_id.end());
 }
 
+void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    hover_preview_selection_ = selection;
+}
+
 void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {
     std::lock_guard<std::mutex> lk(hud_mutex_);
     active_gamepad_kind_ = kind;
@@ -7294,6 +7326,7 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    hover_preview_.shutdown(inv_);
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
     {
@@ -11604,6 +11637,7 @@ MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::str
         },
         model);
     r.starred = is_fav;
+    r.hover_preview = {HoverPreviewKind::Vehicle, natives::model_hash64(model), factory_preset};
     r.on_secondary = [this, model, display]() {
         bool now_fav = false;
         {
@@ -11629,6 +11663,7 @@ MenuPage Trainer::build_vehicle_spawner_page() {
 
     MenuPage p{};
     p.id = "veh_spawner";
+    p.show_preview_status = true;
     const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
     p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 
@@ -11704,6 +11739,7 @@ MenuPage Trainer::build_vehicle_favorites_page() {
 
     MenuPage p{};
     p.id = "veh_favorites";
+    p.show_preview_status = true;
     p.subtitle = "FAVORITE VEHICLES";
 
     p.rows.push_back(make_action(
@@ -11776,6 +11812,7 @@ MenuPage Trainer::build_vehicle_recent_page() {
 
     MenuPage p{};
     p.id = "veh_recent";
+    p.show_preview_status = true;
     p.subtitle = "RECENTLY SPAWNED (" + std::to_string(recent.size()) + "/10)";
 
     if (recent.empty()) {
@@ -11828,6 +11865,7 @@ MenuPage Trainer::build_vehicle_search_page() {
 
     MenuPage p{};
     p.id = "veh_search";
+    p.show_preview_status = true;
     p.subtitle = "VEHICLE SEARCH & FILTER";
 
     std::vector<std::string> letter_opts(kVehicleLetterChoices.begin(), kVehicleLetterChoices.end());
@@ -12002,6 +12040,7 @@ MenuPage Trainer::build_vehicle_category_page(const std::string& category_id) {
     p.id = category_id;
     const auto* cat = find_vehicle_category(category_id);
     p.subtitle = cat ? cat->subtitle : "VEHICLES";
+    p.show_preview_status = true;
     p.searchable = true;
 
     for (const auto& entry : kVehicleCatalog) {
@@ -12063,6 +12102,7 @@ MenuPage Trainer::build_weapon_page() {
     MenuPage p{};
     p.id = "weapon";
     p.subtitle = "WEAPON MENU";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("WEAPONS & INVENTORY"));
 
@@ -12426,6 +12466,7 @@ MenuPage Trainer::build_weapon_loadouts_page() {
 MenuPage Trainer::build_weapon_give_page() {
     MenuPage p{};
     p.id = "weap_give";
+    p.show_preview_status = true;
     p.subtitle = "ACQUIRE / EQUIP (" + std::to_string(kWeaponCatalog.size()) + ")";
 
     p.rows.push_back(make_section("SELECT ONE WEAPON AT A TIME"));
@@ -12443,6 +12484,7 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
     p.searchable = true;
     const auto category = std::ranges::find(kWeaponCategories, category_id, &WeaponCategory::id);
     p.subtitle = category != std::end(kWeaponCategories) ? category->subtitle : "WEAPONS";
+    p.show_preview_status = true;
 
     for (const auto& entry : kWeaponCatalog) {
         if (category_id != entry.category) {
@@ -12466,6 +12508,7 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
                 });
             },
             hexbuf));
+        p.rows.back().hover_preview = {HoverPreviewKind::Weapon, key};
     }
 
     return p;
@@ -16010,6 +16053,16 @@ MenuPage Trainer::build_settings_page() {
     p.subtitle = "SETTINGS";
 
     p.rows.push_back(make_section("APPEARANCE"));
+    p.rows.push_back(make_toggle(
+        "Live Hover Previews",
+        "Preview vehicles, weapons, hairstyles and clothing when their rows are highlighted.",
+        cfg.live_hover_previews,
+        [this](bool enabled) {
+            auto settings = menu_settings();
+            settings.live_hover_previews = enabled;
+            set_menu_settings(settings);
+            maybe_auto_save_profile();
+        }));
 
     {
         auto& i18n = global_menu_i18n();
@@ -18763,6 +18816,9 @@ void Trainer::equip_catalog_wardrobe_item(uint32_t item_hash, const std::string&
             notify("Local player not ready");
             return;
         }
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe, ped,
+                                equip_on ? HoverPreviewTarget{HoverPreviewKind::Wardrobe, item_hash}
+                                         : HoverPreviewTarget{});
 
         // On live GTA VI 1.0.2.1, dress the ped directly in place via the game's
         // look-inventory pipeline (0x01AD8D40 -> 0x01AD8A60 -> 0x02772770 -> 0x027993D0)
@@ -19284,25 +19340,11 @@ bool Trainer::copy_outfit_between_peds(vise::NativeHandle src_ped, vise::NativeH
     if (!inv_.ready() || !src_ped.valid() || !dst_ped.valid()) {
         return false;
     }
-    const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
+    const uint32_t coll = capture_ped_appearance(inv_, src_ped);
     if (!natives::is_valid_outfit_collection(coll)) {
         return false;
     }
-    bool copied = inv_.call<bool>(natives::hash::COPY_APPEARANCE_OF_PED_TO_COLL, src_ped, coll);
-    if (!copied) {
-        copied = inv_.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, src_ped, coll);
-    }
-    bool applied = false;
-    if (copied) {
-        applied = inv_.call<bool>(
-            natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
-            coll, uint64_t{0}, dst_ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
-        if (!applied) {
-            applied = inv_.call<bool>(
-                natives::hash::FORCE_APPLY_OUTFIT_FROM_COLL,
-                coll, uint64_t{0}, dst_ped, uint32_t{0});
-        }
-    }
+    const bool applied = apply_ped_appearance(inv_, dst_ped, coll);
     inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
     return applied;
 }
@@ -19358,6 +19400,7 @@ void Trainer::copy_outfit_from_nearby_npc(std::size_t idx) {
 void Trainer::apply_outfit_preset(uint32_t preset_hash, const std::string& label) {
     const std::string resolved = label.empty() ? format_hash32(preset_hash) : label;
     enqueue([this, preset_hash, resolved]() {
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe);
         const auto ped = get_player_ped();
         if (!ped.valid()) {
             notify("Local player not ready");
@@ -19389,6 +19432,8 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
             notify("Local player not ready");
             return;
         }
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe, ped,
+                                {HoverPreviewKind::Wardrobe, item_hash, variant_hash});
         const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
         if (!natives::is_valid_outfit_collection(coll)) {
             notify("Failed to allocate outfit collection");
@@ -19420,6 +19465,7 @@ void Trainer::remove_wardrobe_item(uint32_t item_hash, const std::string& label)
     }
     const std::string resolved = label.empty() ? format_hash32(item_hash) : label;
     enqueue([this, item_hash, resolved]() {
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe);
         const auto ped = get_player_ped();
         if (!ped.valid()) {
             notify("Local player not ready");
@@ -20129,6 +20175,7 @@ MenuPage Trainer::build_wardrobe_models_hub_page() {
     MenuPage p{};
     p.id = "wardrobe_models";
     p.subtitle = "WARDROBE & MODEL CHANGER";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("CUSTOMIZATION SUBMENUS"));
     {
@@ -20705,6 +20752,7 @@ MenuPage Trainer::build_wardrobe_customizer_page() {
     MenuPage p{};
     p.id = "wardrobe_customizer";
     p.subtitle = std::string("WARDROBE (") + (is_male ? "JASON" : "LUCIA") + ")";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("NAMED WARDROBE (6,311 ITEMS)"));
     {
@@ -20931,6 +20979,7 @@ MenuPage Trainer::build_wardrobe_clothing_categories_page() {
 
     MenuPage p{};
     p.id = "wardrobe_clothing";
+    p.show_preview_status = true;
     p.subtitle = std::string("CLOTHING CATEGORIES (31) - ") + (show_all ? "ALL" : (is_male ? "JASON" : "LUCIA"));
     p.searchable = true;
     p.rows.reserve(35u);
@@ -20969,6 +21018,7 @@ MenuPage Trainer::build_wardrobe_hair_body_categories_page() {
 
     MenuPage p{};
     p.id = "wardrobe_hair_body";
+    p.show_preview_status = true;
     p.subtitle = std::string("HAIR & BODY CATEGORIES (12) - ") + (show_all ? "ALL" : (is_male ? "JASON" : "LUCIA"));
     p.searchable = true;
     p.rows.reserve(16u);
@@ -21023,6 +21073,7 @@ MenuPage Trainer::build_wardrobe_category_page(std::size_t category_idx) {
     }
 
     p.subtitle = std::string(cat.name) + " (" + std::to_string(matched.size()) + ")";
+    p.show_preview_status = true;
     p.rows.reserve(matched.size() + 4u);
 
     p.rows.push_back(make_search_trigger(
@@ -21055,6 +21106,7 @@ MenuPage Trainer::build_wardrobe_category_page(std::size_t category_idx) {
                 [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, true); },
                 std::move(badge));
             row.on_secondary = [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, false); };
+            row.hover_preview = {HoverPreviewKind::Wardrobe, hash};
             p.rows.push_back(std::move(row));
         }
     }
@@ -21073,6 +21125,7 @@ MenuPage Trainer::build_wardrobe_all_page() {
 
     MenuPage p{};
     p.id = "wardrobe_all";
+    p.show_preview_status = true;
     p.searchable = true;
     p.rows.reserve(wardrobe_catalog::kWardrobeItems.size() + 3u);
 
@@ -21108,6 +21161,7 @@ MenuPage Trainer::build_wardrobe_all_page() {
             [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, true); },
             std::move(badge));
         row.on_secondary = [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, false); };
+        row.hover_preview = {HoverPreviewKind::Wardrobe, hash};
         p.rows.push_back(std::move(row));
     }
 
@@ -21121,6 +21175,7 @@ MenuPage Trainer::build_wardrobe_catalog_page() {
 
     MenuPage p{};
     p.id = "wardrobe_catalog";
+    p.show_preview_status = true;
     p.subtitle = "OUTFIT PRESETS & LIVE ITEMS";
     p.searchable = true;
 
@@ -21197,6 +21252,7 @@ MenuPage Trainer::build_wardrobe_catalog_page() {
                 [this, hash, lbl, var]() { equip_wardrobe_item(hash, lbl, var); },
                 it.is_kit ? "KIT" : "ITEM");
             row.on_secondary = [this, hash, lbl]() { remove_wardrobe_item(hash, lbl); };
+            row.hover_preview = {HoverPreviewKind::Wardrobe, hash, var};
             p.rows.push_back(std::move(row));
         }
     }
@@ -21686,8 +21742,8 @@ MenuPage Trainer::build_self_anim_category_page(const std::string& category_id) 
 // ---------------------------------------------------------------------------
 
 void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
-    core_stats_poll_timer_sec_ -= dt;
-    if (core_stats_poll_timer_sec_ > 0.0) {
+    core_stats_poll_timer_sec_ = std::max(0.0, core_stats_poll_timer_sec_ - dt);
+    if (core_stats_poll_timer_sec_ > 0.0 || !gameplay_ped_ready(inv_, ped)) {
         return;
     }
     core_stats_poll_timer_sec_ = 0.5;

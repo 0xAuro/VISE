@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hover_preview_target.hpp"
 #include "save_protection.hpp"
 
 #include "menu_i18n.hpp"
@@ -161,6 +162,7 @@ struct MenuSettings {
     bool gamepad_enabled = true;     // Dynamic XInput & SDL3 PlayStation/Xbox gamepad navigation
     int gamepad_combo = 0;           // 0 = RB/R1 + D-Pad Left, 1 = RB/R1 + A/Cross, 2 = LB/L1 + D-Pad Left, 3 = LB/L1 + D-Pad Right
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
+    bool live_hover_previews = true;
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
 };
 
@@ -209,6 +211,7 @@ struct MenuRow {
     std::string target_menu;
     std::string right_text;
     bool starred = false;
+    HoverPreviewTarget hover_preview{};
 
     bool bool_val = false;
     int int_val = 0;
@@ -246,6 +249,7 @@ struct MenuPage {
     // for spawned object #N, nearby NPC #N): a key bound there would later act
     // on whatever entity is at that position, so their rows cannot be bound.
     bool bindable = true;
+    bool show_preview_status = false;
 };
 
 // Gives every row of a freshly built (still English) page its stable id.
@@ -446,6 +450,7 @@ public:
     [[nodiscard]] const std::string& filter_text() const noexcept { return filter_text_; }
     [[nodiscard]] int filtered_row_count() const noexcept { return static_cast<int>(filtered_indices_.size()); }
     [[nodiscard]] const MenuRow* selected_row() const noexcept;
+    [[nodiscard]] HoverPreviewSelection hover_preview_selection() const noexcept;
 
     // Interactive text-entry prompt (activated via RowKind::TextInput; shares keyboard capture
     // & game input suppression with filter mode via is_filter_active()/filter_push_char()).
@@ -515,6 +520,7 @@ private:
     std::vector<std::string> nav_titles_;
     std::unordered_map<std::string, int> last_selected_;
     int selected_index_ = 0;
+    uint64_t hover_page_revision_ = 0u;
     int scroll_offset_ = 0;
     float smooth_sel_y_ = -1.0f;
     float smooth_scroll_frac_ = -1.0f;
