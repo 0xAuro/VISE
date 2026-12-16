@@ -9,8 +9,10 @@
 #if defined(VISE_TEST_STORY_CORE)
 #include <vise/story_flow.hpp>
 #include <windows.h>
+#include <intrin.h>
 #include <cstring>
 #include <span>
+#include <vector>
 #endif
 
 #include <cmath>
@@ -121,6 +123,167 @@ void test_story_flow_layout() {
         CHECK(queued_registry.invoke(vise::story::flow_status_hash, status) == VISE_OK);
         CHECK(status.returns[0] == 0x10BB0C98u && status.returns[1] ==
               static_cast<uint64_t>(vise::story::FlowStatus::queued));
+
+        // Verify Story Flow preflight passes player index 0 (not PLAYER::PLAYER_ID's
+        // 64-bit pointer) to PLAYER::_GET_PLAYER_CHARACTER_HASH, and logs clear reasons
+        // whenever preflight blocks.
+        struct FakeProg {
+            alignas(16) uint8_t bytes[0x160]{};
+        };
+        struct ImportEntry {
+            uintptr_t program;
+            uint32_t hash;
+            uint32_t pad;
+            uint64_t extra;
+        };
+        FakeProg root_prog{}, story_prog{}, shared_prog{}, modes_prog{};
+        auto write_u32 = [](uint8_t* p, std::size_t off, uint32_t v) { std::memcpy(p + off, &v, sizeof(v)); };
+        auto write_ptr = [](uint8_t* p, std::size_t off, uintptr_t v) { std::memcpy(p + off, &v, sizeof(v)); };
+        write_u32(story_prog.bytes, 0x10u, 0x17CA1D94u);
+        write_u32(shared_prog.bytes, 0x10u, 0x08D17348u);
+        write_u32(modes_prog.bytes, 0x10u, 0x0E8E47D1u);
+        ImportEntry imports[3]{
+            {reinterpret_cast<uintptr_t>(story_prog.bytes), 0x17CA1D94u, 0u, 0u},
+            {reinterpret_cast<uintptr_t>(shared_prog.bytes), 0x08D17348u, 0u, 0u},
+            {reinterpret_cast<uintptr_t>(modes_prog.bytes), 0x0E8E47D1u, 0u, 0u},
+        };
+        write_u32(root_prog.bytes, 0x144u, 3u);
+        write_ptr(root_prog.bytes, 0x148u, reinterpret_cast<uintptr_t>(imports));
+
+        alignas(16) uint8_t story_vm[0x98]{};
+        story_vm[0x10] = 1u;
+        write_ptr(story_vm, 0x20u, reinterpret_cast<uintptr_t>(root_prog.bytes));
+
+        // Place a large unused thread_local buffer so the test binary's static PE TLS
+        // block (gs:[0x58][0]) safely covers offset +0x1478 without touching CRT TLS.
+        static thread_local alignas(16) uint8_t g_story_tls_pad[0x4000]{};
+        volatile uint8_t touch_tls = g_story_tls_pad[0];
+        (void)touch_tls;
+        const auto tls_slots = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
+        const uintptr_t slot0 = tls_slots ? tls_slots[0] : 0u;
+        const uintptr_t pad_lo = reinterpret_cast<uintptr_t>(g_story_tls_pad);
+        const uintptr_t pad_hi = pad_lo + sizeof(g_story_tls_pad);
+        const bool tls_slot_safe = slot0 != 0u && (slot0 + 0x1470u >= pad_lo) && (slot0 + 0x1480u <= pad_hi);
+        CHECK(tls_slot_safe);
+        if (tls_slot_safe) {
+            uint8_t saved_tls_bytes[16]{};
+            std::memcpy(saved_tls_bytes, reinterpret_cast<const void*>(slot0 + 0x1470u), sizeof(saved_tls_bytes));
+            write_ptr(reinterpret_cast<uint8_t*>(slot0), 0x1478u, reinterpret_cast<uintptr_t>(story_vm));
+            const uint8_t tls_idx_bytes[4]{0u, 0u, 0u, 0u};
+            CHECK(seed(tls_index_rva, tls_idx_bytes));
+
+            static std::vector<std::string> flow_logs;
+            auto capture_log = [](bool warn, const char* msg) {
+                flow_logs.push_back(std::string(warn ? "W:" : "I:") + (msg ? msg : ""));
+            };
+
+            struct PreflightMock {
+                uint32_t char_hash = 0x072B3FF4u;
+                uint64_t saving = 0u;
+                int32_t seen_player_idx = -1;
+                int char_calls = 0;
+                int player_id_calls = 0;
+            } mock{};
+
+            auto register_mocks = [&](vise::core::NativeRegistry& reg) {
+                // Register a bogus pointer-like PLAYER::PLAYER_ID to prove StoryFlow does NOT use it.
+                CHECK(reg.register_native(
+                    0xBE0F39BFDF49C015ULL,
+                    [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                        auto& m = *static_cast<PreflightMock*>(u);
+                        ++m.player_id_calls;
+                        ctx.set_return_u64(0x00007FF812345678ULL);
+                        return VISE_OK;
+                    },
+                    &mock, "PLAYER::PLAYER_ID") == VISE_OK);
+                CHECK(reg.register_native(
+                    0x6BB683FC651CCE47ULL,
+                    [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                        auto& m = *static_cast<PreflightMock*>(u);
+                        ++m.char_calls;
+                        m.seen_player_idx = ctx.arg_count > 0 ? static_cast<int32_t>(ctx.args[0]) : -99;
+                        ctx.set_return_u64(m.seen_player_idx == 0 ? m.char_hash : 0u);
+                        return VISE_OK;
+                    },
+                    &mock, "PLAYER::_GET_PLAYER_CHARACTER_HASH") == VISE_OK);
+                CHECK(reg.register_native(
+                    0xF5B05E48C919637EULL,
+                    [](void* u, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                        auto& m = *static_cast<PreflightMock*>(u);
+                        ctx.set_return_u64(m.saving);
+                        return VISE_OK;
+                    },
+                    &mock, "MISC::_IS_SAVE_IN_PROGRESS") == VISE_OK);
+            };
+
+            // Case 1: Jason (slot 0) passes preflight and moves on to the collections check (stays queued).
+            flow_logs.clear();
+            mock = PreflightMock{0x072B3FF4u, 0u, -1, 0, 0};
+            {
+                vise::core::NativeRegistry reg;
+                register_mocks(reg);
+                vise::core::StoryFlow sf;
+                sf.install(reinterpret_cast<uintptr_t>(image), reg, true, capture_log);
+                vise::core::NativeCallContext r{};
+                r.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, r) == VISE_OK && r.returns[0] == 1u);
+                sf.tick(reinterpret_cast<uintptr_t>(story_vm));
+                CHECK(mock.player_id_calls == 0);
+                CHECK(mock.char_calls == 1 && mock.seen_player_idx == 0);
+                vise::core::NativeCallContext st{};
+                CHECK(reg.invoke(vise::story::flow_status_hash, st) == VISE_OK);
+                CHECK(st.returns[1] == static_cast<uint64_t>(vise::story::FlowStatus::queued));
+            }
+
+            // Case 2: Non-protagonist hash blocks and logs the exact character hash reason.
+            flow_logs.clear();
+            mock = PreflightMock{0x12345678u, 0u, -1, 0, 0};
+            {
+                vise::core::NativeRegistry reg;
+                register_mocks(reg);
+                vise::core::StoryFlow sf;
+                sf.install(reinterpret_cast<uintptr_t>(image), reg, true, capture_log);
+                vise::core::NativeCallContext r{};
+                r.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, r) == VISE_OK && r.returns[0] == 1u);
+                sf.tick(reinterpret_cast<uintptr_t>(story_vm));
+                vise::core::NativeCallContext st{};
+                CHECK(reg.invoke(vise::story::flow_status_hash, st) == VISE_OK);
+                CHECK(st.returns[1] == static_cast<uint64_t>(vise::story::FlowStatus::blocked));
+                bool saw_hash_log = false;
+                for (const auto& l : flow_logs) {
+                    if (l.find("Story Flow blocked (preflight):") != std::string::npos &&
+                        l.find("0x12345678") != std::string::npos)
+                        saw_hash_log = true;
+                }
+                CHECK(saw_hash_log);
+            }
+
+            // Case 3: Save in progress blocks and logs the save reason.
+            flow_logs.clear();
+            mock = PreflightMock{0xD058819Fu, 1u, -1, 0, 0};
+            {
+                vise::core::NativeRegistry reg;
+                register_mocks(reg);
+                vise::core::StoryFlow sf;
+                sf.install(reinterpret_cast<uintptr_t>(image), reg, true, capture_log);
+                vise::core::NativeCallContext r{};
+                r.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, r) == VISE_OK && r.returns[0] == 1u);
+                sf.tick(reinterpret_cast<uintptr_t>(story_vm));
+                vise::core::NativeCallContext st{};
+                CHECK(reg.invoke(vise::story::flow_status_hash, st) == VISE_OK);
+                CHECK(st.returns[1] == static_cast<uint64_t>(vise::story::FlowStatus::blocked));
+                bool saw_save_log = false;
+                for (const auto& l : flow_logs) {
+                    if (l.find("Story Flow blocked (preflight): save is in progress") != std::string::npos)
+                        saw_save_log = true;
+                }
+                CHECK(saw_save_log);
+            }
+
+            std::memcpy(reinterpret_cast<void*>(slot0 + 0x1470u), saved_tls_bytes, sizeof(saved_tls_bytes));
+        }
     }
     CHECK(VirtualFree(image, 0, MEM_RELEASE));
 #endif

@@ -7,6 +7,7 @@
 #include "story_flow_layout.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -507,33 +508,56 @@ void StoryFlow::run_on_story_thread(void* user)
         const auto context = read<uintptr_t>(runner + 8u);
         if (running == 0) {
             (void)tick.vm.call(shared, start_flow, {flow.controller_});
+            if (flow.log_)
+                flow.log_(true, "Story Flow blocked (completion): flow stopped after jump; restarted flow");
             flow.finish(FlowStatus::blocked);
         } else {
             const bool arrived = has_type(context, type_record(shared, 19552)) &&
                 readable(context, 0x28u) &&
                 (dictionary_has_node(read<uintptr_t>(context + 0x18u), flow.node_) ||
                  dictionary_has_node(read<uintptr_t>(context + 0x20u), flow.node_));
+            if (!arrived && flow.log_)
+                flow.log_(true, "Story Flow blocked (completion): target node not present in active or finished flow sets");
             flow.finish(arrived ? FlowStatus::completed : FlowStatus::blocked);
         }
         return;
     }
 
     bool active = false;
-    NativeCallContext player_id{};
-    if (flow.natives_->invoke(natives::PLAYER::PLAYER_ID, player_id) != VISE_OK ||
-        player_id.return_count == 0) {
-        flow.waiting_for_ = "Story Flow: local player index is unavailable on the story thread";
-        return;
-    }
+    // PLAYER::_GET_PLAYER_CHARACTER_HASH (0x04500A90 -> 0x004B0330) expects the
+    // single-player slot index 0 (PLAYER::PLAYER_ID returns a 64-bit object pointer).
     NativeCallContext player{};
-    player.push_i32(static_cast<int32_t>(player_id.returns[0]));
+    player.push_i32(0);
     NativeCallContext saving{};
     const auto player_status = flow.natives_->invoke(natives::PLAYER::_GET_PLAYER_CHARACTER_HASH, player);
     const auto save_status = flow.natives_->invoke(natives::MISC::_IS_SAVE_IN_PROGRESS, saving);
     const auto character = static_cast<uint32_t>(player.returns[0]);
-    if (!flow.update_mission_flag(now, active) || active || now < flow.cooldown_until_ ||
-        player_status != VISE_OK || (character != jason && character != lucia) ||
-        (save_status == VISE_OK && saving.returns[0] != 0)) {
+    const char* block_reason = nullptr;
+    std::string block_detail;
+    if (!flow.update_mission_flag(now, active)) {
+        block_reason = "mission flag is unreadable";
+    } else if (active) {
+        block_reason = "mission is active";
+    } else if (now < flow.cooldown_until_) {
+        block_reason = "mission teardown cooldown is active";
+    } else if (player_status != VISE_OK) {
+        block_detail = "PLAYER::_GET_PLAYER_CHARACTER_HASH failed (status=" +
+                       std::to_string(static_cast<int>(player_status)) + ")";
+        block_reason = block_detail.c_str();
+    } else if (character != jason && character != lucia) {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf),
+                      "unexpected player character hash 0x%08X (expected Jason or Lucia)", character);
+        block_detail = buf;
+        block_reason = block_detail.c_str();
+    } else if (save_status == VISE_OK && saving.returns[0] != 0) {
+        block_reason = "save is in progress";
+    }
+    if (block_reason) {
+        if (flow.log_) {
+            const auto msg = std::string("Story Flow blocked (preflight): ") + block_reason;
+            flow.log_(true, msg.c_str());
+        }
         flow.finish(FlowStatus::blocked);
         return;
     }
@@ -575,6 +599,11 @@ void StoryFlow::run_on_story_thread(void* user)
     const auto runner = read<uintptr_t>(controller + 16u);
     if (!readable(runner, 0x21u) || read<uint8_t>(runner + 0x20u) == 0 ||
         read<uint8_t>(controller + 56u) != 0) {
+        if (flow.log_) {
+            const bool busy = read<uint8_t>(controller + 56u) != 0;
+            flow.log_(true, busy ? "Story Flow blocked (controller): another flow jump is already in progress"
+                                 : "Story Flow blocked (controller): story runner is not ticking");
+        }
         flow.finish(FlowStatus::blocked);
         return;
     }
@@ -618,11 +647,20 @@ void StoryFlow::run_on_story_thread(void* user)
         }
         return;
     }
-    if (running || read<uint64_t>(gc_count) != gc_before || !has_type(set, set_type) ||
-        read<uint64_t>(set + 24u) != comparer ||
-        !tick.vm.call(shared, jump_flow, {controller, set, 30, 0, 1}, &task) || !task) {
+    const bool gc_changed = read<uint64_t>(gc_count) != gc_before || !has_type(set, set_type) ||
+                            read<uint64_t>(set + 24u) != comparer;
+    const bool jump_refused = !running && !gc_changed &&
+                              (!tick.vm.call(shared, jump_flow, {controller, set, 30, 0, 1}, &task) || !task);
+    if (running || gc_changed || jump_refused) {
         if (!tick.vm.failed) {
             (void)tick.vm.call(shared, start_flow, {controller});
+            if (flow.log_) {
+                const char* why = running ? "StopFlow left story flow still running"
+                                : gc_changed ? "VM GC invalidated target set before Jump"
+                                             : "Jump returned no task";
+                const auto msg = std::string("Story Flow blocked (jump): ") + why;
+                flow.log_(true, msg.c_str());
+            }
             flow.finish(FlowStatus::blocked);
         }
         return;
