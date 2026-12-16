@@ -45,13 +45,17 @@ int main(){
         assert(p.badge);va+=p.key!=0;
     }
     for(const auto& e:ped_catalog::kPedCatalog){
-        if(e.category_idx==4)an+=pic::animal(e.model_hash64).key!=0;
+        if(e.category_idx==4){
+            assert(e.display_name && *e.display_name);
+            assert(natives::model_hash64(e.name)==e.model_hash64);
+            an+=pic::animal(e.model_hash64).key!=0;
+        }
         else assert(!pic::animal(e.model_hash64).key);
     }
     for(const auto& e:kWeaponCatalog)inv+=pic::inventory_icon(e.key).key!=0;
     for(const auto& e:wardrobe_catalog::kWardrobeItems)cl+=pic::clothing(e.item_hash).key!=0;
-    printf("vehicles %d/329 + %d/73, animals %d/94, inventory %d/117, wardrobe %d/6311\n",vc,va,an,inv,cl);
-    assert(vc==279&&va==73&&an==82&&inv==113&&cl==1191);
+    printf("vehicles %d/329 + %d/73, animals %d/305, inventory %d/117, wardrobe %d/6311\n",vc,va,an,inv,cl);
+    assert(vc==279&&va==73&&an==270&&inv==113&&cl==1191);
     assert(!pic::vehicle(natives::model_hash64("wheelchair")).key);
     assert(pic::vehicle(natives::model_hash64("inflatableflamingo")).key==ttpf::name64("GRID_SML_L_VEH_FLAMINGO"));
     assert(pic::object(natives::model_hash64("prop_am_basketball_01a")).key);

@@ -605,7 +605,7 @@ public:
     [[nodiscard]] std::size_t live_object_models_count() const;
 
     // -----------------------------------------------------------------------
-    // Manual Ped Model Changer (Crash-free TLS task-token spawner + 2,319 named peds)
+    // Manual Ped Model Changer (Crash-free TLS task-token spawner + 2,530 named peds)
     // -----------------------------------------------------------------------
     void change_player_model_hash(uint64_t hash64, const std::string& label);
     void change_player_model_name(const std::string& name_or_hex);

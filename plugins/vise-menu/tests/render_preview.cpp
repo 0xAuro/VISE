@@ -247,11 +247,12 @@ vise_menu::MenuPage build_sample_page(const std::string& menu_id, int theme_inde
         using namespace vise_menu;
         if (std::string_view(mode) == "animal") {
             page.subtitle = "ANIMALS";
+            page.searchable = true;
             for (const auto& ped : ped_catalog::kPedCatalog) {
                 if (ped.category_idx != 4) continue;
                 MenuRow row{};
-                row.label = ped.name;
-                row.description = "Animal picture from the game catalog.";
+                row.label = ped.display_name ? ped.display_name : ped.name;
+                row.description = std::string(ped.name) + " | Animals";
                 row.picture = art::animal(ped.model_hash64);
                 page.rows.push_back(std::move(row));
             }
@@ -506,6 +507,9 @@ int main(int argc, char** argv) {
     for (int step = 0; step < (preview ? 0 : 5); ++step) {
         ui.nav_down();
     }
+    char filter[128]{};
+    const auto length = GetEnvironmentVariableA("VISE_TEST_FILTER", filter, sizeof(filter));
+    if (preview && length && length < sizeof(filter)) ui.set_filter_text(filter);
     ui.push_toast(
         std::string("VISE Menu Loaded  |  Theme: ") + kThemeNames[theme_index],
         3.0);

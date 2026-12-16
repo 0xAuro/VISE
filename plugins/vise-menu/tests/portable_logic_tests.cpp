@@ -1122,7 +1122,7 @@ void test_wardrobe_and_ped_catalog_data() {
         using namespace vise_menu::ped_catalog;
 
         CHECK(kPedCategories.size() == 9u);
-        CHECK(kPedCatalog.size() == 2319u);
+        CHECK(kPedCatalog.size() == 2530u);
         CHECK(find_ped_catalog_entry(0u) == nullptr);
         CHECK(std::string_view(lookup_ped_catalog_name(0u)).empty());
         CHECK(find_ped_catalog_entry(0x0102030405060708ULL) == nullptr);

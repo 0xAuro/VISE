@@ -7814,7 +7814,7 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(!trainer.build_page("model_cat_99").rows.empty());
         CHECK(!trainer.build_page("wardrobe_cat_99").rows.empty());
 
-        // Return to Main -> Wardrobe & Model Changer -> Model Changer (2,319 named peds across 9 categories)
+        // Return to Main -> Wardrobe & Model Changer -> Model Changer (2,530 named peds across 9 categories)
         ui.nav_back();
         CHECK(ui.current_menu_id() == "world");
         ui.nav_back();
@@ -7827,18 +7827,41 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         ui.nav_select();
         CHECK(ui.current_menu_id() == "model_changer");
 
-        // Verify all 9 Ped Categories are present and total 2,319 named peds
+        // Verify all 9 Ped Categories are present and total 2,530 named peds
         CHECK(ped_catalog::kPedCategories.size() == 9u);
-        CHECK(ped_catalog::kPedCatalog.size() == 2319u);
+        CHECK(ped_catalog::kPedCatalog.size() == 2530u);
         for (const auto& cat : ped_catalog::kPedCategories) {
             CHECK(navigate_to_row_label(cat.name));
         }
 
+        // Shared catalog rows must be searchable by label and original model.
+        CHECK(ped_catalog::kPedCategories[4].count == 305u);
+        for (const auto* page_id : {"model_cat_4", "model_all", "bg_spawn_cat_4", "bg_spawn_all"}) {
+            const auto page = trainer.build_page(page_id);
+            std::size_t pictures = 0;
+            bool panther = false, original = false;
+            for (const auto& row : page.rows) {
+                if (row.picture.key) ++pictures;
+                if (row.label == "Legendary Panther") {
+                    panther = row.picture.key != 0 &&
+                              row.description.find("crm_panther_legendary_m_00") != std::string::npos;
+                }
+                if (row.label == "Leonida Alligator") {
+                    original = row.id == make_row_id(page_id, "a_c_alligator_01") && row.picture.key != 0;
+                }
+            }
+            CHECK(pictures == 270u);
+            CHECK(panther && original);
+        }
         // Enter Animals category and filter for alligator / shark
         CHECK(navigate_to_row_label("Animals"));
         ui.nav_select();
         CHECK(ui.current_menu_id() == "model_cat_4");
         CHECK(ui.is_page_searchable());
+        ui.set_filter_text("Legendary Panther");
+        CHECK(ui.filtered_row_count() == 1);
+        ui.set_filter_text("crm_panther_legendary_m_00");
+        CHECK(ui.filtered_row_count() == 1);
         ui.set_filter_text("gator");
         CHECK(ui.filtered_row_count() >= 1);
         ui.nav_select(); // Queues ped morph safely in offline mode
@@ -7846,8 +7869,8 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         ui.nav_back();
         CHECK(ui.current_menu_id() == "model_changer");
 
-        // Search All 2,300+ Peds page
-        CHECK(navigate_to_row_label("Search All 2,300+ Peds"));
+        // Search All 2,500+ Peds page
+        CHECK(navigate_to_row_label("Search All 2,500+ Peds"));
         ui.nav_select();
         CHECK(ui.current_menu_id() == "model_all");
         CHECK(ui.is_page_searchable());
@@ -12088,7 +12111,7 @@ void test_fast_run_scripted_multiplier() {
     CHECK(count(mock, natives::hash::SET_ENTITY_VELOCITY) == 0u);
     CHECK(count(mock, natives::hash::SET_ENTITY_COORDS_NO_OFFSET) == 0u);
 
-    // Bodyguard spawner hub pages build cleanly and expose all 2,319 peds.
+    // Bodyguard spawner hub pages build cleanly and expose all 2,530 peds.
     const MenuPage bg_hub = trainer.build_page("bg_spawn_hub");
     CHECK(bg_hub.id == "bg_spawn_hub");
     CHECK(bg_hub.rows.size() >= ped_catalog::kPedCategories.size() + 3u);
