@@ -7908,13 +7908,18 @@ void Trainer::shutdown_restore() {
     }
 
     bool was_freeze_time = false;
+    bool was_reveal_map = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         was_freeze_time = world_.freeze_time;
+        was_reveal_map = world_.reveal_map;
     }
     inv_.call<void>(natives::hash::SET_TIME_SCALE, 1.0f);
     if (was_freeze_time) {
         (void)scarlett::set_clock_paused_safe(inv_, false);
+    }
+    if (was_reveal_map) {
+        inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, false);
     }
     inv_.call<void>(natives::hash::SET_GAME_PAUSED, false);
     inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
@@ -7936,6 +7941,7 @@ void Trainer::shutdown_restore() {
         world_.time_scale = 1.0f;
         world_.clock_speed_mult = 1.0f;
         world_.blackout = false;
+        world_.reveal_map = false;
         world_.pausemap_zone_override = false;
         world_.beaufort_scale = -1;
         world_.water_height_offset = 0.0f;
@@ -13975,6 +13981,17 @@ MenuPage Trainer::build_world_page() {
             enqueue([this, v]() { inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, !v); });
         }));
 
+    p.rows.push_back(make_toggle("Reveal Full Map (Hide Fog of War)",
+        "Reveals the entire pause map and minimap by hiding fog of war via MAP::SET_MINIMAP_HIDE_FOW (restored on unload).",
+        wst.reveal_map,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); world_.reveal_map = v; }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, v);
+                notify(v ? "Full map revealed (Fog of War hidden)" : "Map Fog of War restored");
+            });
+        }));
+
     p.rows.push_back(make_toggle("Show Bookmark Blips on Minimap",
         "Displays minimap blips for all saved bookmarks & locations (MAP::BLIP_ADD_FOR_COORDS). Zero leaked blips on toggle OFF or unload.",
         wst.show_bookmark_blips,
@@ -15493,6 +15510,22 @@ MenuPage Trainer::build_misc_page() {
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); misc_.hide_minimap = v; }
             enqueue([this, v]() { inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, !v); });
+        }));
+
+    bool reveal_map = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        reveal_map = world_.reveal_map;
+    }
+    p.rows.push_back(make_toggle("Reveal Full Map (Hide Fog of War)",
+        "Reveals the entire pause map and minimap by hiding fog of war via MAP::SET_MINIMAP_HIDE_FOW (restored on unload).",
+        reveal_map,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); world_.reveal_map = v; }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, v);
+                notify(v ? "Full map revealed (Fog of War hidden)" : "Map Fog of War restored");
+            });
         }));
 
     p.rows.push_back(make_action("Clear Timecycle Modifier", "Removes any active screen/post-FX timecycle modifier.",

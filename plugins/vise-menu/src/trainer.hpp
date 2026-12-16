@@ -869,6 +869,7 @@ private:
         float water_height_offset = 0.0f;
         float wave_height_scaler = 1.0f;
         bool show_bookmark_blips = false;
+        bool reveal_map = false;
     };
 
     struct CarryState {

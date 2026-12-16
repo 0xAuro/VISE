@@ -504,6 +504,7 @@ inline constexpr uint64_t ANIMPOSTFX_STOP_ALL                = 0xB39B02DE99A9F5F
 inline constexpr uint64_t ANIMPOSTFX_SUSPEND_UPDATES         = 0x36A2FD5E51462329ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_HUD_ENABLED                    = 0xE51744387071BD00ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_SHOW_MINIMAP_OVERRIDE          = 0xA1EA197B49682366ULL; // (b) -> void (1 -> 0)
+inline constexpr uint64_t SET_MINIMAP_HIDE_FOW               = 0x1B95E258670B3C14ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SKIP_RADIO_FORWARD                 = 0x71D163DA92244226ULL; // () -> void (0 -> 0)
 inline constexpr uint64_t CHANGE_ENTITY_RADIO_STATION        = 0xBB4785FF35F169D8ULL; // (Entity, u32, b, b) -> b (5 -> 1)
 inline constexpr uint64_t GET_PLAYER_RADIO_STATION_HASH      = 0x0329D4DB2FC4C2D5ULL; // () -> u32 (0 -> 1)

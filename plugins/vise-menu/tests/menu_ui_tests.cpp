@@ -2920,6 +2920,31 @@ void test_1021_native_abi_fixes() {
         CHECK(misc_mm != nullptr && misc_mm->bool_val == true);
     }
 
+    // 5d. Reveal Full Map (Hide Fog of War) toggle under World & Time (synced with Misc) -> MAP::SET_MINIMAP_HIDE_FOW.
+    {
+        mock.calls.clear();
+        MenuPage world_page = trainer.build_page("world");
+        const MenuRow* reveal_row = find_row(world_page, "Reveal Full Map (Hide Fog of War)");
+        CHECK(reveal_row != nullptr && reveal_row->kind == RowKind::Toggle && reveal_row->on_toggle);
+        if (reveal_row && reveal_row->on_toggle) {
+            reveal_row->on_toggle(true);
+        }
+        trainer.on_script_tick(0.016);
+        const auto* c_fow = find_last_call(natives::hash::SET_MINIMAP_HIDE_FOW);
+        CHECK(c_fow != nullptr && c_fow->arg_count == 1u && c_fow->args[0] == 1u);
+
+        MenuPage misc_page = trainer.build_page("misc");
+        const MenuRow* misc_reveal = find_row(misc_page, "Reveal Full Map (Hide Fog of War)");
+        CHECK(misc_reveal != nullptr && misc_reveal->bool_val == true);
+
+        if (misc_reveal && misc_reveal->on_toggle) {
+            misc_reveal->on_toggle(false);
+        }
+        trainer.on_script_tick(0.016);
+        const auto* c_fow_off = find_last_call(natives::hash::SET_MINIMAP_HIDE_FOW);
+        CHECK(c_fow_off != nullptr && c_fow_off->arg_count == 1u && c_fow_off->args[0] == 0u);
+    }
+
     // 6. MISC::SET_TIME_SCALE safety clamp (never passes 0.0f or NaN that locks g_TimeScaleLocked).
     {
         mock.calls.clear();
