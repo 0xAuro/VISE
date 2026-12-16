@@ -11570,8 +11570,9 @@ bool phone_lifecycle_and_overlay_tests()
         out->home_fill_active = s.fill_active ? 1u : 0u;
         out->native_overlay_busy = s.overlay_busy ? 1u : 0u;
         out->focused_app_id = s.overlay_busy ? s.overlay_token : s.focused_app_id;
-        out->focused_app_kind =
-            s.overlay_busy ? VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY : s.focused_app_kind;
+        out->focused_app_kind = s.overlay_busy
+            ? static_cast<uint32_t>(VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY)
+            : s.focused_app_kind;
         out->focused_tile_id = s.focused_tile_id;
         out->focused_slot = s.focused_slot;
         out->home_fill_generation = s.fill_gen;
