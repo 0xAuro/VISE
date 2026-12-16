@@ -1545,6 +1545,42 @@ local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PI
 
 ---
 
+## Subtitles, wardrobe, and story-flow inspection
+
+These built-ins are registered on build `1.0.2.1`. Call them with `vise.native.call` on a script tick. Resolve first when the host might be offline.
+
+Bottom-center subtitles go through the game's `SubtitleData` renderer:
+
+```luau
+local handle = vise.native.call("VISE::_SHOW_SUBTITLE", "buf,i32->u32", text, duration_ms)
+local cleared = vise.native.call("VISE::_CLEAR_SUBTITLE", "u32->b", handle)
+```
+
+`duration_ms <= 0` becomes 4000 ms and values above 30000 ms clamp to 30000. Text is printable UTF-8, at most 512 bytes. Handle `0` on `_CLEAR_SUBTITLE` clears the last handle VISE tracked.
+
+Wardrobe clothing is the protagonist's `CInventory::Ext4` container. Grants persist with the save. Pass ped `0` for the local protagonist. A 16-byte ped handle is two cells (`ped_lo`, `ped_hi`) before the other arguments.
+
+```luau
+local n = vise.native.call("VISE::_WARDROBE_ITEM_COUNT", "u32->u32", 0)
+local hash = vise.native.call("VISE::_WARDROBE_GET_ITEM", "u32,u32->u32", 0, 0)
+local owned = vise.native.call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, item_hash)
+local added = vise.native.call("VISE::_WARDROBE_ADD_ITEM", "u32,u32,u32->b", 0, item_hash, 0)
+```
+
+`slot_hash` `0` means `0xA1212100` (`SLOTID_NONE`). At most 6 new grants run per tick.
+
+Active story nodes (see [story-flow.md](story-flow.md)):
+
+```luau
+local running = vise.native.call("VISE::_FLOW_IS_RUNNING", "->b")
+local count = vise.native.call("VISE::_FLOW_ACTIVE_COUNT", "->u32")
+local node = vise.native.call("VISE::_FLOW_ACTIVE_NODE", "u32->u32", 0)
+vise.native.call("VISE::_FLOW_REFRESH", "->b")
+local passed = vise.native.call("VISE::_FLOW_PASS_NODE", "u32,i32->b", node, 0)
+```
+
+`_FLOW_PASS_NODE` queues result code `0..4` (`0` = completed) for an active waiting content node.
+
 ## Money
 
 1.0.2.1 has no `MONEY::` natives. `VISE::_ADD_CASH` adds to one of the player's money buckets, or takes from it, and returns the new balance:

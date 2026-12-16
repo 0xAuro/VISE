@@ -96,7 +96,7 @@ You can add your own submenus, buttons, and toggles directly inside `vise-menu`'
 
 ### Option A: Native C++ / C11 Plugins (`vise_menu_ext_v1`)
 
-`vise-menu.asi` exports an append-only C11 vtable via `vise_menu_get_ext_v1()` (defined in `plugins/vise-menu/src/plugin_menu_registry.hpp`). Resolve it at runtime and check `vise_menu_ext_compatible(ext)` — see the complete copy-paste-ready C++20 sample plugin in [`sdk/examples/custom_menu_plugin.cpp`](../sdk/examples/custom_menu_plugin.cpp) (pure C11 ABI 1.6 `<vise.h>`, backward compatible with ABI 1.1+, thread-safe atomics, and graceful headless degradation when `vise-menu.asi` is not loaded):
+`vise-menu.asi` exports an append-only C11 vtable via `vise_menu_get_ext_v1()` (defined in `plugins/vise-menu/src/plugin_menu_registry.hpp`). Resolve it at runtime and check `vise_menu_ext_compatible(ext)` — see the complete copy-paste-ready C++20 sample plugin in [`sdk/examples/custom_menu_plugin.cpp`](../sdk/examples/custom_menu_plugin.cpp) (pure C11 ABI 1.7 `<vise.h>`, backward compatible with ABI 1.1+, thread-safe atomics, and graceful headless degradation when `vise-menu.asi` is not loaded):
 
 ```cpp
 #include <windows.h>
