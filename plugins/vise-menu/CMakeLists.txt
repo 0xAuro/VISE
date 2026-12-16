@@ -297,6 +297,19 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
 
     target_link_libraries(vise_menu_overlay_tests PRIVATE vise_menu_pictures)
     target_link_libraries(vise_menu_ui_tests PRIVATE vise_menu_pictures)
+
+    add_executable(vise_menu_picture_tests tests/native_pictures.cpp)
+    target_include_directories(vise_menu_picture_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(vise_menu_picture_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(vise_menu_picture_tests PRIVATE vise::sdk vise_menu_pictures)
+    target_compile_features(vise_menu_picture_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_picture_tests PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    else()
+        target_compile_options(vise_menu_picture_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.offline.menu_pictures_unit COMMAND vise_menu_picture_tests)
+
     add_executable(vise_menu_render_preview
         tests/render_preview.cpp
         src/menu_i18n.cpp

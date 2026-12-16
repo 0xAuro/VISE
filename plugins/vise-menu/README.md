@@ -52,6 +52,9 @@ Built as part of the root VISE CMake project on Windows x64 when `-DVISE_BUILD_P
 
 ```powershell
 cmake -S . -B build -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_HOSTS=ON
-cmake --build build --config Release --target vise_menu_asi vise_menu_offline_smoke
-ctest --test-dir build -C Release -R vise.offline.menu_plugin_smoke --output-on-failure
+cmake --build build --config Release --target vise_menu_asi vise_menu_offline_smoke vise_menu_picture_tests
+ctest --test-dir build -C Release -R "vise.offline.menu_(plugin_smoke|pictures_unit)" --output-on-failure
 ```
+
+The picture test checks the catalog mappings and missing-store behavior offline.
+To also test decoding and scrolling against a local game install, set `VISE_GAME_DIR` to the folder containing `data` and run `build/plugins/vise-menu/Release/vise_menu_picture_tests.exe --check-store`. This optional check reads the local UI store without launching the game.
