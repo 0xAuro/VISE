@@ -69,6 +69,11 @@ typedef struct vise_vh_compat_services_v1 {
     int (VISE_CALL *layer_update)(void* ctx, const uint8_t* rgba,
                                   uint32_t width, uint32_t height, uint32_t stride_bytes);
     int (VISE_CALL *layer_draw)(void* ctx, float x, float y, float w, float h);
+    /* Optional v0.10.1 service hooks. Callers with older struct sizes omit them;
+     * when null, the bridge falls back to vise_core.dll exports where available. */
+    int (VISE_CALL *get_gameui_api)(void* ctx, void* out_api, uint32_t api_size);
+    int (VISE_CALL *set_flow_running)(void* ctx, int run);
+    int (VISE_CALL *native_watch)(void* ctx, uint64_t id, int add);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);
