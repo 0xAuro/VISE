@@ -6,14 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased]
-
-### Changed
-
-- **Configurable Luau Memory Budget (`plugins/luau/`, `core/`, `scripts/vise-manage.py`):** a script's VM memory budget was a fixed 8 MiB; it is now `max_memory_bytes` in `vise.ini` (`[vise]` or `[luau]`), **16 MiB** by default and clamped to **8 MiB .. 32 MiB**. The heap collection points (lower GC goal past half the budget, full collection at 7/8) follow the budget, and the "Luau VM memory budget exceeded" error now names the budget and the key.
-
----
-
 ## [0.7.0] - 2026-12-16
 
 ### Added
@@ -23,16 +15,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Save-persistent wardrobe and clothing inventory (`core/`, `sdk/`, `plugins/luau/`):** reads and grants clothing in the protagonist's `CInventory::Ext4` container so items persist with the save. Natives are `VISE::_WARDROBE_ITEM_COUNT`, `VISE::_WARDROBE_GET_ITEM`, `VISE::_WARDROBE_HAS_ITEM`, and `VISE::_WARDROBE_ADD_ITEM`. Luau calls them as `vise.wardrobe.count` / `get` / `has` / `add`. C++ plugins call `vise::wardrobe::item_count` / `get_item` / `has_item` / `add_item`.
 - **Story Flow active-node inspection (`core/`, `sdk/`, `plugins/luau/`, `plugins/vise-menu/`):** adds `VISE::_FLOW_IS_RUNNING`, `VISE::_FLOW_ACTIVE_COUNT`, `VISE::_FLOW_ACTIVE_NODE`, `VISE::_FLOW_REFRESH`, and `VISE::_FLOW_PASS_NODE` (result codes `0..4`), the Luau helpers `vise.story.flow_is_running`, `flow_active_count`, `flow_active_node`, `flow_refresh`, and `flow_pass_node`, and an Active Story Nodes page in VISE Menu.
 - **GameUI dynamic text hashes and phone lifecycle (`core/`, `plugins/luau/`, #292, #293):** `text_set` and `text_clear` serve text under a hash the caller chooses and let it change while shown, double-buffered for title threads still reading it, from a pool of 512 hashes. A mod that puts changing words on screen no longer needs its own hook of the text lookup. Luau binds `vise.gameui.text_set(hash, text)` and `vise.gameui.text_clear(hash)`. `phone_screen_state` and `phone_overlay_set` expose phone home occupancy; Luau binds them as `vise.gameui.phone.screen_state` and `vise.gameui.phone.overlay_set`.
+- **Sized, weighted HUD text (`sdk/include/vise.h`, `core/`, ABI 1.8, #297):** `vise_draw_api_v1` gains `draw_text_px` / `measure_text_px`, which draw the default typeface at an exact pixel size in regular, semibold or bold.
 - **Native Console autocomplete and Mod Test Kit v0.7.0 (`plugins/vise-console/`, `hosts/mod-test/`):** the console completes `VISE::_*` built-ins. The mod test kit fakes the v0.7.0 natives, and the validator and profiler understand `VISE::_GIVE_ITEM_TO_PED`.
 - **Live 3D Hover Previews (`plugins/vise-menu/`):** adds toggleable (`live_hover_previews`, default on, persisted in `vise-menu-settings.json`) debounced live previews in Vehicle Spawner (frozen translucent ghost turntable), Weapons Spawner (floating rotating weapon object), and Hair / Clothing wardrobe lists (live on Jason/Lucia with Enter to commit and automatic revert on Back, menu close, or toggle off).
 - **Unlock Relationship Level (`plugins/vise-menu/`):** adds a relationship unlock action and asks before a relationship lock is taken.
 
 ### Changed
 
+- **Configurable Luau Memory Budget (`plugins/luau/`, `core/`, `scripts/vise-manage.py`, #294, #295):** a script's VM memory budget was a fixed 8 MiB; it is now `max_memory_bytes` in `vise.ini` (`[vise]` or `[luau]`), **16 MiB** by default and clamped to **8 MiB .. 32 MiB**. The heap collection points (lower GC goal past half the budget, full collection at 7/8) follow the budget, and the "Luau VM memory budget exceeded" error now names the budget and the key.
+- **VIctory-Bogdy Launcher installer support (`scripts/Install-VISE.cmd`, `scripts/vise-manage.py`):** auto-detects `%LOCALAPPDATA%\VIctoryBogdy\launcher\versions\<selected>\`, avoids targeting `VIctory-Bogdy-Launcher.exe`, and handles bundled `mods\BogdyMenu.asi` + `mods\ViceHook.dll` conflicts cleanly.
 - **Localization and docs:** adds Russian `README.ru.md`, updates `README.tr.md`, and ships the official menu locale packs (`de`, `es`, `fr`, `pt-BR`, `ru`, `tr`, `zh-TW`) plus `plugins/locales/readme.txt` through the installers and `vise-manage.py` on Windows and Linux. Refreshes `docs/architecture.md` and the RE docs (#278, #279), including `vise.subtitle`, `vise.wardrobe`, `vise.story.flow_*`, and `vise.gameui.text_set` / `text_clear`.
 
 ### Fixed
 
+- **Blurry plugin HUD text (`core/`, #297):** `draw_text` scaled one 16 px font to every size, so small text was a shrunk bitmap. The default font is now also rasterised at 11 to 40 px at the backbuffer's density, the nearest size is used, and text snaps to whole pixels.
 - **Mission & interior approach CTD hardening (`core/`, `plugins/vise-menu/`):** lazily installs spawn-intercept hooks (`_CREATE_PED_OUTFIT`/`_VARIANT`, vehicle submit) only when a filter/rule is registered (zero patches & zero allocations when unused), adds frame-stack bounds & single-region validation to `GetProgram`, adds multi-frame hysteresis to `RichThreadPin`, hardens GameUI sprite-table lookup against torn reads, and pauses slow `PATH_*`/law/stat HUD sampling during cutscenes and player switches.
 - **VISE Menu frametime (#290, `plugins/vise-menu/`):** stops per-frame vehicle handling, plate, and training-arena `VirtualQuery` walks. Arena region boundaries are cached for about a second and each poll probes at most 1 MiB of new address space, including while a skill watch or lock is polling every 30 ms or 500 ms.
 - **Story Flow player slot 0 (`core/src/story_flow.cpp`):** restores the player slot 0 lookup and logs why a preflight blocked a jump.
