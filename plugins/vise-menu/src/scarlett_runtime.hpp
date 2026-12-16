@@ -230,6 +230,12 @@ inline constexpr uint32_t kPersCharLucia = 0xD058819Fu; // joaat32("player_lucia
 // Returns false if the game image is not mapped or address is unreadable.
 [[nodiscard]] bool read_player_switch_in_progress(uint8_t& out_in_progress) noexcept;
 
+// Clears the protagonist relationship level lock byte directly on GTA VI 1.0.2.1.
+// Verifies the IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED inner accessor prologue
+// (0x045156F0), decodes the manager global RVA and flag offset, validates the
+// current byte is a boolean (0 or 1), and writes 0 under SEH.
+[[nodiscard]] bool unlock_protagonist_relationship_level() noexcept;
+
 // ---------------------------------------------------------------------------
 // Clock Pause Safety Wrapper (GTA VI 1.0.2.1 CLOCK::PAUSE_CLOCK guard)
 // CLOCK::PAUSE_CLOCK (0x03CD53C0 -> 0x03CE0480 -> 0x029974E0) acquires the

@@ -2,6 +2,7 @@
 #include "carry_spawner_logic.hpp"
 #include "first_person_controller.hpp"
 #include "ped_catalog_data.hpp"
+#include "relationship_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 
@@ -70,7 +71,8 @@ constexpr uintptr_t kRvaVehicleModPartGet    = 0x01244DC0u;
 constexpr uintptr_t kRvaWeatherCount         = 0x0AB45E80u;
 constexpr uintptr_t kRvaWeatherTable         = 0x0AB45EB8u;
 constexpr uintptr_t kRvaWeatherFrozen        = 0x0AB461D0u;
-constexpr uintptr_t kRvaPlayerSwitchInProg   = 0x0A9515A0u;
+constexpr uintptr_t kRvaPlayerSwitchInProg        = 0x0A9515A0u;
+constexpr uintptr_t kRvaIsRelationshipLevelLocked = 0x045156F0u; // PLAYER::_IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED impl
 constexpr uintptr_t kRvaGetCurrentScriptHandler = 0x00A54D90u; // CTheScripts::GetCurrentGtaScriptHandler ([scrThread+0x378])
 constexpr uintptr_t kRvaClockPaused             = 0x092E0031u; // u8 g_clockPaused (0x1492E0031; read by CLOCK::_IS_CLOCK_PAUSED)
 constexpr uintptr_t kRvaPedLockComp             = 0x051CCAF0u; // CPed* -> PedLockComponent* (lock_table = comp + 0x10)
@@ -1925,6 +1927,33 @@ bool read_player_switch_in_progress(uint8_t& out_in_progress) noexcept {
         return false;
     }
     return safe_read(base + kRvaPlayerSwitchInProg, out_in_progress);
+}
+
+bool unlock_protagonist_relationship_level() noexcept {
+    const uintptr_t base = game_image_base();
+    if (base == 0u || !is_exec_rva(kRvaIsRelationshipLevelLocked)) {
+        return false;
+    }
+    uint8_t code[relationship::kLockAccessorCodeBytes]{};
+    if (!safe_read_bytes(base + kRvaIsRelationshipLevelLocked, code, sizeof(code))) {
+        return false;
+    }
+    uintptr_t global_rva = 0u;
+    uint32_t lock_offset = 0u;
+    if (!relationship::decode_lock_accessor_bytes(
+            code, kRvaIsRelationshipLevelLocked, global_rva, lock_offset)) {
+        return false;
+    }
+    uintptr_t mgr = 0u;
+    if (!safe_read(base + global_rva, mgr) || !is_canonical_user_ptr(mgr)) {
+        return false;
+    }
+    uint8_t cur = 0xFFu;
+    if (!safe_read(mgr + lock_offset, cur) || cur > 1u) {
+        return false;
+    }
+    const uint8_t zero = 0u;
+    return safe_write_bytes(mgr + lock_offset, &zero, sizeof(zero));
 }
 
 // ---------------------------------------------------------------------------

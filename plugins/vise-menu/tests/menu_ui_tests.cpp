@@ -6625,7 +6625,9 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         MenuPage rel_page = trainer.build_page("self_relationship");
         const MenuRow* target_row = find_row(rel_page, "Target Value");
         const MenuRow* apply_row = find_row(rel_page, "Apply Target Value");
-        CHECK(target_row != nullptr && apply_row != nullptr && find_row(rel_page, "Lock Relationship Level") != nullptr);
+        const MenuRow* lock_row = find_row(rel_page, "Lock Relationship Level");
+        const MenuRow* unlock_row = find_row(rel_page, "Unlock Relationship Level");
+        CHECK(target_row != nullptr && apply_row != nullptr && lock_row != nullptr && unlock_row != nullptr);
         if (target_row != nullptr && apply_row != nullptr) {
             CHECK(target_row->choices.size() == 21u);
             target_row->on_choice(14);
@@ -6652,6 +6654,18 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
             }
             CHECK(next == expected.size());
             CHECK(count_calls(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL) == 0);
+        }
+        // First press on Lock prompts confirmation without calling the native; second press locks.
+        if (lock_row != nullptr && unlock_row != nullptr) {
+            lock_row->on_activate();
+            trainer.on_script_tick(0.016);
+            CHECK(count_calls(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL) == 0);
+            lock_row->on_activate();
+            trainer.on_script_tick(0.016);
+            CHECK(count_calls(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL) == 1);
+            // Unlock runs cleanly on offline host (reports unavailable without crashing).
+            unlock_row->on_activate();
+            trainer.on_script_tick(0.016);
         }
     }
 

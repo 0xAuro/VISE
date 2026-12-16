@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,54 @@ struct Snapshot {
                   static_cast<unsigned>(snap.tier),
                   snap.locked ? " | Locked" : "");
     return std::string(buf);
+}
+
+inline constexpr std::size_t kLockAccessorCodeBytes = 22u;
+inline constexpr uint32_t kMaxLockFlagOffset = 0x1000u;
+
+// Decodes the 22-byte IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED inner accessor:
+//   48 8B 05 <disp32>        mov rax, [rip + disp32]
+//   48 85 C0                 test rax, rax
+//   74 07                    jz +7
+//   8A 80 <off32>            mov al, [rax + off32]
+//   C3                       ret
+//   31 C0 C3                 xor eax, eax; ret
+[[nodiscard]] inline bool decode_lock_accessor_bytes(
+    const uint8_t code[kLockAccessorCodeBytes],
+    uintptr_t fn_rva,
+    uintptr_t& out_global_rva,
+    uint32_t& out_lock_offset) noexcept {
+    out_global_rva = 0u;
+    out_lock_offset = 0u;
+    if (code == nullptr || fn_rva == 0u) {
+        return false;
+    }
+    if (code[0] != 0x48u || code[1] != 0x8Bu || code[2] != 0x05u) {
+        return false;
+    }
+    if (code[7] != 0x48u || code[8] != 0x85u || code[9] != 0xC0u ||
+        code[10] != 0x74u || code[11] != 0x07u ||
+        code[12] != 0x8Au || code[13] != 0x80u) {
+        return false;
+    }
+    if (code[18] != 0xC3u || code[19] != 0x31u || code[20] != 0xC0u || code[21] != 0xC3u) {
+        return false;
+    }
+    int32_t rip_disp = 0;
+    uint32_t field_off = 0u;
+    std::memcpy(&rip_disp, code + 3u, sizeof(rip_disp));
+    std::memcpy(&field_off, code + 14u, sizeof(field_off));
+    if (field_off == 0u || field_off > kMaxLockFlagOffset) {
+        return false;
+    }
+    const int64_t next_rip = static_cast<int64_t>(fn_rva) + 7;
+    const int64_t target = next_rip + static_cast<int64_t>(rip_disp);
+    if (target <= 0) {
+        return false;
+    }
+    out_global_rva = static_cast<uintptr_t>(target);
+    out_lock_offset = field_off;
+    return true;
 }
 
 } // namespace vise_menu::relationship

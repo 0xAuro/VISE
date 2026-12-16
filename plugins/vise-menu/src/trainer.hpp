@@ -1559,6 +1559,7 @@ private:
     uint32_t cached_protagonist_hash_ = 0u;
     int32_t relationship_target_ = relationship::kDefaultTarget;
     relationship::Snapshot relationship_snap_{};
+    std::chrono::steady_clock::time_point relationship_lock_confirm_until_{};
     uint32_t cached_radio_station_hash_ = 0u;
     int cached_radio_station_cursor_ = 0;
     LuauScriptManager luau_mgr_{};

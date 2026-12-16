@@ -9352,8 +9352,31 @@ MenuPage Trainer::build_self_relationship_page() {
 
     p.rows.push_back(make_action(
         "Lock Relationship Level",
-        "Locks the level via PLAYER::_LOCK_PROTAGONIST_RELATIONSHIP_LEVEL. The game has no unlock native, so this cannot be undone from the menu. (unconfirmed on 1.0.2.1)",
+        "Locks the level via PLAYER::_LOCK_PROTAGONIST_RELATIONSHIP_LEVEL. Press twice within 3 seconds to confirm. Use Unlock Relationship Level below to undo on 1.0.2.1.",
         [this]() {
+            const auto now = std::chrono::steady_clock::now();
+            bool already_locked = false;
+            bool confirmed = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                already_locked = relationship_snap_.valid && relationship_snap_.locked;
+                if (!already_locked) {
+                    if (now <= relationship_lock_confirm_until_) {
+                        relationship_lock_confirm_until_ = {};
+                        confirmed = true;
+                    } else {
+                        relationship_lock_confirm_until_ = now + std::chrono::seconds(3);
+                    }
+                }
+            }
+            if (already_locked) {
+                notify("Relationship level is already locked");
+                return;
+            }
+            if (!confirmed) {
+                notify("Press again within 3s to lock relationship level");
+                return;
+            }
             enqueue([this]() {
                 if (!inv_.ready()) {
                     notify("Natives unavailable");
@@ -9372,6 +9395,39 @@ MenuPage Trainer::build_self_relationship_page() {
             });
         },
         snap.valid ? (snap.locked ? "LOCKED" : "UNLOCKED") : "?"));
+
+    p.rows.push_back(make_action(
+        "Unlock Relationship Level",
+        "Clears the relationship level lock flag directly on GTA VI 1.0.2.1 so relationship level can change again.",
+        [this]() {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                relationship_lock_confirm_until_ = {};
+            }
+            enqueue([this]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                const bool cleared = scarlett::unlock_protagonist_relationship_level();
+                refresh_relationship_snapshot();
+                bool locked = false;
+                bool valid = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    valid = relationship_snap_.valid;
+                    locked = relationship_snap_.locked;
+                }
+                if (cleared && valid && !locked) {
+                    notify("Relationship level unlocked");
+                } else if (cleared) {
+                    notify("Relationship unlock written (check status)");
+                } else {
+                    notify("Relationship unlock unavailable (requires live 1.0.2.1)");
+                }
+            });
+        },
+        snap.valid ? (snap.locked ? "UNLOCK" : "OK") : "?"));
 
     return p;
 }

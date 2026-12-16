@@ -3645,6 +3645,31 @@ void test_relationship_logic() {
         s.value = 140;
         CHECK(format_summary(s) == "100 | Tier 3 | Locked");
     }
+
+    // 1.0.2.1 IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED inner accessor decoder (RVA 0x045156F0)
+    {
+        const uint8_t live_bytes[kLockAccessorCodeBytes] = {
+            0x48u, 0x8Bu, 0x05u, 0xB1u, 0x60u, 0x43u, 0x06u,
+            0x48u, 0x85u, 0xC0u, 0x74u, 0x07u,
+            0x8Au, 0x80u, 0x91u, 0x01u, 0x00u, 0x00u,
+            0xC3u, 0x31u, 0xC0u, 0xC3u,
+        };
+        uintptr_t global_rva = 0u;
+        uint32_t lock_offset = 0u;
+        CHECK(decode_lock_accessor_bytes(live_bytes, 0x045156F0u, global_rva, lock_offset));
+        CHECK(global_rva == 0x0A94B7A8u);
+        CHECK(lock_offset == 0x191u);
+
+        uint8_t bad_opcode[kLockAccessorCodeBytes]{};
+        std::memcpy(bad_opcode, live_bytes, sizeof(bad_opcode));
+        bad_opcode[12] = 0x8Bu;
+        CHECK(!decode_lock_accessor_bytes(bad_opcode, 0x045156F0u, global_rva, lock_offset));
+
+        uint8_t bad_offset[kLockAccessorCodeBytes]{};
+        std::memcpy(bad_offset, live_bytes, sizeof(bad_offset));
+        bad_offset[16] = 0x10u;
+        CHECK(!decode_lock_accessor_bytes(bad_offset, 0x045156F0u, global_rva, lock_offset));
+    }
 }
 
 // Row key bindings (issue #219): ids, chords, conflicts, firing, capture, persistence.
