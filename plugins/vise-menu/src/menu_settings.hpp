@@ -965,6 +965,7 @@ public:
                       "    \"font_scale\": %.2f,\n"
                       "    \"menu_opacity\": %.2f,\n"
                       "    \"toggle_vk\": %d,\n"
+                      "    \"picture_previews\": %s,\n"
                       "    \"show_telemetry_hud\": %s,\n"
                       "    \"show_perf_hud\": %s,\n"
                       "    \"gamepad_enabled\": %s,\n"
@@ -981,6 +982,7 @@ public:
                       static_cast<double>(ui.font_scale),
                       static_cast<double>(ui.menu_opacity),
                       ui.toggle_vk,
+                      ui.picture_previews ? "true" : "false",
                       ui.show_telemetry_hud ? "true" : "false",
                       ui.show_perf_hud ? "true" : "false",
                       ui.gamepad_enabled ? "true" : "false",
@@ -1125,6 +1127,10 @@ public:
             }
             if (menu_settings_detail::find_json_number(obj, "toggle_vk", num)) {
                 (void)menu_settings_detail::try_double_to_int(num, parsed.ui.toggle_vk);
+                recognized = true;
+            }
+            if (menu_settings_detail::find_json_bool(obj, "picture_previews", bval)) {
+                parsed.ui.picture_previews = bval;
                 recognized = true;
             }
             if (menu_settings_detail::find_json_bool(obj, "show_telemetry_hud", bval)) {

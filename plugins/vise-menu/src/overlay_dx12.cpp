@@ -805,6 +805,9 @@ void OverlayDx12::stop() {
     if (overlay_) {
         overlay_->uninstall();
         overlay_.reset();
+        picture_canvas_ = 0;
+        picture_shown_ = 0;
+        pictures_.reset();
     }
     if (HostKeyIatGuard* guard = g_host_keys.exchange(nullptr, std::memory_order_acq_rel)) {
         guard->uninstall();
@@ -1033,7 +1036,21 @@ void OverlayDx12::render() {
     }
     ui_->set_fallback_glyph_provider(fb_provider);
 
-    ui_->render(dl, screen_w, screen_h, title, body, bold, hud, dt);
+    ui_->render(dl, screen_w, screen_h, title, body, bold, hud, dt,
+        [this](art::Picture pic, float x, float y, float w, float h) {
+            if (!pictures_) pictures_ = std::make_unique<art::PreviewCache>();
+            if (!picture_canvas_ || picture_shown_ != pic.key) {
+                const auto frame = pictures_->get(pic);
+                if (!frame) return false;
+                if (!picture_canvas_)
+                    picture_canvas_ = overlay_->create_canvas(art::Frame::width, art::Frame::height);
+                if (!picture_canvas_ || !overlay_->update_canvas(picture_canvas_,
+                        reinterpret_cast<const uint8_t*>(frame->rgba.data()), frame->rgba.size() * 4,
+                        art::Frame::width * 4)) return false;
+                picture_shown_ = pic.key;
+            }
+            return overlay_->draw_canvas(picture_canvas_, x, y, w, h, 1.f, 1.f, 1.f, 1.f);
+        });
 
     // Flush any newly rasterized glyphs on this very same frame before DX12 DrawData renders.
     if (cjk_canvas_id_ != 0u && cjk_atlas_ && cjk_atlas_->dirty) {

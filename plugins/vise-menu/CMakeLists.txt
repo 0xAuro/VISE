@@ -133,6 +133,13 @@ else()
     target_compile_options(vise_menu_dx11_backend PRIVATE -w)
 endif()
 
+add_library(vise_menu_pictures STATIC src/preview.cpp src/preview_cache.cpp src/ttpf.cpp)
+target_compile_definitions(vise_menu_pictures PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_features(vise_menu_pictures PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_menu_pictures PRIVATE /utf-8 /bigobj)
+endif()
+
 add_library(vise_menu_asi SHARED
     ${vise_menu_saved_entities_sources}
     ${vise_menu_saved_entities_menu_sources}
@@ -167,6 +174,7 @@ target_compile_definitions(vise_menu_asi PRIVATE
 )
 
 target_link_libraries(vise_menu_asi PRIVATE
+    vise_menu_pictures
     vise::sdk
     vise::dx12_overlay
     vise_menu_dx11_backend
@@ -287,6 +295,8 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         COMMAND vise_menu_overlay_tests
     )
 
+    target_link_libraries(vise_menu_overlay_tests PRIVATE vise_menu_pictures)
+    target_link_libraries(vise_menu_ui_tests PRIVATE vise_menu_pictures)
     add_executable(vise_menu_render_preview
         tests/render_preview.cpp
         src/menu_i18n.cpp
@@ -302,6 +312,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         NOMINMAX
     )
     target_link_libraries(vise_menu_render_preview PRIVATE
+        vise_menu_pictures
         vise::dx12_overlay
         vise_menu_dx11_backend
         d3d11

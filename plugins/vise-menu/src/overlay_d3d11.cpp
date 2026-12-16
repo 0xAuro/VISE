@@ -21,6 +21,7 @@
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
+#include "preview_dx11.hpp"
 #include <imgui_impl_win32.h>
 #include <vise.hpp>
 
@@ -1718,6 +1719,7 @@ void OverlayD3D11::thread_main() {
 
     HWND hwnd = nullptr;
     D3D11State d3d{};
+    art::PreviewD3D11 pictures;
     ImGuiContext* ctx = nullptr;
     ImFont* body_font = nullptr;
     ImFont* bold_font = nullptr;
@@ -1758,6 +1760,7 @@ void OverlayD3D11::thread_main() {
             ImGui_ImplWin32_Shutdown();
             imgui_win32_inited = false;
         }
+        pictures.reset();
         d3d.release();
     };
 
@@ -2169,7 +2172,10 @@ void OverlayD3D11::thread_main() {
                 body_font,
                 bold_font,
                 hud,
-                dt_sec);
+                dt_sec,
+                [&](art::Picture pic, float x, float y, float w, float h) {
+                    return pictures.draw(d3d.render_device(), dl, pic, x, y, w, h);
+                });
 
             ImGui::Render();
             in_imgui_frame = false;

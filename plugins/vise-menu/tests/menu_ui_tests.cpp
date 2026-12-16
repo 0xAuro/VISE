@@ -3997,6 +3997,7 @@ void test_menu_settings_and_bookmarks() {
         prof.ui.pos_y = 0.06f;
         prof.ui.width = 0.25f;
         prof.ui.toggle_vk = 0x2D; // VK_INSERT
+        prof.ui.picture_previews = false;
         prof.ui.show_telemetry_hud = true;
         prof.ui.gamepad_enabled = false;
         prof.ui.gamepad_combo = 2;
@@ -4038,6 +4039,7 @@ void test_menu_settings_and_bookmarks() {
         CHECK(approx_eq(got.ui.pos_y, 0.06f));
         CHECK(approx_eq(got.ui.width, 0.25f));
         CHECK(got.ui.toggle_vk == 0x2D);
+        CHECK(!got.ui.picture_previews);
         CHECK(got.ui.show_telemetry_hud == true);
         CHECK(got.ui.gamepad_enabled == false);
         CHECK(got.ui.gamepad_combo == 2);
@@ -6677,6 +6679,16 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
     {
         const MenuPage spawner = trainer.build_page("veh_spawner");
         CHECK(spawner.subtitle == "VEHICLE SPAWNER (402)");
+        const auto super_page = trainer.build_page("veh_cat_super");
+        const auto* model_row = find_row(super_page, "Progen Emerus");
+        CHECK(model_row && model_row->picture.key == vise_menu::art::vehicle(vise_menu::natives::model_hash64("emerus")).key);
+        CHECK(model_row && model_row->picture.key != 0);
+        const auto boats_page = trainer.build_page("veh_cat_boats");
+        const auto* flamingo_row = find_row(boats_page, "Inflatable Flamingo");
+        CHECK(flamingo_row && flamingo_row->picture.key != 0);
+        const auto mods_preview = trainer.build_page("veh_mods");
+        const auto* paint_row = find_row(mods_preview, "Paint: Vice Sunset");
+        CHECK(paint_row && paint_row->picture.style == vise_menu::art::Style::Paint);
         const auto* police = find_row(spawner, "Police & Emergency (68)");
         const auto* service = find_row(spawner, "Service & Buses (12)");
         CHECK(police != nullptr && police->target_menu == "veh_cat_emergency");
@@ -6689,6 +6701,8 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         const MenuPage service_page = trainer.build_page("veh_cat_service");
         CHECK(service_page.rows.size() == 12u);
         CHECK(find_row(service_page, "Stanier G2 Taxi 3") != nullptr);
+        const auto* variant_preview = find_row(service_page, "Stanier G2 Taxi 3");
+        CHECK(variant_preview && variant_preview->picture.key && variant_preview->picture.badge);
         const MenuPage military_page = trainer.build_page("veh_cat_military");
         CHECK(military_page.rows.size() == 10u);
         CHECK(find_row(military_page, "Military Patriot 4") != nullptr);

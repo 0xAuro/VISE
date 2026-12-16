@@ -2,6 +2,7 @@
 
 #include "hover_preview_target.hpp"
 #include "save_protection.hpp"
+#include "preview.hpp"
 
 #include "menu_i18n.hpp"
 #include "row_key_bindings.hpp"
@@ -157,6 +158,7 @@ struct MenuSettings {
     float font_scale = 1.0f; // Menu text size multiplier on top of ui_scale (0.85x..1.30x)
     float menu_opacity = kMenuOpacityDefault; // Panel background opacity (0.80..1.00, default 0.95)
     int toggle_vk = 0x2D; // VK_INSERT (fresh default; avoids F4 conflict with Kerosene)
+    bool picture_previews = true;
     bool show_telemetry_hud = false; // Compact corner Telemetry HUD bar (default OFF)
     bool show_perf_hud = false;      // Compact corner FPS + Tick-ms profiler readout (default OFF)
     bool gamepad_enabled = true;     // Dynamic XInput & SDL3 PlayStation/Xbox gamepad navigation
@@ -201,6 +203,7 @@ enum class RowKind {
 };
 
 struct MenuRow {
+    art::Picture picture{};
     RowKind kind = RowKind::Action;
     // Stable, untranslated row id ("<page id>/<slug>"). Builders may leave it
     // empty: MenuUi derives it from the English label before translating (see
@@ -496,7 +499,7 @@ public:
     // Renders the menu + toast + optional speedometer + optional telemetry HUD onto ImDrawList.
     void render(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* title_font, ImFont* body_font, ImFont* bold_font,
-                const HudState& hud, float dt_sec);
+                const HudState& hud, float dt_sec, const art::DrawPicture& draw_picture = {});
 
     [[nodiscard]] const std::string& current_menu_id() const noexcept { return current_menu_id_; }
     [[nodiscard]] int selected_index() const noexcept { return selected_index_; }
