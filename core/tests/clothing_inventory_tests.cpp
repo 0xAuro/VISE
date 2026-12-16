@@ -701,6 +701,11 @@ void test_bounds_refund_and_two_cell_ped_arity()
     has_ctx.push_u64(over_u32);
     CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_ERR_INVALID_ARG);
 
+    NativeCallContext get_over_ctx{};
+    get_over_ctx.push_u64(0u);
+    get_over_ctx.push_u64(over_u32);
+    CHECK(registry.invoke(wardrobe_get_item_native_hash, get_over_ctx) == VISE_ERR_INVALID_ARG);
+
     has_ctx.reset();
     has_ctx.push_u64(0xC0000002u);
     has_ctx.push_u64(0u);

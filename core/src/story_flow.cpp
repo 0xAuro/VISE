@@ -380,6 +380,16 @@ struct StoryFlow::Tick {
     uint8_t original_vm_state = 0;
     std::vector<uint32_t> active_nodes{};
 };
+
+struct StoryFlow::ToggleCall {
+    StoryFlow& flow;
+    uintptr_t thread;
+    VmCall vm;
+    uint8_t original_vm_state = 0;
+    bool desired = false;
+    bool succeeded = false;
+    std::vector<uint32_t> active_nodes{};
+};
 #endif
 
 void StoryFlow::resolve(void* user)
@@ -1257,6 +1267,143 @@ void StoryFlow::run_on_story_thread(void* user)
     flow.status_ = FlowStatus::running;
     flow.waiting_for_ = "Story Flow: the story controller did not finish the jump";
     flow.deadline_ = now + jump_timeout;
+#else
+    (void)user;
+#endif
+}
+
+bool StoryFlow::set_running_sync(uintptr_t thread, bool run) noexcept
+{
+#if defined(_WIN32)
+    if (!jump_supported_ || vm_faulted_ || !thread)
+        return false;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+        return false;
+    const auto now = Clock::now();
+    expire_request(now);
+    if (op_ != Op::none)
+        return false;
+
+    ToggleCall call{*this, thread, {image_, thread, false, false}, 0, run, false, {}};
+    const auto report = invoke_guarded(toggle_on_story_thread, &call);
+    if (report.faulted || call.vm.failed) {
+        if (call.vm.entered) {
+            (void)invoke_guarded([](void* user) {
+                auto& toggle = *static_cast<ToggleCall*>(user);
+                *reinterpret_cast<volatile uint8_t*>(toggle.thread + 0x10u) =
+                    toggle.original_vm_state;
+            }, &call);
+            vm_faulted_ = true;
+        }
+        if (log_) {
+            log_(true, call.vm.entered
+                           ? "Story Flow: VM call did not complete during set_running"
+                           : "Story Flow: fault while probing script context during set_running");
+        }
+        cached_controller_ = 0;
+        return false;
+    }
+    return call.succeeded;
+#else
+    (void)thread;
+    (void)run;
+    return false;
+#endif
+}
+
+void StoryFlow::toggle_on_story_thread(void* user)
+{
+#if defined(_WIN32)
+    auto& toggle = *static_cast<ToggleCall*>(user);
+    auto& flow = toggle.flow;
+    if (!readable(toggle.thread, 0x98u) || read<uint8_t>(toggle.thread + 0x10u) != 1u)
+        return;
+    const auto root = read<uintptr_t>(toggle.thread + 0x20u);
+    const auto story = imported(root, story_program);
+    const auto shared = imported(root, shared_program);
+    if (!story || !shared || !imported(root, story_modes))
+        return;
+    if (read<uint32_t>(shared + 0xF8u) <= is_running)
+        return;
+
+    const auto slots = static_cast<uintptr_t>(__readgsqword(0x58));
+    const auto block = [&](uint32_t slot) -> uintptr_t {
+        const auto address = slots + slot * sizeof(uintptr_t);
+        if (!readable(address, sizeof(uintptr_t)))
+            return 0;
+        const auto candidate = read<uintptr_t>(address);
+        return readable(candidate + 0x1470u, 16u) &&
+               read<uintptr_t>(candidate + 0x1478u) == toggle.thread ? candidate : 0;
+    };
+    if (!find_story_tls(read<uint32_t>(flow.image_ + tls_index_rva), block))
+        return;
+
+    toggle.original_vm_state = read<uint8_t>(toggle.thread + 0x10u);
+
+    const RuntimeTypes types{
+        type_record(shared, 17881),
+        type_record(shared, 15749),
+        type_record(shared, 3830),
+        type_record(story, 3869),
+        type_record(shared, 7817),
+        type_record(shared, 11823),
+        type_record(shared, 19552),
+        type_record(shared, 14843),
+        0, 0, 0, 0, 0,
+    };
+
+    uintptr_t controller = flow.cached_controller_;
+    uintptr_t runner = 0;
+    uintptr_t context = 0;
+    if (!valid_controller_context(controller, types, runner, context)) {
+        controller = 0;
+        const auto young = read<uintptr_t>(flow.young_heap_);
+        const auto old = read<uintptr_t>(flow.old_heap_);
+        HeapObjects objects{};
+        uintptr_t budget = 1u << 30;
+        scan_heap(old, budget, types, objects);
+        if (young != old)
+            scan_heap(young, budget, types, objects);
+        if (objects.duplicate || objects.story_controller_count != 1u || !objects.any_controller ||
+            !valid_controller_context(objects.any_controller, types, runner, context))
+            return;
+        controller = objects.any_controller;
+    }
+
+    if (read<uint8_t>(controller + 56u) != 0u)
+        return;
+
+    uint64_t running = 0;
+    if (!toggle.vm.call(shared, is_running, {controller}, &running))
+        return;
+
+    const auto now = Clock::now();
+    flow.cached_controller_ = controller;
+    flow.flow_running_ = running != 0u;
+    if (dictionary_collect_nodes(read<uintptr_t>(context + 0x18u), toggle.active_nodes))
+        flow.active_nodes_ = toggle.active_nodes;
+    flow.snapshot_valid_ = true;
+    flow.snapshot_next_auto_refresh_ = now + auto_refresh_interval;
+
+    if ((running != 0u) == toggle.desired) {
+        toggle.succeeded = true;
+        return;
+    }
+
+    if (!toggle.vm.call(shared, toggle.desired ? start_flow : stop_flow, {controller}))
+        return;
+
+    running = 0;
+    if (!toggle.vm.call(shared, is_running, {controller}, &running))
+        return;
+
+    flow.flow_running_ = running != 0u;
+    if (dictionary_collect_nodes(read<uintptr_t>(context + 0x18u), toggle.active_nodes))
+        flow.active_nodes_ = toggle.active_nodes;
+    flow.snapshot_valid_ = true;
+    flow.snapshot_next_auto_refresh_ = now + auto_refresh_interval;
+    toggle.succeeded = ((running != 0u) == toggle.desired);
 #else
     (void)user;
 #endif

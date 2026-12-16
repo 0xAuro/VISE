@@ -2295,15 +2295,17 @@ std::optional<uint32_t> read_game_frame_count() noexcept
     return read.frame;
 }
 
+thread_local bool g_in_story_tick = false;
+thread_local uintptr_t g_active_script_thread = 0u;
+
 void script_tick_detour(void* script_thread)
 {
     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
 
     // Story work needs its own interpreter visit even when the trainer is
     // dispatching on a different game script. VM calls can reenter this hook.
-    thread_local bool in_story_tick = false;
     thread_local bool in_vise_tick = false;
-    if (in_story_tick) {
+    if (g_in_story_tick) {
         if (orig)
             orig(script_thread);
         return;
@@ -2312,9 +2314,9 @@ void script_tick_detour(void* script_thread)
         g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
         if (g_script_bridge.active.load(std::memory_order_acquire) &&
             g_script_bridge.story && g_script_bridge.story->pending()) {
-            in_story_tick = true;
+            g_in_story_tick = true;
             g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
-            in_story_tick = false;
+            g_in_story_tick = false;
         }
         g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_release);
     }
@@ -2419,6 +2421,7 @@ void script_tick_detour(void* script_thread)
                                 g_script_bridge.scheduler.note_tick_frame(*game_frame);
 
                             in_vise_tick = true;
+                            g_active_script_thread = reinterpret_cast<uintptr_t>(script_thread);
                             try {
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
@@ -2441,6 +2444,7 @@ void script_tick_detour(void* script_thread)
                                 }
                             } catch (...) {
                             }
+                            g_active_script_thread = 0u;
                             in_vise_tick = false;
 
                             const uint64_t ticks =
@@ -2918,9 +2922,10 @@ int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void
     return 0;
 #else
     if (add) {
-        if (!post || !g_script_trace.site || !g_script_trace.toggle(true))
+        if (!post || !g_script_trace.site)
             return 0;
         bool armed = false;
+        bool inserted = false;
         {
             std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
             g_vh_native_tap.post = post;
@@ -2930,18 +2935,35 @@ int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void
                 try {
                     g_vh_native_tap.ids.push_back(id);
                     armed = true;
+                    inserted = true;
                 } catch (...) {
                     armed = false;
                 }
             } else {
                 armed = true;
             }
+            // Publish count BEFORE toggling the hook so a concurrent remove on
+            // another thread cannot observe count == 0 and uninstall the hook.
             g_vh_native_tap.count.store(static_cast<uint32_t>(g_vh_native_tap.ids.size()),
                                         std::memory_order_release);
         }
-        if (!armed && g_vh_native_tap.count.load(std::memory_order_acquire) == 0u)
-            (void)g_script_trace.toggle(g_tracer.is_enabled());
-        return armed ? 1 : 0;
+        if (!armed)
+            return 0;
+        if (!g_script_trace.toggle(true)) {
+            if (inserted) {
+                std::lock_guard<std::mutex> lock(g_vh_native_tap.mutex);
+                const auto found =
+                    std::find(g_vh_native_tap.ids.begin(), g_vh_native_tap.ids.end(), id);
+                if (found != g_vh_native_tap.ids.end())
+                    g_vh_native_tap.ids.erase(found);
+                if (g_vh_native_tap.ids.empty())
+                    g_vh_native_tap.post = nullptr;
+                g_vh_native_tap.count.store(static_cast<uint32_t>(g_vh_native_tap.ids.size()),
+                                            std::memory_order_release);
+            }
+            return 0;
+        }
+        return 1;
     }
 
     bool empty = false;
@@ -6004,8 +6026,17 @@ private:
             vicehook_options.get_gameui_api = [](void*, void* out_api, uint32_t api_size) -> int {
                 return vise_core_get_gameui_api(out_api, api_size);
             };
-            // StartFlow/StopFlow in story_flow.cpp are shared-program PCs (0x38B381 /
-            // 0x38B3B8), not prologue-checked binary RVAs. Leave set_flow_running null.
+            vicehook_options.set_flow_running = [](void*, int run) -> int {
+                if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
+                    return 0;
+                struct StoryTickGuard {
+                    bool prev;
+                    explicit StoryTickGuard() noexcept : prev(g_in_story_tick) { g_in_story_tick = true; }
+                    ~StoryTickGuard() noexcept { g_in_story_tick = prev; }
+                } guard;
+                (void)guard;
+                return g_script_bridge.story->set_running_sync(g_active_script_thread, run != 0) ? 1 : 0;
+            };
             vicehook_options.native_watch_tap =
                 [](void*, uint64_t id, int add, vise_vh_native_post_fn post, void* post_ctx) -> int {
                     return vh_native_watch_bind(id, add, post, post_ctx);

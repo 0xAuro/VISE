@@ -21,12 +21,17 @@ public:
     void tick(uintptr_t thread) noexcept;
     // Sample on normal VISE ticks as well, even with no flow request pending.
     void sample_mission_flag() noexcept;
+    // Synchronously toggle StopFlow (run=false) or StartFlow (run=true) on the
+    // active 1.0.2.1 story VM thread and confirm IsRunning matches `run`.
+    bool set_running_sync(uintptr_t thread, bool run) noexcept;
 
 private:
     enum class Op : uint8_t { none, jump, pass };
     struct Tick;
+    struct ToggleCall;
     static void resolve(void* user);
     static void run_on_story_thread(void* user);
+    static void toggle_on_story_thread(void* user);
     static vise_status_t VISE_CALL run_native(void* user, NativeCallContext& ctx) noexcept;
     static vise_status_t VISE_CALL active_native(void* user, NativeCallContext& ctx) noexcept;
     static vise_status_t VISE_CALL status_native(void* user, NativeCallContext& ctx) noexcept;

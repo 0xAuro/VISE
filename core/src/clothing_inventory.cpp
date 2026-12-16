@@ -591,10 +591,8 @@ vise_status_t wardrobe_get_item_native(void* user, NativeCallContext& ctx) noexc
     const uint64_t ped_lo = ctx.arg_u64(0);
     const uint64_t ped_hi = has_hi ? ctx.arg_u64(1) : 0u;
     const uint64_t raw_index = ctx.arg_u64(has_hi ? 2u : 1u);
-    if (raw_index > UINT32_MAX) {
-        ctx.set_return_u64(0u);
-        return VISE_OK;
-    }
+    if (raw_index > UINT32_MAX)
+        return VISE_ERR_INVALID_ARG;
     ctx.set_return_u64(
         wardrobe_get_item(*state, ped_lo, static_cast<uint32_t>(raw_index), ped_hi, has_hi));
     return VISE_OK;
