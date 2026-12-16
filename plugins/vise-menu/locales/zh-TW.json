@@ -596,5 +596,13 @@
   "ALL WARDROBE ITEMS": "全部衣櫃物品",
   "DELETE BOOKMARK": "刪除書籤",
   "DELETE LOADOUT": "刪除配置",
-  "EXAMPLE LUAU MODS": "示例 Luau 模組"
+  "EXAMPLE LUAU MODS": "示例 Luau 模組",
+  "Active Story Nodes": "進行中的劇情節點",
+  "Skip / Pass Active Node": "跳過／通過進行中節點",
+  "Refresh Active Story Nodes": "重新整理進行中的劇情節點",
+  "Search All Flow Nodes": "搜尋全部流程節點",
+  "No Active Story Nodes": "沒有進行中的劇情節點",
+  "Story Flow Snapshot Pending": "劇情流程快照尚未就緒",
+  "Live scripts running in scripts/ out of vise-luau's configured active script limit.": "scripts/ 中正在執行的即時腳本，上限為 vise-luau 設定的作用中腳本數量。",
+  "Story node is no longer active. Refresh Active Story Nodes and try again.": "劇情節點已不再進行中。請重新整理進行中的劇情節點後再試。"
 }

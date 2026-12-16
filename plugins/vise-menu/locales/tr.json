@@ -1352,7 +1352,7 @@
   "Active Radio Station": "Etkin Radyo İstasyonu",
   "Live AUDIO::_GET_PLAYER_RADIO_STATION_HASH readout.": "Canlı AUDIO::_GET_PLAYER_RADIO_STATION_HASH okuması.",
   "Active Luau Scripts": "Etkin Luau Betikleri",
-  "Active scripts in scripts/ out of vise-luau's 8-script limit.": "vise-luau'nun 8 betik sınırı içinde scripts/ klasöründeki etkin betikler.",
+  "Active scripts in scripts/ out of vise-luau's configured active script limit.": "scripts/ klasöründeki etkin betikler, vise-luau'nun yapılandırılmış etkin betik sınırına göredir.",
   "VISE Menu Build": "VISE Menü Sürümü",
   "Loaded plugin version and target GTA VI build.": "Yüklü eklenti sürümü ve hedef GTA VI sürümü.",
   "Log Full Telemetry Snapshot": "Tam Telemetri Anlık Görüntüsünü Günlüğe Yaz",
@@ -1407,7 +1407,7 @@
   "Total on_script_tick execution time in milliseconds (last / 64-tick avg / peak).": "Toplam on_script_tick yürütme süresi, milisaniye cinsinden (son / 64 tick ort. / tepe).",
   "Cumulative trainer script ticks processed since plugin attach.": "Eklenti bağlandığından beri işlenen toplam trainer betik tick'i.",
   "Per-subsystem tick timing in ms (last / rolling avg / peak).": "Alt sistem başına tick zamanlaması, ms cinsinden (son / kayan ort. / tepe).",
-  "Live scripts running in scripts/ out of vise-luau's 8-script limit.": "vise-luau'nun 8 betik sınırı içinde scripts/ klasöründe çalışan canlı betikler.",
+  "Live scripts running in scripts/ out of vise-luau's configured active script limit.": "scripts/ klasöründe çalışan canlı betikler, vise-luau'nun yapılandırılmış etkin betik sınırına göredir.",
   "Extension Bridge Registry": "Uzantı Köprüsü Kayıt Defteri",
   "Custom menus and items registered over the C ABI / Luau JSON bridge.": "C ABI / Luau JSON köprüsü üzerinden kaydedilen özel menüler ve öğeler.",
   "Shows a lightweight corner pill with live FPS, average tick ms, and peak tick ms (auto-saved).": "Canlı FPS, ortalama tick ms ve tepe tick ms gösteren hafif bir köşe hapı gösterir (otomatik kaydedilir).",
@@ -2119,5 +2119,12 @@
   "ALL ANIMATIONS (": "TÜM ANİMASYONLAR (",
   "ANIMATIONS": "ANİMASYONLAR",
   "VERIFIED MISSIONS (1.0.2.1)  [/ SEARCH]": "DOĞRULANMIŞ GÖREVLER (1.0.2.1)  [/ ARA]",
-  "ALL STORY MISSIONS (": "TÜM HİKÂYE GÖREVLERİ ("
+  "ALL STORY MISSIONS (": "TÜM HİKÂYE GÖREVLERİ (",
+  "Active Story Nodes": "Etkin Hikaye Düğümleri",
+  "Skip / Pass Active Node": "Etkin Düğümü Atla / Geç",
+  "Refresh Active Story Nodes": "Etkin Hikaye Düğümlerini Yenile",
+  "Search All Flow Nodes": "Tüm Akış Düğümlerini Ara",
+  "No Active Story Nodes": "Etkin Hikaye Düğümü Yok",
+  "Story Flow Snapshot Pending": "Hikaye Akışı Anlık Görüntüsü Bekleniyor",
+  "Story node is no longer active. Refresh Active Story Nodes and try again.": "Hikaye düğümü artık etkin değil. Etkin Hikaye Düğümlerini Yenile'ye basıp yeniden deneyin."
 }

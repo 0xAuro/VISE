@@ -116,6 +116,11 @@ std::atomic<uint64_t> g_cached_base_verified_ms{0};
 std::atomic<uint64_t> g_last_base_miss_ms{0};
 std::atomic<bool> g_cached_base_from_host{false};
 std::atomic<int32_t> g_cached_tls_slot{-1};
+// Plate RVA exec gate, keyed by image base. 1 = the four read targets are executable,
+// -1 = checked and not. Success sticks for that base so driving does not re-query.
+std::atomic<uintptr_t> g_plate_read_exec_base{0};
+std::atomic<int> g_plate_read_exec_state{0};
+std::atomic<uint64_t> g_plate_read_exec_checked_ms{0};
 
 constexpr uint64_t kImageBaseReverifyIntervalMs = 5000u;
 constexpr uint64_t kImageBaseMissBackoffMs      = 2000u;
@@ -249,6 +254,11 @@ bool safe_write_bytes(uintptr_t addr, const void* src, size_t len) noexcept {
 template <typename T>
 bool safe_read(uintptr_t addr, T& out) noexcept {
     return safe_read_bytes(addr, &out, sizeof(T));
+}
+
+template <typename T>
+bool safe_read_cached(uintptr_t addr, T& out, ReadableRegionCache& cache) noexcept {
+    return safe_read_bytes_cached(addr, &out, sizeof(T), cache);
 }
 
 template <typename T>
@@ -804,10 +814,68 @@ bool seh_read_vehicle_mod_part(uintptr_t base,
 #endif
 }
 
+// One slot per pointer class. A single-slot ReadableRegionCache would miss on the
+// next address and call VirtualQuery again every HUD refresh.
+struct PlateReadRegions {
+    uintptr_t image_base = 0;
+    ReadableRegionCache vehicle{};
+    ReadableRegionCache visual{};
+    ReadableRegionCache plate{};
+    ReadableRegionCache text{};
+
+    void use_base(uintptr_t base) noexcept {
+        if (image_base == base) {
+            return;
+        }
+        image_base = base;
+        vehicle = {};
+        visual = {};
+        plate = {};
+        text = {};
+    }
+
+    void clear() noexcept {
+        vehicle = {};
+        visual = {};
+        plate = {};
+        text = {};
+    }
+};
+
+thread_local PlateReadRegions g_plate_regions{};
+
+bool plate_read_exec_ready(uintptr_t base) noexcept {
+    if (base == 0u) {
+        return false;
+    }
+    const uint64_t now = GetTickCount64();
+    if (g_plate_read_exec_base.load(std::memory_order_acquire) == base) {
+        const int state = g_plate_read_exec_state.load(std::memory_order_acquire);
+        if (state > 0) {
+            return true;
+        }
+        if (state < 0) {
+            const uint64_t checked = g_plate_read_exec_checked_ms.load(std::memory_order_acquire);
+            if (checked != 0u && (now - checked) < kImageBaseReverifyIntervalMs) {
+                return false;
+            }
+        }
+    }
+    const bool ok = is_exec_rva(kRvaVehicleResolve) &&
+                    is_exec_rva(kRvaVehicleVisualC16) &&
+                    is_exec_rva(kRvaGetPlateData) &&
+                    is_exec_rva(kRvaGetPlateText);
+    g_plate_read_exec_base.store(base, std::memory_order_release);
+    g_plate_read_exec_state.store(ok ? 1 : -1, std::memory_order_release);
+    g_plate_read_exec_checked_ms.store(now, std::memory_order_release);
+    return ok;
+}
+
 bool seh_read_vehicle_plate_text(uintptr_t base,
                                  vise::NativeHandle vehicle,
                                  char out_buf[9]) noexcept {
     std::memset(out_buf, 0, 9u);
+    g_plate_regions.use_base(base);
     alignas(16) vise::NativeHandle veh_copy = vehicle;
 #if defined(_MSC_VER)
     __try {
@@ -823,20 +891,23 @@ bool seh_read_vehicle_plate_text(uintptr_t base,
 
         const uintptr_t veh_ptr = resolve_veh(&veh_copy);
         uint32_t ecs_handle = 0u;
-        if (veh_ptr == 0u || !safe_read(veh_ptr + 0x9Cu, ecs_handle) || ecs_handle == 0u) {
+        if (veh_ptr == 0u || !safe_read_cached(veh_ptr + 0x9Cu, ecs_handle, g_plate_regions.vehicle) ||
+            ecs_handle == 0u) {
             return false;
         }
         const uintptr_t c16 = get_c16(ecs_handle);
         uintptr_t tagged_owner = 0u;
-        if (c16 == 0u || !safe_read(c16 + 0x08u, tagged_owner) || tagged_owner == 0u) {
+        if (c16 == 0u || !safe_read_cached(c16 + 0x08u, tagged_owner, g_plate_regions.visual) ||
+            tagged_owner == 0u) {
             return false;
         }
         const uintptr_t plate_data = get_plate_data(reinterpret_cast<void*>(tagged_owner));
-        if (plate_data == 0u || !is_readable_region(plate_data, 0x90u)) {
+        if (plate_data == 0u || !is_readable_region_cached(plate_data, 0x90u, g_plate_regions.plate)) {
             return false;
         }
         const char* decoded = get_plate_text(reinterpret_cast<void*>(plate_data));
-        if (decoded == nullptr || !is_readable_region(reinterpret_cast<uintptr_t>(decoded), 8u)) {
+        if (decoded == nullptr ||
+            !is_readable_region_cached(reinterpret_cast<uintptr_t>(decoded), 8u, g_plate_regions.text)) {
             return false;
         }
         for (size_t i = 0u; i < kMaxPlateTextLen; ++i) {
@@ -850,6 +921,7 @@ bool seh_read_vehicle_plate_text(uintptr_t base,
         return true;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_plate_regions.clear();
         std::memset(out_buf, 0, 9u);
         return false;
     }
@@ -2538,11 +2610,7 @@ bool plate_writer_ready() noexcept {
 bool read_vehicle_plate_text(vise::NativeHandle vehicle, std::string& out_text) noexcept {
     out_text.clear();
     const uintptr_t base = game_image_base();
-    if (base == 0u || !vehicle.valid() ||
-        !is_exec_rva(kRvaVehicleResolve) ||
-        !is_exec_rva(kRvaVehicleVisualC16) ||
-        !is_exec_rva(kRvaGetPlateData) ||
-        !is_exec_rva(kRvaGetPlateText)) {
+    if (base == 0u || !vehicle.valid() || !plate_read_exec_ready(base)) {
         return false;
     }
     char raw_buf[9]{};

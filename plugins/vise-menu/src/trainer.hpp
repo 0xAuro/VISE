@@ -45,6 +45,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -525,6 +526,9 @@ public:
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
+    // Overlay thread publishes the page currently on screen. The script thread
+    // uses it to skip story-node polling on every other menu.
+    void set_open_menu_page(std::string_view page_id);
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
     [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
@@ -1399,6 +1403,7 @@ private:
     MenuPage build_story_flow_active_page();
     MenuPage build_story_flow_active_node_detail(uint32_t node);
     void refresh_story_flow_active_snapshot(bool force_core_refresh);
+    void notify_story_flow_refreshed();
     void request_pass_active_story_node(uint32_t node, const std::string& label);
     void advance_story_flow_status();
     [[nodiscard]] bool story_flow_pending() const;
@@ -1789,6 +1794,7 @@ private:
     bool crash_guard_active_ = false;
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> menu_open_{false};
+    std::string open_menu_page_; // Guarded by state_mutex_. Empty when the menu is closed.
     std::atomic<uint64_t> script_tick_count_{0};
     std::atomic<std::chrono::steady_clock::time_point> last_script_tick_{};
     std::atomic<bool> warned_waiting_for_script_{false};

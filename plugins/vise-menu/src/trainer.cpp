@@ -7230,6 +7230,14 @@ void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept 
     menu_search_active_.store(search_active, std::memory_order_release);
 }
 
+void Trainer::set_open_menu_page(std::string_view page_id) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (open_menu_page_ == page_id) {
+        return;
+    }
+    open_menu_page_.assign(page_id.begin(), page_id.end());
+}
+
 void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {
     std::lock_guard<std::mutex> lk(hud_mutex_);
     active_gamepad_kind_ = kind;
@@ -15555,7 +15563,7 @@ MenuPage Trainer::build_live_diagnostics_page() {
         radio_right));
     p.rows.push_back(make_action(
         "Active Luau Scripts",
-        "Active scripts in scripts/ out of vise-luau's 8-script limit.",
+        "Live scripts running in scripts/ out of vise-luau's configured active script limit.",
         {},
         luau_right));
     {

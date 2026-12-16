@@ -56,6 +56,13 @@ std::string format_story_node_label(uint32_t node) {
     return "Flow node " + hash;
 }
 
+// The 1 Hz active-node walk is only useful while those rows are on screen.
+bool story_nodes_page_open(std::string_view id) noexcept {
+    constexpr std::string_view kActiveNode = "story_flow_active_node_";
+    return id == "story_flow_active" || id == "world_missions" ||
+           (id.size() > kActiveNode.size() && id.starts_with(kActiveNode));
+}
+
 } // namespace
 
 void Trainer::add_story_flow_catalog_rows(MenuPage& page) {
@@ -142,21 +149,7 @@ MenuPage Trainer::build_story_flow_active_page() {
         [this]() {
             enqueue([this]() {
                 refresh_story_flow_active_snapshot(true);
-                bool ok = false;
-                bool run = false;
-                std::size_t count = 0;
-                {
-                    std::lock_guard lock(state_mutex_);
-                    ok = story_flow_available_;
-                    run = story_flow_running_live_;
-                    count = active_story_nodes_cache_.size();
-                }
-                if (!ok) {
-                    notify("Story Flow inspection is unavailable in this session");
-                } else {
-                    notify("Story Flow refresh queued (" + std::to_string(count) + " cached, runner " +
-                           std::string(run ? "running" : "paused") + ")");
-                }
+                notify_story_flow_refreshed();
             });
         },
         status_badge));
@@ -168,7 +161,10 @@ MenuPage Trainer::build_story_flow_active_page() {
             available ? "No active nodes are currently present in FlowContext. Press Refresh above to re-sample."
                       : "Enter gameplay on 1.0.2.1 and press Refresh Active Story Nodes above.",
             [this]() {
-                enqueue([this]() { refresh_story_flow_active_snapshot(true); });
+                enqueue([this]() {
+                    refresh_story_flow_active_snapshot(true);
+                    notify_story_flow_refreshed();
+                });
             },
             available ? "0" : "WAIT"));
         return page;
@@ -250,7 +246,7 @@ MenuPage Trainer::build_story_flow_active_node_detail(uint32_t node) {
         [this]() {
             enqueue([this]() {
                 refresh_story_flow_active_snapshot(true);
-                notify("Story Flow refresh queued");
+                notify_story_flow_refreshed();
             });
         },
         is_active_now ? "ACTIVE" : "NOT ACTIVE"));
@@ -395,6 +391,16 @@ void Trainer::request_pass_active_story_node(uint32_t node, const std::string& l
             notify("Restore the original protagonist before modifying Story Flow");
             return;
         }
+        {
+            std::lock_guard lock(state_mutex_);
+            const bool live = std::find(active_story_nodes_cache_.begin(),
+                                        active_story_nodes_cache_.end(),
+                                        node) != active_story_nodes_cache_.end();
+            if (!live) {
+                notify("Story node is no longer active. Refresh Active Story Nodes and try again.");
+                return;
+            }
+        }
         vise::NativeCall mission_active{};
         if (!inv_.call_raw(vise::story::mission_active_hash, mission_active)) {
             notify("Story Flow pass is unavailable in this session");
@@ -455,6 +461,20 @@ void Trainer::refresh_story_flow_active_snapshot(bool force_core_refresh) {
     active_story_nodes_cache_ = std::move(nodes);
 }
 
+void Trainer::notify_story_flow_refreshed() {
+    bool ok = false;
+    std::size_t count = 0;
+    {
+        std::lock_guard lock(state_mutex_);
+        ok = story_flow_available_;
+        count = active_story_nodes_cache_.size();
+    }
+    if (!ok)
+        notify("Story Flow inspection is unavailable in this session");
+    else
+        notify("Story Flow refreshed (" + std::to_string(count) + " active)");
+}
+
 bool Trainer::story_flow_pending() const {
     vise::NativeCall call{};
     if (!inv_.call_raw(vise::story::flow_status_hash, call))
@@ -465,8 +485,12 @@ bool Trainer::story_flow_pending() const {
 
 void Trainer::advance_story_flow_status() {
     const auto now = std::chrono::steady_clock::now();
-    if ((menu_open_.load(std::memory_order_relaxed) || watched_story_node_ != 0u) &&
-        now >= next_story_active_poll_) {
+    bool page_open = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        page_open = story_nodes_page_open(open_menu_page_);
+    }
+    if (page_open && now >= next_story_active_poll_) {
         refresh_story_flow_active_snapshot(false);
         next_story_active_poll_ = now + std::chrono::seconds(1);
     }

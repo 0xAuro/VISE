@@ -16,6 +16,8 @@
 #include "../src/vehicle_favorites.hpp"
 #include "../src/world_poi_catalog.hpp"
 
+#include <vise_story.hpp>
+
 #include <imgui.h>
 
 #include <array>
@@ -4328,7 +4330,9 @@ void test_menu_settings_and_bookmarks() {
         CHECK(r_wanted != nullptr && r_wanted->right_text == "3 / 6 Stars");
         CHECK(r_radio != nullptr && r_radio->right_text == "0x12345678");
         CHECK(r_luau != nullptr &&
-              r_luau->right_text.find("/ " + std::to_string(kLuauActiveScriptLimit)) != std::string::npos);
+              r_luau->right_text.find("/ " + std::to_string(kLuauActiveScriptLimit)) != std::string::npos &&
+              r_luau->description.find("8-script") == std::string::npos &&
+              r_luau->description.find("configured active script limit") != std::string::npos);
         CHECK(r_build != nullptr && r_build->right_text.find("1.0.2.1") != std::string::npos);
         CHECK(r_log != nullptr && r_log->on_activate);
         CHECK(r_savebm != nullptr && r_savebm->on_activate);
@@ -13579,6 +13583,173 @@ void test_vehicle_handling_no_per_frame_rescan() {
     trainer.detach_host();
 }
 
+void test_story_flow_page_gate_and_pass() {
+    using namespace vise_menu;
+
+    struct StoryHost {
+        vise::NativeHandle ped{0xA101u, 0xB202u};
+        int running_calls = 0;
+        int pass_calls = 0;
+        uint32_t active_node = 0;
+        uint32_t active_count = 0;
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) noexcept {}
+
+        static vise_status_t VISE_CALL query_cap(void*, vise_str_view_t name, int32_t* out) noexcept {
+            if (!out) {
+                return VISE_ERR_INVALID_ARG;
+            }
+            const std::string_view sv(name.data, name.len);
+            *out = (sv == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+
+        static vise_status_t VISE_CALL invoke(void* user, uint64_t hash, vise_native_ctx_v1* nc) noexcept {
+            auto* st = static_cast<StoryHost*>(user);
+            if (!st || !nc) {
+                return VISE_ERR_INVALID_ARG;
+            }
+            nc->return_count = 0u;
+            auto ret_u64 = [&](uint64_t v) {
+                nc->returns[0] = v;
+                nc->return_count = 1u;
+            };
+            auto ret_bool = [&](bool v) { ret_u64(v ? 1u : 0u); };
+            auto ret_handle = [&](vise::NativeHandle h) {
+                nc->returns[0] = h.lo;
+                nc->returns[1] = h.hi;
+                nc->return_count = 2u;
+            };
+            if (hash == natives::hash::GET_PLAYER_PED || hash == natives::hash::PLAYER_PED_ID) {
+                ret_handle(st->ped);
+                return VISE_OK;
+            }
+            if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                ret_bool(true);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_is_running_hash) {
+                ++st->running_calls;
+                ret_bool(st->active_count > 0u);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_active_count_hash) {
+                ret_u64(st->active_count);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_active_node_hash) {
+                const uint32_t index = nc->arg_count > 0u ? static_cast<uint32_t>(nc->args[0]) : 0u;
+                ret_u64(index == 0u ? st->active_node : 0u);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_refresh_hash || hash == vise::story::mission_active_hash) {
+                ret_bool(hash == vise::story::flow_refresh_hash);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_pass_node_hash) {
+                ++st->pass_calls;
+                CHECK(nc->arg_count >= 2u);
+                CHECK(static_cast<uint32_t>(nc->args[0]) == 0x8584206Eu);
+                CHECK(static_cast<int32_t>(nc->args[1]) == 0);
+                ret_bool(true);
+                return VISE_OK;
+            }
+            if (hash == vise::story::flow_status_hash) {
+                ret_u64(0u);
+                return VISE_OK;
+            }
+            return VISE_OK;
+        }
+    };
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) {
+            if (row.label == label) {
+                return &row;
+            }
+        }
+        return nullptr;
+    };
+
+    StoryHost mock{};
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &StoryHost::log_fn;
+    host.query_capability = &StoryHost::query_cap;
+    host.invoke_native = &StoryHost::invoke;
+
+    std::vector<std::string> toasts;
+    Trainer trainer;
+    trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+
+    auto tick_page = [&](const char* page) {
+        trainer.set_open_menu_page(page);
+        trainer.on_script_tick(0.016);
+    };
+
+    tick_page("vehicle");
+    CHECK(mock.running_calls == 0);
+    tick_page("world_missions");
+    CHECK(mock.running_calls == 1);
+    tick_page("world_missions");
+    CHECK(mock.running_calls == 1);
+    trainer.set_open_menu_page("vehicle");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    trainer.on_script_tick(0.016);
+    CHECK(mock.running_calls == 1);
+    tick_page("story_flow_active_node_8584206E");
+    CHECK(mock.running_calls == 2);
+    tick_page("story_flow_active");
+    CHECK(mock.running_calls == 2);
+
+    {
+        const MenuPage detail = trainer.build_page("story_flow_active_node_8584206E");
+        const MenuRow* pass = find_row(detail, "Skip / Pass Active Node");
+        CHECK(pass != nullptr && pass->right_text == "STALE" && static_cast<bool>(pass->on_activate));
+        toasts.clear();
+        pass->on_activate();
+        CHECK(!toasts.empty() && toasts.back().find("Press again") != std::string::npos);
+        pass->on_activate();
+        trainer.on_script_tick(0.016);
+        CHECK(mock.pass_calls == 0);
+        bool stale = false;
+        for (const auto& toast : toasts) {
+            if (toast.find("no longer active") != std::string::npos &&
+                toast.find("Refresh Active Story Nodes") != std::string::npos) {
+                stale = true;
+            }
+        }
+        CHECK(stale);
+    }
+
+    mock.active_count = 1u;
+    mock.active_node = 0x8584206Eu;
+    {
+        const MenuPage active = trainer.build_page("story_flow_active");
+        const MenuRow* refresh = find_row(active, "Refresh Active Story Nodes");
+        CHECK(refresh != nullptr && static_cast<bool>(refresh->on_activate));
+        toasts.clear();
+        refresh->on_activate();
+        trainer.on_script_tick(0.016);
+        CHECK(!toasts.empty() && toasts.back() == "Story Flow refreshed (1 active)");
+    }
+    {
+        const MenuPage detail = trainer.build_page("story_flow_active_node_8584206E");
+        const MenuRow* pass = find_row(detail, "Skip / Pass Active Node");
+        CHECK(pass != nullptr && pass->right_text == "PASS (0)" && static_cast<bool>(pass->on_activate));
+        pass->on_activate();
+        pass->on_activate();
+        const int before = mock.pass_calls;
+        trainer.on_script_tick(0.016);
+        CHECK(mock.pass_calls == before + 1);
+    }
+    trainer.detach_host();
+}
+
 int main() {
     test_save_protection_warning();
     test_training_and_sandbox_pages();
@@ -13630,6 +13801,7 @@ int main() {
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
     test_vehicle_handling_no_per_frame_rescan();
+    test_story_flow_page_gate_and_pass();
     test_playstation_hints_and_controller_diagnostics();
     test_row_key_bindings_menu_ui();
 
