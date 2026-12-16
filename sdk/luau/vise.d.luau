@@ -7677,6 +7677,23 @@ type ViseGameUiPhoneCallState = {
     can_launch: boolean,
 }
 
+type ViseGameUiPhoneFocusKind = "none" | "vise_app" | "native_overlay" | "stock_app"
+
+type ViseGameUiPhoneState = {
+    home_active: boolean,
+    home_fill_active: boolean,
+    native_overlay_busy: boolean,
+    focused_app_id: number,
+    focused_app_kind: ViseGameUiPhoneFocusKind,
+    focused_tile_id: number,
+    focused_slot: number,
+    home_fill_generation: number,
+    home_clear_generation: number,
+    home_change_generation: number,
+    overlay_token: number,
+    overlay_label: string?,
+}
+
 type ViseGameUiPhoneApp = {
     id: number, tile_id: number, label_hash: number, slot: number,
     custom: boolean, locked: boolean, display_name: string?,
@@ -7724,6 +7741,12 @@ type ViseGameUiPhoneApi = {
     call_end: (id: number?) -> (boolean, string?),
     -- Returns a lock-free snapshot of the native UiCallScreen state (safe on UI & tick threads).
     call_state: () -> (ViseGameUiPhoneCallState | boolean, string?),
+    -- Returns a thread-safe snapshot of phone home lifecycle, grid clear/fill generations, focus state,
+    -- and native/Luau overlay occupancy (safe on UI & tick threads).
+    screen_state: () -> (ViseGameUiPhoneState | boolean, string?),
+    -- Claims (active = true) or releases (active = false) overlay occupancy over the phone home screen.
+    -- Auto-resets on phone close, home-grid clear/fill, core restart, and script unload.
+    overlay_set: (token: number?, active: boolean, label: string?) -> (boolean, string?),
 }
 
 type ViseGameUiPauseApi = {

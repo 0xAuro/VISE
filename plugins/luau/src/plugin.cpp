@@ -1555,6 +1555,8 @@ private:
     static int gameui_phone_call_update(lua_State*);
     static int gameui_phone_call_end(lua_State*);
     static int gameui_phone_call_state(lua_State*);
+    static int gameui_phone_screen_state(lua_State*);
+    static int gameui_phone_overlay_set(lua_State*);
     static int gameui_pause_row_add(lua_State*);
     static int gameui_pause_row_remove(lua_State*);
     static int gameui_settings_section_add(lua_State*);
@@ -1682,6 +1684,7 @@ private:
     std::vector<uint32_t> owned_label_watches_;
     std::vector<uint32_t> owned_phone_contacts_;
     uint32_t owned_phone_call_id_ = 0u;
+    uint32_t owned_phone_overlay_token_ = 0u;
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
@@ -2274,7 +2277,7 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
     lua_setfield(vm, -2, "save_set");
 
-    lua_createtable(vm, 0, 26);
+    lua_createtable(vm, 0, 28);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
@@ -2327,6 +2330,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "call_end");
     lua_pushcfunction(vm, gameui_phone_call_state, "vise.gameui.phone.call_state");
     lua_setfield(vm, -2, "call_state");
+    lua_pushcfunction(vm, gameui_phone_screen_state, "vise.gameui.phone.screen_state");
+    lua_setfield(vm, -2, "screen_state");
+    lua_pushcfunction(vm, gameui_phone_overlay_set, "vise.gameui.phone.overlay_set");
+    lua_setfield(vm, -2, "overlay_set");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "phone");
 
@@ -7253,7 +7260,8 @@ void Script::release_gameui_entries() noexcept
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
                  owned_phone_contacts_.empty() && owned_phone_apps_.empty() &&
-                 owned_label_watches_.empty() && owned_phone_call_id_ == 0u))
+                 owned_label_watches_.empty() && owned_phone_call_id_ == 0u &&
+                 owned_phone_overlay_token_ == 0u))
         return;
     const auto* bridge = gameui_bridge(vm_.get());
     if (bridge && bridge->prompt_hide) {
@@ -7299,6 +7307,13 @@ void Script::release_gameui_entries() noexcept
         (void)bridge->phone_call_end(bridge->ctx, owned_phone_call_id_);
     }
     owned_phone_call_id_ = 0u;
+    if (owned_phone_overlay_token_ != 0u && bridge &&
+        gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_overlay_set),
+                          sizeof(bridge->phone_overlay_set)) &&
+        bridge->phone_overlay_set) {
+        (void)bridge->phone_overlay_set(bridge->ctx, owned_phone_overlay_token_, 0, nullptr);
+    }
+    owned_phone_overlay_token_ = 0u;
 }
 
 int Script::gameui_phone_reminder_add(lua_State* vm)
@@ -7631,6 +7646,128 @@ int Script::gameui_phone_call_state(lua_State* vm)
     lua_pushboolean(vm, info.can_launch != 0u ? 1 : 0);
     lua_setfield(vm, -2, "can_launch");
     return 1;
+}
+
+namespace {
+
+const char* phone_focus_kind_name(uint32_t kind) noexcept
+{
+    switch (kind) {
+    case VISE_GAMEUI_PHONE_FOCUS_VISE_APP:
+        return "vise_app";
+    case VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY:
+        return "native_overlay";
+    case VISE_GAMEUI_PHONE_FOCUS_STOCK_APP:
+        return "stock_app";
+    default:
+        return "none";
+    }
+}
+
+} // namespace
+
+// vise.gameui.phone.screen_state() -> table | false, reason
+int Script::gameui_phone_screen_state(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_screen_state),
+                           sizeof(bridge->phone_screen_state)) ||
+        !bridge->phone_screen_state)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    vise_gameui_phone_state_v1 state{};
+    state.size = static_cast<uint32_t>(sizeof(state));
+    const vise_status_t status = bridge->phone_screen_state(bridge->ctx, &state);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+
+    lua_createtable(vm, 0, 12);
+    lua_pushboolean(vm, state.home_active != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "home_active");
+    lua_pushboolean(vm, state.home_fill_active != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "home_fill_active");
+    lua_pushboolean(vm, state.native_overlay_busy != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "native_overlay_busy");
+    lua_pushnumber(vm, static_cast<double>(state.focused_app_id));
+    lua_setfield(vm, -2, "focused_app_id");
+    lua_pushstring(vm, phone_focus_kind_name(state.focused_app_kind));
+    lua_setfield(vm, -2, "focused_app_kind");
+    lua_pushnumber(vm, static_cast<double>(state.focused_tile_id));
+    lua_setfield(vm, -2, "focused_tile_id");
+    lua_pushnumber(vm, static_cast<double>(state.focused_slot));
+    lua_setfield(vm, -2, "focused_slot");
+    lua_pushnumber(vm, static_cast<double>(state.home_fill_generation));
+    lua_setfield(vm, -2, "home_fill_generation");
+    lua_pushnumber(vm, static_cast<double>(state.home_clear_generation));
+    lua_setfield(vm, -2, "home_clear_generation");
+    lua_pushnumber(vm, static_cast<double>(state.home_change_generation));
+    lua_setfield(vm, -2, "home_change_generation");
+    lua_pushnumber(vm, static_cast<double>(state.overlay_token));
+    lua_setfield(vm, -2, "overlay_token");
+    if (state.overlay_label[0] != '\0') {
+        const auto* end =
+            std::find(std::begin(state.overlay_label), std::end(state.overlay_label), '\0');
+        lua_pushlstring(vm, state.overlay_label,
+                        static_cast<std::size_t>(end - state.overlay_label));
+        lua_setfield(vm, -2, "overlay_label");
+    }
+    return 1;
+}
+
+// vise.gameui.phone.overlay_set(token, active, label?) -> true | false, reason
+int Script::gameui_phone_overlay_set(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_overlay_set),
+                           sizeof(bridge->phone_overlay_set)) ||
+        !bridge->phone_overlay_set)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    if (lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const bool active = lua_toboolean(vm, 2) != 0;
+
+    if (active) {
+        uint32_t token = 0u;
+        if (!read_gameui_id(vm, 1, token))
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        const char* label = nullptr;
+        if (!lua_isnoneornil(vm, 3)) {
+            if (lua_type(vm, 3) != LUA_TSTRING)
+                return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+            std::size_t label_len = 0u;
+            label = lua_tolstring(vm, 3, &label_len);
+            if (!label || std::memchr(label, '\0', label_len))
+                return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+        const vise_status_t status = bridge->phone_overlay_set(bridge->ctx, token, 1, label);
+        if (status == VISE_OK)
+            script(vm).owned_phone_overlay_token_ = token;
+        return push_gameui_ok(vm, status);
+    }
+
+    auto& owned_token = script(vm).owned_phone_overlay_token_;
+    uint32_t token = 0u;
+    if (lua_isnoneornil(vm, 1)) {
+        if (owned_token == 0u) {
+            lua_pushboolean(vm, 1);
+            return 1;
+        }
+        token = owned_token;
+    } else if (lua_type(vm, 1) == LUA_TNUMBER && lua_tonumber(vm, 1) == 0.0) {
+        token = 0u;
+    } else if (!read_gameui_id(vm, 1, token)) {
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    }
+
+    const vise_status_t status = bridge->phone_overlay_set(bridge->ctx, token, 0, nullptr);
+    if (status == VISE_OK && (token == 0u || owned_token == token))
+        owned_token = 0u;
+    return push_gameui_ok(vm, status);
 }
 
 int Script::gameui_pause_row_add(lua_State* vm)

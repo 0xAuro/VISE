@@ -5193,6 +5193,93 @@ void phone_call_on_register(GameUiRuntime& runtime, uint64_t object) noexcept;
 void phone_call_on_unregister(GameUiRuntime& runtime, uint64_t object) noexcept;
 bool phone_call_field_written(GameUiRuntime& runtime, uint64_t call_screen, uint64_t field) noexcept;
 
+void phone_lifecycle_clear_overlay_locked(GameUiRuntime::PhoneLifecycle& lc) noexcept
+{
+    lc.overlay_active = false;
+    lc.overlay_token = 0u;
+    lc.overlay_label.fill('\0');
+}
+
+void phone_lifecycle_clear_focus_locked(GameUiRuntime::PhoneLifecycle& lc) noexcept
+{
+    lc.focused_app_id = 0u;
+    lc.focused_app_kind = VISE_GAMEUI_PHONE_FOCUS_NONE;
+    lc.focused_tile_id = 0u;
+    lc.focused_slot = -1;
+}
+
+void phone_lifecycle_reset(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    runtime.phone_lifecycle = {};
+}
+
+uint64_t phone_lifecycle_on_home_register(GameUiRuntime& runtime, uint64_t home) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    const uint64_t previous = runtime.phone_home.exchange(home, std::memory_order_acq_rel);
+    if (previous != home) {
+        auto& lc = runtime.phone_lifecycle;
+        phone_lifecycle_clear_overlay_locked(lc);
+        phone_lifecycle_clear_focus_locked(lc);
+        ++lc.home_change_generation;
+    }
+    return previous;
+}
+
+void phone_lifecycle_on_home_unregister(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    runtime.phone_home.store(0u, std::memory_order_release);
+    runtime.phone_fill_active.store(false, std::memory_order_release);
+    auto& lc = runtime.phone_lifecycle;
+    phone_lifecycle_clear_overlay_locked(lc);
+    phone_lifecycle_clear_focus_locked(lc);
+    ++lc.home_change_generation;
+}
+
+void phone_lifecycle_on_grid_clear(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    runtime.phone_fill_active.store(true, std::memory_order_release);
+    auto& lc = runtime.phone_lifecycle;
+    phone_lifecycle_clear_overlay_locked(lc);
+    phone_lifecycle_clear_focus_locked(lc);
+    ++lc.home_clear_generation;
+    ++lc.home_change_generation;
+}
+
+void phone_lifecycle_on_grid_fill_closing(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    runtime.phone_fill_active.store(false, std::memory_order_release);
+    phone_lifecycle_clear_overlay_locked(runtime.phone_lifecycle);
+}
+
+void phone_lifecycle_on_grid_fill_complete(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    auto& lc = runtime.phone_lifecycle;
+    phone_lifecycle_clear_overlay_locked(lc);
+    ++lc.home_fill_generation;
+    ++lc.home_change_generation;
+}
+
+void phone_lifecycle_set_focus(
+    GameUiRuntime& runtime, uint32_t kind, uint32_t app_id, uint32_t tile_id, int32_t slot) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    auto& lc = runtime.phone_lifecycle;
+    if (lc.focused_app_kind == kind && lc.focused_app_id == app_id &&
+        lc.focused_tile_id == tile_id && lc.focused_slot == slot)
+        return;
+    lc.focused_app_kind = kind;
+    lc.focused_app_id = app_id;
+    lc.focused_tile_id = tile_id;
+    lc.focused_slot = slot;
+    ++lc.home_change_generation;
+}
+
 void phone_register_checked(void* user)
 {
     auto& call = *static_cast<PhoneRegisterCall*>(user);
@@ -5234,7 +5321,7 @@ void phone_register_checked(void* user)
         return;
 
     const uint64_t home = object + 8u;
-    const uint64_t previous = call.runtime->phone_home.exchange(home, std::memory_order_acq_rel);
+    const uint64_t previous = phone_lifecycle_on_home_register(*call.runtime, home);
     if (previous != home) {
         // A new home starts a new grid, so every app must be appended again.
         // Do not close an already-open fill window here: the script can clear
@@ -5286,8 +5373,7 @@ void phone_unregister_checked(void* user)
     const uint64_t home = call.runtime->phone_home.load(std::memory_order_acquire);
     if (home == 0u || args[0] != home - 8u)
         return;
-    call.runtime->phone_home.store(0u, std::memory_order_release);
-    call.runtime->phone_fill_active.store(false, std::memory_order_release);
+    phone_lifecycle_on_home_unregister(*call.runtime);
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     call.runtime->phone_focus = {};
@@ -5386,7 +5472,7 @@ void phone_cleared_checked(void* user)
                       reinterpret_cast<void*>(static_cast<uintptr_t>(home)));
         report(*call.runtime, line);
     }
-    call.runtime->phone_fill_active.store(true, std::memory_order_release);
+    phone_lifecycle_on_grid_clear(*call.runtime);
     restore_phone_focus(*call.runtime, home);
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     {
@@ -5432,7 +5518,7 @@ void phone_text_checked(void* user)
         return;
     }
 
-    call.runtime->phone_fill_active.store(false, std::memory_order_release);
+    phone_lifecycle_on_grid_fill_closing(*call.runtime);
     {
         char line[200] = {};
         std::snprintf(line, sizeof(line),
@@ -5449,6 +5535,7 @@ void phone_text_checked(void* user)
     const uint64_t wanted = call.runtime->phone_wallpaper.load(std::memory_order_acquire);
     if (wanted != 0u)
         (void)phone_write_wallpaper(*call.runtime, home, wanted);
+    phone_lifecycle_on_grid_fill_complete(*call.runtime);
 }
 
 vise_status_t phone_wallpaper_set_impl(
@@ -6089,6 +6176,7 @@ void restore_phone_focus(GameUiRuntime& runtime, uint64_t home)
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         focus = std::exchange(runtime.phone_focus, {});
     }
+    phone_lifecycle_set_focus(runtime, VISE_GAMEUI_PHONE_FOCUS_NONE, 0u, 0u, -1);
     if (focus.id == 0u)
         return;
 
@@ -6299,10 +6387,14 @@ void phone_event_checked(void* user)
         if (!focus.clone || label != focus.label_hash) {
             // A stock tile and its clone share the event hash. Stock focus
             // never owns the pill or consumes a script event.
-            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-            runtime.phone_focus.slot = event[1];
-            runtime.phone_focus.tile_id = id;
-            runtime.phone_focus.label_hash = label;
+            {
+                std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+                runtime.phone_focus.slot = event[1];
+                runtime.phone_focus.tile_id = id;
+                runtime.phone_focus.label_hash = label;
+            }
+            phone_lifecycle_set_focus(runtime, VISE_GAMEUI_PHONE_FOCUS_STOCK_APP, id, id,
+                                      static_cast<int32_t>(event[1]));
             return;
         }
     }
@@ -6331,6 +6423,8 @@ void phone_event_checked(void* user)
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_focus = focus;
     }
+    phone_lifecycle_set_focus(runtime, VISE_GAMEUI_PHONE_FOCUS_VISE_APP, focus.id, focus.tile_id,
+                              static_cast<int32_t>(focus.slot));
     if (!phone_write(label, focus.shown_labels[0]) ||
         !phone_write(narration, focus.shown_labels[1]) || !phone_write(visible, uint8_t{1u}) ||
         (focus.locked && !phone_write(enabled, uint8_t{0u})))
@@ -8989,6 +9083,90 @@ vise_status_t VISE_CALL api_phone_is_open(void* ctx, int32_t* out_open) noexcept
     if (!runtime || !out_open)
         return VISE_ERR_INVALID_ARG;
     *out_open = (runtime->phone_home.load(std::memory_order_acquire) != 0u) ? 1 : 0;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_screen_state(
+    void* ctx, vise_gameui_phone_state_v1* out_state) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !out_state || out_state->size < sizeof(vise_gameui_phone_state_v1))
+        return VISE_ERR_INVALID_ARG;
+
+    vise_gameui_phone_state_v1 snap{};
+    snap.size = static_cast<uint32_t>(sizeof(vise_gameui_phone_state_v1));
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_lifecycle_mutex);
+        const uint64_t home = runtime->phone_home.load(std::memory_order_acquire);
+        const bool fill_active = runtime->phone_fill_active.load(std::memory_order_acquire);
+        const auto& lc = runtime->phone_lifecycle;
+        snap.home_active = home != 0u ? 1u : 0u;
+        snap.home_fill_active = (home != 0u && fill_active) ? 1u : 0u;
+        snap.home_fill_generation = lc.home_fill_generation;
+        snap.home_clear_generation = lc.home_clear_generation;
+        snap.home_change_generation = lc.home_change_generation;
+        if (home != 0u) {
+            snap.focused_tile_id = lc.focused_tile_id;
+            snap.focused_slot = lc.focused_slot;
+            if (lc.overlay_active) {
+                snap.native_overlay_busy = 1u;
+                snap.focused_app_kind = VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY;
+                snap.focused_app_id = lc.overlay_token;
+                snap.overlay_token = lc.overlay_token;
+                std::memcpy(snap.overlay_label, lc.overlay_label.data(),
+                            sizeof(snap.overlay_label));
+            } else {
+                snap.focused_app_kind = lc.focused_app_kind;
+                snap.focused_app_id = lc.focused_app_id;
+            }
+        } else {
+            snap.focused_slot = -1;
+            snap.focused_app_kind = VISE_GAMEUI_PHONE_FOCUS_NONE;
+        }
+    }
+    *out_state = snap;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_overlay_set(
+    void* ctx, uint32_t token, int32_t active, const char* label) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+
+    if (active != 0) {
+        if (token == 0u)
+            return VISE_ERR_INVALID_ARG;
+        TextProbe probe{};
+        if (!probe_text(label, probe) ||
+            probe.length >= sizeof(runtime->phone_lifecycle.overlay_label))
+            return VISE_ERR_INVALID_ARG;
+        std::array<char, 64> next_label{};
+        if (probe.length != 0u)
+            std::memcpy(next_label.data(), probe.bytes.data(), probe.length);
+
+        std::lock_guard<std::mutex> guard(runtime->phone_lifecycle_mutex);
+        if (runtime->phone_home.load(std::memory_order_acquire) == 0u)
+            return VISE_ERR_UNAVAILABLE;
+        auto& lc = runtime->phone_lifecycle;
+        if (lc.overlay_active && lc.overlay_token == token && lc.overlay_label == next_label)
+            return VISE_OK;
+        lc.overlay_active = true;
+        lc.overlay_token = token;
+        lc.overlay_label = next_label;
+        ++lc.home_change_generation;
+        return VISE_OK;
+    }
+
+    std::lock_guard<std::mutex> guard(runtime->phone_lifecycle_mutex);
+    auto& lc = runtime->phone_lifecycle;
+    if (!lc.overlay_active)
+        return VISE_OK;
+    if (token != 0u && lc.overlay_token != token)
+        return VISE_ERR_NOT_FOUND;
+    phone_lifecycle_clear_overlay_locked(lc);
+    ++lc.home_change_generation;
     return VISE_OK;
 }
 
@@ -15004,6 +15182,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
         runtime.next_phone_app_id = phone_first_app_id;
         runtime.next_phone_app_order = 1u;
     }
+    phone_lifecycle_reset(runtime);
     g_phone_runtime.store(&runtime, std::memory_order_release);
     refresh_game_ui_status(runtime);
 }
@@ -17075,6 +17254,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.map_sprite_swap = &api_map_sprite_swap;
     api.text_set = &api_text_set;
     api.text_clear = &api_text_clear;
+    api.phone_screen_state = &api_phone_screen_state;
+    api.phone_overlay_set = &api_phone_overlay_set;
     return &api;
 }
 
@@ -17244,6 +17425,7 @@ bool init_game_ui(
         runtime.next_phone_app_id = phone_first_app_id;
         runtime.next_phone_app_order = 1u;
     }
+    phone_lifecycle_reset(runtime);
     runtime.map_symbols_ok = false;
     runtime.map_ready.store(false, std::memory_order_release);
     runtime.map_sprites_symbols_ok = false;

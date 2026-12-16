@@ -30,6 +30,7 @@ an unregistered object and no draw.
 | `phone.wallpaper_set` | implemented | Home object `+0x50` write and field notify; repeated at each open. |
 | `phone.picture_set` | NOT_SUPPORTED | the same app-object picture fields |
 | `phone.is_open` / `screen_rect` / `set_screen_rect` | implemented | Lock-free phone open state and normalized (`0..1`) phone screen rect calibration for custom apps and live canvases. |
+| `phone.screen_state` / `overlay_set` | implemented | Thread-safe phone home lifecycle snapshot (`home_active`, grid clear/fill/change generations, focus kind/id, `native_overlay_busy`) and optional overlay occupancy signaling with auto-reset on phone close, grid rebuild, core restart, and script unload. |
 | `phone.call_show` / `call_update` / `call_end` / `call_state` | implemented | Hooks `UiCallScreen` (`0xDD4396C6`, class `0x15D17818`) via `_REGISTER_OBJECT`/`_DATABINDING_UNREGISTER_OBJECT`/`_EVENTS_UI_NOTIFY_FIELD_CHANGED` for live caller name, status, icon, background and `_isOnCall` state overrides with GC-pointer safety and clean restore. Programmatic launch from a closed phone reports `can_launch=false` / `UNAVAILABLE` (armed for next registration). |
 
 Icons and wallpaper pictures are ready on the native side once the object layer exists: `picture_load`
@@ -300,6 +301,8 @@ rectangle. Native live drawing on the phone glass remains unavailable.
 
 - **Phone geometry & open state (`vise.gameui.phone`):**
   - `vise.gameui.phone.is_open()` returns `true` while the phone home object is registered (lock-free, safe from both `vise.on_tick` and `vise.ui.on_hud`).
+  - `vise.gameui.phone.screen_state()` returns a thread-safe lifecycle snapshot (`{ home_active, home_fill_active, native_overlay_busy, focused_app_id, focused_app_kind, focused_tile_id, focused_slot, home_fill_generation, home_clear_generation, home_change_generation, overlay_token, overlay_label }`), safe from both `vise.on_tick` and `vise.ui.on_hud`. Folder/shell mods can observe `home_active`, `home_clear_generation`, `home_fill_generation`, `home_change_generation`, `focused_app_kind` (`"none"`, `"vise_app"`, `"native_overlay"`, `"stock_app"`), and `native_overlay_busy` to detect phone closes and home-grid re-entries without relying on every native overlay to signal release.
+  - `vise.gameui.phone.overlay_set(token, active, label?)` lets a Luau or native C++ phone app optionally claim (`active = true`, non-zero `token`, optional UTF-8 `label` up to 63 bytes) or release (`active = false`) overlay ownership over the phone home screen. Active overlay state automatically clears on phone close/unregister, new home registration, home-grid clear/fill, core restart, and Luau script unload/reload.
   - `vise.gameui.phone.screen_rect()` returns the normalized `(x, y, w, h)` phone screen rectangle in `0..1` coordinates (defaults to `0.775, 0.445, 0.175, 0.485` for 16:9).
   - `vise.gameui.phone.set_screen_rect(x, y, w, h)` recalibrates the phone rect for ultrawide or custom aspect ratios.
 - **Overlay primitives & live streaming textures (`vise.ui` and `vise_core_get_ui_bridge`):**

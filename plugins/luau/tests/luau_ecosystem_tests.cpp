@@ -11480,6 +11480,146 @@ bool phone_home_apps_tests()
     return true;
 }
 
+bool phone_lifecycle_and_overlay_tests()
+{
+    struct LifecycleState {
+        bool home_active = true;
+        bool fill_active = false;
+        bool overlay_busy = false;
+        uint32_t focused_app_id = 0x1002u;
+        uint32_t focused_app_kind = VISE_GAMEUI_PHONE_FOCUS_STOCK_APP;
+        uint32_t focused_tile_id = 0x1002u;
+        int32_t focused_slot = 1;
+        uint64_t fill_gen = 3u;
+        uint64_t clear_gen = 2u;
+        uint64_t change_gen = 9u;
+        uint32_t overlay_token = 0u;
+        std::string overlay_label;
+        uint32_t release_calls = 0u;
+    } lc;
+
+    vise_gameui_api_v1 bridge{};
+    bridge.size = sizeof(bridge);
+    bridge.version = VISE_GAMEUI_API_VERSION;
+    bridge.available = 1u;
+    bridge.ctx = &lc;
+    bridge.phone_screen_state = [](void* ctx, vise_gameui_phone_state_v1* out) -> vise_status_t {
+        if (!ctx || !out || out->size < sizeof(*out))
+            return VISE_ERR_INVALID_ARG;
+        const auto& s = *static_cast<const LifecycleState*>(ctx);
+        *out = {};
+        out->size = sizeof(*out);
+        out->home_active = s.home_active ? 1u : 0u;
+        out->home_fill_active = s.fill_active ? 1u : 0u;
+        out->native_overlay_busy = s.overlay_busy ? 1u : 0u;
+        out->focused_app_id = s.overlay_busy ? s.overlay_token : s.focused_app_id;
+        out->focused_app_kind =
+            s.overlay_busy ? VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY : s.focused_app_kind;
+        out->focused_tile_id = s.focused_tile_id;
+        out->focused_slot = s.focused_slot;
+        out->home_fill_generation = s.fill_gen;
+        out->home_clear_generation = s.clear_gen;
+        out->home_change_generation = s.change_gen;
+        out->overlay_token = s.overlay_busy ? s.overlay_token : 0u;
+        if (s.overlay_busy && !s.overlay_label.empty()) {
+            const std::size_t n = std::min(s.overlay_label.size(), sizeof(out->overlay_label) - 1u);
+            std::memcpy(out->overlay_label, s.overlay_label.data(), n);
+        }
+        return VISE_OK;
+    };
+    bridge.phone_overlay_set = [](void* ctx, uint32_t token, int32_t active,
+                                  const char* label) -> vise_status_t {
+        auto& s = *static_cast<LifecycleState*>(ctx);
+        if (active != 0) {
+            if (token == 0u)
+                return VISE_ERR_INVALID_ARG;
+            if (!s.home_active)
+                return VISE_ERR_UNAVAILABLE;
+            s.overlay_busy = true;
+            s.overlay_token = token;
+            s.overlay_label = label ? label : "";
+            ++s.change_gen;
+            return VISE_OK;
+        }
+        ++s.release_calls;
+        if (!s.overlay_busy)
+            return VISE_OK;
+        if (token != 0u && s.overlay_token != token)
+            return VISE_ERR_NOT_FOUND;
+        s.overlay_busy = false;
+        s.overlay_token = 0u;
+        s.overlay_label.clear();
+        ++s.change_gen;
+        return VISE_OK;
+    };
+
+    // 1) Older bridge table without phone_screen_state / phone_overlay_set returns not_supported.
+    {
+        auto legacy = bridge;
+        legacy.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_screen_state));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&legacy) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local s, err = vise.gameui.phone.screen_state()
+            assert(s == false and err == "not_supported")
+            local ok, why = vise.gameui.phone.overlay_set(1, true, "Test")
+            assert(ok == false and why == "not_supported")
+            vise.log("LEGACY_PHONE_LIFECYCLE_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "LEGACY_PHONE_LIFECYCLE_OK"));
+        host.plugin.stop();
+    }
+
+    // 2) Live snapshot, claim/release, validation, and automatic release on script unload.
+    {
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&bridge) == VISE_OK);
+        CHECK(host.queue(R"lua(
+            local phone = vise.gameui.phone
+            local st = phone.screen_state()
+            assert(type(st) == "table")
+            assert(st.home_active == true and st.home_fill_active == false)
+            assert(st.native_overlay_busy == false and st.overlay_token == 0 and st.overlay_label == nil)
+            assert(st.focused_app_kind == "stock_app" and st.focused_app_id == 0x1002)
+            assert(st.focused_tile_id == 0x1002 and st.focused_slot == 1)
+            assert(st.home_fill_generation == 3 and st.home_clear_generation == 2 and st.home_change_generation == 9)
+
+            local bad1, e1 = phone.overlay_set(0, true, "Bad")
+            assert(bad1 == false and e1 == "invalid_arg")
+            local bad2, e2 = phone.overlay_set(1, "yes" :: any, "Bad")
+            assert(bad2 == false and e2 == "invalid_arg")
+
+            assert(phone.overlay_set(0x7001, true, "FolderUI") == true)
+            local busy = phone.screen_state()
+            assert(type(busy) == "table")
+            assert(busy.native_overlay_busy == true)
+            assert(busy.focused_app_kind == "native_overlay" and busy.focused_app_id == 0x7001)
+            assert(busy.overlay_token == 0x7001 and busy.overlay_label == "FolderUI")
+            assert(busy.home_change_generation == 10)
+
+            -- Release owned overlay via nil token.
+            assert(phone.overlay_set(nil, false) == true)
+            local released = phone.screen_state()
+            assert(type(released) == "table")
+            assert(released.native_overlay_busy == false and released.overlay_label == nil)
+            assert(released.focused_app_kind == "stock_app")
+
+            -- Claim again and leave active to verify auto-release on script unload.
+            assert(phone.overlay_set(0x7002, true, "AutoCleanup") == true)
+            vise.log("PHONE_LIFECYCLE_LUAU_OK")
+        )lua") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "PHONE_LIFECYCLE_LUAU_OK"));
+        CHECK(lc.overlay_busy && lc.overlay_token == 0x7002u && lc.overlay_label == "AutoCleanup");
+        host.plugin.stop();
+        CHECK(!lc.overlay_busy && lc.overlay_token == 0u && lc.release_calls >= 2u);
+    }
+    return true;
+}
+
 bool phone_contacts_tests()
 {
     struct Contacts {
@@ -13959,7 +14099,7 @@ int main(int argc, char** argv)
     if (scenario == "phone_contacts")
         return phone_contacts_tests() ? 0 : 1;
     if (scenario == "phone_home_apps")
-        return phone_home_apps_tests() ? 0 : 1;
+        return phone_home_apps_tests() && phone_lifecycle_and_overlay_tests() ? 0 : 1;
     if (scenario == "phone_call_screen")
         return phone_call_screen_tests() ? 0 : 1;
     if (scenario == "ui_kit")

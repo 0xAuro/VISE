@@ -442,6 +442,20 @@ struct GameUiRuntime {
     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};
     std::atomic<bool> phone_fill_active{false};
+    struct PhoneLifecycle {
+        uint64_t home_fill_generation = 0u;
+        uint64_t home_clear_generation = 0u;
+        uint64_t home_change_generation = 0u;
+        uint32_t focused_app_id = 0u;
+        uint32_t focused_app_kind = VISE_GAMEUI_PHONE_FOCUS_NONE;
+        uint32_t focused_tile_id = 0u;
+        int32_t focused_slot = -1;
+        bool overlay_active = false;
+        uint32_t overlay_token = 0u;
+        std::array<char, 64> overlay_label{};
+    };
+    std::mutex phone_lifecycle_mutex; // leaf lock; never touch game memory while held
+    PhoneLifecycle phone_lifecycle{};
     std::atomic<uint32_t> phone_call_live_state{VISE_GAMEUI_PHONE_CALL_IDLE};
     std::atomic<uint32_t> phone_call_live_id{0u};
     std::atomic<uint32_t> phone_call_live_applied{0u};

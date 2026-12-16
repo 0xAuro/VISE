@@ -5320,6 +5320,261 @@ bool test_phone_screen_rect_and_open_state()
     return true;
 }
 
+bool test_phone_lifecycle_and_overlay_interop()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_event_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api != nullptr);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_overlay_set) +
+                           sizeof(api->phone_overlay_set));
+    static_assert(offsetof(vise_gameui_api_v1, phone_screen_state) >
+                  offsetof(vise_gameui_api_v1, text_clear));
+    static_assert(offsetof(vise_gameui_api_v1, phone_overlay_set) >
+                  offsetof(vise_gameui_api_v1, phone_screen_state));
+    CHECK(api->phone_screen_state != nullptr);
+    CHECK(api->phone_overlay_set != nullptr);
+    static_assert(sizeof(vise_gameui_phone_state_v1) == 128u);
+
+    // Argument validation.
+    vise_gameui_phone_state_v1 state{};
+    CHECK(api->phone_screen_state(nullptr, &state) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_screen_state(api->ctx, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_ERR_INVALID_ARG); // size == 0
+    state.size = static_cast<uint32_t>(sizeof(state) - 4u);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_ERR_INVALID_ARG);
+    state.size = static_cast<uint32_t>(sizeof(state));
+
+    CHECK(api->phone_overlay_set(nullptr, 1u, 1, "PandaMart") == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_overlay_set(api->ctx, 0u, 1, "PandaMart") == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_overlay_set(api->ctx, 1u, 1, "bad\nlabel") == VISE_ERR_INVALID_ARG);
+    const std::string too_long(64u, 'A');
+    CHECK(api->phone_overlay_set(api->ctx, 1u, 1, too_long.c_str()) == VISE_ERR_INVALID_ARG);
+    // Claiming while closed returns UNAVAILABLE; releasing while idle is idempotent OK.
+    CHECK(api->phone_overlay_set(api->ctx, 1u, 1, "PandaMart") == VISE_ERR_UNAVAILABLE);
+    CHECK(api->phone_overlay_set(api->ctx, 1u, 0, nullptr) == VISE_OK);
+
+    // Initial closed snapshot.
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 0u && state.home_fill_active == 0u);
+    CHECK(state.native_overlay_busy == 0u && state.overlay_token == 0u);
+    CHECK(state.focused_app_id == 0u && state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_NONE);
+    CHECK(state.focused_tile_id == 0u && state.focused_slot == -1);
+    CHECK(state.home_fill_generation == 0u && state.home_clear_generation == 0u &&
+          state.home_change_generation == 0u);
+    CHECK(state.overlay_label[0] == '\0');
+
+    // Construct a mock home screen with 2 stock tiles.
+    alignas(8) uint8_t home[0x100]{};
+    alignas(8) uint8_t home2[0x100]{};
+    alignas(8) uint8_t home_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t array[0x100]{};
+    alignas(8) uint8_t wrappers[3][0x20]{};
+    alignas(8) uint8_t items[3][0x30]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t item_class[0x80]{};
+    *reinterpret_cast<void**>(home) = home_class;
+    *reinterpret_cast<void**>(home2) = home_class;
+    *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
+    *reinterpret_cast<void**>(home + 8u + 0x28u) = list;
+    *reinterpret_cast<void**>(home2 + 8u + 0x28u) = list;
+    *reinterpret_cast<void**>(list + 8u) = array;
+    *reinterpret_cast<uint32_t*>(list + 0x10u) = 2u;
+    *reinterpret_cast<uint32_t*>(list + 0x14u) = 1u;
+    *reinterpret_cast<uint32_t*>(array + 0x8u) = 2u;
+    *reinterpret_cast<uint32_t*>(array + 0xCu) = 16u;
+    *reinterpret_cast<uint32_t*>(array + 0x10u) = 8u;
+    *reinterpret_cast<uint32_t*>(array + 0x14u) = 1u;
+    *reinterpret_cast<void**>(array + 0x20u) = wrapper_class;
+    *reinterpret_cast<uint32_t*>(wrapper_class + 0x18u) = 0x3300F2B0u;
+    *reinterpret_cast<uint32_t*>(item_class + 0x18u) = 0x5E564F80u;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        *reinterpret_cast<void**>(wrappers[i]) = wrapper_class;
+        *reinterpret_cast<void**>(wrappers[i] + 8u) = items[i];
+        *reinterpret_cast<void**>(items[i]) = item_class;
+        *reinterpret_cast<uint32_t*>(items[i] + 8u) = 0x1000u + i;
+        *reinterpret_cast<uint32_t*>(items[i] + 0xCu) = 0x2000u + i;
+        *reinterpret_cast<uint64_t*>(items[i] + 0x10u) = 0x3000u + i;
+        *reinterpret_cast<void**>(array + 0x28u + i * 8u) = wrappers[i];
+    }
+
+    // 1) Home registration transitions home_active 0 -> 1 and bumps home_change_generation.
+    uint64_t reg_args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
+    void* reg_cell[1] = {reg_args};
+    game_ui_phone_register_object(reg_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 1u && state.home_fill_active == 0u);
+    CHECK(state.home_clear_generation == 0u && state.home_fill_generation == 0u);
+    CHECK(state.home_change_generation == 1u);
+    // Duplicate registration of the same home does not spuriously bump generation.
+    game_ui_phone_register_object(reg_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_change_generation == 1u);
+
+    // 2) Add custom app, trigger grid clear -> fill cycle.
+    uint32_t app_id = 0u;
+    CHECK(api->phone_app_add(api->ctx, "vise_folder", "Folder", 0xABCDull, &app_id) == VISE_OK);
+    CHECK(app_id != 0u);
+    uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home) + 8u + 0x28u};
+    void* clear_cell[1] = {clear_args};
+    game_ui_phone_array_cleared(clear_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 1u && state.home_fill_active == 1u);
+    CHECK(state.home_clear_generation == 1u && state.home_fill_generation == 0u);
+    CHECK(state.home_change_generation == 2u);
+
+    uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+    void* text_cell[1] = {text_args};
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 1u && state.home_fill_active == 0u);
+    CHECK(state.home_clear_generation == 1u && state.home_fill_generation == 1u);
+    CHECK(state.home_change_generation == 3u);
+
+    // 3) Focus tracking: stock tile -> VISE custom app -> native overlay -> back to VISE -> none.
+    constexpr uint32_t channel = 0xC44A10D7u;
+    uint8_t* fields = home + 8u;
+    fields[0x40u] = 1u; // enable_inputs = 1
+    uint32_t focus_stock[6] = {0x984750E7u, 1u, 0x1001u};
+    CHECK(game_ui_phone_event_peek(channel, focus_stock) == 1u);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_STOCK_APP);
+    CHECK(state.focused_app_id == 0x1001u && state.focused_tile_id == 0x1001u &&
+          state.focused_slot == 1);
+    const uint64_t gen_stock = state.home_change_generation;
+    CHECK(gen_stock > 3u);
+
+    uint32_t focus_vise[6] = {0x984750E7u, 2u, app_id};
+    CHECK(game_ui_phone_event_peek(channel, focus_vise) == 1u && focus_vise[0] == 0u);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_VISE_APP);
+    CHECK(state.focused_app_id == app_id && state.focused_tile_id == app_id &&
+          state.focused_slot == 2);
+    const uint64_t gen_vise = state.home_change_generation;
+    CHECK(gen_vise > gen_stock);
+
+    // 4) Explicit native overlay claim & release (also verified off the script thread!).
+    g_fake.thread_ok = false;
+    constexpr uint32_t pandamart_token = 0x504D0001u;
+    CHECK(api->phone_overlay_set(api->ctx, pandamart_token, 1, "PandaMart") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 1u && state.overlay_token == pandamart_token);
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_NATIVE_OVERLAY);
+    CHECK(state.focused_app_id == pandamart_token);
+    CHECK(state.focused_tile_id == app_id && state.focused_slot == 2);
+    CHECK(std::strcmp(state.overlay_label, "PandaMart") == 0);
+    const uint64_t gen_overlay = state.home_change_generation;
+    CHECK(gen_overlay == gen_vise + 1u);
+
+    // Idempotent repeat does not bump generation; label change does.
+    CHECK(api->phone_overlay_set(api->ctx, pandamart_token, 1, "PandaMart") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK &&
+          state.home_change_generation == gen_overlay);
+    CHECK(api->phone_overlay_set(api->ctx, pandamart_token, 1, "PandaMart Cart") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(std::strcmp(state.overlay_label, "PandaMart Cart") == 0);
+    CHECK(state.home_change_generation == gen_overlay + 1u);
+
+    // Wrong non-zero token cannot clobber the active overlay.
+    CHECK(api->phone_overlay_set(api->ctx, 0xBAD00001u, 0, nullptr) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
+
+    // Matching token releases cleanly and restores underlying VISE focus.
+    CHECK(api->phone_overlay_set(api->ctx, pandamart_token, 0, nullptr) == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 0u && state.overlay_token == 0u &&
+          state.overlay_label[0] == '\0');
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_VISE_APP &&
+          state.focused_app_id == app_id);
+    CHECK(state.home_change_generation == gen_overlay + 2u);
+
+    // Token 0 force-releases any active overlay.
+    CHECK(api->phone_overlay_set(api->ctx, 0x504D0002u, 1, "OtherMod") == VISE_OK);
+    CHECK(api->phone_overlay_set(api->ctx, 0u, 0, nullptr) == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 0u);
+    g_fake.thread_ok = true;
+
+    // Back/exit event clears focus back to NONE.
+    uint32_t back[6] = {0xBB5C7348u, 0u, 0xDE4D21CBu};
+    CHECK(game_ui_phone_event_peek(channel, back) == 1u);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_NONE &&
+          state.focused_app_id == 0u && state.focused_slot == -1);
+
+    // 5) Automatic reset on grid clear + re-fill (crashed/non-cooperative native mod).
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0001u, 1, "CrashedMod") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
+    const uint64_t gen_before_clear = state.home_change_generation;
+    *reinterpret_cast<uint32_t*>(list + 0x10u) = 2u;
+    *reinterpret_cast<uint32_t*>(array + 0x8u) = 2u;
+    game_ui_phone_array_cleared(clear_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 0u && state.overlay_token == 0u &&
+          state.overlay_label[0] == '\0');
+    CHECK(state.home_fill_active == 1u && state.home_clear_generation == 2u);
+    CHECK(state.home_change_generation > gen_before_clear);
+    // Even if a mod claims mid-fill, fill completion resets it cleanly.
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0002u, 1, "MidFill") == VISE_OK);
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 0u && state.home_fill_active == 0u &&
+          state.home_fill_generation == 2u);
+
+    // 6) Automatic reset on phone unregister (close).
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0003u, 1, "StuckOnClose") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
+    const uint64_t gen_before_close = state.home_change_generation;
+    uint64_t unreg_args[1] = {reinterpret_cast<uint64_t>(home)};
+    void* unreg_cell[1] = {unreg_args};
+    game_ui_phone_unregister_object(unreg_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 0u && state.native_overlay_busy == 0u &&
+          state.overlay_token == 0u && state.overlay_label[0] == '\0');
+    CHECK(state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_NONE && state.focused_slot == -1);
+    CHECK(state.home_change_generation == gen_before_close + 1u);
+    // Stale release after close is a harmless no-op.
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0003u, 0, nullptr) == VISE_OK);
+
+    // 7) Automatic reset on direct home re-registration (home -> home2 without unregister).
+    game_ui_phone_register_object(reg_cell, nullptr);
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0004u, 1, "BeforeReopen") == VISE_OK);
+    uint64_t reg2_args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home2)};
+    void* reg2_cell[1] = {reg2_args};
+    game_ui_phone_register_object(reg2_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 1u && state.native_overlay_busy == 0u && state.overlay_token == 0u);
+
+    // 8) Core restart cleanup resets all phone lifecycle state and clears active overlays.
+    CHECK(api->phone_overlay_set(api->ctx, 0xCAFE0005u, 1, "BeforeRestart") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
+    uint32_t hud_verified = 0u;
+    uint32_t hud_missing = 0u;
+    (void)init_game_ui(runtime, 0u, 0u, "1.0.2.1", "", nullptr, &fake_thread_ready,
+                       &fake_script_ready, &fake_log, nullptr, hud_verified, hud_missing);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 0u && state.home_fill_active == 0u);
+    CHECK(state.native_overlay_busy == 0u && state.overlay_token == 0u &&
+          state.overlay_label[0] == '\0');
+    CHECK(state.home_fill_generation == 0u && state.home_clear_generation == 0u &&
+          state.home_change_generation == 0u);
+    return true;
+}
+
 bool test_teardown_clears_active_runtime_and_null_image_base()
 {
     reset_fake();
@@ -7668,6 +7923,7 @@ int main()
         !test_radio_hardening_null_storage_rollback_and_disabled() ||
         !test_picture_empty_scripts_dir_rejected() ||
         !test_phone_screen_rect_and_open_state() ||
+        !test_phone_lifecycle_and_overlay_interop() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
         !test_pause_plugin_callbacks() ||
         !test_map_style_validation() ||
