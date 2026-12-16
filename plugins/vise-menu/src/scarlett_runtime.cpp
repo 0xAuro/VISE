@@ -112,7 +112,13 @@ constexpr uint32_t  kPedBodyType0Key            = 0xF6A70676u;
 
 
 std::atomic<uintptr_t> g_cached_base{0};
+std::atomic<uint64_t> g_cached_base_verified_ms{0};
+std::atomic<uint64_t> g_last_base_miss_ms{0};
+std::atomic<bool> g_cached_base_from_host{false};
 std::atomic<int32_t> g_cached_tls_slot{-1};
+
+constexpr uint64_t kImageBaseReverifyIntervalMs = 5000u;
+constexpr uint64_t kImageBaseMissBackoffMs      = 2000u;
 
 constexpr uintptr_t kMaxUserAddress = 0x00007FFFFFFEFFFFull;
 constexpr DWORD kReadProtectMask =
@@ -248,6 +254,51 @@ bool safe_read(uintptr_t addr, T& out) noexcept {
 template <typename T>
 bool safe_write(uintptr_t addr, const T& value) noexcept {
     return safe_write_bytes(addr, &value, sizeof(T));
+}
+
+bool check_pe_matches_scarlett_in_region(uintptr_t base, size_t region_size) noexcept {
+    if (region_size < sizeof(IMAGE_DOS_HEADER)) {
+        return false;
+    }
+    IMAGE_DOS_HEADER dos{};
+#if defined(_MSC_VER)
+    __try {
+        const auto* probe = reinterpret_cast<const unsigned char*>(base);
+        if (probe[0] != 'M' || probe[1] != 'Z') {
+            return false;
+        }
+        std::memcpy(&dos, reinterpret_cast<const void*>(base), sizeof(dos));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    const auto* probe = reinterpret_cast<const unsigned char*>(base);
+    if (probe[0] != 'M' || probe[1] != 'Z') {
+        return false;
+    }
+    std::memcpy(&dos, reinterpret_cast<const void*>(base), sizeof(dos));
+#endif
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 || dos.e_lfanew > 0x1000) {
+        return false;
+    }
+    const size_t nt_off = static_cast<size_t>(dos.e_lfanew);
+    if (nt_off + sizeof(IMAGE_NT_HEADERS64) > region_size) {
+        return false;
+    }
+    IMAGE_NT_HEADERS64 nt{};
+#if defined(_MSC_VER)
+    __try {
+        std::memcpy(&nt, reinterpret_cast<const void*>(base + nt_off), sizeof(nt));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    std::memcpy(&nt, reinterpret_cast<const void*>(base + nt_off), sizeof(nt));
+#endif
+    return nt.Signature == IMAGE_NT_SIGNATURE &&
+           nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+           nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
+           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
 }
 
 bool check_pe_matches_scarlett(uintptr_t base) noexcept {
@@ -1146,10 +1197,44 @@ bool finite_vec3(vise::Vec3 v) noexcept {
 
 } // namespace
 
+void set_host_target_image(uintptr_t base, uint64_t image_size, uint32_t coff_timestamp) noexcept {
+    if (base != 0u &&
+        image_size == static_cast<uint64_t>(kScarlettImageSize) &&
+        coff_timestamp == static_cast<uint32_t>(kScarlettTimestamp)) {
+        g_cached_base.store(base, std::memory_order_release);
+        g_cached_base_verified_ms.store(GetTickCount64(), std::memory_order_release);
+        g_last_base_miss_ms.store(0u, std::memory_order_release);
+        g_cached_base_from_host.store(true, std::memory_order_release);
+    }
+}
+
+void clear_host_target_image() noexcept {
+    if (g_cached_base_from_host.exchange(false, std::memory_order_acq_rel)) {
+        g_cached_base.store(0u, std::memory_order_release);
+        g_cached_base_verified_ms.store(0u, std::memory_order_release);
+    }
+    g_last_base_miss_ms.store(0u, std::memory_order_release);
+}
+
 uintptr_t game_image_base() noexcept {
+    const uint64_t now_ms = GetTickCount64();
     const uintptr_t cached = g_cached_base.load(std::memory_order_acquire);
-    if (cached != 0u && check_pe_matches_scarlett(cached)) {
-        return cached;
+    if (cached != 0u) {
+        const uint64_t verified_ms = g_cached_base_verified_ms.load(std::memory_order_acquire);
+        if (verified_ms != 0u && (now_ms - verified_ms) < kImageBaseReverifyIntervalMs) {
+            return cached;
+        }
+        if (g_cached_base_from_host.load(std::memory_order_acquire) || check_pe_matches_scarlett(cached)) {
+            g_cached_base_verified_ms.store(now_ms, std::memory_order_release);
+            return cached;
+        }
+        g_cached_base.store(0u, std::memory_order_release);
+        g_cached_base_verified_ms.store(0u, std::memory_order_release);
+    }
+
+    const uint64_t last_miss = g_last_base_miss_ms.load(std::memory_order_acquire);
+    if (last_miss != 0u && (now_ms - last_miss) < kImageBaseMissBackoffMs) {
+        return 0u;
     }
 
     uintptr_t cursor = 0x10000u;
@@ -1158,11 +1243,14 @@ uintptr_t game_image_base() noexcept {
         const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t next = base + mbi.RegionSize;
         if (mbi.State == MEM_COMMIT &&
-            mbi.AllocationBase == mbi.BaseAddress &&
             (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-            mbi.RegionSize >= sizeof(IMAGE_DOS_HEADER)) {
-            if (check_pe_matches_scarlett(base)) {
+            (mbi.Protect & kReadProtectMask) != 0u &&
+            mbi.RegionSize >= 4096u) {
+            if (check_pe_matches_scarlett_in_region(base, mbi.RegionSize)) {
                 g_cached_base.store(base, std::memory_order_release);
+                g_cached_base_verified_ms.store(now_ms, std::memory_order_release);
+                g_last_base_miss_ms.store(0u, std::memory_order_release);
+                g_cached_base_from_host.store(false, std::memory_order_release);
                 return base;
             }
         }
@@ -1172,6 +1260,7 @@ uintptr_t game_image_base() noexcept {
         cursor = next;
     }
 
+    g_last_base_miss_ms.store(now_ms, std::memory_order_release);
     return 0u;
 }
 

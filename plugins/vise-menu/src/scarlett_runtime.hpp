@@ -17,6 +17,11 @@ namespace vise_menu::scarlett {
 // size (0x0B06D000), and COFF timestamp (0x6AF783D4). Returns 0 if not loaded.
 [[nodiscard]] uintptr_t game_image_base() noexcept;
 
+// Seeds or clears the cached 1.0.2.1 image base from the ABI 1.2 host target_image
+// descriptor so runtime helpers never need to walk the process VAD tree repeatedly.
+void set_host_target_image(uintptr_t base, uint64_t image_size, uint32_t coff_timestamp) noexcept;
+void clear_host_target_image() noexcept;
+
 // Checks whether (game_image_base() + rva) lies in committed executable memory
 // belonging to the mapped game image.
 [[nodiscard]] bool is_exec_rva(uintptr_t rva) noexcept;

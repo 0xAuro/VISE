@@ -13362,6 +13362,223 @@ void test_menu_audit_fixes() {
     }
 }
 
+void test_vehicle_handling_no_per_frame_rescan() {
+    using namespace vise_menu;
+
+    struct CallRec {
+        uint64_t hash = 0u;
+        uint32_t argc = 0u;
+        std::array<uint64_t, 8> args{};
+    };
+    struct MockHost {
+        vise::NativeHandle ped{0x1111u, 1u};
+        vise::NativeHandle active_veh{};
+        bool veh_a_exists = true;
+        bool veh_b_exists = true;
+        vise::NativeHandle veh_a{0x2222u, 2u};
+        vise::NativeHandle veh_b{0x3333u, 3u};
+        std::vector<CallRec> calls;
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) noexcept {}
+        static vise_status_t VISE_CALL cap_fn(void*, vise_str_view_t, int32_t* out_supported) noexcept {
+            if (out_supported) *out_supported = 1;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) noexcept {
+            auto* st = static_cast<MockHost*>(ctx);
+            if (!nc) return VISE_ERR_INVALID_ARG;
+            CallRec rec{};
+            rec.hash = hash;
+            rec.argc = nc->arg_count;
+            for (uint32_t i = 0u; i < nc->arg_count && i < 8u; ++i) rec.args[i] = nc->args[i];
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+
+            auto ret_handle = [&](vise::NativeHandle h) {
+                nc->returns[0] = h.lo;
+                nc->returns[1] = h.hi;
+                nc->return_count = 2u;
+            };
+            auto ret_bool = [&](bool v) {
+                nc->returns[0] = v ? 1u : 0u;
+                nc->return_count = 1u;
+            };
+            auto ret_f32 = [&](float f) {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &f, sizeof(bits));
+                nc->returns[0] = bits;
+                nc->return_count = 1u;
+            };
+
+            if (hash == natives::hash::PLAYER_PED_ID) {
+                ret_handle(st->ped);
+            } else if (hash == natives::hash::PLAYER_ID) {
+                nc->returns[0] = 0u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::IS_PED_IN_ANY_VEHICLE) {
+                ret_bool(st->active_veh.valid());
+            } else if (hash == natives::hash::GET_VEHICLE_PED_IS_USING) {
+                ret_handle(st->active_veh);
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                const vise::NativeHandle h{nc->args[0], nc->args[1]};
+                if (h.lo == st->ped.lo && h.hi == st->ped.hi) ret_bool(true);
+                else if (h.lo == st->veh_a.lo && h.hi == st->veh_a.hi) ret_bool(st->veh_a_exists);
+                else if (h.lo == st->veh_b.lo && h.hi == st->veh_b.hi) ret_bool(st->veh_b_exists);
+                else ret_bool(false);
+            } else if (hash == natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED) {
+                ret_f32(55.0f);
+            }
+            return VISE_OK;
+        }
+    };
+
+    auto find_row = [](const MenuPage& p, std::string_view label) -> const MenuRow* {
+        for (const auto& r : p.rows) {
+            if (r.label == label) return &r;
+        }
+        return nullptr;
+    };
+
+    MockHost mock{};
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &MockHost::log_fn;
+    host.query_capability = &MockHost::cap_fn;
+    host.invoke_native = &MockHost::invoke_fn;
+
+    auto count_calls = [&](uint64_t hash) {
+        int n = 0;
+        for (const auto& c : mock.calls) {
+            if (c.hash == hash) ++n;
+        }
+        return n;
+    };
+    auto unpack_f32 = [](uint64_t raw) noexcept -> float {
+        float f = 0.0f;
+        const uint32_t bits = static_cast<uint32_t>(raw & 0xFFFFFFFFu);
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    auto find_last = [&](uint64_t hash) -> const CallRec* {
+        for (auto it = mock.calls.rbegin(); it != mock.calls.rend(); ++it) {
+            if (it->hash == hash) return &(*it);
+        }
+        return nullptr;
+    };
+
+    Trainer trainer{};
+    trainer.attach_host(&host);
+
+    // 1. Enable Top Speed Multiplier (2.5x) while on foot, then enter Car A and drive 120 frames (1.92s).
+    const MenuPage veh_page = trainer.build_page("vehicle");
+    const MenuRow* top_spd = find_row(veh_page, "Top Speed Multiplier");
+    CHECK(top_spd != nullptr && top_spd->on_float);
+    top_spd->on_float(2.5f);
+    trainer.on_script_tick(0.016); // still on foot
+
+    mock.calls.clear();
+    mock.active_veh = mock.veh_a;
+    for (int i = 0; i < 120; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+
+    // Must apply handling natives ONCE on vehicle entry, NEVER 120 times per 2 seconds.
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) == 1);
+    CHECK(count_calls(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED) == 1);
+    {
+        const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_top != nullptr && c_top->args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c_top->args[2]), 100.0f));
+        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_a.lo && approx_eq(unpack_f32(c_pow->args[2]), 2.5f));
+    }
+
+    // 2. Changing Top Speed Multiplier to 3.5x applies once, then stays silent across 60 frames.
+    mock.calls.clear();
+    top_spd->on_float(3.5f);
+    for (int i = 0; i < 60; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+    {
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 3.5f));
+    }
+
+    // 3. Switching from Car A to Car B restores Car A once and applies Car B once across 60 frames.
+    mock.calls.clear();
+    mock.active_veh = mock.veh_b;
+    for (int i = 0; i < 60; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 2); // 1 restore Car A + 1 apply Car B
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 2);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) == 2);
+    {
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_pow != nullptr && c_pow->args[0] == mock.veh_b.lo && approx_eq(unpack_f32(c_pow->args[2]), 3.5f));
+    }
+
+    // 4. Exiting Car B (on foot) and re-entering Car B re-applies cleanly once, then stays silent.
+    mock.active_veh = {};
+    trainer.on_script_tick(0.016);
+    mock.calls.clear();
+    mock.active_veh = mock.veh_b;
+    for (int i = 0; i < 60; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) == 1);
+
+    // 5. Resetting Top Speed Multiplier back to 1.0x restores Car B to stock once, then stays silent.
+    mock.calls.clear();
+    top_spd->on_float(1.0f);
+    for (int i = 0; i < 60; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) == 1);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) == 1);
+    {
+        const auto* c_top = find_last(natives::hash::MODIFY_VEHICLE_TOP_SPEED);
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_top != nullptr && approx_eq(unpack_f32(c_top->args[2]), 0.0f));
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 1.0f));
+    }
+
+    // 6. Handling submenu Drift Mode + Power Multiplier also avoids per-frame spam.
+    const MenuPage h_page = trainer.build_page("veh_handling");
+    const MenuRow* drift_row = find_row(h_page, "Drift Mode (Low Grip)");
+    const MenuRow* power_row = find_row(h_page, "Power / Torque Multiplier");
+    CHECK(drift_row != nullptr && drift_row->on_toggle);
+    CHECK(power_row != nullptr && power_row->on_float);
+    mock.calls.clear();
+    drift_row->on_toggle(true);
+    power_row->on_float(2.0f);
+    for (int i = 0; i < 90; ++i) {
+        trainer.on_script_tick(0.016);
+    }
+    // Two slider/toggle actions enqueued before the first tick, then ZERO redundant calls across 90 frames.
+    CHECK(count_calls(natives::hash::SET_VEHICLE_REDUCE_GRIP) <= 2);
+    CHECK(count_calls(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE) <= 2);
+    CHECK(count_calls(natives::hash::MODIFY_VEHICLE_TOP_SPEED) <= 2);
+    {
+        const auto* c_drift = find_last(natives::hash::SET_VEHICLE_REDUCE_GRIP);
+        const auto* c_pow = find_last(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE);
+        CHECK(c_drift != nullptr && c_drift->args[2] == 1u);
+        CHECK(c_pow != nullptr && approx_eq(unpack_f32(c_pow->args[2]), 2.0f));
+    }
+
+    trainer.reset_vehicle_handling_to_stock();
+    trainer.on_script_tick(0.016);
+    trainer.detach_host();
+}
+
 int main() {
     test_save_protection_warning();
     test_training_and_sandbox_pages();
@@ -13412,6 +13629,7 @@ int main() {
     test_toggle_keys_do_not_collide();
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
+    test_vehicle_handling_no_per_frame_rescan();
     test_playstation_hints_and_controller_diagnostics();
     test_row_key_bindings_menu_ui();
 

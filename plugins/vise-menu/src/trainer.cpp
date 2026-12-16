@@ -562,9 +562,9 @@ struct TrainerRuntimeExt {
     vise::NativeHandle top_speed_veh{};
     vise::NativeHandle handling_veh{};
     VehicleStanceController stance_ctrl{};
+    VehicleHandlingTickTracker handling_tracker{};
     bool handling_handbrake_pulsed = false;
     bool stance_apply_requested = false;
-    double stance_poll_accum_sec = 0.0;
     vise::NativeHandle burnout_veh{};
     vise::NativeHandle inf_fuel_veh{};
     vise::NativeHandle hazards_veh{};
@@ -603,6 +603,7 @@ struct TrainerRuntimeExt {
         if (stance_ctrl.has_binding() && handles_equal(stance_ctrl.bound_handle(), veh)) {
             stance_ctrl.clear_binding();
         }
+        handling_tracker.clear_vehicle(veh);
         if (handles_equal(burnout_veh, veh)) burnout_veh = {};
         if (handles_equal(inf_fuel_veh, veh)) inf_fuel_veh = {};
         if (handles_equal(hazards_veh, veh)) {
@@ -990,6 +991,16 @@ Trainer::~Trainer() {
 void Trainer::attach_host(const vise_host_api_v1* host) {
     host_ = host;
     inv_.bind(host);
+    if (host != nullptr &&
+        host->size >= offsetof(vise_host_api_v1, target_image) + sizeof(host->target_image) &&
+        host->target_image != nullptr) {
+        vise_target_image_info_v1 img{};
+        img.size = sizeof(img);
+        if (host->target_image(host->ctx, &img) == VISE_OK && img.base_address != 0u) {
+            scarlett::set_host_target_image(
+                static_cast<uintptr_t>(img.base_address), img.image_size, img.coff_timestamp);
+        }
+    }
     shutting_down_.store(false, std::memory_order_release);
     logged_first_live_tick_ = false;
     uptime_seconds_ = 0.0;
@@ -1096,6 +1107,7 @@ void Trainer::detach_host() {
     prev_hk_heal_down_ = false;
     prev_hk_firstperson_down_ = false;
     reset_runtime_ext(this);
+    scarlett::clear_host_target_image();
     inv_.bind(nullptr);
     host_ = nullptr;
     clear_crash_guard();
@@ -3343,6 +3355,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
     }
 
     if (!veh.valid()) {
+        ext.handling_tracker.invalidate_on_vehicle_exit();
         last_veh_handle_ = {};
         veh_rainbow_timer_ = 0.0;
         return;
@@ -3393,6 +3406,8 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, veh, 1.0f);
+                // SET_VEHICLE_FIXED can reset vehicle physics/rig state in 1.0.2.1; re-sync handling & stance once.
+                ext.handling_tracker.invalidate_on_vehicle_exit();
             }
         }
     }
@@ -3445,9 +3460,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
 
     // Vehicle Handling / Drift / Power / Top Speed / Brake Assist / Stance (1.0.2.1)
     {
-        const VehicleHandlingTuning h = sanitize_vehicle_handling_tuning(vst.handling);
-        const bool handling_active = !handling_tuning_is_stock(h);
-        const bool legacy_top_speed = vst.top_speed_mult > 1.01f;
+        const EffectiveVehicleHandling eff =
+            compute_effective_vehicle_handling(vst.handling, vst.top_speed_mult);
+        const VehicleHandlingTuning& h = eff.tuning;
         auto& stance = stance_controller_for(veh, ext.stance_ctrl);
 
         if (ext.handling_veh.valid() && !handles_equal(ext.handling_veh, veh)) {
@@ -3467,30 +3482,30 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 (void)ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
                 ext.stance_ctrl.clear_binding();
             }
+            ext.handling_tracker.clear_vehicle(ext.handling_veh);
             ext.handling_veh = {};
             ext.handling_handbrake_pulsed = false;
         }
 
-        if (handling_active || legacy_top_speed) {
-            const float effective_power = legacy_top_speed
-                ? std::max(h.power_mult, std::clamp(vst.top_speed_mult, 1.0f, 5.0f))
-                : h.power_mult;
-            const float legacy_pct = legacy_top_speed
-                ? std::clamp((vst.top_speed_mult - 1.0f) * 100.0f, -99.0f, 100.0f)
-                : 0.0f;
-            const float effective_top_pct = legacy_top_speed
-                ? std::max(h.top_speed_boost_pct, legacy_pct)
-                : h.top_speed_boost_pct;
+        if (eff.active) {
+            const bool explicit_req = ext.stance_apply_requested;
+            ext.stance_apply_requested = false;
 
-            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, h.drift_mode);
-            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, effective_top_pct);
-            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, effective_power);
+            if (ext.handling_tracker.needs_base_apply(veh, eff, explicit_req)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                ext.handling_tracker.record_base_applied(veh, eff);
+
+                const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+            }
             ext.top_speed_veh = veh;
             ext.handling_veh = veh;
 
             // Brake Strength & Brake Bias assist while braking.
-            if (std::fabs(h.brake_strength - kStockBrakeStrength) >= 0.02f ||
-                std::fabs(h.brake_bias - kStockBrakeBias) >= 0.05f) {
+            if (eff.has_brake_assist) {
                 float brake_in = 0.0f;
                 float throttle_in = 0.0f;
                 (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
@@ -3527,18 +3542,24 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             }
 
             // Per-instance 1.0.2.1 wheel stance (suspension height, camber, track width).
-            ext.stance_poll_accum_sec += std::clamp(dt, 0.0, 0.25);
-            if (ext.stance_apply_requested || ext.stance_poll_accum_sec >= 0.20) {
-                ext.stance_apply_requested = false;
-                ext.stance_poll_accum_sec = 0.0;
-                const StanceApplyResult sres =
-                    stance.apply(veh, h, scarlett::vehicle_stance_backend_ops());
-                const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+            // Never probe the stance backend when no stance offsets are active and nothing is bound.
+            if (eff.has_stance) {
+                if (ext.handling_tracker.should_apply_stance(veh, eff, dt, explicit_req)) {
+                    const StanceApplyResult sres =
+                        stance.apply(veh, h, scarlett::vehicle_stance_backend_ops());
+                    ext.handling_tracker.record_stance_result(veh, h, sres);
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.last_stance_result = sres;
+                }
+            } else if (stance.has_binding()) {
+                const StanceApplyResult rres =
+                    stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.clear_stance();
                 std::lock_guard<std::mutex> lk(state_mutex_);
-                vehicle_.last_stance_result = sres;
-                vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+                vehicle_.last_stance_result = rres;
             }
         } else {
+            ext.stance_apply_requested = false;
             if (ext.handling_veh.valid() && handles_equal(ext.handling_veh, veh)) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
@@ -3558,6 +3579,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
                 ext.top_speed_veh = {};
             }
+            ext.handling_tracker.reset();
         }
     }
 
@@ -3635,9 +3657,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_NITROUS_LEVEL, veh, 1.0f);
 
         if (!nitrous_.installing && !nitrous_.active) {
+            nitrous_.vehicle = veh;
             uint32_t orig_part = 0u;
             if (scarlett::read_vehicle_mod_part(veh, scarlett::kNitrousCategoryHash, orig_part)) {
-                nitrous_.vehicle = veh;
                 nitrous_.original_part = orig_part;
                 nitrous_.installing = true;
                 nitrous_.active = false;
@@ -3648,6 +3670,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                     }
                     inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, scarlett::kNitrousPartHash, false);
                 }
+            } else {
+                nitrous_.original_part = scarlett::kNitrousPartHash;
+                nitrous_.active = true;
             }
         } else if (nitrous_.installing) {
             nitrous_.elapsed_sec += dt;
@@ -6574,6 +6599,7 @@ void Trainer::trigger_quick_heal_and_repair() {
         const auto veh = get_player_vehicle(ped);
         if (veh.valid()) {
             repair_vehicle_full(inv_, veh);
+            runtime_ext(this).handling_tracker.clear_vehicle(veh);
             notify("Healed, Armor refilled & Vehicle repaired");
         } else {
             notify("Health & 6-Zone Armor refilled");
@@ -10309,6 +10335,7 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
+                runtime_ext(this).handling_tracker.clear_vehicle(veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(6));
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(7));
                 inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, veh, true);
@@ -10584,6 +10611,7 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
+                runtime_ext(this).handling_tracker.clear_vehicle(veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
                 inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
                 inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
@@ -10670,8 +10698,31 @@ MenuPage Trainer::build_vehicle_page() {
         [this](float v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.top_speed_mult = v; }
             enqueue([this, v]() {
+                auto& ext = runtime_ext(this);
                 const auto veh = get_player_vehicle(get_player_ped());
-                if (veh.valid()) apply_vehicle_top_speed_mult(inv_, veh, v);
+                if (!veh.valid()) {
+                    return;
+                }
+                VehicleHandlingTuning cur{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    cur = vehicle_.handling;
+                }
+                const EffectiveVehicleHandling eff = compute_effective_vehicle_handling(cur, v);
+                if (eff.active) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                    ext.handling_tracker.record_base_applied(veh, eff);
+                    ext.handling_veh = veh;
+                    ext.top_speed_veh = veh;
+                } else {
+                    apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                    ext.handling_veh = {};
+                    ext.top_speed_veh = {};
+                    ext.handling_tracker.reset();
+                }
             });
         }));
 
@@ -22515,6 +22566,8 @@ void Trainer::reset_vehicle_handling_to_stock() {
         ext.handling_handbrake_pulsed = false;
         ext.handling_veh = {};
         ext.top_speed_veh = {};
+        ext.stance_apply_requested = false;
+        ext.handling_tracker.reset();
         auto& stance = stance_controller_for(target, ext.stance_ctrl);
         if (stance.has_binding()) {
             const StanceApplyResult r = stance.restore_stock(scarlett::vehicle_stance_backend_ops());
@@ -22545,23 +22598,48 @@ MenuPage Trainer::build_vehicle_handling_page() {
     auto request_apply = [this]() {
         enqueue([this]() {
             auto& ext = runtime_ext(this);
-            ext.stance_apply_requested = true;
             const auto veh = get_player_vehicle(get_player_ped());
             if (!veh.valid()) {
+                ext.stance_apply_requested = true;
                 return;
             }
             VehicleHandlingTuning cur{};
+            float cur_top_mult = 1.0f;
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 cur = sanitize_vehicle_handling_tuning(vehicle_.handling);
+                cur_top_mult = vehicle_.top_speed_mult;
             }
-            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, cur.drift_mode);
-            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, cur.top_speed_boost_pct);
-            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, cur.power_mult);
-            ext.handling_veh = veh;
-            ext.top_speed_veh = veh;
-            const StanceApplyResult sres =
-                stance_controller_for(veh, ext.stance_ctrl).apply(veh, cur, scarlett::vehicle_stance_backend_ops());
+            const EffectiveVehicleHandling eff =
+                compute_effective_vehicle_handling(cur, cur_top_mult);
+            auto& stance = stance_controller_for(veh, ext.stance_ctrl);
+            ext.stance_apply_requested = false;
+
+            if (eff.active) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                ext.handling_tracker.record_base_applied(veh, eff);
+                ext.handling_veh = veh;
+                ext.top_speed_veh = veh;
+            } else {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, 0.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, 1.0f);
+                ext.handling_veh = {};
+                ext.top_speed_veh = {};
+                ext.handling_tracker.reset();
+            }
+
+            StanceApplyResult sres = StanceApplyResult::NoChange;
+            if (eff.has_stance) {
+                sres = stance.apply(veh, eff.tuning, scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.record_stance_result(veh, eff.tuning, sres);
+            } else if (stance.has_binding()) {
+                sres = stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.clear_stance();
+            }
             const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
             std::lock_guard<std::mutex> lk(state_mutex_);
             vehicle_.last_stance_result = sres;
