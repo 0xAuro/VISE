@@ -12,7 +12,10 @@
 // to 30000 ms. Text is validated as printable UTF-8, rejected when null, empty,
 // or whitespace-only, and safely capped at 512 bytes on a UTF-8 codepoint
 // boundary. Passing handle 0 to `VISE::_CLEAR_SUBTITLE` clears the last handle
-// tracked by VISE, if any.
+// tracked by VISE, if any. The call returns true only for that tracked last
+// handle, or for a handle AddSubtitle issued that has not already been removed.
+// Unknown or stale non-zero handles return false and are not passed to
+// RemoveSubtitle.
 
 #include <vise.h>
 #include <vise/fault_guard.hpp>
@@ -36,6 +39,9 @@ inline constexpr uint32_t subtitle_clear_native_args = 1u; // handle
 inline constexpr std::size_t subtitle_max_text = 512u;
 inline constexpr int32_t subtitle_default_duration_ms = 4000;
 inline constexpr int32_t subtitle_max_duration_ms = 30000;
+
+// Handles returned by AddSubtitle. Oldest entries fall out once the ring is full.
+inline constexpr uint32_t subtitle_tracked_handle_cap = 8u;
 
 // Binary-verified 1.0.2.1 (game_scarlett_master.exe, ImageBase = 0x140000000) RVAs.
 inline constexpr uintptr_t subtitle_get_data_rva = 0x022D3360u;
@@ -100,6 +106,8 @@ struct SubtitleNative {
 
     std::mutex mutex;
     uint32_t last_handle = 0u;
+    std::array<uint32_t, subtitle_tracked_handle_cap> active_handles{};
+    uint32_t active_handle_ring = 0u;
 };
 
 // Direct C++ helpers built on the same validation, tracking, and SEH fault guards

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,9 @@ struct TestHarness {
 
     int create_calls = 0;
     int enqueue_calls = 0;
+    int inventory_by_id_calls = 0;
+    uint32_t last_inv_id = 0u;
+    void* last_dst_inv = nullptr;
     uint32_t last_created_hash = 0u;
     uint32_t last_created_slot = 0u;
     std::array<uint8_t, 16> last_parent_guid{};
@@ -145,6 +149,9 @@ struct TestHarness {
 
         create_calls = 0;
         enqueue_calls = 0;
+        inventory_by_id_calls = 0;
+        last_inv_id = 0u;
+        last_dst_inv = nullptr;
         last_created_hash = 0u;
         last_created_slot = 0u;
         last_parent_guid.fill(0u);
@@ -204,10 +211,15 @@ void* fake_ped_from_handle(const uint64_t* handle)
 
 void* fake_inventory_by_id(void* mgr, uint32_t inv_id)
 {
+    ++g_harness.inventory_by_id_calls;
+    g_harness.last_inv_id = inv_id;
     if (mgr != g_harness.inv_mgr_sentinel)
         return nullptr;
-    if (inv_id == 0xC0000002u)
+    const uint32_t prefix = inv_id & 0xFF000000u;
+    if (prefix == 0xC0000000u || prefix == 0xD0000000u || prefix == 0xB0000000u ||
+        prefix == 0xA3000000u) {
         return &g_harness.lucia_inv;
+    }
     return nullptr;
 }
 
@@ -217,6 +229,7 @@ void* fake_create_inv_item(void* dst_inv, uint32_t item_hash, const void* parent
                            uint32_t slot_hash)
 {
     ++g_harness.create_calls;
+    g_harness.last_dst_inv = dst_inv;
     g_harness.last_created_hash = item_hash;
     g_harness.last_created_slot = slot_hash;
     if (parent_guid)
@@ -610,6 +623,162 @@ void test_native_registration_and_dispatch()
     CHECK(ped16_ctx.return_i32() == 1);
 }
 
+void test_bounds_refund_and_two_cell_ped_arity()
+{
+    g_harness.reset();
+    g_harness.push_item(g_harness.local_ext4, g_harness.local_ptrs, 0x11223344u);
+    g_harness.push_item(g_harness.lucia_ext4, g_harness.lucia_ptrs, 0x55667788u);
+    g_harness.push_item(g_harness.other_ext4, g_harness.other_ptrs, 0x99887766u);
+
+    ClothingInventoryNative state{};
+    wire_state(state);
+
+    const uint64_t over_u32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1ull;
+    const uint64_t max_u32 = std::numeric_limits<uint32_t>::max();
+
+    // Zero high cell + local / inventory-id prefixes use the one-cell resolver.
+    CHECK(wardrobe_item_count(state, 0u, 0u, true) == 1u);
+    CHECK(wardrobe_has_item(state, 0xC0000002u, 0x55667788u, 0u, true));
+    CHECK(wardrobe_has_item(state, 0xD0123456u, 0x55667788u, 0u, true));
+    CHECK(wardrobe_get_item(state, 0xB0ABCDEFu, 0u, 0u, true) == 0x55667788u);
+    CHECK(wardrobe_has_item(state, 0xA3000001u, 0x55667788u, 0u, true));
+    CHECK(g_harness.last_inv_id == 0xA3000001u);
+
+    // A one-cell ped whose high cell is an explicit zero still resolves.
+    CHECK(wardrobe_has_item(state, 77u, 0x99887766u, 0u, true));
+
+    // Values wider than 32 bits are not inventory ids, even if the low half looks like one.
+    const int id_calls_before_wide = g_harness.inventory_by_id_calls;
+    CHECK(!wardrobe_has_item(state, 0x1C0000002ull, 0x55667788u, 0u, true));
+    CHECK(g_harness.inventory_by_id_calls == id_calls_before_wide);
+
+    // A neighbouring prefix is not the inventory domain.
+    const int id_calls_before_neighbour = g_harness.inventory_by_id_calls;
+    CHECK(!wardrobe_has_item(state, 0xC1000002u, 0x55667788u, 0u, true));
+    CHECK(!wardrobe_has_item(state, 0xA4000000u, 0x55667788u, 0u, true));
+    CHECK(g_harness.inventory_by_id_calls == id_calls_before_neighbour);
+
+    // A non-zero high cell is a ped handle. It must not fall back to the id in ped_lo.
+    const int id_calls_before_hi = g_harness.inventory_by_id_calls;
+    const int creates_before_hi = g_harness.create_calls;
+    CHECK(!wardrobe_has_item(state, 0xC0000002u, 0x55667788u, 0x1u, true));
+    CHECK(wardrobe_item_count(state, 0xC0000002u, 0xDEADBEEFull, true) == 0u);
+    CHECK(!wardrobe_add_item(state, 0xD0123456u, 0x0000A11u, 0u, 0x1u, true));
+    CHECK(g_harness.inventory_by_id_calls == id_calls_before_hi);
+    CHECK(g_harness.create_calls == creates_before_hi);
+
+    // The same id with a zero high cell grants into that inventory.
+    CHECK(wardrobe_add_item(state, 0xD0123456u, 0x0000A11u, 0x2222u, 0u, true));
+    CHECK(g_harness.last_dst_inv == &g_harness.lucia_inv);
+    CHECK(g_harness.last_inv_id == 0xD0123456u);
+    CHECK(g_harness.last_created_slot == 0x2222u);
+
+    // A rejected enqueue refunds the rate slot, so the full 6-grant window remains.
+    ++g_harness.tick;
+    g_harness.fail_enqueue_pool = true;
+    CHECK(!wardrobe_add_item(state, 0u, 0x0000B001u, 0u));
+    g_harness.fail_enqueue_pool = false;
+    for (uint32_t i = 0u; i < wardrobe_max_grants_per_tick; ++i)
+        CHECK(wardrobe_add_item(state, 0u, 0x0000B100u + i, 0u));
+    CHECK(!wardrobe_add_item(state, 0u, 0x0000B200u, 0u));
+
+    // A faulted submit also returns the slot. Clearing the latch must not find a burned budget.
+    ++g_harness.tick;
+    g_harness.fault_create = true;
+    CHECK(!wardrobe_add_item(state, 0u, 0x0000B301u, 0u));
+    CHECK(state.disabled.load(std::memory_order_acquire));
+    g_harness.fault_create = false;
+    state.disabled.store(false, std::memory_order_release);
+    for (uint32_t i = 0u; i < wardrobe_max_grants_per_tick; ++i)
+        CHECK(wardrobe_add_item(state, 0u, 0x0000B400u + i, 0u));
+    CHECK(!wardrobe_add_item(state, 0u, 0x0000B500u, 0u));
+
+    NativeRegistry registry;
+    CHECK(register_clothing_inventory_natives(registry, state) == VISE_OK);
+
+    NativeCallContext has_ctx{};
+    has_ctx.push_u64(0u);
+    has_ctx.push_u64(over_u32);
+    CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_ERR_INVALID_ARG);
+
+    has_ctx.reset();
+    has_ctx.push_u64(0xC0000002u);
+    has_ctx.push_u64(0u);
+    has_ctx.push_u64(over_u32);
+    CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_ERR_INVALID_ARG);
+
+    // UINT32_MAX itself is in range and simply misses.
+    has_ctx.reset();
+    has_ctx.push_u64(0u);
+    has_ctx.push_u64(max_u32);
+    CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_OK);
+    CHECK(has_ctx.return_i32() == 0);
+
+    // Extra zero high cell still resolves the inventory id, and the hash stays in arg 2.
+    has_ctx.reset();
+    has_ctx.push_u64(0xB0ABCDEFu);
+    has_ctx.push_u64(0u);
+    has_ctx.push_u64(0x55667788u);
+    CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_OK);
+    CHECK(has_ctx.return_i32() == 1);
+
+    // Non-zero high cell does not get reread as the inventory id in arg 0.
+    const int id_calls_before_native_hi = g_harness.inventory_by_id_calls;
+    has_ctx.reset();
+    has_ctx.push_u64(0xC0000002u);
+    has_ctx.push_u64(0x1u);
+    has_ctx.push_u64(0x55667788u);
+    CHECK(registry.invoke(wardrobe_has_item_native_hash, has_ctx) == VISE_OK);
+    CHECK(has_ctx.return_i32() == 0);
+    CHECK(g_harness.inventory_by_id_calls == id_calls_before_native_hi);
+
+    NativeCallContext add_ctx{};
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(over_u32);
+    add_ctx.push_u64(0u);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_ERR_INVALID_ARG);
+
+    add_ctx.reset();
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(0x0000C001u);
+    add_ctx.push_u64(over_u32);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_ERR_INVALID_ARG);
+
+    add_ctx.reset();
+    add_ctx.push_u64(0xC0000002u);
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(over_u32);
+    add_ctx.push_u64(0u);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_ERR_INVALID_ARG);
+
+    add_ctx.reset();
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(0x0000C002u);
+    add_ctx.push_u64(over_u32);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_ERR_INVALID_ARG);
+
+    // A fresh tick: the rejected calls above must not have consumed a grant.
+    ++g_harness.tick;
+    add_ctx.reset();
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(0x0000C003u);
+    add_ctx.push_u64(max_u32);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_OK);
+    CHECK(add_ctx.return_i32() == 1);
+    CHECK(g_harness.last_created_slot == static_cast<uint32_t>(max_u32));
+
+    add_ctx.reset();
+    add_ctx.push_u64(0xA3000001u);
+    add_ctx.push_u64(0u);
+    add_ctx.push_u64(0x0000C004u);
+    add_ctx.push_u64(0x44u);
+    CHECK(registry.invoke(wardrobe_add_item_native_hash, add_ctx) == VISE_OK);
+    CHECK(add_ctx.return_i32() == 1);
+    CHECK(g_harness.last_dst_inv == &g_harness.lucia_inv);
+    CHECK(g_harness.last_created_slot == 0x44u);
+}
+
 } // namespace
 
 int main()
@@ -619,6 +788,7 @@ int main()
     test_fault_guard_latches_disabled();
     test_prologue_verification();
     test_native_registration_and_dispatch();
+    test_bounds_refund_and_two_cell_ped_arity();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

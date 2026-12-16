@@ -110,26 +110,10 @@ void resolve_thunk(void* user)
     call.matched = true;
 }
 
-// Reads CInventory* for the requested ped/inventory identifier. Must run under invoke_guarded.
-void* resolve_inventory_unguarded(const ClothingInventoryGame& game, uint64_t ped_lo,
-                                  uint64_t ped_hi, bool has_hi)
+// One-cell form: local protagonist, an inventory id, or a ped handle whose high cell is 0.
+// Must run under invoke_guarded.
+void* resolve_inventory_one_cell(const ClothingInventoryGame& game, uint64_t ped_lo)
 {
-    if (has_hi) {
-        if (ped_lo == 0u && ped_hi == 0u)
-            return game.local_inventory ? game.local_inventory() : nullptr;
-        if (!game.ped_from_handle || !game.inventory_from_ecs_id)
-            return nullptr;
-        const uint64_t handle[2] = {ped_lo, ped_hi};
-        void* const ped = game.ped_from_handle(handle);
-        if (!valid_ptr(ped))
-            return nullptr;
-        uint32_t ecs_id = 0u;
-        std::memcpy(&ecs_id, static_cast<const uint8_t*>(ped) + cped_ecs_id_offset, sizeof(ecs_id));
-        if (ecs_id == 0u)
-            return nullptr;
-        return game.inventory_from_ecs_id(ecs_id);
-    }
-
     if (ped_lo == 0u)
         return game.local_inventory ? game.local_inventory() : nullptr;
 
@@ -151,6 +135,33 @@ void* resolve_inventory_unguarded(const ClothingInventoryGame& game, uint64_t pe
         }
     }
     return nullptr;
+}
+
+// Reads CInventory* for the requested ped/inventory identifier. Must run under invoke_guarded.
+// A script VM passes handles as two cells. An extra zero high cell on local player or an
+// inventory id (0xC0/0xD0/0xB0/0xA3) is the one-cell form, not a 16-byte ped. Any non-zero
+// high cell stays on the ped-handle path and is not reinterpreted as an inventory id.
+void* resolve_inventory_unguarded(const ClothingInventoryGame& game, uint64_t ped_lo,
+                                  uint64_t ped_hi, bool has_hi)
+{
+    if (has_hi && ped_hi == 0u && (ped_lo == 0u || is_inventory_id_domain(ped_lo)))
+        return resolve_inventory_one_cell(game, ped_lo);
+
+    if (has_hi) {
+        if (!game.ped_from_handle || !game.inventory_from_ecs_id)
+            return nullptr;
+        const uint64_t handle[2] = {ped_lo, ped_hi};
+        void* const ped = game.ped_from_handle(handle);
+        if (!valid_ptr(ped))
+            return nullptr;
+        uint32_t ecs_id = 0u;
+        std::memcpy(&ecs_id, static_cast<const uint8_t*>(ped) + cped_ecs_id_offset, sizeof(ecs_id));
+        if (ecs_id == 0u)
+            return nullptr;
+        return game.inventory_from_ecs_id(ecs_id);
+    }
+
+    return resolve_inventory_one_cell(game, ped_lo);
 }
 
 struct Ext4View {
@@ -542,16 +553,14 @@ bool wardrobe_add_item(ClothingInventoryNative& state, uint64_t ped_lo, uint32_t
     submit.slot_hash = effective_slot;
     submit.parent_guid = prep.parent_guid;
     const FaultReport submit_report = invoke_guarded(add_submit_thunk, &submit);
+    if (submit_report.faulted || !submit.enqueued)
+        refund_rate_slot(state, reserved_tick);
     if (submit_report.faulted) {
         const void* const fault_target =
             submit.created_item ? reinterpret_cast<const void*>(state.game.enqueue_add_item)
                                 : reinterpret_cast<const void*>(state.game.create_inv_item);
         record_fault(state, submit.created_item ? "EnqueueAddItem" : "CreateInvItem", fault_target,
                      submit_report);
-        return false;
-    }
-    if (!submit.created_item) {
-        refund_rate_slot(state, reserved_tick);
         return false;
     }
     return submit.enqueued;
@@ -601,7 +610,10 @@ vise_status_t wardrobe_has_item_native(void* user, NativeCallContext& ctx) noexc
     const bool has_hi = ctx.arg_count == 3u;
     const uint64_t ped_lo = ctx.arg_u64(0);
     const uint64_t ped_hi = has_hi ? ctx.arg_u64(1) : 0u;
-    const uint32_t item_hash = static_cast<uint32_t>(ctx.arg_u64(has_hi ? 2u : 1u));
+    const uint64_t raw_hash = ctx.arg_u64(has_hi ? 2u : 1u);
+    if (raw_hash > UINT32_MAX)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t item_hash = static_cast<uint32_t>(raw_hash);
     ctx.set_return_i32(wardrobe_has_item(*state, ped_lo, item_hash, ped_hi, has_hi) ? 1 : 0);
     return VISE_OK;
 }
@@ -616,8 +628,12 @@ vise_status_t wardrobe_add_item_native(void* user, NativeCallContext& ctx) noexc
     const bool has_hi = ctx.arg_count == 4u;
     const uint64_t ped_lo = ctx.arg_u64(0);
     const uint64_t ped_hi = has_hi ? ctx.arg_u64(1) : 0u;
-    const uint32_t item_hash = static_cast<uint32_t>(ctx.arg_u64(has_hi ? 2u : 1u));
-    const uint32_t slot_hash = static_cast<uint32_t>(ctx.arg_u64(has_hi ? 3u : 2u));
+    const uint64_t raw_item = ctx.arg_u64(has_hi ? 2u : 1u);
+    const uint64_t raw_slot = ctx.arg_u64(has_hi ? 3u : 2u);
+    if (raw_item > UINT32_MAX || raw_slot > UINT32_MAX)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t item_hash = static_cast<uint32_t>(raw_item);
+    const uint32_t slot_hash = static_cast<uint32_t>(raw_slot);
     ctx.set_return_i32(
         wardrobe_add_item(*state, ped_lo, item_hash, slot_hash, ped_hi, has_hi) ? 1 : 0);
     return VISE_OK;

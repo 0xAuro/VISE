@@ -258,10 +258,18 @@ int test_handle_tracking_and_clear()
     CHECK(h1 == 101u && h2 == 102u);
     CHECK(native.last_handle == h2);
 
+    // Unknown non-zero handles are not reported as cleared and never reach RemoveSubtitle.
+    CHECK(!clear_subtitle(native, 0xDEADBEEFu));
+    CHECK(fake.remove_calls == 0);
+    CHECK(native.last_handle == h2);
+
     // Explicit clear of an older handle keeps last_handle intact
     CHECK(clear_subtitle(native, h1));
     CHECK(fake.remove_calls == 1 && fake.removed_handles.back() == h1);
     CHECK(native.last_handle == h2);
+    // The same handle is now stale.
+    CHECK(!clear_subtitle(native, h1));
+    CHECK(fake.remove_calls == 1);
 
     // clear(0) falls back to last_handle and clears tracking
     CHECK(clear_subtitle(native, 0u));
@@ -277,6 +285,25 @@ int test_handle_tracking_and_clear()
     CHECK(h3 == 103u && native.last_handle == h3);
     CHECK(clear_subtitle(native, h3));
     CHECK(native.last_handle == 0u);
+    CHECK(!clear_subtitle(native, h3));
+
+    // The ring drops the oldest handle once it is full. The newest stays clearable.
+    const int removes_before_ring = fake.remove_calls;
+    uint32_t oldest = 0u;
+    uint32_t newest = 0u;
+    for (uint32_t i = 0u; i < subtitle_tracked_handle_cap + 1u; ++i) {
+        const uint32_t issued = show_subtitle(native, "Ring line", 1000);
+        CHECK(issued != 0u);
+        if (i == 0u)
+            oldest = issued;
+        newest = issued;
+    }
+    CHECK(oldest != 0u && newest != oldest);
+    CHECK(!clear_subtitle(native, oldest));
+    CHECK(fake.remove_calls == removes_before_ring);
+    CHECK(clear_subtitle(native, newest));
+    CHECK(fake.removed_handles.back() == newest);
+    CHECK(!clear_subtitle(native, 0u));
 
     g_fake_sd = nullptr;
     return 0;
@@ -336,10 +363,22 @@ int test_native_dispatch_and_fault_isolation()
     CHECK(fake.last_text == "Welcome to Leonida." && fake.last_duration_ms == 5000u);
 
     ctx.reset();
+    ctx.push_u64(0xDEADBEEFu);
+    CHECK(registry.invoke(subtitle_clear_native_hash, ctx) == VISE_OK);
+    CHECK(ctx.return_u64() == 0u);
+    CHECK(fake.removed_handles.empty());
+
+    ctx.reset();
     ctx.push_u64(0u);
     CHECK(registry.invoke(subtitle_clear_native_hash, ctx) == VISE_OK);
     CHECK(ctx.return_u64() == 1u);
     CHECK(fake.removed_handles.size() == 1u && fake.removed_handles[0] == 101u);
+
+    ctx.reset();
+    ctx.push_u64(handle);
+    CHECK(registry.invoke(subtitle_clear_native_hash, ctx) == VISE_OK);
+    CHECK(ctx.return_u64() == 0u);
+    CHECK(fake.removed_handles.size() == 1u);
 
     // Fault in get_data
     {
@@ -392,6 +431,7 @@ int test_native_dispatch_and_fault_isolation()
         f_native.game.remove = &faulting_remove;
         f_native.on_fault = &record_fault;
         f_native.last_handle = 55u;
+        f_native.active_handles[0] = 55u;
         g_fault_count = 0;
         g_fault_step.clear();
 

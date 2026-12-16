@@ -193,6 +193,49 @@ bool is_set_up(const SubtitleNative* native) noexcept
     return native && native->game.get_data && native->game.add && native->game.remove;
 }
 
+bool subtitle_handle_known(const SubtitleNative& native, uint32_t handle) noexcept
+{
+    if (handle == 0u)
+        return false;
+    for (const uint32_t slot : native.active_handles) {
+        if (slot == handle)
+            return true;
+    }
+    return false;
+}
+
+void remember_subtitle_handle(SubtitleNative& native, uint32_t handle) noexcept
+{
+    if (handle == 0u || subtitle_handle_known(native, handle))
+        return;
+    for (uint32_t& slot : native.active_handles) {
+        if (slot == 0u) {
+            slot = handle;
+            return;
+        }
+    }
+    for (uint32_t n = 0u; n < subtitle_tracked_handle_cap; ++n) {
+        const uint32_t idx = (native.active_handle_ring + n) % subtitle_tracked_handle_cap;
+        if (native.active_handles[idx] == native.last_handle)
+            continue;
+        native.active_handles[idx] = handle;
+        native.active_handle_ring = (idx + 1u) % subtitle_tracked_handle_cap;
+        return;
+    }
+    native.active_handles[native.active_handle_ring] = handle;
+    native.active_handle_ring = (native.active_handle_ring + 1u) % subtitle_tracked_handle_cap;
+}
+
+void forget_subtitle_handle(SubtitleNative& native, uint32_t handle) noexcept
+{
+    if (handle == 0u)
+        return;
+    for (uint32_t& slot : native.active_handles) {
+        if (slot == handle)
+            slot = 0u;
+    }
+}
+
 void turn_off(SubtitleNative& native,
               const char* step,
               const void* target,
@@ -284,8 +327,10 @@ bool show_subtitle_impl(SubtitleNative& native,
         return false;
     }
 
-    if (add_call.handle != 0u)
+    if (add_call.handle != 0u) {
         native.last_handle = add_call.handle;
+        remember_subtitle_handle(native, add_call.handle);
+    }
     out_handle = add_call.handle;
     return add_call.handle != 0u;
 }
@@ -308,7 +353,7 @@ bool clear_subtitle_impl(SubtitleNative& native,
         return false;
 
     const uint32_t requested = (handle == 0u) ? native.last_handle : handle;
-    if (requested == 0u)
+    if (requested == 0u || !subtitle_handle_known(native, requested))
         return false;
 
     GetDataCall get_call{native.game.get_data, nullptr};
@@ -331,7 +376,8 @@ bool clear_subtitle_impl(SubtitleNative& native,
         return false;
     }
 
-    if (handle == 0u || requested == native.last_handle)
+    forget_subtitle_handle(native, requested);
+    if (requested == native.last_handle)
         native.last_handle = 0u;
     out_cleared = true;
     return true;

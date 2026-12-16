@@ -5575,6 +5575,62 @@ bool test_phone_lifecycle_and_overlay_interop()
     return true;
 }
 
+bool test_phone_grid_fill_close_publishes_overlay_clear()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api != nullptr);
+    vise_gameui_phone_state_v1 state{};
+    state.size = static_cast<uint32_t>(sizeof(state));
+
+    // home == 0 makes phone_text_checked return before fill-complete. Closing
+    // with no overlay must not invent a generation bump.
+    runtime.phone_fill_active.store(true, std::memory_order_release);
+    uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+    void* text_cell[1] = {text_args};
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_change_generation == 0u);
+    CHECK(state.home_fill_generation == 0u);
+    CHECK(!runtime.phone_fill_active.load(std::memory_order_acquire));
+
+    runtime.phone_home.store(0x1000ull, std::memory_order_release);
+    CHECK(api->phone_overlay_set(api->ctx, 0x0F110001u, 1, "GridFill") == VISE_OK);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 1u && state.overlay_token == 0x0F110001u);
+    const uint64_t gen_busy = state.home_change_generation;
+    const uint64_t fill_gen = state.home_fill_generation;
+    CHECK(gen_busy >= 1u);
+
+    // Drop home without unregistering so the overlay stays latched, then end
+    // the fill. Pollers only see home_change_generation from the closing clear.
+    runtime.phone_home.store(0u, std::memory_order_release);
+    runtime.phone_fill_active.store(true, std::memory_order_release);
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(!runtime.phone_fill_active.load(std::memory_order_acquire));
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.home_active == 0u);
+    CHECK(state.home_fill_generation == fill_gen);
+    CHECK(state.home_change_generation == gen_busy + 1u);
+
+    runtime.phone_home.store(0x1000ull, std::memory_order_release);
+    CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
+    CHECK(state.native_overlay_busy == 0u && state.overlay_token == 0u);
+    CHECK(state.overlay_label[0] == '\0');
+    return true;
+}
+
 bool test_teardown_clears_active_runtime_and_null_image_base()
 {
     reset_fake();
@@ -7924,6 +7980,7 @@ int main()
         !test_picture_empty_scripts_dir_rejected() ||
         !test_phone_screen_rect_and_open_state() ||
         !test_phone_lifecycle_and_overlay_interop() ||
+        !test_phone_grid_fill_close_publishes_overlay_clear() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
         !test_pause_plugin_callbacks() ||
         !test_map_style_validation() ||

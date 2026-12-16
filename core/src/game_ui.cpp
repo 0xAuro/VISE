@@ -5253,7 +5253,13 @@ void phone_lifecycle_on_grid_fill_closing(GameUiRuntime& runtime) noexcept
 {
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
     runtime.phone_fill_active.store(false, std::memory_order_release);
-    phone_lifecycle_clear_overlay_locked(runtime.phone_lifecycle);
+    auto& lc = runtime.phone_lifecycle;
+    // phone_text_checked returns before fill-complete when home == 0, so the
+    // clear has to publish itself here or pollers never observe it.
+    const bool cleared_overlay = lc.overlay_active;
+    phone_lifecycle_clear_overlay_locked(lc);
+    if (cleared_overlay)
+        ++lc.home_change_generation;
 }
 
 void phone_lifecycle_on_grid_fill_complete(GameUiRuntime& runtime) noexcept

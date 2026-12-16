@@ -16,7 +16,10 @@
 // Each native accepts either a single-cell ped / inventory identifier (0 for
 // local protagonist, an inventory ID such as 0xC0000002 / 0xC0000003, or a
 // single-cell handle) or a 16-byte Ped handle passed as two 64-bit cells
-// (ped_lo, ped_hi) before the remaining arguments.
+// (ped_lo, ped_hi) before the remaining arguments. A zero high cell paired
+// with 0 or an inventory id in the 0xC0 / 0xD0 / 0xB0 / 0xA3 prefix domain
+// resolves as the single-cell form. A non-zero high cell is only a ped
+// handle and is never reread as an inventory id.
 
 #include <vise.h>
 #include <vise/fault_guard.hpp>
