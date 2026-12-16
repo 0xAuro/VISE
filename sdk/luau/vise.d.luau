@@ -7154,6 +7154,12 @@ type ViseBuiltinNativeName =
     | "VISE::_FLOW_PASS_NODE"
     | "VISE::_IS_MISSION_ACTIVE"
     | "VISE::_STORY_SAVE_WRITE_COUNT"
+    | "VISE::_SHOW_SUBTITLE"
+    | "VISE::_CLEAR_SUBTITLE"
+    | "VISE::_WARDROBE_ITEM_COUNT"
+    | "VISE::_WARDROBE_GET_ITEM"
+    | "VISE::_WARDROBE_HAS_ITEM"
+    | "VISE::_WARDROBE_ADD_ITEM"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').

@@ -339,11 +339,21 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_FLOW_ACTIVE_NODE": "u32->u32",
     "VISE::_FLOW_REFRESH": "->b",
     "VISE::_FLOW_PASS_NODE": "u32,i32->b",
+    "VISE::_SHOW_SUBTITLE": "buf,i32->u32",
+    "VISE::_CLEAR_SUBTITLE": "u32->b",
+    "VISE::_WARDROBE_ITEM_COUNT": "h->u32",
+    "VISE::_WARDROBE_GET_ITEM": "h,u32->u32",
+    "VISE::_WARDROBE_HAS_ITEM": "h,u32->b",
+    "VISE::_WARDROBE_ADD_ITEM": "h,u32,u32->b",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
 VISE_BUILTIN_ALT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "VISE::_CREATE_OBJECT": ("u64,v3->i32",),
+    "VISE::_WARDROBE_ITEM_COUNT": ("i32->u32", "u32->u32"),
+    "VISE::_WARDROBE_GET_ITEM": ("i32,u32->u32", "u32,u32->u32"),
+    "VISE::_WARDROBE_HAS_ITEM": ("i32,u32->b", "u32,u32->b"),
+    "VISE::_WARDROBE_ADD_ITEM": ("i32,u32,u32->b", "u32,u32,u32->b"),
 }
 
 # `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
@@ -384,6 +394,12 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534553544F07": "VISE::_FLOW_ACTIVE_NODE",
     "0X5649534553544F08": "VISE::_FLOW_REFRESH",
     "0X5649534553544F09": "VISE::_FLOW_PASS_NODE",
+    "0X5649534553554231": "VISE::_SHOW_SUBTITLE",
+    "0X5649534553554230": "VISE::_CLEAR_SUBTITLE",
+    "0X5649534557524443": "VISE::_WARDROBE_ITEM_COUNT",
+    "0X5649534557524447": "VISE::_WARDROBE_GET_ITEM",
+    "0X5649534557524448": "VISE::_WARDROBE_HAS_ITEM",
+    "0X5649534557524441": "VISE::_WARDROBE_ADD_ITEM",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

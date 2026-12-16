@@ -5852,6 +5852,9 @@ private:
             vicehook_options.hold_saves = [](void*, uint32_t ms) { return g_story_save_hold.hold(ms); };
             vicehook_options.drop_saves = [](void*, uint32_t bits) { g_story_save_hold.drop(bits); };
             vicehook_options.autosave_running = [](void*) { return autosave_running(); };
+            vicehook_options.get_gameui_api = [](void*, void* out_api, uint32_t api_size) -> int {
+                return vise_core_get_gameui_api(out_api, api_size);
+            };
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             vicehook_options.draw_image = [](void*, vise_str_view_t utf8_path,
                                              float x, float y, float w, float h,
