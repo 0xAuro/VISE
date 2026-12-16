@@ -3177,6 +3177,14 @@ void test_community_locale_packs() {
     CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
     // A key the pack does not carry still falls back to English, not to zh-CN.
     CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
+    // Phrase-level Simplified->Traditional conversion misreads some word boundaries
+    // (地图+标记 as 图标 "icon", 呼出 "bring up" as 撥出 "dial"). Pin the corrected forms.
+    CHECK(i18n.translate("Tag Spawned Vehicles on Minimap") == "在小地圖標記刷出的載具");
+    CHECK(i18n.translate("Teleport to Waypoint") == "傳送到地圖標點");
+    CHECK(i18n.translate("TUNING") == "參數微調");
+    CHECK(i18n.translate("Toggle Key") == "呼出快捷鍵");
+    CHECK(i18n.translate("Gamepad Open Combo") == "手把呼出組合鍵");
+    CHECK(i18n.translate("Rainbow Paint Cycle") == "彩虹車漆循環");
 }
 
 void test_freecam_photo_math() {
