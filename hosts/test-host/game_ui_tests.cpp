@@ -1354,6 +1354,28 @@ bool test_picture_insertion()
           lookup.rectangle == rectangle);
     CHECK(game_ui_asset_override(context, data, 0u, rectangle.data()) == nullptr);
     CHECK(lookup.calls == 1);
+
+    // A portrait wallpaper (512x1024) and the picture_load side limit stay on
+    // the override. One pixel past 2048 falls through to the title asset.
+    runtime.pictures[0].width = 512u;
+    runtime.pictures[0].height = 1024u;
+    float portrait[2] = {};
+    game_ui_picture_size(portrait, asset_key);
+    CHECK(portrait[0] == 512.0f && portrait[1] == 1024.0f);
+    CHECK(game_ui_asset_override(context, data, asset_key, rectangle.data()) ==
+          &lookup.image_reference);
+    CHECK(lookup.calls == 2);
+    runtime.pictures[0].width = picture_override_max_side;
+    runtime.pictures[0].height = 1024u;
+    CHECK(game_ui_asset_override(context, data, asset_key, rectangle.data()) ==
+          &lookup.image_reference);
+    CHECK(lookup.calls == 3);
+    runtime.pictures[0].height = picture_override_max_side + 1u;
+    const int calls_before_skip = lookup.calls;
+    CHECK(game_ui_asset_override(context, data, asset_key, rectangle.data()) == nullptr);
+    CHECK(lookup.calls == calls_before_skip);
+    runtime.pictures[0].width = 2u;
+    runtime.pictures[0].height = 2u;
     game_ui_set_override_ready(runtime, false);
 
     CHECK(api->picture_release(api->ctx, key) == VISE_OK);
@@ -4408,9 +4430,9 @@ bool test_phone_wallpaper()
     *reinterpret_cast<void**>(home) = home_class;
     *reinterpret_cast<uint32_t*>(home_class + 0x18u) = 0x910D6A0Fu;
 
-    // Before the phone opens the key is kept but nothing is written.
-    CHECK(api->phone_wallpaper_set(api->ctx, 0x1122334455667788ull) ==
-          VISE_ERR_NOT_SUPPORTED);
+    // Before the phone opens the key is kept and the call succeeds.
+    CHECK(api->phone_wallpaper_set(api->ctx, 0x1122334455667788ull) == VISE_OK);
+    CHECK(runtime.phone_wallpaper.load() == 0x1122334455667788ull);
 
     uint64_t args[2] = {0x5AF9E133ull, reinterpret_cast<uint64_t>(home)};
     void* cell[1] = {args};
@@ -4441,7 +4463,8 @@ bool test_phone_wallpaper()
     void* close_cell[1] = {close_args};
     game_ui_phone_unregister_object(close_cell, nullptr);
     CHECK(runtime.phone_home.load() == 0u);
-    CHECK(api->phone_wallpaper_set(api->ctx, 0x99ull) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_wallpaper_set(api->ctx, 0x99ull) == VISE_OK);
+    CHECK(runtime.phone_wallpaper.load() == 0x99ull);
 
     game_ui_set_phone_ready(runtime, false);
     return true;

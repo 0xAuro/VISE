@@ -368,7 +368,9 @@ typedef struct vise_gameui_api_v1 {
      * free slots, VISE automatically pages them with a "Next Page (2/N)" tile).
      * When the home is closed, it returns VISE_ERR_UNAVAILABLE with the queued
      * id in out_id. wallpaper_set keeps the key and re-applies it at each phone
-     * open. */
+     * open. A call before the home object exists still returns VISE_OK once the
+     * key is stored. A loaded picture larger than 2048 px on either side is
+     * VISE_ERR_INVALID_ARG. */
     vise_status_t (VISE_CALL* phone_app_add)(
         void* ctx,
         const char* name,

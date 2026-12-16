@@ -119,9 +119,11 @@ one 8-byte field into the object the phone's script already registered and tells
   `NearHook` (first 13 bytes) on `_EVENTS_UI_NOTIFY_FIELD_CHANGED` (handler `0x044CC9A0`) notices
   `&home+0x50` after the script's own notification and writes our key back, then notifies again.
   The key is also re-applied when the home object registers.
-- **Errors.** `NOT_SUPPORTED` when the phone symbols or the home object are absent; the wanted key is
-  kept for the next open. `UNAVAILABLE` off the script thread or after a fault. No barrier is needed:
-  the value is a raw 64-bit picture key, not a heap reference.
+- **Errors.** `NOT_SUPPORTED` when the phone symbols are absent. When the home object is absent the
+  wanted key is kept and the call returns `VISE_OK`; the next open writes it. A loaded picture taller
+  or wider than 2048 px is `INVALID_ARG` and is not stored. A key that is not one of our pictures
+  (a stock asset, or a synthetic key) is stored as given. `UNAVAILABLE` off the script thread or
+  after a fault. No barrier is needed: the value is a raw 64-bit picture key, not a heap reference.
 - **Diagnostics.** `phone.wallpaper_set` logs
   `game ui phone: wallpaper write key=0x... home=... ok|failed` (or `home=(null) queued`);
   `picture_load` logs `game ui picture: decoded first=#RRGGBBAA checksum=0x...` so a blank or white

@@ -823,6 +823,11 @@ inline constexpr std::array<uint32_t, 4> gameui_group_control_actions = {
 // known-key check.
 uint64_t game_ui_picture_key(std::string_view name) noexcept;
 inline constexpr uint32_t picture_rgba_max_side = 4096u;
+// picture_load (WIC) refuses a side above this, and the asset override uses
+// the same limit. The old 512 cap was added after a wrapped 1280x720 crashed
+// larp-image; it also dropped every portrait wallpaper, which the phone then
+// drew as a missing grey texture.
+inline constexpr uint32_t picture_override_max_side = 2048u;
 constexpr bool valid_picture_rgba(uint32_t width, uint32_t height, std::size_t byte_len) noexcept
 {
     return width > 0u && height > 0u && width <= picture_rgba_max_side &&

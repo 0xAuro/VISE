@@ -1253,8 +1253,8 @@ bool decode_picture_file(
             return false;
         UINT w = 0u;
         UINT h = 0u;
-        if (FAILED(converter->GetSize(&w, &h)) || w == 0u || h == 0u || w > 2048u ||
-            h > 2048u)
+        if (FAILED(converter->GetSize(&w, &h)) || w == 0u || h == 0u ||
+            w > picture_override_max_side || h > picture_override_max_side)
             return false;
         const UINT stride = w * 4u;
         const UINT size = stride * h;
@@ -5558,6 +5558,23 @@ vise_status_t phone_wallpaper_set_impl(
     if (runtime.phone_disabled.load(std::memory_order_acquire))
         return VISE_ERR_UNAVAILABLE;
 
+    uint64_t loaded_picture = 0u;
+    uint32_t loaded_hash = 0u;
+    uint32_t loaded_width = 0u;
+    uint32_t loaded_height = 0u;
+    if (find_picture_by_key(runtime, picture_key, loaded_picture, loaded_hash, loaded_width,
+                            loaded_height) &&
+        (loaded_width == 0u || loaded_height == 0u || loaded_width > picture_override_max_side ||
+         loaded_height > picture_override_max_side)) {
+        char line[200] = {};
+        std::snprintf(line, sizeof(line),
+                      "game ui phone: wallpaper key=0x%016llX is %ux%u, past the %u px override limit",
+                      static_cast<unsigned long long>(picture_key), loaded_width, loaded_height,
+                      picture_override_max_side);
+        report(runtime, line);
+        return VISE_ERR_INVALID_ARG;
+    }
+
     runtime.phone_wallpaper.store(picture_key, std::memory_order_release);
     const uint64_t home = runtime.phone_home.load(std::memory_order_acquire);
     if (home == 0u) {
@@ -5566,7 +5583,7 @@ vise_status_t phone_wallpaper_set_impl(
                       "game ui phone: wallpaper write key=0x%016llX home=(null) queued",
                       static_cast<unsigned long long>(picture_key));
         report(runtime, line);
-        return VISE_ERR_NOT_SUPPORTED; // kept for the next phone open
+        return VISE_OK; // kept for the next phone open
     }
     const bool wrote = phone_write_wallpaper(runtime, home, picture_key);
     {
@@ -14364,13 +14381,16 @@ bool find_override_picture(
     GameUiRuntime* runtime, uint64_t key, uint64_t& picture, uint32_t& hash,
     uint32_t& width, uint32_t& height) noexcept
 {
-    // Keep the existing bounds on native UI image overrides.
+    // Stock wallpaper keys stay on the title's own asset. Custom pictures use
+    // the picture_load side limit (portrait 512x1024 and 1080x1920 included).
+    // A per-side cap of 512 left those keys unresolved, so the phone drew grey.
     constexpr uint64_t wallpaper = 0xC58E8A5D46542B25ull;
     constexpr uint64_t blurred_wallpaper = 0x54F160E4511CF7A3ull;
     return runtime && runtime->picture_override.load(std::memory_order_acquire) &&
            key != wallpaper && key != blurred_wallpaper &&
            find_picture_by_key(*runtime, key, picture, hash, width, height) &&
-           width > 0u && height > 0u && width <= 512u && height <= 512u;
+           width > 0u && height > 0u && width <= picture_override_max_side &&
+           height <= picture_override_max_side;
 }
 
 using AssetOverrideFn = void* (*)(void*, void*, uint64_t, void*);
