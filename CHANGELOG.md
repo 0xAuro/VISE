@@ -30,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **VISE Menu frametime (#290, `plugins/vise-menu/`):** stops per-frame vehicle handling, plate, and training-arena `VirtualQuery` walks. Arena region boundaries are cached for about a second and each poll probes at most 1 MiB of new address space, including while a skill watch or lock is polling every 30 ms or 500 ms.
 - **Story Flow player slot 0 (`core/src/story_flow.cpp`):** restores the player slot 0 lookup and logs why a preflight blocked a jump.
-- **Luau `text_key` unload leak (`plugins/luau/`):** releases `text_key` entries and `text_set` hashes when a script unloads.
+- **Luau unload resource cleanup (`plugins/luau/`):** auto-releases `text_key` entries, settings rows, `picture_load`/`picture_rgba` textures, and script-owned `text_set` hashes (preserving hashes overwritten by another script) when a script unloads.
 - **Traditional Chinese menu strings (`plugins/vise-menu/locales/zh-TW.json`, #291):** corrects four mistranslated phrases.
 
 ---
