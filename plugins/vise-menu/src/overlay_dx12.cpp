@@ -744,10 +744,17 @@ bool OverlayDx12::start(MenuUi* ui,
         g_pulse_until_ms = GetTickCount() + static_cast<std::uint32_t>(duration_ms);
     });
 
+    // Optional, off by default: a key that toggles the overlay's debug status window.
+    // "VISE_STATUS_TOGGLE_VK" takes a VK name (e.g. HOME) or a number.
+    char key_buf[64]{};
+    const DWORD key_len = GetEnvironmentVariableA("VISE_STATUS_TOGGLE_VK", key_buf,
+                                                  static_cast<DWORD>(sizeof(key_buf)));
+    const bool has_status_toggle = (key_len > 0u && key_len < sizeof(key_buf));
+
     vise::core::Dx12ImGuiOverlay::Config cfg{};
     cfg.enable_insert_toggle = false;
     cfg.enable_f2_toggle = false;
-    cfg.use_default_window = true;
+    cfg.use_default_window = has_status_toggle;
     overlay_->set_config(cfg);
 
     const HRESULT hr = overlay_->install_auto_hook(cfg);
@@ -761,12 +768,7 @@ bool OverlayDx12::start(MenuUi* ui,
     // when closed, so the DX12 overlay stays visible with its own toggle keys off.
     overlay_->set_toggle_keys(0, 0);
 
-    // Optional, off by default: a key that hides the overlay's status window.
-    // "VISE_STATUS_TOGGLE_VK" takes a VK name (e.g. HOME) or a number.
-    char key_buf[64]{};
-    const DWORD key_len = GetEnvironmentVariableA("VISE_STATUS_TOGGLE_VK", key_buf,
-                                                  static_cast<DWORD>(sizeof(key_buf)));
-    if (key_len > 0u && key_len < sizeof(key_buf)) {
+    if (has_status_toggle) {
         const char* key = key_buf;
         UINT vk = 0u;
         if (_stricmp(key, "HOME") == 0) {

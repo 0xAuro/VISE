@@ -10783,6 +10783,7 @@ std::atomic<GameUiRuntime*> g_map_rows_runtime{nullptr};
 std::atomic<uint32_t> g_map_rows_in_flight{0u};
 // Stay active after removal so hooks can finish restoring a list already on screen.
 std::atomic<bool> g_map_rows_used{false};
+std::atomic<bool> g_texture_set_release_pending{false};
 GameUiMapRowTrampolines g_map_row_trampolines{};
 
 struct MapDetourCall {
@@ -16049,6 +16050,9 @@ extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept
 
 void game_ui_map_rows_tick() noexcept
 {
+    if (!g_map_rows_used.load(std::memory_order_acquire) &&
+        !g_texture_set_release_pending.load(std::memory_order_acquire))
+        return;
     const MapRowsDetourCall detour;
     GameUiRuntime* const runtime = detour.runtime;
     if (!runtime)
@@ -17078,6 +17082,8 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
     if (runtime.map_row_has_pending_releases.load(std::memory_order_acquire))
         return;
     runtime.texture_set_release_done.store(asked, std::memory_order_release);
+    if (runtime.texture_set_release_asked.load(std::memory_order_acquire) == asked)
+        g_texture_set_release_pending.store(false, std::memory_order_release);
 }
 
 bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept
@@ -17098,6 +17104,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
     }
     if (!any)
         return !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
+    g_texture_set_release_pending.store(true, std::memory_order_release);
     const uint32_t asked = runtime.texture_set_release_asked.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     const auto until = std::chrono::steady_clock::now() + wait;
     while (runtime.texture_set_release_done.load(std::memory_order_acquire) != asked) {

@@ -1242,6 +1242,7 @@ struct D3D11State {
     ID3D11DeviceContext* context = nullptr;
     IDXGISwapChain1* swap_chain = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
+    HMODULE d3d11_sys_mod = nullptr;
     HMODULE dcomp_mod = nullptr;
     IDCompositionDevice* dcomp_device = nullptr;
     IDCompositionTarget* dcomp_target = nullptr;
@@ -1272,8 +1273,22 @@ struct D3D11State {
         };
         D3D_FEATURE_LEVEL created_level{};
 
+        // Resolve D3D11CreateDevice from System32 when available so a local
+        // d3d11.dll graphics proxy (e.g. ReShade) cannot wrap our separate
+        // overlay device if the D3D11 backend is active.
+        auto create_d3d11_device = &D3D11CreateDevice;
+        if (!d3d11_sys_mod) {
+            d3d11_sys_mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        if (d3d11_sys_mod) {
+            if (auto* sys_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+                    GetProcAddress(d3d11_sys_mod, "D3D11CreateDevice"))) {
+                create_d3d11_device = sys_create;
+            }
+        }
+
         constexpr UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        HRESULT hr = D3D11CreateDevice(
+        HRESULT hr = create_d3d11_device(
             nullptr,
             D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
@@ -1286,7 +1301,7 @@ struct D3D11State {
             &context);
 
         if (FAILED(hr)) {
-            hr = D3D11CreateDevice(
+            hr = create_d3d11_device(
                 nullptr,
                 D3D_DRIVER_TYPE_WARP,
                 nullptr,
@@ -1608,6 +1623,10 @@ struct D3D11State {
         if (device) {
             device->Release();
             device = nullptr;
+        }
+        if (d3d11_sys_mod) {
+            FreeLibrary(d3d11_sys_mod);
+            d3d11_sys_mod = nullptr;
         }
         mode = RenderMode::None;
         width = 0;

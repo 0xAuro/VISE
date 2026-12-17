@@ -1953,6 +1953,22 @@ bool is_readable_addr_cached_locked(uintptr_t addr, std::size_t bytes) noexcept
     return true;
 }
 
+bool has_readable_script_frame_stack_cached_locked(uintptr_t thread) noexcept
+{
+    constexpr uintptr_t frame_stride = 0x38u;
+    constexpr uintptr_t max_frame_stack_span = 64u * 0x1000u;
+    uintptr_t frame_base = 0u;
+    uintptr_t cur_frame = 0u;
+    std::memcpy(&frame_base, reinterpret_cast<const void*>(thread + 0x40u), sizeof(frame_base));
+    std::memcpy(&cur_frame, reinterpret_cast<const void*>(thread + 0x48u), sizeof(cur_frame));
+    if (cur_frame < frame_base)
+        return false;
+    const uintptr_t span = cur_frame - frame_base;
+    return frame_base % alignof(uintptr_t) == 0u &&
+           span <= max_frame_stack_span && span % frame_stride == 0u &&
+           is_readable_addr_cached_locked(frame_base, span + frame_stride);
+}
+
 bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_size) noexcept
 {
     if (img_base == 0u || img_size == 0u || addr < img_base || addr >= img_base + img_size)
@@ -2129,7 +2145,7 @@ void probe_script_thread_thunk(void* user)
     }
 
     using GetProgramFn = uintptr_t (*)(void*);
-    if (!has_readable_script_frame_stack(thread_addr))
+    if (!has_readable_script_frame_stack_cached_locked(thread_addr))
         return;
     const uintptr_t prog = reinterpret_cast<GetProgramFn>(fn4)(ctx.script_thread);
     if (!is_readable_addr_cached_locked(prog, 0x150u))
@@ -3870,7 +3886,24 @@ public:
             return 0;
         }
 
-        log(VISE_LOG_INFO, "vise_core bootstrap started; root=" + path_to_utf8(root_path));
+        std::string bundle_version = "0.7.1";
+        {
+            std::ifstream bundle_in(root_path / L"vise-bundle.json", std::ios::binary);
+            if (bundle_in) {
+                std::string raw((std::istreambuf_iterator<char>(bundle_in)),
+                                std::istreambuf_iterator<char>());
+                const std::size_t key_pos = raw.find("\"version\"");
+                if (key_pos != std::string::npos) {
+                    const std::size_t colon = raw.find(':', key_pos + 9u);
+                    const std::size_t q1 = colon != std::string::npos ? raw.find('"', colon + 1u) : std::string::npos;
+                    const std::size_t q2 = q1 != std::string::npos ? raw.find('"', q1 + 1u) : std::string::npos;
+                    if (q2 != std::string::npos && q2 > q1 + 1u && (q2 - q1 - 1u) <= 64u)
+                        bundle_version = raw.substr(q1 + 1u, q2 - q1 - 1u);
+                }
+            }
+        }
+        log(VISE_LOG_INFO,
+            "vise_core bootstrap started; version=" + bundle_version + "; root=" + path_to_utf8(root_path));
 
         TraceConfig trace_config;
         const auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
