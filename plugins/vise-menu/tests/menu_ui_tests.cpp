@@ -2165,7 +2165,17 @@ void test_1021_native_abi_fixes() {
     host.query_capability = &MockHostState::query_cap_fn;
     host.invoke_native = &MockHostState::invoke_fn;
 
+    const auto wave4_tmp = std::filesystem::temp_directory_path();
+    const auto wave4_favs = wave4_tmp / L"vise_menu_wave4_favs.json";
+    const auto wave4_cfg = wave4_tmp / L"vise_menu_wave4_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(wave4_favs, ec);
+        std::filesystem::remove(wave4_cfg, ec);
+    }
     Trainer trainer{};
+    trainer.set_favorites_file_path(wave4_favs);
+    trainer.set_settings_file_path(wave4_cfg);
     trainer.attach_host(&host);
 
     // An idle tick (nothing switched on) asks the game only what it needs:
@@ -5772,7 +5782,17 @@ void test_round2_zones_vehicle_bodyguards_and_luau() {
     host.query_capability = &MockR2Host::query_cap_fn;
     host.invoke_native = &MockR2Host::invoke_fn;
 
+    const auto wave4_tmp = std::filesystem::temp_directory_path();
+    const auto wave4_favs = wave4_tmp / L"vise_menu_wave4_favs.json";
+    const auto wave4_cfg = wave4_tmp / L"vise_menu_wave4_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(wave4_favs, ec);
+        std::filesystem::remove(wave4_cfg, ec);
+    }
     Trainer trainer{};
+    trainer.set_favorites_file_path(wave4_favs);
+    trainer.set_settings_file_path(wave4_cfg);
     trainer.attach_host(&host);
     trainer.on_script_tick(0.016);
 
@@ -6608,7 +6628,17 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         return n;
     };
 
+    const auto wave4_tmp = std::filesystem::temp_directory_path();
+    const auto wave4_favs = wave4_tmp / L"vise_menu_wave4_favs.json";
+    const auto wave4_cfg = wave4_tmp / L"vise_menu_wave4_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(wave4_favs, ec);
+        std::filesystem::remove(wave4_cfg, ec);
+    }
     Trainer trainer{};
+    trainer.set_favorites_file_path(wave4_favs);
+    trainer.set_settings_file_path(wave4_cfg);
     trainer.attach_host(&host);
 
     // 3a. Freecam / Photo Mode submenu + FOV/Speed clamping + Freeze Time + Hide HUD + Safe Teleport + Search suppression
@@ -13704,7 +13734,17 @@ void test_vehicle_handling_no_per_frame_rescan() {
         return nullptr;
     };
 
+    const auto wave4_tmp = std::filesystem::temp_directory_path();
+    const auto wave4_favs = wave4_tmp / L"vise_menu_wave4_favs.json";
+    const auto wave4_cfg = wave4_tmp / L"vise_menu_wave4_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(wave4_favs, ec);
+        std::filesystem::remove(wave4_cfg, ec);
+    }
     Trainer trainer{};
+    trainer.set_favorites_file_path(wave4_favs);
+    trainer.set_settings_file_path(wave4_cfg);
     trainer.attach_host(&host);
 
     // 1. Enable Top Speed Multiplier (2.5x) while on foot, then enter Car A and drive 120 frames (1.92s).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "anim_player.hpp"
+#include "custom_anim_catalog.hpp"
 #include "criminal_profile.hpp"
 #include "criminal_record_logic.hpp"
 #include "explosion_catalog.hpp"
@@ -1262,6 +1263,10 @@ private:
     void shutdown_sandbox_toys();
     [[nodiscard]] bool is_tracked_bodyguard(vise::NativeHandle h) const noexcept;
     void request_custom_anim_playback(const std::string& dict_input, const std::string& clip_input);
+    void subscribe_custom_anim_events();
+    void unsubscribe_custom_anim_events();
+    static void VISE_CALL on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload);
+    void handle_vfs_anim_event(std::string_view name, std::string_view payload);
     void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
     void clear_all_bookmark_blips();
@@ -1393,6 +1398,8 @@ private:
     MenuPage build_self_scenarios_all_page();
     MenuPage build_self_scenario_category_page(const std::string& category_id);
     MenuPage build_self_animations_page();
+    MenuPage build_self_anim_custom_page();
+    MenuPage build_self_anim_zcd_page(const std::string& menu_id);
     MenuPage build_self_anim_favorites_page();
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
@@ -1791,6 +1798,9 @@ private:
 
     // Script-thread-only runtime state for Animation Player, Mission Replay, and Core Stats.
     anims::AnimRequestState anim_request_{};
+    custom_anims::CustomAnimCatalog custom_anim_catalog_{};
+    vise_handle_t anim_registered_event_{};
+    vise_handle_t anim_catalog_event_{};
     missions::MissionStreamState mission_stream_{};
     double mission_poll_timer_sec_ = 0.0;
     double core_stats_poll_timer_sec_ = 0.0;

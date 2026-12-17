@@ -1,4 +1,5 @@
 #include "anim_player.hpp"
+#include "custom_anim_catalog.hpp"
 #include "../../../core/src/story_flow_layout.hpp"
 #include "mission_replay.hpp"
 #include "protagonist_stats.hpp"
@@ -1004,6 +1005,56 @@ void test_protagonist_core_stats_clamping() {
     CHECK(cs.max_health == kDefaultMaxHealth && !cs.health_boost_active && !cs.modified_any);
 }
 
+void test_custom_anim_catalog() {
+    using namespace vise_menu::custom_anims;
+
+    CustomAnimCatalog cat;
+    CHECK(cat.clip_dict_count() == 0u && cat.network_def_count() == 0u && cat.frame_filter_count() == 0u);
+
+    const char* clip_event =
+        "{\"kind\":\"clip_dict\",\"name\":\"custom@wave\",\"hash32\":1982667354,\"str_index\":420,"
+        "\"addon\":true,\"path\":\"C:\\\\Games\\\\mods\\\\stream\\\\addon\\\\custom@wave.zcd\","
+        "\"clips\":[{\"name\":\"wave_hi\",\"hash32\":1908544294,\"duration\":1.25},"
+        "{\"name\":\"wave_bye\",\"hash32\":1908544295,\"duration\":-2.0}]}";
+    CHECK(cat.apply_registered_json(clip_event));
+    CHECK(cat.clip_dict_count() == 1u);
+
+    const char* mrf_event =
+        "{\"kind\":\"network_def\",\"name\":\"custom_graph\",\"hash32\":305419896,\"str_index\":77,"
+        "\"addon\":true,\"path\":\"C:\\\\Games\\\\mods\\\\stream\\\\addon\\\\custom_graph.mrf\",\"clips\":[]}";
+    CHECK(cat.apply_registered_json(mrf_event));
+    CHECK(cat.network_def_count() == 1u);
+
+    // Malformed payloads must leave existing state intact.
+    CHECK(!cat.apply_registered_json("{truncated"));
+    CHECK(!cat.apply_registered_json("{\"kind\":\"clip_dict\"}"));
+    CHECK(!cat.apply_snapshot_json("[{\"kind\":\"clip_dict\",}]"));
+    CHECK(cat.clip_dict_count() == 1u && cat.network_def_count() == 1u);
+
+    const auto items = cat.assets();
+    CHECK(items.size() == 2u);
+    CHECK(items[0].kind == kKindClipDict && items[0].name == "custom@wave");
+    CHECK(items[0].path == "C:\\Games\\mods\\stream\\addon\\custom@wave.zcd");
+    CHECK(items[0].clips.size() == 2u);
+    CHECK(items[0].clips[0].name == "wave_hi" && items[0].clips[0].duration == 1.25f);
+    CHECK(items[0].clips[1].duration == 0.0f);
+
+    // Snapshot array replaces and deduplicates by (kind, hash32).
+    const char* snap =
+        "[{\"kind\":\"clip_dict\",\"name\":\"custom@wave\",\"hash32\":1982667354,\"str_index\":420,"
+        "\"addon\":true,\"path\":\"a.zcd\",\"clips\":[{\"name\":\"old\",\"hash32\":1,\"duration\":0.5}]},"
+        "{\"kind\":\"clip_dict\",\"name\":\"custom@wave\",\"hash32\":1982667354,\"str_index\":421,"
+        "\"addon\":true,\"path\":\"b.zcd\",\"clips\":[{\"name\":\"new\",\"hash32\":2,\"duration\":2.0}]},"
+        "{\"kind\":\"frame_filter\",\"name\":\"upper\",\"hash32\":1982667354,\"str_index\":99,"
+        "\"addon\":true,\"path\":\"upper.zfd\",\"clips\":[]}]";
+    CHECK(cat.apply_snapshot_json(snap));
+    CHECK(cat.clip_dict_count() == 1u && cat.frame_filter_count() == 1u && cat.network_def_count() == 0u);
+    const auto updated = cat.assets();
+    CHECK(updated.size() == 2u);
+    CHECK(updated[0].kind == kKindClipDict && updated[0].str_index == 421u &&
+          updated[0].clips.size() == 1u && updated[0].clips[0].name == "new");
+}
+
 } // namespace
 
 int main() {
@@ -1013,6 +1064,7 @@ int main() {
     test_mission_launch_guards_and_streamer();
     test_anim_player_state_machine_and_catalog();
     test_protagonist_core_stats_clamping();
+    test_custom_anim_catalog();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "missions_anims_stats_tests FAILED (%d failures)\n", g_failures);

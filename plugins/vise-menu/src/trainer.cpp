@@ -1032,10 +1032,12 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     load_saved_locations();
     load_loadouts();
     load_vehicle_and_prop_stores();
+    subscribe_custom_anim_events();
 }
 
 void Trainer::detach_host() {
     shutting_down_.store(true, std::memory_order_release);
+    unsubscribe_custom_anim_events();
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
         action_queue_.clear();
@@ -7363,6 +7365,7 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    unsubscribe_custom_anim_events();
     hover_preview_.shutdown(inv_);
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
@@ -8549,6 +8552,8 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "self_scen_all")   return build_self_scenarios_all_page();
     if (menu_id.rfind("scen_cat_", 0) == 0) return build_self_scenario_category_page(menu_id);
     if (menu_id == "self_animations")     return build_self_animations_page();
+    if (menu_id == "self_anim_custom")    return build_self_anim_custom_page();
+    if (menu_id.rfind("self_anim_zcd_", 0) == 0) return build_self_anim_zcd_page(menu_id);
     if (menu_id == "self_anim_favorites") return build_self_anim_favorites_page();
     if (menu_id == "self_anim_all")       return build_self_anim_all_page();
     if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
@@ -21623,7 +21628,101 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
     }
 }
 
+void Trainer::subscribe_custom_anim_events() {
+    unsubscribe_custom_anim_events();
+    if (host_ == nullptr) {
+        return;
+    }
+    vise::Host api(host_);
+    if (!api.has_events()) {
+        return;
+    }
+    (void)api.subscribe_event("vise.vfs.anim_registered", &Trainer::on_vfs_anim_event, this,
+                              &anim_registered_event_);
+    (void)api.subscribe_event("vise.vfs.anim_catalog_updated", &Trainer::on_vfs_anim_event, this,
+                              &anim_catalog_event_);
+}
+
+void Trainer::unsubscribe_custom_anim_events() {
+    if (host_ == nullptr) {
+        anim_registered_event_ = {};
+        anim_catalog_event_ = {};
+        return;
+    }
+    vise::Host api(host_);
+    if (vise_handle_valid(anim_registered_event_)) {
+        (void)api.unsubscribe_event(anim_registered_event_);
+        anim_registered_event_ = {};
+    }
+    if (vise_handle_valid(anim_catalog_event_)) {
+        (void)api.unsubscribe_event(anim_catalog_event_);
+        anim_catalog_event_ = {};
+    }
+}
+
+void VISE_CALL Trainer::on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload) {
+    if (user == nullptr) {
+        return;
+    }
+    static_cast<Trainer*>(user)->handle_vfs_anim_event(vise::view(name), vise::view(payload));
+}
+
+void Trainer::handle_vfs_anim_event(std::string_view name, std::string_view payload) {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (name == "vise.vfs.anim_registered") {
+        if (!payload.empty()) {
+            (void)custom_anim_catalog_.apply_registered_json(payload);
+        }
+        return;
+    }
+    if (name != "vise.vfs.anim_catalog_updated") {
+        return;
+    }
+    if (!payload.empty() && payload.front() == '[') {
+        (void)custom_anim_catalog_.apply_snapshot_json(payload);
+    }
+}
+
+namespace {
+
+[[nodiscard]] std::string anim_hash_token(uint32_t hash) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%08X", hash);
+    return buf;
+}
+
+[[nodiscard]] bool parse_anim_hash_token(std::string_view text, uint32_t& out) {
+    if (text.size() != 8u) {
+        return false;
+    }
+    uint32_t value = 0u;
+    for (char ch : text) {
+        uint32_t nib = 0u;
+        if (ch >= '0' && ch <= '9') {
+            nib = static_cast<uint32_t>(ch - '0');
+        } else if (ch >= 'A' && ch <= 'F') {
+            nib = static_cast<uint32_t>(10 + (ch - 'A'));
+        } else if (ch >= 'a' && ch <= 'f') {
+            nib = static_cast<uint32_t>(10 + (ch - 'a'));
+        } else {
+            return false;
+        }
+        value = (value << 4u) | nib;
+    }
+    out = value;
+    return true;
+}
+
+[[nodiscard]] std::string anim_play_key(const std::string& name, uint32_t hash) {
+    return name.empty() ? format_hash32(hash) : name;
+}
+
+} // namespace
+
 MenuPage Trainer::build_self_animations_page() {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
     anims::AnimPlaybackOptions opts{};
     std::size_t fav_count = 0u;
     std::string custom_dict;
@@ -21654,6 +21753,22 @@ MenuPage Trainer::build_self_animations_page() {
             });
         },
         "STOP"));
+
+    {
+        const std::size_t dicts = custom_anim_catalog_.clip_dict_count();
+        MenuRow custom_row = make_submenu(
+            "Custom Streamed Packs",
+            "Play .zcd clips streamed by vise-vfs and inspect registered .mrf AnimGraphs and .zfd FrameFilters.",
+            "self_anim_custom");
+        if (dicts == 0u) {
+            custom_row.right_text = "None";
+        } else if (dicts == 1u) {
+            custom_row.right_text = "1 dict";
+        } else {
+            custom_row.right_text = std::to_string(dicts) + " dicts";
+        }
+        p.rows.push_back(std::move(custom_row));
+    }
 
     {
         MenuRow fav_row = make_submenu(
@@ -21784,6 +21899,173 @@ MenuPage Trainer::build_self_animations_page() {
         },
         last_played.empty() ? "PLAY" : "READY"));
 
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_custom_page() {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    const auto assets = custom_anim_catalog_.assets();
+
+    MenuPage p{};
+    p.id = "self_anim_custom";
+    p.subtitle = "CUSTOM STREAMED PACKS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation, unloads the anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    std::size_t dicts = 0u;
+    std::size_t graphs = 0u;
+    std::size_t filters = 0u;
+    for (const auto& asset : assets) {
+        if (asset.kind == custom_anims::kKindClipDict) {
+            ++dicts;
+        } else if (asset.kind == custom_anims::kKindNetworkDef) {
+            ++graphs;
+        } else if (asset.kind == custom_anims::kKindFrameFilter) {
+            ++filters;
+        }
+    }
+
+    if (assets.empty()) {
+        p.rows.push_back(make_action(
+            "Drop .zcd / .mrf files into mods/stream/addon/",
+            "vise-vfs publishes streamed clip dictionaries, MoVE AnimGraphs, and frame filters on the host event bus.",
+            []() {},
+            "INFO"));
+        return p;
+    }
+
+    if (dicts > 0u) {
+        p.rows.push_back(make_section("CLIP DICTIONARIES (.zcd)"));
+        for (const auto& asset : assets) {
+            if (asset.kind != custom_anims::kKindClipDict) {
+                continue;
+            }
+            const std::string label = asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+            if (asset.clips.empty()) {
+                p.rows.push_back(make_action(
+                    label,
+                    "No parsed clips. Dict hash " + format_hash32(asset.hash32) +
+                        " strIdx " + std::to_string(asset.str_index),
+                    []() {},
+                    format_hash32(asset.hash32)));
+                continue;
+            }
+            MenuRow row = make_submenu(
+                label,
+                std::to_string(asset.clips.size()) + " clip(s). Dict hash " + format_hash32(asset.hash32),
+                "self_anim_zcd_" + anim_hash_token(asset.hash32));
+            row.right_text = std::to_string(asset.clips.size());
+            p.rows.push_back(std::move(row));
+        }
+    }
+
+    auto push_info = [&](const custom_anims::CustomAnimAsset& asset) {
+        const std::string label = asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+        p.rows.push_back(make_action(
+            label,
+            "hash " + format_hash32(asset.hash32) + "  strIdx " + std::to_string(asset.str_index) +
+                (asset.path.empty() ? std::string{} : "  " + asset.path),
+            []() {},
+            asset.addon ? "ADDON" : "OVERRIDE"));
+    };
+
+    if (graphs > 0u) {
+        p.rows.push_back(make_section("MOVE ANIMGRAPHS (.mrf)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindNetworkDef) {
+                push_info(asset);
+            }
+        }
+    }
+    if (filters > 0u) {
+        p.rows.push_back(make_section("FRAME FILTERS (.zfd)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindFrameFilter) {
+                push_info(asset);
+            }
+        }
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_zcd_page(const std::string& menu_id) {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    uint32_t wanted = 0u;
+    const bool have_hash = menu_id.size() > 14u && parse_anim_hash_token(menu_id.substr(14), wanted);
+    const auto assets = custom_anim_catalog_.assets();
+    const custom_anims::CustomAnimAsset* found = nullptr;
+    if (have_hash) {
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindClipDict && asset.hash32 == wanted) {
+                found = &asset;
+                break;
+            }
+        }
+    }
+
+    MenuPage p{};
+    p.id = menu_id;
+    p.subtitle = found != nullptr && !found->name.empty() ? found->name : "CUSTOM CLIP DICT";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation, unloads the anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    if (found == nullptr) {
+        p.rows.push_back(make_action(
+            "Clip dictionary is no longer registered",
+            "The streamed pack disappeared from the vise-vfs catalog.",
+            []() {},
+            "MISSING"));
+        return p;
+    }
+
+    const std::string dict_key = anim_play_key(found->name, found->hash32);
+    if (found->clips.empty()) {
+        p.rows.push_back(make_action(
+            dict_key,
+            "No parsed clips. Dict hash " + format_hash32(found->hash32),
+            []() {},
+            format_hash32(found->hash32)));
+        return p;
+    }
+
+    for (const auto& clip : found->clips) {
+        const std::string clip_key = anim_play_key(clip.name, clip.hash32);
+        const std::string clip_label = clip.name.empty() ? clip_key : clip.name;
+        p.rows.push_back(make_action(
+            clip_label,
+            "Play on the player ped. Clip hash " + format_hash32(clip.hash32) +
+                "  duration " + std::to_string(clip.duration) + "s",
+            [this, dict_key, clip_key, clip_label]() {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    anim_last_played_label_ = dict_key + " / " + clip_label;
+                }
+                request_custom_anim_playback(dict_key, clip_key);
+            },
+            "PLAY"));
+    }
     return p;
 }
 

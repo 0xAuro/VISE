@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **End-to-end custom `.zcd` animation & `.mrf` MoVE AnimGraph stack (`plugins/vise-vfs/`, `plugins/luau/`, `plugins/vise-menu/`, `scripts/stream-anim/`, `docs/custom-animations.md`):** `vise-vfs` validates loose `.zcd` (`ClipStore` RSC8 v65), `.mrf` (`NetworkDefStore` raw MoVE v19), `.zfd` (`FrameFilterStore` v6), and `.zmmd` files before `RawStreamer` registration, extracts bounded `.zcd` clip tables, publishes live `vise.vfs.anim_registered` events on the VISE host event bus, and exports the size-tagged `vise_vfs_get_anim_catalog_v1` C ABI. `vise-luau` adds the `vise.anim.*` standard library (with verified `PLAY_ENTITY_SCRIPTED_ANIM` `0x90`-byte params, automatic async `REQUEST_ANIM_DICT` streaming, per-script unload/hot-reload cleanup, and `vise.anim.list_custom()`), `vise-menu` adds a live **Custom Streamed Packs** browser under Ped -> Animations, and `scripts/stream-anim/` adds the zero-dependency `.zcd` compiler (`zcd_write.py`) and `.zcd`/`.mrf` inspectors.
 - **Stock `.zmap` and `.zbn` stream overrides (`plugins/vise-vfs/`, `docs/re/map-entities-and-collision.md`):** `vise-vfs` now substitutes loose `.zmap` (`CMapDataStore`) and `.zbn` (`StaticBoundsStore`) replacements from `mods/stream/` at archive mount after validating the stock 64-bit asset hash and RSC8 version, allowing static map entity and collision overrides without repacking `levels.rpf`.
 
 ### Fixed
