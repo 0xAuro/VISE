@@ -759,6 +759,81 @@ void test_stream_router_scenarios() {
     check(events.size() >= 8u, "StreamLogFn received lifecycle events");
 }
 
+void test_map_and_static_bounds_overrides() {
+    using namespace vise_vfs;
+    for (const uint32_t type_id : {kMapDataFileTypeId, kStaticBoundsFileTypeId}) {
+        std::error_code ec;
+        const auto tmp = std::filesystem::temp_directory_path() /
+                         ("vise_vfs_map_override_" + std::to_string(type_id));
+        std::filesystem::create_directories(tmp / "addon", ec);
+        const auto file = tmp / "addon" / (type_id == kMapDataFileTypeId ? "tile.zmap" : "tile.zbn");
+        std::ofstream(file, std::ios::binary) << "mock resource";
+
+        StreamIndex index;
+        index.scan(tmp);
+        index.set_enabled(true);
+        const auto entries = index.snapshot_entries();
+        check(entries.size() == 1u, "map override file is discovered under mods/stream");
+        if (entries.size() != 1u) {
+            std::filesystem::remove_all(tmp, ec);
+            continue;
+        }
+
+        constexpr uint16_t loose_handle = 42u;
+        constexpr uint32_t stock_handle = 0x00030010u;
+        const StreamAssetMeta stock{type_id, 0x615B233Du, 0xF7FE3C8F0050D615ULL, true, 0x2Fu};
+        MockStreamBackend backend;
+        backend.raw_files[entries.front().local_utf8_path] = {loose_handle, stock};
+        backend.rpf_assets[stock_handle] = stock;
+        StreamRouter router(&index, &backend);
+
+        router.register_addons_at_next_mount();
+        uint32_t str_index = kInvalidStrIndex;
+        check(router.on_register_streaming_file(stock_handle, str_index) &&
+                  backend.registered_handles == std::vector<uint32_t>{stock_handle},
+              "unknown loose descriptor leaves the stock mount in place without addon registration");
+
+        const auto rejected_loose = [&](StreamAssetMeta loose) {
+            backend.rpf_assets[loose_handle] = loose;
+            return router.on_register_streaming_file(stock_handle, str_index) &&
+                   backend.registered_handles.back() == stock_handle;
+        };
+        auto loose = stock;
+        loose.hash64 ^= 1u;
+        check(rejected_loose(loose), "map override rejects a match on just the 32-bit hash");
+        loose = stock;
+        loose.is_resource = false;
+        check(rejected_loose(loose), "map override rejects non-RSC8 loose data");
+        loose = stock;
+        ++loose.resource_version;
+        check(rejected_loose(loose), "map override keeps stock when the resource version differs");
+        loose = stock;
+        loose.file_type_id = kMapTypesFileTypeId;
+        check(rejected_loose(loose), "map override keeps stock when the loose type differs");
+
+        backend.existing_slots[MockStreamBackend::slot_key(type_id, stock.hash32)] =
+            {true, 2u, 664u, false};
+        check(router.sync_pending().late_replacements == 0u &&
+                  backend.slot_lookups.empty() && backend.replace_calls.empty(),
+              "map and static-bounds slots are never rebound by a late rescan");
+
+        loose = stock;
+        loose.hash32 = 0u;
+        backend.rpf_assets[loose_handle] = loose;
+        check(router.on_register_streaming_file(stock_handle, str_index) &&
+                  backend.registered_handles.back() == loose_handle &&
+                  index.snapshot_entries().front().state == StreamEntryState::InterceptedAtMount,
+              "map override uses hash64 and matching RSC8 versions without requiring hash32");
+
+        backend.fail_next_register = true;
+        check(!router.on_register_streaming_file(stock_handle, str_index) &&
+                  index.snapshot_entries().front().state == StreamEntryState::Failed &&
+                  index.counters().mount_intercepts == 1u,
+              "failed registration does not report a successful map override");
+        std::filesystem::remove_all(tmp, ec);
+    }
+}
+
 void test_addon_map_types_requests() {
     using vise_vfs::MapTypesRequestResult;
     using vise_vfs::StreamEntryState;
@@ -2214,6 +2289,7 @@ int main() {
     test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
     test_stream_router_scenarios();
+    test_map_and_static_bounds_overrides();
     test_addon_map_types_requests();
     test_rescan_keeps_pending_map_types_request();
     test_early_addon_registration_and_not_ready_retry();

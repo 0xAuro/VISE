@@ -62,6 +62,10 @@ constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
 
 constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
 constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
+constexpr uintptr_t kRvaRawIsResource               = 0x000F63B0u;
+constexpr uintptr_t kRvaRawGetResourceInfo          = 0x02A89A40u;
+constexpr uintptr_t kRvaPackIsResource              = 0x05523DB0u;
+constexpr uintptr_t kRvaPackGetResourceInfo         = 0x04EFCA60u;
 constexpr uintptr_t kRvaFiCollectionRegistryPtr     = 0x098D4B30u; // fiCollection registry global ptr
 constexpr uintptr_t kRvaGetCollection               = 0x04EFC9F0u; // fiCollection::GetCollection
 constexpr uintptr_t kRvaRegisterStreamingFile       = 0x0258E220u; // strPackfileManager::RegisterStreamingFile
@@ -82,6 +86,7 @@ constexpr std::size_t kVtableOffGetHash32       = 0x2B0u;
 constexpr std::size_t kVtableOffGetHash64       = 0x2B8u;
 constexpr std::size_t kVtableOffGetFileTypeId   = 0x2C0u;
 constexpr std::size_t kVtableOffIsResource      = 0x308u;
+constexpr std::size_t kVtableOffGetResourceInfo = 0x318u;
 constexpr std::size_t kRawStreamerProbeSlots    = 100u; // 0x320 bytes (covers through +0x318)
 
 // strStreamingModule field & vtable byte offsets.
@@ -111,6 +116,7 @@ using GetHash32Fn             = uint32_t (*)(void* self, uint32_t handle);
 using GetHash64Fn             = uint64_t (*)(void* self, uint32_t handle);
 using GetFileTypeIdFn         = uint32_t (*)(void* self, uint32_t handle);
 using IsResourceFn            = uint8_t  (*)(void* self, uint32_t handle);
+using GetResourceInfoFn       = void*    (*)(void* self, uint32_t* out_info, uint32_t handle);
 using GetCollectionFn         = void*    (*)(void* registry, uint32_t handle);
 using RegisterStreamingFileFn = uint32_t* (*)(uint32_t* out_str_index, uint32_t handle);
 using GetStreamingModuleFn    = void*    (*)(uint32_t type_id);
@@ -434,16 +440,17 @@ bool seh_bind_raw_file(void* raw_streamer,
 }
 
 bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
-                                uintptr_t reg_ptr_addr,
+                                uintptr_t game_base,
                                 uint32_t handle,
-                                StreamAssetMeta* out_meta) noexcept {
+                                StreamAssetMeta* out_meta,
+                                bool read_resource_version = false) noexcept {
     *out_meta = StreamAssetMeta{};
-    if (fn_get_collection == nullptr || reg_ptr_addr == 0u) {
+    if (fn_get_collection == nullptr || game_base == 0u) {
         return false;
     }
 
     uintptr_t reg_addr = 0u;
-    if (!safe_read_ptr(reg_ptr_addr, reg_addr) || reg_addr == 0u) {
+    if (!safe_read_ptr(game_base + kRvaFiCollectionRegistryPtr, reg_addr) || reg_addr == 0u) {
         return false;
     }
 
@@ -472,6 +479,27 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
         out_meta->file_type_id = type_id;
         out_meta->hash32 = fn_get_hash32(col, handle);
         out_meta->hash64 = fn_get_hash64(col, handle);
+        if (read_resource_version) {
+            const bool packfile = (handle >> 16u) != 0u;
+            const auto fn_is_resource = vtable_slot_fn<IsResourceFn>(col_vt, kVtableOffIsResource);
+            const auto fn_resource_info = vtable_slot_fn<GetResourceInfoFn>(
+                col_vt, kVtableOffGetResourceInfo);
+            const auto expected_is_resource = addr_to_fn<IsResourceFn>(
+                game_base + (packfile ? kRvaPackIsResource : kRvaRawIsResource));
+            const auto expected_resource_info = addr_to_fn<GetResourceInfoFn>(
+                game_base + (packfile ? kRvaPackGetResourceInfo : kRvaRawGetResourceInfo));
+            if (fn_is_resource != expected_is_resource || fn_resource_info != expected_resource_info) {
+                return false;
+            }
+            if (fn_is_resource(col, handle) != 0u) {
+                uint32_t info[2]{};
+                fn_resource_info(col, info, handle);
+                // RegisterStreamingFile takes the high and low version nibbles
+                // from the virtual and physical size words respectively.
+                out_meta->is_resource = (info[0] & 0x7FFFFFF0u) != 0u;
+                out_meta->resource_version = ((info[0] & 0xFu) << 4u) | (info[1] & 0xFu);
+            }
+        }
         return true;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -798,11 +826,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
         if (packfile) {
             try {
                 StreamAssetMeta meta{};
-                if (seh_query_collection_asset(
-                        fn_get_collection,
-                        game_base + kRvaFiCollectionRegistryPtr,
-                        handle,
-                        &meta)) {
+                if (seh_query_collection_asset(fn_get_collection, game_base, handle, &meta)) {
                     if (index->lookup_override(
                             meta.file_type_id,
                             meta.hash32,
@@ -812,11 +836,21 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_path,
                             &matched_gen) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
-                        effective_handle = static_cast<uint32_t>(matched_raw_idx);
-                        matched_type_id = meta.file_type_id;
-                        intercepted = true;
-                        index->mark_entry_state_if_generation(
-                            matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
+                        StreamAssetMeta stock{}, loose{};
+                        if (!is_mount_only_stream_type(meta.file_type_id) ||
+                            (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) &&
+                             seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
+                             matches_map_override(stock, loose))) {
+                            effective_handle = matched_raw_idx;
+                            matched_type_id = meta.file_type_id;
+                            intercepted = true;
+                            index->mark_entry_state_if_generation(
+                                matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
+                        } else {
+                            emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
+                                            matched_path.c_str(),
+                                            "map override requires matching stock hash64 and RSC8 version");
+                        }
                     }
                 }
             } catch (...) {
@@ -833,6 +867,13 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
             const uint32_t assigned_str_idx =
                 (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
+            if (!valid_stream_index(assigned_str_idx)) {
+                index->mark_entry_state_if_generation(
+                    matched_gen, matched_entry_idx, StreamEntryState::Failed);
+                emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
+                                matched_path.c_str(), "mount override returned an invalid streaming index");
+                return result;
+            }
             index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
             index->record_mount_intercept();
@@ -1006,7 +1047,8 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
         const auto reconcile = [&](uint64_t gen, std::size_t i, const StreamEntry& entry) {
             if (entry.state != StreamEntryState::BoundToRaw ||
                 entry.raw_entry_idx == kInvalidRawEntryIndex ||
-                entry.file_type_id >= kInvalidFileTypeId) {
+                entry.file_type_id >= kInvalidFileTypeId ||
+                is_mount_only_stream_type(entry.file_type_id)) {
                 return false;
             }
             uint32_t local_idx = kInvalidLocalSlot;

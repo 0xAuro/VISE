@@ -27,8 +27,14 @@ inline constexpr uint32_t kInvalidFileTypeId    = 0xFFu;
 inline constexpr uint32_t kInvalidLocalSlot     = 0x3FFFFFu;
 inline constexpr uint32_t kInvalidStrIndex      = 0xFFFFFFFFu;
 inline constexpr uint32_t kGameInvalidStrIndex  = 0x0FFFFFFFu;
+inline constexpr uint32_t kStaticBoundsFileTypeId = 0x06u;
+inline constexpr uint32_t kMapDataFileTypeId    = 0x49u;
 inline constexpr uint32_t kMapTypesFileTypeId   = 0x4Au;
 inline constexpr uint32_t kRsc8Magic            = 0x38435352u; // "RSC8"
+
+[[nodiscard]] inline constexpr bool is_mount_only_stream_type(uint32_t type_id) noexcept {
+    return type_id == kStaticBoundsFileTypeId || type_id == kMapDataFileTypeId;
+}
 
 [[nodiscard]] inline bool valid_stream_index(uint32_t index) noexcept {
     return index < kGameInvalidStrIndex;
@@ -995,7 +1001,17 @@ struct StreamAssetMeta {
     uint32_t hash32 = 0u;
     uint64_t hash64 = 0u;
     bool is_resource = false;
+    uint32_t resource_version = 0x100u; // Outside the two-nibble RSC8 version.
 };
+
+[[nodiscard]] inline bool matches_map_override(const StreamAssetMeta& stock,
+                                               const StreamAssetMeta& loose) noexcept {
+    // Both stores return true from the streaming module's UsesHash64 slot.
+    return stock.file_type_id == loose.file_type_id &&
+           stock.hash64 != 0u && stock.hash64 == loose.hash64 &&
+           stock.is_resource && loose.is_resource &&
+           stock.resource_version < 0x100u && stock.resource_version == loose.resource_version;
+}
 
 struct StreamSyncSummary {
     std::size_t bound_now = 0u;
@@ -1223,8 +1239,16 @@ public:
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
                                                 &raw_idx, &matched_entry_idx, &matched_path, &matched_gen) &&
                         raw_idx != kInvalidRawEntryIndex) {
-                        effective_handle = static_cast<uint32_t>(raw_idx);
-                        intercepted = true;
+                        StreamAssetMeta loose{};
+                        if (!is_mount_only_stream_type(meta.file_type_id) ||
+                            (backend_->query_collection_asset(raw_idx, loose) &&
+                             matches_map_override(meta, loose))) {
+                            effective_handle = raw_idx;
+                            intercepted = true;
+                        } else {
+                            emit_log(StreamEventKind::SyncError, matched_path.c_str(),
+                                     "map override requires matching stock hash64 and RSC8 version");
+                        }
                     }
                 }
             }
@@ -1232,7 +1256,7 @@ public:
 
         const bool ok = backend_->call_register_streaming_file(effective_handle, out_str_index);
         if (intercepted && index_ != nullptr) {
-            if (ok) {
+            if (ok && valid_stream_index(out_str_index)) {
                 index_->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
                 index_->record_mount_intercept();
@@ -1273,7 +1297,8 @@ public:
 
             if (entry.state != StreamEntryState::BoundToRaw ||
                 entry.raw_entry_idx == kInvalidRawEntryIndex ||
-                entry.file_type_id >= kInvalidFileTypeId) {
+                entry.file_type_id >= kInvalidFileTypeId ||
+                is_mount_only_stream_type(entry.file_type_id)) {
                 return false;
             }
             uint32_t local_idx = kInvalidLocalSlot;
