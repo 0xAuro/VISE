@@ -199,37 +199,111 @@ void HoverPreview::strip_previewed_wardrobe(const natives::Invoker& inv,
 
 bool HoverPreview::restore_appearance(const natives::Invoker& inv) {
     bool restored_now = false;
-    std::vector<uint32_t> saved_categories;
-    std::vector<uint32_t> saved_items;
+    std::vector<uint32_t> saved_restore_items;
+    std::vector<uint32_t> saved_strip_categories;
+    std::vector<uint32_t> saved_strip_items;
     if (appearance_changed_) {
         if (exists(inv, owner_)) {
-            strip_previewed_wardrobe(inv, owner_, previewed_categories_, previewed_items_);
-            if (!apply_ped_appearance(inv, owner_, appearance_)) {
-                return false;
+            const bool live_restore =
+                scarlett::game_image_base() != 0u && saved_outfit_items_captured_;
+            if (live_restore) {
+                // Collect every originally worn catalog item whose body slot conflicted with
+                // any category touched by preview (e.g. original T-Shirt / Shirt / Tank Top
+                // before hovering Hoodies).
+                std::vector<uint16_t> restored_cat_indices;
+                for (const uint32_t worn_hash : saved_outfit_items_) {
+                    const auto* worn_ci = wardrobe_catalog::find_wardrobe_item(worn_hash);
+                    if (worn_ci == nullptr) {
+                        continue;
+                    }
+                    bool conflicted = false;
+                    for (const uint16_t pcat : previewed_category_indices_) {
+                        if (wardrobe_logic::wardrobe_categories_conflict(worn_ci->category_idx, pcat) ||
+                            wardrobe_logic::wardrobe_categories_conflict(pcat, worn_ci->category_idx)) {
+                            conflicted = true;
+                            break;
+                        }
+                    }
+                    if (conflicted) {
+                        if (std::find(saved_restore_items.begin(), saved_restore_items.end(), worn_hash) ==
+                            saved_restore_items.end()) {
+                            saved_restore_items.push_back(worn_hash);
+                        }
+                        if (std::find(restored_cat_indices.begin(), restored_cat_indices.end(),
+                                      worn_ci->category_idx) == restored_cat_indices.end()) {
+                            restored_cat_indices.push_back(worn_ci->category_idx);
+                        }
+                    }
+                }
+                // Strip ONLY the previewed category's own MetaPed slot if the ped was NOT
+                // originally wearing an item in that exact category (e.g. strip `hoodies`
+                // without stripping `tshirts` or `tanktops`).
+                for (const uint16_t pcat : previewed_category_indices_) {
+                    if (std::find(restored_cat_indices.begin(), restored_cat_indices.end(), pcat) ==
+                        restored_cat_indices.end()) {
+                        wardrobe_logic::append_own_metaped_categories_for_wardrobe_category(
+                            pcat, saved_strip_categories);
+                    }
+                }
+                // Dress original items first so there is zero naked flash frame, then clear
+                // any leftover preview-only MetaPed category and re-apply from cache.
+                if (!saved_restore_items.empty()) {
+                    (void)scarlett::dress_ped_live_items(
+                        inv, owner_, saved_restore_items.data(), saved_restore_items.size());
+                }
+                if (!saved_strip_categories.empty()) {
+                    if (scarlett::remove_ped_metaped_categories(
+                            inv, owner_, saved_strip_categories.data(), saved_strip_categories.size())) {
+                        ++strip_count_;
+                    }
+                    if (!saved_restore_items.empty()) {
+                        (void)scarlett::dress_ped_live_items(
+                            inv, owner_, saved_restore_items.data(), saved_restore_items.size());
+                    }
+                }
+                // If the previewed item wasn't in our catalog (or had no MetaPed category map),
+                // fall back to removing the kit hash and re-applying the captured collection.
+                if (saved_restore_items.empty() && saved_strip_categories.empty()) {
+                    saved_strip_items = previewed_items_;
+                    strip_previewed_wardrobe(inv, owner_, {}, saved_strip_items);
+                    (void)apply_ped_appearance(inv, owner_, appearance_);
+                }
+                restored_now = true;
+                ++restore_count_;
+            } else {
+                // Offline / non-live path (or variant preview without live MetaPed dressing).
+                strip_previewed_wardrobe(inv, owner_, {}, previewed_items_);
+                if (!apply_ped_appearance(inv, owner_, appearance_)) {
+                    return false;
+                }
+                saved_strip_items = previewed_items_;
+                restored_now = true;
+                ++restore_count_;
             }
-            restored_now = true;
-            ++restore_count_;
         }
-        saved_categories = std::move(previewed_categories_);
-        saved_items = std::move(previewed_items_);
+        previewed_category_indices_.clear();
         previewed_categories_.clear();
         previewed_items_.clear();
         appearance_changed_ = false;
     }
     if (release_appearance_after_restore_) {
         if (restored_now && natives::is_valid_outfit_collection(appearance_)) {
-            if (!saved_categories.empty() || !saved_items.empty()) {
+            if (!saved_restore_items.empty() || !saved_strip_categories.empty() ||
+                !saved_strip_items.empty()) {
                 pending_restore_reapply_.active = true;
                 pending_restore_reapply_.owner = owner_;
                 pending_restore_reapply_.collection = appearance_;
-                pending_restore_reapply_.categories = std::move(saved_categories);
-                pending_restore_reapply_.items = std::move(saved_items);
+                pending_restore_reapply_.restore_items = std::move(saved_restore_items);
+                pending_restore_reapply_.strip_categories = std::move(saved_strip_categories);
+                pending_restore_reapply_.strip_items = std::move(saved_strip_items);
                 pending_restore_reapply_.remaining_seconds = kWardrobeRestoreReapplyDelay;
             }
             defer_collection_release(inv, appearance_);
             appearance_ = kNoCollection;
             appearance_changed_ = false;
             release_appearance_after_restore_ = false;
+            saved_outfit_items_.clear();
+            saved_outfit_items_captured_ = false;
         } else {
             release_appearance(inv);
         }
@@ -253,9 +327,24 @@ void HoverPreview::poll_restore_reapply(const natives::Invoker& inv, double dt) 
         !exists(inv, pending.owner)) {
         return;
     }
-    strip_previewed_wardrobe(inv, pending.owner, pending.categories, pending.items);
-    if (natives::is_valid_outfit_collection(pending.collection)) {
-        (void)apply_ped_appearance(inv, pending.owner, pending.collection);
+    if (scarlett::game_image_base() != 0u &&
+        (!pending.restore_items.empty() || !pending.strip_categories.empty())) {
+        if (!pending.strip_categories.empty()) {
+            if (scarlett::remove_ped_metaped_categories(
+                    inv, pending.owner, pending.strip_categories.data(),
+                    pending.strip_categories.size())) {
+                ++strip_count_;
+            }
+        }
+        if (!pending.restore_items.empty()) {
+            (void)scarlett::dress_ped_live_items(
+                inv, pending.owner, pending.restore_items.data(), pending.restore_items.size());
+        }
+    } else {
+        strip_previewed_wardrobe(inv, pending.owner, {}, pending.strip_items);
+        if (natives::is_valid_outfit_collection(pending.collection)) {
+            (void)apply_ped_appearance(inv, pending.owner, pending.collection);
+        }
     }
     ++reapply_count_;
 }
@@ -285,6 +374,9 @@ void HoverPreview::release_appearance(const natives::Invoker& inv) {
     appearance_ = kNoCollection;
     appearance_changed_ = false;
     release_appearance_after_restore_ = false;
+    saved_outfit_items_.clear();
+    saved_outfit_items_captured_ = false;
+    previewed_category_indices_.clear();
     previewed_categories_.clear();
     previewed_items_.clear();
 }
@@ -294,10 +386,15 @@ void HoverPreview::select(const natives::Invoker& inv, HoverPreviewSelection sel
         return;
     }
     clear_entity(inv);
-    release_appearance_after_restore_ = release_appearance_after_restore_ ||
-                                        selection.target.kind != HoverPreviewKind::Wardrobe ||
-                                        selection.page_revision != selection_.page_revision;
-    (void)restore_appearance(inv);
+    const bool leaving_wardrobe =
+        selection.target.kind != HoverPreviewKind::Wardrobe ||
+        selection.page_revision != selection_.page_revision;
+    release_appearance_after_restore_ = release_appearance_after_restore_ || leaving_wardrobe;
+    // On live 1.0.2.1, keep the previous preview item worn while scrolling directly between
+    // items on the same wardrobe page so Jason/Lucia never flash naked between hovers.
+    if (release_appearance_after_restore_ || scarlett::game_image_base() == 0u) {
+        (void)restore_appearance(inv);
+    }
     selection_ = selection;
     activated_ = false;
 }
@@ -335,13 +432,21 @@ void HoverPreview::preview_appearance(const natives::Invoker& inv, vise::NativeH
     if (!natives::is_valid_outfit_collection(appearance_)) {
         return;
     }
+    if (!saved_outfit_items_captured_ && scarlett::game_image_base() != 0u) {
+        saved_outfit_items_captured_ =
+            scarlett::read_live_ped_outfit_items(inv, ped, saved_outfit_items_);
+    }
     pending_restore_reapply_ = {};
     appearance_changed_ = true;
     if (item != 0u && std::find(previewed_items_.begin(), previewed_items_.end(), item) == previewed_items_.end()) {
         previewed_items_.push_back(item);
     }
     if (catalog != nullptr) {
-        wardrobe_logic::append_metaped_categories_for_wardrobe_category(
+        if (std::find(previewed_category_indices_.begin(), previewed_category_indices_.end(),
+                      catalog->category_idx) == previewed_category_indices_.end()) {
+            previewed_category_indices_.push_back(catalog->category_idx);
+        }
+        wardrobe_logic::append_own_metaped_categories_for_wardrobe_category(
             catalog->category_idx, previewed_categories_);
     }
     bool applied = false;
@@ -428,7 +533,9 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
 
     poll_entity(inv);
     if (!ready || task_.active ||
-        (phase_ != Phase::Visible && !restore_appearance(inv))) {
+        (phase_ != Phase::Visible &&
+         (release_appearance_after_restore_ || scarlett::game_image_base() == 0u) &&
+         !restore_appearance(inv))) {
         return;
     }
     if (phase_ == Phase::Debounce && !debounce_started_) {

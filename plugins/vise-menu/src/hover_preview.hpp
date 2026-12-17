@@ -114,8 +114,9 @@ private:
         bool active = false;
         vise::NativeHandle owner{};
         uint32_t collection = 0xFFFFu;
-        std::vector<uint32_t> categories{};
-        std::vector<uint32_t> items{};
+        std::vector<uint32_t> restore_items{};
+        std::vector<uint32_t> strip_categories{};
+        std::vector<uint32_t> strip_items{};
         double remaining_seconds = 0.0;
     };
 
@@ -151,6 +152,9 @@ private:
     uint32_t appearance_ = kNoCollection;
     bool appearance_changed_ = false;
     bool release_appearance_after_restore_ = false;
+    std::vector<uint32_t> saved_outfit_items_{};
+    bool saved_outfit_items_captured_ = false;
+    std::vector<uint16_t> previewed_category_indices_{};
     std::vector<uint32_t> previewed_categories_{};
     std::vector<uint32_t> previewed_items_{};
     PendingRestoreReapply pending_restore_reapply_{};
