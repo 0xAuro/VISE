@@ -122,6 +122,12 @@ def _walk_buckets(b, size, base_off, count, what):
             _need(b, node, 0x18, f"{what} node")
             key = _u32(b, node)
             pad = _u32(b, node + 4)
+            expected_slot = (((pad << 32) | key) % count) if count else 0
+            if slot != expected_slot:
+                raise Invalid(
+                    f"{what} node key=0x{key:08X} pad=0x{pad:08X} is in bucket {slot}, "
+                    f"expected bucket {expected_slot} (((pad<<32)|key) % {count})"
+                )
             obj = _ptr(b, node + 8, size, f"{what} node object", 0)
             if obj is None:
                 raise Invalid(f"{what} node at 0x{node:X} has a null object")

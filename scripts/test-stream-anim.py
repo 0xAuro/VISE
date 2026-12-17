@@ -86,23 +86,23 @@ class SmokeTests(unittest.TestCase):
             clips[stem] = clip
         self.assertEqual(set(clips), {"static_pose", "wave_test"})
         wave = clips["wave_test"]["anims"][0]
-        self.assertEqual(wave["frames"], 30)
+        self.assertEqual(wave["frames"], 60)
         self.assertEqual(wave["blocks"][0]["counts"][4] > 0, True)
         chans = [c for c in wave["blocks"][0]["channels"] if c["kind"] == 4]
         # Tracks are sorted ascending by bone JOAAT32 inside boneRotation.
         specs = sorted(
             (
                 (zcd_write.joaat("skel_r_clavicle"), 0.35, 0.0),
-                (zcd_write.joaat("skel_r_upperarm"), 0.95, 0.0),
-                (zcd_write.joaat("skel_r_forearm"), 1.15, 0.6),
-                (zcd_write.joaat("skel_r_hand"), 0.45, 1.2),
+                (zcd_write.joaat("skel_r_upperarm"), 1.10, 0.0),
+                (zcd_write.joaat("skel_r_forearm"), 1.20, 0.6),
+                (zcd_write.joaat("skel_r_hand"), 0.50, 1.2),
             ),
             key=lambda x: x[0],
         )
         self.assertEqual([t["bone"] for t in wave["tracks"]], [s[0] for s in specs])
         expected = []
         for _, amp, phase in specs:
-            series = [_canon(*k) for k in zcd_write.wave_rotation(amp, 30, phase)]
+            series = [_canon(*k) for k in zcd_write.wave_rotation(amp, 60, phase)]
             for comp in range(3):
                 expected.append([s[comp] for s in series])
         self.assertEqual(len(chans), len(expected))
@@ -113,6 +113,32 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(wave["blocks"][0]["frame_len"], 20)
         self.assertEqual(wave["blocks"][0]["counts"][7], 4)
         del by_name
+
+
+    def test_clip_bucket_uses_64bit_dict_and_clip_key(self):
+        blob = zcd_write.compile_clips("vise_anim_smoke", zcd_write.smoke_clips(), 11)
+        report = zcd_inspect.inspect_bytes(blob)
+        self.assertTrue(report["valid"], report.get("errors"))
+        img = blob[16:]
+        buckets_off = struct.unpack_from("<Q", img, 0x48)[0] - VBASE
+        dict_hash = zcd_write.joaat("vise_anim_smoke")
+        wave_hash = zcd_write.joaat("wave_test")
+        # 32-bit leaf % 11 is 4, but 64-bit ((dict << 32) | clip) % 11 is 8.
+        self.assertEqual(wave_hash % 11, 4)
+        expected_slot = ((dict_hash << 32) | wave_hash) % 11
+        self.assertEqual(expected_slot, 8)
+        node_ptr = struct.unpack_from("<Q", img, buckets_off + expected_slot * 8)[0]
+        self.assertNotEqual(node_ptr, 0)
+        key, pad = struct.unpack_from("<II", img, node_ptr - VBASE)
+        self.assertEqual(key, wave_hash)
+        self.assertEqual(pad, dict_hash)
+        # Moving the node into bucket 4 must be rejected by zcd_inspect.
+        broken = bytearray(blob)
+        struct.pack_into("<Q", broken, 16 + buckets_off + expected_slot * 8, 0)
+        struct.pack_into("<Q", broken, 16 + buckets_off + 4 * 8, node_ptr)
+        bad_report = zcd_inspect.inspect_bytes(bytes(broken))
+        self.assertFalse(bad_report["valid"])
+        self.assertTrue(any("expected bucket 8" in e for e in bad_report["errors"]))
 
 
 class SpecTests(unittest.TestCase):
@@ -170,7 +196,7 @@ class SpecTests(unittest.TestCase):
             scale = next(t for t in anim["tracks"] if t["kind"] == 0x7AAA9F60)
             self.assertEqual(scale["format"], 2)
             ctrl = next(t for t in anim["tracks"] if t["kind"] == 0x2DEEFADD)
-            self.assertEqual(ctrl["format"], 1)
+            self.assertEqual(ctrl["format"], 4)
             self.assertEqual(ctrl["bone"], 0x2DEEFADD)
             kind4 = [c for c in anim["blocks"][0]["channels"] if c["kind"] == 4]
             # first rotation channel is x, constant 0 stored as kind 4 or 2.
