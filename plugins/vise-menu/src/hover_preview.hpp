@@ -14,7 +14,7 @@ class HoverPreview {
 public:
     struct EntityTasks {
         bool (*submit)(const natives::Invoker&, HoverPreviewTarget, vise::Vec3, float,
-                       scarlett::AsyncEntityTask&) noexcept;
+                       scarlett::AsyncEntityTask&, bool& transient_retry) noexcept;
         int (*poll)(scarlett::AsyncEntityTask&, vise::NativeHandle&, bool&) noexcept;
     };
 
@@ -28,7 +28,7 @@ public:
     void shutdown(const natives::Invoker& inv);
 
 private:
-    enum class Phase { Debounce, LoadingModel, Creating, Visible, Finished };
+    enum class Phase { Debounce, LoadingModel, Submitting, Creating, Visible, Finished };
 
     void release_model(const natives::Invoker& inv);
     void delete_entity(const natives::Invoker& inv, HoverPreviewKind kind, vise::NativeHandle entity);

@@ -42,6 +42,7 @@ struct Mock {
     bool result_refused = false;
     bool entity_exists = false;
     bool restore_allowed = true;
+    int transient_failures_left = 0;
     int submissions = 0;
     int appearance_allocations = 0;
     uint32_t next_collection = 0u; // Collection 0 is valid.
@@ -148,8 +149,14 @@ struct Mock {
     }
 
     static bool submit(const natives::Invoker&, HoverPreviewTarget target, vise::Vec3 pos,
-                       float, scarlett::AsyncEntityTask& task) noexcept {
+                       float, scarlett::AsyncEntityTask& task, bool& transient_retry) noexcept {
         ++current->submissions;
+        if (current->transient_failures_left > 0) {
+            --current->transient_failures_left;
+            transient_retry = true;
+            return false;
+        }
+        transient_retry = false;
         current->submitted = target;
         current->spawn_pos = pos;
         task.active = true;
@@ -260,6 +267,25 @@ void test_entity_previews() {
     tick(0.221);
     tick(0.010);
     CHECK(mock.submissions == 5 && mock.calls[natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED] == 4);
+
+    // Transient script-token misses before the first manual vehicle spawn retry cleanly across ticks.
+    mock.ground_found = true;
+    mock.result_refused = false;
+    mock.result_ready = true;
+    mock.transient_failures_left = 2;
+    auto retry_car = kVehicle;
+    retry_car.row = 9;
+    retry_car.target.hash = 0xCAFEBABEu;
+    preview.select(inv, retry_car);
+    tick(0.0);
+    tick(0.221);
+    tick(0.016); // attempt 1: transient token miss -> enters Phase::Submitting
+    tick(0.016); // attempt 2: transient token miss -> stays in Phase::Submitting
+    CHECK(mock.submissions == 7 && !mock.entity_exists);
+    tick(0.016); // attempt 3: succeeds -> Creating
+    tick(0.016); // poll completes -> Visible
+    CHECK(mock.submissions == 8 && mock.entity_exists && mock.submitted == retry_car.target);
+    preview.shutdown(inv);
 
     const auto abi = scarlett::make_weapon_object_task_call(kCoilShocker, {1, 2, 3}, 0.5f, 42u);
     CHECK(abi.ctx.arg_count == 20u && abi.ctx.args[2] == kCoilShocker);

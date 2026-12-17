@@ -14,7 +14,8 @@ namespace {
 
 constexpr uint32_t kNoCollection = 0xFFFFu;
 constexpr float kTurnRate = 25.0f * std::numbers::pi_v<float> / 180.0f;
-constexpr double kModelTimeout = 2.5;
+constexpr double kModelTimeout = 4.0;
+constexpr double kSubmitRetryTimeout = 3.0;
 
 struct PreviewPose {
     vise::Vec3 position;
@@ -87,11 +88,22 @@ std::optional<PreviewPose> preview_pose(const natives::Invoker& inv, vise::Nativ
 }
 
 bool submit_preview_entity(const natives::Invoker& inv, HoverPreviewTarget target,
-                           vise::Vec3 pos, float heading, scarlett::AsyncEntityTask& task) noexcept {
+                           vise::Vec3 pos, float heading, scarlett::AsyncEntityTask& task,
+                           bool& transient_retry) noexcept {
+    transient_retry = false;
     if (target.kind == HoverPreviewKind::Vehicle) {
-        return scarlett::submit_vehicle_create_task(inv, target.hash, pos, heading, task);
+        std::string reason;
+        if (scarlett::submit_vehicle_create_task(inv, target.hash, pos, heading, task, &reason)) {
+            return true;
+        }
+        transient_retry = scarlett::is_transient_task_token_reason(reason);
+        return false;
     }
-    return scarlett::submit_weapon_object_task(inv, static_cast<uint32_t>(target.hash), pos, heading, task);
+    if (scarlett::submit_weapon_object_task(inv, static_cast<uint32_t>(target.hash), pos, heading, task)) {
+        return true;
+    }
+    transient_retry = scarlett::async_task_spawner_ready();
+    return false;
 }
 
 } // namespace
@@ -332,10 +344,14 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
         } else if (target.kind == HoverPreviewKind::Weapon) {
             if (inv.call<bool>(natives::hash::IS_WEAPON_VALID, static_cast<uint32_t>(target.hash))) {
                 const auto pose = preview_pose(inv, ped, target);
-                if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_)) {
+                bool transient_retry = false;
+                if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_, transient_retry)) {
                     task_kind_ = target.kind;
                     heading_ = pose->heading;
                     phase_ = Phase::Creating;
+                } else if (pose && transient_retry) {
+                    elapsed_ = 0.0;
+                    phase_ = Phase::Submitting;
                 }
             }
         } else if (inv.call<bool>(natives::hash::IS_MODEL_VALID, target.hash) &&
@@ -351,11 +367,31 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
             phase_ = Phase::Finished;
         } else if (inv.call<bool>(natives::hash::HAS_MODEL_LOADED, requested_model_)) {
             const auto pose = preview_pose(inv, ped, target);
-            if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_)) {
+            bool transient_retry = false;
+            if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_, transient_retry)) {
                 task_kind_ = target.kind;
                 heading_ = pose->heading;
                 phase_ = Phase::Creating;
+            } else if (pose && transient_retry) {
+                elapsed_ = 0.0;
+                phase_ = Phase::Submitting;
             } else {
+                release_model(inv);
+                phase_ = Phase::Finished;
+            }
+        }
+    } else if (phase_ == Phase::Submitting) {
+        if (elapsed_ >= kSubmitRetryTimeout) {
+            release_model(inv);
+            phase_ = Phase::Finished;
+        } else {
+            const auto pose = preview_pose(inv, ped, target);
+            bool transient_retry = false;
+            if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_, transient_retry)) {
+                task_kind_ = target.kind;
+                heading_ = pose->heading;
+                phase_ = Phase::Creating;
+            } else if (!pose || !transient_retry) {
                 release_model(inv);
                 phase_ = Phase::Finished;
             }
