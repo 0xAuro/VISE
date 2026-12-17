@@ -46,8 +46,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------------------
 $FLUXER_URL               = 'https://fluxer.gg/qVj9nZUv'
 $NATIVE_DB_URL            = 'https://letilav0.github.io/VISE/'
-$KEROSENE_RELEASE_API_URL = 'https://api.github.com/repos/ACDevkit/Kerosene/releases/latest'
-$KEROSENE_USER_AGENT      = 'VISE-Installer'
+$BUNDLED_KEROSENE_REL     = 'optional/kerosene.zip'
 
 $RUNNER_PATTERNS = @(
     'larp*.exe',
@@ -1821,7 +1820,7 @@ function Get-UpdatedViceHookIniText {
 }
 
 # ---------------------------------------------------------------------------
-# Trainer Menu Selection & Kerosene GitHub Release Helpers
+# Trainer Menu Selection & Bundled Kerosene Archive Helpers
 # ---------------------------------------------------------------------------
 function Resolve-MenuChoiceValue {
     param([string]$Raw)
@@ -1936,14 +1935,14 @@ function Select-TrainerMenuChoice {
             Key    = 'kerosene'
             Num    = '2'
             Label  = 'Kerosene + VISE Menu'
-            Detail = 'Latest ACDevkit/Kerosene (F4) + VISE Menu (Insert)'
+            Detail = 'Bundled ACDevkit/Kerosene (F4) + VISE Menu (Insert) [offline]'
             Color  = 'Cyan'
         },
         @{
             Key    = 'kerosene-only'
             Num    = '3'
             Label  = 'Kerosene only'
-            Detail = 'Latest ACDevkit/Kerosene (F4); skips vise-menu.asi'
+            Detail = 'Bundled ACDevkit/Kerosene (F4); skips vise-menu.asi [offline]'
             Color  = 'Yellow'
         },
         @{
@@ -2059,11 +2058,20 @@ function Select-TrainerMenuChoice {
     }
 }
 
-function Enable-Tls12Safe {
-    try {
-        [System.Net.ServicePointManager]::SecurityProtocol =
-            [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-    } catch {}
+function Get-BundledKeroseneVersionLabel {
+    $manifestPath = Join-Path $BundleDir 'vise-bundle.json'
+    if ([System.IO.File]::Exists($manifestPath)) {
+        try {
+            $meta = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+            if ($null -ne $meta -and $meta.PSObject.Properties['bundled_kerosene'] -and $null -ne $meta.bundled_kerosene) {
+                if ($meta.bundled_kerosene.PSObject.Properties['version'] -and
+                    -not [string]::IsNullOrWhiteSpace([string]$meta.bundled_kerosene.version)) {
+                    return [string]$meta.bundled_kerosene.version
+                }
+            }
+        } catch {}
+    }
+    return 'bundled'
 }
 
 function Get-KeroseneZipEntryTargetRel {
@@ -2081,7 +2089,11 @@ function Get-KeroseneZipEntryTargetRel {
     }
     if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene/(.+)$' -or $norm -imatch '^Kerosene/(.+)$') {
         $sub = $Matches[1]
-        if ([string]::IsNullOrWhiteSpace($sub) -or $sub -match '(^|/)(\.data)(/|$)') { return '' }
+        if ([string]::IsNullOrWhiteSpace($sub) -or
+            $sub -match '(^|/)(\.data|updater)(/|$)' -or
+            $sub -imatch '^update\.(bat|sh)$') {
+            return ''
+        }
         return "plugins/Kerosene/$sub"
     }
     return ''
@@ -2103,102 +2115,47 @@ function Test-KeroseneArchiveContainsPlugin {
     }
 }
 
-function Download-FileToPath {
-    param(
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Destination
-    )
+function Resolve-LocalArchivePath {
+    param([Parameter(Mandatory = $true)][string]$Source)
+    if ($Source -match '^(?i)https?://') {
+        throw 'Remote Kerosene downloads are disabled; VISE installs Kerosene offline from the bundled optional/kerosene.zip (or a local -KeroseneZip path).'
+    }
     if ([System.IO.File]::Exists($Source)) {
-        [System.IO.File]::Copy($Source, $Destination, $true)
-        return
+        return [System.IO.Path]::GetFullPath($Source)
     }
     $uri = $null
     if ([System.Uri]::TryCreate($Source, [System.UriKind]::Absolute, [ref]$uri) -and $uri.IsFile) {
         if (-not [System.IO.File]::Exists($uri.LocalPath)) {
             throw "Local Kerosene archive not found: $($uri.LocalPath)"
         }
-        [System.IO.File]::Copy($uri.LocalPath, $Destination, $true)
-        return
+        return [System.IO.Path]::GetFullPath($uri.LocalPath)
     }
-    Enable-Tls12Safe
-    $prevProgress = if (Test-Path Variable:ProgressPreference) { $ProgressPreference } else { 'Continue' }
-    $ProgressPreference = 'SilentlyContinue'
-    try {
-        Invoke-WebRequest -Uri $Source -OutFile $Destination -Headers @{ 'User-Agent' = $KEROSENE_USER_AGENT } -UseBasicParsing -TimeoutSec 120
-    } finally {
-        $ProgressPreference = $prevProgress
-    }
+    throw "Local Kerosene archive not found: $Source"
 }
 
-function Fetch-KeroseneArchive {
-    param(
-        [Parameter(Mandatory = $true)][string]$TempDir,
-        [string]$DirectSource = '',
-        [string]$ApiUrl = ''
-    )
-    Ensure-Directory -DirPath $TempDir
+function Resolve-BundledKeroseneArchive {
+    param([string]$DirectSource = '')
 
     if (-not [string]::IsNullOrWhiteSpace($DirectSource)) {
-        Write-Info "Fetching Kerosene archive from: $DirectSource"
-        $zipPath = Join-Path $TempDir 'kerosene.zip'
-        Download-FileToPath -Source $DirectSource -Destination $zipPath
-        if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath)) {
+        $resolved = Resolve-LocalArchivePath -Source $DirectSource
+        if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $resolved)) {
             throw 'Archive does not contain mods/Kerosene.asi.'
         }
-        $assetName = try { [System.IO.Path]::GetFileName($DirectSource) } catch { 'kerosene.zip' }
-        Write-Ok "Fetched Kerosene archive ($assetName)"
-        return @{ ZipPath = $zipPath; Tag = 'custom'; AssetName = $assetName }
+        $assetName = [System.IO.Path]::GetFileName($resolved)
+        Write-Ok "Using local Kerosene archive ($assetName)"
+        return @{ ZipPath = $resolved; Tag = 'custom'; AssetName = $assetName }
     }
 
-    $releaseUrl = if (-not [string]::IsNullOrWhiteSpace($ApiUrl)) { $ApiUrl } else { $KEROSENE_RELEASE_API_URL }
-    Write-Info 'Querying latest Kerosene release from ACDevkit/Kerosene on GitHub...'
-    Enable-Tls12Safe
-    $headers = @{
-        'User-Agent' = $KEROSENE_USER_AGENT
-        'Accept'     = 'application/vnd.github+json'
+    $bundledZip = Join-Path $BundleDir ($BUNDLED_KEROSENE_REL -replace '/', '\')
+    if (-not [System.IO.File]::Exists($bundledZip)) {
+        throw "Bundled Kerosene archive ($BUNDLED_KEROSENE_REL) was not found in this VISE package."
     }
-    $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers -TimeoutSec 30
-    if ($null -eq $release -or -not $release.PSObject.Properties['assets']) {
-        throw 'GitHub release response did not include an assets list.'
+    if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $bundledZip)) {
+        throw "Bundled Kerosene archive ($BUNDLED_KEROSENE_REL) does not contain mods/Kerosene.asi."
     }
-    $tag = if ($release.PSObject.Properties['tag_name'] -and -not [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
-        [string]$release.tag_name
-    } else {
-        'latest'
-    }
-
-    $zipAssets = @($release.assets | Where-Object {
-        $null -ne $_ -and
-        $_.PSObject.Properties['name'] -and
-        $_.PSObject.Properties['browser_download_url'] -and
-        ([string]$_.name) -ilike '*.zip' -and
-        -not [string]::IsNullOrWhiteSpace([string]$_.browser_download_url)
-    })
-    if ($zipAssets.Count -eq 0) {
-        throw "No .zip release assets found for ACDevkit/Kerosene ($tag)."
-    }
-
-    # Prefer *-larp.zip first, then try remaining .zip assets until one contains Kerosene.asi.
-    $orderedAssets = @(
-        @($zipAssets | Where-Object { ([string]$_.name) -ilike '*-larp.zip' }) +
-        @($zipAssets | Where-Object { ([string]$_.name) -inotlike '*-larp.zip' })
-    )
-
-    $attempt = 0
-    foreach ($asset in $orderedAssets) {
-        $attempt++
-        $assetName = [string]$asset.name
-        $assetUrl  = [string]$asset.browser_download_url
-        $zipPath   = Join-Path $TempDir ("kerosene-$attempt.zip")
-        Write-Info "Downloading Kerosene $tag ($assetName) from GitHub..."
-        Download-FileToPath -Source $assetUrl -Destination $zipPath
-        if (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath) {
-            Write-Ok "Downloaded Kerosene $tag ($assetName)"
-            return @{ ZipPath = $zipPath; Tag = $tag; AssetName = $assetName }
-        }
-        Write-Warn "Asset '$assetName' does not contain Kerosene.asi; checking next .zip asset..."
-    }
-    throw "No .zip asset in ACDevkit/Kerosene ($tag) contained Kerosene.asi."
+    $tag = Get-BundledKeroseneVersionLabel
+    Write-Ok "Using bundled offline Kerosene ($tag)"
+    return @{ ZipPath = $bundledZip; Tag = $tag; AssetName = [System.IO.Path]::GetFileName($bundledZip) }
 }
 
 function Install-KeroseneFromArchive {
@@ -2312,15 +2269,14 @@ function Invoke-InstallCore {
         if ($effectiveMenu -in @('kerosene', 'kerosene-only')) {
             $keroseneTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('vise-kerosene-' + [System.IO.Path]::GetRandomFileName())
             $directSrc = $KeroseneSource
-            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
             if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_ZIP }
-            $apiOverride = $env:VISE_KEROSENE_API_URL
+            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
             try {
-                $keroseneArchive = Fetch-KeroseneArchive -TempDir $keroseneTempDir -DirectSource $directSrc -ApiUrl $apiOverride
+                $keroseneArchive = Resolve-BundledKeroseneArchive -DirectSource $directSrc
             } catch {
                 Write-Host ''
-                Write-Err "Could not download Kerosene from ACDevkit/Kerosene GitHub Releases: $($_.Exception.Message)"
-                Write-Host '      (Check your internet connection, or GitHub API rate limits.)' -ForegroundColor Yellow
+                Write-Err "Could not load bundled Kerosene archive: $($_.Exception.Message)"
+                Write-Host '      (Extract the complete VISE Runner Bundle ZIP so optional/kerosene.zip is present.)' -ForegroundColor Yellow
                 if ($Interactive) {
                     $fallbackChoice = Read-PromptLine '  [Y/n] Install bundled VISE Menu (vise-menu.asi) instead? (N = no trainer menu): '
                     if ($null -eq $fallbackChoice -or $fallbackChoice.Trim() -notmatch '^n(o)?$') {
