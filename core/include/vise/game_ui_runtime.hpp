@@ -305,7 +305,8 @@ bool init_game_ui(
     void (*log)(void* user, const char* text) noexcept,
     void* log_user,
     uint32_t& out_hud_verified,
-    uint32_t& out_hud_missing) noexcept;
+    uint32_t& out_hud_missing,
+    vise_log_level_t min_log_level = VISE_LOG_INFO) noexcept;
 
 // Reserved synthetic id for the automatic multipage switcher tile.
 inline constexpr uint32_t phone_pager_app_id = 0x4C415000u;
@@ -323,6 +324,7 @@ struct GameUiRuntime {
     bool (*script_ready)() noexcept = nullptr;
     void (*log)(void* user, const char* text) noexcept = nullptr;
     void* log_user = nullptr;
+    std::atomic<vise_log_level_t> min_log_level{VISE_LOG_INFO};
     bool hud_ready = false;
     bool prompt_ready = false;
     std::atomic<bool> picture_ready{false}; // false: no verified texture-from-pixels path
@@ -362,10 +364,12 @@ struct GameUiRuntime {
         uint8_t value = 0u;    // the lent switch's byte
         bool changed = false;  // set by the value-change detour
     };
-    std::mutex pause_mutex; // guards pause_rows, pause_focused, pause_shape_matches, pause callbacks
+    std::mutex pause_mutex; // guards pause rows, source visits, focus and callbacks
     std::array<PauseRowEntry, 4> pause_rows{};
+    std::atomic<uint32_t> pause_active_rows{0u};
+    std::array<void*, 8> pause_sources{};
+    std::atomic<std::size_t> pause_source_next{0u};
     int32_t pause_focused = -1;
-    uint32_t pause_shape_matches = 0u;
     int32_t (*pause_on_select)(void* user, uint32_t row_id) noexcept = nullptr;
     int32_t (*pause_on_command)(void* user, uint32_t row_id, uint32_t kind,
                                 uint64_t event_rva, void* router, void* event) noexcept = nullptr;
@@ -896,11 +900,13 @@ void game_ui_set_pause_callbacks(
                           uint64_t event_rva, void* router, void* event) noexcept,
     void (*on_rebuilt)(void* user) noexcept,
     void* user) noexcept;
-void game_ui_pause_hook_install(
-    void* parse_original,
-    void* attach_original,
-    void* send_original,
-    void* route_original) noexcept;
+struct GameUiPauseTrampolines {
+    std::atomic<void*> parse{nullptr};
+    std::atomic<void*> attach{nullptr};
+    std::atomic<void*> send{nullptr};
+    std::atomic<void*> route{nullptr};
+};
+GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept;
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept;
 void game_ui_phone_hook_install(
     void* register_original,
@@ -917,6 +923,7 @@ std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
 // The style test's call target: the call hook publishes the title's set
 // lookup here before its patch goes live.
 std::atomic<void*>& game_ui_map_style_test_original() noexcept;
+std::atomic<void*>& game_ui_map_sprite_lookup_original() noexcept;
 std::atomic<void*>& game_ui_map_sprite_setter_original() noexcept;
 void game_ui_map_set_return_addrs(uintptr_t list_ret, uintptr_t setter_ret) noexcept;
 // Publishes the runtime to the map detours when the hooks are in. A core

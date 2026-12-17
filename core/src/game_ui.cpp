@@ -690,7 +690,6 @@ constexpr SymbolSpec map_sizing_symbols[] = {
 
 constexpr uint32_t map_sprite_table_rva = 0x999A9C8u;
 constexpr uint32_t map_list_sprite_return_rva = 0x5A05D8Du + 5u;
-constexpr uint32_t map_sprite_setter_lookup_return_rva = 0x13017C2u;
 constexpr uint32_t map_sizing_return_rva = 0x13016FCu + 5u;
 constexpr std::size_t map_sprite_entry_size = 0x10u;
 constexpr uint32_t map_sprite_first = 0x4D535052u; // "MSPR"
@@ -1938,7 +1937,7 @@ bool call_lock(const GameUiRuntime& runtime, bool take) noexcept
 
 void report(GameUiRuntime& runtime, const char* what) noexcept
 {
-    if (!runtime.log)
+    if (!runtime.log || runtime.min_log_level.load(std::memory_order_relaxed) > VISE_LOG_WARN)
         return;
     try {
         runtime.log(runtime.log_user, what);
@@ -4190,15 +4189,6 @@ void write_u32(void* base, std::size_t offset, uint32_t value) noexcept
     std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
 }
 
-uint32_t pause_active_count(GameUiRuntime& runtime) noexcept
-{
-    std::lock_guard<std::mutex> guard(runtime.pause_mutex);
-    uint32_t count = 0u;
-    for (const auto& row : runtime.pause_rows)
-        count += row.active ? 1u : 0u;
-    return count;
-}
-
 vise_status_t pause_row_add_impl(
     GameUiRuntime& runtime, const char* label, uint32_t* out_id) noexcept
 {
@@ -4251,12 +4241,7 @@ vise_status_t pause_row_add_impl(
     free_slot->widget = nullptr;
     free_slot->page = 0u;
     *out_id = free_slot->id;
-    {
-        char line[160] = {};
-        std::snprintf(line, sizeof(line),
-                      "game ui pause row: added id=0x%08X label=0x%08X", id, label_hash);
-        report(runtime, line);
-    }
+    runtime.pause_active_rows.fetch_add(1u, std::memory_order_release);
     return VISE_OK;
 }
 
@@ -4279,6 +4264,7 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
                 page = row.page;
                 row.page = 0u;
                 row.active = false;
+                runtime.pause_active_rows.fetch_sub(1u, std::memory_order_release);
                 row.plugin_owned = false;
                 row.custom_page_active = false;
                 row.body.clear();
@@ -10795,6 +10781,8 @@ std::atomic<GameUiRuntime*> g_map_runtime{nullptr};
 std::atomic<uint32_t> g_map_in_flight{0u};
 std::atomic<GameUiRuntime*> g_map_rows_runtime{nullptr};
 std::atomic<uint32_t> g_map_rows_in_flight{0u};
+// Stay active after removal so hooks can finish restoring a list already on screen.
+std::atomic<bool> g_map_rows_used{false};
 GameUiMapRowTrampolines g_map_row_trampolines{};
 
 struct MapDetourCall {
@@ -10858,7 +10846,7 @@ struct MapFilterSlotNodes {
 
 const std::array<MapFilterSetToken, map_row_slot_count>& map_filter_set_tokens() noexcept
 {
-    static const auto tokens = []() {
+    static constexpr auto tokens = []() {
         std::array<MapFilterSetToken, map_row_slot_count> arr{};
         for (std::size_t i = 0u; i < map_row_slot_count; ++i)
             arr[i].category_hash = map_row_first + static_cast<uint32_t>(i);
@@ -11048,19 +11036,10 @@ uint32_t map_title_colour(uint32_t rgb) noexcept
 
 std::atomic<GameUiRuntime*> g_map_sprite_runtime{nullptr};
 std::atomic<uint32_t> g_map_sprite_in_flight{0u};
-std::atomic<const uint8_t* const*> g_map_sprite_table{nullptr};
-std::atomic<uintptr_t> g_map_sprite_setter_lookup_return_addr{0u};
+std::atomic<bool> g_map_sprite_records_live{false};
 std::atomic<bool> g_map_sizing_active{false};
 // Swaps in use (map_sprite_swap): the lookup hook reads the swap table only when non-zero.
 std::atomic<uint32_t> g_map_sprite_swaps_live{0u};
-
-void publish_map_sprite_table(const uint8_t* const* table, uint64_t image_base) noexcept
-{
-    g_map_sprite_setter_lookup_return_addr.store(
-        image_base ? static_cast<uintptr_t>(image_base + map_sprite_setter_lookup_return_rva) : 0u,
-        std::memory_order_release);
-    g_map_sprite_table.store(table, std::memory_order_release);
-}
 
 struct MapSpriteDetourCall {
     GameUiRuntime* runtime = nullptr;
@@ -11110,24 +11089,6 @@ void clear_map_sprite_swaps(GameUiRuntime& runtime, uint32_t sprite) noexcept
     }
 }
 
-// Called inside the guarded lookup. The table length is the title's 16-bit
-// count times the entry size, and the full range must fit in readable memory.
-bool title_sprite_range_readable(const void* ptr, std::size_t bytes) noexcept
-{
-    const auto address = reinterpret_cast<uintptr_t>(ptr);
-    if (address < 0x10000u || address > (std::numeric_limits<uintptr_t>::max)() - bytes)
-        return false;
-#ifdef _WIN32
-    return readable_allocation_span(address, bytes) == bytes;
-#else
-    // The portable fixtures use the fault guard for these probes and for each
-    // table entry read. A sprite record spans at most two pages.
-    (void)*reinterpret_cast<const volatile uint8_t*>(address);
-    (void)*reinterpret_cast<const volatile uint8_t*>(address + bytes - 1u);
-    return true;
-#endif
-}
-
 struct TitleSpriteTable {
     const uint8_t* data = nullptr;
     uint16_t count = 0u;
@@ -11137,24 +11098,28 @@ struct TitleSpriteTable {
 
 std::optional<TitleSpriteTable> read_title_sprite_table(const uint8_t* const* globals) noexcept
 {
-    if (!title_sprite_range_readable(globals, sizeof(void*) + sizeof(uint16_t)))
+    if (!globals)
         return std::nullopt;
-    TitleSpriteTable table;
-    std::memcpy(&table.data, globals, sizeof(table.data));
-    std::memcpy(&table.count, globals + 1, sizeof(table.count));
+    // The title reads count first. Each naturally aligned global is a single
+    // load, and these volatile reads are repeated after copying the records.
+    TitleSpriteTable table{};
+    const auto address = reinterpret_cast<uintptr_t>(globals);
+    table.count = *reinterpret_cast<const volatile uint16_t*>(address + sizeof(void*));
+    if (table.count == 0u)
+        return table;
+    table.data = *static_cast<const uint8_t* const volatile*>(globals);
+    const auto data = reinterpret_cast<uintptr_t>(table.data);
+    if (!table.data || data > (std::numeric_limits<uintptr_t>::max)() -
+                                  table.count * map_sprite_entry_size)
+        return std::nullopt;
     return table;
 }
 
-// Port of 0x1CC3750: sorted 16-byte entries {u32 key, u32 pad, const void* ptr}.
-// An empty optional requests a new snapshot. A null record is a valid miss.
-std::optional<const void*> title_sprite_search(TitleSpriteTable snapshot, uint32_t key) noexcept
+// Used only to copy template records for registration, inside the fault guard.
+// 0x1CC3750 uses sorted 16-byte entries {u32 key, u32 pad, const void* ptr}.
+const void* title_sprite_search(TitleSpriteTable snapshot, uint32_t key) noexcept
 {
     const auto [table, count] = snapshot;
-    if (count == 0u)
-        return nullptr;
-    if (reinterpret_cast<uintptr_t>(table) % alignof(void*) != 0u ||
-        !title_sprite_range_readable(table, count * map_sprite_entry_size))
-        return std::nullopt;
     std::size_t first = 0u;
     std::size_t length = count;
     while (length > 0u) {
@@ -11169,9 +11134,6 @@ std::optional<const void*> title_sprite_search(TitleSpriteTable snapshot, uint32
     if (first < count && read_u32(table, first * map_sprite_entry_size) == key) {
         const void* ptr = nullptr;
         std::memcpy(&ptr, table + first * map_sprite_entry_size + 8u, sizeof(ptr));
-        if (ptr && (reinterpret_cast<uintptr_t>(ptr) % alignof(GameUiMapSpriteRecord) != 0u ||
-                    !title_sprite_range_readable(ptr, sizeof(GameUiMapSpriteRecord))))
-            return std::nullopt;
         return ptr;
     }
     return nullptr;
@@ -11195,20 +11157,18 @@ void map_sprite_model_thunk(void* user)
     const auto table = read_title_sprite_table(call.table_ptr);
     if (!table)
         return;
-    const auto primary = title_sprite_search(*table, call.model_key);
-    if (!primary)
-        return;
-    if (*primary) {
-        std::memcpy(call.primary.bytes.data(), *primary, call.primary.bytes.size());
+    if (const void* const primary = title_sprite_search(*table, call.model_key)) {
+        // The title treats its record as an opaque pointer. Copy bytes so that
+        // alignment of our synthesized records places no constraint on theirs.
+        std::memcpy(call.primary.bytes.data(), primary, call.primary.bytes.size());
         const uint32_t second_key = read_u32(call.primary.bytes.data(), map_sprite_second_offset);
-        const auto second = title_sprite_search(*table, second_key);
-        if (!second)
-            return;
-        if (*second) {
-            std::memcpy(call.second.bytes.data(), *second, call.second.bytes.size());
+        if (const void* const second = title_sprite_search(*table, second_key)) {
+            std::memcpy(call.second.bytes.data(), second, call.second.bytes.size());
             call.found = true;
         }
     }
+    // Discard both copies if the title changed the table during these reads.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     call.valid = table == read_title_sprite_table(call.table_ptr);
 }
 
@@ -11666,11 +11626,8 @@ vise_status_t map_sprite_add_impl(
                 break;
             model_call.valid = false;
         }
-        if (!model_call.valid) {
-            disable_map_sprites(runtime, "game ui map: reading the title's sprite table faulted; "
-                                         "map sprites are off until the game restarts");
+        if (!model_call.valid)
             return VISE_ERR_UNAVAILABLE;
-        }
         if (!model_call.found)
             return VISE_ERR_NOT_FOUND;
 
@@ -11761,6 +11718,7 @@ vise_status_t map_sprite_add_impl(
         runtime.map_sprites_made_count = made_index + 1u;
         runtime.map_sprites_made_published.store(runtime.map_sprites_made_count,
                                                  std::memory_order_release);
+        g_map_sprite_records_live.store(true, std::memory_order_release);
         found = &made;
     }
 
@@ -12216,6 +12174,7 @@ vise_status_t map_row_add_impl(
         runtime.map_row_assigned[slot].store(true, std::memory_order_release);
         runtime.map_row_active[slot].store(true, std::memory_order_release);
         map_row_sync_keep_colours_locked(runtime);
+        g_map_rows_used.store(true, std::memory_order_release);
         result_hash = map_row_first + static_cast<uint32_t>(slot);
     }
 
@@ -14278,10 +14237,8 @@ void fill_map_symbols(uint64_t image_base, GameUiGame& game) noexcept
 
 void fill_map_sprite_symbols(uint64_t image_base, GameUiGame& game) noexcept
 {
-    const auto* const table = reinterpret_cast<const uint8_t* const*>(
+    game.map_sprite_table = reinterpret_cast<const uint8_t* const*>(
         static_cast<uintptr_t>(image_base + map_sprite_table_rva));
-    game.map_sprite_table = table;
-    publish_map_sprite_table(table, image_base);
 }
 
 void fill_map_rows_symbols(uint64_t image_base, GameUiGame& game) noexcept
@@ -15464,22 +15421,20 @@ extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t k
     const bool our_set = map_row_category_of_set(set) != 0u;
     const auto lookup = reinterpret_cast<uint8_t (*)(const void*, uint32_t)>(
         g_map_style_test_original.load(std::memory_order_acquire));
+    if (!our_set && key - map_style_first >= map_style_slot_count)
+        return lookup ? lookup(set, key) : 0u;
     const MapDetourCall detour;
     auto* const runtime = detour.runtime;
-    if (!runtime)
+    if (!runtime || !map_usable(*runtime))
         return our_set ? 0u : (lookup ? lookup(set, key) : 0u);
-    if (our_set || key - map_style_first < map_style_slot_count) {
-        if (!map_usable(*runtime))
-            return our_set ? 0u : (lookup ? lookup(set, key) : 0u);
-        MapShownCall call{runtime, lookup, set, key};
-        if (invoke_guarded(map_shown_thunk, &call).faulted) {
-            disable_map(*runtime, "game ui map: the style set test faulted; map styles are off "
-                                  "until the game restarts");
-            return our_set ? 0u : (lookup ? lookup(set, key) : 0u);
-        }
-        if (call.handled)
-            return call.shown;
+    MapShownCall call{runtime, lookup, set, key};
+    if (invoke_guarded(map_shown_thunk, &call).faulted) {
+        disable_map(*runtime, "game ui map: the style set test faulted; map styles are off "
+                              "until the game restarts");
+        return our_set ? 0u : (lookup ? lookup(set, key) : 0u);
     }
+    if (call.handled)
+        return call.shown;
     return lookup ? lookup(set, key) : 0u;
 }
 
@@ -15827,11 +15782,15 @@ extern "C" void VISE_CALL game_ui_map_cat_set(void* blip, uint32_t hash) noexcep
         g_map_row_trampolines.cat_setter.load(std::memory_order_acquire));
     if (!original)
         return;
+    if (hash - map_row_first >= map_row_slot_count) {
+        original(blip, hash);
+        return;
+    }
     bool replace = false;
     GameUiRuntime* runtime = nullptr;
     const MapRowsDetourCall detour;
-    if (hash - map_row_first < map_row_slot_count && detour.runtime &&
-        map_rows_usable(*detour.runtime) && map_row_is_ours(*detour.runtime, hash)) {
+    if (detour.runtime && map_rows_usable(*detour.runtime) &&
+        map_row_is_ours(*detour.runtime, hash)) {
         replace = true;
         runtime = detour.runtime;
     }
@@ -15904,7 +15863,7 @@ extern "C" void VISE_CALL game_ui_map_row_push(const uint32_t* key) noexcept
     const auto original = reinterpret_cast<void (*)(const uint32_t*)>(
         g_map_row_trampolines.push.load(std::memory_order_acquire));
     uint32_t value = 0u;
-    if (key) {
+    if (key && g_map_rows_used.load(std::memory_order_acquire)) {
         struct ReadKeyCall {
             const uint32_t* ptr = nullptr;
             uint32_t val = 0u;
@@ -15939,6 +15898,8 @@ extern "C" void VISE_CALL game_ui_map_row_colour(const void* element, uint32_t* 
         g_map_row_trampolines.row_colour.load(std::memory_order_acquire));
     if (original)
         original(element, out_colour);
+    if (!g_map_rows_used.load(std::memory_order_acquire))
+        return;
     const MapRowsDetourCall detour;
     if (auto* const runtime = detour.runtime;
         runtime && runtime->map_row_colours_ready.load(std::memory_order_acquire) &&
@@ -15972,6 +15933,11 @@ extern "C" void VISE_CALL game_ui_map_row_event_deliver(
 {
     const auto original = reinterpret_cast<void (*)(const uint32_t*, const uint32_t*)>(
         g_map_row_trampolines.event_deliver.load(std::memory_order_acquire));
+    if (!g_map_rows_used.load(std::memory_order_acquire)) {
+        if (original)
+            original(listener, event);
+        return;
+    }
     const MapRowsDetourCall detour;
     GameUiRuntime* const runtime = detour.runtime;
     if (!runtime || !map_rows_usable(*runtime)) {
@@ -16040,6 +16006,11 @@ extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*)>(
         g_map_row_trampolines.invoke.load(std::memory_order_acquire));
+    if (!g_map_rows_used.load(std::memory_order_acquire)) {
+        if (original)
+            original(call);
+        return;
+    }
     MapInvokeReadCall read_call{call};
     const MapRowsDetourCall detour;
     GameUiRuntime* const runtime = detour.runtime;
@@ -16118,6 +16089,11 @@ void game_ui_set_map_rows_ready(
             runtime.map_row_active[i].store(false, std::memory_order_release);
         }
         map_row_sync_keep_colours_locked(runtime);
+        const auto& assigned = runtime.map_row_assigned;
+        g_map_rows_used.store(std::any_of(assigned.begin(), assigned.end(), [](const auto& slot) {
+                                  return slot.load(std::memory_order_acquire);
+                              }),
+                              std::memory_order_release);
     }
     runtime.map_rows_closing = false;
     map_rows_reset_session_unlocked(runtime, false);
@@ -16191,26 +16167,10 @@ bool game_ui_map_stop() noexcept
 }
 
 namespace {
+std::atomic<void*> g_map_sprite_lookup_original{nullptr};
 std::atomic<void*> g_map_sprite_setter_original{nullptr};
 std::atomic<uintptr_t> g_map_list_return_addr{0u};
 std::atomic<uintptr_t> g_map_setter_return_addr{0u};
-
-struct MapSpriteTableSearchCall {
-    const uint8_t* const* table_ptr = nullptr;
-    uint32_t key = 0u;
-    std::optional<const void*> result;
-};
-
-void map_sprite_table_search_thunk(void* user)
-{
-    auto& call = *static_cast<MapSpriteTableSearchCall*>(user);
-    const auto table = read_title_sprite_table(call.table_ptr);
-    if (!table)
-        return;
-    const auto result = title_sprite_search(*table, call.key);
-    if (result && table == read_title_sprite_table(call.table_ptr))
-        call.result = result;
-}
 
 struct MapSetSpriteCall {
     GameUiRuntime* runtime = nullptr;
@@ -16278,6 +16238,11 @@ const void* our_map_sprite_record(
 }
 } // namespace
 
+std::atomic<void*>& game_ui_map_sprite_lookup_original() noexcept
+{
+    return g_map_sprite_lookup_original;
+}
+
 std::atomic<void*>& game_ui_map_sprite_setter_original() noexcept
 {
     return g_map_sprite_setter_original;
@@ -16291,6 +16256,11 @@ void game_ui_map_set_return_addrs(uintptr_t list_ret, uintptr_t setter_ret) noex
 
 const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept
 {
+    const auto original = reinterpret_cast<const void* (VISE_CALL*)(uint32_t)>(
+        g_map_sprite_lookup_original.load(std::memory_order_acquire));
+    if (!g_map_sprite_records_live.load(std::memory_order_acquire))
+        return original ? original(key) : nullptr;
+
     const uint32_t slot = key - map_sprite_first;
     const uint32_t made_idx = key - map_sprite_second_first;
     if (slot < map_sprite_slot_count || made_idx < map_sprite_pool_count) {
@@ -16319,25 +16289,9 @@ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) n
             }
         }
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        MapSpriteTableSearchCall search{
-            g_map_sprite_table.load(std::memory_order_acquire), key, {}};
-        if (!invoke_guarded(map_sprite_table_search_thunk, &search).faulted && search.result)
-            return *search.result;
-    }
-    const MapSpriteDetourCall detour;
-    if (auto* const runtime = detour.runtime) {
-        if (!runtime->map_sprites_disabled.exchange(true, std::memory_order_acq_rel)) {
-            report(*runtime, "game ui map: reading the title's sprite table faulted; "
-                             "map sprites are off until the game restarts");
-        }
-    }
-    // The 1.0.2.1 setter stores the lookup result at icon+0x20 and reads
-    // the record's dimensions. On a failed read it needs a live, empty record
-    // that can outlast the blip. A completed search keeps the stock miss result.
-    static constexpr GameUiMapSpriteRecord empty_record{};
-    const auto setter_ret = g_map_sprite_setter_lookup_return_addr.load(std::memory_order_acquire);
-    return setter_ret != 0u && caller_ret == setter_ret ? &empty_record : nullptr;
+    // Both the setter and the list make virtual calls on non-null records.
+    // Keep the title's pointer and miss semantics for every stock lookup.
+    return original ? original(key) : nullptr;
 }
 
 extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcept
@@ -16390,8 +16344,6 @@ void game_ui_set_map_sprites_ready(
     bool list_hook_installed,
     bool sizing_hook_installed) noexcept
 {
-    if (runtime.game.map_sprite_table)
-        publish_map_sprite_table(runtime.game.map_sprite_table, runtime.image_base);
     const bool ready = runtime.map_sprites_symbols_ok && sprite_hook_installed;
     const bool list_ready = ready && runtime.map_list_sprites_symbols_ok && list_hook_installed;
     const bool sizing_ready = ready && runtime.map_sizing_symbols_ok && sizing_hook_installed;
@@ -16419,6 +16371,9 @@ void game_ui_set_map_sprites_ready(
         for (auto& entry : runtime.map_sprite_swaps)
             entry.store(0u, std::memory_order_release);
         g_map_sprite_swaps_live.store(0u, std::memory_order_release);
+        g_map_sprite_records_live.store(
+            ready && runtime.map_sprites_made_published.load(std::memory_order_acquire) != 0u,
+            std::memory_order_release);
     }
     refresh_game_ui_status(runtime);
     g_map_sprite_runtime.store(map_sprites_usable(runtime) ? &runtime : nullptr);
@@ -16426,6 +16381,7 @@ void game_ui_set_map_sprites_ready(
 
 bool game_ui_map_sprites_stop() noexcept
 {
+    g_map_sprite_records_live.store(false, std::memory_order_release);
     g_map_list_return_addr.store(0u, std::memory_order_release);
     g_map_setter_return_addr.store(0u, std::memory_order_release);
     if (auto* const runtime = g_map_sprite_runtime.exchange(nullptr)) {
@@ -16501,51 +16457,15 @@ uint32_t game_ui_text_add_fixed(uint32_t hash, std::string_view text) noexcept
 
 namespace {
 
-std::atomic<void*> g_pause_parse_original{nullptr};
-std::atomic<void*> g_pause_attach_original{nullptr};
-std::atomic<void*> g_pause_send_original{nullptr};
-std::atomic<void*> g_pause_route_original{nullptr};
+GameUiPauseTrampolines g_pause_trampolines{};
 std::atomic<void*> g_settings_count_original{nullptr};
 std::atomic<void*> g_settings_change_original{nullptr};
 
-// The array parser is called twice for the same source element per page
-// build (a sizing pass and a fill pass). Inserting a copy on both passes
-// adds two rows per opening, so remember which source elements already got
-// their copies for this attach.
-std::mutex g_pause_source_mutex;
-std::array<void*, 8> g_pause_sources{};
-std::size_t g_pause_source_next = 0u;
-
-bool pause_source_first_visit(void* element) noexcept
-{
-    std::lock_guard<std::mutex> guard(g_pause_source_mutex);
-    for (void* seen : g_pause_sources) {
-        if (seen == element)
-            return false;
-    }
-    g_pause_sources[g_pause_source_next % g_pause_sources.size()] = element;
-    ++g_pause_source_next;
-    return true;
-}
-
-void pause_sources_forget() noexcept
-{
-    std::lock_guard<std::mutex> guard(g_pause_source_mutex);
-    g_pause_sources.fill(nullptr);
-}
-
 } // namespace
 
-void game_ui_pause_hook_install(
-    void* parse_original,
-    void* attach_original,
-    void* send_original,
-    void* route_original) noexcept
+GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept
 {
-    g_pause_parse_original.store(parse_original, std::memory_order_release);
-    g_pause_attach_original.store(attach_original, std::memory_order_release);
-    g_pause_send_original.store(send_original, std::memory_order_release);
-    g_pause_route_original.store(route_original, std::memory_order_release);
+    return g_pause_trampolines;
 }
 
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept
@@ -16555,45 +16475,6 @@ void game_ui_settings_hook_install(void* count_original, void* change_original) 
 }
 
 namespace {
-
-struct PauseShapeLog {
-    GameUiRuntime* runtime = nullptr;
-    void* element = nullptr;
-    uint32_t children = 0u;
-};
-
-void pause_shape_log_thunk(void* user) noexcept
-{
-    auto& call = *static_cast<PauseShapeLog*>(user);
-    char line[1024] = {};
-    int used = std::snprintf(line, sizeof(line),
-                             "game ui pause parser: element=%p children=%u",
-                             call.element, call.children);
-    for (uint32_t i = 0; i < call.children && used > 0 &&
-                         static_cast<std::size_t>(used) < sizeof(line);
-         ++i) {
-        void* const child = source_child_at(call.element, i);
-        void* const klass = child ? read_pointer(child, 0u) : nullptr;
-        const uint32_t type = klass ? read_u32(klass, 0x18u) : 0u;
-        used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
-                              " [%u class=%p type=0x%08X n=%u]", i, klass, type,
-                              child ? source_child_count(child) : 0u);
-    }
-    if (call.children != 0u && used > 0 &&
-        static_cast<std::size_t>(used) < sizeof(line)) {
-        void* const last = source_child_at(call.element, call.children - 1u);
-        const bool stack = last && pause_source_is_stack(*call.runtime, last);
-        used += std::snprintf(line + used, sizeof(line) - static_cast<std::size_t>(used),
-                              " stack=%d", stack ? 1 : 0);
-    }
-    report(*call.runtime, line);
-}
-
-void log_pause_candidate(GameUiRuntime& runtime, void* element, uint32_t children) noexcept
-{
-    PauseShapeLog call{&runtime, element, children};
-    (void)invoke_guarded(pause_shape_log_thunk, &call);
-}
 
 void pause_close_open_pages(GameUiRuntime& runtime) noexcept
 {
@@ -16686,12 +16567,7 @@ vise_status_t game_ui_pause_plugin_row_add(
     free_slot->widget = nullptr;
     free_slot->page = 0u;
     *out_id = free_slot->id;
-    {
-        char line[160] = {};
-        std::snprintf(line, sizeof(line),
-                      "game ui pause row (plugin): added id=0x%08X label=0x%08X", id, label_hash);
-        report(runtime, line);
-    }
+    runtime.pause_active_rows.fetch_add(1u, std::memory_order_release);
     return VISE_OK;
 }
 
@@ -16705,6 +16581,7 @@ vise_status_t game_ui_pause_plugin_row_remove(
         auto& row = runtime.pause_rows[i];
         if (row.active && row.plugin_owned && row.id == id) {
             row.active = false;
+            runtime.pause_active_rows.fetch_sub(1u, std::memory_order_release);
             row.plugin_owned = false;
             row.custom_page_active = false;
             row.id = 0u;
@@ -16782,24 +16659,17 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
 {
     const auto original =
         reinterpret_cast<void (*)(void*, void*, void*)>(
-            g_pause_parse_original.load(std::memory_order_acquire));
+            g_pause_trampolines.parse.load(std::memory_order_acquire));
     if (!original)
         return;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    const uint32_t active = runtime ? pause_active_count(*runtime) : 0u;
-    const bool pause_ready = runtime && runtime->pause_ready.load(std::memory_order_acquire);
-    PauseSourceProbe probe{};
-    if (pause_ready && element && active != 0u) {
-        probe = probe_pause_source(element);
-        if (probe.children >= 6u && probe.children <= 9u)
-            log_pause_candidate(*runtime, element, probe.children);
-    }
-    if (!pause_ready || !element || active == 0u ||
-        !is_pause_list_shape(*runtime, probe)) {
+    if (!runtime || !element || !runtime->pause_ready.load(std::memory_order_acquire) ||
+        runtime->pause_active_rows.load(std::memory_order_acquire) == 0u) {
         original(parser, element, destination);
         return;
     }
-    if (!pause_source_first_visit(element)) {
+    const auto probe = probe_pause_source(element);
+    if (!is_pause_list_shape(*runtime, probe)) {
         original(parser, element, destination);
         return;
     }
@@ -16807,16 +16677,20 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
     std::size_t wanted = 0u;
     {
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
-        for (const auto& row : runtime->pause_rows)
-            wanted += row.active ? 1u : 0u;
-        ++runtime->pause_shape_matches;
+        auto& sources = runtime->pause_sources;
+        // The sizing and fill passes visit the same source. Insert only once per attach.
+        if (std::find(sources.begin(), sources.end(), element) == sources.end()) {
+            wanted = runtime->pause_active_rows.load(std::memory_order_relaxed);
+            if (wanted != 0u) {
+                const auto next = runtime->pause_source_next.load(std::memory_order_relaxed);
+                sources[next % sources.size()] = element;
+                runtime->pause_source_next.store(next + 1u, std::memory_order_release);
+            }
+        }
     }
-    {
-        char text[160] = {};
-        std::snprintf(text, sizeof(text),
-                      "game ui pause parser: pause list matched element=%p children=%u rows=%zu",
-                      element, probe.children, wanted);
-        report(*runtime, text);
+    if (wanted == 0u) {
+        original(parser, element, destination);
+        return;
     }
     PauseInsertCall insert{};
     insert.runtime = runtime;
@@ -16838,24 +16712,31 @@ extern "C" void VISE_CALL game_ui_pause_attach(
     void* node, void* root, uint8_t first) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, void*, uint8_t)>(
-        g_pause_attach_original.load(std::memory_order_acquire));
+        g_pause_trampolines.attach.load(std::memory_order_acquire));
     if (!original)
         return;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (!runtime || !runtime->pause_ready.load(std::memory_order_acquire) || !root) {
+    if (!runtime || !root || !runtime->pause_ready.load(std::memory_order_acquire) ||
+        (runtime->pause_active_rows.load(std::memory_order_acquire) == 0u &&
+         runtime->pause_source_next.load(std::memory_order_acquire) == 0u)) {
         original(node, root, first);
         return;
     }
 
     AttachWalk walk{};
     walk.runtime = runtime;
-    pause_sources_forget();
     {
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+        runtime->pause_sources.fill(nullptr);
+        runtime->pause_source_next.store(0u, std::memory_order_release);
         for (const auto& row : runtime->pause_rows) {
             if (row.active && walk.label_count < walk.labels.size())
                 walk.labels[walk.label_count++] = row.label;
         }
+    }
+    if (walk.label_count == 0u) {
+        original(node, root, first);
+        return;
     }
     AttachWalkCall walk_call{&walk, root};
     const auto walk_report = invoke_guarded(attach_walk_thunk, &walk_call);
@@ -16869,13 +16750,10 @@ extern "C" void VISE_CALL game_ui_pause_attach(
 
     if (walk.found_pause_list) {
         pause_close_open_pages(*runtime);
-        uint32_t matches = 0u;
         void (*on_rebuilt)(void*) noexcept = nullptr;
         void* rebuilt_user = nullptr;
         {
             std::lock_guard<std::mutex> guard(runtime->pause_mutex);
-            matches = runtime->pause_shape_matches;
-            runtime->pause_shape_matches = 0u;
             for (auto& row : runtime->pause_rows)
                 row.custom_page_active = false;
             on_rebuilt = runtime->pause_on_rebuilt;
@@ -16887,11 +16765,6 @@ extern "C" void VISE_CALL game_ui_pause_attach(
             const PauseCallbackInflightGuard inflight(runtime->pause_cb_inflight);
             on_rebuilt(rebuilt_user);
         }
-        char text[160] = {};
-        std::snprintf(text, sizeof(text),
-                      "our rows went into %u sources of the pause list since the last attach",
-                      matches);
-        report(*runtime, text);
     }
 
     original(node, root, first);
@@ -16900,12 +16773,13 @@ extern "C" void VISE_CALL game_ui_pause_attach(
 extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, void*)>(
-        g_pause_send_original.load(std::memory_order_acquire));
+        g_pause_trampolines.send.load(std::memory_order_acquire));
     if (!original) {
         return;
     }
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (runtime && runtime->pause_ready.load(std::memory_order_acquire) && widget && message) {
+    if (runtime && widget && message && runtime->pause_ready.load(std::memory_order_acquire) &&
+        runtime->pause_active_rows.load(std::memory_order_acquire) != 0u) {
         void* const vtable = read_pointer(message, 0u);
         const auto vtable_addr = reinterpret_cast<uintptr_t>(vtable);
         const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
@@ -16930,11 +16804,12 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
 extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
 {
     const auto original = reinterpret_cast<int (*)(void*, void*)>(
-        g_pause_route_original.load(std::memory_order_acquire));
+        g_pause_trampolines.route.load(std::memory_order_acquire));
     if (!original)
         return 0;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (runtime && runtime->pause_ready.load(std::memory_order_acquire) && event) {
+    if (runtime && event && runtime->pause_ready.load(std::memory_order_acquire) &&
+        runtime->pause_active_rows.load(std::memory_order_acquire) != 0u) {
         void* const vtable = read_pointer(event, 0u);
         const auto vtable_addr = reinterpret_cast<uintptr_t>(vtable);
         const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
@@ -17161,11 +17036,6 @@ GameUiRuntime::~GameUiRuntime() noexcept
     g_map_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     expected = this;
     g_map_sprite_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-    if (game.map_sprite_table) {
-        const uint8_t* const* table_expected = game.map_sprite_table;
-        g_map_sprite_table.compare_exchange_strong(table_expected, nullptr,
-                                                   std::memory_order_acq_rel);
-    }
     expected = this;
     g_map_rows_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     // game_ui_shutdown joins the poller. Without it (the process exiting, a static
@@ -17363,13 +17233,14 @@ bool init_game_ui(
     void (*log)(void* user, const char* text) noexcept,
     void* log_user,
     uint32_t& out_hud_verified,
-    uint32_t& out_hud_missing) noexcept
+    uint32_t& out_hud_missing,
+    vise_log_level_t min_log_level) noexcept
 {
     const bool map_rows_stopped = game_ui_map_rows_stop();
     const bool map_stopped = game_ui_map_stop();
     const bool sprites_stopped = game_ui_map_sprites_stop();
     if (!map_stopped || !sprites_stopped || !map_rows_stopped) {
-        if (log)
+        if (log && min_log_level <= VISE_LOG_WARN)
             log(log_user, "game ui: map detour still running during init");
         // Leave runtime.game and runtime.log alone while a map detour is still
         // in flight, but clear readiness and non-detour handles so make_game_ui_api
@@ -17432,6 +17303,7 @@ bool init_game_ui(
     runtime.script_ready = script_ready;
     runtime.log = log;
     runtime.log_user = log_user;
+    runtime.min_log_level.store(min_log_level, std::memory_order_relaxed);
     runtime.hud_ready = false;
     runtime.prompt_ready = false;
     runtime.picture_ready.store(false, std::memory_order_release);
@@ -17526,6 +17398,7 @@ bool init_game_ui(
     runtime.map_sprites_ready.store(false, std::memory_order_release);
     runtime.map_list_sprites_ready.store(false, std::memory_order_release);
     runtime.map_sizing_ready.store(false, std::memory_order_release);
+    g_map_sizing_active.store(false, std::memory_order_release);
     runtime.map_rows_symbols_ok = false;
     runtime.map_row_colours_symbols_ok = false;
     runtime.map_rows_ready.store(false, std::memory_order_release);
@@ -17595,8 +17468,10 @@ bool init_game_ui(
     {
         std::lock_guard<std::mutex> guard(runtime.pause_mutex);
         runtime.pause_rows.fill({});
+        runtime.pause_active_rows.store(0u, std::memory_order_release);
+        runtime.pause_sources.fill(nullptr);
+        runtime.pause_source_next.store(0u, std::memory_order_release);
         runtime.pause_focused = -1;
-        runtime.pause_shape_matches = 0u;
         runtime.next_pause_id = 0x4C415200u;
     }
     {

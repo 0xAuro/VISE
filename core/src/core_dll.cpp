@@ -5152,7 +5152,7 @@ private:
                 g_game_ui, matched_base, match->identity.image_size, matched_profile->build,
                 game_ui_scripts_dir, &native_registry, &has_valid_title_thread_tls,
                 &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
-                game_ui_hud_missing);
+                game_ui_hud_missing, config.min_log_level);
 
             // Game UI detours: every entry pattern below is a complete, non-RIP-relative
             // x86-64 prologue verified for 1.0.2.1.
@@ -5162,10 +5162,10 @@ private:
             vise::core::InlineHook asset_override_hook{};
             vise::core::InlineHook picture_ready_hook{};
             vise::core::InlineHook picture_size_hook{};
-            vise::core::InlineHook pause_parse_hook{};
-            vise::core::InlineHook pause_attach_hook{};
-            vise::core::InlineHook pause_send_hook{};
-            vise::core::InlineHook pause_route_hook{};
+            vise::core::JumpHook pause_parse_hook{};
+            vise::core::JumpHook pause_attach_hook{};
+            vise::core::JumpHook pause_send_hook{};
+            vise::core::JumpHook pause_route_hook{};
             vise::core::InlineHook settings_count_hook{};
             vise::core::InlineHook settings_change_hook{};
             vise::core::NearHook phone_register_hook{};
@@ -5243,6 +5243,7 @@ private:
                                           : "unavailable"));
 
             if (g_game_ui.pause_symbols_ok && g_game_ui.page_ready) {
+                auto& tr = vise::core::game_ui_pause_trampolines();
                 constexpr std::array<uint8_t, 19> parse_prologue = {
                     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56,
                     0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00,
@@ -5260,10 +5261,6 @@ private:
                     0x89, 0xCF, 0x48, 0x89, 0xD6, 0x8B, 0x49, 0x1C,
                 };
                 std::string hook_error;
-                std::atomic<void*> parse_trampoline{nullptr};
-                std::atomic<void*> attach_trampoline{nullptr};
-                std::atomic<void*> send_trampoline{nullptr};
-                std::atomic<void*> route_trampoline{nullptr};
                 const auto at = [matched_base](uint32_t rva) {
                     return reinterpret_cast<void*>(
                         static_cast<uintptr_t>(matched_base + rva));
@@ -5271,26 +5268,23 @@ private:
                 const bool parse_ok = pause_parse_hook.install(
                     at(0x4062610u),
                     reinterpret_cast<void*>(&vise::core::game_ui_pause_parse_array),
-                    parse_prologue, parse_prologue.size(), &hook_error, &parse_trampoline);
+                    parse_prologue, 5u, std::nullopt, &hook_error, &tr.parse);
                 hook_error.clear();
                 const bool attach_ok = parse_ok && pause_attach_hook.install(
                     at(0x57E5AB0u),
                     reinterpret_cast<void*>(&vise::core::game_ui_pause_attach), attach_prologue,
-                    attach_prologue.size(), &hook_error, &attach_trampoline);
+                    5u, std::nullopt, &hook_error, &tr.attach);
                 hook_error.clear();
                 const bool send_ok = attach_ok && pause_send_hook.install(
                     at(0x591110u),
                     reinterpret_cast<void*>(&vise::core::game_ui_pause_send), send_prologue,
-                    send_prologue.size(), &hook_error, &send_trampoline);
+                    6u, std::nullopt, &hook_error, &tr.send);
                 hook_error.clear();
                 const bool route_ok = send_ok && pause_route_hook.install(
                     at(0x22BEE30u),
                     reinterpret_cast<void*>(&vise::core::game_ui_pause_route), route_prologue,
-                    route_prologue.size(), &hook_error, &route_trampoline);
+                    7u, std::nullopt, &hook_error, &tr.route);
                 if (parse_ok && attach_ok && send_ok && route_ok) {
-                    vise::core::game_ui_pause_hook_install(
-                        parse_trampoline.load(), attach_trampoline.load(),
-                        send_trampoline.load(), route_trampoline.load());
                     vise::core::game_ui_set_pause_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui pause rows: ready (four detours installed)");
                 } else {
@@ -5600,7 +5594,9 @@ private:
                 map_sprites_ok = map_sprite_lookup_hook.install(
                     reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x1CC3750u)),
                     reinterpret_cast<void*>(&vise::core::game_ui_map_sprite_lookup),
-                    sprite_lookup_prologue, 0u, std::nullopt, &sprite_err);
+                    sprite_lookup_prologue, sprite_lookup_prologue.size(),
+                    vise::core::JumpHook::RipRelative{1u, 7u}, &sprite_err,
+                    &vise::core::game_ui_map_sprite_lookup_original());
                 if (map_sprites_ok) {
                     // The pause-map list calls 0x1CC3750 from 0x5A05D8D; its
                     // return address dispatches inside game_ui_map_sprite_lookup.
