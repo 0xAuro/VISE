@@ -24,7 +24,7 @@ inline bool metadata_within_grace(std::filesystem::file_time_type mtime) noexcep
     if (mtime >= now)
         return true;
     const auto grace = std::chrono::duration_cast<clock::duration>(std::chrono::seconds(2));
-    if (now.time_since_epoch() <= grace)
+    if (now < std::filesystem::file_time_type::min() + grace)
         return true;
     return mtime >= (now - grace);
 }

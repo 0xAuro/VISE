@@ -6510,7 +6510,7 @@ bool age_file(const std::filesystem::path& file, std::chrono::seconds age)
     using clock = std::filesystem::file_time_type::clock;
     const auto back = std::chrono::duration_cast<clock::duration>(age);
     const auto now = clock::now();
-    if (now.time_since_epoch() <= back)
+    if (now < std::filesystem::file_time_type::min() + back)
         return false;
     std::filesystem::last_write_time(file, now - back, ec);
     return !ec;
