@@ -2469,16 +2469,19 @@ ModItemIndex read_mod_item_index() noexcept {
     return index;
 }
 
-uintptr_t read_mod_item(const ModItemIndex& index, uint32_t i, ReadableRegionCache& cache) noexcept {
+uintptr_t read_mod_item(const ModItemIndex& index,
+                        uint32_t i,
+                        ReadableRegionCache& offset_cache,
+                        ReadableRegionCache& heap_cache) noexcept {
     uint32_t offset = 0;
     if (!safe_read_bytes_cached(index.offsets + static_cast<uintptr_t>(i) * sizeof(offset),
-                                &offset, sizeof(offset), cache) ||
+                                &offset, sizeof(offset), offset_cache) ||
         offset == 0 || index.heap > std::numeric_limits<uintptr_t>::max() - offset - 0x70u) {
         return 0;
     }
     const uintptr_t item = index.heap + offset;
     uint8_t valid = 0;
-    return safe_read(item + 0x19u, valid) && valid == 1u ? item : 0;
+    return safe_read_cached(item + 0x19u, valid, heap_cache) && valid == 1u ? item : 0;
 }
 
 bool is_body_paint_slot(uint32_t slot) noexcept {
@@ -2501,22 +2504,33 @@ void append_paint(const natives::Invoker& inv, std::vector<PaintModItem>& out, u
 
 namespace {
 
-bool item_has_trait(uintptr_t item, uint32_t trait_id) noexcept {
+bool item_has_trait_cached(uintptr_t item,
+                           uint32_t trait_id,
+                           ReadableRegionCache& item_cache,
+                           ReadableRegionCache& trait_cache) noexcept {
     uint32_t total = 0u;
     uint8_t start = 0u;
     uint8_t id_offset = 0u;
     uintptr_t base = 0u;
-    if (!safe_read(item + 0x2Cu, total) || !safe_read(item + 0x70u, start) ||
-        !safe_read(item + 0x71u, id_offset) || !safe_read(item + 0x50u, base) ||
+    if (!safe_read_cached(item + 0x2Cu, total, item_cache) ||
+        !safe_read_cached(item + 0x70u, start, item_cache) ||
+        !safe_read_cached(item + 0x71u, id_offset, item_cache) ||
+        !safe_read_cached(item + 0x50u, base, item_cache) ||
         base < 0x10000u || total <= start || total - start > 64u) return false;
 
     const uintptr_t traits = base + static_cast<uintptr_t>(id_offset) * sizeof(uint32_t);
     for (uint32_t t = 0; t < total - start; ++t) {
         uint32_t tid = 0u;
-        if (!safe_read(traits + t * sizeof(uint32_t), tid)) return false;
+        if (!safe_read_cached(traits + t * sizeof(uint32_t), tid, trait_cache)) return false;
         if (tid == trait_id) return true;
     }
     return false;
+}
+
+bool item_has_trait(uintptr_t item, uint32_t trait_id) noexcept {
+    ReadableRegionCache item_cache{};
+    ReadableRegionCache trait_cache{};
+    return item_has_trait_cached(item, trait_id, item_cache, trait_cache);
 }
 
 } // namespace
@@ -2570,16 +2584,17 @@ std::vector<uint32_t> read_vehicle_light_groups() {
 std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
     std::vector<uint32_t> out;
     const auto index = read_mod_item_index();
-    ReadableRegionCache cache{};
-
+    ReadableRegionCache offset_cache{};
+    ReadableRegionCache heap_cache{};
+    ReadableRegionCache trait_cache{};
     try {
         for (uint32_t i = 0; i < index.count; ++i) {
-            const uintptr_t item_ptr = read_mod_item(index, i, cache);
-            if (item_ptr == 0 || !item_has_trait(item_ptr, trait_id)) {
+            const uintptr_t item_ptr = read_mod_item(index, i, offset_cache, heap_cache);
+            if (item_ptr == 0 || !item_has_trait_cached(item_ptr, trait_id, heap_cache, trait_cache)) {
                 continue;
             }
             uint32_t mod_hash = 0u;
-            if (safe_read(item_ptr + 0x20u, mod_hash) && mod_hash != 0u) {
+            if (safe_read_cached(item_ptr + 0x20u, mod_hash, heap_cache) && mod_hash != 0u) {
                 out.push_back(mod_hash);
             }
         }
@@ -2595,17 +2610,19 @@ std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv)
         return out;
     }
     const auto index = read_mod_item_index();
-    ReadableRegionCache cache{};
+    ReadableRegionCache offset_cache{};
+    ReadableRegionCache heap_cache{};
+    ReadableRegionCache meta_cache{};
     try {
         for (uint32_t i = 0; i < index.count; ++i) {
-            const uintptr_t item = read_mod_item(index, i, cache);
+            const uintptr_t item = read_mod_item(index, i, offset_cache, heap_cache);
             uintptr_t metadata = 0;
             uint32_t slot = 0;
             uint32_t hash = 0;
             // Select by the actual slot and let the native validate the paint trait and definition.
-            if (item != 0 && safe_read(item + 0x10u, metadata) && metadata >= 0x10000u &&
-                safe_read(metadata + 0x0Cu, slot) && is_body_paint_slot(slot) &&
-                safe_read(item + 0x20u, hash)) {
+            if (item != 0 && safe_read_cached(item + 0x10u, metadata, heap_cache) && metadata >= 0x10000u &&
+                safe_read_cached(metadata + 0x0Cu, slot, meta_cache) && is_body_paint_slot(slot) &&
+                safe_read_cached(item + 0x20u, hash, heap_cache)) {
                 append_paint(inv, out, slot, hash);
             }
         }
@@ -2620,8 +2637,9 @@ std::vector<PaintModItem> enumerate_vehicle_paint_items(const natives::Invoker& 
     std::vector<PaintModItem> out;
     try {
         for (const uint32_t slot : {kSlotPaint1, kSlotPaint2}) {
-            uintptr_t array = 0;
-            inv.call<void>(natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT, vehicle, slot, &array);
+            alignas(16) uint64_t buf[8]{};
+            inv.call<void>(natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT, vehicle, slot, buf);
+            const uintptr_t array = static_cast<uintptr_t>(buf[0]);
             // The slot native appends packed u32 hashes. The managed array stores count,
             // capacity and stride at +0x08, +0x0C and +0x10, and inline data at +0x28.
             uint32_t header[3]{};
