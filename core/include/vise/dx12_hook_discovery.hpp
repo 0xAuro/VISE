@@ -4,6 +4,8 @@
 
 #ifdef _WIN32
 
+#include <stop_token>
+
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
@@ -14,6 +16,11 @@
 #include <windows.h>
 
 namespace vise::core {
+
+// Live overlays must let the runner select its D3D12 runtime before probing.
+// Wine uses vkd3d and does not load the native D3D12Core.dll.
+bool dx12_overlay_ready() noexcept;
+bool wait_for_dx12_overlay_ready(std::stop_token stop, bool (*install_pending)() noexcept = nullptr);
 
 // Runtime COM vtable entry points discovered via a temporary DX12 swap chain
 // and command queue.

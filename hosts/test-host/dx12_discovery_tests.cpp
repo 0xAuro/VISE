@@ -16,9 +16,13 @@
 
 #include <vise/dx12_hook_discovery.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
+#include <future>
+#include <thread>
 
 namespace {
 
@@ -35,6 +39,7 @@ constexpr UINT kWindowHeight = 128u;
 constexpr UINT kBufferCount = 2u;
 constexpr wchar_t kWindowClassName[] = L"ViseDx12DiscoveryTestWindowClass";
 constexpr wchar_t kWindowTitle[] = L"VISE DX12 Discovery Test";
+std::atomic<bool> menu_install_pending{true};
 
 int fail(const char* message)
 {
@@ -194,8 +199,70 @@ struct IndependentWarpDx12 {
     }
 };
 
+int test_overlay_readiness(HWND window)
+{
+    using namespace std::chrono_literals;
+    using vise::core::dx12_overlay_ready;
+    using vise::core::wait_for_dx12_overlay_ready;
+
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    if (wait_for_dx12_overlay_ready(cancelled.get_token()))
+        return fail("cancelled overlay installer was allowed to run");
+
+    if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr) {
+        return dx12_overlay_ready() && wait_for_dx12_overlay_ready({})
+            ? 0 : fail("Wine overlay installer waited for native DX12 readiness");
+    }
+
+    if (dx12_overlay_ready())
+        return fail("hidden process window allowed the overlay installer to run");
+
+    const auto wait_for_ready = [](std::promise<bool>& result, std::stop_token stop) {
+        result.set_value(wait_for_dx12_overlay_ready(stop));
+    };
+    std::promise<bool> cancelled_result;
+    auto cancelled_future = cancelled_result.get_future();
+    std::jthread pending([&](std::stop_token stop) { wait_for_ready(cancelled_result, stop); });
+    if (cancelled_future.wait_for(100ms) != std::future_status::timeout)
+        return fail("overlay readiness wait returned while the window was hidden");
+    pending.request_stop();
+    if (cancelled_future.wait_for(2s) != std::future_status::ready || cancelled_future.get())
+        return fail("pending overlay installer did not stop cleanly");
+
+    std::promise<bool> ready_result;
+    auto ready_future = ready_result.get_future();
+    menu_install_pending.store(true, std::memory_order_release);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (!dx12_overlay_ready())
+        return fail("visible process window and loaded DX12 runtime did not satisfy readiness");
+    std::jthread deferred([&](std::stop_token stop) {
+        ready_result.set_value(wait_for_dx12_overlay_ready(stop, []() noexcept {
+            return menu_install_pending.load(std::memory_order_acquire);
+        }));
+    });
+    if (ready_future.wait_for(100ms) != std::future_status::timeout)
+        return fail("core overlay installer ran before the menu overlay finished installing");
+    menu_install_pending.store(false, std::memory_order_release);
+    if (ready_future.wait_for(2s) != std::future_status::ready || !ready_future.get())
+        return fail("overlay installer did not resume after the menu overlay finished installing");
+    return 0;
+}
+
 int run()
 {
+    HiddenWindow window;
+    if (const int rc = window.create(); rc != 0)
+        return rc;
+    const HMODULE initial_core = GetModuleHandleW(L"D3D12Core.dll");
+    if (initial_core == nullptr &&
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr) {
+        ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+        if (vise::core::dx12_overlay_ready() || GetModuleHandleW(L"D3D12Core.dll") != nullptr)
+            return fail("readiness probe initialized the native DX12 runtime");
+        ShowWindow(window.hwnd, SW_HIDE);
+    }
+
     // 1. First WARP probe: verify success, WARP flag, non-null and distinct slots.
     const Dx12VtableDiscovery first = probe_dx12_vtables(/*prefer_warp=*/true);
     if (FAILED(first.hr))
@@ -243,10 +310,6 @@ int run()
 
     // 3. Independent WARP ID3D12CommandQueue + IDXGISwapChain3: verify actual
     // COM vtable slots [8], [13], and [10] match the discovered pointers.
-    HiddenWindow window;
-    if (const int rc = window.create(); rc != 0)
-        return rc;
-
     IndependentWarpDx12 independent;
     if (const int rc = independent.initialize(window.hwnd); rc != 0)
         return rc;
@@ -262,6 +325,9 @@ int run()
         return fail("swapchain vtable slot [13] (ResizeBuffers) did not match discovered pointer");
     if (queue_vtable[10u] != first.command_queue_execute_lists)
         return fail("command queue vtable slot [10] (ExecuteCommandLists) did not match discovered pointer");
+
+    if (const int rc = test_overlay_readiness(window.hwnd); rc != 0)
+        return rc;
 
     std::printf("VISE DX12 discovery tests (WARP): Present=%p ResizeBuffers=%p ExecuteCommandLists=%p "
                 "(re-entrant probe and independent COM vtable match passed)\n",

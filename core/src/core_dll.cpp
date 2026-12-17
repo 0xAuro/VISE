@@ -48,6 +48,7 @@
 #include <vise_luau.h>
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+#  include <vise/dx12_hook_discovery.hpp>
 #  include <vise/dx12_imgui_overlay.hpp>
 #endif
 
@@ -3991,6 +3992,9 @@ public:
         {
             std::lock_guard<std::mutex> wait_lock(wait_mutex_);
             stop_requested_ = true;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+            overlay_stop_.request_stop();
+#endif
         }
         wait_cv_.notify_all();
 
@@ -6306,10 +6310,31 @@ private:
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             vise::core::Dx12ImGuiOverlay overlay{};
-            bool overlay_installed = false;
             vise_luau_set_ui_bridge_fn luau_set_ui_bridge = nullptr;
             vise_luau_ui_bridge_v1 luau_ui_bridge{};
             bool luau_ui_bound = false;
+            struct OverlayTeardown {
+                vise::core::Dx12ImGuiOverlay& overlay;
+                vise_luau_set_ui_bridge_fn& set_ui_bridge;
+                bool& ui_bound;
+
+                ~OverlayTeardown() { reset(); }
+
+                void reset() {
+                    if (overlay.installed()) {
+                        {
+                            std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
+                            g_active_dx12_overlay = nullptr;
+                        }
+                        overlay.uninstall();
+                    }
+                    if (ui_bound) {
+                        (void)set_ui_bridge(nullptr);
+                        ui_bound = false;
+                    }
+                }
+            } overlay_teardown{overlay, luau_set_ui_bridge, luau_ui_bound};
+            std::jthread overlay_install;
             if (config.enable_overlay) {
                 luau_set_ui_bridge = manager.find_loaded_symbol<vise_luau_set_ui_bridge_fn>(
                     "vise_luau_set_ui_bridge", "vise-luau.asi");
@@ -6319,6 +6344,9 @@ private:
 
                 const bool vise_menu_loaded =
                     manager.find_loaded_symbol<const void*>("vise_menu_get_ext_v1", "vise-menu.asi") != nullptr;
+                const auto menu_install_pending =
+                    manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
+                        "vise_menu_dx12_install_pending", "vise-menu.asi");
 
                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                 overlay_cfg.prefer_warp = false;
@@ -6386,32 +6414,47 @@ private:
                     const auto blocked = vicehook_compat.control().key_blocked;
                     return blocked && blocked(vk);
                 });
-                const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
-                if (overlay.wrapper_detected())
-                    log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
-                                       "Using verified live slots. Private vtables may limit overlay coverage.");
-                if (SUCCEEDED(overlay_hr)) {
-                    {
-                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
-                        g_active_dx12_overlay = &overlay;
+                try {
+                    const auto install = [&, overlay_cfg, vise_menu_loaded, menu_install_pending](
+                                             std::stop_token stop) {
+                        try {
+                            // Menu hooks first so the core can come off the chain before plugin shutdown.
+                            if (!vise::core::wait_for_dx12_overlay_ready(stop, menu_install_pending))
+                                return;
+
+                            const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
+                            if (overlay.wrapper_detected())
+                                log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
+                                                   "Using verified live slots. Private vtables may limit overlay coverage.");
+                            if (FAILED(overlay_hr)) {
+                                overlay_teardown.reset();
+                                log(VISE_LOG_WARN,
+                                    "DX12 ImGui overlay installation failed (hr=" +
+                                        format_hex_u32(static_cast<uint32_t>(overlay_hr)) +
+                                        "); continuing without overlay");
+                                return;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
+                                g_active_dx12_overlay = &overlay;
+                            }
+                            log(VISE_LOG_INFO,
+                                vise_menu_loaded
+                                    ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
+                                    : "DX12 ImGui overlay installed (toggle: Insert)");
+                        } catch (...) {
+                            overlay_teardown.reset();
+                            log(VISE_LOG_WARN, "DX12 ImGui overlay installation failed");
+                        }
+                    };
+                    std::lock_guard<std::mutex> wait_lock(wait_mutex_);
+                    if (!stop_requested_) {
+                        overlay_install = std::jthread(install);
+                        overlay_stop_ = overlay_install.get_stop_source();
                     }
-                    overlay_installed = true;
-                    log(VISE_LOG_INFO,
-                        vise_menu_loaded
-                            ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
-                            : "DX12 ImGui overlay installed (toggle: Insert)");
-                } else {
-                    if (luau_ui_bound) {
-                        (void)luau_set_ui_bridge(nullptr);
-                        luau_ui_bound = false;
-                    }
-                    overlay.set_key_fn({});
-                    overlay.set_hud_fn({});
-                    overlay.set_render_fn({});
-                    log(VISE_LOG_WARN,
-                        "DX12 ImGui overlay installation failed (hr=" +
-                            format_hex_u32(static_cast<uint32_t>(overlay_hr)) +
-                            "); continuing without overlay");
+                } catch (...) {
+                    overlay_teardown.reset();
+                    log(VISE_LOG_WARN, "failed to spawn DX12 ImGui overlay installer");
                 }
             } else {
                 log(VISE_LOG_INFO, "DX12 ImGui overlay disabled by config (enable_overlay=false)");
@@ -6511,6 +6554,12 @@ private:
                         control.finish_reload();
                     }
                 });
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+            if (overlay_install.joinable()) {
+                overlay_install.request_stop();
+                overlay_install.join();
+            }
+#endif
             if (!vise::core::game_ui_restore_map_strip(g_game_ui, std::chrono::milliseconds(500)))
                 log(VISE_LOG_WARN, "game ui: timed out restoring the stock map strip");
             if (using_script_thread_hook) {
@@ -6563,22 +6612,10 @@ private:
             }
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
-            if (overlay_installed) {
-                {
-                    std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
-                    g_active_dx12_overlay = nullptr;
-                }
-                overlay.uninstall();
-                overlay.set_key_fn({});
-                overlay.set_hud_fn({});
-                overlay.set_render_fn({});
-                overlay_installed = false;
+            const bool overlay_installed = overlay.installed();
+            overlay_teardown.reset();
+            if (overlay_installed)
                 log(VISE_LOG_INFO, "DX12 ImGui overlay uninstalled");
-            }
-            if (luau_ui_bound && luau_set_ui_bridge != nullptr) {
-                (void)luau_set_ui_bridge(nullptr);
-                luau_ui_bound = false;
-            }
 #endif
             if (luau_spawn_bound && luau_set_spawn_bridge != nullptr) {
                 (void)luau_set_spawn_bridge(nullptr);
@@ -6678,6 +6715,9 @@ private:
     std::condition_variable wait_cv_;
     bool active_ = false;
     bool stop_requested_ = false;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    std::stop_source overlay_stop_{std::nostopstate};
+#endif
     std::vector<std::filesystem::path> plugin_reload_requests_;
     std::thread worker_;
 };

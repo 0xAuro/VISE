@@ -7,13 +7,27 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace vise::core {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+BOOL CALLBACK find_visible_process_window(HWND window, LPARAM param) noexcept
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(window))
+        return TRUE;
+
+    *reinterpret_cast<bool*>(param) = true;
+    return FALSE;
+}
 
 constexpr UINT kProbeWidth = 64u;
 constexpr UINT kProbeHeight = 64u;
@@ -293,6 +307,38 @@ struct TempDx12Objects {
 };
 
 } // namespace
+
+bool dx12_overlay_ready() noexcept
+{
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr)
+        return true;
+
+    if (GetModuleHandleW(L"D3D12Core.dll") == nullptr)
+        return false;
+
+    bool visible = false;
+    EnumWindows(&find_visible_process_window, reinterpret_cast<LPARAM>(&visible));
+    return visible;
+}
+
+bool wait_for_dx12_overlay_ready(std::stop_token stop, bool (*install_pending)() noexcept)
+{
+    const auto ready = [install_pending] {
+        return (!install_pending || !install_pending()) && dx12_overlay_ready();
+    };
+    if (stop.stop_requested() || ready())
+        return !stop.stop_requested();
+
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::unique_lock lock(mutex);
+    while (!stop.stop_requested()) {
+        if (wake.wait_for(lock, stop, std::chrono::milliseconds(50), ready))
+            return !stop.stop_requested();
+    }
+    return false;
+}
 
 Dx12ProbeMatch compare_dx12_probes(const Dx12VtableDiscovery& first,
                                    const Dx12VtableDiscovery& second) noexcept
