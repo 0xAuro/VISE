@@ -4028,15 +4028,6 @@ void read_pose_component(lua_State* vm, const char* key, int axis, float& out)
 
 } // namespace
 
-const vise_anim_pose_api_v1* Script::pose_api(lua_State* vm)
-{
-    const auto* rt = script(vm).owner_runtime();
-    if (!rt)
-        return nullptr;
-    const auto* api = rt->pose_api.load(std::memory_order_acquire);
-    return pose_api_usable(api) ? api : nullptr;
-}
-
 int Script::anim_pose_is_available(lua_State* vm)
 {
     const auto* api = pose_api(vm);
@@ -4168,14 +4159,6 @@ int Script::anim_pose_clear_all(lua_State* vm)
 void Script::release_anim_resources() noexcept
 {
     vise::luau::anim::release_script_anims(host_, anim_resources_);
-}
-
-void Script::release_pose_overrides() noexcept
-{
-    const auto* api = runtime_ ? runtime_->pose_api.load(std::memory_order_acquire) : nullptr;
-    if (!pose_api_usable(api) || pose_owner_id_ == 0u)
-        return;
-    (void)api->clear_owner(api->ctx, pose_owner_id_);
 }
 
 void Script::release_owned_subtitles(bool teardown) noexcept
@@ -10677,6 +10660,23 @@ void Script::release_spawn_entries() noexcept
             lua_unref(vm, entry->fn_ref);
     }
     spawn_filters_.clear();
+}
+
+const vise_anim_pose_api_v1* Script::pose_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->pose_api.load(std::memory_order_acquire);
+    return pose_api_usable(api) ? api : nullptr;
+}
+
+void Script::release_pose_overrides() noexcept
+{
+    const auto* api = runtime_ ? runtime_->pose_api.load(std::memory_order_acquire) : nullptr;
+    if (!pose_api_usable(api) || pose_owner_id_ == 0u)
+        return;
+    (void)api->clear_owner(api->ctx, pose_owner_id_);
 }
 
 int Script::call_spawn_filter_trampoline(lua_State* vm)

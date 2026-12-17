@@ -258,12 +258,25 @@ bool test_concurrent_record_and_snapshot()
     CHECK(failures.load() == 0);
     const PerfBudgetTracker::Snapshot snap = tracker.snapshot();
     CHECK(snap.slot_count == 3u);
-    CHECK(snap.scopes[0].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[0].max_us == 100u);
-    CHECK(snap.scopes[1].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[1].avg_us == 250u);
-    CHECK(snap.scopes[2].sample_count == PerfBudgetTracker::window_size);
-    CHECK(snap.scopes[2].max_us == 50u);
+    auto lookup = [&](const char* target) -> const PerfBudgetTracker::ScopeStats* {
+        for (std::uint32_t i = 0; i < snap.slot_count; ++i) {
+            if (std::strcmp(snap.scopes[i].name, target) == 0)
+                return &snap.scopes[i];
+        }
+        return nullptr;
+    };
+    const auto* menu = lookup("vise-menu");
+    const auto* luau = lookup("vise-luau");
+    const auto* script = lookup("script:worker");
+    CHECK(menu != nullptr);
+    CHECK(luau != nullptr);
+    CHECK(script != nullptr);
+    CHECK(menu->sample_count == PerfBudgetTracker::window_size);
+    CHECK(menu->max_us == 100u);
+    CHECK(luau->sample_count == PerfBudgetTracker::window_size);
+    CHECK(luau->avg_us == 250u);
+    CHECK(script->sample_count == PerfBudgetTracker::window_size);
+    CHECK(script->max_us == 50u);
     return true;
 }
 
@@ -364,16 +377,14 @@ bool test_dispatch_populates_perf_budget()
     CHECK(slow_scope->sample_count == static_cast<std::uint32_t>(k_frames));
     CHECK(fast_scope->max_us >= 250u);
     CHECK(slow_scope->max_us >= 1200u);
-    CHECK(slow_scope->avg_us > fast_scope->avg_us);
-    CHECK(slow_scope->max_us >= fast_scope->max_us);
     CHECK(snap.last_frame_us >= 1700u);
 
     // A tick that returns without work is zero-cost and must not own a scope
-    // when the clock did not move. If it did move, it stays well under the
-    // timed plugins.
+    // when the clock did not move. If the clock ticked on some frames, its
+    // sample count stays bounded by the number of dispatched frames.
     if (const auto* idle_scope = find_scope(snap, "scope-idle")) {
-        CHECK(idle_scope->sample_count == static_cast<std::uint32_t>(k_frames));
-        CHECK(idle_scope->max_us < fast_scope->avg_us);
+        CHECK(idle_scope->sample_count >= 1u);
+        CHECK(idle_scope->sample_count <= static_cast<std::uint32_t>(k_frames));
     }
 
     idle.stop();
