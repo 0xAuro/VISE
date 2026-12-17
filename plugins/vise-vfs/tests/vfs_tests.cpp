@@ -2278,6 +2278,281 @@ void test_readable_regions_cache() {
           "readable regions: the oldest region is dropped when full");
 }
 
+void put_u32(std::vector<uint8_t>& bytes, std::size_t off, uint32_t value) {
+    std::memcpy(bytes.data() + off, &value, sizeof(value));
+}
+
+void put_u64(std::vector<uint8_t>& bytes, std::size_t off, uint64_t value) {
+    std::memcpy(bytes.data() + off, &value, sizeof(value));
+}
+
+void put_u16(std::vector<uint8_t>& bytes, std::size_t off, uint16_t value) {
+    std::memcpy(bytes.data() + off, &value, sizeof(value));
+}
+
+void put_ptr(std::vector<uint8_t>& image, std::size_t off, std::size_t target) {
+    put_u64(image, off, vise_vfs::kClipVirtualBase + static_cast<uint64_t>(target));
+}
+
+std::vector<uint8_t> make_minimal_zcd() {
+    std::vector<uint8_t> image(0x380u, 0u);
+    put_ptr(image, 0x38u, 0x330u);
+    put_u32(image, 0x40u, 0x000C000Bu);
+    put_u32(image, 0x44u, 1u);
+    put_ptr(image, 0x48u, 0x268u);
+    put_u32(image, 0x50u, 1u);
+    put_u32(image, 0x58u, 1u);
+    put_u32(image, 0x5Cu, 0x01000000u);
+    put_u32(image, 0x68u, 0xA7AEB06Au);
+    put_u32(image, 0x6Cu, 2u);
+    put_ptr(image, 0x70u, 0x278u);
+    put_u16(image, 0x78u, 1u);
+    put_u16(image, 0x7Au, 1u);
+    put_u32(image, 0x90u, 1u);
+    put_u32(image, 0x94u, 0x01000000u);
+
+    put_u32(image, 0xC0u, 1u);
+    put_ptr(image, 0xC8u, 0x000u);
+    put_u32(image, 0xD0u, 2u);
+    put_ptr(image, 0xD8u, 0x34Au);
+    put_u16(image, 0xE0u, 15u);
+    put_u16(image, 0xE2u, 16u);
+    put_u32(image, 0xE4u, 1u);
+    put_u32(image, 0x108u, 0x71C21326u);
+    put_u32(image, 0x10Cu, 0xA7AEB06Au);
+    put_ptr(image, 0x118u, 0x288u);
+    put_u16(image, 0x120u, 1u);
+    put_u16(image, 0x122u, 1u);
+    const float duration = 1.f / 30.f;
+    std::memcpy(image.data() + 0x128u, &duration, sizeof(duration));
+
+    put_u32(image, 0x238u, 0x71C21326u);
+    put_u32(image, 0x23Cu, 0xA7AEB06Au);
+    put_ptr(image, 0x240u, 0x0B0u);
+    put_ptr(image, 0x268u, 0x238u);
+
+    const char* dict = "custom@bone";
+    const char* clip = "pack:/idle.clip";
+    std::memcpy(image.data() + 0x330u, dict, 12u);
+    std::memcpy(image.data() + 0x34Au, clip, 16u);
+
+    std::vector<uint8_t> file(16u + image.size(), 0u);
+    put_u32(file, 0u, vise_vfs::kRsc8Magic);
+    put_u32(file, 4u, 0x00001F41u);
+    put_u32(file, 8u, 0x384u);
+    put_u32(file, 12u, 0x1u);
+    std::memcpy(file.data() + 16u, image.data(), image.size());
+    return file;
+}
+
+void test_animation_preflight_and_catalog() {
+    using namespace vise_vfs;
+    check(is_animation_stream_type(kClipDictFileTypeId) &&
+              is_animation_stream_type(kNetworkDefFileTypeId) &&
+              is_animation_stream_type(kFrameFilterFileTypeId) &&
+              is_animation_stream_type(kMotionMatcherFileTypeId) &&
+              !is_animation_stream_type(kMapTypesFileTypeId),
+          "animation stream type ids are exactly 0x40, 0x43, 0x56, and 0x66");
+    check(std::strcmp(animation_stream_kind_name(kClipDictFileTypeId), "clip_dict") == 0 &&
+              std::strcmp(animation_stream_kind_name(kNetworkDefFileTypeId), "network_def") == 0 &&
+              std::strcmp(animation_stream_kind_name(kFrameFilterFileTypeId), "frame_filter") == 0 &&
+              std::strcmp(animation_stream_kind_name(kMotionMatcherFileTypeId), "motion_matcher") == 0 &&
+              animation_stream_kind_name(1u) == nullptr,
+          "animation stream kind names match the four stores");
+    check(kMoveMagic == 0x45566F4Du && kMoveVersion19 == 19u, "MoVE magic and version 19");
+
+    const auto root = std::filesystem::temp_directory_path() / "vise_vfs_unit_anim_stream";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    const auto zcd_path = root / "custom@bone.zcd";
+    const auto bad_nibble_path = root / "bad_nibble.zcd";
+    const auto short_path = root / "short.zcd";
+    const auto cycle_path = root / "cycle.zcd";
+    const auto rsc_mrf_path = root / "wrapped.mrf";
+    const auto ver18_path = root / "old.mrf";
+    const auto ver20_path = root / "new.mrf";
+    const auto good_mrf_path = root / "wave.mrf";
+
+    const auto zcd = make_minimal_zcd();
+    {
+        std::ofstream(zcd_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(zcd.data()), static_cast<std::streamsize>(zcd.size()));
+        auto nibble = zcd;
+        put_u32(nibble, 8u, 0x380u);
+        put_u32(nibble, 12u, 0u);
+        std::ofstream(bad_nibble_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(nibble.data()), static_cast<std::streamsize>(nibble.size()));
+        std::ofstream(short_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(zcd.data()), 40);
+        auto cyc = zcd;
+        const uint64_t self = kClipVirtualBase + 0x238u;
+        std::memcpy(cyc.data() + 16u + 0x248u, &self, sizeof(self));
+        std::ofstream(cycle_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(cyc.data()), static_cast<std::streamsize>(cyc.size()));
+
+        std::vector<uint8_t> wrapped(64u, 0u);
+        put_u32(wrapped, 0u, kRsc8Magic);
+        put_u32(wrapped, 4u, kMoveMagic);
+        std::ofstream(rsc_mrf_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(wrapped.data()), static_cast<std::streamsize>(wrapped.size()));
+        auto write_mrf = [](const std::filesystem::path& path, uint32_t version) {
+            std::vector<uint8_t> bytes(0x3Au, 0u);
+            const uint32_t magic = kMoveMagic;
+            std::memcpy(bytes.data(), &magic, 4u);
+            std::memcpy(bytes.data() + 4u, &version, 4u);
+            const uint32_t name_hash = 0x11u;
+            std::memcpy(bytes.data() + 0x14u, &name_hash, 4u);
+            std::ofstream(path, std::ios::binary).write(
+                reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        write_mrf(ver18_path, 18u);
+        write_mrf(ver20_path, 20u);
+        write_mrf(good_mrf_path, 19u);
+    }
+
+    const auto u8 = [](const std::filesystem::path& path) {
+        const auto bytes = path.u8string();
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    const auto good = validate_animation_loose_file(u8(zcd_path), "zcd");
+    check(good.ok && good.sys_size == 0x380u && good.gfx_size == 0u,
+          "valid zcd passes RSC8 magic, version byte 65, and nibble version 65");
+    const auto nibble = validate_animation_loose_file(u8(bad_nibble_path), "zcd");
+    check(!nibble.ok && nibble.reason != nullptr && std::strstr(nibble.reason, "nibble") != nullptr,
+          "zcd with version word 0x1F41 and zero size nibbles is rejected");
+    const auto truncated = validate_animation_loose_file(u8(short_path), "zcd");
+    check(!truncated.ok && truncated.reason != nullptr && std::strstr(truncated.reason, "truncated") != nullptr,
+          "truncated zcd is rejected");
+    const auto wrapped = validate_animation_loose_file(u8(rsc_mrf_path), "mrf");
+    check(!wrapped.ok && wrapped.reason != nullptr && std::strstr(wrapped.reason, "RSC8") != nullptr,
+          "RSC8-wrapped mrf is rejected");
+    const auto old_mrf = validate_animation_loose_file(u8(ver18_path), "mrf");
+    const auto new_mrf = validate_animation_loose_file(u8(ver20_path), "mrf");
+    const auto move = validate_animation_loose_file(u8(good_mrf_path), "mrf");
+    check(!old_mrf.ok && !new_mrf.ok && old_mrf.reason != nullptr &&
+              std::strstr(old_mrf.reason, "version") != nullptr &&
+              move.ok && move.move_name_hash == 0x11u,
+          "mrf versions 18 and 20 are rejected and version 19 keeps the name hash");
+
+    std::vector<uint8_t> sys;
+    const char* load_reason = nullptr;
+    check(load_zcd_system_image(u8(zcd_path), sys, load_reason) && sys.size() == 0x380u,
+          "zcd system image loads behind the 16-byte RSC8 header");
+    const auto parsed = parse_zcd_system_image(sys.data(), sys.size(), "fallback", 0u);
+    check(parsed.ok && parsed.dict_name == "custom@bone" && parsed.dict_hash == 0xA7AEB06Au &&
+              parsed.clips.size() == 1u && parsed.clips[0].name == "idle" &&
+              parsed.clips[0].hash32 == 0x71C21326u && parsed.clips[0].duration > 0.f,
+          "minimal zcd extracts custom@bone and clip idle");
+
+    std::vector<uint8_t> cyc_sys(sys);
+    const uint64_t self = kClipVirtualBase + 0x238u;
+    std::memcpy(cyc_sys.data() + 0x248u, &self, sizeof(self));
+    const auto cyclic = parse_zcd_system_image(cyc_sys.data(), cyc_sys.size(), "cycle", 1u);
+    check(!cyclic.ok && cyclic.reason != nullptr && std::strstr(cyclic.reason, "cyclic") != nullptr &&
+              cyclic.clips.empty(),
+          "cyclic zcd bucket list is rejected");
+
+    AnimStreamCatalog catalog;
+    StreamEntry entry{};
+    entry.local_utf8_path = u8(zcd_path);
+    entry.stem = "custom@bone";
+    entry.ext = "zcd";
+    entry.file_type_id = kClipDictFileTypeId;
+    entry.hash32 = 0u;
+    entry.str_index = 12345u;
+    const uint64_t before = catalog.generation();
+    catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index, true,
+                   entry.local_utf8_path);
+    check(catalog.generation() == before + 1u, "catalog generation increases when an asset is recorded");
+    const std::string json = catalog.snapshot_json();
+    check(json.front() == '[' && json.back() == ']' &&
+              json.find("\"kind\":\"clip_dict\"") != std::string::npos &&
+              json.find("\"name\":\"custom@bone\"") != std::string::npos &&
+              json.find("\"hash32\":2813243498") != std::string::npos &&
+              json.find("\"str_index\":12345") != std::string::npos &&
+              json.find("\"addon\":true") != std::string::npos &&
+              json.find("\"name\":\"idle\"") != std::string::npos &&
+              json.find("\"hash32\":1908544294") != std::string::npos,
+          "catalog JSON contains the clip dictionary and idle clip");
+
+    char tiny[8]{};
+    const std::size_t need = catalog.copy_snapshot_json(tiny, sizeof(tiny));
+    check(need == json.size() && tiny[sizeof(tiny) - 1u] == '\0' &&
+              std::strncmp(tiny, json.c_str(), sizeof(tiny) - 1u) == 0,
+          "copy_snapshot_json reports the full length and writes a truncated NUL-terminated prefix");
+    std::vector<char> full(need + 1u, '\x1');
+    const std::size_t again = catalog.copy_snapshot_json(full.data(), full.size());
+    check(again == need && std::string(full.data()) == json,
+          "copy_snapshot_json round-trips the catalog JSON");
+    check(catalog.copy_snapshot_json(nullptr, 0u) == need, "NULL snapshot buffer only reports the length");
+
+    AnimCatalogEntry escaped{};
+    escaped.file_type_id = kNetworkDefFileTypeId;
+    escaped.name = "a\"b\n";
+    escaped.hash32 = 1u;
+    escaped.str_index = 2u;
+    escaped.addon = false;
+    escaped.path = "C:\\mods\\a\"b";
+    AnimClipRecord bad_duration{};
+    bad_duration.name = "nan";
+    bad_duration.hash32 = 3u;
+    bad_duration.duration = std::numeric_limits<float>::infinity();
+    escaped.clips.push_back(bad_duration);
+    std::string escaped_json;
+    append_catalog_entry_json(escaped_json, escaped);
+    check(escaped_json.find("C:\\\\mods\\\\a\\\"b") != std::string::npos &&
+              escaped_json.find("a\\\"b\\n") != std::string::npos &&
+              escaped_json.find("\"duration\":0") != std::string::npos,
+          "JSON escapes slashes, quotes, and control characters and rejects non-finite durations");
+
+    StreamIndex index;
+    MockStreamBackend backend;
+    std::vector<StreamEventKind> events;
+    std::size_t bad_idx = 0u;
+    check(index.add_entry(u8(bad_nibble_path), "bad_nibble", "zcd", 0u, &bad_idx),
+          "bad nibble zcd can be indexed");
+    backend.raw_files[u8(bad_nibble_path)] = {9u, {kClipDictFileTypeId, 1u, 1u, true}};
+    StreamRouter router(&index, &backend, &mock_stream_log_collector, &events);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u, "bind_pending refuses the bad zcd before RawStreamer");
+    StreamEntry failed{};
+    check(index.get_entry(bad_idx, failed) && failed.state == StreamEntryState::Failed &&
+              !events.empty() && events.front() == StreamEventKind::BindFailed,
+          "bad zcd is marked Failed and emits BindFailed");
+
+    std::vector<uint8_t> zfd(32u, 0u);
+    put_u32(zfd, 0u, kRsc8Magic);
+    put_u32(zfd, 4u, 6u);
+    put_u32(zfd, 8u, 0x10u);
+    put_u32(zfd, 12u, 6u);
+    const auto zfd_path = root / "filter.zfd";
+    std::ofstream(zfd_path, std::ios::binary).write(
+        reinterpret_cast<const char*>(zfd.data()), static_cast<std::streamsize>(zfd.size()));
+    check(validate_animation_loose_file(u8(zfd_path), "zfd").ok, "zfd RSC8 version 6 passes preflight");
+
+    std::vector<uint8_t> zmmd(32u, 0u);
+    put_u32(zmmd, 0u, kRsc8Magic);
+    put_u32(zmmd, 4u, 36u);
+    put_u32(zmmd, 8u, 0x12u);
+    put_u32(zmmd, 12u, 4u);
+    const auto zmmd_path = root / "match.zmmd";
+    std::ofstream(zmmd_path, std::ios::binary).write(
+        reinterpret_cast<const char*>(zmmd.data()), static_cast<std::streamsize>(zmmd.size()));
+    check(validate_animation_loose_file(u8(zmmd_path), "zmmd").ok, "zmmd RSC8 version 36 passes preflight");
+
+    StreamScanStats stats{};
+    stats.file_count = 4u;
+    StreamStateCounts counts{};
+    counts.total = 4u;
+    counts.bound_to_raw = 2u;
+    const std::string menu = format_layer2_menu_status(stats, counts, true, false, true, 2u, 1u);
+    check(menu.size() <= 80u && menu.find("cd 2") != std::string::npos && menu.find("mv 1") != std::string::npos,
+          "layer 2 menu status keeps the animation counts inside 80 characters");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2297,6 +2572,7 @@ int main() {
     test_security_and_reliability_hardening();
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
+    test_animation_preflight_and_catalog();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);

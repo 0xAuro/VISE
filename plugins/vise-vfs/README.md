@@ -27,6 +27,10 @@ Drop individual RAGE9 streaming files (`.zft`, `.zdr`, `.ztd`, `.zcd`, `.zdd`, `
 | `mods/stream/<existing_asset>.zdr` / `.ztd` / `.zft` | Replaces the stock streaming asset directly via `RawStreamer` (collection `0`) at mount time or safely before load. |
 | `mods/stream/<existing_map>.zmap` / `.zbn` | Replaces a stock map or static bounds resource at archive mount. Install the matching RSC8 resource before starting the runner. |
 | `mods/stream/<modpack>/<new_asset>.zdr` | Registers a brand-new add-on streaming asset into its matching RAGE9 streaming module. |
+| `mods/stream/<dict>.zcd` | Clip dictionary (ClipStore `0x43`, RSC8 version 65). Header nibbles are checked before RawStreamer bind. |
+| `mods/stream/<graph>.mrf` | MoVE animgraph (NetworkDefStore `0x40`, raw magic `MoVE`, version 19). RSC8 wrappers are rejected. |
+| `mods/stream/<filter>.zfd` | Frame filter (FrameFilterStore `0x56`, RSC8 version 6). |
+| `mods/stream/<matcher>.zmmd` | Motion matcher (MotionMatcherStore `0x66`, RSC8 version 36). |
 
 Map and static bounds replacements take effect at archive mount. Restart after changing them. For the warehouse example and the asset editing workflow, see [Static map entities and collision](../../docs/re/map-entities-and-collision.md).
 
@@ -68,6 +72,7 @@ When `vise-menu.asi` is loaded, `vise-vfs.asi` automatically registers a **VFS L
   - Binds each file in `mods/stream/` to `RawStreamer` via `GetEntryIndex` (`+0x2A8`) and indexes it by `(fileTypeId, hash32)` and `(fileTypeId, hash64)` for `O(1)` lookup.
   - Intercepts `.rpf` asset registration at mount time (`fiCollection::GetCollection`, `RVA 0x04EFC9F0`) to swap matching handles to `RawStreamer` collection `0`, and runs a safe main-thread sync pass (`GetStreamingModuleByTypeId` `0x055AEC90`, `MakeStrIndex` `0x04D9EDB0`, `IsLoaded` `0x04E51F40`, `SetObjectHandle` `0x05561790`, `SetResourceFlag` `0x055AEC40`) to register brand-new add-on assets and safely rebind unloaded slots.
   - Requests add-on `.ztyp` resources through the game's permanent MapTypesStore path on the title thread after streaming registration. Look for `[stream:requested_map_types]` in the log.
+- Animation loose files (`.zcd`, `.mrf`, `.zfd`, `.zmmd`) are pre-flight checked before `RawStreamer` bind. A `.zcd` clip table is read from the RSC8 system page (virtual base `0x50000000`). Registered, mount-intercepted, and late-replaced assets are published on the VISE event bus as `vise.vfs.anim_registered` and `vise.vfs.anim_catalog_updated`. Other plugins can copy a JSON snapshot through `vise_vfs_get_anim_catalog_v1`.
 - Cleanly restores both hooks (`0x00968480` and `0x0258E220`) and drains in-flight calls on `VISE_PLUGIN_SHUTDOWN`.
 
 See [`docs/re-deep/rage9-fidevice-vfs-1.0.2.1.md`](../../docs/re-deep/rage9-fidevice-vfs-1.0.2.1.md) for the complete binary reverse-engineering reference.

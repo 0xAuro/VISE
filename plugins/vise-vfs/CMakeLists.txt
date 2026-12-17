@@ -21,6 +21,7 @@ if(WIN32)
     target_include_directories(vise_vfs_asi PRIVATE
         "${PROJECT_SOURCE_DIR}/core/include"
         "${PROJECT_SOURCE_DIR}/core/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )
 
     target_compile_definitions(vise_vfs_asi PRIVATE
@@ -39,10 +40,12 @@ if(WIN32)
     if(MSVC)
         set_property(TARGET vise_vfs_asi PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        target_compile_options(vise_vfs_asi PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(vise_vfs_asi PRIVATE /W4 /WX /permissive- /utf-8)
     else()
         target_compile_options(vise_vfs_asi PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+
+    add_custom_target(vise_vfs DEPENDS vise_vfs_asi)
 endif()
 
 if(BUILD_TESTING)
@@ -51,10 +54,11 @@ if(BUILD_TESTING)
     )
     target_include_directories(vise_vfs_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )
     target_compile_features(vise_vfs_tests PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(vise_vfs_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(vise_vfs_tests PRIVATE /W4 /WX /permissive- /utf-8)
     else()
         target_compile_options(vise_vfs_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()

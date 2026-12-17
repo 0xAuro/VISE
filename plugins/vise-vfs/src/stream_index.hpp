@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -31,6 +35,14 @@ inline constexpr uint32_t kStaticBoundsFileTypeId = 0x06u;
 inline constexpr uint32_t kMapDataFileTypeId    = 0x49u;
 inline constexpr uint32_t kMapTypesFileTypeId   = 0x4Au;
 inline constexpr uint32_t kRsc8Magic            = 0x38435352u; // "RSC8"
+inline constexpr uint32_t kNetworkDefFileTypeId    = 0x40u; // .mrf NetworkDefStore, raw, version 0
+inline constexpr uint32_t kClipDictFileTypeId      = 0x43u; // .zcd ClipStore, RSC8 version 65
+inline constexpr uint32_t kFrameFilterFileTypeId   = 0x56u; // .zfd FrameFilterStore, RSC8 version 6
+inline constexpr uint32_t kMotionMatcherFileTypeId = 0x66u; // .zmmd MotionMatcherStore, RSC8 version 36
+inline constexpr uint32_t kMoveMagic               = 0x45566F4Du; // "MoVE"
+inline constexpr uint32_t kMoveVersion19           = 19u;
+
+#include "anim_stream_catalog.hpp"
 
 [[nodiscard]] inline constexpr bool is_mount_only_stream_type(uint32_t type_id) noexcept {
     return type_id == kStaticBoundsFileTypeId || type_id == kMapDataFileTypeId;
@@ -161,11 +173,13 @@ struct StreamStateCounts {
                                                            const StreamStateCounts& sc,
                                                            bool hook_active,
                                                            bool hook_failed,
-                                                           bool enabled) {
+                                                           bool enabled,
+                                                           std::size_t clip_dicts = 0u,
+                                                           std::size_t network_defs = 0u) {
     const char* hook_str = hook_active ? "active" : (hook_failed ? "failed" : "deferred");
     const std::size_t bound = sc.active_bound();
     const std::size_t total = (sc.total > 0u) ? sc.total : st.file_count;
-    char buf[128]{};
+    char buf[96]{};
     if (!enabled) {
         std::snprintf(buf, sizeof(buf),
                       "L2 Stream: OFF (%s) | %zu bound, %zu failed",
@@ -174,6 +188,18 @@ struct StreamStateCounts {
         std::snprintf(buf, sizeof(buf),
                       "L2 Stream: %s | %zu bound, %zu failed (%zu files)",
                       hook_str, bound, sc.failed, total);
+    }
+    if (clip_dicts > 0u || network_defs > 0u) {
+        char extra[40]{};
+        std::snprintf(extra, sizeof(extra), " | cd %zu mv %zu", clip_dicts, network_defs);
+        const std::size_t used = std::char_traits<char>::length(buf);
+        const std::size_t add = std::char_traits<char>::length(extra);
+        if (used + add < 80u) {
+            std::memcpy(buf + used, extra, add + 1u);
+        }
+    }
+    if (std::char_traits<char>::length(buf) > 80u) {
+        buf[80] = '\0';
     }
     return std::string(buf);
 }
@@ -1162,6 +1188,18 @@ public:
             const auto& entry = snapshot[i];
             if (entry.state != StreamEntryState::Pending) {
                 continue;
+            }
+            if (is_animation_loose_ext(entry.ext)) {
+                const AnimValidateResult pre = validate_animation_loose_file(entry.local_utf8_path, entry.ext);
+                if (!pre.ok) {
+                    index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                    index_->record_bind_failure();
+                    ++failed;
+                    emit_log(StreamEventKind::BindFailed,
+                             entry.local_utf8_path.c_str(),
+                             pre.reason != nullptr ? pre.reason : "animation stream rejected");
+                    continue;
+                }
             }
             StreamAssetMeta meta{};
             const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);

@@ -6,6 +6,33 @@
 #include "vfs_index.hpp"
 
 #include <vise.hpp>
+#include <vise_vfs_anim.h>
+
+static vise_vfs::AnimStreamCatalog g_anim_catalog{};
+
+namespace {
+
+uint64_t VISE_CALL vfs_anim_catalog_generation(void) {
+    return g_anim_catalog.generation();
+}
+
+size_t VISE_CALL vfs_anim_catalog_copy_json(char* out_buf, size_t out_cap) {
+    return g_anim_catalog.copy_snapshot_json(out_buf, out_cap);
+}
+
+} // namespace
+
+static const vise_vfs_anim_catalog_v1 g_anim_catalog_abi = {
+    sizeof(vise_vfs_anim_catalog_v1),
+    VISE_VFS_ANIM_CATALOG_ABI_MAJOR,
+    VISE_VFS_ANIM_CATALOG_ABI_MINOR,
+    &vfs_anim_catalog_generation,
+    &vfs_anim_catalog_copy_json,
+};
+
+extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs_get_anim_catalog_v1(void) {
+    return &g_anim_catalog_abi;
+}
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -19,6 +46,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -137,6 +165,7 @@ struct VfsRuntime {
     std::string last_l1_stats_label{};
     std::string last_l2_stats_label{};
     std::atomic<bool> menu_stats_dirty{false};
+    uint64_t last_anim_catalog_gen = 0u;
 
     VfsRuntime() = default;
     VfsRuntime(const VfsRuntime&) = delete;
@@ -190,6 +219,109 @@ void on_redirect_hit(const char* vfs_path, const char* local_path, void* user) {
     log_hook_event(*rt, VISE_LOG_INFO, line);
 }
 
+bool host_can_emit_event(const vise_host_api_v1* host) noexcept {
+    if (host == nullptr || host->abi_major != 1u || host->abi_minor < 3u || host->emit_event == nullptr) {
+        return false;
+    }
+    constexpr uint32_t kEmitEnd = static_cast<uint32_t>(offsetof(vise_host_api_v1, emit_event) +
+                                                        sizeof(host->emit_event));
+    return host->size >= kEmitEnd;
+}
+
+void emit_vfs_event(const vise_host_api_v1* host, const char* name, const std::string& payload) noexcept {
+    if (!host_can_emit_event(host) || name == nullptr) {
+        return;
+    }
+    try {
+        const vise_str_view_t name_view{name, std::char_traits<char>::length(name)};
+        const vise_str_view_t payload_view{payload.data(), payload.size()};
+        (void)host->emit_event(host->ctx, name_view, payload_view, VISE_EVENT_EMIT_DEFERRED);
+    } catch (...) {
+    }
+}
+
+std::string_view path_extension(std::string_view path) noexcept {
+    const auto slash = path.find_last_of("/\\");
+    const std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1u);
+    const auto dot = base.rfind('.');
+    if (dot == std::string_view::npos || dot + 1u >= base.size()) {
+        return {};
+    }
+    return base.substr(dot + 1u);
+}
+
+bool extension_is_anim(std::string_view ext) noexcept {
+    auto lower_eq = [](std::string_view text, std::string_view expect) noexcept {
+        if (text.size() != expect.size()) {
+            return false;
+        }
+        for (std::size_t i = 0u; i < text.size(); ++i) {
+            char ch = text[i];
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch + ('a' - 'A'));
+            }
+            if (ch != expect[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return lower_eq(ext, "zcd") || lower_eq(ext, "mrf") || lower_eq(ext, "zfd") || lower_eq(ext, "zmmd");
+}
+
+void note_anim_registration(VfsRuntime& rt, vise_vfs::StreamEventKind kind, const char* asset_path) {
+    if (asset_path == nullptr ||
+        (kind != vise_vfs::StreamEventKind::RegisteredAddon &&
+         kind != vise_vfs::StreamEventKind::InterceptedAtMount &&
+         kind != vise_vfs::StreamEventKind::ReplacedLate)) {
+        return;
+    }
+    if (!extension_is_anim(path_extension(asset_path))) {
+        return;
+    }
+    const auto entries = rt.stream_index.snapshot_entries();
+    for (const auto& entry : entries) {
+        if (entry.local_utf8_path != asset_path) {
+            continue;
+        }
+        if (!vise_vfs::is_animation_stream_type(entry.file_type_id) &&
+            !vise_vfs::is_animation_loose_ext(entry.ext)) {
+            return;
+        }
+        g_anim_catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index,
+                              kind == vise_vfs::StreamEventKind::RegisteredAddon, entry.local_utf8_path);
+        const auto stored = g_anim_catalog.entries();
+        for (const auto& item : stored) {
+            if (item.path == entry.local_utf8_path) {
+                emit_vfs_event(rt.host, "vise.vfs.anim_registered", g_anim_catalog.entry_json(item));
+                break;
+            }
+        }
+        rt.menu_stats_dirty.store(true, std::memory_order_release);
+        return;
+    }
+}
+
+void publish_anim_catalog(VfsRuntime& rt) {
+    const uint64_t gen = g_anim_catalog.generation();
+    if (gen == rt.last_anim_catalog_gen) {
+        return;
+    }
+    const auto counts = g_anim_catalog.counts();
+    std::string payload = "{\"generation\":";
+    payload += std::to_string(gen);
+    payload += ",\"clip_dicts\":";
+    payload += std::to_string(counts.clip_dicts);
+    payload += ",\"network_defs\":";
+    payload += std::to_string(counts.network_defs);
+    payload += ",\"frame_filters\":";
+    payload += std::to_string(counts.frame_filters);
+    payload += "}";
+    emit_vfs_event(rt.host, "vise.vfs.anim_catalog_updated", payload);
+    rt.last_anim_catalog_gen = gen;
+    rt.menu_stats_dirty.store(true, std::memory_order_release);
+}
+
 void on_stream_event(vise_vfs::StreamEventKind kind,
                      const char* asset_path,
                      const char* detail,
@@ -198,6 +330,7 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
     if (rt == nullptr || rt->host == nullptr) {
         return;
     }
+    note_anim_registration(*rt, kind, asset_path);
 
     const bool verbose = rt->verbose_log.load(std::memory_order_relaxed);
     const bool first_only = rt->log_first_hits.load(std::memory_order_relaxed);
@@ -470,10 +603,13 @@ void refresh_vise_menu_stats(VfsRuntime& rt, bool force = false) {
 
     const std::string l1_label = vise_vfs::format_layer1_menu_status(
         st, cnt, rt.hook.installed(), rt.hook_permanently_failed, rt.index.enabled());
+    const auto anim_counts = g_anim_catalog.counts();
     const std::string l2_label = vise_vfs::format_layer2_menu_status(
         stream_st, stream_sc, rt.stream_hook.installed(),
         rt.stream_hook_permanently_failed.load(std::memory_order_acquire),
-        rt.stream_index.enabled());
+        rt.stream_index.enabled(),
+        anim_counts.clip_dicts,
+        anim_counts.network_defs);
 
     if (!force &&
         l1_label == rt.last_l1_stats_label &&
@@ -854,6 +990,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->stream_rescan_pending) {
         const auto sync = rt->stream_index.try_sync();
         if (sync) {
+            g_anim_catalog.reset();
             const auto stream_st = rt->stream_index.scan(rt->stream_dir, rt->config.max_files);
             format_stream_scan_summary(*rt, stream_st, "hot-rescan stream");
             if (stream_st.file_count > 0u && !rt->stream_hook.installed() &&
@@ -889,12 +1026,14 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
         log_status_snapshot(*rt);
     }
+    publish_anim_catalog(*rt);
 }
 
 bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
                   bool log_status = false) noexcept {
     return vise_vfs::shutdown_runtime(std::move(rt), [host, log_status](VfsRuntime& runtime) {
         stop_attach_watcher(runtime);
+        g_anim_catalog.reset();
         {
             std::lock_guard lock(runtime.hook_log_mutex);
             runtime.hook_log_enabled = false;
