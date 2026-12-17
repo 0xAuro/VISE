@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Stock `.zmap` and `.zbn` stream overrides (`plugins/vise-vfs/`, `docs/re/map-entities-and-collision.md`):** `vise-vfs` now substitutes loose `.zmap` (`CMapDataStore`) and `.zbn` (`StaticBoundsStore`) replacements from `mods/stream/` at archive mount after validating the stock 64-bit asset hash and RSC8 version, allowing static map entity and collision overrides without repacking `levels.rpf`.
+
+### Fixed
+
+- **Shader Model 6.10 / Agility Preview SDK boot compatibility (`core/`, `plugins/vise-menu/`):** defers live DX12 overlay vtable probes (`D3D12CreateDevice`) on native Windows until `D3D12Core.dll` is loaded and a visible process window exists (cancellable, non-blocking for script ticks, bypassed under Wine, and preserving menu-first DX12 hook order) so VISE never locks the process to Windows' inbox `System32\D3D12Core.dll` before the runner configures its Agility SDK or experimental shader models.
+
 ## [0.7.1] - 2026-12-17
 
 Full release notes: [`docs/releases/v0.7.1.md`](docs/releases/v0.7.1.md).
