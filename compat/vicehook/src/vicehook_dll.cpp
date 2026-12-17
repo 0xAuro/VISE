@@ -203,7 +203,7 @@ void wait_watch_calls_idle() noexcept;
 void update_following_markers(ViceHookRuntime& rt) noexcept;
 void drain_pending_removals(ViceHookRuntime& rt) noexcept;
 void refresh_phone_apps_shown(ViceHookRuntime& rt) noexcept;
-void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules) noexcept;
+void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules, bool watches_already_unbound = false) noexcept;
 void run_unload_handlers(std::vector<UnloadHandlerRecord>& handlers) noexcept;
 
 void poll_pad_keys(ViceHookRuntime& rt) noexcept
@@ -946,7 +946,7 @@ void VISE_CALL before_unload(void* module)
         });
     }
 
-    cleanup_module_resources(rt, mod, false);
+    cleanup_module_resources(rt, mod, false, true);
 }
 
 constexpr const wchar_t* kHookKeyNames[VH_KEY_COUNT]{L"console_key", L"reload_key"};
@@ -1081,7 +1081,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     run_unload_handlers(remaining_unloads);
     unbind_owned_native_watches(rt, nullptr, true);
     wait_watch_calls_idle();
-    cleanup_module_resources(rt, nullptr, true);
+    cleanup_module_resources(rt, nullptr, true, true);
 
     std::scoped_lock lock(rt.mutex);
     if (rt.host)
@@ -1531,9 +1531,17 @@ VH_API void releaseTexture(int texture)
     auto& rt = runtime();
     try {
         rt.raster.release(rt.overlay.texture_path(static_cast<uint32_t>(texture)));
+        rt.overlay.release_texture(static_cast<uint32_t>(texture));
     } catch (...) {
     }
 }
+
+namespace vise::compat {
+CompatOverlayState& vicehook_live_overlay() noexcept
+{
+    return runtime().overlay;
+}
+} // namespace vise::compat
 
 VH_API void showNotification(const char* utf8)
 {
@@ -2892,7 +2900,7 @@ void VISE_CALL vh_native_post(void* /*post_ctx*/, uint64_t native_id, const uint
         drop_native_watchers(rt, native_id, faulted.data(), fault_count);
 }
 
-void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules) noexcept
+void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules, bool watches_already_unbound) noexcept
 {
     std::vector<int> marker_ids;
     std::vector<uint32_t> phone_vise_ids;
@@ -2984,8 +2992,10 @@ void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modu
         }
     }
 
-    for (const uint64_t native_id : unwatched_natives)
-        unbind_native_watch(services, native_id);
+    if (!watches_already_unbound) {
+        for (const uint64_t native_id : unwatched_natives)
+            unbind_native_watch(services, native_id);
+    }
 }
 
 } // namespace

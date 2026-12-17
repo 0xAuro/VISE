@@ -218,25 +218,6 @@ void note_cycle_once(std::atomic<bool>& flag, const char* message) noexcept
         OutputDebugStringA(message);
 }
 
-void ensure_present_thread_dpi_awareness() noexcept
-{
-    static thread_local bool applied = false;
-    if (applied)
-        return;
-    applied = true;
-
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32 == nullptr)
-        return;
-    using SetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
-    auto set_ctx = reinterpret_cast<SetThreadDpiAwarenessContextFn>(
-        GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
-    if (set_ctx == nullptr)
-        return;
-    if (set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == nullptr)
-        (void)set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
-}
-
 bool address_in_loaded_module(const void* address, HMODULE module) noexcept
 {
     if (address == nullptr || module == nullptr)
@@ -3376,7 +3357,6 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     if (hwnd_ == nullptr || !IsWindow(hwnd_))
         return S_FALSE;
 
-    ensure_present_thread_dpi_awareness();
     RECT client{};
     if (!GetClientRect(hwnd_, &client))
         return S_FALSE;

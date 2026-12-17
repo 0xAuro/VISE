@@ -93,7 +93,7 @@ bool test_prologue_match_and_tamper()
     CHECK(!vise::pose_fk_prologue_matches(tampered, sizeof(tampered)));
     CHECK(!vise::pose_fk_prologue_matches(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize - 1u));
     CHECK(!vise::pose_fk_prologue_matches(nullptr, vise::kPoseFkPrologueSize));
-    CHECK(vise::kPoseFkRva == 0x04DA5740u);
+    static_assert(vise::kPoseFkRva == 0x04DA5740u);
     return true;
 }
 
