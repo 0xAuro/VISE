@@ -244,6 +244,46 @@ class MockDevBridgeHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/v1/menu":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "menu_open": True,
+                    "search_active": False,
+                    "current_page": "wardrobe_cat_3",
+                    "live_hover_previews": True,
+                    "script_ticks": 1234,
+                    "hover_preview": {
+                        "kind": "wardrobe",
+                        "target_hash": "0x12345678",
+                        "target_variant": "0x00000000",
+                        "phase": "visible",
+                        "activated": False,
+                        "appearance_collection": "0xE0042",
+                        "appearance_changed": True,
+                        "release_after_restore": False,
+                        "restore_reapply_pending": False,
+                        "previewed_categories": 3,
+                        "previewed_items": 1,
+                        "deferred_collections": 0,
+                        "preview_count": 2,
+                        "restore_count": 1,
+                        "strip_count": 1,
+                        "reapply_count": 0,
+                    },
+                    "wardrobe": {
+                        "ped_valid": True,
+                        "protagonist_hash": "0xAABBCCDD",
+                        "outfit_read_ok": True,
+                        "outfit_items": [
+                            {"hash": "0x12345678", "name": "Test Hoodie", "category_idx": 3},
+                        ],
+                    },
+                },
+            )
+            return
+
         if parsed.path == "/v1/screenshot":
             if self.state.fail_screenshot_503:
                 self._send_json(503, {"ok": False, "error": "DX12 overlay not installed"})
@@ -492,12 +532,25 @@ class TestViseMcpServer(unittest.TestCase):
             "vise_logs",
             "vise_perf",
             "vise_scripts",
+            "vise_menu_state",
             "vise_reload",
             "vise_inspect_player",
             "vise_inspect_anim",
             "vise_crash_report",
         }
         self.assertEqual(names, expected)
+
+    def test_menu_state_tool_and_cli(self) -> None:
+        res = self._call_tool("vise_menu_state")
+        self.assertFalse(res["isError"])
+        text = res["content"][0]["text"]
+        self.assertIn("wardrobe_cat_3", text)
+        self.assertIn("Test Hoodie", text)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = vise_debug.main(["--url", self.mock.url, "menu"])
+        self.assertEqual(rc, 0)
+        self.assertIn("HoverPreview: kind=wardrobe", buf.getvalue())
 
     def test_unknown_method_and_tool_errors(self) -> None:
         bad_method = self.server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "nope/foo"})

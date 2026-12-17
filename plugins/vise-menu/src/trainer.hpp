@@ -532,6 +532,7 @@ public:
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
     void set_hover_preview_selection(HoverPreviewSelection selection);
+    [[nodiscard]] std::string dev_state_json() const;
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
     [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
@@ -1823,6 +1824,20 @@ private:
     std::atomic<bool> warned_waiting_for_script_{false};
     std::atomic<bool> menu_search_active_{false};
     bool menu_control_suppressed_ = false;
+    struct DevStateSnapshot {
+        HoverPreview::DebugState hover{};
+        bool ped_valid = false;
+        uint32_t protagonist_hash = 0u;
+        bool outfit_read_ok = false;
+        std::vector<uint32_t> outfit_items{};
+        bool live_dress_cleanup_active = false;
+        bool outfit_strip_active = false;
+        bool wardrobe_op_active = false;
+    };
+    mutable std::mutex dev_state_mutex_;
+    DevStateSnapshot dev_state_snapshot_{};
+    double dev_outfit_poll_timer_sec_ = 0.0;
+    uint64_t dev_outfit_last_event_sig_ = 0u;
 
     friend struct TrainerTestAccess;
 };

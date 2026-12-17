@@ -1356,6 +1356,41 @@ void Trainer::on_script_tick(double dt_seconds) {
           pending_outfit_strip_.phase != OutfitStripPhase::Idle));
     hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
     advance_outfit_strip(ped, dt);
+    {
+        const auto hp = hover_preview_.debug_state();
+        const uint64_t event_sig =
+            hp.preview_count + (hp.restore_count << 16u) + (hp.strip_count << 32u) +
+            (hp.reapply_count << 48u);
+        const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+        dev_outfit_poll_timer_sec_ += safe_dt;
+        const bool should_refresh_outfit =
+            ped.valid() && scarlett::game_image_base() != 0u &&
+            (dev_outfit_poll_timer_sec_ >= 0.5 || event_sig != dev_outfit_last_event_sig_);
+        std::vector<uint32_t> refreshed_items;
+        bool refreshed_ok = false;
+        uint32_t protag_hash = 0u;
+        if (should_refresh_outfit) {
+            dev_outfit_poll_timer_sec_ = 0.0;
+            dev_outfit_last_event_sig_ = event_sig;
+            protag_hash = scarlett::resolve_ped_perschar_hash(inv_, ped);
+            refreshed_ok = scarlett::read_live_ped_outfit_items(inv_, ped, refreshed_items);
+        }
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        dev_state_snapshot_.hover = hp;
+        dev_state_snapshot_.ped_valid = ped.valid();
+        dev_state_snapshot_.live_dress_cleanup_active = pending_live_dress_cleanup_.active;
+        dev_state_snapshot_.outfit_strip_active = (pending_outfit_strip_.phase != OutfitStripPhase::Idle);
+        dev_state_snapshot_.wardrobe_op_active = (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle);
+        if (should_refresh_outfit) {
+            dev_state_snapshot_.protagonist_hash = protag_hash;
+            dev_state_snapshot_.outfit_read_ok = refreshed_ok;
+            dev_state_snapshot_.outfit_items = std::move(refreshed_items);
+        } else if (!ped.valid()) {
+            dev_state_snapshot_.protagonist_hash = 0u;
+            dev_state_snapshot_.outfit_read_ok = false;
+            dev_state_snapshot_.outfit_items.clear();
+        }
+    }
     if (!ped.valid()) {
         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
         auto expire_pending = [&](auto& pending, auto idle_phase) {
@@ -7381,6 +7416,124 @@ void Trainer::set_open_menu_page(std::string_view page_id) {
 void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
     std::lock_guard<std::mutex> lk(state_mutex_);
     hover_preview_selection_ = selection;
+}
+
+std::string Trainer::dev_state_json() const {
+    auto append_escaped = [](std::string& dst, std::string_view sv) {
+        dst.push_back('"');
+        for (const unsigned char c : sv) {
+            if (c == '"' || c == '\\') {
+                dst.push_back('\\');
+                dst.push_back(static_cast<char>(c));
+            } else if (c < 0x20u) {
+                char hex[8]{};
+                std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                dst += hex;
+            } else {
+                dst.push_back(static_cast<char>(c));
+            }
+        }
+        dst.push_back('"');
+    };
+    auto kind_name = [](HoverPreviewKind k) -> const char* {
+        switch (k) {
+        case HoverPreviewKind::Vehicle: return "vehicle";
+        case HoverPreviewKind::Weapon: return "weapon";
+        case HoverPreviewKind::Wardrobe: return "wardrobe";
+        default: return "none";
+        }
+    };
+
+    const bool open = menu_open_.load(std::memory_order_acquire);
+    const bool search_active = menu_search_active_.load(std::memory_order_acquire);
+    const uint64_t ticks = script_tick_count_.load(std::memory_order_relaxed);
+    std::string page_id;
+    bool live_previews = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        page_id = open_menu_page_;
+        live_previews = settings_.live_hover_previews;
+    }
+    DevStateSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        snap = dev_state_snapshot_;
+    }
+
+    char hex_buf[32]{};
+    std::string out;
+    out.reserve(1024u);
+    out += "{\"ok\":true,\"menu_open\":";
+    out += (open ? "true" : "false");
+    out += ",\"search_active\":";
+    out += (search_active ? "true" : "false");
+    out += ",\"current_page\":";
+    append_escaped(out, page_id);
+    out += ",\"live_hover_previews\":";
+    out += (live_previews ? "true" : "false");
+    out += ",\"script_ticks\":" + std::to_string(ticks);
+    out += ",\"hover_preview\":{\"kind\":";
+    append_escaped(out, kind_name(snap.hover.kind));
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%llX",
+                  static_cast<unsigned long long>(snap.hover.target_hash));
+    out += ",\"target_hash\":";
+    append_escaped(out, hex_buf);
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.hover.target_variant);
+    out += ",\"target_variant\":";
+    append_escaped(out, hex_buf);
+    out += ",\"phase\":";
+    append_escaped(out, snap.hover.phase ? snap.hover.phase : "unknown");
+    out += ",\"activated\":";
+    out += (snap.hover.activated ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%X", snap.hover.appearance_collection);
+    out += ",\"appearance_collection\":";
+    append_escaped(out, hex_buf);
+    out += ",\"appearance_changed\":";
+    out += (snap.hover.appearance_changed ? "true" : "false");
+    out += ",\"release_after_restore\":";
+    out += (snap.hover.release_after_restore ? "true" : "false");
+    out += ",\"restore_reapply_pending\":";
+    out += (snap.hover.restore_reapply_pending ? "true" : "false");
+    out += ",\"previewed_categories\":" + std::to_string(snap.hover.previewed_categories_count);
+    out += ",\"previewed_items\":" + std::to_string(snap.hover.previewed_items_count);
+    out += ",\"deferred_collections\":" + std::to_string(snap.hover.deferred_collections_count);
+    out += ",\"preview_count\":" + std::to_string(snap.hover.preview_count);
+    out += ",\"restore_count\":" + std::to_string(snap.hover.restore_count);
+    out += ",\"strip_count\":" + std::to_string(snap.hover.strip_count);
+    out += ",\"reapply_count\":" + std::to_string(snap.hover.reapply_count);
+    out += "},\"wardrobe\":{\"ped_valid\":";
+    out += (snap.ped_valid ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.protagonist_hash);
+    out += ",\"protagonist_hash\":";
+    append_escaped(out, hex_buf);
+    out += ",\"live_dress_cleanup_active\":";
+    out += (snap.live_dress_cleanup_active ? "true" : "false");
+    out += ",\"outfit_strip_active\":";
+    out += (snap.outfit_strip_active ? "true" : "false");
+    out += ",\"wardrobe_op_active\":";
+    out += (snap.wardrobe_op_active ? "true" : "false");
+    out += ",\"outfit_read_ok\":";
+    out += (snap.outfit_read_ok ? "true" : "false");
+    out += ",\"outfit_items\":[";
+    for (std::size_t i = 0u; i < snap.outfit_items.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const uint32_t h = snap.outfit_items[i];
+        const auto* ci = wardrobe_catalog::find_wardrobe_item(h);
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", h);
+        out += "{\"hash\":";
+        append_escaped(out, hex_buf);
+        if (ci != nullptr) {
+            out += ",\"name\":";
+            const std::string item_label = wardrobe_catalog::format_wardrobe_item_label(*ci);
+            append_escaped(out, item_label);
+            out += ",\"category_idx\":" + std::to_string(ci->category_idx);
+        }
+        out.push_back('}');
+    }
+    out += "]}}";
+    return out;
 }
 
 void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {

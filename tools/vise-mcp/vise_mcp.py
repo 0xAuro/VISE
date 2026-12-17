@@ -328,6 +328,9 @@ class DevBridgeClient:
     def reload(self) -> dict[str, Any]:
         return self._request_json("POST", "/v1/reload", json_body={})
 
+    def menu_state(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/menu")
+
     def eval(self, code: str, *, timeout_ms: int = 2000) -> dict[str, Any]:
         if not isinstance(code, str) or not code.strip():
             raise ValueError("Luau 'code' must be a non-empty string.")
@@ -960,6 +963,35 @@ def format_scripts(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_menu_state(data: dict[str, Any]) -> str:
+    hp = data.get("hover_preview") or {}
+    wd = data.get("wardrobe") or {}
+    items = wd.get("outfit_items") or []
+    lines = [
+        f"VISE Menu: open={data.get('menu_open')} page='{data.get('current_page', '')}' "
+        f"search={data.get('search_active')} live_previews={data.get('live_hover_previews')} "
+        f"ticks={data.get('script_ticks', 0)}",
+        f"  HoverPreview: kind={hp.get('kind')} target={hp.get('target_hash')} "
+        f"var={hp.get('target_variant')} phase={hp.get('phase')} activated={hp.get('activated')}",
+        f"    appearance={hp.get('appearance_collection')} changed={hp.get('appearance_changed')} "
+        f"release_after={hp.get('release_after_restore')} reapply_pending={hp.get('restore_reapply_pending')} "
+        f"deferred={hp.get('deferred_collections', 0)}",
+        f"    counts: previews={hp.get('preview_count', 0)} restores={hp.get('restore_count', 0)} "
+        f"strips={hp.get('strip_count', 0)} reapplies={hp.get('reapply_count', 0)}",
+        f"  Wardrobe: ped_valid={wd.get('ped_valid')} protag={wd.get('protagonist_hash')} "
+        f"outfit_read_ok={wd.get('outfit_read_ok')} items={len(items)}",
+    ]
+    for it in items[:20]:
+        if isinstance(it, dict):
+            name = it.get("name") or "(unnamed)"
+            cat = it.get("category_idx")
+            cat_s = f" cat={cat}" if cat is not None else ""
+            lines.append(f"    - {it.get('hash')} {name}{cat_s}")
+    if len(items) > 20:
+        lines.append(f"    ... +{len(items) - 20} more")
+    return "\n".join(lines)
+
+
 def format_eval(data: dict[str, Any]) -> str:
     ok = bool(data.get("ok", False))
     elapsed = data.get("elapsed_ms", 0)
@@ -1182,6 +1214,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "vise_menu_state",
+        "description": (
+            "Inspect live VISE Menu, HoverPreview (kind, target hash, phase, appearance collection, "
+            "strip/restore/reapply counters), and player ped live outfit items from g_OutfitCollectionPool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "vise_reload",
         "description": "Trigger an immediate hot-reload of watched Luau scripts in VISE.",
         "inputSchema": {
@@ -1284,6 +1328,7 @@ class ViseMcpServer:
             "vise_logs": self._tool_logs,
             "vise_perf": self._tool_perf,
             "vise_scripts": self._tool_scripts,
+            "vise_menu_state": self._tool_menu_state,
             "vise_reload": self._tool_reload,
             "vise_inspect_player": self._tool_inspect_player,
             "vise_inspect_anim": self._tool_inspect_anim,
@@ -1439,6 +1484,16 @@ class ViseMcpServer:
         return {
             "content": [{"type": "text", "text": text}],
             "isError": not bool(report.get("ok", False)),
+        }
+
+    def _tool_menu_state(self, _args: dict[str, Any]) -> dict[str, Any]:
+        data = self.client.menu_state()
+        text = format_menu_state(data)
+        return {
+            "content": [
+                {"type": "text", "text": f"{text}\n\n```json\n{json.dumps(data, indent=2)}\n```"}
+            ],
+            "isError": not bool(data.get("ok", False)),
         }
 
     # --- JSON-RPC 2.0 Protocol Handler ---
