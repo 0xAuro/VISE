@@ -158,6 +158,16 @@ struct ScriptReadableRegionEntry {
     uintptr_t end = 0u;
 };
 
+struct ProgramTaskScan {
+    uintptr_t program = 0u;
+    uint32_t range_count = 0u;
+    uintptr_t table = 0u;
+    uint32_t range_index = 0u;
+    uint32_t next_record = 0u;
+    uint8_t flags = 0u;
+    bool readable = false;
+};
+
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
     std::atomic<uint32_t> in_dispatch{0u};
@@ -185,6 +195,9 @@ struct LiveScriptBridge {
     std::atomic<uint64_t> total_ticks{0u};
     std::atomic<bool> logged_rich_program{false};
     vise::core::ProgramTaskFlagsCache<256u> program_cache{};
+    std::array<ProgramTaskScan, 32u> program_scans{};
+    std::size_t next_program_scan_slot = 0u;
+    std::chrono::steady_clock::time_point next_program_scan_at{};
     std::array<ScriptReadableRegionEntry, 8> region_cache{};
     std::size_t region_cache_cursor = 0u;
     uintptr_t cached_vtbl = 0u;
@@ -2988,23 +3001,27 @@ void probe_script_thread_thunk(void* user)
     ctx.usable = true;
 }
 
-struct ScanProgramTaskFlagsContext {
-    uintptr_t program = 0u;
-    uint32_t range_count = 0u;
-    uint8_t flags = 0u;
-};
-
 void scan_program_task_flags_thunk(void* user)
 {
-    auto& ctx = *static_cast<ScanProgramTaskFlagsContext*>(user);
-    if (!is_readable_addr(ctx.program + 0x144u, 12u))
+    auto& scan = *static_cast<ProgramTaskScan*>(user);
+    scan.readable = false;
+    if (scan.program > UINTPTR_MAX - 0x150u || !is_readable_addr(scan.program + 0x144u, 12u))
         return;
 
-    uintptr_t tab = 0u;
-    std::memcpy(&tab, reinterpret_cast<const void*>(ctx.program + 0x148u), sizeof(tab));
-    const uint32_t count = std::min<uint32_t>(ctx.range_count, 64u);
-    if (count == 0u || !is_readable_addr(tab, static_cast<std::size_t>(count) * 24u))
+    uint32_t count = 0u;
+    uintptr_t table = 0u;
+    std::memcpy(&count, reinterpret_cast<const void*>(scan.program + 0x144u), sizeof(count));
+    std::memcpy(&table, reinterpret_cast<const void*>(scan.program + 0x148u), sizeof(table));
+    if (count != scan.range_count || count == 0u || count > 64u ||
+        !is_readable_addr(table, static_cast<std::size_t>(count) * 24u))
         return;
+    if (table != scan.table) {
+        scan.table = table;
+        scan.range_index = 0u;
+        scan.next_record = 0u;
+        scan.flags = 0u;
+    }
+    scan.readable = true;
 
     struct TypeRangeEntry {
         uintptr_t mod;
@@ -3014,48 +3031,47 @@ void scan_program_task_flags_thunk(void* user)
     };
     static_assert(sizeof(TypeRangeEntry) == 24u);
 
-    constexpr uint32_t kRecStride = 136u;
-    constexpr uint32_t kBatchCount = 64u;
-    uint8_t flags = 0u;
+    constexpr uint32_t record_stride = 136u;
+    uint32_t budget = 4096u;
+    while (scan.range_index < count && scan.flags != kScriptTaskFlagAll && budget != 0u) {
+        TypeRangeEntry entry{};
+        std::memcpy(&entry, reinterpret_cast<const void*>(table + scan.range_index * sizeof(entry)),
+                    sizeof(entry));
+        uintptr_t records = 0u;
+        if (entry.mod >= 0x10000u && entry.mod <= kMaxUserAddress &&
+            is_readable_addr(entry.mod + 0x30u, sizeof(records))) {
+            std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u), sizeof(records));
+        }
+        const uint32_t total = entry.end_token > entry.base_token ? entry.end_token - entry.base_token : 0u;
+        if (records < 0x10000u || records > kMaxUserAddress || total > 200000u || scan.next_record >= total) {
+            ++scan.range_index;
+            scan.next_record = 0u;
+            continue;
+        }
 
-    for (uint32_t i = 0u; i < count && flags != kScriptTaskFlagAll; ++i) {
-        TypeRangeEntry e{};
-        std::memcpy(&e, reinterpret_cast<const void*>(tab + static_cast<uintptr_t>(i) * sizeof(e)), sizeof(e));
-        if (e.mod < 0x10000u || e.end_token <= e.base_token || (e.end_token - e.base_token) > 200000u)
-            continue;
-        if (!is_readable_addr(e.mod + 0x30u, sizeof(uintptr_t)))
-            continue;
-        uintptr_t recs = 0u;
-        std::memcpy(&recs, reinterpret_cast<const void*>(e.mod + 0x30u), sizeof(recs));
-        if (recs < 0x10000u)
-            continue;
-
-        for (uint32_t first = e.base_token; first < e.end_token && flags != kScriptTaskFlagAll; first += kBatchCount) {
-            const uint32_t n = std::min<uint32_t>(kBatchCount, e.end_token - first);
-            const uintptr_t blk =
-                recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
-            const std::size_t bytes = static_cast<std::size_t>(n) * kRecStride;
-            if (!is_readable_addr(blk, bytes))
-                break;
-            for (uint32_t t = 0u; t < n; ++t) {
-                uint64_t h = 0u;
-                std::memcpy(&h,
-                            reinterpret_cast<const void*>(blk + static_cast<uintptr_t>(t) * kRecStride + 0x10u),
-                            sizeof(h));
-                if (h == kScriptPedTaskTypeHash) {
-                    flags |= kScriptTaskFlagPed;
-                } else if (h == kScriptObjectTaskTypeHash) {
-                    flags |= kScriptTaskFlagObject;
-                } else if (h == kScriptVehicleTaskTypeHash) {
-                    flags |= kScriptTaskFlagVehicle;
-                }
-                if (flags == kScriptTaskFlagAll)
-                    break;
-            }
+        const uint32_t requested = std::min(budget, total - scan.next_record);
+        const uintptr_t first = records + static_cast<uintptr_t>(scan.next_record) * record_stride;
+        // Check each mapped region once and stop at an unreadable page or a new allocation.
+        const auto readable = static_cast<uint32_t>(
+            readable_run_from(first, requested * record_stride) / record_stride);
+        for (uint32_t i = 0u; i < readable && scan.flags != kScriptTaskFlagAll; ++i) {
+            uint64_t hash = 0u;
+            std::memcpy(&hash, reinterpret_cast<const void*>(first + i * record_stride + 0x10u),
+                        sizeof(hash));
+            if (hash == kScriptPedTaskTypeHash)
+                scan.flags |= kScriptTaskFlagPed;
+            else if (hash == kScriptObjectTaskTypeHash)
+                scan.flags |= kScriptTaskFlagObject;
+            else if (hash == kScriptVehicleTaskTypeHash)
+                scan.flags |= kScriptTaskFlagVehicle;
+        }
+        budget -= readable;
+        scan.next_record += readable;
+        if (readable < requested || scan.next_record == total) {
+            ++scan.range_index;
+            scan.next_record = 0u;
         }
     }
-
-    ctx.flags = flags;
 }
 
 uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
@@ -3065,13 +3081,39 @@ uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
         prog,
         range_count,
         [&faulted](uintptr_t program, uint32_t ranges) noexcept -> std::optional<uint8_t> {
-            ScanProgramTaskFlagsContext scan_ctx{program, ranges, 0u};
-            const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &scan_ctx);
-            if (report.faulted) {
+            auto& bridge = g_script_bridge;
+            if (std::chrono::steady_clock::now() < bridge.next_program_scan_at)
+                return std::nullopt;
+            auto& pending = bridge.program_scans;
+            auto scan = std::find_if(pending.begin(), pending.end(), [program](const auto& entry) {
+                return entry.program == program;
+            });
+            if (scan == pending.end()) {
+                scan = std::find_if(pending.begin(), pending.end(), [](const auto& entry) {
+                    return entry.program == 0u;
+                });
+                if (scan == pending.end()) {
+                    scan = pending.begin() + bridge.next_program_scan_slot;
+                    bridge.next_program_scan_slot = (bridge.next_program_scan_slot + 1u) % pending.size();
+                }
+            }
+            if (scan->program != program || scan->range_count != ranges)
+                *scan = {program, ranges};
+
+            const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &*scan);
+            if (report.faulted || !scan->readable) {
                 faulted = true;
+                *scan = {};
                 return std::nullopt;
             }
-            return scan_ctx.flags;
+            if (scan->range_index < ranges && scan->flags != kScriptTaskFlagAll) {
+                // A due tick can see several interpreter visits in one frame.
+                bridge.next_program_scan_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                return std::nullopt;
+            }
+            const uint8_t flags = scan->flags;
+            *scan = {};
+            return flags;
         });
 }
 
@@ -7045,6 +7087,9 @@ private:
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
                 g_script_bridge.program_cache.clear();
+                g_script_bridge.program_scans.fill({});
+                g_script_bridge.next_program_scan_slot = 0u;
+                g_script_bridge.next_program_scan_at = {};
                 g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
                 g_script_bridge.region_cache_cursor = 0u;
                 g_script_bridge.cached_vtbl = 0u;
