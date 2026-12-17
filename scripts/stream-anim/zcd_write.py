@@ -386,6 +386,9 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
             pass
 
     img.align(8)
+    clip_tags_at = [img.zeros(0x30) for _ in prepared]
+    clip_props_at = [img.zeros(0x30) for _ in prepared]
+    img.align(8)
     clip_node_at = [img.zeros(0x18) for _ in prepared]
     anim_node_at = [img.zeros(0x18) for _ in prepared]
     img.align(8)
@@ -502,6 +505,14 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         img.p64(c + 0x28, clip["clip_off"])
         text = clip["clip_text"]
         put(c + 0x30, "<HHI", len(text), len(text) + 1, 1)
+        # Runtime playback (0x021365CF) dereferences clip+0x40 (crTags) without a null check;
+        # emit valid empty 0x30-byte crTags (+0x40) and crProperties (+0x48) structs.
+        img.p64(c + 0x40, clip_tags_at[i])
+        img.p64(c + 0x48, clip_props_at[i])
+        img.p64(clip_tags_at[i] + 0x10, c)
+        put(clip_tags_at[i] + 0x20, "<Q", 1)
+        img.p64(clip_props_at[i] + 0x10, c)
+        put(clip_props_at[i] + 0x20, "<Q", 1)
         put(c + 0x58, "<II", clip["hash"], dict_hash)
         img.p64(c + 0x68, part_at[i])
         put(c + 0x70, "<HH", 1, 1)

@@ -316,6 +316,12 @@ def _clip(b, size, off):
     kind = _u32(b, off + 0x20)
     if kind != 2:
         raise Invalid(f"clip at 0x{off:X} kind {kind} is not 2")
+    tags = _ptr(b, off + 0x40, size, "clip crTags", 0x28)
+    if tags is None:
+        raise Invalid(f"clip at 0x{off:X} +0x40 crTags pointer is null (playback at 0x021365CF crashes)")
+    props = _ptr(b, off + 0x48, size, "clip crProperties", 0x28)
+    if props is None:
+        raise Invalid(f"clip at 0x{off:X} +0x48 crProperties pointer is null")
     name = _cstr(b, _ptr(b, off + 0x28, size, "clip name"))
     parts_n = _u16(b, off + 0x70)
     parts_p = _ptr(b, off + 0x68, size, "clip parts", 0x18 * parts_n if parts_n else 0)

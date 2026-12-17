@@ -140,6 +140,26 @@ class SmokeTests(unittest.TestCase):
         self.assertFalse(bad_report["valid"])
         self.assertTrue(any("expected bucket 8" in e for e in bad_report["errors"]))
 
+    def test_clip_emits_non_null_cr_tags_and_properties(self):
+        blob = zcd_write.compile_clips("vise_anim_smoke", zcd_write.smoke_clips(), 11)
+        report = zcd_inspect.inspect_bytes(blob)
+        self.assertTrue(report["valid"], report.get("errors"))
+        img = blob[16:]
+        clip_off = report["clips"][0]["offset"]
+        tags_ptr = struct.unpack_from("<Q", img, clip_off + 0x40)[0]
+        props_ptr = struct.unpack_from("<Q", img, clip_off + 0x48)[0]
+        self.assertGreaterEqual(tags_ptr, VBASE)
+        self.assertGreaterEqual(props_ptr, VBASE)
+        self.assertEqual(struct.unpack_from("<I", img, tags_ptr - VBASE + 0x1C)[0], 0)
+        self.assertEqual(struct.unpack_from("<Q", img, tags_ptr - VBASE + 0x20)[0], 1)
+        self.assertEqual(struct.unpack_from("<Q", img, props_ptr - VBASE + 0x20)[0], 1)
+        # Nulling clip+0x40 must be rejected by zcd_inspect.
+        broken = bytearray(blob)
+        struct.pack_into("<Q", broken, 16 + clip_off + 0x40, 0)
+        bad = zcd_inspect.inspect_bytes(bytes(broken))
+        self.assertFalse(bad["valid"])
+        self.assertTrue(any("crTags" in e for e in bad["errors"]))
+
 
 class SpecTests(unittest.TestCase):
     SPEC = {
