@@ -1652,6 +1652,39 @@ BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noex
 // Vehicle Spawner
 // ---------------------------------------------------------------------------
 
+static bool pool_entity_guid_ready_for_exists(uintptr_t base,
+                                              uintptr_t entity_addr,
+                                              vise::NativeHandle guid,
+                                              uintptr_t slots_ptr,
+                                              size_t slot_index,
+                                              uint32_t expected_state) noexcept {
+    // Reject unsettled all-ones guid lanes and uninitialized vtables before calling
+    // DOES_ENTITY_EXIST (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501
+    // on half-built or recycling pool slots, e.g. during Sandbox Toys scans on VODKA).
+    if (!guid.valid() || guid.lo == ~0ull || guid.hi == ~0ull ||
+        static_cast<uint32_t>(guid.lo) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.lo >> 32u) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.hi) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.hi >> 32u) == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
+        return false;
+    }
+    uintptr_t vtable = 0u;
+    uintptr_t exists_method = 0u;
+    uint32_t current_state = 0u;
+    if (!safe_read(entity_addr, vtable) || vtable < base ||
+        vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
+        !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
+        !is_exec_rva(exists_method - base) ||
+        !safe_read(slots_ptr + slot_index * sizeof(uint32_t), current_state) ||
+        current_state != expected_state) {
+        return false;
+    }
+    return true;
+}
+
 bool vehicle_spawner_ready() noexcept {
     const uintptr_t base = game_image_base();
     return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaEntityToGuid);
@@ -1892,7 +1925,7 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
                 continue;
             }
             const auto guid = seh_entity_to_guid(base, entity_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_guid_ready_for_exists(base, entity_addr, guid, raw.slots, i, states[i])) {
                 continue;
             }
             if (exclude_vehicle.valid() &&
@@ -2968,7 +3001,8 @@ int find_spawned_ped(const natives::Invoker& inv,
             continue;
         }
         const auto guid = seh_entity_to_guid(base, ped_addr);
-        if (!guid.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
+        if (!pool_entity_guid_ready_for_exists(base, ped_addr, guid, raw.slots, i, after[i]) ||
+            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
         const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, guid, true);
@@ -3018,7 +3052,7 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
             }
             const uintptr_t ped_addr = raw.storage + i * raw.stride;
             const auto guid = seh_entity_to_guid(base, ped_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_guid_ready_for_exists(base, ped_addr, guid, raw.slots, i, states[i])) {
                 continue;
             }
             if (guid.lo == player_ped.lo && guid.hi == player_ped.hi) {
@@ -5075,6 +5109,45 @@ bool clear_story_outfit_overrides(const natives::Invoker& inv,
         return false;
     }
     return clear_story_outfit_overrides_for_ped(inv, ped, char_hash);
+}
+
+bool read_live_ped_outfit_items(const natives::Invoker& inv,
+                                vise::NativeHandle ped,
+                                std::vector<uint32_t>& out_items) {
+    out_items.clear();
+    if (!inv.ready() || !ped.valid() || game_image_base() == 0u) {
+        return false;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        return false;
+    }
+    const uint32_t coll = inv.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
+    if (!natives::is_valid_outfit_collection(coll)) {
+        return false;
+    }
+    bool ok = false;
+    if (inv.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, ped, coll)) {
+        CollectionView view{};
+        if (read_collection_pairs(coll, view)) {
+            ok = true;
+            const uint32_t n = view.count;
+            if (n > 0u) {
+                alignas(8) uint8_t pair_buf[64u * 8u]{};
+                if (safe_read_bytes(view.pairs, pair_buf, static_cast<size_t>(n) * 8u)) {
+                    out_items.reserve(n);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        uint32_t item_hash = 0u;
+                        std::memcpy(&item_hash, pair_buf + static_cast<size_t>(i) * 8u, sizeof(item_hash));
+                        if (item_hash != 0u) {
+                            out_items.push_back(item_hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+    return ok;
 }
 
 bool remove_ped_metaped_categories(const natives::Invoker& inv,

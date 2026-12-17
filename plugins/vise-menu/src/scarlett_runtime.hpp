@@ -777,6 +777,13 @@ struct OutfitSlotStripResult {
                                                          vise::NativeHandle ped,
                                                          uint32_t menu_tag_hash) noexcept;
 
+// Reads the live outfit item hashes currently worn by `ped` from g_OutfitCollectionPool
+// via COPY_PED_OUTFIT_TO_COLLECTION without mutating the ped. Returns false offline or if
+// the collection pool cannot be inspected.
+[[nodiscard]] bool read_live_ped_outfit_items(const natives::Invoker& inv,
+                                              vise::NativeHandle ped,
+                                              std::vector<uint32_t>& out_items);
+
 // Clears PERSCHAR / preset outfit overrides for a story protagonist so live wardrobe
 // changes are not overwritten by story mission outfits.
 [[nodiscard]] bool clear_story_outfit_overrides(const natives::Invoker& inv,

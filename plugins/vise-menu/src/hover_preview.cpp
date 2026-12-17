@@ -172,19 +172,60 @@ void HoverPreview::clear_entity(const natives::Invoker& inv) {
     elapsed_ = 0.0;
 }
 
+void HoverPreview::strip_previewed_wardrobe(const natives::Invoker& inv,
+                                            vise::NativeHandle ped,
+                                            const std::vector<uint32_t>& categories,
+                                            const std::vector<uint32_t>& items) {
+    bool did_strip = false;
+    // FORCE_APPLY_OUTFIT_* calls LookFillItem (0x02772770, flags=0), which preserves
+    // non-overwritten MetaPed slots. Strip any previewed MetaPed categories (e.g. hoodies,
+    // hats, jackets, masks) BEFORE restoring the captured pre-preview appearance so preview
+    // layers never stay stuck on top of the original outfit.
+    if (!categories.empty() && scarlett::game_image_base() != 0u) {
+        if (scarlett::remove_ped_metaped_categories(inv, ped, categories.data(), categories.size())) {
+            did_strip = true;
+        }
+    }
+    for (const uint32_t item : items) {
+        if (item != 0u) {
+            inv.call<void>(natives::hash::REMOVE_OUTFIT_KIT_FROM_PED, ped, item);
+            did_strip = true;
+        }
+    }
+    if (did_strip) {
+        ++strip_count_;
+    }
+}
+
 bool HoverPreview::restore_appearance(const natives::Invoker& inv) {
     bool restored_now = false;
+    std::vector<uint32_t> saved_categories;
+    std::vector<uint32_t> saved_items;
     if (appearance_changed_) {
         if (exists(inv, owner_)) {
+            strip_previewed_wardrobe(inv, owner_, previewed_categories_, previewed_items_);
             if (!apply_ped_appearance(inv, owner_, appearance_)) {
                 return false;
             }
             restored_now = true;
+            ++restore_count_;
         }
+        saved_categories = std::move(previewed_categories_);
+        saved_items = std::move(previewed_items_);
+        previewed_categories_.clear();
+        previewed_items_.clear();
         appearance_changed_ = false;
     }
     if (release_appearance_after_restore_) {
         if (restored_now && natives::is_valid_outfit_collection(appearance_)) {
+            if (!saved_categories.empty() || !saved_items.empty()) {
+                pending_restore_reapply_.active = true;
+                pending_restore_reapply_.owner = owner_;
+                pending_restore_reapply_.collection = appearance_;
+                pending_restore_reapply_.categories = std::move(saved_categories);
+                pending_restore_reapply_.items = std::move(saved_items);
+                pending_restore_reapply_.remaining_seconds = kWardrobeRestoreReapplyDelay;
+            }
             defer_collection_release(inv, appearance_);
             appearance_ = kNoCollection;
             appearance_changed_ = false;
@@ -194,6 +235,29 @@ bool HoverPreview::restore_appearance(const natives::Invoker& inv) {
         }
     }
     return true;
+}
+
+void HoverPreview::poll_restore_reapply(const natives::Invoker& inv, double dt) {
+    if (!pending_restore_reapply_.active) {
+        return;
+    }
+    const double step = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+    pending_restore_reapply_.remaining_seconds -= step;
+    if (pending_restore_reapply_.remaining_seconds > 0.0) {
+        return;
+    }
+    PendingRestoreReapply pending = std::move(pending_restore_reapply_);
+    pending_restore_reapply_ = {};
+    // Catch any async dress_ped_live_items stream completion that landed after exiting preview.
+    if (appearance_changed_ || activated_ || selection_.target.kind == HoverPreviewKind::Wardrobe ||
+        !exists(inv, pending.owner)) {
+        return;
+    }
+    strip_previewed_wardrobe(inv, pending.owner, pending.categories, pending.items);
+    if (natives::is_valid_outfit_collection(pending.collection)) {
+        (void)apply_ped_appearance(inv, pending.owner, pending.collection);
+    }
+    ++reapply_count_;
 }
 
 void HoverPreview::defer_collection_release(const natives::Invoker& inv, uint32_t handle) {
@@ -221,6 +285,8 @@ void HoverPreview::release_appearance(const natives::Invoker& inv) {
     appearance_ = kNoCollection;
     appearance_changed_ = false;
     release_appearance_after_restore_ = false;
+    previewed_categories_.clear();
+    previewed_items_.clear();
 }
 
 void HoverPreview::select(const natives::Invoker& inv, HoverPreviewSelection selection) {
@@ -245,6 +311,7 @@ void HoverPreview::activate(const natives::Invoker& inv, HoverPreviewKind kind,
     clear_entity(inv);
     if (appearance_changed_ && commit == selection_.target && same_ped(owner_, ped) &&
         gameplay_ped_ready(inv, ped) && !release_appearance_after_restore_) {
+        pending_restore_reapply_ = {};
         release_appearance(inv);
     } else {
         release_appearance_after_restore_ = true;
@@ -268,7 +335,15 @@ void HoverPreview::preview_appearance(const natives::Invoker& inv, vise::NativeH
     if (!natives::is_valid_outfit_collection(appearance_)) {
         return;
     }
+    pending_restore_reapply_ = {};
     appearance_changed_ = true;
+    if (item != 0u && std::find(previewed_items_.begin(), previewed_items_.end(), item) == previewed_items_.end()) {
+        previewed_items_.push_back(item);
+    }
+    if (catalog != nullptr) {
+        wardrobe_logic::append_metaped_categories_for_wardrobe_category(
+            catalog->category_idx, previewed_categories_);
+    }
     bool applied = false;
     if (target.variant == 0u && scarlett::game_image_base() != 0u) {
         applied = scarlett::dress_ped_live_items(inv, ped, &item, 1u);
@@ -294,7 +369,9 @@ void HoverPreview::preview_appearance(const natives::Invoker& inv, vise::NativeH
         }
     }
     phase_ = applied ? Phase::Visible : Phase::Finished;
-    if (!applied) {
+    if (applied) {
+        ++preview_count_;
+    } else {
         release_appearance_after_restore_ = true;
         (void)restore_appearance(inv);
     }
@@ -334,6 +411,7 @@ void HoverPreview::poll_entity(const natives::Invoker& inv) {
 }
 
 void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, double dt, bool blocked) {
+    poll_restore_reapply(inv, dt);
     poll_deferred_collections(inv, dt);
     const auto target = selection_.target;
     const bool ready = !activated_ && !blocked && target.kind != HoverPreviewKind::None &&
@@ -440,9 +518,40 @@ void HoverPreview::shutdown(const natives::Invoker& inv) {
     // shutdown. Drain a completed task when the host still permits cleanup.
     poll_entity(inv);
     (void)restore_appearance(inv);
+    pending_restore_reapply_ = {};
     release_appearance(inv);
     flush_deferred_collections(inv);
     (void)scarlett::retire_async_entity_task(task_);
+}
+
+HoverPreview::DebugState HoverPreview::debug_state() const noexcept {
+    const char* phase_name = "debounce";
+    switch (phase_) {
+    case Phase::Debounce: phase_name = "debounce"; break;
+    case Phase::LoadingModel: phase_name = "loading_model"; break;
+    case Phase::Submitting: phase_name = "submitting"; break;
+    case Phase::Creating: phase_name = "creating"; break;
+    case Phase::Visible: phase_name = "visible"; break;
+    case Phase::Finished: phase_name = "finished"; break;
+    }
+    return DebugState{
+        selection_.target.kind,
+        selection_.target.hash,
+        selection_.target.variant,
+        phase_name,
+        activated_,
+        appearance_,
+        appearance_changed_,
+        release_appearance_after_restore_,
+        pending_restore_reapply_.active,
+        previewed_categories_.size(),
+        previewed_items_.size(),
+        deferred_collections_.size(),
+        preview_count_,
+        restore_count_,
+        strip_count_,
+        reapply_count_,
+    };
 }
 
 } // namespace vise_menu
