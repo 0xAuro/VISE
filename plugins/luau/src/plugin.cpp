@@ -1,6 +1,7 @@
 #include <vise.hpp>
 #include <vise_story.hpp>
 #include <vise/clothing_inventory.hpp>
+#include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
 #include <vise/text_labels.hpp>
@@ -280,6 +281,7 @@ std::uint64_t current_thread_token() noexcept
 
 std::atomic<std::uint64_t> g_next_spawn_owner_id{1u};
 std::atomic<std::uint64_t> g_next_pose_owner_id{1u};
+std::atomic<std::uint64_t> g_next_shop_owner_id{1u};
 
 constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
@@ -287,6 +289,13 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 {
     return api && api->ctx && api->size >= sizeof(vise_anim_pose_api_v1) && api->set_override &&
            api->clear_ped && api->clear_owner && api->is_hook_active;
+}
+
+[[nodiscard]] bool shop_api_usable(const vise_shop_catalog_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_shop_catalog_api_v1) &&
+           api->version == VISE_SHOP_CATALOG_API_VERSION && api->add_item && api->remove_item &&
+           api->clear_owner && api->is_available && api->get_observed_count;
 }
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
@@ -1773,6 +1782,7 @@ public:
         unload_handlers_.fill(LUA_NOREF);
         spawn_owner_id_ = g_next_spawn_owner_id.fetch_add(1u, std::memory_order_relaxed);
         pose_owner_id_ = g_next_pose_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        shop_owner_id_ = g_next_shop_owner_id.fetch_add(1u, std::memory_order_relaxed);
         text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
@@ -1795,6 +1805,7 @@ public:
         release_owned_canvases();
         release_anim_resources();
         release_pose_overrides();
+        release_shop_entries();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -1846,6 +1857,7 @@ public:
     void release_owned_subtitles(bool teardown) noexcept;
     void release_anim_resources() noexcept;
     void release_pose_overrides() noexcept;
+    void release_shop_entries() noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
@@ -2030,6 +2042,12 @@ private:
     static int anim_pose_clear_all(lua_State*);
     static int anim_pose_is_available(lua_State*);
     static const vise_anim_pose_api_v1* pose_api(lua_State* vm);
+    static int shop_is_available(lua_State*);
+    static int shop_add_item(lua_State*);
+    static int shop_remove_item(lua_State*);
+    static int shop_clear(lua_State*);
+    static int shop_observed_count(lua_State*);
+    static const vise_shop_catalog_api_v1* shop_api(lua_State* vm);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -2369,6 +2387,7 @@ private:
     };
     uint64_t spawn_owner_id_ = 0u;
     uint64_t pose_owner_id_ = 0u;
+    uint64_t shop_owner_id_ = 0u;
     uint64_t next_spawn_token_ = 1u;
     bool in_spawn_filter_ = false;
     std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
@@ -2949,6 +2968,20 @@ int Script::install_api(lua_State* vm)
     attach_anim_flag_tables(vm);
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushcfunction(vm, shop_is_available, "vise.shop.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, shop_add_item, "vise.shop.add_item");
+    lua_setfield(vm, -2, "add_item");
+    lua_pushcfunction(vm, shop_remove_item, "vise.shop.remove_item");
+    lua_setfield(vm, -2, "remove_item");
+    lua_pushcfunction(vm, shop_clear, "vise.shop.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, shop_observed_count, "vise.shop.observed_count");
+    lua_setfield(vm, -2, "observed_count");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "shop");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -6440,6 +6473,7 @@ void Script::unload(UnloadReason reason)
     release_owned_canvases();
     release_anim_resources();
     release_pose_overrides();
+    release_shop_entries();
     stop_script_audio();
     vise::luau::spatial_stop_all(this);
 }
@@ -7285,6 +7319,16 @@ struct Runtime {
         }
     }
 
+    void release_shop_resources() noexcept
+    {
+        if (active)
+            active->release_shop_entries();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_shop_entries();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -7322,6 +7366,7 @@ struct Runtime {
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
+    std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -11606,6 +11651,207 @@ void Script::release_pose_overrides() noexcept
     (void)api->clear_owner(api->ctx, pose_owner_id_);
 }
 
+const vise_shop_catalog_api_v1* Script::shop_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->shop_api.load(std::memory_order_acquire);
+    return shop_api_usable(api) ? api : nullptr;
+}
+
+void Script::release_shop_entries() noexcept
+{
+    const auto* api = runtime_ ? runtime_->shop_api.load(std::memory_order_acquire) : nullptr;
+    if (!shop_api_usable(api) || shop_owner_id_ == 0u)
+        return;
+    (void)api->clear_owner(api->ctx, shop_owner_id_);
+}
+
+namespace {
+
+int push_shop_fail(lua_State* vm, const char* message)
+{
+    lua_pushboolean(vm, 0);
+    lua_pushstring(vm, message ? message : "shop catalog unavailable");
+    return 2;
+}
+
+// Item hashes reject 0. Category and filter masks allow it.
+[[nodiscard]] bool read_shop_u32(lua_State* vm, int index, uint32_t& out, bool allow_zero)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (!text || length == 0u)
+            return false;
+        out = compute_joaat(std::string_view(text, length));
+        return allow_zero || out != 0u;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
+            return false;
+        out = static_cast<uint32_t>(value);
+        return allow_zero || out != 0u;
+    }
+    return false;
+}
+
+// Pushes `primary` or, when that field is nil, `alias`. Caller pops the value.
+void push_shop_field(lua_State* vm, int table, const char* primary, const char* alias)
+{
+    lua_getfield(vm, table, primary);
+    if (!lua_isnil(vm, -1) || !alias)
+        return;
+    lua_pop(vm, 1);
+    lua_getfield(vm, table, alias);
+}
+
+[[nodiscard]] const char* read_shop_options(lua_State* vm, int table, vise_shop_item_v1& item)
+{
+    push_shop_field(vm, table, "filter_mask", "filter_mask_match");
+    if (!lua_isnil(vm, -1)) {
+        uint32_t mask = 0u;
+        if (!read_shop_u32(vm, -1, mask, true)) {
+            lua_pop(vm, 1);
+            return "invalid filter_mask";
+        }
+        item.filter_mask_match = mask;
+    }
+    lua_pop(vm, 1);
+
+    push_shop_field(vm, table, "price", "price_override");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TNUMBER) {
+            lua_pop(vm, 1);
+            return "invalid price";
+        }
+        const double value = lua_tonumber(vm, -1);
+        const double lo = static_cast<double>(std::numeric_limits<int32_t>::min());
+        const double hi = static_cast<double>(std::numeric_limits<int32_t>::max());
+        if (!std::isfinite(value) || value < lo || value > hi || std::floor(value) != value) {
+            lua_pop(vm, 1);
+            return "invalid price";
+        }
+        item.price_override = static_cast<int32_t>(value);
+    }
+    lua_pop(vm, 1);
+
+    push_shop_field(vm, table, "force_unlock", nullptr);
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TBOOLEAN) {
+            lua_pop(vm, 1);
+            return "force_unlock must be a boolean";
+        }
+        item.force_unlock = lua_toboolean(vm, -1) != 0 ? 1u : 0u;
+    }
+    lua_pop(vm, 1);
+
+    push_shop_field(vm, table, "category", "category_hash");
+    if (!lua_isnil(vm, -1)) {
+        uint32_t category = 0u;
+        if (!read_shop_u32(vm, -1, category, true)) {
+            lua_pop(vm, 1);
+            return "invalid category";
+        }
+        item.category_hash = category;
+    }
+    lua_pop(vm, 1);
+    return nullptr;
+}
+
+} // namespace
+
+int Script::shop_is_available(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    const bool available = api && api->is_available && api->is_available(api->ctx) != 0;
+    lua_pushboolean(vm, available ? 1 : 0);
+    return 1;
+}
+
+int Script::shop_add_item(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "shop catalog unavailable");
+
+    const bool spec = lua_type(vm, 1) == LUA_TTABLE;
+    uint32_t item_hash = 0u;
+    if (spec) {
+        lua_getfield(vm, 1, "item_hash");
+        const bool ok = read_shop_u32(vm, -1, item_hash, false);
+        lua_pop(vm, 1);
+        if (!ok)
+            return push_shop_fail(vm, "invalid item hash");
+    } else if (!read_shop_u32(vm, 1, item_hash, false)) {
+        return push_shop_fail(vm, "invalid item hash");
+    }
+
+    int opts = 0;
+    if (spec) {
+        opts = 1;
+    } else if (!lua_isnoneornil(vm, 2)) {
+        if (lua_type(vm, 2) != LUA_TTABLE)
+            return push_shop_fail(vm, "options must be a table");
+        opts = 2;
+    }
+
+    vise_shop_item_v1 item{};
+    item.size = static_cast<uint32_t>(sizeof(item));
+    item.item_hash = item_hash;
+    item.filter_mask_match = 0u;
+    item.price_override = -1;
+    item.force_unlock = 1u;
+    item.category_hash = 0u;
+    if (opts != 0) {
+        if (const char* error = read_shop_options(vm, opts, item))
+            return push_shop_fail(vm, error);
+    }
+
+    auto& self = script(vm);
+    const auto status = api->add_item(api->ctx, self.shop_owner_id_, &item);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::shop_remove_item(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "shop catalog unavailable");
+    uint32_t item_hash = 0u;
+    if (!read_shop_u32(vm, 1, item_hash, false))
+        return push_shop_fail(vm, "invalid item hash");
+    const auto status = api->remove_item(api->ctx, script(vm).shop_owner_id_, item_hash);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::shop_clear(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "shop catalog unavailable");
+    (void)api->clear_owner(api->ctx, script(vm).shop_owner_id_);
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::shop_observed_count(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    const uint32_t count = api ? api->get_observed_count(api->ctx) : 0u;
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
 int Script::call_spawn_filter_trampoline(lua_State* vm)
 {
     auto* ctx = static_cast<SpawnFilterCallCtx*>(lua_touserdata(vm, 1));
@@ -12169,6 +12415,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->spawn_bridge.store(nullptr, std::memory_order_release);
         runtime->release_pose_resources();
         runtime->pose_api.store(nullptr, std::memory_order_release);
+        runtime->release_shop_resources();
+        runtime->shop_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -12304,6 +12552,20 @@ VISE_LUAU_SET_ANIM_POSE_BRIDGE(const vise_anim_pose_api_v1* bridge)
     if (runtime->pose_api.load(std::memory_order_acquire) != bridge) {
         runtime->release_pose_resources();
         runtime->pose_api.store(bridge, std::memory_order_release);
+    }
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_SHOP_BRIDGE(const vise_shop_catalog_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !shop_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    if (runtime->shop_api.load(std::memory_order_acquire) != bridge) {
+        runtime->release_shop_resources();
+        runtime->shop_api.store(bridge, std::memory_order_release);
     }
     return VISE_OK;
 }

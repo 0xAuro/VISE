@@ -42,6 +42,7 @@
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
+#include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -2502,6 +2503,410 @@ struct AnimPoseBridge {
             hook_state->disabled.store(true, std::memory_order_release);
             (void)hook_state->hook.uninstall();
         }
+    }
+};
+
+// Never freed after either hook goes live, so a game thread still inside a
+// detour keeps a valid state after uninstall.
+struct ShopCatalogHookState {
+    vise::core::JumpHook create_hook;
+    vise::core::JumpHook blocked_hook;
+    std::atomic<void*> create_original{nullptr};
+    std::atomic<void*> blocked_original{nullptr};
+    std::atomic<bool> disabled{false};
+    vise::core::ShopCatalogManager* manager = nullptr;
+    uint64_t image_base = 0u;
+};
+
+std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
+
+// Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
+// calls this impl. MSVC passes the 48-byte filter by pointer. The other five
+// slots are forwarded whole so the original keeps every bit the handler wrote.
+using ShopCreateCollectionFn = int32_t (*)(const void* filter48,
+                                           uint64_t arg1,
+                                           uint64_t arg2,
+                                           uint64_t arg3,
+                                           uint64_t arg4,
+                                           uint64_t arg5);
+
+// Nine flag bytes (qword + trailing byte) pack into bits 0..8. Weights match
+// the fill helper at 0x03E9F480: +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
+uint32_t shop_filter_mask_from_flags(uint64_t flags8, uint64_t flag9) noexcept
+{
+    uint8_t bytes[8]{};
+    std::memcpy(bytes, &flags8, sizeof(bytes));
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (bytes[i] != 0u)
+            mask |= (1u << i);
+    }
+    if (static_cast<uint8_t>(flag9) != 0u)
+        mask |= 0x100u;
+    return mask;
+}
+
+void* shop_pool_base(uint64_t image_base) noexcept
+{
+    if (image_base == 0u)
+        return nullptr;
+    const uint64_t pool = image_base + vise::core::kItemDbCollectionPoolRva;
+    constexpr uint64_t kPoolBytes = static_cast<uint64_t>(vise::core::kItemDbCollectionSlotCount) *
+                                    static_cast<uint64_t>(vise::core::kItemDbCollectionSlotStride);
+    if (pool > (std::numeric_limits<uint64_t>::max)() - kPoolBytes)
+        return nullptr;
+    const auto addr = static_cast<uintptr_t>(pool);
+    if (!is_readable_addr(addr, static_cast<std::size_t>(kPoolBytes)))
+        return nullptr;
+    return reinterpret_cast<void*>(addr);
+}
+
+struct ShopRestoreCtx {
+    ShopCatalogHookState* state = nullptr;
+};
+
+void shop_restore_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopRestoreCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager)
+        return;
+    void* const pool = shop_pool_base(ctx.state->image_base);
+    if (!pool)
+        return;
+    (void)ctx.state->manager->restore_pool(pool);
+}
+
+struct ShopCreatePostCtx {
+    ShopCatalogHookState* state = nullptr;
+    const void* filter48 = nullptr;
+    uint64_t flags8 = 0u;
+    uint64_t flag9 = 0u;
+    int32_t slot = -1;
+};
+
+void shop_create_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopCreatePostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager)
+        return;
+    if (ctx.slot < 0 ||
+        static_cast<std::size_t>(ctx.slot) >= vise::core::kItemDbCollectionSlotCount) {
+        return;
+    }
+
+    const auto slot_index = static_cast<std::size_t>(ctx.slot);
+    void* const pool = shop_pool_base(ctx.state->image_base);
+    if (!pool)
+        return;
+    auto* const slot_base = static_cast<uint8_t*>(pool) +
+                            slot_index * vise::core::kItemDbCollectionSlotStride;
+
+    uint32_t* hashes = nullptr;
+    uint16_t stock_count = 0u;
+    std::memcpy(&hashes, slot_base + vise::core::kItemDbCollectionSlotHashesOffset, sizeof(hashes));
+    std::memcpy(&stock_count, slot_base + vise::core::kItemDbCollectionSlotCountOffset,
+                sizeof(stock_count));
+
+    std::array<uint8_t, vise::core::kItemDbFilterBytesSize> filter{};
+    const uint8_t* filter_ptr = nullptr;
+    if (ctx.filter48 != nullptr &&
+        is_readable_addr(reinterpret_cast<uintptr_t>(ctx.filter48), filter.size())) {
+        std::memcpy(filter.data(), ctx.filter48, filter.size());
+        filter_ptr = filter.data();
+    }
+
+    std::array<uint32_t, vise::core::ShopCatalogManager::max_sample_hashes> samples{};
+    std::size_t sample_count = 0u;
+    if (hashes != nullptr && stock_count != 0u) {
+        sample_count = std::min<std::size_t>(stock_count, samples.size());
+        const std::size_t sample_bytes = sample_count * sizeof(uint32_t);
+        if (is_readable_addr(reinterpret_cast<uintptr_t>(hashes), sample_bytes))
+            std::memcpy(samples.data(), hashes, sample_bytes);
+        else
+            sample_count = 0u;
+    }
+
+    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags8, ctx.flag9);
+    ctx.state->manager->record_observed_collection(slot_index, filter_ptr, stock_count,
+                                                   samples.data(), sample_count, filter_mask);
+    (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+}
+
+int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
+                                      uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return 0;
+    auto* const original = reinterpret_cast<ShopCreateCollectionFn>(
+        state->create_original.load(std::memory_order_acquire));
+    if (!original)
+        return 0;
+
+    if (!state->disabled.load(std::memory_order_acquire)) {
+        // The fill path may free [slot+0x00]. Put the game pointer back first
+        // so RAGE never frees a VISE buffer on slot reuse.
+        ShopRestoreCtx restore{state};
+        const auto fault = vise::core::invoke_guarded(&shop_restore_thunk, &restore);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
+            if (state->manager)
+                state->manager->set_available(false);
+            log_runtime_fault("shop catalog restore faulted; disabled: ", filter48, fault);
+        }
+    }
+
+    const int32_t slot = original(filter48, arg1, arg2, arg3, arg4, arg5);
+    if (!state->disabled.load(std::memory_order_acquire) && slot >= 0 &&
+        static_cast<std::size_t>(slot) < vise::core::kItemDbCollectionSlotCount) {
+        ShopCreatePostCtx post{state, filter48, arg1, arg2, slot};
+        const auto fault = vise::core::invoke_guarded(&shop_create_post_thunk, &post);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
+            if (state->manager)
+                state->manager->set_available(false);
+            log_runtime_fault("shop catalog create detour faulted; disabled: ", filter48, fault);
+        }
+    }
+    return slot;
+}
+
+struct ShopBlockedPostCtx {
+    ShopCatalogHookState* state = nullptr;
+    Gta6NativeCallCtx* call = nullptr;
+};
+
+void shop_blocked_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopBlockedPostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager || !ctx.call || !ctx.call->args || !ctx.call->result)
+        return;
+    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
+    if (ctx.state->manager->is_force_unlocked(hash))
+        ctx.call->result[0] = 0;
+}
+
+void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return;
+    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        state->blocked_original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    original(ctx);
+    if (state->disabled.load(std::memory_order_acquire))
+        return;
+    ShopBlockedPostCtx post{state, ctx};
+    const auto fault = vise::core::invoke_guarded(&shop_blocked_post_thunk, &post);
+    if (fault.faulted) {
+        state->disabled.store(true, std::memory_order_release);
+        if (state->manager)
+            state->manager->set_available(false);
+        log_runtime_fault("shop catalog blocked detour faulted; disabled: ", ctx, fault);
+    }
+}
+
+struct ShopCatalogBridge {
+    void* create_target = nullptr;
+    void* blocked_target = nullptr;
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    std::atomic<ShopCatalogHookState*> hook_state{nullptr};
+    std::mutex mutex{};
+    vise::core::ShopCatalogManager manager{};
+    vise_shop_catalog_api_v1 api_table{};
+
+    ShopCatalogBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_shop_catalog_api_v1));
+        api_table.version = VISE_SHOP_CATALOG_API_VERSION;
+        api_table.ctx = this;
+        api_table.add_item = &ShopCatalogBridge::c_add_item;
+        api_table.remove_item = &ShopCatalogBridge::c_remove_item;
+        api_table.clear_owner = &ShopCatalogBridge::c_clear_owner;
+        api_table.is_available = &ShopCatalogBridge::c_is_available;
+        api_table.get_observed_count = &ShopCatalogBridge::c_observed_count;
+    }
+
+    void locate(uint64_t base, uint32_t size) noexcept
+    {
+        image_base = base;
+        image_size = size;
+        create_target = verified_prologue(vise::core::kItemDbCreateCollectionImplRva,
+                                          vise::core::kItemDbCreateCollectionImplPrologue);
+        blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
+                                           vise::core::kItemDbIsItemBlockedHandlerPrologue);
+        manager.set_available(ready());
+        log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
+                            ready() ? "shop catalog: 1.0.2.1 prologues verified"
+                                    : "shop catalog: 1.0.2.1 prologues did not match");
+    }
+
+    [[nodiscard]] bool ready() const noexcept
+    {
+        return create_target != nullptr && blocked_target != nullptr;
+    }
+
+    // First add_item, or an explicit observe request, installs both hooks.
+    // Until then the prologues are only compared and no bytes are patched.
+    vise_status_t enable_observe() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return ensure_installed_locked() ? VISE_OK : VISE_ERR_UNAVAILABLE;
+    }
+
+    void shutdown() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto* const state = hook_state.load(std::memory_order_acquire);
+        if (state) {
+            void* const pool = shop_pool_base(state->image_base);
+            if (pool)
+                (void)manager.restore_pool(pool);
+            state->disabled.store(true, std::memory_order_release);
+            if (pool)
+                (void)manager.restore_pool(pool);
+            (void)state->create_hook.uninstall();
+            (void)state->blocked_hook.uninstall();
+            if (pool)
+                (void)manager.restore_pool(pool);
+        }
+        manager.set_available(false);
+    }
+
+    const vise_shop_catalog_api_v1* api() noexcept { return &api_table; }
+
+    ~ShopCatalogBridge() noexcept { shutdown(); }
+
+private:
+    [[nodiscard]] void* verified_prologue(uint32_t rva,
+                                          const std::array<uint8_t, 16>& prologue) const noexcept
+    {
+        if (image_base == 0u || image_size == 0u ||
+            static_cast<uint64_t>(rva) >= image_size ||
+            prologue.size() > static_cast<std::size_t>(image_size - rva)) {
+            return nullptr;
+        }
+        const auto address = static_cast<uintptr_t>(image_base + rva);
+        if (!is_exec_in_image_bounds(address, image_base, image_size) ||
+            !is_readable_addr(address, prologue.size())) {
+            return nullptr;
+        }
+        auto* const code = reinterpret_cast<void*>(address);
+        return vise::core::shop_catalog_prologue_matches(code, prologue.size(), prologue) ? code
+                                                                                          : nullptr;
+    }
+
+    [[nodiscard]] bool ensure_installed_locked() noexcept
+    {
+        auto* const existing = hook_state.load(std::memory_order_acquire);
+        if (existing != nullptr)
+            return !existing->disabled.load(std::memory_order_acquire);
+        if (!ready())
+            return false;
+
+        auto state = std::unique_ptr<ShopCatalogHookState>(new (std::nothrow) ShopCatalogHookState());
+        if (!state)
+            return false;
+        state->manager = &manager;
+        state->image_base = image_base;
+
+        auto* const prev = g_shop_catalog_hook.exchange(state.get(), std::memory_order_acq_rel);
+        std::string create_error;
+        if (!state->create_hook.install(
+                create_target, reinterpret_cast<void*>(&shop_create_collection_detour),
+                std::span<const uint8_t>(vise::core::kItemDbCreateCollectionImplPrologue.data(),
+                                         vise::core::kItemDbCreateCollectionImplPrologue.size()),
+                6u, std::nullopt, &create_error, &state->create_original)) {
+            g_shop_catalog_hook.store(prev, std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("shop catalog create hook install failed: ") + create_error);
+            return false;
+        }
+
+        std::string blocked_error;
+        if (!state->blocked_hook.install(
+                blocked_target, reinterpret_cast<void*>(&shop_item_blocked_detour),
+                std::span<const uint8_t>(vise::core::kItemDbIsItemBlockedHandlerPrologue.data(),
+                                         vise::core::kItemDbIsItemBlockedHandlerPrologue.size()),
+                6u, std::nullopt, &blocked_error, &state->blocked_original)) {
+            state->disabled.store(true, std::memory_order_release);
+            (void)state->create_hook.uninstall();
+            hook_state.store(state.release(), std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("shop catalog blocked hook install failed: ") + blocked_error);
+            return false;
+        }
+
+        hook_state.store(state.release(), std::memory_order_release);
+        log_runtime_info("shop catalog hooks installed");
+        return true;
+    }
+
+    static vise::core::ShopItemRegistration registration_from(uint64_t owner_tag,
+                                                              const vise_shop_item_v1* item) noexcept
+    {
+        vise::core::ShopItemRegistration reg{};
+        reg.item_hash = item->item_hash;
+        reg.owner_tag = owner_tag;
+        reg.filter_mask_match = item->filter_mask_match;
+        reg.price_override = item->price_override;
+        reg.force_unlock = item->force_unlock != 0u;
+        reg.category_hash = item->category_hash;
+        return reg;
+    }
+
+    static vise_status_t VISE_CALL c_add_item(void* ctx, uint64_t owner_tag,
+                                              const vise_shop_item_v1* item) noexcept
+    {
+        if (!ctx || !item || item->size < sizeof(vise_shop_item_v1) || item->item_hash == 0u ||
+            owner_tag == 0u) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        if (self.enable_observe() != VISE_OK)
+            return VISE_ERR_UNAVAILABLE;
+        return self.manager.add_item(registration_from(owner_tag, item));
+    }
+
+    static vise_status_t VISE_CALL c_remove_item(void* ctx, uint64_t owner_tag,
+                                                 uint32_t item_hash) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.remove_item(owner_tag, item_hash);
+    }
+
+    static uint32_t VISE_CALL c_clear_owner(void* ctx, uint64_t owner_tag) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return 0u;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.clear_owner(owner_tag);
+    }
+
+    static int32_t VISE_CALL c_is_available(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        const auto& self = *static_cast<const ShopCatalogBridge*>(ctx);
+        if (!self.ready())
+            return 0;
+        const auto* state = self.hook_state.load(std::memory_order_acquire);
+        if (state && state->disabled.load(std::memory_order_acquire))
+            return 0;
+        return 1;
+    }
+
+    static uint32_t VISE_CALL c_observed_count(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0u;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return static_cast<uint32_t>(self.manager.observed_count());
     }
 };
 
@@ -4968,6 +5373,7 @@ private:
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             SpawnInterceptHooks spawn_intercept_hooks{};
             AnimPoseBridge anim_pose_bridge{};
+            ShopCatalogBridge shop_catalog_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -5731,6 +6137,7 @@ private:
                     matched_base, match->identity.image_size,
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
                 anim_pose_bridge.locate(matched_base, match->identity.image_size);
+                shop_catalog_bridge.locate(matched_base, match->identity.image_size);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -6960,6 +7367,24 @@ private:
                 }
             }
 
+            const auto luau_set_shop_bridge =
+                manager.find_loaded_symbol<vise_luau_set_shop_bridge_fn>(
+                    "vise_luau_set_shop_bridge", "vise-luau.asi");
+            bool luau_shop_bound = false;
+            if (luau_set_shop_bridge != nullptr) {
+                const vise_status_t bound = luau_set_shop_bridge(shop_catalog_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_shop_bound = true;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau shop catalog bridge bound (ready=") +
+                            (shop_catalog_bridge.ready() ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau shop catalog bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -7345,6 +7770,11 @@ private:
                 (void)luau_set_anim_pose_bridge(nullptr);
                 luau_anim_pose_bound = false;
             }
+            if (luau_shop_bound && luau_set_shop_bridge != nullptr) {
+                (void)luau_set_shop_bridge(nullptr);
+                luau_shop_bound = false;
+            }
+            shop_catalog_bridge.shutdown();
             if (luau_spawn_bound && luau_set_spawn_bridge != nullptr) {
                 (void)luau_set_spawn_bridge(nullptr);
                 luau_spawn_bound = false;

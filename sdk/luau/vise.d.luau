@@ -8106,6 +8106,33 @@ type ViseAnimApi = {
     list_custom: () -> { ViseAnimCustomAsset },
 }
 
+type ViseShopItemOptions = {
+    -- 0 (the default) injects into every weapon or shop collection.
+    -- A non-zero value must be fully present in the collection's packed filter bits.
+    filter_mask: number?,
+    -- -1 (the default) keeps the stock price.
+    price: number?,
+    -- Defaults to true. Forces _ITEMDATABASE_IS_ITEM_BLOCKED to report the item as unblocked.
+    force_unlock: boolean?,
+    -- Optional category. A string is hashed with the same JOAAT32 vise.joaat uses.
+    category: (number | string)?,
+}
+
+type ViseShopApi = {
+    -- True once the 1.0.2.1 shop prologues have been verified.
+    -- Hooks stay unpatched until the first add_item from any script.
+    is_available: () -> boolean,
+    -- Registers one item for this script. A string is a JOAAT32 name, not a hex literal.
+    -- Registrations are removed on hot-reload and unload. False plus a status
+    -- when the hash is refused or the catalog bridge is not bound.
+    add_item: (item_hash: number | string, opts: ViseShopItemOptions?) -> (boolean, string?),
+    remove_item: (item_hash: number | string) -> (boolean, string?),
+    -- Drops every item this script registered.
+    clear: () -> (boolean, string?),
+    -- How many shop collections are retained in the 16-entry ring (0..16).
+    observed_count: () -> number,
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -8148,6 +8175,7 @@ type ViseApi = {
     subtitle: ViseSubtitleApi,
     wardrobe: ViseWardrobeApi,
     anim: ViseAnimApi,
+    shop: ViseShopApi,
     spawn: ViseSpawnApi,
 }
 

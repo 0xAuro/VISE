@@ -239,6 +239,17 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_anim_pose_bridge_fn)(
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
         vise_luau_set_anim_pose_bridge
 
+/* Bind or clear the gun-shop catalog table (vise.shop). Passing NULL clears
+ * the bridge and releases script shop registrations. The struct lives in
+ * vise/shop_catalog.hpp; this header stays C-compatible. */
+struct vise_shop_catalog_api_v1;
+typedef vise_status_t (VISE_CALL *vise_luau_set_shop_bridge_fn)(
+    const struct vise_shop_catalog_api_v1 *bridge);
+
+#define VISE_LUAU_SET_SHOP_BRIDGE \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
+        vise_luau_set_shop_bridge
+
 /* Invoke registered vise.ui.on_menu (when overlay_open != 0) and vise.ui.on_hud
  * (every frame) callbacks across all loaded scripts on the render thread.
  * Thread-safe with respect to script ticks; vise.native.call remains unavailable
