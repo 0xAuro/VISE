@@ -1,6 +1,7 @@
 #include <vise/subtitle.hpp>
 
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,22 +62,31 @@ void fake_remove(void* sd, uint32_t* handle_ptr)
     *handle_ptr = 0u;
 }
 
+void trigger_fault()
+{
+#if defined(_WIN32)
+    const volatile uintptr_t addr = 0x40u;
+    *reinterpret_cast<volatile int*>(addr) = 1;
+#else
+    std::raise(SIGSEGV);
+#endif
+}
+
 void* faulting_get_data()
 {
-    volatile int* bad = nullptr;
-    return reinterpret_cast<void*>(static_cast<uintptr_t>(*bad));
+    trigger_fault();
+    return nullptr;
 }
 
 uint32_t faulting_add(void*, uint32_t, const char*)
 {
-    volatile int* bad = nullptr;
-    return static_cast<uint32_t>(*bad);
+    trigger_fault();
+    return 0u;
 }
 
 void faulting_remove(void*, uint32_t*)
 {
-    volatile int* bad = nullptr;
-    *bad = 1;
+    trigger_fault();
 }
 
 bool fake_thread_ready() noexcept
