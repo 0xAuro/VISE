@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -229,10 +230,19 @@ struct Dx12ImGuiStats {
     uint32_t height = 0u;
     uint32_t buffer_count = 0u;
     uint32_t resize_count = 0u;
+    double fps = 0.0;
     bool imgui_initialized = false;
     bool visible = false;
     bool wndproc_hooked = false;
     HRESULT last_hr = S_OK;
+};
+
+struct Dx12ScreenshotResult {
+    bool ok = false;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<uint8_t> rgba;
+    std::string error;
 };
 
 // Self-contained DX12 + Dear ImGui in-game overlay renderer.
@@ -341,6 +351,10 @@ public:
 
     Dx12ImGuiStats stats() const noexcept;
     HWND window() const noexcept;
+
+    // Queues a one-shot DX12 backbuffer readback on the next Present and waits up to
+    // timeout_ms. Safe to call from any thread (e.g. DevBridge HTTP worker).
+    Dx12ScreenshotResult capture_backbuffer(uint32_t timeout_ms = 2000u) noexcept;
 
     // Loads (once) and draws a texture from a path relative to the asset root.
     bool draw_image_texture(const std::string& relative_path, float x, float y,
@@ -521,6 +535,9 @@ private:
     void retire_canvas_locked(std::vector<LiveCanvas>::iterator it);
     void flush_live_canvases(uint32_t frame_slot) noexcept;
     void release_canvas_gpu_resources() noexcept;
+    void process_pending_screenshot() noexcept;
+    void abort_pending_screenshot(const char* reason) noexcept;
+    void release_screenshot_gpu_resources() noexcept;
 
     VtableHook present_hook_{};
     VtableHook present1_hook_{};
@@ -642,6 +659,26 @@ private:
     std::atomic<uint32_t> reported_buffer_count_{0u};
     std::atomic<uint32_t> resize_count_{0u};
     std::atomic<HRESULT> last_hr_{S_OK};
+    std::atomic<uint32_t> fps_x100_{0u};
+    ULONGLONG fps_window_start_ms_ = 0u;
+    uint64_t fps_window_frames_ = 0u;
+
+    struct PendingScreenshot {
+        bool requested = false;
+        bool completed = false;
+        Dx12ScreenshotResult result{};
+    };
+    std::mutex screenshot_call_mutex_{};
+    std::mutex screenshot_mutex_{};
+    std::condition_variable screenshot_cv_{};
+    PendingScreenshot pending_screenshot_{};
+    bool screenshot_shutting_down_ = false;
+    std::atomic<bool> screenshot_pending_{false};
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> screenshot_allocator_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> screenshot_cmd_list_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> screenshot_fence_;
+    HANDLE screenshot_fence_event_ = nullptr;
+    UINT64 screenshot_fence_value_ = 0u;
 };
 
 // Builds a public ABI 1.4 2D overlay drawing vtable backed by the active DX12 ImGui overlay.

@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
@@ -4149,6 +4150,10 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
+           (config.dev_bridge_enabled
+                ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
+                   (config.dev_bridge_token.empty() ? "" : " dev_bridge_auth=bearer"))
+                : "") +
            " profiles_dir='" + config.profiles_dir +
            "' plugins_dir='" + config.plugins_dir +
            "' scripts_dir='" + config.scripts_dir + "'";
@@ -4369,12 +4374,18 @@ public:
         }
         log(VISE_LOG_INFO,
             "vise_core bootstrap started; version=" + bundle_version + "; root=" + path_to_utf8(root_path));
+        {
+            std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+            bundle_version_ = bundle_version;
+            start_time_ = std::chrono::steady_clock::now();
+        }
 
         TraceConfig trace_config;
         const auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
         vise::core::CoreConfig config{};
         if (config_result.ok) {
             config = config_result.config;
+            vise::core::apply_dev_bridge_env_overrides(config);
             if (config_result.file_found) {
                 log(VISE_LOG_INFO,
                     "loaded config from 'vise.ini': " + format_config_summary(config));
@@ -4384,6 +4395,7 @@ public:
             }
         } else {
             config = config_result.config; // every line that did parse; defaults for the rest
+            vise::core::apply_dev_bridge_env_overrides(config);
             log(VISE_LOG_WARN,
                 "problem in 'vise.ini' (" + config_result.error +
                     "); using: " + format_config_summary(config));
@@ -4533,10 +4545,31 @@ private:
     void log(vise_log_level_t level, std::string_view message)
     {
         // Keep the history even when vise.log cannot be opened (ABI 1.7 read_log).
-        (void)log_history_.append(level, message);
+        const uint64_t prev_seq = log_history_.last_sequence();
+        const uint64_t new_seq = log_history_.append(level, message);
+        if (new_seq > prev_seq) {
+            const uint64_t now_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            std::lock_guard<std::mutex> ts_lock(log_ts_mutex_);
+            const uint64_t count = new_seq - prev_seq;
+            const uint64_t first = (count > VISE_LOG_HISTORY_LINES)
+                                       ? (new_seq - VISE_LOG_HISTORY_LINES + 1u)
+                                       : (prev_seq + 1u);
+            for (uint64_t s = first; s <= new_seq; ++s) {
+                log_timestamps_[static_cast<std::size_t>(s % VISE_LOG_HISTORY_LINES)] = {s, now_ms};
+            }
+        }
         // vise.log is written on the log writer's own thread. An error waits
         // until it is on the file, in case the game dies right after it.
         log_writer_.write_line(log_level_label(level), message, level >= VISE_LOG_ERROR);
+    }
+
+    uint64_t lookup_log_timestamp_ms(uint64_t seq) const noexcept
+    {
+        std::lock_guard<std::mutex> ts_lock(log_ts_mutex_);
+        const auto& slot = log_timestamps_[static_cast<std::size_t>(seq % VISE_LOG_HISTORY_LINES)];
+        return (slot.seq == seq) ? slot.timestamp_ms : 0u;
     }
 
     static void plugin_log_sink(void* context,
@@ -4655,6 +4688,164 @@ private:
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
         try {
+            struct DevBridgeRuntimeState {
+                std::mutex mutex;
+                std::string build = "unmatched";
+                vise::offline::Core* core = nullptr;
+                vise::offline::PluginManager* manager = nullptr;
+                vise_luau_dev_list_scripts_fn luau_list_scripts = nullptr;
+                vise_luau_dev_reload_fn luau_reload = nullptr;
+                vise_luau_dev_eval_fn luau_eval = nullptr;
+            };
+
+            DevBridgeRuntimeState dev_bridge_state{};
+            vise::core::DevBridge dev_bridge{};
+            struct DevBridgeStopGuard {
+                vise::core::DevBridge& bridge;
+                DevBridgeRuntimeState& state;
+                bool stopped = false;
+
+                ~DevBridgeStopGuard() { reset(); }
+
+                void reset()
+                {
+                    if (stopped)
+                        return;
+                    stopped = true;
+                    {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        state.core = nullptr;
+                        state.manager = nullptr;
+                        state.luau_list_scripts = nullptr;
+                        state.luau_reload = nullptr;
+                        state.luau_eval = nullptr;
+                    }
+                    bridge.stop();
+                }
+            } dev_bridge_outer_guard{dev_bridge, dev_bridge_state};
+
+            if (config.dev_bridge_enabled) {
+                vise::core::DevBridgeConfig db_cfg{};
+                db_cfg.enabled = true;
+                db_cfg.bind_address = "127.0.0.1";
+                db_cfg.port = config.dev_bridge_port;
+                db_cfg.token = config.dev_bridge_token;
+
+                vise::core::DevBridgeCallbacks db_cb{};
+                db_cb.log_history = &log_history_;
+                db_cb.lookup_log_timestamp_ms = [this](uint64_t seq) {
+                    return lookup_log_timestamp_ms(seq);
+                };
+                db_cb.log = [this](vise_log_level_t lvl, std::string_view msg) {
+                    log(lvl, msg);
+                };
+                db_cb.get_health = [this, &dev_bridge_state]() {
+                    vise::core::DevBridgeHealth h{};
+                    {
+                        std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+                        h.vise_version = bundle_version_;
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= start_time_) {
+                            h.uptime_ms = static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    now - start_time_).count());
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        h.build = dev_bridge_state.build;
+                        h.luau_eval_ready = (dev_bridge_state.luau_eval != nullptr);
+                    }
+                    h.tick_count = g_tick_count.load(std::memory_order_relaxed);
+                    h.game_thread_ready =
+                        (g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE) &&
+                        (h.tick_count > 0u);
+                    h.plugin_count = g_loaded_plugins.load(std::memory_order_relaxed);
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                    {
+                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                        if (g_active_dx12_overlay != nullptr && g_active_dx12_overlay->installed()) {
+                            h.overlay_installed = true;
+                            h.fps = g_active_dx12_overlay->stats().fps;
+                        }
+                    }
+#endif
+                    return h;
+                };
+                db_cb.get_perf = [&dev_bridge_state]() {
+                    vise::offline::Core* active_core = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        active_core = dev_bridge_state.core;
+                    }
+                    return active_core ? active_core->perf_budget()
+                                       : vise::PerfBudgetTracker::Snapshot{};
+                };
+                db_cb.get_plugins = [&dev_bridge_state]() {
+                    std::vector<vise::core::DevBridgePluginInfo> out;
+                    vise::offline::PluginManager* active_mgr = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        active_mgr = dev_bridge_state.manager;
+                    }
+                    if (!active_mgr)
+                        return out;
+                    for (const auto& name : active_mgr->loaded_names()) {
+                        out.push_back({name, "", true});
+                    }
+                    for (const auto& name : active_mgr->plain_names()) {
+                        out.push_back({name, "plain", true});
+                    }
+                    return out;
+                };
+                db_cb.get_luau_list_scripts = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_list_scripts;
+                };
+                db_cb.get_luau_reload = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_reload;
+                };
+                db_cb.get_luau_eval = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_eval;
+                };
+                db_cb.capture_screenshot = [](uint32_t timeout_ms) {
+                    vise::core::DevBridgeScreenshot out{};
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                    vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
+                    {
+                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                        active_overlay = g_active_dx12_overlay;
+                    }
+                    if (active_overlay == nullptr || !active_overlay->installed()) {
+                        out.error = "DX12 overlay is not installed";
+                        return out;
+                    }
+                    auto shot = active_overlay->capture_backbuffer(timeout_ms);
+                    out.ok = shot.ok;
+                    out.width = shot.width;
+                    out.height = shot.height;
+                    out.rgba = std::move(shot.rgba);
+                    out.error = std::move(shot.error);
+#else
+                    (void)timeout_ms;
+                    out.error = "DX12 overlay support disabled in this build";
+#endif
+                    return out;
+                };
+
+                std::string db_error;
+                if (dev_bridge.start(db_cfg, std::move(db_cb), &db_error)) {
+                    log(VISE_LOG_INFO,
+                        "DevBridge HTTP server listening on http://127.0.0.1:" +
+                            std::to_string(dev_bridge.bound_port()) +
+                            (config.dev_bridge_token.empty() ? " (no auth token)" : " (bearer auth enabled)"));
+                } else {
+                    log(VISE_LOG_WARN, "DevBridge failed to start: " + db_error);
+                }
+            }
+
             std::optional<vise::core::MappedImageMatch> match;
             const vise::core::Profile* matched_profile = nullptr;
             const auto poll_interval = std::chrono::milliseconds(config.poll_interval_ms);
@@ -6969,6 +7160,30 @@ private:
             }
 #endif
 
+            // Stop DevBridge BEFORE overlay, script bridge, core, or plugin manager unwind.
+            {
+                const auto luau_dev_list =
+                    manager.find_loaded_symbol<vise_luau_dev_list_scripts_fn>(
+                        "vise_luau_dev_list_scripts", "vise-luau.asi");
+                const auto luau_dev_reload =
+                    manager.find_loaded_symbol<vise_luau_dev_reload_fn>(
+                        "vise_luau_dev_reload", "vise-luau.asi");
+                const auto luau_dev_eval =
+                    manager.find_loaded_symbol<vise_luau_dev_eval_fn>(
+                        "vise_luau_dev_eval", "vise-luau.asi");
+                std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                dev_bridge_state.build = matched_profile->build;
+                dev_bridge_state.core = &core;
+                dev_bridge_state.manager = &manager;
+                dev_bridge_state.luau_list_scripts = luau_dev_list;
+                dev_bridge_state.luau_reload = luau_dev_reload;
+                dev_bridge_state.luau_eval = luau_dev_eval;
+            }
+            struct DevBridgeSessionGuard {
+                DevBridgeStopGuard& outer;
+                ~DevBridgeSessionGuard() { outer.reset(); }
+            } dev_bridge_session_guard{dev_bridge_outer_guard};
+
             // Stop dispatch before the plugin manager unwinds on an exception.
             struct ScriptBridgeTeardown {
                 ~ScriptBridgeTeardown() { clear_script_bridge(); }
@@ -7069,6 +7284,12 @@ private:
                 overlay_install.join();
             }
 #endif
+            if (dev_bridge.running()) {
+                dev_bridge_outer_guard.reset();
+                log(VISE_LOG_INFO, "DevBridge HTTP server stopped");
+            } else {
+                dev_bridge_outer_guard.reset();
+            }
             if (!vise::core::game_ui_restore_map_strip(g_game_ui, std::chrono::milliseconds(500)))
                 log(VISE_LOG_WARN, "game ui: timed out restoring the stock map strip");
             if (using_script_thread_hook) {
@@ -7214,8 +7435,18 @@ private:
         }
     }
 
+    struct LogTimestampSlot {
+        uint64_t seq = 0u;
+        uint64_t timestamp_ms = 0u;
+    };
+
     std::mutex lifecycle_mutex_;
+    mutable std::mutex meta_mutex_;
+    std::string bundle_version_ = "0.7.1";
+    std::chrono::steady_clock::time_point start_time_ = std::chrono::steady_clock::now();
     vise::core::LogHistory log_history_;
+    mutable std::mutex log_ts_mutex_;
+    std::array<LogTimestampSlot, VISE_LOG_HISTORY_LINES> log_timestamps_{};
     vise::core::LogWriter log_writer_;
     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};
     std::mutex wait_mutex_;
