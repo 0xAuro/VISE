@@ -17139,10 +17139,6 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
             notify("Local player not ready");
             return;
         }
-        if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, hash64)) {
-            notify("Object model not valid in build: " + resolved_label);
-            return;
-        }
         const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
         const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
         if (!finite_vec3(pos)) {
@@ -17161,11 +17157,12 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
         pending_obj_spawn_.model_hash = hash64;
         pending_obj_spawn_.label = resolved_label;
         pending_obj_spawn_.spawn_pos = spawn_pos;
+        pending_obj_spawn_.spawn_heading = safe_hdg;
         pending_obj_spawn_.place_on_ground = place_on_ground;
         pending_obj_spawn_.spawn_frozen = spawn_frozen;
         pending_obj_spawn_.dynamic = dynamic;
 
-        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64);
+        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64, false);
         inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, spawn_pos);
         notify("Loading prop " + resolved_label + "...");
     });
@@ -17194,6 +17191,10 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
 
     auto abort_obj = [&](const std::string& msg, bool spawned = false) {
         if (!scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task)) {
+            if (!pending_obj_spawn_.abort_notified && !msg.empty()) {
+                pending_obj_spawn_.abort_notified = true;
+                notify(msg);
+            }
             return;
         }
         const bool from_set = pending_obj_spawn_.rotation.has_value();
@@ -17215,31 +17216,38 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
     }
 
     // Poll every tick when waiting on a live TLS async object task or retrying transient token lookup;
-    // throttle legacy polling to 80ms.
+    // keep model request refresh at 50ms.
     const bool fast_poll =
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingEntity && pending_obj_spawn_.use_task_spawner) ||
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel && pending_obj_spawn_.spawn_task.submit_retries > 0);
-    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.08) {
+    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.05) {
         return;
     }
+    const bool refresh_model = (pending_obj_spawn_.poll_timer_sec >= 0.05);
     pending_obj_spawn_.poll_timer_sec = 0.0;
 
     if (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel) {
-        if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash)) {
+        if (refresh_model) {
+            inv_.call<void>(natives::hash::REQUEST_MODEL, pending_obj_spawn_.model_hash, false);
+        }
+        const bool loaded =
+            (inv_.call<uint64_t>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash) & 0xFFu) != 0u;
+        if (!loaded) {
+            if (pending_obj_spawn_.elapsed_sec > 6.0) {
+                abort_obj("Prop didn't load: " + pending_obj_spawn_.label);
+            }
             return;
         }
         // On live GTA VI 1.0.2.1 (game_image_base() != 0), ALWAYS use the TLS object task token spawner
-        // and NEVER fall back to create_object_no_offset_async(..., resId=0), which faults in 0x0192D41A.
-        // Only use the offline fallback when game_image_base() == 0 (offline/mocked tests).
+        // (with imported/shared program lending) and NEVER pass token=0 (faults in 0x0192D41A).
+        // Cell 6 (dynamic) stays false on create; physics/freeze is applied after entity creation.
         if (scarlett::game_image_base() != 0u) {
-            constexpr int32_t kMaxTaskSubmitRetries = 90;
-            const int32_t retries = pending_obj_spawn_.spawn_task.submit_retries;
             std::string reason;
             if (scarlett::submit_object_create_task(
                     inv_,
                     pending_obj_spawn_.model_hash,
                     pending_obj_spawn_.spawn_pos,
-                    pending_obj_spawn_.dynamic,
+                    false,
                     false,
                     0u,
                     pending_obj_spawn_.spawn_task,
@@ -17249,8 +17257,8 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
                 pending_obj_spawn_.elapsed_sec = 0.0;
                 return;
             }
-            if (scarlett::is_transient_task_token_reason(reason) && retries < kMaxTaskSubmitRetries) {
-                pending_obj_spawn_.spawn_task.submit_retries = retries + 1;
+            if (scarlett::is_transient_task_token_reason(reason)) {
+                pending_obj_spawn_.spawn_task.submit_retries += 1;
                 return;
             }
             const std::string detail = reason.empty() ? "unknown" : reason;
@@ -17259,6 +17267,7 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
             return;
         }
 
+        // Offline/mocked unit-test fallback only (game_image_base() == 0).
         pending_obj_spawn_.use_task_spawner = false;
         const uint64_t task = natives::create_object_no_offset_async(
             inv_,
@@ -17305,13 +17314,17 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, obj, true, true);
-        if (pending_obj_spawn_.place_on_ground) {
-            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, true, false);
-        }
         if (pending_obj_spawn_.rotation) {
             inv_.call<void>(natives::hash::SET_ENTITY_ROTATION, obj, *pending_obj_spawn_.rotation, int32_t{2}, true);
+        } else {
+            inv_.call<void>(natives::hash::SET_ENTITY_HEADING, obj, pending_obj_spawn_.spawn_heading);
         }
-        if (pending_obj_spawn_.spawn_frozen) {
+        if (pending_obj_spawn_.place_on_ground) {
+            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, false, false);
+        }
+        if (pending_obj_spawn_.dynamic) {
+            inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, false);
+        } else if (pending_obj_spawn_.spawn_frozen) {
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, true);
         }
         inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, pending_obj_spawn_.collision, true, false);

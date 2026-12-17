@@ -1098,6 +1098,22 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
 #endif
 }
 
+bool seh_write_u64(uintptr_t addr, uint64_t value) noexcept {
+    if (addr < 0x10000u) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        *reinterpret_cast<uint64_t*>(addr) = value;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
 uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     const uintptr_t blk = read_tls_block(slot);
     if (blk == 0u) {
@@ -1105,14 +1121,6 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     }
     uintptr_t ctx = 0u;
     if (!safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
-        return 0u;
-    }
-    // Verify the VM frame stack is non-empty (m_pCurrentFrame >= m_pFrameStackBase) before
-    // calling vtable[4] (0x003DD2E0), which walks backwards from [ctx+0x48] until [frame+0x18] != 0.
-    uintptr_t frame_base = 0u;
-    uintptr_t cur_frame = 0u;
-    if (!safe_read(ctx + 0x40u, frame_base) || !safe_read(ctx + 0x48u, cur_frame) ||
-        frame_base < 0x10000u || cur_frame < frame_base) {
         return 0u;
     }
     uintptr_t vtbl = 0u;
@@ -3763,6 +3771,333 @@ uint32_t find_script_task_token_diag(uintptr_t base,
     return 0u;
 }
 
+constexpr uintptr_t kSharedRuntimeProgramBases[] = {0x550000000ull, 0x548000000ull};
+
+bool looks_like_script_program(uintptr_t prog) noexcept {
+    if (prog < 0x10000u || !is_readable_region(prog, 0x150u)) {
+        return false;
+    }
+    uint32_t count = 0u;
+    uintptr_t tab = 0u;
+    if (!safe_read(prog + 0x144u, count) || count == 0u || count > 512u ||
+        !safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
+        !is_readable_region(tab, 24u)) {
+        return false;
+    }
+    return true;
+}
+
+// Full-pass task token scan for any script program (current or lent), cached including misses.
+uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
+    if (prog < 0x10000u || type_hash == 0u) {
+        return 0u;
+    }
+    struct TokenEntry {
+        uintptr_t prog = 0u;
+        uint64_t hash = 0u;
+        uint32_t token = 0u;
+    };
+    static std::vector<TokenEntry> s_known;
+    for (const auto& entry : s_known) {
+        if (entry.prog == prog && entry.hash == type_hash) {
+            return entry.token;
+        }
+    }
+
+    uintptr_t tab = 0u;
+    uint32_t count = 0u;
+    if (!safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
+        !safe_read(prog + 0x144u, count) || count == 0u || count > 64u) {
+        return 0u;
+    }
+
+    ReadableRegionCache region_cache{};
+    constexpr uint32_t kRecStride = 136u;
+    constexpr uint32_t kBatchCount = 128u;
+    static std::array<uint8_t, kBatchCount * kRecStride> buf{};
+    uint32_t found = 0u;
+
+    for (uint32_t i = 0u; i < count && i < 64u && found == 0u; ++i) {
+        struct TypeRangeEntry {
+            uintptr_t mod;
+            uint64_t reserved;
+            uint32_t base_token;
+            uint32_t end_token;
+        };
+        static_assert(sizeof(TypeRangeEntry) == 24u);
+
+        TypeRangeEntry e{};
+        if (!safe_read_bytes_cached(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
+                                    &e, sizeof(e), region_cache) ||
+            e.mod < 0x10000u || e.end_token <= e.base_token ||
+            (e.end_token - e.base_token) > 200000u) {
+            continue;
+        }
+        uintptr_t recs = 0u;
+        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache) ||
+            recs < 0x10000u) {
+            continue;
+        }
+        for (uint32_t first = e.base_token; first < e.end_token && found == 0u; first += kBatchCount) {
+            const uint32_t n = std::min<uint32_t>(kBatchCount, e.end_token - first);
+            const uintptr_t blk =
+                recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
+            if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
+                break;
+            }
+            for (uint32_t t = 0u; t < n; ++t) {
+                uint64_t h = 0u;
+                std::memcpy(&h, buf.data() + static_cast<size_t>(t) * kRecStride + 0x10u, sizeof(h));
+                if (h == type_hash) {
+                    found = first + t;
+                    break;
+                }
+            }
+        }
+    }
+
+    try {
+        if (s_known.size() > 256u) {
+            s_known.clear();
+        }
+        s_known.push_back(TokenEntry{prog, type_hash, found});
+    } catch (...) {
+    }
+    return found;
+}
+
+// Find an imported or shared runtime script program that owns a token for `type_hash`.
+uintptr_t find_lender_program(uintptr_t prog, uint64_t type_hash) noexcept {
+    if (prog < 0x10000u || type_hash == 0u) {
+        return 0u;
+    }
+    struct LenderEntry {
+        uintptr_t prog = 0u;
+        uint64_t hash = 0u;
+        uintptr_t lender = 0u;
+    };
+    static std::vector<LenderEntry> s_known;
+    for (const auto& entry : s_known) {
+        if (entry.prog == prog && entry.hash == type_hash) {
+            return entry.lender;
+        }
+    }
+
+    uintptr_t found = 0u;
+    try {
+        std::vector<uintptr_t> seen{prog};
+        std::vector<uintptr_t> queue{prog};
+        for (size_t qi = 0u; qi < queue.size() && qi < 64u && found == 0u; ++qi) {
+            const uintptr_t at = queue[qi];
+            uintptr_t tab = 0u;
+            uint32_t count = 0u;
+            if (!safe_read(at + 0x148u, tab) || tab < 0x10000u ||
+                !safe_read(at + 0x144u, count) || count == 0u) {
+                continue;
+            }
+            const uint32_t limit = std::min<uint32_t>(count, 512u);
+            for (uint32_t i = 0u; i < limit && found == 0u; ++i) {
+                const uintptr_t entry_addr = tab + static_cast<uintptr_t>(i) * 24u;
+                if (!is_readable_region(entry_addr, 24u)) {
+                    break;
+                }
+                uintptr_t imp = 0u;
+                if (!safe_read(entry_addr, imp) || imp < 0x10000u) {
+                    continue;
+                }
+                if (std::find(seen.begin(), seen.end(), imp) != seen.end() ||
+                    !looks_like_script_program(imp)) {
+                    continue;
+                }
+                seen.push_back(imp);
+                if (scan_program_task_token(imp, type_hash) != 0u) {
+                    found = imp;
+                } else {
+                    queue.push_back(imp);
+                }
+            }
+        }
+    } catch (...) {
+    }
+
+    if (found == 0u) {
+        for (const uintptr_t candidate : kSharedRuntimeProgramBases) {
+            if (candidate != prog && looks_like_script_program(candidate) &&
+                scan_program_task_token(candidate, type_hash) != 0u) {
+                found = candidate;
+                break;
+            }
+        }
+    }
+
+    try {
+        if (s_known.size() > 64u) {
+            s_known.clear();
+        }
+        s_known.push_back(LenderEntry{prog, type_hash, found});
+    } catch (...) {
+    }
+    return found;
+}
+
+// Temporarily lends another script program to the active thread for one async create native call
+// when the current thread's program does not import the required task type. Restores immediately.
+struct ProgramLend {
+    uintptr_t patch_addr = 0u;
+    uint64_t original_value = 0u;
+
+    struct LendPath {
+        int32_t first = -1;
+        int32_t second = -1;
+    };
+
+    bool begin(uintptr_t base, int32_t slot, uintptr_t lender, std::string* out_reason) noexcept {
+        if (lender < 0x10000u || slot < 0 || base == 0u) {
+            assign_diag_reason(out_reason, "lend_invalid_args");
+            return false;
+        }
+        const uintptr_t blk = read_tls_block(slot);
+        uintptr_t ctx = 0u;
+        if (blk == 0u || !safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
+            assign_diag_reason(out_reason, "lend_no_ctx");
+            return false;
+        }
+        uintptr_t vtbl = 0u;
+        uintptr_t fn4 = 0u;
+        if (!safe_read(ctx, vtbl) || vtbl < base || vtbl >= base + kScarlettImageSize ||
+            !safe_read(vtbl + 0x20u, fn4) || fn4 < base || fn4 >= base + kScarlettImageSize ||
+            !is_exec_rva(fn4 - base)) {
+            assign_diag_reason(out_reason, "lend_no_fn4");
+            return false;
+        }
+        auto ask = [&]() noexcept -> uintptr_t { return seh_call_program_getter(fn4, ctx); };
+        const uintptr_t own = ask();
+        if (own < 0x10000u) {
+            assign_diag_reason(out_reason, "lend_no_own_prog");
+            return false;
+        }
+        if (own == lender) {
+            return true;
+        }
+
+        auto try_at = [&](uintptr_t addr) noexcept -> bool {
+            uint64_t cur = 0u;
+            if (!safe_read(addr, cur) || cur != static_cast<uint64_t>(own)) {
+                return false;
+            }
+            if (!seh_write_u64(addr, static_cast<uint64_t>(lender))) {
+                return false;
+            }
+            if (ask() == lender) {
+                patch_addr = addr;
+                original_value = cur;
+                return true;
+            }
+            (void)seh_write_u64(addr, cur);
+            return false;
+        };
+
+        auto candidate_block = [&](int32_t off) noexcept -> uintptr_t {
+            uintptr_t p = 0u;
+            if (!safe_read(ctx + static_cast<uintptr_t>(off), p) || p < 0x10000u) {
+                return 0u;
+            }
+            if (p == ctx || p == own || (p >= base && p < base + kScarlettImageSize) ||
+                !is_readable_region(p, 0x100u) || looks_like_script_program(p)) {
+                return 0u;
+            }
+            return p;
+        };
+
+        static LendPath s_cached_path{};
+        if (s_cached_path.first >= 0) {
+            if (s_cached_path.second < 0) {
+                if (try_at(ctx + static_cast<uintptr_t>(s_cached_path.first))) {
+                    return true;
+                }
+            } else {
+                const uintptr_t p = candidate_block(s_cached_path.first);
+                if (p != 0u && try_at(p + static_cast<uintptr_t>(s_cached_path.second))) {
+                    return true;
+                }
+            }
+        }
+
+        // Check VM current frame pointer ([ctx+0x48]) first, then remaining thread pointers.
+        auto probe_block = [&](int32_t first_off) noexcept -> bool {
+            const uintptr_t p = candidate_block(first_off);
+            if (p == 0u) {
+                return false;
+            }
+            for (int32_t second_off = 0; second_off < 0x100; second_off += 8) {
+                if (try_at(p + static_cast<uintptr_t>(second_off))) {
+                    s_cached_path = LendPath{first_off, second_off};
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (probe_block(0x48)) {
+            return true;
+        }
+        for (int32_t off = 8; off < 0x100; off += 8) {
+            if (off != 0x48 && probe_block(off)) {
+                return true;
+            }
+        }
+        for (int32_t off = 8; off < 0x400; off += 8) {
+            if (try_at(ctx + static_cast<uintptr_t>(off))) {
+                s_cached_path = LendPath{off, -1};
+                return true;
+            }
+        }
+
+        assign_diag_reason(out_reason, "lend_slot_not_found");
+        return false;
+    }
+
+    ~ProgramLend() noexcept {
+        if (patch_addr != 0u) {
+            (void)seh_write_u64(patch_addr, original_value);
+        }
+    }
+};
+
+uint32_t resolve_task_token_or_lender(uintptr_t base,
+                                      uint64_t type_hash,
+                                      int32_t& out_slot,
+                                      uintptr_t& out_prog,
+                                      uint32_t& out_ranges,
+                                      uintptr_t& out_lender) noexcept {
+    out_slot = -1;
+    out_prog = 0u;
+    out_ranges = 0u;
+    out_lender = 0u;
+    if (base == 0u || type_hash == 0u) {
+        return 0u;
+    }
+    const uintptr_t prog = find_current_script_program(base, out_slot);
+    out_prog = prog;
+    if (prog == 0u) {
+        return 0u;
+    }
+    (void)safe_read(prog + 0x144u, out_ranges);
+    uint32_t token = scan_program_task_token(prog, type_hash);
+    if (token != 0u) {
+        return token;
+    }
+    const uintptr_t lender = find_lender_program(prog, type_hash);
+    if (lender != 0u) {
+        token = scan_program_task_token(lender, type_hash);
+        if (token != 0u) {
+            out_lender = lender;
+            return token;
+        }
+    }
+    return 0u;
+}
+
 void format_no_token_reason(std::string* out_reason,
                             int32_t slot,
                             uintptr_t prog,
@@ -3876,14 +4211,24 @@ bool submit_vehicle_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t token = find_script_task_token_diag(base, kVehicleTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t token =
+        resolve_task_token_or_lender(base, kVehicleTaskTypeHash, slot, prog, ranges, lender);
     if (token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
     }
 
     auto call = make_vehicle_create_task_call(model, pos, heading_rad, token);
-    if (!inv.call_raw(natives::hash::CREATE_VEHICLE_ASYNC, call)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_VEHICLE_ASYNC, call);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
@@ -3910,15 +4255,25 @@ bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
     int32_t slot = -1;
     uintptr_t program = 0u;
     uint32_t ranges = 0u;
+    uintptr_t lender = 0u;
     // The standalone weapon callback (0x04AB7510 / 0x04AB8120) writes the
     // same entity result as the object spawner through 0x01F7B090.
-    const auto token = find_script_task_token_diag(base, kObjectTaskTypeHash, slot, program, ranges);
+    const auto token =
+        resolve_task_token_or_lender(base, kObjectTaskTypeHash, slot, program, ranges, lender);
     if (token == 0u) {
         return false;
     }
 
     auto call = make_weapon_object_task_call(key, pos, heading_rad, token);
-    if (!inv.call_raw(vise::natives::WEAPON::_CREATE_WEAPON_OBJECT_ASYNC, call) ||
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, nullptr)) {
+            return false;
+        }
+        called = inv.call_raw(vise::natives::WEAPON::_CREATE_WEAPON_OBJECT_ASYNC, call);
+    }
+    if (!called ||
         !pin_async_entity_task(base, static_cast<uintptr_t>(call.return_u64()), slot, out_task, nullptr)) {
         return false;
     }
@@ -3958,7 +4313,9 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t ped_token = find_script_task_token_diag(base, kPedTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t ped_token =
+        resolve_task_token_or_lender(base, kPedTaskTypeHash, slot, prog, ranges, lender);
     if (ped_token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
@@ -3981,7 +4338,15 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     nc.push_u64(0u);
     nc.push_u64(static_cast<uint64_t>(ped_token));
 
-    if (!inv.call_raw(natives::hash::CREATE_PED_OUTFIT_VARIANT, nc)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_PED_OUTFIT_VARIANT, nc);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
@@ -4022,7 +4387,9 @@ bool submit_object_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t obj_token = find_script_task_token_diag(base, kObjectTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t obj_token =
+        resolve_task_token_or_lender(base, kObjectTaskTypeHash, slot, prog, ranges, lender);
     if (obj_token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
@@ -4042,7 +4409,15 @@ bool submit_object_create_task(const natives::Invoker& inv,
     nc.push_u64(0u);
     nc.push_u64(static_cast<uint64_t>(obj_token));
 
-    if (!inv.call_raw(natives::hash::CREATE_OBJECT_NO_OFFSET, nc)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_OBJECT_NO_OFFSET, nc);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }

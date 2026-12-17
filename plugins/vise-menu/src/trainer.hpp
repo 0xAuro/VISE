@@ -1071,12 +1071,14 @@ private:
         uint64_t model_hash = 0u;
         std::string label;
         vise::Vec3 spawn_pos{};
+        float spawn_heading = 0.0f;
         bool place_on_ground = true;
         bool spawn_frozen = true;
         bool dynamic = false;
         std::optional<vise::Vec3> rotation;
         bool collision = true;
         bool use_task_spawner = false;
+        bool abort_notified = false;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
