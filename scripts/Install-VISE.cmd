@@ -130,6 +130,7 @@ function Test-IsNotRunnerName {
     return Test-MatchesPattern ([System.IO.Path]::GetFileNameWithoutExtension($Name)) $NOT_RUNNER_PATTERNS
 }
 $VODKA_NON_RUNNER_EXES = @('vodka-launcher.exe', 'vodka-setup.exe')
+$BOGDY_LAUNCHER_MARKER = '.victory-launcher-bogdy-menu.txt'
 $TRAINER_PLUGIN = 'plugins/vise-menu.asi'
 
 $MANIFEST_NAME = '.vise-install-manifest.json'
@@ -489,20 +490,46 @@ function Test-HasVodkaLauncherOrSetup {
     return $false
 }
 
-function Get-ConfiguredVodkaRunner {
+function Get-ConfiguredVodkaExe {
     if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { return }
-    $cfgPath = Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json'
     try {
+        $cfgPath = Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json'
         $cfg = [System.IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json
         $path = $cfg.paths.larpExe
         if ($path -isnot [string] -or $path -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})') { return }
-        $name = [System.IO.Path]::GetFileName($path)
-        if ($name -like 'vodka*.exe' -and -not (Test-IsNotRunnerName $name) -and
-            [System.IO.File]::Exists($path)) {
-            return $path
+        if ([System.IO.Path]::GetExtension($path) -ieq '.exe') {
+            return [System.IO.Path]::GetFullPath($path)
         }
     } catch {
         # Absent or malformed launcher settings do not prevent normal discovery.
+    }
+}
+
+function Get-ConfiguredVodkaRunner {
+    $path = Get-ConfiguredVodkaExe
+    if (-not $path) { return }
+    $name = [System.IO.Path]::GetFileName($path)
+    if ($name -like 'vodka*.exe' -and -not (Test-IsNotRunnerName $name) -and
+        [System.IO.File]::Exists($path)) {
+        return $path
+    }
+}
+
+function Write-VodkaLauncherWarnings {
+    param([string]$TargetDir, [string[]]$RunnerExes)
+    if (-not ($RunnerExes -like 'vodka*.exe')) { return }
+    $configuredExe = Get-ConfiguredVodkaExe
+    if ($configuredExe) {
+        $configuredDir = Normalize-DirPath ([System.IO.Path]::GetDirectoryName($configuredExe))
+        if ($configuredDir -and $configuredDir -ine $TargetDir) {
+            Write-Warn "VODKA Launcher is configured to launch a different folder: '$configuredDir'. VISE target: '$TargetDir'."
+            Write-Warn 'VISE may not load or create vise.log when you click Play. Update the runner path in VODKA Launcher or close it and rename %APPDATA%\app.skuza.vodka to reset its settings.'
+        }
+    }
+    foreach ($name in @('ViceHook.dll', 'ViceMenu.asi')) {
+        if ([System.IO.File]::Exists((Join-Path $TargetDir "bin\$name"))) {
+            Write-Warn "Standalone bin\$name can conflict with VISE. Move it out of the runner's bin\ folder before launching with VISE."
+        }
     }
 }
 
@@ -739,13 +766,14 @@ function Invoke-DisableBundledBogdyPayload {
         throw "Refusing to move symlink '$destRoot'."
     }
     $pending = [System.Collections.Generic.List[object]]::new()
-    foreach ($name in @('ViceHook.dll', 'BogdyMenu.asi', 'BogdyMenu')) {
+    foreach ($name in @('ViceHook.dll', 'BogdyMenu.asi', 'BogdyMenu', $BOGDY_LAUNCHER_MARKER)) {
         $src = Join-Path $mods $name
         if (-not (Test-Path -LiteralPath $src)) { continue }
         if (-not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $src)) {
             throw "Refusing to move symlink '$src'."
         }
         $isDir = [System.IO.Directory]::Exists($src)
+        if ($name -eq $BOGDY_LAUNCHER_MARKER -and $isDir) { continue }
         [void]$pending.Add([PSCustomObject]@{ Src = $src; Name = $name; IsDir = $isDir })
     }
     if ($pending.Count -eq 0) { return }
@@ -780,12 +808,19 @@ function Resolve-BundledBogdyConflict {
         [bool]$DisableBundledViceHook = $false,
         [Parameter(Mandatory = $true)][System.Collections.Stack]$Journal
     )
+    $bogdyVersion = [bool](Get-BogdyLauncherLabel $TargetDir)
+    $hasMarker = $bogdyVersion -and [System.IO.File]::Exists((Join-Path $TargetDir "mods\$BOGDY_LAUNCHER_MARKER"))
+    $hasLauncherMod = $bogdyVersion -and $env:LOCALAPPDATA -and
+        [System.IO.Directory]::Exists((Join-Path $env:LOCALAPPDATA 'VIctoryBogdy\mods\menu-bogdy'))
     $shouldMove = $DisableBundledViceHook
-    if ((Test-HasBundledBogdyConflict -TargetDir $TargetDir) -and -not $shouldMove) {
+    $hasConflict = Test-HasBundledBogdyConflict -TargetDir $TargetDir
+    if ($hasConflict -and -not $shouldMove) {
         Write-Warn 'Bundled mods\ViceHook.dll and mods\BogdyMenu.asi steal F4 and Insert.'
         Write-Warn "They conflict with VISE's ViceHook.dll bridge and the VFS mods\ folder. BogdyMenu assets in mods\ wake vise-vfs."
+    }
+    if (($hasConflict -or $hasMarker) -and -not $shouldMove) {
         if ($Interactive) {
-            $answer = Read-PromptLine '  [Y/n] Move mods\ViceHook.dll, mods\BogdyMenu.asi, and mods\BogdyMenu into mods_disabled_external\ and install VISE''s ViceHook.dll? '
+            $answer = Read-PromptLine '  [Y/n] Move bundled Bogdy Menu files (including the launcher marker) into mods_disabled_external\? '
             if ($null -eq $answer -or $answer.Trim() -notmatch '^n(o)?$') {
                 $shouldMove = $true
                 Write-Info 'Moving bundled BogdyMenu files into mods_disabled_external\ and installing VISE''s ViceHook.dll.'
@@ -793,11 +828,15 @@ function Resolve-BundledBogdyConflict {
                 Write-Warn 'Leaving bundled BogdyMenu files in mods\. They can still steal F4 and Insert from VISE.'
             }
         } else {
-            Write-Warn 'Bundled BogdyMenu.asi and mods\ViceHook.dll are still in mods\. Re-run with -DisableExternalViceHook or --disable-bundled-vicehook to move them into mods_disabled_external\.'
+            Write-Warn 'Re-run with -DisableExternalViceHook or --disable-bundled-vicehook to move bundled Bogdy Menu files and the launcher marker into mods_disabled_external\.'
         }
     }
+    $beforeMove = $Journal.Count
     if ($shouldMove) {
         Invoke-DisableBundledBogdyPayload -TargetDir $TargetDir -Journal $Journal
+    }
+    if ($bogdyVersion -and ($hasMarker -or $hasLauncherMod -or $Journal.Count -gt $beforeMove)) {
+        Write-Warn 'Toggle OFF "Bogdy Menu" in the VIctory-Bogdy Launcher Mods tab before clicking Play. If it stays enabled, the launcher will re-copy mods\BogdyMenu.asi and mods\ViceHook.dll on the next launch.'
     }
 }
 
@@ -2682,6 +2721,7 @@ function Invoke-InstallCore {
         Write-Host "  Config        : vise.ini ($iniStatus)" -ForegroundColor White
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
+        Write-VodkaLauncherWarnings -TargetDir $TargetDir -RunnerExes $RunnerExes
         if ([System.IO.File]::Exists((Join-Path $TargetDir 'xinput1_4.dll'))) {
             Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
         } else {

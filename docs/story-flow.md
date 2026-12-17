@@ -4,6 +4,17 @@ In VISE Menu, open **World & Time > Mission Replay / Stage Launcher**. Use **Act
 
 **Run Story Flow** asks the game's story controller to advance the current story to the selected node. Use a separate save slot to keep your current progress. The controller may launch a mission on its own or leave it available through a story prompt. **Active Story Nodes** lists every node hash currently active in `FlowContext + 0x18` (active nodes dictionary) and exposes **Skip / Pass Active Node** (with a 2-press 3-second confirmation) to deliver content result code `0` (completed) on the 1.0.2.1 story thread while the runner is ticking. The 105 script records, stage hashes, start warps and test tiers are available in **Script Stage Catalog**. Direct stage jumps require the game's managed launch descriptor. See [the 1.0.2.1 stage tables](re-deep/stage-tables-1.0.2.1.md) and [launch research](re-deep/script-engine-and-mission-starts-1.0.2.1.md).
 
+## Keep Chapter 3 side tasks working
+
+Story Flow jumps and **Skip / Pass Active Node** can bypass the setup a mission normally runs. Skipping **Meet the Heders** can leave the BuckMe payee list empty for **Send money to Lorena** and prevent the **Halifax** quest from activating. If you already skipped it, load a save from before the mission and play it through. [Issue #301](https://github.com/letilav0/VISE/issues/301)
+
+If the car gets stuck while reversing out of the moving truck on PC, try either workaround during the mission.
+
+- **Pump LT.** Hold LT until the engine reaches full revs, release it until the engine returns to idle, and repeat. The reporter got the car out after about four cycles.
+- **Detach the car.** With VISE's Luau plugin enabled, save the linked issue's script as `scripts/trailer_escape.luau` before starting the runner. While seated in the stuck car, press F8 to detach it from the trailer, unfreeze it, and move it about five meters backward. Press F8 again if needed, then continue the mission.
+
+## Scripting
+
 Scripts can use these functions.
 
 - `vise.story.list_missions()` reads node hashes, optional titles and content IDs, chapters, categories, and self-start indicators.

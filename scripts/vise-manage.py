@@ -234,9 +234,15 @@ BOGDY_CONFLICT_MESSAGE = (
     "Bundled mods/BogdyMenu.asi and mods/ViceHook.dll steal F4 and Insert and conflict "
     "with VISE's ViceHook.dll bridge and the VFS mods/ folder. "
     "Re-run with --disable-bundled-vicehook or use Install-VISE.cmd to move "
-    "mods/ViceHook.dll, mods/BogdyMenu.asi, and mods/BogdyMenu into mods_disabled_external/."
+    "mods/ViceHook.dll, mods/BogdyMenu.asi, mods/BogdyMenu, and the launcher marker into mods_disabled_external/."
 )
-BUNDLED_BOGDY_NAMES = ("ViceHook.dll", "BogdyMenu.asi", "BogdyMenu")
+BOGDY_LAUNCHER_MARKER = ".victory-launcher-bogdy-menu.txt"
+BUNDLED_BOGDY_NAMES = ("ViceHook.dll", "BogdyMenu.asi", "BogdyMenu", BOGDY_LAUNCHER_MARKER)
+BOGDY_REINJECTION_WARNING = (
+    "If Bogdy Menu stays enabled, the VIctory-Bogdy Launcher will re-copy mods/BogdyMenu.asi "
+    "and mods/ViceHook.dll on the next launch."
+)
+BOGDY_REINJECTION_FIX = 'Toggle OFF "Bogdy Menu" in the VIctory-Bogdy Launcher Mods tab before clicking Play.'
 RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
 RUNNER_MARKERS = ("config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root")
 RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
@@ -2493,6 +2499,14 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "path": "mods/BogdyMenu.asi",
                 "detail": BOGDY_CONFLICT_MESSAGE,
             })
+    if platform == "windows" and _is_bogdy_version_dir(target_dir):
+        reinjection_source = _bogdy_reinjection_source(target_dir)
+        if reinjection_source is not None or bundled_moves:
+            actions.append({
+                "action": "warn",
+                "path": str(reinjection_source) if reinjection_source is not None else "mods/",
+                "detail": f"{BOGDY_REINJECTION_FIX} {BOGDY_REINJECTION_WARNING}",
+            })
     moved_external_vicehook = any(src.name.lower() == "vicehook.dll" for src, _dest in bundled_moves)
     if (
         platform == "windows"
@@ -2999,6 +3013,18 @@ def _bundled_bogdy_conflict(target_dir: Path) -> Optional[Tuple[Path, Path, bool
     return asi, vh, blocked
 
 
+def _bogdy_reinjection_source(target_dir: Path) -> Optional[Path]:
+    marker = target_dir / "mods" / BOGDY_LAUNCHER_MARKER
+    if marker.is_file():
+        return marker
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        launcher_mod = Path(local) / "VIctoryBogdy" / "mods" / "menu-bogdy"
+        if launcher_mod.is_dir():
+            return launcher_mod
+    return None
+
+
 def _unique_disabled_dest(dest_root: Path, name: str) -> Path:
     candidate = dest_root / name
     if not candidate.exists() and not candidate.is_symlink():
@@ -3163,7 +3189,7 @@ def _find_runner_executables(
     return []
 
 
-def _configured_vodka_runner() -> Optional[Path]:
+def _configured_vodka_exe() -> Optional[Path]:
     appdata = os.environ.get("APPDATA")
     if not appdata:
         return None
@@ -3174,12 +3200,21 @@ def _configured_vodka_runner() -> Optional[Path]:
         raw_exe = paths.get("larpExe") if isinstance(paths, dict) else None
         if isinstance(raw_exe, str) and raw_exe:
             exe = Path(raw_exe)
-            name = exe.name.lower()
-            if exe.is_absolute() and fnmatchcase(name, "vodka*.exe") and not _is_non_runner_exe(name):
-                if exe.is_file():
-                    return exe.parent.resolve()
-    except (OSError, ValueError):
+            if exe.is_absolute() and exe.suffix.lower() == ".exe" and "\0" not in raw_exe:
+                return exe
+    except (OSError, ValueError, RecursionError):
         pass
+    return None
+
+
+def _configured_vodka_runner() -> Optional[Path]:
+    exe = _configured_vodka_exe()
+    if exe is not None and fnmatchcase(exe.name.lower(), "vodka*.exe") and not _is_non_runner_exe(exe.name):
+        try:
+            if exe.is_file():
+                return exe.parent.resolve()
+        except (OSError, ValueError, RuntimeError):
+            pass
     return None
 
 
@@ -4562,6 +4597,33 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "No known runner executable found in target directory (isolated/staged folder)",
         )
 
+    if platform == "windows" and any(fnmatchcase(name.lower(), "vodka*.exe") for name in runner_exes):
+        configured_exe = _configured_vodka_exe()
+        if configured_exe is not None:
+            try:
+                configured_dir = configured_exe.parent.resolve()
+            except (OSError, ValueError, RuntimeError):
+                configured_dir = configured_exe.parent
+            if configured_dir != target_dir:
+                add_check(
+                    "runner.vodka_launcher_target",
+                    "warn",
+                    f"VODKA Launcher is configured to launch a different folder: '{configured_dir}'. "
+                    f"VISE target: '{target_dir}'. VISE may not load or create vise.log when you click Play.",
+                    r"Update the runner path in VODKA Launcher or close it and rename %APPDATA%\app.skuza.vodka to reset its settings.",
+                    path=str(configured_exe),
+                )
+        for name in ("ViceHook.dll", "ViceMenu.asi"):
+            legacy_file = target_dir / "bin" / name
+            if legacy_file.is_file():
+                add_check(
+                    f"runner.vodka_bin_{legacy_file.stem.lower()}",
+                    "warn",
+                    f"Standalone bin/{name} can conflict with VISE.",
+                    f"Move bin/{name} out of the runner's bin/ folder before launching with VISE.",
+                    path=str(legacy_file),
+                )
+
     pengvin_ctx = _detect_pengvin_context(target_dir, runner_exes, platform)
     if pengvin_ctx is not None:
         if pengvin_ctx["mode"] == "proton" and platform == "linux":
@@ -5217,6 +5279,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 ),
                 path=str(bogdy_asi),
             )
+        if _is_bogdy_version_dir(target_dir):
+            reinjection_source = _bogdy_reinjection_source(target_dir)
+            if reinjection_source is not None:
+                add_check(
+                    "mods.bogdy_launcher_reinjection",
+                    "warn",
+                    BOGDY_REINJECTION_WARNING,
+                    BOGDY_REINJECTION_FIX,
+                    path=str(reinjection_source),
+                )
 
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
@@ -7981,7 +8053,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--disable-bundled-vicehook",
         action="store_true",
         help=(
-            "Move bundled mods/ViceHook.dll, mods/BogdyMenu.asi, and mods/BogdyMenu into "
+            "Move bundled mods/ViceHook.dll, mods/BogdyMenu.asi, mods/BogdyMenu, and the launcher marker into "
             "mods_disabled_external/ before installing VISE's root ViceHook.dll."
         ),
     )

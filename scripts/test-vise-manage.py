@@ -274,6 +274,14 @@ def run_cli(*cli_args: str, env: dict[str, str] | None = None) -> subprocess.Com
 
 
 class ViseManageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, APPDATA=str(Path(tmp.name) / "roaming"),
+                         LOCALAPPDATA=str(Path(tmp.name) / "local"))
+        env.start()
+        self.addCleanup(env.stop)
+
     def _create_windows_bundle_zip(self, zip_path: Path, ini_override: str | None = None) -> None:
         prefix = "VISE-Runner-Bundle-0.1.0-windows-x64/"
         with zipfile.ZipFile(zip_path, "w") as zf:
@@ -616,6 +624,63 @@ class ViseManageTests(unittest.TestCase):
             result = run_cli(*args, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(Path(json.loads(result.stdout)["target"]), runtime.parent)
+
+    def test_doctor_warns_about_stale_vodka_path_and_bin_mods(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = root / "!Runners" / "Vodka"
+            bin_dir = runner / "bin"
+            bin_dir.mkdir(parents=True)
+            (runner / "VODKA-custom.exe").touch()
+            bundle = root / "bundle.zip"
+            self._make_vicehook_bundle_zip(bundle)
+            install = run_cli("install", "--target", str(runner), "--bundle", str(bundle))
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+
+            config = Path(os.environ["APPDATA"]) / "app.skuza.vodka" / "launcher-config.json"
+            config.parent.mkdir(parents=True)
+            other = root / "old runtime"
+            other.mkdir()
+            (other / "vodka.exe").touch()
+            stale = json.dumps({"paths": {"larpExe": str(other / "vodka.exe")}})
+            config.write_text(stale, encoding="utf-8-sig")
+            for name in ("ViceHook.dll", "ViceMenu.asi"):
+                (bin_dir / name).write_bytes(b"standalone")
+
+            def warnings() -> dict:
+                doc = run_cli("doctor", "--target", str(runner), "--json")
+                self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+                return {check["id"]: check for check in json.loads(doc.stdout)["checks"] if check["status"] == "warn"}
+
+            checks = warnings()
+            mismatch = checks["runner.vodka_launcher_target"]
+            self.assertIn(str(other), mismatch["message"])
+            self.assertIn(str(runner), mismatch["message"])
+            self.assertIn("vise.log", mismatch["message"])
+            self.assertIn("Update the runner path", mismatch["fix"])
+            self.assertIn(r"%APPDATA%\app.skuza.vodka", mismatch["fix"])
+            for name in ("ViceHook.dll", "ViceMenu.asi"):
+                check = checks[f"runner.vodka_bin_{Path(name).stem.lower()}"]
+                self.assertIn(f"bin/{name}", check["message"])
+                self.assertEqual(Path(check["path"]), bin_dir / name)
+                self.assertEqual((bin_dir / name).read_bytes(), b"standalone")
+            self.assertEqual(config.read_text(encoding="utf-8-sig"), stale)
+
+            (other / "vodka.exe").unlink()
+            self.assertIn("runner.vodka_launcher_target", warnings())
+            (bin_dir / "ViceHook.dll").unlink()
+            same_path = f"{runner}{os.sep}..{os.sep}Vodka{os.sep}VODKA-custom.exe"
+            for settings in (json.dumps({"paths": {"larpExe": same_path}}), "{", "{}"):
+                with self.subTest(settings=settings):
+                    config.write_text(settings, encoding="utf-8")
+                    checks = warnings()
+                    self.assertNotIn("runner.vodka_launcher_target", checks)
+                    self.assertNotIn("runner.vodka_bin_vicehook", checks)
+                    self.assertIn("runner.vodka_bin_vicemenu", checks)
+
+            config.write_text(stale, encoding="utf-8")
+            (runner / "VODKA-custom.exe").rename(runner / "larp.exe")
+            self.assertFalse(any(key.startswith("runner.vodka_") for key in warnings()))
 
     def test_install_rejects_raw_data_and_redirects_runner_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4813,6 +4878,68 @@ local api = require( --[[ shared API ]] "api")
             self.assertIn("victory-amd.exe", lonely.stdout + lonely.stderr)
             self.assertFalse((launcher_dir / "xinput1_4.dll").exists())
 
+    def test_bogdy_reinjection_warning_detects_marker_and_launcher_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = self._write_bogdy_tree(root)
+            env = self._bogdy_env(root)
+            bundle = root / "bundle.zip"
+            self._make_vicehook_bundle_zip(bundle)
+            install_args = ("install", "--target", str(runner), "--bundle", str(bundle), "--json")
+            check_id = "mods.bogdy_launcher_reinjection"
+            marker = runner / "mods" / ".victory-launcher-bogdy-menu.txt"
+            marker.parent.mkdir()
+            cache = Path(env["LOCALAPPDATA"]) / "VIctoryBogdy" / "mods" / "menu-bogdy"
+
+            def check_doctor(target: Path) -> dict:
+                doc = run_cli("doctor", "--platform", "windows", "--target", str(target), "--json", env=env)
+                return {check["id"]: check for check in json.loads(doc.stdout)["checks"]}
+
+            def assert_warning(detail: str) -> None:
+                for phrase in ('Toggle OFF "Bogdy Menu"', "Mods tab", "before clicking Play",
+                               "re-copy mods/BogdyMenu.asi and mods/ViceHook.dll"):
+                    self.assertIn(phrase, detail)
+
+            for source in (marker, cache):
+                with self.subTest(source=source):
+                    if source == marker:
+                        marker.write_bytes(b"deployed")
+                    else:
+                        cache.mkdir(parents=True)
+                    result = run_cli(*install_args, "--dry-run", env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    actions = json.loads(result.stdout)["actions"]
+                    warning = next(action for action in actions if action["action"] == "warn")
+                    self.assertEqual(Path(warning["path"]), source)
+                    assert_warning(warning["detail"])
+                    check = check_doctor(runner)[check_id]
+                    self.assertEqual(check["status"], "warn")
+                    self.assertEqual(Path(check["path"]), source)
+                    assert_warning(f"{check['message']} {check['fix']}")
+                    if source == marker:
+                        marker.unlink()
+
+            unrelated = root / "portable victory"
+            unrelated.mkdir()
+            (unrelated / "victory-amd.exe").touch()
+            self.assertNotIn(check_id, check_doctor(unrelated))
+            cache.rmdir()
+
+            marker.write_bytes(b"deployed")
+            preview = run_cli(*install_args, "--disable-bundled-vicehook", "--dry-run", env=env)
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            preview_actions = {(item["action"], item["path"]) for item in json.loads(preview.stdout)["actions"]}
+            self.assertIn(("move", f"mods/{marker.name}"), preview_actions)
+            self.assertTrue(marker.is_file())
+            parked = runner / "mods_disabled_external"
+            self.assertFalse(parked.exists())
+            moved = run_cli(*install_args[:-1], "--disable-bundled-vicehook", env=env)
+            self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+            assert_warning(moved.stdout)
+            self.assertFalse(marker.exists())
+            self.assertEqual((parked / marker.name).read_bytes(), b"deployed")
+            self.assertNotIn(check_id, check_doctor(runner))
+
     def test_disable_bundled_bogdymenu_vicehook_and_doctor_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -4881,7 +5008,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertIn("Install-VISE.cmd", checks["mods.bogdymenu_vicehook"]["message"])
             self.assertIn("mods_disabled_external", checks["mods.bogdymenu_vicehook"]["message"])
 
-            disabled_root = root / "bogdy move"
+            disabled_root = root / "VIctoryBogdy" / "launcher" / "versions" / "v2.5.0"
             plant(disabled_root, bogdy=True)
             (disabled_root / "mods_disabled_external").mkdir()
             (disabled_root / "mods_disabled_external" / "ViceHook.dll").write_bytes(b"keep-me")
@@ -4897,7 +5024,9 @@ local api = require( --[[ shared API ]] "api")
                 "--disable-bundled-vicehook", "--json",
             )
             self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-            move_actions = {(item["action"], item["path"]) for item in json.loads(moved.stdout)["actions"]}
+            actions = json.loads(moved.stdout)["actions"]
+            self.assertTrue(any(item["action"] == "warn" and 'Toggle OFF "Bogdy Menu"' in item["detail"] for item in actions))
+            move_actions = {(item["action"], item["path"]) for item in actions}
             self.assertIn(("move", "mods/ViceHook.dll"), move_actions)
             self.assertIn(("move", "mods/BogdyMenu.asi"), move_actions)
             self.assertIn(("move", "mods/BogdyMenu"), move_actions)

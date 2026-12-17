@@ -13,6 +13,15 @@ namespace vise_menu {
 
 namespace {
 
+std::string story_skip_warning(uint32_t node) {
+    constexpr uint32_t kMeetTheHeders = 0x2AEA11A4u;
+    if (node == kMeetTheHeders) {
+        return "Skipping Meet the Heders can leave Lorena's BuckMe payee missing and block the Halifax quest. "
+               "If the car is stuck in the moving truck, try pumping LT to reverse out.";
+    }
+    return "Skipping missions can skip side-task setup. Skipping Meet the Heders can break Send money to Lorena and the Halifax quest.";
+}
+
 bool parse_decimal_suffix(std::string_view text, std::string_view prefix, std::size_t& out) noexcept {
     if (!text.starts_with(prefix))
         return false;
@@ -79,7 +88,7 @@ void Trainer::add_story_flow_catalog_rows(MenuPage& page) {
     page.rows.push_back(make_section("STORY FLOW (1.0.2.1)"));
     auto active_row = make_submenu(
         "Active Story Nodes",
-        "Inspect currently active 1.0.2.1 story flow nodes and optionally pass/complete an active content node.",
+        "Inspect or pass active story nodes. Skipping missions can skip side-task setup.",
         "story_flow_active");
     if (!available) {
         active_row.right_text = "INSPECT";
@@ -88,12 +97,14 @@ void Trainer::add_story_flow_catalog_rows(MenuPage& page) {
     }
     page.rows.push_back(std::move(active_row));
 
-    auto all = make_submenu("Search All Flow Nodes", "Search by title, chapter, category, ID or hash.", "story_flow_all");
+    auto all = make_submenu("Search All Flow Nodes",
+                            "Search by title, chapter, category, ID or hash. Story jumps can skip side-task setup.",
+                            "story_flow_all");
     all.right_text = std::to_string(vise::story::missions.size());
     page.rows.push_back(std::move(all));
     for (int chapter = 1; chapter <= 5; ++chapter) {
         const auto label = std::to_string(chapter);
-        page.rows.push_back(make_submenu("Chapter " + label, "Browse story flow nodes by category.",
+        page.rows.push_back(make_submenu("Chapter " + label, "Browse story nodes by category. Story jumps can skip side-task setup.",
                                         "story_flow_chapter_" + label));
     }
 }
@@ -226,10 +237,8 @@ MenuPage Trainer::build_story_flow_active_node_detail(uint32_t node) {
         page.rows.push_back(make_section("ACTIVE STORY NODE / " + hash));
     }
 
-    std::string pass_desc =
-        "Delivers content result code 0 (completed) via VISE::_FLOW_PASS_NODE on the 1.0.2.1 story thread. "
-        "Press twice within 3 seconds to confirm. Requires a ticking runner (free roam, not mid-mission). "
-        "Use a separate save slot.";
+    std::string pass_desc = story_skip_warning(node) +
+        " Marks this node complete. Press twice within 3 seconds to confirm. Requires free roam. Use a separate save slot.";
     if (mission && mission->id[0] != '\0')
         pass_desc += std::string(" Content ID: ") + mission->id + ".";
     page.rows.push_back(make_action(
@@ -305,8 +314,8 @@ MenuPage Trainer::build_story_flow_detail(std::size_t index) {
 
     page.rows.push_back(make_action(
         "Run Story Flow",
-        "Advances the current story to this node. Use a separate save slot. " +
-            std::string(mission.self_start ? "This node can start on its own." : "Follow the game's mission prompt."),
+        story_skip_warning(mission.node) + " Advances the story to this node. Use a separate save slot. " +
+            (mission.self_start ? "This node can start on its own." : "Follow the game's mission prompt."),
         [this, node = mission.node]() {
             enqueue([this, node]() {
                 if (save_protection_.disguised()) {
@@ -357,8 +366,8 @@ MenuPage Trainer::build_story_flow_detail(std::size_t index) {
     if (is_active_now) {
         page.rows.push_back(make_action(
             "Skip / Pass Active Node",
-            "This node is currently active. Delivers content result code 0 (completed) via VISE::_FLOW_PASS_NODE. "
-            "Press twice within 3 seconds to confirm. Use a separate save slot.",
+            story_skip_warning(mission.node) +
+                " Marks this node complete. Press twice within 3 seconds to confirm. Use a separate save slot.",
             [this, node = mission.node, label]() {
                 request_pass_active_story_node(node, label);
             },

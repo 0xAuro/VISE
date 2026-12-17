@@ -13893,6 +13893,23 @@ void test_story_flow_page_gate_and_pass() {
     trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
     trainer.attach_host(&host);
 
+    {
+        const MenuPage chapter = trainer.build_page("story_flow_chapter_3");
+        const MenuRow* heders = find_row(chapter, "Meet the Heders");
+        CHECK(heders != nullptr);
+        if (heders != nullptr) {
+            const MenuPage detail = trainer.build_page(heders->target_menu);
+            const MenuRow* run = find_row(detail, "Run Story Flow");
+            CHECK(run != nullptr && run->description.find("Lorena") != std::string::npos &&
+                  run->description.find("Halifax") != std::string::npos &&
+                  run->description.find("pumping LT") != std::string::npos);
+        }
+        const MenuPage active = trainer.build_page("story_flow_active_node_2AEA11A4");
+        const MenuRow* pass = find_row(active, "Skip / Pass Active Node");
+        CHECK(pass != nullptr && pass->description.find("Lorena") != std::string::npos &&
+              pass->description.find("Halifax") != std::string::npos);
+    }
+
     auto tick_page = [&](const char* page) {
         trainer.set_open_menu_page(page);
         trainer.on_script_tick(0.016);
@@ -13917,6 +13934,7 @@ void test_story_flow_page_gate_and_pass() {
         const MenuPage detail = trainer.build_page("story_flow_active_node_8584206E");
         const MenuRow* pass = find_row(detail, "Skip / Pass Active Node");
         CHECK(pass != nullptr && pass->right_text == "STALE" && static_cast<bool>(pass->on_activate));
+        CHECK(pass != nullptr && pass->description.find("side-task setup") != std::string::npos);
         toasts.clear();
         pass->on_activate();
         CHECK(!toasts.empty() && toasts.back().find("Press again") != std::string::npos);

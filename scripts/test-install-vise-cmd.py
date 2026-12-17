@@ -17,6 +17,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 INSTALLER = Path(__file__).resolve().parent / "Install-VISE.cmd"
 MANAGE = INSTALLER.with_name("vise-manage.py")
@@ -32,6 +33,9 @@ class InstallViseCmdTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, APPDATA=str(self.root / "roaming"), LOCALAPPDATA=str(self.root / "local"))
+        env.start()
+        self.addCleanup(env.stop)
         self.bundle = self.root / "bundle"
         self.runner = self.root / "runner"
         self.runner.mkdir()
@@ -249,6 +253,47 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertNotIn("[vodka-launcher.exe]", output)
         self.assertTrue((runtime.parent / "xinput1_4.dll").is_file())
         self.assertFalse(self.exists("xinput1_4.dll"))
+
+    def test_vodka_install_warns_about_stale_launcher_path_and_bin_mods(self) -> None:
+        self.make_bundle("1")
+        self.runner = self.root / "!Runners" / "Vodka"
+        bin_dir = self.runner / "bin"
+        bin_dir.mkdir(parents=True)
+        (self.runner / "VODKA-custom.exe").touch()
+        for name in ("ViceHook.dll", "ViceMenu.asi"):
+            (bin_dir / name).write_bytes(b"standalone")
+        config = Path(os.environ["APPDATA"]) / "app.skuza.vodka" / "launcher-config.json"
+        config.parent.mkdir(parents=True)
+        other = self.root / "old runtime"
+        stale = json.dumps({"paths": {"larpExe": str(other / "vodka.exe")}})
+        config.write_text(stale, encoding="utf-8-sig")
+
+        output = self.run_installer("/install")
+        self.assertIn(f"VODKA Launcher is configured to launch a different folder: '{other}'", output)
+        self.assertIn(f"VISE target: '{self.runner}'", output)
+        self.assertIn("vise.log", output)
+        self.assertIn("Update the runner path", output)
+        self.assertIn(r"%APPDATA%\app.skuza.vodka", output)
+        for name in ("ViceHook.dll", "ViceMenu.asi"):
+            self.assertIn(f"Standalone bin\\{name} can conflict with VISE", output)
+            self.assertEqual((bin_dir / name).read_bytes(), b"standalone")
+        self.assertEqual(config.read_text(encoding="utf-8-sig"), stale)
+
+        (bin_dir / "ViceMenu.asi").unlink()
+        same_path = f"{self.runner}\\..\\VODKA\\VODKA-custom.exe"
+        for settings in (json.dumps({"paths": {"larpExe": same_path}}), "{"):
+            with self.subTest(settings=settings):
+                config.write_text(settings, encoding="utf-8")
+                output = self.run_installer("/install")
+                self.assertNotIn("configured to launch a different folder", output)
+                self.assertNotIn(r"Standalone bin\ViceMenu.asi", output)
+                self.assertIn(r"Standalone bin\ViceHook.dll", output)
+
+        config.write_text(stale, encoding="utf-8")
+        (self.runner / "VODKA-custom.exe").rename(self.runner / "larp.exe")
+        output = self.run_installer("/install")
+        self.assertNotIn("configured to launch a different folder", output)
+        self.assertNotIn(r"Standalone bin\ViceHook.dll", output)
 
     def test_interactive_trainer_opt_out(self) -> None:
         self.make_bundle("1")
@@ -1319,6 +1364,47 @@ class InstallViseCmdTests(unittest.TestCase):
             env.pop(name, None)
         return env
 
+    def test_bogdy_install_warns_about_reinjection_and_parks_marker(self) -> None:
+        self.make_bundle("1")
+        local = Path(os.environ["LOCALAPPDATA"]) / "VIctoryBogdy"
+        self.runner = local / "launcher" / "versions" / "v2.5.0"
+        mods = self.runner / "mods"
+        mods.mkdir(parents=True)
+        (self.runner / "victory-amd.exe").touch()
+        marker = mods / ".victory-launcher-bogdy-menu.txt"
+        marker.write_bytes(b"deployed")
+
+        def assert_warning(output: str) -> None:
+            for phrase in ('Toggle OFF "Bogdy Menu"', "Mods tab", "before clicking Play",
+                           r"re-copy mods\BogdyMenu.asi and mods\ViceHook.dll"):
+                self.assertIn(phrase, output)
+
+        assert_warning(self.run_installer("/install"))
+        self.assertTrue(marker.is_file())
+        self.assertFalse((self.runner / "mods_disabled_external").exists())
+
+        parked = self.runner / "mods_disabled_external"
+        parked.mkdir()
+        (parked / marker.name).write_bytes(b"previous")
+        assert_warning(self.run_installer("/install", 0, "--disable-bundled-vicehook"))
+        self.assertFalse(marker.exists())
+        self.assertEqual((parked / marker.name).read_bytes(), b"previous")
+        self.assertEqual([path.read_bytes() for path in parked.glob(marker.name + ".*")], [b"deployed"])
+        self.assertNotIn('Toggle OFF "Bogdy Menu"', self.run_installer("/install"))
+
+        cache = local / "mods" / "menu-bogdy"
+        cache.mkdir(parents=True)
+        cached_mod = cache / "BogdyMenu.asi"
+        cached_mod.write_bytes(b"cached")
+        assert_warning(self.run_installer("/install"))
+        self.assertEqual(cached_mod.read_bytes(), b"cached")
+        self.assertFalse(marker.exists())
+
+        self.runner = self.root / "portable victory"
+        self.runner.mkdir()
+        (self.runner / "victory-amd.exe").touch()
+        self.assertNotIn('Toggle OFF "Bogdy Menu"', self.run_installer("/install"))
+
     def test_victory_bogdy_launcher_discovery_and_bundled_mods(self) -> None:
         self.make_bundle("1")
         (self.bundle / "ViceHook.dll").write_bytes(b"vise vicehook bridge")
@@ -1331,6 +1417,8 @@ class InstallViseCmdTests(unittest.TestCase):
         mods.mkdir()
         (mods / "ViceHook.dll").write_bytes(b"bogdy vh")
         (mods / "BogdyMenu.asi").write_bytes(b"bogdy asi")
+        marker = mods / ".victory-launcher-bogdy-menu.txt"
+        marker.write_bytes(b"deployed")
         (mods / "keep.txt").write_text("stay", encoding="utf-8")
         menu = mods / "BogdyMenu" / "assets"
         menu.mkdir(parents=True)
@@ -1366,16 +1454,19 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertLess(output.index(str(selected)), output.index(str(old)))
         self.assertNotIn("[VIctory-Bogdy-Launcher.exe]", output)
         self.assertNotIn("[victory-bogdy-launcher", output)
-        self.assertIn("[Y/n] Move mods\\ViceHook.dll, mods\\BogdyMenu.asi, and mods\\BogdyMenu", output)
+        self.assertIn("[Y/n] Move bundled Bogdy Menu files (including the launcher marker)", output)
+        self.assertIn('Toggle OFF "Bogdy Menu"', output)
         self.assertIn("steal F4 and Insert", output)
         self.assertEqual((selected / "ViceHook.dll").read_bytes(), b"vise vicehook bridge")
         self.assertFalse((mods / "ViceHook.dll").exists())
         self.assertFalse((mods / "BogdyMenu.asi").exists())
         self.assertFalse((mods / "BogdyMenu").exists())
+        self.assertFalse(marker.exists())
         self.assertEqual((mods / "keep.txt").read_text(encoding="utf-8"), "stay")
         parked = selected / "mods_disabled_external"
         self.assertEqual((parked / "ViceHook.dll").read_bytes(), b"bogdy vh")
         self.assertEqual((parked / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
+        self.assertEqual((parked / marker.name).read_bytes(), b"deployed")
         self.assertEqual(len(list((parked / "BogdyMenu" / "assets").glob("asset-*.txt"))), 42)
         self.assertFalse((decoy / "xinput1_4.dll").exists())
 
