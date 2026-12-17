@@ -3,6 +3,9 @@
 #include "hover_preview_target.hpp"
 #include "scarlett_runtime.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace vise_menu {
 
 [[nodiscard]] bool gameplay_ped_ready(const natives::Invoker& inv, vise::NativeHandle ped) noexcept;
@@ -30,11 +33,24 @@ public:
 private:
     enum class Phase { Debounce, LoadingModel, Submitting, Creating, Visible, Finished };
 
+    static constexpr uint32_t kNoCollection = 0xFFFFu;
+    // GTA VI cancels FORCE_APPLY_* when RELEASE_OUTFIT_COLLECTION runs on the same tick.
+    static constexpr double kOutfitCollectionReleaseDelay = 2.0;
+    static constexpr std::size_t kMaxDeferredOutfitCollections = 8u;
+
+    struct DeferredOutfitCollection {
+        uint32_t handle = kNoCollection;
+        double remaining_seconds = 0.0;
+    };
+
     void release_model(const natives::Invoker& inv);
     void delete_entity(const natives::Invoker& inv, HoverPreviewKind kind, vise::NativeHandle entity);
     void clear_entity(const natives::Invoker& inv);
     bool restore_appearance(const natives::Invoker& inv);
     void release_appearance(const natives::Invoker& inv);
+    void defer_collection_release(const natives::Invoker& inv, uint32_t handle);
+    void poll_deferred_collections(const natives::Invoker& inv, double dt);
+    void flush_deferred_collections(const natives::Invoker& inv);
     void preview_appearance(const natives::Invoker& inv, vise::NativeHandle ped);
     void poll_entity(const natives::Invoker& inv);
 
@@ -50,9 +66,10 @@ private:
     vise::NativeHandle entity_{};
     vise::NativeHandle owner_{};
     float heading_ = 0.0f;
-    uint32_t appearance_ = 0xFFFFu;
+    uint32_t appearance_ = kNoCollection;
     bool appearance_changed_ = false;
     bool release_appearance_after_restore_ = false;
+    std::vector<DeferredOutfitCollection> deferred_collections_{};
 };
 
 } // namespace vise_menu

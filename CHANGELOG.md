@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Wardrobe hover preview unequip (`plugins/vise-menu/`):** closing VISE Menu or leaving the wardrobe no longer calls `RELEASE_OUTFIT_COLLECTION` on the same tick as the restore apply, which cancelled GTA VI's async outfit stream and left the preview equipped. Restored and variant collections are released after 2 seconds (still while the menu is closed, blocked, or idle), immediately on shutdown, and immediately when the apply did not run.
 - **DX12 Present hook recursion with NVIDIA Streamline (`core/`):** Present, Present1, ResizeBuffers, and ExecuteCommandLists detours now keep a thread-local depth. A nested Present (including Present calling Present1) skips a second overlay pass, and a proxy cycle at depth 8 returns `S_OK` instead of overflowing the stack. Present1 and ResizeBuffers1 are not hooked when they share a slot with Present or ResizeBuffers or already point at the detour.
 - **Story Flow jump completion (`core/`):** completion is polled on every story-thread visit with a 250ms latch grace, blocked or failed jumps no longer arm the 30s teardown cooldown (mission-flag falling edges still do), and jump accept/completion logs include task, busy, poll, and context diagnostics.
 - **ViceHook overlay hidden by `enable_overlay=false`:** VISE logs one warning when a ViceHook plugin (such as Kerosene) tries to draw while `vise.ini` has `enable_overlay=false`, and `vise-manage doctor` warns when an enabled plugin imports `ViceHook.dll` with that setting.
