@@ -4,6 +4,7 @@
 #include "overlay_d3d11.hpp"
 #include "overlay_dx12.hpp"
 
+#include <atomic>
 #include <functional>
 
 namespace vise_menu {
@@ -21,6 +22,7 @@ namespace vise_menu {
 class MenuOverlay {
 public:
     MenuOverlay() = default;
+    ~MenuOverlay() { stop(); }
 
     bool start(MenuUi* ui,
                std::function<HudState()> hud_provider,
@@ -30,18 +32,24 @@ public:
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept {
-        return using_dx12_ ? dx12_.is_running() : d3d11_.is_running();
+        return using_dx12() ? dx12_.is_running() : d3d11_.is_running();
     }
+    [[nodiscard]] bool dx12_install_pending() const noexcept { return dx12_.install_pending(); }
     [[nodiscard]] const char* backend() const noexcept {
-        return using_dx12_ ? "DX12" : "D3D11";
+        return using_dx12() ? "DX12" : "D3D11";
     }
     [[nodiscard]] const char* backend_reason() const noexcept {
-        return backend_reason_;
+        return dx12_fallback_.load(std::memory_order_acquire) ? "DX12 fallback" : backend_reason_;
     }
 
 private:
+    [[nodiscard]] bool using_dx12() const noexcept {
+        return using_dx12_ && !dx12_fallback_.load(std::memory_order_acquire);
+    }
+
     OverlayDx12 dx12_;
     OverlayD3D11 d3d11_;
+    std::atomic<bool> dx12_fallback_{false};
     const char* backend_reason_ = nullptr;
     bool using_dx12_ = false;
     bool started_ = false;

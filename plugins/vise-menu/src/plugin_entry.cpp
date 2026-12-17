@@ -47,7 +47,6 @@ struct PluginRuntime {
 
     vise_menu::Trainer trainer;
     vise_menu::MenuUi ui;
-    vise_menu::MenuOverlay overlay;
 
     // Cross-thread bridge: script thread queues toasts/settings; overlay thread drains
     // them inside the hud_provider callback right before MenuUi::render().
@@ -59,6 +58,8 @@ struct PluginRuntime {
     vise_menu::RowBindingPoller row_binding_poller;
     vise_menu::RowKeyBindingSet row_bindings_cache;
     std::uint64_t row_bindings_seen_rev = 0u;
+
+    vise_menu::MenuOverlay overlay;
 };
 
 #ifdef _WIN32
@@ -211,7 +212,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             return tick_status;
         }
 
-        // Only spin up the D3D11 overlay when live game natives are available.
+        // Only start the overlay when live game natives are available.
         // Offline hosts (such as vise_menu_offline_smoke) suppress the overlay cleanly.
         if (api.has_natives()) {
             auto hud_provider = [raw = rt.get()]() -> vise_menu::HudState {
@@ -272,7 +273,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 if (const char* reason = rt->overlay.backend_reason(); reason != nullptr && reason[0] != '\0') {
                     reason_suffix = std::string(" [") + reason + "]";
                 }
-                api.log(VISE_LOG_INFO, std::string("vise-menu loaded (live ") + rt->overlay.backend() + " overlay active" +
+                api.log(VISE_LOG_INFO, std::string("vise-menu loaded (live ") + rt->overlay.backend() +
+                                            (rt->overlay.is_running() ? " overlay active" : " overlay starting") +
                                             reason_suffix + "; press " +
                                             std::string(vise_menu::menu_toggle_key_label(rt->ui.settings().toggle_vk)) + ")");
             } else {
@@ -328,6 +330,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
 }
 
 extern "C" {
+
+VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_install_pending() noexcept {
+    return g_runtime && g_runtime->overlay.dx12_install_pending();
+}
 
 VISE_PLUGIN_EXPORT const vise_menu_ext_v1* VISE_CALL vise_menu_get_ext_v1(void) {
     return vise_menu::global_plugin_menu_ext_v1();

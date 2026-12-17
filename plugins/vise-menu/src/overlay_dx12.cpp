@@ -6,6 +6,7 @@
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
 
+#include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_imgui_overlay.hpp>
 
 #include <imgui.h>
@@ -670,11 +671,9 @@ OverlayDx12::~OverlayDx12() {
 bool OverlayDx12::start(MenuUi* ui,
                         std::function<HudState()> hud_provider,
                         std::function<void()> on_quick_waypoint,
-                        std::function<void()> on_worker_exit) {
-    if (!ui) {
-        return false;
-    }
-    if (running_.load(std::memory_order_acquire)) {
+                        std::function<void()> on_worker_exit,
+                        std::function<void()> on_install_failed) {
+    if (!ui || installer_.joinable() || running_.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -755,18 +754,6 @@ bool OverlayDx12::start(MenuUi* ui,
     cfg.enable_insert_toggle = false;
     cfg.enable_f2_toggle = false;
     cfg.use_default_window = has_status_toggle;
-    overlay_->set_config(cfg);
-
-    const HRESULT hr = overlay_->install_auto_hook(cfg);
-    if (FAILED(hr)) {
-        overlay_.reset();
-        ui_ = nullptr;
-        return false;
-    }
-
-    // MenuUi owns the open/closed state (Insert by default) and draws nothing
-    // when closed, so the DX12 overlay stays visible with its own toggle keys off.
-    overlay_->set_toggle_keys(0, 0);
 
     if (has_status_toggle) {
         const char* key = key_buf;
@@ -786,26 +773,73 @@ bool OverlayDx12::start(MenuUi* ui,
     }
     overlay_->set_visible(true);
 
-    running_.store(true, std::memory_order_release);
-    return true;
+    const auto install = [this, cfg]() {
+        // MenuUi owns visibility. Its renderer runs with the DX12 toggle keys disabled.
+        if (FAILED(overlay_->install_auto_hook(cfg)))
+            return false;
+        running_.store(true, std::memory_order_release);
+        return true;
+    };
+    const auto discard = [this]() {
+        ui_->set_feedback_callback({});
+        ui_ = nullptr;
+        overlay_.reset();
+    };
+
+    if (vise::core::dx12_overlay_ready()) {
+        if (install())
+            return true;
+    } else {
+        install_pending_.store(true, std::memory_order_release);
+        try {
+            installer_ = std::jthread([this, install, discard, failed = std::move(on_install_failed)](
+                                          std::stop_token stop) {
+                bool installed = false;
+                try {
+                    if (vise::core::wait_for_dx12_overlay_ready(stop))
+                        installed = install();
+                } catch (...) {
+                }
+                install_pending_.store(false, std::memory_order_release);
+                if (installed || stop.stop_requested())
+                    return;
+
+                discard();
+                if (!stop.stop_requested() && failed) {
+                    try {
+                        failed();
+                    } catch (...) {
+                    }
+                }
+            });
+            return true;
+        } catch (...) {
+            install_pending_.store(false, std::memory_order_release);
+        }
+    }
+
+    discard();
+    return false;
 }
 
 void OverlayDx12::stop() {
-    if (ui_) {
-        ui_->set_fallback_glyph_provider({});
+    if (installer_.joinable()) {
+        installer_.request_stop();
+        installer_.join();
     }
-    if (overlay_) {
-        if (cjk_canvas_id_ != 0u) {
-            overlay_->destroy_canvas(cjk_canvas_id_);
-            cjk_canvas_id_ = 0u;
-        }
-        overlay_->set_input_swallow(false);
-        overlay_->set_text_input_active(false);
-    }
-    cjk_atlas_.reset();
     const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
     if (overlay_) {
+        overlay_->set_input_swallow(false);
+        overlay_->set_text_input_active(false);
         overlay_->uninstall();
+    }
+    if (ui_) {
+        ui_->set_fallback_glyph_provider({});
+        ui_->set_feedback_callback({});
+    }
+    cjk_canvas_id_ = 0u;
+    cjk_atlas_.reset();
+    if (overlay_) {
         overlay_.reset();
         picture_canvas_ = 0;
         picture_shown_ = 0;

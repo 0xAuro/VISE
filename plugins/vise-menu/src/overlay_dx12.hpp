@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <thread>
 
 namespace vise::core {
 class Dx12ImGuiOverlay;
@@ -38,10 +39,12 @@ public:
     bool start(MenuUi* ui,
                std::function<HudState()> hud_provider,
                std::function<void()> on_quick_waypoint = {},
-               std::function<void()> on_worker_exit = {});
+               std::function<void()> on_worker_exit = {},
+               std::function<void()> on_install_failed = {});
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool install_pending() const noexcept { return install_pending_.load(std::memory_order_acquire); }
 
 private:
     void render();
@@ -52,7 +55,9 @@ private:
     std::function<void()> on_worker_exit_;
 
     std::unique_ptr<vise::core::Dx12ImGuiOverlay> overlay_;
+    std::jthread installer_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> install_pending_{false};
 
     float font_density_ = 0.0f;
     std::uint32_t font_body_ = 0u;

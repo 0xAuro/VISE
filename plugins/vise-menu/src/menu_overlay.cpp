@@ -1,5 +1,7 @@
 #include "menu_overlay.hpp"
 
+#include <vise.hpp>
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,6 +12,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 namespace vise_menu {
 namespace {
@@ -121,8 +124,9 @@ bool MenuOverlay::start(MenuUi* ui,
         primary_reason = "ReShade detected";
     }
 
-    auto start_dx12 = [&](const char* reason) {
-        if (!dx12_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit)) {
+    auto start_dx12 = [&](const char* reason, std::function<void()> on_install_failed = {}) {
+        if (!dx12_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit,
+                         std::move(on_install_failed))) {
             return false;
         }
         using_dx12_ = true;
@@ -138,9 +142,20 @@ bool MenuOverlay::start(MenuUi* ui,
         return true;
     };
 
+    const auto report_dx12_failure = [host] {
+        vise::Host(host).log(VISE_LOG_WARN, "vise-menu: deferred DX12 overlay failed to start");
+    };
+    const auto fallback_to_d3d11 = [this, ui, hud_provider, on_quick_waypoint, on_worker_exit,
+                                    host, report_dx12_failure] {
+        report_dx12_failure();
+        if (d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit, host)) {
+            dx12_fallback_.store(true, std::memory_order_release);
+            vise::Host(host).log(VISE_LOG_INFO, "vise-menu: started D3D11 overlay fallback");
+        }
+    };
     const bool ok = prefer_dx12
-                        ? (start_dx12(primary_reason) || start_d3d11("DX12 fallback"))
-                        : (start_d3d11(primary_reason) || start_dx12("D3D11 fallback"));
+                        ? (start_dx12(primary_reason, fallback_to_d3d11) || start_d3d11("DX12 fallback"))
+                        : (start_d3d11(primary_reason) || start_dx12("D3D11 fallback", report_dx12_failure));
     started_ = ok;
     return ok;
 }
@@ -151,6 +166,7 @@ void MenuOverlay::stop() {
     }
     dx12_.stop();
     d3d11_.stop();
+    dx12_fallback_.store(false, std::memory_order_release);
     backend_reason_ = nullptr;
     started_ = false;
 }
