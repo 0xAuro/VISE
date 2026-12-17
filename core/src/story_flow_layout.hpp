@@ -40,6 +40,38 @@ inline constexpr uintptr_t gc_check_offset = 0x40u;
     return std::equal(prefix, prefix + sizeof(prefix), code);
 }
 
+enum class JumpCompletionDecision : uint8_t {
+    wait,
+    completed,
+    restart_and_block,
+    not_arrived_block,
+};
+
+struct JumpCompletionInput {
+    bool busy;
+    bool saw_busy;
+    bool is_flow_running;
+    bool arrived;
+    bool grace_elapsed;
+};
+
+// Pure completion latch. A jump task can return before controller+56 goes busy,
+// so the first idle samples wait out `grace_elapsed` unless busy was observed.
+[[nodiscard]] inline JumpCompletionDecision evaluate_jump_completion(
+    JumpCompletionInput in) noexcept
+{
+    if (in.busy)
+        return JumpCompletionDecision::wait;
+    if (!in.is_flow_running) {
+        if (!in.saw_busy && !in.grace_elapsed)
+            return JumpCompletionDecision::wait;
+        return JumpCompletionDecision::restart_and_block;
+    }
+    if (in.arrived)
+        return JumpCompletionDecision::completed;
+    return JumpCompletionDecision::not_arrived_block;
+}
+
 [[nodiscard]] inline bool gc_check_matches(const uint8_t* code) noexcept
 {
     constexpr int pattern[]{

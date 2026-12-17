@@ -35,6 +35,7 @@ constexpr auto request_timeout = 5s;
 #if defined(_WIN32)
 constexpr auto jump_timeout = 5min;
 constexpr auto auto_refresh_interval = 500ms;
+constexpr auto jump_latch_grace = 250ms;
 using namespace story_flow_layout;
 
 // Story controller, VM, active-node dictionary, binder/executor, and content result handler
@@ -512,13 +513,28 @@ void StoryFlow::schedule_auto_refresh(Clock::time_point now) noexcept
     }
 }
 
+void StoryFlow::clear_jump_tracking() noexcept
+{
+#if defined(_WIN32)
+    jump_task_ = 0;
+    jump_initial_context_ = 0;
+    jump_initial_active_count_ = 0;
+    jump_polls_ = 0;
+    jump_saw_busy_ = false;
+    jump_started_at_ = {};
+#endif
+}
+
 void StoryFlow::finish(FlowStatus result) noexcept
 {
     status_ = result;
     op_ = Op::none;
-    if (controller_)
+    // Teardown cooldown is for a jump or pass that actually completed. A blocked,
+    // unavailable, or faulted attempt must not lock the next request for 30s.
+    if (result == FlowStatus::completed)
         cooldown_until_ = Clock::now() + teardown;
     controller_ = 0;
+    clear_jump_tracking();
     update_pending();
 }
 
@@ -562,6 +578,7 @@ vise_status_t VISE_CALL StoryFlow::run_native(void* user, NativeCallContext& ctx
     flow.status_ = FlowStatus::queued;
     flow.deadline_ = now + request_timeout;
     flow.next_poll_ = {};
+    flow.clear_jump_tracking();
     flow.waiting_for_ = "Story Flow: no story interpreter visit before deadline";
     flow.update_pending();
     ctx.set_return_i32(1);
@@ -1093,38 +1110,75 @@ void StoryFlow::run_on_story_thread(void* user)
 
     // 3. Flow jump completion poll / initiation.
     if (flow.status_ == FlowStatus::running) {
+        // Poll every story-thread visit. A 100ms gap can miss a fast busy pulse.
+        flow.next_poll_ = {};
         if (!valid_controller(flow.controller_, types)) {
             flow.finish(FlowStatus::unavailable);
             return;
         }
-        if (read<uint8_t>(flow.controller_ + 56u) != 0)
+        ++flow.jump_polls_;
+        const uint8_t busy = read<uint8_t>(flow.controller_ + 56u);
+        if (busy != 0u) {
+            flow.jump_saw_busy_ = true;
             return;
-        uint64_t running = 0;
-        if (!tick.vm.call(shared, is_running, {flow.controller_}, &running))
+        }
+        uint64_t running_raw = 0;
+        if (!tick.vm.call(shared, is_running, {flow.controller_}, &running_raw))
             return;
         const auto runner = read<uintptr_t>(flow.controller_ + 16u);
-        const auto context = read<uintptr_t>(runner + 8u);
-        const bool is_flow_running = vm_bool(running);
+        uint8_t runner20 = 0;
+        uintptr_t context = 0;
+        uint32_t active_now = 0;
+        if (readable(runner, 0x21u)) {
+            runner20 = read<uint8_t>(runner + 0x20u);
+            context = read<uintptr_t>(runner + 8u);
+        }
+        const bool context_ok = has_type(context, types.context) && readable(context, 0x28u);
+        if (context_ok)
+            active_now = dictionary_live_count(read<uintptr_t>(context + 0x18u));
+        const bool is_flow_running = vm_bool(running_raw);
         flow.flow_running_ = is_flow_running;
-        if (!is_flow_running) {
-            (void)tick.vm.call(shared, start_flow, {flow.controller_});
-            if (flow.log_)
-                flow.log_(true, "Story Flow blocked (completion): flow stopped after jump; restarted flow");
-            flow.finish(FlowStatus::blocked);
-        } else {
-            const bool context_ok = has_type(context, types.context) && readable(context, 0x28u);
+        bool arrived = false;
+        if (is_flow_running) {
             if (context_ok && dictionary_collect_nodes(read<uintptr_t>(context + 0x18u), tick.active_nodes)) {
                 flow.active_nodes_ = tick.active_nodes;
                 flow.snapshot_valid_ = true;
                 flow.snapshot_next_auto_refresh_ = now + auto_refresh_interval;
             }
-            const bool arrived = context_ok &&
+            arrived = context_ok &&
                 (dictionary_has_node(read<uintptr_t>(context + 0x18u), flow.node_) ||
                  dictionary_has_node(read<uintptr_t>(context + 0x20u), flow.node_));
-            if (!arrived && flow.log_)
-                flow.log_(true, "Story Flow blocked (completion): target node not present in active or finished flow sets");
-            flow.finish(arrived ? FlowStatus::completed : FlowStatus::blocked);
         }
+        const bool grace_elapsed = now - flow.jump_started_at_ >= jump_latch_grace;
+        const auto decision = story_flow_layout::evaluate_jump_completion(
+            {busy != 0u, flow.jump_saw_busy_, is_flow_running, arrived, grace_elapsed});
+        if (decision == story_flow_layout::JumpCompletionDecision::wait)
+            return;
+        const bool ctx_changed = context != flow.jump_initial_context_;
+        char diag[320]{};
+        const char* headline = "Story Flow jump completed:";
+        if (decision == story_flow_layout::JumpCompletionDecision::restart_and_block) {
+            (void)tick.vm.call(shared, start_flow, {flow.controller_});
+            headline = "Story Flow blocked (completion): flow stopped after jump; restarted flow";
+        } else if (decision == story_flow_layout::JumpCompletionDecision::not_arrived_block) {
+            headline = "Story Flow blocked (completion): target node not present in active or finished flow sets";
+        }
+        std::snprintf(diag, sizeof(diag),
+                      "%s node=0x%08X polls=%u saw_busy=%u busy=%u running_raw=0x%llX "
+                      "runner20=%u active=%u->%u ctx_changed=%u",
+                      headline, flow.node_, flow.jump_polls_,
+                      flow.jump_saw_busy_ ? 1u : 0u, busy != 0u ? 1u : 0u,
+                      static_cast<unsigned long long>(running_raw),
+                      static_cast<unsigned>(runner20),
+                      flow.jump_initial_active_count_, active_now,
+                      ctx_changed ? 1u : 0u);
+        if (decision == story_flow_layout::JumpCompletionDecision::completed)
+            log_info_fmt(flow.log_, diag);
+        else
+            log_warn_fmt(flow.log_, diag);
+        flow.finish(decision == story_flow_layout::JumpCompletionDecision::completed
+                        ? FlowStatus::completed
+                        : FlowStatus::blocked);
         return;
     }
 
@@ -1275,6 +1329,34 @@ void StoryFlow::run_on_story_thread(void* user)
     flow.status_ = FlowStatus::running;
     flow.waiting_for_ = "Story Flow: the story controller did not finish the jump";
     flow.deadline_ = now + jump_timeout;
+    flow.jump_task_ = task;
+    flow.jump_started_at_ = now;
+    flow.jump_polls_ = 0;
+    flow.jump_initial_context_ = 0;
+    flow.jump_initial_active_count_ = 0;
+    const uint8_t initial_busy = read<uint8_t>(controller + 56u);
+    flow.jump_saw_busy_ = initial_busy != 0u;
+    uint8_t accepted_runner20 = 0;
+    if (readable(runner, 0x21u)) {
+        accepted_runner20 = read<uint8_t>(runner + 0x20u);
+        flow.jump_initial_context_ = read<uintptr_t>(runner + 8u);
+        if (has_type(flow.jump_initial_context_, types.context) &&
+            readable(flow.jump_initial_context_, 0x28u)) {
+            flow.jump_initial_active_count_ =
+                dictionary_live_count(read<uintptr_t>(flow.jump_initial_context_ + 0x18u));
+        }
+    }
+    flow.next_poll_ = {};
+    {
+        char accepted[192]{};
+        std::snprintf(accepted, sizeof(accepted),
+                      "Story Flow jump accepted: node=0x%08X task=0x%llX busy=%u runner20=%u active=%u",
+                      flow.node_, static_cast<unsigned long long>(task),
+                      static_cast<unsigned>(initial_busy),
+                      static_cast<unsigned>(accepted_runner20),
+                      flow.jump_initial_active_count_);
+        log_info_fmt(flow.log_, accepted);
+    }
 #else
     (void)user;
 #endif

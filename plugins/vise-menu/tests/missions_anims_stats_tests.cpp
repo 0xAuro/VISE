@@ -77,6 +77,21 @@ void test_story_flow_layout() {
     current[31] = 0;
     CHECK(find_story_tls(4, match) == 0u);
 
+    using Decision = JumpCompletionDecision;
+    const auto decide = [](bool busy, bool saw_busy, bool running, bool arrived, bool grace) {
+        return evaluate_jump_completion(
+            {busy, saw_busy, running, arrived, grace});
+    };
+    CHECK(decide(true, false, false, false, false) == Decision::wait);
+    CHECK(decide(true, true, true, true, true) == Decision::wait);
+    CHECK(decide(false, false, false, false, false) == Decision::wait);
+    CHECK(decide(false, false, false, false, true) == Decision::restart_and_block);
+    CHECK(decide(false, true, false, false, false) == Decision::restart_and_block);
+    CHECK(decide(false, false, true, true, false) == Decision::completed);
+    CHECK(decide(false, true, true, true, true) == Decision::completed);
+    CHECK(decide(false, false, true, false, true) == Decision::not_arrived_block);
+    CHECK(decide(false, true, true, false, false) == Decision::not_arrived_block);
+
 #if defined(VISE_TEST_STORY_CORE)
     // An image with the verified bytes can queue, but only when the script
     // hook exists. An unrelated interpreter visit must leave the request queued.
@@ -635,6 +650,238 @@ void test_story_flow_layout() {
                 if (shared_types) VirtualFree(shared_types, 0, MEM_RELEASE);
                 if (story_types) VirtualFree(story_types, 0, MEM_RELEASE);
                 if (fake_heap) VirtualFree(fake_heap, 0, MEM_RELEASE);
+            }
+
+            // Blocked preflight must not arm the 30s teardown cooldown.
+            flow_logs.clear();
+            mock = PreflightMock{0x12345678u, 0u, -1, 0, 0};
+            {
+                vise::core::NativeRegistry reg;
+                register_mocks(reg);
+                vise::core::StoryFlow sf;
+                sf.install(reinterpret_cast<uintptr_t>(image), reg, true, capture_log);
+                image[flag_rva] = 0u;
+                vise::core::NativeCallContext first{};
+                first.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, first) == VISE_OK && first.returns[0] == 1u);
+                sf.tick(reinterpret_cast<uintptr_t>(story_vm));
+                vise::core::NativeCallContext st{};
+                CHECK(reg.invoke(vise::story::flow_status_hash, st) == VISE_OK);
+                CHECK(st.returns[1] == static_cast<uint64_t>(vise::story::FlowStatus::blocked));
+                vise::core::NativeCallContext second{};
+                second.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, second) == VISE_OK && second.returns[0] == 1u);
+            }
+
+            // A real mission-flag falling edge still arms the 30s cooldown.
+            {
+                vise::core::NativeRegistry reg;
+                register_mocks(reg);
+                vise::core::StoryFlow sf;
+                sf.install(reinterpret_cast<uintptr_t>(image), reg, true, nullptr);
+                image[flag_rva] = 1u;
+                vise::core::NativeCallContext mission{};
+                CHECK(reg.invoke(vise::story::mission_active_hash, mission) == VISE_OK &&
+                      mission.returns[0] == 1u);
+                image[flag_rva] = 0u;
+                vise::core::NativeCallContext blocked_run{};
+                blocked_run.push_i32(0x10BB0C98);
+                CHECK(reg.invoke(vise::story::flow_run_hash, blocked_run) == VISE_OK &&
+                      blocked_run.returns[0] == 0u);
+                image[flag_rva] = 0u;
+            }
+
+            // Jump refusal (controller latched, Jump returns no task) is a blocked
+            // completion and must not arm the cooldown either.
+            {
+                struct VmFn {
+                    uint32_t offset;
+                    uint32_t padding;
+                    uintptr_t program;
+                };
+                struct StubState {
+                    uintptr_t set = 0;
+                };
+                static StubState stub_state{};
+                auto script_stub = [](uintptr_t thread, VmFn* fn, uint32_t, const uint64_t*,
+                                      uint64_t* result, uint32_t) {
+                    if (thread)
+                        *reinterpret_cast<volatile uint8_t*>(thread + 0x10u) = 2u;
+                    if (!result)
+                        return;
+                    const uint32_t offset = fn ? fn->offset : 0u;
+                    if (offset == 0x3426Cu || offset == 0x1EFC10u)
+                        *result = 1u;
+                    else
+                        *result = 0u;
+                };
+                auto new_object_stub = [](uintptr_t* out, uintptr_t type) {
+                    if (!out || !stub_state.set)
+                        return;
+                    std::memcpy(reinterpret_cast<void*>(stub_state.set), &type, sizeof(type));
+                    *out = stub_state.set;
+                };
+                auto plant_jmp = [](uint8_t* site, const void* target) {
+                    // mov rax, imm64; jmp rax
+                    site[0] = 0x48;
+                    site[1] = 0xB8;
+                    const auto addr = reinterpret_cast<uintptr_t>(target);
+                    std::memcpy(site + 2, &addr, sizeof(addr));
+                    site[10] = 0xFF;
+                    site[11] = 0xE0;
+                };
+
+                uint8_t saved_script[46]{};
+                uint8_t saved_alloc[27]{};
+                std::memcpy(saved_script, image + script_call_rva, sizeof(saved_script));
+                std::memcpy(saved_alloc, image + new_object_rva, sizeof(saved_alloc));
+                DWORD script_old = 0;
+                DWORD alloc_old = 0;
+                CHECK(VirtualProtect(image + script_call_rva, 64u, PAGE_EXECUTE_READWRITE, &script_old));
+                CHECK(VirtualProtect(image + new_object_rva, 64u, PAGE_EXECUTE_READWRITE, &alloc_old));
+
+                auto* jump_heap = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 0x10000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                auto* shared_types = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 8000u * 0x88u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                auto* story_types = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 4000u * 0x88u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                auto* coll_types = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 8700u * 0x88u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                auto* gc_heap = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 0x4000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                FakeProg collections{};
+                CHECK(jump_heap && shared_types && story_types && coll_types && gc_heap);
+                if (jump_heap && shared_types && story_types && coll_types && gc_heap) {
+                    const auto shared_addr = reinterpret_cast<uintptr_t>(shared_prog.bytes);
+                    const auto story_addr = reinterpret_cast<uintptr_t>(story_prog.bytes);
+                    const auto coll_addr = reinterpret_cast<uintptr_t>(collections.bytes);
+                    write_u32(collections.bytes, 0x10u, 0xB6CB0CEBu);
+                    write_ptr(collections.bytes, 0x30u, reinterpret_cast<uintptr_t>(coll_types));
+                    write_u32(collections.bytes, 0xF8u, 0x7FFFFFFFu);
+                    write_ptr(shared_prog.bytes, 0x30u, reinterpret_cast<uintptr_t>(shared_types));
+                    write_ptr(story_prog.bytes, 0x30u, reinterpret_cast<uintptr_t>(story_types));
+                    write_u32(shared_prog.bytes, 0xF8u, 0x7FFFFFFFu);
+
+                    ImportEntry shared_imports[1]{
+                        {coll_addr, 0xB6CB0CEBu, 0u, 0u},
+                    };
+                    write_u32(shared_prog.bytes, 0x144u, 1u);
+                    write_ptr(shared_prog.bytes, 0x148u, reinterpret_cast<uintptr_t>(shared_imports));
+                    ImportEntry root_imports[4]{
+                        {story_addr, 0x17CA1D94u, 0u, 0u},
+                        {shared_addr, 0x08D17348u, 0u, 0u},
+                        {reinterpret_cast<uintptr_t>(modes_prog.bytes), 0x0E8E47D1u, 0u, 0u},
+                        {coll_addr, 0xB6CB0CEBu, 0u, 0u},
+                    };
+                    write_u32(root_prog.bytes, 0x144u, 4u);
+                    write_ptr(root_prog.bytes, 0x148u, reinterpret_cast<uintptr_t>(root_imports));
+
+                    auto init_rec = [&](uint8_t* table, uintptr_t prog_addr, uint32_t idx,
+                                        uint64_t identity = 0ull) -> uintptr_t {
+                        uint8_t* rec = table + static_cast<std::size_t>(idx) * 0x88u;
+                        if (identity)
+                            std::memcpy(rec + 0x10u, &identity, sizeof(identity));
+                        write_u32(rec, 0x1Cu, idx);
+                        write_ptr(rec, 0x50u, prog_addr);
+                        return reinterpret_cast<uintptr_t>(rec);
+                    };
+                    const auto rec_ctl = init_rec(shared_types, shared_addr, 17881u);
+                    const auto rec_runner = init_rec(shared_types, shared_addr, 15749u);
+                    const auto rec_api = init_rec(shared_types, shared_addr, 3830u);
+                    const auto rec_ctx = init_rec(shared_types, shared_addr, 19552u);
+                    const auto rec_prov = init_rec(shared_types, shared_addr, 14843u);
+                    const auto rec_service = init_rec(shared_types, shared_addr, 7817u);
+                    const auto rec_content = init_rec(shared_types, shared_addr, 11823u);
+                    const auto rec_store = init_rec(story_types, story_addr, 3869u);
+                    const auto rec_set = init_rec(coll_types, coll_addr, 8699u, 0xCA428A12394DDACCull);
+
+                    auto* obj_ctl = jump_heap + 0x100u;
+                    auto* obj_api = jump_heap + 0x200u;
+                    auto* obj_runner = jump_heap + 0x300u;
+                    auto* obj_store = jump_heap + 0x400u;
+                    auto* obj_ctx = jump_heap + 0x500u;
+                    auto* obj_prov = jump_heap + 0x600u;
+                    auto* obj_service = jump_heap + 0x700u;
+                    auto* obj_content = jump_heap + 0x800u;
+                    auto* obj_set = jump_heap + 0x900u;
+                    stub_state.set = reinterpret_cast<uintptr_t>(obj_set);
+                    (void)rec_set;
+
+                    write_ptr(obj_ctl, 0x00u, rec_ctl);
+                    write_ptr(obj_ctl, 0x08u, reinterpret_cast<uintptr_t>(obj_api));
+                    write_ptr(obj_ctl, 0x10u, reinterpret_cast<uintptr_t>(obj_runner));
+                    write_ptr(obj_ctl, 0x20u, reinterpret_cast<uintptr_t>(obj_store));
+                    write_ptr(obj_api, 0x00u, rec_api);
+                    write_ptr(obj_store, 0x00u, rec_store);
+                    write_ptr(obj_prov, 0x00u, rec_prov);
+                    write_ptr(obj_runner, 0x00u, rec_runner);
+                    write_ptr(obj_runner, 0x08u, reinterpret_cast<uintptr_t>(obj_ctx));
+                    obj_runner[0x20u] = 1u;
+                    write_ptr(obj_ctx, 0x00u, rec_ctx);
+                    write_ptr(obj_ctx, 0x10u, reinterpret_cast<uintptr_t>(obj_prov));
+                    write_ptr(obj_service, 0x00u, rec_service);
+                    write_ptr(obj_service, 24u, reinterpret_cast<uintptr_t>(obj_content));
+                    write_ptr(obj_content, 0x00u, rec_content);
+                    obj_content[36u] = 1u;
+
+                    const uintptr_t heap_addr = reinterpret_cast<uintptr_t>(jump_heap);
+                    std::memcpy(image + old_heap_rva, &heap_addr, sizeof(heap_addr));
+                    std::memcpy(image + young_heap_rva, &heap_addr, sizeof(heap_addr));
+                    write_ptr(reinterpret_cast<uint8_t*>(slot0), 0x1470u,
+                              reinterpret_cast<uintptr_t>(gc_heap));
+                    image[flag_rva] = 0u;
+
+                    mock = PreflightMock{0x072B3FF4u, 0u, -1, 0, 0};
+                    flow_logs.clear();
+                    vise::core::NativeRegistry reg;
+                    register_mocks(reg);
+                    vise::core::StoryFlow sf;
+                    sf.install(reinterpret_cast<uintptr_t>(image), reg, true, capture_log);
+                    // install() re-reads the pattern bytes. Restore the call stubs after it.
+                    plant_jmp(image + script_call_rva,
+                              reinterpret_cast<const void*>(
+                                  static_cast<void (*)(uintptr_t, VmFn*, uint32_t, const uint64_t*, uint64_t*,
+                                                       uint32_t)>(script_stub)));
+                    plant_jmp(image + new_object_rva,
+                              reinterpret_cast<const void*>(
+                                  static_cast<void (*)(uintptr_t*, uintptr_t)>(new_object_stub)));
+
+                    vise::core::NativeCallContext first{};
+                    first.push_i32(0x10BB0C98);
+                    CHECK(reg.invoke(vise::story::flow_run_hash, first) == VISE_OK && first.returns[0] == 1u);
+                    sf.tick(reinterpret_cast<uintptr_t>(story_vm));
+                    vise::core::NativeCallContext st{};
+                    CHECK(reg.invoke(vise::story::flow_status_hash, st) == VISE_OK);
+                    CHECK(st.returns[1] == static_cast<uint64_t>(vise::story::FlowStatus::blocked));
+                    bool saw_jump_block = false;
+                    for (const auto& l : flow_logs) {
+                        if (l.find("Story Flow blocked (jump):") != std::string::npos)
+                            saw_jump_block = true;
+                    }
+                    CHECK(saw_jump_block);
+                    vise::core::NativeCallContext second{};
+                    second.push_i32(0x10BB0C98);
+                    CHECK(reg.invoke(vise::story::flow_run_hash, second) == VISE_OK && second.returns[0] == 1u);
+
+                    std::memset(image + old_heap_rva, 0, sizeof(uintptr_t));
+                    std::memset(image + young_heap_rva, 0, sizeof(uintptr_t));
+                    write_u32(root_prog.bytes, 0x144u, 3u);
+                    write_ptr(root_prog.bytes, 0x148u, reinterpret_cast<uintptr_t>(imports));
+                }
+                std::memcpy(image + script_call_rva, saved_script, sizeof(saved_script));
+                std::memcpy(image + new_object_rva, saved_alloc, sizeof(saved_alloc));
+                DWORD ignored = 0;
+                if (script_old)
+                    VirtualProtect(image + script_call_rva, 64u, script_old, &ignored);
+                if (alloc_old)
+                    VirtualProtect(image + new_object_rva, 64u, alloc_old, &ignored);
+                if (jump_heap) VirtualFree(jump_heap, 0, MEM_RELEASE);
+                if (shared_types) VirtualFree(shared_types, 0, MEM_RELEASE);
+                if (story_types) VirtualFree(story_types, 0, MEM_RELEASE);
+                if (coll_types) VirtualFree(coll_types, 0, MEM_RELEASE);
+                if (gc_heap) VirtualFree(gc_heap, 0, MEM_RELEASE);
+                stub_state.set = 0;
             }
 
             std::memcpy(reinterpret_cast<void*>(slot0 + 0x1470u), saved_tls_bytes, sizeof(saved_tls_bytes));

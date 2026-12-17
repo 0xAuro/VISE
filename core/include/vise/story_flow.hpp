@@ -47,6 +47,7 @@ private:
     void update_pending() noexcept;
     void schedule_auto_refresh(Clock::time_point now) noexcept;
     void finish(story::FlowStatus result) noexcept;
+    void clear_jump_tracking() noexcept;
     void expire_request(Clock::time_point now) noexcept;
 
     NativeRegistry* natives_ = nullptr;
@@ -69,6 +70,14 @@ private:
     Clock::time_point next_poll_{};
     Clock::time_point cooldown_until_{};
     uintptr_t controller_ = 0;
+#if defined(_WIN32)
+    uint64_t jump_task_ = 0;
+    uintptr_t jump_initial_context_ = 0;
+    uint32_t jump_initial_active_count_ = 0;
+    uint32_t jump_polls_ = 0;
+    bool jump_saw_busy_ = false;
+    Clock::time_point jump_started_at_{};
+#endif
 
     bool refresh_requested_ = false;
     bool snapshot_valid_ = false;
