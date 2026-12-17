@@ -283,6 +283,46 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
 #define VISE_LUAU_SET_TEST_PAD \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_pad
 
+/* DevBridge: evaluate a Luau expression or statement chunk on the script tick thread
+ * with standard execution/memory budgets and print(...) capture.
+ * timeout_ms == 0 defaults to 2000 ms; non-zero values are clamped to 50..10000 ms.
+ * Writes UTF-8 JSON to out_json. If out_cap is too small, writes required byte count
+ * including the trailing NUL terminator to *out_len and returns VISE_ERR_OUT_OF_MEMORY. */
+typedef vise_status_t (VISE_CALL *vise_luau_dev_eval_fn)(
+    const char *code,
+    size_t code_len,
+    uint32_t timeout_ms,
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len);
+
+#define VISE_LUAU_DEV_EVAL \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_dev_eval
+
+/* DevBridge: snapshot active and watched scripts as UTF-8 JSON.
+ * If out_cap is too small, writes required bytes (+1 for NUL) to *out_len and returns
+ * VISE_ERR_OUT_OF_MEMORY. */
+typedef vise_status_t (VISE_CALL *vise_luau_dev_list_scripts_fn)(
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len);
+
+#define VISE_LUAU_DEV_LIST_SCRIPTS \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
+        vise_luau_dev_list_scripts
+
+/* DevBridge: trigger an immediate rescan and reload of watched scripts (executing on the
+ * script tick thread) and write a UTF-8 JSON summary to out_json.
+ * If out_cap is too small, writes required bytes (+1 for NUL) to *out_len and returns
+ * VISE_ERR_OUT_OF_MEMORY. */
+typedef vise_status_t (VISE_CALL *vise_luau_dev_reload_fn)(
+    char *out_json,
+    size_t out_cap,
+    size_t *out_len);
+
+#define VISE_LUAU_DEV_RELOAD \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_dev_reload
+
 #ifdef __cplusplus
 }
 #endif

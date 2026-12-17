@@ -134,6 +134,12 @@ struct Host {
         module.symbol<vise_luau_dispatch_ui_fn>("vise_luau_dispatch_ui");
     vise_luau_set_gameui_bridge_fn set_gameui_bridge =
         module.symbol<vise_luau_set_gameui_bridge_fn>("vise_luau_set_gameui_bridge");
+    vise_luau_dev_eval_fn dev_eval =
+        module.symbol<vise_luau_dev_eval_fn>("vise_luau_dev_eval");
+    vise_luau_dev_list_scripts_fn dev_list_scripts =
+        module.symbol<vise_luau_dev_list_scripts_fn>("vise_luau_dev_list_scripts");
+    vise_luau_dev_reload_fn dev_reload =
+        module.symbol<vise_luau_dev_reload_fn>("vise_luau_dev_reload");
 
     bool start()
     {
@@ -14909,6 +14915,443 @@ bool anim_library_tests()
     return true;
 }
 
+bool dev_bridge_tests()
+{
+    auto parse_obj = [](std::string_view json, vise::luau::DataObject& out_obj) -> bool {
+        vise::luau::DataValue root;
+        if (!vise::luau::parse_json(json, root, 256u * 1024u, 32u, 4096u) || !root.is_object())
+            return false;
+        out_obj = std::move(std::get<vise::luau::DataObject>(root.value));
+        return true;
+    };
+
+    auto eval_with_ticks = [](Host& host, std::string_view code, uint32_t timeout_ms,
+                              std::string& out_json, vise_status_t& out_status) -> bool {
+        std::atomic<bool> done{false};
+        std::thread worker([&]() {
+            std::vector<char> buf(64u * 1024u);
+            std::size_t out_len = 0u;
+            vise_status_t st =
+                host.dev_eval(code.data(), code.size(), timeout_ms, buf.data(), buf.size(), &out_len);
+            if (st == VISE_ERR_OUT_OF_MEMORY && out_len > buf.size()) {
+                buf.resize(out_len);
+                st = host.dev_eval(code.data(), code.size(), timeout_ms, buf.data(), buf.size(),
+                                   &out_len);
+            }
+            out_status = st;
+            if (st == VISE_OK)
+                out_json.assign(buf.data(), out_len);
+            done.store(true, std::memory_order_release);
+        });
+        for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
+            (void)host.core.dispatch(0.016);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        worker.join();
+        return done.load(std::memory_order_acquire);
+    };
+
+    // 1. Core dev_eval scenarios: expressions, statements + print capture, cycles, depth cap,
+    //    syntax error, runtime error, infinite-loop budget guard, timeout, buffer-too-small retry.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.dev_eval != nullptr);
+        CHECK(host.dev_list_scripts != nullptr);
+        CHECK(host.dev_reload != nullptr);
+
+        // Invalid args
+        {
+            char small[16]{};
+            std::size_t len = 0u;
+            CHECK(host.dev_eval(nullptr, 4u, 100u, small, sizeof(small), &len) ==
+                  VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_eval("1", 1u, 100u, nullptr, 10u, &len) == VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_eval("1", 1u, 100u, nullptr, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_list_scripts(nullptr, 10u, &len) == VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_list_scripts(nullptr, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_reload(nullptr, 10u, &len) == VISE_ERR_INVALID_ARG);
+            CHECK(host.dev_reload(nullptr, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+        }
+
+        // Expression return (number)
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "1 + 2 * 3", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(obj["ok"].is_bool() && std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_number() && std::get<double>(obj["result"].value) == 7.0);
+            CHECK(obj["prints"].is_array() && std::get<vise::luau::DataArray>(obj["prints"].value).empty());
+            CHECK(obj["error"].is_string() && std::get<std::string>(obj["error"].value).empty());
+            CHECK(obj["elapsed_ms"].is_number() && std::get<double>(obj["elapsed_ms"].value) >= 0.0);
+        }
+
+        // Table + multi-return expressions
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "{ a = 1, b = 'ok', c = {10, 20} }", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_object());
+            const auto& res = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<double>(res.at("a").value) == 1.0);
+            CHECK(std::get<std::string>(res.at("b").value) == "ok");
+            CHECK(res.at("c").is_array() && std::get<vise::luau::DataArray>(res.at("c").value).size() == 2u);
+
+            CHECK(eval_with_ticks(host, "10, 'hi', true", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_array());
+            const auto& arr = std::get<vise::luau::DataArray>(obj["result"].value);
+            CHECK(arr.size() == 3u);
+            CHECK(std::get<double>(arr[0].value) == 10.0);
+            CHECK(std::get<std::string>(arr[1].value) == "hi");
+            CHECK(std::get<bool>(arr[2].value) == true);
+        }
+
+        // Statement chunk + print(...) capture
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(
+                host, "print('hello', 42)\nprint('second')\nlocal x = 7\nreturn x * 3", 2000u, json,
+                st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<double>(obj["result"].value) == 21.0);
+            const auto& prints = std::get<vise::luau::DataArray>(obj["prints"].value);
+            CHECK(prints.size() == 2u);
+            CHECK(std::get<std::string>(prints[0].value) == "hello\t42");
+            CHECK(std::get<std::string>(prints[1].value) == "second");
+        }
+
+        // Table cycle & depth cap
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "local t = { k = 1 }; t.self = t; return t", 2000u, json,
+                                  st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            const auto& res = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<double>(res.at("k").value) == 1.0);
+            CHECK(std::get<std::string>(res.at("self").value) == "<cycle>");
+
+            CHECK(eval_with_ticks(
+                host, "local t = {}; local c = t; for i = 1, 20 do c.n = {}; c = c.n end; return t",
+                2000u, json, st));
+            CHECK(st == VISE_OK);
+            CHECK(json.find("<max depth>") != std::string::npos);
+        }
+
+        // Syntax error
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "function (", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(!std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_null());
+            CHECK(!std::get<std::string>(obj["error"].value).empty());
+        }
+
+        // Runtime error (with prints preserved)
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "print('before_boom')\nerror('boom_42')", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(!std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_null());
+            const auto& prints = std::get<vise::luau::DataArray>(obj["prints"].value);
+            CHECK(prints.size() == 1u && std::get<std::string>(prints[0].value) == "before_boom");
+            CHECK(std::get<std::string>(obj["error"].value).find("boom_42") != std::string::npos);
+        }
+
+        // Infinite-loop instruction budget guard
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "while true do end", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(!std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_null());
+            CHECK(std::get<std::string>(obj["error"].value).find("budget exceeded") !=
+                  std::string::npos);
+        }
+
+        // Timeout (no tick dispatched)
+        {
+            std::vector<char> buf(4096u);
+            std::size_t out_len = 0u;
+            const vise_status_t st =
+                host.dev_eval("1 + 1", 5u, 60u, buf.data(), buf.size(), &out_len);
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(std::string_view(buf.data(), out_len), obj));
+            CHECK(!std::get<bool>(obj["ok"].value));
+            CHECK(obj["result"].is_null());
+            CHECK(std::get<std::string>(obj["error"].value).find("timed out") != std::string::npos);
+            // A subsequent tick must cleanly skip the cancelled timed-out job.
+            CHECK(host.core.dispatch(0.016) == VISE_OK);
+        }
+
+        // Buffer-too-small retry on dev_eval
+        {
+            std::atomic<bool> done{false};
+            vise_status_t first_status = VISE_OK;
+            std::size_t required = 0u;
+            std::string retry_json;
+            vise_status_t retry_status = VISE_ERR_INTERNAL;
+            std::thread worker([&]() {
+                char tiny[8]{};
+                first_status = host.dev_eval("'buffer_retry_ok'", 17u, 2000u, tiny, sizeof(tiny),
+                                             &required);
+                if (first_status == VISE_ERR_OUT_OF_MEMORY && required > sizeof(tiny)) {
+                    std::vector<char> grown(required);
+                    std::size_t actual = 0u;
+                    retry_status = host.dev_eval("'buffer_retry_ok'", 17u, 2000u, grown.data(),
+                                                 grown.size(), &actual);
+                    if (retry_status == VISE_OK)
+                        retry_json.assign(grown.data(), actual);
+                }
+                done.store(true, std::memory_order_release);
+            });
+            for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
+                (void)host.core.dispatch(0.016);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            worker.join();
+            CHECK(first_status == VISE_ERR_OUT_OF_MEMORY);
+            CHECK(required > 8u);
+            CHECK(retry_status == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(retry_json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<std::string>(obj["result"].value) == "buffer_retry_ok");
+        }
+
+        host.plugin.stop();
+    }
+
+    // 2. Watched directory: dev_list_scripts, dev_reload (background + script thread), and
+    //    scripts/lib/debug_inspect.luau via require("debug_inspect").
+    {
+        TempDir dir("dev-bridge");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("good.luau",
+                        "vise.exports.provide('devtest:ping', function() return 'v1' end)\n"));
+        CHECK(dir.write("broken.luau", "error('broken_script_init')\n"));
+
+        // Copy scripts/lib/debug_inspect.luau into <temp>/lib/debug_inspect.luau
+        std::error_code ec;
+        const auto lib_dir = dir.path / "lib";
+        CHECK(std::filesystem::create_directories(lib_dir, ec) && !ec);
+        const auto src_inspect =
+            std::filesystem::path(luau_examples_dir).parent_path() / "lib" / "debug_inspect.luau";
+        std::string inspect_source;
+        CHECK(read_file_text(src_inspect, inspect_source));
+        {
+            std::ofstream out(lib_dir / "debug_inspect.luau", std::ios::binary | std::ios::trunc);
+            out.write(inspect_source.data(), static_cast<std::streamsize>(inspect_source.size()));
+            CHECK(!!out);
+        }
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        // Two polls settle DirectoryWatch's stability check.
+        CHECK(host.core.dispatch(0.5) == VISE_OK);
+        CHECK(host.core.dispatch(0.5) == VISE_OK);
+
+        // dev_list_scripts buffer-too-small retry + full check
+        {
+            char tiny[4]{};
+            std::size_t required = 0u;
+            CHECK(host.dev_list_scripts(tiny, sizeof(tiny), &required) == VISE_ERR_OUT_OF_MEMORY);
+            CHECK(required > sizeof(tiny));
+            std::vector<char> buf(required);
+            std::size_t actual = 0u;
+            CHECK(host.dev_list_scripts(buf.data(), buf.size(), &actual) == VISE_OK);
+            CHECK(actual + 1u == required);
+            CHECK(buf[actual] == '\0');
+
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(std::string_view(buf.data(), actual), obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(obj["scripts"].is_array());
+            const auto& scripts = std::get<vise::luau::DataArray>(obj["scripts"].value);
+            CHECK(scripts.size() == 2u);
+
+            const auto& broken = std::get<vise::luau::DataObject>(scripts[0].value);
+            const auto& good = std::get<vise::luau::DataObject>(scripts[1].value);
+            CHECK(std::get<std::string>(broken.at("name").value) == "broken.luau");
+            CHECK(std::get<bool>(broken.at("active").value) == false);
+            CHECK(std::get<std::string>(broken.at("last_error").value).find("broken_script_init") !=
+                  std::string::npos);
+            CHECK(std::get<double>(broken.at("memory_bytes").value) == 0.0);
+
+            CHECK(std::get<std::string>(good.at("name").value) == "good.luau");
+            CHECK(std::get<bool>(good.at("active").value) == true);
+            CHECK(std::get<std::string>(good.at("last_error").value).empty());
+            CHECK(std::get<double>(good.at("memory_bytes").value) > 0.0);
+            CHECK(std::get<std::string>(good.at("path").value).find("good.luau") !=
+                  std::string::npos);
+        }
+
+        // Verify v1 export via dev_eval
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "vise.exports.call('devtest:ping')", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<std::string>(obj["result"].value) == "v1");
+        }
+
+        // Edit good.luau -> v2, trigger dev_reload from background thread while ticking
+        CHECK(dir.write("good.luau",
+                        "vise.exports.provide('devtest:ping', function() return 'v2' end)\n"));
+        {
+            std::atomic<bool> done{false};
+            vise_status_t st = VISE_ERR_INTERNAL;
+            std::string reload_json;
+            std::thread worker([&]() {
+                std::vector<char> buf(4096u);
+                std::size_t out_len = 0u;
+                st = host.dev_reload(buf.data(), buf.size(), &out_len);
+                if (st == VISE_OK)
+                    reload_json.assign(buf.data(), out_len);
+                done.store(true, std::memory_order_release);
+            });
+            for (int i = 0; i < 200 && !done.load(std::memory_order_acquire); ++i) {
+                (void)host.core.dispatch(0.016);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            worker.join();
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(reload_json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<double>(obj["reloaded"].value) >= 1.0);
+            CHECK(!std::get<std::string>(obj["message"].value).empty());
+        }
+
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "vise.exports.call('devtest:ping')", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<std::string>(obj["result"].value) == "v2");
+        }
+
+        // Edit good.luau -> v3, trigger dev_reload synchronously on script thread + buffer retry
+        CHECK(dir.write("good.luau",
+                        "vise.exports.provide('devtest:ping', function() return 'v3' end)\n"));
+        {
+            char tiny[4]{};
+            std::size_t required = 0u;
+            CHECK(host.dev_reload(tiny, sizeof(tiny), &required) == VISE_ERR_OUT_OF_MEMORY);
+            CHECK(required > sizeof(tiny));
+            std::vector<char> buf(required);
+            std::size_t actual = 0u;
+            CHECK(host.dev_reload(buf.data(), buf.size(), &actual) == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(std::string_view(buf.data(), actual), obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<double>(obj["reloaded"].value) >= 1.0);
+        }
+
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "vise.exports.call('devtest:ping')", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            CHECK(std::get<std::string>(obj["result"].value) == "v3");
+        }
+
+        // Test debug_inspect.luau via require("debug_inspect") inside dev_eval
+        {
+            std::string json;
+            vise_status_t st = VISE_ERR_INTERNAL;
+            CHECK(eval_with_ticks(host, "local ins = require('debug_inspect'); return ins.env()",
+                                  2000u, json, st));
+            CHECK(st == VISE_OK);
+            vise::luau::DataObject obj;
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            const auto& env = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<bool>(env.at("ok").value));
+            CHECK(std::get<std::string>(env.at("engine").value) == "luau");
+            CHECK(std::get<bool>(env.at("game_ui_available").value) == false);
+            CHECK(std::get<bool>(env.at("pose_available").value) == false);
+            CHECK(std::get<double>(env.at("custom_anim_packs").value) == 0.0);
+
+            CHECK(eval_with_ticks(
+                host, "local ins = require('debug_inspect'); return ins.anim('test_dict', 'clip1')",
+                2000u, json, st));
+            CHECK(st == VISE_OK);
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            const auto& anim = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<bool>(anim.at("ok").value));
+            CHECK(std::get<std::string>(anim.at("dict").value) == "test_dict");
+            CHECK(std::get<bool>(anim.at("dict_exists").value) == false);
+            CHECK(std::get<bool>(anim.at("is_playing").value) == false);
+            CHECK(std::get<bool>(anim.at("pose_available").value) == false);
+
+            CHECK(eval_with_ticks(
+                host, "local ins = require('debug_inspect'); return ins.player()", 2000u, json, st));
+            CHECK(st == VISE_OK);
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            const auto& player = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<bool>(player.at("ok").value) == false);
+            CHECK(std::get<bool>(player.at("natives_available").value) == false);
+
+            CHECK(eval_with_ticks(
+                host,
+                "local ins = require('debug_inspect'); return ins.probe_native('PLAYER::PLAYER_PED_ID', '->h')",
+                2000u, json, st));
+            CHECK(st == VISE_OK);
+            CHECK(parse_obj(json, obj));
+            CHECK(std::get<bool>(obj["ok"].value));
+            const auto& probe = std::get<vise::luau::DataObject>(obj["result"].value);
+            CHECK(std::get<bool>(probe.at("ok").value) == false);
+            CHECK(!std::get<std::string>(probe.at("error").value).empty());
+        }
+
+        host.plugin.stop();
+    }
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -14925,7 +15368,9 @@ int main(int argc, char** argv)
     if (scenario == "linux_evdev_input")
         return linux_evdev_input_tests() ? 0 : 1;
     if (scenario == "diagnostics")
-        return runtime_diagnostics_and_telemetry() ? 0 : 1;
+        return (runtime_diagnostics_and_telemetry() && dev_bridge_tests()) ? 0 : 1;
+    if (scenario == "dev_bridge")
+        return dev_bridge_tests() ? 0 : 1;
     if (scenario == "showcases")
         return showcases_smoke() ? 0 : 1;
     if (scenario == "timers_hashes")
