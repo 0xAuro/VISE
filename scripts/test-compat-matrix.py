@@ -105,6 +105,8 @@ HISTORICAL_ORDINALS: dict[str, int] = {
     "getFlowState": 75,
     "setFlowRunning": 76,
     "getFlowActiveNodes": 77,
+    "createTextureFromPixels": 78,
+    "setTexturePixels": 79,
 }
 
 _EXPORT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+@(\d+)\s*$")
@@ -149,7 +151,7 @@ def ordinal_map_errors(rows: list[tuple[str, int]]) -> list[str]:
             errors.append(f"duplicate ordinal @{ordinal} ({by_ord[ordinal]} and {name})")
         else:
             by_ord[ordinal] = name
-    for ordinal in range(1, 78):
+    for ordinal in range(1, len(HISTORICAL_ORDINALS) + 1):
         name = by_ord.get(ordinal)
         if name is None:
             errors.append(f"missing historical ordinal @{ordinal}")
@@ -163,8 +165,8 @@ def ordinal_map_errors(rows: list[tuple[str, int]]) -> list[str]:
             errors.append(f"unexpected export {name} @{ordinal}")
         elif historical != ordinal:
             errors.append(f"{name} renumbered from @{historical} to @{ordinal}")
-    if len(rows) != 77:
-        errors.append(f"expected 77 exports, found {len(rows)}")
+    if len(rows) != len(HISTORICAL_ORDINALS):
+        errors.append(f"expected {len(HISTORICAL_ORDINALS)} exports, found {len(rows)}")
     return errors
 
 
@@ -266,9 +268,9 @@ class ViceHookOrdinalTests(unittest.TestCase):
         self.assertEqual(ordinal_map_errors(rows), [])
         self.assertEqual({name: ordinal for name, ordinal in rows}, HISTORICAL_ORDINALS)
         ordinals = [ordinal for _, ordinal in rows]
-        self.assertEqual(sorted(ordinals), list(range(1, 78)))
+        self.assertEqual(sorted(ordinals), list(range(1, len(HISTORICAL_ORDINALS) + 1)))
         self.assertEqual(len(ordinals), len(set(ordinals)))
-        self.assertEqual(len({name for name, _ in rows}), 77)
+        self.assertEqual(len({name for name, _ in rows}), len(HISTORICAL_ORDINALS))
 
     def test_duplicate_ordinal_and_name_are_rejected(self):
         rows = list(HISTORICAL_ORDINALS.items())
@@ -289,7 +291,7 @@ class ViceHookOrdinalTests(unittest.TestCase):
         dropped = [(n, o) for n, o in HISTORICAL_ORDINALS.items() if o != 77]
         errors = ordinal_map_errors(dropped)
         self.assertTrue(any("missing historical ordinal @77" in e for e in errors))
-        extra = list(HISTORICAL_ORDINALS.items()) + [("brandNewExport", 78)]
+        extra = list(HISTORICAL_ORDINALS.items()) + [("brandNewExport", len(HISTORICAL_ORDINALS) + 1)]
         self.assertTrue(any("unexpected export brandNewExport" in e for e in ordinal_map_errors(extra)))
 
     def test_garbage_line_is_rejected(self):
