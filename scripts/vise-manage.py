@@ -1301,6 +1301,16 @@ RE_OVERLAY_STATUS = re.compile(r"DX12 ImGui overlay\s+(.+)")
 
 def suggest_fix_for_log_line(level: str, message: str) -> str:
     low = message.lower()
+    if "vicehook compatibility overlay draw skipped" in low or (
+        "enable_overlay=false" in low and ("vicehook" in low or "kerosene" in low)
+    ):
+        return (
+            "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render."
+        )
+    if "menu open but vicehook" in low and "overlay" in low:
+        return (
+            "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render."
+        )
     if "vise.ini" in low or "config" in low:
         return "Check vise.ini syntax/keys or regenerate a clean config with 'vise-manage install --force-config'."
     if "script-thread inline hook skipped" in low:
@@ -1350,6 +1360,7 @@ def parse_vise_log(path: Path) -> Dict[str, Any]:
             "detail": None,
         },
         "overlay_status": None,
+        "vicehook_overlay_hidden": False,
         "warnings": [],
         "errors": [],
     }
@@ -1481,6 +1492,14 @@ def parse_vise_log(path: Path) -> Dict[str, Any]:
         m = RE_OVERLAY_STATUS.search(body)
         if m:
             info["overlay_status"] = m.group(1)
+
+    low_text = text.lower()
+    hidden_warn = "vicehook compatibility overlay draw skipped" in low_text
+    hidden_phrase = (
+        "enable_overlay=false" in low_text
+        and "menu open but vicehook's overlay isn't showing" in low_text
+    )
+    info["vicehook_overlay_hidden"] = hidden_warn or hidden_phrase
 
     return info
 
@@ -2326,6 +2345,62 @@ def _ensure_vicehook_ini_reload_key(raw: bytes) -> Optional[bytes]:
             out_lines.append("")
         out_lines.extend(["[keys]", "reload_key=145"])
     return ("\r\n".join(out_lines) + "\r\n").encode("utf-8")
+
+
+_VICEHOOK_DLL_BYTES = re.compile(rb"(?i)(?<![A-Za-z0-9_])vicehook\.dll(?![A-Za-z0-9_])")
+_VICEHOOK_SCAN_BYTES = 2 * 1024 * 1024
+
+
+def _asi_bytes_import_vicehook(path: Path) -> bool:
+    """True when an enabled ASI names ViceHook.dll in its PE imports or its first 2 MiB."""
+    try:
+        info = inspect_binary_file(path)
+    except OSError:
+        return False
+    if info.imports_vicehook_dll:
+        return True
+    try:
+        with path.open("rb") as handle:
+            blob = handle.read(_VICEHOOK_SCAN_BYTES)
+    except OSError:
+        return False
+    if not blob:
+        return False
+    return _VICEHOOK_DLL_BYTES.search(blob) is not None
+
+
+def _overlay_vicehook_plugins(plugins_dir: Path) -> List[str]:
+    """Enabled non-VISE ASIs that draw through the ViceHook bridge."""
+    names: set[str] = set()
+    try:
+        imported = _vicehook_importers(plugins_dir)
+    except OSError:
+        imported = []
+    for name in imported:
+        low = name.lower()
+        if low.startswith("vise-") or not low.endswith(".asi"):
+            continue
+        names.add(name)
+    if not plugins_dir.is_dir():
+        return sorted(names, key=str.lower)
+    try:
+        entries = list(plugins_dir.iterdir())
+    except OSError:
+        return sorted(names, key=str.lower)
+    for entry in entries:
+        low = entry.name.lower()
+        if not low.endswith(".asi") or low.startswith("vise-"):
+            continue
+        if entry.name in names:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+        except OSError:
+            continue
+        if _asi_bytes_import_vicehook(entry):
+            names.add(entry.name)
+    return sorted(names, key=str.lower)
 
 
 def _vicehook_conflict_message(importers: List[str]) -> str:
@@ -5279,6 +5354,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 ),
                 path=str(bogdy_asi),
             )
+        if cfg_result.ok and not cfg["enable_overlay"]:
+            vh_overlay_plugins = _overlay_vicehook_plugins(plugins_dir)
+            if vh_overlay_plugins:
+                add_check(
+                    "config.overlay_vicehook",
+                    "warn",
+                    (
+                        "enable_overlay=false in vise.ini hides ViceHook overlay draws for "
+                        + ", ".join(vh_overlay_plugins)
+                    ),
+                    "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.",
+                    path=str(ini_path),
+                )
         if _is_bogdy_version_dir(target_dir):
             reinjection_source = _bogdy_reinjection_source(target_dir)
             if reinjection_source is not None:
@@ -5749,6 +5837,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "error",
                 f"vise.log reports {failed_n} plugin load failure(s)",
                 "Check the [ERROR] lines in vise.log and disable or rebuild failing plugins.",
+            )
+
+        if log_info.get("vicehook_overlay_hidden"):
+            add_check(
+                "log.overlay_vicehook",
+                "warn",
+                "vise.log: ViceHook overlay draw skipped because enable_overlay=false",
+                "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.",
             )
 
         for w in log_info["warnings"]:

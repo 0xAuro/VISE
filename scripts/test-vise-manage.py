@@ -4212,6 +4212,76 @@ local api = require( --[[ shared API ]] "api")
             self.assertFalse(plugin_backup.exists())
             self.assertTrue(user_locale.is_file())
 
+    def test_doctor_warns_when_overlay_off_hides_vicehook_plugins(self) -> None:
+        def runner(root: Path, ini: str) -> Path:
+            target = root / "runner"
+            (target / "plugins").mkdir(parents=True)
+            (target / "profiles").mkdir()
+            (target / "scripts").mkdir()
+            (target / "xinput1_4.dll").write_bytes(build_minimal_pe64(["XInputGetState"]))
+            (target / "vise_core.dll").write_bytes(build_minimal_pe64(["vise_core_bootstrap"]))
+            (target / "ViceHook.dll").write_bytes(
+                build_minimal_pe64(["scriptRegister", "nativeCall", "vise_compat_vicehook_init"])
+            )
+            (target / "profiles" / "1.0.2.1.json").write_bytes(sample_profile_bytes())
+            (target / "profiles" / "natives.1.0.2.1.json").write_bytes(sample_natives_bytes())
+            (target / "vise.ini").write_text(ini, encoding="utf-8")
+            return target
+
+        def overlay_check(target: Path) -> Optional[dict]:
+            doc = run_cli("doctor", "--platform", "windows", "--target", str(target), "--json")
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+            report = json.loads(doc.stdout)
+            return next((c for c in report["checks"] if c["id"] == "config.overlay_vicehook"), None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            positive = runner(root / "pos", "[vise]\nenable_overlay = false\n")
+            (positive / "plugins" / "Kerosene.asi").write_bytes(
+                build_minimal_pe64([], imports=["ViceHook.dll"])
+            )
+            (positive / "vise.log").write_text(
+                "[INFO] DX12 ImGui overlay disabled by config (enable_overlay=false)\n"
+                "[WARN] ViceHook compatibility overlay draw skipped because enable_overlay=false "
+                "in vise.ini; set enable_overlay=true so ViceHook plugins (such as Kerosene) can render.\n"
+                "menu open but ViceHook's overlay isn't showing\n",
+                encoding="utf-8",
+            )
+            doc = run_cli("doctor", "--platform", "windows", "--target", str(positive), "--json")
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+            report = json.loads(doc.stdout)
+            checks = {c["id"]: c for c in report["checks"]}
+            warned = checks["config.overlay_vicehook"]
+            self.assertEqual(warned["status"], "warn")
+            self.assertIn("Kerosene.asi", warned["message"])
+            self.assertIn("enable_overlay = true", warned["fix"])
+            self.assertEqual(checks["log.overlay_vicehook"]["status"], "warn")
+            self.assertIn("enable_overlay = true", checks["log.overlay_vicehook"]["fix"])
+            log_warns = [c for c in report["checks"] if c["id"] == "log.warn"]
+            self.assertTrue(log_warns)
+            self.assertIn("enable_overlay = true", log_warns[0]["fix"])
+            self.assertNotIn("enable_overlay = false", log_warns[0]["fix"])
+
+            enabled = runner(root / "on", "[vise]\nenable_overlay = true\n")
+            (enabled / "plugins" / "Kerosene.asi").write_bytes(
+                build_minimal_pe64([], imports=["KERNEL32.dll", "ViceHook.dll"])
+            )
+            self.assertIsNone(overlay_check(enabled))
+
+            native = runner(root / "native", "[vise]\nenable_overlay = 0\n")
+            (native / "plugins" / "vise-menu.asi").write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+            (native / "plugins" / "vise-luau.asi").write_bytes(
+                build_minimal_pe64(["vise_luau_watch_directory"])
+            )
+            self.assertIsNone(overlay_check(native))
+
+            disabled = runner(root / "off", "[vise]\nenable_overlay = false\n")
+            (disabled / "plugins" / "Kerosene.asi.disabled").write_bytes(
+                build_minimal_pe64([], imports=["ViceHook.dll"])
+            )
+            (disabled / "plugins" / "notes.txt").write_bytes(b"ViceHook.dll mentioned in a readme")
+            self.assertIsNone(overlay_check(disabled))
+
     def test_doctor_classifies_vicehook_and_shvi_compat_plugins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

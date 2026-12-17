@@ -143,6 +143,10 @@ std::atomic<bool> g_external_menu_open{false};
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 std::mutex g_active_overlay_mutex{};
 vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
+// Set for the whole runtime session when vise.ini has enable_overlay=false.
+// ViceHook draw calls read this before taking g_active_overlay_mutex.
+std::atomic<bool> g_vicehook_overlay_blocked{false};
+std::atomic<bool> g_vicehook_overlay_skip_logged{false};
 #endif
 
 struct ScriptReadableRegionEntry {
@@ -772,6 +776,23 @@ void log_runtime_fault(std::string_view prefix,
                        const vise::core::FaultReport& report) noexcept;
 void log_runtime_info(std::string_view message) noexcept;
 void log_runtime_message(vise_log_level_t level, std::string_view message) noexcept;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+void note_vicehook_overlay_draw_skipped() noexcept
+{
+    if (!g_vicehook_overlay_blocked.load(std::memory_order_relaxed))
+        return;
+    if (g_vicehook_overlay_skip_logged.load(std::memory_order_relaxed))
+        return;
+    bool expected = false;
+    if (!g_vicehook_overlay_skip_logged.compare_exchange_strong(
+            expected, true, std::memory_order_relaxed, std::memory_order_relaxed))
+        return;
+    log_runtime_message(
+        VISE_LOG_WARN,
+        "ViceHook compatibility overlay draw skipped because enable_overlay=false in vise.ini; "
+        "set enable_overlay=true so ViceHook plugins (such as Kerosene) can render.");
+}
+#endif
 std::string format_hex_u32(uint32_t value);
 std::string format_hex_u64(uint64_t value);
 bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_size) noexcept;
@@ -3935,6 +3956,10 @@ public:
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+        g_vicehook_overlay_skip_logged.store(false, std::memory_order_relaxed);
+        g_vicehook_overlay_blocked.store(!config.enable_overlay, std::memory_order_relaxed);
+#endif
         g_state.store(VISE_CORE_WAITING_FOR_IMAGE, std::memory_order_release);
 
         {
@@ -3953,6 +3978,10 @@ public:
                                   std::move(loaded.native_maps));
         } catch (...) {
             log(VISE_LOG_ERROR, "failed to spawn vise_core worker thread");
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+            g_vicehook_overlay_blocked.store(false, std::memory_order_relaxed);
+            g_vicehook_overlay_skip_logged.store(false, std::memory_order_relaxed);
+#endif
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);
             close_log();
             return 0;
@@ -4012,6 +4041,10 @@ public:
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+        g_vicehook_overlay_blocked.store(false, std::memory_order_relaxed);
+        g_vicehook_overlay_skip_logged.store(false, std::memory_order_relaxed);
+#endif
         g_state.store(VISE_CORE_STOPPED, std::memory_order_release);
         active_ = false;
 
@@ -6115,6 +6148,10 @@ private:
             vicehook_options.draw_image = [](void*, vise_str_view_t utf8_path,
                                              float x, float y, float w, float h,
                                              float r, float g, float b, float a) -> int {
+                if (g_vicehook_overlay_blocked.load(std::memory_order_relaxed)) {
+                    note_vicehook_overlay_draw_skipped();
+                    return 0;
+                }
                 if (!utf8_path.data || utf8_path.len == 0u)
                     return 0;
                 vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
@@ -6131,11 +6168,19 @@ private:
             // DX12 overlay shows the picture as one full-viewport texture.
             vicehook_options.layer_update = [](void*, const uint8_t* rgba, uint32_t width,
                                                uint32_t height, uint32_t stride) -> int {
+                if (g_vicehook_overlay_blocked.load(std::memory_order_relaxed)) {
+                    note_vicehook_overlay_draw_skipped();
+                    return 0;
+                }
                 std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
                 return g_active_dx12_overlay &&
                        g_active_dx12_overlay->set_compat_layer(rgba, width, height, stride) ? 1 : 0;
             };
             vicehook_options.layer_draw = [](void*, float x, float y, float w, float h) -> int {
+                if (g_vicehook_overlay_blocked.load(std::memory_order_relaxed)) {
+                    note_vicehook_overlay_draw_skipped();
+                    return 0;
+                }
                 vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
                 {
                     std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);

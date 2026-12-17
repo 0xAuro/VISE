@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **ViceHook overlay hidden by `enable_overlay=false`:** VISE logs one warning when a ViceHook plugin (such as Kerosene) tries to draw while `vise.ini` has `enable_overlay=false`, and `vise-manage doctor` warns when an enabled plugin imports `ViceHook.dll` with that setting.
 - **Shader Model 6.10 / Agility Preview SDK boot compatibility (`core/`, `plugins/vise-menu/`):** defers live DX12 overlay vtable probes (`D3D12CreateDevice`) on native Windows until `D3D12Core.dll` is loaded and a visible process window exists (cancellable, non-blocking for script ticks, bypassed under Wine, and preserving menu-first DX12 hook order) so VISE never locks the process to Windows' inbox `System32\D3D12Core.dll` before the runner configures its Agility SDK or experimental shader models.
 
 ## [0.7.1] - 2026-12-17
