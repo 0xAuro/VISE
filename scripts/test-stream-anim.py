@@ -89,8 +89,19 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(wave["frames"], 30)
         self.assertEqual(wave["blocks"][0]["counts"][4] > 0, True)
         chans = [c for c in wave["blocks"][0]["channels"] if c["kind"] == 4]
+        # Tracks are sorted ascending by bone JOAAT32 inside boneRotation.
+        specs = sorted(
+            (
+                (zcd_write.joaat("skel_r_clavicle"), 0.35, 0.0),
+                (zcd_write.joaat("skel_r_upperarm"), 0.95, 0.0),
+                (zcd_write.joaat("skel_r_forearm"), 1.15, 0.6),
+                (zcd_write.joaat("skel_r_hand"), 0.45, 1.2),
+            ),
+            key=lambda x: x[0],
+        )
+        self.assertEqual([t["bone"] for t in wave["tracks"]], [s[0] for s in specs])
         expected = []
-        for amp, phase in ((0.45, 0.0), (0.9, 0.6)):
+        for _, amp, phase in specs:
             series = [_canon(*k) for k in zcd_write.wave_rotation(amp, 30, phase)]
             for comp in range(3):
                 expected.append([s[comp] for s in series])
@@ -98,8 +109,9 @@ class SmokeTests(unittest.TestCase):
         for got, want in zip(chans, expected):
             for a, b in zip(got["values"], want):
                 self.assertLessEqual(abs(a - b), 0.002)
-        # 6 channels * 12 bits = 72 bits, which crosses 32-bit words. frame_len is 12.
-        self.assertEqual(wave["blocks"][0]["frame_len"], 12)
+        # 12 channels * 12 bits = 144 bits -> 20 bytes per frame; 4 kind-7 derived w channels.
+        self.assertEqual(wave["blocks"][0]["frame_len"], 20)
+        self.assertEqual(wave["blocks"][0]["counts"][7], 4)
         del by_name
 
 
@@ -290,11 +302,24 @@ class NegativeTests(unittest.TestCase):
 
         cycle = self._good()
         buckets = struct.unpack_from("<Q", cycle, 16 + 0x48)[0]
-        node = struct.unpack_from("<Q", cycle, 16 + (buckets - VBASE))[0]
+        bucket_count = struct.unpack_from("<I", cycle, 16 + 0x50)[0]
+        node = 0
+        for s in range(bucket_count):
+            cand = struct.unpack_from("<Q", cycle, 16 + (buckets - VBASE) + s * 8)[0]
+            if cand:
+                node = cand
+                break
+        self.assertNotEqual(node, 0)
         struct.pack_into("<Q", cycle, 16 + (node - VBASE) + 0x10, node)
         report = zcd_inspect.inspect_bytes(bytes(cycle))
         self.assertFalse(report["valid"])
         self.assertTrue(any("cyclic" in e for e in report["errors"]))
+
+        no_pagemap = self._good()
+        struct.pack_into("<Q", no_pagemap, 16 + 0x08, 0)
+        report = zcd_inspect.inspect_bytes(bytes(no_pagemap))
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("pgBasePageMap" in e for e in report["errors"]))
 
     def test_empty_clips(self):
         with self.assertRaises(SystemExit):

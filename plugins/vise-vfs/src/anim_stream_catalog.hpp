@@ -297,6 +297,15 @@ struct FilePrefix {
         out.reason = "zcd: system page smaller than dictionary";
         return out;
     }
+    uint64_t page_map_ptr = 0u;
+    std::size_t page_map_off = 0u;
+    if (!anim_detail::read_u64(sys, sys_size, 0x08u, page_map_ptr) ||
+        page_map_ptr == 0u ||
+        !vptr_to_off(page_map_ptr, sys_size, page_map_off) ||
+        static_cast<std::uint64_t>(page_map_off) + 0x18ull > static_cast<std::uint64_t>(sys_size)) {
+        out.reason = "zcd: missing or out-of-range pgBasePageMap (+0x08)";
+        return out;
+    }
     uint32_t dict_hash = 0u;
     if (!anim_detail::read_u32(sys, sys_size, 0x68u, dict_hash)) {
         out.reason = "zcd: dictionary hash is out of range";

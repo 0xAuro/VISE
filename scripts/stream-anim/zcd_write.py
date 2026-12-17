@@ -167,18 +167,24 @@ class _Chan:
 
 
 def _build_channels(tracks, frames, bits):
-    channels = []
-    built_tracks = []
-    for ti, tr in enumerate(tracks):
+    # Stock .#cd files sort tracks ascending by bone hash inside each kind group.
+    keyed = []
+    for tr in tracks:
         kind_name = tr["kind"]
         if kind_name not in TRACKS:
             raise SystemExit(f"unknown track kind {kind_name!r}")
         kind_hash, fmt, ncomp = TRACKS[kind_name]
+        bone = _bone_hash(tr["bone"])
+        keyed.append((kind_hash, bone, fmt, ncomp, kind_name, tr))
+    keyed.sort(key=lambda item: (item[0], item[1]))
+
+    channels = []
+    built_tracks = []
+    for ti, (kind_hash, bone, fmt, ncomp, kind_name, tr) in enumerate(keyed):
         keys = [_as_components(kind_name, k) for k in tr["keyframes"]]
         if not keys:
             raise SystemExit(f"track {ti} has no keyframes")
         series = _resample(keys, frames)
-        bone = _bone_hash(tr["bone"])
         built_tracks.append((bone, kind_hash, fmt))
         if kind_name == "boneRotation" and all(_nearly_equal(s, series[0]) for s in series):
             channels.append(_Chan(0, ti, 0, series[0][:3]))
@@ -304,7 +310,7 @@ def _cstr(text: str) -> bytes:
     return text.encode("utf-8") + b"\x00"
 
 
-def compile_clips(dict_name, clips, bucket_count=1, bits=DEFAULT_BITS, max_block_frames=None):
+def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_block_frames=None):
     """Return the RSC8 file bytes for one crClipDictionary."""
     if not dict_name:
         raise SystemExit("dictionary name is empty")
@@ -417,10 +423,19 @@ def compile_clips(dict_name, clips, bucket_count=1, bits=DEFAULT_BITS, max_block
         clip["clip_off"] = add_str(clip["clip_text"])
         clip["anim_off"] = add_str(clip["anim_text"])
 
+    # pgBasePageMap placeholder (+0x08 on crClipDictionary). pgBase::Place (0x04DA6330)
+    # skips filling the page map when +0x08 is 0, causing ClipStore::GetMap (0x01F6DCD0)
+    # to dereference NULL on REMOVE_ANIM_DICT / eviction.
+    img.align(16)
+    page_map_at = img.zeros(0x20)
+
     def put(at, fmt, *vals):
         img.patch(at, struct.pack(fmt, *vals))
 
+    put(page_map_at + 0x08, "<B", 1)  # 1 virtual page, 0 physical pages
+
     # dictionary
+    img.p64(dict_at + 0x08, page_map_at)
     img.p64(dict_at + 0x38, name_off)
     put(dict_at + 0x40, "<HHI", len(dict_name), len(dict_name) + 1, 1)
     img.p64(dict_at + 0x48, clip_buckets)
@@ -523,7 +538,7 @@ def compile_clips(dict_name, clips, bucket_count=1, bits=DEFAULT_BITS, max_block
     return wrap_rsc8(system)
 
 
-def compile_spec(spec, bucket_count=1, max_block_frames=None, bits=DEFAULT_BITS):
+def compile_spec(spec, bucket_count=11, max_block_frames=None, bits=DEFAULT_BITS):
     if not isinstance(spec, dict):
         raise SystemExit("spec must be a JSON object")
     name = spec.get("dict")
@@ -556,26 +571,24 @@ def wave_rotation(amplitude, frames, phase=0.0):
 
 
 def smoke_clips():
-    """static_pose (kind 0 identity) and wave_test (kind 4 arm wave)."""
+    """static_pose (kind 0 identity) and wave_test (kind 4 human arm wave)."""
     static = {
         "name": "static_pose",
         "fps": 30,
         "frames": 2,
         "tracks": [{
-            "bone": "root",
+            "bone": "skel_root",
             "kind": "boneRotation",
             "keyframes": [[0, 0, 0, 1], [0, 0, 0, 1]],
         }],
     }
     frames = 30
-    wave_tracks = [{
-        "bone": "root",
-        "kind": "boneRotation",
-        "keyframes": [[0, 0, 0, 1]] * frames,
-    }]
+    wave_tracks = []
     for bone, amp, phase in (
-        ("skel_r_upperarm", 0.45, 0.0),
-        ("skel_r_forearm", 0.9, 0.6),
+        ("skel_r_clavicle", 0.35, 0.0),
+        ("skel_r_upperarm", 0.95, 0.0),
+        ("skel_r_forearm", 1.15, 0.6),
+        ("skel_r_hand", 0.45, 1.2),
     ):
         wave_tracks.append({
             "bone": bone,
@@ -615,7 +628,7 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true", help="write addon/vise_anim_smoke.zcd (static_pose + wave_test)")
     ap.add_argument("--spec", help="VISE .vanim.json clip spec")
     ap.add_argument("--out", help="stream folder; files land in <out>/addon/")
-    ap.add_argument("--buckets", type=int, default=1, choices=(1, 11), help="clip/anim hash buckets (default 1)")
+    ap.add_argument("--buckets", type=int, default=11, choices=(1, 11), help="clip/anim hash buckets (default 11)")
     ap.add_argument("--emit-luau", help="also write a Luau script that plays the clips")
     args = ap.parse_args(argv)
     if args.smoke == bool(args.spec):
@@ -627,7 +640,7 @@ def main(argv=None):
         blob = compile_clips(dict_name, smoke_clips(), args.buckets)
         names = ["static_pose", "wave_test"]
     else:
-        with open(args.spec, "r", encoding="utf-8") as f:
+        with open(args.spec, "r", encoding="utf-8-sig") as f:
             spec = json.load(f)
         blob, dict_name, names = compile_spec(spec, args.buckets)
     out = os.path.join(args.out, "addon", dict_name + ".zcd")

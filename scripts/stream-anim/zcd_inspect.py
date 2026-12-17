@@ -347,6 +347,9 @@ def inspect_bytes(data: bytes, raw: bool = False) -> dict:
         image, header = split_rsc8(data, raw)
         size = len(image)
         _need(image, 0, 0xB0, "dictionary")
+        page_map = _ptr(image, 0x08, size, "pgBasePageMap", 0x18)
+        if page_map is None:
+            raise Invalid("dictionary +0x08 pgBasePageMap pointer is null (ClipStore unload would crash)")
         bucket_count = _u32(image, 0x50)
         if bucket_count > 4096:
             raise Invalid(f"bucket count {bucket_count} is not plausible")

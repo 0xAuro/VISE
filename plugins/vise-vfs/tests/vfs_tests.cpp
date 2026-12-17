@@ -2295,7 +2295,9 @@ void put_ptr(std::vector<uint8_t>& image, std::size_t off, std::size_t target) {
 }
 
 std::vector<uint8_t> make_minimal_zcd() {
-    std::vector<uint8_t> image(0x380u, 0u);
+    std::vector<uint8_t> image(0x3A0u, 0u);
+    put_ptr(image, 0x08u, 0x380u); // pgBasePageMap placeholder (0x20 bytes at 0x380)
+    image[0x388u] = 1u;            // 1 virtual page, 0 physical pages
     put_ptr(image, 0x38u, 0x330u);
     put_u32(image, 0x40u, 0x000C000Bu);
     put_u32(image, 0x44u, 1u);
@@ -2339,7 +2341,7 @@ std::vector<uint8_t> make_minimal_zcd() {
     std::vector<uint8_t> file(16u + image.size(), 0u);
     put_u32(file, 0u, vise_vfs::kRsc8Magic);
     put_u32(file, 4u, 0x00001F41u);
-    put_u32(file, 8u, 0x384u);
+    put_u32(file, 8u, static_cast<uint32_t>(image.size()) | 0x4u);
     put_u32(file, 12u, 0x1u);
     std::memcpy(file.data() + 16u, image.data(), image.size());
     return file;
@@ -2416,7 +2418,7 @@ void test_animation_preflight_and_catalog() {
         return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
     const auto good = validate_animation_loose_file(u8(zcd_path), "zcd");
-    check(good.ok && good.sys_size == 0x380u && good.gfx_size == 0u,
+    check(good.ok && good.sys_size == 0x3A0u && good.gfx_size == 0u,
           "valid zcd passes RSC8 magic, version byte 65, and nibble version 65");
     const auto nibble = validate_animation_loose_file(u8(bad_nibble_path), "zcd");
     check(!nibble.ok && nibble.reason != nullptr && std::strstr(nibble.reason, "nibble") != nullptr,
@@ -2437,9 +2439,15 @@ void test_animation_preflight_and_catalog() {
 
     std::vector<uint8_t> sys;
     const char* load_reason = nullptr;
-    check(load_zcd_system_image(u8(zcd_path), sys, load_reason) && sys.size() == 0x380u,
+    check(load_zcd_system_image(u8(zcd_path), sys, load_reason) && sys.size() == 0x3A0u,
           "zcd system image loads behind the 16-byte RSC8 header");
     const auto parsed = parse_zcd_system_image(sys.data(), sys.size(), "fallback", 0u);
+    auto missing_map = sys;
+    std::memset(missing_map.data() + 0x08u, 0, 8u);
+    const auto rejected_map = parse_zcd_system_image(missing_map.data(), missing_map.size(), "fallback", 0u);
+    check(!rejected_map.ok && rejected_map.reason != nullptr &&
+              std::strstr(rejected_map.reason, "pgBasePageMap") != nullptr,
+          "zcd with null pgBasePageMap (+0x08) is rejected before ClipStore load");
     check(parsed.ok && parsed.dict_name == "custom@bone" && parsed.dict_hash == 0xA7AEB06Au &&
               parsed.clips.size() == 1u && parsed.clips[0].name == "idle" &&
               parsed.clips[0].hash32 == 0x71C21326u && parsed.clips[0].duration > 0.f,

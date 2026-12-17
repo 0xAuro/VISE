@@ -45,7 +45,7 @@ Track kinds:
 
 | kind | components | static channel | moving channel |
 | :-- | :-- | :-- | :-- |
-| `boneRotation` | quaternion x, y, z, w | kind 0, three floats, `w` rebuilt so it stays `>= 0` | kind 4, one field each for x, y, z |
+| `boneRotation` | quaternion x, y, z, w | kind 0, three floats, `w` rebuilt so it stays `>= 0` | kind 4 for x, y, z + kind 7 derived `w` |
 | `boneTranslation` | vec3 | kind 2, one float per component | kind 4 |
 | `boneScale` | vec3 | kind 2 | kind 4 |
 | `genericControl` | one float | kind 2 | kind 4 |
@@ -57,9 +57,11 @@ Several blocks repeat the last frame of block N as frame 0 of block N+1
 (`sum(block.frames) == anim.frames + blockCount - 1`). One dictionary stays on
 the simple RSC8 page (`<= 0xFFF0` system bytes).
 
-`--buckets 1` (the default) puts every clip in bucket 0, which any hash mix
-resolves. `--buckets 11` files the node at `hash % 11`, matching the bucket
-count of the shipping dictionaries.
+`--buckets 11` (the default) files nodes at `hash % 11`, matching the bucket
+count of the shipping dictionaries. `--buckets 1` puts every clip in bucket 0.
+Tracks are sorted ascending by bone hash within each track kind, and every
+emitted `.zcd` includes a `pgBasePageMap` placeholder at `+0x08` so
+`ClipStore` can safely unload and evict the dictionary on `REMOVE_ANIM_DICT`.
 
 ## Compile and check
 
@@ -72,9 +74,10 @@ py -I scripts/stream-anim/mrf_inspect.py <runner>/mods/stream/addon/graph.mrf
 ```
 
 `--smoke` writes `addon/vise_anim_smoke.zcd`: `static_pose` (identity on
-`root`) and `wave_test` (a kind-4 wave on `skel_r_upperarm` and
-`skel_r_forearm`). `zcd_inspect.py` checks the RSC8 version nibble `0x41`,
-virtual pointers, bucket lists, and the one-frame block overlap. `mrf_inspect.py`
+`skel_root`) and `wave_test` (a kind-4 + kind-7 arm wave on `skel_r_clavicle`,
+`skel_r_upperarm`, `skel_r_forearm`, and `skel_r_hand`). `zcd_inspect.py` checks
+the RSC8 version nibble `0x41`, `pgBasePageMap` (`+0x08`), virtual pointers,
+bucket lists, and the one-frame block overlap. `mrf_inspect.py`
 accepts only raw `MoVE` version 19 and requires the parse to end with
 `leftover == 0`. Either tool prints `--json` and returns a non-zero status on
 a bad file. `--raw` on `zcd_inspect.py` reads a decoded `.#cd` system image.
