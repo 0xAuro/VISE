@@ -3848,22 +3848,30 @@ void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
     };
     if (!g_tracer.is_enabled())
         return call_handler();
+    const auto trace_read = [](const void* source, void* out, std::size_t length) noexcept {
+#if defined(_MSC_VER)
+        return vise::core::read_native_trace_memory(source, out, length);
+#else
+        return watch_read(reinterpret_cast<uintptr_t>(source), out, length) == length;
+#endif
+    };
     vise_native_trace_event_v1 event{};
     event.hash = traced_hash(reinterpret_cast<void*>(handler));
     Gta6NativeCallCtx frame{};
-    if (!event.hash ||
-        watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
+    if (!event.hash || !g_tracer.may_record_game_call(event.hash) ||
+        !trace_read(ctx, &frame, sizeof(frame)) ||
         frame.arg_count < 0)
         return call_handler();
 
     event.source = VISE_NATIVE_TRACE_GAME_SCRIPT;
     event.arg_count = static_cast<uint32_t>(frame.arg_count);
     const auto bytes = std::min(event.arg_count, 4u) * sizeof(uint64_t);
-    if (bytes && watch_read(reinterpret_cast<uintptr_t>(frame.args), event.args, bytes) != bytes)
+    if (bytes && !trace_read(frame.args, event.args, bytes))
         return call_handler();
     handler(ctx);
-    if (frame.result)
-        (void)watch_read(reinterpret_cast<uintptr_t>(frame.result), &event.result, sizeof(event.result));
+    uint64_t result = 0u;
+    if (frame.result && trace_read(frame.result, &result, sizeof(result)))
+        event.result = result;
     g_tracer.record_event(event);
     vh_native_tap_after(reinterpret_cast<void*>(handler), ctx);
 }
