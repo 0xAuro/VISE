@@ -14598,9 +14598,21 @@ bool anim_library_tests()
     static_assert(sizeof(ScriptedAnimParams) == 0x90u);
     static_assert(alignof(ScriptedAnimParams) == 16u);
     static_assert(offsetof(ScriptedAnimParams, anim_dict_hash) == 0x08u);
+    static_assert(offsetof(ScriptedAnimParams, anim_clip_hash) == 0x0Cu);
+    static_assert(offsetof(ScriptedAnimParams, start_phase) == 0x10u);
+    static_assert(offsetof(ScriptedAnimParams, playback_rate) == 0x14u);
+    static_assert(offsetof(ScriptedAnimParams, weight) == 0x18u);
+    static_assert(offsetof(ScriptedAnimParams, filter_hash) == 0x1Cu);
+    static_assert(offsetof(ScriptedAnimParams, blend_in_duration) == 0x20u);
+    static_assert(offsetof(ScriptedAnimParams, blend_out_duration) == 0x24u);
+    static_assert(offsetof(ScriptedAnimParams, duration_ms) == 0x28u);
     static_assert(offsetof(ScriptedAnimParams, anim_flags) == 0x38u);
-    static_assert(offsetof(ScriptedAnimParams, filter_hash_lo) == 0x7Cu);
-    static_assert(offsetof(ScriptedAnimParams, filter_hash_hi) == 0x80u);
+    static_assert(offsetof(ScriptedAnimParams, secondary_flags) == 0x40u);
+    static_assert(offsetof(ScriptedAnimParams, ik_control_flags) == 0x48u);
+    static_assert(offsetof(ScriptedAnimParams, blend_in_override) == 0x50u);
+    static_assert(offsetof(ScriptedAnimParams, initial_pos) == 0x58u);
+    static_assert(offsetof(ScriptedAnimParams, initial_rot) == 0x68u);
+    static_assert(offsetof(ScriptedAnimParams, facial_clip_hash) == 0x78u);
     static_assert(offsetof(ScriptedAnimParams, b_flag) == 0x88u);
     CHECK(vise::luau::anim::joaat32_lower("Custom@Wave") == vise::luau::anim::joaat32_lower("custom@wave"));
     CHECK(vise::luau::anim::joaat32_lower("custom@wave") == 1982667354u);
@@ -14635,12 +14647,14 @@ bool anim_library_tests()
     const ScriptedAnimParams params =
         vise::luau::anim::build_scripted_anim_params(11u, 22u, options);
     CHECK(params.anim_dict_hash == 11u && params.anim_clip_hash == 22u);
-    CHECK(params.blend_in_delta == 4.0f);
-    CHECK(params.blend_out_delta == 32.0f);
-    CHECK(params.playback_rate == 1.0f);
     CHECK(params.start_phase == 0.0f);
+    CHECK(params.playback_rate == 1.0f);
     CHECK(params.weight == 1.0f);
+    CHECK(params.filter_hash == vise::luau::anim::joaat32_lower("bonemask"));
+    CHECK(params.blend_in_duration == 0.25f);
+    CHECK(params.blend_out_duration == (1.0f / vise::luau::anim::kMaxLegacyBlendRate));
     CHECK(params.duration_ms == 250);
+    CHECK(params.blend_in_override == -1.0f);
     CHECK((params.anim_flags & vise::luau::anim::kFlagLoop) != 0u);
     CHECK((params.anim_flags & vise::luau::anim::kFlagHoldLastFrame) != 0u);
     CHECK((params.anim_flags & vise::luau::anim::kFlagUpperBody) != 0u);
@@ -14650,9 +14664,11 @@ bool anim_library_tests()
     CHECK((params.anim_flags & vise::luau::anim::kFlagUpperBodyOnly) != 0u);
     CHECK(params.secondary_flags == 0x3u);
     CHECK(params.ik_control_flags == vise::luau::anim::kIkDisableAll);
-    CHECK(params.filter_hash_lo == vise::luau::anim::joaat32_lower("bonemask"));
-    CHECK(params.filter_hash_hi == 0u);
     CHECK(params.initial_pos[0] == 1.0f && params.initial_pos[1] == 0.0f && params.initial_pos[2] == 3.0f);
+    CHECK(vise::luau::anim::sanitize_blend_duration_sec(4.0f) == 0.25f);
+    CHECK(vise::luau::anim::sanitize_blend_duration_sec(-4.0f) == 0.25f);
+    CHECK(vise::luau::anim::sanitize_blend_duration_sec(0.5f) == 0.5f);
+    CHECK(vise::luau::anim::sanitize_blend_duration_sec(0.0f) == 0.0f);
 
     const char* escaped =
         R"({"kind":"clip_dict","name":"a\"b","hash32":5,"str_index":9,"addon":true,"path":"C:\\mods","clips":[{"name":"wave_hi","hash32":1908544294,"duration":1.25}]})";
@@ -14737,6 +14753,11 @@ bool anim_library_tests()
         uint64_t entity_hi = 0;
         uint32_t played_dict = 0;
         uint32_t played_clip = 0;
+        uint32_t played_filter = 0;
+        float played_blend_in = 0.0f;
+        float played_blend_out = 0.0f;
+        int32_t played_duration_ms = 0;
+        float played_blend_override = 0.0f;
         uint64_t played_flags = 0;
         int arg_count = 0;
     } natives;
@@ -14770,6 +14791,11 @@ bool anim_library_tests()
         if (params != nullptr) {
             state.played_dict = params->anim_dict_hash;
             state.played_clip = params->anim_clip_hash;
+            state.played_filter = params->filter_hash;
+            state.played_blend_in = params->blend_in_duration;
+            state.played_blend_out = params->blend_out_duration;
+            state.played_duration_ms = params->duration_ms;
+            state.played_blend_override = params->blend_in_override;
             state.played_flags = params->anim_flags;
         }
         return VISE_OK;
@@ -14823,6 +14849,11 @@ bool anim_library_tests()
     CHECK(natives.entity_lo == 0x11u && natives.entity_hi == 0x22u);
     CHECK(natives.played_dict == vise::luau::anim::joaat32_lower("custom@wave"));
     CHECK(natives.played_clip == vise::luau::anim::joaat32_lower("wave_hi"));
+    CHECK(natives.played_filter == vise::luau::anim::joaat32_lower("bonemask"));
+    CHECK(natives.played_blend_in == 0.25f);
+    CHECK(natives.played_blend_out == 0.25f);
+    CHECK(natives.played_duration_ms == -1);
+    CHECK(natives.played_blend_override == -1.0f);
     CHECK((natives.played_flags & vise::luau::anim::kFlagLoop) != 0u);
     CHECK((natives.played_flags & vise::luau::anim::kFlagUpperBody) != 0u);
     CHECK((natives.played_flags & vise::luau::anim::kFlagSecondary) != 0u);
