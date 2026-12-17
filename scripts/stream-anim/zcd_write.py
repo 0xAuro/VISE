@@ -616,10 +616,10 @@ def smoke_clips():
     # - skel_r_hand palm/wrist wave oscillates gently around local Z/Y.
     frames = 60
     wave_tracks = []
-    # Rotate skel_r_upperarm around local -X (~-90 deg) from the raised-outward pose so the
+    # Rotate skel_r_upperarm around local +X (+90 deg) from the raised-outward pose so the
     # pure +Z elbow hinge bends the forearm UP into the air instead of downward.
     upperarm_raised = _canonicalize_quat(
-        _qmul((-0.08, -0.22, 0.22, 0.946), (-0.7071, 0.0, 0.0, 0.7071))
+        _qmul((-0.08, -0.22, 0.22, 0.946), (0.7071, 0.0, 0.0, 0.7071))
     )
     for bone, base_q, axis, amp, phase in (
         ("skel_r_clavicle", (0.10, 0.62, -0.26, 0.73), (0.15, 1.0, 0.15), 0.04, 0.0),
