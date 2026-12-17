@@ -7994,6 +7994,84 @@ type ViseWardrobeApi = {
     add: (item_hash: number, slot_hash: number?, ped: (number | string)?) -> (boolean?, string?),
 }
 
+type ViseAnimFlags = {
+    LOOP: number,
+    HOLD_LAST_FRAME: number,
+    UPPER_BODY: number,
+    SECONDARY: number,
+    ADDITIVE: number,
+    UPPER_BODY_ONLY: number,
+    BLOCK_IK: number,
+}
+
+type ViseAnimIkFlags = {
+    DISABLE_LEG_IK: number,
+    DISABLE_ARM_IK: number,
+    DISABLE_HEAD_IK: number,
+    DISABLE_TORSO_IK: number,
+    DISABLE_ALL: number,
+}
+
+type ViseAnimPlayOptions = {
+    blend_in: number?,
+    blend_out: number?,
+    rate: number?,
+    duration_ms: number?,
+    start_phase: number?,
+    weight: number?,
+    loop: boolean?,
+    hold_last_frame: boolean?,
+    upper_body: boolean?,
+    secondary: boolean?,
+    movable: boolean?,
+    additive: boolean?,
+    block_ik: boolean?,
+    flags: number?,
+    secondary_flags: number?,
+    ik_flags: number?,
+    filter: (string | number)?,
+    pos: { x: number?, y: number?, z: number? }?,
+    rot: { x: number?, y: number?, z: number? }?,
+    auto_request: boolean?,
+    timeout: number?,
+}
+
+type ViseAnimPlayResult = {
+    status: "playing" | "queued" | "unavailable",
+    dict_hash: number,
+    clip_hash: number,
+}
+
+type ViseAnimClipEntry = {
+    name: string,
+    hash32: number,
+    duration: number,
+}
+
+type ViseAnimCustomAsset = {
+    kind: string,
+    name: string,
+    hash32: number,
+    str_index: number,
+    addon: boolean,
+    path: string,
+    clips: { ViseAnimClipEntry },
+}
+
+type ViseAnimApi = {
+    flags: ViseAnimFlags,
+    ik_flags: ViseAnimIkFlags,
+    hash: (value: string | number) -> number,
+    dict_exists: (dict: string | number) -> boolean,
+    request_dict: (dict: string | number) -> boolean,
+    has_dict_loaded: (dict: string | number) -> boolean,
+    release_dict: (dict: string | number) -> boolean,
+    play: (entity: number | string, dict: string | number, clip: string | number, opts: ViseAnimPlayOptions?) -> ViseAnimPlayResult,
+    stop: (entity: number | string, dict: (string | number)?, clip: (string | number)?, blend_out: number?) -> boolean,
+    is_playing: (entity: number | string, dict: string | number, clip: string | number, task_flag: number?) -> boolean,
+    list_custom: () -> { ViseAnimCustomAsset },
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -8035,6 +8113,7 @@ type ViseApi = {
     story: ViseStoryApi,
     subtitle: ViseSubtitleApi,
     wardrobe: ViseWardrobeApi,
+    anim: ViseAnimApi,
     spawn: ViseSpawnApi,
 }
 

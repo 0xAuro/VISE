@@ -7,6 +7,7 @@
 #include <vise_luau.h>
 #include <vise_story.hpp>
 
+#include "../src/anim_runtime.hpp"
 #include "../src/directory_watch.hpp"
 #include "../src/guarded_read.hpp"
 #include "../src/input_keys.hpp"
@@ -14589,6 +14590,294 @@ bool gameui_script_resource_release()
     return true;
 }
 
+bool anim_library_tests()
+{
+    using vise::luau::anim::AnimPlayOptions;
+    using vise::luau::anim::CustomAnimAsset;
+    using vise::luau::anim::ScriptedAnimParams;
+    static_assert(sizeof(ScriptedAnimParams) == 0x90u);
+    static_assert(alignof(ScriptedAnimParams) == 16u);
+    static_assert(offsetof(ScriptedAnimParams, anim_dict_hash) == 0x08u);
+    static_assert(offsetof(ScriptedAnimParams, anim_flags) == 0x38u);
+    static_assert(offsetof(ScriptedAnimParams, filter_hash_lo) == 0x7Cu);
+    static_assert(offsetof(ScriptedAnimParams, filter_hash_hi) == 0x80u);
+    static_assert(offsetof(ScriptedAnimParams, b_flag) == 0x88u);
+    CHECK(vise::luau::anim::joaat32_lower("Custom@Wave") == vise::luau::anim::joaat32_lower("custom@wave"));
+    CHECK(vise::luau::anim::joaat32_lower("custom@wave") == 1982667354u);
+
+    const auto hex = vise::luau::anim::parse_anim_hash_text("0xA7B3C1D2");
+    CHECK(hex.kind == vise::luau::anim::HashParseKind::ok && hex.value == 0xA7B3C1D2u);
+    CHECK(vise::luau::anim::parse_anim_hash_text("").kind == vise::luau::anim::HashParseKind::empty);
+    CHECK(vise::luau::anim::parse_anim_hash_text("0x").kind == vise::luau::anim::HashParseKind::invalid);
+    CHECK(vise::luau::anim::parse_anim_hash_text("0x1FFFFFFFF").kind ==
+          vise::luau::anim::HashParseKind::invalid);
+
+    AnimPlayOptions options;
+    options.blend_in = std::numeric_limits<float>::quiet_NaN();
+    options.blend_out = 100.0f;
+    options.rate = std::numeric_limits<float>::infinity();
+    options.start_phase = -2.0f;
+    options.weight = 4.0f;
+    options.duration_ms = 250;
+    options.loop = true;
+    options.hold_last_frame = true;
+    options.upper_body = true;
+    options.secondary = true;
+    options.additive = true;
+    options.block_ik = true;
+    options.extra_flags = vise::luau::anim::kFlagUpperBodyOnly;
+    options.secondary_flags = 0x3u;
+    options.ik_flags = vise::luau::anim::kIkDisableAll;
+    options.filter_hash_lo = vise::luau::anim::joaat32_lower("bonemask");
+    options.pos[0] = 1.0f;
+    options.pos[1] = std::numeric_limits<float>::quiet_NaN();
+    options.pos[2] = 3.0f;
+    const ScriptedAnimParams params =
+        vise::luau::anim::build_scripted_anim_params(11u, 22u, options);
+    CHECK(params.anim_dict_hash == 11u && params.anim_clip_hash == 22u);
+    CHECK(params.blend_in_delta == 4.0f);
+    CHECK(params.blend_out_delta == 32.0f);
+    CHECK(params.playback_rate == 1.0f);
+    CHECK(params.start_phase == 0.0f);
+    CHECK(params.weight == 1.0f);
+    CHECK(params.duration_ms == 250);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagLoop) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagHoldLastFrame) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagUpperBody) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagSecondary) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagAdditive) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagBlockIk) != 0u);
+    CHECK((params.anim_flags & vise::luau::anim::kFlagUpperBodyOnly) != 0u);
+    CHECK(params.secondary_flags == 0x3u);
+    CHECK(params.ik_control_flags == vise::luau::anim::kIkDisableAll);
+    CHECK(params.filter_hash_lo == vise::luau::anim::joaat32_lower("bonemask"));
+    CHECK(params.filter_hash_hi == 0u);
+    CHECK(params.initial_pos[0] == 1.0f && params.initial_pos[1] == 0.0f && params.initial_pos[2] == 3.0f);
+
+    const char* escaped =
+        R"({"kind":"clip_dict","name":"a\"b","hash32":5,"str_index":9,"addon":true,"path":"C:\\mods","clips":[{"name":"wave_hi","hash32":1908544294,"duration":1.25}]})";
+    CustomAnimAsset parsed;
+    CHECK(vise::luau::anim::parse_custom_anim_json(escaped, parsed));
+    CHECK(parsed.name == "a\"b");
+    CHECK(parsed.path == "C:\\mods");
+    CHECK(parsed.addon && parsed.str_index == 9u && parsed.hash32 == 5u);
+    CHECK(parsed.clips.size() == 1u);
+    CHECK(parsed.clips[0].name == "wave_hi");
+    CHECK(parsed.clips[0].hash32 == 1908544294u);
+    CHECK(parsed.clips[0].duration == 1.25);
+    CHECK(!vise::luau::anim::parse_custom_anim_json("{\"kind\":\"clip_dict\"", parsed));
+    CHECK(parsed.name == "a\"b");
+    std::vector<CustomAnimAsset> rows;
+    CHECK(!vise::luau::anim::parse_custom_anim_array_json("[{\"name\":", rows));
+    CHECK(rows.empty());
+
+    vise::luau::anim::clear_custom_catalog();
+    CHECK(vise::luau::anim::ingest_registered_payload(escaped));
+    CHECK(vise::luau::anim::list_custom_assets().size() == 1u);
+    CHECK(!vise::luau::anim::ingest_registered_payload("{truncated"));
+    CHECK(vise::luau::anim::list_custom_assets().size() == 1u);
+    CHECK(vise::luau::anim::list_custom_assets()[0].clips.size() == 1u);
+    vise::luau::anim::clear_custom_catalog();
+
+    Host offline;
+    CHECK(offline.start());
+    CHECK(offline.queue(R"lua(
+        local function fails(fn)
+            local ok = pcall(fn)
+            assert(ok == false)
+        end
+        fails(function() vise.anim.hash("") end)
+        fails(function() vise.anim.hash("0x") end)
+        fails(function() vise.anim.hash("0x1FFFFFFFF") end)
+        fails(function() vise.anim.hash(-1) end)
+        fails(function() vise.anim.hash(1.5) end)
+        fails(function() vise.anim.hash(nil) end)
+        assert(vise.anim.hash("Custom@Wave") == vise.anim.hash("custom@wave"))
+        assert(vise.anim.hash("custom@wave") == 1982667354)
+        assert(vise.anim.hash("0xA7B3C1D2") == 0xA7B3C1D2)
+        assert(vise.anim.hash(2813243498) == 2813243498)
+        assert(vise.anim.flags.LOOP == 1)
+        assert(vise.anim.flags.HOLD_LAST_FRAME == 2)
+        assert(vise.anim.flags.UPPER_BODY == 16)
+        assert(vise.anim.flags.SECONDARY == 32)
+        assert(vise.anim.flags.ADDITIVE == 131072)
+        assert(vise.anim.flags.UPPER_BODY_ONLY == 2097152)
+        assert(vise.anim.flags.BLOCK_IK == 67108864)
+        assert(vise.anim.ik_flags.DISABLE_LEG_IK == 1)
+        assert(vise.anim.ik_flags.DISABLE_ARM_IK == 2)
+        assert(vise.anim.ik_flags.DISABLE_HEAD_IK == 4)
+        assert(vise.anim.ik_flags.DISABLE_TORSO_IK == 8)
+        assert(vise.anim.ik_flags.DISABLE_ALL == 15)
+        fails(function() vise.anim.flags.LOOP = 0 end)
+        fails(function() vise.anim.ik_flags.DISABLE_ALL = 0 end)
+        fails(function() vise.anim.play = nil end)
+        local ent = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        local result = vise.anim.play(ent, "custom@wave", "wave_hi", { loop = true, rate = 0/0 })
+        assert(result.status == "unavailable")
+        assert(result.dict_hash == vise.anim.hash("custom@wave"))
+        assert(result.clip_hash == vise.anim.hash("wave_hi"))
+        assert(vise.anim.stop(ent) == false)
+        assert(vise.anim.is_playing(ent, "custom@wave", "wave_hi") == false)
+        assert(vise.anim.dict_exists("custom@wave") == false)
+        vise.log("anim_offline_ok")
+    )lua") == VISE_OK);
+    CHECK(offline.core.dispatch(0.016) == VISE_OK);
+    CHECK(offline.logs.reload_failures == 0u && offline.logs.tick_failures == 0u);
+    CHECK(offline.logs.last_info() == "anim_offline_ok");
+    offline.plugin.stop();
+
+    struct AnimNativeState {
+        bool loaded = false;
+        int requests = 0;
+        int removes = 0;
+        int plays = 0;
+        int stops = 0;
+        uint32_t last_dict = 0;
+        uint64_t entity_lo = 0;
+        uint64_t entity_hi = 0;
+        uint32_t played_dict = 0;
+        uint32_t played_clip = 0;
+        uint64_t played_flags = 0;
+        int arg_count = 0;
+    } natives;
+
+    const auto request = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& state = *static_cast<AnimNativeState*>(user);
+        ++state.requests;
+        state.last_dict = static_cast<uint32_t>(call.arg_u64(0));
+        return VISE_OK;
+    };
+    const auto remove = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& state = *static_cast<AnimNativeState*>(user);
+        ++state.removes;
+        state.last_dict = static_cast<uint32_t>(call.arg_u64(0));
+        return VISE_OK;
+    };
+    const auto has = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& state = *static_cast<AnimNativeState*>(user);
+        call.return_count = 1u;
+        call.returns[0] = state.loaded ? 1u : 0u;
+        return VISE_OK;
+    };
+    const auto play = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto& state = *static_cast<AnimNativeState*>(user);
+        ++state.plays;
+        state.arg_count = static_cast<int>(call.arg_count);
+        state.entity_lo = call.arg_u64(0);
+        state.entity_hi = call.arg_u64(1);
+        const auto* params = reinterpret_cast<const ScriptedAnimParams*>(
+            static_cast<std::uintptr_t>(call.arg_u64(2)));
+        if (params != nullptr) {
+            state.played_dict = params->anim_dict_hash;
+            state.played_clip = params->anim_clip_hash;
+            state.played_flags = params->anim_flags;
+        }
+        return VISE_OK;
+    };
+    const auto stop_task = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        ++static_cast<AnimNativeState*>(user)->stops;
+        (void)call;
+        return VISE_OK;
+    };
+
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(vise::luau::anim::kRequestAnimDict, request, &natives) == VISE_OK);
+    CHECK(registry.register_native(vise::luau::anim::kRemoveAnimDict, remove, &natives) == VISE_OK);
+    CHECK(registry.register_native(vise::luau::anim::kHasAnimDictLoaded, has, &natives) == VISE_OK);
+    CHECK(registry.register_native(vise::luau::anim::kPlayEntityScriptedAnim, play, &natives) == VISE_OK);
+    CHECK(registry.register_native(vise::luau::anim::kStopAnimTask, stop_task, &natives) == VISE_OK);
+    CHECK(registry.register_native(vise::luau::anim::kStopAnimPlayback, stop_task, &natives) == VISE_OK);
+
+    Host live;
+    live.core.set_native_registry(&registry);
+    CHECK(live.start());
+    CHECK(live.queue(R"lua(
+        local ent = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                assert(vise.anim.request_dict("custom@wave") == true)
+                local queued = vise.anim.play(ent, "custom@wave", "wave_hi", {
+                    loop = true, upper_body = true, secondary = true, filter = "bonemask"
+                })
+                assert(queued.status == "queued")
+                vise.log("anim_queued")
+            elseif step == 2 then
+                vise.log("anim_wait")
+            end
+        end)
+        vise.on_unload(function()
+            vise.log("anim_unload")
+        end)
+    )lua") == VISE_OK);
+    CHECK(live.core.dispatch(0.016) == VISE_OK);
+    CHECK(live.logs.last_info() == "anim_queued");
+    CHECK(natives.requests >= 1);
+    CHECK(natives.plays == 0);
+    CHECK(natives.last_dict == vise::luau::anim::joaat32_lower("custom@wave"));
+    natives.loaded = true;
+    CHECK(live.core.dispatch(0.05) == VISE_OK);
+    CHECK(natives.plays == 1);
+    CHECK(natives.arg_count == 3);
+    CHECK(natives.entity_lo == 0x11u && natives.entity_hi == 0x22u);
+    CHECK(natives.played_dict == vise::luau::anim::joaat32_lower("custom@wave"));
+    CHECK(natives.played_clip == vise::luau::anim::joaat32_lower("wave_hi"));
+    CHECK((natives.played_flags & vise::luau::anim::kFlagLoop) != 0u);
+    CHECK((natives.played_flags & vise::luau::anim::kFlagUpperBody) != 0u);
+    CHECK((natives.played_flags & vise::luau::anim::kFlagSecondary) != 0u);
+    const int removes_before = natives.removes;
+    CHECK(live.queue("vise.log('anim_reloaded')\n") == VISE_OK);
+    CHECK(live.core.dispatch(0.016) == VISE_OK);
+    CHECK(live.logs.last_info() == "anim_reloaded");
+    CHECK(natives.removes == removes_before + 1);
+    CHECK(natives.last_dict == vise::luau::anim::joaat32_lower("custom@wave"));
+    CHECK(live.logs.reload_failures == 0u && live.logs.tick_failures == 0u);
+    live.plugin.stop();
+
+    Host bus;
+    CHECK(bus.start());
+    CHECK(bus.queue(R"lua(
+        local hits = 0
+        vise.events.on("vise.vfs.anim_registered", function()
+            hits += 1
+            local list = vise.anim.list_custom()
+            assert(#list == 1)
+            assert(list[1].kind == "clip_dict")
+            assert(list[1].name == "custom@wave")
+            assert(list[1].hash32 == 2813243498)
+            assert(list[1].str_index == 12345)
+            assert(list[1].addon == true)
+            assert(list[1].path == "C:\\mods\\wave")
+            assert(#list[1].clips == 1)
+            assert(list[1].clips[1].name == "wave_hi")
+            assert(list[1].clips[1].hash32 == 1908544294)
+            assert(list[1].clips[1].duration == 1.25)
+            vise.log("anim_catalog_ok")
+        end)
+        vise.on_tick(function()
+            vise.log("count:" .. tostring(#vise.anim.list_custom()))
+        end)
+    )lua") == VISE_OK);
+    CHECK(bus.core.dispatch(0.016) == VISE_OK);
+    const char* payload =
+        R"({"kind":"clip_dict","name":"custom@wave","hash32":2813243498,"str_index":12345,"addon":true,"path":"C:\\mods\\wave","clips":[{"name":"wave_hi","hash32":1908544294,"duration":1.25}]})";
+    CHECK(bus.core.emit_event("vise.vfs.anim_registered", payload) == VISE_OK);
+    CHECK(bus.core.dispatch(0.016) == VISE_OK);
+    bool saw_catalog = false;
+    for (const auto& line : bus.logs.infos) {
+        if (line == "anim_catalog_ok")
+            saw_catalog = true;
+    }
+    CHECK(saw_catalog);
+    CHECK(bus.core.emit_event("vise.vfs.anim_registered", "{truncated") == VISE_OK);
+    CHECK(bus.core.dispatch(0.016) == VISE_OK);
+    CHECK(bus.logs.last_info() == "count:1");
+    CHECK(bus.logs.reload_failures == 0u && bus.logs.tick_failures == 0u && bus.logs.event_failures == 0u);
+    bus.plugin.stop();
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -14675,6 +14964,8 @@ int main(int argc, char** argv)
         return debug_draw_tests() ? 0 : 1;
     if (scenario == "v070")
         return v070_api_tests() ? 0 : 1;
+    if (scenario == "anim")
+        return anim_library_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, or v070\n",
         stderr);

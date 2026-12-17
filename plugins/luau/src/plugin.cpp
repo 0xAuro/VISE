@@ -6,6 +6,7 @@
 #include <vise/text_labels.hpp>
 #include <vise_luau.h>
 
+#include "anim_runtime.hpp"
 #include "directory_watch.hpp"
 #include "guarded_read.hpp"
 #include "hot_state.hpp"
@@ -1261,6 +1262,7 @@ public:
         release_gameui_entries();
         release_spawn_entries();
         release_owned_canvases();
+        release_anim_resources();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -1304,6 +1306,7 @@ public:
     // going away and nothing will retry it. Unload keeps a failed handle so the
     // destructor can try once more.
     void release_owned_subtitles(bool teardown) noexcept;
+    void release_anim_resources() noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
@@ -1473,6 +1476,15 @@ private:
     static int wardrobe_get(lua_State*);
     static int wardrobe_has(lua_State*);
     static int wardrobe_add(lua_State*);
+    static int anim_hash(lua_State*);
+    static int anim_dict_exists(lua_State*);
+    static int anim_request_dict(lua_State*);
+    static int anim_has_dict_loaded(lua_State*);
+    static int anim_release_dict(lua_State*);
+    static int anim_play(lua_State*);
+    static int anim_stop(lua_State*);
+    static int anim_is_playing(lua_State*);
+    static int anim_list_custom(lua_State*);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -1760,6 +1772,7 @@ private:
     std::map<uint64_t, uint32_t> gameui_pictures_;
     // Non-zero subtitle handles this script showed, oldest first.
     std::vector<uint32_t> owned_subtitles_;
+    vise::luau::anim::AnimScriptResources anim_resources_;
     // A map style this script holds: its holds, and the name and fields of its
     // last add, to put back if a new version that changed them fails to start.
     struct GameUiMapStyleHold {
@@ -2014,6 +2027,41 @@ void Script::activate()
     }
 }
 
+void attach_anim_flag_tables(lua_State* vm)
+{
+    lua_createtable(vm, 0, 7);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagLoop));
+    lua_setfield(vm, -2, "LOOP");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagHoldLastFrame));
+    lua_setfield(vm, -2, "HOLD_LAST_FRAME");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagUpperBody));
+    lua_setfield(vm, -2, "UPPER_BODY");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagSecondary));
+    lua_setfield(vm, -2, "SECONDARY");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagAdditive));
+    lua_setfield(vm, -2, "ADDITIVE");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagUpperBodyOnly));
+    lua_setfield(vm, -2, "UPPER_BODY_ONLY");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kFlagBlockIk));
+    lua_setfield(vm, -2, "BLOCK_IK");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "flags");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kIkDisableLeg));
+    lua_setfield(vm, -2, "DISABLE_LEG_IK");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kIkDisableArm));
+    lua_setfield(vm, -2, "DISABLE_ARM_IK");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kIkDisableHead));
+    lua_setfield(vm, -2, "DISABLE_HEAD_IK");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kIkDisableTorso));
+    lua_setfield(vm, -2, "DISABLE_TORSO_IK");
+    lua_pushnumber(vm, static_cast<double>(vise::luau::anim::kIkDisableAll));
+    lua_setfield(vm, -2, "DISABLE_ALL");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "ik_flags");
+}
+
 int Script::install_api(lua_State* vm)
 {
     open_library(vm, "", luaopen_base);
@@ -2142,6 +2190,29 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "add");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "wardrobe");
+
+    lua_createtable(vm, 0, 11);
+    lua_pushcfunction(vm, anim_hash, "vise.anim.hash");
+    lua_setfield(vm, -2, "hash");
+    lua_pushcfunction(vm, anim_dict_exists, "vise.anim.dict_exists");
+    lua_setfield(vm, -2, "dict_exists");
+    lua_pushcfunction(vm, anim_request_dict, "vise.anim.request_dict");
+    lua_setfield(vm, -2, "request_dict");
+    lua_pushcfunction(vm, anim_has_dict_loaded, "vise.anim.has_dict_loaded");
+    lua_setfield(vm, -2, "has_dict_loaded");
+    lua_pushcfunction(vm, anim_release_dict, "vise.anim.release_dict");
+    lua_setfield(vm, -2, "release_dict");
+    lua_pushcfunction(vm, anim_play, "vise.anim.play");
+    lua_setfield(vm, -2, "play");
+    lua_pushcfunction(vm, anim_stop, "vise.anim.stop");
+    lua_setfield(vm, -2, "stop");
+    lua_pushcfunction(vm, anim_is_playing, "vise.anim.is_playing");
+    lua_setfield(vm, -2, "is_playing");
+    lua_pushcfunction(vm, anim_list_custom, "vise.anim.list_custom");
+    lua_setfield(vm, -2, "list_custom");
+    attach_anim_flag_tables(vm);
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "anim");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -3441,6 +3512,423 @@ int Script::wardrobe_add(lua_State* vm)
         return story_error(vm, vise_status_name(status));
     lua_pushboolean(vm, call.return_bool());
     return 1;
+}
+
+namespace {
+
+[[nodiscard]] bool read_anim_hash_arg(lua_State* vm, int index, uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, index, &length);
+        const auto parsed = vise::luau::anim::parse_anim_hash_text(std::string_view(text, length));
+        if (parsed.kind == vise::luau::anim::HashParseKind::empty)
+            luaL_error(vm, "anim hash string is empty");
+        if (parsed.kind != vise::luau::anim::HashParseKind::ok)
+            luaL_error(vm, "invalid anim hash");
+        out = parsed.value;
+        return true;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 ||
+            std::floor(value) != value) {
+            luaL_error(vm, "anim hash must be a uint32");
+        }
+        out = static_cast<uint32_t>(value);
+        return true;
+    }
+    luaL_typeerror(vm, index, "string or number");
+}
+
+[[nodiscard]] bool read_entity_arg(lua_State* vm, int index, vise::NativeHandle& out)
+{
+    std::size_t length = 0;
+    const char* bytes = luaL_checklstring(vm, index, &length);
+    if (length != 16u)
+        luaL_argerror(vm, index, "entity must be a 16-byte handle");
+    std::memcpy(&out.lo, bytes, sizeof(out.lo));
+    std::memcpy(&out.hi, bytes + sizeof(out.lo), sizeof(out.hi));
+    return true;
+}
+
+[[nodiscard]] bool read_exact_u64(lua_State* vm, int index, uint64_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 9007199254740992.0 ||
+            std::floor(value) != value) {
+            return false;
+        }
+        out = static_cast<uint64_t>(value);
+        return true;
+    }
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, index, &length);
+        return parse_u64_string(std::string_view(text, length), out);
+    }
+    return false;
+}
+
+[[nodiscard]] bool read_opt_bool_field(lua_State* vm, int table, const char* key, bool& dest)
+{
+    lua_getfield(vm, table, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return true;
+    }
+    if (lua_type(vm, -1) != LUA_TBOOLEAN) {
+        lua_pop(vm, 1);
+        luaL_error(vm, "anim option '%s' must be a boolean", key);
+    }
+    dest = lua_toboolean(vm, -1) != 0;
+    lua_pop(vm, 1);
+    return true;
+}
+
+[[nodiscard]] bool read_opt_float_field(lua_State* vm, int table, const char* key, float& dest)
+{
+    lua_getfield(vm, table, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return true;
+    }
+    if (lua_type(vm, -1) != LUA_TNUMBER) {
+        lua_pop(vm, 1);
+        luaL_error(vm, "anim option '%s' must be a number", key);
+    }
+    dest = static_cast<float>(lua_tonumber(vm, -1));
+    lua_pop(vm, 1);
+    return true;
+}
+
+void read_vec3_field(lua_State* vm, int table, const char* key, float out[3])
+{
+    lua_getfield(vm, table, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return;
+    }
+    if (lua_type(vm, -1) != LUA_TTABLE)
+        luaL_error(vm, "anim option '%s' must be a table", key);
+    const char* names[3] = {"x", "y", "z"};
+    for (int axis = 0; axis < 3; ++axis) {
+        lua_getfield(vm, -1, names[axis]);
+        if (lua_isnil(vm, -1)) {
+            lua_pop(vm, 1);
+            lua_rawgeti(vm, -1, axis + 1);
+        }
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_error(vm, "anim option '%s' needs a number", key);
+        const double value = lua_tonumber(vm, -1);
+        if (!std::isfinite(value))
+            luaL_error(vm, "anim option '%s' must be finite", key);
+        out[axis] = static_cast<float>(value);
+        lua_pop(vm, 1);
+    }
+    lua_pop(vm, 1);
+}
+
+void push_play_status(lua_State* vm, const char* status, uint32_t dict_hash, uint32_t clip_hash)
+{
+    lua_createtable(vm, 0, 3);
+    lua_pushstring(vm, status);
+    lua_setfield(vm, -2, "status");
+    lua_pushnumber(vm, static_cast<double>(dict_hash));
+    lua_setfield(vm, -2, "dict_hash");
+    lua_pushnumber(vm, static_cast<double>(clip_hash));
+    lua_setfield(vm, -2, "clip_hash");
+}
+
+} // namespace
+
+int Script::anim_hash(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    (void)read_anim_hash_arg(vm, 1, hash);
+    lua_pushnumber(vm, static_cast<double>(hash));
+    return 1;
+}
+
+int Script::anim_dict_exists(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    (void)read_anim_hash_arg(vm, 1, hash);
+    auto& self = script(vm);
+    bool exists = false;
+    if (!vise::luau::anim::native_dict_exists(self.host_, hash, exists)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, exists ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_request_dict(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    (void)read_anim_hash_arg(vm, 1, hash);
+    auto& self = script(vm);
+    if (!vise::luau::anim::native_request_dict(self.host_, hash)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::anim::track_owned_dict(self.anim_resources_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_has_dict_loaded(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    (void)read_anim_hash_arg(vm, 1, hash);
+    auto& self = script(vm);
+    bool loaded = false;
+    if (!vise::luau::anim::native_has_dict_loaded(self.host_, hash, loaded)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, loaded ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_release_dict(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    (void)read_anim_hash_arg(vm, 1, hash);
+    auto& self = script(vm);
+    (void)vise::luau::anim::untrack_owned_dict(self.anim_resources_, hash);
+    lua_pushboolean(vm, vise::luau::anim::native_remove_dict(self.host_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_play(lua_State* vm)
+{
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    uint32_t dict_hash = 0u;
+    uint32_t clip_hash = 0u;
+    (void)read_anim_hash_arg(vm, 2, dict_hash);
+    (void)read_anim_hash_arg(vm, 3, clip_hash);
+
+    vise::luau::anim::AnimPlayOptions options{};
+    bool auto_request = true;
+    double timeout = vise::luau::anim::kDefaultPlayTimeoutSec;
+    if (!lua_isnoneornil(vm, 4)) {
+        if (lua_type(vm, 4) != LUA_TTABLE)
+            luaL_typeerror(vm, 4, "table");
+        (void)read_opt_float_field(vm, 4, "blend_in", options.blend_in);
+        (void)read_opt_float_field(vm, 4, "blend_out", options.blend_out);
+        (void)read_opt_float_field(vm, 4, "rate", options.rate);
+        lua_getfield(vm, 4, "duration_ms");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "anim option 'duration_ms' must be an integer");
+            const double value = lua_tonumber(vm, -1);
+            if (!std::isfinite(value) || value < -2147483648.0 || value > 2147483647.0 ||
+                std::floor(value) != value) {
+                luaL_error(vm, "anim option 'duration_ms' is out of range");
+            }
+            options.duration_ms = static_cast<int32_t>(value);
+        }
+        lua_pop(vm, 1);
+        (void)read_opt_float_field(vm, 4, "start_phase", options.start_phase);
+        (void)read_opt_float_field(vm, 4, "weight", options.weight);
+        (void)read_opt_bool_field(vm, 4, "loop", options.loop);
+        (void)read_opt_bool_field(vm, 4, "hold_last_frame", options.hold_last_frame);
+        (void)read_opt_bool_field(vm, 4, "upper_body", options.upper_body);
+        (void)read_opt_bool_field(vm, 4, "secondary", options.secondary);
+        bool movable = false;
+        (void)read_opt_bool_field(vm, 4, "movable", movable);
+        if (movable)
+            options.secondary = true;
+        (void)read_opt_bool_field(vm, 4, "additive", options.additive);
+        (void)read_opt_bool_field(vm, 4, "block_ik", options.block_ik);
+        lua_getfield(vm, 4, "flags");
+        if (!lua_isnil(vm, -1) && !read_exact_u64(vm, lua_gettop(vm), options.extra_flags))
+            luaL_error(vm, "anim option 'flags' must be an integer");
+        lua_pop(vm, 1);
+        lua_getfield(vm, 4, "secondary_flags");
+        if (!lua_isnil(vm, -1) && !read_exact_u64(vm, lua_gettop(vm), options.secondary_flags))
+            luaL_error(vm, "anim option 'secondary_flags' must be an integer");
+        lua_pop(vm, 1);
+        lua_getfield(vm, 4, "ik_flags");
+        if (!lua_isnil(vm, -1) && !read_exact_u64(vm, lua_gettop(vm), options.ik_flags))
+            luaL_error(vm, "anim option 'ik_flags' must be an integer");
+        lua_pop(vm, 1);
+        lua_getfield(vm, 4, "filter");
+        if (!lua_isnil(vm, -1))
+            (void)read_anim_hash_arg(vm, lua_gettop(vm), options.filter_hash_lo);
+        lua_pop(vm, 1);
+        read_vec3_field(vm, 4, "pos", options.pos);
+        read_vec3_field(vm, 4, "rot", options.rot);
+        (void)read_opt_bool_field(vm, 4, "auto_request", auto_request);
+        lua_getfield(vm, 4, "timeout");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "anim option 'timeout' must be a number");
+            timeout = lua_tonumber(vm, -1);
+        }
+        lua_pop(vm, 1);
+    }
+    if (!std::isfinite(timeout) || timeout <= 0.0)
+        timeout = vise::luau::anim::kDefaultPlayTimeoutSec;
+    if (timeout < 0.05)
+        timeout = 0.05;
+    if (timeout > 120.0)
+        timeout = 120.0;
+
+    auto& self = script(vm);
+    if (!vise::luau::anim::natives_ready(self.host_)) {
+        push_play_status(vm, "unavailable", dict_hash, clip_hash);
+        return 1;
+    }
+    const vise::luau::anim::ScriptedAnimParams params =
+        vise::luau::anim::build_scripted_anim_params(dict_hash, clip_hash, options);
+    bool loaded = false;
+    if (!vise::luau::anim::native_has_dict_loaded(self.host_, dict_hash, loaded)) {
+        push_play_status(vm, "unavailable", dict_hash, clip_hash);
+        return 1;
+    }
+    if (loaded) {
+        if (!vise::luau::anim::native_play(self.host_, entity, params)) {
+            push_play_status(vm, "unavailable", dict_hash, clip_hash);
+            return 1;
+        }
+        push_play_status(vm, "playing", dict_hash, clip_hash);
+        return 1;
+    }
+    if (auto_request) {
+        if (vise::luau::anim::native_request_dict(self.host_, dict_hash))
+            (void)vise::luau::anim::track_owned_dict(self.anim_resources_, dict_hash);
+    }
+    if (self.anim_resources_.pending.size() >= vise::luau::anim::kMaxPendingPlaysPerScript) {
+        push_play_status(vm, "unavailable", dict_hash, clip_hash);
+        return 1;
+    }
+    try {
+        vise::luau::anim::PendingAnimPlay pending;
+        pending.entity = entity;
+        pending.dict_hash = dict_hash;
+        pending.clip_hash = clip_hash;
+        pending.params = params;
+        pending.timeout_sec = timeout;
+        self.anim_resources_.pending.push_back(pending);
+    } catch (...) {
+        push_play_status(vm, "unavailable", dict_hash, clip_hash);
+        return 1;
+    }
+    push_play_status(vm, "queued", dict_hash, clip_hash);
+    return 1;
+}
+
+int Script::anim_stop(lua_State* vm)
+{
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    auto& self = script(vm);
+    vise::luau::anim::cancel_pending_for_entity(self.anim_resources_, entity);
+    const bool named = !lua_isnoneornil(vm, 2) || !lua_isnoneornil(vm, 3);
+    if (named) {
+        uint32_t dict_hash = 0u;
+        uint32_t clip_hash = 0u;
+        (void)read_anim_hash_arg(vm, 2, dict_hash);
+        (void)read_anim_hash_arg(vm, 3, clip_hash);
+        float blend_out = 4.0f;
+        if (!lua_isnoneornil(vm, 4)) {
+            if (lua_type(vm, 4) != LUA_TNUMBER)
+                luaL_typeerror(vm, 4, "number");
+            blend_out = static_cast<float>(lua_tonumber(vm, 4));
+        }
+        lua_pushboolean(vm, vise::luau::anim::native_stop_task(self.host_, entity, dict_hash, clip_hash,
+                                                               blend_out)
+                                ? 1
+                                : 0);
+        return 1;
+    }
+    const bool primary = vise::luau::anim::native_stop_playback(self.host_, entity, false);
+    const bool secondary = vise::luau::anim::native_stop_playback(self.host_, entity, true);
+    lua_pushboolean(vm, (primary && secondary) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_is_playing(lua_State* vm)
+{
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    uint32_t dict_hash = 0u;
+    uint32_t clip_hash = 0u;
+    (void)read_anim_hash_arg(vm, 2, dict_hash);
+    (void)read_anim_hash_arg(vm, 3, clip_hash);
+    int32_t task_flag = 3;
+    if (!lua_isnoneornil(vm, 4)) {
+        if (lua_type(vm, 4) != LUA_TNUMBER)
+            luaL_typeerror(vm, 4, "number");
+        const double value = lua_tonumber(vm, 4);
+        if (!std::isfinite(value) || value < -2147483648.0 || value > 2147483647.0 ||
+            std::floor(value) != value) {
+            luaL_error(vm, "task_flag must be an i32");
+        }
+        task_flag = static_cast<int32_t>(value);
+    }
+    bool playing = false;
+    if (!vise::luau::anim::native_is_playing(script(vm).host_, entity, dict_hash, clip_hash, task_flag,
+                                             playing)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, playing ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_list_custom(lua_State* vm)
+{
+    std::vector<vise::luau::anim::CustomAnimAsset> assets;
+    try {
+        assets = vise::luau::anim::list_custom_assets();
+    } catch (...) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    lua_createtable(vm, static_cast<int>(assets.size()), 0);
+    for (std::size_t i = 0; i < assets.size(); ++i) {
+        const auto& asset = assets[i];
+        lua_createtable(vm, 0, 7);
+        lua_pushlstring(vm, asset.kind.data(), asset.kind.size());
+        lua_setfield(vm, -2, "kind");
+        lua_pushlstring(vm, asset.name.data(), asset.name.size());
+        lua_setfield(vm, -2, "name");
+        lua_pushnumber(vm, static_cast<double>(asset.hash32));
+        lua_setfield(vm, -2, "hash32");
+        lua_pushnumber(vm, static_cast<double>(asset.str_index));
+        lua_setfield(vm, -2, "str_index");
+        lua_pushboolean(vm, asset.addon ? 1 : 0);
+        lua_setfield(vm, -2, "addon");
+        lua_pushlstring(vm, asset.path.data(), asset.path.size());
+        lua_setfield(vm, -2, "path");
+        lua_createtable(vm, static_cast<int>(asset.clips.size()), 0);
+        for (std::size_t c = 0; c < asset.clips.size(); ++c) {
+            const auto& clip = asset.clips[c];
+            lua_createtable(vm, 0, 3);
+            lua_pushlstring(vm, clip.name.data(), clip.name.size());
+            lua_setfield(vm, -2, "name");
+            lua_pushnumber(vm, static_cast<double>(clip.hash32));
+            lua_setfield(vm, -2, "hash32");
+            lua_pushnumber(vm, clip.duration);
+            lua_setfield(vm, -2, "duration");
+            lua_rawseti(vm, -2, static_cast<int>(c + 1u));
+        }
+        lua_setfield(vm, -2, "clips");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+void Script::release_anim_resources() noexcept
+{
+    vise::luau::anim::release_script_anims(host_, anim_resources_);
 }
 
 void Script::release_owned_subtitles(bool teardown) noexcept
@@ -5017,6 +5505,7 @@ void Script::unload(UnloadReason reason)
     in_tick_event_ = prev_in_tick_event;
     storage_frozen_ = false;
     release_owned_canvases();
+    release_anim_resources();
     stop_script_audio();
     vise::luau::spatial_stop_all(this);
 }
@@ -5058,6 +5547,7 @@ void Script::tick(double dt)
         pad_curr_ = vise::luau::current_pad_state().buttons;
     }
     const double elapsed = std::isfinite(dt) && dt > 0 ? dt : 0;
+    vise::luau::anim::pump_pending_plays(host_, anim_resources_, elapsed);
     tick_timers(elapsed * 1000.0);
     pump_gameui_settings();
     for (std::size_t i = 0; i < handler_count_; ++i)
@@ -5221,6 +5711,8 @@ struct Runtime {
     explicit Runtime(const vise_host_api_v1* api) : host(api) {}
 
     static void VISE_CALL tick(void* userdata, double dt) noexcept;
+    static void VISE_CALL on_anim_registered(void* userdata, vise_str_view_t name,
+                                            vise_str_view_t payload_json) noexcept;
     static void VISE_CALL on_host_event(void* userdata, vise_str_view_t name,
                                         vise_str_view_t payload_json) noexcept;
 
@@ -5648,6 +6140,7 @@ struct Runtime {
     vise::Host host;
     vise_handle_t tick_handle{};
     vise_handle_t event_handle{};
+    vise_handle_t anim_event_handle{};
     bool shutting_down = false;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     uint64_t ticks = 0;
@@ -10262,6 +10755,17 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
     runtime->tick_locked(dt);
 }
 
+void VISE_CALL Runtime::on_anim_registered(void*, vise_str_view_t name,
+                                          vise_str_view_t payload_json) noexcept
+{
+    if (vise::view(name) != "vise.vfs.anim_registered")
+        return;
+    try {
+        (void)vise::luau::anim::ingest_registered_payload(vise::view(payload_json));
+    } catch (...) {
+    }
+}
+
 void VISE_CALL Runtime::on_host_event(void* userdata, vise_str_view_t name,
                                       vise_str_view_t payload_json) noexcept
 {
@@ -10272,6 +10776,12 @@ void VISE_CALL Runtime::on_host_event(void* userdata, vise_str_view_t name,
     if (name_sv.empty() || name_sv.size() > max_event_name_bytes ||
         name_sv.find('\0') != std::string_view::npos) {
         return;
+    }
+    if (name_sv == "vise.vfs.anim_registered") {
+        try {
+            (void)vise::luau::anim::ingest_registered_payload(vise::view(payload_json));
+        } catch (...) {
+        }
     }
     if (!runtime->event_bus.has_active_listener(name_sv))
         return;
@@ -10339,6 +10849,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     vise_handle_t event_handle{};
+    vise_handle_t anim_event_handle{};
     if (api.has_events()) {
         const auto ev_status =
             api.subscribe_event("*", Runtime::on_host_event, raw_runtime, &event_handle);
@@ -10349,12 +10860,17 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
                 runtime.reset();
             return ev_status;
         }
+        const auto anim_status = api.subscribe_event(
+            "vise.vfs.anim_registered", Runtime::on_anim_registered, raw_runtime, &anim_event_handle);
+        if (anim_status != VISE_OK)
+            anim_event_handle = {};
     }
 
     ScopedLock lock(runtime_mutex);
     if (runtime.get() == raw_runtime) {
         runtime->tick_handle = tick_handle;
         runtime->event_handle = event_handle;
+        runtime->anim_event_handle = anim_event_handle;
     }
     return VISE_OK;
 }
@@ -10363,6 +10879,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     vise_handle_t tick_handle{};
     vise_handle_t event_handle{};
+    vise_handle_t anim_event_handle{};
     {
         ScopedLock lock(runtime_mutex);
         if (!runtime || runtime->host.get() != host || runtime->shutting_down)
@@ -10376,8 +10893,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->spawn_bridge.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
+        anim_event_handle = runtime->anim_event_handle;
     }
     const vise::Host api(host);
+    if (vise_handle_valid(anim_event_handle))
+        (void)api.unsubscribe_event(anim_event_handle);
     if (vise_handle_valid(event_handle))
         (void)api.unsubscribe_event(event_handle);
     (void)api.unregister_tick(tick_handle);
