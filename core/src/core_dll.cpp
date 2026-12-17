@@ -72,6 +72,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -776,6 +777,38 @@ void log_runtime_fault(std::string_view prefix,
                        const vise::core::FaultReport& report) noexcept;
 void log_runtime_info(std::string_view message) noexcept;
 void log_runtime_message(vise_log_level_t level, std::string_view message) noexcept;
+
+// Severe frame only (> one 60 Hz frame). At most one line per 10 s.
+// Caller holds g_core_dispatch_mutex, which serializes the rate-limit clock.
+void note_perf_hitch(const vise::offline::Core& core) noexcept
+{
+    try {
+        const vise::PerfBudgetTracker::Snapshot snap = core.perf_budget();
+        if (snap.last_frame_us <= vise::PerfBudgetTracker::severe_hitch_us)
+            return;
+
+        static std::chrono::steady_clock::time_point last_log{};
+        const auto now = std::chrono::steady_clock::now();
+        if (last_log.time_since_epoch().count() != 0 &&
+            now - last_log < std::chrono::seconds(10))
+            return;
+
+        char line[vise::PerfBudgetTracker::diag_capacity + 32]{};
+        int wrote = 0;
+        if (snap.last_hitch[0] != '\0')
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: %s", snap.last_hitch);
+        else
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: severe %lluus",
+                                  static_cast<unsigned long long>(snap.last_frame_us));
+        if (wrote <= 0)
+            return;
+        last_log = now;
+        const auto level = snap.frame_severe_count > 0u ? VISE_LOG_WARN : VISE_LOG_INFO;
+        log_runtime_message(level, std::string_view(line));
+    } catch (...) {
+    }
+}
+
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 void note_vicehook_overlay_draw_skipped() noexcept
 {
@@ -2659,6 +2692,7 @@ void script_tick_detour(void* script_thread)
                                     if (g_script_bridge.story)
                                         g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
+                                    note_perf_hitch(*g_script_bridge.core);
                                     replay_held_story_saves();
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -6636,6 +6670,7 @@ private:
                 [&core](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
+                    note_perf_hitch(core);
                     g_tick_count.store(ticks, std::memory_order_relaxed);
                 },
                 publish_plugin_counts, [&] {
