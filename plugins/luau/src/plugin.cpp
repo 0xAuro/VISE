@@ -2137,6 +2137,19 @@ private:
     static int anim_stop(lua_State*);
     static int anim_is_playing(lua_State*);
     static int anim_list_custom(lua_State*);
+    static int anim_graph_list(lua_State*);
+    static int anim_graph_has(lua_State*);
+    static int anim_graph_send_signal(lua_State*);
+    static int anim_graph_trigger_event(lua_State*);
+    static int anim_graph_set_bool(lua_State*);
+    static int anim_graph_set_float(lua_State*);
+    static int anim_graph_set_int(lua_State*);
+    static int anim_graph_set_hash(lua_State*);
+    static int anim_graph_get_bool(lua_State*);
+    static int anim_graph_get_float(lua_State*);
+    static int anim_graph_get_int(lua_State*);
+    static int anim_graph_get_hash(lua_State*);
+    static int anim_graph_request_transition(lua_State*);
     static int anim_pose_set(lua_State*);
     static int anim_pose_clear(lua_State*);
     static int anim_pose_clear_all(lua_State*);
@@ -3035,7 +3048,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "wardrobe");
 
-    lua_createtable(vm, 0, 12);
+    lua_createtable(vm, 0, 13);
     lua_pushcfunction(vm, anim_hash, "vise.anim.hash");
     lua_setfield(vm, -2, "hash");
     lua_pushcfunction(vm, anim_dict_exists, "vise.anim.dict_exists");
@@ -3065,6 +3078,35 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_available");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "pose");
+    lua_createtable(vm, 0, 13);
+    lua_pushcfunction(vm, anim_graph_list, "vise.anim.graph.list");
+    lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, anim_graph_has, "vise.anim.graph.has");
+    lua_setfield(vm, -2, "has");
+    lua_pushcfunction(vm, anim_graph_send_signal, "vise.anim.graph.send_signal");
+    lua_setfield(vm, -2, "send_signal");
+    lua_pushcfunction(vm, anim_graph_trigger_event, "vise.anim.graph.trigger_event");
+    lua_setfield(vm, -2, "trigger_event");
+    lua_pushcfunction(vm, anim_graph_set_bool, "vise.anim.graph.set_bool");
+    lua_setfield(vm, -2, "set_bool");
+    lua_pushcfunction(vm, anim_graph_set_float, "vise.anim.graph.set_float");
+    lua_setfield(vm, -2, "set_float");
+    lua_pushcfunction(vm, anim_graph_set_int, "vise.anim.graph.set_int");
+    lua_setfield(vm, -2, "set_int");
+    lua_pushcfunction(vm, anim_graph_set_hash, "vise.anim.graph.set_hash");
+    lua_setfield(vm, -2, "set_hash");
+    lua_pushcfunction(vm, anim_graph_get_bool, "vise.anim.graph.get_bool");
+    lua_setfield(vm, -2, "get_bool");
+    lua_pushcfunction(vm, anim_graph_get_float, "vise.anim.graph.get_float");
+    lua_setfield(vm, -2, "get_float");
+    lua_pushcfunction(vm, anim_graph_get_int, "vise.anim.graph.get_int");
+    lua_setfield(vm, -2, "get_int");
+    lua_pushcfunction(vm, anim_graph_get_hash, "vise.anim.graph.get_hash");
+    lua_setfield(vm, -2, "get_hash");
+    lua_pushcfunction(vm, anim_graph_request_transition, "vise.anim.graph.request_transition");
+    lua_setfield(vm, -2, "request_transition");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "graph");
     attach_anim_flag_tables(vm);
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
@@ -4422,6 +4464,61 @@ namespace {
     return true;
 }
 
+[[nodiscard]] bool read_ped_handle(lua_State* vm, int index, vise::NativeHandle& out)
+{
+    std::size_t length = 0;
+    const char* bytes = luaL_checklstring(vm, index, &length);
+    if (length != 16u)
+        luaL_argerror(vm, index, "ped must be a 16-byte handle");
+    std::memcpy(&out.lo, bytes, sizeof(out.lo));
+    std::memcpy(&out.hi, bytes + sizeof(out.lo), sizeof(out.hi));
+    return true;
+}
+
+[[nodiscard]] bool read_graph_i32(lua_State* vm, int index, int32_t& out, bool required)
+{
+    if (!required && lua_isnoneornil(vm, index)) {
+        out = 0;
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        luaL_typeerror(vm, index, "number");
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value < -2147483648.0 || value > 2147483647.0 ||
+        std::floor(value) != value) {
+        luaL_error(vm, required ? "value must be an i32" : "duration must be an i32");
+    }
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
+[[nodiscard]] bool read_graph_bool(lua_State* vm, int index, bool& out, bool required)
+{
+    if (!required && lua_isnoneornil(vm, index)) {
+        out = false;
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TBOOLEAN)
+        luaL_typeerror(vm, index, "boolean");
+    out = lua_toboolean(vm, index) != 0;
+    return true;
+}
+
+[[nodiscard]] bool read_graph_f32(lua_State* vm, int index, float& out)
+{
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        luaL_typeerror(vm, index, "number");
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value > static_cast<double>(std::numeric_limits<float>::max()) ||
+        value < -static_cast<double>(std::numeric_limits<float>::max())) {
+        luaL_error(vm, "value must be a finite float");
+    }
+    out = static_cast<float>(value);
+    if (!std::isfinite(out))
+        luaL_error(vm, "value must be a finite float");
+    return true;
+}
+
 [[nodiscard]] bool read_exact_u64(lua_State* vm, int index, uint64_t& out)
 {
     const int type = lua_type(vm, index);
@@ -4752,15 +4849,10 @@ int Script::anim_is_playing(lua_State* vm)
     return 1;
 }
 
-int Script::anim_list_custom(lua_State* vm)
+namespace {
+
+void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets)
 {
-    std::vector<vise::luau::anim::CustomAnimAsset> assets;
-    try {
-        assets = vise::luau::anim::list_custom_assets();
-    } catch (...) {
-        lua_createtable(vm, 0, 0);
-        return 1;
-    }
     lua_createtable(vm, static_cast<int>(assets.size()), 0);
     for (std::size_t i = 0; i < assets.size(); ++i) {
         const auto& asset = assets[i];
@@ -4792,6 +4884,224 @@ int Script::anim_list_custom(lua_State* vm)
         lua_setfield(vm, -2, "clips");
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
+}
+
+[[nodiscard]] bool read_graph_key_and_ped(lua_State* vm, vise::NativeHandle& ped, uint32_t& key)
+{
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, key);
+    return true;
+}
+
+} // namespace
+
+int Script::anim_list_custom(lua_State* vm)
+{
+    std::vector<vise::luau::anim::CustomAnimAsset> assets;
+    try {
+        assets = vise::luau::anim::list_custom_assets();
+    } catch (...) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    push_custom_anim_list(vm, assets);
+    return 1;
+}
+
+int Script::anim_graph_list(lua_State* vm)
+{
+    std::vector<vise::luau::anim::CustomAnimAsset> assets;
+    try {
+        assets = vise::luau::anim::list_network_defs();
+    } catch (...) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    push_custom_anim_list(vm, assets);
+    return 1;
+}
+
+int Script::anim_graph_has(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    std::string name;
+    bool match_name = false;
+    if (lua_type(vm, 1) == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, 1, &length);
+        const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
+        std::size_t begin = 0u;
+        std::size_t end = raw.size();
+        while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
+            ++begin;
+        while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
+            --end;
+        const std::string_view trimmed = raw.substr(begin, end - begin);
+        if (trimmed.empty())
+            luaL_error(vm, "anim hash string is empty");
+        const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
+        if (parsed.kind != vise::luau::anim::HashParseKind::ok)
+            luaL_error(vm, "invalid anim hash");
+        hash = parsed.value;
+        const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' &&
+                         (trimmed[1] == 'x' || trimmed[1] == 'X');
+        if (!hex)
+            name.assign(trimmed.data(), trimmed.size());
+        match_name = !hex;
+    } else {
+        (void)read_anim_hash_arg(vm, 1, hash);
+    }
+    lua_pushboolean(vm, vise::luau::anim::has_network_def(hash, name, match_name) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_send_signal(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t signal = 0u;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, signal);
+    lua_pushboolean(vm, vise::luau::anim::native_send_signal(script(vm).host_, ped, signal) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_trigger_event(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t event_hash = 0u;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, event_hash);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_trigger_blackboard_event(script(vm).host_, ped, event_hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_bool(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    bool value = false;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_bool(vm, 3, value, true);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_bool(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_float(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    float value = 0.0f;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_f32(vm, 3, value);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_float(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_int(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    int32_t value = 0;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_i32(vm, 3, value, true);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_int(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_hash(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    uint32_t value = 0u;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_anim_hash_arg(vm, 3, value);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_hash(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_get_bool(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    bool value = false;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_bool(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, value ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_get_float(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    float value = 0.0f;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_float(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_get_int(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    int32_t value = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_int(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_get_hash(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    uint32_t value = 0u;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_hash(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_request_transition(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t state = 0u;
+    bool p3 = false;
+    bool accepted = false;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, state);
+    (void)read_graph_bool(vm, 3, p3, false);
+    if (!vise::luau::anim::native_request_transition(script(vm).host_, ped, state, p3, accepted)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, accepted ? 1 : 0);
     return 1;
 }
 

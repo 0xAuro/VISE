@@ -15248,6 +15248,357 @@ bool anim_library_tests()
     CHECK(bus.logs.last_info() == "count:1");
     CHECK(bus.logs.reload_failures == 0u && bus.logs.tick_failures == 0u && bus.logs.event_failures == 0u);
     bus.plugin.stop();
+
+    static_assert(vise::luau::anim::kSendSignalToPed == 0x78C7A7C05A6882F3ULL);
+    static_assert(vise::luau::anim::kPedBlackboardTriggerEvent == 0xAEAA97FF9C8439D2ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardBool == 0xE734F08A346BFE06ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardFloat == 0xB0141D42BC83F724ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardInt == 0xB3C09450A0ACFEF3ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardHash == 0x30E9A1F2589D3629ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardBool == 0x67D296BAB670D188ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardFloat == 0xEE704BA1A91A72B2ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardInt == 0xEA39920003C072AFULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardHash == 0x4406F5C340A186E4ULL);
+    static_assert(vise::luau::anim::kRequestTaskInteractionStateTransition == 0x12066AC5987D965FULL);
+
+    const char* network_payload =
+        R"({"kind":"network_def","name":"move_wave","hash32":17,"str_index":9,"addon":true,"path":"C:\\mods\\move_wave.mrf","clips":[]})";
+    const char* clip_payload =
+        R"({"kind":"clip_dict","name":"custom@wave","hash32":2813243498,"str_index":1,"addon":false,"path":"C:\\mods\\wave","clips":[]})";
+    vise::luau::anim::clear_custom_catalog();
+    CHECK(vise::luau::anim::list_network_defs().empty());
+    CHECK(vise::luau::anim::ingest_registered_payload(clip_payload));
+    CHECK(vise::luau::anim::list_network_defs().empty());
+    CHECK(vise::luau::anim::ingest_registered_payload(network_payload));
+    const auto defs = vise::luau::anim::list_network_defs();
+    CHECK(defs.size() == 1u);
+    CHECK(defs[0].kind == "network_def");
+    CHECK(defs[0].name == "move_wave");
+    CHECK(defs[0].hash32 == 17u);
+    CHECK(vise::luau::anim::has_network_def(17u, "", false));
+    CHECK(vise::luau::anim::has_network_def(0u, "MOVE_WAVE", true));
+    CHECK(!vise::luau::anim::has_network_def(1u, "custom@wave", true));
+    CHECK(!vise::luau::anim::has_network_def(0u, "missing", true));
+    vise::luau::anim::clear_custom_catalog();
+
+    Host graph_off;
+    CHECK(graph_off.start());
+    CHECK(graph_off.queue(R"lua(
+        local function fails(fn)
+            local ok = pcall(fn)
+            assert(ok == false)
+        end
+        assert(type(vise.anim.graph) == "table")
+        assert(type(vise.anim.graph.list) == "function")
+        assert(type(vise.anim.graph.has) == "function")
+        assert(type(vise.anim.graph.send_signal) == "function")
+        assert(type(vise.anim.graph.trigger_event) == "function")
+        assert(type(vise.anim.graph.set_bool) == "function")
+        assert(type(vise.anim.graph.set_float) == "function")
+        assert(type(vise.anim.graph.set_int) == "function")
+        assert(type(vise.anim.graph.set_hash) == "function")
+        assert(type(vise.anim.graph.get_bool) == "function")
+        assert(type(vise.anim.graph.get_float) == "function")
+        assert(type(vise.anim.graph.get_int) == "function")
+        assert(type(vise.anim.graph.get_hash) == "function")
+        assert(type(vise.anim.graph.request_transition) == "function")
+        fails(function() vise.anim.graph.list = nil end)
+        fails(function() vise.anim.graph = nil end)
+        local ped = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        local bad = string.char(1, 2, 3)
+        fails(function() vise.anim.graph.send_signal(nil, "MoveSignal") end)
+        fails(function() vise.anim.graph.send_signal(bad, "MoveSignal") end)
+        fails(function() vise.anim.graph.send_signal(ped) end)
+        fails(function() vise.anim.graph.send_signal(ped, "") end)
+        fails(function() vise.anim.graph.send_signal(ped, "  ") end)
+        fails(function() vise.anim.graph.send_signal(ped, "0x") end)
+        fails(function() vise.anim.graph.send_signal(ped, "0x1FFFFFFFF") end)
+        fails(function() vise.anim.graph.send_signal(ped, -1) end)
+        fails(function() vise.anim.graph.send_signal(ped, 1.5) end)
+        fails(function() vise.anim.graph.send_signal(ped, nil) end)
+        fails(function() vise.anim.graph.trigger_event(ped, "") end)
+        fails(function() vise.anim.graph.set_bool(ped, "k") end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", 1) end)
+        fails(function() vise.anim.graph.set_bool(ped, "", true) end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", true, 1.5) end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", true, 1e20) end)
+        fails(function() vise.anim.graph.set_float(ped, "k", 0/0) end)
+        fails(function() vise.anim.graph.set_float(ped, "k", "1") end)
+        fails(function() vise.anim.graph.set_int(ped, "k", 1.5) end)
+        fails(function() vise.anim.graph.set_int(ped, "k", true) end)
+        fails(function() vise.anim.graph.set_hash(ped, "k", "") end)
+        fails(function() vise.anim.graph.set_hash(ped, "k", nil) end)
+        fails(function() vise.anim.graph.get_bool(bad, "k") end)
+        fails(function() vise.anim.graph.get_float(ped, -1) end)
+        fails(function() vise.anim.graph.get_int(ped, 1.5) end)
+        fails(function() vise.anim.graph.get_hash(ped, "") end)
+        fails(function() vise.anim.graph.request_transition(ped, "") end)
+        fails(function() vise.anim.graph.request_transition(ped, "Idle", 1) end)
+        fails(function() vise.anim.graph.has("") end)
+        fails(function() vise.anim.graph.has("0x") end)
+        fails(function() vise.anim.graph.has(-1) end)
+        fails(function() vise.anim.graph.has(nil) end)
+        assert(vise.anim.hash("MoveSignal") == vise.anim.hash("movesignal"))
+        assert(vise.anim.graph.send_signal(ped, "MoveSignal") == false)
+        assert(vise.anim.graph.trigger_event(ped, "MoveSignal") == false)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", true) == false)
+        assert(vise.anim.graph.set_float(ped, "Speed", 1.5) == false)
+        assert(vise.anim.graph.set_int(ped, "Count", -3) == false)
+        assert(vise.anim.graph.set_hash(ped, "State", "IdleState") == false)
+        assert(vise.anim.graph.get_bool(ped, "IsAiming") == false)
+        assert(vise.anim.graph.get_float(ped, "Speed") == false)
+        assert(vise.anim.graph.get_int(ped, "Count") == false)
+        assert(vise.anim.graph.get_hash(ped, "State") == false)
+        assert(vise.anim.graph.request_transition(ped, "Idle") == false)
+        local listed = vise.anim.graph.list()
+        assert(type(listed) == "table")
+        assert(#listed == 0)
+        assert(vise.anim.graph.has("move_wave") == false)
+        assert(vise.anim.graph.has(17) == false)
+        vise.log("graph_offline_ok")
+    )lua") == VISE_OK);
+    CHECK(graph_off.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_off.logs.reload_failures == 0u && graph_off.logs.tick_failures == 0u);
+    CHECK(graph_off.logs.last_info() == "graph_offline_ok");
+    graph_off.plugin.stop();
+
+    struct GraphLog {
+        struct Rec {
+            uint64_t native = 0;
+            uint32_t argc = 0;
+            uint64_t args[6]{};
+        };
+        Rec recs[24]{};
+        int n = 0;
+        int transitions = 0;
+
+        void add(uint64_t native, const vise::core::NativeCallContext& call) noexcept
+        {
+            if (n >= 24)
+                return;
+            Rec& rec = recs[n++];
+            rec.native = native;
+            rec.argc = call.arg_count;
+            const uint32_t narg = call.arg_count < 6u ? call.arg_count : 6u;
+            for (uint32_t i = 0; i < narg; ++i)
+                rec.args[i] = call.arg_u64(i);
+        }
+    } graph_log;
+
+    const auto on_signal = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSendSignalToPed, call);
+        return VISE_OK;
+    };
+    const auto on_event = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kPedBlackboardTriggerEvent, call);
+        return VISE_OK;
+    };
+    const auto on_set_bool = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardBool, call);
+        return VISE_OK;
+    };
+    const auto on_set_float = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardFloat, call);
+        return VISE_OK;
+    };
+    const auto on_set_int = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardInt, call);
+        return VISE_OK;
+    };
+    const auto on_set_hash = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardHash, call);
+        return VISE_OK;
+    };
+    const auto on_get_bool = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardBool, call);
+        call.set_return_u64(1u);
+        return VISE_OK;
+    };
+    const auto on_get_float = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardFloat, call);
+        call.set_return_f32(1.5f);
+        return VISE_OK;
+    };
+    const auto on_get_int = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardInt, call);
+        call.set_return_i32(-3);
+        return VISE_OK;
+    };
+    const auto on_get_hash = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardHash, call);
+        call.set_return_u64(0xA7B3C1D2u);
+        return VISE_OK;
+    };
+    const auto on_transition = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto* log = static_cast<GraphLog*>(user);
+        log->add(vise::luau::anim::kRequestTaskInteractionStateTransition, call);
+        ++log->transitions;
+        call.set_return_u64(log->transitions == 1 ? 1u : 0u);
+        return VISE_OK;
+    };
+
+    vise::core::NativeRegistry graph_registry;
+    CHECK(graph_registry.register_native(vise::luau::anim::kSendSignalToPed, on_signal, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kPedBlackboardTriggerEvent, on_event,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardBool, on_set_bool,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardFloat, on_set_float,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardInt, on_set_int, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardHash, on_set_hash,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardBool, on_get_bool, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardFloat, on_get_float,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardInt, on_get_int, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardHash, on_get_hash, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kRequestTaskInteractionStateTransition,
+                                          on_transition, &graph_log) == VISE_OK);
+
+    Host graph_live;
+    graph_live.core.set_native_registry(&graph_registry);
+    CHECK(graph_live.start());
+    CHECK(graph_live.queue(R"lua(
+        local ped = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        assert(vise.anim.graph.send_signal(ped, "MoveSignal") == true)
+        assert(vise.anim.graph.send_signal(ped, vise.anim.hash("MoveSignal")) == true)
+        assert(vise.anim.graph.trigger_event(ped, "0xA7B3C1D2") == true)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", true) == true)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", false, 250) == true)
+        assert(vise.anim.graph.set_float(ped, "Speed", 1.5, -4) == true)
+        assert(vise.anim.graph.set_int(ped, "Count", -3) == true)
+        assert(vise.anim.graph.set_hash(ped, "State", "IdleState") == true)
+        assert(vise.anim.graph.set_hash(ped, vise.anim.hash("State"), 0xA7B3C1D2, 0) == true)
+        assert(vise.anim.graph.get_bool(ped, "IsAiming") == true)
+        assert(vise.anim.graph.get_float(ped, "Speed") == 1.5)
+        assert(vise.anim.graph.get_int(ped, "Count") == -3)
+        assert(vise.anim.graph.get_hash(ped, "State") == 0xA7B3C1D2)
+        assert(vise.anim.graph.request_transition(ped, "Idle") == true)
+        assert(vise.anim.graph.request_transition(ped, 0xA7B3C1D2, true) == false)
+        vise.log("graph_natives_ok")
+    )lua") == VISE_OK);
+    CHECK(graph_live.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_live.logs.reload_failures == 0u && graph_live.logs.tick_failures == 0u);
+    CHECK(graph_live.logs.last_info() == "graph_natives_ok");
+    CHECK(graph_log.n == 15);
+    CHECK(graph_log.transitions == 2);
+    const uint32_t signal_hash = vise::luau::anim::joaat32_lower("MoveSignal");
+    const uint32_t aiming_hash = vise::luau::anim::joaat32_lower("IsAiming");
+    const uint32_t speed_hash = vise::luau::anim::joaat32_lower("Speed");
+    const uint32_t count_hash = vise::luau::anim::joaat32_lower("Count");
+    const uint32_t state_hash = vise::luau::anim::joaat32_lower("State");
+    const uint32_t idle_hash = vise::luau::anim::joaat32_lower("IdleState");
+    const uint32_t idle_name_hash = vise::luau::anim::joaat32_lower("Idle");
+    for (int i = 0; i < graph_log.n; ++i) {
+        CHECK(graph_log.recs[i].args[0] == 0x11u);
+        CHECK(graph_log.recs[i].args[1] == 0x22u);
+    }
+    CHECK(graph_log.recs[0].native == vise::luau::anim::kSendSignalToPed);
+    CHECK(graph_log.recs[0].argc == 3u);
+    CHECK(graph_log.recs[0].args[2] == signal_hash);
+    CHECK(graph_log.recs[1].native == vise::luau::anim::kSendSignalToPed);
+    CHECK(graph_log.recs[1].argc == 3u);
+    CHECK(graph_log.recs[1].args[2] == signal_hash);
+    CHECK(graph_log.recs[2].native == vise::luau::anim::kPedBlackboardTriggerEvent);
+    CHECK(graph_log.recs[2].argc == 3u);
+    CHECK(graph_log.recs[2].args[2] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[3].native == vise::luau::anim::kSetPedBlackboardBool);
+    CHECK(graph_log.recs[3].argc == 5u);
+    CHECK(graph_log.recs[3].args[2] == aiming_hash);
+    CHECK(graph_log.recs[3].args[3] == 1u);
+    CHECK(graph_log.recs[3].args[4] == 0u);
+    CHECK(graph_log.recs[4].native == vise::luau::anim::kSetPedBlackboardBool);
+    CHECK(graph_log.recs[4].argc == 5u);
+    CHECK(graph_log.recs[4].args[3] == 0u);
+    CHECK(graph_log.recs[4].args[4] == 250u);
+    CHECK(graph_log.recs[5].native == vise::luau::anim::kSetPedBlackboardFloat);
+    CHECK(graph_log.recs[5].argc == 5u);
+    CHECK(graph_log.recs[5].args[2] == speed_hash);
+    CHECK(graph_log.recs[5].args[3] == static_cast<uint64_t>(std::bit_cast<uint32_t>(1.5f)));
+    CHECK(static_cast<uint32_t>(graph_log.recs[5].args[4]) == static_cast<uint32_t>(int32_t{-4}));
+    CHECK(graph_log.recs[6].native == vise::luau::anim::kSetPedBlackboardInt);
+    CHECK(graph_log.recs[6].argc == 5u);
+    CHECK(graph_log.recs[6].args[2] == count_hash);
+    CHECK(static_cast<uint32_t>(graph_log.recs[6].args[3]) == static_cast<uint32_t>(int32_t{-3}));
+    CHECK(graph_log.recs[6].args[4] == 0u);
+    CHECK(graph_log.recs[7].native == vise::luau::anim::kSetPedBlackboardHash);
+    CHECK(graph_log.recs[7].argc == 5u);
+    CHECK(graph_log.recs[7].args[2] == state_hash);
+    CHECK(graph_log.recs[7].args[3] == idle_hash);
+    CHECK(graph_log.recs[7].args[4] == 0u);
+    CHECK(graph_log.recs[8].native == vise::luau::anim::kSetPedBlackboardHash);
+    CHECK(graph_log.recs[8].argc == 5u);
+    CHECK(graph_log.recs[8].args[2] == state_hash);
+    CHECK(graph_log.recs[8].args[3] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[8].args[4] == 0u);
+    CHECK(graph_log.recs[9].native == vise::luau::anim::kGetPedBlackboardBool);
+    CHECK(graph_log.recs[9].argc == 3u);
+    CHECK(graph_log.recs[9].args[2] == aiming_hash);
+    CHECK(graph_log.recs[10].native == vise::luau::anim::kGetPedBlackboardFloat);
+    CHECK(graph_log.recs[10].argc == 3u);
+    CHECK(graph_log.recs[10].args[2] == speed_hash);
+    CHECK(graph_log.recs[11].native == vise::luau::anim::kGetPedBlackboardInt);
+    CHECK(graph_log.recs[11].argc == 3u);
+    CHECK(graph_log.recs[11].args[2] == count_hash);
+    CHECK(graph_log.recs[12].native == vise::luau::anim::kGetPedBlackboardHash);
+    CHECK(graph_log.recs[12].argc == 3u);
+    CHECK(graph_log.recs[12].args[2] == state_hash);
+    CHECK(graph_log.recs[13].native == vise::luau::anim::kRequestTaskInteractionStateTransition);
+    CHECK(graph_log.recs[13].argc == 4u);
+    CHECK(graph_log.recs[13].args[2] == idle_name_hash);
+    CHECK(graph_log.recs[13].args[3] == 0u);
+    CHECK(graph_log.recs[14].native == vise::luau::anim::kRequestTaskInteractionStateTransition);
+    CHECK(graph_log.recs[14].argc == 4u);
+    CHECK(graph_log.recs[14].args[2] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[14].args[3] == 1u);
+    graph_live.plugin.stop();
+
+    vise::luau::anim::clear_custom_catalog();
+    Host graph_bus;
+    CHECK(graph_bus.start());
+    CHECK(graph_bus.queue(R"lua(
+        vise.events.on("vise.vfs.anim_registered", function()
+            local list = vise.anim.graph.list()
+            if #list < 1 then
+                return
+            end
+            assert(#list == 1)
+            assert(list[1].kind == "network_def")
+            assert(list[1].name == "move_wave")
+            assert(list[1].hash32 == 17)
+            assert(list[1].str_index == 9)
+            assert(list[1].addon == true)
+            assert(list[1].path == "C:\\mods\\move_wave.mrf")
+            assert(#list[1].clips == 0)
+            assert(vise.anim.graph.has("move_wave") == true)
+            assert(vise.anim.graph.has("MOVE_WAVE") == true)
+            assert(vise.anim.graph.has(17) == true)
+            assert(vise.anim.graph.has("0x11") == true)
+            assert(vise.anim.graph.has("custom@wave") == false)
+            assert(vise.anim.graph.has(2813243498) == false)
+            vise.log("graph_catalog_ok")
+        end)
+    )lua") == VISE_OK);
+    CHECK(graph_bus.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_bus.core.emit_event("vise.vfs.anim_registered", clip_payload) == VISE_OK);
+    CHECK(graph_bus.core.emit_event("vise.vfs.anim_registered", network_payload) == VISE_OK);
+    CHECK(graph_bus.core.dispatch(0.016) == VISE_OK);
+    bool saw_graph_catalog = false;
+    for (const auto& line : graph_bus.logs.infos) {
+        if (line == "graph_catalog_ok")
+            saw_graph_catalog = true;
+    }
+    CHECK(saw_graph_catalog);
+    CHECK(graph_bus.logs.reload_failures == 0u && graph_bus.logs.tick_failures == 0u &&
+          graph_bus.logs.event_failures == 0u);
+    graph_bus.plugin.stop();
+    vise::luau::anim::clear_custom_catalog();
     return true;
 }
 
