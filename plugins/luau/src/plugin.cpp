@@ -1625,14 +1625,114 @@ private:
     std::size_t export_call_depth_ = 0;
 };
 
-// Fingerprint the bytes actually compiled, including equal-size edits on filesystems
-// with coarse timestamps. A missing or unreadable dependency can later become usable.
+// Fingerprint the bytes actually compiled. A same-size edit inside the file clock's
+// two-second window still counts. A settled file reuses its hash and is not opened.
+// A missing or unreadable dependency can later become usable.
 using ModuleVersion = std::optional<std::size_t>;
 using ModuleVersions = std::map<std::string, ModuleVersion>;
 constexpr std::size_t max_watched_modules_per_script = 64;
 
+struct ModuleFingerprint {
+    std::uintmax_t file_size = 0;
+    std::filesystem::file_time_type last_write_time{};
+    ModuleVersion version;
+};
+
+using ModuleFingerprintCache = std::map<std::string, ModuleFingerprint>;
+
+struct ModuleStamp {
+    std::uintmax_t file_size = 0;
+    std::filesystem::file_time_type last_write_time{};
+};
+
+ModuleVersion hash_module_source(const std::string& source)
+{
+    return std::hash<std::string>{}(source);
+}
+
+// Size and mtime without opening the file. Symlinks are not modules.
+std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
+{
+    std::error_code ec;
+    const auto linked = std::filesystem::symlink_status(file, ec);
+    if (ec || !std::filesystem::is_regular_file(linked))
+        return std::nullopt;
+    const std::filesystem::directory_entry entry(file, ec);
+    if (ec)
+        return std::nullopt;
+    ModuleStamp stamp;
+    stamp.file_size = entry.file_size(ec);
+    if (ec)
+        return std::nullopt;
+    stamp.last_write_time = entry.last_write_time(ec);
+    if (ec)
+        return std::nullopt;
+    return stamp;
+}
+
+void store_module_fingerprint(ModuleFingerprintCache& cache, const std::string& key,
+                              const ModuleStamp& stamp, const std::string& source)
+{
+    ModuleFingerprint fresh;
+    fresh.file_size = stamp.file_size;
+    fresh.last_write_time = stamp.last_write_time;
+    fresh.version = hash_module_source(source);
+    cache.insert_or_assign(key, std::move(fresh));
+}
+
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
-                        std::size_t limit, std::string& source, std::string* file_key = nullptr)
+                        std::size_t limit, std::string& source, std::string* file_key = nullptr);
+
+// Hash of a require() module. Settled files reuse the cached hash and are not opened.
+ModuleVersion module_version_cached(const std::filesystem::path& directory, const std::string& key,
+                                    std::size_t limit, std::string& source, bool force_reload,
+                                    ModuleFingerprintCache& cache)
+{
+    const auto path = vise::luau::resolve_module_path(directory, key);
+    if (!path) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    const auto stamp = module_stamp(*path);
+    if (!stamp) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    if (!force_reload) {
+        const auto found = cache.find(key);
+        if (found != cache.end() && found->second.file_size == stamp->file_size &&
+            found->second.last_write_time == stamp->last_write_time &&
+            found->second.version.has_value() &&
+            !vise::luau::metadata_within_grace(stamp->last_write_time)) {
+            return found->second.version;
+        }
+    }
+    if (read_module(directory, key, limit, source) != nullptr) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    store_module_fingerprint(cache, key, *stamp, source);
+    return hash_module_source(source);
+}
+
+void remember_module_version(ModuleFingerprintCache& cache, const std::filesystem::path& directory,
+                             const std::string& key, const std::string& source)
+{
+    const auto path = vise::luau::resolve_module_path(directory, key);
+    if (!path) {
+        cache.erase(key);
+        return;
+    }
+    const auto stamp = module_stamp(*path);
+    if (!stamp) {
+        cache.erase(key);
+        return;
+    }
+    store_module_fingerprint(cache, key, *stamp, source);
+}
+
+const char* read_module(const std::filesystem::path& directory, std::string_view name,
+                        std::size_t limit, std::string& source, std::string* file_key)
 {
     const auto path = vise::luau::resolve_module_path(directory, name);
     if (!path)
@@ -6907,13 +7007,16 @@ struct Runtime {
     void poll_directory(double dt, bool force_reload = false, std::size_t* reloaded_out = nullptr)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true);
+        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true, force_reload);
         if (force_reload && !sources && !directory->unavailable())
-            sources = directory->poll(1.0, true);
+            sources = directory->poll(1.0, true, true);
         if (!was_unavailable && directory->unavailable())
             report_directory_unavailable();
-        if (!sources)
+        if (!sources) {
+            if (directory->unavailable())
+                module_fingerprints.clear();
             return;
+        }
 
         // A file over the source limit is not in `sources`. Treat it like an edit that fails
         // to load: the version that is running keeps running. The exception is a folder at
@@ -6950,9 +7053,10 @@ struct Runtime {
             if (!force_reload && (running || rejected_edit)) {
                 auto version_for = [&](const std::string& key) {
                     auto [it, inserted] = current.try_emplace(key);
-                    if (inserted && !read_module(directory->directory(), key,
-                                                 limits.max_source_bytes, buffer))
-                        it->second = std::hash<std::string>{}(buffer);
+                    if (inserted)
+                        it->second = module_version_cached(directory->directory(), key,
+                                                           limits.max_source_bytes, buffer,
+                                                           force_reload, module_fingerprints);
                     return it->second;
                 };
                 auto matches = [&](const ModuleVersions& dependencies) {
@@ -7007,6 +7111,18 @@ struct Runtime {
                 entry.rejected_source = std::move(candidate_source);
             }
         }
+        std::set<std::string> live_modules;
+        for (const auto& entry : watched) {
+            if (entry.second.active) {
+                for (const auto& dep : entry.second.active->dependencies)
+                    live_modules.insert(dep.first);
+            }
+            for (const auto& dep : entry.second.rejected_modules)
+                live_modules.insert(dep.first);
+        }
+        std::erase_if(module_fingerprints, [&](const auto& item) {
+            return !live_modules.contains(item.first);
+        });
         directory->accept();
     }
 
@@ -7387,6 +7503,8 @@ struct Runtime {
     std::string queued_last_error;
     std::unique_ptr<Script> active;
     std::optional<vise::luau::DirectoryWatch> directory;
+    // require() hashes keyed by the name passed to require(). Settled modules are not opened.
+    ModuleFingerprintCache module_fingerprints;
     vise::luau::LuauLimits limits;
     std::map<std::u8string, WatchedScript> watched;
     // Oversized files already reported; the value is whether a running version was kept.
@@ -7981,11 +8099,17 @@ int Script::require_module(lua_State* vm)
     try {
         const char* error = read_module(self.runtime_->directory->directory(), name_view,
                                         self.runtime_->limits.max_source_bytes, source, &file_key);
+        if (!error) {
+            remember_module_version(self.runtime_->module_fingerprints,
+                                    self.runtime_->directory->directory(), module_key, source);
+        } else {
+            self.runtime_->module_fingerprints.erase(module_key);
+        }
         if (name_len <= vise::luau::max_module_name_bytes &&
             self.dependencies.size() < max_watched_modules_per_script) {
             ModuleVersion version;
             if (!error)
-                version = std::hash<std::string>{}(source);
+                version = hash_module_source(source);
             self.dependencies.try_emplace(module_key, version);
         }
         if (error)

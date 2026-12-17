@@ -6504,6 +6504,341 @@ bool list_menu_helpers_tests()
     return true;
 }
 
+bool age_file(const std::filesystem::path& file, std::chrono::seconds age)
+{
+    std::error_code ec;
+    using clock = std::filesystem::file_time_type::clock;
+    const auto back = std::chrono::duration_cast<clock::duration>(age);
+    const auto now = clock::now();
+    if (now.time_since_epoch() <= back)
+        return false;
+    std::filesystem::last_write_time(file, now - back, ec);
+    return !ec;
+}
+
+// Holds a file so a content read fails while size and mtime still answer.
+struct ContentLock {
+#if defined(_WIN32)
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    explicit ContentLock(const std::filesystem::path& file)
+    {
+        handle = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    ~ContentLock()
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(handle);
+    }
+    bool ok() const noexcept { return handle != INVALID_HANDLE_VALUE; }
+#else
+    std::filesystem::path file;
+    bool held = false;
+    explicit ContentLock(const std::filesystem::path& path) : file(path)
+    {
+        if (::geteuid() == 0)
+            return;
+        std::error_code ec;
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read,
+                                     std::filesystem::perm_options::remove, ec);
+        held = !ec;
+    }
+    ~ContentLock()
+    {
+        if (!held)
+            return;
+        std::error_code ec;
+        std::filesystem::permissions(
+            file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::add, ec);
+    }
+    bool ok() const noexcept { return held; }
+#endif
+    ContentLock(const ContentLock&) = delete;
+    ContentLock& operator=(const ContentLock&) = delete;
+};
+
+bool directory_watch_fast_poll_tests()
+{
+    const std::string body_a = "return 1\n";
+    const std::string body_b = "return 2\n";
+    const std::string body_c = "return 3\n";
+    CHECK(body_a.size() == body_b.size() && body_b.size() == body_c.size());
+
+    // Settled files are not opened. A same-size edit that still shares a recent
+    // timestamp is. Deleted, oversized, and new files keep the old results.
+    {
+        TempDir dir("unit-dw-fast");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("settled.luau", body_a));
+        CHECK(dir.write("recent.luau", body_a));
+        CHECK(dir.write("big.luau", std::string(vise::luau::min_max_source_bytes + 32u, 'x')));
+        CHECK(age_file(dir.path / "settled.luau", std::chrono::seconds(30)));
+        CHECK(age_file(dir.path / "big.luau", std::chrono::seconds(30)));
+        std::error_code ec;
+        CHECK(std::filesystem::create_directory(dir.path / "not_a_file.luau", ec) && !ec);
+        std::filesystem::create_symlink(dir.path / "settled.luau", dir.path / "link.luau", ec);
+        const bool linked = !ec;
+
+        vise::luau::DirectoryWatch watch(dir.path, 8u, vise::luau::min_max_source_bytes);
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(!watch.unavailable());
+        CHECK(watch.last_content_reads() == 3u);
+        const auto* snapshot = watch.poll(0.25);
+        CHECK(snapshot != nullptr);
+        CHECK(snapshot->size() == 2u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+        CHECK(snapshot->at(u8"recent.luau") == body_a);
+        CHECK(!snapshot->contains(u8"not_a_file.luau"));
+        CHECK(!snapshot->contains(u8"big.luau"));
+        CHECK(watch.oversized().size() == 1u && watch.oversized().contains(u8"big.luau"));
+        if (linked)
+            CHECK(!snapshot->contains(u8"link.luau"));
+        // settled and big are outside the grace window. recent still is.
+        CHECK(watch.last_content_reads() == 1u);
+
+        CHECK(age_file(dir.path / "recent.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 1u);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+
+        // Same size, same old mtime: the cached bytes stay, and nothing is opened.
+        const auto settled_mtime = std::filesystem::last_write_time(dir.path / "settled.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("settled.luau", body_b));
+        std::filesystem::last_write_time(dir.path / "settled.luau", settled_mtime, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+        {
+#if !defined(_WIN32)
+            if (::geteuid() != 0)
+#endif
+            {
+                ContentLock lock(dir.path / "settled.luau");
+                CHECK(lock.ok());
+                CHECK(watch.poll(0.25, true) == snapshot);
+                CHECK(!watch.unavailable());
+                CHECK(watch.last_content_reads() == 0u);
+                CHECK(snapshot->at(u8"settled.luau") == body_a);
+            }
+        }
+
+        // A recent same-size, same-mtime overwrite is still read.
+        CHECK(dir.write("rapid.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_a);
+        const auto rapid_mtime = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("rapid.luau", body_b));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", rapid_mtime, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) == nullptr);
+        snapshot = watch.poll(0.25, true);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_b);
+
+        // force_reload reads through an old matching timestamp.
+        CHECK(age_file(dir.path / "rapid.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        const auto aged_rapid = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("rapid.luau", body_c));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", aged_rapid, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.poll(0.25, true, true) == nullptr);
+        CHECK(watch.last_content_reads() >= 1u);
+        snapshot = watch.poll(0.25, true, true);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_c);
+        CHECK(watch.last_content_reads() >= 1u);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+
+        // Deleting evicts the cache: the same size and old mtime must not revive stale bytes.
+        const auto rapid_old = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(std::filesystem::remove(dir.path / "rapid.luau", ec) && !ec);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && !snapshot->contains(u8"rapid.luau"));
+        CHECK(dir.write("rapid.luau", body_a));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", rapid_old, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_a);
+
+        // A new file is the only one opened. An unchanged oversized file is not.
+        CHECK(age_file(dir.path / "rapid.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.oversized().contains(u8"big.luau"));
+        CHECK(dir.write("added.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(watch.last_content_reads() == 1u);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->contains(u8"added.luau"));
+        CHECK(snapshot->at(u8"added.luau") == body_a);
+
+        // Shrinking an oversized file puts it back with the scripts.
+        CHECK(dir.write("big.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->contains(u8"big.luau"));
+        CHECK(snapshot->at(u8"big.luau") == body_a);
+        CHECK(watch.oversized().empty());
+
+        // Growing a settled file removes it again.
+        CHECK(dir.write("settled.luau", std::string(vise::luau::min_max_source_bytes + 8u, 'z')));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && !snapshot->contains(u8"settled.luau"));
+        CHECK(watch.oversized().contains(u8"settled.luau"));
+        CHECK(!watch.unavailable());
+    }
+
+    // The game tick must hot-reload a same-second edit, and must not open a settled module.
+    {
+        TempDir dir("unit-dw-hot");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+        const std::string mod_v1 = "return \"v1\"\n";
+        const std::string mod_v2 = "return \"v2\"\n";
+        const std::string mod_v3 = "return \"v3\"\n";
+        const std::string mod_v4 = "return \"v4\"\n";
+        CHECK(mod_v1.size() == mod_v2.size() && mod_v2.size() == mod_v3.size() &&
+              mod_v3.size() == mod_v4.size());
+        auto script_of = [](char version) {
+            std::string source = "local value = require(\"mod\")\nlocal script_version = \"s0\"\n";
+            source[source.size() - 3u] = version;
+            source += "vise.on_tick(function()\n"
+                      "    vise.log(\"mod:\" .. value .. \" script:\" .. script_version)\n"
+                      "end)\n";
+            return source;
+        };
+        const std::string script_s1 = script_of('1');
+        const std::string script_s2 = script_of('2');
+        const std::string script_s3 = script_of('3');
+        CHECK(script_s1.size() == script_s2.size() && script_s2.size() == script_s3.size());
+        CHECK(script_s1 != script_s2 && script_s2 != script_s3);
+
+        CHECK(dir.write("main.luau", script_s1));
+        CHECK(dir.write("lib/mod.luau", mod_v1));
+        const auto script_path = dir.path / "main.luau";
+        const auto mod_path = dir.path / "lib" / "mod.luau";
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "mod:v1 script:s1");
+        CHECK(host.logs.reload_failures == 0u);
+
+        const auto mod_mtime = std::filesystem::last_write_time(mod_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("lib/mod.luau", mod_v2));
+        std::filesystem::last_write_time(mod_path, mod_mtime, ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v1 script:s1");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s1");
+
+        const auto script_mtime = std::filesystem::last_write_time(script_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("main.luau", script_s2));
+        std::filesystem::last_write_time(script_path, script_mtime, ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s1");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+        CHECK(age_file(mod_path, std::chrono::seconds(30)));
+        CHECK(age_file(script_path, std::chrono::seconds(30)));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+        const auto aged_mod = std::filesystem::last_write_time(mod_path, ec);
+        CHECK(!ec);
+        const auto aged_script = std::filesystem::last_write_time(script_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("lib/mod.luau", mod_v3));
+        std::filesystem::last_write_time(mod_path, aged_mod, ec);
+        CHECK(!ec);
+        CHECK(dir.write("main.luau", script_s3));
+        std::filesystem::last_write_time(script_path, aged_script, ec);
+        CHECK(!ec);
+        for (int i = 0; i < 4; ++i)
+            CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+#if !defined(_WIN32)
+        if (::geteuid() != 0)
+#endif
+        {
+            ContentLock lock(mod_path);
+            CHECK(lock.ok());
+            CHECK(poll() && poll() && poll());
+            CHECK(host.logs.reload_failures == 0u);
+            CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        }
+
+        using clock = std::filesystem::file_time_type::clock;
+        std::filesystem::last_write_time(mod_path, clock::now() + std::chrono::seconds(5), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s2");
+
+        std::filesystem::last_write_time(script_path, clock::now() + std::chrono::seconds(8), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s2");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+        CHECK(host.logs.reload_failures == 0u);
+
+        CHECK(std::filesystem::remove(mod_path, ec) && !ec);
+        CHECK(poll() && poll());
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+
+        CHECK(dir.write("lib/mod.luau", mod_v4));
+        std::filesystem::last_write_time(mod_path, clock::now() + std::chrono::seconds(12), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v4 script:s3");
+
+        CHECK(dir.write("extra.luau", "vise.log(\"added-script\")\n"));
+        CHECK(poll() && poll());
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "added-script") == 1);
+        CHECK(std::filesystem::remove(dir.path / "extra.luau", ec) && !ec);
+        CHECK(poll() && poll());
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "added-script") == 1);
+        CHECK(host.logs.last_info() == "mod:v4 script:s3");
+        CHECK(host.logs.tick_failures == 0u);
+        host.plugin.stop();
+    }
+    return true;
+}
+
 bool directory_watch_unit_tests()
 {
     // 1. Clamping of max_scripts and max_source_bytes.
@@ -6720,6 +7055,7 @@ bool directory_watch_unit_tests()
         }
     }
 
+    CHECK(directory_watch_fast_poll_tests());
     return true;
 }
 
