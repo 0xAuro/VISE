@@ -402,11 +402,153 @@ int verify_device_healthy(ID3D12Device* device, const char* phase)
     return 0;
 }
 
+int test_present_reentrancy()
+{
+    using vise::core::Dx12PresentEntry;
+    using vise::core::classify_dx12_present_entry;
+    using vise::core::kMaxExecuteListsRecursionDepth;
+    using vise::core::kMaxPresentRecursionDepth;
+    using vise::core::kMaxResizeRecursionDepth;
+
+    if (classify_dx12_present_entry(0u, kMaxPresentRecursionDepth) != Dx12PresentEntry::outermost)
+        return fail("depth 0 should be the outermost present entry");
+    for (uint32_t depth = 1u; depth < kMaxPresentRecursionDepth; ++depth) {
+        if (classify_dx12_present_entry(depth, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::nested_passthrough) {
+            return fail("depth 1..7 should pass through without rendering again");
+        }
+    }
+    if (classify_dx12_present_entry(kMaxPresentRecursionDepth, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::cycle_break ||
+        classify_dx12_present_entry(kMaxPresentRecursionDepth + 4u, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::cycle_break)
+        return fail("depth >= 8 should break a present hook cycle");
+    static_assert(kMaxExecuteListsRecursionDepth == 8u);
+    static_assert(kMaxResizeRecursionDepth == 8u);
+    static_assert(kMaxPresentRecursionDepth == 8u);
+
+    struct MockChain {
+        void** vptr = nullptr;
+        uint32_t present_entries = 0u;
+        uint32_t present1_entries = 0u;
+        int mode = 0;
+    };
+
+    auto mock_qi = [](IUnknown*, REFIID, void** out) -> HRESULT {
+        if (out != nullptr)
+            *out = nullptr;
+        return E_NOINTERFACE;
+    };
+    auto mock_addref = [](IUnknown*) -> ULONG { return 2u; };
+    auto mock_release = [](IUnknown*) -> ULONG { return 1u; };
+    auto mock_stub = [](IUnknown*) -> HRESULT { return S_OK; };
+    auto mock_present1 = [](IDXGISwapChain1* swap_chain, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        auto* self = reinterpret_cast<MockChain*>(swap_chain);
+        ++self->present1_entries;
+        return S_OK;
+    };
+    auto mock_present = [](IDXGISwapChain* swap_chain, UINT sync, UINT flags) -> HRESULT {
+        auto* self = reinterpret_cast<MockChain*>(swap_chain);
+        ++self->present_entries;
+        void** const vt = *reinterpret_cast<void***>(swap_chain);
+        if (self->mode == 0) {
+            using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+            return reinterpret_cast<Present1Fn>(vt[Dx12ImGuiOverlay::present1_vtable_slot])(
+                reinterpret_cast<IDXGISwapChain1*>(swap_chain), sync, flags, nullptr);
+        }
+        using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+        return reinterpret_cast<PresentFn>(vt[Dx12ImGuiOverlay::present_vtable_slot])(
+            swap_chain, sync, flags);
+    };
+
+    constexpr std::size_t kSlots = 48u;
+    void* swap_slots[kSlots]{};
+    void* queue_slots[16]{};
+    for (std::size_t i = 0; i < kSlots; ++i)
+        swap_slots[i] = reinterpret_cast<void*>(+mock_stub);
+    swap_slots[0] = reinterpret_cast<void*>(+mock_qi);
+    swap_slots[1] = reinterpret_cast<void*>(+mock_addref);
+    swap_slots[2] = reinterpret_cast<void*>(+mock_release);
+    swap_slots[Dx12ImGuiOverlay::present_vtable_slot] = reinterpret_cast<void*>(+mock_present);
+    swap_slots[Dx12ImGuiOverlay::present1_vtable_slot] = reinterpret_cast<void*>(+mock_present1);
+    for (void*& slot : queue_slots) {
+        slot = reinterpret_cast<void*>(+mock_stub);
+        (void)slot;
+    }
+    queue_slots[0] = reinterpret_cast<void*>(+mock_qi);
+    queue_slots[1] = reinterpret_cast<void*>(+mock_addref);
+    queue_slots[2] = reinterpret_cast<void*>(+mock_release);
+
+    MockChain chain{};
+    chain.vptr = swap_slots;
+    MockChain queue{};
+    queue.vptr = queue_slots;
+
+    auto call_present = [](MockChain& object) -> HRESULT {
+        void** const vt = *reinterpret_cast<void***>(&object);
+        using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+        return reinterpret_cast<PresentFn>(vt[Dx12ImGuiOverlay::present_vtable_slot])(
+            reinterpret_cast<IDXGISwapChain*>(&object), 0u, 0u);
+    };
+
+    {
+        Dx12ImGuiOverlay overlay;
+        const HRESULT installed = overlay.install_for(
+            reinterpret_cast<IDXGISwapChain3*>(&chain),
+            reinterpret_cast<ID3D12CommandQueue*>(&queue));
+        if (FAILED(installed))
+            return fail_hr("synthetic Present->Present1 install_for", installed);
+        const HRESULT hr = call_present(chain);
+        if (FAILED(hr))
+            return fail_hr("synthetic Present->Present1", hr);
+        if (overlay.stats().present_calls != 1u || chain.present_entries != 1u ||
+            chain.present1_entries != 1u)
+            return fail("Present calling Present1 rendered more than once");
+        const HRESULT again = call_present(chain);
+        if (FAILED(again) || overlay.stats().present_calls != 2u)
+            return fail("present depth was not released after Present->Present1");
+        overlay.uninstall();
+    }
+
+    chain.present_entries = 0u;
+    chain.present1_entries = 0u;
+    chain.mode = 1;
+    swap_slots[Dx12ImGuiOverlay::present_vtable_slot] = reinterpret_cast<void*>(+mock_present);
+    swap_slots[Dx12ImGuiOverlay::present1_vtable_slot] = reinterpret_cast<void*>(+mock_present1);
+
+    {
+        Dx12ImGuiOverlay overlay;
+        const HRESULT installed = overlay.install_for(
+            reinterpret_cast<IDXGISwapChain3*>(&chain),
+            reinterpret_cast<ID3D12CommandQueue*>(&queue));
+        if (FAILED(installed))
+            return fail_hr("synthetic present cycle install_for", installed);
+        const HRESULT hr = call_present(chain);
+        if (hr != S_OK)
+            return fail_hr("synthetic present cycle", hr);
+        if (chain.present_entries != kMaxPresentRecursionDepth ||
+            overlay.stats().present_calls != 1u)
+            return fail("present hook cycle did not break at depth 8 with one render");
+        const HRESULT again = call_present(chain);
+        if (again != S_OK || overlay.stats().present_calls != 2u ||
+            chain.present_entries != kMaxPresentRecursionDepth * 2u)
+            return fail("present depth was not released after a broken hook cycle");
+        overlay.uninstall();
+    }
+
+    std::printf("VISE DX12 present re-entrancy: classify, Present->Present1 once, "
+                "and depth-8 cycle break passed\n");
+    return 0;
+}
+
 int run()
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     return fail("VISE_HAS_IMGUI_OVERLAY is not enabled");
 #else
+    if (const int rc = test_present_reentrancy(); rc != 0)
+        return rc;
+
     const std::filesystem::path plugin_path(ui_fixture_path);
     if (!plugin_path.is_absolute() || !std::filesystem::is_regular_file(plugin_path))
         return fail("ui-fixture path is missing or not absolute");

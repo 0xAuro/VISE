@@ -185,6 +185,61 @@ thread_local uint32_t g_wndproc_depth = 0u;
 
 std::atomic<uint64_t> g_temp_class_seq{0u};
 thread_local bool g_in_overlay_internal = false;
+thread_local uint32_t g_present_depth = 0u;
+thread_local uint32_t g_execute_lists_depth = 0u;
+thread_local uint32_t g_resize_depth = 0u;
+std::atomic<bool> g_present_cycle_detected{false};
+std::atomic<bool> g_execute_cycle_detected{false};
+std::atomic<bool> g_resize_cycle_detected{false};
+std::atomic<bool> g_streamline_present_noted{false};
+
+struct ScopedDepthGuard {
+    uint32_t& depth;
+
+    explicit ScopedDepthGuard(uint32_t& depth_ref) noexcept
+        : depth(depth_ref)
+    {
+        ++depth;
+    }
+
+    ~ScopedDepthGuard() noexcept
+    {
+        --depth;
+    }
+
+    ScopedDepthGuard(const ScopedDepthGuard&) = delete;
+    ScopedDepthGuard& operator=(const ScopedDepthGuard&) = delete;
+};
+
+void note_cycle_once(std::atomic<bool>& flag, const char* message) noexcept
+{
+    bool expected = false;
+    if (flag.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+        OutputDebugStringA(message);
+}
+
+bool address_in_loaded_module(const void* address, HMODULE module) noexcept
+{
+    if (address == nullptr || module == nullptr)
+        return false;
+    HMODULE owner = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(address), &owner))
+        return false;
+    return owner == module;
+}
+
+void note_streamline_present_slot(const void* present_fn) noexcept
+{
+    HMODULE streamline = GetModuleHandleW(L"sl.interposer.dll");
+    if (!address_in_loaded_module(present_fn, streamline))
+        return;
+    note_cycle_once(
+        g_streamline_present_noted,
+        "VISE: swapchain Present vtable entry is inside sl.interposer.dll; "
+        "DX12 present-depth guard is active\n");
+}
 
 HRESULT last_win32_hr() noexcept
 {
@@ -1178,12 +1233,17 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
 
     pinned_swapchain_module_ = pin_module_for_address(swap_vtable);
     pinned_queue_module_ = pin_module_for_address(queue_vtable);
+    note_streamline_present_slot(live.swapchain_present);
 
     void* orig_present = nullptr;
     if (!present_hook_.install(swap_chain,
                                present_vtable_slot,
                                reinterpret_cast<void*>(&detour_present),
-                               &orig_present, live.swapchain_present)) {
+                               &orig_present, live.swapchain_present) ||
+        orig_present == nullptr ||
+        orig_present == reinterpret_cast<void*>(&detour_present)) {
+        present_hook_.uninstall();
+        g_orig_present = nullptr;
         release_pinned_modules();
         last_hr_.store(E_FAIL, std::memory_order_relaxed);
         return E_FAIL;
@@ -1206,7 +1266,11 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     // hooks for runners and wrappers (e.g. ReShade 6.8+ / RenoDX) that present or resize via the
     // extended swapchain methods instead of Present / ResizeBuffers.
     g_orig_present1 = nullptr;
-    if (void* const present1_slot = swap_vtable[present1_vtable_slot]; present1_slot != nullptr) {
+    if (void* const present1_slot = swap_vtable[present1_vtable_slot];
+        present1_slot != nullptr &&
+        present1_slot != live.swapchain_present &&
+        present1_slot != reinterpret_cast<void*>(&detour_present) &&
+        present1_slot != reinterpret_cast<void*>(&detour_present1)) {
         void* orig_present1 = nullptr;
         if (present1_hook_.install(swap_chain,
                                    present1_vtable_slot,
@@ -1217,7 +1281,11 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     }
 
     g_orig_resize_buffers1 = nullptr;
-    if (void* const resize1_slot = swap_vtable[resize_buffers1_vtable_slot]; resize1_slot != nullptr) {
+    if (void* const resize1_slot = swap_vtable[resize_buffers1_vtable_slot];
+        resize1_slot != nullptr &&
+        resize1_slot != live.swapchain_resize_buffers &&
+        resize1_slot != reinterpret_cast<void*>(&detour_resize_buffers) &&
+        resize1_slot != reinterpret_cast<void*>(&detour_resize_buffers1)) {
         void* orig_resize1 = nullptr;
         if (resize_buffers1_hook_.install(swap_chain,
                                           resize_buffers1_vtable_slot,
@@ -1231,7 +1299,15 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     if (!execute_lists_hook_.install(queue_to_hook,
                                      execute_lists_vtable_slot,
                                      reinterpret_cast<void*>(&detour_execute_command_lists),
-                                     &orig_exec, live.command_queue_execute_lists)) {
+                                     &orig_exec, live.command_queue_execute_lists) ||
+        orig_exec == nullptr ||
+        orig_exec == reinterpret_cast<void*>(&detour_execute_command_lists)) {
+        execute_lists_hook_.uninstall();
+        g_orig_execute_lists = nullptr;
+        g_orig_present = nullptr;
+        g_orig_present1 = nullptr;
+        g_orig_resize_buffers = nullptr;
+        g_orig_resize_buffers1 = nullptr;
         resize_buffers1_hook_.uninstall();
         present1_hook_.uninstall();
         resize_buffers_hook_.uninstall();
@@ -3776,6 +3852,17 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
     UINT num_command_lists,
     ID3D12CommandList* const* command_lists)
 {
+    const Dx12PresentEntry kind = classify_dx12_present_entry(
+        g_execute_lists_depth, kMaxExecuteListsRecursionDepth);
+    ScopedDepthGuard depth_guard(g_execute_lists_depth);
+    if (kind == Dx12PresentEntry::cycle_break) {
+        note_cycle_once(
+            g_execute_cycle_detected,
+            "VISE: DX12 ExecuteCommandLists detour recursion hit the depth limit; "
+            "breaking the hook cycle\n");
+        return;
+    }
+
     ExecuteCommandListsFn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
     bool tracked = false;
@@ -3783,9 +3870,10 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_execute_lists;
-        if (!g_in_overlay_internal && g_active_overlay)
+        if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay)
             g_active_overlay->execute_lists_calls_.fetch_add(1u, std::memory_order_relaxed);
-        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+        if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay &&
+            !g_overlay_active_detours && !g_overlay_resizing &&
             !g_active_overlay->renderer_ready_.load(std::memory_order_acquire)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
@@ -3815,6 +3903,17 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
                                                 UINT sync_interval,
                                                 UINT flags)
 {
+    const Dx12PresentEntry kind =
+        classify_dx12_present_entry(g_present_depth, kMaxPresentRecursionDepth);
+    ScopedDepthGuard depth_guard(g_present_depth);
+    if (kind == Dx12PresentEntry::cycle_break) {
+        note_cycle_once(
+            g_present_cycle_detected,
+            "VISE: DX12 Present detour recursion hit the depth limit; "
+            "breaking the hook cycle\n");
+        return S_OK;
+    }
+
     PresentFn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
     bool tracked = false;
@@ -3822,8 +3921,8 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_present;
-        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
-            !(flags & DXGI_PRESENT_TEST)) {
+        if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay &&
+            !g_overlay_active_detours && !g_overlay_resizing && !(flags & DXGI_PRESENT_TEST)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -3854,6 +3953,17 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present1(IDXGISwapChain1* swap_chain,
                                                  UINT present_flags,
                                                  const DXGI_PRESENT_PARAMETERS* present_parameters)
 {
+    const Dx12PresentEntry kind =
+        classify_dx12_present_entry(g_present_depth, kMaxPresentRecursionDepth);
+    ScopedDepthGuard depth_guard(g_present_depth);
+    if (kind == Dx12PresentEntry::cycle_break) {
+        note_cycle_once(
+            g_present_cycle_detected,
+            "VISE: DX12 Present detour recursion hit the depth limit; "
+            "breaking the hook cycle\n");
+        return S_OK;
+    }
+
     Present1Fn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
     bool tracked = false;
@@ -3861,7 +3971,8 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_present1(IDXGISwapChain1* swap_chain,
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_present1;
-        if (!g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+        if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay &&
+            !g_overlay_active_detours && !g_overlay_resizing &&
             !(present_flags & DXGI_PRESENT_TEST)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
@@ -3897,14 +4008,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_ch
                                                         const UINT* creation_node_mask,
                                                         IUnknown* const* present_queue)
 {
+    const Dx12PresentEntry kind =
+        classify_dx12_present_entry(g_resize_depth, kMaxResizeRecursionDepth);
+    ScopedDepthGuard depth_guard(g_resize_depth);
+    if (kind == Dx12PresentEntry::cycle_break) {
+        note_cycle_once(
+            g_resize_cycle_detected,
+            "VISE: DX12 ResizeBuffers detour recursion hit the depth limit; "
+            "breaking the hook cycle\n");
+        return S_OK;
+    }
+
     ResizeBuffers1Fn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
     uint64_t generation = 0u;
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_resize_buffers1;
-        if (original && !g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours &&
-            !g_overlay_resizing && g_active_overlay->matches_swap_chain(swap_chain)) {
+        if (kind == Dx12PresentEntry::outermost && original && !g_in_overlay_internal &&
+            g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+            g_active_overlay->matches_swap_chain(swap_chain)) {
             active = g_active_overlay;
             generation = g_overlay_generation;
             g_overlay_resizing = true;
@@ -3942,14 +4065,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
                                                        DXGI_FORMAT new_format,
                                                        UINT swap_chain_flags)
 {
+    const Dx12PresentEntry kind =
+        classify_dx12_present_entry(g_resize_depth, kMaxResizeRecursionDepth);
+    ScopedDepthGuard depth_guard(g_resize_depth);
+    if (kind == Dx12PresentEntry::cycle_break) {
+        note_cycle_once(
+            g_resize_cycle_detected,
+            "VISE: DX12 ResizeBuffers detour recursion hit the depth limit; "
+            "breaking the hook cycle\n");
+        return S_OK;
+    }
+
     ResizeBuffersFn original = nullptr;
     Dx12ImGuiOverlay* active = nullptr;
     uint64_t generation = 0u;
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         original = g_orig_resize_buffers;
-        if (original && !g_in_overlay_internal && g_active_overlay && !g_overlay_active_detours &&
-            !g_overlay_resizing && g_active_overlay->matches_swap_chain(swap_chain)) {
+        if (kind == Dx12PresentEntry::outermost && original && !g_in_overlay_internal &&
+            g_active_overlay && !g_overlay_active_detours && !g_overlay_resizing &&
+            g_active_overlay->matches_swap_chain(swap_chain)) {
             active = g_active_overlay;
             generation = g_overlay_generation;
             g_overlay_resizing = true;

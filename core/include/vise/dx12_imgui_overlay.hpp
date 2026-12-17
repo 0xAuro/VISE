@@ -37,6 +37,31 @@ struct ImGui_ImplDX12_InitInfo;
 
 namespace vise::core {
 
+// How a re-entered Present / Present1 / ResizeBuffers / ExecuteCommandLists
+// detour should behave. depth 0 renders once; a shallow nest (Present calling
+// Present1, or an interposer calling back in) passes through; a deep cycle
+// returns without calling the original so a proxy swapchain cannot overflow
+// the stack.
+enum class Dx12PresentEntry {
+    outermost,
+    nested_passthrough,
+    cycle_break,
+};
+
+inline constexpr uint32_t kMaxPresentRecursionDepth = 8u;
+inline constexpr uint32_t kMaxExecuteListsRecursionDepth = 8u;
+inline constexpr uint32_t kMaxResizeRecursionDepth = 8u;
+
+constexpr Dx12PresentEntry classify_dx12_present_entry(uint32_t depth,
+                                                       uint32_t max_depth) noexcept
+{
+    if (depth == 0u)
+        return Dx12PresentEntry::outermost;
+    if (depth < max_depth)
+        return Dx12PresentEntry::nested_passthrough;
+    return Dx12PresentEntry::cycle_break;
+}
+
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
 // windows, widgets, and screen-space HUD elements without linking ImGui.
