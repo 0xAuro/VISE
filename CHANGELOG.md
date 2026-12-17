@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pause Map crash and 1–4 FPS CPU bottleneck (`core/src/game_ui.cpp`, `core/src/core_dll.cpp`, #303, #304):** forwards stock map sprite queries directly through the relocated title lookup (`0x1CC3750`) with zero `VirtualQuery` or fault-guard overhead on the fast path, removes the unsafe zeroed fallback record (which had a null vtable) and the 16-byte alignment check that rejected 8-byte-aligned title sprite records, keeps idle map and pause hooks on direct forwarding paths, removes routine `game ui pause parser` WARN log spam, and makes GameUI warnings honor `log_level`.
+- **Launcher conflict diagnostics and Story Flow skip warnings (`scripts/vise-manage.py`, `scripts/Install-VISE.cmd`, `plugins/vise-menu/`, #301):** detects VIctory-Bogdy Launcher `Mods`-tab re-injection (`.victory-launcher-bogdy-menu.txt` / cached `menu-bogdy`), warns when VODKA's `%APPDATA%\app.skuza.vodka\launcher-config.json` targets a different runner folder or stale `bin\ViceHook.dll` / `bin\ViceMenu.asi` exist, and warns in Story Flow (`Meet the Heders`) that skipping missions can bypass Chapter 3 side-task setup.
+
 ### Changed
 
 - **vise.log written off the game thread (`core/`):** each log line was written and flushed to `vise.log` on the thread that logged it, usually a game script thread, so a busy mod or a slow disk could stall the frame. Lines now go to a buffer that a writer thread of its own moves to the file and flushes per batch. Errors still wait until they are on the file (at most 250 ms), so they survive a crash straight after them, and a log storm past 1 MiB waits for the writer instead of growing without end.
