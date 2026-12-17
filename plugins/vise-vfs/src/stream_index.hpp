@@ -225,6 +225,19 @@ enum class StreamEventKind : uint8_t {
     RequestedMapTypes = 7,
 };
 
+inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_registered";
+
+// Mounted .mrf graphs are announced on RegisteredAddon and InterceptedAtMount.
+// Late replacement keeps the generic anim_registered event only.
+[[nodiscard]] inline bool should_emit_animgraph_registered(StreamEventKind kind,
+                                                           uint32_t type_id,
+                                                           std::string_view ext) noexcept {
+    if (kind != StreamEventKind::RegisteredAddon && kind != StreamEventKind::InterceptedAtMount) {
+        return false;
+    }
+    return type_id == kNetworkDefFileTypeId || anim_detail::ext_is(ext, "mrf");
+}
+
 [[nodiscard]] inline const char* stream_event_kind_name(StreamEventKind k) noexcept {
     switch (k) {
         case StreamEventKind::Bound:              return "bound";

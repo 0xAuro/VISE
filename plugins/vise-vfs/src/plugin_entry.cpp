@@ -293,7 +293,11 @@ void note_anim_registration(VfsRuntime& rt, vise_vfs::StreamEventKind kind, cons
         const auto stored = g_anim_catalog.entries();
         for (const auto& item : stored) {
             if (item.path == entry.local_utf8_path) {
-                emit_vfs_event(rt.host, "vise.vfs.anim_registered", g_anim_catalog.entry_json(item));
+                const std::string payload = g_anim_catalog.entry_json(item);
+                emit_vfs_event(rt.host, "vise.vfs.anim_registered", payload);
+                if (vise_vfs::should_emit_animgraph_registered(kind, item.file_type_id, entry.ext)) {
+                    emit_vfs_event(rt.host, vise_vfs::kAnimGraphRegisteredEvent, payload);
+                }
                 break;
             }
         }
