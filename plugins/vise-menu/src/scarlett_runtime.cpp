@@ -115,7 +115,6 @@ std::atomic<uintptr_t> g_cached_base{0};
 std::atomic<uint64_t> g_cached_base_verified_ms{0};
 std::atomic<uint64_t> g_last_base_miss_ms{0};
 std::atomic<bool> g_cached_base_from_host{false};
-std::atomic<int32_t> g_cached_tls_slot{-1};
 // Plate RVA exec gate, keyed by image base. 1 = the four read targets are executable,
 // -1 = checked and not. Success sticks for that base so driving does not re-query.
 std::atomic<uintptr_t> g_plate_read_exec_base{0};
@@ -1051,6 +1050,15 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
 #endif
 }
 
+int32_t title_tls_slot(uintptr_t base) noexcept {
+    constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
+    uint32_t slot = 0u;
+    if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {
+        return -1;
+    }
+    return static_cast<int32_t>(slot);
+}
+
 uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
 #if defined(_MSC_VER)
     __try {
@@ -1114,6 +1122,30 @@ bool seh_write_u64(uintptr_t addr, uint64_t value) noexcept {
 #endif
 }
 
+uintptr_t script_program_getter(uintptr_t base, uintptr_t ctx) noexcept {
+    constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
+    uintptr_t vtbl = 0u;
+    uintptr_t getter = 0u;
+    if (!safe_read(ctx, vtbl) || vtbl < base || vtbl - base > kScarlettImageSize - getter_end ||
+        !safe_read(vtbl + 0x20u, getter) || getter < base ||
+        getter - base >= kScarlettImageSize || !is_exec_rva(getter - base)) {
+        return 0u;
+    }
+
+    // The title walks frames backward in 0x38-byte steps to find the program.
+    constexpr uintptr_t stride = 0x38u;
+    std::array<uintptr_t, 2> frames{};
+    if (!safe_read(ctx + 0x40u, frames) || frames[1] < frames[0]) {
+        return 0u;
+    }
+    const uintptr_t span = frames[1] - frames[0];
+    if (frames[0] % alignof(uintptr_t) != 0u || span > 64u * 0x1000u ||
+        span % stride != 0u || !is_readable_region(frames[0], span + stride)) {
+        return 0u;
+    }
+    return getter;
+}
+
 uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     const uintptr_t blk = read_tls_block(slot);
     if (blk == 0u) {
@@ -1123,19 +1155,12 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     if (!safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
         return 0u;
     }
-    uintptr_t vtbl = 0u;
-    if (!safe_read(ctx, vtbl) || vtbl < base || vtbl >= base + kScarlettImageSize) {
+    const uintptr_t getter = script_program_getter(base, ctx);
+    if (getter == 0u) {
         return 0u;
     }
-    uintptr_t fn4 = 0u;
-    if (!safe_read(vtbl + 0x20u, fn4) || fn4 < base || fn4 >= base + kScarlettImageSize) {
-        return 0u;
-    }
-    if (!is_exec_rva(fn4 - base)) {
-        return 0u;
-    }
-    const uintptr_t prog = seh_call_program_getter(fn4, ctx);
-    if (prog < 0x10000u) {
+    const uintptr_t prog = seh_call_program_getter(getter, ctx);
+    if (!is_canonical_user_ptr(prog)) {
         return 0u;
     }
     uint32_t count = 0u;
@@ -1150,21 +1175,12 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
 
 uintptr_t find_current_script_program(uintptr_t base, int32_t& out_slot) noexcept {
     out_slot = -1;
-    const int32_t cached = g_cached_tls_slot.load(std::memory_order_acquire);
-    if (cached >= 0 && cached < 128) {
-        if (const uintptr_t prog = program_via_tls_slot(base, cached); prog != 0u) {
-            out_slot = cached;
-            return prog;
-        }
+    const int32_t slot = title_tls_slot(base);
+    const uintptr_t prog = program_via_tls_slot(base, slot);
+    if (prog != 0u) {
+        out_slot = slot;
     }
-    for (int32_t k = 0; k < 128; ++k) {
-        if (const uintptr_t prog = program_via_tls_slot(base, k); prog != 0u) {
-            g_cached_tls_slot.store(k, std::memory_order_release);
-            out_slot = k;
-            return prog;
-        }
-    }
-    return 0u;
+    return prog;
 }
 
 uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcept {
@@ -1173,7 +1189,7 @@ uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcep
     }
     int32_t slot = preferred_slot;
     if (slot < 0 || slot >= 128) {
-        slot = g_cached_tls_slot.load(std::memory_order_acquire);
+        slot = title_tls_slot(game_image_base());
     }
     const uintptr_t blk = read_tls_block(slot);
     if (blk == 0u) {
@@ -4022,15 +4038,12 @@ struct ProgramLend {
             assign_diag_reason(out_reason, "lend_no_ctx");
             return false;
         }
-        uintptr_t vtbl = 0u;
-        uintptr_t fn4 = 0u;
-        if (!safe_read(ctx, vtbl) || vtbl < base || vtbl >= base + kScarlettImageSize ||
-            !safe_read(vtbl + 0x20u, fn4) || fn4 < base || fn4 >= base + kScarlettImageSize ||
-            !is_exec_rva(fn4 - base)) {
+        const uintptr_t getter = script_program_getter(base, ctx);
+        if (getter == 0u) {
             assign_diag_reason(out_reason, "lend_no_fn4");
             return false;
         }
-        auto ask = [&]() noexcept -> uintptr_t { return seh_call_program_getter(fn4, ctx); };
+        auto ask = [&]() noexcept -> uintptr_t { return seh_call_program_getter(getter, ctx); };
         const uintptr_t own = ask();
         if (own < 0x10000u) {
             assign_diag_reason(out_reason, "lend_no_own_prog");
@@ -4241,7 +4254,7 @@ bool pin_async_entity_task(uintptr_t base, uintptr_t task, int32_t slot,
     }
     out_task.active = true;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     return true;
 }
 
@@ -4499,7 +4512,7 @@ bool submit_object_create_task(const natives::Invoker& inv,
     out_task.active = true;
     out_task.is_item_task = false;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.frames_polled = 0;
     out_task.max_frames = 300;
     return true;
@@ -4578,7 +4591,7 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
     out_task.active = true;
     out_task.is_item_task = true;
     out_task.strong_handle = strong; // If 0, poll_async_entity_task completes cleanly on next tick
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.frames_polled = 0;
     out_task.max_frames = 90;
     return true;

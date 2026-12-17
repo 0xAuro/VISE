@@ -415,6 +415,21 @@ struct ReadTitleTlsContext {
 
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
+
+// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL.
+// Callers run under the fault guard.
+int32_t title_tls_slot() noexcept
+{
+    constexpr uintptr_t index_rva = 0x06E08B2Cu;
+    const auto& bridge = g_script_bridge;
+    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
+        !is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+        return -1;
+
+    uint32_t slot = 0u;
+    std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
+    return slot < 128u ? static_cast<int32_t>(slot) : -1;
+}
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
 
 void read_title_tls_thunk(void* user)
@@ -506,18 +521,9 @@ void script_handler_probe_thunk(void* user)
 
     // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
     // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
-    constexpr uint32_t kGameTlsIndexRva = 0x06E08B2Cu;
-    if (g_script_bridge.image_base != 0u &&
-        kGameTlsIndexRva + sizeof(uint32_t) <= g_script_bridge.image_size &&
-        is_readable_addr(g_script_bridge.image_base + kGameTlsIndexRva, sizeof(uint32_t))) {
-        uint32_t tls_idx = 0u;
-        std::memcpy(&tls_idx,
-                    reinterpret_cast<const void*>(g_script_bridge.image_base + kGameTlsIndexRva),
-                    sizeof(tls_idx));
-        if (tls_idx < 128u && check_slot(static_cast<int32_t>(tls_idx))) {
-            probe.ready = true;
-            return;
-        }
+    if (check_slot(title_tls_slot())) {
+        probe.ready = true;
+        return;
     }
     for (int32_t slot = 0; slot < 128; ++slot) {
         if (check_slot(slot)) {
@@ -1480,19 +1486,6 @@ uintptr_t read_tls_block(int32_t slot) noexcept
 #endif
 }
 
-struct ProgramGetterCall {
-    uintptr_t fn = 0u;
-    uintptr_t ctx = 0u;
-    uintptr_t program = 0u;
-};
-
-void program_getter_thunk(void* user)
-{
-    auto& call = *static_cast<ProgramGetterCall*>(user);
-    if (has_readable_script_frame_stack(call.ctx))
-        call.program = reinterpret_cast<uintptr_t (*)(uintptr_t)>(call.fn)(call.ctx);
-}
-
 uintptr_t program_via_tls_slot(int32_t slot) noexcept
 {
     const uintptr_t block = read_tls_block(slot);
@@ -1505,47 +1498,37 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
     uintptr_t vtbl = 0u;
     std::memcpy(&vtbl, reinterpret_cast<const void*>(ctx), sizeof(vtbl));
     const uintptr_t image_base = g_script_bridge.image_base;
-    const uintptr_t image_size = g_script_bridge.image_size;
-    if (image_base == 0u || image_size == 0u || vtbl < image_base ||
-        vtbl >= image_base + image_size ||
+    const uint32_t image_size = g_script_bridge.image_size;
+    constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
+    if (image_base == 0u || image_size < getter_end || vtbl < image_base ||
+        vtbl - image_base > image_size - getter_end ||
         !is_readable_addr(vtbl + 0x20u, sizeof(uintptr_t)))
         return 0u;
     uintptr_t get_program = 0u;
     std::memcpy(&get_program, reinterpret_cast<const void*>(vtbl + 0x20u),
                 sizeof(get_program));
-    if (!is_exec_in_image_bounds(get_program, g_script_bridge.image_base,
-                                 g_script_bridge.image_size))
+    if (!is_exec_in_image_bounds(get_program, image_base, image_size) ||
+        !has_readable_script_frame_stack(ctx))
         return 0u;
-    ProgramGetterCall call{get_program, ctx, 0u};
-    const auto report = vise::core::invoke_guarded(program_getter_thunk, &call);
-    return report.faulted ? 0u : call.program;
-}
-
-uintptr_t current_script_program() noexcept
-{
-    for (int32_t slot = 0; slot < 128; ++slot) {
-        if (const uintptr_t program = program_via_tls_slot(slot); program != 0u)
-            return program;
-    }
-    return 0u;
+    return reinterpret_cast<uintptr_t (*)(uintptr_t)>(get_program)(ctx);
 }
 
 struct TaskTokenCache {
     uintptr_t program = 0u;
+    uintptr_t table = 0u;
+    uint32_t range_count = 0u;
     uint32_t token = 0u;
 };
 
-uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) noexcept
+uint32_t scan_script_task_token(uint64_t type_hash, TaskTokenCache& cache) noexcept
 {
-    const uintptr_t program = current_script_program();
-    if (program == 0u)
-        return 0u;
-    if (program == cache.program)
-        return cache.token;
+    // Foreign TLS blocks may be smaller than the script context offset.
+    const uintptr_t program = program_via_tls_slot(title_tls_slot());
 
     uint32_t range_count = 0u;
     uintptr_t table = 0u;
-    if (!is_readable_addr(program + 0x144u, 12u))
+    if (program < 0x10000u || program > UINTPTR_MAX - 0x150u ||
+        !is_readable_addr(program + 0x144u, 12u))
         return 0u;
     std::memcpy(&range_count, reinterpret_cast<const void*>(program + 0x144u),
                 sizeof(range_count));
@@ -1553,6 +1536,8 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
     if (range_count == 0u || range_count > 64u ||
         !is_readable_addr(table, static_cast<std::size_t>(range_count) * 24u))
         return 0u;
+    if (program == cache.program && table == cache.table && range_count == cache.range_count)
+        return cache.token;
 
     struct TypeRangeEntry {
         uintptr_t mod;
@@ -1576,16 +1561,19 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
                     reinterpret_cast<const void*>(table +
                                                   static_cast<uintptr_t>(i) * sizeof(entry)),
                     sizeof(entry));
-        if (entry.mod < 0x10000u || entry.end_token <= entry.base_token ||
+        if (entry.mod < 0x10000u || entry.mod > UINTPTR_MAX - 0x30u ||
+            entry.end_token <= entry.base_token ||
             (entry.end_token - entry.base_token) > 200000u ||
             !is_readable_addr(entry.mod + 0x30u, sizeof(uintptr_t)))
             continue;
         uintptr_t records = 0u;
         std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u),
                     sizeof(records));
-        if (records < 0x10000u)
+        if (records < 0x10000u ||
+            records > UINTPTR_MAX - static_cast<uintptr_t>(entry.end_token - entry.base_token) *
+                                       kRecordStride)
             continue;
-        for (uint32_t first = entry.base_token; first < entry.end_token; first += kBatch) {
+        for (uint32_t first = entry.base_token; first < entry.end_token;) {
             if (blocks >= kMaxBlocks)
                 break;
             ++blocks;
@@ -1603,33 +1591,50 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
                                                               kRecordStride + 0x10u),
                             sizeof(hash));
                 if (hash == type_hash) {
-                    cache.program = program;
-                    cache.token = first + t;
+                    cache = {program, table, range_count, first + t};
                     return cache.token;
                 }
             }
+            first += n;
         }
     }
-    cache.program = program;
-    cache.token = 0u;
+    cache = {program, table, range_count, 0u};
     return 0u;
+}
+
+uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) noexcept
+{
+    struct Lookup {
+        uint64_t type_hash;
+        TaskTokenCache& cache;
+        uint32_t token = 0u;
+    } lookup{type_hash, cache};
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        auto& call = *static_cast<Lookup*>(user);
+        call.token = scan_script_task_token(call.type_hash, call.cache);
+    }, &lookup);
+    if (report.faulted) {
+        cache = {};
+        return 0u;
+    }
+    return lookup.token;
 }
 
 uint32_t find_ped_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kPedTaskTypeHash, cache);
 }
 
 uint32_t find_object_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kObjectTaskTypeHash, cache);
 }
 
 uint32_t find_vehicle_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kVehicleTaskTypeHash, cache);
 }
 
