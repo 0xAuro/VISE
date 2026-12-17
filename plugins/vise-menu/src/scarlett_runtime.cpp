@@ -1353,15 +1353,29 @@ bool is_exec_rva(uintptr_t rva) noexcept {
     if (base == 0u || rva >= kScarlettImageSize) {
         return false;
     }
+    const uintptr_t addr = base + rva;
+    static std::atomic<uintptr_t> s_exec_base{0u};
+    static std::atomic<uintptr_t> s_exec_end{0u};
+    const uintptr_t eb = s_exec_base.load(std::memory_order_acquire);
+    const uintptr_t ee = s_exec_end.load(std::memory_order_relaxed);
+    if (eb != 0u && addr >= eb && addr < ee) {
+        return true;
+    }
     MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(base + rva), &mbi, sizeof(mbi))) {
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
     constexpr DWORD kExecMask =
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    return mbi.State == MEM_COMMIT &&
-           (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-           (mbi.Protect & kExecMask) != 0u;
+    const bool ok = mbi.State == MEM_COMMIT &&
+                    (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
+                    (mbi.Protect & kExecMask) != 0u;
+    if (ok && mbi.RegionSize >= 0x100000u) {
+        const uintptr_t rb = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        s_exec_end.store(rb + mbi.RegionSize, std::memory_order_relaxed);
+        s_exec_base.store(rb, std::memory_order_release);
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1660,12 +1674,15 @@ BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noex
 // Vehicle Spawner
 // ---------------------------------------------------------------------------
 
-static bool pool_entity_guid_ready_for_exists(uintptr_t base,
-                                              uintptr_t entity_addr,
-                                              vise::NativeHandle guid,
-                                              uintptr_t slots_ptr,
-                                              size_t slot_index,
-                                              uint32_t expected_state) noexcept {
+static bool pool_entity_guid_ready_for_exists_cached(uintptr_t base,
+                                                     uintptr_t entity_addr,
+                                                     vise::NativeHandle guid,
+                                                     uintptr_t slots_ptr,
+                                                     size_t slot_index,
+                                                     uint32_t expected_state,
+                                                     ReadableRegionCache& storage_cache,
+                                                     ReadableRegionCache& vtable_cache,
+                                                     ReadableRegionCache& slots_cache) noexcept {
     // Reject unsettled all-ones guid lanes and uninitialized vtables before calling
     // DOES_ENTITY_EXIST (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501
     // on half-built or recycling pool slots, e.g. during Sandbox Toys scans on VODKA).
@@ -1682,15 +1699,29 @@ static bool pool_entity_guid_ready_for_exists(uintptr_t base,
     uintptr_t vtable = 0u;
     uintptr_t exists_method = 0u;
     uint32_t current_state = 0u;
-    if (!safe_read(entity_addr, vtable) || vtable < base ||
+    if (!safe_read_cached(entity_addr, vtable, storage_cache) || vtable < base ||
         vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
-        !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
+        !safe_read_cached(vtable + sizeof(uintptr_t), exists_method, vtable_cache) || exists_method < base ||
         !is_exec_rva(exists_method - base) ||
-        !safe_read(slots_ptr + slot_index * sizeof(uint32_t), current_state) ||
+        !safe_read_cached(slots_ptr + slot_index * sizeof(uint32_t), current_state, slots_cache) ||
         current_state != expected_state) {
         return false;
     }
     return true;
+}
+
+static bool pool_entity_guid_ready_for_exists(uintptr_t base,
+                                              uintptr_t entity_addr,
+                                              vise::NativeHandle guid,
+                                              uintptr_t slots_ptr,
+                                              size_t slot_index,
+                                              uint32_t expected_state) noexcept {
+    ReadableRegionCache storage_cache{};
+    ReadableRegionCache vtable_cache{};
+    ReadableRegionCache slots_cache{};
+    return pool_entity_guid_ready_for_exists_cached(
+        base, entity_addr, guid, slots_ptr, slot_index, expected_state,
+        storage_cache, vtable_cache, slots_cache);
 }
 
 bool vehicle_spawner_ready() noexcept {
@@ -1923,17 +1954,22 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
         }
         const float safe_max = (std::isfinite(max_distance) && max_distance > 0.5f) ? max_distance : 100.0f;
 
+        ReadableRegionCache storage_cache{};
+        ReadableRegionCache vtable_cache{};
+        ReadableRegionCache slots_cache{};
         for (size_t i = 0u; i < states.size() && out.size() < max_results; ++i) {
             if ((states[i] & raw.mask) == raw.mask) {
                 continue;
             }
             const uintptr_t entity_addr = raw.storage + i * raw.stride;
             uint8_t ent_type = 0u;
-            if (!safe_read(entity_addr + 0x30u, ent_type) || ent_type != 2u) {
+            if (!safe_read_cached(entity_addr + 0x30u, ent_type, storage_cache) || ent_type != 2u) {
                 continue;
             }
             const auto guid = seh_entity_to_guid(base, entity_addr);
-            if (!pool_entity_guid_ready_for_exists(base, entity_addr, guid, raw.slots, i, states[i])) {
+            if (!pool_entity_guid_ready_for_exists_cached(
+                    base, entity_addr, guid, raw.slots, i, states[i],
+                    storage_cache, vtable_cache, slots_cache)) {
                 continue;
             }
             if (exclude_vehicle.valid() &&
@@ -3054,13 +3090,19 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
         }
         const float safe_max = (std::isfinite(max_distance) && max_distance > 1.0f) ? max_distance : 120.0f;
 
+        ReadableRegionCache storage_cache{};
+        ReadableRegionCache vtable_cache{};
+        ReadableRegionCache slots_cache{};
+        ReadableRegionCache arch_cache{};
         for (size_t i = 0u; i < states.size(); ++i) {
             if ((states[i] & raw.mask) != raw.mask) {
                 continue;
             }
             const uintptr_t ped_addr = raw.storage + i * raw.stride;
             const auto guid = seh_entity_to_guid(base, ped_addr);
-            if (!pool_entity_guid_ready_for_exists(base, ped_addr, guid, raw.slots, i, states[i])) {
+            if (!pool_entity_guid_ready_for_exists_cached(
+                    base, ped_addr, guid, raw.slots, i, states[i],
+                    storage_cache, vtable_cache, slots_cache)) {
                 continue;
             }
             if (guid.lo == player_ped.lo && guid.hi == player_ped.hi) {
@@ -3082,8 +3124,8 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
 
             uint64_t model64 = 0u;
             uintptr_t archetype = 0u;
-            if (safe_read(ped_addr + 0x20u, archetype) && archetype >= 0x10000u) {
-                (void)safe_read(archetype + 0x60u, model64);
+            if (safe_read_cached(ped_addr + 0x20u, archetype, storage_cache) && archetype >= 0x10000u) {
+                (void)safe_read_cached(archetype + 0x60u, model64, arch_cache);
             }
             if (model64 == 0u) {
                 model64 = inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, guid);
