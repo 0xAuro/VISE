@@ -8223,6 +8223,54 @@ type ViseShopApi = {
     observed_collections: () -> { ViseShopObservedCollection },
 }
 
+type ViseWeaponAmmoSlot = {
+    slot_hash: number,
+    -- 0 when the slot has no ammo entry, as on Combat Knife.
+    ammo_hash: number,
+}
+
+type ViseWeaponEntry = {
+    hash: number,
+    group_hash: number,
+    -- Known GROUP_* name. Nil when the live hash is not in the verified table.
+    group: string?,
+    -- Ammo hash of slot 0, or 0 when the weapon has no ammo.
+    default_ammo: number,
+    ammo_slots: { ViseWeaponAmmoSlot },
+}
+
+type ViseWeaponCatalog = {
+    available: boolean,
+    count: number,
+    capacity: number,
+    weapons: { ViseWeaponEntry },
+}
+
+type ViseAmmoEntry = {
+    hash: number,
+    -- Inner kind byte at ammo inner +0x20. Nil when that byte cannot be read.
+    kind: number?,
+}
+
+type ViseAmmoCatalog = {
+    available: boolean,
+    count: number,
+    capacity: number,
+    ammo: { ViseAmmoEntry },
+}
+
+type ViseWeaponApi = {
+    -- True when the live 1.0.2.1 weapon and ammo catalogs can be read.
+    is_available: () -> boolean,
+    catalog: () -> ViseWeaponCatalog,
+    -- Weapon hash, or a name hashed with the same JOAAT32 vise.joaat uses.
+    -- Nil when the catalog is unavailable or the weapon is absent.
+    find: (key: number | string) -> ViseWeaponEntry?,
+    ammo_catalog: () -> ViseAmmoCatalog,
+    -- Nil when the catalog is unavailable, the weapon is absent, or it has no ammo.
+    default_ammo: (key: number | string) -> number?,
+}
+
 type ViseApi = {
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
@@ -8267,6 +8315,7 @@ type ViseApi = {
     anim: ViseAnimApi,
     vehicle_addons: ViseVehicleAddonsApi,
     shop: ViseShopApi,
+    weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
 }
 

@@ -10,6 +10,7 @@
 #include "anim_runtime.hpp"
 #include "directory_watch.hpp"
 #include "vehicle_addons.hpp"
+#include "weapon_catalog_runtime.hpp"
 #include "guarded_read.hpp"
 #include "hot_state.hpp"
 #include "input_keys.hpp"
@@ -2180,6 +2181,12 @@ private:
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
     static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
+    static vise::luau::weapon::WeaponCatalogSnapshot weapon_snapshot(lua_State* vm);
+    static int weapon_is_available(lua_State*);
+    static int weapon_catalog(lua_State*);
+    static int weapon_find(lua_State*);
+    static int weapon_ammo_catalog(lua_State*);
+    static int weapon_default_ammo(lua_State*);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -3155,6 +3162,20 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "has");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "vehicle_addons");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushcfunction(vm, weapon_is_available, "vise.weapon.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, weapon_catalog, "vise.weapon.catalog");
+    lua_setfield(vm, -2, "catalog");
+    lua_pushcfunction(vm, weapon_find, "vise.weapon.find");
+    lua_setfield(vm, -2, "find");
+    lua_pushcfunction(vm, weapon_ammo_catalog, "vise.weapon.ammo_catalog");
+    lua_setfield(vm, -2, "ammo_catalog");
+    lua_pushcfunction(vm, weapon_default_ammo, "vise.weapon.default_ammo");
+    lua_setfield(vm, -2, "default_ammo");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "weapon");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -12576,6 +12597,162 @@ int Script::vehicle_addons_has(lua_State* vm)
     return 1;
 }
 
+enum class WeaponKeyKind : std::uint8_t { ok, absent, bad_type };
+
+[[nodiscard]] WeaponKeyKind read_weapon_key(lua_State* vm, int index, std::uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (text == nullptr)
+            return WeaponKeyKind::absent;
+        out = compute_joaat(std::string_view(text, length));
+        return WeaponKeyKind::ok;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
+            return WeaponKeyKind::absent;
+        out = static_cast<std::uint32_t>(value);
+        return WeaponKeyKind::ok;
+    }
+    return WeaponKeyKind::bad_type;
+}
+
+void weapon_push_u32(lua_State* vm, const char* key, std::uint32_t value)
+{
+    lua_pushnumber(vm, static_cast<double>(value));
+    lua_setfield(vm, -2, key);
+}
+
+void push_weapon_record(lua_State* vm, const vise::luau::weapon::WeaponCatalogEntry& entry)
+{
+    lua_createtable(vm, 0, 5);
+    weapon_push_u32(vm, "hash", entry.hash);
+    weapon_push_u32(vm, "group_hash", entry.group_hash);
+    if (entry.group_name != nullptr) {
+        lua_pushstring(vm, entry.group_name);
+        lua_setfield(vm, -2, "group");
+    }
+    weapon_push_u32(vm, "default_ammo", entry.default_ammo_hash);
+    lua_createtable(vm, static_cast<int>(entry.ammo_slots.size()), 0);
+    for (std::size_t i = 0u; i < entry.ammo_slots.size(); ++i) {
+        lua_createtable(vm, 0, 2);
+        weapon_push_u32(vm, "slot_hash", entry.ammo_slots[i].slot_hash);
+        weapon_push_u32(vm, "ammo_hash", entry.ammo_slots[i].ammo_hash);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1));
+    }
+    lua_setfield(vm, -2, "ammo_slots");
+}
+
+vise::luau::weapon::WeaponCatalogSnapshot Script::weapon_snapshot(lua_State* vm)
+{
+    std::uintptr_t base = 0u;
+    vise_target_image_info_v1 info{};
+    info.size = static_cast<std::uint32_t>(sizeof(info));
+    const auto& self = script(vm);
+    if (self.host_.target_image(&info) == VISE_OK && info.base_address != 0u &&
+        info.base_address <= static_cast<std::uint64_t>(std::numeric_limits<std::uintptr_t>::max())) {
+        base = static_cast<std::uintptr_t>(info.base_address);
+    }
+    return vise::luau::weapon::current_weapon_catalog(base);
+}
+
+int Script::weapon_is_available(lua_State* vm)
+{
+    lua_pushboolean(vm, weapon_snapshot(vm).available ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_catalog(lua_State* vm)
+{
+    const auto snap = weapon_snapshot(vm);
+    lua_createtable(vm, 0, 4);
+    lua_pushboolean(vm, snap.available ? 1 : 0);
+    lua_setfield(vm, -2, "available");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.count : 0u));
+    lua_setfield(vm, -2, "count");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.capacity : 0u));
+    lua_setfield(vm, -2, "capacity");
+    lua_createtable(vm, snap.available ? static_cast<int>(snap.weapons.size()) : 0, 0);
+    if (snap.available) {
+        for (std::size_t i = 0u; i < snap.weapons.size(); ++i) {
+            push_weapon_record(vm, snap.weapons[i]);
+            lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+        }
+    }
+    lua_setfield(vm, -2, "weapons");
+    return 1;
+}
+
+int Script::weapon_find(lua_State* vm)
+{
+    std::uint32_t key = 0u;
+    const WeaponKeyKind kind = read_weapon_key(vm, 1, key);
+    if (kind == WeaponKeyKind::bad_type)
+        luaL_typeerror(vm, 1, "number or string");
+    if (kind != WeaponKeyKind::ok) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto snap = weapon_snapshot(vm);
+    const auto* entry = vise::luau::weapon::find_weapon(snap, key);
+    if (entry == nullptr) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_weapon_record(vm, *entry);
+    return 1;
+}
+
+int Script::weapon_ammo_catalog(lua_State* vm)
+{
+    const auto snap = weapon_snapshot(vm);
+    lua_createtable(vm, 0, 4);
+    lua_pushboolean(vm, snap.available ? 1 : 0);
+    lua_setfield(vm, -2, "available");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.ammo_count : 0u));
+    lua_setfield(vm, -2, "count");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.ammo_capacity : 0u));
+    lua_setfield(vm, -2, "capacity");
+    lua_createtable(vm, snap.available ? static_cast<int>(snap.ammo.size()) : 0, 0);
+    if (snap.available) {
+        for (std::size_t i = 0u; i < snap.ammo.size(); ++i) {
+            const auto& row = snap.ammo[i];
+            lua_createtable(vm, 0, 2);
+            weapon_push_u32(vm, "hash", row.hash);
+            if (row.has_inner_kind) {
+                lua_pushnumber(vm, static_cast<double>(row.inner_kind));
+                lua_setfield(vm, -2, "kind");
+            }
+            lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+        }
+    }
+    lua_setfield(vm, -2, "ammo");
+    return 1;
+}
+
+int Script::weapon_default_ammo(lua_State* vm)
+{
+    std::uint32_t key = 0u;
+    const WeaponKeyKind kind = read_weapon_key(vm, 1, key);
+    if (kind == WeaponKeyKind::bad_type)
+        luaL_typeerror(vm, 1, "number or string");
+    if (kind != WeaponKeyKind::ok) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto snap = weapon_snapshot(vm);
+    const auto* entry = vise::luau::weapon::find_weapon(snap, key);
+    if (entry == nullptr || entry->default_ammo_hash == 0u) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(entry->default_ammo_hash));
+    return 1;
+}
+
 int Script::call_spawn_filter_trampoline(lua_State* vm)
 {
     auto* ctx = static_cast<SpawnFilterCallCtx*>(lua_touserdata(vm, 1));
@@ -13379,6 +13556,13 @@ VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)
         return VISE_ERR_INVALID_ARG;
     vise::luau::set_test_key(vk, down != 0);
     return VISE_OK;
+}
+
+// Offline tests only. A null reader or a zero image base clears the hook.
+extern "C" VISE_PLUGIN_EXPORT void VISE_CALL vise_luau_set_test_weapon_catalog(
+    std::uintptr_t image_base, vise::luau::weapon::ReadMemFn read, void* ctx)
+{
+    vise::luau::weapon::set_weapon_catalog_override(image_base, read, ctx);
 }
 
 VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)

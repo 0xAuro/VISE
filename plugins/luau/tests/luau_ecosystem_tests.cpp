@@ -17,6 +17,7 @@
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
 #include "../src/vehicle_addons.hpp"
+#include "../src/weapon_catalog_runtime.hpp"
 #include <vise/offline_plugin.hpp>
 #include "luau_ecosystem_config.hpp"
 
@@ -16775,6 +16776,817 @@ bool vehicle_addons_tests()
     return true;
 }
 
+namespace {
+
+// Sparse little-endian image. The same walker runs against this map and live memory.
+constexpr std::uint64_t kImageBase = 0x140000000ull;
+constexpr std::uint64_t kDb = 0x200000000ull;
+constexpr std::uint64_t kWeaponHeader = 0x220000000ull;
+constexpr std::uint64_t kAmmoHeader = 0x220000200ull;
+constexpr std::uint64_t kWeaponOffsets = 0x220000400ull;
+constexpr std::uint64_t kAmmoOffsets = 0x220000600ull;
+constexpr std::uint64_t kEmptyCanonical = 0x240000000ull;
+constexpr std::uint64_t kTruncatedAmmo = 0x235000000ull;
+constexpr std::uint64_t kDbGlobal =
+    kImageBase + static_cast<std::uint64_t>(vise::luau::weapon::kItemDatabaseBaseRva);
+constexpr std::uint64_t kWeaponGlobal =
+    kImageBase + static_cast<std::uint64_t>(vise::luau::weapon::kWeaponCatalogRva);
+constexpr std::uint64_t kAmmoGlobal =
+    kImageBase + static_cast<std::uint64_t>(vise::luau::weapon::kAmmoCatalogRva);
+constexpr std::uint64_t kWeaponVtable =
+    kImageBase + static_cast<std::uint64_t>(vise::luau::weapon::kWeaponCatalogVtableRva);
+constexpr std::uint64_t kAmmoVtable =
+    kImageBase + static_cast<std::uint64_t>(vise::luau::weapon::kAmmoCatalogVtableRva);
+
+constexpr std::uint32_t kAmmoPistol = 0x743D4F54u;
+constexpr std::uint32_t kAmmoRifle0 = 0x0D05319Fu;
+constexpr std::uint32_t kAmmoRifle1 = 0x30240037u;
+constexpr std::uint32_t kAmmoFrag = 0x2144350Eu;
+constexpr std::uint32_t kAmmoNullInner = 0x03B11851u;
+constexpr std::uint32_t kAmmoUnreadKind = 0x0FBFDA6Fu;
+constexpr std::uint32_t kAmmoKindZero = 0x0000005Au;
+constexpr std::uint32_t kPistolSlot = 0xBB3A4EE1u;
+constexpr std::uint32_t kRifleSlot0 = 0xA11F0000u;
+constexpr std::uint32_t kRifleSlot1 = 0xA11F0001u;
+constexpr std::uint32_t kKnifeSlot = 0x2267EC88u;
+constexpr std::uint32_t kBinoGroup = 0xC715F939u;
+
+static_assert(vise::luau::weapon::joaat32("WEAPON_TEST_PISTOL") == 0x14982FDFu);
+static_assert(vise::luau::weapon::joaat32("WEAPON_TEST_RIFLE") == 0xD45BFE23u);
+static_assert(vise::luau::weapon::joaat32("WEAPON_TEST_KNIFE") == 0xCC51D28Fu);
+static_assert(vise::luau::weapon::joaat32("WEAPON_TEST_BINOCULARS") == 0xF6D80DADu);
+static_assert(vise::luau::weapon::joaat32("WEAPON_TEST_WIDE") == 0xF92F1D7Fu);
+static_assert(vise::luau::weapon::joaat32("weapon_test_pistol") == 0x14982FDFu);
+
+struct WeaponSynth {
+    std::map<std::uint64_t, std::uint8_t> bytes;
+
+    void write_bytes(std::uint64_t addr, const void* data, std::size_t size)
+    {
+        const auto* src = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0; i < size; ++i)
+            bytes[addr + static_cast<std::uint64_t>(i)] = src[i];
+    }
+
+    void write_u8(std::uint64_t addr, std::uint8_t value) { write_bytes(addr, &value, sizeof(value)); }
+    void write_u16(std::uint64_t addr, std::uint16_t value) { write_bytes(addr, &value, sizeof(value)); }
+    void write_u32(std::uint64_t addr, std::uint32_t value) { write_bytes(addr, &value, sizeof(value)); }
+    void write_u64(std::uint64_t addr, std::uint64_t value) { write_bytes(addr, &value, sizeof(value)); }
+
+    void erase(std::uint64_t addr, std::size_t size)
+    {
+        for (std::size_t i = 0; i < size; ++i)
+            bytes.erase(addr + static_cast<std::uint64_t>(i));
+    }
+
+    static bool read(void* ctx, std::uintptr_t addr, void* out, std::size_t size) noexcept
+    {
+        if (ctx == nullptr || out == nullptr || size == 0u)
+            return false;
+        const auto base = static_cast<std::uint64_t>(addr);
+        if (size > (std::numeric_limits<std::uint64_t>::max)() - base)
+            return false;
+        const auto* self = static_cast<const WeaponSynth*>(ctx);
+        auto* dst = static_cast<std::uint8_t*>(out);
+        for (std::size_t i = 0; i < size; ++i) {
+            const auto it = self->bytes.find(base + static_cast<std::uint64_t>(i));
+            if (it == self->bytes.end())
+                return false;
+            dst[i] = it->second;
+        }
+        return true;
+    }
+};
+
+bool fail_read(void*, std::uintptr_t, void*, std::size_t) noexcept
+{
+    return false;
+}
+
+struct SlotRow {
+    std::uint32_t slot_hash = 0u;
+    int ammo_index = -1;
+};
+
+struct WeaponRow {
+    std::uint32_t hash = 0u;
+    std::uint32_t group_hash = 0u;
+    std::uint16_t slot_count = 0u;
+    std::vector<SlotRow> slots;
+};
+
+struct AmmoRow {
+    std::uint32_t hash = 0u;
+    bool has_inner = false;
+    bool write_kind = false;
+    std::uint8_t kind = 0u;
+};
+
+struct CatalogImage {
+    std::uint32_t weapon_capacity = 0u;
+    std::uint32_t ammo_capacity = 0u;
+    std::uint8_t sorted = 0u;
+    std::uint8_t dirty = 0u;
+    std::vector<WeaponRow> weapons;
+    std::vector<AmmoRow> ammo;
+};
+
+std::uint32_t weapon_db_offset(std::uint32_t index)
+{
+    return 0x1000u + index * 0x400u;
+}
+
+std::uint32_t ammo_db_offset(std::uint32_t index)
+{
+    return 0x3000u + index * 0x100u;
+}
+
+std::uint64_t weapon_entry_addr(std::uint32_t index)
+{
+    return kDb + weapon_db_offset(index);
+}
+
+std::uint64_t ammo_entry_addr(std::uint32_t index)
+{
+    return kDb + ammo_db_offset(index);
+}
+
+std::uint64_t info_addr(std::uint32_t index)
+{
+    return 0x230000000ull + static_cast<std::uint64_t>(index) * 0x200ull;
+}
+
+std::uint64_t spec_addr(std::uint32_t index)
+{
+    return 0x231000000ull + static_cast<std::uint64_t>(index) * 0x80ull;
+}
+
+std::uint64_t slot_array_addr(std::uint32_t index)
+{
+    return 0x232000000ull + static_cast<std::uint64_t>(index) * 0x100ull;
+}
+
+std::uint64_t slot_addr(std::uint32_t weapon, std::uint32_t slot)
+{
+    return 0x233000000ull + static_cast<std::uint64_t>(weapon) * 0x400ull +
+           static_cast<std::uint64_t>(slot) * 0x40ull;
+}
+
+std::uint64_t inner_addr(std::uint32_t index)
+{
+    return 0x234000000ull + static_cast<std::uint64_t>(index) * 0x40ull;
+}
+
+void write_weapon_header(WeaponSynth& mem, std::uint64_t header, std::uint32_t capacity,
+                         std::uint32_t count, std::uint64_t offsets, std::uint8_t sorted,
+                         std::uint8_t dirty)
+{
+    mem.write_u64(header + 0x00u, kWeaponVtable);
+    mem.write_u32(header + 0x08u, vise::luau::weapon::kWeaponCatalogTypeTag);
+    mem.write_u32(header + 0x10u, capacity);
+    mem.write_u32(header + 0x14u, count);
+    mem.write_u64(header + 0x18u, offsets);
+    mem.write_u8(header + 0x20u, sorted);
+    mem.write_u8(header + 0x21u, dirty);
+}
+
+void write_ammo_header(WeaponSynth& mem, std::uint32_t capacity, std::uint32_t count, std::uint64_t offsets)
+{
+    mem.write_u64(kAmmoHeader + 0x00u, kAmmoVtable);
+    mem.write_u32(kAmmoHeader + 0x08u, vise::luau::weapon::kAmmoCatalogTypeTag);
+    mem.write_u32(kAmmoHeader + 0x10u, capacity);
+    mem.write_u32(kAmmoHeader + 0x14u, count);
+    mem.write_u64(kAmmoHeader + 0x18u, offsets);
+}
+
+void write_catalog(WeaponSynth& mem, const CatalogImage& image)
+{
+    write_weapon_header(mem, kWeaponHeader, image.weapon_capacity,
+                        static_cast<std::uint32_t>(image.weapons.size()), kWeaponOffsets, image.sorted,
+                        image.dirty);
+    write_ammo_header(mem, image.ammo_capacity, static_cast<std::uint32_t>(image.ammo.size()),
+                      image.ammo.empty() ? 0ull : kAmmoOffsets);
+    mem.write_u64(kDbGlobal, kDb);
+    mem.write_u64(kWeaponGlobal, kWeaponHeader);
+    mem.write_u64(kAmmoGlobal, kAmmoHeader);
+
+    for (std::size_t i = 0; i < image.weapons.size(); ++i) {
+        const auto index = static_cast<std::uint32_t>(i);
+        const auto& weapon = image.weapons[i];
+        const std::uint64_t entry = weapon_entry_addr(index);
+        const std::uint64_t info = info_addr(index);
+        mem.write_u32(kWeaponOffsets + static_cast<std::uint64_t>(index) * 4u, weapon_db_offset(index));
+        mem.write_u32(entry + 0x20u, weapon.hash);
+        mem.write_u64(entry + 0x28u, info);
+        mem.write_u64(info + 0x10u, spec_addr(index));
+        mem.write_u32(spec_addr(index) + 0x2Cu, weapon.group_hash);
+        mem.write_u16(info + 0x118u, weapon.slot_count);
+        if (weapon.slot_count == 0u) {
+            mem.write_u64(info + 0x110u, 0ull);
+        } else {
+            mem.write_u64(info + 0x110u, slot_array_addr(index));
+            for (std::size_t s = 0; s < weapon.slots.size(); ++s) {
+                const auto slot_index = static_cast<std::uint32_t>(s);
+                const auto& slot = weapon.slots[s];
+                const std::uint64_t object = slot_addr(index, slot_index);
+                mem.write_u64(slot_array_addr(index) + static_cast<std::uint64_t>(slot_index) * 8u, object);
+                mem.write_u32(object + 0x20u, slot.slot_hash);
+                const std::uint64_t ammo_ptr =
+                    slot.ammo_index < 0 ? 0ull : ammo_entry_addr(static_cast<std::uint32_t>(slot.ammo_index));
+                mem.write_u64(object + 0x28u, ammo_ptr);
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < image.ammo.size(); ++i) {
+        const auto index = static_cast<std::uint32_t>(i);
+        const auto& ammo = image.ammo[i];
+        const std::uint64_t entry = ammo_entry_addr(index);
+        mem.write_u32(kAmmoOffsets + static_cast<std::uint64_t>(index) * 4u, ammo_db_offset(index));
+        mem.write_u32(entry + 0x20u, ammo.hash);
+        if (!ammo.has_inner) {
+            mem.write_u64(entry + 0x10u, 0ull);
+            continue;
+        }
+        mem.write_u64(entry + 0x10u, inner_addr(index));
+        if (ammo.write_kind)
+            mem.write_u8(inner_addr(index) + 0x20u, ammo.kind);
+    }
+}
+
+WeaponRow make_weapon(std::uint32_t hash, std::uint32_t group_hash, std::uint16_t slot_count,
+                      std::initializer_list<SlotRow> slots)
+{
+    WeaponRow row;
+    row.hash = hash;
+    row.group_hash = group_hash;
+    row.slot_count = slot_count;
+    row.slots.assign(slots.begin(), slots.end());
+    return row;
+}
+
+AmmoRow make_ammo(std::uint32_t hash, bool has_inner, bool write_kind, std::uint8_t kind)
+{
+    AmmoRow row;
+    row.hash = hash;
+    row.has_inner = has_inner;
+    row.write_kind = write_kind;
+    row.kind = kind;
+    return row;
+}
+
+CatalogImage valid_image()
+{
+    CatalogImage image;
+    image.weapon_capacity = 8u;
+    image.ammo_capacity = 16u;
+    image.sorted = 1u;
+    image.dirty = 0u;
+    image.weapons.push_back(make_weapon(vise::luau::weapon::joaat32("WEAPON_TEST_PISTOL"), 0x18D5FA97u, 1u,
+                                        {SlotRow{kPistolSlot, 0}}));
+    image.weapons.push_back(make_weapon(vise::luau::weapon::joaat32("WEAPON_TEST_RIFLE"), 0x39D5C192u, 2u,
+                                        {SlotRow{kRifleSlot0, 1}, SlotRow{kRifleSlot1, 2}}));
+    image.weapons.push_back(make_weapon(vise::luau::weapon::joaat32("WEAPON_TEST_KNIFE"), 0xD49321D4u, 1u,
+                                        {SlotRow{kKnifeSlot, -1}}));
+    image.weapons.push_back(make_weapon(vise::luau::weapon::joaat32("WEAPON_TEST_BINOCULARS"), kBinoGroup, 0u, {}));
+    image.ammo.push_back(make_ammo(kAmmoPistol, true, true, 4u));
+    image.ammo.push_back(make_ammo(kAmmoRifle0, true, true, 4u));
+    image.ammo.push_back(make_ammo(kAmmoRifle1, true, true, 4u));
+    image.ammo.push_back(make_ammo(kAmmoFrag, true, true, 6u));
+    image.ammo.push_back(make_ammo(kAmmoNullInner, false, false, 0u));
+    image.ammo.push_back(make_ammo(kAmmoUnreadKind, true, false, 0u));
+    image.ammo.push_back(make_ammo(kAmmoKindZero, true, true, 0u));
+    return image;
+}
+
+CatalogImage wide_image()
+{
+    CatalogImage image;
+    image.weapon_capacity = 4u;
+    image.ammo_capacity = 4u;
+    image.sorted = 0u;
+    image.dirty = 1u;
+    WeaponRow wide;
+    wide.hash = vise::luau::weapon::joaat32("WEAPON_TEST_WIDE");
+    wide.group_hash = 0xA27A4F9Fu;
+    wide.slot_count = 20u;
+    wide.slots.resize(16u);
+    for (std::uint32_t i = 0; i < 16u; ++i) {
+        wide.slots[i].slot_hash = 0x51070000u + i;
+        wide.slots[i].ammo_index = -1;
+    }
+    image.weapons.push_back(std::move(wide));
+    return image;
+}
+
+vise::luau::weapon::WeaponCatalogSnapshot walk_synth(const WeaponSynth& mem)
+{
+    return vise::luau::weapon::walk_weapon_catalog(static_cast<std::uintptr_t>(kImageBase), &WeaponSynth::read,
+                                                   const_cast<WeaponSynth*>(&mem));
+}
+
+bool group_names_match()
+{
+    struct Row {
+        std::uint32_t hash;
+        const char* name;
+    };
+    static constexpr Row kRows[] = {
+        {0x18D5FA97u, "GROUP_PISTOL"},   {0xBE5B8969u, "GROUP_REVOLVER"},
+        {0xC6E9A5C5u, "GROUP_SMG"},      {0x33431399u, "GROUP_SHOTGUN"},
+        {0x39D5C192u, "GROUP_RIFLE"},    {0xB7BBD827u, "GROUP_SNIPER"},
+        {0xA27A4F9Fu, "GROUP_HEAVY"},    {0x992827F7u, "GROUP_LAUNCHER"},
+        {0x5C4C5883u, "GROUP_THROWN"},   {0xD49321D4u, "GROUP_MELEE"},
+    };
+    for (const auto& row : kRows) {
+        const char* name = vise::luau::weapon::group_name(row.hash);
+        CHECK(name != nullptr);
+        CHECK(std::strcmp(name, row.name) == 0);
+    }
+    CHECK(vise::luau::weapon::group_name(kBinoGroup) == nullptr);
+    CHECK(vise::luau::weapon::group_name(0x29268262u) == nullptr);
+    CHECK(vise::luau::weapon::group_name(0u) == nullptr);
+    return true;
+}
+
+bool check_weapon(const vise::luau::weapon::WeaponCatalogEntry& entry, std::uint32_t hash,
+                  std::uint32_t group_hash, const char* group, std::uint32_t default_ammo, std::size_t slots)
+{
+    CHECK(entry.hash == hash);
+    CHECK(entry.group_hash == group_hash);
+    CHECK(entry.group_name == vise::luau::weapon::group_name(group_hash));
+    if (group == nullptr) {
+        CHECK(entry.group_name == nullptr);
+    } else {
+        CHECK(entry.group_name != nullptr);
+        CHECK(std::strcmp(entry.group_name, group) == 0);
+    }
+    CHECK(entry.default_ammo_hash == default_ammo);
+    CHECK(entry.ammo_slots.size() == slots);
+    return true;
+}
+
+bool check_valid(const vise::luau::weapon::WeaponCatalogSnapshot& snap)
+{
+    CHECK(snap.available);
+    CHECK(snap.capacity == 8u);
+    CHECK(snap.count == 4u);
+    CHECK(snap.sorted);
+    CHECK(!snap.dirty);
+    CHECK(snap.ammo_capacity == 16u);
+    CHECK(snap.ammo_count == 7u);
+    CHECK(snap.weapons.size() == 4u);
+    CHECK(snap.ammo.size() == 7u);
+
+    if (!check_weapon(snap.weapons[0], vise::luau::weapon::joaat32("WEAPON_TEST_PISTOL"), 0x18D5FA97u,
+                      "GROUP_PISTOL", kAmmoPistol, 1u))
+        return false;
+    CHECK(snap.weapons[0].ammo_slots[0].slot_hash == kPistolSlot);
+    CHECK(snap.weapons[0].ammo_slots[0].ammo_hash == kAmmoPistol);
+
+    if (!check_weapon(snap.weapons[1], vise::luau::weapon::joaat32("WEAPON_TEST_RIFLE"), 0x39D5C192u, "GROUP_RIFLE",
+                      kAmmoRifle0, 2u))
+        return false;
+    CHECK(snap.weapons[1].ammo_slots[0].slot_hash == kRifleSlot0);
+    CHECK(snap.weapons[1].ammo_slots[0].ammo_hash == kAmmoRifle0);
+    CHECK(snap.weapons[1].ammo_slots[1].slot_hash == kRifleSlot1);
+    CHECK(snap.weapons[1].ammo_slots[1].ammo_hash == kAmmoRifle1);
+
+    if (!check_weapon(snap.weapons[2], vise::luau::weapon::joaat32("WEAPON_TEST_KNIFE"), 0xD49321D4u, "GROUP_MELEE", 0u,
+                      1u))
+        return false;
+    CHECK(snap.weapons[2].ammo_slots[0].slot_hash == kKnifeSlot);
+    CHECK(snap.weapons[2].ammo_slots[0].ammo_hash == 0u);
+
+    if (!check_weapon(snap.weapons[3], vise::luau::weapon::joaat32("WEAPON_TEST_BINOCULARS"), kBinoGroup, nullptr, 0u,
+                      0u))
+        return false;
+
+    const std::uint32_t ammo_hashes[] = {kAmmoPistol,     kAmmoRifle0, kAmmoRifle1,    kAmmoFrag,
+                                         kAmmoNullInner, kAmmoUnreadKind, kAmmoKindZero};
+    const std::uint8_t ammo_kinds[] = {4u, 4u, 4u, 6u, 0u, 0u, 0u};
+    const bool ammo_known[] = {true, true, true, true, false, false, true};
+    for (std::size_t i = 0; i < 7u; ++i) {
+        CHECK(snap.ammo[i].hash == ammo_hashes[i]);
+        CHECK(snap.ammo[i].has_inner_kind == ammo_known[i]);
+        CHECK(snap.ammo[i].inner_kind == ammo_kinds[i]);
+    }
+
+    const auto* pistol = vise::luau::weapon::find_weapon(snap, snap.weapons[0].hash);
+    CHECK(pistol == &snap.weapons[0]);
+    CHECK(vise::luau::weapon::find_weapon(snap, 1u) == nullptr);
+    return true;
+}
+
+bool expect_rejected(const WeaponSynth& mem)
+{
+    const auto snap = walk_synth(mem);
+    CHECK(!snap.available);
+    CHECK(snap.count == 0u);
+    CHECK(snap.capacity == 0u);
+    CHECK(snap.ammo_count == 0u);
+    CHECK(snap.ammo_capacity == 0u);
+    CHECK(!snap.sorted);
+    CHECK(!snap.dirty);
+    CHECK(snap.weapons.empty());
+    CHECK(snap.ammo.empty());
+    CHECK(vise::luau::weapon::find_weapon(snap, 0x14982FDFu) == nullptr);
+    return true;
+}
+
+bool check_wide(const vise::luau::weapon::WeaponCatalogSnapshot& snap)
+{
+    CHECK(snap.available);
+    CHECK(snap.capacity == 4u);
+    CHECK(snap.count == 1u);
+    CHECK(!snap.sorted);
+    CHECK(snap.dirty);
+    CHECK(snap.ammo_capacity == 4u);
+    CHECK(snap.ammo_count == 0u);
+    CHECK(snap.ammo.empty());
+    CHECK(snap.weapons.size() == 1u);
+    if (!check_weapon(snap.weapons[0], vise::luau::weapon::joaat32("WEAPON_TEST_WIDE"), 0xA27A4F9Fu, "GROUP_HEAVY",
+                      0u, 16u))
+        return false;
+    CHECK(snap.weapons[0].ammo_slots.front().slot_hash == 0x51070000u);
+    CHECK(snap.weapons[0].ammo_slots.front().ammo_hash == 0u);
+    CHECK(snap.weapons[0].ammo_slots.back().slot_hash == 0x5107000Fu);
+    CHECK(snap.weapons[0].ammo_slots.back().ammo_hash == 0u);
+    return true;
+}
+
+const char kOfflineWeaponScript[] = R"lua(
+assert(type(vise.weapon) == "table")
+assert(type(vise.weapon.is_available) == "function")
+assert(type(vise.weapon.catalog) == "function")
+assert(type(vise.weapon.find) == "function")
+assert(type(vise.weapon.ammo_catalog) == "function")
+assert(type(vise.weapon.default_ammo) == "function")
+local function fails(fn)
+    assert(pcall(fn) == false)
+end
+fails(function() vise.weapon.extra = 1 end)
+fails(function() vise.weapon.is_available = nil end)
+fails(function() vise.weapon = {} end)
+fails(function() vise.weapon.find(nil) end)
+fails(function() vise.weapon.find(true) end)
+fails(function() vise.weapon.find({}) end)
+fails(function() vise.weapon.find() end)
+fails(function() vise.weapon.default_ammo(nil) end)
+fails(function() vise.weapon.default_ammo(true) end)
+fails(function() vise.weapon.default_ammo({}) end)
+assert(vise.weapon.is_available() == false)
+local cat = vise.weapon.catalog()
+assert(type(cat) == "table")
+assert(cat.available == false)
+assert(cat.count == 0)
+assert(cat.capacity == 0)
+assert(type(cat.weapons) == "table")
+assert(#cat.weapons == 0)
+assert(cat.weapons[1] == nil)
+assert(vise.weapon.find(0x14982FDF) == nil)
+assert(vise.weapon.find("WEAPON_TEST_PISTOL") == nil)
+assert(vise.weapon.find("weapon_test_pistol") == nil)
+assert(vise.weapon.find(1.5) == nil)
+assert(vise.weapon.find(-1) == nil)
+assert(vise.weapon.find(0/0) == nil)
+assert(vise.weapon.find(4294967296) == nil)
+local ammo = vise.weapon.ammo_catalog()
+assert(ammo.available == false)
+assert(ammo.count == 0)
+assert(ammo.capacity == 0)
+assert(type(ammo.ammo) == "table")
+assert(#ammo.ammo == 0)
+assert(vise.weapon.default_ammo("WEAPON_TEST_PISTOL") == nil)
+assert(vise.weapon.default_ammo(0x14982FDF) == nil)
+assert(vise.weapon.default_ammo(1.5) == nil)
+vise.log("weapon_catalog_offline_ok")
+)lua";
+
+const char kOnlineWeaponScript[] = R"lua(
+assert(vise.weapon.is_available() == true)
+local cat = vise.weapon.catalog()
+assert(cat.available == true)
+assert(cat.count == 4)
+assert(cat.capacity == 8)
+assert(#cat.weapons == 4)
+local pistol_hash = vise.joaat("WEAPON_TEST_PISTOL")
+local rifle_hash = vise.joaat("WEAPON_TEST_RIFLE")
+local knife_hash = vise.joaat("WEAPON_TEST_KNIFE")
+local bino_hash = vise.joaat("WEAPON_TEST_BINOCULARS")
+local pistol = cat.weapons[1]
+assert(pistol.hash == pistol_hash)
+assert(pistol.group_hash == 0x18D5FA97)
+assert(pistol.group == "GROUP_PISTOL")
+assert(pistol.default_ammo == 0x743D4F54)
+assert(#pistol.ammo_slots == 1)
+assert(pistol.ammo_slots[1].slot_hash == 0xBB3A4EE1)
+assert(pistol.ammo_slots[1].ammo_hash == 0x743D4F54)
+local rifle = cat.weapons[2]
+assert(rifle.hash == rifle_hash)
+assert(rifle.group_hash == 0x39D5C192)
+assert(rifle.group == "GROUP_RIFLE")
+assert(rifle.default_ammo == 0x0D05319F)
+assert(#rifle.ammo_slots == 2)
+assert(rifle.ammo_slots[1].slot_hash == 0xA11F0000)
+assert(rifle.ammo_slots[1].ammo_hash == 0x0D05319F)
+assert(rifle.ammo_slots[2].slot_hash == 0xA11F0001)
+assert(rifle.ammo_slots[2].ammo_hash == 0x30240037)
+local knife = cat.weapons[3]
+assert(knife.hash == knife_hash)
+assert(knife.group == "GROUP_MELEE")
+assert(knife.group_hash == 0xD49321D4)
+assert(knife.default_ammo == 0)
+assert(#knife.ammo_slots == 1)
+assert(knife.ammo_slots[1].slot_hash == 0x2267EC88)
+assert(knife.ammo_slots[1].ammo_hash == 0)
+local bino = cat.weapons[4]
+assert(bino.hash == bino_hash)
+assert(bino.group == nil)
+assert(bino.group_hash == 0xC715F939)
+assert(bino.default_ammo == 0)
+assert(#bino.ammo_slots == 0)
+local by_hash = vise.weapon.find(pistol_hash)
+assert(by_hash ~= nil)
+assert(by_hash.hash == pistol_hash)
+assert(by_hash.group == "GROUP_PISTOL")
+assert(by_hash.default_ammo == 0x743D4F54)
+assert(vise.weapon.find("WEAPON_TEST_PISTOL").hash == pistol_hash)
+assert(vise.weapon.find("weapon_test_pistol").hash == pistol_hash)
+assert(vise.weapon.find("WeApOn_TeSt_PiStOl").hash == pistol_hash)
+assert(vise.weapon.find(" WEAPON_TEST_PISTOL") == nil)
+assert(vise.weapon.find("WEAPON_DOES_NOT_EXIST") == nil)
+assert(vise.weapon.find(1) == nil)
+assert(vise.weapon.find(1.5) == nil)
+assert(vise.weapon.find(-1) == nil)
+assert(vise.weapon.find(0/0) == nil)
+assert(vise.weapon.find(1/0) == nil)
+assert(vise.weapon.find(4294967295) == nil)
+assert(vise.weapon.find(4294967296) == nil)
+assert(vise.weapon.find("") == nil)
+assert(vise.weapon.default_ammo("WEAPON_TEST_PISTOL") == 0x743D4F54)
+assert(vise.weapon.default_ammo(pistol_hash) == 0x743D4F54)
+assert(vise.weapon.default_ammo("weapon_test_rifle") == 0x0D05319F)
+assert(vise.weapon.default_ammo(rifle_hash) == 0x0D05319F)
+assert(vise.weapon.default_ammo("WEAPON_TEST_KNIFE") == nil)
+assert(vise.weapon.default_ammo(knife_hash) == nil)
+assert(vise.weapon.default_ammo("WEAPON_TEST_BINOCULARS") == nil)
+assert(vise.weapon.default_ammo("NOPE") == nil)
+assert(vise.weapon.default_ammo(1.5) == nil)
+assert(vise.weapon.default_ammo(-1) == nil)
+assert(vise.weapon.default_ammo(4294967296) == nil)
+local ammo = vise.weapon.ammo_catalog()
+assert(ammo.available == true)
+assert(ammo.count == 7)
+assert(ammo.capacity == 16)
+assert(ammo.capacity ~= cat.capacity)
+assert(#ammo.ammo == 7)
+assert(ammo.ammo[1].hash == 0x743D4F54 and ammo.ammo[1].kind == 4)
+assert(ammo.ammo[2].hash == 0x0D05319F and ammo.ammo[2].kind == 4)
+assert(ammo.ammo[3].hash == 0x30240037 and ammo.ammo[3].kind == 4)
+assert(ammo.ammo[4].hash == 0x2144350E and ammo.ammo[4].kind == 6)
+assert(ammo.ammo[5].hash == 0x03B11851 and ammo.ammo[5].kind == nil)
+assert(ammo.ammo[6].hash == 0x0FBFDA6F and ammo.ammo[6].kind == nil)
+assert(ammo.ammo[7].hash == 0x5A and ammo.ammo[7].kind == 0)
+local function fails(fn)
+    assert(pcall(fn) == false)
+end
+fails(function() vise.weapon.extra = 1 end)
+fails(function() vise.weapon = {} end)
+fails(function() vise.weapon.find(nil) end)
+fails(function() vise.weapon.find(true) end)
+fails(function() vise.weapon.find({}) end)
+fails(function() vise.weapon.default_ammo(nil) end)
+vise.log("weapon_catalog_ok")
+)lua";
+
+bool run_logged(Host& host, std::string_view source, std::string_view marker)
+{
+    CHECK(host.queue(source) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u);
+    CHECK(host.logs.tick_failures == 0u);
+    CHECK(host.logs.last_info() == marker);
+    return true;
+}
+
+bool weapon_catalog_tests()
+{
+    if (!group_names_match())
+        return false;
+
+    vise::luau::weapon::set_weapon_catalog_override(0u, nullptr, nullptr);
+    CHECK(!vise::luau::weapon::current_weapon_catalog(0u).available);
+    CHECK(!vise::luau::weapon::walk_weapon_catalog(static_cast<std::uintptr_t>(kImageBase), nullptr, nullptr)
+               .available);
+    CHECK(!vise::luau::weapon::walk_weapon_catalog(0u, &WeaponSynth::read, nullptr).available);
+    CHECK(!vise::luau::weapon::walk_weapon_catalog(static_cast<std::uintptr_t>(kImageBase), &fail_read, nullptr)
+               .available);
+
+    const CatalogImage image = valid_image();
+    WeaponSynth valid;
+    write_catalog(valid, image);
+    const auto snap = walk_synth(valid);
+    if (!check_valid(snap))
+        return false;
+
+    WeaponSynth at_weapon_cap = valid;
+    at_weapon_cap.write_u32(kWeaponHeader + 0x10u, 4096u);
+    const auto capped = walk_synth(at_weapon_cap);
+    CHECK(capped.available);
+    CHECK(capped.capacity == 4096u);
+    CHECK(capped.count == 4u);
+    CHECK(capped.weapons.size() == 4u);
+
+    WeaponSynth at_ammo_cap = valid;
+    at_ammo_cap.write_u32(kAmmoHeader + 0x10u, 512u);
+    const auto ammo_capped = walk_synth(at_ammo_cap);
+    CHECK(ammo_capped.available);
+    CHECK(ammo_capped.ammo_capacity == 512u);
+    CHECK(ammo_capped.ammo_count == 7u);
+
+    // Capacity drops below a still-readable count. A missing compare would return the rows.
+    WeaponSynth weapon_count_over = valid;
+    weapon_count_over.write_u32(kWeaponHeader + 0x10u, 3u);
+    if (!expect_rejected(weapon_count_over))
+        return false;
+    WeaponSynth weapon_cap_over = valid;
+    weapon_cap_over.write_u32(kWeaponHeader + 0x10u, 4097u);
+    if (!expect_rejected(weapon_cap_over))
+        return false;
+    WeaponSynth ammo_count_over = valid;
+    ammo_count_over.write_u32(kAmmoHeader + 0x10u, 2u);
+    if (!expect_rejected(ammo_count_over))
+        return false;
+    WeaponSynth ammo_cap_over = valid;
+    ammo_cap_over.write_u32(kAmmoHeader + 0x10u, 513u);
+    if (!expect_rejected(ammo_cap_over))
+        return false;
+
+    WeaponSynth db_zero = valid;
+    db_zero.write_u64(kDbGlobal, 0ull);
+    if (!expect_rejected(db_zero))
+        return false;
+    WeaponSynth db_low = valid;
+    db_low.write_u64(kDbGlobal, 0x20ull);
+    if (!expect_rejected(db_low))
+        return false;
+    WeaponSynth db_missing = valid;
+    db_missing.erase(kDbGlobal, 8u);
+    if (!expect_rejected(db_missing))
+        return false;
+
+    WeaponSynth weapon_null = valid;
+    weapon_null.write_u64(kWeaponGlobal, 0ull);
+    if (!expect_rejected(weapon_null))
+        return false;
+    WeaponSynth weapon_low = valid;
+    weapon_low.write_u64(kWeaponGlobal, 0x20ull);
+    if (!expect_rejected(weapon_low))
+        return false;
+    WeaponSynth ammo_null = valid;
+    ammo_null.write_u64(kAmmoGlobal, 0ull);
+    if (!expect_rejected(ammo_null))
+        return false;
+
+    WeaponSynth bad_vtable = valid;
+    bad_vtable.write_u64(kWeaponHeader, kWeaponVtable + 0x10u);
+    if (!expect_rejected(bad_vtable))
+        return false;
+    WeaponSynth bad_tag = valid;
+    bad_tag.write_u32(kWeaponHeader + 0x08u, vise::luau::weapon::kWeaponCatalogTypeTag ^ 1u);
+    if (!expect_rejected(bad_tag))
+        return false;
+    WeaponSynth bad_ammo_tag = valid;
+    bad_ammo_tag.write_u32(kAmmoHeader + 0x08u, vise::luau::weapon::kAmmoCatalogTypeTag ^ 1u);
+    if (!expect_rejected(bad_ammo_tag))
+        return false;
+
+    // Shifted header still holds every field. Alignment is the only reason to reject it.
+    WeaponSynth unaligned_header = valid;
+    write_weapon_header(unaligned_header, kWeaponHeader + 1u, 8u, 4u, kWeaponOffsets, 1u, 0u);
+    unaligned_header.write_u64(kWeaponGlobal, kWeaponHeader + 1u);
+    if (!expect_rejected(unaligned_header))
+        return false;
+
+    WeaponSynth unaligned_offsets = valid;
+    for (std::uint32_t i = 0; i < 4u; ++i)
+        unaligned_offsets.write_u32(0x220000401ull + static_cast<std::uint64_t>(i) * 4u, weapon_db_offset(i));
+    unaligned_offsets.write_u64(kWeaponHeader + 0x18u, 0x220000401ull);
+    if (!expect_rejected(unaligned_offsets))
+        return false;
+
+    WeaponSynth short_offsets = valid;
+    short_offsets.erase(kWeaponOffsets + 12u, 4u);
+    if (!expect_rejected(short_offsets))
+        return false;
+    WeaponSynth extra_count = valid;
+    extra_count.write_u32(kWeaponHeader + 0x14u, 5u);
+    if (!expect_rejected(extra_count))
+        return false;
+
+    WeaponSynth empty_info = valid;
+    empty_info.write_u64(weapon_entry_addr(0u) + 0x28u, kEmptyCanonical);
+    if (!expect_rejected(empty_info))
+        return false;
+    WeaponSynth shifted_info = valid;
+    const std::uint64_t shifted = info_addr(0u) + 1u;
+    shifted_info.write_u64(weapon_entry_addr(0u) + 0x28u, shifted);
+    shifted_info.write_u64(shifted + 0x10u, spec_addr(0u));
+    shifted_info.write_u64(shifted + 0x110u, slot_array_addr(0u));
+    shifted_info.write_u16(shifted + 0x118u, 1u);
+    if (!expect_rejected(shifted_info))
+        return false;
+    WeaponSynth missing_group = valid;
+    missing_group.erase(spec_addr(0u) + 0x2Cu, 4u);
+    if (!expect_rejected(missing_group))
+        return false;
+
+    WeaponSynth null_slot = valid;
+    null_slot.write_u64(slot_array_addr(0u), 0ull);
+    if (!expect_rejected(null_slot))
+        return false;
+    WeaponSynth short_slots = valid;
+    short_slots.erase(slot_array_addr(1u) + 8u, 8u);
+    if (!expect_rejected(short_slots))
+        return false;
+    WeaponSynth bad_ammo_ptr = valid;
+    bad_ammo_ptr.write_u64(slot_addr(0u, 0u) + 0x28u, 0x21ull);
+    if (!expect_rejected(bad_ammo_ptr))
+        return false;
+    WeaponSynth truncated_ammo = valid;
+    truncated_ammo.write_u64(slot_addr(0u, 0u) + 0x28u, kTruncatedAmmo);
+    if (!expect_rejected(truncated_ammo))
+        return false;
+
+    // A bad ammo inner is optional. The catalog stays up and that row has no kind.
+    WeaponSynth odd_inner = valid;
+    odd_inner.write_u64(ammo_entry_addr(5u) + 0x10u, 0x8ull);
+    const auto odd = walk_synth(odd_inner);
+    CHECK(odd.available);
+    CHECK(odd.ammo.size() == 7u);
+    CHECK(!odd.ammo[5].has_inner_kind);
+    CHECK(odd.ammo[5].inner_kind == 0u);
+    CHECK(odd.weapons.size() == 4u);
+
+    WeaponSynth wide_mem;
+    write_catalog(wide_mem, wide_image());
+    const auto wide_snap = walk_synth(wide_mem);
+    if (!check_wide(wide_snap))
+        return false;
+    WeaponSynth wide_short = wide_mem;
+    wide_short.erase(slot_array_addr(0u) + 15u * 8u, 8u);
+    if (!expect_rejected(wide_short))
+        return false;
+
+    struct ExeOverrideGuard {
+        ~ExeOverrideGuard() { vise::luau::weapon::set_weapon_catalog_override(0u, nullptr, nullptr); }
+    } exe_guard;
+    (void)exe_guard;
+    vise::luau::weapon::set_weapon_catalog_override(static_cast<std::uintptr_t>(kImageBase), &WeaponSynth::read,
+                                                    &valid);
+    const auto hooked = vise::luau::weapon::current_weapon_catalog(0u);
+    if (!check_valid(hooked))
+        return false;
+    const auto hooked_over_live = vise::luau::weapon::current_weapon_catalog(0x1u);
+    CHECK(hooked_over_live.available);
+    CHECK(hooked_over_live.count == 4u);
+    vise::luau::weapon::set_weapon_catalog_override(static_cast<std::uintptr_t>(kImageBase), nullptr, &valid);
+    CHECK(!vise::luau::weapon::current_weapon_catalog(0u).available);
+    vise::luau::weapon::set_weapon_catalog_override(0u, &WeaponSynth::read, &valid);
+    CHECK(!vise::luau::weapon::current_weapon_catalog(0u).available);
+
+    {
+        Host offline;
+        CHECK(offline.start());
+        if (!run_logged(offline, kOfflineWeaponScript, "weapon_catalog_offline_ok"))
+            return false;
+        offline.plugin.stop();
+    }
+
+    Host live;
+    CHECK(live.start());
+    using SetWeaponCatalog = void (VISE_CALL*)(std::uintptr_t, vise::luau::weapon::ReadMemFn, void*);
+    const auto set_catalog = live.module.symbol<SetWeaponCatalog>("vise_luau_set_test_weapon_catalog");
+    CHECK(set_catalog != nullptr);
+    struct DllOverrideGuard {
+        SetWeaponCatalog set = nullptr;
+        ~DllOverrideGuard()
+        {
+            if (set != nullptr)
+                set(0u, nullptr, nullptr);
+        }
+    } dll_guard;
+    dll_guard.set = set_catalog;
+    set_catalog(static_cast<std::uintptr_t>(kImageBase), &WeaponSynth::read, &valid);
+    if (!run_logged(live, kOnlineWeaponScript, "weapon_catalog_ok"))
+        return false;
+    live.plugin.stop();
+    return true;
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -16867,8 +17679,10 @@ int main(int argc, char** argv)
         return anim_library_tests() && anim_pose_scale_tests() ? 0 : 1;
     if (scenario == "vehicle_addons")
         return vehicle_addons_tests() ? 0 : 1;
+    if (scenario == "weapon_catalog")
+        return weapon_catalog_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, or vehicle_addons\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, vehicle_addons, or weapon_catalog\n",
         stderr);
     return 2;
 }
