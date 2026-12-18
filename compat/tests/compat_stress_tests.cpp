@@ -27,6 +27,7 @@
 int test_vicehook_091();
 int test_vicehook_010();
 int test_vicehook_p0();
+int test_vicehook_0142_parity();
 int test_vicehook_overlay_layer();
 #endif
 
@@ -1157,6 +1158,10 @@ int main(int argc, char** argv)
     }
     if (scenario == "all" || scenario == "vicehook_p0") {
         if (int rc = test_vicehook_p0(); rc != 0)
+            return rc;
+    }
+    if (scenario == "all" || scenario == "vicehook_0142") {
+        if (int rc = test_vicehook_0142_parity(); rc != 0)
             return rc;
     }
     if (scenario == "all" || scenario == "vicehook_overlay_layer") {

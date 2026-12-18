@@ -1,0 +1,185 @@
+#include <vicehook/main.h>
+#include <vise/compat/vicehook_v010.h>
+
+#include <cstddef>
+#include <cstdio>
+#include <iterator>
+
+#ifdef _WIN32
+
+// VISE's ViceHook 0.14.2 surface is the 82 ordinals in compat/vicehook/vicehook.def.
+// Kerosene 0.13.5 (ViceHook 0.15.0) looks these extra names up with GetProcAddress
+// and degrades when they are missing: createFont, getTextWidthFont, getImageInfo,
+// drawImageFrame, audioPlay, audioStop. This test locks both facts. Adding one of
+// those exports is a real 0.15.0 feature and has to update this list with it.
+
+namespace {
+
+int fail(const char* message)
+{
+    std::fprintf(stderr, "vicehook_0142_parity FAIL: %s\n", message);
+    return 1;
+}
+
+#define CHECK(cond)                                      \
+    do {                                                 \
+        if (!(cond)) {                                   \
+            return fail(#cond);                         \
+        }                                                \
+    } while (0)
+
+constexpr const char* kSurface0142[] = {
+    "addStoryCash",
+    "blockGameInput",
+    "createTexture",
+    "drawImage",
+    "drawRect",
+    "drawText",
+    "flowRun",
+    "getGameBase",
+    "getGameVersion",
+    "getHookVersion",
+    "getPadState",
+    "giveWeapon",
+    "keyboardHandlerRegister",
+    "keyboardHandlerUnregister",
+    "logLine",
+    "nativeCall",
+    "nativeExists",
+    "nativeInit",
+    "nativePush64",
+    "scriptRegister",
+    "scriptRegisterAdditionalThread",
+    "scriptUnregister",
+    "scriptWait",
+    "showNotification",
+    "spawnObject",
+    "spawnPed",
+    "spawnVehicle",
+    "vise_compat_vicehook_get_stats",
+    "vise_compat_vicehook_init",
+    "vise_compat_vicehook_set_native_exists",
+    "vise_compat_vicehook_shutdown",
+    "addVehiclePart",
+    "autosaveRunning",
+    "blockGameKey",
+    "dropHeldSaves",
+    "gameInView",
+    "gameStoryKnown",
+    "getGameBuildName",
+    "getHookBuild",
+    "getHookKey",
+    "getLayerName",
+    "getLogPath",
+    "getNativeCount",
+    "getPatterns",
+    "getPluginCount",
+    "getPluginInfo",
+    "getVehicleParts",
+    "holdGameSaves",
+    "pluginsReload",
+    "removeVehiclePart",
+    "requestPluginReload",
+    "setHookKey",
+    "setPerfLog",
+    "vise_compat_vicehook_configure",
+    "drawTextFont",
+    "drawPoly",
+    "drawLine",
+    "beginMask",
+    "endMask",
+    "drawImageAdd",
+    "preloadTextures",
+    "releaseTexture",
+    "keyToText",
+    "getTextWidth",
+    "unloadHandlerRegister",
+    "nativeWatch",
+    "phoneAppAdd",
+    "phoneAppRemove",
+    "phoneAppShown",
+    "mapMarkerAdd",
+    "mapMarkerAddForEntity",
+    "mapMarkerMove",
+    "mapMarkerRemove",
+    "mapMarkerName",
+    "getFlowState",
+    "setFlowRunning",
+    "getFlowActiveNodes",
+    "createTextureFromPixels",
+    "setTexturePixels",
+    "getPadKind",
+    "getMouseState",
+    "getHookFeature",
+};
+
+// Names Kerosene 0.13.5 resolves for themes, plus the 0.16.0 exports that
+// landed the same day. None of them are on the 0.14.2 surface.
+constexpr const char* kAbsentAfter0142[] = {
+    "createFont",
+    "getTextWidthFont",
+    "getImageInfo",
+    "drawImageFrame",
+    "audioPlay",
+    "audioStop",
+    "audioPlayAt",
+    "audioMove",
+    "textLabelSet",
+    "textLabelClear",
+    "textLabelGet",
+    "hudPromptFor",
+};
+
+static_assert(std::size(kSurface0142) == 82);
+static_assert(std::size(kAbsentAfter0142) == 12);
+static_assert(VH_BLOCK_MOUSE == 4u);
+
+} // namespace
+
+int test_vicehook_0142_parity()
+{
+    const HMODULE dll = GetModuleHandleW(L"ViceHook.dll");
+    CHECK(dll != nullptr);
+
+    for (std::size_t i = 0; i < std::size(kSurface0142); ++i) {
+        const WORD ordinal = static_cast<WORD>(i + 1u);
+        const auto by_name = GetProcAddress(dll, kSurface0142[i]);
+        const auto by_ordinal = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
+        CHECK(by_name != nullptr && by_name == by_ordinal);
+    }
+    CHECK(GetProcAddress(dll, MAKEINTRESOURCEA(83)) == nullptr);
+
+    for (const char* name : kAbsentAfter0142) {
+        CHECK(GetProcAddress(dll, name) == nullptr);
+    }
+
+    // getHookVersion stays the 0.14.0 constant until a real version bump.
+    CHECK(getHookVersion() == 0x000E00u);
+#ifdef VH_BLOCK_MOUSE_POINTER
+#error VH_BLOCK_MOUSE_POINTER is a ViceHook 0.15 flag and is not part of the 0.14.2 surface
+#endif
+
+    // Ready exports answer 1. The audio/hud prefixes answer 0 (known, not
+    // implemented). Font and GIF names are still unknown (-1): Kerosene treats
+    // a missing GetProcAddress as "older ViceHook" and falls back.
+    CHECK(getHookFeature("drawTextFont") == 1);
+    CHECK(getHookFeature("drawPoly") == 1);
+    CHECK(getHookFeature("beginMask") == 1);
+    CHECK(getHookFeature("createTextureFromPixels") == 1);
+    CHECK(getHookFeature("setTexturePixels") == 1);
+    CHECK(getHookFeature("getTextWidth") == 1);
+    CHECK(getHookFeature("audioPlay") == 0);
+    CHECK(getHookFeature("audioStop") == 0);
+    CHECK(getHookFeature("audioMove") == 0);
+    CHECK(getHookFeature("hudPromptFor") == 0);
+    CHECK(getHookFeature("createFont") == -1);
+    CHECK(getHookFeature("getTextWidthFont") == -1);
+    CHECK(getHookFeature("getImageInfo") == -1);
+    CHECK(getHookFeature("drawImageFrame") == -1);
+    CHECK(getHookFeature("textLabelSet") == -1);
+    CHECK(getHookFeature(nullptr) == -1);
+
+    return 0;
+}
+
+#endif

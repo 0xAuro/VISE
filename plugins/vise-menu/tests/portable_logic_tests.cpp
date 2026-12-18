@@ -13,6 +13,7 @@
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
 #include "menu_banner.hpp"
+#include "menu_chrome.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "vise_version.h"
@@ -4015,6 +4016,24 @@ void test_row_key_bindings_portable() {
               RowBindVerdict::Refuse);
         CHECK(check_row_binding(*parse_key_chord("Ctrl+Alt+Shift+Num1"), "page/row3", full, home_ctx).verdict ==
               RowBindVerdict::Ok); // Rebinding an existing row is fine at the cap.
+
+        // Addon keys are never shared, and the refusal names the owner.
+        ReservedChord wallet{};
+        wallet.chord = *parse_key_chord("F6");
+        wallet.owner = " Wallet\n";
+        ctx.reserved.push_back(wallet);
+        const RowBindCheck held = check_row_binding(*parse_key_chord("Ctrl+F6"), "self/godmode", existing, ctx);
+        CHECK(held.verdict == RowBindVerdict::Refuse);
+        CHECK(held.reason.find("Wallet") != std::string::npos);
+        CHECK(held.reason.find("F6") != std::string::npos);
+        CHECK(check_addon_hotkey(0x75, "Wallet", existing, ctx).verdict == RowBindVerdict::Ok);
+        CHECK(check_addon_hotkey(0x75, "Bounties", existing, ctx).verdict == RowBindVerdict::Refuse);
+        CHECK(check_addon_hotkey(0x75, "Bounties", existing, ctx).reason.find("Wallet") != std::string::npos);
+        CHECK(check_addon_hotkey(0x73, "Bounties", existing, ctx).reason.find("opens the menu") != std::string::npos);
+        CHECK(check_addon_hotkey(0x78, "Bounties", existing, ctx).reason.find("Quick Hotkey") != std::string::npos);
+        CHECK(check_addon_hotkey(0x79, "Bounties", existing, ctx).reason.find("Heal") != std::string::npos);
+        CHECK(check_addon_hotkey(0x7A, "  \n", existing, ctx).reason.find("needs a name") != std::string::npos);
+        CHECK(addon_owner_label("  Speedometer\x01  ") == "Speedometer");
     }
 
     // --- Firing -----------------------------------------------------------
@@ -4952,6 +4971,110 @@ void test_menu_banner_geometry_and_theme_colors() {
     CHECK(collect_banner_points(bad, points, 4) < 0);
 }
 
+void test_menu_chrome_studio() {
+    using vise_menu::banner::theme_classic;
+    using vise_menu::banner::theme_crimson;
+    using vise_menu::banner::theme_emerald;
+    using vise_menu::banner::theme_midnight;
+    using vise_menu::banner::theme_palette;
+    using vise_menu::banner::theme_vice;
+    using vise_menu::chrome::ChromeStudio;
+    using vise_menu::chrome::derive_menu_chrome;
+
+    const auto channel_sum = [](vise_menu::banner::Rgba c) {
+        return static_cast<int>(c.r) + static_cast<int>(c.g) + static_cast<int>(c.b);
+    };
+
+    const auto classic = derive_menu_chrome(theme_classic());
+    CHECK(classic.row.corner_px == 0.0f);
+    CHECK(classic.banner.corner_px == 0.0f);
+    CHECK(classic.footer.corner_px == 0.0f);
+    CHECK(classic.scrollbar.corner_px == 0.0f);
+    CHECK(classic.row_selected.corner_px == 0.0f);
+    CHECK(classic.row_selected.border.r == theme_classic().accent.r);
+    CHECK(classic.row_selected.border.g == theme_classic().accent.g);
+    CHECK(classic.row_selected.border.b == theme_classic().accent.b);
+    CHECK(classic.row_selected.glow.a == 88);
+    CHECK(classic.row_selected.fill.r != classic.row.fill.r || classic.row_selected.fill.g != classic.row.fill.g ||
+          classic.row_selected.fill.b != classic.row.fill.b);
+
+    const vise_menu::banner::ThemeSource palettes[] = {
+        theme_classic(), theme_vice(), theme_crimson(), theme_emerald(), theme_midnight(),
+    };
+    for (const auto& src : palettes) {
+        const auto chrome = derive_menu_chrome(src);
+        CHECK(chrome.row_selected.border.r == src.accent.r);
+        CHECK(chrome.row_selected.border.g == src.accent.g);
+        CHECK(chrome.row_selected.border.b == src.accent.b);
+        CHECK(chrome.toggle_on.fill.r == src.toggle_on.r);
+        CHECK(chrome.slider_fill.fill.b == src.accent.b);
+    }
+    CHECK(derive_menu_chrome(theme_palette(99)).row_selected.border.r == theme_classic().accent.r);
+
+    vise_menu::chrome::ChromeKnobs lifted{};
+    lifted.accent_lift = 1.0f;
+    const auto bright = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(channel_sum(bright.row_selected.border) > channel_sum(classic.row_selected.border));
+    lifted.accent_lift = -1.0f;
+    const auto dark = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(channel_sum(dark.row_selected.border) < channel_sum(classic.row_selected.border));
+    CHECK(bright.banner.fill.r == classic.banner.fill.r);
+    CHECK(dark.footer.fill.r == classic.footer.fill.r);
+
+    lifted.corner_px = 40.0f;
+    lifted.glow_alpha = 400.0f;
+    lifted.accent_lift = 4.0f;
+    const auto clamped = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(clamped.row.corner_px == 8.0f);
+    CHECK(clamped.row_selected.glow.a == 160);
+    const auto quiet = derive_menu_chrome(theme_classic(), vise_menu::chrome::ChromeKnobs{0.0f, 0.0f, 0.0f});
+    CHECK(quiet.row_selected.glow.a == 0);
+    const auto messy = derive_menu_chrome(
+        theme_classic(), vise_menu::chrome::ChromeKnobs{std::numeric_limits<float>::quiet_NaN(),
+                                                        std::numeric_limits<float>::infinity(),
+                                                        std::numeric_limits<float>::quiet_NaN()});
+    CHECK(messy.row.corner_px == 0.0f);
+    CHECK(messy.row_selected.glow.a == 160);
+    CHECK(messy.row_selected.border.r == classic.row_selected.border.r);
+
+    ChromeStudio studio(theme_crimson());
+    CHECK(!studio.set_corner(0.0f));
+    CHECK(!studio.set_glow(88.0f));
+    CHECK(!studio.set_accent_lift(0.0f));
+    CHECK(!studio.set_corner(std::numeric_limits<float>::quiet_NaN()));
+    CHECK(studio.undo_depth() == 0);
+    CHECK(studio.set_corner(3.5f));
+    CHECK(studio.set_glow(40.0f));
+    CHECK(studio.set_accent_lift(0.5f));
+    CHECK(studio.bake().row.corner_px == 3.5f);
+    CHECK(studio.bake().row_selected.glow.a == 40);
+    CHECK(studio.undo());
+    CHECK(studio.knobs().accent_lift == 0.0f);
+    CHECK(studio.redo());
+    CHECK(studio.knobs().accent_lift == 0.5f);
+    CHECK(studio.set_corner(1.0f));
+    CHECK(studio.redo_depth() == 0);
+    CHECK(!studio.redo());
+    CHECK(studio.undo());
+    CHECK(studio.knobs().corner_px == 3.5f);
+
+    ChromeStudio history(theme_classic());
+    for (int i = 1; i <= 33; ++i) {
+        CHECK(history.set_corner(0.125f * static_cast<float>(i)));
+    }
+    CHECK(history.undo_depth() == vise_menu::chrome::kHistory);
+    CHECK(history.knobs().corner_px == 0.125f * 33.0f);
+    for (int i = 0; i < vise_menu::chrome::kHistory; ++i) {
+        CHECK(history.undo());
+    }
+    CHECK(!history.undo());
+    CHECK(history.knobs().corner_px == 0.125f);
+    CHECK(history.set_corner(12.0f));
+    CHECK(history.knobs().corner_px == 8.0f);
+    CHECK(history.set_accent_lift(-3.0f));
+    CHECK(history.knobs().accent_lift == -1.0f);
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -5016,6 +5139,7 @@ int main() {
     test_relationship_logic();
     test_row_key_bindings_portable();
     test_menu_banner_geometry_and_theme_colors();
+    test_menu_chrome_studio();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
