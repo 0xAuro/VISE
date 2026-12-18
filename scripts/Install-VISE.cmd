@@ -3503,10 +3503,12 @@ function Invoke-UninstallCore {
         'plugins/vise-menu.asi',
         'plugins/vise-vfs.asi',
         'plugins/vise-mnk.asi',
+        'plugins/vise-textures.asi',
         'scripts/reminder.luau',
         'scripts/vise_trainer.luau',
         'mods/README.txt',
         'mods/stream/README.txt',
+        'mods/textures/README.txt',
         'tools/vise-manage.py',
         'tools/vise-manage.ps1',
         'tools/vise-manage.sh'

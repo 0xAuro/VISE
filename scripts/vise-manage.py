@@ -1949,6 +1949,7 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                     ("plugins/vise-menu.asi", Path("plugins/vise-menu") / cfg / "vise-menu.asi"),
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
                     ("plugins/vise-mnk.asi", Path("plugins/vise-mnk") / cfg / "vise-mnk.asi"),
+                    ("plugins/vise-textures.asi", Path("plugins/vise-textures") / cfg / "vise-textures.asi"),
                     ("plugins/vise-luau.asi", Path("plugins/luau") / cfg / "vise-luau.asi"),
                     ("plugins/hello.asi", Path("plugins/hello-asi") / cfg / "hello.asi"),
                 ):

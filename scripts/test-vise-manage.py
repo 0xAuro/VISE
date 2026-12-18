@@ -3870,7 +3870,7 @@ local api = require( --[[ shared API ]] "api")
                 "compat/Release/ViceHook.dll",
                 "plugins/hello-asi/Release/hello.asi", "plugins/luau/Release/vise-luau.asi",
                 "plugins/vise-menu/Release/vise-menu.asi", "plugins/vise-mnk/Release/vise-mnk.asi",
-                "plugins/vise-vfs/Release/vise-vfs.asi",
+                "plugins/vise-vfs/Release/vise-vfs.asi", "plugins/vise-textures/Release/vise-textures.asi",
             ):
                 binary = root / name
                 binary.parent.mkdir(parents=True, exist_ok=True)
@@ -3900,6 +3900,9 @@ local api = require( --[[ shared API ]] "api")
             release = cli.parent.parent
             self.assertTrue((release / "ViceHook.dll").is_file())
             self.assertTrue((target / "ViceHook.dll").is_file())
+            self.assertTrue((release / "plugins/vise-textures.asi").is_file())
+            self.assertTrue((target / "plugins/vise-textures.asi").is_file())
+            self.assertTrue((release / "mods/textures/README.txt").is_file())
             self.assertTrue((release / "docs/compat-layer.md").is_file())
             self.assertTrue((release / "docs/modder-dx.md").is_file())
             self.assertTrue((target / "scripts/lib/entity_meta.luau").is_file())
