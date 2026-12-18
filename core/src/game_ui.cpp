@@ -11147,6 +11147,8 @@ bool map_row_is_active_slot(GameUiRuntime& runtime, uint32_t category) noexcept
 // `key`, by unsigned compare; that entry's +8 when its key is `key`, else null.
 const uint8_t* title_style_search(const uint8_t* table, uint16_t count, uint32_t key) noexcept
 {
+    if (table == nullptr || count == 0u)
+        return nullptr;
     std::size_t first = 0u;
     std::size_t length = count;
     while (length > 0u) {
@@ -14733,13 +14735,24 @@ extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexce
 {
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     if (runtime && runtime->picture_override.load(std::memory_order_acquire) && reference) {
-        uint64_t key = 0u;
-        std::memcpy(&key, static_cast<const uint8_t*>(reference) + 8u, sizeof(key));
+        struct PictureKeyRead {
+            const void* reference = nullptr;
+            uint64_t key = 0u;
+        } read{reference, 0u};
+        const bool faulted = invoke_guarded(
+                                 [](void* user) {
+                                     auto& pending = *static_cast<PictureKeyRead*>(user);
+                                     std::memcpy(&pending.key,
+                                                 static_cast<const uint8_t*>(pending.reference) + 8u,
+                                                 sizeof(pending.key));
+                                 },
+                                 &read)
+                                 .faulted;
         uint64_t picture_key = 0u;
         uint32_t hash = 0u;
         uint32_t width = 0u;
         uint32_t height = 0u;
-        if (find_override_picture(runtime, key, picture_key, hash, width, height))
+        if (!faulted && find_override_picture(runtime, read.key, picture_key, hash, width, height))
             return 1u;
     }
     const auto original = reinterpret_cast<ReadyFn>(
@@ -15452,7 +15465,7 @@ extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void*) noexcept
 
 extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept
 {
-    game_ui_map_rows_tick();
+    (void)invoke_guarded([](void*) { game_ui_map_rows_tick(); }, nullptr);
     auto& original = *static_cast<std::atomic<void*>*>(context);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     const bool contacts_ready =
@@ -15752,7 +15765,23 @@ extern "C" const void* VISE_CALL game_ui_map_style_search(
                 return &call.found->record;
         }
     }
-    return title_style_search(static_cast<const uint8_t*>(table), count, key);
+    // This detour replaces the title search (no trampoline). A torn style table
+    // during an interior HUD rebuild must miss, not access-violate the caller.
+    struct StyleSearchCall {
+        const uint8_t* table = nullptr;
+        uint16_t count = 0u;
+        uint32_t key = 0u;
+        const uint8_t* found = nullptr;
+    } search{static_cast<const uint8_t*>(table), count, key, nullptr};
+    if (invoke_guarded(
+            [](void* user) {
+                auto& pending = *static_cast<StyleSearchCall*>(user);
+                pending.found = title_style_search(pending.table, pending.count, pending.key);
+            },
+            &search)
+            .faulted)
+        return nullptr;
+    return search.found;
 }
 
 extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept
@@ -17441,11 +17470,22 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
     void* table_found) noexcept
 {
     if (void* const entry = TextHook::instance().lookup(hash)) {
-        if (table)
-            *static_cast<uint64_t*>(table) = text_any_table;
-        if (table_found)
-            *static_cast<uint64_t*>(table_found) = text_any_table;
-        return entry;
+        struct TextTableWrite {
+            void* table = nullptr;
+            void* table_found = nullptr;
+        } write{table, table_found};
+        const bool faulted = invoke_guarded(
+                                 [](void* user) {
+                                     auto& pending = *static_cast<TextTableWrite*>(user);
+                                     if (pending.table)
+                                         *static_cast<uint64_t*>(pending.table) = text_any_table;
+                                     if (pending.table_found)
+                                         *static_cast<uint64_t*>(pending.table_found) = text_any_table;
+                                 },
+                                 &write)
+                                 .faulted;
+        if (!faulted)
+            return entry;
     }
     const auto original = reinterpret_cast<TextLookupFn>(
         g_text_original.load(std::memory_order_acquire));
@@ -17457,10 +17497,27 @@ extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noe
     uint64_t handle = 0u;
     uint32_t action = 0u;
     if (payload) {
-        std::memcpy(&handle, static_cast<const uint8_t*>(payload) + 8u, sizeof(handle));
-        std::memcpy(&action, static_cast<const uint8_t*>(payload) + 0x10u, sizeof(action));
-        if (handle != 0u)
-            PageEvents::instance().record(handle, action);
+        struct ButtonPayloadRead {
+            const void* payload = nullptr;
+            uint64_t handle = 0u;
+            uint32_t action = 0u;
+        } read{payload, 0u, 0u};
+        // Interaction prompts near a door pass this on every press. A short or
+        // unmapped payload must not take down the UI thread before the title runs.
+        if (!invoke_guarded(
+                 [](void* user) {
+                     auto& pending = *static_cast<ButtonPayloadRead*>(user);
+                     const auto* bytes = static_cast<const uint8_t*>(pending.payload);
+                     std::memcpy(&pending.handle, bytes + 8u, sizeof(pending.handle));
+                     std::memcpy(&pending.action, bytes + 0x10u, sizeof(pending.action));
+                 },
+                 &read)
+                 .faulted) {
+            handle = read.handle;
+            action = read.action;
+            if (handle != 0u)
+                PageEvents::instance().record(handle, action);
+        }
     }
     const auto original = reinterpret_cast<ButtonEventFn>(
         g_button_original.load(std::memory_order_acquire));

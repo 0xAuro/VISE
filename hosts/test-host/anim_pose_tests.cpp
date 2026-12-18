@@ -553,6 +553,38 @@ bool test_apply_scale()
     return true;
 }
 
+bool test_frame_span_ignores_wild_channel_index()
+{
+    CHECK(vise::pose_fk_frame_span(nullptr, 1u, 64u) == 0u);
+    CHECK(vise::pose_fk_frame_span(nullptr, 0u, 64u) == 0u);
+
+    ChannelRecord packed{};
+    packed.translation = 0u;
+    packed.rotation = 4u;
+    packed.scale = 8u;
+    CHECK(vise::pose_fk_frame_span(&packed, 1u, 64u) == 12u);
+    CHECK(vise::pose_fk_frame_span(&packed, 1u, 3u) == 0u);
+
+    ChannelRecord shared = packed;
+    shared.translation = static_cast<std::uint16_t>(0x8000u);
+    shared.rotation = static_cast<std::uint16_t>(0x8000u | 4u);
+    shared.scale = static_cast<std::uint16_t>(0x8000u | 8u);
+    CHECK(vise::pose_fk_frame_span(&shared, 1u, 64u) == 0u);
+
+    // Low 15 bits of 0x7FFF sit far past one bone's 16-float budget. That index
+    // must not become the writable span, even when the pages beyond it are mapped.
+    ChannelRecord wild{};
+    wild.rotation = static_cast<std::uint16_t>(0x7FFFu);
+    wild.translation = static_cast<std::uint16_t>(0x8000u);
+    wild.scale = static_cast<std::uint16_t>(0x8000u);
+    CHECK(vise::pose_fk_frame_span(&wild, 1u, vise::kPoseMaxFrameFloats) == 0u);
+
+    ChannelRecord mixed = wild;
+    mixed.translation = 0u;
+    CHECK(vise::pose_fk_frame_span(&mixed, 1u, 64u) == 4u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -570,6 +602,7 @@ int main()
         {"ttl_expiry", test_ttl_expiry},
         {"apply_blend_mask_and_bounds", test_apply_blend_mask_and_bounds},
         {"apply_scale", test_apply_scale},
+        {"frame_span_ignores_wild_channel_index", test_frame_span_ignores_wild_channel_index},
     };
     int failed = 0;
     for (const Test& test : tests) {

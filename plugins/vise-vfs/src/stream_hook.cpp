@@ -800,11 +800,20 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     const StreamCall call;
     const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
         call.original()));
+    // Admission can fail while the jmp is still the first instruction (uninstall
+    // publishes installed=false before the prologue bytes are restored). A null
+    // trampoline must not be called: that is an instant CTD on the streaming thread.
+    if (original == nullptr) {
+        return out_str_index;
+    }
     if (!call) {
         return original(out_str_index, handle);
     }
 
     StreamIndex* const index = g_stream_hook.index;
+    if (index == nullptr) {
+        return original(out_str_index, handle);
+    }
     const StreamLogFn log_fn = g_stream_hook.log_fn;
     void* const log_user = g_stream_hook.log_user;
     const GetCollectionFn fn_get_collection = g_stream_hook.fn_get_collection;
@@ -880,8 +889,13 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     if (intercepted && index != nullptr) {
         try {
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
-            const uint32_t assigned_str_idx =
-                (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
+            uint32_t assigned_str_idx = kInvalidStrIndex;
+            // C++ catch below does not stop an access violation. A bad out-pointer
+            // during an MLO mount burst has to miss, not kill the streaming thread.
+            if (idx_ptr != nullptr &&
+                !safe_read_u32(reinterpret_cast<uintptr_t>(idx_ptr), assigned_str_idx)) {
+                assigned_str_idx = kInvalidStrIndex;
+            }
             if (!valid_stream_index(assigned_str_idx)) {
                 index->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::Failed);
@@ -1278,7 +1292,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
 StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
 #if VISE_VFS_STREAM_WIN64
     const StreamCall call(this);
-    if (call && g_stream_hook.index->enabled()) {
+    if (call && g_stream_hook.index != nullptr && g_stream_hook.index->enabled()) {
         const auto sync = g_stream_hook.index->try_sync();
         if (sync) {
             const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(

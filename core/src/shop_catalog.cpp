@@ -18,6 +18,8 @@ bool item_matches_filter(uint32_t filter_mask_match, uint32_t filter_tag_mask) n
 
 bool hash_present_in(const uint32_t* hashes, std::size_t count, uint32_t target) noexcept
 {
+    if (hashes == nullptr || count == 0u)
+        return false;
     for (std::size_t i = 0u; i < count; ++i) {
         if (hashes[i] == target) {
             return true;

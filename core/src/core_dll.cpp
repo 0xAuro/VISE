@@ -2279,52 +2279,58 @@ struct PoseFkApplyCtx {
 void pose_fk_apply_thunk(void* raw)
 {
     auto& ctx = *static_cast<PoseFkApplyCtx*>(raw);
+    if (ctx.bridge == nullptr || ctx.state == nullptr || ctx.frame == nullptr || ctx.records == nullptr)
+        return;
     const auto state_addr = reinterpret_cast<uint64_t>(ctx.state);
     if (!ctx.bridge->manager.acquire().contains_ped(state_addr))
         return;
 
-    // Sum per-group bone counts from pose_state (+0x14 group count, +0x18 group ptrs, group+0x6C u16 count).
+    // +0x14 group count, then an inline array of group pointers at +0x18.
+    // group+0x6C is a u16 bone count. A cutscene, streamed, or non-human
+    // skeleton that does not match this layout must miss. Channel indices
+    // must not invent a write window of their own.
+    constexpr std::size_t kGroupCountOffset = 0x14u;
+    constexpr std::size_t kGroupArrayOffset = 0x18u;
+    constexpr std::size_t kGroupBoneCountOffset = 0x6Cu;
+    constexpr uint32_t kMaxGroups = 64u;
+    constexpr std::size_t kMaxBones = 4096u;
+    const auto state_bytes = reinterpret_cast<uintptr_t>(ctx.state);
+    if (!is_readable_addr(state_bytes + kGroupCountOffset, sizeof(uint32_t)))
+        return;
     uint32_t group_count = 0u;
-    std::memcpy(&group_count, static_cast<const uint8_t*>(ctx.state) + 0x14u, sizeof(group_count));
-    if (group_count == 0u || group_count > 64u)
+    std::memcpy(&group_count, reinterpret_cast<const uint8_t*>(ctx.state) + kGroupCountOffset,
+                sizeof(group_count));
+    if (group_count == 0u || group_count > kMaxGroups)
+        return;
+    const std::size_t group_bytes = static_cast<std::size_t>(group_count) * sizeof(uintptr_t);
+    if (!is_readable_addr(state_bytes + kGroupArrayOffset, group_bytes))
         return;
 
     std::size_t bone_count = 0u;
-    const auto* group_ptrs =
-        reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(ctx.state) + 0x18u);
+    const auto* group_ptrs = reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<const uint8_t*>(ctx.state) + kGroupArrayOffset);
     for (uint32_t g = 0u; g < group_count; ++g) {
         const uintptr_t group = group_ptrs[g];
-        if (group < 0x10000u)
+        if (!is_readable_addr(group, kGroupBoneCountOffset + sizeof(uint16_t)))
             return;
         uint16_t count = 0u;
-        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + 0x6Cu, sizeof(count));
-        bone_count += count;
-        if (bone_count > 4096u)
+        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + kGroupBoneCountOffset,
+                    sizeof(count));
+        if (count > kMaxBones || bone_count > kMaxBones - count)
             return;
+        bone_count += count;
     }
     if (bone_count == 0u)
         return;
+    const std::size_t record_bytes = bone_count * sizeof(vise::ChannelRecord);
+    if (!is_readable_addr(reinterpret_cast<uintptr_t>(ctx.records), record_bytes))
+        return;
 
-    // Compute a safe float span upper bound from non-shared channel records.
-    std::size_t frame_floats = 0u;
-    for (std::size_t i = 0u; i < bone_count; ++i) {
-        const vise::ChannelRecord& rec = ctx.records[i];
-        if ((rec.rotation & 0x8000u) == 0u) {
-            const std::size_t end = static_cast<std::size_t>(rec.rotation & 0x7FFFu) + 4u;
-            if (end > frame_floats && end <= 65536u)
-                frame_floats = end;
-        }
-        if ((rec.translation & 0x8000u) == 0u) {
-            const std::size_t end = static_cast<std::size_t>(rec.translation & 0x7FFFu) + 4u;
-            if (end > frame_floats && end <= 65536u)
-                frame_floats = end;
-        }
-        if ((rec.scale & 0x8000u) == 0u) {
-            const std::size_t end = static_cast<std::size_t>(rec.scale & 0x7FFFu) + 4u;
-            if (end > frame_floats && end <= 65536u)
-                frame_floats = end;
-        }
-    }
+    const std::size_t readable_bytes = readable_run_from(
+        reinterpret_cast<uint64_t>(ctx.frame), vise::kPoseMaxFrameFloats * sizeof(float));
+    const std::size_t readable_floats = readable_bytes / sizeof(float);
+    const std::size_t frame_floats =
+        vise::pose_fk_frame_span(ctx.records, bone_count, readable_floats);
     if (frame_floats == 0u)
         return;
 
@@ -3591,7 +3597,9 @@ void script_tick_detour(void* script_thread)
         }
     }
 
-    vise::core::game_ui_map_rows_tick();
+    // Runs on every interpreter visit, including while the menu is closed.
+    // A fault in the map-row drain must not kill the script thread.
+    (void)vise::core::invoke_guarded([](void*) { vise::core::game_ui_map_rows_tick(); }, nullptr);
 
     // Dispatch VISE plugins BEFORE orig(script_thread) executes.
     // At entry to scrThread_interp (0x03DE2550), tls[0]+0x1478 == script_thread, m_vmState == 1,
