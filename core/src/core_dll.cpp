@@ -74,6 +74,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -2263,6 +2264,11 @@ void pose_fk_apply_thunk(void* raw)
             if (end > frame_floats && end <= 65536u)
                 frame_floats = end;
         }
+        if ((rec.scale & 0x8000u) == 0u) {
+            const std::size_t end = static_cast<std::size_t>(rec.scale & 0x7FFFu) + 4u;
+            if (end > frame_floats && end <= 65536u)
+                frame_floats = end;
+        }
     }
     if (frame_floats == 0u)
         return;
@@ -2415,7 +2421,28 @@ struct AnimPoseBridge {
     static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
                                                   const vise_anim_pose_override_v1* ov) noexcept
     {
-        if (!ctx || !ov || ov->size < sizeof(vise_anim_pose_override_v1) || ped == 0u || owner_tag == 0u)
+        if (!ctx || !ov || ped == 0u || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        constexpr uint32_t kKnownPoseFlags =
+            VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
+            VISE_ANIM_POSE_WRITE_SCALE | VISE_ANIM_POSE_ADDITIVE;
+        if ((ov->flags & ~kKnownPoseFlags) != 0u)
+            return VISE_ERR_INVALID_ARG;
+        constexpr uint32_t kLegacyOverrideSize =
+            static_cast<uint32_t>(offsetof(vise_anim_pose_override_v1, scale_x));
+#if UINTPTR_MAX == UINT64_MAX
+        static_assert(offsetof(vise_anim_pose_override_v1, scale_x) == 56u,
+                      "legacy pose override ends at scale_x");
+        static_assert(sizeof(vise_anim_pose_override_v1) == 72u, "pose override with scale is 72 bytes");
+#endif
+        const bool wants_scale = (ov->flags & VISE_ANIM_POSE_WRITE_SCALE) != 0u;
+        const uint32_t min_size = wants_scale
+                                      ? static_cast<uint32_t>(sizeof(vise_anim_pose_override_v1))
+                                      : kLegacyOverrideSize;
+        if (ov->size < min_size)
+            return VISE_ERR_INVALID_ARG;
+        if (wants_scale &&
+            (!std::isfinite(ov->scale_x) || !std::isfinite(ov->scale_y) || !std::isfinite(ov->scale_z)))
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
@@ -2431,8 +2458,11 @@ struct AnimPoseBridge {
         bone.bone = ov->bone;
         bone.write_rotation = (ov->flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u;
         bone.write_translation = (ov->flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u;
+        bone.write_scale = wants_scale;
         bone.rotation = {ov->rot_x, ov->rot_y, ov->rot_z, ov->rot_w};
         bone.translation = {ov->pos_x, ov->pos_y, ov->pos_z};
+        if (wants_scale)
+            bone.scale = {ov->scale_x, ov->scale_y, ov->scale_z};
 
         OwnerPedEntry* target_entry = nullptr;
         for (auto& e : self.entries) {

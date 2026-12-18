@@ -580,12 +580,16 @@ typedef struct vise_host_api_v1 {
 enum {
     VISE_ANIM_POSE_WRITE_ROTATION    = 1u << 0, /* rot_x..rot_w is a quaternion */
     VISE_ANIM_POSE_WRITE_TRANSLATION = 1u << 1, /* pos_x..pos_z */
-    VISE_ANIM_POSE_ADDITIVE          = 1u << 2  /* otherwise replace */
+    VISE_ANIM_POSE_ADDITIVE          = 1u << 2, /* otherwise replace */
+    VISE_ANIM_POSE_WRITE_SCALE       = 1u << 3  /* scale_x..scale_z */
 };
 
 /* One bone on one ped. ttl_ms == 0 stays until clear_ped / clear_owner.
  * A positive ttl_ms expires that many milliseconds after set_override.
- * Callers set size to sizeof(vise_anim_pose_override_v1). */
+ * Callers set size to sizeof(vise_anim_pose_override_v1). A caller that
+ * leaves VISE_ANIM_POSE_WRITE_SCALE clear may still pass the historical
+ * size (offset of scale_x). WRITE_SCALE requires the full struct. The w
+ * lane of the scale float4 is not part of this struct and is left as stored. */
 typedef struct vise_anim_pose_override_v1 {
     uint32_t size;
     uint32_t bone;   /* JOAAT32 of the lowercased bone name */
@@ -599,6 +603,9 @@ typedef struct vise_anim_pose_override_v1 {
     float pos_y;
     float pos_z;
     int64_t ttl_ms;
+    float scale_x;
+    float scale_y;
+    float scale_z;
 } vise_anim_pose_override_v1;
 
 /* Size-tagged. A table is usable when size >= sizeof(vise_anim_pose_api_v1),

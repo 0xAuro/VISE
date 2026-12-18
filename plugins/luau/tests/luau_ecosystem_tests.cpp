@@ -15747,6 +15747,128 @@ bool anim_library_tests()
     return true;
 }
 
+struct PoseBridgeCapture {
+    vise_anim_pose_override_v1 sets[8]{};
+    uint64_t peds[8]{};
+    uint64_t owners[8]{};
+    int count = 0;
+    int clears = 0;
+};
+
+vise_status_t VISE_CALL pose_scale_test_set(void* ctx, uint64_t ped, uint64_t owner,
+                                            const vise_anim_pose_override_v1* ov) noexcept
+{
+    auto& cap = *static_cast<PoseBridgeCapture*>(ctx);
+    if (ov == nullptr || cap.count >= 8)
+        return VISE_ERR_INVALID_ARG;
+    cap.sets[cap.count] = *ov;
+    cap.peds[cap.count] = ped;
+    cap.owners[cap.count] = owner;
+    ++cap.count;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_scale_test_clear(void* ctx, uint64_t) noexcept
+{
+    auto& cap = *static_cast<PoseBridgeCapture*>(ctx);
+    ++cap.clears;
+    return VISE_OK;
+}
+
+int32_t VISE_CALL pose_scale_test_active(void*) noexcept
+{
+    return 1;
+}
+
+bool anim_pose_scale_tests()
+{
+    PoseBridgeCapture capture;
+    vise_anim_pose_api_v1 api{};
+    api.size = static_cast<uint32_t>(sizeof(api));
+    api.ctx = &capture;
+    api.set_override = &pose_scale_test_set;
+    api.clear_ped = &pose_scale_test_clear;
+    api.clear_owner = &pose_scale_test_clear;
+    api.is_hook_active = &pose_scale_test_active;
+
+    Host host;
+    const auto bind = host.module.symbol<vise_luau_set_anim_pose_bridge_fn>("vise_luau_set_anim_pose_bridge");
+    CHECK(bind != nullptr);
+    CHECK(host.start());
+    CHECK(bind(&api) == VISE_OK);
+    CHECK(host.queue(R"lua(
+        local function fails_with(fn, needle)
+            local ok, err = pcall(fn)
+            assert(ok == false, "expected an error")
+            assert(string.find(tostring(err), needle, 1, true) ~= nil, tostring(err))
+        end
+        assert(vise.anim.pose.is_available() == true)
+        local ok_scale, err_scale = vise.anim.pose.set(7, "skel_head", {
+            scale = { x = 1.5, y = 2.0, z = 0.5 },
+        })
+        assert(ok_scale == true, tostring(err_scale))
+        local ok_both, err_both = vise.anim.pose.set(7, 11, {
+            rot = { x = 0, y = 0, z = 0, w = 1 },
+            pos = { x = 0.25, y = -1, z = 3 },
+            scale = { 1.5, 2.0, 0.5 },
+            weight = 0.5,
+            additive = true,
+        })
+        assert(ok_both == true, tostring(err_both))
+        local ok_uniform, err_uniform = vise.anim.pose.set(7, "skel_spine", { scale = 1.25 })
+        assert(ok_uniform == true, tostring(err_uniform))
+        fails_with(function()
+            vise.anim.pose.set(7, "skel_head", { scale = { x = 0/0, y = 1, z = 1 } })
+        end, "finite")
+        fails_with(function()
+            vise.anim.pose.set(7, "skel_head", { scale = { x = 1.5, y = 2.0 } })
+        end, "number")
+        fails_with(function()
+            vise.anim.pose.set(7, "skel_head", { scale = 0/0 })
+        end, "finite")
+        fails_with(function()
+            vise.anim.pose.set(7, "skel_head", {})
+        end, "pose options need rot, pos, or scale")
+        vise.log("pose_scale_ok")
+    )lua") == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    CHECK(host.logs.last_info() == "pose_scale_ok");
+    CHECK(capture.count == 3);
+    CHECK(capture.peds[0] == 7u && capture.owners[0] != 0u);
+    CHECK(capture.sets[0].size == static_cast<uint32_t>(sizeof(vise_anim_pose_override_v1)));
+    CHECK(capture.sets[0].bone == vise::luau::anim::joaat32_lower("skel_head"));
+    CHECK(capture.sets[0].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
+    CHECK(capture.sets[0].weight == 1.0f);
+    CHECK(capture.sets[0].scale_x == 1.5f);
+    CHECK(capture.sets[0].scale_y == 2.0f);
+    CHECK(capture.sets[0].scale_z == 0.5f);
+    CHECK(capture.sets[0].rot_w == 1.0f);
+    CHECK(capture.sets[0].pos_x == 0.0f && capture.sets[0].pos_y == 0.0f && capture.sets[0].pos_z == 0.0f);
+
+    CHECK(capture.peds[1] == 7u);
+    CHECK(capture.sets[1].bone == 11u);
+    const uint32_t combined_flags =
+        static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_ROTATION) |
+        static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_TRANSLATION) |
+        static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE) |
+        static_cast<uint32_t>(VISE_ANIM_POSE_ADDITIVE);
+    CHECK(capture.sets[1].flags == combined_flags);
+    CHECK(capture.sets[1].weight == 0.5f);
+    CHECK(capture.sets[1].rot_x == 0.0f && capture.sets[1].rot_y == 0.0f);
+    CHECK(capture.sets[1].rot_z == 0.0f && capture.sets[1].rot_w == 1.0f);
+    CHECK(capture.sets[1].pos_x == 0.25f && capture.sets[1].pos_y == -1.0f && capture.sets[1].pos_z == 3.0f);
+    CHECK(capture.sets[1].scale_x == 1.5f && capture.sets[1].scale_y == 2.0f && capture.sets[1].scale_z == 0.5f);
+
+    CHECK(capture.sets[2].bone == vise::luau::anim::joaat32_lower("skel_spine"));
+    CHECK(capture.sets[2].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
+    CHECK(capture.sets[2].scale_x == 1.25f && capture.sets[2].scale_y == 1.25f && capture.sets[2].scale_z == 1.25f);
+
+    host.plugin.stop();
+    CHECK(capture.clears >= 1);
+    return true;
+}
+
 bool dev_bridge_tests()
 {
     auto parse_obj = [](std::string_view json, vise::luau::DataObject& out_obj) -> bool {
@@ -16742,7 +16864,7 @@ int main(int argc, char** argv)
     if (scenario == "v070")
         return v070_api_tests() ? 0 : 1;
     if (scenario == "anim")
-        return anim_library_tests() ? 0 : 1;
+        return anim_library_tests() && anim_pose_scale_tests() ? 0 : 1;
     if (scenario == "vehicle_addons")
         return vehicle_addons_tests() ? 0 : 1;
     std::fputs(

@@ -71,8 +71,10 @@ struct BoneOverride {
     std::uint32_t bone = 0;
     bool write_rotation = false;
     bool write_translation = false;
+    bool write_scale = false;
     PoseQuat rotation{};
     PoseVec3 translation{};
+    PoseVec3 scale{1.0f, 1.0f, 1.0f};
 };
 
 // ttl_ms == 0 keeps the override until clear_ped / clear_owner. A positive
@@ -132,7 +134,8 @@ public:
     [[nodiscard]] PoseSnapshot acquire() const;
     [[nodiscard]] std::uint64_t generation() const noexcept;
 
-    // Writes rotation (xyzw) and translation (xyz, w left alone) into `frame`.
+    // Writes rotation (xyzw), translation (xyz, w left alone), and scale
+    // (xyz, w left alone) into `frame`.
     // `frame_floats` is the length of `frame`. Channel indices are masked with
     // 0x7FFF and rejected when the float4 would run past the buffer. A null
     // frame or record pointer with a non-zero count fails and writes nothing.

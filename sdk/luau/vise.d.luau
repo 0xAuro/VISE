@@ -8075,6 +8075,8 @@ type ViseAnimPoseVec3 = {
 type ViseAnimPoseOptions = {
     rot: ViseAnimPoseQuat?,
     pos: ViseAnimPoseVec3?,
+    -- Local XYZ scale. A number is uniform on x, y, and z. The float4 w lane stays as stored.
+    scale: (ViseAnimPoseVec3 | number)?,
     weight: number?,
     additive: boolean?,
     -- Milliseconds. 0 (the default) stays until clear or unload.
@@ -8083,8 +8085,8 @@ type ViseAnimPoseOptions = {
 
 type ViseAnimPoseApi = {
     -- Bone is a lowercase JOAAT32 name ("skel_r_upperarm") or a u32 hash.
-    -- Ped is a non-zero number or a hex string. False plus
-    -- "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
+    -- Ped is a non-zero number or a hex string. Options need rot, pos, or scale.
+    -- False plus "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
     set: (ped: number | string, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
     clear: (ped: number | string) -> (boolean, string?),
     -- Drops every override this script published.

@@ -5368,10 +5368,33 @@ int Script::anim_pose_set(lua_State* vm)
             override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
         }
         lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "scale");
+        if (!lua_isnil(vm, -1)) {
+            const int scale_type = lua_type(vm, -1);
+            if (scale_type == LUA_TNUMBER) {
+                float uniform = 0.0f;
+                if (!read_finite_f32(lua_tonumber(vm, -1), uniform))
+                    luaL_error(vm, "pose option 'scale' must be finite");
+                override.scale_x = uniform;
+                override.scale_y = uniform;
+                override.scale_z = uniform;
+                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+            } else if (scale_type == LUA_TTABLE) {
+                read_pose_component(vm, "x", 1, override.scale_x);
+                read_pose_component(vm, "y", 2, override.scale_y);
+                read_pose_component(vm, "z", 3, override.scale_z);
+                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+            } else {
+                luaL_error(vm, "pose option 'scale' must be a table or a number");
+            }
+        }
+        lua_pop(vm, 1);
     }
 
-    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION)) == 0u)
-        luaL_error(vm, "pose options need rot or pos");
+    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
+                           VISE_ANIM_POSE_WRITE_SCALE)) == 0u)
+        luaL_error(vm, "pose options need rot, pos, or scale");
 
     auto& self = script(vm);
     const auto status = api->set_override(api->ctx, ped, self.pose_owner_id_, &override);
