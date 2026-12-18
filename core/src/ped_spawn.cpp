@@ -133,6 +133,25 @@ int32_t decode_title_tls_thunk(const uint8_t* thunk) noexcept
     return static_cast<int32_t>(disp / 8u);
 }
 
+int32_t classify_title_tls_load(const uint8_t* load, uintptr_t at,
+                                const uint8_t* thunk_bytes) noexcept
+{
+    if (!load)
+        return kTitleTlsUnread;
+    uintptr_t thunk = 0u;
+    // Address 0 is not a thunk. Anything that is not a real redirect keeps the
+    // PE `_tls_index`.
+    if (decode_title_tls_load(load, at, thunk) != 1 || thunk == 0u)
+        return kTitleTlsNotRedirect;
+    // The call was rewritten, but the thunk page was not readable yet. The
+    // caller must look again; treating that as "not a redirect" would keep
+    // the zeroed PE index and refuse every later spawn.
+    if (!thunk_bytes)
+        return kTitleTlsUnread;
+    const int32_t slot = decode_title_tls_thunk(thunk_bytes);
+    return slot >= 0 ? slot : kTitleTlsNotRedirect;
+}
+
 void collect_ped_tasks(PedSpawnNative& native) noexcept
 {
     if (!native.pending.load(std::memory_order_acquire) || !native.thread_ready ||

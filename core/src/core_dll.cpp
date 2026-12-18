@@ -487,17 +487,20 @@ struct ReadTitleTlsContext {
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
 
-// The slot a host's rewrite of the title's TLS loads adds (see ped_spawn.hpp), read from the title's code when a
-// spawn native is offered; -1 while the loads are the title's own.
+// The slot a host's rewrite of the title's TLS loads adds (see ped_spawn.hpp). -1 until a look
+// actually reads that slot. A published slot sticks: a later offer must not wipe it.
 std::atomic<int32_t> g_title_load_slot{-1};
+// pin_task + 0xDC once a spawn native is offered; 0 before that.
+std::atomic<uintptr_t> g_title_tls_load_at{0};
+// True once a look finished: a redirect slot was published, or the load is not a redirect.
+// An unreadable load or thunk leaves this false so the next look tries again. A zeroed PE
+// index reopens a settled "not a redirect" on the next spawn.
+std::atomic<bool> g_title_tls_load_settled{false};
 
-// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL and keeps that index. A host
-// that rewrote the title's TLS loads has zeroed it: there the rewritten loads' slot holds.
-// Callers run under the fault guard.
-int32_t title_tls_slot() noexcept
+// Scarlett 1.0.2.1's PE `_tls_index` (RVA 0x06E08B2C). larp-loader writes 0 here after it
+// rewrites the title's TLS loads, so 0 is not proof the title still lives in slot 0.
+int32_t title_pe_tls_index() noexcept
 {
-    if (const int32_t redirected = g_title_load_slot.load(std::memory_order_acquire); redirected >= 0)
-        return redirected;
     constexpr uintptr_t index_rva = 0x06E08B2Cu;
     const auto& bridge = g_script_bridge;
     if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
@@ -507,6 +510,27 @@ int32_t title_tls_slot() noexcept
     uint32_t slot = 0u;
     std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
     return slot < 128u ? static_cast<int32_t>(slot) : -1;
+}
+
+int32_t read_redirected_title_tls_slot() noexcept;
+void remember_title_tls_slot(int32_t slot) noexcept;
+void reconsider_zeroed_title_tls_index() noexcept;
+
+// Callers run under the fault guard. Slot 0 is a valid stored redirect (the thunk's disp is 0).
+int32_t title_tls_slot() noexcept
+{
+    if (const int32_t redirected = g_title_load_slot.load(std::memory_order_acquire); redirected >= 0)
+        return redirected;
+    if (!g_title_tls_load_settled.load(std::memory_order_acquire)) {
+        const int32_t looked = read_redirected_title_tls_slot();
+        if (looked >= 0) {
+            remember_title_tls_slot(looked);
+            return looked;
+        }
+        if (looked == vise::core::kTitleTlsNotRedirect)
+            g_title_tls_load_settled.store(true, std::memory_order_release);
+    }
+    return title_pe_tls_index();
 }
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
 
@@ -1600,6 +1624,10 @@ struct TaskTokenCache {
 
 uint32_t scan_script_task_token(uint64_t type_hash, TaskTokenCache& cache) noexcept
 {
+    // A settled "not a redirect" with a zeroed PE index is reopened here only.
+    // Script-handler probes must not re-read the title on every tick, and a
+    // found redirect slot is left alone.
+    reconsider_zeroed_title_tls_index();
     // Foreign TLS blocks may be smaller than the script context offset.
     const uintptr_t program = program_via_tls_slot(title_tls_slot());
 
@@ -1784,24 +1812,91 @@ bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
            status >= 5u;
 }
 
+// Direct copy when VirtualQuery says the page is readable. ReadProcessMemory can fail on an
+// execute page the process itself can read, which is where a host parks its thunk. RPM covers
+// a read that crosses a page. An address VirtualQuery rejects comes back false.
+bool read_title_code(uintptr_t addr, void* out, std::size_t size) noexcept
+{
+    if (!out || size == 0u || addr < 0x10000u || addr > UINTPTR_MAX - size)
+        return false;
+    if (is_readable_addr(addr, size)) {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), size);
+        return true;
+    }
+    SIZE_T copied = 0u;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr),
+                             out, size, &copied) != FALSE &&
+           copied == static_cast<SIZE_T>(size);
+}
+
+// >= 0 is the slot, kTitleTlsNotRedirect means the load is still the title's own mov,
+// kTitleTlsUnread means the bytes (or the thunk they call) could not be read yet.
+int32_t read_redirected_title_tls_slot() noexcept
+{
+    const uintptr_t at = g_title_tls_load_at.load(std::memory_order_acquire);
+    if (at == 0u)
+        return vise::core::kTitleTlsUnread;
+    uint8_t load[vise::core::title_tls_load_size]{};
+    if (!read_title_code(at, load, sizeof(load)))
+        return vise::core::kTitleTlsUnread;
+    uintptr_t thunk = 0u;
+    if (vise::core::decode_title_tls_load(load, at, thunk) != 1)
+        return vise::core::kTitleTlsNotRedirect;
+    uint8_t code[vise::core::title_tls_thunk_size]{};
+    // Null thunk bytes stay "unread". A thunk that sits before the image (VictoryBogdy
+    // uses image_base - 0x10000) and is not mapped yet must not be cached as "no redirect",
+    // or every later VISE::_CREATE_PED keeps the zeroed PE index and returns 0.
+    const uint8_t* thunk_bytes = read_title_code(thunk, code, sizeof(code)) ? code : nullptr;
+    return vise::core::classify_title_tls_load(load, at, thunk_bytes);
+}
+
+void remember_title_tls_slot(int32_t slot) noexcept
+{
+    if (slot < 0)
+        return;
+    const int32_t previous = g_title_load_slot.exchange(slot, std::memory_order_acq_rel);
+    g_title_tls_load_settled.store(true, std::memory_order_release);
+    if (previous == slot)
+        return;
+    char line[96];
+    std::snprintf(line, sizeof(line),
+                  "the host redirects the title's TLS loads: its thread block is TLS slot %d",
+                  slot);
+    log_runtime_message(VISE_LOG_INFO, line);
+}
+
+void reconsider_zeroed_title_tls_index() noexcept
+{
+    if (g_title_load_slot.load(std::memory_order_acquire) >= 0)
+        return;
+    if (!g_title_tls_load_settled.load(std::memory_order_acquire))
+        return;
+    if (title_pe_tls_index() != 0)
+        return;
+    g_title_tls_load_settled.store(false, std::memory_order_release);
+}
+
 // pin_task reads the collector owner after this load of the TLS array. Rewritten by the host, it names the slot of
 // the title's block, which the task token lookup then reads instead of the PE index the host zeroed.
 void note_title_tls_load(uint64_t pin_task) noexcept
 {
     constexpr uint32_t owner_tls_load_offset = 0xDCu;
-    uint8_t load[vise::core::title_tls_load_size]{};
-    uintptr_t thunk = 0u;
+    if (pin_task > static_cast<uint64_t>(UINTPTR_MAX) - owner_tls_load_offset)
+        return;
     const auto at = static_cast<uintptr_t>(pin_task) + owner_tls_load_offset;
-    if (!read_ped_field(static_cast<uintptr_t>(pin_task), owner_tls_load_offset, load) ||
-        vise::core::decode_title_tls_load(load, at, thunk) != 1)
+    const uintptr_t previous_at = g_title_tls_load_at.exchange(at, std::memory_order_acq_rel);
+    if (previous_at != at)
+        g_title_tls_load_settled.store(false, std::memory_order_release);
+    // A slot already learned from this load (or an earlier offer of the same pin) sticks.
+    if (g_title_load_slot.load(std::memory_order_acquire) >= 0)
         return;
-    uint8_t code[vise::core::title_tls_thunk_size]{};
-    const int32_t slot = read_ped_field(thunk, 0u, code) ? vise::core::decode_title_tls_thunk(code) : -1;
-    if (slot < 0 || g_title_load_slot.exchange(slot, std::memory_order_acq_rel) == slot)
+    const int32_t looked = read_redirected_title_tls_slot();
+    if (looked >= 0) {
+        remember_title_tls_slot(looked);
         return;
-    char line[96];
-    std::snprintf(line, sizeof(line), "the host redirects the title's TLS loads: its thread block is TLS slot %d", slot);
-    log_runtime_message(VISE_LOG_INFO, line);
+    }
+    if (looked == vise::core::kTitleTlsNotRedirect)
+        g_title_tls_load_settled.store(true, std::memory_order_release);
 }
 
 std::string offer_ped_spawn(const vise::core::LocatorResult& located,
