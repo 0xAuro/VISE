@@ -1486,7 +1486,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     advance_ped_morph(ped, dt);
     if (pending_ped_morph_.phase != PedMorphPhase::Idle || !morphed_temp_peds_.empty() ||
         save_protection_.disguised()) {
-        advance_save_protection(get_player_ped());
+        advance_save_protection(get_player_ped(), dt);
     }
     advance_bodyguard_spawn(ped, dt);
     if (!wardrobe_perschar_advanced) {
@@ -6089,15 +6089,28 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     bool noclip_active = false;
     std::size_t active_luau = 0u;
     std::size_t active_luau_limit = kLuauActiveScriptLimit;
-    SaveWarning save_warning = SaveWarning::none;
+    SaveWarning protection_warning = SaveWarning::none;
+    double warning_remaining = 0.0;
+    SaveWarningMode warning_mode = SaveWarningMode::Temporary;
+    bool freecam_on = false;
+    bool hide_game_hud = false;
+    bool photo_hud_hidden = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         speedo_mode = vehicle_.speedometer_mode;
         noclip_active = self_.noclip;
         active_luau = luau_snapshot_loaded_ ? luau_snapshot_.active_count : 0u;
         active_luau_limit = luau_snapshot_loaded_ ? luau_snapshot_.active_script_limit : kLuauActiveScriptLimit;
-        save_warning = save_warning_;
+        protection_warning = save_warning_;
+        warning_remaining = save_warning_banner_.remaining_sec();
+        warning_mode = settings_.save_warning_mode;
+        freecam_on = camera_.freecam;
+        hide_game_hud = misc_.hide_hud;
+        photo_hud_hidden = freecam_photo_hid_hud_;
     }
+    const bool photo_clean = freecam_photo_hud_hides_save_warning(freecam_on, hide_game_hud, photo_hud_hidden);
+    const SaveWarningBannerView save_banner = resolve_save_warning_banner(
+        protection_warning, warning_mode, warning_remaining, photo_clean);
 
     const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
     const auto veh = get_player_vehicle(ped);
@@ -6271,7 +6284,8 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     hud_.zone_name = zone_name;
     hud_.street_hash = street_hash;
     hud_.on_road = on_road;
-    hud_.save_warning = save_warning;
+    hud_.save_warning = save_banner.warning;
+    hud_.save_warning_opacity_sec = save_banner.opacity_sec;
 
     diag_.natives_ready = true;
     diag_.protagonist_hash = char_hash;
@@ -16888,6 +16902,18 @@ MenuPage Trainer::build_settings_page() {
 
     p.rows.push_back(make_section("HUD, GAMEPAD & FEEDBACK"));
 
+    p.rows.push_back(make_choice(
+        "Save Warning",
+        "Story-save banner after an NPC model swap. Temporary shows it for 8 seconds then hides it, Always keeps it up, Off never draws it. Save protection stays on. Freecam photo HUD-hide always hides the banner.",
+        {"Temporary", "Always", "Off"},
+        save_warning_mode_index(cfg.save_warning_mode),
+        [this](int idx) {
+            auto s = menu_settings();
+            s.save_warning_mode = sanitize_save_warning_mode(idx);
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+        }));
+
     p.rows.push_back(make_toggle("Live Telemetry HUD",
         "Shows a compact corner HUD bar with XYZ coords, clock, wanted stars, noclip status, and FPS.",
         cfg.show_telemetry_hud,
@@ -18289,6 +18315,10 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             cached_player_model_hash_ = (actual_model != 0u) ? actual_model : pending_ped_morph_.model_hash;
+            // Restart the Temporary banner for this swap. Protection state is untouched.
+            if (!handles_equal(np, original_protagonist_ped_)) {
+                save_warning_banner_.note_model_swap();
+            }
         }
         {
             char diag[256]{};
@@ -19069,6 +19099,11 @@ bool Trainer::ped_show_all_models() const {
 }
 
 bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
+    const auto mark_banner_restored = [this]() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        save_warning_banner_.note_restore();
+        save_warning_ = SaveWarning::none;
+    };
     if (!inv_.ready()) {
         if (!quiet_if_not_morphed)
             notify("Natives unavailable");
@@ -19102,6 +19137,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         original_protagonist_hidden_ = false;
         if (!quiet_if_not_morphed)
             notify("Already playing as a story protagonist");
+        mark_banner_restored();
         return true;
     }
     bool god_mode_on = false;
@@ -19185,6 +19221,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         if (!quiet_if_not_morphed) {
             notify("Already on original protagonist ped");
         }
+        mark_banner_restored();
         return true;
     }
 
@@ -19260,6 +19297,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
     if (!quiet_if_not_morphed) {
         notify("Restored original protagonist ped");
     }
+    mark_banner_restored();
     return true;
 }
 

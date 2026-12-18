@@ -3434,7 +3434,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const char* warning = hud.save_warning == SaveWarning::save_submitted
             ? "Story save submitted while disguised. Restore your protagonist before saving again."
             : "NPC disguise active. Restore your original protagonist before saving.";
-        draw_toast(dl, screen_w, screen_h, f_body, warning, 1.0, warning_palette, hud_scale, fb, true);
+        const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
+        draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true);
     }
 }
 

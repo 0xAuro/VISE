@@ -1432,7 +1432,7 @@ private:
     void advance_story_flow_status();
     [[nodiscard]] bool story_flow_pending() const;
     void add_save_protection_rows(MenuPage& page);
-    void advance_save_protection(vise::NativeHandle ped);
+    void advance_save_protection(vise::NativeHandle ped, double dt_sec);
     [[nodiscard]] bool model_change_blocked_by_save() const;
     MenuPage build_world_missions_list_page(bool verified_only);
     MenuPage build_mission_detail_page(std::size_t mission_idx);
@@ -1799,6 +1799,7 @@ private:
     SaveProtection save_protection_{};
     bool save_protection_enabled_ = true;
     SaveWarning save_warning_ = SaveWarning::none;
+    SaveWarningBannerClock save_warning_banner_{};
     uint32_t watched_story_node_ = 0;
     bool watched_story_is_pass_ = false;
     std::chrono::steady_clock::time_point next_story_active_poll_{};

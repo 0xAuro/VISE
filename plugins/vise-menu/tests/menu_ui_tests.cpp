@@ -13330,6 +13330,58 @@ void test_save_protection_warning() {
     CHECK(protection.warning() == SaveWarning::disguised);
 }
 
+void test_save_warning_settings_row() {
+    using namespace vise_menu;
+
+    Trainer trainer{};
+    CHECK(trainer.menu_settings().save_warning_mode == SaveWarningMode::Temporary);
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) {
+            if (row.label == label) {
+                return &row;
+            }
+        }
+        return nullptr;
+    };
+
+    const MenuPage settings = trainer.build_page("settings");
+    const MenuRow* warning = find_row(settings, "Save Warning");
+    CHECK(warning != nullptr);
+    CHECK(warning->kind == RowKind::Choice);
+    CHECK(warning->choices.size() == 3u);
+    CHECK(warning->choices[0] == "Temporary");
+    CHECK(warning->choices[1] == "Always");
+    CHECK(warning->choices[2] == "Off");
+    CHECK(warning->choice_index == save_warning_mode_index(SaveWarningMode::Temporary));
+    CHECK(static_cast<bool>(warning->on_choice));
+
+    const MenuPage self_before = trainer.build_page("wardrobe_models");
+    const MenuRow* protection_before = find_row(self_before, "Save Protection");
+    CHECK(protection_before != nullptr);
+    if (protection_before != nullptr) {
+        CHECK(protection_before->kind == RowKind::Toggle);
+        CHECK(protection_before->bool_val);
+    }
+
+    warning->on_choice(save_warning_mode_index(SaveWarningMode::Off));
+    CHECK(trainer.menu_settings().save_warning_mode == SaveWarningMode::Off);
+
+    const MenuPage self_after = trainer.build_page("wardrobe_models");
+    const MenuRow* protection_after = find_row(self_after, "Save Protection");
+    CHECK(protection_after != nullptr);
+    if (protection_after != nullptr) {
+        CHECK(protection_after->bool_val);
+    }
+
+    warning->on_choice(save_warning_mode_index(SaveWarningMode::Always));
+    CHECK(trainer.menu_settings().save_warning_mode == SaveWarningMode::Always);
+    const MenuPage settings_again = trainer.build_page("settings");
+    const MenuRow* warning_again = find_row(settings_again, "Save Warning");
+    CHECK(warning_again != nullptr);
+    CHECK(warning_again->choice_index == save_warning_mode_index(SaveWarningMode::Always));
+}
+
 void test_training_and_sandbox_pages() {
     vise_menu::Trainer trainer;
     const auto self_page = trainer.build_page("self");
@@ -14280,6 +14332,7 @@ int run_hover_preview_tests();
 int main() {
     g_failures += run_hover_preview_tests();
     test_save_protection_warning();
+    test_save_warning_settings_row();
     test_training_and_sandbox_pages();
     test_menu_audit_fixes();
     test_open_close_and_settings();
