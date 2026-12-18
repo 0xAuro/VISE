@@ -16,6 +16,7 @@
 #include "../src/luau_config.hpp"
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
+#include "../src/vehicle_addons.hpp"
 #include <vise/offline_plugin.hpp>
 #include "luau_ecosystem_config.hpp"
 
@@ -16039,6 +16040,475 @@ bool dev_bridge_tests()
     return true;
 }
 
+bool write_text_file(const std::filesystem::path& file, std::string_view content)
+{
+    std::error_code ec;
+    if (!file.parent_path().empty())
+        std::filesystem::create_directories(file.parent_path(), ec);
+    if (ec)
+        return false;
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+    return static_cast<bool>(out);
+}
+
+std::string addon_record(std::string_view id, std::string_view name)
+{
+    const std::uint64_t hash = vise::luau::model_hash64(id);
+    static constexpr char digits[] = "0123456789abcdef";
+    char hex[16];
+    std::uint64_t value = hash;
+    for (int i = 15; i >= 0; --i) {
+        hex[i] = digits[value & 0xFu];
+        value >>= 4u;
+    }
+    std::string line;
+    line.reserve(id.size() + name.size() + 18u);
+    line.append(id);
+    line.push_back('\t');
+    line.append(hex, 16u);
+    line.push_back('\t');
+    line.append(name);
+    line.push_back('\n');
+    return line;
+}
+
+std::string generic_utf8(const std::filesystem::path& path)
+{
+    const auto text = path.generic_u8string();
+    return std::string(text.begin(), text.end());
+}
+
+bool same_path(const std::filesystem::path& left, const std::filesystem::path& right)
+{
+    return left.lexically_normal() == right.lexically_normal();
+}
+
+const vise::luau::VehicleAddon* find_addon(const std::vector<vise::luau::VehicleAddon>& rows,
+                                           std::string_view id)
+{
+    for (const auto& row : rows) {
+        if (row.id == id)
+            return &row;
+    }
+    return nullptr;
+}
+
+bool vehicle_addons_tests()
+{
+    constexpr std::uint64_t kCreekHash = 5212437989764621ULL;
+    constexpr std::string_view kCreekHex = "001284af4acb2e0d";
+    constexpr std::uint64_t kKestrelHash = 0xb9b296cd940e3afeULL;
+    constexpr std::string_view kKestrelHex = "b9b296cd940e3afe";
+    constexpr std::uint64_t kExactHashLimit = 9007199254740992ULL;
+
+    CHECK(vise::luau::model_hash64("forge_kestrel") == kKestrelHash);
+    CHECK(vise::luau::model_hash64("ckw") == kCreekHash);
+    CHECK(vise::luau::model_hash64("CKW") == kCreekHash);
+    static_assert(static_cast<double>(kCreekHash) == 5212437989764621.0);
+    static_assert(kCreekHash <= kExactHashLimit);
+    static_assert(kKestrelHash > kExactHashLimit);
+
+    std::uint64_t parsed_hash = 1u;
+    CHECK(vise::luau::addon_hash_from_number(0.0, parsed_hash) && parsed_hash == 0u);
+    CHECK(vise::luau::addon_hash_from_number(static_cast<double>(kCreekHash), parsed_hash) &&
+          parsed_hash == kCreekHash);
+    CHECK(vise::luau::addon_hash_from_number(static_cast<double>(kExactHashLimit), parsed_hash) &&
+          parsed_hash == kExactHashLimit);
+    CHECK(!vise::luau::addon_hash_from_number(-1.0, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(1.5, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(static_cast<double>(kExactHashLimit) + 2.0, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(std::numeric_limits<double>::quiet_NaN(), parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(std::numeric_limits<double>::infinity(), parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(static_cast<double>(kKestrelHash), parsed_hash));
+
+    const auto creek_name = vise::luau::parse_addon_query("  Creek  ");
+    CHECK(creek_name.kind == vise::luau::AddonQueryKind::name);
+    CHECK(creek_name.name == "Creek");
+    const auto creek_hex = vise::luau::parse_addon_query(std::string(" ") + std::string(kCreekHex) + " ");
+    CHECK(creek_hex.kind == vise::luau::AddonQueryKind::hash && creek_hex.hash == kCreekHash);
+    const auto creek_prefixed = vise::luau::parse_addon_query(std::string("0X") + std::string(kCreekHex));
+    CHECK(creek_prefixed.kind == vise::luau::AddonQueryKind::hash && creek_prefixed.hash == kCreekHash);
+    const auto kestrel_hex = vise::luau::parse_addon_query(std::string(kKestrelHex));
+    CHECK(kestrel_hex.kind == vise::luau::AddonQueryKind::hash && kestrel_hex.hash == kKestrelHash);
+    const std::string kestrel_upper = [] {
+        std::string text(kKestrelHex);
+        for (char& ch : text) {
+            if (ch >= 'a' && ch <= 'f')
+                ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        return text;
+    }();
+    const auto kestrel_upper_query = vise::luau::parse_addon_query(kestrel_upper);
+    CHECK(kestrel_upper_query.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(kestrel_upper_query.hash == kKestrelHash);
+    CHECK(vise::luau::parse_addon_query("").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query("   ").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query("0x").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string("0x") + std::string(16u, 'f') + "1").kind ==
+          vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string("\tckw\n")).kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string(129u, 'a')).kind == vise::luau::AddonQueryKind::invalid);
+    const auto long_name = vise::luau::parse_addon_query(std::string(128u, 'a'));
+    CHECK(long_name.kind == vise::luau::AddonQueryKind::name && long_name.name.size() == 128u);
+    const auto decimal_text = vise::luau::parse_addon_query(std::to_string(kCreekHash));
+    CHECK(decimal_text.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(decimal_text.hash != kCreekHash);
+    const auto decimal_name = vise::luau::parse_addon_query("521243798976462");
+    CHECK(decimal_name.kind == vise::luau::AddonQueryKind::name);
+
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir({}).empty());
+    CHECK(vise::luau::list_vehicle_addons({}).empty());
+
+    TempDir missing("addon-missing");
+    CHECK(!missing.path.empty());
+    CHECK(vise::luau::list_vehicle_addons(missing.path).empty());
+    CHECK(vise::luau::list_vehicle_addons(missing.path / "no-such").empty());
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir(missing.path / "scripts").empty());
+    CHECK(write_text_file(missing.path / "not-a-dir", "x"));
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir(missing.path / "not-a-dir").empty());
+
+    const auto scripts = missing.path / "scripts";
+    CHECK(std::filesystem::create_directories(scripts));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+
+    CHECK(write_text_file(missing.path / "vise-vfs.ini",
+                          "[other]\nstream_dir = wrong\n[VFS]\nStream_Dir = \"packs/quoted\" ; note\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "packs" / "quoted"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir = ../outside\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir =\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+    CHECK(write_text_file(scripts / "vise-vfs.ini", "[vfs]\nstream_dir = from-scripts\n"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir = from-game\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "from-game"));
+    CHECK(std::filesystem::remove(missing.path / "vise-vfs.ini"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "from-scripts"));
+    CHECK(std::filesystem::remove(scripts / "vise-vfs.ini"));
+
+    TempDir absolute_root("addon-abs");
+    CHECK(!absolute_root.path.empty());
+    CHECK(write_text_file(missing.path / "vise-vfs.ini",
+                          "[vfs]\nstream_dir = " + generic_utf8(absolute_root.path) + "\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts), absolute_root.path));
+    CHECK(write_text_file(absolute_root.path / "VehicleForge" / "addons.tsv",
+                          addon_record("ckw", "Creek")));
+    const auto absolute_rows = vise::luau::list_vehicle_addons(
+        vise::luau::vehicle_addon_root_for_scripts_dir(scripts));
+    CHECK(absolute_rows.size() == 1u);
+    CHECK(absolute_rows[0].id == "ckw");
+    CHECK(absolute_rows[0].hash == kCreekHex);
+    std::string huge_ini(65537u, ' ');
+    huge_ini.replace(0u, 24u, "[vfs]\nstream_dir = nope\n");
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", huge_ini));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+
+    TempDir catalog("addon-catalog");
+    CHECK(!catalog.path.empty());
+    const auto stream = catalog.path / "mods" / "stream";
+    const std::string kestrel = addon_record("forge_kestrel", "Kestrel");
+    const std::string creek = addon_record("ckw", "Creek");
+    CHECK(creek.find(std::string(kCreekHex)) != std::string::npos);
+    CHECK(kestrel.find(std::string(kKestrelHex)) != std::string::npos);
+
+    CHECK(vise::luau::list_vehicle_addons(catalog.path).empty());
+    CHECK(write_text_file(stream / "VehicleSDKStudio" / "addons.tsv", kestrel));
+    const auto legacy_only = vise::luau::list_vehicle_addons(stream);
+    CHECK(legacy_only.size() == 1u);
+    CHECK(legacy_only[0].id == "forge_kestrel");
+    CHECK(legacy_only[0].name == "Kestrel");
+    CHECK(legacy_only[0].model == "forge_kestrel");
+    CHECK(legacy_only[0].hash == kKestrelHex);
+    CHECK(legacy_only[0].hash_value == kKestrelHash);
+    CHECK(legacy_only[0].maker.empty() && legacy_only[0].category.empty());
+    CHECK(legacy_only[0].path.ends_with("VehicleSDKStudio/addons.tsv"));
+    const auto nested = vise::luau::list_vehicle_addons(catalog.path);
+    CHECK(nested.size() == 1u && nested[0].id == "forge_kestrel");
+
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", ""));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+    CHECK(vise::luau::list_vehicle_addons(catalog.path).empty());
+
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", "this is not a record\n"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    CHECK(std::filesystem::remove(stream / "VehicleForge" / "addons.tsv"));
+    CHECK(vise::luau::list_vehicle_addons(stream).size() == 1u);
+
+    std::string mixed;
+    mixed += creek;
+    mixed += "\n";
+    mixed += "not a record\n";
+    mixed += "CKW\t" + std::string(kCreekHex) + "\tNope\n";
+    mixed += "ckw\t" + kestrel_upper + "\tBadHex\n";
+    mixed += "ckw\t0000000000000001\tMismatch\n";
+    mixed += std::string(65u, 'a') + "\t" + std::string(kCreekHex) + "\tTooLongId\n";
+    mixed += addon_record("edge", std::string(65u, 'B'));
+    mixed += addon_record(std::string(64u, 'a'), "Boundary");
+    mixed += addon_record("edge", std::string(64u, 'C'));
+    mixed += "ckw\t" + std::string(kCreekHex) + "\tCreek\textra\n";
+    mixed += "abcdef0123456789\t" + std::string(kCreekHex) + "\tWrongHash\n";
+    mixed += kestrel;
+    mixed += creek;
+    std::string crlf_bus = addon_record("crlf_bus", "Bus");
+    CHECK(!crlf_bus.empty() && crlf_bus.back() == '\n');
+    crlf_bus.pop_back();
+    crlf_bus += "\r\n";
+    mixed += crlf_bus;
+    mixed += addon_record("abcdef0123456789", "Hex Id");
+    std::string bom_mixed;
+    bom_mixed.push_back(static_cast<char>(0xEF));
+    bom_mixed.push_back(static_cast<char>(0xBB));
+    bom_mixed.push_back(static_cast<char>(0xBF));
+    bom_mixed += mixed;
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", bom_mixed));
+
+    const auto rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(rows.size() == 6u);
+    CHECK(rows[0].id == "ckw" && rows[0].name == "Creek" && rows[0].model == "ckw");
+    CHECK(rows[0].hash == kCreekHex && rows[0].hash_value == kCreekHash);
+    CHECK(rows[0].maker.empty() && rows[0].category.empty());
+    CHECK(rows[0].path.ends_with("VehicleForge/addons.tsv"));
+    CHECK(rows[1].id == std::string(64u, 'a') && rows[1].name == "Boundary");
+    CHECK(rows[2].id == "edge" && rows[2].name == std::string(64u, 'C'));
+    CHECK(rows[3].id == "forge_kestrel" && rows[3].name == "Kestrel");
+    CHECK(rows[4].id == "crlf_bus" && rows[4].name == "Bus");
+    CHECK(rows[5].id == "abcdef0123456789" && rows[5].name == "Hex Id");
+    CHECK(find_addon(rows, "ckw") != nullptr && find_addon(rows, "CKW") == nullptr);
+    const auto* hex_id = find_addon(rows, "abcdef0123456789");
+    CHECK(hex_id != nullptr);
+    const auto hex_id_query = vise::luau::parse_addon_query(hex_id->id);
+    CHECK(hex_id_query.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(hex_id_query.hash != hex_id->hash_value);
+    CHECK(vise::luau::addon_matches(*hex_id, hex_id_query));
+
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("ckw")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("CKW")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("  creek  ")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("FORGE_KESTREL")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("kestrel")));
+    CHECK(vise::luau::any_addon_matches(rows, creek_hex));
+    CHECK(vise::luau::any_addon_matches(rows, creek_prefixed));
+    CHECK(vise::luau::any_addon_matches(rows, kestrel_hex));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query(std::string("0x") + std::string(kKestrelHex))));
+    vise::luau::AddonQuery creek_number;
+    creek_number.kind = vise::luau::AddonQueryKind::hash;
+    creek_number.hash = kCreekHash;
+    CHECK(vise::luau::any_addon_matches(rows, creek_number));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("missing")));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query(std::to_string(kCreekHash))));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("")));
+    vise::luau::AddonQuery other_number;
+    other_number.kind = vise::luau::AddonQueryKind::hash;
+    other_number.hash = 1u;
+    CHECK(!vise::luau::any_addon_matches(rows, other_number));
+    CHECK(!vise::luau::any_addon_matches({}, creek_number));
+
+    std::string capped;
+    for (int i = 0; i < 257; ++i) {
+        std::string id = "car_";
+        if (i < 100)
+            id.push_back('0');
+        if (i < 10)
+            id.push_back('0');
+        id += std::to_string(i);
+        capped += addon_record(id, "N");
+    }
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", capped));
+    const auto capped_rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(capped_rows.size() == 256u);
+    CHECK(capped_rows.front().id == "car_000");
+    CHECK(capped_rows.back().id == "car_255");
+    CHECK(find_addon(capped_rows, "car_256") == nullptr);
+
+    std::string exact = creek;
+    CHECK(exact.size() < 65536u);
+    exact.append(65536u - exact.size(), '\n');
+    CHECK(exact.size() == 65536u);
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", exact));
+    const auto exact_rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(exact_rows.size() == 1u && exact_rows[0].id == "ckw");
+    exact.push_back('x');
+    CHECK(exact.size() == 65537u);
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", exact));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    CHECK(std::filesystem::remove_all(stream / "VehicleForge"));
+    CHECK(std::filesystem::create_directory(stream / "VehicleForge"));
+    CHECK(write_text_file(stream / "VehicleSDKStudio" / "addons.tsv", kestrel));
+    CHECK(vise::luau::list_vehicle_addons(stream).size() == 1u);
+    CHECK(std::filesystem::create_directories(stream / "VehicleForge" / "addons.tsv"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+    CHECK(std::filesystem::remove_all(stream / "VehicleForge"));
+    CHECK(write_text_file(stream / "VehicleForge", "not-a-directory"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    // Fallback root (e.g. %LOCALAPPDATA% on Windows) is consulted only when primary is absent.
+    TempDir fb_dir("addon-fallback");
+    CHECK(!fb_dir.path.empty());
+    CHECK(write_text_file(fb_dir.path / "VehicleForge" / "addons.tsv", creek));
+    const auto empty_primary = fb_dir.path / "empty_primary";
+    CHECK(std::filesystem::create_directories(empty_primary));
+    const auto fb_rows = vise::luau::list_vehicle_addons_with_fallback(empty_primary, fb_dir.path);
+    CHECK(fb_rows.size() == 1u && fb_rows[0].id == "ckw");
+    // An empty primary index is authoritative and does not fall back.
+    CHECK(write_text_file(empty_primary / "VehicleForge" / "addons.tsv", ""));
+    CHECK(vise::luau::list_vehicle_addons_with_fallback(empty_primary, fb_dir.path).empty());
+
+    Host bare;
+    CHECK(bare.start());
+    CHECK(bare.queue(R"lua(
+        assert(type(vise.vehicle_addons) == "table")
+        assert(type(vise.vehicle_addons.list) == "function")
+        assert(type(vise.vehicle_addons.has) == "function")
+        assert(#vise.vehicle_addons.list() == 0)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        assert(vise.vehicle_addons.has("Creek") == false)
+        assert(vise.vehicle_addons.has(5212437989764621) == false)
+        local function fails(fn)
+            assert(pcall(fn) == false)
+        end
+        fails(function() vise.vehicle_addons.has(nil) end)
+        fails(function() vise.vehicle_addons.has(true) end)
+        fails(function() vise.vehicle_addons.has({}) end)
+        fails(function() vise.vehicle_addons.list = nil end)
+        fails(function() vise.vehicle_addons.extra = 1 end)
+        vise.log("addons_unwatched_ok")
+    )lua") == VISE_OK);
+    CHECK(bare.core.dispatch(0.016) == VISE_OK);
+    CHECK(bare.logs.reload_failures == 0u && bare.logs.tick_failures == 0u);
+    CHECK(bare.logs.last_info() == "addons_unwatched_ok");
+    bare.plugin.stop();
+
+    TempDir watched_missing("addon-watch-missing");
+    CHECK(!watched_missing.path.empty());
+    const auto missing_scripts = watched_missing.path / "scripts";
+    CHECK(write_text_file(missing_scripts / "probe.luau", R"lua(
+        assert(#vise.vehicle_addons.list() == 0)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        assert(vise.vehicle_addons.has("001284af4acb2e0d") == false)
+        assert(vise.vehicle_addons.has(5212437989764621) == false)
+        vise.log("addons_missing_ok")
+    )lua"));
+    Host missing_host;
+    CHECK(missing_host.start());
+    CHECK(missing_host.watch(missing_scripts) == VISE_OK);
+    CHECK(missing_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(missing_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(missing_host.logs.reload_failures == 0u && missing_host.logs.tick_failures == 0u);
+    CHECK(missing_host.logs.last_info() == "addons_missing_ok");
+    missing_host.plugin.stop();
+
+    TempDir watched_forge("addon-watch-forge");
+    CHECK(!watched_forge.path.empty());
+    const auto forge_scripts = watched_forge.path / "scripts";
+    const auto forge_stream = watched_forge.path / "data" / "stream";
+    std::string forge_catalog = creek;
+    forge_catalog += "not a record\n";
+    forge_catalog += "CKW\t" + std::string(kCreekHex) + "\tNope\n";
+    forge_catalog += std::string(65u, 'd') + "\t" + std::string(kCreekHex) + "\tToo\n";
+    forge_catalog += kestrel;
+    forge_catalog += creek;
+    CHECK(write_text_file(forge_stream / "VehicleForge" / "addons.tsv", forge_catalog));
+    CHECK(write_text_file(forge_stream / "VehicleSDKStudio" / "addons.tsv",
+                          addon_record("legacy_only", "Legacy")));
+    CHECK(write_text_file(watched_forge.path / "vise-vfs.ini", "[vfs]\nstream_dir = data/stream\n"));
+    const auto forge_rows = vise::luau::list_vehicle_addons(forge_stream);
+    CHECK(forge_rows.size() == 2u);
+    CHECK(forge_rows[0].id == "ckw" && forge_rows[1].id == "forge_kestrel");
+    const std::string forge_source =
+        "local list = vise.vehicle_addons.list()\n"
+        "assert(#list == 2)\n"
+        "local function row(item, id, name, hash)\n"
+        "    assert(item.id == id)\n"
+        "    assert(item.name == name)\n"
+        "    assert(item.model == id)\n"
+        "    assert(item.hash == hash)\n"
+        "    assert(item.maker == \"\")\n"
+        "    assert(item.category == \"\")\n"
+        "    assert(string.find(item.path, \"VehicleForge/addons.tsv\", 1, true) ~= nil)\n"
+        "end\n"
+        "row(list[1], \"ckw\", \"Creek\", \"" + std::string(kCreekHex) + "\")\n"
+        "row(list[2], \"forge_kestrel\", \"Kestrel\", \"" + std::string(kKestrelHex) + "\")\n"
+        "assert(vise.vehicle_addons.has(\"ckw\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"CKW\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"  Creek  \") == true)\n"
+        "assert(vise.vehicle_addons.has(\"FORGE_KESTREL\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"kestrel\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"legacy_only\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"" + std::string(kCreekHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"0x" + std::string(kCreekHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"0X" + std::string(kKestrelHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(" + std::to_string(kCreekHash) + ") == true)\n"
+        "assert(vise.vehicle_addons.has(\"" + std::to_string(kCreekHash) + "\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"missing\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"\") == false)\n"
+        "assert(vise.vehicle_addons.has(-1) == false)\n"
+        "assert(vise.vehicle_addons.has(1.5) == false)\n"
+        "assert(vise.vehicle_addons.has(0/0) == false)\n"
+        "assert(vise.vehicle_addons.has(1/0) == false)\n"
+        "assert(vise.vehicle_addons.has(9007199254740994) == false)\n"
+        "assert(vise.vehicle_addons.has(string.rep(\"a\", 129)) == false)\n"
+        "assert(vise.vehicle_addons.has(string.char(1)) == false)\n"
+        "local function fails(fn)\n"
+        "    assert(pcall(fn) == false)\n"
+        "end\n"
+        "fails(function() vise.vehicle_addons.has(nil) end)\n"
+        "fails(function() vise.vehicle_addons.has({}) end)\n"
+        "vise.log(\"addons_forge_ok\")\n";
+    CHECK(write_text_file(forge_scripts / "probe.luau", forge_source));
+    Host forge_host;
+    CHECK(forge_host.start());
+    CHECK(forge_host.watch(forge_scripts) == VISE_OK);
+    CHECK(forge_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(forge_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(forge_host.logs.reload_failures == 0u && forge_host.logs.tick_failures == 0u);
+    CHECK(forge_host.logs.last_info() == "addons_forge_ok");
+    forge_host.plugin.stop();
+
+    TempDir watched_legacy("addon-watch-legacy");
+    CHECK(!watched_legacy.path.empty());
+    const auto legacy_scripts = watched_legacy.path / "scripts";
+    CHECK(write_text_file(watched_legacy.path / "mods" / "stream" / "VehicleSDKStudio" / "addons.tsv",
+                          kestrel));
+    CHECK(write_text_file(legacy_scripts / "probe.luau", R"lua(
+        local list = vise.vehicle_addons.list()
+        assert(#list == 1)
+        assert(list[1].id == "forge_kestrel")
+        assert(list[1].name == "Kestrel")
+        assert(list[1].model == "forge_kestrel")
+        assert(list[1].hash == "b9b296cd940e3afe")
+        assert(list[1].maker == "")
+        assert(list[1].category == "")
+        assert(string.find(list[1].path, "VehicleSDKStudio/addons.tsv", 1, true) ~= nil)
+        assert(vise.vehicle_addons.has("forge_kestrel") == true)
+        assert(vise.vehicle_addons.has("KESTREL") == true)
+        assert(vise.vehicle_addons.has("0xb9b296cd940e3afe") == true)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        vise.log("addons_legacy_ok")
+    )lua"));
+    Host legacy_host;
+    CHECK(legacy_host.start());
+    CHECK(legacy_host.watch(legacy_scripts) == VISE_OK);
+    CHECK(legacy_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(legacy_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(legacy_host.logs.reload_failures == 0u && legacy_host.logs.tick_failures == 0u);
+    CHECK(legacy_host.logs.last_info() == "addons_legacy_ok");
+    legacy_host.plugin.stop();
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -16129,8 +16599,10 @@ int main(int argc, char** argv)
         return v070_api_tests() ? 0 : 1;
     if (scenario == "anim")
         return anim_library_tests() ? 0 : 1;
+    if (scenario == "vehicle_addons")
+        return vehicle_addons_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, or v070\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, or vehicle_addons\n",
         stderr);
     return 2;
 }

@@ -8124,6 +8124,28 @@ type ViseAnimApi = {
     list_custom: () -> { ViseAnimCustomAsset },
 }
 
+type ViseVehicleAddon = {
+    id: string,
+    name: string,
+    -- Internal model id. The session index uses the same text as `id`.
+    model: string,
+    -- model_hash64(id): sixteen lowercase hex digits. A u64 does not fit in a Luau number.
+    hash: string,
+    maker: string,
+    category: string,
+    -- Generic path of the addons.tsv file this record was read from.
+    path: string,
+}
+
+type ViseVehicleAddonsApi = {
+    -- Vehicle Forge add-ons from VehicleForge/addons.tsv under mods/stream (or [vfs] stream_dir
+    -- in vise-vfs.ini), falling back in a live Windows game session to %LOCALAPPDATA%/VehicleForge/addons.tsv.
+    -- The legacy VehicleSDKStudio/addons.tsv file is used only when the current index is absent.
+    list: () -> { ViseVehicleAddon },
+    -- Model id, display name, sixteen hex digits, a 0x hash, or an exact integer up to 2^53.
+    has: (model_or_hash: string | number) -> boolean,
+}
+
 type ViseShopItemOptions = {
     -- 0 (the default) injects into every weapon or shop collection.
     -- A non-zero value must be fully present in the collection's packed filter bits.
@@ -8193,6 +8215,7 @@ type ViseApi = {
     subtitle: ViseSubtitleApi,
     wardrobe: ViseWardrobeApi,
     anim: ViseAnimApi,
+    vehicle_addons: ViseVehicleAddonsApi,
     shop: ViseShopApi,
     spawn: ViseSpawnApi,
 }

@@ -9,6 +9,7 @@
 
 #include "anim_runtime.hpp"
 #include "directory_watch.hpp"
+#include "vehicle_addons.hpp"
 #include "guarded_read.hpp"
 #include "hot_state.hpp"
 #include "input_keys.hpp"
@@ -2162,6 +2163,9 @@ private:
     static int shop_clear(lua_State*);
     static int shop_observed_count(lua_State*);
     static const vise_shop_catalog_api_v1* shop_api(lua_State* vm);
+    static int vehicle_addons_list(lua_State*);
+    static int vehicle_addons_has(lua_State*);
+    static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -3125,6 +3129,14 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "observed_count");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "shop");
+
+    lua_createtable(vm, 0, 2);
+    lua_pushcfunction(vm, vehicle_addons_list, "vise.vehicle_addons.list");
+    lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, vehicle_addons_has, "vise.vehicle_addons.has");
+    lua_setfield(vm, -2, "has");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "vehicle_addons");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -12285,6 +12297,103 @@ int Script::shop_observed_count(lua_State* vm)
     const auto* api = shop_api(vm);
     const uint32_t count = api ? api->get_observed_count(api->ctx) : 0u;
     lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+namespace {
+
+void push_lstring_field(lua_State* vm, const char* key, std::string_view value)
+{
+    lua_pushlstring(vm, value.data(), value.size());
+    lua_setfield(vm, -2, key);
+}
+
+void push_vehicle_addon(lua_State* vm, const vise::luau::VehicleAddon& addon)
+{
+    lua_createtable(vm, 0, 7);
+    push_lstring_field(vm, "id", addon.id);
+    push_lstring_field(vm, "name", addon.name);
+    push_lstring_field(vm, "model", addon.model);
+    push_lstring_field(vm, "hash", addon.hash);
+    push_lstring_field(vm, "maker", addon.maker);
+    push_lstring_field(vm, "category", addon.category);
+    push_lstring_field(vm, "path", addon.path);
+}
+
+} // namespace
+
+// Catalog root follows the watched scripts directory: vise-vfs.ini [vfs] stream_dir,
+// otherwise <game>/mods/stream, falling back in a live Windows game session to
+// %LOCALAPPDATA%/VehicleForge/addons.tsv (Vehicle Forge's default session index).
+std::vector<vise::luau::VehicleAddon> Script::vehicle_addons_for(lua_State* vm)
+{
+    std::vector<vise::luau::VehicleAddon> addons;
+    try {
+        const auto& self = script(vm);
+        if (self.runtime_ == nullptr || !self.runtime_->directory.has_value())
+            return addons;
+        const std::filesystem::path primary = vise::luau::vehicle_addon_root_for_scripts_dir(
+            self.runtime_->directory->directory());
+        std::filesystem::path fallback;
+#ifdef _WIN32
+        const vise_host_api_v1* raw_host = self.runtime_->host.get();
+        if (raw_host != nullptr &&
+            raw_host->size >= offsetof(vise_host_api_v1, target_image) + sizeof(raw_host->target_image) &&
+            raw_host->target_image != nullptr) {
+            vise_target_image_info_v1 img{};
+            img.size = sizeof(img);
+            if (raw_host->target_image(raw_host->ctx, &img) == VISE_OK) {
+                wchar_t local_app[32768]{};
+                const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, 32768u);
+                if (len > 0u && len < 32768u)
+                    fallback = std::filesystem::path(local_app);
+            }
+        }
+#endif
+        addons = vise::luau::list_vehicle_addons_with_fallback(primary, fallback);
+    } catch (...) {
+        addons.clear();
+    }
+    return addons;
+}
+
+int Script::vehicle_addons_list(lua_State* vm)
+{
+    const auto addons = vehicle_addons_for(vm);
+    lua_createtable(vm, static_cast<int>(addons.size()), 0);
+    for (std::size_t i = 0u; i < addons.size(); ++i) {
+        push_vehicle_addon(vm, addons[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::vehicle_addons_has(lua_State* vm)
+{
+    vise::luau::AddonQuery query;
+    const int arg_type = lua_type(vm, 1);
+    if (arg_type == LUA_TNUMBER) {
+        std::uint64_t hash = 0u;
+        if (!vise::luau::addon_hash_from_number(lua_tonumber(vm, 1), hash)) {
+            lua_pushboolean(vm, 0);
+            return 1;
+        }
+        query.kind = vise::luau::AddonQueryKind::hash;
+        query.hash = hash;
+    } else if (arg_type == LUA_TSTRING) {
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, 1, &length);
+        query = vise::luau::parse_addon_query(
+            std::string_view(text != nullptr ? text : "", length));
+        if (query.kind == vise::luau::AddonQueryKind::invalid) {
+            lua_pushboolean(vm, 0);
+            return 1;
+        }
+    } else {
+        luaL_argerror(vm, 1, "string or number expected");
+    }
+
+    lua_pushboolean(vm, vise::luau::any_addon_matches(vehicle_addons_for(vm), query) ? 1 : 0);
     return 1;
 }
 
