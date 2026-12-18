@@ -16134,7 +16134,7 @@ bool vehicle_addons_tests()
     CHECK(creek_prefixed.kind == vise::luau::AddonQueryKind::hash && creek_prefixed.hash == kCreekHash);
     const auto kestrel_hex = vise::luau::parse_addon_query(std::string(kKestrelHex));
     CHECK(kestrel_hex.kind == vise::luau::AddonQueryKind::hash && kestrel_hex.hash == kKestrelHash);
-    const std::string kestrel_upper = [] {
+    const std::string kestrel_upper = [&] {
         std::string text(kKestrelHex);
         for (char& ch : text) {
             if (ch >= 'a' && ch <= 'f')
