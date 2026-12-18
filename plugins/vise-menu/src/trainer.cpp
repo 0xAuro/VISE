@@ -2820,28 +2820,39 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
 
     if (st.god_mode) {
         const bool changed_ped = !handles_equal(ext.god_mode_ped, ped);
-        if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
+        if (ext.god_mode_ped.valid() && changed_ped &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
         }
+        // PLAYER::SET_PLAYER_INVINCIBLE (0x7FB384F8DD8F14DF) is not damage immunity.
+        // Its handler writes CPedECS_C33+0x1078 byte +0x14C, the action-mode latch
+        // next to SET_PED_USING_ACTION_MODE's duration at +0x148. Calling it, on
+        // toggle or every tick, forces the combat/action idle and #275 never
+        // clears that latch because the same tick records it as the baseline (#336).
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
-        inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, true);
         if (changed_ped) {
+            const bool action_before = inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped);
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
+            if (!action_before &&
+                inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped) &&
+                !inv_.call<bool>(natives::hash::IS_PLAYER_FREE_AIMING, pid)) {
+                inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
+            }
             ext.god_mode_ped = ped;
             ext.god_mode_falling = false;
             ext.god_mode_ragdoll = false;
-            ext.god_mode_action_before_fall = true;
+            ext.god_mode_action_before_fall = action_before;
         }
 
         // A protected fall can leave action mode latched after the get-up task.
         // Restore the pre-fall state once, after a fall that reached ragdoll.
+        // The enable tick keeps the sample taken before SET_ENTITY_INVINCIBLE.
         const bool falling = inv_.call<bool>(natives::hash::IS_PED_FALLING, ped);
         const bool ragdoll = inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped);
         if (falling || ragdoll) {
             ext.god_mode_falling |= falling;
             ext.god_mode_ragdoll |= ragdoll;
-        } else {
+        } else if (!changed_ped) {
             const bool action = inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped);
             if (ext.god_mode_falling && ext.god_mode_ragdoll &&
                 !ext.god_mode_action_before_fall && action &&
@@ -2859,11 +2870,18 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
+            inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ext.god_mode_ped, false, int32_t{-1});
         }
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
+        // false clears the +0x14C latch. It does not clear the duration at +0x148
+        // or the combat idle, so action mode is cleared explicitly too.
         inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, false);
         inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, false);
+        inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
         ext.god_mode_ped = {};
+        ext.god_mode_falling = false;
+        ext.god_mode_ragdoll = false;
+        ext.god_mode_action_before_fall = true;
         prev_god_mode_ = false;
     }
 
@@ -8183,6 +8201,16 @@ void Trainer::shutdown_restore() {
 
     const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
     inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, false);
+    auto clear_action_mode = [&](vise::NativeHandle p) {
+        if (!p.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, p)) {
+            return;
+        }
+        inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, p, false, int32_t{-1});
+    };
+    clear_action_mode(active_ped);
+    if (ped.valid() && !handles_equal(ped, active_ped)) {
+        clear_action_mode(ped);
+    }
     inv_.call<void>(natives::hash::SET_EXPLOSIVE_AMMO_CHEAT, pid, false);
     inv_.call<void>(natives::hash::SET_FORCE_PLAYER_CHEAT_FLAG, pid, false);
     inv_.call<void>(natives::hash::SET_MAX_WANTED_LEVEL, static_cast<int32_t>(kMaxWantedStars));

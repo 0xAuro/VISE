@@ -2386,27 +2386,52 @@ void test_1021_native_abi_fixes() {
         }
     }
 
-    // 2. God Mode calls real PLAYER::SET_PLAYER_INVINCIBLE (0x7FB384F8DD8F14DF, 2 cells: i32, bool),
-    //    NOT misnamed SET_POLICE_IGNORE_PLAYER (0x3CDC5451252F7504).
+    // 2. God Mode uses ENTITY::SET_ENTITY_INVINCIBLE only.
+    //    PLAYER::SET_PLAYER_INVINCIBLE (0x7FB384F8DD8F14DF) writes the action-mode
+    //    byte at CPedECS_C33+0x1078+0x14C and must not run while God Mode is on (#336).
     {
+        auto count_hash = [&](uint64_t h) {
+            int n = 0;
+            for (const auto& c : mock.calls) {
+                if (c.hash == h) {
+                    ++n;
+                }
+            }
+            return n;
+        };
         mock.calls.clear();
+        mock.action_mode = false;
         MenuPage self_page = trainer.build_page("self");
         const MenuRow* god = find_row(self_page, "God Mode");
         CHECK(god != nullptr && god->on_toggle);
         god->on_toggle(true);
         trainer.on_script_tick(0.016);
 
-        const auto* c_pinv = find_last_call(natives::hash::SET_PLAYER_INVINCIBLE);
-        CHECK(c_pinv != nullptr);
-        if (c_pinv) {
-            CHECK(c_pinv->arg_count == 2u);
-            CHECK(static_cast<int32_t>(c_pinv->args[0]) == mock.player_id);
-            CHECK(c_pinv->args[1] == 1u);
-        }
+        CHECK(find_last_call(natives::hash::SET_PLAYER_INVINCIBLE) == nullptr);
+        CHECK(count_hash(natives::hash::SET_ENTITY_INVINCIBLE) == 1);
         const auto* c_einv = find_last_call(natives::hash::SET_ENTITY_INVINCIBLE);
         CHECK(c_einv != nullptr && c_einv->arg_count == 3u &&
               c_einv->args[0] == mock.ped.lo && c_einv->args[1] == mock.ped.hi && c_einv->args[2] == 1u);
+        CHECK(find_last_call(natives::hash::SET_PED_USING_ACTION_MODE) == nullptr);
         CHECK(find_last_call(natives::hash::SET_POLICE_IGNORE_PLAYER) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_PROOFS) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_HEALTH) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_MAX_HEALTH) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_PED_CAN_RAGDOLL) == nullptr);
+        CHECK(find_last_call(natives::hash::CLEAR_PED_BLOOD_DAMAGE) == nullptr);
+        CHECK(find_last_call(natives::hash::FORCE_SET_PED_ARMOUR_ON_BODY_PART) == nullptr);
+        constexpr uint64_t kMisnamedSetPedArmour = 0x344739AAF8F29535ULL;
+        CHECK(find_last_call(kMisnamedSetPedArmour) == nullptr);
+
+        // Steady ticks must not re-apply invincibility or touch action mode.
+        mock.calls.clear();
+        trainer.on_script_tick(0.016);
+        trainer.on_script_tick(0.016);
+        CHECK(find_last_call(natives::hash::SET_PLAYER_INVINCIBLE) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_INVINCIBLE) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_PED_USING_ACTION_MODE) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_PROOFS) == nullptr);
+        CHECK(mock.action_mode == false);
     }
 
     // A ragdoll from a protected fall clears only the action mode raised by that fall.
@@ -2437,6 +2462,63 @@ void test_1021_native_abi_fixes() {
         trainer.on_script_tick(0.016);
         CHECK(mock.action_mode && find_last_call(natives::hash::SET_PED_USING_ACTION_MODE) == nullptr);
         mock.action_mode = false;
+    }
+
+    // Toggle-off drops invincibility and the combat/action latch, then stays quiet.
+    {
+        mock.action_mode = true;
+        mock.calls.clear();
+        MenuPage self_page = trainer.build_page("self");
+        const MenuRow* god = find_row(self_page, "God Mode");
+        CHECK(god != nullptr && god->on_toggle);
+        god->on_toggle(false);
+        trainer.on_script_tick(0.016);
+
+        int pinv_at = -1;
+        int einv_at = -1;
+        int action_at = -1;
+        int pinv_n = 0;
+        int einv_n = 0;
+        int action_n = 0;
+        for (int i = 0; i < static_cast<int>(mock.calls.size()); ++i) {
+            const auto& c = mock.calls[static_cast<std::size_t>(i)];
+            if (c.hash == natives::hash::SET_PLAYER_INVINCIBLE) {
+                pinv_at = i;
+                ++pinv_n;
+            } else if (c.hash == natives::hash::SET_ENTITY_INVINCIBLE) {
+                einv_at = i;
+                ++einv_n;
+            } else if (c.hash == natives::hash::SET_PED_USING_ACTION_MODE) {
+                action_at = i;
+                ++action_n;
+            }
+        }
+        CHECK(pinv_n == 1 && einv_n == 1 && action_n == 1);
+        CHECK(pinv_at >= 0 && einv_at > pinv_at && action_at > einv_at);
+        const auto* c_pinv = find_last_call(natives::hash::SET_PLAYER_INVINCIBLE);
+        CHECK(c_pinv != nullptr && c_pinv->arg_count == 2u &&
+              static_cast<int32_t>(c_pinv->args[0]) == mock.player_id && c_pinv->args[1] == 0u);
+        const auto* c_einv = find_last_call(natives::hash::SET_ENTITY_INVINCIBLE);
+        CHECK(c_einv != nullptr && c_einv->arg_count == 3u &&
+              c_einv->args[0] == mock.ped.lo && c_einv->args[1] == mock.ped.hi && c_einv->args[2] == 0u);
+        const auto* c_act = find_last_call(natives::hash::SET_PED_USING_ACTION_MODE);
+        CHECK(c_act != nullptr && c_act->arg_count == 4u &&
+              c_act->args[0] == mock.ped.lo && c_act->args[1] == mock.ped.hi &&
+              c_act->args[2] == 0u && static_cast<int32_t>(c_act->args[3]) == -1);
+        CHECK(mock.action_mode == false);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_PROOFS) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_HEALTH) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_PED_CAN_RAGDOLL) == nullptr);
+
+        mock.calls.clear();
+        trainer.on_script_tick(0.016);
+        CHECK(find_last_call(natives::hash::SET_PLAYER_INVINCIBLE) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_ENTITY_INVINCIBLE) == nullptr);
+        CHECK(find_last_call(natives::hash::SET_PED_USING_ACTION_MODE) == nullptr);
+
+        mock.action_mode = false;
+        god->on_toggle(true);
+        trainer.on_script_tick(0.016);
     }
 
     // 3. Real 6-Zone Body Armour + exact 7-cell ENTITY::SET_ENTITY_HEALTH (never calls misnamed SET_PED_ARMOUR).

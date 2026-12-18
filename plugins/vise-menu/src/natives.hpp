@@ -31,7 +31,11 @@ inline constexpr uint64_t SET_PLAYER_WANTED_LEVEL            = 0x88C97E5E37D82C5
 inline constexpr uint64_t SET_POLICE_IGNORE_PLAYER           = 0x3CDC5451252F7504ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_EVERYONE_IGNORE_PLAYER         = 0x76DA47ADCB9CF589ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t IS_PLAYER_FREE_AIMING              = 0xB41E31626C906982ULL; // (i32 player) -> bool
-inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL; // (i32, b) -> void (2 -> 0)
+// (i32 playerIdx, b) -> void (2 -> 0). NOT damage immunity.
+// Impl 0x045109E0 writes CPedPlayerControlComponent (CPedECS_C33+0x1078) byte +0x14C,
+// the action-mode latch beside SET_PED_USING_ACTION_MODE's duration dword at +0x148.
+// A true write forces the combat/action idle (#336). Real invincibility is SET_ENTITY_INVINCIBLE.
+inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL;
 inline constexpr uint64_t SET_WANTED_ACTION_IGNORED_FOR_PED  = 0xC6E004E4798B2EC7ULL; // (Ped, b) -> void (3 -> 0)
 // Criminal record & heat (LAW::, 1.0.2.1). Layouts from docs/re-shards rage.tools sweep;
 // only _GET_NUM_LAW_PURSUERS and _SUPPRESS_WITNESS_REPORTS_FOR_PED match an SDK vise::game::Law wrapper.
