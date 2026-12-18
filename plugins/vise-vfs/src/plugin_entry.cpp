@@ -171,6 +171,8 @@ struct VfsRuntime {
     std::string last_l2_stats_label{};
     std::atomic<bool> menu_stats_dirty{false};
     uint64_t last_anim_catalog_gen = 0u;
+    // Title thread only. One headroom line after the stream hook is live.
+    bool streaming_pool_headroom_logged = false;
 
     VfsRuntime() = default;
     VfsRuntime(const VfsRuntime&) = delete;
@@ -423,6 +425,24 @@ void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats&
         for (const auto& note : st.stem_collisions) {
             log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] stem collision: " + note);
         }
+    }
+}
+
+void log_streaming_pool_headroom_once(VfsRuntime& rt) noexcept {
+    if (rt.streaming_pool_headroom_logged || !rt.stream_hook.installed()) {
+        return;
+    }
+    rt.streaming_pool_headroom_logged = true;
+    try {
+        const std::vector<vise_vfs::StreamingPoolEntry> pools = vise_vfs::snapshot_streaming_pools_1021();
+        const std::string summary = vise_vfs::format_addon_pool_headroom_summary(pools);
+        if (summary.empty()) {
+            return;
+        }
+        const bool low = summary.find("[LOW]") != std::string::npos;
+        log_msg(rt.host, low ? VISE_LOG_WARN : VISE_LOG_INFO,
+                std::string("[vise-vfs] streaming pool headroom: ") + summary);
+    } catch (...) {
     }
 }
 
@@ -1190,6 +1210,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
         log_status_snapshot(*rt);
     }
+    log_streaming_pool_headroom_once(*rt);
     publish_anim_catalog(*rt);
 }
 

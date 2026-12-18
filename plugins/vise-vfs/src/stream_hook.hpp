@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stream_index.hpp"
+#include "streaming_pools.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -132,6 +133,10 @@ struct StartupManifest {
     }
     return parse_startup_resource_manifest(input);
 }
+
+// Read-only snapshot of standard rows in the 1.0.2.1 `g_StreamingModuleTable`
+// (RVA 0x0764AA10, 255 pointers). Empty when that image is not mapped.
+[[nodiscard]] std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021() noexcept;
 
 // Runtime inline hook on GTA VI 1.0.2.1 `strPackfileManager::RegisterStreamingFile`
 // (RVA 0x0258E220, exact 16-byte position-independent prologue) paired with

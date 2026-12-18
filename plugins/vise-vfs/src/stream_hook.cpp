@@ -1329,4 +1329,44 @@ bool StreamHook::installed() const noexcept {
 #endif
 }
 
+std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021() noexcept {
+#if !VISE_VFS_STREAM_WIN64
+    return {};
+#else
+    try {
+        const uintptr_t base = find_scarlett_game_base();
+        constexpr uintptr_t kTableBytes = kStreamingModuleTableCount * sizeof(uintptr_t);
+        if (base == 0u ||
+            base > std::numeric_limits<uintptr_t>::max() - kRvaStreamingModuleTable1021 ||
+            base + kRvaStreamingModuleTable1021 >
+                std::numeric_limits<uintptr_t>::max() - (kTableBytes - 1u)) {
+            return {};
+        }
+        const uintptr_t table = base + kRvaStreamingModuleTable1021;
+        std::vector<StreamingPoolEntry> pools;
+        pools.reserve(48u);
+        for (std::size_t index = 0u; index < kStreamingModuleTableCount; ++index) {
+            const uintptr_t slot = table + index * sizeof(uintptr_t);
+            uintptr_t mod = 0u;
+            if (!safe_read_ptr(slot, mod) || mod == 0u ||
+                mod > std::numeric_limits<uintptr_t>::max() - (kStreamingModuleHeaderSize - 1u)) {
+                continue;
+            }
+            std::array<uint8_t, kStreamingModuleHeaderSize> raw{};
+            if (!safe_read_bytes(mod, raw.data(), raw.size())) {
+                continue;
+            }
+            std::optional<StreamingPoolEntry> parsed = parse_streaming_module_header(
+                raw.data(), raw.size(), static_cast<uint32_t>(index));
+            if (parsed.has_value()) {
+                pools.push_back(std::move(*parsed));
+            }
+        }
+        return pools;
+    } catch (...) {
+        return {};
+    }
+#endif
+}
+
 } // namespace vise_vfs

@@ -3,6 +3,7 @@
 #include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
+#include "streaming_pools.hpp"
 #include "vfs_config.hpp"
 #include "vfs_device_wrapper.hpp"
 #include "vfs_index.hpp"
@@ -3162,6 +3163,184 @@ void test_phase2_probe() {
     std::filesystem::remove(root);
 }
 
+void test_streaming_pool_headroom() {
+    using namespace vise_vfs;
+
+    struct Spec {
+        uint32_t type_id = 0u;
+        uint32_t base_index = 0u;
+        uint32_t pool_id = 0u;
+        uint32_t capacity = 0u;
+        uint32_t capacity_copy = 0u;
+        uint32_t used = 0u;
+        uint32_t stride = 0u;
+        const char* name = "";
+        const char* ext = "";
+    };
+
+    const auto make_header = [](const Spec& spec) {
+        std::array<uint8_t, kStreamingModuleHeaderSize> raw{};
+        const auto put_u32 = [&](std::size_t offset, uint32_t value) {
+            raw[offset] = static_cast<uint8_t>(value & 0xFFu);
+            raw[offset + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+            raw[offset + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+            raw[offset + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+        };
+        put_u32(0x08u, spec.base_index);
+        put_u32(0x0Cu, spec.pool_id);
+        put_u32(0x10u, spec.capacity);
+        put_u32(0x30u, spec.type_id);
+        put_u32(0x40u, spec.stride);
+        put_u32(0x44u, spec.capacity_copy);
+        put_u32(0x48u, spec.used);
+        if (spec.name != nullptr) {
+            for (std::size_t i = 0u; spec.name[i] != '\0' && i < 19u; ++i) {
+                raw[0x18u + i] = static_cast<uint8_t>(spec.name[i]);
+            }
+        }
+        if (spec.ext != nullptr) {
+            for (std::size_t i = 0u; spec.ext[i] != '\0' && i < 15u; ++i) {
+                raw[0x70u + i] = static_cast<uint8_t>(spec.ext[i]);
+            }
+        }
+        return raw;
+    };
+
+    const auto expect_pool = [&](const Spec& spec, const char* label) {
+        const auto raw = make_header(spec);
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), spec.type_id);
+        check(parsed.has_value(), label);
+        if (!parsed.has_value()) {
+            return;
+        }
+        check(parsed->type_id == spec.type_id && parsed->base_index == spec.base_index &&
+                  parsed->pool_id == spec.pool_id && parsed->capacity == spec.capacity &&
+                  parsed->used == spec.used &&
+                  parsed->free_slots == spec.capacity - spec.used &&
+                  parsed->stride == spec.stride && parsed->name == spec.name &&
+                  parsed->ext == spec.ext,
+              label);
+    };
+
+    expect_pool({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"},
+                "MapTypesStore ztyp header parses with 1192 free");
+    expect_pool({3u, 247753u, 5u, 64600u, 64600u, 55488u, 8u, "FragmentStore", "zft"},
+                "FragmentStore zft header parses with 9112 free");
+    expect_pool({64u, 1165340u, 33u, 800u, 800u, 443u, 16u, "NetworkDefStore", "mrf"},
+                "NetworkDefStore mrf header parses with 357 free");
+
+    const auto reject = [&](const Spec& spec, uint32_t expected, std::size_t size, const char* label) {
+        const auto raw = make_header(spec);
+        check(!parse_streaming_module_header(raw.data(), size, expected).has_value(), label);
+    };
+
+    reject({0u, 1u, 1u, 12005u, 28u, 1u, 8u, "Archive", "ztyp"}, 0u, kStreamingModuleHeaderSize,
+           "Archive-style +0x10 != +0x44 is rejected");
+    reject({79u, 1u, 1u, 33952u, 24480u, 1u, 8u, "NavMeshes", "ztyp"}, 79u, kStreamingModuleHeaderSize,
+           "NavMeshes-style +0x10 != +0x44 is rejected");
+    reject({100u, 1u, 1u, 33696u, 13u, 1u, 8u, "SpatialNav", "ztyp"}, 100u, kStreamingModuleHeaderSize,
+           "SpatialNav-style +0x10 != +0x44 is rejected");
+
+    reject({74u, 748275u, 19u, 7500u, 7500u, 7501u, 16u, "MapTypesStore", "ztyp"}, 74u,
+           kStreamingModuleHeaderSize, "used > capacity is rejected");
+    reject({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"}, 73u,
+           kStreamingModuleHeaderSize, "type_id != expected table index is rejected");
+
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        raw[0x70u] = 0xE9u;
+        check(!parse_streaming_module_header(raw.data(), raw.size(), 74u).has_value(),
+              "non-ASCII extension is rejected");
+    }
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        check(!parse_streaming_module_header(raw.data(), kStreamingModuleHeaderSize - 1u, 74u).has_value(),
+              "truncated module header is rejected");
+        check(!parse_streaming_module_header(nullptr, kStreamingModuleHeaderSize, 74u).has_value(),
+              "null module header is rejected");
+        check(!parse_streaming_module_header(nullptr, 0u, 74u).has_value(),
+              "null empty module header is rejected");
+    }
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        raw[0x18u] = 0x90u;
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), 74u);
+        check(parsed.has_value() && parsed->name.empty() && parsed->ext == "ztyp" &&
+                  parsed->free_slots == 1192u,
+              "non-ASCII inline name falls back to empty and keeps the extension");
+    }
+    {
+        Spec full = {74u, 1u, 1u, 2000000u, 2000000u, 2000000u, 4096u, "Edge", "ztyp"};
+        const auto raw = make_header(full);
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), 74u);
+        check(parsed.has_value() && parsed->free_slots == 0u && parsed->stride == 4096u,
+              "capacity 2000000, stride 4096, and used == capacity are accepted");
+        full.stride = 0u;
+        const auto zero_stride = make_header(full);
+        check(!parse_streaming_module_header(zero_stride.data(), zero_stride.size(), 74u).has_value(),
+              "stride 0 is rejected");
+        full.stride = 4097u;
+        const auto wide = make_header(full);
+        check(!parse_streaming_module_header(wide.data(), wide.size(), 74u).has_value(),
+              "stride above 4096 is rejected");
+        full.stride = 16u;
+        full.capacity = 0u;
+        full.capacity_copy = 0u;
+        full.used = 0u;
+        const auto zero_cap = make_header(full);
+        check(!parse_streaming_module_header(zero_cap.data(), zero_cap.size(), 74u).has_value(),
+              "capacity 0 is rejected");
+    }
+
+    std::vector<StreamingPoolEntry> live;
+    const auto push = [&](const char* ext, uint32_t capacity, uint32_t used) {
+        StreamingPoolEntry entry;
+        entry.ext = ext;
+        entry.capacity = capacity;
+        entry.used = used;
+        entry.free_slots = capacity - used;
+        live.push_back(std::move(entry));
+    };
+    push("zmt", 57000u, 47627u);
+    push("zmap", 187000u, 166070u);
+    push("mrf", 800u, 443u);
+    push("zcd", 85000u, 62385u);
+    push("ztd", 9000u, 2481u);
+    push("zdr", 172000u, 167897u);
+    push("zft", 64600u, 55488u);
+    push("ztyp", 7500u, 6308u);
+    push("zfd", 13u, 11u);
+    const std::string summary = format_addon_pool_headroom_summary(live);
+    check(summary ==
+              "ztyp=1192/7500 free, zft=9112/64600 free, zdr=4103/172000 free, "
+              "ztd=6519/9000 free, zcd=22615/85000 free, mrf=357/800 free, "
+              "zmap=20930/187000 free, zmt=9373/57000 free",
+          "addon headroom summary uses the fixed extension order and skips zfd");
+
+    std::vector<StreamingPoolEntry> low;
+    const auto push_low = [&](const char* ext, uint32_t capacity, uint32_t free_slots) {
+        StreamingPoolEntry entry;
+        entry.ext = ext;
+        entry.capacity = capacity;
+        entry.used = capacity - free_slots;
+        entry.free_slots = free_slots;
+        low.push_back(std::move(entry));
+    };
+    push_low("zft", 64600u, 65u);
+    push_low("ztyp", 7500u, 64u);
+    push_low("mrf", 800u, 0u);
+    const std::string low_summary = format_addon_pool_headroom_summary(low);
+    check(low_summary == "ztyp=64/7500 free [LOW], zft=65/64600 free, mrf=0/800 free [LOW]",
+          "free_slots <= 64 tags that pool [LOW] and 65 stays untagged");
+    check(format_addon_pool_headroom_summary({}).empty(), "empty pool list formats as an empty line");
+    StreamingPoolEntry untracked;
+    untracked.ext = "zfd";
+    untracked.capacity = 13u;
+    untracked.free_slots = 2u;
+    check(format_addon_pool_headroom_summary({untracked}).empty(),
+          "untracked extensions do not appear in the addon headroom line");
+}
+
 } // namespace
 
 int main() {
@@ -3186,6 +3365,7 @@ int main() {
     test_animation_preflight_and_catalog();
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
+    test_streaming_pool_headroom();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);
