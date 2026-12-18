@@ -1471,15 +1471,34 @@ Fn fn_from_raw(void* raw) noexcept
     return fn;
 }
 
-// The interposers are noexcept, and glibc's pthread_create parameters are
-// restrict, so &unshare / &pthread_create are not UnshareFn / PthreadCreateFn.
-// One template parameter cannot be deduced from both arguments. Compare the
-// address bytes: a function-to-object cast is a pedantic error.
+// Identify this DSO's load base via a local static object (object pointer,
+// never a function-to-object cast, and immune to GOT symbol preemption).
+// Under dlopen(RTLD_LOCAL), &pthread_create inside this DSO can resolve via
+// GOT to libc's pthread_create, which would falsely match dlsym(libc, ...)
+// if we compared pointer bytes against &pthread_create. Comparing dladdr
+// dli_fbase against our own DSO base rejects only our own interposers.
+void* self_dso_base() noexcept
+{
+    static const char kSelfAnchor = 0;
+    Dl_info info{};
+    if (::dladdr(&kSelfAnchor, &info) != 0)
+        return info.dli_fbase;
+    return nullptr;
+}
+
 template <typename Fn, typename Self>
 Fn reject_self(Fn fn, Self self) noexcept
 {
     if (fn == nullptr)
         return nullptr;
+    if (void* const self_base = self_dso_base(); self_base != nullptr) {
+        Dl_info cand_info{};
+        if (::dladdr(fn_to_ptr(fn), &cand_info) != 0 && cand_info.dli_fbase != nullptr) {
+            if (cand_info.dli_fbase == self_base)
+                return nullptr;
+            return fn;
+        }
+    }
     static_assert(sizeof(Fn) == sizeof(Self), "function pointer size mismatch");
     unsigned char fn_bytes[sizeof(Fn)] = {};
     unsigned char self_bytes[sizeof(Self)] = {};
@@ -1589,6 +1608,15 @@ PthreadCreateFn resolve_pthread_from_modules() noexcept
                 &pthread_create)) {
             return fn;
         }
+    }
+    // Under dlopen(RTLD_LOCAL), our interposer is not in the global scope, so
+    // RTLD_DEFAULT resolves directly to libc/sanitizer; reject_self still
+    // guards against recursion via dli_fbase != self_dso_base().
+    dlerror();
+    if (PthreadCreateFn fn = reject_self(
+            fn_from_raw<PthreadCreateFn>(::dlsym(RTLD_DEFAULT, "pthread_create")),
+            &pthread_create)) {
+        return fn;
     }
     return nullptr;
 }
