@@ -2,6 +2,7 @@
 
 #include <vise.h>
 
+#include <vise/frame_gen_compat.hpp>
 #include <vise/overlay_boot_gate.hpp>
 
 #include <cstdint>
@@ -50,6 +51,12 @@ struct CoreConfig {
     // Milliseconds after the first script tick before the dummy device probe.
     // 0 probes on the tick itself. Range [0, 120000].
     uint32_t overlay_init_delay_ms = overlay_init_delay_default_ms;
+    // `frame_gen_compat` = auto | safe | off. See FrameGenCompatMode.
+    // auto is the default. Frame generation stays enableable when nothing needs
+    // the in-process DX12 overlay (VISE Menu draws on the external D3D11
+    // overlay). A loaded ViceHook overlay plugin keeps the shared hook instead,
+    // so Kerosene does not go invisible on Bogdy or VODKA.
+    FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
     // Set false in vise.ini to disable hooking xgameruntime.dll story-save blobs
     // (workaround for runners whose save subsystem rejects external runtime hooks).
     bool enable_save_blob = true;

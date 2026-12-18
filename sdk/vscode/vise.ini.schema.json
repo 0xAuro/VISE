@@ -78,6 +78,12 @@
           "default": 2000,
           "description": "Milliseconds to keep waiting after the first script tick before the dummy device probe. 0 probes on that tick."
         },
+        "frame_gen_compat": {
+          "type": "string",
+          "enum": ["auto", "automatic", "safe", "off"],
+          "default": "auto",
+          "description": "DLSS-G / FSR3 / XeSS frame generation compatibility mode. auto skips raw dxgi/d3d12 vtable patches when no in-process ViceHook overlay is loaded; safe always prioritizes frame generation; off always hooks DX12."
+        },
         "stop_game_watchdog": {
           "type": "boolean",
           "default": false,

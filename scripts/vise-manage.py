@@ -62,6 +62,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_overlay": True,
     "overlay_defer_until_ready": True,
     "overlay_init_delay_ms": 2000,
+    "frame_gen_compat": "auto",
     "enable_save_blob": True,
     "stop_game_watchdog": False,
     "text_label_max_overrides": 256,
@@ -77,6 +78,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 VALID_GAME_TICKS = frozenset({"frame", "fixed"})
+VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
@@ -122,6 +124,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "enable_overlay",
     "overlay_defer_until_ready",
     "overlay_init_delay_ms",
+    "frame_gen_compat",
     "enable_save_blob",
     "stop_game_watchdog",
     *TEXT_LABEL_LIMIT_BOUNDS,
@@ -675,6 +678,18 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
+        elif key == "frame_gen_compat":
+            lower = value.lower()
+            if lower not in VALID_FRAME_GEN_MODES:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid frame_gen_compat '{value}' (must be one of auto, safe, off)",
+                    "Set frame_gen_compat in vise.ini to auto, safe, or off.",
+                    key=key,
+                )
+            else:
+                result.config["frame_gen_compat"] = "auto" if lower == "automatic" else lower
         elif key in (
             "enable_luau_watch",
             "enable_plugin_watch",

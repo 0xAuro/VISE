@@ -457,6 +457,13 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.overlay_init_delay_ms = delay_ms;
+        } else if (key == "frame_gen_compat") {
+            FrameGenCompatMode mode = FrameGenCompatMode::automatic;
+            if (!frame_gen_compat_from_text(value, mode)) {
+                note(line_number, "frame_gen_compat must be auto, safe, or off");
+                continue;
+            }
+            parsed.frame_gen_compat = mode;
         } else if (key == "enable_save_blob") {
             bool enabled = true;
             if (!parse_bool(value, enabled)) {

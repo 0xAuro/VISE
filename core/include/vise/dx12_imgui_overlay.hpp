@@ -275,6 +275,11 @@ public:
         bool enable_insert_toggle = true;
         bool enable_f2_toggle = true;
         bool use_default_window = true;
+        // Used when vise.ini is absent. A vise.ini next to the host wins.
+        FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
+        // True when an in-process DX12 overlay consumer (e.g. ViceHook/Kerosene
+        // or a native HUD callback) is active so `auto` mode keeps it visible.
+        bool in_process_overlay_required = false;
     };
 
     Dx12ImGuiOverlay() noexcept;
@@ -294,6 +299,8 @@ public:
 
     // Discovers DX12 COM vtables via probe_dx12_vtables and installs Present,
     // ResizeBuffers, and ExecuteCommandLists hooks process-wide.
+    // Returns frame_gen_safe_skip_hr without creating a device when frame
+    // generation safe mode refuses the shared dxgi.dll / d3d12.dll vtables.
     HRESULT install(bool prefer_warp = false) noexcept;
 
     // Applies Config and installs DX12 hooks via automatic vtable discovery.
@@ -302,6 +309,9 @@ public:
 
     // Installs hooks on the vtables of a specific swap chain (and optional
     // command queue). ImGui still initializes lazily on the first Present.
+    // When frame-generation safe mode applies, slots whose vtable lives in
+    // dxgi.dll or d3d12.dll are left untouched. A null command queue in that
+    // mode does not create a dummy device.
     HRESULT install_for(IDXGISwapChain3* swap_chain,
                         ID3D12CommandQueue* command_queue = nullptr) noexcept;
 
@@ -500,6 +510,9 @@ private:
     HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     void release_pinned_modules() noexcept;
+    FrameGenCompatMode effective_frame_gen_mode() const noexcept;
+    FrameGenSignals effective_frame_gen_signals() const noexcept;
+    HRESULT frame_gen_skip_hr() noexcept;
     bool matches_swap_chain(IDXGISwapChain* swap_chain) const noexcept;
     bool draw_image_resolved(const std::filesystem::path& target, float x, float y,
                              float w, float h, float r, float g, float b, float a);
@@ -598,6 +611,9 @@ private:
     std::atomic<bool> has_key_fn_{false};
     std::atomic<bool> use_default_window_{true};
     std::atomic<bool> prefer_warp_cfg_{false};
+    std::atomic<std::uint8_t> frame_gen_mode_cfg_{
+        static_cast<std::uint8_t>(FrameGenCompatMode::automatic)};
+    std::atomic<bool> in_process_overlay_required_{false};
     vise::offline::Core* core_ = nullptr;
     vise::offline::Core::UiTabObserver core_observer_ = nullptr;
     void* core_observer_ctx_ = nullptr;

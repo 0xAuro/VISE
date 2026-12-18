@@ -4925,6 +4925,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " overlay_defer_until_ready=" +
            std::string(config.overlay_defer_until_ready ? "true" : "false") +
            " overlay_init_delay_ms=" + std::to_string(config.overlay_init_delay_ms) +
+           " frame_gen_compat=" +
+           std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.dev_bridge_enabled
@@ -7964,6 +7966,18 @@ private:
                 overlay_cfg.enable_insert_toggle = !vise_menu_loaded;
                 overlay_cfg.enable_f2_toggle = false;
                 overlay_cfg.use_default_window = false;
+                overlay_cfg.frame_gen_compat = config.frame_gen_compat;
+                overlay_cfg.in_process_overlay_required =
+                    vicehook_compat.attached() || core.hud_count() > 0u || core.ui_count() > 0u;
+                if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
+                    overlay_cfg.in_process_overlay_required &&
+                    vise::core::frame_gen_stack_detected(
+                        vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat))) {
+                    log(VISE_LOG_INFO,
+                        "Frame generation stack detected while in-process overlay consumers are active; "
+                        "keeping DX12 overlay enabled (set frame_gen_compat = safe in vise.ini to "
+                        "prioritize DLSS/FSR Frame Generation over in-process ViceHook overlays)");
+                }
                 overlay.set_render_fn([&core]() {
                     std::unique_lock<std::mutex> core_lock(g_core_dispatch_mutex, std::try_to_lock);
                     if (core_lock.owns_lock()) {
@@ -8065,6 +8079,13 @@ private:
                                 }
 
                                 const auto hr_bits = static_cast<uint32_t>(overlay_hr);
+                                if (vise::core::is_frame_gen_safe_skip(hr_bits)) {
+                                    // The in-process DX12 hook stays off. vise-menu.asi
+                                    // keeps drawing on its external D3D11 overlay.
+                                    overlay_teardown.reset();
+                                    log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
+                                    return;
+                                }
                                 if (vise::core::overlay_device_failure_is_transient(hr_bits)) {
                                     if (!logged_transient) {
                                         logged_transient = true;
