@@ -278,6 +278,8 @@ LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "oceandrive",
 )
 PENGVIN_PROTON_WINEDLLOVERRIDES = "mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d"
+_RUN_WITH_VISE_REL = "run-with-vise.sh"
+_RUNNER_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 # Layer 1 & Layer 2 VFS limits (mirrors plugins/vise-vfs/src/vfs_index.hpp & stream_index.hpp)
 VFS_MAX_LOCAL_PATH_BYTES = 250
@@ -1916,6 +1918,8 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
     else:
         if rel == "libvise_core.so":
             return True
+        if low in ("run-with-vise.sh", "readme-linux.txt"):
+            return True
         if rel.startswith("plugins/") and rel.count("/") == 1 and rel.endswith(".so"):
             return True
 
@@ -2187,6 +2191,10 @@ def _recorded_install_hashes(target_dir: Path) -> Dict[str, str]:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
+    chosen = _optional_explicit_target(args)
+    if not chosen:
+        raise CliError("Missing runner directory. Pass --target, --game-dir, or --runner-dir.")
+    args.target = chosen
     target_dir = Path(args.target).resolve()
     recorded = _recorded_install_hashes(target_dir)
     if not recorded and target_dir.is_dir():
@@ -2430,6 +2438,7 @@ def _vicehook_conflict_message(importers: List[str]) -> str:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    args.target = _optional_explicit_target(args)
     if args.target and _is_bogdy_launcher_exe(Path(args.target).name) and Path(args.target).is_file():
         target_dir = Path(args.target).resolve().parent
     else:
@@ -2490,6 +2499,12 @@ def cmd_install(args: argparse.Namespace) -> int:
             selected[dest_rel] = payload
         else:
             skipped_unrecognized.append(rel)
+
+    # The installer always regenerates this wrapper. A copy shipped in a bundle
+    # would fight that script and could point at the wrong binary.
+    if platform == "linux":
+        for key in [k for k in list(selected) if Path(k).name.lower() == _RUN_WITH_VISE_REL]:
+            selected.pop(key, None)
 
     core_name = "vise_core.dll" if platform == "windows" else "libvise_core.so"
     if core_name not in selected:
@@ -2750,6 +2765,21 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if args.no_trainer and TRAINER_PLUGIN in installed:
         manifest_files.append({"path": TRAINER_PLUGIN, "sha256": installed[TRAINER_PLUGIN]})
+    if platform == "linux":
+        wrapper_bytes = _run_with_vise_bytes(_pick_linux_launch_bin(runner_exes))
+        wrapper_dest = ensure_safe_write_target(target_dir, target_dir / _RUN_WITH_VISE_REL)
+        actions.append(
+            {
+                "action": "update" if wrapper_dest.is_file() else "create",
+                "path": _RUN_WITH_VISE_REL,
+                "detail": (
+                    "LD_PRELOAD wrapper; do not import .so files as PengVIn launcher plugins "
+                    '("Built for an old PengVIn")'
+                ),
+            }
+        )
+        manifest_files.append({"path": _RUN_WITH_VISE_REL, "sha256": sha256_bytes(wrapper_bytes)})
+        writes.append((wrapper_dest, wrapper_bytes, True))
     manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
@@ -2847,8 +2877,15 @@ def cmd_install(args: argparse.Namespace) -> int:
                     print(f"PengVIn (Proton/Wine) launch hint: {pengvin_ctx['launch_hint']}")
             else:
                 print(f"Drop native .so plugins into {plugins_dir}{os.sep}")
-                launch_bin = next((e for e in runner_exes if not e.lower().endswith(".exe")), "xmem")
-                print(f"Linux launch hint: LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" ./{launch_bin} ...")
+                launch_bin = _pick_linux_launch_bin(runner_exes)
+                print(
+                    f"Linux launch hint: \"{target_dir / _RUN_WITH_VISE_REL}\" "
+                    f"or LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" ./{launch_bin} ..."
+                )
+                print(
+                    "Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher "
+                    'plugins ("Built for an old PengVIn").'
+                )
                 if pengvin_ctx is not None and pengvin_ctx.get("run_sh"):
                     print(
                         "PengVIn wrapper note: set LD_PRELOAD on the runner exec invocation "
@@ -3322,8 +3359,22 @@ def _runner_folders(root: Path) -> Iterable[Path]:
     """Try the package itself, then release package and Rust output directories."""
     if root.is_dir():
         yield root
-        for subdir in ("bin", "engine", "runtime", *RUST_OUTPUT_FOLDERS):
+        for subdir in ("bin", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
             yield root / subdir
+        # PengVIn nightlies and launcher version trees keep the ELF under
+        # launcher/versions/<ver>/bin or versions/<ver>, not next to the root.
+        for versions_root in (
+            root / "launcher" / "versions",
+            root / "versions",
+            root / "launcher" / "nightly",
+        ):
+            if not versions_root.is_dir():
+                continue
+            yield versions_root
+            for child in _runner_dir_entries(versions_root):
+                if child.is_dir() and _is_safe_version_token(child.name):
+                    yield child
+                    yield child / "bin"
         for build_root in (
             root / "target",
             root / "target" / "x86_64-pc-windows-msvc",
@@ -3474,6 +3525,22 @@ def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
                 home / ".local" / "opt",
             ]
         )
+        for candidate in (home / "pengvin", home / "PengVIn"):
+            item = _emit(candidate, True)
+            if item is not None:
+                yield item
+        var_apps = home / ".var" / "app"
+        if var_apps.is_dir():
+            for child in _runner_dir_entries(var_apps):
+                if child.is_dir() and "pengvin" in child.name.lower():
+                    item = _emit(child, True)
+                    if item is not None:
+                        yield item
+    if xdg_data:
+        for candidate in (Path(xdg_data) / "pengvin", Path(xdg_data) / "PengVIn"):
+            item = _emit(candidate, True)
+            if item is not None:
+                yield item
     if os.name != "nt" and not os.environ.get("VISE_SKIP_SYSTEM_SCAN"):
         containers.append(Path("/opt"))
 
@@ -3550,7 +3617,10 @@ def _detect_pengvin_context(
                 f"WINEDLLOVERRIDES=\"xinput1_4=n,b\" wine \"{target_dir / primary_bin}\""
             )
     else:
-        launch_hint = f"LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" \"{target_dir / primary_bin}\""
+        launch_hint = (
+            f"LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" \"{target_dir / primary_bin}\""
+            f"  (or \"{target_dir / _RUN_WITH_VISE_REL}\")"
+        )
 
     return {
         "detected": True,
@@ -3651,17 +3721,96 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     return requested_dir, requested_dir, False, fallback_exes
 
 
+def _explicit_dir_values(args: argparse.Namespace, *, positional: bool) -> List[str]:
+    values: List[str] = []
+    if positional:
+        pos = getattr(args, "runner_dir", None)
+        if isinstance(pos, str) and pos.strip():
+            values.append(pos.strip())
+    for attr in ("target", "target_opt", "game_dir", "runner_dir_alias"):
+        value = getattr(args, attr, None)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return values
+
+
+def _dirs_match(left: str, right: str) -> bool:
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except OSError:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(left))) == os.path.normcase(
+            os.path.abspath(os.path.expanduser(right))
+        )
+
+
+def _optional_explicit_target(args: argparse.Namespace) -> Optional[str]:
+    """One of --target / --game-dir / --runner-dir, or None when all are omitted."""
+    values = _explicit_dir_values(args, positional=False)
+    if not values:
+        return None
+    chosen = values[0]
+    for value in values[1:]:
+        if not _dirs_match(chosen, value):
+            raise CliError("Use only one of --target, --game-dir, and --runner-dir.")
+    return chosen
+
+
+def _safe_runner_basename(name: str) -> str:
+    candidate = Path(name).name
+    if _RUNNER_BASENAME_RE.fullmatch(candidate):
+        return candidate
+    return ""
+
+
+def _pick_linux_launch_bin(runner_exes: Sequence[str]) -> str:
+    linux_bins = [name for name in runner_exes if not name.lower().endswith(".exe")]
+    pengvin_bins = [name for name in linux_bins if fnmatchcase(name.lower(), "pengvin*")]
+    for group in (pengvin_bins, linux_bins):
+        for name in group:
+            safe = _safe_runner_basename(name)
+            if safe:
+                return safe
+    return "pengvin"
+
+
+def _run_with_vise_bytes(binary: str) -> bytes:
+    safe = _safe_runner_basename(binary) or "pengvin"
+    script = """#!/bin/sh
+# vise-run-with-vise
+# Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher
+# plugins. PengVIn's plugin UI uses a different ABI and reports
+# "Built for an old PengVIn".
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+export VISE_ROOT_DIR="$ROOT"
+export VISE_LINUX_TARGET_COMM="@@BIN@@"
+case ":${LD_PRELOAD-}:" in
+*"$ROOT/libvise_core.so:"*) ;;
+*)
+    if [ -n "${LD_PRELOAD-}" ]; then
+        LD_PRELOAD="$ROOT/libvise_core.so:$LD_PRELOAD"
+    else
+        LD_PRELOAD="$ROOT/libvise_core.so"
+    fi
+    export LD_PRELOAD
+    ;;
+esac
+exec "$ROOT/@@BIN@@" "$@"
+"""
+    return script.replace("@@BIN@@", safe).encode("utf-8")
+
+
 def _extract_runner_dir_arg(args: argparse.Namespace) -> str:
-    """Support both positional <runner_dir> and legacy --target <runner_dir>."""
-    pos = getattr(args, "runner_dir", None)
-    opt = getattr(args, "target_opt", None)
-    if pos and opt:
-        if Path(pos).resolve() != Path(opt).resolve():
-            raise CliError("Specify either positional <runner_dir> or --target, not both.")
-        return pos
-    chosen = pos or opt
-    if not chosen:
-        raise CliError("Missing runner directory. Pass <runner_dir> or --target <dir>.")
+    """Support positional <runner_dir> and --target / --game-dir / --runner-dir."""
+    values = _explicit_dir_values(args, positional=True)
+    if not values:
+        raise CliError(
+            "Missing runner directory. Pass <runner_dir>, --target, --game-dir, or --runner-dir."
+        )
+    chosen = values[0]
+    for value in values[1:]:
+        if not _dirs_match(chosen, value):
+            raise CliError("Use only one of <runner_dir>, --target, --game-dir, and --runner-dir.")
     return chosen
 
 
@@ -4761,6 +4910,44 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "runner.pengvin",
                 "ok",
                 f"PengVIn (native Linux) runner detected ({pengvin_ctx['binary']}; launch with: {pengvin_ctx['launch_hint']})",
+            )
+
+    if platform == "linux":
+        dropped_plugins: List[Path] = []
+        for folder_name in ("mods", "Mods"):
+            folder = target_dir / folder_name
+            if not folder.is_dir():
+                continue
+            for name in ("libvise_core.so", "libvise-luau.so"):
+                hit = folder / name
+                try:
+                    if hit.is_file() and not hit.is_symlink():
+                        dropped_plugins.append(hit)
+                except OSError:
+                    continue
+        if dropped_plugins:
+            add_check(
+                "runner.linux_preload_abi",
+                "warn",
+                (
+                    "VISE .so files are inside PengVIn's mods/ folder. The launcher plugin UI "
+                    'uses a different ABI and reports "Built for an old PengVIn".'
+                ),
+                (
+                    "Remove them from mods/ and launch with ./run-with-vise.sh. "
+                    "Do not import libvise_core.so or plugins/libvise-luau.so as launcher plugins."
+                ),
+                path=str(dropped_plugins[0]),
+            )
+        else:
+            add_check(
+                "runner.linux_preload_abi",
+                "ok",
+                (
+                    "Native Linux attach is LD_PRELOAD via run-with-vise.sh. Do not import "
+                    'libvise_core.so or plugins/libvise-luau.so as PengVIn launcher plugins '
+                    '("Built for an old PengVIn").'
+                ),
             )
 
     # 1. Core runtime binaries & VISE proxy state
@@ -9117,9 +9304,96 @@ def cmd_mod_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pengvin(args: argparse.Namespace) -> int:
+    """Print the native PengVIn launch line and refresh run-with-vise.sh when the core is present."""
+    chosen = _optional_explicit_target(args)
+    runner_exes: List[str] = []
+    if chosen:
+        raw = Path(chosen)
+        if raw.is_file():
+            raw = raw.parent
+        if not raw.exists():
+            raise CliError(f"PengVIn directory does not exist: '{raw}'")
+        if not raw.is_dir():
+            raise CliError(f"PengVIn path is not a directory: '{raw}'")
+        target_dir, _, _, runner_exes = resolve_runner_dir(str(raw))
+    else:
+        target_dir = _detect_install_runner("linux")
+        runner_exes = _find_runner_executables(target_dir, linux_only=True)
+
+    launch_bin = _pick_linux_launch_bin(runner_exes)
+    core = target_dir / "libvise_core.so"
+    wrapper = target_dir / _RUN_WITH_VISE_REL
+    core_present = core.is_file()
+    wrote_wrapper = False
+    if core_present and not args.dry_run:
+        wrapper_dest = ensure_safe_write_target(target_dir, wrapper)
+        _atomic_write(wrapper_dest, _run_with_vise_bytes(launch_bin), executable=True)
+        wrote_wrapper = True
+    hint = (
+        f"LD_PRELOAD=\"{core}\" VISE_ROOT_DIR=\"{target_dir}\" "
+        f"VISE_LINUX_TARGET_COMM=\"{launch_bin}\" \"{target_dir / launch_bin}\""
+    )
+    steam = (
+        f"LD_PRELOAD=\"{core}\" VISE_ROOT_DIR=\"{target_dir}\" "
+        f"VISE_LINUX_TARGET_COMM=\"{launch_bin}\" %command%"
+    )
+    warning = (
+        "Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher plugins. "
+        'The plugin UI reports "Built for an old PengVIn". Use run-with-vise.sh or LD_PRELOAD.'
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "schema": "vise.pengvin.v1",
+                    "target": str(target_dir),
+                    "binary": launch_bin,
+                    "core_present": core_present,
+                    "wrapper": str(wrapper),
+                    "wrapper_written": wrote_wrapper,
+                    "dry_run": bool(args.dry_run),
+                    "launch_hint": hint,
+                    "steam_launch_option": steam,
+                    "warning": warning,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(warning)
+        print(f"Runner: {target_dir}")
+        print(f"Binary: {launch_bin}")
+        if not core_present:
+            print("libvise_core.so is not installed yet. Run install --platform linux against this directory.")
+        print(f"Terminal: \"{wrapper}\"")
+        print(f"Direct: {hint}")
+        print(f"Steam launch options: {steam}")
+        if args.dry_run:
+            print("Dry run: run-with-vise.sh was not written.")
+        elif wrote_wrapper:
+            print(f"Wrote {wrapper}")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
+
+
+def _add_pengvin_dir_aliases(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--game-dir",
+        dest="game_dir",
+        default=None,
+        help="PengVIn game directory. Same as --target.",
+    )
+    parser.add_argument(
+        "--runner-dir",
+        dest="runner_dir_alias",
+        default=None,
+        help="PengVIn runner directory. Same as --target.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -9136,6 +9410,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
     p_install.add_argument("--target", help="Runner directory. If omitted, detect a Windows runner or launcher build.")
+    _add_pengvin_dir_aliases(p_install)
     p_install.add_argument(
         "--no-trainer", "--without-menu",
         action="store_true",
@@ -9173,12 +9448,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
 
+    p_pengvin = sub.add_parser(
+        "pengvin",
+        help="Print the PengVIn LD_PRELOAD command and write run-with-vise.sh when libvise_core.so is present.",
+    )
+    p_pengvin.add_argument("--target", default=None, help="PengVIn directory. Auto-detected when omitted.")
+    _add_pengvin_dir_aliases(p_pengvin)
+    p_pengvin.add_argument("--dry-run", action="store_true", help="Print the launch command without writing the wrapper.")
+    p_pengvin.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_pengvin.set_defaults(func=cmd_pengvin)
+
     # uninstall
     p_uninstall = sub.add_parser(
         "uninstall",
         help="Remove the files the installer wrote, keeping anything changed since.",
     )
-    p_uninstall.add_argument("--target", required=True, help="Runner directory VISE was installed into.")
+    p_uninstall.add_argument("--target", default=None, help="Runner directory VISE was installed into.")
+    _add_pengvin_dir_aliases(p_uninstall)
     p_uninstall.add_argument("--dry-run", action="store_true", help="List what would happen and change nothing.")
     p_uninstall.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_uninstall.set_defaults(func=cmd_uninstall)
@@ -9200,6 +9486,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target runner directory to inspect (alias for positional runner_dir).",
     )
+    _add_pengvin_dir_aliases(p_doctor)
     p_doctor.add_argument(
         "--platform",
         choices=("auto", "windows", "linux"),

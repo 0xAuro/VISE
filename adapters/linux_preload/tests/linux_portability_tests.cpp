@@ -1617,7 +1617,9 @@ vise::linux_preload::PreloadBoot boot_of(bool disable,
                                          bool eager_worker,
                                          bool defer_worker,
                                          bool defer_unshare,
-                                         bool pengvin)
+                                         bool pengvin,
+                                         bool helper = false,
+                                         bool comm_mismatch = false)
 {
     vise::linux_preload::PreloadBootInput in;
     in.disable = disable;
@@ -1626,6 +1628,8 @@ vise::linux_preload::PreloadBoot boot_of(bool disable,
     in.defer_worker = defer_worker;
     in.defer_unshare = defer_unshare;
     in.process_is_pengvin = pengvin;
+    in.process_is_helper = helper;
+    in.target_comm_mismatch = comm_mismatch;
     return vise::linux_preload::decide_preload_boot(in);
 }
 
@@ -1633,8 +1637,11 @@ void test_deferred_worker_boot_policy()
 {
     using vise::linux_preload::DeferredWorkerGate;
     using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::comm_list_allows;
+    using vise::linux_preload::comm_token_matches;
     using vise::linux_preload::env_flag_one;
     using vise::linux_preload::name_has_pengvin;
+    using vise::linux_preload::name_is_preload_helper;
     using vise::linux_preload::path_basename;
     using vise::linux_preload::unshare_triggers_deferred_worker;
 
@@ -1671,6 +1678,29 @@ void test_deferred_worker_boot_policy()
     EXPECT(boot_of(false, false, false, true, false, false) == PreloadBoot::Deferred);
     EXPECT(boot_of(false, false, false, false, true, false) == PreloadBoot::Deferred);
     EXPECT(boot_of(false, false, false, false, false, true) == PreloadBoot::Deferred);
+    // Inherited LD_PRELOAD must stay dormant in bwrap/sh even if a wrapper
+    // exported an eager switch, and a comm allow-list beats eager too.
+    EXPECT(boot_of(false, true, true, false, false, true, true, false) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, true, false, false, false, false, false, true) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, false, false, false, false, true, true, false) == PreloadBoot::Disabled);
+
+    EXPECT(name_is_preload_helper("bwrap"));
+    EXPECT(name_is_preload_helper("BASH"));
+    EXPECT(name_is_preload_helper("sh"));
+    EXPECT(name_is_preload_helper("pengvin-launcher"));
+    EXPECT(name_is_preload_helper("ld-linux-x86-64.so.2"));
+    EXPECT(name_is_preload_helper("steam-runtime-sniper"));
+    EXPECT(!name_is_preload_helper("pengvin"));
+    EXPECT(!name_is_preload_helper("pengvin-linux"));
+    EXPECT(!name_is_preload_helper("xmem"));
+    EXPECT(!name_is_preload_helper("shutdown"));
+
+    EXPECT(comm_list_allows("", "pengvin"));
+    EXPECT(comm_list_allows("pengvin", "pengvin-linux"));
+    EXPECT(comm_list_allows("pengvin, xmem", "Xmem"));
+    EXPECT(comm_token_matches(" pengvin ", "PengVIn"));
+    EXPECT(!comm_list_allows("sh", "shutdown"));
+    EXPECT(!comm_list_allows("pengvin", "xmem"));
 
     EXPECT(!unshare_triggers_deferred_worker(-1));
     EXPECT(!unshare_triggers_deferred_worker(1));

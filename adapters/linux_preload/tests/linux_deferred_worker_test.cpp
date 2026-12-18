@@ -220,6 +220,7 @@ bool managed_env_key(std::string_view entry)
         "VISE_LINUX_DEFER_UNSHARE",
         "VISE_LINUX_EAGER_WORKER",
         "VISE_LINUX_EAGER_INIT",
+        "VISE_LINUX_TARGET_COMM",
         "VISE_ROOT_DIR",
     };
     for (const std::string_view key : keys) {
