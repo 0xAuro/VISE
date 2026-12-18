@@ -47,6 +47,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -4536,6 +4537,105 @@ void test_vehicle_hazard_reassert_timer() {
     }
 }
 
+void test_forge_addon_index() {
+    const auto hash_id = [](std::string_view id) noexcept -> std::uint64_t {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const char ch : id) {
+            hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
+            hash *= 1099511628211ull;
+        }
+        return hash == 0u ? 1u : hash;
+    };
+    const auto hex_of = [&](std::string_view id) {
+        std::uint64_t hash = hash_id(id);
+        char buf[17]{};
+        for (int i = 15; i >= 0; --i) {
+            buf[i] = "0123456789abcdef"[hash & 0xFu];
+            hash >>= 4u;
+        }
+        return std::string(buf);
+    };
+    const auto line_of = [&](std::string_view id, std::string_view name) {
+        return std::string(id) + "\t" + hex_of(id) + "\t" + std::string(name);
+    };
+
+    // Latest row for a repeated id wins, then names sort case-insensitively.
+    {
+        std::ostringstream text;
+        text << line_of("id_b", "Bravo") << '\n';
+        text << "not a row\n";
+        text << line_of("id_a", "Alpha") << '\n';
+        text << line_of("id_b", "Aaa Latest") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id);
+        CHECK(rows.size() == 2u);
+        CHECK(rows[0].id == "id_b" && rows[0].name == "Aaa Latest");
+        CHECK(rows[1].id == "id_a" && rows[1].name == "Alpha");
+        CHECK(rows[0].hash == hash_id("id_b"));
+    }
+
+    // Equal display names break the tie by id. ASCII case does not change the name order.
+    {
+        std::ostringstream text;
+        text << line_of("id_z", "Amber") << '\n';
+        text << line_of("id_m", "Nimbus") << '\n';
+        text << line_of("id_b", "nimbus") << '\n';
+        text << line_of("id_a", "NIMBUS") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id);
+        CHECK(rows.size() == 4u);
+        CHECK(rows[0].id == "id_z" && rows[0].name == "Amber");
+        CHECK(rows[1].id == "id_a" && rows[1].name == "NIMBUS");
+        CHECK(rows[2].id == "id_b" && rows[2].name == "nimbus");
+        CHECK(rows[3].id == "id_m" && rows[3].name == "Nimbus");
+    }
+
+    // The cap counts unique ids. A later copy of a kept id still replaces that row.
+    {
+        std::ostringstream text;
+        text << "bad\n";
+        text << line_of("id_a", "First") << '\n';
+        text << line_of("id_b", "Second") << '\n';
+        text << line_of("id_c", "Third") << '\n';
+        text << line_of("id_a", "First Updated") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id, 2u);
+        CHECK(rows.size() == 2u);
+        CHECK(rows[0].id == "id_a" && rows[0].name == "First Updated");
+        CHECK(rows[1].id == "id_b" && rows[1].name == "Second");
+        std::istringstream blocked(line_of("id_a", "First"));
+        CHECK(forge_index::load_addons(blocked, hash_id, 0u).empty());
+    }
+
+    {
+        const std::vector<forge_index::AddonPackage> packages{
+            {"forge_kestrel", "Forge Kestrel", 0xb9b296cd940e3afeull},
+            {"marlin_skiff", "Marlin Skiff", 0x0123456789abcdefull},
+        };
+        const auto ids_of = [](const std::vector<forge_index::AddonPackage>& rows) {
+            std::string out;
+            for (const auto& row : rows) {
+                if (!out.empty()) {
+                    out += ',';
+                }
+                out += row.id;
+            }
+            return out;
+        };
+        CHECK(ids_of(forge_index::filter_addons(packages, "")) == "forge_kestrel,marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, " \t\r\n ")) == "forge_kestrel,marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "kEsTr")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "FORGE")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "marlin_")) == "marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "SKIFF")) == "marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "B9B296CD940E3AFE")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "89ab")) == "marlin_skiff");
+        CHECK(forge_index::filter_addons(packages, "zzzz-no-such").empty());
+        CHECK(forge_index::filter_addons({}, "kestrel").empty());
+        CHECK(forge_index::filter_addons({}, "  ").empty());
+    }
+}
+
 void test_sony_hid_reports() {
     using namespace vise_menu;
     const auto expect = [](uint16_t pid, std::span<const uint8_t> report, GamepadKind kind) {
@@ -4695,6 +4795,7 @@ int main() {
         CHECK(forge_index::open(fixture.path).get() == EOF);
         CHECK(!forge_index::open(fixture.path / "other").is_open());
     }
+    test_forge_addon_index();
     test_vehicle_spawn_timing();
     test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();

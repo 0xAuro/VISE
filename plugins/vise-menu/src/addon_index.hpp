@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -67,6 +68,104 @@ struct AddonPackage {
     return value;
 }
 
+[[nodiscard]] inline unsigned char ascii_lower_byte(unsigned char c) noexcept {
+    if (c >= static_cast<unsigned char>('A') && c <= static_cast<unsigned char>('Z')) {
+        return static_cast<unsigned char>(c - static_cast<unsigned char>('A') + static_cast<unsigned char>('a'));
+    }
+    return c;
+}
+
+[[nodiscard]] inline int ascii_icase_cmp(std::string_view left, std::string_view right) noexcept {
+    const std::size_t n = left.size() < right.size() ? left.size() : right.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char a = ascii_lower_byte(static_cast<unsigned char>(left[i]));
+        const unsigned char b = ascii_lower_byte(static_cast<unsigned char>(right[i]));
+        if (a < b) {
+            return -1;
+        }
+        if (a > b) {
+            return 1;
+        }
+    }
+    if (left.size() < right.size()) {
+        return -1;
+    }
+    if (left.size() > right.size()) {
+        return 1;
+    }
+    return 0;
+}
+
+[[nodiscard]] inline bool ascii_contains(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    if (needle.size() > haystack.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (ascii_lower_byte(static_cast<unsigned char>(haystack[i + j])) !=
+                ascii_lower_byte(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool is_ascii_whitespace(unsigned char c) noexcept {
+    return c == static_cast<unsigned char>(' ') || c == static_cast<unsigned char>('\t') ||
+           c == static_cast<unsigned char>('\n') || c == static_cast<unsigned char>('\r') ||
+           c == static_cast<unsigned char>('\f') || c == static_cast<unsigned char>('\v');
+}
+
+[[nodiscard]] inline std::string_view trim_ascii_whitespace(std::string_view text) noexcept {
+    while (!text.empty() && is_ascii_whitespace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1u);
+    }
+    while (!text.empty() && is_ascii_whitespace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1u);
+    }
+    return text;
+}
+
+inline void format_hash_hex16(std::uint64_t hash, char* out) noexcept {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) {
+        out[i] = kDigits[static_cast<std::size_t>(hash & 0xFu)];
+        hash >>= 4u;
+    }
+}
+
+// Latest row for an id wins. Display order is ASCII case-insensitive name, then id.
+inline void normalize_addons(std::vector<AddonPackage>& packages) {
+    std::vector<AddonPackage> unique;
+    unique.reserve(packages.size());
+    for (auto& package : packages) {
+        const auto existing = std::find_if(unique.begin(), unique.end(),
+                                            [&](const AddonPackage& row) { return row.id == package.id; });
+        if (existing == unique.end()) {
+            unique.push_back(std::move(package));
+        } else {
+            *existing = std::move(package);
+        }
+    }
+    std::sort(unique.begin(), unique.end(), [](const AddonPackage& a, const AddonPackage& b) {
+        const int by_name = ascii_icase_cmp(a.name, b.name);
+        if (by_name != 0) {
+            return by_name < 0;
+        }
+        return a.id < b.id;
+    });
+    packages = std::move(unique);
+}
+
 // Malformed rows are skipped by the caller. A matching model hash is required so a
 // hand-edited hex column cannot point at a different vehicle than the id.
 template <typename HashFn>
@@ -112,12 +211,45 @@ template <typename HashFn>
         return result;
     }
     std::string line;
-    while (result.size() < limit && std::getline(in, line)) {
-        if (auto parsed = parse_addon_line(line, hash_fn)) {
+    while (std::getline(in, line)) {
+        auto parsed = parse_addon_line(line, hash_fn);
+        if (!parsed) {
+            continue;
+        }
+        const auto existing = std::find_if(result.begin(), result.end(),
+                                            [&](const AddonPackage& row) { return row.id == parsed->id; });
+        if (existing != result.end()) {
+            *existing = std::move(*parsed);
+            continue;
+        }
+        if (result.size() < limit) {
             result.push_back(std::move(*parsed));
         }
     }
+    normalize_addons(result);
     return result;
+}
+
+// Empty or all-whitespace query returns every package. Otherwise a case-insensitive
+// ASCII substring match against the display name, model id, or 16-char lowercase hash.
+[[nodiscard]] inline std::vector<AddonPackage> filter_addons(const std::vector<AddonPackage>& packages,
+                                                             std::string_view query) {
+    const std::string_view needle = trim_ascii_whitespace(query);
+    if (needle.empty()) {
+        return packages;
+    }
+    std::vector<AddonPackage> matches;
+    matches.reserve(packages.size());
+    for (const AddonPackage& package : packages) {
+        char hex[16]{};
+        format_hash_hex16(package.hash, hex);
+        const std::string_view hex_view(hex, 16u);
+        if (ascii_contains(package.name, needle) || ascii_contains(package.id, needle) ||
+            ascii_contains(hex_view, needle)) {
+            matches.push_back(package);
+        }
+    }
+    return matches;
 }
 
 template <typename HashFn>

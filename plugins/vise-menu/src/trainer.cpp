@@ -32,7 +32,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
-#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -12005,6 +12004,31 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
     return page;
 }
 
+void Trainer::ensure_installed_addons_loaded() {
+    if (!installed_addons_loaded_) {
+        reload_installed_addons();
+    }
+}
+
+void Trainer::reload_installed_addons() {
+    installed_addons_.clear();
+    installed_addons_loaded_ = true;
+    wchar_t* local_app_data = nullptr;
+    std::size_t len = 0;
+    if (_wdupenv_s(&local_app_data, &len, L"LOCALAPPDATA") != 0 || local_app_data == nullptr) {
+        return;
+    }
+    if (local_app_data[0] == L'\0') {
+        std::free(local_app_data);
+        return;
+    }
+    const std::filesystem::path root{local_app_data};
+    std::free(local_app_data);
+    installed_addons_ = forge_index::load_index(root, [](std::string_view s) {
+        return natives::model_hash64(std::string(s).c_str());
+    });
+}
+
 MenuPage Trainer::build_vehicle_spawner_page() {
     std::vector<std::string> favs;
     size_t preset_count = 0u;
@@ -12019,60 +12043,35 @@ MenuPage Trainer::build_vehicle_spawner_page() {
     MenuPage p{};
     p.id = "veh_spawner";
     p.show_preview_status = true;
-    // Session snapshot of Vehicle Forge add-on vehicles (credited to zexrox/vise-forge).
-    // Never query game state from the menu renderer.
-    struct InstalledAddon {
-        std::string id;
-        std::string name;
-        uint64_t hash;
-    };
-    static const auto packages = [] {
-        std::vector<InstalledAddon> result;
-        wchar_t root[32768]{};
-        const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", root, 32768);
-        if (!size || size >= 32768) return result;
-        auto in = forge_index::open(root);
-        std::string line;
-        while (result.size() < 256u && std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::istringstream input(line);
-            std::string id, hex, name;
-            if (!std::getline(input, id, '\t') || !std::getline(input, hex, '\t') || !std::getline(input, name)) {
-                continue;
-            }
-            if (id.empty() || id.size() > 48u || name.empty() || name.size() > 400u ||
-                id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
-                hex.size() != 16u || hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                continue;
-            }
-            const auto hash = natives::model_hash64(id.c_str());
-            if (hash != 0u && hash == std::strtoull(hex.c_str(), nullptr, 16)) {
-                result.push_back({std::move(id), std::move(name), hash});
-            }
-        }
-        return result;
-    }();
+    // Cached Vehicle Forge add-ons (credited to zexrox/vise-forge).
+    // Never query game state from the menu renderer. The page filter matches
+    // label, right text, and description, so each row keeps the display name
+    // and the model id in those fields.
+    ensure_installed_addons_loaded();
+    const std::vector<forge_index::AddonPackage> packages = installed_addons_;
+    p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
     if (!packages.empty()) {
-        p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
         if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
             p.rows.push_back(make_action("Test airfield", "Private session only", [this] {
                 enqueue([this] { begin_ground_sweep_teleport(get_player_ped(), -4257.f, 5549.9f, "SDK airfield"); });
             }));
         }
         for (const auto& a : packages) {
+            const std::string subtitle = a.name + " (" + a.id + ")";
             for (const bool enter : {false, true}) {
                 p.rows.push_back(make_action(
                     a.name + (enter ? " / Spawn and enter" : " / Spawn"),
-                    a.id,
+                    subtitle,
                     [this, a, enter] {
                         enqueue([this, a, enter] {
                             begin_vehicle_spawn_by_hash(a.hash, a.id, a.name, std::nullopt, false, 0u, enter);
                         });
-                    }));
+                    },
+                    a.id));
             }
             p.rows.push_back(make_action(
                 "Check registration / " + a.name,
-                a.id,
+                subtitle,
                 [this, a] {
                     enqueue([this, a] {
                         if (!inv_.ready()) {
@@ -12083,7 +12082,8 @@ MenuPage Trainer::build_vehicle_spawner_page() {
                                         inv_.call<bool>(natives::hash::IS_MODEL_A_VEHICLE, a.hash);
                         notify(a.id + (ok ? " registered" : " missing from native registry"));
                     });
-                }));
+                },
+                a.id));
         }
         if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
             p.rows.push_back(make_action(
@@ -12154,6 +12154,13 @@ MenuPage Trainer::build_vehicle_spawner_page() {
             });
         }));
     }
+    p.rows.push_back(make_action(
+        "Refresh Installed Add-ons",
+        "Re-read addons.tsv so packages installed this session show up.",
+        [this] {
+            reload_installed_addons();
+            notify("Reloaded " + std::to_string(installed_addons_.size()) + " add-on(s)");
+        }));
     const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
     p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 
@@ -12418,6 +12425,38 @@ MenuPage Trainer::build_vehicle_search_page() {
     }
     for (const auto& variant : kVehicleVariants) {
         add_match(variant.model, variant.display, variant.category, variant.preset_hash);
+    }
+    // Add-ons have no stock class. They join the list only for All Types.
+    // Brand text goes through filter_addons; the letter row stays a first-character check.
+    if (filter.domain_index == 0) {
+        ensure_installed_addons_loaded();
+        std::string brand_query;
+        if (filter.brand_index > 0 &&
+            filter.brand_index < static_cast<int>(kVehicleBrandChoices.size())) {
+            brand_query = kVehicleBrandChoices[static_cast<std::size_t>(filter.brand_index)];
+        }
+        const auto addon_letter_ok = [&](const forge_index::AddonPackage& addon) {
+            if (filter.letter_index <= 0 ||
+                filter.letter_index >= static_cast<int>(kVehicleLetterChoices.size())) {
+                return true;
+            }
+            const char from_name = detail::first_alnum_upper(addon.name);
+            const char from_id = detail::first_alnum_upper(addon.id);
+            if (filter.letter_index == 27) {
+                const bool name_digit = from_name >= '0' && from_name <= '9';
+                const bool id_digit = from_id >= '0' && from_id <= '9';
+                return name_digit || id_digit;
+            }
+            const char target = static_cast<char>('A' + (filter.letter_index - 1));
+            return from_name == target || from_id == target;
+        };
+        for (const auto& addon : forge_index::filter_addons(installed_addons_, brand_query)) {
+            if (!addon_letter_ok(addon)) {
+                continue;
+            }
+            p.rows.push_back(make_vehicle_spawn_row(
+                addon.id, addon.name, fav_snapshot.is_favorite(addon.id)));
+        }
     }
     p.rows[section].label = "MATCHES (" + std::to_string(p.rows.size() - section - 1u) + ")";
 

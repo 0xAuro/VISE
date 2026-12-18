@@ -10,7 +10,7 @@ Stop the host before changing a package. Use a separate game copy. Vehicle Forge
 
 1. In Vehicle Forge, import the GLB or glTF. Offline editing covers the mesh, materials, component assignments, and supported handling. A source check cannot certify stock collisions until a catalog is prepared.
 2. Open **Local setup → Game Data & Resources** (or **Settings → Game Data & Resources**) and run **Scan and prepare** on an authorized `1.0.2.1` folder you control. Keep the matching `packs.rpf` and `levels.rpf` next to the executable. Independent handling also needs the matching `data.rpf`. **Partial setup** is enough to keep editing and not enough to compile a native package.
-3. **Compile and install** with the host still stopped. That writes the session index and the native fragment set. Restart the host after the install. The menu snapshots the index once per session, so a later install stays invisible until the next launch.
+3. **Compile and install** with the host still stopped. That writes the session index and the native fragment set. Restart the host after the install so the startup probe can register the package. VISE Menu does not watch the folder. **Refresh Installed Add-ons** on the vehicle spawner re-reads the index and shows a package installed after the menu opened, without another launch. A row can appear before the model is registered.
 
 The session index is UTF-8 `addons.tsv` under the process-local `VehicleForge` folder. On Windows that is:
 
@@ -28,7 +28,7 @@ Each record is one line, three tab-separated fields. The menu keeps at most 256 
 | hash | 16 lowercase hex digits |
 | display name | 1..400 bytes, the rest of the line |
 
-The hash is the case-insensitive MurmurHash3-x64-128 low 64 bits of the model id (ASCII `A-Z` folded), written as 16 lowercase hex digits with no `0x` prefix. `vise.mm3_64` returns that same number as an uppercase `0x` string. A row whose hex does not match the recomputed hash is dropped. The validated reference vehicle is Forge Kestrel, model hash `0xb9b296cd940e3afe`.
+The hash is the case-insensitive MurmurHash3-x64-128 low 64 bits of the model id (ASCII `A-Z` folded), written as 16 lowercase hex digits with no `0x` prefix. `vise.mm3_64` returns that same number as an uppercase `0x` string. A row whose hex does not match the recomputed hash is dropped. A repeated model id keeps the latest valid row. The menu lists the kept rows by display name, ASCII case-insensitive, and breaks ties by id. The validated reference vehicle is Forge Kestrel, model hash `0xb9b296cd940e3afe`.
 
 Dropping a `.glb` or `.gltf` into `mods/stream/` does not create a vehicle. Loose RAGE resources under `mods/stream/` are a separate path, documented in [vfs-modding-guide.md](vfs-modding-guide.md).
 
@@ -67,9 +67,9 @@ A stem missing `.zft`, `_hi.zft`, `_mid.zft`, or `_vehicleinfostr.zmt`, or any e
 
 ## Add-on Vehicles page
 
-Open the menu with `F4` or `Insert`, then **Vehicle Menu** and the vehicle spawner. When the session index has at least one valid row, that page is the Add-on Vehicles page: an **INSTALLED ADD-ONS** block is placed above Favorites and the stock classes. The block is a snapshot from launch, not a live directory watch.
+Open the menu with `F4` or `Insert`, then **Vehicle Menu** and the vehicle spawner. An **INSTALLED ADD-ONS** block is placed above Favorites and the stock classes. The block is a cached read of the session index, not a live directory watch. **Refresh Installed Add-ons**, at the bottom of that block, reloads `addons.tsv` and reports `Reloaded N add-on(s)`. The page rebuilds, so a package installed while the game is running shows up without another launch. Registration still happens at startup.
 
-Each add-on gets three rows, plus one shared row under the block:
+Each add-on gets three rows. `Delete last add-on` sits under those rows when the list is not empty. `Refresh Installed Add-ons` is always the last row of the block:
 
 | row | what it does |
 | :-- | :-- |
@@ -77,6 +77,7 @@ Each add-on gets three rows, plus one shared row under the block:
 | `<display> / Spawn and enter` | spawns it and warps you into the driver seat with the engine on |
 | `Check registration / <display>` | `STREAMING::IS_MODEL_VALID` and `STREAMING::IS_MODEL_A_VEHICLE`, both required |
 | `Delete last add-on` | removes the newest add-on this menu still tracks |
+| `Refresh Installed Add-ons` | re-reads `addons.tsv` and rebuilds this block |
 
 Check registration before the first spawn. The row reports `<id> registered` only when both natives return true, and `<id> missing from native registry` otherwise. Spawn also refuses when natives are down, the vehicle spawner is not ready, another spawn or delete is still pending, or the local player is missing. A failed model check notifies `Invalid vehicle model`. The spawn point is 6 m in front of the player, or 9 m in front of the current vehicle, and 1 m up. It faces the same heading. An add-on spawn does not delete the previous vehicle. The request times out after 20 seconds.
 
@@ -84,7 +85,7 @@ Get in and drive before calling the spawn a success. Spawn and enter should leav
 
 `Delete last add-on` applies only to the newest add-on the menu tracked. Exit first. The row refuses the delete when any seat from `-1` through `14` is occupied, when the handle is gone or now has a different model, when a spawn or delete is already pending, or when `ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT` is false. A native delete can be deferred. Wait until that same handle is gone before treating the entity as removed. Never point this row at a stock car or at someone else's vehicle.
 
-If the block is missing, the index was empty at launch, the file was not a regular file, or this process has no `VehicleForge` root. If the name is listed and registration fails, stop at the startup result and the resource preparation. Do not copy another machine's cache in to paper over it.
+If the block lists no vehicles, the index had no valid rows, the file was not a regular file, or this process has no `VehicleForge` root. Use **Refresh Installed Add-ons** after a new install. If the name is listed and registration fails, stop at the startup result and the resource preparation. Do not copy another machine's cache in to paper over it.
 
 ## Luau discovery
 

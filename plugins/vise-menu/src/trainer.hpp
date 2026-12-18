@@ -1,5 +1,6 @@
 #pragma once
 
+#include "addon_index.hpp"
 #include "anim_player.hpp"
 #include "custom_anim_catalog.hpp"
 #include "criminal_profile.hpp"
@@ -1385,6 +1386,8 @@ private:
     MenuPage build_vehicle_handling_page();
     MenuPage build_garage_page(const std::string& menu_id);
     MenuPage build_prop_sets_page(const std::string& menu_id);
+    void ensure_installed_addons_loaded();
+    void reload_installed_addons();
     MenuPage build_vehicle_spawner_page();
     MenuPage build_vehicle_versions_page(const std::string& id);
     MenuPage build_vehicle_favorites_page();
@@ -1586,6 +1589,9 @@ private:
     vise::Vec3 last_pre_swap_pos_{};
     float last_pre_swap_hdg_ = 0.0f;
     VehicleSearchFilter vehicle_search_{};
+    // Vehicle Forge index. Read on the overlay thread; Refresh reloads it.
+    std::vector<forge_index::AddonPackage> installed_addons_;
+    bool installed_addons_loaded_ = false;
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;
