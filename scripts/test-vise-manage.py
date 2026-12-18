@@ -5138,6 +5138,309 @@ local api = require( --[[ shared API ]] "api")
                 self.assertEqual((linked / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
                 self.assertFalse((linked / "ViceHook.dll").exists())
 
+    def test_neutralize_kerosene_settings_rewrites_only_auto_extra_hotkeys(self) -> None:
+        mod = self._load_manager()
+        self.assertEqual(
+            mod.KEROSENE_EXTRA_HOTKEYS,
+            (
+                "clean_key",
+                "ghost_key",
+                "noclip_key",
+                "first_person_key",
+                "waypoint_key",
+                "undo_teleport_key",
+                "auto_drive_key",
+                "vehicle_jump_key",
+                "restore_character_key",
+                "spooner_key",
+            ),
+        )
+        original = (
+            "; header\r\n"
+            "; clean_key=auto stays a comment\r\n"
+            "menu_key=auto\r\n"
+            "menu_pad=auto\r\n"
+            "clean_key=auto\r\n"
+            "ghost_key = F7\r\n"
+            "noclip_key=auto ; recording\r\n"
+            "first_person_key=J\r\n"
+            "waypoint_key=AUTO\r\n"
+            "undo_teleport_key=none\r\n"
+            "auto_drive_key=auto\r\n"
+            "vehicle_jump_key = f8\r\n"
+            "restore_character_key=auto\r\n"
+            "spooner_key=None\r\n"
+            "some_other=auto\r\n"
+            "\r\n"
+            "[visuals]\r\n"
+            "clean_mode=1\r\n"
+        )
+        expected = (
+            "; header\r\n"
+            "; clean_key=auto stays a comment\r\n"
+            "menu_key=auto\r\n"
+            "menu_pad=auto\r\n"
+            "clean_key=none\r\n"
+            "ghost_key = F7\r\n"
+            "noclip_key=none ; recording\r\n"
+            "first_person_key=J\r\n"
+            "waypoint_key=none\r\n"
+            "undo_teleport_key=none\r\n"
+            "auto_drive_key=none\r\n"
+            "vehicle_jump_key = f8\r\n"
+            "restore_character_key=none\r\n"
+            "spooner_key=None\r\n"
+            "some_other=auto\r\n"
+            "\r\n"
+            "[visuals]\r\n"
+            "clean_mode=1\r\n"
+        )
+        raw = b"\xef\xbb\xbf" + original.encode("utf-8") + b"; note \xff\r\n"
+        want = b"\xef\xbb\xbf" + expected.encode("utf-8") + b"; note \xff\r\n"
+        updated = mod.neutralize_kerosene_settings(raw)
+        self.assertEqual(updated, want)
+        self.assertIsNone(mod.neutralize_kerosene_settings(want))
+        self.assertEqual(
+            mod.kerosene_auto_extra_hotkeys(raw),
+            ["clean_key", "noclip_key", "waypoint_key", "auto_drive_key", "restore_character_key"],
+        )
+        self.assertEqual(mod.kerosene_auto_extra_hotkeys(want), [])
+        self.assertIsNone(mod.neutralize_kerosene_settings(b"menu_key=auto\nclean_key=F7\n"))
+        self.assertEqual(
+            mod.neutralize_kerosene_settings(b"clean_key=auto\nghost_key=F7\n"),
+            b"clean_key=none\nghost_key=F7\n",
+        )
+        self.assertEqual(mod.neutralize_kerosene_settings(b"clean_key=auto"), b"clean_key=none")
+        fresh = mod.default_kerosene_settings_bytes()
+        text = fresh.decode("utf-8")
+        self.assertIn("menu_key=auto", text)
+        for key in mod.KEROSENE_EXTRA_HOTKEYS:
+            self.assertIn(f"{key}=none", text)
+        self.assertIsNone(mod.neutralize_kerosene_settings(fresh))
+        self.assertEqual(mod.kerosene_auto_extra_hotkeys(fresh), [])
+
+    def _kerosene_actions(self, payload: dict) -> List[dict]:
+        return [item for item in payload["actions"] if str(item["path"]).replace("\\", "/").lower().endswith("plugins/kerosene/settings.ini")]
+
+    def test_install_neutralizes_existing_kerosene_hotkeys_and_doctor_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            runner = root / "runner"
+            settings = runner / "plugins" / "Kerosene" / "settings.ini"
+            settings.parent.mkdir(parents=True)
+            (runner / "plugins" / "Kerosene.asi").write_bytes(
+                build_minimal_pe64(["vise_plugin_init"])
+            )
+            original = (
+                "; keep me\n"
+                "menu_key=auto\n"
+                "clean_key=auto\n"
+                "ghost_key=F7\n"
+                "noclip_key=auto\n"
+                "first_person_key=J\n"
+                "waypoint_key=auto\n"
+                "undo_teleport_key=auto\n"
+                "auto_drive_key=auto\n"
+                "vehicle_jump_key=auto\n"
+                "restore_character_key=auto\n"
+                "spooner_key=auto\n"
+                "menu_pad=auto\n"
+            )
+            settings.write_bytes(original.encode("utf-8"))
+
+            warned = run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json")
+            self.assertIn(warned.returncode, (0, 1), warned.stdout + warned.stderr)
+            warned_report = json.loads(warned.stdout)
+            check = next(item for item in warned_report["checks"] if item["id"] == "plugins.kerosene_hotkeys")
+            self.assertEqual(check["status"], "warn")
+            self.assertIn("clean_key", check["message"])
+            self.assertIn("spooner_key", check["message"])
+            self.assertNotIn("ghost_key", check["message"])
+            self.assertNotIn("first_person_key", check["message"])
+            self.assertNotIn("menu_key", check["message"])
+            self.assertIn("F5", check["message"])
+            self.assertIn("F8", check["message"])
+            self.assertIn("Bogdy", check["message"])
+            self.assertIn("VODKA", check["message"])
+            self.assertIn("--keep-kerosene-hotkeys", check["fix"])
+            self.assertIn("menu_key", check["fix"])
+            plain = run_cli("doctor", "--target", str(runner), "--platform", "windows")
+            self.assertIn("Kerosene extra hotkeys are still auto", plain.stdout)
+            self.assertIn("F9", plain.stdout)
+            self.assertIn("--keep-kerosene-hotkeys", plain.stdout)
+
+            dry = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_payload = json.loads(dry.stdout)
+            self.assertTrue(dry_payload["dry_run"])
+            dry_act = self._kerosene_actions(dry_payload)
+            self.assertEqual(len(dry_act), 1)
+            self.assertEqual(dry_act[0]["action"], "update")
+            self.assertIn("clean_key", dry_act[0]["detail"])
+            self.assertNotIn("ghost_key", dry_act[0]["detail"])
+            self.assertNotIn("first_person_key", dry_act[0]["detail"])
+            self.assertEqual(settings.read_bytes(), original.encode("utf-8"))
+
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            act = self._kerosene_actions(json.loads(installed.stdout))
+            self.assertEqual(act[0]["action"], "update")
+            rewritten = settings.read_text(encoding="utf-8")
+            self.assertTrue(rewritten.startswith("; keep me\n"))
+            self.assertIn("menu_key=auto\n", rewritten)
+            self.assertIn("ghost_key=F7\n", rewritten)
+            self.assertIn("first_person_key=J\n", rewritten)
+            self.assertIn("menu_pad=auto\n", rewritten)
+            for key in (
+                "clean_key", "noclip_key", "waypoint_key", "undo_teleport_key",
+                "auto_drive_key", "vehicle_jump_key", "restore_character_key", "spooner_key",
+            ):
+                self.assertIn(f"{key}=none\n", rewritten)
+                self.assertNotIn(f"{key}=auto", rewritten)
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            tracked = {str(item["path"]).replace("\\", "/").lower() for item in manifest["files"]}
+            self.assertNotIn("plugins/kerosene/settings.ini", tracked)
+
+            again = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(again.stdout))[0]["action"], "unchanged")
+            self.assertEqual(settings.read_text(encoding="utf-8"), rewritten)
+
+            healthy = json.loads(
+                run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout
+            )
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in healthy["checks"]})
+            self.assertEqual(healthy["status"], "healthy", healthy["checks"])
+
+            removed = run_cli("uninstall", "--target", str(runner), "--json")
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertEqual(settings.read_text(encoding="utf-8"), rewritten)
+
+    def test_install_creates_kerosene_settings_unless_kept_or_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            asi = build_minimal_pe64(["vise_plugin_init"])
+
+            fresh = root / "fresh"
+            (fresh / "plugins").mkdir(parents=True)
+            (fresh / "plugins" / "Kerosene.asi").write_bytes(asi)
+            dry = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_act = self._kerosene_actions(json.loads(dry.stdout))
+            self.assertEqual(dry_act[0]["action"], "create")
+            self.assertFalse((fresh / "plugins" / "Kerosene" / "settings.ini").exists())
+            self.assertFalse((fresh / "vise_core.dll").exists())
+
+            created = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(created.stdout))[0]["action"], "create")
+            ini_path = fresh / "plugins" / "Kerosene" / "settings.ini"
+            blob = ini_path.read_bytes()
+            self.assertIn(b"\r\n", blob)
+            self.assertNotIn(b"\n\n", blob.replace(b"\r\n", b"\n"))
+            text = blob.decode("utf-8")
+            lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith(";")]
+            self.assertEqual(lines[0], "menu_key=auto")
+            self.assertEqual(
+                lines[1:],
+                [f"{key}=none" for key in (
+                    "clean_key", "ghost_key", "noclip_key", "first_person_key", "waypoint_key",
+                    "undo_teleport_key", "auto_drive_key", "vehicle_jump_key",
+                    "restore_character_key", "spooner_key",
+                )],
+            )
+            repeat = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(self._kerosene_actions(json.loads(repeat.stdout))[0]["action"], "unchanged")
+            self.assertEqual(ini_path.read_bytes(), blob)
+            doc = json.loads(run_cli("doctor", "--target", str(fresh), "--platform", "windows", "--json").stdout)
+            self.assertEqual(doc["status"], "healthy", doc["checks"])
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in doc["checks"]})
+
+            kept = root / "kept"
+            kept_ini = kept / "plugins" / "Kerosene" / "settings.ini"
+            kept_ini.parent.mkdir(parents=True)
+            (kept / "plugins" / "Kerosene.asi").write_bytes(asi)
+            kept_bytes = b"menu_key=auto\r\nclean_key=auto\r\nghost_key=F7\r\n"
+            kept_ini.write_bytes(kept_bytes)
+            keep_dry = run_cli(
+                "install", "--target", str(kept), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--dry-run", "--json",
+            )
+            self.assertEqual(keep_dry.returncode, 0, keep_dry.stdout + keep_dry.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_dry.stdout))[0]["action"], "keep")
+            self.assertEqual(kept_ini.read_bytes(), kept_bytes)
+            self.assertFalse((kept / "vise_core.dll").exists())
+            keep_real = run_cli(
+                "install", "--target", str(kept), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--json",
+            )
+            self.assertEqual(keep_real.returncode, 0, keep_real.stdout + keep_real.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_real.stdout))[0]["action"], "keep")
+            self.assertEqual(kept_ini.read_bytes(), kept_bytes)
+            kept_doc = json.loads(
+                run_cli("doctor", "--target", str(kept), "--platform", "windows", "--json").stdout
+            )
+            kept_check = next(item for item in kept_doc["checks"] if item["id"] == "plugins.kerosene_hotkeys")
+            self.assertEqual(kept_check["status"], "warn")
+            self.assertIn("clean_key", kept_check["message"])
+            self.assertNotIn("ghost_key", kept_check["message"])
+
+            asi_only = root / "asi-only"
+            (asi_only / "plugins").mkdir(parents=True)
+            (asi_only / "plugins" / "Kerosene.asi").write_bytes(asi)
+            keep_missing = run_cli(
+                "install", "--target", str(asi_only), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--json",
+            )
+            self.assertEqual(keep_missing.returncode, 0, keep_missing.stdout + keep_missing.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_missing.stdout))[0]["action"], "keep")
+            self.assertFalse((asi_only / "plugins" / "Kerosene" / "settings.ini").exists())
+
+    def test_linux_install_does_not_rewrite_kerosene_hotkeys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "linux_bundle"
+            (bundle / "profiles").mkdir(parents=True)
+            (bundle / "libvise_core.so").write_bytes(build_minimal_elf64(["vise_core_bootstrap_utf8"]))
+            (bundle / "profiles" / "1.0.2.1.json").write_bytes(sample_profile_bytes())
+            (bundle / "profiles" / "natives.1.0.2.1.json").write_bytes(sample_natives_bytes())
+            target = root / "pengvin"
+            settings = target / "plugins" / "Kerosene" / "settings.ini"
+            settings.parent.mkdir(parents=True)
+            original = b"menu_key=auto\nclean_key=auto\nghost_key=F7\n"
+            settings.write_bytes(original)
+            result = run_cli(
+                "install", "--target", str(target), "--bundle", str(bundle),
+                "--platform", "linux", "--json",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(settings.read_bytes(), original)
+            self.assertEqual(self._kerosene_actions(json.loads(result.stdout)), [])
+            doc = json.loads(run_cli("doctor", "--target", str(target), "--platform", "linux", "--json").stdout)
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in doc["checks"]})
+
 
 class VmodPackageTests(unittest.TestCase):
     """`.vmod` pack / install / list / verify / remove."""

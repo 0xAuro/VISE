@@ -2373,6 +2373,270 @@ def _ensure_vicehook_ini_reload_key(raw: bytes) -> Optional[bytes]:
     return ("\r\n".join(out_lines) + "\r\n").encode("utf-8")
 
 
+# Kerosene's `auto` extra hotkeys resolve to F5/F8/F9/F11 and friends. Those are
+# VictoryBogdy and VODKA runner keys (on-foot, auto-center, Bogdy FPS overlay).
+# menu_key stays `auto`. A value the user set to anything else (F7, J, none) stays.
+KEROSENE_EXTRA_HOTKEYS: Tuple[str, ...] = (
+    "clean_key",
+    "ghost_key",
+    "noclip_key",
+    "first_person_key",
+    "waypoint_key",
+    "undo_teleport_key",
+    "auto_drive_key",
+    "vehicle_jump_key",
+    "restore_character_key",
+    "spooner_key",
+)
+_KEROSENE_EXTRA_HOTKEY_SET = frozenset(KEROSENE_EXTRA_HOTKEYS)
+_KEROSENE_ASSIGN_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$")
+_KEROSENE_VALUE_RE = re.compile(r"^(\S*)(.*)$")
+KEROSENE_SETTINGS_REL = "plugins/Kerosene/settings.ini"
+
+
+def default_kerosene_settings_bytes() -> bytes:
+    """Minimal settings.ini for a Kerosene.asi that has not written one yet."""
+    lines = [
+        "; Written by VISE. Extra hotkeys are none so they do not collide with runner keys.",
+        "; menu_key=auto keeps Kerosene's own menu binding.",
+        "menu_key=auto",
+    ]
+    lines.extend(f"{key}=none" for key in KEROSENE_EXTRA_HOTKEYS)
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def _split_line_ending(line: str) -> Tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    if line.endswith("\r"):
+        return line[:-1], "\r"
+    return line, ""
+
+
+def _kerosene_hotkey_match(body: str) -> Optional[Tuple[re.Match[str], str, str]]:
+    """Assignment of an extra hotkey, or None for comments, sections, and other keys."""
+    stripped = body.lstrip()
+    if not stripped or stripped[0] in ";#[":
+        return None
+    matched = _KEROSENE_ASSIGN_RE.match(body)
+    if matched is None:
+        return None
+    key = matched.group(2).lower()
+    if key not in _KEROSENE_EXTRA_HOTKEY_SET:
+        return None
+    value_match = _KEROSENE_VALUE_RE.match(matched.group(4))
+    value = value_match.group(1) if value_match is not None else ""
+    tail = value_match.group(2) if value_match is not None else ""
+    return matched, value, tail
+
+
+def _decode_kerosene_settings(raw: bytes) -> Tuple[bytes, str]:
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    return bom, raw[len(bom):].decode("utf-8", errors="surrogateescape")
+
+
+def kerosene_auto_extra_hotkeys(raw: bytes) -> List[str]:
+    """Extra hotkey names whose value token is `auto`, in file order, once each."""
+    _bom, text = _decode_kerosene_settings(raw)
+    found: List[str] = []
+    seen = set()
+    for line in text.splitlines():
+        parsed = _kerosene_hotkey_match(line)
+        if parsed is None:
+            continue
+        matched, value, _tail = parsed
+        key = matched.group(2).lower()
+        if value.lower() == "auto" and key not in seen:
+            seen.add(key)
+            found.append(key)
+    return found
+
+
+def neutralize_kerosene_settings(raw: bytes) -> Optional[bytes]:
+    """Set extra hotkeys that are `auto` to `none`. None when the file already complies.
+
+    Comments, order, menu_key, spacing, newlines, a leading UTF-8 BOM, and any
+    value other than `auto` are preserved. Missing keys are not added.
+    """
+    bom, text = _decode_kerosene_settings(raw)
+    changed = False
+    out_lines: List[str] = []
+    for line in text.splitlines(keepends=True):
+        body, ending = _split_line_ending(line)
+        parsed = _kerosene_hotkey_match(body)
+        if parsed is None:
+            out_lines.append(line)
+            continue
+        matched, value, tail = parsed
+        if value.lower() != "auto":
+            out_lines.append(line)
+            continue
+        changed = True
+        out_lines.append(f"{matched.group(1)}{matched.group(2)}{matched.group(3)}none{tail}{ending}")
+    if not changed:
+        return None
+    return bom + "".join(out_lines).encode("utf-8", errors="surrogateescape")
+
+
+def _matching_child(parent: Path, name: str) -> Optional[Path]:
+    """Child named `name`, case-insensitive. A missing parent yields None."""
+    try:
+        if not parent.exists() or not parent.is_dir() or parent.is_symlink():
+            return None
+    except OSError:
+        return None
+    direct = parent / name
+    try:
+        if direct.exists() or direct.is_symlink():
+            return direct
+    except OSError:
+        return direct
+    wanted = name.casefold()
+    try:
+        for entry in parent.iterdir():
+            if entry.name.casefold() == wanted:
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+@dataclass
+class KeroseneHotkeyPlan:
+    action: str
+    rel: str
+    detail: str
+    dest: Optional[Path] = None
+    payload: Optional[bytes] = None
+
+
+def _kerosene_settings_dest(target_dir: Path) -> Optional[Path]:
+    """Existing settings.ini, or the path to create when Kerosene.asi is present."""
+    plugins = _matching_child(target_dir, "plugins")
+    if plugins is None:
+        return None
+    asi = _matching_child(plugins, "Kerosene.asi")
+    asi_present = False
+    if asi is not None:
+        try:
+            asi_present = asi.is_file() and not asi.is_symlink()
+        except OSError:
+            asi_present = False
+    kdir = _matching_child(plugins, "Kerosene")
+    settings: Optional[Path] = None
+    if kdir is not None:
+        try:
+            kdir_is_dir = kdir.is_dir() or kdir.is_symlink()
+        except OSError:
+            kdir_is_dir = False
+        if kdir_is_dir:
+            settings = _matching_child(kdir, "settings.ini")
+    if settings is not None:
+        return settings
+    if not asi_present:
+        return None
+    parent = kdir if kdir is not None else plugins / "Kerosene"
+    return parent / "settings.ini"
+
+
+def plan_kerosene_hotkey_defaults(target_dir: Path, *, keep: bool) -> Optional[KeroseneHotkeyPlan]:
+    """Plan the Windows install edit for Kerosene's extra hotkeys. None if Kerosene is absent."""
+    dest = _kerosene_settings_dest(target_dir)
+    if dest is None:
+        return None
+    dest = ensure_safe_write_target(target_dir, dest)
+    try:
+        rel = dest.relative_to(target_dir.resolve()).as_posix()
+    except ValueError:
+        rel = KEROSENE_SETTINGS_REL
+    if dest.exists() and not dest.is_file():
+        raise CliError(f"Expected a regular file at '{dest}'.")
+    if keep:
+        return KeroseneHotkeyPlan(
+            action="keep",
+            rel=rel,
+            detail="Kerosene auto hotkeys left in place (--keep-kerosene-hotkeys)",
+            dest=dest,
+        )
+    if dest.is_file():
+        try:
+            raw = dest.read_bytes()
+        except OSError as exc:
+            raise CliError(f"Cannot read '{dest}': {exc.strerror or exc}.") from exc
+        updated = neutralize_kerosene_settings(raw)
+        if updated is None:
+            return KeroseneHotkeyPlan(
+                action="unchanged",
+                rel=rel,
+                detail="Kerosene extra hotkeys already none or customized",
+                dest=dest,
+            )
+        names = ", ".join(kerosene_auto_extra_hotkeys(raw))
+        return KeroseneHotkeyPlan(
+            action="update",
+            rel=rel,
+            detail=f"auto extra hotkeys set to none: {names} (menu_key and custom keys kept)",
+            dest=dest,
+            payload=updated,
+        )
+    return KeroseneHotkeyPlan(
+        action="create",
+        rel=rel,
+        detail="menu_key=auto and extra hotkeys set to none so they do not collide with runner keys",
+        dest=dest,
+        payload=default_kerosene_settings_bytes(),
+    )
+
+
+def kerosene_hotkey_doctor(target_dir: Path) -> Optional[Dict[str, str]]:
+    """Warn payload when settings.ini still has auto extra hotkeys, else None."""
+    try:
+        dest = _kerosene_settings_dest(target_dir)
+        if dest is None or not dest.exists():
+            return None
+        dest = ensure_safe_write_target(target_dir, dest)
+    except CliError as exc:
+        return {
+            "path": str(target_dir / KEROSENE_SETTINGS_REL),
+            "message": str(exc),
+            "fix": "Replace the symlinked Kerosene path with a regular plugins/Kerosene/settings.ini.",
+        }
+    if not dest.is_file():
+        return {
+            "path": str(dest),
+            "message": f"Kerosene settings path is not a regular file: '{dest}'.",
+            "fix": "Replace it with a regular plugins/Kerosene/settings.ini, or remove it.",
+        }
+    try:
+        raw = dest.read_bytes()
+    except OSError as exc:
+        return {
+            "path": str(dest),
+            "message": f"Could not read Kerosene settings.ini: {exc.strerror or exc}.",
+            "fix": "Restore plugins/Kerosene/settings.ini so install can set extra auto hotkeys to none.",
+        }
+    auto_keys = kerosene_auto_extra_hotkeys(raw)
+    if not auto_keys:
+        return None
+    names = ", ".join(auto_keys)
+    return {
+        "path": str(dest),
+        "message": (
+            f"Kerosene extra hotkeys are still auto ({names}). "
+            "Those auto bindings resolve to runner keys such as F5, F8, F9, and F11, "
+            "which VictoryBogdy and VODKA already use (F5 on-foot, F8 auto-center, F9 Bogdy FPS overlay) "
+            "and can fire those actions or lock the cursor."
+        ),
+        "fix": (
+            f"Run 'vise-manage install --target \"{target_dir}\"' to set those auto keys to none. "
+            "menu_key and any custom binding (such as F7 or J) are kept. "
+            "Pass --keep-kerosene-hotkeys to leave the auto hotkeys in place."
+        ),
+    }
+
+
 _VICEHOOK_DLL_BYTES = re.compile(rb"(?i)(?<![A-Za-z0-9_])vicehook\.dll(?![A-Za-z0-9_])")
 _VICEHOOK_SCAN_BYTES = 2 * 1024 * 1024
 
@@ -2677,6 +2941,22 @@ def cmd_install(args: argparse.Namespace) -> int:
                 )
             if "vicehook.ini" in installed:
                 extra_manifest_hashes["ViceHook.ini"] = installed["vicehook.ini"]
+
+    if platform == "windows":
+        hotkey_plan = plan_kerosene_hotkey_defaults(
+            target_dir,
+            keep=bool(getattr(args, "keep_kerosene_hotkeys", False)),
+        )
+        if hotkey_plan is not None:
+            actions.append(
+                {
+                    "action": hotkey_plan.action,
+                    "path": hotkey_plan.rel,
+                    "detail": hotkey_plan.detail,
+                }
+            )
+            if hotkey_plan.payload is not None and hotkey_plan.dest is not None:
+                extra_writes.append((hotkey_plan.dest, hotkey_plan.payload, False))
 
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
@@ -5593,6 +5873,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     BOGDY_REINJECTION_FIX,
                     path=str(reinjection_source),
                 )
+        kerosene_hotkeys = kerosene_hotkey_doctor(target_dir)
+        if kerosene_hotkeys is not None:
+            add_check(
+                "plugins.kerosene_hotkeys",
+                "warn",
+                kerosene_hotkeys["message"],
+                kerosene_hotkeys["fix"],
+                path=kerosene_hotkeys["path"],
+            )
 
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
@@ -9443,6 +9732,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Move bundled mods/ViceHook.dll, mods/BogdyMenu.asi, mods/BogdyMenu, and the launcher marker into "
             "mods_disabled_external/ before installing VISE's root ViceHook.dll."
+        ),
+    )
+    p_install.add_argument(
+        "--keep-kerosene-hotkeys",
+        action="store_true",
+        help=(
+            "Leave Kerosene extra hotkeys on auto. By default, install sets clean_key, ghost_key, "
+            "noclip_key, first_person_key, waypoint_key, undo_teleport_key, auto_drive_key, "
+            "vehicle_jump_key, restore_character_key, and spooner_key to none when they are still auto, "
+            "and writes that file if Kerosene.asi is present without settings.ini. menu_key and any "
+            "custom binding are kept."
         ),
     )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
