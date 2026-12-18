@@ -2875,6 +2875,7 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "text_key_release",
         "text_set",
         "text_clear",
+        "text_override",
         "save_get",
         "save_set",
     }
@@ -2890,6 +2891,8 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "label_watch",
             "label_show",
             "label_rows",
+            "select_watch",
+            "select_poll",
             "reminder_add",
             "message_send",
             "feed_post",

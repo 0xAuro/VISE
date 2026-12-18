@@ -446,6 +446,27 @@ struct GameUiRuntime {
     // this is open, that record does not advance the page again.
     void* phone_pager_gesture_record = nullptr;
     bool phone_pager_gesture_open = false;
+    // Accepts that mods take from the phone's script (phone_select_watch):
+    // a Select event on the phone channel whose parameter is a watched hash is
+    // cleared before the script reads it and counted for phone_select_poll.
+    // Guarded by phone_mutex; select_watch_count mirrors the number of watches
+    // so the event detour skips the lock when none is set.
+    struct PhoneSelectWatch {
+        uint32_t hash = 0u;
+        uint32_t holders = 0u;
+        uint32_t count = 0u;
+    };
+    static constexpr std::size_t phone_select_watch_max = 16u;
+    std::array<PhoneSelectWatch, phone_select_watch_max> phone_select_watches{};
+    std::atomic<uint32_t> phone_select_watch_count{0u};
+    // The script's event record and parameter last taken, so a record that is
+    // presented again before the queue moves on is not counted twice.
+    void* phone_select_taken_record = nullptr;
+    uint32_t phone_select_taken_hash = 0u;
+    // Unwatched events (type << 32 | parameter) already named in the log
+    // (16 per session).
+    std::array<uint64_t, 16> phone_select_seen{};
+    std::size_t phone_select_seen_count = 0u;
     struct PhoneMessageSource {
         uint64_t tables = 0u;
         uint64_t heap_base = 0u;

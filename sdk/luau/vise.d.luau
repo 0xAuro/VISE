@@ -7733,6 +7733,12 @@ type ViseGameUiPhoneApi = {
     label_watch: (hash: number, on: boolean?) -> (boolean, string?),
     label_show: (hash: number, shown: number) -> (boolean, string?),
     label_rows: (hash: number, on: boolean?) -> (boolean, string?),
+    -- Takes the phone's Select events with this parameter from the game (a stock row
+    -- then does nothing) and counts them; on = false lets go. Game-wide: hold only while
+    -- your screen is up.
+    select_watch: (hash: number, on: boolean?) -> (boolean, string?),
+    -- Presses of a watched parameter since the last poll.
+    select_poll: (hash: number) -> (number | boolean, string?),
     reminder_add: (title: string, body: string?) -> (number | boolean, string?),
     message_send: (thread: string, body: string) -> (number | boolean, string?),
     feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
@@ -7881,6 +7887,9 @@ type ViseGameUiApi = {
     text_set: (hash: number, text: string) -> (boolean, string?),
     -- Stops serving a hash this script set.
     text_clear: (hash: number) -> (boolean, string?),
+    -- text_set for a hash the game has words under too: ours are shown instead until
+    -- text_clear or unload. A screen reads its words when it builds.
+    text_override: (hash: number, text: string) -> (boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,

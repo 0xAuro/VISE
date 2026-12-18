@@ -835,6 +835,28 @@ typedef struct vise_gameui_api_v1 {
     /* Resolve a picture backed by a decoded source file in this pipeline.
      * NOT_SUPPORTED for pictures without an accessible CPU source. */
     vise_status_t (VISE_CALL* picture_source)(void* ctx, uint64_t key, char* out, uint32_t cap);
+
+    /* Check size before use. text_override() is text_set() for a hash the
+     * title has a text under as well: the caller's words are served in place
+     * of the title's until text_clear(), which puts the title's back. A
+     * screen reads its words when it builds, so set them before it opens.
+     * Same limits and slots as text_set(); INVALID_ARG for hash 0 or one of
+     * VISE's own. */
+    vise_status_t (VISE_CALL* text_override)(void* ctx, uint32_t hash, const char* text);
+
+    /* Check size before use. phone_select_watch(hash, on) takes the phone's
+     * Select (accept) events whose parameter is hash, on the phone channel
+     * 0xC44A10D7, from the phone's script: a stock screen's row that sends
+     * that parameter (Settings sends joaat of its row name, for example
+     * "WALLPAPER") then does nothing in the game, and each press is counted.
+     * Watches are held: each on needs one off (NOT_FOUND when not held). At
+     * most 16 hashes (OUT_OF_MEMORY). phone_select_poll(hash, out_count) gives
+     * the presses since the last poll and resets them (NOT_FOUND when the
+     * hash is not watched). NOT_SUPPORTED when the phone's event reader was
+     * not found in this build. Take a row only while a screen of yours is up:
+     * a watch is game-wide. */
+    vise_status_t (VISE_CALL* phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
+    vise_status_t (VISE_CALL* phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Planned (`vise-menu` Vehicle Cannon follow-up):** preload selected cannon vehicle model ahead of firing and add configurable aim pitch/height & launch style controls.
 
+### Added
+
+- **Rename the game's own words and take stock phone rows (`core/`, `plugins/luau/`):** `vise.gameui.text_override(hash, text)` (C `text_override`) serves a script's words in place of a title text until `text_clear` or unload. `vise.gameui.phone.select_watch(hash, on?)` and `select_poll(hash)` (C `phone_select_watch`/`phone_select_poll`) take the phone's Select events with a given parameter from the game and count them, so a stock screen such as Settings can act as a mod's own menu while it is up.
+
 ## [0.9.0] - 2026-12-19
 
 Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).

@@ -5348,6 +5348,161 @@ bool test_phone_app_multipage()
 
 // Words of a stock screen's data object: a watched label is found where the
 // script writes it, shown as another label, and rows a save lacks are shown.
+bool test_text_override()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, text_override) + sizeof api->text_override);
+    CHECK(api->text_override != nullptr);
+    static_assert(offsetof(vise_gameui_api_v1, text_override) >
+                  offsetof(vise_gameui_api_v1, phone_contact_callable_choose));
+    runtime.game.text_exists = &fake_title_has_station;
+    game_ui_set_text_ready(runtime, true);
+
+    constexpr uint32_t title = 0x12345678u; // the fake title has words under it
+    CHECK(api->text_set(api->ctx, title, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, 0u, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, 0x4C415251u, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, title, "") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, title, "Police") == VISE_OK);
+    CHECK(game_ui_text_is_ours(title));
+    const char* words = set_text_words(title);
+    CHECK(words && std::strcmp(words, "Police") == 0);
+    CHECK(api->text_override(api->ctx, title, "Fire") == VISE_OK);
+    words = set_text_words(title);
+    CHECK(words && std::strcmp(words, "Fire") == 0);
+    // Cleared, the title's own words are served again.
+    CHECK(api->text_clear(api->ctx, title) == VISE_OK);
+    CHECK(!game_ui_text_is_ours(title));
+    CHECK(api->text_clear(api->ctx, title) == VISE_ERR_NOT_FOUND);
+
+    game_ui_text_reset();
+    return true;
+}
+
+bool test_phone_select_watch()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_select_poll) +
+                       sizeof api->phone_select_poll);
+    CHECK(api->phone_select_watch != nullptr && api->phone_select_poll != nullptr);
+
+    constexpr uint32_t channel = 0xC44A10D7u;
+    constexpr uint32_t select = 0xB841988Cu;
+    constexpr uint32_t wallpaper = 0xE4985CC2u;
+    constexpr uint32_t ringtone = 0x9493EF99u;
+    uint32_t count = 7u;
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_ERR_NOT_SUPPORTED);
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+
+    CHECK(api->phone_select_watch(api->ctx, 0u, 1) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_ERR_NOT_FOUND && count == 0u);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_ERR_NOT_FOUND);
+
+    // Nothing watched: a Settings press reaches the script untouched.
+    uint32_t free_press[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, free_press) == 1u && free_press[0] == select);
+
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK); // a second hold
+    uint32_t press[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    // The same record presented again before the queue moves on counts once.
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 1u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 0u);
+    // An empty read ends the press; the next one counts again.
+    game_ui_phone_event_original().store(
+        reinterpret_cast<void*>(+[](uint32_t, void*) -> uint8_t { return 0u; }));
+    uint32_t none[3] = {};
+    CHECK(game_ui_phone_event_peek(channel, none) == 0u);
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 1u);
+
+    // Other rows, other channels and other event types pass.
+    uint32_t other[3] = {select, 1u, ringtone};
+    CHECK(game_ui_phone_event_peek(channel, other) == 1u && other[0] == select);
+    uint32_t elsewhere[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(42u, elsewhere) == 1u && elsewhere[0] == select);
+    uint32_t focus[3] = {0x984750E7u, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0x984750E7u);
+
+    // Each hold needs its own off; then presses pass again.
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_ERR_NOT_FOUND);
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == select);
+
+    // At most 16 hashes.
+    for (uint32_t i = 0u; i < 16u; ++i)
+        CHECK(api->phone_select_watch(api->ctx, 0x1000u + i, 1) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, 0x2000u, 1) == VISE_ERR_OUT_OF_MEMORY);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        CHECK(api->phone_select_watch(api->ctx, 0x1000u + i, 0) == VISE_OK);
+    CHECK(runtime.phone_select_watch_count.load() == 0u);
+    game_ui_phone_event_original().store(nullptr);
+
+    // The game's own path: the script's peek native, record in script storage.
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    static bool has_event = false;
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = has_event ? 1u : 0u;
+    })};
+    const auto native_peek = [&](bool present, uint32_t* record) {
+        has_event = present;
+        uint64_t args[]{channel, reinterpret_cast<uint64_t>(record)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+    };
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK);
+    uint32_t record[4] = {select, 0u, wallpaper, 0u};
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    record[0] = select;
+    native_peek(true, record); // the same record again: one press
+    CHECK(record[0] == 0u);
+    native_peek(false, record); // the queue is empty
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 2u);
+    uint32_t ring[4] = {select, 1u, ringtone, 0u};
+    native_peek(true, ring);
+    CHECK(ring[0] == select);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == select);
+    return true;
+}
+
 bool test_phone_label_watch_show_rows()
 {
     reset_fake();
@@ -9447,7 +9602,8 @@ int main()
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid() || !test_phone_app_clone() || !test_phone_app_multipage() ||
         !test_phone_stored_messages() ||
-        !test_phone_label_watch_show_rows() || !test_thread_gate() ||
+        !test_phone_label_watch_show_rows() || !test_text_override() ||
+        !test_phone_select_watch() || !test_thread_gate() ||
         !test_prompt() ||
         !test_prompt_action_and_picture_source() || !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
