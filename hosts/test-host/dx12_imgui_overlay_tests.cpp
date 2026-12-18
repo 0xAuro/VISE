@@ -342,6 +342,9 @@ struct PluginTestState {
     float px_semibold_w[2]{};
     float px_bad_size_w = -1.0f;
     float px_bad_weight_w = -1.0f;
+    bool abi110_api_present = false;
+    bool abi110_canvas_ok = false;
+    bool abi110_canvas_destroyed = false;
 };
 
 void log_sink(void* ctx, vise_log_level_t, vise_str_view_t message) noexcept
@@ -810,6 +813,39 @@ int run()
             draw.draw_text_px(draw.ctx, 8.0f, 120.0f, vise::view("Settings"), 20.0f,
                               VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 1.0f, 1.0f, 1.0f, VISE_TEXT_ALIGN_LEFT);
         }
+        state.abi110_api_present =
+            draw.size >= sizeof(vise_draw_api_v1) && draw.draw_rect_gradient != nullptr &&
+            draw.push_clip_rect != nullptr && draw.pop_clip_rect != nullptr &&
+            draw.create_canvas != nullptr && draw.update_canvas != nullptr &&
+            draw.draw_canvas != nullptr && draw.destroy_canvas != nullptr;
+        if (state.abi110_api_present && state.cpp_render_callbacks == 1u) {
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 320.0f, 200.0f);
+            draw.draw_rect_gradient(draw.ctx, 8.0f, 8.0f, 120.0f, 24.0f,
+                                    1.0f, 1.0f, 1.0f, 1.0f,
+                                    0.7f, 0.7f, 0.8f, 0.4f,
+                                    VISE_GRADIENT_HORIZONTAL);
+            draw.draw_rect_gradient(draw.ctx, 8.0f, 36.0f, 120.0f, 40.0f,
+                                    0.3f, 0.14f, 0.34f, 1.0f,
+                                    0.14f, 0.08f, 0.20f, 1.0f,
+                                    VISE_GRADIENT_VERTICAL);
+            // Invalid / non-positive bounds must be safely ignored.
+            draw.draw_rect_gradient(draw.ctx, 0.0f, 0.0f, 0.0f, -10.0f,
+                                    1.0f, 1.0f, 1.0f, 1.0f,
+                                    0.0f, 0.0f, 0.0f, 0.0f,
+                                    VISE_GRADIENT_HORIZONTAL);
+            draw.pop_clip_rect(draw.ctx);
+
+            const uint32_t cid = draw.create_canvas(draw.ctx, 8u, 8u);
+            std::vector<uint8_t> rgba(8u * 8u * 4u, 0xFFu);
+            const int32_t upd = draw.update_canvas(draw.ctx, cid, rgba.data(), rgba.size(), 8u * 4u);
+            const int32_t drew = draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
+                                                  1.0f, 1.0f, 1.0f, 1.0f);
+            state.abi110_canvas_ok = (cid != 0u && upd == 1 && drew == 1);
+            draw.destroy_canvas(draw.ctx, cid);
+            state.abi110_canvas_destroyed =
+                (draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
+                                  1.0f, 1.0f, 1.0f, 1.0f) == 0);
+        }
     });
 
     // Install via probe_dx12_vtables auto-discovery (does not receive swap_chain
@@ -979,6 +1015,9 @@ int run()
                          state.px_semibold_w[1], state.px_bad_size_w, state.px_bad_weight_w,
                          semibold_on_disk ? 1 : 0);
             return fail("draw_text_px / measure_text_px sizes or weights are wrong");
+        }
+        if (!state.abi110_api_present || !state.abi110_canvas_ok || !state.abi110_canvas_destroyed) {
+            return fail("ABI 1.10 draw_rect_gradient / clip / canvas public draw API failed");
         }
         if (!state.canvas_drew_frame2 ||
             state.viewport_w_frame2 != static_cast<float>(kInitialWidth) ||

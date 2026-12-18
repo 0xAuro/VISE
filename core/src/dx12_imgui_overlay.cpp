@@ -983,6 +983,44 @@ void VISE_CALL public_measure_text_px(void*, vise_str_view_t text, float size_px
         *out_height = h;
 }
 
+void VISE_CALL public_draw_rect_gradient(void*, float x, float y, float w, float h,
+                                         float r0, float g0, float b0, float a0,
+                                         float r1, float g1, float b1, float a1,
+                                         int32_t direction)
+{
+    if (ImGui::GetCurrentContext() == nullptr ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        w <= 0.0f || h <= 0.0f) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (dl == nullptr)
+        return;
+    const ImU32 c0 = ImGui::ColorConvertFloat4ToU32(ImVec4(r0, g0, b0, a0));
+    const ImU32 c1 = ImGui::ColorConvertFloat4ToU32(ImVec4(r1, g1, b1, a1));
+    const ImVec2 p_min(x, y);
+    const ImVec2 p_max(x + w, y + h);
+    if (direction == VISE_GRADIENT_VERTICAL) {
+        dl->AddRectFilledMultiColor(p_min, p_max, c0, c0, c1, c1);
+    } else {
+        dl->AddRectFilledMultiColor(p_min, p_max, c0, c1, c1, c0);
+    }
+}
+
+int32_t VISE_CALL public_update_canvas(void* ctx, uint32_t canvas_id,
+                                       const uint8_t* rgba, std::size_t byte_len,
+                                       uint32_t stride_bytes)
+{
+    return static_cast<int32_t>(bridge_update_canvas(ctx, canvas_id, rgba, byte_len, stride_bytes));
+}
+
+int32_t VISE_CALL public_draw_canvas(void* ctx, uint32_t canvas_id,
+                                     float x, float y, float w, float h,
+                                     float r, float g, float b, float a)
+{
+    return static_cast<int32_t>(bridge_draw_canvas(ctx, canvas_id, x, y, w, h, r, g, b, a));
+}
+
 #else
 
 int VISE_CALL bridge_begin_window(void*, const char*, float, float, float, float, uint32_t) { return 0; }
@@ -1054,6 +1092,21 @@ void VISE_CALL public_measure_text_px(void*, vise_str_view_t, float, int32_t,
         *out_height = 0.0f;
 }
 
+void VISE_CALL public_draw_rect_gradient(void*, float, float, float, float,
+                                         float, float, float, float,
+                                         float, float, float, float, int32_t) {}
+
+int32_t VISE_CALL public_update_canvas(void*, uint32_t, const uint8_t*, std::size_t, uint32_t)
+{
+    return 0;
+}
+
+int32_t VISE_CALL public_draw_canvas(void*, uint32_t, float, float, float, float,
+                                     float, float, float, float)
+{
+    return 0;
+}
+
 #endif // VISE_HAS_IMGUI_OVERLAY
 
 } // namespace
@@ -1112,6 +1165,13 @@ vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) n
     api.measure_text = &public_measure_text;
     api.draw_text_px = &public_draw_text_px;
     api.measure_text_px = &public_measure_text_px;
+    api.draw_rect_gradient = &public_draw_rect_gradient;
+    api.push_clip_rect = &bridge_push_clip_rect;
+    api.pop_clip_rect = &bridge_pop_clip_rect;
+    api.create_canvas = &bridge_create_canvas;
+    api.update_canvas = &public_update_canvas;
+    api.draw_canvas = &public_draw_canvas;
+    api.destroy_canvas = &bridge_destroy_canvas;
     return api;
 }
 
