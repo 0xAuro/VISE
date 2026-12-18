@@ -147,6 +147,15 @@ function Shop.clear(): number
     return 0
 end
 
+export type ShopObservedCollection = {
+    collection_id: number,
+    sequence: number,
+    filter_hash: number,
+    item_count: number,
+    filter_bytes: { number },
+    sample_hashes: { number },
+}
+
 -- Returns how many live shop collections have been captured in VISE's 16-entry ring buffer.
 function Shop.observed_count(): number
     local bridge = get_core_bridge()
@@ -162,6 +171,20 @@ function Shop.observed_count(): number
         return count
     end
     return 0
+end
+
+-- Newest retained shop collections, oldest of that window first, at most 16.
+-- Each row carries the slot, packed filter mask, 48 filter bytes, and sample hashes.
+function Shop.observed_collections(): { ShopObservedCollection }
+    local bridge = get_core_bridge()
+    if bridge == nil or type(bridge.observed_collections) ~= "function" then
+        return {}
+    end
+    local ok, rows = pcall(bridge.observed_collections)
+    if ok and type(rows) == "table" then
+        return rows
+    end
+    return {}
 end
 
 -- ---------------------------------------------------------------------------

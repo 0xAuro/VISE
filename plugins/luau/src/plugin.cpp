@@ -294,9 +294,21 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
 [[nodiscard]] bool shop_api_usable(const vise_shop_catalog_api_v1* api) noexcept
 {
-    return api && api->ctx && api->size >= sizeof(vise_shop_catalog_api_v1) &&
-           api->version == VISE_SHOP_CATALOG_API_VERSION && api->add_item && api->remove_item &&
-           api->clear_owner && api->is_available && api->get_observed_count;
+    constexpr auto base =
+        static_cast<uint32_t>(offsetof(vise_shop_catalog_api_v1, observed_collections));
+    return api && api->ctx && api->size >= base && api->version == VISE_SHOP_CATALOG_API_VERSION &&
+           api->add_item && api->remove_item && api->clear_owner && api->is_available &&
+           api->get_observed_count;
+}
+
+[[nodiscard]] bool shop_snapshot_ready(const vise_shop_catalog_api_v1* api) noexcept
+{
+    if (!shop_api_usable(api))
+        return false;
+    constexpr auto need = static_cast<uint32_t>(
+        offsetof(vise_shop_catalog_api_v1, observed_collections) +
+        sizeof(vise_shop_catalog_api_v1::observed_collections));
+    return api->size >= need && api->observed_collections != nullptr;
 }
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
@@ -2163,6 +2175,7 @@ private:
     static int shop_remove_item(lua_State*);
     static int shop_clear(lua_State*);
     static int shop_observed_count(lua_State*);
+    static int shop_observed_collections(lua_State*);
     static const vise_shop_catalog_api_v1* shop_api(lua_State* vm);
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
@@ -3119,7 +3132,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
 
-    lua_createtable(vm, 0, 5);
+    lua_createtable(vm, 0, 6);
     lua_pushcfunction(vm, shop_is_available, "vise.shop.is_available");
     lua_setfield(vm, -2, "is_available");
     lua_pushcfunction(vm, shop_add_item, "vise.shop.add_item");
@@ -3130,6 +3143,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "clear");
     lua_pushcfunction(vm, shop_observed_count, "vise.shop.observed_count");
     lua_setfield(vm, -2, "observed_count");
+    lua_pushcfunction(vm, shop_observed_collections, "vise.shop.observed_collections");
+    lua_setfield(vm, -2, "observed_collections");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "shop");
 
@@ -12390,6 +12405,54 @@ int Script::shop_observed_count(lua_State* vm)
     const auto* api = shop_api(vm);
     const uint32_t count = api ? api->get_observed_count(api->ctx) : 0u;
     lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+int Script::shop_observed_collections(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    std::array<vise_shop_observed_collection_v1, VISE_SHOP_OBSERVED_MAX> records{};
+    uint32_t count = 0u;
+    if (api && shop_snapshot_ready(api)) {
+        for (auto& record : records)
+            record.size = static_cast<uint32_t>(sizeof(record));
+        const auto status = api->observed_collections(
+            api->ctx, records.data(), static_cast<uint32_t>(records.size()), &count);
+        if (status != VISE_OK || count > records.size())
+            count = 0u;
+    }
+
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& rec = records[i];
+        lua_createtable(vm, 0, 6);
+        lua_pushnumber(vm, static_cast<double>(rec.collection_id));
+        lua_setfield(vm, -2, "collection_id");
+        lua_pushnumber(vm, static_cast<double>(rec.sequence));
+        lua_setfield(vm, -2, "sequence");
+        lua_pushnumber(vm, static_cast<double>(rec.filter_hash));
+        lua_setfield(vm, -2, "filter_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.item_count));
+        lua_setfield(vm, -2, "item_count");
+
+        lua_createtable(vm, static_cast<int>(sizeof(rec.filter_bytes)), 0);
+        for (std::size_t b = 0u; b < sizeof(rec.filter_bytes); ++b) {
+            lua_pushnumber(vm, static_cast<double>(rec.filter_bytes[b]));
+            lua_rawseti(vm, -2, static_cast<int>(b + 1u));
+        }
+        lua_setfield(vm, -2, "filter_bytes");
+
+        uint32_t samples = rec.sample_count;
+        if (samples > VISE_SHOP_OBSERVED_SAMPLE_MAX)
+            samples = VISE_SHOP_OBSERVED_SAMPLE_MAX;
+        lua_createtable(vm, static_cast<int>(samples), 0);
+        for (uint32_t s = 0u; s < samples; ++s) {
+            lua_pushnumber(vm, static_cast<double>(rec.sample_hashes[s]));
+            lua_rawseti(vm, -2, static_cast<int>(s + 1u));
+        }
+        lua_setfield(vm, -2, "sample_hashes");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
     return 1;
 }
 

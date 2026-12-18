@@ -2561,8 +2561,10 @@ struct AnimPoseBridge {
 struct ShopCatalogHookState {
     vise::core::JumpHook create_hook;
     vise::core::JumpHook blocked_hook;
+    vise::core::JumpHook cost_hook;
     std::atomic<void*> create_original{nullptr};
     std::atomic<void*> blocked_original{nullptr};
+    std::atomic<void*> cost_original{nullptr};
     std::atomic<bool> disabled{false};
     vise::core::ShopCatalogManager* manager = nullptr;
     uint64_t image_base = 0u;
@@ -2758,9 +2760,58 @@ void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
     }
 }
 
+struct ShopCostPostCtx {
+    ShopCatalogHookState* state = nullptr;
+    Gta6NativeCallCtx* call = nullptr;
+};
+
+// Handler 0x03E8DA70 is a Gta6NativeCallCtx (cmp dword [rcx+0x10], 0).
+// Both signatures agree args[0] is the item hash and the return cell is a bool.
+// The cash byte inside the out-buffer is not published, so this does not store.
+void shop_cost_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopCostPostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager || !ctx.call)
+        return;
+    if (ctx.call->args == nullptr || ctx.call->arg_count < 1)
+        return;
+    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
+    int32_t price = 0;
+    if (!ctx.state->manager->lookup_price_override(hash, price))
+        return;
+    // price >= 0 is a real override, including 0. The cash byte inside the
+    // out-buffer is not published (kItemDbShopCostPriceOffset), so this
+    // leaves the game's shop-cost result untouched.
+    if (price < 0)
+        return;
+}
+
+void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return;
+    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        state->cost_original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    original(ctx);
+    if (state->disabled.load(std::memory_order_acquire))
+        return;
+    ShopCostPostCtx post{state, ctx};
+    const auto fault = vise::core::invoke_guarded(&shop_cost_post_thunk, &post);
+    if (fault.faulted) {
+        state->disabled.store(true, std::memory_order_release);
+        if (state->manager)
+            state->manager->set_available(false);
+        log_runtime_fault("shop catalog price detour faulted; disabled: ", ctx, fault);
+    }
+}
+
 struct ShopCatalogBridge {
     void* create_target = nullptr;
     void* blocked_target = nullptr;
+    void* cost_target = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     std::atomic<ShopCatalogHookState*> hook_state{nullptr};
@@ -2778,6 +2829,7 @@ struct ShopCatalogBridge {
         api_table.clear_owner = &ShopCatalogBridge::c_clear_owner;
         api_table.is_available = &ShopCatalogBridge::c_is_available;
         api_table.get_observed_count = &ShopCatalogBridge::c_observed_count;
+        api_table.observed_collections = &ShopCatalogBridge::c_observed_collections;
     }
 
     void locate(uint64_t base, uint32_t size) noexcept
@@ -2788,10 +2840,17 @@ struct ShopCatalogBridge {
                                           vise::core::kItemDbCreateCollectionImplPrologue);
         blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
                                            vise::core::kItemDbIsItemBlockedHandlerPrologue);
+        cost_target = verified_prologue(vise::core::kItemDbGetItemShopCostHandlerRva,
+                                        vise::core::kItemDbGetItemShopCostHandlerPrologue);
         manager.set_available(ready());
         log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
                             ready() ? "shop catalog: 1.0.2.1 prologues verified"
                                     : "shop catalog: 1.0.2.1 prologues did not match");
+        if (ready() && cost_target == nullptr) {
+            log_runtime_message(VISE_LOG_WARN,
+                                "shop catalog: item shop cost prologue did not match; "
+                                "price override stays stored");
+        }
     }
 
     [[nodiscard]] bool ready() const noexcept
@@ -2820,6 +2879,7 @@ struct ShopCatalogBridge {
                 (void)manager.restore_pool(pool);
             (void)state->create_hook.uninstall();
             (void)state->blocked_hook.uninstall();
+            (void)state->cost_hook.uninstall();
             if (pool)
                 (void)manager.restore_pool(pool);
         }
@@ -2890,8 +2950,25 @@ private:
             return false;
         }
 
+        if (cost_target != nullptr) {
+            std::string cost_error;
+            if (!state->cost_hook.install(
+                    cost_target, reinterpret_cast<void*>(&shop_item_cost_detour),
+                    std::span<const uint8_t>(vise::core::kItemDbGetItemShopCostHandlerPrologue.data(),
+                                             vise::core::kItemDbGetItemShopCostHandlerPrologue.size()),
+                    6u, std::nullopt, &cost_error, &state->cost_original)) {
+                log_runtime_message(VISE_LOG_WARN,
+                                    std::string("shop catalog price hook install failed; "
+                                                "price override stays stored: ") +
+                                        cost_error);
+            }
+        }
+
+        const bool price_hook = state->cost_hook.installed();
         hook_state.store(state.release(), std::memory_order_release);
-        log_runtime_info("shop catalog hooks installed");
+        log_runtime_info(price_hook
+                             ? "shop catalog hooks installed; price hook armed, cash store gated"
+                             : "shop catalog hooks installed; price hook not armed");
         return true;
     }
 
@@ -2957,6 +3034,18 @@ private:
             return 0u;
         auto& self = *static_cast<ShopCatalogBridge*>(ctx);
         return static_cast<uint32_t>(self.manager.observed_count());
+    }
+
+    static vise_status_t VISE_CALL c_observed_collections(
+        void* ctx,
+        vise_shop_observed_collection_v1* out,
+        uint32_t cap,
+        uint32_t* out_count) noexcept
+    {
+        if (!ctx)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.copy_observed_collections(out, cap, out_count);
     }
 };
 

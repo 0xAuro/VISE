@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Shop collection snapshot and price lookup (`core/`, `plugins/luau/`):** `vise.shop.observed_collections()` returns the retained gun/wardrobe/vehicle collection ring (slot, packed filter mask, 48 filter bytes, sample hashes). `price_override` is resolved by `lookup_price_override`. The `_ITEMDATABASE_GET_ITEM_SHOP_COST` handler prologue is recognized; the cash field inside its out-buffer is not, so the live detour does not write a price.
+
 ### Fixed
 
 - **`VISE::_CREATE_PED`, `_CREATE_OBJECT` and `_GIVE_ITEM_TO_PED` on hosts that rewrite the title's TLS loads (`core/`, #324):** since v0.8.0 the task token lookup read the script program only from the slot in the title's PE `_tls_index`. larp-loader as VODKA and Tequila ship it maps the title as a library, turns each `mov rax, gs:[0x58]` of the title into a call to a thunk that adds the index Windows gave it, and sets `_tls_index` to 0, so the lookup read the host's own block, found no task token and every request was refused with 0. The core now reads the slot from the title's rewritten load in `pin_task` when a spawn native is offered and uses it for the lookup; a title with unchanged loads keeps the PE index, and no other slot is tried.

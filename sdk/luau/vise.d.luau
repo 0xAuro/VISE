@@ -8176,6 +8176,21 @@ type ViseVehicleAddonsApi = {
     has: (model_or_hash: string | number) -> boolean,
 }
 
+type ViseShopObservedCollection = {
+    -- Collection slot, 0..4.
+    collection_id: number,
+    -- Monotonic id of this observation. The last table entry is the newest retained one.
+    sequence: number,
+    -- Packed 9-bit filter mask. 0 matches every vise.shop registration.
+    filter_hash: number,
+    -- Stock item count when the collection was created.
+    item_count: number,
+    -- 48 raw filter bytes, each 0..255, in the order the game passed them.
+    filter_bytes: { number },
+    -- Stock item hashes sampled from the collection, at most 16.
+    sample_hashes: { number },
+}
+
 type ViseShopItemOptions = {
     -- 0 (the default) injects into every weapon or shop collection.
     -- A non-zero value must be fully present in the collection's packed filter bits.
@@ -8201,6 +8216,9 @@ type ViseShopApi = {
     clear: () -> (boolean, string?),
     -- How many shop collections are retained in the 16-entry ring (0..16).
     observed_count: () -> number,
+    -- Newest retained shop collections, oldest of that window first, at most 16.
+    -- Empty when the catalog bridge has no snapshot entry.
+    observed_collections: () -> { ViseShopObservedCollection },
 }
 
 type ViseApi = {
