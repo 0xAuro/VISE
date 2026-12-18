@@ -58,18 +58,21 @@ def pool_rel_from_path(pool_path: pathlib.Path, override: str | None = None) -> 
     if override:
         rel = override.replace("/", "\\").strip("\\")
     else:
-        parts = pathlib.Path(pool_path).resolve().parts
-        start = None
-        for i in range(len(parts) - 1):
-            if parts[i].lower() == "data" and parts[i + 1].lower() == "ttdb":
-                start = i
+        raw_parts = [p for p in re.split(r"[\\/]+", str(pool_path)) if p]
+        candidates = (raw_parts, list(pathlib.Path(pool_path).resolve().parts))
+        rel = ""
+        for parts in candidates:
+            for i in range(len(parts) - 1):
+                if parts[i].lower() == "data" and parts[i + 1].lower() == "ttdb":
+                    rel = "\\".join(parts[i:])
+                    break
+            if rel:
                 break
-        if start is None:
+        if not rel:
             raise ValueError(
                 f"{pool_path}: cannot tell the game-relative pool path; pass --pool-rel "
                 "e.g. data\\ttdb\\props\\ttdb_props_1_3.ttpf"
             )
-        rel = "\\".join(parts[start:])
     if not valid_pool_rel(rel):
         raise ValueError(f"bad pool path '{rel}'")
     return rel
@@ -77,7 +80,8 @@ def pool_rel_from_path(pool_path: pathlib.Path, override: str | None = None) -> 
 
 def shard_of(pool_rel: str) -> tuple[int, int] | None:
     """(index, count) for sharded pools named *_<index>_<count>.ttpf, else None."""
-    match = re.search(r"_(\d+)_(\d+)\.[^.]+$", pathlib.Path(pool_rel).name)
+    leaf = pool_rel.replace("\\", "/").rsplit("/", 1)[-1]
+    match = re.search(r"_(\d+)_(\d+)\.[^.]+$", leaf)
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
