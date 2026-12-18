@@ -82,3 +82,7 @@ EXPORTS
     getPadKind @80
     getMouseState @81
     getHookFeature @82
+    createFont @83
+    getTextWidthFont @84
+    getImageInfo @85
+    drawImageFrame @86
