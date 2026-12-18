@@ -6,6 +6,7 @@
 // formatted from those integers. kViseTargetGameBuild is the supported GTA VI build.
 
 #include <cstddef>
+#include <string_view>
 
 namespace vise_menu {
 
@@ -13,6 +14,33 @@ inline constexpr int kViseVersionMajor = 1;
 inline constexpr int kViseVersionMinor = 0;
 inline constexpr int kViseVersionPatch = 0;
 inline constexpr char kViseTargetGameBuild[] = "1.0.2.1";
+
+// GCC does not treat "address of a static array == nullptr" as a core constant
+// expression, so a const char* parameter cannot be null-checked inside constexpr.
+// Build the view from the array bound and an explicit length instead. The
+// (pointer, length) constructor does not compare the pointer with nullptr.
+template <std::size_t N>
+constexpr std::size_t version_lit_len(const char (&text)[N]) noexcept {
+    std::size_t n = 0;
+    while (n < N && text[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+template <std::size_t N>
+constexpr std::string_view version_lit(const char (&text)[N]) noexcept {
+    return std::string_view(text, version_lit_len(text));
+}
+
+template <std::size_t N>
+constexpr std::string_view version_lit_tail(const char (&text)[N]) noexcept {
+    const std::size_t n = version_lit_len(text);
+    if (n == 0) {
+        return std::string_view(text, 0);
+    }
+    return std::string_view(text + 1, n - 1);
+}
 
 constexpr std::size_t version_append_u32(char* dst, std::size_t cap, std::size_t i, unsigned value) noexcept {
     char tmp[10] = {};
@@ -32,11 +60,8 @@ constexpr std::size_t version_append_u32(char* dst, std::size_t cap, std::size_t
     return i;
 }
 
-constexpr std::size_t version_append_lit(char* dst, std::size_t cap, std::size_t i, const char* lit) noexcept {
-    if (lit == nullptr) {
-        return i;
-    }
-    for (std::size_t k = 0; lit[k] != '\0'; ++k) {
+constexpr std::size_t version_append_lit(char* dst, std::size_t cap, std::size_t i, std::string_view lit) noexcept {
+    for (std::size_t k = 0; k < lit.size(); ++k) {
         if (i + 1u < cap) {
             dst[i] = lit[k];
             ++i;
@@ -66,7 +91,7 @@ struct ViseVersionText {
         }
 
         std::size_t i = 0;
-        i = version_append_lit(build, sizeof(build), i, "vise-menu ");
+        i = version_append_lit(build, sizeof(build), i, version_lit("vise-menu "));
         i = version_append_u32(build, sizeof(build), i, static_cast<unsigned>(kViseVersionMajor));
         if (i + 1u < sizeof(build)) {
             build[i++] = '.';
@@ -76,8 +101,8 @@ struct ViseVersionText {
             build[i++] = '.';
         }
         i = version_append_u32(build, sizeof(build), i, static_cast<unsigned>(kViseVersionPatch));
-        i = version_append_lit(build, sizeof(build), i, " (GTA VI ");
-        i = version_append_lit(build, sizeof(build), i, kViseTargetGameBuild);
+        i = version_append_lit(build, sizeof(build), i, version_lit(" (GTA VI "));
+        i = version_append_lit(build, sizeof(build), i, version_lit(kViseTargetGameBuild));
         if (i + 1u < sizeof(build)) {
             build[i++] = ')';
         }
@@ -89,19 +114,16 @@ struct ViseVersionText {
 
 inline constexpr ViseVersionText kViseVersionText{};
 
-constexpr bool version_text_contains(const char* hay, const char* needle) noexcept {
-    if (needle == nullptr || needle[0] == '\0') {
-        return true;
+constexpr bool version_text_contains(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > hay.size()) {
+        return needle.empty();
     }
-    if (hay == nullptr) {
-        return false;
-    }
-    for (std::size_t i = 0; hay[i] != '\0'; ++i) {
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
         std::size_t j = 0;
-        while (needle[j] != '\0' && hay[i + j] != '\0' && hay[i + j] == needle[j]) {
+        while (j < needle.size() && hay[i + j] == needle[j]) {
             ++j;
         }
-        if (needle[j] == '\0') {
+        if (j == needle.size()) {
             return true;
         }
     }
@@ -111,8 +133,8 @@ constexpr bool version_text_contains(const char* hay, const char* needle) noexce
 static_assert(kViseVersionText.badge[0] == 'v');
 static_assert(kViseVersionText.badge[1] != '\0');
 static_assert(kViseVersionText.build[0] == 'v');
-static_assert(version_text_contains(kViseVersionText.build, kViseVersionText.badge + 1));
-static_assert(version_text_contains(kViseVersionText.build, kViseTargetGameBuild));
-static_assert(version_text_contains(kViseVersionText.build, "vise-menu "));
+static_assert(version_text_contains(version_lit(kViseVersionText.build), version_lit_tail(kViseVersionText.badge)));
+static_assert(version_text_contains(version_lit(kViseVersionText.build), version_lit(kViseTargetGameBuild)));
+static_assert(version_text_contains(version_lit(kViseVersionText.build), version_lit("vise-menu ")));
 
 } // namespace vise_menu

@@ -1471,10 +1471,21 @@ Fn fn_from_raw(void* raw) noexcept
     return fn;
 }
 
-template <typename Fn>
-Fn reject_self(Fn fn, Fn self) noexcept
+// The interposers are noexcept, and glibc's pthread_create parameters are
+// restrict, so &unshare / &pthread_create are not UnshareFn / PthreadCreateFn.
+// One template parameter cannot be deduced from both arguments. Compare the
+// address bytes: a function-to-object cast is a pedantic error.
+template <typename Fn, typename Self>
+Fn reject_self(Fn fn, Self self) noexcept
 {
-    if (fn == nullptr || fn == self)
+    if (fn == nullptr)
+        return nullptr;
+    static_assert(sizeof(Fn) == sizeof(Self), "function pointer size mismatch");
+    unsigned char fn_bytes[sizeof(Fn)] = {};
+    unsigned char self_bytes[sizeof(Self)] = {};
+    std::memcpy(fn_bytes, &fn, sizeof(fn_bytes));
+    std::memcpy(self_bytes, &self, sizeof(self_bytes));
+    if (std::memcmp(fn_bytes, self_bytes, sizeof(fn_bytes)) == 0)
         return nullptr;
     return fn;
 }
