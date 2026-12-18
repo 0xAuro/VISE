@@ -863,6 +863,7 @@ uint32_t game_ui_text_add_fixed(uint32_t hash, std::string_view text) noexcept;
 void* game_ui_text_lookup_entry(uint32_t hash) noexcept;
 bool game_ui_text_is_ours(uint32_t hash) noexcept;
 void game_ui_text_reset() noexcept;
+std::atomic<void*>& game_ui_text_original() noexcept;
 void game_ui_text_hook_install(void* original) noexcept;
 void game_ui_button_hook_install(void* original) noexcept;
 void game_ui_set_override_ready(GameUiRuntime& runtime, bool ready) noexcept;
@@ -917,6 +918,8 @@ struct GameUiPauseTrampolines {
     std::atomic<void*> route{nullptr};
 };
 GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept;
+std::atomic<void*>& game_ui_settings_count_original() noexcept;
+std::atomic<void*>& game_ui_settings_change_original() noexcept;
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept;
 void game_ui_phone_hook_install(
     void* register_original,

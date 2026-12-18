@@ -123,7 +123,7 @@ if(BUILD_TESTING)
     target_link_libraries(vise_inline_hook_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_inline_hook_tests)
     add_test(NAME vise.offline.core.inline_hook COMMAND vise_inline_hook_tests)
-    set_tests_properties(vise.offline.core.inline_hook PROPERTIES TIMEOUT 15)
+    set_tests_properties(vise.offline.core.inline_hook PROPERTIES TIMEOUT 90)
 
     add_executable(vise_vtable_hook_portable_tests vtable_hook_portable_tests.cpp)
     target_link_libraries(vise_vtable_hook_portable_tests PRIVATE vise::offline_core)

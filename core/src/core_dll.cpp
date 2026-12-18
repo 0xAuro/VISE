@@ -6444,7 +6444,7 @@ private:
 
             // Game UI detours: every entry pattern below is a complete, non-RIP-relative
             // x86-64 prologue verified for 1.0.2.1.
-            vise::core::InlineHook text_lookup_hook{};
+            static vise::core::InlineHook text_lookup_hook{};
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::InlineHook asset_override_hook{};
@@ -6455,7 +6455,7 @@ private:
             vise::core::JumpHook pause_send_hook{};
             vise::core::JumpHook pause_route_hook{};
             vise::core::InlineHook settings_count_hook{};
-            vise::core::InlineHook settings_change_hook{};
+            static vise::core::InlineHook settings_change_hook{};
             vise::core::NearHook phone_register_hook{};
             vise::core::NearHook phone_unregister_hook{};
             vise::core::NearHook phone_field_hook{};
@@ -6492,15 +6492,22 @@ private:
                     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
                 };
                 std::string hook_error;
-                std::atomic<void*> text_trampoline{nullptr};
-                if (text_lookup_hook.install(
-                        reinterpret_cast<void*>(static_cast<uintptr_t>(
-                            matched_base + 0x37580D0u)),
-                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                        text_prologue, text_prologue.size(), &hook_error, &text_trampoline)) {
-                    vise::core::game_ui_text_hook_install(text_trampoline.load());
+                auto& text_trampoline = vise::core::game_ui_text_original();
+                void* const text_target = reinterpret_cast<void*>(
+                    static_cast<uintptr_t>(matched_base + 0x37580D0u));
+                const bool text_stock = text_lookup_hook.install(
+                    text_target,
+                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                    text_prologue, text_prologue.size(), &hook_error, &text_trampoline);
+                const bool text_chained = !text_stock && text_lookup_hook.install_lmb_relay(
+                    text_target,
+                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                    text_prologue, &hook_error, &text_trampoline);
+                if (text_stock || text_chained) {
                     text_hook_ok = true;
-                    log(VISE_LOG_INFO, "game ui: text lookup hook installed");
+                    log(VISE_LOG_INFO, text_chained
+                        ? "game ui: text lookup hook chained in front of LMB relay"
+                        : "game ui: text lookup hook installed");
                 } else {
                     log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
                 }
@@ -6597,8 +6604,8 @@ private:
                     0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
                 };
                 std::string hook_error;
-                std::atomic<void*> count_trampoline{nullptr};
-                std::atomic<void*> change_trampoline{nullptr};
+                auto& count_trampoline = vise::core::game_ui_settings_count_original();
+                auto& change_trampoline = vise::core::game_ui_settings_change_original();
                 const auto at = [matched_base](uint32_t rva) {
                     return reinterpret_cast<void*>(
                         static_cast<uintptr_t>(matched_base + rva));
@@ -6608,13 +6615,21 @@ private:
                     reinterpret_cast<void*>(&vise::core::game_ui_settings_section_count),
                     count_prologue, count_prologue.size(), &hook_error, &count_trampoline);
                 hook_error.clear();
-                const bool change_ok = count_ok && settings_change_hook.install(
+                const bool change_stock = count_ok && settings_change_hook.install(
                     at(0x23A7A20u),
                     reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
                     change_prologue, change_prologue.size(), &hook_error, &change_trampoline);
+                const bool change_chained = count_ok && !change_stock &&
+                    settings_change_hook.install_lmb_relay(
+                        at(0x23A7A20u),
+                        reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
+                        change_prologue, &hook_error, &change_trampoline);
+                const bool change_ok = change_stock || change_chained;
                 if (count_ok && change_ok) {
-                    vise::core::game_ui_settings_hook_install(
-                        count_trampoline.load(), change_trampoline.load());
+                    g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
+                        change_trampoline.load(std::memory_order_acquire));
+                    if (change_chained)
+                        log(VISE_LOG_INFO, "game ui: settings change hook chained in front of LMB relay");
                     vise::core::game_ui_set_settings_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui settings rows: ready (two detours installed)");
                 } else {

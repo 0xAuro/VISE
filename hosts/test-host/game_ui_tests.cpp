@@ -2221,6 +2221,114 @@ private:
     uint8_t* base_ = nullptr;
 };
 
+bool test_lmb_symbol_verification()
+{
+    using namespace vise::core;
+    TestImage image;
+    CHECK(image.base() != 0u);
+    struct Prologue {
+        uint32_t rva;
+        std::vector<uint8_t> bytes;
+    };
+    const std::array<Prologue, 13> prologues = {{
+        {0x37580D0u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78}},
+        {0x53D54B0u, {0x48, 0x8B, 0x05, 0x41, 0xF9, 0xA4, 0x04, 0xC3}},
+        {0x23598B0u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x50}},
+        {0x2358900u, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20}},
+        {0x2359A50u, {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x45, 0x31, 0xC9}},
+        {0x2358620u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38}},
+        {0x239E0A0u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x89, 0x20, 0x02, 0x00, 0x00}},
+        {0x23A1050u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x01, 0x48, 0x89, 0xCE, 0x48, 0x85, 0xC0}},
+        {0x22BE480u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D, 0x74, 0x24, 0x20, 0x89, 0xD3}},
+        {0x239E120u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xD2, 0x74, 0x0B, 0x48, 0x89, 0xD0}},
+        {0x23A7A20u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00}},
+        {0x23A39C0u, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x41, 0x40}},
+        {0x23A36D0u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x40}},
+    }};
+    for (const auto& spec : prologues)
+        CHECK(image.write(spec.rva, spec.bytes.data(), spec.bytes.size()));
+    struct PointerCheck { uint32_t rva; uint32_t value; };
+    constexpr std::array<PointerCheck, 5> checks = {{
+        {0x61CAE80u, 0x239F170u}, {0x61CAEB8u, 0x23A39C0u},
+        {0x61CAEC0u, 0x23A36D0u}, {0x61A2C90u, 0x22B8540u},
+        {0x61A38E0u, 0x22B9440u},
+    }};
+    for (const auto& check : checks) {
+        const uint64_t value = image.base() + check.value;
+        CHECK(image.write(check.rva, &value, sizeof(value)));
+    }
+    const auto initialize = [&](GameUiRuntime& runtime) {
+        uint32_t verified = 0u;
+        uint32_t missing = 0u;
+        return init_game_ui(runtime, image.base(), static_cast<uint32_t>(TestImage::size),
+                            "1.0.2.1", {}, nullptr, &fake_thread_ready,
+                            &fake_script_ready, nullptr, nullptr, verified, missing);
+    };
+    GameUiRuntime runtime;
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    const auto relay_for = [&](const Prologue& spec, uint32_t relay_rva) {
+        const auto length = spec.bytes.size();
+        std::array<uint8_t, 19> entry{};
+        entry.fill(0xCCu);
+        entry[0] = 0xE9u;
+        const auto displacement = static_cast<int32_t>(static_cast<int64_t>(relay_rva) -
+                                                      static_cast<int64_t>(spec.rva + 5u));
+        std::memcpy(entry.data() + 1u, &displacement, sizeof(displacement));
+        std::array<uint8_t, 47> relay{};
+        constexpr std::array<uint8_t, 6> jump = {0xFFu, 0x25u, 0u, 0u, 0u, 0u};
+        std::copy(jump.begin(), jump.end(), relay.begin());
+        const uint64_t target = image.base() + 0x07000300u;
+        std::memcpy(relay.data() + 6u, &target, sizeof(target));
+        std::copy(spec.bytes.begin(), spec.bytes.end(), relay.begin() + 14);
+        std::copy(jump.begin(), jump.end(), relay.begin() + 14 +
+                    static_cast<std::ptrdiff_t>(length));
+        const uint64_t resume = image.base() + spec.rva + length;
+        std::memcpy(relay.data() + 20u + length, &resume, sizeof(resume));
+        const uint8_t ret = 0xC3u;
+        return image.write(0x07000300u, &ret, 1u) &&
+               image.write(relay_rva, relay.data(), 28u + length) &&
+               image.write(spec.rva, entry.data(), length);
+    };
+    CHECK(relay_for(prologues[0], 0x07000000u));
+    CHECK(relay_for(prologues[10], 0x07000100u));
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    // The relay copy must retain every stock byte.
+    const uint8_t corrupt = 0u;
+    CHECK(image.write(0x0700000Eu, &corrupt, 1u));
+    CHECK(initialize(runtime));
+    CHECK(!runtime.page_symbols_ok && runtime.status_page_verified == 5u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    CHECK(relay_for(prologues[0], 0x07000000u));
+    // A JumpHook-looking E9 at settings remains a mismatch.
+    CHECK(image.write(0x023A7A25u, prologues[10].bytes.data() + 5u,
+                       prologues[10].bytes.size() - 5u));
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(!runtime.settings_symbols_ok && runtime.status_settings_verified == 6u);
+    game_ui_shutdown(runtime);
+    CHECK(relay_for(prologues[10], 0x07000100u));
+    // Even a valid relay at page.button_event is outside the two-site allowlist.
+    CHECK(relay_for(prologues[5], 0x07000200u));
+    CHECK(initialize(runtime));
+    CHECK(!runtime.page_symbols_ok && runtime.status_page_verified == 5u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    // Relay acceptance does not bypass the existing settings data checks.
+    const uint64_t bad_pointer = 0u;
+    CHECK(image.write(0x61CAE80u, &bad_pointer, sizeof(bad_pointer)));
+    (void)initialize(runtime);
+    CHECK(!runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
 // The game's side of the live calls: one dictionary and the picture groups. The
 // addresses below are the txd_* and ui_picture_* ones of game_ui.cpp.
 struct LiveSets {
@@ -8643,6 +8751,9 @@ int main()
         !test_atlas_reads_a_listed_archive_by_its_place() ||
         !test_archive_full_name() ||
         !test_atlas_names_start_up_archives_when_the_font_is_missing() ||
+#endif
+#if (defined(_WIN32) && defined(_M_X64)) || (defined(__linux__) && defined(__x86_64__))
+        !test_lmb_symbol_verification() ||
 #endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() || !test_ui_pictures_live() ||

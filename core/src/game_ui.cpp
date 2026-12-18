@@ -1,6 +1,7 @@
 #include <vise/game_ui_runtime.hpp>
 
 #include <vise/fault_guard.hpp>
+#include <vise/inline_hook.hpp>
 #include <vise/map_shapes.hpp>
 #include <vise/save_blob.hpp>
 #include <vise/text_messages.hpp>
@@ -13474,6 +13475,28 @@ void map_rows_on_unregister(GameUiRuntime& runtime, void* cell) noexcept
     map_rows_reset_session_unlocked(runtime, true);
 }
 
+// Only these two stock prologues have a proven LMB 0.7.0 relay layout.
+bool symbol_lmb_relay_matches(const SymbolSpec& spec, const void* entry) noexcept
+{
+    if (spec.rva != 0x037580D0u && spec.rva != 0x023A7A20u)
+        return false;
+    const auto length = pattern_length(spec.pattern);
+    if (length != (spec.rva == 0x037580D0u ? 16u : 19u))
+        return false;
+    std::array<uint8_t, LmbRelay::max_prologue> expected{};
+    const char* cursor = spec.pattern;
+    for (std::size_t i = 0u; i < length; ++i) {
+        while (*cursor == ' ')
+            ++cursor;
+        if (!is_hex_digit(cursor[0]) || !is_hex_digit(cursor[1]))
+            return false;
+        expected[i] = static_cast<uint8_t>((hex_value(cursor[0]) << 4u) | hex_value(cursor[1]));
+        cursor += 2;
+    }
+    LmbRelay relay{};
+    return inspect_lmb_relay(entry, std::span(expected).first(length), relay);
+}
+
 bool verify_symbols(
     const SymbolSpec* specs,
     std::size_t count,
@@ -13492,10 +13515,10 @@ bool verify_symbols(
         const auto& spec = specs[i];
         const std::size_t length = pattern_length(spec.pattern);
         const uint64_t end = static_cast<uint64_t>(spec.rva) + length;
+        const auto* entry = reinterpret_cast<const void*>(
+            static_cast<uintptr_t>(image_base + spec.rva));
         if (length == 0u || length > 96u || end > image_size ||
-            !pattern_matches(reinterpret_cast<const void*>(
-                                 static_cast<uintptr_t>(image_base + spec.rva)),
-                             spec.pattern)) {
+            (!pattern_matches(entry, spec.pattern) && !symbol_lmb_relay_matches(spec, entry))) {
             ++missing;
         } else {
             ++verified;
@@ -16566,6 +16589,11 @@ void game_ui_text_reset() noexcept
     TextHook::instance().reset();
 }
 
+std::atomic<void*>& game_ui_text_original() noexcept
+{
+    return g_text_original;
+}
+
 void game_ui_text_hook_install(void* original) noexcept
 {
     g_text_original.store(original, std::memory_order_release);
@@ -16617,6 +16645,16 @@ std::atomic<void*> g_settings_change_original{nullptr};
 GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept
 {
     return g_pause_trampolines;
+}
+
+std::atomic<void*>& game_ui_settings_count_original() noexcept
+{
+    return g_settings_count_original;
+}
+
+std::atomic<void*>& game_ui_settings_change_original() noexcept
+{
+    return g_settings_change_original;
 }
 
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept
