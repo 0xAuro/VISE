@@ -305,13 +305,16 @@ jobs:
           set -euo pipefail
           version="${TAG#v}"
           win_bundle="dist/VISE-Runner-Bundle-${version}-windows-x64.zip"
+          kelvaroq_bundle="dist/VISE-Kelvaroq-${version}-windows-x64.zip"
           linux_bundle="dist/VISE-Linux-Runner-Bundle-${version}-linux-x64.tar.gz"
           dev_sdk="dist/VISE-Developer-SDK-${version}-windows-x64.zip"
           test -f "$win_bundle"
+          test -f "$kelvaroq_bundle"
           test -f "$linux_bundle"
           test -f "$dev_sdk"
           assets=(
             "${win_bundle}#VISE ${TAG} for Windows"
+            "${kelvaroq_bundle}#VISE ${TAG} for Kelvaroq"
             "${linux_bundle}#VISE ${TAG} for Linux / SteamOS"
             "${dev_sdk}#VISE ${TAG} Developer SDK"
             "dist/SHA256SUMS.txt"
