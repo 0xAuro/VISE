@@ -2911,6 +2911,11 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "open_app",
             "messages",
             "reminders",
+            "contact_add",
+            "contact_remove",
+            "contact_clear",
+            "contact_poll",
+            "contact_choose",
         }
     ),
     "pause": frozenset({"row_add", "row_remove"}),
