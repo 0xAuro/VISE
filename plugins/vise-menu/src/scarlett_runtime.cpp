@@ -1877,21 +1877,54 @@ int find_spawned_vehicle(const natives::Invoker& inv,
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                 vise::Vec3 player_pos,
                                 float max_distance,
-                                vise::NativeHandle& out_vehicle) noexcept {
+                                vise::NativeHandle& out_vehicle,
+                                vise::NativeHandle tracked,
+                                uint64_t tracked_model) noexcept {
     out_vehicle = {};
-    const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
-        return false;
-    }
-
-    std::vector<uint32_t> states(raw.capacity);
-    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+    if (!inv.ready() || !finite_vec3(player_pos) || !std::isfinite(max_distance) || max_distance <= 0.0f) {
         return false;
     }
 
     float best_dist = max_distance;
     bool found = false;
+    // The pool can omit add-ons. Revalidate the handle returned by our
+    // successful spawn before considering it alongside native search results.
+    if (tracked_model != 0u && tracked.valid() &&
+        inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, tracked) &&
+        inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, tracked) == tracked_model) {
+        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, tracked, true);
+        if (finite_vec3(pos)) {
+            const float dist = std::hypot(pos.x - player_pos.x,
+                                          pos.y - player_pos.y,
+                                          pos.z - player_pos.z);
+            if (std::isfinite(dist) && dist <= best_dist) {
+                bool occupied = false;
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    if (inv.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, tracked, seat).valid()) {
+                        occupied = true;
+                        break;
+                    }
+                }
+                if (!occupied) {
+                    best_dist = dist;
+                    out_vehicle = tracked;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    const uintptr_t base = game_image_base();
+    RawVehiclePool raw{};
+    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+        return found;
+    }
+
+    std::vector<uint32_t> states(raw.capacity);
+    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+        return found;
+    }
+
     for (size_t i = 0; i < states.size(); ++i) {
         if ((states[i] & raw.mask) == raw.mask) {
             continue;

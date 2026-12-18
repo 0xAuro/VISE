@@ -1,4 +1,5 @@
 #include "trainer.hpp"
+#include "addon_index.hpp"
 #include "menu_rows.hpp"
 #include "extra_catalog_data.hpp"
 #include "factory_versions.hpp"
@@ -1097,6 +1098,9 @@ void Trainer::detach_host() {
     }
     last_veh_handle_ = {};
     last_spawned_veh_ = {};
+    addon_handle_ = {};
+    addon_hash_ = 0u;
+    addon_delete_until_ = 0.0;
     diag_last_veh_ = {};
     original_protagonist_ped_ = {};
     original_protagonist_model_hash_ = 0u;
@@ -1459,6 +1463,21 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     advance_teleport(ped, dt);
+    if (addon_delete_until_ > 0.0) {
+        const auto h = addon_handle_;
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
+            remove_spawned_vehicle_blip(h);
+            if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
+            if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
+            addon_handle_ = {};
+            addon_hash_ = 0u;
+            addon_delete_until_ = 0.0;
+            notify("Add-on removal confirmed");
+        } else if (uptime_seconds_ >= addon_delete_until_) {
+            addon_delete_until_ = 0.0;
+            notify("Deletion not confirmed. Vehicle still exists.");
+        }
+    }
     advance_protag_bring(ped);
     advance_live_dress_cleanup(ped);
     advance_vehicle_spawn(ped, dt);
@@ -4498,7 +4517,8 @@ void Trainer::begin_vehicle_spawn(const std::string& model_name, const std::stri
 void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
-                                          bool spawn_beside, uint32_t factory_preset) {
+                                          bool spawn_beside, uint32_t factory_preset,
+                                          std::optional<bool> addon_seat) {
     hover_preview_.activate(inv_, HoverPreviewKind::Vehicle);
     if (!inv_.ready()) {
         notify("Natives unavailable");
@@ -4508,8 +4528,8 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
         notify("Vehicle spawner unavailable (game image not ready)");
         return;
     }
-    if (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
-        notify("Vehicle spawn already in progress");
+    if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+        notify("Vehicle operation pending");
         return;
     }
 
@@ -4558,6 +4578,7 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
     pending_spawn_.model_name = model_name;
     pending_spawn_.display_name = display_name;
     pending_spawn_.model_hash = model_hash;
+    pending_spawn_.addon_seat = addon_seat;
     pending_spawn_.owner_ped = ped;
     pending_spawn_.spawn_heading = hdg_rad;
     pending_spawn_.spawn_pos = spawn_pos;
@@ -4706,9 +4727,9 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         bool tag_blip = false;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
-            spawn_inside = vehicle_.spawn_inside;
+            spawn_inside = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
             unlock_spawn = vehicle_.unlock_on_spawn;
-            delete_prev = vehicle_.delete_previous_spawn;
+            delete_prev = !pending_spawn_.addon_seat.has_value() && vehicle_.delete_previous_spawn;
             spawn_upgraded = vehicle_.spawn_upgraded;
             spawn_god = vehicle_.spawn_godmode;
             tag_blip = vehicle_.tag_spawned_vehicles_blip;
@@ -4809,6 +4830,10 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
 
         if (delete_prev) pending_spawn_.previous_vehicle = last_spawned_veh_;
+        if (pending_spawn_.addon_seat.has_value()) {
+            addon_handle_ = found;
+            addon_hash_ = pending_spawn_.model_hash;
+        }
         last_spawned_veh_ = found;
         if (tag_blip) {
             attach_spawned_vehicle_blip(found);
@@ -10866,7 +10891,7 @@ MenuPage Trainer::build_vehicle_page() {
                 if (!ped.valid()) { notify("Local player not ready"); return; }
                 const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
                 vise::NativeHandle veh{};
-                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh)) {
+                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_handle_, addon_hash_)) {
                     notify("No empty vehicle within 75m");
                     return;
                 }
@@ -11994,6 +12019,141 @@ MenuPage Trainer::build_vehicle_spawner_page() {
     MenuPage p{};
     p.id = "veh_spawner";
     p.show_preview_status = true;
+    // Session snapshot of Vehicle Forge add-on vehicles (credited to zexrox/vise-forge).
+    // Never query game state from the menu renderer.
+    struct InstalledAddon {
+        std::string id;
+        std::string name;
+        uint64_t hash;
+    };
+    static const auto packages = [] {
+        std::vector<InstalledAddon> result;
+        wchar_t root[32768]{};
+        const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", root, 32768);
+        if (!size || size >= 32768) return result;
+        auto in = forge_index::open(root);
+        std::string line;
+        while (result.size() < 256u && std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::istringstream input(line);
+            std::string id, hex, name;
+            if (!std::getline(input, id, '\t') || !std::getline(input, hex, '\t') || !std::getline(input, name)) {
+                continue;
+            }
+            if (id.empty() || id.size() > 48u || name.empty() || name.size() > 400u ||
+                id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
+                hex.size() != 16u || hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                continue;
+            }
+            const auto hash = natives::model_hash64(id.c_str());
+            if (hash != 0u && hash == std::strtoull(hex.c_str(), nullptr, 16)) {
+                result.push_back({std::move(id), std::move(name), hash});
+            }
+        }
+        return result;
+    }();
+    if (!packages.empty()) {
+        p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action("Test airfield", "Private session only", [this] {
+                enqueue([this] { begin_ground_sweep_teleport(get_player_ped(), -4257.f, 5549.9f, "SDK airfield"); });
+            }));
+        }
+        for (const auto& a : packages) {
+            for (const bool enter : {false, true}) {
+                p.rows.push_back(make_action(
+                    a.name + (enter ? " / Spawn and enter" : " / Spawn"),
+                    a.id,
+                    [this, a, enter] {
+                        enqueue([this, a, enter] {
+                            begin_vehicle_spawn_by_hash(a.hash, a.id, a.name, std::nullopt, false, 0u, enter);
+                        });
+                    }));
+            }
+            p.rows.push_back(make_action(
+                "Check registration / " + a.name,
+                a.id,
+                [this, a] {
+                    enqueue([this, a] {
+                        if (!inv_.ready()) {
+                            notify("Natives unavailable");
+                            return;
+                        }
+                        const bool ok = inv_.call<bool>(natives::hash::IS_MODEL_VALID, a.hash) &&
+                                        inv_.call<bool>(natives::hash::IS_MODEL_A_VEHICLE, a.hash);
+                        notify(a.id + (ok ? " registered" : " missing from native registry"));
+                    });
+                }));
+        }
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action(
+                "Inspect seating",
+                "Read occupied vehicle frame and occupant coordinates",
+                [this] {
+                    enqueue([this] {
+                        const auto ped = get_player_ped();
+                        if (!inv_.ready() || !ped.valid()) return;
+                        const auto h = get_player_vehicle(ped);
+                        if (!h.valid() || !handles_equal(h, addon_handle_)) return;
+                        auto report = [&](const std::string& label, vise::Vec3 world) {
+                            const auto v = inv_.call<vise::Vec3>(0xD3651963B68394E5ULL, h, world);
+                            notify(label + " " + std::to_string(v.x) + " " + std::to_string(v.y) + " " + std::to_string(v.z));
+                        };
+                        report("Ped origin", inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true));
+                        for (auto key : {"SKEL_Head", "SKEL_Pelvis", "SKEL_L_Hand"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, ped, natives::joaat32(key));
+                            if (idx >= 0) {
+                                report(std::string(key) + " #" + std::to_string(idx),
+                                       inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, ped, idx));
+                            }
+                        }
+                        for (auto key : {"seat_dside_f", "seat_pside_f", "seat_base_lf_mover", "seat_base_lf", "seat_back_lf", "steeringwheel"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, h, natives::joaat32(key));
+                            if (idx < 0) {
+                                notify(std::string(key) + " unavailable");
+                                continue;
+                            }
+                            report(std::string(key) + " #" + std::to_string(idx),
+                                   inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, h, idx));
+                        }
+                    });
+                }));
+        }
+        p.rows.push_back(make_action("Delete last add-on", "Exit the vehicle first.", [this] {
+            enqueue([this] {
+                const auto h = addon_handle_;
+                if (!inv_.ready() || !h.valid() ||
+                    !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h) ||
+                    inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, h) != addon_hash_) {
+                    notify("No matching add-on entity");
+                    return;
+                }
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    const auto ped = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, h, seat);
+                    if (ped.valid()) {
+                        notify("Vehicle occupied");
+                        return;
+                    }
+                }
+                if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+                    notify("Vehicle operation pending");
+                    return;
+                }
+                // Same owner check used by native vehicle destruction. Never take
+                // another script's entity just to satisfy a removal request.
+                constexpr uint64_t belongs_to_script = 0x341ECCCD9DD4E67FULL;
+                if (!inv_.call<bool>(belongs_to_script, h)) {
+                    notify("Removal refused: current script does not own this add-on");
+                    return;
+                }
+                // The native clears its input even on rejection. Retain the
+                // original handle for the existing deferred existence check.
+                natives::delete_entity_safe(inv_, h);
+                addon_delete_until_ = uptime_seconds_ + 5.0;
+                notify("Removal requested");
+            });
+        }));
+    }
     const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
     p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 

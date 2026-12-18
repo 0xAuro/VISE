@@ -989,6 +989,7 @@ private:
     };
 
     struct AsyncVehicleSpawn {
+        std::optional<bool> addon_seat;
         SpawnPhase phase = SpawnPhase::Idle;
         std::string model_name;
         std::string display_name;
@@ -1336,7 +1337,8 @@ private:
     void begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                      const std::string& display_name,
                                      std::optional<VehiclePreset> preset = std::nullopt,
-                                     bool spawn_beside = false, uint32_t factory_preset = 0u);
+                                     bool spawn_beside = false, uint32_t factory_preset = 0u,
+                                     std::optional<bool> addon_seat = std::nullopt);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1748,6 +1750,9 @@ private:
     double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
+    vise::NativeHandle addon_handle_{};
+    uint64_t addon_hash_{};
+    double addon_delete_until_{};
     scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
