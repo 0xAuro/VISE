@@ -868,6 +868,7 @@ inline constexpr uint64_t gameui_prompt_set_control_action_hash = 0x6B5F7DA74ACA
 inline constexpr uint64_t gameui_prompt_set_type_hash = 0x6406DC4E0B5A3BAFull;
 inline constexpr uint64_t gameui_prompt_set_standard_mode_hash = 0x66888BE43399A986ull;
 inline constexpr uint64_t gameui_prompt_end_registration_hash = 0x5DD527460855D969ull;
+inline constexpr uint64_t gameui_prompt_is_valid_hash = 0x22EA7656CB8B9604ull;
 inline constexpr uint64_t gameui_prompt_is_just_pressed_hash = 0xE2C0533AD878339Eull;
 inline constexpr uint64_t gameui_prompt_delete_hash = 0xB2EC30A6FF121772ull;
 inline constexpr uint32_t gameui_prompt_control_action = 0x5181713Du; // INPUT_CONTEXT_A

@@ -1776,9 +1776,23 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(record["action"], "replaced_vise_orig")
         self.assertEqual(record["sha256"], hashlib.sha256(b"custom-after-vise-orig").hexdigest())
 
+    def test_kerosene_update_check_disabled_on_upgrade_even_when_hotkeys_kept(self) -> None:
+        self.make_bundle("1")
+        settings = "plugins/Kerosene/settings.ini"
+        self.write(settings, "; update_check=1\nUPDATE_CHECK = 1 ; nag\nclean_key=auto\nupdate_check=1\n")
+        self.run_installer("/install", 0, "--keep-kerosene-hotkeys")
+        self.assertEqual(self.read(settings), "; update_check=1\nUPDATE_CHECK = 0 ; nag\nclean_key=auto\nupdate_check=0\n")
+        self.run_installer("/install")
+        self.assertNotIn("update_check=1\n", self.read(settings).replace("; update_check=1\n", ""))
+        raw = b"\xef\xbb\xbf; header\r\nupdate_check=1\r\nclean_key=auto\r\n"
+        (self.runner / settings).write_bytes(raw)
+        self.run_installer("/install", 0, "--keep-kerosene-hotkeys")
+        self.assertEqual((self.runner / settings).read_bytes(), raw.replace(b"update_check=1", b"update_check=0"))
+
+
     def test_kerosene_auto_extra_hotkeys_are_neutralized(self) -> None:
         settings = "plugins/Kerosene/settings.ini"
-        original = "; keep\nmenu_key=auto\nclean_key=auto\nghost_key=F7\n"
+        original = "; keep\nupdate_check=0\nmenu_key=auto\nclean_key=auto\nghost_key=F7\n"
         self.make_bundle("1")
         self.write(settings, original)
         kept = self.run_installer("/install", 0, "--keep-kerosene-hotkeys")
@@ -1789,7 +1803,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertIn("Set Kerosene auto extra hotkeys to none", neutralized)
         self.assertEqual(
             self.read(settings),
-            "; keep\nmenu_key=auto\nclean_key=none\nghost_key=F7\n",
+            "; keep\nupdate_check=0\nmenu_key=auto\nclean_key=none\nghost_key=F7\n",
         )
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertNotIn("plugins/Kerosene/settings.ini", manifest["installed_files"])
@@ -1806,6 +1820,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertIn("extra hotkeys set to none", created)
         ini = self.read(settings)
         self.assertIn("menu_key=auto", ini)
+        self.assertIn("update_check=0", ini)
         self.assertNotIn("clean_key=auto", ini)
         for key in (
             "clean_key", "ghost_key", "noclip_key", "first_person_key", "waypoint_key",

@@ -489,7 +489,7 @@ namespace detail {
     }
 
     // Longer names first so "victorybogdy" is not reported as "victory" or "bogdy".
-    for (const char* runner : {"victorybogdy", "oceandrive", "kittygasm", "scarlett",
+    for (const char* runner : {"victorybogdy", "oceandrive", "kittygasm", "kelvaroq", "scarlett",
                                "victory", "pengvin", "tequila", "gimzzy", "minixs",
                                "darner", "thanos", "vodka", "dilih", "bogdy", "jaxe",
                                "nerr", "vice"}) {

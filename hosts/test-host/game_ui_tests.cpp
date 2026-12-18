@@ -980,6 +980,42 @@ bool test_prompt()
     return true;
 }
 
+bool test_prompt_action_and_picture_source()
+{
+    reset_fake();
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    CHECK(registry.register_native(gameui_prompt_is_valid_hash,
+        [](void*, NativeCallContext& call) noexcept -> vise_status_t {
+            call.set_return_i32(fake_prompt_live(call.arg_i32(0)) ? 1 : 0); return VISE_OK;
+        }) == VISE_OK);
+    GameUiRuntime runtime{}; configure_runtime(runtime, &registry);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t id = 0;
+    CHECK(api->prompt_show_for && api->prompt_shown && api->picture_key && api->picture_source);
+    CHECK(api->prompt_show_for(api->ctx, "Other button", 0x12345678, &id) == VISE_OK);
+    CHECK(id == 42 && g_last_action == 0x12345678 && g_fake.prompt_text == "Other button");
+    int32_t shown = 0;
+    CHECK(api->prompt_shown(api->ctx, id, &shown) == VISE_OK && shown == 1);
+    CHECK(api->prompt_shown(api->ctx, 0, &shown) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, "bad action", 0, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, nullptr, 1, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, "missing output", 1, nullptr) == VISE_ERR_INVALID_ARG);
+    g_fake.script_ok = false;
+    CHECK(api->prompt_show_for(api->ctx, "off thread", 1, &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->prompt_shown(api->ctx, 42, &shown) == VISE_ERR_UNAVAILABLE && shown == 0);
+    g_fake.script_ok = true;
+    const uint64_t key = api->picture_key(api->ctx, "Custom");
+    CHECK(key != 0 && key == api->picture_key(api->ctx, "custom"));
+    char path[32]{};
+    CHECK(api->picture_source(api->ctx, key, path, sizeof(path)) == VISE_ERR_NOT_SUPPORTED);
+    runtime.pictures[0].key = key; runtime.pictures[0].path = "picture.png";
+    CHECK(api->picture_source(api->ctx, key, path, sizeof(path)) == VISE_OK && std::strcmp(path, "picture.png") == 0);
+    CHECK(api->picture_source(api->ctx, key, path, 1) == VISE_ERR_INVALID_ARG && path[0] == 0);
+    CHECK(api->picture_source(api->ctx, key, nullptr, 0) == VISE_ERR_INVALID_ARG);
+    return true;
+}
+
 bool test_prompt_without_natives()
 {
     reset_fake();
@@ -9569,7 +9605,7 @@ int main()
         !test_phone_label_watch_show_rows() || !test_text_override() ||
         !test_phone_select_watch() || !test_thread_gate() ||
         !test_prompt() ||
-        !test_prompt_without_natives() || !test_notice_refusal_frees() ||
+        !test_prompt_action_and_picture_source() || !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
         !test_pause_visibility_predicate() || !test_pause_luau_router_gate() ||

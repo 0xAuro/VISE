@@ -135,7 +135,7 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 `text_set` and `text_clear` follow `map_sprite_swap`.
 `phone_screen_state` and `phone_overlay_set` follow `text_clear`.
 The `phone_contact_callable_*` entries follow `phone_overlay_set`;
-`text_override`, `phone_select_watch` and `phone_select_poll` follow `phone_contact_callable_choose`.
+`text_override`, `phone_select_watch` and `phone_select_poll` follow `picture_source` (after the `prompt_show_for`, `prompt_shown` and `picture_key` entries).
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns

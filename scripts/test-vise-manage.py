@@ -5141,6 +5141,29 @@ local api = require( --[[ shared API ]] "api")
                 self.assertEqual((linked / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
                 self.assertFalse((linked / "ViceHook.dll").exists())
 
+    def test_kerosene_update_check_normalization(self) -> None:
+        mod = self._load_manager()
+        for raw, expected in (
+            (b"", b"update_check=0\n"),
+            (b"clean_key=auto\rupdate_check=1\r", b"clean_key=auto\rupdate_check=0\r"),
+            (b"menu_key=auto\r\n", b"update_check=0\r\nmenu_key=auto\r\n"),
+            (b"\xef\xbb\xbfUPDATE_CHECK = 1 ; nag\r\nupdate_check=1", b"\xef\xbb\xbfUPDATE_CHECK = 0 ; nag\r\nupdate_check=0"),
+            (b";update_check=1\n[menu]\nupdate_check=1\n", b";update_check=1\n[menu]\nupdate_check=0\n"),
+        ):
+            self.assertEqual(mod.disable_kerosene_update_check(raw), expected)
+            self.assertIsNone(mod.disable_kerosene_update_check(expected))
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp)
+            settings = runner / "plugins/Kerosene/settings.ini"
+            settings.parent.mkdir(parents=True)
+            settings.write_bytes(b"update_check=1\nclean_key=auto\n")
+            for keep in (False, True):
+                plan = mod.plan_kerosene_hotkey_defaults(runner, keep=keep)
+                self.assertEqual(plan.action, "update")
+                self.assertIn(b"update_check=0", plan.payload)
+                self.assertIn(b"clean_key=" + (b"auto" if keep else b"none"), plan.payload)
+        self.assertIn(b"update_check=0", mod.default_kerosene_settings_bytes())
+
     def test_neutralize_kerosene_settings_rewrites_only_auto_extra_hotkeys(self) -> None:
         mod = self._load_manager()
         self.assertEqual(
@@ -5238,6 +5261,7 @@ local api = require( --[[ shared API ]] "api")
             )
             original = (
                 "; keep me\n"
+                "update_check=0\n"
                 "menu_key=auto\n"
                 "clean_key=auto\n"
                 "ghost_key=F7\n"
@@ -5357,14 +5381,16 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
             self.assertEqual(self._kerosene_actions(json.loads(created.stdout))[0]["action"], "create")
             ini_path = fresh / "plugins" / "Kerosene" / "settings.ini"
+            self.assertIn(b"update_check=0", ini_path.read_bytes())
             blob = ini_path.read_bytes()
             self.assertIn(b"\r\n", blob)
             self.assertNotIn(b"\n\n", blob.replace(b"\r\n", b"\n"))
             text = blob.decode("utf-8")
             lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith(";")]
             self.assertEqual(lines[0], "menu_key=auto")
+            self.assertEqual(lines[1], "update_check=0")
             self.assertEqual(
-                lines[1:],
+                lines[2:],
                 [f"{key}=none" for key in (
                     "clean_key", "ghost_key", "noclip_key", "first_person_key", "waypoint_key",
                     "undo_teleport_key", "auto_drive_key", "vehicle_jump_key",
@@ -5385,7 +5411,7 @@ local api = require( --[[ shared API ]] "api")
             kept_ini = kept / "plugins" / "Kerosene" / "settings.ini"
             kept_ini.parent.mkdir(parents=True)
             (kept / "plugins" / "Kerosene.asi").write_bytes(asi)
-            kept_bytes = b"menu_key=auto\r\nclean_key=auto\r\nghost_key=F7\r\n"
+            kept_bytes = b"update_check=0\r\nmenu_key=auto\r\nclean_key=auto\r\nghost_key=F7\r\n"
             kept_ini.write_bytes(kept_bytes)
             keep_dry = run_cli(
                 "install", "--target", str(kept), "--bundle", str(bundle),
@@ -5418,8 +5444,8 @@ local api = require( --[[ shared API ]] "api")
                 "--platform", "windows", "--keep-kerosene-hotkeys", "--json",
             )
             self.assertEqual(keep_missing.returncode, 0, keep_missing.stdout + keep_missing.stderr)
-            self.assertEqual(self._kerosene_actions(json.loads(keep_missing.stdout))[0]["action"], "keep")
-            self.assertFalse((asi_only / "plugins" / "Kerosene" / "settings.ini").exists())
+            self.assertEqual(self._kerosene_actions(json.loads(keep_missing.stdout))[0]["action"], "create")
+            self.assertEqual((asi_only / "plugins" / "Kerosene" / "settings.ini").read_bytes(), b"update_check=0\r\n")
 
     def test_linux_install_does_not_rewrite_kerosene_hotkeys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

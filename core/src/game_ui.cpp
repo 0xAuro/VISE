@@ -10941,6 +10941,55 @@ vise_status_t VISE_CALL api_picture_load(
     return picture_load_impl(*runtime, path, name, out_key);
 }
 
+uint64_t VISE_CALL api_picture_key(void*, const char* name) noexcept
+{
+    return name ? picture_key_for_name(name) : 0u;
+}
+
+vise_status_t VISE_CALL api_picture_source(void* ctx, uint64_t key, char* out, uint32_t cap) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out && cap > 0u) out[0] = '\0';
+    if (!runtime || !out || cap == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime->picture_mutex);
+    for (const auto& entry : runtime->pictures) {
+        if (entry.key != key || key == 0u || entry.path.empty())
+            continue;
+        if (entry.path.size() >= cap)
+            return VISE_ERR_INVALID_ARG;
+        std::memcpy(out, entry.path.c_str(), entry.path.size() + 1u);
+        return VISE_OK;
+    }
+    return VISE_ERR_NOT_SUPPORTED;
+}
+
+vise_status_t VISE_CALL api_prompt_show_for(
+    void* ctx, const char* text, uint32_t action, uint32_t* out_id) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out_id) *out_id = 0u;
+    return runtime && action != 0u ? prompt_create_impl(*runtime, text, true, out_id, action)
+                                   : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_prompt_shown(void* ctx, uint32_t id, int32_t* out_shown) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out_shown) *out_shown = 0;
+    if (!runtime || !out_shown || id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    *out_shown = 0;
+    if (!prompt_usable(*runtime))
+        return VISE_ERR_UNAVAILABLE;
+    NativeCallContext call{};
+    call.push_i32(static_cast<int32_t>(id));
+    const auto result = invoke_native(*runtime, gameui_prompt_is_valid_hash, call);
+    if (result == VISE_OK)
+        *out_shown = call.return_u64(0) != 0u ? 1 : 0;
+    return result;
+}
+
 vise_status_t VISE_CALL api_picture_rgba(
     void* ctx, const char* name, uint32_t width, uint32_t height,
     const uint8_t* pixels, std::size_t byte_len, uint64_t* out_key) noexcept
@@ -18518,6 +18567,10 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_selected_app = &api_phone_selected_app;
     api.phone_open_app = &api_phone_open_app;
     api.picture_rgba = &api_picture_rgba;
+    api.picture_key = &api_picture_key;
+    api.picture_source = &api_picture_source;
+    api.prompt_show_for = &api_prompt_show_for;
+    api.prompt_shown = &api_prompt_shown;
     api.phone_messages = &api_phone_messages;
     api.phone_grid_snapshot = &api_phone_grid_snapshot;
     api.map_sprite_swap = &api_map_sprite_swap;
