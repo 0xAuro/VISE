@@ -5,6 +5,7 @@
 #include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
+#include "linux_worker_boot.hpp"
 #include "proc_maps_parser.hpp"
 
 #include <vise/core_config.hpp>
@@ -42,7 +43,12 @@
 
 #if defined(__linux__)
 #  include <cerrno>
+#  include <cstdio>
 #  include <dlfcn.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <pthread.h>
+#  include <sched.h>
 #  include <sys/syscall.h>
 #  include <sys/uio.h>
 #  include <unistd.h>
@@ -55,6 +61,12 @@ static_assert(offsetof(vise_core_status_info_t, tick_count) == VISE_CORE_STATUS_
 static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define VISE_INTERPOSE __attribute__((visibility("default"), used))
+#else
+#  define VISE_INTERPOSE
+#endif
 
 namespace {
 
@@ -689,6 +701,10 @@ std::optional<std::filesystem::path> self_shared_object_directory()
 // Linux LD_PRELOAD Core Runtime
 // -----------------------------------------------------------------------------
 
+// Armed only when the constructor defers the worker. Explicit bootstrap and
+// the deferred trigger both disarm it under the lifecycle lock.
+vise::linux_preload::DeferredWorkerGate g_worker_gate{};
+
 class LinuxCoreRuntime {
 public:
     LinuxCoreRuntime() = default;
@@ -704,7 +720,27 @@ public:
 
     int bootstrap(std::string_view root_override)
     {
+        // Raise the reentrancy depth before any pthread_create. std::thread
+        // below calls pthread_create, and that interposer must not re-enter
+        // bootstrap on this thread (lifecycle_mutex_ is not recursive).
+        struct WorkerBootstrapDepth {
+            bool pushed = false;
+            WorkerBootstrapDepth() noexcept
+            {
+                if (!g_worker_gate.in_bootstrap()) {
+                    g_worker_gate.enter_bootstrap();
+                    pushed = true;
+                }
+            }
+            ~WorkerBootstrapDepth()
+            {
+                if (pushed)
+                    g_worker_gate.leave_bootstrap();
+            }
+        } depth_guard;
+
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        g_worker_gate.disarm();
         if (active_)
             return 1;
 
@@ -1331,12 +1367,145 @@ void log_runtime_fault(std::string_view prefix,
     }
 }
 
+#if defined(__linux__)
+using UnshareFn = int (*)(int);
+using PthreadCreateFn = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+
+std::atomic<UnshareFn> g_real_unshare{nullptr};
+std::atomic<PthreadCreateFn> g_real_pthread_create{nullptr};
+
+template <typename Fn>
+Fn load_next_symbol(const char* name, Fn self) noexcept
+{
+    dlerror();
+    void* raw = dlsym(RTLD_NEXT, name);
+    if (raw == nullptr)
+        return nullptr;
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "function pointer must match void*");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    if (fn == nullptr || fn == self)
+        return nullptr;
+    return fn;
+}
+
+void cache_libc_interpose_targets() noexcept
+{
+    if (g_real_unshare.load(std::memory_order_relaxed) == nullptr) {
+        if (UnshareFn fn = load_next_symbol<UnshareFn>("unshare", &unshare))
+            g_real_unshare.store(fn, std::memory_order_release);
+    }
+    if (g_real_pthread_create.load(std::memory_order_relaxed) == nullptr) {
+        if (PthreadCreateFn fn = load_next_symbol<PthreadCreateFn>("pthread_create", &pthread_create))
+            g_real_pthread_create.store(fn, std::memory_order_release);
+    }
+}
+
+bool proc_basename_has_pengvin(const char* path, bool cmdline_argv0) noexcept
+{
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    char buf[4096];
+    const ssize_t nread = ::read(fd, buf, sizeof(buf));
+    ::close(fd);
+    if (nread <= 0)
+        return false;
+    std::size_t len = static_cast<std::size_t>(nread);
+    if (cmdline_argv0) {
+        std::size_t i = 0u;
+        while (i < len && buf[i] != '\0')
+            ++i;
+        len = i;
+    }
+    while (len > 0u && (buf[len - 1u] == '\0' || buf[len - 1u] == '\n' || buf[len - 1u] == '\r'))
+        --len;
+    if (len == 0u)
+        return false;
+    return vise::linux_preload::name_has_pengvin(
+        vise::linux_preload::path_basename(std::string_view(buf, len)));
+}
+
+bool exe_basename_has_pengvin() noexcept
+{
+    char buf[4096];
+    const ssize_t nread = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
+    if (nread <= 0)
+        return false;
+    buf[static_cast<std::size_t>(nread)] = '\0';
+    return vise::linux_preload::name_has_pengvin(
+        vise::linux_preload::path_basename(std::string_view(buf, static_cast<std::size_t>(nread))));
+}
+
+// comm / exe / cmdline are valid in an LD_PRELOAD constructor. glibc's
+// program_invocation_* may still be null because .init_array runs first.
+bool current_process_is_pengvin() noexcept
+{
+    if (proc_basename_has_pengvin("/proc/self/comm", false))
+        return true;
+    if (exe_basename_has_pengvin())
+        return true;
+    if (proc_basename_has_pengvin("/proc/self/cmdline", true))
+        return true;
+    if (program_invocation_short_name != nullptr && program_invocation_short_name[0] != '\0' &&
+        vise::linux_preload::name_has_pengvin(
+            vise::linux_preload::path_basename(program_invocation_short_name))) {
+        return true;
+    }
+    if (program_invocation_name != nullptr && program_invocation_name[0] != '\0' &&
+        vise::linux_preload::name_has_pengvin(
+            vise::linux_preload::path_basename(program_invocation_name))) {
+        return true;
+    }
+    return false;
+}
+
+void ensure_worker_started() noexcept
+{
+    if (!g_worker_gate.try_claim())
+        return;
+    try {
+        (void)runtime().bootstrap({});
+    } catch (...) {
+    }
+}
+#endif
+
 __attribute__((constructor, used)) void vise_linux_preload_init()
 {
+#if defined(__linux__)
+    cache_libc_interpose_targets();
+    if (g_real_unshare.load(std::memory_order_acquire) == nullptr ||
+        g_real_pthread_create.load(std::memory_order_acquire) == nullptr) {
+        std::fprintf(stderr, "libvise_core.so: failed to resolve unshare or pthread_create\n");
+    }
+
+    using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::PreloadBootInput;
+    using vise::linux_preload::decide_preload_boot;
+    using vise::linux_preload::env_flag_one;
+
+    const PreloadBootInput boot{
+        env_flag_one(std::getenv("VISE_LINUX_DISABLE")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_INIT")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_UNSHARE")),
+        current_process_is_pengvin(),
+    };
+    const PreloadBoot mode = decide_preload_boot(boot);
+    if (mode == PreloadBoot::Disabled)
+        return;
+    if (mode == PreloadBoot::Deferred) {
+        g_worker_gate.arm();
+        return;
+    }
+#else
     if (const char* disabled = std::getenv("VISE_LINUX_DISABLE");
         disabled != nullptr && std::string_view(disabled) == "1") {
         return;
     }
+#endif
     try {
         (void)runtime().bootstrap({});
     } catch (...) {
@@ -1354,6 +1523,50 @@ __attribute__((destructor, used)) void vise_linux_preload_fini()
 } // namespace
 
 extern "C" {
+
+#if defined(__linux__)
+// Chain to libc, then start the deferred worker. dlopen is intentionally not
+// a trigger: NSS and libgcc can dlopen before main, which would spawn the
+// worker before pengvin's unshare(CLONE_NEWUSER).
+VISE_INTERPOSE int unshare(int flags) noexcept
+{
+    UnshareFn real = g_real_unshare.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        cache_libc_interpose_targets();
+        real = g_real_unshare.load(std::memory_order_acquire);
+    }
+    if (real == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int rc = real(flags);
+    const int saved_errno = errno;
+    if (vise::linux_preload::unshare_triggers_deferred_worker(rc))
+        ensure_worker_started();
+    errno = saved_errno;
+    return rc;
+}
+
+VISE_INTERPOSE int pthread_create(pthread_t* thread,
+                                  const pthread_attr_t* attr,
+                                  void* (*start_routine)(void*),
+                                  void* arg) noexcept
+{
+    PthreadCreateFn real = g_real_pthread_create.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        cache_libc_interpose_targets();
+        real = g_real_pthread_create.load(std::memory_order_acquire);
+    }
+    if (real == nullptr)
+        return ENOSYS;
+    const int saved_errno = errno;
+    // Before the host thread exists, so a runner that never calls unshare
+    // still gets a worker. The depth guard covers our own std::thread.
+    ensure_worker_started();
+    errno = saved_errno;
+    return real(thread, attr, start_routine, arg);
+}
+#endif
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir)
 {

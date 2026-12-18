@@ -27,10 +27,13 @@ VISE is MIT-licensed and never patches or redistributes runner binaries or title
 ```text
 LD_PRELOAD=./libvise_core.so ./xmem ...
   └─ ld-linux-x86-64.so.2 runs vise_linux_preload_init() constructor
+       ├─ Stays single-threaded (PengVIn calls unshare before it creates threads)
+       ├─ Starts the worker after unshare() returns 0, or on the first pthread_create
+       │    (VISE_LINUX_EAGER_WORKER=1 or VISE_LINUX_EAGER_INIT=1 spawns it here instead)
        ├─ Resolves VISE root directory (VISE_ROOT_DIR or dladdr() directory of libvise_core.so)
        ├─ Opens <root>/vise.log and parses optional <root>/vise.ini
        ├─ Loads <root>/profiles/*.json (build profiles + natives*.json catalogs)
-       └─ Spawns background bootstrap thread:
+       └─ Worker thread:
             ├─ Polls /proc/self/maps until target PE64 image matches
             │    (SizeOfImage, COFF TimeDateStamp, executable code region, script_tick prologue)
             ├─ Verifies named native RVAs and discovers all 6,829 .pdata natives
@@ -209,7 +212,7 @@ If your PengVIn build produces a native Linux x86_64 ELF binary (`pengvin` or `p
    LD_PRELOAD="$PWD/libvise_core.so" ./pengvin
    ```
 
-   If a wrapper script spawns helper utilities before exec'ing the native runner, set `LD_PRELOAD` only on the final `exec` line (or export `VISE_LINUX_DISABLE=1` for helper subshells).
+   PengVIn calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` before it creates any thread. `libvise_core.so` does not spawn its worker from the constructor, so that `unshare` still sees a single-threaded process. The worker starts after `unshare` returns 0, or on the runner's first `pthread_create` when the process never calls `unshare`. No extra environment variable is required: the deferral is the default, and a process whose name contains `pengvin` (`pengvin`, `pengvin-linux`) takes the same path. Set `VISE_LINUX_EAGER_WORKER=1` (or `VISE_LINUX_EAGER_INIT=1`) only if you need the historical constructor spawn. If a wrapper script spawns helper utilities before exec'ing the native runner, set `LD_PRELOAD` only on the final `exec` line (or export `VISE_LINUX_DISABLE=1` for helper subshells).
 
 > **Auto-detection tip:** `Install-VISE.sh` and `vise-manage.sh` automatically scan `~/PengVIn`, `~/Games/PengVIn`, `~/opt/`, `~/.local/share/`, and `/opt/` when `--target` is omitted. Set `PENGVIN_DIR=/path/to/PengVIn` (or `VISE_LINUX_RUNNERS_DIR`) to point directly at a custom location.
 
@@ -273,7 +276,9 @@ Pass `--dry-run` to `install` to preview file changes. After launch, inspect `vi
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VISE_ROOT_DIR` | Directory of `libvise_core.so` (via `dladdr`) | Root directory for `vise.ini`, `vise.log`, `profiles/`, `plugins/`, and `scripts/` |
-| `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to keep `libvise_core.so` dormant (useful when wrapping shell launchers that spawn helper processes before `xmem`) |
+| `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to keep `libvise_core.so` dormant (useful when wrapping shell launchers that spawn helper processes before `xmem`). `unshare` / `pthread_create` do not start the worker while this is set |
+| `VISE_LINUX_EAGER_WORKER` | unset | Set to `1` to spawn the worker inside the constructor. `VISE_LINUX_EAGER_INIT=1` is the same switch. Use this for a single-threaded host that never calls `unshare` or `pthread_create` |
+| `VISE_LINUX_DEFER_WORKER` | deferred already | Set to `1` to force the deferred worker (also `VISE_LINUX_DEFER_UNSHARE=1`). The constructor already defers unless an eager switch above is set |
 | `VISE_LINUX_SKIP_TLS_CHECK` | unset (`0`) | Set to `1` to bypass the `ARCH_GET_GS` / TEB `[gs:0x58][0]+0x1454` script-thread probe on experimental runners with custom TLS layouts |
 | `PENGVIN_DIR` | unset | Explicit PengVIn directory used by `Install-VISE.sh` and `vise-manage` when `--target` is omitted |
 | `VISE_LINUX_RUNNERS_DIR` | unset | Extra directory (or `:`-separated list) searched by `Install-VISE.sh` and `vise-manage` for Linux/PengVIn runners |
