@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Rename the game's own words and take stock phone rows (`core/`, `plugins/luau/`):** `vise.gameui.text_override(hash, text)` (C `text_override`) serves a script's words in place of a title text until `text_clear` or unload. `vise.gameui.phone.select_watch(hash, on?)` and `select_poll(hash)` (C `phone_select_watch`/`phone_select_poll`) take the phone's Select events with a given parameter from the game and count them, so a stock screen such as Settings can act as a mod's own menu while it is up.
 - **Shop collection snapshot and price lookup (`core/`, `plugins/luau/`):** `vise.shop.observed_collections()` returns the retained gun/wardrobe/vehicle collection ring (slot, packed filter mask, 48 filter bytes, sample hashes). `price_override` is resolved by `lookup_price_override`. The `_ITEMDATABASE_GET_ITEM_SHOP_COST` handler prologue is recognized; the cash field inside its out-buffer is not, so the live detour does not write a price.
 
 ### Fixed

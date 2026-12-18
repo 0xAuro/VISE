@@ -1478,12 +1478,14 @@ public:
     // claims a slot for the session, which needs the title's check and so
     // may_claim; a later set swaps in the slot's other buffer, so a title
     // thread still reading the words before keeps them until the set after.
-    // A hash the title or VISE already serves is refused.
+    // A hash the title or VISE already serves is refused, unless over_title:
+    // then the words are served in place of the title's own until clear().
     SetResult set(
         uint32_t hash,
         std::string_view text,
         bool (*title_has)(uint32_t),
-        bool may_claim) noexcept
+        bool may_claim,
+        bool over_title = false) noexcept
     {
         if (hash == 0u || reserved(hash))
             return SetResult::refused;
@@ -1511,11 +1513,13 @@ public:
                 return SetResult::full;
             if (set_hashes_[index].load(std::memory_order_acquire) != 0u)
                 return SetResult::full;
-            TextExistsCall call{title_has, hash};
-            if (invoke_guarded(text_exists_thunk, &call).faulted)
-                return SetResult::fault;
-            if (call.exists)
-                return SetResult::refused;
+            if (!over_title) {
+                TextExistsCall call{title_has, hash};
+                if (invoke_guarded(text_exists_thunk, &call).faulted)
+                    return SetResult::fault;
+                if (call.exists)
+                    return SetResult::refused;
+            }
             SetSlot& slot = set_slots_[index];
             slot.active = 0u;
             write_text(slot.buffers[0], text);
@@ -10998,7 +11002,8 @@ vise_status_t text_key_release_impl(GameUiRuntime& runtime, uint32_t hash) noexc
     return TextHook::instance().release(hash) ? VISE_OK : VISE_ERR_NOT_FOUND;
 }
 
-vise_status_t text_set_impl(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept
+vise_status_t text_set_impl(
+    GameUiRuntime& runtime, uint32_t hash, const char* text, bool over_title = false) noexcept
 {
     if (hash == 0u || !text)
         return VISE_ERR_INVALID_ARG;
@@ -11008,7 +11013,8 @@ vise_status_t text_set_impl(GameUiRuntime& runtime, uint32_t hash, const char* t
     if (!runtime.text_ready.load(std::memory_order_acquire))
         return text_keys_unavailable(runtime);
     const bool game_thread = runtime.thread_ready && runtime.thread_ready();
-    switch (TextHook::instance().set(hash, words, runtime.game.text_exists, game_thread)) {
+    switch (TextHook::instance().set(hash, words, runtime.game.text_exists, game_thread,
+                                     over_title)) {
     case SetResult::ok:
         return VISE_OK;
     case SetResult::refused:
@@ -11044,6 +11050,67 @@ vise_status_t VISE_CALL api_text_set(void* ctx, uint32_t hash, const char* text)
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     return runtime ? text_set_impl(*runtime, hash, text) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_text_override(void* ctx, uint32_t hash, const char* text) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? text_set_impl(*runtime, hash, text, true) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_phone_select_watch(void* ctx, uint32_t hash, int32_t on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime->phone_event_symbols_ok)
+        return VISE_ERR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+    auto& watches = runtime->phone_select_watches;
+    GameUiRuntime::PhoneSelectWatch* found = nullptr;
+    GameUiRuntime::PhoneSelectWatch* free_slot = nullptr;
+    for (auto& item : watches) {
+        if (item.holders != 0u && item.hash == hash)
+            found = &item;
+        else if (item.holders == 0u && !free_slot)
+            free_slot = &item;
+    }
+    if (on != 0) {
+        if (!found) {
+            if (!free_slot)
+                return VISE_ERR_OUT_OF_MEMORY;
+            *free_slot = GameUiRuntime::PhoneSelectWatch{hash, 0u, 0u};
+            found = free_slot;
+            runtime->phone_select_watch_count.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ++found->holders;
+        return VISE_OK;
+    }
+    if (!found)
+        return VISE_ERR_NOT_FOUND;
+    if (--found->holders == 0u) {
+        *found = GameUiRuntime::PhoneSelectWatch{};
+        runtime->phone_select_watch_count.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_select_poll(void* ctx, uint32_t hash, uint32_t* out_count) noexcept
+{
+    if (out_count)
+        *out_count = 0u;
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u || !out_count)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+    for (auto& item : runtime->phone_select_watches) {
+        if (item.holders != 0u && item.hash == hash) {
+            *out_count = item.count;
+            item.count = 0u;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
 }
 
 vise_status_t VISE_CALL api_text_clear(void* ctx, uint32_t hash) noexcept
@@ -15791,6 +15858,78 @@ void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed
     refresh_game_ui_status(runtime);
 }
 
+namespace {
+
+struct PhoneSelectTakeCall {
+    void* event = nullptr;
+    uint32_t type = 0u;
+    uint32_t parameter = 0u;
+    bool clear = false;
+};
+
+void phone_select_take_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneSelectTakeCall*>(user);
+    if (call.clear) {
+        const uint32_t ignored_type = 0u;
+        std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+        return;
+    }
+    uint32_t event[3]{};
+    std::memcpy(event, call.event, sizeof(event));
+    call.type = event[0];
+    call.parameter = event[2];
+}
+
+// A Select whose parameter a mod watches (phone_select_watch) is taken from
+// the script: its type is cleared in the script's copy, as the home bridge does
+// for its own tiles, and the press is counted. True when the event was taken.
+bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept
+{
+    PhoneSelectTakeCall call{event};
+    if (invoke_guarded(phone_select_take_thunk, &call).faulted)
+        return false;
+    if (call.type != phone_event_select || call.parameter == 0u)
+        return false;
+    {
+        std::unique_lock<std::mutex> guard(runtime.phone_mutex);
+        GameUiRuntime::PhoneSelectWatch* watch = nullptr;
+        for (auto& item : runtime.phone_select_watches) {
+            if (item.holders != 0u && item.hash == call.parameter) {
+                watch = &item;
+                break;
+            }
+        }
+        if (!watch) {
+            // Name the first few other parameters seen while a watch is set,
+            // so a mod author can find a row's parameter in the log.
+            bool known = false;
+            for (const uint32_t seen : runtime.phone_select_seen)
+                known = known || seen == call.parameter;
+            if (!known && runtime.phone_select_seen_count < runtime.phone_select_seen.size()) {
+                runtime.phone_select_seen[runtime.phone_select_seen_count++] = call.parameter;
+                guard.unlock();
+                char line[96] = {};
+                std::snprintf(line, sizeof(line),
+                              "game ui phone: a select with parameter 0x%08X is not watched",
+                              call.parameter);
+                report(runtime, line);
+            }
+            return false;
+        }
+        const bool again = runtime.phone_select_taken_record == event &&
+                           runtime.phone_select_taken_hash == call.parameter;
+        if (!again && watch->count < 0xFFFFu)
+            ++watch->count;
+        runtime.phone_select_taken_record = event;
+        runtime.phone_select_taken_hash = call.parameter;
+    }
+    call.clear = true;
+    return !invoke_guarded(phone_select_take_thunk, &call).faulted;
+}
+
+} // namespace
+
 extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept
 {
     using Peek = uint8_t (*)(uint32_t, void*);
@@ -15799,10 +15938,21 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
     const uint8_t present = original ? original(channel, event) : 0u;
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     if (!present || !event || channel != phone_event_channel) {
-        if (runtime && channel == phone_event_channel && present == 0u)
+        if (runtime && channel == phone_event_channel && present == 0u) {
             phone_pager_gesture_close(*runtime);
+            if (runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u) {
+                std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+                runtime->phone_select_taken_record = nullptr;
+                runtime->phone_select_taken_hash = 0u;
+            }
+        }
         return present;
     }
+    if (runtime && runtime->phone_events_ready.load(std::memory_order_acquire) &&
+        !runtime->phone_disabled.load(std::memory_order_acquire) &&
+        runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u &&
+        phone_select_take(*runtime, event))
+        return present;
     if (runtime && runtime->phone_events_ready.load(std::memory_order_acquire) &&
         !runtime->phone_disabled.load(std::memory_order_acquire)) {
         PhoneEventCall call{*runtime, event, true};
@@ -17807,6 +17957,9 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.map_sprite_swap = &api_map_sprite_swap;
     api.text_set = &api_text_set;
     api.text_clear = &api_text_clear;
+    api.text_override = &api_text_override;
+    api.phone_select_watch = &api_phone_select_watch;
+    api.phone_select_poll = &api_phone_select_poll;
     api.phone_screen_state = &api_phone_screen_state;
     api.phone_overlay_set = &api_phone_overlay_set;
     return &api;

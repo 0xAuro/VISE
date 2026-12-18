@@ -2321,6 +2321,10 @@ private:
     static int gameui_text_key(lua_State*);
     static int gameui_text_key_release(lua_State*);
     static int gameui_text_set(lua_State*);
+    static int gameui_text_override(lua_State*);
+    static int gameui_text_set_common(lua_State*, bool over_title);
+    static int gameui_phone_select_watch(lua_State*);
+    static int gameui_phone_select_poll(lua_State*);
     static int gameui_text_clear(lua_State*);
     static int gameui_map_style_add(lua_State*);
     static int gameui_map_style_remove(lua_State*);
@@ -2432,6 +2436,7 @@ private:
     // Label watches this script holds. The core counts holders and puts forced
     // rows back when the last one lets go, so a reloaded script keeps them.
     std::vector<uint32_t> owned_label_watches_;
+    std::vector<uint32_t> owned_select_watches_;
     std::vector<uint32_t> owned_phone_contacts_;
     uint32_t owned_phone_call_id_ = 0u;
     uint32_t owned_phone_overlay_token_ = 0u;
@@ -3420,6 +3425,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "label_watch");
     lua_pushcfunction(vm, gameui_phone_label_show, "vise.gameui.phone.label_show");
     lua_setfield(vm, -2, "label_show");
+    lua_pushcfunction(vm, gameui_phone_select_watch, "vise.gameui.phone.select_watch");
+    lua_setfield(vm, -2, "select_watch");
+    lua_pushcfunction(vm, gameui_phone_select_poll, "vise.gameui.phone.select_poll");
+    lua_setfield(vm, -2, "select_poll");
     lua_pushcfunction(vm, gameui_phone_label_rows, "vise.gameui.phone.label_rows");
     lua_setfield(vm, -2, "label_rows");
     lua_pushcfunction(vm, gameui_phone_reminder_add, "vise.gameui.phone.reminder_add");
@@ -3505,6 +3514,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "text_set");
     lua_pushcfunction(vm, gameui_text_clear, "vise.gameui.text_clear");
     lua_setfield(vm, -2, "text_clear");
+    lua_pushcfunction(vm, gameui_text_override, "vise.gameui.text_override");
+    lua_setfield(vm, -2, "text_override");
 
     lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, gameui_map_style_add, "vise.gameui.map.style_add");
@@ -8743,6 +8754,21 @@ bool gameui_has_text_set(const vise_gameui_api_v1& bridge)
            bridge.text_set && bridge.text_clear;
 }
 
+bool gameui_has_text_override(const vise_gameui_api_v1& bridge)
+{
+    return gameui_has_text_set(bridge) &&
+           gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, text_override),
+                             sizeof(bridge.text_override)) &&
+           bridge.text_override;
+}
+
+bool gameui_has_select_watch(const vise_gameui_api_v1& bridge)
+{
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, phone_select_poll),
+                             sizeof(bridge.phone_select_poll)) &&
+           bridge.phone_select_watch && bridge.phone_select_poll;
+}
+
 bool gameui_has_map_styles(const vise_gameui_api_v1& bridge)
 {
     return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, map_style_remove),
@@ -9892,6 +9918,56 @@ int Script::gameui_phone_label_show(lua_State* vm)
     return push_gameui_ok(vm, bridge->phone_label_show(bridge->ctx, hash, shown));
 }
 
+// vise.gameui.phone.select_watch(hash, on?) -> true | false, reason
+int Script::gameui_phone_select_watch(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_select_watch(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    auto& owned = script(vm).owned_select_watches_;
+    const auto it = std::find(owned.begin(), owned.end(), hash);
+    if ((it != owned.end()) == (on != 0))
+        return push_gameui_ok(vm, VISE_OK);
+    if (on) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+        const vise_status_t status = bridge->phone_select_watch(bridge->ctx, hash, 1);
+        if (status == VISE_OK)
+            owned.push_back(hash);
+        return push_gameui_ok(vm, status);
+    }
+    owned.erase(it);
+    return push_gameui_ok(vm, bridge->phone_select_watch(bridge->ctx, hash, 0));
+}
+
+// vise.gameui.phone.select_poll(hash) -> presses | false, reason
+int Script::gameui_phone_select_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_select_watch(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    uint32_t count = 0u;
+    const vise_status_t status = bridge->phone_select_poll(bridge->ctx, hash, &count);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
 // vise.gameui.phone.label_rows(hash, on?) -> true | false, reason
 int Script::gameui_phone_label_rows(lua_State* vm)
 {
@@ -10169,7 +10245,8 @@ void Script::release_gameui_entries() noexcept
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
                  owned_phone_contacts_.empty() && owned_phone_apps_.empty() &&
-                 owned_label_watches_.empty() && owned_phone_call_id_ == 0u &&
+                 owned_label_watches_.empty() && owned_select_watches_.empty() &&
+                 owned_phone_call_id_ == 0u &&
                  owned_phone_overlay_token_ == 0u))
         return;
     const auto* bridge = gameui_bridge(vm_.get());
@@ -10204,6 +10281,11 @@ void Script::release_gameui_entries() noexcept
             (void)bridge->phone_label_watch(bridge->ctx, hash, 0);
     }
     owned_label_watches_.clear();
+    if (bridge && gameui_has_select_watch(*bridge)) {
+        for (const auto hash : owned_select_watches_)
+            (void)bridge->phone_select_watch(bridge->ctx, hash, 0);
+    }
+    owned_select_watches_.clear();
     if (bridge && gameui_contacts_present(*bridge)) {
         for (const auto id : owned_phone_contacts_)
             (void)bridge->phone_contact_remove(bridge->ctx, id);
@@ -11474,10 +11556,22 @@ int Script::gameui_text_key_release(lua_State* vm)
 
 int Script::gameui_text_set(lua_State* vm)
 {
+    return gameui_text_set_common(vm, false);
+}
+
+// vise.gameui.text_override(hash, text) -> true | false, reason: text_set for a
+// hash the title has words under too; text_clear (or unload) puts them back.
+int Script::gameui_text_override(lua_State* vm)
+{
+    return gameui_text_set_common(vm, true);
+}
+
+int Script::gameui_text_set_common(lua_State* vm, bool over_title)
+{
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    if (!gameui_has_text_set(*bridge))
+    if (!gameui_has_text_set(*bridge) || (over_title && !gameui_has_text_override(*bridge)))
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint32_t hash = 0;
     if (!read_text_hash(vm, 1, hash)) {
@@ -11509,7 +11603,8 @@ int Script::gameui_text_set(lua_State* vm)
             return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
         }
     }
-    const vise_status_t status = bridge->text_set(bridge->ctx, hash, text);
+    const vise_status_t status = over_title ? bridge->text_override(bridge->ctx, hash, text)
+                                            : bridge->text_set(bridge->ctx, hash, text);
     if (status != VISE_OK) {
         if (inserted)
             self.runtime_->text_set_owners.erase(hash);
