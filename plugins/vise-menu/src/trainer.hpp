@@ -1413,6 +1413,7 @@ private:
     MenuPage build_self_animations_page();
     MenuPage build_self_anim_custom_page();
     MenuPage build_self_anim_zcd_page(const std::string& menu_id);
+    void append_streamed_pack_controls(MenuPage& page);
     MenuPage build_self_anim_favorites_page();
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);

@@ -79,7 +79,9 @@ upper-body playback, and hand pose layering through
 [`anim_graph.luau`](../lib/anim_graph.luau). Compile the smoke dictionary with
 `python scripts/stream-anim/zcd_write.py --smoke --out <runner>/mods/stream`.
 Copy the example and `lib/` into the watched scripts folder. **F8** waves,
-**F9** toggles the layered wave, and **F10** resets. Ped replacement/loss and
+**F9** toggles the layered wave, and **F10** resets. `salute_test` is the second
+smoke clip; `mrf_inspect.py --scaffold` / `--emit-luau` turns a MoVE `.mrf` into
+an `anim_graph` template. Ped replacement/loss and
 unload clear playback and poses. See [custom animations](../../docs/custom-animations.md)
 for the graph contract and offline test command. Shared `lib/*.luau` modules
 are included automatically by the offline package inventory.

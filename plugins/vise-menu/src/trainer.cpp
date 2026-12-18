@@ -22445,6 +22445,50 @@ MenuPage Trainer::build_self_animations_page() {
     return p;
 }
 
+void Trainer::append_streamed_pack_controls(MenuPage& page) {
+    anims::AnimPlaybackOptions opts{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+    }
+
+    page.rows.push_back(make_action(
+        "Refresh Streamed Packs",
+        "Re-reads the vise-vfs catalog now. New .zcd, .mrf, and .zfd files show up without restarting.",
+        [this]() {
+            if (!custom_anim_catalog_.refresh_from_vfs_dll(true)) {
+                notify("Streamed pack refresh failed (vise-vfs is not loaded)");
+                return;
+            }
+            const std::size_t dicts = custom_anim_catalog_.clip_dict_count();
+            notify("Streamed packs refreshed: " + std::to_string(dicts) +
+                   (dicts == 1u ? " clip dictionary" : " clip dictionaries"));
+        },
+        "RELOAD"));
+
+    page.rows.push_back(make_toggle(
+        "Loop Animation",
+        "Sets eAnimFlags bit 0 (AF_LOOPING) for streamed clip playback.",
+        opts.loop,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.loop = v; }));
+
+    page.rows.push_back(make_toggle(
+        "Upper Body Only",
+        "Sets eAnimFlags bit 4 (AF_UPPERBODY) so legs stay free during streamed clips.",
+        opts.upper_body,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.upper_body = v; }));
+
+    page.rows.push_back(make_float_slider(
+        "Playback Speed",
+        "Streamed clip playback rate (0.25x to 2.50x).",
+        anims::sanitize_playback_rate(opts.playback_rate),
+        anims::kMinPlaybackRate, anims::kMaxPlaybackRate, 0.25f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.playback_rate = anims::sanitize_playback_rate(v);
+        }));
+}
+
 MenuPage Trainer::build_self_anim_custom_page() {
     (void)custom_anim_catalog_.refresh_from_vfs_dll();
     const auto assets = custom_anim_catalog_.assets();
@@ -22465,6 +22509,8 @@ MenuPage Trainer::build_self_anim_custom_page() {
             });
         },
         "STOP"));
+
+    append_streamed_pack_controls(p);
 
     std::size_t dicts = 0u;
     std::size_t graphs = 0u;
@@ -22573,6 +22619,8 @@ MenuPage Trainer::build_self_anim_zcd_page(const std::string& menu_id) {
             });
         },
         "STOP"));
+
+    append_streamed_pack_controls(p);
 
     if (found == nullptr) {
         p.rows.push_back(make_action(

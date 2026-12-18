@@ -85,7 +85,7 @@ class SmokeTests(unittest.TestCase):
             if stem.startswith("pack:/") and stem.endswith(".clip"):
                 stem = stem[len("pack:/"):-len(".clip")]
             clips[stem] = clip
-        self.assertEqual(set(clips), {"static_pose", "wave_test"})
+        self.assertEqual(set(clips), {"static_pose", "wave_test", "salute_test"})
         wave = clips["wave_test"]["anims"][0]
         self.assertEqual(wave["frames"], 60)
         self.assertEqual(wave["blocks"][0]["counts"][4] > 0, True)
@@ -114,7 +114,46 @@ class SmokeTests(unittest.TestCase):
         # 12 channels * 12 bits = 144 bits -> 20 bytes per frame; 4 kind-7 derived w channels.
         self.assertEqual(wave["blocks"][0]["frame_len"], 20)
         self.assertEqual(wave["blocks"][0]["counts"][7], 4)
+        salute = clips["salute_test"]["anims"][0]
+        self.assertEqual(salute["frames"], 40)
+        self.assertEqual(
+            [t["bone"] for t in salute["tracks"]],
+            sorted(expected_bones + [zcd_write.joaat("skel_root")]),
+        )
         del by_name
+
+    def test_wave_and_salute_stay_upright_and_forward(self):
+        """Right hand stays above the shoulder, in front of the chest, wrist intact.
+
+        Length is local +X. +Y is forward and +Z is up. The wave palm faces
+        forward. The salute palm faces down. A 180 degree body turn would fail
+        the root test; a rolled wrist fails the bend limit.
+        """
+        def samples(name):
+            clip = next(c for c in zcd_write.smoke_clips() if c["name"] == name)
+            by_bone = {t["bone"]: t["keyframes"] for t in clip["tracks"]}
+            frames = range(0, clip["frames"], max(1, clip["frames"] // 8))
+            return [zcd_write.arm_pose_metrics(
+                by_bone["skel_r_upperarm"][i],
+                by_bone["skel_r_forearm"][i],
+                by_bone["skel_r_hand"][i],
+            ) for i in frames]
+
+        for pose in samples("wave_test"):
+            self.assertGreater(pose["upper"][2], 0.45)
+            self.assertGreater(pose["wrist"][0], 0.0)
+            self.assertGreater(pose["wrist"][1], 0.05)
+            self.assertGreater(pose["wrist"][2], 0.25)
+            self.assertGreater(pose["palm"][1], 0.55)
+            self.assertLess(pose["bend"], 35.0)
+            self.assertGreater(pose["fore"][1], -0.35)
+        for pose in samples("salute_test"):
+            self.assertGreater(pose["upper"][2], 0.4)
+            self.assertGreater(pose["wrist"][1], 0.05)
+            self.assertGreater(pose["wrist"][2], 0.25)
+            self.assertLess(pose["palm"][2], -0.6)
+            self.assertLess(pose["bend"], 35.0)
+            self.assertGreater(pose["fore"][2], 0.0)
 
 
     def test_clip_bucket_uses_64bit_dict_and_clip_key(self):
@@ -368,6 +407,32 @@ class MrfTests(unittest.TestCase):
         self.assertEqual(report["countB"], 1)
         self.assertEqual(report["sigs"][0]["type"], 7)
         self.assertGreater(report["node_bytes"], 0)
+
+    def test_scaffold_bridges_smoke_graph_into_anim_graph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "vise_anim_smoke.mrf"
+            out = pathlib.Path(tmp) / "vise_anim_smoke.luau"
+            import mrf_v19
+            mrf_v19.emit_smoke(src)
+            report = mrf_inspect.inspect_bytes(src.read_bytes(), "vise_anim_smoke")
+            self.assertTrue(report["valid"], report.get("errors"))
+            scaffold = report["scaffold"]
+            self.assertEqual(scaffold["default"], "static_pose")
+            self.assertEqual(scaffold["params"]["wave"]["type"], "trigger")
+            self.assertEqual(scaffold["states"]["wave_test"]["clip"]["dict"], "vise_anim_smoke")
+            self.assertEqual(scaffold["states"]["wave_test"]["clip"]["name"], "wave_test")
+            self.assertEqual(scaffold["transitions"], [
+                {"from": "static_pose", "to": "wave_test", "trigger": "wave"},
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mrf_inspect.main([str(src), "--emit-luau", str(out), "--dict", "vise_anim_smoke"])
+            self.assertEqual(rc, 0)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn('require("anim_graph")', text)
+            self.assertIn('trigger = "wave"', text)
+            self.assertIn('name = "wave_test"', text)
+            self.assertIn(str(out), buf.getvalue())
 
     def test_rejects(self):
         good = self._synth()
