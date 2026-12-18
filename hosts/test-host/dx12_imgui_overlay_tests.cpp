@@ -822,11 +822,16 @@ int run()
             draw.draw_canvas != nullptr && draw.destroy_canvas != nullptr;
         if (state.abi110_api_present && state.cpp_render_callbacks == 1u) {
             const auto saved_clip = overlay.clip_depth();
+            // Case 1: accepted -> rejected -> pop keeps accepted outer clip.
             draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 320.0f, 200.0f);
-            // Rejected push (negative height) must not pop the accepted outer clip.
             draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
             draw.pop_clip_rect(draw.ctx);
             const auto after_rejected = overlay.clip_depth();
+            // Case 2: rejected -> accepted -> pop removes the newer accepted clip, not the rejection.
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 100.0f, 100.0f);
+            draw.pop_clip_rect(draw.ctx);
+            const auto after_reverse = overlay.clip_depth();
             draw.draw_rect_gradient(draw.ctx, 8.0f, 8.0f, 120.0f, 24.0f,
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.7f, 0.7f, 0.8f, 0.4f,
@@ -844,14 +849,16 @@ int run()
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.0f, 0.0f, 0.0f, 0.0f,
                                     VISE_GRADIENT_HORIZONTAL);
-            // Leave outer clip pushed and verify restore_clip_depth unwinds cleanly.
+            // Leave outer clip + earlier rejection pushed and verify restore_clip_depth unwinds cleanly.
             overlay.restore_clip_depth(saved_clip);
             const auto after_restore = overlay.clip_depth();
             state.abi110_clip_isolated =
                 (after_rejected.pushed == saved_clip.pushed + 1 &&
-                 after_rejected.rejected == saved_clip.rejected &&
+                 after_rejected.stack_depth == saved_clip.stack_depth + 1u &&
+                 after_reverse.pushed == saved_clip.pushed + 1 &&
+                 after_reverse.stack_depth == saved_clip.stack_depth + 2u &&
                  after_restore.pushed == saved_clip.pushed &&
-                 after_restore.rejected == saved_clip.rejected);
+                 after_restore.stack_depth == saved_clip.stack_depth);
 
             const uint32_t cid = draw.create_canvas(draw.ctx, 8u, 8u);
             std::vector<uint8_t> rgba(8u * 8u * 4u, 0xFFu);

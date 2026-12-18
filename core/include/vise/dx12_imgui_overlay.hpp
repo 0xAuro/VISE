@@ -407,10 +407,10 @@ public:
     void push_clip_rect(float x, float y, float w, float h) noexcept;
     void pop_clip_rect() noexcept;
     struct ClipDepth {
+        std::size_t stack_depth = 0u;
         int pushed = 0;
-        int rejected = 0;
     };
-    ClipDepth clip_depth() const noexcept { return {clip_push_depth_, rejected_clip_push_depth_}; }
+    ClipDepth clip_depth() const noexcept { return {clip_push_stack_.size(), clip_push_depth_}; }
     void restore_clip_depth(ClipDepth saved) noexcept;
     void draw_rect_outline(float x, float y, float w, float h,
                            float r, float g, float b, float a,
@@ -652,7 +652,7 @@ private:
     float font_ui_scale_ = 1.0f;
     int font_push_depth_ = 0;
     int clip_push_depth_ = 0;
-    int rejected_clip_push_depth_ = 0;
+    std::vector<uint8_t> clip_push_stack_{};
 
     mutable std::mutex canvas_mutex_{};
     uint32_t next_canvas_id_ = 1u;

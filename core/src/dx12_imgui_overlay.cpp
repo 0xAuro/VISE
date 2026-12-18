@@ -3072,12 +3072,23 @@ void Dx12ImGuiOverlay::push_clip_rect(float x, float y, float w, float h) noexce
     if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
         return;
     if (!are_finite_floats({x, y, w, h}) || w < 0.0f || h < 0.0f || clip_push_depth_ >= 32) {
-        ++rejected_clip_push_depth_;
+        try {
+            clip_push_stack_.push_back(0u);
+        } catch (...) {
+        }
         return;
     }
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (dl == nullptr) {
-        ++rejected_clip_push_depth_;
+        try {
+            clip_push_stack_.push_back(0u);
+        } catch (...) {
+        }
+        return;
+    }
+    try {
+        clip_push_stack_.push_back(1u);
+    } catch (...) {
         return;
     }
     dl->PushClipRect(ImVec2(x, y), ImVec2(x + w, y + h), true);
@@ -3090,11 +3101,11 @@ void Dx12ImGuiOverlay::pop_clip_rect() noexcept
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
     if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
         return;
-    if (rejected_clip_push_depth_ > 0) {
-        --rejected_clip_push_depth_;
+    if (clip_push_stack_.empty())
         return;
-    }
-    if (clip_push_depth_ <= 0)
+    const uint8_t accepted = clip_push_stack_.back();
+    clip_push_stack_.pop_back();
+    if (accepted == 0u || clip_push_depth_ <= 0)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (dl == nullptr)
@@ -3110,19 +3121,20 @@ void Dx12ImGuiOverlay::restore_clip_depth(ClipDepth saved) noexcept
     (void)saved;
 #else
     if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr) {
+        clip_push_stack_.clear();
         clip_push_depth_ = 0;
-        rejected_clip_push_depth_ = 0;
         return;
     }
-    if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
-        while (clip_push_depth_ > saved.pushed) {
-            dl->PopClipRect();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    while (clip_push_stack_.size() > saved.stack_depth) {
+        const uint8_t accepted = clip_push_stack_.back();
+        clip_push_stack_.pop_back();
+        if (accepted != 0u && clip_push_depth_ > 0) {
+            if (dl != nullptr)
+                dl->PopClipRect();
             --clip_push_depth_;
         }
-    } else {
-        clip_push_depth_ = saved.pushed;
     }
-    rejected_clip_push_depth_ = saved.rejected;
 #endif
 }
 
@@ -4186,7 +4198,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         imgui_in_frame_ = true;
         font_push_depth_ = 0;
         clip_push_depth_ = 0;
-        rejected_clip_push_depth_ = 0;
+        clip_push_stack_.clear();
         draw_overlay_ui();
         if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
             while (clip_push_depth_ > 0) {
@@ -4196,7 +4208,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         } else {
             clip_push_depth_ = 0;
         }
-        rejected_clip_push_depth_ = 0;
+        clip_push_stack_.clear();
         while (font_push_depth_ > 0) {
             ImGui::PopFont();
             --font_push_depth_;

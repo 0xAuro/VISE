@@ -8663,13 +8663,11 @@ private:
                         scope.save = [](void* ctx) noexcept -> uint64_t {
                             const auto saved =
                                 static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->clip_depth();
-                            return (static_cast<uint64_t>(static_cast<uint32_t>(saved.pushed)) << 32) |
-                                   static_cast<uint32_t>(saved.rejected);
+                            return static_cast<uint64_t>(saved.stack_depth);
                         };
                         scope.restore = [](void* ctx, uint64_t packed) noexcept {
                             vise::core::Dx12ImGuiOverlay::ClipDepth saved{};
-                            saved.pushed = static_cast<int>(static_cast<uint32_t>(packed >> 32));
-                            saved.rejected = static_cast<int>(static_cast<uint32_t>(packed & 0xFFFFFFFFu));
+                            saved.stack_depth = static_cast<std::size_t>(packed);
                             static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
                         };
                         (void)core.dispatch_hud(&draw_api, &scope);
