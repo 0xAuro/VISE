@@ -7743,6 +7743,17 @@ type ViseGameUiPhoneApi = {
     screen_rect: () -> (number?, number?, number?, number?),
     -- Updates the normalized (0..1) phone screen rect calibration for custom resolutions/aspect ratios.
     set_screen_rect: (x: number, y: number, w: number, h: number) -> (boolean, string?),
+    -- Registers or updates a callable contact row in the phone Contacts app (main list and All Contacts).
+    -- Consumes Select/Call before the stock controller indexes its array and optionally arms UiCallScreen.
+    contact_add: (name: string, subtitle: string?, icon_key: ViseGameUiKey?, choices: { string }?, arm_call: boolean?, id: number?) -> (number | boolean, string?),
+    -- Removes a callable contact row registered by this script.
+    contact_remove: (id: number) -> (boolean, string?),
+    -- Removes every callable contact row registered by this script.
+    contact_clear: () -> (boolean, string?),
+    -- Polls one pending callable contact event ({ kind, contact_id, choice, call_id }) or nil when empty.
+    contact_poll: (id: number) -> ({ kind: string, contact_id: number, choice: number, call_id: number } | boolean | nil, string?),
+    -- Queues a 0-based in-call choice selection for a callable contact without touching the stock controller.
+    contact_choose: (id: number, index: number) -> (boolean, string?),
     -- Applies caller/status/icon/background/on-call fields to the native UiCallScreen (0xDD4396C6).
     -- Returns (id) when applied live, (id, "unavailable") when armed while UiCallScreen is closed, or (false, reason).
     call_show: (caller_name: string, status_text: string?, icon_key: ViseGameUiKey?, background_key: ViseGameUiKey?, state: ("ringing" | "connected")?) -> (number | boolean, string?),

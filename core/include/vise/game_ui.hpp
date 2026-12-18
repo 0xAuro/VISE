@@ -266,6 +266,34 @@ typedef struct vise_gameui_phone_message_v1 {
     uint32_t state; /* raw saved state */
 } vise_gameui_phone_message_v1;
 
+/* Callable Contacts rows. choice text is 1..63 bytes. NULL opts arms a call
+ * with no subtitle, icon, or choices. */
+#define VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES 8u
+
+typedef enum vise_gameui_phone_contact_event_kind {
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_NONE = 0,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT = 1,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL = 2,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE = 3
+} vise_gameui_phone_contact_event_kind_t;
+
+typedef struct vise_gameui_phone_contact_opts_v1 {
+    uint32_t size;             /* sizeof(vise_gameui_phone_contact_opts_v1) */
+    const char* subtitle;      /* NULL or empty is fine */
+    uint64_t icon_key;         /* 0 keeps the stock portrait */
+    const char* const* choices;
+    uint32_t choice_count;     /* 0..VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES */
+    int32_t arm_call;          /* 0 skips UiCallScreen; any other value arms ringing */
+} vise_gameui_phone_contact_opts_v1;
+
+typedef struct vise_gameui_phone_contact_event_v1 {
+    uint32_t size;             /* caller may pass 0 or sizeof */
+    uint32_t kind;             /* vise_gameui_phone_contact_event_kind_t */
+    uint32_t contact_id;
+    int32_t choice;            /* -1, or a 0-based choice index */
+    uint32_t call_id;          /* armed UiCallScreen id, or 0 */
+} vise_gameui_phone_contact_event_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -776,6 +804,29 @@ typedef struct vise_gameui_api_v1 {
         void* ctx, vise_gameui_phone_state_v1* out_state);
     vise_status_t (VISE_CALL* phone_overlay_set)(
         void* ctx, uint32_t token, int32_t active, const char* label);
+
+    /* Callable rows in the phone Contacts app (main list and All Contacts).
+     * Check size before use. id 0 registers; a nonzero id updates that row.
+     * Selection and Call on one of these rows are consumed before the stock
+     * Contacts controller reads its own id array. contact_poll writes one
+     * event (kind NONE when the queue is empty). contact_choose queues a
+     * 0-based choice and does not touch the controller. contact_clear drops
+     * every callable row in the process (host/tests). A script's own clear
+     * removes only the ids it registered. */
+    vise_status_t (VISE_CALL* phone_contact_callable_add)(
+        void* ctx,
+        uint32_t id,
+        const char* name,
+        const vise_gameui_phone_contact_opts_v1* opts,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* phone_contact_callable_remove)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* phone_contact_callable_clear)(void* ctx);
+    vise_status_t (VISE_CALL* phone_contact_callable_poll)(
+        void* ctx,
+        uint32_t id,
+        vise_gameui_phone_contact_event_v1* out_event);
+    vise_status_t (VISE_CALL* phone_contact_callable_choose)(
+        void* ctx, uint32_t id, int32_t index);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
