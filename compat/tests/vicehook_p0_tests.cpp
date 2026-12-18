@@ -120,7 +120,7 @@ int test_vicehook_p0()
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ord);
     }
-    CHECK(getHookVersion() == 0x000E00u);
+    CHECK(getHookVersion() == 0x001100u);
 
     // 2. Verify vh_pad_kind_observe state transitions.
     {
@@ -240,8 +240,8 @@ int test_vicehook_p0()
         CHECK(getHookFeature("getPadKind") == 1);
         CHECK(getHookFeature("getMouseState") == 1);
         CHECK(getHookFeature("getHookFeature") == 1);
-        CHECK(getHookFeature("memRead") == 0);
-        CHECK(getHookFeature("audioPlay") == 0);
+        CHECK(getHookFeature("memRead") == 1);
+        CHECK(getHookFeature("audioPlay") == 1);
     }
 
     // 5. Verify off-fiber nativeCall refusal + in-fiber 3-fault SEH circuit breaker.

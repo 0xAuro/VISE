@@ -827,6 +827,14 @@ typedef struct vise_gameui_api_v1 {
         vise_gameui_phone_contact_event_v1* out_event);
     vise_status_t (VISE_CALL* phone_contact_callable_choose)(
         void* ctx, uint32_t id, int32_t index);
+    /* Prompt on a caller-selected action. Appended for binary compatibility. */
+    vise_status_t (VISE_CALL* prompt_show_for)(
+        void* ctx, const char* text, uint32_t control_action, uint32_t* out_id);
+    vise_status_t (VISE_CALL* prompt_shown)(void* ctx, uint32_t id, int32_t* out_shown);
+    uint64_t (VISE_CALL* picture_key)(void* ctx, const char* name);
+    /* Resolve a picture backed by a decoded source file in this pipeline.
+     * NOT_SUPPORTED for pictures without an accessible CPU source. */
+    vise_status_t (VISE_CALL* picture_source)(void* ctx, uint64_t key, char* out, uint32_t cap);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
