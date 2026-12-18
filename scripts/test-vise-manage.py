@@ -5441,6 +5441,238 @@ local api = require( --[[ shared API ]] "api")
             doc = json.loads(run_cli("doctor", "--target", str(target), "--platform", "linux", "--json").stdout)
             self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in doc["checks"]})
 
+    def _windows_bundle(self, path: Path, xinput: bytes) -> None:
+        prefix = "VISE-Runner-Bundle-0.1.0-windows-x64/"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(prefix + "xinput1_4.dll", xinput)
+            zf.writestr(prefix + "vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+            zf.writestr(
+                prefix + "plugins/vise-menu.asi",
+                build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown"]),
+            )
+            zf.writestr(
+                prefix + "plugins/vise-luau.asi",
+                build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown", "vise_luau_watch_directory"]),
+            )
+            zf.writestr(prefix + "profiles/1.0.2.1.json", sample_profile_bytes())
+            zf.writestr(prefix + "profiles/natives.1.0.2.1.json", sample_natives_bytes())
+            zf.writestr(prefix + "scripts/vise_trainer.luau", b"vise.log('trainer')\n")
+
+    def test_is_vise_xinput_bytes_matches_proxy_markers(self) -> None:
+        mod = self._load_manager()
+        self.assertFalse(mod.is_vise_xinput_bytes(b""))
+        self.assertFalse(mod.is_vise_xinput_bytes(b"kelvaroq vise_proxy_ chain"))
+        self.assertFalse(mod.is_vise_xinput_bytes(b"vise_xinput"))
+        self.assertFalse(mod.is_vise_xinput_bytes(build_minimal_pe64(["XInputGetState"])))
+        self.assertFalse(mod.is_vise_xinput_bytes(build_minimal_pe64(["vise_proxy_marker"])))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"VISE_XINPUT"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"prefix VISE_XINPUT_NO_BOOTSTRAP suffix"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"ViSe_XiNpUt_proxy"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"loaded VISE_CORE.DLL"))
+        self.assertTrue(mod.is_vise_xinput_bytes("VISE_XINPUT".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"\x00" + "vise_core.dll".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"\xff" + "VISE_XINPUT_".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(build_minimal_pe64(["vise_xinput_proxy_marker"])))
+        self.assertTrue(mod.is_vise_xinput_bytes(build_minimal_pe64(["XInputGetState", "VISE_XINPUT_GET_CHAIN_STATE"])))
+
+    def test_non_vise_xinput_is_preserved_upgraded_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = build_minimal_pe64(["XInputGetState"])
+            second = build_minimal_pe64(["XInputGetState", "XInputGetCapabilities"])
+            bundle_a = root / "a.zip"
+            bundle_b = root / "b.zip"
+            self._windows_bundle(bundle_a, first)
+            self._windows_bundle(bundle_b, second)
+            runner = root / "runner"
+            custom_a = b"kelvaroq vise_proxy_ chain"
+            custom_b = b"truekeys vise_proxy_ chain"
+            xinput = runner / "xinput1_4.dll"
+            orig = runner / "xinput1_4_orig.dll"
+            xinput.parent.mkdir(parents=True)
+            xinput.write_bytes(custom_a)
+
+            dry = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_actions = json.loads(dry.stdout)["actions"]
+            preserved = next(item for item in dry_actions if item["path"] == "xinput1_4_orig.dll")
+            self.assertEqual(preserved["action"], "preserve")
+            self.assertIn("preserved for chaining", preserved["detail"])
+            self.assertFalse(orig.exists())
+            self.assertEqual(xinput.read_bytes(), custom_a)
+
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), first)
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            record = manifest["preserved_xinput_orig"]
+            self.assertEqual(record["path"], "xinput1_4_orig.dll")
+            self.assertEqual(record["action"], "preserved")
+            self.assertEqual(record["sha256"], hashlib.sha256(custom_a).hexdigest())
+            self.assertIn("xinput1_4_orig.dll", installed.stdout)
+
+            doc = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            check = next(item for item in doc["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(check["status"], "ok")
+            self.assertIn("chained", check["message"])
+            self.assertIn("Kelvaroq", check["message"])
+            chained = doc["runtime_binaries"]["xinput1_4_orig.dll"]
+            self.assertEqual(chained, {"exists": True, "chained": True, "vise": False})
+            self.assertEqual(doc["status"], "healthy", doc["checks"])
+
+            upgraded = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), second)
+            carried = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(carried["preserved_xinput_orig"]["sha256"], record["sha256"])
+
+            xinput.write_bytes(custom_b)
+            again = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            kept = next(item for item in json.loads(again.stdout)["actions"] if item["path"] == "xinput1_4_orig.dll")
+            self.assertEqual(kept["action"], "keep")
+            self.assertIn("left unchanged", kept["detail"])
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), second)
+
+            for bak in runner.glob("xinput1_4.dll.pre-vise.bak*"):
+                bak.unlink()
+            removed = run_cli("uninstall", "--target", str(runner), "--json")
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertEqual(xinput.read_bytes(), custom_a)
+            self.assertFalse(orig.exists())
+
+    def test_previous_vise_xinput_is_not_copied_to_orig(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = build_minimal_pe64(["XInputGetState"])
+            second = build_minimal_pe64(["XInputGetState", "XInputGetCapabilities"])
+            bundle_a = root / "a.zip"
+            bundle_b = root / "b.zip"
+            self._windows_bundle(bundle_a, first)
+            self._windows_bundle(bundle_b, second)
+            runner = root / "fresh"
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            self.assertFalse((runner / "xinput1_4_orig.dll").exists())
+            upgraded = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+            self.assertEqual((runner / "xinput1_4.dll").read_bytes(), second)
+            self.assertFalse((runner / "xinput1_4_orig.dll").exists())
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("preserved_xinput_orig", manifest)
+            actions = json.loads(upgraded.stdout)["actions"]
+            self.assertFalse(any(item["path"] == "xinput1_4_orig.dll" for item in actions))
+
+            marked = root / "marked"
+            marked_xinput = marked / "xinput1_4.dll"
+            marked_xinput.parent.mkdir()
+            marked_payload = b"\x00" + "vise_core.dll".encode("utf-16le")
+            marked_xinput.write_bytes(marked_payload)
+            marked_install = run_cli(
+                "install", "--target", str(marked), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(marked_install.returncode, 0, marked_install.stdout + marked_install.stderr)
+            self.assertFalse((marked / "xinput1_4_orig.dll").exists())
+            self.assertEqual((marked / "xinput1_4.dll").read_bytes(), first)
+            self.assertEqual((marked / "xinput1_4.dll.pre-vise.bak").read_bytes(), marked_payload)
+            self.assertNotIn("preserved_xinput_orig", json.loads((marked / ".vise-manage-manifest.json").read_text(encoding="utf-8")))
+
+            exported = root / "exported"
+            export_pe = build_minimal_pe64(["vise_xinput_proxy_marker"])
+            (exported / "xinput1_4.dll").parent.mkdir()
+            (exported / "xinput1_4.dll").write_bytes(export_pe)
+            export_install = run_cli(
+                "install", "--target", str(exported), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(export_install.returncode, 0, export_install.stdout + export_install.stderr)
+            self.assertFalse((exported / "xinput1_4_orig.dll").exists())
+            self.assertEqual((exported / "xinput1_4.dll.pre-vise.bak").read_bytes(), export_pe)
+
+            replaced = root / "replaced"
+            custom = b"kelvaroq vise_proxy_ chain"
+            (replaced / "xinput1_4.dll").parent.mkdir()
+            (replaced / "xinput1_4.dll").write_bytes(custom)
+            (replaced / "xinput1_4_orig.dll").write_bytes(b"VISE_XINPUT stale")
+            replace_install = run_cli(
+                "install", "--target", str(replaced), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(replace_install.returncode, 0, replace_install.stdout + replace_install.stderr)
+            self.assertEqual((replaced / "xinput1_4_orig.dll").read_bytes(), custom)
+            replace_action = next(
+                item for item in json.loads(replace_install.stdout)["actions"] if item["path"] == "xinput1_4_orig.dll"
+            )
+            self.assertEqual(replace_action["action"], "replace")
+            record = json.loads((replaced / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["preserved_xinput_orig"]["action"], "replaced_vise_orig")
+            self.assertEqual(record["preserved_xinput_orig"]["sha256"], hashlib.sha256(custom).hexdigest())
+
+    def test_doctor_warns_when_xinput_orig_is_vise_empty_or_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._windows_bundle(bundle, build_minimal_pe64(["XInputGetState"]))
+            runner = root / "runner"
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            plain = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            self.assertNotIn("core.xinput_orig_chain", {item["id"] for item in plain["checks"]})
+            self.assertEqual(plain["status"], "healthy", plain["checks"])
+
+            orig = runner / "xinput1_4_orig.dll"
+            orig.write_bytes(b"VISE_XINPUT")
+            warned = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            check = next(item for item in warned["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(check["status"], "warn")
+            self.assertIn("VISE binary", check["message"])
+            self.assertIn("System32", check["message"])
+            self.assertIn("xinput1_4_orig.dll", check["fix"])
+            self.assertEqual(
+                warned["runtime_binaries"]["xinput1_4_orig.dll"],
+                {"exists": True, "chained": False, "vise": True},
+            )
+            self.assertEqual(warned["status"], "warnings")
+            plain_out = run_cli("doctor", "--target", str(runner), "--platform", "windows")
+            self.assertIn("VISE binary", plain_out.stdout)
+            self.assertEqual(plain_out.returncode, 0, plain_out.stdout + plain_out.stderr)
+
+            orig.write_bytes(b"")
+            empty = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            empty_check = next(item for item in empty["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(empty_check["status"], "warn")
+            self.assertIn("empty", empty_check["message"])
+
+            orig.unlink()
+            gone = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            self.assertNotIn("core.xinput_orig_chain", {item["id"] for item in gone["checks"]})
+            self.assertEqual(gone["status"], "healthy", gone["checks"])
+
 
 class VmodPackageTests(unittest.TestCase):
     """`.vmod` pack / install / list / verify / remove."""

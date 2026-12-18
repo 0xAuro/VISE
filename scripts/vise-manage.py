@@ -1068,6 +1068,124 @@ def inspect_pe64_bytes(data: bytes) -> BinaryInfo:
     return BinaryInfo(format="PE64", valid=True, arch="x86_64", exports=exports, imports=imports)
 
 
+# Strings every VISE xinput1_4.dll has carried, from the first proxy through v0.9.
+# VISE_XINPUT is case-sensitive (it is also the prefix of VISE_XINPUT_NO_BOOTSTRAP).
+# vise_xinput_ and vise_core.dll match either case, in ASCII or UTF-16LE.
+_VISE_XINPUT_EXACT = b"VISE_XINPUT"
+_VISE_XINPUT_EXACT_UTF16 = "VISE_XINPUT".encode("utf-16le")
+_VISE_XINPUT_PREFIX = b"vise_xinput_"
+_VISE_CORE_DLL = b"vise_core.dll"
+XINPUT_ORIG_REL = "xinput1_4_orig.dll"
+
+
+def _utf16le_ascii(text: str) -> bytes:
+    return text.encode("utf-16le")
+
+
+def is_vise_xinput_bytes(data: bytes) -> bool:
+    """True when these bytes are a VISE xinput proxy of any vintage. Non-PE blobs are not."""
+    if not data:
+        return False
+    if _VISE_XINPUT_EXACT in data or _VISE_XINPUT_EXACT_UTF16 in data:
+        return True
+    lowered = data.lower()
+    if _VISE_XINPUT_PREFIX in lowered or _VISE_CORE_DLL in lowered:
+        return True
+    if _utf16le_ascii("vise_xinput_") in lowered or _utf16le_ascii("vise_core.dll") in lowered:
+        return True
+    for name in inspect_pe64_bytes(data).exports:
+        if name.lower().startswith("vise_xinput_"):
+            return True
+    return False
+
+
+def _read_xinput_image(path: Path) -> bytes:
+    """Whole file, or CliError. An unreadable image is not safe to chain or to copy onto orig."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise CliError(f"Cannot inspect '{path}': {exc.strerror or exc}.") from exc
+    if size > MAX_BINARY_INSPECT_BYTES:
+        raise CliError(
+            f"'{path}' exceeds maximum inspection size ({MAX_BINARY_INSPECT_BYTES} bytes)."
+        )
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise CliError(f"Cannot read '{path}': {exc.strerror or exc}.") from exc
+
+
+def is_vise_xinput_binary(path: Path) -> bool:
+    """Positive identification of a VISE xinput1_4.dll. Raises CliError if the file cannot be read."""
+    return is_vise_xinput_bytes(_read_xinput_image(path))
+
+
+def _parse_preserved_xinput_orig(data: object) -> Optional[Dict[str, str]]:
+    if not isinstance(data, dict):
+        return None
+    record = data.get("preserved_xinput_orig")
+    if not isinstance(record, dict):
+        return None
+    rel = record.get("path")
+    digest = record.get("sha256")
+    action = record.get("action")
+    if rel != XINPUT_ORIG_REL or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        return None
+    if action not in ("preserved", "replaced_vise_orig"):
+        action = "preserved"
+    return {"path": XINPUT_ORIG_REL, "sha256": digest.lower(), "action": str(action)}
+
+
+def _load_preserved_xinput_orig(target_dir: Path) -> Optional[Dict[str, str]]:
+    """Journal entry whose sha256 still matches xinput1_4_orig.dll, newest manifest winning."""
+    found: List[Tuple[int, Dict[str, str]]] = []
+    for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
+        path = target_dir / name
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            record = _parse_preserved_xinput_orig(json.loads(path.read_text(encoding="utf-8")))
+            if record is None:
+                continue
+            found.append((path.stat().st_mtime_ns, record))
+        except (OSError, ValueError, RecursionError):
+            continue
+    orig = target_dir / XINPUT_ORIG_REL
+    try:
+        if not orig.is_file() or orig.is_symlink():
+            return None
+        digest = sha256_file(orig)
+    except OSError:
+        return None
+    matches = [item for item in found if item[1]["sha256"] == digest]
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0])
+    return matches[-1][1]
+
+
+def _restore_preserved_xinput_orig(
+    target_dir: Path, preserved: Optional[Dict[str, str]], *, kept_proxy: bool
+) -> None:
+    """Put a journaled orig back only when uninstall removed the VISE proxy and nothing newer replaced it."""
+    if kept_proxy or not preserved:
+        return
+    orig = target_dir / XINPUT_ORIG_REL
+    try:
+        if not orig.is_file() or orig.is_symlink() or sha256_file(orig) != preserved["sha256"]:
+            return
+        xinput = ensure_safe_write_target(target_dir, target_dir / "xinput1_4.dll")
+        if xinput.is_symlink():
+            return
+        if not xinput.exists():
+            os.replace(orig, xinput)
+            return
+        if xinput.is_file() and sha256_file(xinput) == preserved["sha256"]:
+            orig.unlink()
+    except (OSError, CliError):
+        return
+
+
 def inspect_elf64_bytes(data: bytes) -> BinaryInfo:
     if len(data) < 64 or data[:4] != b"\x7fELF":
         return BinaryInfo(
@@ -2220,6 +2338,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     if not recorded:
         raise CliError(f"'{target_dir}' has no install record, so nothing was removed.")
 
+    preserved_xinput = _load_preserved_xinput_orig(target_dir)
     actions: List[Dict[str, str]] = []
     removals: List[Tuple[Path, str]] = []  # (file, name it was installed as)
     restores: List[Tuple[Path, Path]] = []
@@ -2277,6 +2396,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 backup.unlink()
         for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
             (target_dir / name).unlink(missing_ok=True)
+        kept_proxy = any(
+            action.get("path", "").lower() == "xinput1_4.dll" and action.get("action") == "keep"
+            for action in actions
+        )
+        _restore_preserved_xinput_orig(target_dir, preserved_xinput, kept_proxy=kept_proxy)
         # Drop folders the removal emptied, never the target itself.
         emptied = {parent for dest, _ in removals for parent in dest.parents if target_dir in parent.parents}
         for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
@@ -3036,6 +3160,53 @@ def cmd_install(args: argparse.Namespace) -> int:
             actions.append({"action": "backup", "path": rel, "detail": detail})
         actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})
 
+    # Preserve a custom xinput1_4.dll as xinput1_4_orig.dll before VISE replaces it.
+    # A previous VISE proxy is identified by its bytes AND by the hash we recorded
+    # or are about to install, so an unmarked fixture is never chained into itself.
+    xinput_orig_payload: Optional[bytes] = None
+    xinput_orig_dest: Optional[Path] = None
+    xinput_orig_record: Optional[Dict[str, str]] = None
+    if platform == "windows" and destinations.get("xinput1_4.dll") == "xinput1_4.dll":
+        live_xinput = target_dir / "xinput1_4.dll"
+        if live_xinput.is_file():
+            live_sha = sha256_file(live_xinput)
+            bundle_sha = sha256_bytes(selected["xinput1_4.dll"])
+            recorded_sha = installed.get("xinput1_4.dll")
+            if live_sha != bundle_sha and live_sha != recorded_sha:
+                live_bytes = _read_xinput_image(live_xinput)
+                if not is_vise_xinput_bytes(live_bytes):
+                    orig_dest = ensure_safe_write_target(target_dir, target_dir / XINPUT_ORIG_REL)
+                    replace_vise_orig = False
+                    if orig_dest.exists():
+                        if not orig_dest.is_file():
+                            raise CliError(f"Expected a regular file at '{orig_dest}'.")
+                        replace_vise_orig = is_vise_xinput_bytes(_read_xinput_image(orig_dest))
+                        if not replace_vise_orig:
+                            actions.append({
+                                "action": "keep",
+                                "path": XINPUT_ORIG_REL,
+                                "detail": "existing non-VISE xinput1_4_orig.dll left unchanged",
+                            })
+                    if not orig_dest.exists() or replace_vise_orig:
+                        xinput_orig_payload = live_bytes
+                        xinput_orig_dest = orig_dest
+                        xinput_orig_record = {
+                            "path": XINPUT_ORIG_REL,
+                            "sha256": sha256_bytes(live_bytes),
+                            "action": "replaced_vise_orig" if replace_vise_orig else "preserved",
+                        }
+                        actions.append({
+                            "action": "replace" if replace_vise_orig else "preserve",
+                            "path": XINPUT_ORIG_REL,
+                            "detail": (
+                                "replaced a VISE xinput1_4_orig.dll with the custom proxy"
+                                if replace_vise_orig
+                                else "custom xinput1_4.dll preserved for chaining"
+                            ),
+                        })
+    if platform == "windows" and xinput_orig_record is None:
+        xinput_orig_record = _load_preserved_xinput_orig(target_dir)
+
     # Validate manifest and standard subdir paths before any filesystem mutation (also catches in --dry-run)
     standard_subdirs = [
         ensure_safe_write_target(target_dir, target_dir / sub)
@@ -3043,6 +3214,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     ]
 
     writes: List[Tuple[Path, Optional[bytes], bool]] = list(extra_writes)
+    if xinput_orig_dest is not None and xinput_orig_payload is not None:
+        # First, so a later rollback cannot leave VISE's proxy where the custom DLL was.
+        writes.insert(0, (xinput_orig_dest, xinput_orig_payload, False))
     if retired_bridge is not None:
         writes.append((retired_bridge, None, False))
     manifest_files: List[Dict[str, str]] = []
@@ -3076,6 +3250,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         manifest_files.append({"path": _RUN_WITH_VISE_REL, "sha256": sha256_bytes(wrapper_bytes)})
         writes.append((wrapper_dest, wrapper_bytes, True))
     manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
+    if xinput_orig_record is not None:
+        manifest["preserved_xinput_orig"] = xinput_orig_record
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
         writes.append((manifest_path, manifest_bytes, False))
@@ -3113,6 +3289,12 @@ def cmd_install(args: argparse.Namespace) -> int:
                     shutil.copyfileobj(src, dst)
             if sha256_file(backup) != expected or sha256_file(source) != expected:
                 raise CliError(f"File changed while backing up '{source}'. Retry the install.")
+        if xinput_orig_payload is not None:
+            live_xinput = target_dir / "xinput1_4.dll"
+            if sha256_file(live_xinput) != sha256_bytes(xinput_orig_payload):
+                raise CliError(
+                    f"File changed while preserving '{live_xinput}'. Retry the install."
+                )
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
@@ -3168,6 +3350,11 @@ def cmd_install(args: argparse.Namespace) -> int:
             if platform == "windows":
                 print(f"Drop .asi mods into {plugins_dir}{os.sep}")
                 print("Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it.")
+                if xinput_orig_payload is not None:
+                    print(
+                        "Preserved the custom xinput1_4.dll as xinput1_4_orig.dll. "
+                        "VISE will chain it."
+                    )
                 if pengvin_ctx is not None:
                     print(f"PengVIn (Proton/Wine) launch hint: {pengvin_ctx['launch_hint']}")
             else:
@@ -5317,6 +5504,77 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "Missing xinput1_4.dll proxy loader",
                 "Install VISE Windows runner bundle via 'vise-manage install --target <runner_dir>'.",
             )
+
+        orig_path = target_dir / XINPUT_ORIG_REL
+        try:
+            orig_is_link = orig_path.is_symlink()
+        except OSError:
+            orig_is_link = False
+        if orig_is_link or orig_path.exists():
+            orig_fix_delete = (
+                f"Delete '{orig_path}'. VISE never chains its own xinput1_4.dll. "
+                "Reinstall after placing the custom proxy at xinput1_4.dll so it can be preserved again."
+            )
+            try:
+                if orig_is_link:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is a symlink, so VISE will not chain it.",
+                        "Replace the symlink with a regular copy of the custom xinput1_4.dll.",
+                        path=str(orig_path),
+                    )
+                elif not orig_path.is_file():
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is not a regular file, so VISE will not chain it.",
+                        "Replace it with a regular copy of the custom xinput1_4.dll.",
+                        path=str(orig_path),
+                    )
+                elif orig_path.stat().st_size == 0:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is empty, so VISE will not chain it.",
+                        "Replace it with the custom xinput1_4.dll, or delete it.",
+                        path=str(orig_path),
+                    )
+                elif is_vise_xinput_binary(orig_path):
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is a VISE binary. The proxy ignores it and uses "
+                        "C:\\Windows\\System32\\xinput1_4.dll.",
+                        orig_fix_delete,
+                        path=str(orig_path),
+                    )
+                    runtime_binaries["xinput1_4_orig.dll"] = {
+                        "exists": True,
+                        "chained": False,
+                        "vise": True,
+                    }
+                else:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "ok",
+                        "xinput1_4_orig.dll is chained (custom XInput proxy such as Kelvaroq or TrueKeys). "
+                        "VISE keeps its virtual pad on top of it.",
+                        path=str(orig_path),
+                    )
+                    runtime_binaries["xinput1_4_orig.dll"] = {
+                        "exists": True,
+                        "chained": True,
+                        "vise": False,
+                    }
+            except (OSError, CliError) as exc:
+                add_check(
+                    "core.xinput_orig_chain",
+                    "warn",
+                    f"xinput1_4_orig.dll could not be inspected: {exc}.",
+                    "Replace it with a regular copy of the custom xinput1_4.dll, or delete it.",
+                    path=str(orig_path),
+                )
 
         core_path = target_dir / "vise_core.dll"
         if core_path.is_file():

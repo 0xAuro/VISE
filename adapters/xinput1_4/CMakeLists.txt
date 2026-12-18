@@ -12,9 +12,9 @@ set_target_properties(vise_adapter_xinput1_4 PROPERTIES
 target_compile_features(vise_adapter_xinput1_4 PRIVATE cxx_std_20)
 
 if(MSVC)
-    target_compile_options(vise_adapter_xinput1_4 PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(vise_adapter_xinput1_4 PRIVATE /W4 /WX /permissive- /utf-8)
 else()
-    target_compile_options(vise_adapter_xinput1_4 PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(vise_adapter_xinput1_4 PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 if(WIN32 AND BUILD_TESTING)
@@ -24,9 +24,9 @@ if(WIN32 AND BUILD_TESTING)
     add_dependencies(vise_xinput_proxy_tests vise_adapter_xinput1_4)
     target_compile_features(vise_xinput_proxy_tests PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(vise_xinput_proxy_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(vise_xinput_proxy_tests PRIVATE /W4 /WX /permissive- /utf-8)
     else()
-        target_compile_options(vise_xinput_proxy_tests PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(vise_xinput_proxy_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
 
     add_executable(vise_xinput_pad_merge_tests
@@ -34,12 +34,24 @@ if(WIN32 AND BUILD_TESTING)
     )
     target_compile_features(vise_xinput_pad_merge_tests PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(vise_xinput_pad_merge_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(vise_xinput_pad_merge_tests PRIVATE /W4 /WX /permissive- /utf-8)
     else()
-        target_compile_options(vise_xinput_pad_merge_tests PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(vise_xinput_pad_merge_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME vise.adapter.xinput_pad_merge COMMAND vise_xinput_pad_merge_tests)
     set_tests_properties(vise.adapter.xinput_pad_merge PROPERTIES TIMEOUT 10)
+
+    add_executable(vise_xinput_orig_chain_tests
+        tests/orig_chain_tests.cpp
+    )
+    target_compile_features(vise_xinput_orig_chain_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_xinput_orig_chain_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_xinput_orig_chain_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME vise.adapter.xinput_orig_chain COMMAND vise_xinput_orig_chain_tests)
+    set_tests_properties(vise.adapter.xinput_orig_chain PROPERTIES TIMEOUT 10)
 
     add_test(NAME vise.adapter.xinput_proxy
         COMMAND vise_xinput_proxy_tests "$<TARGET_FILE:vise_adapter_xinput1_4>")
