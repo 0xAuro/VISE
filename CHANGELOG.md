@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **VODKA + NVIDIA DX12 overlay boot deadlock (`core/`, `plugins/vise-menu/`):** VISE 0.8.0 probed a dummy `D3D12CreateDevice` as soon as `D3D12Core.dll` was loaded and a window was visible. On VODKA 0.7.7 that is still boot shader compilation (`PipelineMake` / `PipelineWait` in `nvwgf2umx`), so the probe deadlocked the process before the first script tick and the driver returned `E_OUTOFMEMORY` (`0x8007000E`). The probe now waits for the matched image, an active runtime, and the first script tick, plus `overlay_init_delay_ms` (default 2000). `overlay_defer_until_ready` defaults to true. `overlay_enabled` is an alias of `enable_overlay`. A transient device error retries instead of disabling the overlay. vise-menu's DX12 and D3D11 device creation uses the same gate.
+
 - **`VISE::_CREATE_PED`, `_CREATE_OBJECT` and `_GIVE_ITEM_TO_PED` on hosts that rewrite the title's TLS loads (`core/`, #324):** since v0.8.0 the task token lookup read the script program only from the slot in the title's PE `_tls_index`. larp-loader as VODKA and Tequila ship it maps the title as a library, turns each `mov rax, gs:[0x58]` of the title into a call to a thunk that adds the index Windows gave it, and sets `_tls_index` to 0, so the lookup read the host's own block, found no task token and every request was refused with 0. The core now reads the slot from the title's rewritten load in `pin_task` when a spawn native is offered and uses it for the lookup; a title with unchanged loads keeps the PE index, and no other slot is tried.
 
 ## [0.8.0] - 2026-12-18

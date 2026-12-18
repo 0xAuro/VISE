@@ -322,10 +322,18 @@ bool dx12_overlay_ready() noexcept
     return visible;
 }
 
-bool wait_for_dx12_overlay_ready(std::stop_token stop, bool (*install_pending)() noexcept)
+bool wait_for_dx12_overlay_ready(std::stop_token stop,
+                                 bool (*install_pending)() noexcept,
+                                 bool (*boot_settled)() noexcept)
 {
-    const auto ready = [install_pending] {
-        return (!install_pending || !install_pending()) && dx12_overlay_ready();
+    // Boot settle is checked first so the long VODKA shader compile does not
+    // spend 30-90s calling EnumWindows. Neither check creates a D3D12 device.
+    const auto ready = [install_pending, boot_settled] {
+        if (boot_settled != nullptr && !boot_settled())
+            return false;
+        if (install_pending != nullptr && install_pending())
+            return false;
+        return dx12_overlay_ready();
     };
     if (stop.stop_requested() || ready())
         return !stop.stop_requested();
@@ -365,6 +373,11 @@ Dx12ProbeMatch compare_dx12_probes(const Dx12VtableDiscovery& first,
 
 Dx12VtableDiscovery probe_dx12_vtables(bool prefer_warp) noexcept
 {
+    // Temporary D3D12CreateDevice + swap chain, released before return.
+    // Live installers must call this only after evaluate_overlay_probe()
+    // returns probe. During VODKA boot this collides with nvwgf2umx
+    // PipelineMake / PipelineWait and the process never reaches frame 3's
+    // script tick. Unit tests and the DX12 fixture call it on purpose.
     Dx12VtableDiscovery result{};
 
     // Declaration order guarantees all DX12/DXGI objects are released before

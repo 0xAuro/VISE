@@ -19,8 +19,17 @@ namespace vise::core {
 
 // Live overlays must let the runner select its D3D12 runtime before probing.
 // Wine uses vkd3d and does not load the native D3D12Core.dll.
+//
+// `boot_settled`, when not null, must also be true. vise_core passes a callback
+// that stays false until the game image is attached, the runtime is active,
+// and the first script tick plus overlay_init_delay_ms have elapsed. A null
+// callback keeps the graphics-only wait (unit tests, and hosts with no gate).
+// The dummy D3D12CreateDevice inside probe_dx12_vtables must not run before
+// that: on VODKA it deadlocks nvwgf2umx while boot pipelines compile.
 bool dx12_overlay_ready() noexcept;
-bool wait_for_dx12_overlay_ready(std::stop_token stop, bool (*install_pending)() noexcept = nullptr);
+bool wait_for_dx12_overlay_ready(std::stop_token stop,
+                                 bool (*install_pending)() noexcept = nullptr,
+                                 bool (*boot_settled)() noexcept = nullptr);
 
 // Runtime COM vtable entry points discovered via a temporary DX12 swap chain
 // and command queue.

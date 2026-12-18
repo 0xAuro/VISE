@@ -1147,6 +1147,10 @@ HRESULT Dx12ImGuiOverlay::install(bool prefer_warp) noexcept
 #else
     ScopedInternalGuard internal_guard(g_in_overlay_internal);
 
+    // probe_dx12_vtables and the temp device below each call D3D12CreateDevice.
+    // The live installer in core_dll waits until the first script tick plus the
+    // settle window before it gets here. Calling this during VODKA boot
+    // deadlocks nvwgf2umx against PipelineMake.
     const Dx12VtableDiscovery disc = probe_dx12_vtables(prefer_warp);
     if (FAILED(disc.hr)) {
         last_hr_.store(disc.hr, std::memory_order_relaxed);

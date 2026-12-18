@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/overlay_boot_gate.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
@@ -112,7 +113,61 @@ std::atomic<uint32_t> g_failed_plugins{0u};
 std::atomic<uint32_t> g_reloadable_plugins{0u};
 std::atomic<uint64_t> g_matched_image_base{0u};
 std::atomic<uint64_t> g_tick_count{0u};
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+// Steady-clock ms of the first published script tick. 0 means none yet.
+// The DX12 probe waits on this so D3D12CreateDevice does not run while VODKA
+// is still inside nvwgf2umx PipelineMake.
+std::atomic<int64_t> g_overlay_boot_tick_ms{0};
+std::atomic<bool> g_overlay_defer_until_ready{true};
+std::atomic<uint32_t> g_overlay_init_delay_ms{vise::core::overlay_init_delay_default_ms};
+#endif
 std::atomic<uint32_t> g_luau_watch_active{0u};
+
+void publish_runtime_tick_count(uint64_t ticks) noexcept
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    if (ticks > 0u) {
+        int64_t expected = 0;
+        const int64_t now = vise::core::overlay_steady_ms_now();
+        g_overlay_boot_tick_ms.compare_exchange_strong(
+            expected, now, std::memory_order_release, std::memory_order_relaxed);
+    }
+#endif
+    g_tick_count.store(ticks, std::memory_order_release);
+}
+
+void reset_runtime_tick_count() noexcept
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    // Clear the stamp first so a tick that lands during reset cannot keep a
+    // pre-session time and skip the settle window.
+    g_overlay_boot_tick_ms.store(0, std::memory_order_relaxed);
+#endif
+    g_tick_count.store(0u, std::memory_order_release);
+}
+
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+// Graphics readiness and the menu's own install are checked by
+// wait_for_dx12_overlay_ready. This callback is only the boot gate.
+bool overlay_boot_settled() noexcept
+{
+    vise::core::OverlayBootPolicy policy{};
+    policy.defer_until_ready = g_overlay_defer_until_ready.load(std::memory_order_acquire);
+    policy.init_delay_ms = g_overlay_init_delay_ms.load(std::memory_order_acquire);
+
+    vise::core::OverlayBootObservation obs{};
+    obs.image_attached = g_matched_image_base.load(std::memory_order_acquire) != 0u;
+    obs.runtime_active = g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE;
+    obs.script_ticks = g_tick_count.load(std::memory_order_acquire);
+    obs.graphics_runtime_ready = true;
+    obs.peer_install_pending = false;
+    const int64_t started = g_overlay_boot_tick_ms.load(std::memory_order_acquire);
+    const int64_t now = vise::core::overlay_steady_ms_now();
+    if (started > 0 && now >= started)
+        obs.ms_since_first_script_tick = static_cast<uint64_t>(now - started);
+    return vise::core::evaluate_overlay_probe(policy, obs) == vise::core::OverlayProbeAction::probe;
+}
+#endif
 
 struct Gta6NativeCallCtx {
     uint64_t* args;
@@ -3676,7 +3731,7 @@ void script_tick_detour(void* script_thread)
 
                             const uint64_t ticks =
                                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                            g_tick_count.store(ticks, std::memory_order_relaxed);
+                            publish_runtime_tick_count(ticks);
                             report_script_context_window(now);
                         }
                     }
@@ -4764,6 +4819,9 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
+           " overlay_defer_until_ready=" +
+           std::string(config.overlay_defer_until_ready ? "true" : "false") +
+           " overlay_init_delay_ms=" + std::to_string(config.overlay_init_delay_ms) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.dev_bridge_enabled
@@ -5102,11 +5160,13 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
-        g_tick_count.store(0u, std::memory_order_relaxed);
+        reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
         g_vicehook_overlay_skip_logged.store(false, std::memory_order_relaxed);
         g_vicehook_overlay_blocked.store(!config.enable_overlay, std::memory_order_relaxed);
+        g_overlay_defer_until_ready.store(config.overlay_defer_until_ready, std::memory_order_release);
+        g_overlay_init_delay_ms.store(config.overlay_init_delay_ms, std::memory_order_release);
 #endif
         g_state.store(VISE_CORE_WAITING_FOR_IMAGE, std::memory_order_release);
 
@@ -5187,7 +5247,7 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
-        g_tick_count.store(0u, std::memory_order_relaxed);
+        reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
         g_vicehook_overlay_blocked.store(false, std::memory_order_relaxed);
@@ -7753,7 +7813,7 @@ private:
             };
             publish_plugin_counts(manager.counts());
             g_matched_image_base.store(matched_base, std::memory_order_relaxed);
-            g_tick_count.store(0u, std::memory_order_relaxed);
+            reset_runtime_tick_count();
             g_state.store(VISE_CORE_ACTIVE, std::memory_order_release);
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
@@ -7862,34 +7922,73 @@ private:
                     const auto blocked = vicehook_compat.control().key_blocked;
                     return blocked && blocked(vk);
                 });
+                if (config.overlay_defer_until_ready) {
+                    log(VISE_LOG_INFO,
+                        "DX12 overlay probe deferred until the first script tick plus " +
+                            std::to_string(config.overlay_init_delay_ms) +
+                            " ms (avoids the NVIDIA boot shader-compile deadlock)");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "overlay_defer_until_ready=false: DX12 probe may run during boot shader compilation");
+                }
                 try {
                     const auto install = [&, overlay_cfg, vise_menu_loaded, menu_install_pending](
                                              std::stop_token stop) {
                         try {
-                            // Menu hooks first so the core can come off the chain before plugin shutdown.
-                            if (!vise::core::wait_for_dx12_overlay_ready(stop, menu_install_pending))
-                                return;
+                            bool logged_transient = false;
+                            while (!stop.stop_requested()) {
+                                // Menu hooks first so the core can come off the chain before plugin shutdown.
+                                // Boot settle is required: D3D12Core + a visible window is true while
+                                // VODKA is still compiling boot pipelines (frame 3, no script tick).
+                                if (!vise::core::wait_for_dx12_overlay_ready(
+                                        stop, menu_install_pending, &overlay_boot_settled))
+                                    return;
 
-                            const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
-                            if (overlay.wrapper_detected())
-                                log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
-                                                   "Using verified live slots. Private vtables may limit overlay coverage.");
-                            if (FAILED(overlay_hr)) {
+                                const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
+                                if (SUCCEEDED(overlay_hr)) {
+                                    if (overlay.wrapper_detected())
+                                        log(VISE_LOG_WARN,
+                                            "DX12 wrapper detected: probe entry points differ. "
+                                            "Using verified live slots. Private vtables may limit overlay coverage.");
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
+                                        g_active_dx12_overlay = &overlay;
+                                    }
+                                    log(VISE_LOG_INFO,
+                                        vise_menu_loaded
+                                            ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
+                                            : "DX12 ImGui overlay installed (toggle: Insert)");
+                                    return;
+                                }
+
+                                const auto hr_bits = static_cast<uint32_t>(overlay_hr);
+                                if (vise::core::overlay_device_failure_is_transient(hr_bits)) {
+                                    if (!logged_transient) {
+                                        logged_transient = true;
+                                        log(VISE_LOG_WARN,
+                                            "DX12 overlay probe hit a transient device error (hr=" +
+                                                format_hex_u32(hr_bits) +
+                                                "); retrying after the game is ticking");
+                                    }
+                                    uint32_t slept = 0u;
+                                    while (slept < vise::core::overlay_probe_retry_ms &&
+                                           !stop.stop_requested()) {
+                                        const uint32_t remain =
+                                            vise::core::overlay_probe_retry_ms - slept;
+                                        const uint32_t slice = remain < 50u ? remain : 50u;
+                                        Sleep(static_cast<DWORD>(slice));
+                                        slept += slice;
+                                    }
+                                    continue;
+                                }
+
                                 overlay_teardown.reset();
                                 log(VISE_LOG_WARN,
                                     "DX12 ImGui overlay installation failed (hr=" +
-                                        format_hex_u32(static_cast<uint32_t>(overlay_hr)) +
+                                        format_hex_u32(hr_bits) +
                                         "); continuing without overlay");
                                 return;
                             }
-                            {
-                                std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
-                                g_active_dx12_overlay = &overlay;
-                            }
-                            log(VISE_LOG_INFO,
-                                vise_menu_loaded
-                                    ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
-                                    : "DX12 ImGui overlay installed (toggle: Insert)");
                         } catch (...) {
                             overlay_teardown.reset();
                             log(VISE_LOG_WARN, "DX12 ImGui overlay installation failed");
@@ -8018,7 +8117,7 @@ private:
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
                     note_perf_hitch(core);
-                    g_tick_count.store(ticks, std::memory_order_relaxed);
+                    publish_runtime_tick_count(ticks);
                 },
                 publish_plugin_counts, [&] {
                     const auto& control = vicehook_compat.control();

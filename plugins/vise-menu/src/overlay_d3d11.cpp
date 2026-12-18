@@ -25,6 +25,8 @@
 #include <imgui_impl_win32.h>
 #include <vise.hpp>
 
+#include "overlay_boot_wait.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1965,6 +1967,9 @@ void OverlayD3D11::thread_main() {
         shutdown_d3d_backends,
     };
 
+    // Captured once. Without vise_core.dll (unit tests) settled() is immediate.
+    OverlayBootWait boot_wait = OverlayBootWait::capture();
+
     try {
     bool quit = false;
     while (!quit && !stop_requested_.load(std::memory_order_acquire)) {
@@ -2074,7 +2079,13 @@ void OverlayD3D11::thread_main() {
         // Lazy-initialize D3D11 + ImGui only after the game window is live and the user
         // actually opens the menu or enables visible HUD content (avoids early-boot DXGI
         // deadlocks under Wine/DXVK and keeps zero overlay HWND during idle gameplay).
+        // Also wait out VODKA's boot shader compile: D3D11CreateDevice takes the same
+        // NVIDIA driver lock as the DX12 dummy device.
         if (!graphics_ready) {
+            if (!boot_wait.settled()) {
+                Sleep(16);
+                continue;
+            }
             if (now < next_device_retry) {
                 Sleep(16);
                 continue;

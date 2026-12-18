@@ -60,6 +60,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_luau_watch": True,
     "enable_plugin_watch": False,
     "enable_overlay": True,
+    "overlay_defer_until_ready": True,
+    "overlay_init_delay_ms": 2000,
     "enable_save_blob": True,
     "stop_game_watchdog": False,
     "text_label_max_overrides": 256,
@@ -104,6 +106,7 @@ MAX_BINARY_INSPECT_BYTES = 256 * 1024 * 1024
 CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "tick_hz": (1, 240),
     "poll_interval_ms": (5, 1000),
+    "overlay_init_delay_ms": (0, 120000),
 }
 TEXT_LABEL_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "text_label_max_overrides": (1, 1024),
@@ -117,6 +120,8 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "enable_luau_watch",
     "enable_plugin_watch",
     "enable_overlay",
+    "overlay_defer_until_ready",
+    "overlay_init_delay_ms",
     "enable_save_blob",
     "stop_game_watchdog",
     *TEXT_LABEL_LIMIT_BOUNDS,
@@ -145,6 +150,7 @@ INI_KEY_ALIAS_HINTS: Dict[str, str] = {
     "memory_max_bytes": "max_memory_bytes",
     "max_memory_mib": "max_memory_bytes",
     "overlay": "enable_overlay",
+    "overlay_enabled": "enable_overlay",
     "luau_watch": "enable_luau_watch",
     "loglevel": "log_level",
 }
@@ -563,6 +569,9 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             continue
 
         key = raw_key.lower()
+        # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
+        if key == "overlay_enabled":
+            key = "enable_overlay"
         if active_section == "luau" and key not in LUAU_LIMIT_BOUNDS:
             suggestion = _suggest_vise_ini_key(raw_key)
             result.ignored_luau_keys.append(
@@ -668,6 +677,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "enable_luau_watch",
             "enable_plugin_watch",
             "enable_overlay",
+            "overlay_defer_until_ready",
             "enable_save_blob",
             "stop_game_watchdog",
         ):
@@ -4936,7 +4946,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"log_level={cfg_result.config['log_level']}, "
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
                 f"enable_plugin_watch={str(cfg_result.config['enable_plugin_watch']).lower()}, "
-                f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()})"
+                f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()}, "
+                f"overlay_defer_until_ready={str(cfg_result.config['overlay_defer_until_ready']).lower()}, "
+                f"overlay_init_delay_ms={cfg_result.config['overlay_init_delay_ms']})"
             ),
             path=str(ini_path),
         )
@@ -4957,6 +4969,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "config.overlay_opt_in",
                 "ok",
                 "Core overlay enabled (enable_overlay=true)",
+                path=str(ini_path),
+            )
+        if not cfg_result.config["overlay_defer_until_ready"]:
+            add_check(
+                "config.overlay_defer_disabled",
+                "warn",
+                "overlay_defer_until_ready=false: the DX12 probe can run during boot shader "
+                "compilation and deadlock VODKA inside the NVIDIA driver",
+                "Set overlay_defer_until_ready = true unless you are debugging the old early probe.",
                 path=str(ini_path),
             )
         if cfg_result.config["stop_game_watchdog"]:
