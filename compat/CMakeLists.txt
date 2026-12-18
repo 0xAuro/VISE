@@ -38,6 +38,7 @@ if(WIN32)
     add_library(vise_compat_vicehook SHARED
         vicehook/src/vh_pixel_textures.cpp
         vicehook/src/vicehook_dll.cpp
+        vicehook/src/vicehook_keys.cpp
         vicehook/src/vicehook_flow.cpp
         vicehook/src/vicehook_pad.cpp
         vicehook/src/vicehook_raster.cpp

@@ -11,6 +11,7 @@
 
 #include "compat_overlay.hpp"
 #include "vicehook_flow.hpp"
+#include "vicehook_keys.hpp"
 #include "vicehook_pad.hpp"
 #include "vicehook_raster.hpp"
 
@@ -135,6 +136,10 @@ struct ViceHookRuntime {
     std::array<uint8_t, 256> key_poll_armed{};
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
+    // Release-stored after the flag / blocked-key bit, so a reader that acquires
+    // this timestamp also sees that write. Not cleared on the tick: a stalled
+    // tick must expire through the 500 ms check, not wipe a call that just landed.
+    std::atomic<uint64_t> keyboard_block_armed_ms{0u};
     std::array<std::atomic_bool, 256> blocked_keys{};
     std::array<int, VH_KEY_COUNT> hook_keys{VK_OEM_3, VK_INSERT};
     bool perf_log = false;
@@ -916,13 +921,46 @@ void VISE_CALL on_load(vise_vh_on_load_fn callback)
         log_to_host(VISE_LOG_ERROR, "[ViceHook] ViceHookOnLoad faulted");
 }
 
+// Game/runner polls only. Plugin and VISE Menu imports are not patched, so they
+// never enter this callback.
+bool game_hides_polled_key(int vk) noexcept
+{
+    if (vk <= 0 || vk >= 256)
+        return false;
+    auto& rt = runtime();
+    const uint64_t armed = rt.keyboard_block_armed_ms.load(std::memory_order_acquire);
+    const uint32_t flags = rt.input_block_flags.load(std::memory_order_acquire);
+    const bool specific = rt.blocked_keys[static_cast<size_t>(vk)].load(std::memory_order_relaxed);
+    return vise::compat::vh_keyboard_hide_key(flags, specific, vise::compat::VhKeyCaller::Game, vk,
+                                             GetTickCount64(), armed);
+}
+
+// SDL_GetKeyboardState is the whole map. Blank it only for VH_BLOCK_KEYBOARD,
+// not for a single blockGameKey (that would hide every key from SDL).
+bool game_blanks_polled_keyboard() noexcept
+{
+    auto& rt = runtime();
+    const uint64_t armed = rt.keyboard_block_armed_ms.load(std::memory_order_acquire);
+    const uint32_t flags = rt.input_block_flags.load(std::memory_order_acquire);
+    return vise::compat::vh_keyboard_hide_key(flags, false, vise::compat::VhKeyCaller::Game, VK_ESCAPE,
+                                             GetTickCount64(), armed);
+}
+
+std::atomic<bool> g_logged_keyboard_block{false};
+
+void ensure_keyboard_hooks() noexcept
+{
+    if (!vise::compat::refresh_game_keyboard_block())
+        return;
+    if (g_logged_keyboard_block.exchange(true, std::memory_order_relaxed))
+        return;
+    log_to_host(VISE_LOG_INFO, "[ViceHook] blocking polled keyboard input from the runner");
+}
+
 int VISE_CALL key_blocked(uint32_t vk)
 {
     auto& rt = runtime();
-    if (vk >= rt.blocked_keys.size())
-        return 0;
-    if (rt.blocked_keys[vk].load(std::memory_order_relaxed) ||
-        (rt.input_block_flags.load(std::memory_order_acquire) & VH_BLOCK_KEYBOARD))
+    if (vk < rt.blocked_keys.size() && game_hides_polled_key(static_cast<int>(vk)))
         return 1;
     std::scoped_lock lock(rt.mutex);
     return vk && (vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE]) ||
@@ -1365,11 +1403,17 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         }
     }
     start_mouse_hook();
+    if (vise::compat::install_game_keyboard_block(&game_hides_polled_key, &game_blanks_polled_keyboard)) {
+        g_logged_keyboard_block.store(true, std::memory_order_relaxed);
+        log_to_host(VISE_LOG_INFO, "[ViceHook] blocking polled keyboard input from the runner");
+    }
     return VISE_OK;
 }
 
 VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_api_v1* /*host*/)
 {
+    vise::compat::uninstall_game_keyboard_block();
+    g_logged_keyboard_block.store(false, std::memory_order_relaxed);
     stop_mouse_hook();
     reset_native_faults();
     auto& rt = runtime();
@@ -1409,6 +1453,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
         rec->pending_spawn = true;
         rec->running_fiber = nullptr;
     }
+    rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
@@ -1718,9 +1763,14 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler)
 
 VH_API void blockGameInput(uint32_t what)
 {
-    const uint32_t previous = runtime().input_block_flags.fetch_or(
-        what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE), std::memory_order_acq_rel);
-    if ((what & VH_BLOCK_PAD_NAV) && !(previous & VH_BLOCK_PAD_NAV))
+    auto& rt = runtime();
+    const uint32_t masked = what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE);
+    if ((masked & VH_BLOCK_KEYBOARD) != 0u)
+        ensure_keyboard_hooks();
+    const uint32_t previous = rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
+    if ((masked & VH_BLOCK_KEYBOARD) != 0u)
+        rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
+    if ((masked & VH_BLOCK_PAD_NAV) != 0u && (previous & VH_BLOCK_PAD_NAV) == 0u)
         vise::compat::block_vicehook_pad_navigation(true);
 }
 
@@ -2357,8 +2407,11 @@ VH_API void* getGameBase(void)
 VH_API void blockGameKey(int vk)
 {
     auto& rt = runtime();
-    if (vk > 0 && static_cast<size_t>(vk) < rt.blocked_keys.size())
-        rt.blocked_keys[vk].store(true, std::memory_order_relaxed);
+    if (vk <= 0 || static_cast<size_t>(vk) >= rt.blocked_keys.size())
+        return;
+    ensure_keyboard_hooks();
+    rt.blocked_keys[static_cast<size_t>(vk)].store(true, std::memory_order_relaxed);
+    rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
 }
 
 namespace {
