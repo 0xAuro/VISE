@@ -996,10 +996,14 @@ void VISE_CALL public_draw_rect_gradient(void*, float x, float y, float w, float
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (dl == nullptr)
         return;
+    const float x_max = x + w;
+    const float y_max = y + h;
+    if (!std::isfinite(x_max) || !std::isfinite(y_max))
+        return;
     const ImU32 c0 = ImGui::ColorConvertFloat4ToU32(ImVec4(r0, g0, b0, a0));
     const ImU32 c1 = ImGui::ColorConvertFloat4ToU32(ImVec4(r1, g1, b1, a1));
     const ImVec2 p_min(x, y);
-    const ImVec2 p_max(x + w, y + h);
+    const ImVec2 p_max(x_max, y_max);
     if (direction == VISE_GRADIENT_VERTICAL) {
         dl->AddRectFilledMultiColor(p_min, p_max, c0, c0, c1, c1);
     } else {
@@ -2838,6 +2842,14 @@ void Dx12ImGuiOverlay::retire_canvas_locked(std::vector<LiveCanvas>::iterator it
 {
     if (it->gpu_ready) {
         RetiredCanvas retired{};
+        retired.width = it->width;
+        retired.height = it->height;
+        retired.footprint = it->footprint;
+        retired.resource_is_psr = it->resource_is_psr;
+        if (it->dirty || !it->resource_is_psr) {
+            retired.staging = std::move(it->staging);
+            retired.needs_flush = true;
+        }
         retired.texture = std::move(it->texture);
         retired.upload_buffers = std::move(it->upload_buffers);
         retired.upload_mapped = it->upload_mapped;
@@ -2859,6 +2871,65 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 
     const UINT64 completed = fence_ ? fence_->GetCompletedValue() : 0u;
     std::lock_guard<std::mutex> lock(canvas_mutex_);
+
+    if (!retired_canvases_.empty()) {
+        // Flush any canvas that was drawn and destroyed in the same frame so its queued
+        // draw receives uploaded pixels and transitions COPY_DEST -> PIXEL_SHADER_RESOURCE.
+        for (RetiredCanvas& retired : retired_canvases_) {
+            if (!retired.needs_flush || !retired.texture ||
+                !retired.upload_buffers[frame_slot] ||
+                retired.upload_mapped[frame_slot] == nullptr) {
+                continue;
+            }
+            const std::size_t tight_row = static_cast<std::size_t>(retired.width) * 4u;
+            const std::size_t dst_pitch =
+                static_cast<std::size_t>(retired.footprint.Footprint.RowPitch);
+            if (!retired.staging.empty() &&
+                retired.staging.size() >= tight_row * static_cast<std::size_t>(retired.height)) {
+                uint8_t* dst_ptr = retired.upload_mapped[frame_slot] +
+                                   static_cast<std::size_t>(retired.footprint.Offset);
+                for (uint32_t row = 0u; row < retired.height; ++row) {
+                    std::memcpy(dst_ptr + static_cast<std::size_t>(row) * dst_pitch,
+                                retired.staging.data() + static_cast<std::size_t>(row) * tight_row,
+                                tight_row);
+                }
+                if (retired.resource_is_psr) {
+                    D3D12_RESOURCE_BARRIER to_copy{};
+                    to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    to_copy.Transition.pResource = retired.texture.Get();
+                    to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    command_list_->ResourceBarrier(1u, &to_copy);
+                }
+                D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+                dst_loc.pResource = retired.texture.Get();
+                dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst_loc.SubresourceIndex = 0u;
+
+                D3D12_TEXTURE_COPY_LOCATION src_loc{};
+                src_loc.pResource = retired.upload_buffers[frame_slot].Get();
+                src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src_loc.PlacedFootprint = retired.footprint;
+
+                command_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                retired.resource_is_psr = false;
+            }
+            if (!retired.resource_is_psr) {
+                D3D12_RESOURCE_BARRIER to_psr{};
+                to_psr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                to_psr.Transition.pResource = retired.texture.Get();
+                to_psr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                to_psr.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                to_psr.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                command_list_->ResourceBarrier(1u, &to_psr);
+                retired.resource_is_psr = true;
+            }
+            retired.staging.clear();
+            retired.needs_flush = false;
+            retired.retire_fence = next_fence_value_.load(std::memory_order_acquire) + 1u;
+        }
+    }
 
     if (!retired_canvases_.empty() &&
         completed != (std::numeric_limits<UINT64>::max)()) {
@@ -2998,13 +3069,17 @@ void Dx12ImGuiOverlay::push_clip_rect(float x, float y, float w, float h) noexce
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     (void)x; (void)y; (void)w; (void)h;
 #else
-    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr ||
-        !are_finite_floats({x, y, w, h}) || w < 0.0f || h < 0.0f || clip_push_depth_ >= 32) {
+    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
+        return;
+    if (!are_finite_floats({x, y, w, h}) || w < 0.0f || h < 0.0f || clip_push_depth_ >= 32) {
+        ++rejected_clip_push_depth_;
         return;
     }
     ImDrawList* dl = ImGui::GetForegroundDrawList();
-    if (dl == nullptr)
+    if (dl == nullptr) {
+        ++rejected_clip_push_depth_;
         return;
+    }
     dl->PushClipRect(ImVec2(x, y), ImVec2(x + w, y + h), true);
     ++clip_push_depth_;
 #endif
@@ -3013,13 +3088,41 @@ void Dx12ImGuiOverlay::push_clip_rect(float x, float y, float w, float h) noexce
 void Dx12ImGuiOverlay::pop_clip_rect() noexcept
 {
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
-    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr || clip_push_depth_ <= 0)
+    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr)
+        return;
+    if (rejected_clip_push_depth_ > 0) {
+        --rejected_clip_push_depth_;
+        return;
+    }
+    if (clip_push_depth_ <= 0)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (dl == nullptr)
         return;
     dl->PopClipRect();
     --clip_push_depth_;
+#endif
+}
+
+void Dx12ImGuiOverlay::restore_clip_depth(ClipDepth saved) noexcept
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)saved;
+#else
+    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr) {
+        clip_push_depth_ = 0;
+        rejected_clip_push_depth_ = 0;
+        return;
+    }
+    if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
+        while (clip_push_depth_ > saved.pushed) {
+            dl->PopClipRect();
+            --clip_push_depth_;
+        }
+    } else {
+        clip_push_depth_ = saved.pushed;
+    }
+    rejected_clip_push_depth_ = saved.rejected;
 #endif
 }
 
@@ -4083,6 +4186,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         imgui_in_frame_ = true;
         font_push_depth_ = 0;
         clip_push_depth_ = 0;
+        rejected_clip_push_depth_ = 0;
         draw_overlay_ui();
         if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
             while (clip_push_depth_ > 0) {
@@ -4092,6 +4196,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         } else {
             clip_push_depth_ = 0;
         }
+        rejected_clip_push_depth_ = 0;
         while (font_push_depth_ > 0) {
             ImGui::PopFont();
             --font_push_depth_;
