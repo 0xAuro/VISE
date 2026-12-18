@@ -2929,8 +2929,9 @@ void test_mrf_network_catalog() {
               json.find("\"hash\":" + std::to_string(0x84c5269eu)) != std::string::npos &&
               json.find("\"kind\":\"request\"") != std::string::npos &&
               json.find("\"state_count\":2") != std::string::npos &&
+              json.find("\"version\":19") != std::string::npos &&
               json.find("\"hash32\":" + std::to_string(0x374f036au)) != std::string::npos,
-          "catalog JSON publishes the network name hash, request signal, and state count");
+          "catalog JSON publishes the network version, name hash, request signal, and state count");
 
     bool saw_empty = false;
     for (const auto& entry : catalog.entries()) {
@@ -2941,9 +2942,10 @@ void test_mrf_network_catalog() {
         saw_empty = one.find("\"signal_count\":0") != std::string::npos &&
                     one.find("\"signals\":[]") != std::string::npos &&
                     one.find("state_count") == std::string::npos &&
+                    one.find("\"version\":19") != std::string::npos &&
                     one.find("\"name_hash\":17") != std::string::npos;
     }
-    check(saw_empty, "a graph with no StateMachine omits state_count and still lists zero signals");
+    check(saw_empty, "a graph with no StateMachine omits state_count, keeps version 19, and still lists zero signals");
 
     AnimStreamCatalog typed_catalog;
     const auto type_path = root / "typed.mrf";

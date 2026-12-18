@@ -8092,8 +8092,38 @@ type ViseAnimPoseApi = {
     is_available: () -> boolean,
 }
 
+type ViseAnimGraphSignal = {
+    -- JOAAT32 from the MoVE definition table.
+    hash: number,
+    -- "bool", "float", "int", "hash", "request", or "type_<n>".
+    kind: string?,
+    -- Set only when the registration payload carried a name. A mounted .mrf does not.
+    name: string?,
+}
+
+type ViseAnimGraphAsset = {
+    kind: string,
+    name: string,
+    hash32: number,
+    str_index: number,
+    addon: boolean,
+    path: string,
+    clips: { ViseAnimClipEntry },
+    -- Header name hash at .mrf +0x14. Present once the file parsed.
+    name_hash: number?,
+    -- MoVE container version. 19 for a parsed v19 graph.
+    version: number?,
+    -- Sum of StateMachine child counts. Omitted when the file has no StateMachine.
+    state_count: number?,
+    signal_count: number?,
+    signals: { ViseAnimGraphSignal }?,
+}
+
 type ViseAnimGraphApi = {
-    list: () -> { ViseAnimCustomAsset },
+    list: () -> { ViseAnimGraphAsset },
+    -- File stem, or a hex hash of hash32 or the MoVE name_hash. Nil when nothing is mounted under that key.
+    -- A non-string raises.
+    info: (name_or_hash: string) -> ViseAnimGraphAsset?,
     has: (graph: string | number) -> boolean,
     send_signal: (ped: number | string, signal: string | number) -> boolean,
     trigger_event: (ped: number | string, event_hash: string | number) -> boolean,

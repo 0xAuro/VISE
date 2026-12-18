@@ -15264,6 +15264,10 @@ bool anim_library_tests()
 
     const char* network_payload =
         R"({"kind":"network_def","name":"move_wave","hash32":17,"str_index":9,"addon":true,"path":"C:\\mods\\move_wave.mrf","clips":[]})";
+    const char* graph_meta_json =
+        R"({"kind":"network_def","name":"move_wave","hash32":17,"str_index":9,"addon":true,"path":"C:\\mods\\move_wave.mrf","name_hash":42,"version":19,"signal_count":2,"signals":[{"hash":99,"kind":"request","name":"wave"},{"hash":100,"kind":"type_9"}],"state_count":2,"subnetworks":[],"clips":[]})";
+    const char* graph_empty_json =
+        R"({"kind":"network_def","name":"empty_graph","hash32":18,"str_index":1,"addon":false,"path":"C:\\mods\\empty.mrf","name_hash":18,"version":19,"signal_count":0,"signals":[],"clips":[]})";
     const char* clip_payload =
         R"({"kind":"clip_dict","name":"custom@wave","hash32":2813243498,"str_index":1,"addon":false,"path":"C:\\mods\\wave","clips":[]})";
     vise::luau::anim::clear_custom_catalog();
@@ -15280,6 +15284,55 @@ bool anim_library_tests()
     CHECK(vise::luau::anim::has_network_def(0u, "MOVE_WAVE", true));
     CHECK(!vise::luau::anim::has_network_def(1u, "custom@wave", true));
     CHECK(!vise::luau::anim::has_network_def(0u, "missing", true));
+
+    CustomAnimAsset meta_asset;
+    CHECK(vise::luau::anim::parse_custom_anim_json(graph_meta_json, meta_asset));
+    CHECK(meta_asset.has_version && meta_asset.version == 19u);
+    CHECK(meta_asset.has_name_hash && meta_asset.name_hash == 42u);
+    CHECK(meta_asset.has_state_count && meta_asset.state_count == 2u);
+    CHECK(meta_asset.has_signal_count && meta_asset.signal_count == 2u);
+    CHECK(meta_asset.has_signals && meta_asset.signals.size() == 2u);
+    CHECK(meta_asset.signals[0].has_hash && meta_asset.signals[0].hash == 99u);
+    CHECK(meta_asset.signals[0].has_kind && meta_asset.signals[0].kind == "request");
+    CHECK(meta_asset.signals[0].name == "wave");
+    CHECK(meta_asset.signals[1].hash == 100u && meta_asset.signals[1].kind == "type_9" &&
+          meta_asset.signals[1].name.empty());
+    CustomAnimAsset empty_asset;
+    CHECK(vise::luau::anim::parse_custom_anim_json(graph_empty_json, empty_asset));
+    CHECK(empty_asset.has_version && empty_asset.version == 19u);
+    CHECK(empty_asset.has_signals && empty_asset.signals.empty());
+    CHECK(!empty_asset.has_state_count);
+    CHECK(!vise::luau::anim::parse_custom_anim_json(
+        R"({"kind":"network_def","name":"bad","signals":[{"kind":"request"}]})", meta_asset));
+    CHECK(!vise::luau::anim::parse_custom_anim_json(
+        R"({"kind":"network_def","name":"bad","signals":[1]})", meta_asset));
+    CHECK(!vise::luau::anim::parse_custom_anim_json(
+        R"({"kind":"network_def","name":"bad","version":-1})", meta_asset));
+    CHECK(!vise::luau::anim::parse_custom_anim_json(
+        R"({"kind":"network_def","name":"bad","state_count":1.5})", meta_asset));
+    CHECK(meta_asset.name == "move_wave" && meta_asset.version == 19u && meta_asset.state_count == 2u &&
+          meta_asset.signals.size() == 2u);
+
+    vise::luau::anim::clear_custom_catalog();
+    CHECK(vise::luau::anim::ingest_registered_payload(graph_meta_json));
+    CHECK(!vise::luau::anim::ingest_registered_payload(
+        R"({"kind":"network_def","name":"bad","hash32":3,"signals":[{"kind":"bool"}]})"));
+    CHECK(vise::luau::anim::list_network_defs().size() == 1u);
+    CHECK(vise::luau::anim::ingest_registered_payload(graph_empty_json));
+    CHECK(vise::luau::anim::list_network_defs().size() == 2u);
+    CustomAnimAsset found;
+    CHECK(vise::luau::anim::find_network_def(17u, "", false, found));
+    CHECK(found.name == "move_wave" && found.state_count == 2u && found.signals.size() == 2u);
+    CHECK(vise::luau::anim::find_network_def(0u, "MOVE_WAVE", true, found));
+    CHECK(found.hash32 == 17u && found.signals[0].kind == "request");
+    CHECK(vise::luau::anim::find_network_def(42u, "", false, found));
+    CHECK(found.name == "move_wave");
+    CHECK(vise::luau::anim::find_network_def(18u, "", false, found));
+    CHECK(found.name == "empty_graph" && !found.has_state_count && found.signals.empty());
+    CHECK(!vise::luau::anim::find_network_def(1u, "missing", true, found));
+    CHECK(found.name == "empty_graph" && found.hash32 == 18u);
+    CHECK(!vise::luau::anim::find_network_def(0u, "custom@wave", true, found));
+    CHECK(found.name == "empty_graph");
     vise::luau::anim::clear_custom_catalog();
 
     Host graph_off;
@@ -15291,6 +15344,7 @@ bool anim_library_tests()
         end
         assert(type(vise.anim.graph) == "table")
         assert(type(vise.anim.graph.list) == "function")
+        assert(type(vise.anim.graph.info) == "function")
         assert(type(vise.anim.graph.has) == "function")
         assert(type(vise.anim.graph.send_signal) == "function")
         assert(type(vise.anim.graph.trigger_event) == "function")
@@ -15339,6 +15393,14 @@ bool anim_library_tests()
         fails(function() vise.anim.graph.has("0x") end)
         fails(function() vise.anim.graph.has(-1) end)
         fails(function() vise.anim.graph.has(nil) end)
+        fails(function() vise.anim.graph.info(nil) end)
+        fails(function() vise.anim.graph.info(17) end)
+        fails(function() vise.anim.graph.info(true) end)
+        fails(function() vise.anim.graph.info("") end)
+        fails(function() vise.anim.graph.info("  ") end)
+        fails(function() vise.anim.graph.info("0x") end)
+        fails(function() vise.anim.graph.info("0x1FFFFFFFF") end)
+        assert(vise.anim.graph.info("move_wave") == nil)
         assert(vise.anim.hash("MoveSignal") == vise.anim.hash("movesignal"))
         assert(vise.anim.graph.send_signal(ped, "MoveSignal") == false)
         assert(vise.anim.graph.trigger_event(ped, "MoveSignal") == false)
@@ -15577,6 +15639,13 @@ bool anim_library_tests()
             assert(list[1].addon == true)
             assert(list[1].path == "C:\\mods\\move_wave.mrf")
             assert(#list[1].clips == 0)
+            assert(list[1].version == nil)
+            assert(list[1].state_count == nil)
+            assert(list[1].signals == nil)
+            local plain = vise.anim.graph.info("move_wave")
+            assert(plain ~= nil and plain.name == "move_wave" and plain.hash32 == 17)
+            assert(vise.anim.graph.info("0x11").name == "move_wave")
+            assert(vise.anim.graph.info("missing") == nil)
             assert(vise.anim.graph.has("move_wave") == true)
             assert(vise.anim.graph.has("MOVE_WAVE") == true)
             assert(vise.anim.graph.has(17) == true)
@@ -15599,6 +15668,81 @@ bool anim_library_tests()
     CHECK(graph_bus.logs.reload_failures == 0u && graph_bus.logs.tick_failures == 0u &&
           graph_bus.logs.event_failures == 0u);
     graph_bus.plugin.stop();
+    vise::luau::anim::clear_custom_catalog();
+
+    Host graph_meta;
+    CHECK(graph_meta.start());
+    CHECK(graph_meta.queue(R"lua(
+        local function fails(fn)
+            local ok = pcall(fn)
+            assert(ok == false)
+        end
+        vise.events.on("vise.vfs.anim_registered", function()
+            local list = vise.anim.graph.list()
+            if #list < 2 then
+                return
+            end
+            assert(#list == 2)
+            local wave = list[1]
+            local empty = list[2]
+            assert(wave.name == "move_wave")
+            assert(wave.kind == "network_def")
+            assert(wave.hash32 == 17)
+            assert(wave.version == 19)
+            assert(wave.state_count == 2)
+            assert(wave.name_hash == 42)
+            assert(wave.signal_count == 2)
+            assert(#wave.signals == 2)
+            assert(wave.signals[1].hash == 99)
+            assert(wave.signals[1].kind == "request")
+            assert(wave.signals[1].name == "wave")
+            assert(wave.signals[2].hash == 100)
+            assert(wave.signals[2].kind == "type_9")
+            assert(wave.signals[2].name == nil)
+            assert(#wave.clips == 0)
+            assert(empty.name == "empty_graph")
+            assert(empty.version == 19)
+            assert(empty.state_count == nil)
+            assert(empty.signal_count == 0)
+            assert(#empty.signals == 0)
+            assert(empty.name_hash == 18)
+            local by_name = vise.anim.graph.info("move_wave")
+            assert(by_name ~= nil)
+            assert(by_name.name == "move_wave")
+            assert(by_name.state_count == 2)
+            assert(by_name.version == 19)
+            assert(by_name.signals[1].kind == "request")
+            assert(vise.anim.graph.info("MOVE_WAVE").hash32 == 17)
+            assert(vise.anim.graph.info("  move_wave  ").name == "move_wave")
+            assert(vise.anim.graph.info("0x11").name == "move_wave")
+            assert(vise.anim.graph.info("0x00000011").hash32 == 17)
+            assert(vise.anim.graph.info("0x2A").name == "move_wave")
+            assert(vise.anim.graph.info("empty_graph").state_count == nil)
+            assert(vise.anim.graph.info("0x12").name == "empty_graph")
+            assert(vise.anim.graph.info("missing") == nil)
+            assert(vise.anim.graph.info("custom@wave") == nil)
+            fails(function() vise.anim.graph.info(17) end)
+            fails(function() vise.anim.graph.info(nil) end)
+            fails(function() vise.anim.graph.info(true) end)
+            fails(function() vise.anim.graph.info("") end)
+            fails(function() vise.anim.graph.info("0x") end)
+            vise.log("graph_meta_ok")
+        end)
+    )lua") == VISE_OK);
+    CHECK(graph_meta.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_meta.core.emit_event("vise.vfs.anim_registered", clip_payload) == VISE_OK);
+    CHECK(graph_meta.core.emit_event("vise.vfs.anim_registered", graph_meta_json) == VISE_OK);
+    CHECK(graph_meta.core.emit_event("vise.vfs.anim_registered", graph_empty_json) == VISE_OK);
+    CHECK(graph_meta.core.dispatch(0.016) == VISE_OK);
+    bool saw_graph_meta = false;
+    for (const auto& line : graph_meta.logs.infos) {
+        if (line == "graph_meta_ok")
+            saw_graph_meta = true;
+    }
+    CHECK(saw_graph_meta);
+    CHECK(graph_meta.logs.reload_failures == 0u && graph_meta.logs.tick_failures == 0u &&
+          graph_meta.logs.event_failures == 0u);
+    graph_meta.plugin.stop();
     vise::luau::anim::clear_custom_catalog();
     return true;
 }

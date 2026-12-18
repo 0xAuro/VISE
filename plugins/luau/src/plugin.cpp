@@ -2141,6 +2141,7 @@ private:
     static int anim_list_custom(lua_State*);
     static int anim_graph_list(lua_State*);
     static int anim_graph_has(lua_State*);
+    static int anim_graph_info(lua_State*);
     static int anim_graph_send_signal(lua_State*);
     static int anim_graph_trigger_event(lua_State*);
     static int anim_graph_set_bool(lua_State*);
@@ -3083,9 +3084,11 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_available");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "pose");
-    lua_createtable(vm, 0, 13);
+    lua_createtable(vm, 0, 14);
     lua_pushcfunction(vm, anim_graph_list, "vise.anim.graph.list");
     lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, anim_graph_info, "vise.anim.graph.info");
+    lua_setfield(vm, -2, "info");
     lua_pushcfunction(vm, anim_graph_has, "vise.anim.graph.has");
     lua_setfield(vm, -2, "has");
     lua_pushcfunction(vm, anim_graph_send_signal, "vise.anim.graph.send_signal");
@@ -4864,39 +4867,127 @@ int Script::anim_is_playing(lua_State* vm)
 
 namespace {
 
-void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets)
+void push_graph_signal(lua_State* vm, const vise::luau::anim::AnimGraphSignal& sig)
+{
+    int records = 0;
+    if (sig.has_hash)
+        ++records;
+    if (sig.has_kind)
+        ++records;
+    if (!sig.name.empty())
+        ++records;
+    lua_createtable(vm, 0, records > 0 ? records : 1);
+    if (sig.has_hash) {
+        lua_pushnumber(vm, static_cast<double>(sig.hash));
+        lua_setfield(vm, -2, "hash");
+    }
+    if (sig.has_kind) {
+        lua_pushlstring(vm, sig.kind.data(), sig.kind.size());
+        lua_setfield(vm, -2, "kind");
+    }
+    if (!sig.name.empty()) {
+        lua_pushlstring(vm, sig.name.data(), sig.name.size());
+        lua_setfield(vm, -2, "name");
+    }
+}
+
+void push_custom_anim_asset(lua_State* vm, const vise::luau::anim::CustomAnimAsset& asset, bool graph_meta)
+{
+    int records = 7;
+    if (graph_meta) {
+        records += asset.has_name_hash ? 1 : 0;
+        records += asset.has_version ? 1 : 0;
+        records += asset.has_state_count ? 1 : 0;
+        records += asset.has_signal_count ? 1 : 0;
+        records += asset.has_signals ? 1 : 0;
+    }
+    lua_createtable(vm, 0, records);
+    lua_pushlstring(vm, asset.kind.data(), asset.kind.size());
+    lua_setfield(vm, -2, "kind");
+    lua_pushlstring(vm, asset.name.data(), asset.name.size());
+    lua_setfield(vm, -2, "name");
+    lua_pushnumber(vm, static_cast<double>(asset.hash32));
+    lua_setfield(vm, -2, "hash32");
+    lua_pushnumber(vm, static_cast<double>(asset.str_index));
+    lua_setfield(vm, -2, "str_index");
+    lua_pushboolean(vm, asset.addon ? 1 : 0);
+    lua_setfield(vm, -2, "addon");
+    lua_pushlstring(vm, asset.path.data(), asset.path.size());
+    lua_setfield(vm, -2, "path");
+    lua_createtable(vm, static_cast<int>(asset.clips.size()), 0);
+    for (std::size_t c = 0; c < asset.clips.size(); ++c) {
+        const auto& clip = asset.clips[c];
+        lua_createtable(vm, 0, 3);
+        lua_pushlstring(vm, clip.name.data(), clip.name.size());
+        lua_setfield(vm, -2, "name");
+        lua_pushnumber(vm, static_cast<double>(clip.hash32));
+        lua_setfield(vm, -2, "hash32");
+        lua_pushnumber(vm, clip.duration);
+        lua_setfield(vm, -2, "duration");
+        lua_rawseti(vm, -2, static_cast<int>(c + 1u));
+    }
+    lua_setfield(vm, -2, "clips");
+    if (!graph_meta)
+        return;
+    if (asset.has_name_hash) {
+        lua_pushnumber(vm, static_cast<double>(asset.name_hash));
+        lua_setfield(vm, -2, "name_hash");
+    }
+    if (asset.has_version) {
+        lua_pushnumber(vm, static_cast<double>(asset.version));
+        lua_setfield(vm, -2, "version");
+    }
+    if (asset.has_state_count) {
+        lua_pushnumber(vm, static_cast<double>(asset.state_count));
+        lua_setfield(vm, -2, "state_count");
+    }
+    if (asset.has_signal_count) {
+        lua_pushnumber(vm, static_cast<double>(asset.signal_count));
+        lua_setfield(vm, -2, "signal_count");
+    }
+    if (asset.has_signals) {
+        lua_createtable(vm, static_cast<int>(asset.signals.size()), 0);
+        for (std::size_t s = 0; s < asset.signals.size(); ++s) {
+            push_graph_signal(vm, asset.signals[s]);
+            lua_rawseti(vm, -2, static_cast<int>(s + 1u));
+        }
+        lua_setfield(vm, -2, "signals");
+    }
+}
+
+void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets,
+                           bool graph_meta)
 {
     lua_createtable(vm, static_cast<int>(assets.size()), 0);
     for (std::size_t i = 0; i < assets.size(); ++i) {
-        const auto& asset = assets[i];
-        lua_createtable(vm, 0, 7);
-        lua_pushlstring(vm, asset.kind.data(), asset.kind.size());
-        lua_setfield(vm, -2, "kind");
-        lua_pushlstring(vm, asset.name.data(), asset.name.size());
-        lua_setfield(vm, -2, "name");
-        lua_pushnumber(vm, static_cast<double>(asset.hash32));
-        lua_setfield(vm, -2, "hash32");
-        lua_pushnumber(vm, static_cast<double>(asset.str_index));
-        lua_setfield(vm, -2, "str_index");
-        lua_pushboolean(vm, asset.addon ? 1 : 0);
-        lua_setfield(vm, -2, "addon");
-        lua_pushlstring(vm, asset.path.data(), asset.path.size());
-        lua_setfield(vm, -2, "path");
-        lua_createtable(vm, static_cast<int>(asset.clips.size()), 0);
-        for (std::size_t c = 0; c < asset.clips.size(); ++c) {
-            const auto& clip = asset.clips[c];
-            lua_createtable(vm, 0, 3);
-            lua_pushlstring(vm, clip.name.data(), clip.name.size());
-            lua_setfield(vm, -2, "name");
-            lua_pushnumber(vm, static_cast<double>(clip.hash32));
-            lua_setfield(vm, -2, "hash32");
-            lua_pushnumber(vm, clip.duration);
-            lua_setfield(vm, -2, "duration");
-            lua_rawseti(vm, -2, static_cast<int>(c + 1u));
-        }
-        lua_setfield(vm, -2, "clips");
+        push_custom_anim_asset(vm, assets[i], graph_meta);
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
+}
+
+// Trimmed name or 0x hash. Empty and malformed hex raise. A hex literal does not also match by name.
+void read_graph_lookup_text(lua_State* vm, int index, uint32_t& hash, std::string& name, bool& match_name)
+{
+    std::size_t length = 0;
+    const char* text = lua_tolstring(vm, index, &length);
+    const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
+    std::size_t begin = 0u;
+    std::size_t end = raw.size();
+    while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
+        ++begin;
+    while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
+        --end;
+    const std::string_view trimmed = raw.substr(begin, end - begin);
+    if (trimmed.empty())
+        luaL_error(vm, "anim hash string is empty");
+    const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
+    if (parsed.kind != vise::luau::anim::HashParseKind::ok)
+        luaL_error(vm, "invalid anim hash");
+    hash = parsed.value;
+    const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X');
+    if (!hex)
+        name.assign(trimmed.data(), trimmed.size());
+    match_name = !hex;
 }
 
 [[nodiscard]] bool read_graph_key_and_ped(lua_State* vm, vise::NativeHandle& ped, uint32_t& key)
@@ -4917,7 +5008,7 @@ int Script::anim_list_custom(lua_State* vm)
         lua_createtable(vm, 0, 0);
         return 1;
     }
-    push_custom_anim_list(vm, assets);
+    push_custom_anim_list(vm, assets, false);
     return 1;
 }
 
@@ -4930,7 +5021,30 @@ int Script::anim_graph_list(lua_State* vm)
         lua_createtable(vm, 0, 0);
         return 1;
     }
-    push_custom_anim_list(vm, assets);
+    push_custom_anim_list(vm, assets, true);
+    return 1;
+}
+
+int Script::anim_graph_info(lua_State* vm)
+{
+    if (lua_type(vm, 1) != LUA_TSTRING)
+        luaL_typeerror(vm, 1, "string");
+    uint32_t hash = 0u;
+    std::string name;
+    bool match_name = false;
+    read_graph_lookup_text(vm, 1, hash, name, match_name);
+    vise::luau::anim::CustomAnimAsset asset;
+    bool found = false;
+    try {
+        found = vise::luau::anim::find_network_def(hash, name, match_name, asset);
+    } catch (...) {
+        found = false;
+    }
+    if (!found) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_custom_anim_asset(vm, asset, true);
     return 1;
 }
 
@@ -4939,31 +5053,10 @@ int Script::anim_graph_has(lua_State* vm)
     uint32_t hash = 0u;
     std::string name;
     bool match_name = false;
-    if (lua_type(vm, 1) == LUA_TSTRING) {
-        std::size_t length = 0;
-        const char* text = lua_tolstring(vm, 1, &length);
-        const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
-        std::size_t begin = 0u;
-        std::size_t end = raw.size();
-        while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
-            ++begin;
-        while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
-            --end;
-        const std::string_view trimmed = raw.substr(begin, end - begin);
-        if (trimmed.empty())
-            luaL_error(vm, "anim hash string is empty");
-        const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
-        if (parsed.kind != vise::luau::anim::HashParseKind::ok)
-            luaL_error(vm, "invalid anim hash");
-        hash = parsed.value;
-        const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' &&
-                         (trimmed[1] == 'x' || trimmed[1] == 'X');
-        if (!hex)
-            name.assign(trimmed.data(), trimmed.size());
-        match_name = !hex;
-    } else {
+    if (lua_type(vm, 1) == LUA_TSTRING)
+        read_graph_lookup_text(vm, 1, hash, name, match_name);
+    else
         (void)read_anim_hash_arg(vm, 1, hash);
-    }
     lua_pushboolean(vm, vise::luau::anim::has_network_def(hash, name, match_name) ? 1 : 0);
     return 1;
 }
