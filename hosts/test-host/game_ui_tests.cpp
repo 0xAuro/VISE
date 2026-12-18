@@ -4639,7 +4639,11 @@ bool test_phone_app_multipage()
         reinterpret_cast<void*>(&fake_phone_original));
     game_ui_set_phone_ready(runtime, true);
     game_ui_set_phone_events_ready(runtime, true);
-    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    const auto peek = +[](uint32_t, void* ev) -> uint8_t {
+        if (!ev)
+            return 0u;
+        return *static_cast<const uint32_t*>(ev) != 0u ? 1u : 0u;
+    };
     game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
     const auto* api = make_game_ui_api(runtime);
 
@@ -4722,9 +4726,15 @@ bool test_phone_app_multipage()
         uint32_t ev[6] = {0x984750E7u, idx, id};
         return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
     };
+    auto drain_empty_peek = [&]() {
+        uint32_t empty[6] = {};
+        (void)game_ui_phone_event_peek(channel, empty);
+    };
     auto launch_focused = [&]() -> bool {
         uint32_t ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
-        return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
+        const bool ok = game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
+        drain_empty_peek();
+        return ok;
     };
 
     reset_stock_grid(12u); // 4 free slots in room 16
@@ -4865,6 +4875,27 @@ bool test_phone_app_multipage()
     CHECK(grid_count() == 16u);
     CHECK(tile_id(12u) == ids[0] && tile_id(13u) == ids[4] && tile_id(14u) == ids[6] &&
           tile_id(15u) == newcomer);
+
+    // Issue #335 regression: 14 stock tiles, 16-slot grid (2 free slots), 4 custom apps.
+    // Two duplicate Accept peeks on the same script record without an empty peek between them
+    // must advance only ONE page (1 -> 2 -> 3 -> 4 -> 1), never skipping pages 2 and 4.
+    reset_stock_grid(14u);
+    trigger_fill();
+    CHECK(grid_count() == 16u);
+    CHECK(tile_id(14u) == phone_pager_app_id);
+    CHECK(tile_id(15u) == ids[0]);
+    CHECK(focus_tile(14u, phone_pager_app_id));
+    const uint32_t expected_order[4] = {ids[4], ids[6], newcomer, ids[0]};
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        uint32_t dup_ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
+        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
+        // Immediate duplicate Accept in the same record before queue drains must be ignored.
+        dup_ev[0] = 0xB841988Cu;
+        dup_ev[2] = 0xE15DE0A1u;
+        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
+        CHECK(tile_id(15u) == expected_order[step]);
+        drain_empty_peek();
+    }
 
     // 5. Tight late-game grid (14 stock apps in room 16 -> 2 free slots -> page_size = 1).
     uint32_t extra_a = 0u;

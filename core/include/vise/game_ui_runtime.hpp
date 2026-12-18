@@ -440,6 +440,12 @@ struct GameUiRuntime {
         uint8_t previous_visible = 0u;
         uint8_t previous_open = 0u;
     };
+    // One Accept on the pager tile. The script reuses a single event record,
+    // and the label notify inside a page swap can re-enter the peek before
+    // that record is popped, so the same confirm is presented twice. While
+    // this is open, that record does not advance the page again.
+    void* phone_pager_gesture_record = nullptr;
+    bool phone_pager_gesture_open = false;
     struct PhoneMessageSource {
         uint64_t tables = 0u;
         uint64_t heap_base = 0u;

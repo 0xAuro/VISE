@@ -5217,6 +5217,20 @@ bool phone_cell_args(void* cell, uint64_t* args, uint32_t count) noexcept
     return true;
 }
 
+// The pager Accept is one gesture. Callers that already hold phone_mutex
+// use the locked form; the other closes it itself.
+void phone_pager_gesture_close_locked(GameUiRuntime& runtime) noexcept
+{
+    runtime.phone_pager_gesture_open = false;
+    runtime.phone_pager_gesture_record = nullptr;
+}
+
+void phone_pager_gesture_close(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    phone_pager_gesture_close_locked(runtime);
+}
+
 struct PhoneStoreCall {
     GameUiGame* game = nullptr;
     uint64_t field = 0u;
@@ -5536,6 +5550,7 @@ void phone_register_checked(void* user)
         phone_labels_forget();
         std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
         call.runtime->phone_focus = {};
+        phone_pager_gesture_close_locked(*call.runtime);
         {
             const uint32_t keep_page = call.runtime->phone_pages.page_index;
             call.runtime->phone_pages = {};
@@ -5583,6 +5598,7 @@ void phone_unregister_checked(void* user)
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     call.runtime->phone_focus = {};
+    phone_pager_gesture_close_locked(*call.runtime);
     {
         const uint32_t keep_page = call.runtime->phone_pages.page_index;
         call.runtime->phone_pages = {};
@@ -5681,6 +5697,7 @@ void phone_cleared_checked(void* user)
     phone_lifecycle_on_grid_clear(*call.runtime);
     restore_phone_focus(*call.runtime, home);
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
+    phone_pager_gesture_close_locked(*call.runtime);
     {
         const uint32_t keep_page = call.runtime->phone_pages.page_index;
         call.runtime->phone_pages = {};
@@ -6490,10 +6507,23 @@ void phone_queue_launch(GameUiRuntime::PhoneApp& app) noexcept
 void phone_event_checked(void* user)
 {
     const auto& call = *static_cast<PhoneEventCall*>(user);
+    // phone_sync_live_page notifies the focused label after the new page is
+    // committed. That notify can pump the Accept that is still on the queue,
+    // and the nested call would advance a second time. One tap is one page.
+    struct EventDepth {
+        int& depth;
+        explicit EventDepth(int& value) noexcept : depth(value) { ++depth; }
+        ~EventDepth() noexcept { --depth; }
+        EventDepth(const EventDepth&) = delete;
+        EventDepth& operator=(const EventDepth&) = delete;
+    };
+    thread_local int depth = 0;
+    EventDepth depth_guard(depth);
+
     auto& runtime = call.runtime;
     const uint64_t home = runtime.phone_home.load(std::memory_order_acquire);
     const auto notify = runtime.game.phone_notify_field;
-    if (!home || !notify)
+    if (!home || !notify || !call.event)
         return;
 
     // Peek copied the queue record to script storage. Clearing the type there
@@ -6502,9 +6532,18 @@ void phone_event_checked(void* user)
     std::memcpy(event, call.event, sizeof(event));
     const uint32_t type = event[0];
     const uint32_t parameter = event[2];
+    if (depth > 1) {
+        if (type == phone_event_select && parameter == phone_event_launch) {
+            const uint32_t ignored_type = 0u;
+            std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+        }
+        return;
+    }
+
     uint8_t inputs = 0u;
     if (!phone_read(home + phone_field_enable_inputs, inputs) || inputs != 1u ||
         parameter == phone_event_exit) {
+        phone_pager_gesture_close(runtime);
         restore_phone_focus(runtime, home);
         return;
     }
@@ -6512,13 +6551,23 @@ void phone_event_checked(void* user)
     if (type == phone_event_select && parameter == phone_event_launch) {
         uint32_t next_page = 0u;
         bool advance_page = false;
+        bool repeat_gesture = false;
         {
             std::lock_guard<std::mutex> guard(runtime.phone_mutex);
             if (runtime.phone_focus.id == phone_pager_app_id && runtime.phone_pages.paged &&
                 runtime.phone_pages.page_count >= 2u) {
-                next_page = (runtime.phone_pages.page_index + 1u) % runtime.phone_pages.page_count;
-                advance_page = true;
+                // The script record is one slot. A second copy of this Accept
+                // (press and release, or the queue copied again) is not a new tap.
+                if (runtime.phone_pager_gesture_open &&
+                    runtime.phone_pager_gesture_record == call.event) {
+                    repeat_gesture = true;
+                } else {
+                    next_page =
+                        (runtime.phone_pages.page_index + 1u) % runtime.phone_pages.page_count;
+                    advance_page = true;
+                }
             } else {
+                phone_pager_gesture_close_locked(runtime);
                 for (auto& app : runtime.phone_apps) {
                     if (app.active && app.added && app.id == runtime.phone_focus.id) {
                         // A clone's launch goes on to the script, which opens the
@@ -6534,13 +6583,24 @@ void phone_event_checked(void* user)
                 return;
             }
         }
-        if (advance_page) {
+        if (repeat_gesture || advance_page) {
             const uint32_t ignored_type = 0u;
             std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
-            (void)phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock);
+        }
+        if (advance_page &&
+            phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock)) {
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            runtime.phone_pager_gesture_open = true;
+            runtime.phone_pager_gesture_record = call.event;
         }
         return;
     }
+
+    // A consumed record (type already cleared) is not a new gesture boundary.
+    // Focus, Back, and any other live event are.
+    if (type == 0u)
+        return;
+    phone_pager_gesture_close(runtime);
 
     if (type != phone_event_focus_lost && type != phone_event_focus)
         return;
@@ -15485,11 +15545,16 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
         return;
     if (events_ready && !runtime->phone_disabled.load(std::memory_order_acquire)) {
         uint64_t has_event = 0u;
-        if (phone_read(call.result, has_event) && has_event == 1u) {
+        const bool got_event = phone_read(call.result, has_event);
+        if (got_event && has_event == 1u) {
             PhoneEventCall ev_call{
                 *runtime, reinterpret_cast<void*>(static_cast<uintptr_t>(call.record)), false};
             phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
                                 "game ui phone: handling a home event faulted");
+        } else if (got_event) {
+            // The queue is empty. The next Accept, even in the same script
+            // record, is a new tap.
+            phone_pager_gesture_close(*runtime);
         }
     }
     if (!contacts_ready)
@@ -15574,6 +15639,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
         runtime.phone_apps.fill({});
         runtime.phone_pages = {};
         runtime.phone_focus = {};
+        phone_pager_gesture_close_locked(runtime);
         runtime.phone_call = {};
         runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
@@ -15731,9 +15797,12 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
     const auto original = reinterpret_cast<Peek>(
         g_phone_event_original.load(std::memory_order_acquire));
     const uint8_t present = original ? original(channel, event) : 0u;
-    if (!present || !event || channel != phone_event_channel)
-        return present;
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+    if (!present || !event || channel != phone_event_channel) {
+        if (runtime && channel == phone_event_channel && present == 0u)
+            phone_pager_gesture_close(*runtime);
+        return present;
+    }
     if (runtime && runtime->phone_events_ready.load(std::memory_order_acquire) &&
         !runtime->phone_disabled.load(std::memory_order_acquire)) {
         PhoneEventCall call{*runtime, event, true};
@@ -17909,6 +17978,7 @@ bool init_game_ui(
         runtime.phone_apps.fill({});
         runtime.phone_pages = {};
         runtime.phone_focus = {};
+        phone_pager_gesture_close_locked(runtime);
         runtime.phone_call = {};
         runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
