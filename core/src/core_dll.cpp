@@ -43,6 +43,7 @@
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
+#include <vise/item_catalog.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
@@ -3235,6 +3236,554 @@ private:
     }
 };
 
+// Weapon-wheel rows. The four array headers live inside two .bss singletons
+// (stinkysmegma, 1.0.2.1). Stock bytes are only read. A custom name is also
+// published through VISE text labels: a synthetic entry for VISE_WHEEL_<id>
+// so the lookup finds it, then VISE::_SET_TEXT_LABEL so keep_text_labels
+// puts the words back after a table reload.
+struct ItemCatalogBridge {
+    struct RegisterWork {
+        vise::core::ItemCatalog* catalog = nullptr;
+        vise::core::WheelCatalogView* view = nullptr;
+        vise::core::WheelItemRequest request{};
+        uint32_t out_id = 0u;
+        vise_status_t status = VISE_ERR_INTERNAL;
+    };
+
+    struct LockCall {
+        void (*fn)(void*) = nullptr;
+        void* lock = nullptr;
+    };
+
+    struct CtorCall {
+        using Ctor = vise::core::TextEntry* (*)(vise::core::TextEntry*);
+        Ctor ctor = nullptr;
+        vise::core::TextEntry* entry = nullptr;
+        const void* get_words = nullptr;
+        const char* words = nullptr;
+        bool ok = false;
+    };
+
+    struct LabelSlot {
+        uint32_t key = 0u;
+        vise::core::TextEntry entry{};
+    };
+
+    struct LabelState {
+        vise::core::InlineHook hook{};
+        std::atomic<void*> original{nullptr};
+        std::array<LabelSlot, vise::core::kWheelMaxCustom> slots{};
+        std::atomic<uint32_t> count{0u};
+        std::mutex writer{};
+        bool installed = false;
+        bool refused = false;
+    };
+
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    vise::core::TextLabelsNative* labels = nullptr;
+    vise::core::ItemCatalog catalog{};
+    vise_item_catalog_api_v1 api_table{};
+    std::atomic<bool> mapped_logged{false};
+
+    ItemCatalogBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_item_catalog_api_v1));
+        api_table.version = VISE_ITEM_CATALOG_API_VERSION;
+        api_table.ctx = this;
+        api_table.register_item = &ItemCatalogBridge::c_register_item;
+        api_table.is_registered = &ItemCatalogBridge::c_is_registered;
+        api_table.registered_count = &ItemCatalogBridge::c_registered_count;
+        api_table.list_registered = &ItemCatalogBridge::c_list_registered;
+        api_table.is_available = &ItemCatalogBridge::c_is_available;
+    }
+
+    void locate(uint64_t base, uint32_t size, vise::core::TextLabelsNative* text_labels) noexcept
+    {
+        image_base = base;
+        image_size = size;
+        labels = text_labels;
+        const bool fits = rva_in_image(vise::core::kWheelItemsSingletonRva) &&
+                          rva_in_image(vise::core::kWheelRecordsSingletonRva);
+        log_runtime_message(fits ? VISE_LOG_INFO : VISE_LOG_WARN,
+                            fits ? "item catalog: watching 1.0.2.1 wheel singletons"
+                                 : "item catalog: wheel singleton RVAs are outside the image");
+    }
+
+    void shutdown() noexcept
+    {
+        try {
+            if (!catalog.enter())
+                return;
+            struct Held {
+                vise::core::ItemCatalog* catalog = nullptr;
+                ~Held()
+                {
+                    if (catalog)
+                        catalog->leave();
+                }
+            } held{&catalog};
+            const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::restore_all_thunk, &catalog);
+            if (fault.faulted)
+                log_runtime_fault("item catalog restore faulted: ", nullptr, fault);
+        } catch (...) {
+        }
+    }
+
+    const vise_item_catalog_api_v1* api() noexcept { return &api_table; }
+
+    ~ItemCatalogBridge() noexcept { shutdown(); }
+
+private:
+    struct CatalogHold {
+        vise::core::ItemCatalog* catalog = nullptr;
+        bool held = false;
+
+        explicit CatalogHold(vise::core::ItemCatalog& owner) noexcept
+            : catalog(&owner), held(owner.enter())
+        {
+        }
+
+        ~CatalogHold()
+        {
+            if (held && catalog)
+                catalog->leave();
+        }
+
+        CatalogHold(const CatalogHold&) = delete;
+        CatalogHold& operator=(const CatalogHold&) = delete;
+    };
+
+    [[nodiscard]] bool rva_in_image(uint32_t rva) const noexcept
+    {
+        return image_base != 0u && image_size > sizeof(uint64_t) &&
+               static_cast<uint64_t>(rva) <= static_cast<uint64_t>(image_size) - sizeof(uint64_t) &&
+               image_base <= (std::numeric_limits<uint64_t>::max)() - rva;
+    }
+
+    [[nodiscard]] static bool wheel_bytes_readable(const void* bytes, std::size_t size, void*) noexcept
+    {
+        if (size == 0u)
+            return true;
+        return is_readable_addr(reinterpret_cast<uintptr_t>(bytes), size);
+    }
+
+    static void read_u64_thunk(void* raw)
+    {
+        auto& slot = *static_cast<uintptr_t*>(raw);
+        const auto address = slot;
+        std::memcpy(&slot, reinterpret_cast<const void*>(address), sizeof(slot));
+    }
+
+    static void restore_all_thunk(void* raw)
+    {
+        static_cast<vise::core::ItemCatalog*>(raw)->restore_all_entered();
+    }
+
+    static void register_thunk(void* raw)
+    {
+        auto& work = *static_cast<RegisterWork*>(raw);
+        work.status = work.catalog->register_entered(*work.view, work.request, work.out_id);
+    }
+
+    static void restore_view_thunk(void* raw)
+    {
+        auto& work = *static_cast<RegisterWork*>(raw);
+        work.catalog->restore_entered(*work.view);
+    }
+
+    static void call_lock_thunk(void* raw)
+    {
+        const auto& call = *static_cast<const LockCall*>(raw);
+        call.fn(call.lock);
+    }
+
+    static void ctor_thunk(void* raw)
+    {
+        auto& call = *static_cast<CtorCall*>(raw);
+        if (!call.ctor || !call.entry || call.ctor(call.entry) != call.entry)
+            return;
+        if (!call.entry->vtable || call.entry->vtable[1] != call.get_words)
+            return;
+        call.entry->words = call.words;
+        call.ok = true;
+    }
+
+    [[nodiscard]] static LabelState& label_state()
+    {
+        static LabelState state;
+        return state;
+    }
+
+    static vise::core::TextEntry* wheel_label_resolve(uint64_t* selector,
+                                                      uint32_t key,
+                                                      bool hashed,
+                                                      void* context)
+    {
+        auto& state = label_state();
+        using Lookup = decltype(vise::core::TextLabelsGame::find_entry);
+        auto* const original =
+            reinterpret_cast<Lookup>(state.original.load(std::memory_order_acquire));
+        if (original) {
+            if (vise::core::TextEntry* found = original(selector, key, hashed, context))
+                return found;
+        }
+        const uint32_t n = state.count.load(std::memory_order_acquire);
+        const uint32_t limit = n < state.slots.size() ? n : static_cast<uint32_t>(state.slots.size());
+        for (uint32_t i = 0u; i < limit; ++i) {
+            if (state.slots[i].key == key)
+                return &state.slots[i].entry;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] bool read_singleton(uint32_t rva, uintptr_t& out) const noexcept
+    {
+        if (!rva_in_image(rva))
+            return false;
+        const auto address = static_cast<uintptr_t>(image_base + rva);
+        if (!is_readable_addr(address, sizeof(uintptr_t)))
+            return false;
+        auto slot = address;
+        const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::read_u64_thunk, &slot);
+        if (fault.faulted || slot < 0x10000u || (slot % alignof(void*)) != 0u)
+            return false;
+        out = slot;
+        return true;
+    }
+
+    [[nodiscard]] static bool header_at(uintptr_t object,
+                                        uint32_t offset,
+                                        vise::core::WheelArrayHeader*& out) noexcept
+    {
+        if (object < 0x10000u || offset > (std::numeric_limits<uintptr_t>::max)() - object)
+            return false;
+        const auto address = object + static_cast<uintptr_t>(offset);
+        if ((address % alignof(vise::core::WheelArrayHeader)) != 0u)
+            return false;
+        if (!is_readable_addr(address, sizeof(vise::core::WheelArrayHeader)))
+            return false;
+        out = reinterpret_cast<vise::core::WheelArrayHeader*>(address);
+        return true;
+    }
+
+    [[nodiscard]] bool resolve(vise::core::WheelCatalogView& view) noexcept
+    {
+        view = {};
+        uintptr_t items_obj = 0u;
+        uintptr_t records_obj = 0u;
+        if (!read_singleton(vise::core::kWheelItemsSingletonRva, items_obj) ||
+            !read_singleton(vise::core::kWheelRecordsSingletonRva, records_obj)) {
+            return false;
+        }
+        if (!header_at(items_obj, vise::core::kWheelItemsHeaderOffset, view.items.header) ||
+            !header_at(items_obj, vise::core::kWheelExtrasHeaderOffset, view.extras.header) ||
+            !header_at(records_obj, vise::core::kWheelRecordsHeaderOffset, view.records.header) ||
+            !header_at(records_obj, vise::core::kWheelLooksHeaderOffset, view.looks.header)) {
+            return false;
+        }
+        view.items.stride = vise::core::kWheelItemsStride;
+        view.extras.stride = vise::core::kWheelExtrasStride;
+        view.records.stride = vise::core::kWheelRecordsStride;
+        view.looks.stride = vise::core::kWheelLooksStride;
+        view.readable = &ItemCatalogBridge::wheel_bytes_readable;
+        if (!mapped_logged.exchange(true, std::memory_order_acq_rel))
+            log_runtime_info("item catalog: 1.0.2.1 wheel tables readable");
+        return true;
+    }
+
+    [[nodiscard]] bool labels_live() const noexcept
+    {
+        const auto* native = labels;
+        return native && native->thread_ready && native->game.text_lock && native->game.lock &&
+               native->game.unlock && native->game.find_entry && native->game.get_words &&
+               !native->disabled.load(std::memory_order_acquire) && native->thread_ready();
+    }
+
+    [[nodiscard]] bool ensure_label_hook(LabelState& state)
+    {
+        if (state.installed)
+            return true;
+        if (state.refused || !labels_live())
+            return false;
+        const auto find_entry = reinterpret_cast<uintptr_t>(labels->game.find_entry);
+        constexpr uintptr_t kFindRva = 0x37580d0u;
+        if (find_entry < kFindRva || !is_exec_in_image_bounds(find_entry, image_base, image_size)) {
+            state.refused = true;
+            return false;
+        }
+        const auto base = find_entry - kFindRva;
+        if (reinterpret_cast<uintptr_t>(labels->game.get_words) != base + 0x3756770u ||
+            reinterpret_cast<uintptr_t>(labels->game.lock) != base + 0x4b40u ||
+            reinterpret_cast<uintptr_t>(labels->game.unlock) != base + 0x4d9dab0u) {
+            state.refused = true;
+            return false;
+        }
+        constexpr uint8_t kCtor[] = {
+            0x48u, 0x89u, 0xc8u, 0x48u, 0x8du, 0x15u, 0xd6u, 0xadu, 0xbbu, 0x00u, 0x48u, 0x89u, 0x10u,
+            0x48u, 0xc7u, 0x40u, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0xc3u};
+        const auto ctor_addr = base + 0x5946c40u;
+        if (!is_exec_in_image_bounds(ctor_addr, image_base, image_size) ||
+            !is_readable_addr(ctor_addr, sizeof(kCtor)) ||
+            std::memcmp(reinterpret_cast<const void*>(ctor_addr), kCtor, sizeof(kCtor)) != 0) {
+            state.refused = true;
+            return false;
+        }
+        constexpr uint8_t kPrologue[] = {
+            0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+            0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x83u, 0xecu, 0x78u};
+        if (!is_readable_addr(find_entry, sizeof(kPrologue))) {
+            state.refused = true;
+            return false;
+        }
+
+        LockCall lock_call{labels->game.lock, labels->game.text_lock};
+        const auto lock_fault = vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &lock_call);
+        if (lock_fault.faulted) {
+            state.refused = true;
+            log_runtime_fault("item catalog text-label lock faulted: ",
+                              reinterpret_cast<const void*>(labels->game.lock), lock_fault);
+            return false;
+        }
+        struct Unlock {
+            vise::core::TextLabelsNative* native = nullptr;
+            bool held = true;
+            ~Unlock()
+            {
+                if (!held || !native)
+                    return;
+                LockCall unlock_call{native->game.unlock, native->game.text_lock};
+                const auto unlock_fault =
+                    vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &unlock_call);
+                if (unlock_fault.faulted) {
+                    native->disabled.store(true, std::memory_order_release);
+                    log_runtime_fault("item catalog text-label unlock faulted: ",
+                                      reinterpret_cast<const void*>(native->game.unlock), unlock_fault);
+                }
+            }
+        } unlock{labels};
+        std::string error;
+        const bool installed = state.hook.install(
+            reinterpret_cast<void*>(find_entry),
+            reinterpret_cast<void*>(&ItemCatalogBridge::wheel_label_resolve),
+            std::span<const uint8_t>(kPrologue, sizeof(kPrologue)), sizeof(kPrologue), &error,
+            &state.original);
+        unlock.held = false;
+        LockCall unlock_call{labels->game.unlock, labels->game.text_lock};
+        const auto unlock_fault =
+            vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &unlock_call);
+        if (unlock_fault.faulted) {
+            labels->disabled.store(true, std::memory_order_release);
+            log_runtime_fault("item catalog text-label unlock faulted: ",
+                              reinterpret_cast<const void*>(labels->game.unlock), unlock_fault);
+        }
+        if (!installed) {
+            state.refused = true;
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("item catalog: text label hook not installed (") + error +
+                                    "); names stay on the catalog row");
+            return false;
+        }
+        state.installed = true;
+        log_runtime_info("item catalog: wheel name labels hooked into text lookup");
+        return true;
+    }
+
+    void publish_label(uint32_t item_id) noexcept
+    {
+        if (!labels_live())
+            return;
+        const uint32_t key = catalog.label_of(item_id);
+        const char* const name = catalog.name_of(item_id);
+        if (key == 0u || name == nullptr || name[0] == '\0')
+            return;
+
+        const char* kept = nullptr;
+        try {
+            std::lock_guard<std::mutex> guard(labels->mutex);
+            kept = labels->words.keep(std::string_view(name));
+        } catch (...) {
+            return;
+        }
+
+        bool hooked = false;
+        if (kept != nullptr) {
+            try {
+                auto& state = label_state();
+                std::lock_guard<std::mutex> writer(state.writer);
+                hooked = ensure_label_hook(state);
+                if (hooked) {
+                    const uint32_t n = state.count.load(std::memory_order_relaxed);
+                    bool found = false;
+                    for (uint32_t i = 0u; i < n && i < state.slots.size(); ++i)
+                        found = found || state.slots[i].key == key;
+                    if (!found && n < state.slots.size()) {
+                        CtorCall ctor{};
+                        ctor.ctor = reinterpret_cast<CtorCall::Ctor>(
+                            reinterpret_cast<uintptr_t>(labels->game.find_entry) - 0x37580d0u + 0x5946c40u);
+                        ctor.entry = &state.slots[n].entry;
+                        ctor.get_words = labels->game.get_words;
+                        ctor.words = kept;
+                        const auto fault =
+                            vise::core::invoke_guarded(&ItemCatalogBridge::ctor_thunk, &ctor);
+                        if (!fault.faulted && ctor.ok) {
+                            state.slots[n].key = key;
+                            state.count.store(n + 1u, std::memory_order_release);
+                        }
+                    }
+                }
+            } catch (...) {
+                hooked = false;
+            }
+        }
+
+        vise::core::NativeCallContext call;
+        const char* const published = kept != nullptr ? kept : name;
+        if (!call.push_u64(key) || !call.push_ptr(published))
+            return;
+        const vise_status_t status = vise::core::text_label_set_native(labels, call);
+        if (status == VISE_OK && call.return_u64() != 0u)
+            return;
+        if (!hooked) {
+            static std::atomic<bool> noted{false};
+            if (!noted.exchange(true, std::memory_order_acq_rel)) {
+                log_runtime_message(VISE_LOG_INFO,
+                                    "item catalog: display name is on the wheel row; "
+                                    "text lookup has no VISE_WHEEL label yet");
+            }
+        }
+    }
+
+    [[nodiscard]] vise_status_t register_live(const vise_wheel_item_v1& item, uint32_t& out_id)
+    {
+        vise::core::WheelCatalogView view{};
+        if (!resolve(view))
+            return VISE_ERR_UNAVAILABLE;
+
+        RegisterWork work{};
+        work.catalog = &catalog;
+        work.view = &view;
+        work.request.item_id = item.item_id;
+        work.request.template_id = item.template_id;
+        work.request.icon_hash = item.icon_hash;
+        work.request.model_hash = item.model_hash;
+        work.request.name = item.name;
+
+        CatalogHold hold(catalog);
+        if (!hold.held)
+            return VISE_ERR_INTERNAL;
+        const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::register_thunk, &work);
+        if (fault.faulted) {
+            const auto restore_fault =
+                vise::core::invoke_guarded(&ItemCatalogBridge::restore_view_thunk, &work);
+            if (restore_fault.faulted) {
+                log_runtime_fault("item catalog restore after register faulted: ", item.name,
+                                  restore_fault);
+            }
+            log_runtime_fault("item catalog register faulted; row rolled back: ", item.name, fault);
+            return VISE_ERR_INTERNAL;
+        }
+        hold.held = false;
+        catalog.leave();
+        if (work.status != VISE_OK)
+            return work.status;
+        out_id = work.out_id;
+        publish_label(work.out_id);
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_register_item(void* ctx,
+                                                   const vise_wheel_item_v1* item,
+                                                   uint32_t* out_id) noexcept
+    {
+        if (!ctx || !item || !out_id)
+            return VISE_ERR_INVALID_ARG;
+        if (item->size < sizeof(vise_wheel_item_v1) || item->item_id == 0u)
+            return item->size < sizeof(vise_wheel_item_v1) ? VISE_ERR_ABI_MISMATCH
+                                                           : VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ItemCatalogBridge*>(ctx);
+        try {
+            return self.register_live(*item, *out_id);
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_registered(void* ctx, uint32_t item_id) noexcept
+    {
+        if (!ctx)
+            return 0;
+        return static_cast<ItemCatalogBridge*>(ctx)->catalog.is_registered(item_id) ? 1 : 0;
+    }
+
+    static uint32_t VISE_CALL c_registered_count(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0u;
+        return static_cast<ItemCatalogBridge*>(ctx)->catalog.registered_count();
+    }
+
+    static vise_status_t VISE_CALL c_list_registered(void* ctx,
+                                                    vise_wheel_item_info_v1* out,
+                                                    uint32_t cap,
+                                                    uint32_t* out_count) noexcept
+    {
+        if (!ctx || !out_count)
+            return VISE_ERR_INVALID_ARG;
+        if (cap == 0u) {
+            *out_count = 0u;
+            return VISE_OK;
+        }
+        if (!out)
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t limit = std::min(cap, vise::core::kWheelMaxCustom);
+        for (uint32_t i = 0u; i < limit; ++i) {
+            if (out[i].size < sizeof(vise_wheel_item_info_v1))
+                return VISE_ERR_ABI_MISMATCH;
+        }
+        try {
+            std::array<vise::core::WheelItemRecord, vise::core::kWheelMaxCustom> records{};
+            uint32_t count = 0u;
+            const auto status = static_cast<ItemCatalogBridge*>(ctx)->catalog.list_registered(
+                records.data(), limit, &count);
+            if (status != VISE_OK)
+                return status;
+            if (count > limit)
+                count = limit;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t size = out[i].size;
+                out[i].item_id = records[i].item_id;
+                out[i].template_id = records[i].template_id;
+                out[i].icon_hash = records[i].icon_hash;
+                out[i].model_hash = records[i].model_hash;
+                out[i].name_label = records[i].name_label;
+                out[i].name = records[i].name;
+                out[i].size = size;
+            }
+            *out_count = count;
+            return VISE_OK;
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_available(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        try {
+            vise::core::WheelCatalogView view{};
+            return static_cast<ItemCatalogBridge*>(ctx)->resolve(view) ? 1 : 0;
+        } catch (...) {
+            return 0;
+        }
+    }
+};
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
@@ -5833,6 +6382,7 @@ private:
             SpawnInterceptHooks spawn_intercept_hooks{};
             AnimPoseBridge anim_pose_bridge{};
             ShopCatalogBridge shop_catalog_bridge{};
+            ItemCatalogBridge item_catalog_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -6597,6 +7147,8 @@ private:
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
                 anim_pose_bridge.locate(matched_base, match->identity.image_size);
                 shop_catalog_bridge.locate(matched_base, match->identity.image_size);
+                item_catalog_bridge.locate(matched_base, match->identity.image_size,
+                                           text_labels_offered ? &text_labels_state : nullptr);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -7874,6 +8426,27 @@ private:
                 }
             }
 
+            const auto luau_set_item_catalog_bridge =
+                manager.find_loaded_symbol<vise_luau_set_item_catalog_bridge_fn>(
+                    "vise_luau_set_item_catalog_bridge", "vise-luau.asi");
+            bool luau_item_bound = false;
+            if (luau_set_item_catalog_bridge != nullptr) {
+                const vise_status_t bound = luau_set_item_catalog_bridge(item_catalog_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_item_bound = true;
+                    const auto* item_api = item_catalog_bridge.api();
+                    const bool item_ready = item_api->is_available &&
+                                             item_api->is_available(item_api->ctx) != 0;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau item catalog bridge bound (ready=") +
+                            (item_ready ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau item catalog bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -8321,6 +8894,11 @@ private:
                 (void)luau_set_anim_pose_bridge(nullptr);
                 luau_anim_pose_bound = false;
             }
+            if (luau_item_bound && luau_set_item_catalog_bridge != nullptr) {
+                (void)luau_set_item_catalog_bridge(nullptr);
+                luau_item_bound = false;
+            }
+            item_catalog_bridge.shutdown();
             if (luau_shop_bound && luau_set_shop_bridge != nullptr) {
                 (void)luau_set_shop_bridge(nullptr);
                 luau_shop_bound = false;

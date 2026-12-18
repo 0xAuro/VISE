@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Weapon-wheel item registration (`core/`, `plugins/luau/`):** `vise.item.register_wheel_item` clones a 1.0.2.1 wheel row (items `0x0ABB9AA8+0x18`, extras `+0x30`, records `0x0ABB75A0+0x58`, looks `+0x110`; layout from stinkysmegma) into VISE-owned buffers and publishes a `VISE_WHEEL_*` text label for a custom name. `is_registered` / `list_registered` / `is_available`. Stock rows are not written. Headers are restored on shutdown.
+
 - **Shop collection snapshot and price lookup (`core/`, `plugins/luau/`):** `vise.shop.observed_collections()` returns the retained gun/wardrobe/vehicle collection ring (slot, packed filter mask, 48 filter bytes, sample hashes). `price_override` is resolved by `lookup_price_override`. The `_ITEMDATABASE_GET_ITEM_SHOP_COST` handler prologue is recognized; the cash field inside its out-buffer is not, so the live detour does not write a price.
 
 ### Fixed

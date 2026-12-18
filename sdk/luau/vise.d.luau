@@ -8234,6 +8234,38 @@ type ViseShopApi = {
     observed_collections: () -> { ViseShopObservedCollection },
 }
 
+type ViseWheelItemOptions = {
+    -- Required. A string is a JOAAT32 name, not a hex literal. 0 is refused.
+    item_id: number | string,
+    -- 0 (the default) clones weaponspec_tool_camera_default (0xA6023444).
+    template_id: (number | string)?,
+    icon_hash: (number | string)?,
+    model_hash: (number | string)?,
+    -- Optional display name. Empty keeps the template name.
+    -- A custom name is stored as text label VISE_WHEEL_ plus eight uppercase hex digits of the item id.
+    name: string?,
+}
+
+type ViseWheelItem = {
+    item_id: number,
+    template_id: number,
+    icon_hash: number,
+    model_hash: number,
+    name_label: number,
+    name: string?,
+}
+
+type ViseItemApi = {
+    -- True once the 1.0.2.1 wheel catalogs can be read.
+    is_available: () -> boolean,
+    -- Clones one template row into the four wheel catalogs. The same id again is success
+    -- and does not change the first registration. False plus a status when refused
+    -- or the bridge is not bound. Rows stay until VISE shuts down.
+    register_wheel_item: (opts: ViseWheelItemOptions) -> (boolean, string?),
+    is_registered: (item_id: number | string) -> boolean,
+    list_registered: () -> { ViseWheelItem },
+}
+
 type ViseWeaponAmmoSlot = {
     slot_hash: number,
     -- 0 when the slot has no ammo entry, as on Combat Knife.
@@ -8326,6 +8358,7 @@ type ViseApi = {
     anim: ViseAnimApi,
     vehicle_addons: ViseVehicleAddonsApi,
     shop: ViseShopApi,
+    item: ViseItemApi,
     weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
 }

@@ -27,6 +27,7 @@ add_library(vise_offline_core STATIC
     src/hook_memory.cpp
     src/interaction_text.cpp
     src/item_give.cpp
+    src/item_catalog.cpp
     src/outfit_collections.cpp
     src/model_outfits.cpp
     src/outfit_items.cpp

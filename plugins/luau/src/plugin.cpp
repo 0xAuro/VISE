@@ -1,6 +1,7 @@
 #include <vise.hpp>
 #include <vise_story.hpp>
 #include <vise/clothing_inventory.hpp>
+#include <vise/item_catalog.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
@@ -300,6 +301,13 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
     return api && api->ctx && api->size >= base && api->version == VISE_SHOP_CATALOG_API_VERSION &&
            api->add_item && api->remove_item && api->clear_owner && api->is_available &&
            api->get_observed_count;
+}
+
+[[nodiscard]] bool item_api_usable(const vise_item_catalog_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_item_catalog_api_v1) &&
+           api->version == VISE_ITEM_CATALOG_API_VERSION && api->register_item &&
+           api->is_registered && api->registered_count && api->list_registered && api->is_available;
 }
 
 [[nodiscard]] bool shop_snapshot_ready(const vise_shop_catalog_api_v1* api) noexcept
@@ -2178,6 +2186,11 @@ private:
     static int shop_observed_count(lua_State*);
     static int shop_observed_collections(lua_State*);
     static const vise_shop_catalog_api_v1* shop_api(lua_State* vm);
+    static int item_is_available(lua_State*);
+    static int item_register_wheel_item(lua_State*);
+    static int item_is_registered(lua_State*);
+    static int item_list_registered(lua_State*);
+    static const vise_item_catalog_api_v1* item_api(lua_State* vm);
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
     static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
@@ -3162,6 +3175,18 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "observed_collections");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "shop");
+
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, item_is_available, "vise.item.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, item_register_wheel_item, "vise.item.register_wheel_item");
+    lua_setfield(vm, -2, "register_wheel_item");
+    lua_pushcfunction(vm, item_is_registered, "vise.item.is_registered");
+    lua_setfield(vm, -2, "is_registered");
+    lua_pushcfunction(vm, item_list_registered, "vise.item.list_registered");
+    lua_setfield(vm, -2, "list_registered");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "item");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, vehicle_addons_list, "vise.vehicle_addons.list");
@@ -7976,6 +8001,7 @@ struct Runtime {
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
+    std::atomic<const vise_item_catalog_api_v1*> item_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -12547,6 +12573,15 @@ const vise_shop_catalog_api_v1* Script::shop_api(lua_State* vm)
     return shop_api_usable(api) ? api : nullptr;
 }
 
+const vise_item_catalog_api_v1* Script::item_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->item_api.load(std::memory_order_acquire);
+    return item_api_usable(api) ? api : nullptr;
+}
+
 void Script::release_shop_entries() noexcept
 {
     const auto* api = runtime_ ? runtime_->shop_api.load(std::memory_order_acquire) : nullptr;
@@ -12647,6 +12682,21 @@ void push_shop_field(lua_State* vm, int table, const char* primary, const char* 
     }
     lua_pop(vm, 1);
     return nullptr;
+}
+
+// Absent or nil leaves `out` unchanged. A present value must be a u32 or a JOAAT name.
+[[nodiscard]] const char* read_optional_u32_field(lua_State* vm, int table, const char* primary,
+                                                  const char* alias, uint32_t& out,
+                                                  const char* invalid)
+{
+    push_shop_field(vm, table, primary, alias);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    const bool ok = read_shop_u32(vm, -1, out, true);
+    lua_pop(vm, 1);
+    return ok ? nullptr : invalid;
 }
 
 } // namespace
@@ -12782,6 +12832,111 @@ int Script::shop_observed_collections(lua_State* vm)
             lua_rawseti(vm, -2, static_cast<int>(s + 1u));
         }
         lua_setfield(vm, -2, "sample_hashes");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::item_is_available(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    const bool available = api && api->is_available(api->ctx) != 0;
+    lua_pushboolean(vm, available ? 1 : 0);
+    return 1;
+}
+
+int Script::item_register_wheel_item(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "item catalog unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    lua_getfield(vm, 1, "item_id");
+    uint32_t item_id = 0u;
+    const bool id_ok = read_shop_u32(vm, -1, item_id, false);
+    lua_pop(vm, 1);
+    if (!id_ok)
+        return push_shop_fail(vm, "invalid item_id");
+
+    vise_wheel_item_v1 item{};
+    item.size = static_cast<uint32_t>(sizeof(item));
+    item.item_id = item_id;
+    if (const char* error = read_optional_u32_field(vm, 1, "template_id", nullptr, item.template_id,
+                                                    "invalid template_id"))
+        return push_shop_fail(vm, error);
+    if (const char* error = read_optional_u32_field(vm, 1, "icon_hash", "icon", item.icon_hash,
+                                                    "invalid icon_hash"))
+        return push_shop_fail(vm, error);
+    if (const char* error = read_optional_u32_field(vm, 1, "model_hash", "model", item.model_hash,
+                                                    "invalid model_hash"))
+        return push_shop_fail(vm, error);
+
+    lua_getfield(vm, 1, "name");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TSTRING) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid name");
+        }
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (text != nullptr && length != 0u)
+            item.name = text;
+    }
+
+    uint32_t out_id = 0u;
+    const vise_status_t status = api->register_item(api->ctx, &item, &out_id);
+    lua_pop(vm, 1);
+    (void)out_id;
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::item_is_registered(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    uint32_t item_id = 0u;
+    const bool registered = api != nullptr && read_shop_u32(vm, 1, item_id, false) &&
+                            api->is_registered(api->ctx, item_id) != 0;
+    lua_pushboolean(vm, registered ? 1 : 0);
+    return 1;
+}
+
+int Script::item_list_registered(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    std::array<vise_wheel_item_info_v1, vise::core::kWheelMaxCustom> rows{};
+    uint32_t count = 0u;
+    if (api) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        const auto status = api->list_registered(api->ctx, rows.data(),
+                                                 static_cast<uint32_t>(rows.size()), &count);
+        if (status != VISE_OK || count > rows.size())
+            count = 0u;
+    }
+
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& rec = rows[i];
+        lua_createtable(vm, 0, 6);
+        lua_pushnumber(vm, static_cast<double>(rec.item_id));
+        lua_setfield(vm, -2, "item_id");
+        lua_pushnumber(vm, static_cast<double>(rec.template_id));
+        lua_setfield(vm, -2, "template_id");
+        lua_pushnumber(vm, static_cast<double>(rec.icon_hash));
+        lua_setfield(vm, -2, "icon_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.model_hash));
+        lua_setfield(vm, -2, "model_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.name_label));
+        lua_setfield(vm, -2, "name_label");
+        if (rec.name != nullptr && rec.name[0] != '\0') {
+            lua_pushstring(vm, rec.name);
+            lua_setfield(vm, -2, "name");
+        }
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
     return 1;
@@ -13605,6 +13760,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->pose_api.store(nullptr, std::memory_order_release);
         runtime->release_shop_resources();
         runtime->shop_api.store(nullptr, std::memory_order_release);
+        runtime->item_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -13755,6 +13911,17 @@ VISE_LUAU_SET_SHOP_BRIDGE(const vise_shop_catalog_api_v1* bridge)
         runtime->release_shop_resources();
         runtime->shop_api.store(bridge, std::memory_order_release);
     }
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_ITEM_CATALOG_BRIDGE(const vise_item_catalog_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !item_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    runtime->item_api.store(bridge, std::memory_order_release);
     return VISE_OK;
 }
 
