@@ -1094,6 +1094,13 @@ void test_modern_native_runners_and_standby_hooks() {
     using vise_mnk::NativeMnkRunnerProbe;
 
     const char* reason = nullptr;
+    for (const char* exe : {"kelvaroq.exe", "kelvaroq-engine.exe", "KELVAROQ-ENGINE.EXE"}) {
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+            false, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason_is(reason, "kelvaroq"));
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            true, NativeMnkRunnerProbe{exe, false, false}));
+    }
 
     // VictoryBogdy: hyphenated exe, compound exe, and the short name.
     EXPECT(vise_mnk::should_auto_standby_for_native_runner(

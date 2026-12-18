@@ -108,6 +108,9 @@ static_assert(VISE_NATIVE_MAX_ARGS == 32u);
 namespace {
 
 HMODULE g_core_module = nullptr;
+std::mutex g_image_hint_mutex;
+const void* g_image_hint_base = nullptr;
+uint64_t g_image_hint_size = 0;
 
 std::atomic<int32_t> g_state{VISE_CORE_STOPPED};
 std::atomic<uint32_t> g_loaded_plugins{0u};
@@ -6270,6 +6273,23 @@ private:
             bool warned_unmatched = false;
 
             while (true) {
+                const void* hint_base = nullptr;
+                uint64_t hint_size = 0;
+                {
+                    std::scoped_lock hint_lock(g_image_hint_mutex);
+                    hint_base = g_image_hint_base;
+                    hint_size = g_image_hint_size;
+                }
+                for (const auto& profile : profiles) {
+                    auto candidate = vise::core::match_mapped_pe_for_profile(hint_base, hint_size, profile);
+                    if (candidate) {
+                        match = std::move(candidate);
+                        matched_profile = &profile;
+                        break;
+                    }
+                }
+                if (match)
+                    break;
                 for (const auto& profile : profiles) {
                     auto candidate = vise::core::find_mapped_pe_for_profile(profile);
                     if (candidate.has_value()) {
@@ -9161,6 +9181,13 @@ VISE_CORE_API const vise_vfs_startup_api_v1* VISE_CALL vise_vfs_query_startup_v1
     static const vise_vfs_startup_api_v1 table{
         sizeof(vise_vfs_startup_api_v1), 1u, &forward_filesystem_ready};
     return &table;
+}
+
+VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, uint64_t image_size)
+{
+    std::scoped_lock lock(g_image_hint_mutex);
+    g_image_hint_base = image_base;
+    g_image_hint_size = image_size;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

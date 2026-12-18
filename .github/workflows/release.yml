@@ -142,6 +142,11 @@ jobs:
 
           $assetsDir = 'build/release-assets'
           New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
+          ./scripts/package-kelvaroq-bundle.ps1 -BuildDir build -Config Release -OutDir build/dist -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $kelvaroqPackages = @(Get-ChildItem -LiteralPath 'build/dist' -Filter 'VISE-Kelvaroq-*-windows-x64.zip' -File)
+          if ($kelvaroqPackages.Count -ne 1) { throw 'Expected one Windows x64 Kelvaroq bundle ZIP' }
+          Copy-Item -LiteralPath $kelvaroqPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Kelvaroq-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $runnerPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Runner-Bundle-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $offlinePackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Developer-SDK-$version-windows-x64.zip") -Force
       - name: Upload Windows release assets
