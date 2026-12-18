@@ -1238,9 +1238,19 @@ void Trainer::on_script_tick(double dt_seconds) {
         ~FrameMemo() { inv.end_frame(); }
     } frame_memo{inv_};
     const auto tick_start = std::chrono::steady_clock::now();
+    const double tick_now_sec = std::chrono::duration<double>(tick_start.time_since_epoch()).count();
     last_script_tick_.store(tick_start, std::memory_order_relaxed);
     script_tick_count_.fetch_add(1, std::memory_order_release);
     perf_profiler_.record_tick_interval(dt_seconds);
+    perf_profiler_.record_tick_wall_time(tick_now_sec);
+    if (inv_.ready() &&
+        (last_fps_native_sample_sec_ < 0.0 || (tick_now_sec - last_fps_native_sample_sec_) >= 0.15)) {
+        last_fps_native_sample_sec_ = tick_now_sec;
+        vise::NativeCall fc{};
+        if (inv_.call_raw(natives::hash::GET_FRAME_COUNT, fc)) {
+            perf_profiler_.record_game_frame(static_cast<std::uint32_t>(fc.return_u64()), tick_now_sec);
+        }
+    }
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
@@ -1301,6 +1311,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         hud_.natives_ready = false;
         hud_.in_vehicle = false;
         hud_.noclip_active = false;
+        hud_.fps = static_cast<float>(ps.game_fps);
         hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
         hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
         hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
@@ -1431,6 +1442,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = true;
         hud_.in_vehicle = false;
+        hud_.fps = static_cast<float>(ps.game_fps);
         hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
         hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
         hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
@@ -6291,6 +6303,7 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     hud_.noclip_active = noclip_active;
     hud_.freecam_active = (freecam_handle_ >= 0 && freecam_has_state_);
     hud_.natives_ready = true;
+    hud_.fps = static_cast<float>(perf_snap.game_fps);
     hud_.tick_last_ms = static_cast<float>(perf_snap.total().last_ms);
     hud_.tick_avg_ms = static_cast<float>(perf_snap.total().avg_ms);
     hud_.tick_max_ms = static_cast<float>(perf_snap.total().max_ms);
@@ -6704,9 +6717,16 @@ HudState Trainer::hud_snapshot() const {
     auto snapshot = hud_;
     if (script_tick_count_.load(std::memory_order_acquire) == 0) {
         snapshot.script_tick_status = ScriptTickStatus::Waiting;
-    } else if (std::chrono::steady_clock::now() -
-               last_script_tick_.load(std::memory_order_relaxed) > std::chrono::seconds(2)) {
-        snapshot.script_tick_status = ScriptTickStatus::Stalled;
+    } else {
+        const auto age = std::chrono::steady_clock::now() -
+                         last_script_tick_.load(std::memory_order_relaxed);
+        const double age_sec = std::chrono::duration<double>(age).count();
+        if (age_sec > 2.0) {
+            snapshot.script_tick_status = ScriptTickStatus::Stalled;
+            snapshot.fps = 0.0f;
+        } else if (age_sec > 0.65 && snapshot.fps > 0.0f) {
+            snapshot.fps = std::min(snapshot.fps, static_cast<float>(1.0 / age_sec));
+        }
     }
     return snapshot;
 }

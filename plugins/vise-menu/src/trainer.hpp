@@ -1782,6 +1782,7 @@ private:
     bool freecam_lock_has_tid_ = false;
     int32_t freecam_lock_tid_ = 0;
     TrainerPerfProfiler perf_profiler_{};
+    double last_fps_native_sample_sec_ = -1.0;
 
     int32_t fp_cam_handle_ = -1;
     bool prev_first_person_ = false;

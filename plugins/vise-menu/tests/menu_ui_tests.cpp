@@ -936,6 +936,41 @@ void test_telemetry_hud_and_themes() {
     CHECK(vtx_without_protag > 80);
     CHECK(approx_eq(ui.current_fps(), 120.0f));
 
+    // Stalled game session must report 0 FPS instead of fabricating overlay ~57 FPS from dt_sec.
+    hud.natives_ready = true;
+    hud.fps = 0.0f;
+    hud.script_tick_status = vise_menu::ScriptTickStatus::Stalled;
+    (void)render_vtx(ui, hud, 1.0f / 57.0f);
+    CHECK(approx_eq(ui.current_fps(), 0.0f));
+    hud.script_tick_status = vise_menu::ScriptTickStatus::Live;
+
+    // Live tick_hz overrides overlay dt_sec when frame counter has not sampled yet.
+    hud.tick_hz = 34.0f;
+    (void)render_vtx(ui, hud, 1.0f / 57.0f);
+    CHECK(approx_eq(ui.current_fps(), 34.0f));
+    hud.tick_hz = 0.0f;
+
+    // GameFpsWindow tracks real game render FPS across 38 FPS, 3 FPS stalls, and duplicate ticks.
+    {
+        vise_menu::GameFpsWindow win{};
+        double t = 10.0;
+        for (std::uint32_t f = 100u; f <= 138u; ++f) {
+            win.record(f, t);
+            win.record(f, t + 0.004); // duplicate frame on same render frame ignored
+            t += (1.0 / 38.0);
+        }
+        CHECK(win.current_fps > 36.0 && win.current_fps < 40.0);
+
+        // Sudden drop to ~3 FPS (333 ms per frame) converges cleanly below 5 FPS.
+        for (std::uint32_t f = 139u; f <= 143u; ++f) {
+            t += (1.0 / 3.0);
+            win.record(f, t);
+        }
+        CHECK(win.current_fps > 2.5 && win.current_fps < 3.6);
+    }
+    hud.natives_ready = false;
+    hud.fps = 120.0f;
+
     // Telemetry HUD Protagonist Badge (Jason / Lucia) renders cleanly and adds badge geometry.
     hud.protagonist_name = "Jason";
     const int vtx_jason = render_vtx(ui, hud, 1.0f / 60.0f);
@@ -12849,7 +12884,7 @@ void test_menu_layout_scales_with_ui_scale_and_resolution() {
     const auto l1080 = compute_menu_layout(s, 1920.0f, 1080.0f, false);
     CHECK(approx_eq(l1080.scale, 1.0f));
     CHECK(approx_eq(l1080.row_h, 38.0f));
-    CHECK(approx_eq(l1080.header_h, 103.0f));
+    CHECK(approx_eq(l1080.header_h, 121.0f));
     CHECK(approx_eq(l1080.body_size, 19.0f));
     CHECK(approx_eq(l1080.menu_w, 432.0f));
 

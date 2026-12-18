@@ -1245,9 +1245,10 @@ void fill_banner_quad(ImDrawList* dl, const banner::Quad& q, ImU32 col) {
     dl->AddConvexPolyFilled(p, 4, col);
 }
 
-// Editorial GTA-style header: deep theme dusk gradient, subtle diagonal glass
-// sheen, soft bottom scrim, centered VISE wordmark with a fine tapered divider,
-// understated version tag, and crisp 2px theme accent bottom rule.
+// Editorial GTA-style header: deep theme dusk gradient, subtle horizon bloom,
+// diagonal brushed-glass sheen, crisp recessed architectural frame + precision
+// corner accents, centered VISE wordmark with flanked MOD MENU subhead, snug
+// machined version tag, and luminous theme accent bottom rule.
 void draw_vise_banner(ImDrawList* dl, float x, float y, float w, float h,
                       const banner::BannerColors& tone, float bg_opacity,
                       ImFont* title_font, ImFont* bold_font,
@@ -1287,37 +1288,99 @@ void draw_vise_banner(ImDrawList* dl, float x, float y, float w, float h,
                                 col(tone.low_l, op), col(tone.low_r, op),
                                 col(tone.horizon_r, op), col(tone.horizon_l, op));
 
-    // 2. Soft diagonal brushed-glass light washes (clipped cleanly to banner).
+    // 2. Clipped lighting layers: diagonal brushed-glass facets, central horizon
+    // backlight bloom, subtle upper specular glass sheen, and gentle edge depth.
     dl->PushClipRect(origin, span, true);
-    const ImU32 wash_soft = scale_alpha(imu(banner::with_alpha(tone.beam_soft, 11)), op);
-    const ImU32 wash_main = scale_alpha(imu(banner::with_alpha(tone.beam, 16)), op);
+    const ImU32 wash_soft = scale_alpha(imu(banner::with_alpha(tone.beam_soft, 14)), op);
+    const ImU32 wash_main = scale_alpha(imu(banner::with_alpha(tone.beam, 20)), op);
     for (int i = 0; i < banner::kBannerBeamCount; ++i) {
         fill_banner_quad(dl, g.beams[i], (i & 1) == 0 ? wash_soft : wash_main);
     }
 
-    // Subtle top specular sheen fading into the upper third.
+    // Soft centered horizon backlight rising behind the wordmark (gives life & depth).
+    const float cx = g.x + g.w * 0.5f;
+    const float bloom_top = g.y + g.h * 0.24f;
+    const ImU32 bloom_mid = scale_alpha(imu(banner::with_alpha(tone.neon, 36)), op);
+    const ImU32 bloom_zero = scale_alpha(imu(banner::with_alpha(tone.neon, 0)), op);
+    dl->AddRectFilledMultiColor(ImVec2(g.x, bloom_top), ImVec2(cx, span.y),
+                                bloom_zero, bloom_zero, bloom_mid, bloom_zero);
+    dl->AddRectFilledMultiColor(ImVec2(cx, bloom_top), span,
+                                bloom_zero, bloom_zero, bloom_zero, bloom_mid);
+
+    // Subtle top glass sheen fading into the upper third.
     dl->AddRectFilledMultiColor(
-        origin, ImVec2(span.x, g.y + g.h * 0.36f),
-        scale_alpha(IM_COL32(255, 255, 255, 22), op),
-        scale_alpha(IM_COL32(255, 255, 255, 10), op),
+        origin, ImVec2(span.x, g.y + g.h * 0.34f),
+        scale_alpha(IM_COL32(255, 255, 255, 24), op),
+        scale_alpha(IM_COL32(255, 255, 255, 12), op),
         IM_COL32(255, 255, 255, 0),
         IM_COL32(255, 255, 255, 0));
 
-    // Soft dark velvet vignette along the lower third so typography sits cleanly.
+    // Gentle side vignette so the center glows and edges feel framed.
+    const float vig_w = g.w * 0.18f;
+    const ImU32 vig_edge = scale_alpha(IM_COL32(3, 5, 12, 72), op);
+    const ImU32 vig_clear = IM_COL32(3, 5, 12, 0);
+    dl->AddRectFilledMultiColor(origin, ImVec2(g.x + vig_w, span.y),
+                                vig_edge, vig_clear, vig_clear, vig_edge);
+    dl->AddRectFilledMultiColor(ImVec2(span.x - vig_w, g.y), span,
+                                vig_clear, vig_edge, vig_edge, vig_clear);
+
+    // Soft bottom velvet scrim for clean typography contrast.
     dl->AddRectFilledMultiColor(
-        ImVec2(g.x, g.y + g.h * 0.56f), span,
+        ImVec2(g.x, g.y + g.h * 0.60f), span,
         IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
-        scale_alpha(IM_COL32(4, 6, 12, 92), op),
-        scale_alpha(IM_COL32(4, 6, 12, 108), op));
+        scale_alpha(IM_COL32(4, 6, 12, 84), op),
+        scale_alpha(IM_COL32(4, 6, 12, 96), op));
     dl->PopClipRect();
 
-    // 3. Razor-thin top glass highlight + crisp 2px bottom theme accent rule.
-    dl->AddRectFilled(origin, ImVec2(span.x, g.y + 1.0f),
-                      scale_alpha(IM_COL32(255, 255, 255, 42), punch));
-    const float accent_h = std::clamp(g.h * 0.022f, 1.5f, 2.5f);
+    // 3. Outer framing outline, recessed inner architectural border, precision
+    // corner ticks, and luminous bottom theme accent rule.
+    const float accent_h = std::clamp(g.h * 0.024f, 1.5f, 2.5f);
+    const float glow_h = std::clamp(g.h * 0.075f, 4.0f, 8.0f);
+    dl->AddRectFilledMultiColor(
+        ImVec2(g.x, span.y - accent_h - glow_h), ImVec2(span.x, span.y - accent_h),
+        scale_alpha(imu(banner::with_alpha(tone.neon, 0)), op),
+        scale_alpha(imu(banner::with_alpha(tone.neon, 0)), op),
+        scale_alpha(imu(banner::with_alpha(tone.neon, 48)), op),
+        scale_alpha(imu(banner::with_alpha(tone.neon, 48)), op));
+
+    // Crisp outer outline tying the banner to the menu frame.
+    dl->AddRect(ImVec2(g.x + 0.5f, g.y + 0.5f), ImVec2(span.x - 0.5f, span.y - 0.5f),
+                scale_alpha(imu(banner::with_alpha(tone.neon, 78)), punch), 0.0f, ImDrawFlags_None, 1.0f);
+    // Razor-thin top specular highlight.
+    dl->AddRectFilled(ImVec2(g.x + 1.0f, g.y + 1.0f), ImVec2(span.x - 1.0f, g.y + 2.0f),
+                      scale_alpha(IM_COL32(255, 255, 255, 48), punch));
+
+    // Recessed inner architectural frame with delicate corner accent ticks.
+    const float inset_x = snap_px(std::clamp(g.w * 0.026f, 6.0f, 10.0f));
+    const float inset_y = snap_px(std::clamp(g.h * 0.075f, 5.0f, 8.0f));
+    const float fx0 = g.x + inset_x;
+    const float fy0 = g.y + inset_y;
+    const float fx1 = span.x - inset_x;
+    const float fy1 = span.y - accent_h - inset_y;
+    if (fx1 - fx0 > 24.0f && fy1 - fy0 > 18.0f) {
+        dl->AddRect(ImVec2(fx0 + 0.5f, fy0 + 0.5f), ImVec2(fx1 - 0.5f, fy1 - 0.5f),
+                    scale_alpha(IM_COL32(255, 255, 255, 34), punch), 0.0f, ImDrawFlags_None, 1.0f);
+
+        // Precision 1.5px corner accent L-ticks on the inner frame (crisp, restrained).
+        const float tick_len = snap_px(std::clamp(g.h * 0.11f, 7.0f, 11.0f));
+        const float tick_w = 1.5f;
+        const ImU32 tick_col = scale_alpha(imu(banner::with_alpha(tone.neon, 195)), punch);
+        // Top-left
+        dl->AddRectFilled(ImVec2(fx0, fy0), ImVec2(fx0 + tick_len, fy0 + tick_w), tick_col);
+        dl->AddRectFilled(ImVec2(fx0, fy0), ImVec2(fx0 + tick_w, fy0 + tick_len), tick_col);
+        // Bottom-left
+        dl->AddRectFilled(ImVec2(fx0, fy1 - tick_w), ImVec2(fx0 + tick_len, fy1), tick_col);
+        dl->AddRectFilled(ImVec2(fx0, fy1 - tick_len), ImVec2(fx0 + tick_w, fy1), tick_col);
+        // Bottom-right
+        dl->AddRectFilled(ImVec2(fx1 - tick_len, fy1 - tick_w), ImVec2(fx1, fy1), tick_col);
+        dl->AddRectFilled(ImVec2(fx1 - tick_w, fy1 - tick_len), ImVec2(fx1, fy1), tick_col);
+        // Top-right corner tick sits outside/below the version tag only if clear; keep top-right clean for badge.
+    }
+
+    // Crisp bottom theme accent rule.
     dl->AddRectFilled(ImVec2(g.x, span.y - accent_h), span, col(tone.neon, punch));
 
-    // 4. Typography: centered bold display "VISE" + fine tapered rule + "MOD MENU".
+    // 4. Typography: bold display "VISE" + tapered accent divider + flanked "MOD MENU".
     float font_mul = 1.0f;
     if (std::isfinite(text_scale) && std::isfinite(ui_scale) && ui_scale > 0.01f) {
         font_mul = text_scale / ui_scale;
@@ -1325,18 +1388,18 @@ void draw_vise_banner(ImDrawList* dl, float x, float y, float w, float h,
     font_mul = std::clamp(std::isfinite(font_mul) ? font_mul : 1.0f, 0.50f, 1.85f);
 
     if (title_font != nullptr) {
-        float vise_px = g.h * 0.44f * font_mul;
-        float vise_track = vise_px * 0.06f;
-        const float max_title_w = g.w * 0.72f;
+        float vise_px = g.h * 0.58f * font_mul;
+        float vise_track = vise_px * 0.08f;
+        const float max_title_w = g.w * 0.78f;
         for (int step = 0; step < 6; ++step) {
             const float vw = tracked_text_width(title_font, vise_px, "VISE", vise_track);
             const float vh = title_font->CalcTextSizeA(vise_px, FLT_MAX, 0.0f, "VISE").y;
-            if (vw <= max_title_w && vh <= g.h * 0.56f) {
+            if (vw <= max_title_w && vh <= g.h * 0.64f) {
                 break;
             }
-            vise_px *= 0.88f;
-            vise_track = vise_px * 0.06f;
-            if (vise_px < 12.0f) {
+            vise_px *= 0.90f;
+            vise_track = vise_px * 0.08f;
+            if (vise_px < 14.0f) {
                 break;
             }
         }
@@ -1345,59 +1408,89 @@ void draw_vise_banner(ImDrawList* dl, float x, float y, float w, float h,
 
         ImFont* sub_font = bold_font != nullptr ? bold_font : title_font;
         const char* sub_label = "MOD MENU";
-        const float sub_px = std::clamp(g.h * 0.125f * font_mul, 9.0f, 13.0f);
+        const float sub_px = std::clamp(g.h * 0.165f * font_mul, 11.5f, 18.0f);
         const float sub_track = sub_px * 0.34f;
         const float sub_w = tracked_text_width(sub_font, sub_px, sub_label, sub_track);
         const float sub_h = sub_font->CalcTextSizeA(sub_px, FLT_MAX, 0.0f, sub_label).y;
 
-        const float rule_gap_top = std::max(2.0f, g.h * 0.045f);
-        const float rule_gap_bot = std::max(3.0f, g.h * 0.055f);
+        const float rule_gap_top = std::max(1.5f, g.h * 0.022f);
+        const float rule_gap_bot = std::max(2.5f, g.h * 0.036f);
         const float stack_h = vise_h + rule_gap_top + 1.0f + rule_gap_bot + sub_h;
-        const float top_y = snap_px(g.y + (g.h - accent_h - stack_h) * 0.5f);
+        const float top_y = snap_px(g.y + (g.h - accent_h - stack_h) * 0.5f - g.h * 0.015f);
         const float title_x = snap_px(g.x + (g.w - vise_w) * 0.5f);
 
-        const ImU32 drop = scale_alpha(IM_COL32(0, 0, 0, 170), punch);
-        draw_tracked_text(dl, title_font, vise_px, title_x + 1.5f, top_y + 2.0f, drop, "VISE", vise_track);
+        // Soft theme-tinted halo + crisp drop shadow + bright crisp white wordmark.
+        const ImU32 drop = scale_alpha(IM_COL32(0, 0, 0, 195), punch);
+        draw_tracked_text(dl, title_font, vise_px, title_x + 2.0f, top_y + 2.5f, drop, "VISE", vise_track);
         draw_tracked_text(dl, title_font, vise_px, title_x, top_y,
-                          scale_alpha(IM_COL32(255, 255, 255, 252), punch), "VISE", vise_track);
+                          scale_alpha(IM_COL32(255, 255, 255, 255), punch), "VISE", vise_track);
 
-        // Fine tapered hairline centered beneath VISE.
+        // Fine tapered hairline centered beneath VISE with a crisp theme-colored center core.
         const float rule_y = snap_px(top_y + vise_h + rule_gap_top);
-        const float rule_half = std::max(sub_w * 0.72f, g.w * 0.22f);
-        const float rule_cx = g.x + g.w * 0.5f;
-        const ImU32 rule_mid = scale_alpha(IM_COL32(255, 255, 255, 115), punch);
+        const float rule_half = std::max(vise_w * 0.68f, g.w * 0.30f);
+        const float core_half = std::min(rule_half * 0.28f, 26.0f);
+        const ImU32 rule_mid = scale_alpha(IM_COL32(255, 255, 255, 145), punch);
         const ImU32 rule_end = IM_COL32(255, 255, 255, 0);
-        dl->AddRectFilledMultiColor(ImVec2(rule_cx - rule_half, rule_y), ImVec2(rule_cx, rule_y + 1.0f),
+        dl->AddRectFilledMultiColor(ImVec2(cx - rule_half, rule_y), ImVec2(cx, rule_y + 1.0f),
                                     rule_end, rule_mid, rule_mid, rule_end);
-        dl->AddRectFilledMultiColor(ImVec2(rule_cx, rule_y), ImVec2(rule_cx + rule_half, rule_y + 1.0f),
+        dl->AddRectFilledMultiColor(ImVec2(cx, rule_y), ImVec2(cx + rule_half, rule_y + 1.0f),
                                     rule_mid, rule_end, rule_end, rule_mid);
+        dl->AddRectFilled(ImVec2(cx - core_half, rule_y), ImVec2(cx + core_half, rule_y + 1.0f),
+                          scale_alpha(imu(banner::with_alpha(tone.neon, 220)), punch));
 
-        // Understated uppercase subtitle below the divider.
+        // Bold uppercase subtitle flanked by thin architectural wing hairlines.
         const float sub_x = snap_px(g.x + (g.w - sub_w) * 0.5f);
         const float sub_y = snap_px(rule_y + 1.0f + rule_gap_bot);
-        draw_tracked_text(dl, sub_font, sub_px, sub_x + 1.0f, sub_y + 1.0f,
-                          scale_alpha(IM_COL32(0, 0, 0, 130), punch), sub_label, sub_track);
+        const float sub_cy = snap_px(sub_y + sub_h * 0.5f);
+        const float wing_gap = 8.0f;
+        const float wing_len = std::min(std::max((sub_x - (fx0 + 10.0f) - wing_gap), 0.0f), g.w * 0.13f);
+        if (wing_len >= 8.0f) {
+            const ImU32 wing_near = scale_alpha(imu(banner::with_alpha(tone.neon, 165)), punch);
+            const ImU32 wing_far = scale_alpha(imu(banner::with_alpha(tone.neon, 0)), punch);
+            dl->AddRectFilledMultiColor(
+                ImVec2(sub_x - wing_gap - wing_len, sub_cy),
+                ImVec2(sub_x - wing_gap, sub_cy + 1.0f),
+                wing_far, wing_near, wing_near, wing_far);
+            dl->AddRectFilledMultiColor(
+                ImVec2(sub_x + sub_w + wing_gap, sub_cy),
+                ImVec2(sub_x + sub_w + wing_gap + wing_len, sub_cy + 1.0f),
+                wing_near, wing_far, wing_far, wing_near);
+        }
+        draw_tracked_text(dl, sub_font, sub_px, sub_x + 1.0f, sub_y + 1.5f,
+                          scale_alpha(IM_COL32(0, 0, 0, 155), punch), sub_label, sub_track);
         draw_tracked_text(dl, sub_font, sub_px, sub_x, sub_y,
-                          scale_alpha(IM_COL32(236, 240, 248, 205), punch), sub_label, sub_track);
+                          scale_alpha(IM_COL32(242, 246, 252, 232), punch), sub_label, sub_track);
     }
 
-    // 5. Quiet matte version tag in top-right (no loud border/capsule).
-    dl->AddRectFilled(ImVec2(g.badge.x0, g.badge.y0), ImVec2(g.badge.x1, g.badge.y1),
-                      scale_alpha(imu(banner::with_alpha(tone.badge_fill, 92)), op), 3.0f);
+    // 5. Snug machined version badge in top-right (aligned to inner frame).
     ImFont* badge_font = bold_font != nullptr ? bold_font : title_font;
+    float bx0 = g.badge.x0;
+    float by0 = g.badge.y0;
+    float bx1 = g.badge.x1;
+    float by1 = g.badge.y1;
+    const char* badge = kViseVersionText.badge;
+    float bfs = std::clamp((by1 - by0) * 0.62f, 10.0f, 14.0f);
+    ImVec2 bsz{};
     if (badge_font != nullptr) {
-        const char* badge = kViseVersionText.badge;
-        float bfs = std::clamp((g.badge.y1 - g.badge.y0) * 0.54f, 9.0f, 12.0f);
-        const float inner = (g.badge.x1 - g.badge.x0) - 8.0f;
-        ImVec2 bsz = badge_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge);
+        const float inner = (bx1 - bx0) - 8.0f;
+        bsz = badge_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge);
         if (inner > 4.0f && bsz.x > inner) {
             bfs *= inner / bsz.x;
             bsz = badge_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge);
         }
-        const float bx = snap_px(g.badge.x0 + ((g.badge.x1 - g.badge.x0) - bsz.x) * 0.5f);
-        const float by = snap_px(g.badge.y0 + ((g.badge.y1 - g.badge.y0) - bsz.y) * 0.5f);
-        dl->AddText(badge_font, bfs, ImVec2(bx, by),
-                    scale_alpha(IM_COL32(235, 240, 248, 175), punch), badge);
+        // Fit tightly around the version text inside g.badge's right edge.
+        const float snug_w = std::clamp(bsz.x + 12.0f, 24.0f, bx1 - bx0);
+        bx0 = snap_px(bx1 - snug_w);
+    }
+    dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1),
+                      scale_alpha(imu(banner::with_alpha(tone.badge_fill, 155)), op), 2.0f);
+    dl->AddRect(ImVec2(bx0 + 0.5f, by0 + 0.5f), ImVec2(bx1 - 0.5f, by1 - 0.5f),
+                scale_alpha(imu(banner::with_alpha(tone.neon, 115)), punch), 2.0f, ImDrawFlags_None, 1.0f);
+    if (badge_font != nullptr) {
+        const float tx = snap_px(bx0 + ((bx1 - bx0) - bsz.x) * 0.5f);
+        const float ty = snap_px(by0 + ((by1 - by0) - bsz.y) * 0.5f);
+        dl->AddText(badge_font, bfs, ImVec2(tx, ty),
+                    scale_alpha(IM_COL32(240, 245, 252, 215), punch), badge);
     }
 }
 
@@ -1425,7 +1518,7 @@ MenuLayout compute_menu_layout(const MenuSettings& settings, float screen_w, flo
     l.menu_y = snap_px(std::clamp(safe_pos_y * screen_h, 8.0f,
                                   std::max(8.0f, screen_h - 220.0f)));
     l.pad_x = snap_px(12.0f * s);
-    l.header_h = snap_px(std::clamp(0.095f * ref_h, 72.0f, 108.0f) * s);
+    l.header_h = snap_px(std::clamp(0.112f * ref_h, 86.0f, 126.0f) * s);
     l.sub_h = snap_px(std::clamp(0.034f * ref_h, 26.0f, 38.0f) * s);
     l.filter_h = show_filter ? snap_px(std::clamp(0.030f * ref_h, 24.0f, 34.0f) * s) : 0.0f;
     l.row_h = snap_px(std::clamp(0.035f * ref_h, 27.0f, 40.0f) * s);
@@ -2619,8 +2712,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
     }
 
     const float clamped_dt = std::isfinite(dt_sec) ? std::clamp(dt_sec, 0.0f, 0.1f) : 0.0f;
-    if (std::isfinite(hud.fps) && hud.fps > 0.0f) {
+    if (hud.script_tick_status == ScriptTickStatus::Stalled) {
+        smoothed_fps_ = 0.0f;
+    } else if (std::isfinite(hud.fps) && hud.fps > 0.0f) {
         smoothed_fps_ = std::clamp(hud.fps, 0.0f, 999.0f);
+    } else if (std::isfinite(hud.tick_hz) && hud.tick_hz > 0.0f) {
+        smoothed_fps_ = std::clamp(hud.tick_hz, 0.0f, 999.0f);
     } else if (std::isfinite(dt_sec) && dt_sec > 0.0005f) {
         const float inst_fps = std::clamp(1.0f / dt_sec, 0.0f, 999.0f);
         if (smoothed_fps_ <= 0.1f) {
