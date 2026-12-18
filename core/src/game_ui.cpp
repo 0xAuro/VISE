@@ -15885,7 +15885,7 @@ void phone_select_take_thunk(void* user)
 // can find a row's parameter in the log.
 struct PhoneEventWords {
     void* event = nullptr;
-    uint32_t words[4]{};
+    uint32_t words[3]{}; // the record is {type, index, parameter}
 };
 
 void phone_event_words_thunk(void* user)
@@ -15914,8 +15914,8 @@ void phone_select_name(GameUiRuntime& runtime, uint32_t channel, void* event) no
     }
     char line[160] = {};
     std::snprintf(line, sizeof(line),
-                  "game ui phone: channel 0x%08X event %08X %08X %08X %08X is not watched",
-                  channel, read.words[0], read.words[1], read.words[2], read.words[3]);
+                  "game ui phone: channel 0x%08X event %08X %08X %08X is not watched",
+                  channel, read.words[0], read.words[1], read.words[2]);
     report(runtime, line);
 }
 
