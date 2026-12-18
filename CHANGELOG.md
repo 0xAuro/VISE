@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **`VISE::_CREATE_PED`, `_CREATE_VEHICLE` and `_CREATE_OBJECT` on hosts that rewrite the title's TLS loads (`core/`, #324):** since v0.8.0 the task token lookup read the script program only from the slot in the title's PE `_tls_index`. larp-loader as VODKA and Tequila ship it maps the title as a library, turns each `mov rax, gs:[0x58]` of the title into a call to a thunk that adds the index Windows gave it, and sets `_tls_index` to 0, so the lookup read the host's own block, found no task token and every spawn was refused with 0. The core now reads the slot from the title's rewritten load in `pin_task` when a spawn native is offered and uses it for the lookup; a title with unchanged loads keeps the PE index, and no other slot is tried.
+- **`VISE::_CREATE_PED`, `_CREATE_OBJECT` and `_GIVE_ITEM_TO_PED` on hosts that rewrite the title's TLS loads (`core/`, #324):** since v0.8.0 the task token lookup read the script program only from the slot in the title's PE `_tls_index`. larp-loader as VODKA and Tequila ship it maps the title as a library, turns each `mov rax, gs:[0x58]` of the title into a call to a thunk that adds the index Windows gave it, and sets `_tls_index` to 0, so the lookup read the host's own block, found no task token and every request was refused with 0. The core now reads the slot from the title's rewritten load in `pin_task` when a spawn native is offered and uses it for the lookup; a title with unchanged loads keeps the PE index, and no other slot is tried.
 
 ## [0.8.0] - 2026-12-18
 
