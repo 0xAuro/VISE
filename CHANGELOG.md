@@ -10,16 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Planned (`vise-menu` Vehicle Cannon follow-up):** preload selected cannon vehicle model ahead of firing and add configurable aim pitch/height & launch style controls.
 
-### Added
-
-- **Rename the game's own words and take stock phone rows (`core/`, `plugins/luau/`):** `vise.gameui.text_override(hash, text)` (C `text_override`) serves a script's words in place of a title text until `text_clear` or unload. `vise.gameui.phone.select_watch(hash, on?)` and `select_poll(hash)` (C `phone_select_watch`/`phone_select_poll`) take the phone's Select events with a given parameter from the game and count them, so a stock screen such as Settings can act as a mod's own menu while it is up.
-
 ## [0.9.0] - 2026-12-19
 
 Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
 
 ### Added
 
+- **ABI 1.10 HUD Gradients, Clip Rects & RGBA Canvas (`sdk/include/vise.h`, `core/src/dx12_imgui_overlay.cpp`, #340):** bumps `VISE_ABI_MINOR` to `10` (strictly append-only, backward-compatible with ABI 1.0–1.9 plugins) and exposes `draw_rect_gradient` (`VISE_GRADIENT_HORIZONTAL` / `VISE_GRADIENT_VERTICAL`), `push_clip_rect` / `pop_clip_rect`, and `create_canvas` / `update_canvas` / `draw_canvas` / `destroy_canvas` on `vise_draw_api_v1`.
+- **Game Text Overrides & Phone Select Watch (`core/`, `plugins/luau/`, #341):** adds `vise.gameui.text_override(hash, text)` (C `text_override`) to replace stock title text hashes until `text_clear` or unload, plus `vise.gameui.phone.select_watch(hash, on?)` / `select_poll(hash)` (C `phone_select_watch` / `phone_select_poll`) so stock phone screens like Settings can act as native mod menus.
 - **ViceHook `v0.15.0` / `v0.16.0` / `v0.17.0` ABI Parity & Kerosene `v0.13.5-alpha` (`compat/vicehook/`, `packaging/kerosene.json`, `scripts/Install-VISE.cmd`, `scripts/vise-manage.py`):** expands `ViceHook.dll` to **152 exports**, adding custom fonts & animated GIF playback (`createFont`, `getTextWidthFont`, `getImageInfo`, `drawImageFrame`), runtime text label overrides (`textLabelSet`, `textLabelClear`, `textLabelGet`), HUD choice prompts (`hudPromptFor`), spatial audio movement (`audioMove`), `createTexture("game-picture:<name>")`, colored map markers (`mapMarkerColour` / `VH_MARKER_COLOUR_*`), and `gameImageSet`. Updates the offline bundled Kerosene to `v0.13.5-alpha`, neutralizes conflicting `auto` extra hotkeys to `none`, and forces `update_check=0` so Kerosene's out-of-date nag never interrupts gameplay.
 - **Runtime Texture Addition Plugin (`plugins/vise-textures/`, `scripts/stream-texture/`, #331):** adds `vise-textures.asi` and `dgtex.py` to add custom textures into game pools at runtime without repacking `.rpf` archives (with SEH guards, 1 GiB cap, and portable Windows/Linux pool-path parsing).
 - **Weapon-Wheel Item Registration (`core/`, `plugins/luau/`):** `vise.item.register_wheel_item` clones a 1.0.2.1 wheel row (items `0x0ABB9AA8+0x18`, extras `+0x30`, records `0x0ABB75A0+0x58`, looks `+0x110`; layout from stinkysmegma) into VISE-owned buffers and publishes a `VISE_WHEEL_*` text label for a custom name (`is_registered`, `list_registered`, `is_available`). Stock rows are untouched and headers restore cleanly on shutdown.
