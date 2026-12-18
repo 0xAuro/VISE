@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 9
+#define VISE_ABI_MINOR 10
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -137,6 +137,12 @@ enum {
 /* 2D immediate-mode overlay drawing primitives passed to vise_hud_fn (ABI 1.4).
  * Coordinates are in pixels (origin top-left); RGBA channels are 0.0f..1.0f.
  * Borrowed table valid only for the duration of the vise_hud_fn callback. */
+/* Gradient directions for vise_draw_api_v1::draw_rect_gradient (ABI 1.10). */
+enum {
+    VISE_GRADIENT_HORIZONTAL = 0, /* Left (r0..a0) -> Right (r1..a1) */
+    VISE_GRADIENT_VERTICAL   = 1  /* Top (r0..a0) -> Bottom (r1..a1) */
+};
+
 typedef struct vise_draw_api_v1 {
     uint32_t size; /* sizeof(vise_draw_api_v1) */
     void *ctx;
@@ -198,6 +204,43 @@ typedef struct vise_draw_api_v1 {
         int32_t weight,
         float *out_width,
         float *out_height);
+
+    /* ABI 1.10: hardware linear gradient rect, clip rect stack, and RGBA
+     * canvas/sprite helpers backed by the DX12 ImGui overlay. Present when
+     * size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void *). */
+    void (VISE_CALL *draw_rect_gradient)(
+        void *ctx,
+        float x, float y, float w, float h,
+        float r0, float g0, float b0, float a0,
+        float r1, float g1, float b1, float a1,
+        int32_t direction);
+
+    void (VISE_CALL *push_clip_rect)(
+        void *ctx,
+        float x, float y, float w, float h);
+
+    void (VISE_CALL *pop_clip_rect)(
+        void *ctx);
+
+    uint32_t (VISE_CALL *create_canvas)(
+        void *ctx,
+        uint32_t width, uint32_t height);
+
+    int32_t (VISE_CALL *update_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        const uint8_t *rgba, size_t byte_len,
+        uint32_t stride_bytes);
+
+    int32_t (VISE_CALL *draw_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        float x, float y, float w, float h,
+        float r, float g, float b, float a);
+
+    void (VISE_CALL *destroy_canvas)(
+        void *ctx,
+        uint32_t canvas_id);
 } vise_draw_api_v1;
 
 /* Per-frame 2D overlay / HUD draw callback invoked on the overlay render thread
