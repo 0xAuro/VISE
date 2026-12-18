@@ -166,7 +166,7 @@ class _Chan:
         self.payload = payload  # kind0 tuple, kind2 float, kind4 (bits, q, off, ints)
 
 
-def _build_channels(tracks, frames, bits):
+def _build_channels(tracks, frames, bits, root_space="native"):
     # Stock .#cd files sort tracks ascending by bone hash inside each kind group.
     keyed = []
     for tr in tracks:
@@ -185,6 +185,15 @@ def _build_channels(tracks, frames, bits):
         if not keys:
             raise SystemExit(f"track {ti} has no keyframes")
         series = _resample(keys, frames)
+        if kind_name == "boneRotation" and bone in (0, joaat("skel_root")) and root_space == "relative":
+            # CTaskScriptedAnimation (0x04A4E870) starts task+0x8D0 with
+            # B = (0, 0, 1, 0), a 180-degree Z rotation, NOT identity.
+            # For a desired heading-relative Q, store B^-1 * Q so that
+            # B * (B^-1 * Q) = Q. B^-1 = (0, 0, -1, 0); quaternion signs
+            # are equivalent, so canonicalization still permits w >= 0.
+            # task+0x8C0 = (0, 1, 0, 0) is a different basis, not a pelvis
+            # rotation; do not apply either correction to child bones.
+            series = [_canonicalize_quat(_qmul((0, 0, -1, 0), q)) for q in series]
         built_tracks.append((bone, kind_hash, fmt))
         if kind_name == "boneRotation" and all(_nearly_equal(s, series[0]) for s in series):
             channels.append(_Chan(0, ti, 0, series[0][:3]))
@@ -327,7 +336,16 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         fps = float(clip.get("fps") or 30)
         if fps <= 0:
             raise SystemExit(f"{name}: fps must be above 0")
-        raw_tracks = clip.get("tracks") or []
+        raw_tracks = list(clip.get("tracks") or [])
+        root_space = clip.get("root_space", "relative")
+        if root_space not in ("relative", "native"):
+            raise SystemExit(f"{name}: root_space must be relative or native")
+        if root_space == "relative" and not any(
+            tr.get("kind") == "boneRotation" and _bone_hash(tr["bone"]) in (0, joaat("skel_root"))
+            for tr in raw_tracks
+        ):
+            # Missing root channels otherwise leave the task's half-turn intact.
+            raw_tracks.append({"bone": "skel_root", "kind": "boneRotation", "keyframes": [[0, 0, 0, 1]]})
         if "frames" in clip and clip["frames"] is not None:
             frames = int(clip["frames"])
         else:
@@ -336,7 +354,7 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
                 frames = max(frames, len(tr.get("keyframes") or []))
         if frames < 1:
             raise SystemExit(f"{name}: frame count must be at least 1")
-        built_tracks, channels = _build_channels(raw_tracks, frames, int(clip.get("bits") or bits))
+        built_tracks, channels = _build_channels(raw_tracks, frames, int(clip.get("bits") or bits), root_space)
         spans = _split_spans(frames, clip.get("max_block_frames", max_block_frames))
         blocks = []
         for start, count in spans:
@@ -596,7 +614,7 @@ def wave_rotation(amplitude, frames, phase=0.0, base=(0.0, 0.0, 0.0, 1.0), axis=
 
 
 def smoke_clips():
-    """static_pose (kind 0 identity) and wave_test (natural GTA VI male right-arm wave)."""
+    """Heading-relative static_pose and natural GTA VI male right-arm wave."""
     static = {
         "name": "static_pose",
         "fps": 30,
@@ -641,13 +659,22 @@ def luau_script(dict_name, clip_names):
         return s.replace("\\", "\\\\").replace('"', '\\"')
     lines = [
         "-- Plays the compiled clip dictionary once vise-vfs has registered it.",
+        "local ready = false",
         "vise.events.on(\"vise.vfs.anim_registered\", function(name)",
-        f"    if name ~= \"{esc(dict_name)}\" then",
+        f"    if name == \"{esc(dict_name)}\" then ready = true end",
+        "end)",
+        "vise.on_tick(function()",
+        "    if not ready or not vise.native.available() then",
         "        return",
         "    end",
+        "    local ped = vise.native.call(\"PLAYER::PLAYER_PED_ID\", \"->h\")",
+        "    if not vise.native.handle_valid(ped) then",
+        "        return",
+        "    end",
+        "    ready = false",
     ]
     for clip in clip_names:
-        lines.append(f"    vise.anim.play(\"{esc(dict_name)}\", \"{esc(clip)}\")")
+        lines.append(f"    vise.anim.play(ped, \"{esc(dict_name)}\", \"{esc(clip)}\")")
     lines.append("end)")
     lines.append("")
     return "\n".join(lines)

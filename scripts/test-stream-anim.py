@@ -65,8 +65,9 @@ class HeaderTests(unittest.TestCase):
         anim = clip["anims"][0]
         self.assertEqual(anim["frames"], 2)
         self.assertEqual(len(anim["blocks"]), 1)
-        self.assertEqual(anim["blocks"][0]["counts"][0], 1)
-        xyz = anim["blocks"][0]["channels"][0]["xyz"]
+        self.assertEqual(anim["blocks"][0]["counts"][0], 2)
+        track_index = next(i for i, t in enumerate(anim["tracks"]) if t["bone"] == zcd_write.joaat("root"))
+        xyz = next(c["xyz"] for c in anim["blocks"][0]["channels"] if c["item"] >> 2 == track_index)
         self.assertEqual(xyz, (0.0, 0.0, 0.0))
         self.assertEqual(sum(bl["frames"] for bl in anim["blocks"]), anim["frames"] + len(anim["blocks"]) - 1)
 
@@ -99,7 +100,7 @@ class SmokeTests(unittest.TestCase):
             zcd_write.joaat(b)
             for b in ("skel_r_clavicle", "skel_r_upperarm", "skel_r_forearm", "skel_r_hand")
         )
-        self.assertEqual([t["bone"] for t in wave["tracks"]], expected_bones)
+        self.assertEqual([t["bone"] for t in wave["tracks"]], sorted(expected_bones + [zcd_write.joaat("skel_root")]))
         self.assertEqual([b for b, _ in input_tracks], expected_bones)
         expected = []
         for _, keyframes in input_tracks:
@@ -160,6 +161,66 @@ class SmokeTests(unittest.TestCase):
         bad = zcd_inspect.inspect_bytes(bytes(broken))
         self.assertFalse(bad["valid"])
         self.assertTrue(any("crTags" in e for e in bad["errors"]))
+
+
+class RootBasisTests(unittest.TestCase):
+    def _root(self, clip):
+        report = zcd_inspect.inspect_bytes(zcd_write.compile_clips("root_test", [clip]))
+        self.assertTrue(report["valid"], report.get("errors"))
+        anim = report["clips"][0]["anims"][0]
+        index = next(i for i, t in enumerate(anim["tracks"]) if t["bone"] in (0, zcd_write.joaat("skel_root")))
+        channel = next(c for c in anim["blocks"][0]["channels"] if c["item"] >> 2 == index)
+        return _canon(*channel["xyz"], math.sqrt(max(0, 1 - sum(v * v for v in channel["xyz"]))))
+
+    def test_smoke_root_cancels_task_half_turn(self):
+        for clip in zcd_write.smoke_clips():
+            stored = self._root(clip)
+            effective = zcd_write._qmul((0, 0, 1, 0), stored)
+            self.assertAlmostEqual(abs(effective[3]), 1)
+            self.assertEqual(effective[:3], (0, 0, 0))
+
+    def test_explicit_root_names_hashes_and_authored_turn(self):
+        desired = (0, 0, math.sin(0.3), math.cos(0.3))
+        for bone in ("SKEL_ROOT", zcd_write.joaat("skel_root"), 0, "0x0"):
+            clip = {"name": "turn", "tracks": [{"bone": bone, "kind": "boneRotation", "keyframes": [desired]}]}
+            stored = self._root(clip)
+            effective = zcd_write._qmul((0, 0, 1, 0), stored)
+            self.assertAlmostEqual(abs(sum(a * b for a, b in zip(effective, desired))), 1, places=6)
+            self.assertEqual(len(clip["tracks"]), 1)  # Compilation never mutates the spec.
+
+    def test_native_root_is_not_corrected_twice(self):
+        clip = {"name": "native", "root_space": "native", "tracks": [
+            {"bone": "skel_root", "kind": "boneRotation", "keyframes": [[0, 0, 1, 0]]},
+        ]}
+        self.assertEqual(self._root(clip), (0, 0, 1, 0))
+        with self.assertRaises(SystemExit):
+            zcd_write.compile_clips("bad", [{"name": "bad", "root_space": "typo"}])
+
+    def test_moving_root_and_pelvis_remain_independent(self):
+        desired = [(0, 0, math.sin(a), math.cos(a)) for a in (0.15, 0.3, 0.45)]
+        pelvis = _canon(0.1, 0.2, 0.3, 0.9)
+        clip = {"name": "turn", "tracks": [
+            {"bone": "skel_root", "kind": "boneRotation", "keyframes": desired},
+            {"bone": "skel_pelvis", "kind": "boneRotation", "keyframes": [pelvis]},
+        ]}
+        report = zcd_inspect.inspect_bytes(zcd_write.compile_clips("turn", [clip]))
+        self.assertTrue(report["valid"], report.get("errors"))
+        anim = report["clips"][0]["anims"][0]
+        for index, track in enumerate(anim["tracks"]):
+            channels = [c for c in anim["blocks"][0]["channels"] if c["item"] >> 2 == index]
+            if track["bone"] == zcd_write.joaat("skel_pelvis"):
+                for a, b in zip(channels[0]["xyz"], pelvis[:3]):
+                    self.assertAlmostEqual(a, b, places=6)
+                continue
+            xyz = []
+            for slot in range(3):
+                ch = next(c for c in channels if c["item"] & 3 == slot)
+                xyz.append(ch["values"] if ch["kind"] == 4 else [ch["value"]] * 3)
+            for frame, want in enumerate(desired):
+                components = [axis[frame] for axis in xyz]
+                stored = (*components, math.sqrt(max(0, 1 - sum(c * c for c in components))))
+                effective = zcd_write._qmul((0, 0, 1, 0), stored)
+                self.assertAlmostEqual(abs(sum(a * b for a, b in zip(effective, want))), 1, places=5)
 
 
 class SpecTests(unittest.TestCase):
@@ -246,7 +307,8 @@ class SpecTests(unittest.TestCase):
             self.assertTrue(zcd.is_file())
             text = luau.read_text(encoding="utf-8")
             self.assertIn('vise.events.on("vise.vfs.anim_registered"', text)
-            self.assertIn('vise.anim.play("custom@wave", "wave_hi")', text)
+            self.assertIn('vise.anim.play(ped, "custom@wave", "wave_hi")', text)
+            self.assertIn('vise.native.call("PLAYER::PLAYER_PED_ID", "->h")', text)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(zcd_inspect.main([str(zcd)]), 0)
             raw = zcd.read_bytes()[16:]
