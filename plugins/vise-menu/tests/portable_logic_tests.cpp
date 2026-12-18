@@ -12,8 +12,10 @@
 #include "leonida_landmarks.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
+#include "menu_banner.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
+#include "vise_version.h"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
@@ -4780,6 +4782,176 @@ void test_title_tls_decode() {
     CHECK(decode_title_tls_thunk(nullptr) == -1);
 }
 
+int rgb_dist2(vise_menu::banner::Rgba a, vise_menu::banner::Rgba b) noexcept {
+    const int dr = static_cast<int>(a.r) - static_cast<int>(b.r);
+    const int dg = static_cast<int>(a.g) - static_cast<int>(b.g);
+    const int db = static_cast<int>(a.b) - static_cast<int>(b.b);
+    return dr * dr + dg * dg + db * db;
+}
+
+float rgb_luma(vise_menu::banner::Rgba c) noexcept {
+    return 0.2126f * static_cast<float>(c.r) + 0.7152f * static_cast<float>(c.g) +
+           0.0722f * static_cast<float>(c.b);
+}
+
+bool banner_point_inside(const vise_menu::banner::BannerGeometry& g, vise_menu::banner::Vec2 p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= g.x - 0.05f && p.x <= g.x + g.w + 0.05f &&
+           p.y >= g.y - 0.05f && p.y <= g.y + g.h + 0.05f;
+}
+
+void test_menu_banner_geometry_and_theme_colors() {
+    using namespace vise_menu::banner;
+    char expected_badge[16]{};
+    std::snprintf(expected_badge, sizeof(expected_badge), "v%d.%d.%d", vise_menu::kViseVersionMajor,
+                  vise_menu::kViseVersionMinor, vise_menu::kViseVersionPatch);
+    const std::string_view badge(vise_menu::kViseVersionText.badge);
+    const std::string_view build(vise_menu::kViseVersionText.build);
+    CHECK(badge == expected_badge);
+    CHECK(badge.size() >= 2u);
+    const bool build_has_version = build.find(expected_badge + 1) != std::string_view::npos;
+    const bool build_has_game = build.find(vise_menu::kViseTargetGameBuild) != std::string_view::npos;
+    CHECK(build.starts_with("vise-menu "));
+    CHECK(build_has_version);
+    CHECK(build_has_game);
+
+    const ThemeSource classic = theme_palette(0);
+    const ThemeSource bogus = theme_palette(99);
+    const ThemeSource negative = theme_palette(-4);
+    CHECK(classic.accent == bogus.accent);
+    CHECK(classic.header_tl == negative.header_tl);
+    CHECK(classic.footer_bg == bogus.footer_bg);
+
+    Rgba accents[kMenuThemeCount]{};
+    Rgba beams[kMenuThemeCount]{};
+    for (int theme = 0; theme < kMenuThemeCount; ++theme) {
+        const ThemeSource src = theme_palette(theme);
+        const BannerColors colors = derive_banner_colors(src);
+        accents[theme] = colors.neon;
+        beams[theme] = colors.beam;
+        CHECK(colors.neon.r == src.accent.r);
+        CHECK(colors.neon.g == src.accent.g);
+        CHECK(colors.neon.b == src.accent.b);
+        CHECK(colors.footer_line.r == src.accent.r);
+        CHECK(colors.footer_line.g == src.accent.g);
+        CHECK(colors.badge_line.b == src.accent.b);
+        CHECK(colors.footer_bot == src.footer_bg);
+        CHECK(colors.beam.a >= 10 && colors.beam.a <= 40);
+        CHECK(colors.beam_soft.a >= 8 && colors.beam_soft.a <= 36);
+        CHECK(colors.grid.a >= 12 && colors.grid.a <= 64);
+        CHECK(colors.skyline.a >= 40 && colors.skyline.a <= 140);
+        const bool darker_skyline = rgb_luma(colors.skyline) < rgb_luma(src.header_bl) * 0.75f;
+        CHECK(darker_skyline);
+        CHECK(rgb_luma(colors.crumb_top) < 42.0f);
+        CHECK(rgb_luma(colors.crumb_bot) < 42.0f);
+        CHECK(colors.title.r == 255 && colors.title.g == 255 && colors.title.b == 255);
+        CHECK(colors.hairline.r > 230 && colors.hairline.g > 230 && colors.hairline.b > 230);
+        const bool beam_not_title = rgb_dist2(colors.beam, colors.title_sub) > 40;
+        const bool beam_not_fill = rgb_dist2(colors.beam, colors.badge_fill) > 40;
+        const bool fill_not_sky = rgb_dist2(colors.badge_fill, colors.sky_l) > 0;
+        const bool fill_not_horizon = rgb_dist2(colors.badge_fill, colors.horizon_l) > 0;
+        const bool fill_not_skyline = rgb_dist2(colors.badge_fill, colors.skyline) > 0;
+        CHECK(beam_not_title);
+        CHECK(beam_not_fill);
+        CHECK(fill_not_sky);
+        CHECK(fill_not_horizon);
+        CHECK(fill_not_skyline);
+        const bool not_shared_purple = !(colors.beam.r == 114 && colors.beam.g == 38 && colors.beam.b == 126);
+        CHECK(not_shared_purple);
+        for (int other_id = 0; other_id < kMenuThemeCount; ++other_id) {
+            if (other_id == theme) {
+                continue;
+            }
+            const bool closer = rgb_dist2(colors.beam, src.accent) < rgb_dist2(colors.beam, theme_palette(other_id).accent);
+            CHECK(closer);
+        }
+    }
+    for (int i = 0; i < kMenuThemeCount; ++i) {
+        for (int j = i + 1; j < kMenuThemeCount; ++j) {
+            const bool accents_differ = rgb_dist2(accents[i], accents[j]) > 800;
+            const bool beams_differ = rgb_dist2(beams[i], beams[j]) > 800;
+            CHECK(accents_differ);
+            CHECK(beams_differ);
+        }
+    }
+
+    const float cases[][4] = {
+        {30.0f, 40.0f, 280.0f, 72.0f},
+        {80.0f, 60.0f, 432.0f, 103.0f},
+        {12.0f, 18.0f, 864.0f, 206.0f},
+        {0.0f, 0.0f, 160.0f, 48.0f},
+    };
+    Vec2 points[kBannerMeshPoints]{};
+    for (const float* cs : {cases[0], cases[1], cases[2], cases[3]}) {
+        const BannerGeometry g = build_banner_geometry(cs[0], cs[1], cs[2], cs[3]);
+        CHECK(std::fabs(g.x - cs[0]) < 0.001f);
+        CHECK(std::fabs(g.w - cs[2]) < 0.001f);
+        CHECK(std::fabs(g.h - cs[3]) < 0.001f);
+        const int count = collect_banner_points(g, points, kBannerMeshPoints);
+        CHECK(count == kBannerMeshPoints);
+        for (int i = 0; i < count; ++i) {
+            const bool in = banner_point_inside(g, points[i]);
+            CHECK(in);
+        }
+        const BannerGeometry again = build_banner_geometry(cs[0], cs[1], cs[2], cs[3]);
+        CHECK(again.badge.x0 == g.badge.x0);
+        CHECK(again.beams[0].p[2].y == g.beams[0].p[2].y);
+
+        if (g.w >= 200.0f && g.h >= 64.0f) {
+            CHECK(g.badge.x0 > g.x + g.w * 0.55f);
+            CHECK(g.badge.x1 <= g.x + g.w + 0.05f);
+            CHECK(g.badge.y1 < g.y + g.h * 0.55f);
+            CHECK(g.badge.x1 - g.badge.x0 >= 40.0f);
+            CHECK(g.hairline.y0 <= g.y + 0.05f);
+            CHECK(g.hairline.y1 < g.y + g.h * 0.20f);
+            CHECK(g.neon_core.y1 <= g.y + g.h + 0.05f);
+            CHECK(g.neon_core.y0 > g.y + g.h * 0.85f);
+            CHECK(g.neon_glow.y1 <= g.neon_core.y0 + 0.05f);
+            for (int i = kPtBeam; i < kPtGridFan; ++i) {
+                const bool in_header = banner_point_inside(g, points[i]);
+                CHECK(in_header);
+            }
+            for (int i = kPtGridFan; i < kPtTrunk; ++i) {
+                const bool low = points[i].y > g.y + g.h * 0.45f;
+                CHECK(low);
+            }
+            for (int i = kPtTrunk; i < kPtTower; ++i) {
+                const bool on_left = points[i].x <= g.x + g.w * 0.32f;
+                CHECK(on_left);
+            }
+            for (int i = kPtTower; i < kPtTick; ++i) {
+                const bool on_right = points[i].x >= g.x + g.w * 0.60f;
+                CHECK(on_right);
+            }
+            for (int i = 0; i < kBannerBeamCount; ++i) {
+                CHECK(quad_area(g.beams[i]) > 40.0f);
+            }
+            CHECK(quad_area(g.palm_trunk) > 10.0f);
+            CHECK(quad_area(g.crown_gem) > 2.0f);
+            for (int i = 0; i < kSkylineTowerCount; ++i) {
+                CHECK(quad_area(g.towers[i]) > 8.0f);
+                const bool below_badge = g.towers[i].p[2].y >= g.badge.y1 - 0.5f;
+                CHECK(below_badge);
+            }
+        }
+    }
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const BannerGeometry bad = build_banner_geometry(nan, inf, -20.0f, 0.0f);
+    CHECK(std::isfinite(bad.x));
+    CHECK(std::isfinite(bad.y));
+    CHECK(bad.w >= 8.0f);
+    CHECK(bad.h >= 8.0f);
+    const int bad_count = collect_banner_points(bad, points, kBannerMeshPoints);
+    CHECK(bad_count == kBannerMeshPoints);
+    for (int i = 0; i < bad_count; ++i) {
+        const bool in = banner_point_inside(bad, points[i]);
+        CHECK(in);
+    }
+    CHECK(collect_banner_points(bad, nullptr, kBannerMeshPoints) < 0);
+    CHECK(collect_banner_points(bad, points, 4) < 0);
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -4843,6 +5015,7 @@ int main() {
     test_criminal_profile();
     test_relationship_logic();
     test_row_key_bindings_portable();
+    test_menu_banner_geometry_and_theme_colors();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

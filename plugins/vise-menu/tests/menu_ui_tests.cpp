@@ -4,6 +4,7 @@
 #include "../src/loadout_presets.hpp"
 #include "../src/luau_script_manager.hpp"
 #include "../src/menu_settings.hpp"
+#include "../src/menu_banner.hpp"
 #include "../src/menu_ui.hpp"
 #include "../src/natives.hpp"
 #include "../src/object_ped_catalog.hpp"
@@ -14049,6 +14050,149 @@ void test_story_flow_page_gate_and_pass() {
     trainer.detach_host();
 }
 
+// Headless ImDrawList check for the procedural banner. Anti-aliased fringe
+// vertices sit about a pixel outside the shape, so bounds are padded. Counts
+// are lower bounds: exact vertex totals shift with the ImGui AA path.
+void test_banner_render_vertices() {
+    IMGUI_CHECKVERSION();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    ImFont* font = io.Fonts->AddFontDefault();
+    unsigned char* tex_pixels = nullptr;
+    int tex_w = 0;
+    int tex_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&tex_pixels, &tex_w, &tex_h);
+
+    vise_menu::MenuUi ui{};
+    ui.set_page_builder([](const std::string& id) {
+        vise_menu::MenuPage page{};
+        page.id = id;
+        page.subtitle = "Banner";
+        page.rows.push_back(make_action("One"));
+        page.rows.push_back(make_action("Two"));
+        page.rows.push_back(make_action("Three"));
+        return page;
+    });
+    ui.set_open(true);
+
+    vise_menu::HudState hud{};
+    hud.show_speedometer = false;
+
+    const ImU32 rgb_mask = IM_COL32(255, 255, 255, 0);
+    const auto same_rgb = [rgb_mask](ImU32 col, int r, int g, int b) noexcept {
+        const ImU32 want = IM_COL32(r, g, b, 0);
+        return (col & rgb_mask) == (want & rgb_mask);
+    };
+
+    for (int theme = 0; theme < static_cast<int>(vise_menu::ThemeId::Count); ++theme) {
+        vise_menu::MenuSettings settings = ui.settings();
+        settings.theme = theme;
+        settings.show_telemetry_hud = false;
+        settings.show_perf_hud = false;
+        settings.picture_previews = false;
+        settings.menu_opacity = 0.95f;
+        ui.set_settings(settings);
+
+        const vise_menu::MenuSettings applied = ui.settings();
+        const vise_menu::MenuLayout layout =
+            vise_menu::compute_menu_layout(applied, 1920.0f, 1080.0f, false);
+        const vise_menu::banner::BannerColors tone =
+            vise_menu::banner::derive_banner_colors(vise_menu::banner::theme_palette(applied.theme));
+        const vise_menu::banner::BannerGeometry geom = vise_menu::banner::build_banner_geometry(
+            layout.menu_x, layout.menu_y, layout.menu_w, layout.header_h);
+
+        io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        const int before = dl->VtxBuffer.Size;
+        ui.render(dl, 1920.0f, 1080.0f, font, font, font, hud, 1.0f / 60.0f);
+        const int after = dl->VtxBuffer.Size;
+
+        const float hx0 = layout.menu_x - 6.0f;
+        const float hy0 = layout.menu_y - 6.0f;
+        const float hx1 = layout.menu_x + layout.menu_w + 6.0f;
+        const float hy1 = layout.menu_y + layout.header_h + 6.0f;
+        const float header_bottom = layout.menu_y + layout.header_h;
+        // Core neon is the bottom ~3px. Corner ticks sit higher (~0.055h), and the
+        // breadcrumb accent is only a few pixels wide on the left, so a right-edge
+        // hit in this band is the neon rule itself.
+        const float band_top = header_bottom - 3.0f;
+        const float band_bot = header_bottom + 2.0f;
+        const float right_x = layout.menu_x + layout.menu_w - 12.0f;
+        const float bx0 = geom.badge.x0 - 8.0f;
+        const float by0 = geom.badge.y0 - 8.0f;
+        const float bx1 = geom.badge.x1 + 8.0f;
+        const float by1 = geom.badge.y1 + 8.0f;
+
+        int beam_n = 0;
+        int beam_soft_n = 0;
+        int beam_outside = 0;
+        int neon_n = 0;
+        int neon_right_n = 0;
+        int badge_n = 0;
+        int badge_outside = 0;
+        int white_n = 0;
+
+        for (int i = before; i < after; ++i) {
+            const ImDrawVert& v = dl->VtxBuffer[i];
+            const bool in_header = v.pos.x >= hx0 && v.pos.x <= hx1 && v.pos.y >= hy0 && v.pos.y <= hy1;
+            if (same_rgb(v.col, tone.beam.r, tone.beam.g, tone.beam.b)) {
+                ++beam_n;
+                if (!in_header) {
+                    ++beam_outside;
+                }
+            }
+            if (same_rgb(v.col, tone.beam_soft.r, tone.beam_soft.g, tone.beam_soft.b)) {
+                ++beam_soft_n;
+                if (!in_header) {
+                    ++beam_outside;
+                }
+            }
+            const bool in_band = v.pos.x >= hx0 && v.pos.x <= hx1 && v.pos.y >= band_top && v.pos.y <= band_bot;
+            if (in_band && same_rgb(v.col, tone.neon.r, tone.neon.g, tone.neon.b)) {
+                ++neon_n;
+                if (v.pos.x >= right_x) {
+                    ++neon_right_n;
+                }
+            }
+            if (same_rgb(v.col, tone.badge_fill.r, tone.badge_fill.g, tone.badge_fill.b)) {
+                const bool in_badge = v.pos.x >= bx0 && v.pos.x <= bx1 && v.pos.y >= by0 && v.pos.y <= by1;
+                if (in_badge && in_header) {
+                    ++badge_n;
+                } else {
+                    ++badge_outside;
+                }
+            }
+            if (in_header && same_rgb(v.col, 255, 255, 255)) {
+                ++white_n;
+            }
+        }
+
+        const bool layout_ok = layout.menu_w >= 280.0f && layout.header_h >= 96.0f;
+        const bool drew = (after - before) > 100;
+        const bool beam_ok = beam_n >= 8 && beam_soft_n >= 8 && beam_outside == 0;
+        const bool neon_ok = neon_n >= 4 && neon_right_n >= 2;
+        const bool badge_ok = badge_n >= 4 && badge_outside == 0;
+        const bool white_ok = white_n >= 8;
+        CHECK(layout_ok);
+        CHECK(drew);
+        CHECK(beam_ok);
+        CHECK(neon_ok);
+        CHECK(badge_ok);
+        CHECK(white_ok);
+
+        ImGui::EndFrame();
+    }
+
+    ImGui::DestroyContext(ctx);
+}
+
 int run_hover_preview_tests();
 
 int main() {
@@ -14063,6 +14207,7 @@ int main() {
     test_float_slider_range_edges();
     test_reset_to_root();
     test_toast_expiry_and_headless_render();
+    test_banner_render_vertices();
     test_breadcrumb_scrollbar_and_feedback_events();
     test_telemetry_hud_and_themes();
     test_gamepad_navigation_and_combos();

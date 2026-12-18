@@ -1,5 +1,7 @@
 #include "menu_ui.hpp"
 
+#include "menu_banner.hpp"
+#include "vise_version.h"
 #include "input_nav.hpp"
 
 #include <imgui.h>
@@ -14,6 +16,8 @@
 #include <vector>
 
 namespace vise_menu {
+
+static_assert(static_cast<int>(ThemeId::Count) == banner::kMenuThemeCount);
 
 namespace {
 
@@ -41,70 +45,23 @@ struct ThemePalette {
     ImU32 toggle_on_sel;
 };
 
+ImU32 imu(banner::Rgba c) noexcept {
+    return IM_COL32(c.r, c.g, c.b, c.a);
+}
+
 ThemePalette palette_for(int theme_id) noexcept {
-    switch (static_cast<ThemeId>(theme_id)) {
-        case ThemeId::ViceDusk:
-            return {
-                IM_COL32(27, 53, 136, 250),   // #1B3588
-                IM_COL32(68, 42, 140, 250),
-                IM_COL32(114, 38, 126, 250),
-                IM_COL32(140, 44, 126, 250),  // #8C2C7E
-                IM_COL32(46, 232, 255, 255),  // Cyan accent
-                IM_COL32(46, 232, 255, 110),
-                IM_COL32(22, 13, 36, 242),
-                IM_COL32(46, 232, 255, 255),
-                IM_COL32(0, 124, 148, 255),
-            };
-        case ThemeId::Crimson:
-            return {
-                IM_COL32(186, 28, 42, 250),
-                IM_COL32(148, 20, 32, 250),
-                IM_COL32(102, 11, 20, 250),
-                IM_COL32(72, 7, 13, 250),
-                IM_COL32(255, 86, 102, 255),
-                IM_COL32(255, 86, 102, 110),
-                IM_COL32(34, 10, 14, 242),
-                IM_COL32(52, 232, 142, 255),
-                IM_COL32(13, 138, 78, 255),
-            };
-        case ThemeId::Emerald:
-            return {
-                IM_COL32(26, 145, 88, 250),
-                IM_COL32(20, 118, 70, 250),
-                IM_COL32(11, 80, 47, 250),
-                IM_COL32(7, 56, 32, 250),
-                IM_COL32(60, 232, 146, 255),
-                IM_COL32(60, 232, 146, 110),
-                IM_COL32(9, 30, 20, 242),
-                IM_COL32(68, 242, 155, 255),
-                IM_COL32(12, 125, 68, 255),
-            };
-        case ThemeId::Midnight:
-            return {
-                IM_COL32(36, 40, 50, 252),
-                IM_COL32(26, 30, 38, 252),
-                IM_COL32(16, 19, 25, 252),
-                IM_COL32(10, 12, 16, 252),
-                IM_COL32(240, 194, 84, 255),
-                IM_COL32(240, 194, 84, 110),
-                IM_COL32(13, 15, 20, 246),
-                IM_COL32(240, 194, 84, 255),
-                IM_COL32(158, 115, 18, 255),
-            };
-        case ThemeId::ClassicBlue:
-        default:
-            return {
-                IM_COL32(26, 84, 184, 250),   // #1A54B8
-                IM_COL32(22, 72, 164, 250),
-                IM_COL32(13, 53, 128, 250),   // #0D3580
-                IM_COL32(9, 38, 98, 250),
-                IM_COL32(78, 158, 255, 255),
-                IM_COL32(78, 158, 255, 115),
-                IM_COL32(9, 20, 38, 242),
-                IM_COL32(46, 230, 138, 255),
-                IM_COL32(13, 138, 78, 255),
-            };
-    }
+    const banner::ThemeSource s = banner::theme_palette(theme_id);
+    ThemePalette p{};
+    p.header_tl = imu(s.header_tl);
+    p.header_tr = imu(s.header_tr);
+    p.header_bl = imu(s.header_bl);
+    p.header_br = imu(s.header_br);
+    p.accent = imu(s.accent);
+    p.accent_dim = imu(s.accent_dim);
+    p.footer_bg = imu(s.footer_bg);
+    p.toggle_on = imu(s.toggle_on);
+    p.toggle_on_sel = imu(s.toggle_on_sel);
+    return p;
 }
 
 float snap_px(float v) noexcept {
@@ -1246,6 +1203,262 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     draw_utf8_text(dl, body_font, font_size, ImVec2(tx, ty),
                    scale_alpha(IM_COL32(242, 246, 252, 255), alpha),
                    display_text, max_text_w, fb);
+}
+
+float tracked_text_width(ImFont* font, float size, const char* text, float tracking) noexcept {
+    if (font == nullptr || text == nullptr || !(size > 0.0f)) {
+        return 0.0f;
+    }
+    float width = 0.0f;
+    int count = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        const char buf[2] = {*p, '\0'};
+        width += font->CalcTextSizeA(size, FLT_MAX, 0.0f, buf).x;
+        ++count;
+    }
+    if (count > 1) {
+        width += tracking * static_cast<float>(count - 1);
+    }
+    return width;
+}
+
+void draw_tracked_text(ImDrawList* dl, ImFont* font, float size, float x, float y, ImU32 col,
+                       const char* text, float tracking) noexcept {
+    if (dl == nullptr || font == nullptr || text == nullptr || !(size > 0.0f)) {
+        return;
+    }
+    float cursor = x;
+    for (const char* p = text; *p != '\0'; ++p) {
+        const char buf[2] = {*p, '\0'};
+        dl->AddText(font, size, ImVec2(cursor, y), col, buf);
+        cursor += font->CalcTextSizeA(size, FLT_MAX, 0.0f, buf).x + tracking;
+    }
+}
+
+void fill_banner_quad(ImDrawList* dl, const banner::Quad& q, ImU32 col) {
+    const ImVec2 p[4] = {
+        ImVec2(q.p[0].x, q.p[0].y),
+        ImVec2(q.p[1].x, q.p[1].y),
+        ImVec2(q.p[2].x, q.p[2].y),
+        ImVec2(q.p[3].x, q.p[3].y),
+    };
+    dl->AddConvexPolyFilled(p, 4, col);
+}
+
+void stroke_banner_seg(ImDrawList* dl, const banner::Seg& s, ImU32 col, float thickness) {
+    const float dx = s.a.x - s.b.x;
+    const float dy = s.a.y - s.b.y;
+    if (dx * dx + dy * dy < 0.64f) {
+        return;
+    }
+    dl->AddLine(ImVec2(s.a.x, s.a.y), ImVec2(s.b.x, s.b.y), col, thickness);
+}
+
+// Layered header: theme gradient, light beams, horizon grid, palm + skyline,
+// neon rule, wordmark, and the version pill. Every vertex comes from the
+// fixed banner mesh (no heap traffic).
+void draw_vise_banner(ImDrawList* dl, float x, float y, float w, float h,
+                      const banner::BannerColors& tone, float bg_opacity,
+                      ImFont* title_font, ImFont* bold_font,
+                      float text_scale, float ui_scale) {
+    if (dl == nullptr || !(w > 1.0f) || !(h > 1.0f)) {
+        return;
+    }
+    const banner::BannerGeometry g = banner::build_banner_geometry(x, y, w, h);
+    const float op = std::clamp(std::isfinite(bg_opacity) ? bg_opacity : 1.0f, 0.0f, 1.0f);
+    const float punch = op > 0.85f ? op : 0.85f;
+    const auto col = [](banner::Rgba c, float factor) noexcept {
+        return scale_alpha(imu(c), factor);
+    };
+
+    float y_a = g.y + g.h * 0.40f;
+    float y_b = g.y + g.h * 0.74f;
+    if (y_a < g.y + 1.0f) {
+        y_a = g.y + 1.0f;
+    }
+    if (y_b < y_a + 1.0f) {
+        y_b = y_a + 1.0f;
+    }
+    if (y_b > g.y + g.h - 1.0f) {
+        y_b = g.y + g.h - 1.0f;
+    }
+    const ImVec2 origin(g.x, g.y);
+    const ImVec2 span(g.x + g.w, g.y + g.h);
+    dl->AddRectFilledMultiColor(origin, ImVec2(span.x, y_a),
+                                col(tone.sky_l, op), col(tone.sky_r, op),
+                                col(tone.mid_r, op), col(tone.mid_l, op));
+    dl->AddRectFilledMultiColor(ImVec2(g.x, y_a), ImVec2(span.x, y_b),
+                                col(tone.mid_l, op), col(tone.mid_r, op),
+                                col(tone.low_r, op), col(tone.low_l, op));
+    dl->AddRectFilledMultiColor(ImVec2(g.x, y_b), span,
+                                col(tone.low_l, op), col(tone.low_r, op),
+                                col(tone.horizon_r, op), col(tone.horizon_l, op));
+
+    dl->AddRectFilledMultiColor(
+        ImVec2(g.sheen.x0, g.sheen.y0), ImVec2(g.sheen.x1, g.sheen.y1),
+        col(tone.hairline_sheen, op), scale_alpha(IM_COL32(255, 255, 255, 24), op),
+        IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
+
+    float line_w = g.h * 0.012f;
+    if (line_w < 1.0f) {
+        line_w = 1.0f;
+    }
+    if (line_w > 1.55f) {
+        line_w = 1.55f;
+    }
+    const ImU32 beam_col = col(tone.beam, op);
+    const ImU32 beam_soft = col(tone.beam_soft, op);
+    const ImU32 grid_col = col(tone.grid, op);
+    const ImU32 sky_col = col(tone.skyline, op);
+    const ImU32 neon_col = col(tone.neon, punch);
+    const ImU32 gem_col = col(tone.neon, op * 0.50f);
+
+    dl->PushClipRect(origin, span, true);
+    for (int i = 0; i < banner::kBannerBeamCount; ++i) {
+        fill_banner_quad(dl, g.beams[i], (i & 1) == 0 ? beam_soft : beam_col);
+    }
+    for (int i = 0; i < banner::kBannerGridFanCount; ++i) {
+        stroke_banner_seg(dl, g.grid_fan[i], grid_col, line_w);
+    }
+    for (int i = 0; i < banner::kBannerGridHorizCount; ++i) {
+        stroke_banner_seg(dl, g.grid_horiz[i], grid_col, line_w);
+    }
+    fill_banner_quad(dl, g.palm_trunk, sky_col);
+    for (int i = 0; i < banner::kPalmFrondCount; ++i) {
+        fill_banner_quad(dl, g.palm_fronds[i], sky_col);
+    }
+    fill_banner_quad(dl, g.crown_gem, gem_col);
+    for (int i = 0; i < banner::kSkylineTowerCount; ++i) {
+        fill_banner_quad(dl, g.towers[i], sky_col);
+        dl->AddLine(ImVec2(g.towers[i].p[3].x, g.towers[i].p[3].y),
+                    ImVec2(g.towers[i].p[2].x, g.towers[i].p[2].y),
+                    col(tone.neon, op * 0.70f), line_w);
+    }
+    for (int i = 0; i < banner::kSkylineAntennaCount; ++i) {
+        stroke_banner_seg(dl, g.antennas[i], col(tone.neon, op * 0.80f), line_w);
+    }
+    dl->PopClipRect();
+
+    dl->AddRectFilled(ImVec2(g.hairline.x0, g.hairline.y0), ImVec2(g.hairline.x1, g.hairline.y1),
+                      col(tone.hairline, punch));
+
+    const float shim_y0 = g.shimmer.a.y - 1.15f;
+    const float shim_y1 = g.shimmer.a.y + 1.15f;
+    const float shim_mid = g.x + g.w * 0.5f;
+    const ImU32 shim_hot = col(tone.shimmer, punch);
+    const ImU32 shim_edge = scale_alpha(imu(tone.shimmer), 0.0f);
+    dl->AddRectFilledMultiColor(ImVec2(g.x, shim_y0), ImVec2(shim_mid, shim_y1),
+                                shim_edge, shim_hot, shim_hot, shim_edge);
+    dl->AddRectFilledMultiColor(ImVec2(shim_mid, shim_y0), ImVec2(g.x + g.w, shim_y1),
+                                shim_hot, shim_edge, shim_edge, shim_hot);
+
+    dl->AddRectFilled(ImVec2(g.neon_glow.x0, g.neon_glow.y0), ImVec2(g.neon_glow.x1, g.neon_glow.y1),
+                      col(tone.neon_glow, punch));
+    dl->AddRectFilled(ImVec2(g.neon_core.x0, g.neon_core.y0), ImVec2(g.neon_core.x1, g.neon_core.y1),
+                      neon_col);
+
+    const ImU32 tick_col = col(tone.tick, punch);
+    for (int i = 0; i < banner::kCornerTickCount; ++i) {
+        stroke_banner_seg(dl, g.ticks[i], tick_col, line_w);
+    }
+
+    float font_mul = 1.0f;
+    if (std::isfinite(text_scale) && std::isfinite(ui_scale) && ui_scale > 0.01f) {
+        font_mul = text_scale / ui_scale;
+    }
+    if (!std::isfinite(font_mul) || font_mul < 0.50f) {
+        font_mul = 0.50f;
+    }
+    if (font_mul > 2.0f) {
+        font_mul = 2.0f;
+    }
+
+    if (title_font != nullptr) {
+        float vise_px = g.h * 0.40f * font_mul;
+        float menu_px = vise_px * 0.46f;
+        float vise_track = vise_px * 0.045f;
+        float menu_track = menu_px * 0.24f;
+        float gap = vise_px * 0.20f;
+        const float left_limit = g.x + g.w * 0.18f;
+        const float right_limit = g.badge.x0 - 8.0f;
+        float avail = right_limit - left_limit;
+        if (avail < 36.0f) {
+            avail = 36.0f;
+        }
+        for (int step = 0; step < 6; ++step) {
+            const float vw = tracked_text_width(title_font, vise_px, "VISE", vise_track);
+            const float mw = tracked_text_width(title_font, menu_px, "MENU", menu_track);
+            const float vh = title_font->CalcTextSizeA(vise_px, FLT_MAX, 0.0f, "VISE").y;
+            if ((vw + gap + mw) <= avail && vh <= g.h * 0.78f) {
+                break;
+            }
+            vise_px *= 0.88f;
+            menu_px = vise_px * 0.46f;
+            vise_track = vise_px * 0.045f;
+            menu_track = menu_px * 0.24f;
+            gap = vise_px * 0.20f;
+            if (vise_px < 11.0f) {
+                break;
+            }
+        }
+        const float vise_w = tracked_text_width(title_font, vise_px, "VISE", vise_track);
+        const float menu_w = tracked_text_width(title_font, menu_px, "MENU", menu_track);
+        const float block_w = vise_w + gap + menu_w;
+        const float vise_h = title_font->CalcTextSizeA(vise_px, FLT_MAX, 0.0f, "VISE").y;
+        const float menu_h = title_font->CalcTextSizeA(menu_px, FLT_MAX, 0.0f, "MENU").y;
+        float title_x = g.x + (g.w - block_w) * 0.5f;
+        if (title_x < left_limit) {
+            title_x = left_limit;
+        }
+        if (title_x + block_w > right_limit) {
+            title_x = right_limit - block_w;
+        }
+        if (title_x < g.x) {
+            title_x = g.x;
+        }
+        float title_y = g.y + (g.h - vise_h) * 0.5f - 1.0f;
+        if (title_y < g.y + 2.0f) {
+            title_y = g.y + 2.0f;
+        }
+        title_x = snap_px(title_x);
+        title_y = snap_px(title_y);
+        const float menu_x = title_x + vise_w + gap;
+        const float menu_y = snap_px(title_y + (vise_h - menu_h));
+        const ImU32 shadow = imu(tone.title_shadow);
+        const ImU32 kiss = col(tone.neon, 0.38f);
+        draw_tracked_text(dl, title_font, vise_px, title_x + 1.5f, title_y + 1.5f, shadow, "VISE", vise_track);
+        draw_tracked_text(dl, title_font, vise_px, title_x, title_y + 2.0f, kiss, "VISE", vise_track);
+        draw_tracked_text(dl, title_font, vise_px, title_x, title_y, imu(tone.title), "VISE", vise_track);
+        draw_tracked_text(dl, title_font, menu_px, menu_x + 1.0f, menu_y + 1.0f, shadow, "MENU", menu_track);
+        draw_tracked_text(dl, title_font, menu_px, menu_x, menu_y, imu(tone.title_sub), "MENU", menu_track);
+    }
+
+    const float rad = (g.badge.y1 - g.badge.y0) * 0.5f;
+    dl->AddRectFilled(ImVec2(g.badge.x0, g.badge.y0), ImVec2(g.badge.x1, g.badge.y1),
+                      col(tone.badge_fill, op), rad);
+    dl->AddRect(ImVec2(g.badge.x0, g.badge.y0), ImVec2(g.badge.x1, g.badge.y1),
+                col(tone.badge_line, punch), rad, ImDrawFlags_None, 1.15f);
+    ImFont* badge_font = bold_font != nullptr ? bold_font : title_font;
+    if (badge_font != nullptr) {
+        const char* badge = kViseVersionText.badge;
+        float bfs = (g.badge.y1 - g.badge.y0) * 0.56f;
+        if (bfs < 9.0f) {
+            bfs = 9.0f;
+        }
+        if (bfs > 13.5f) {
+            bfs = 13.5f;
+        }
+        const float inner = (g.badge.x1 - g.badge.x0) - 12.0f;
+        ImVec2 bsz = badge_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge);
+        if (inner > 4.0f && bsz.x > inner) {
+            bfs *= inner / bsz.x;
+            bsz = badge_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge);
+        }
+        const float bx = snap_px(g.badge.x0 + ((g.badge.x1 - g.badge.x0) - bsz.x) * 0.5f);
+        const float by = snap_px(g.badge.y0 + ((g.badge.y1 - g.badge.y0) - bsz.y) * 0.5f);
+        dl->AddText(badge_font, bfs, ImVec2(bx + 1.0f, by + 1.0f), IM_COL32(0, 0, 0, 150), badge);
+        dl->AddText(badge_font, bfs, ImVec2(bx, by), imu(tone.badge_text), badge);
+    }
 }
 
 } // namespace
@@ -2561,7 +2774,6 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const float body_ref = layout.body_ref;
         const float body_size = layout.body_size;
         const float sub_size = std::clamp(body_ref * 0.84f, 11.0f, 25.0f) * text_scale;
-        const float title_size = header_h * 0.44f * (text_scale / ui_scale);
 
         const float sub_y = menu_y + header_h;
         const char* script_banner = script_status_banner(hud.script_tick_status);
@@ -2575,69 +2787,32 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         // Soft drop shadow behind main menu column
         draw_drop_shadow(dl, ImVec2(menu_x, menu_y), ImVec2(menu_x + menu_w, menu_y + total_main_h));
 
+        const banner::BannerColors tone = banner::derive_banner_colors(banner::theme_palette(settings_.theme));
+
         // -----------------------------------------------------------------
-        // 1. Iconic GTAVMenuBase Header Banner
+        // 1. Layered VISE header — gradient, beams, skyline, neon, wordmark
+        // -----------------------------------------------------------------
+        draw_vise_banner(dl, menu_x, menu_y, menu_w, header_h, tone, bg_opacity,
+                         f_title, f_bold, text_scale, ui_scale);
+
+        // -----------------------------------------------------------------
+        // 2. Breadcrumb bar — theme-tinted night strip + accent rule
         // -----------------------------------------------------------------
         dl->AddRectFilledMultiColor(
-            ImVec2(menu_x, menu_y), ImVec2(menu_x + menu_w, menu_y + header_h),
-            scale_alpha(pal.header_tl, bg_opacity), scale_alpha(pal.header_tr, bg_opacity),
-            scale_alpha(pal.header_br, bg_opacity), scale_alpha(pal.header_bl, bg_opacity));
-
-        // Subtle top glossy highlight band
-        dl->AddRectFilledMultiColor(
-            ImVec2(menu_x, menu_y), ImVec2(menu_x + menu_w, menu_y + header_h * 0.46f),
-            IM_COL32(255, 255, 255, 30), IM_COL32(255, 255, 255, 20),
-            IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
-
-        // Subtle angled architectural sheen stripes clipped to banner
-        dl->PushClipRect(ImVec2(menu_x, menu_y), ImVec2(menu_x + menu_w, menu_y + header_h), true);
-        {
-            const float s1_x = menu_x + menu_w * 0.68f;
-            const ImVec2 stripe1[4] = {
-                ImVec2(s1_x, menu_y),
-                ImVec2(s1_x + 26.0f, menu_y),
-                ImVec2(s1_x - 14.0f, menu_y + header_h),
-                ImVec2(s1_x - 40.0f, menu_y + header_h),
-            };
-            dl->AddConvexPolyFilled(stripe1, 4, IM_COL32(255, 255, 255, 14));
-
-            const float s2_x = menu_x + menu_w * 0.84f;
-            const ImVec2 stripe2[4] = {
-                ImVec2(s2_x, menu_y),
-                ImVec2(s2_x + 12.0f, menu_y),
-                ImVec2(s2_x - 28.0f, menu_y + header_h),
-                ImVec2(s2_x - 40.0f, menu_y + header_h),
-            };
-            dl->AddConvexPolyFilled(stripe2, 4, IM_COL32(255, 255, 255, 10));
-        }
-        dl->PopClipRect();
-
-        // Crisp bottom accent hairline on banner
-        dl->AddRectFilled(
-            ImVec2(menu_x, menu_y + header_h - 2.0f),
-            ImVec2(menu_x + menu_w, menu_y + header_h),
-            scale_alpha(pal.accent, 0.85f));
-
-        // Centered stylized "VISE Menu" title with crisp drop shadow
-        const char* title_str = "VISE Menu";
-        const ImVec2 title_sz = f_title->CalcTextSizeA(title_size, FLT_MAX, 0.0f, title_str);
-        const float title_x = snap_px(menu_x + (menu_w - title_sz.x) * 0.5f);
-        const float title_y = snap_px(menu_y + (header_h - title_sz.y) * 0.5f - 1.0f);
-        dl->AddText(f_title, title_size, ImVec2(title_x + 2.0f, title_y + 2.0f), IM_COL32(0, 0, 0, 165), title_str);
-        dl->AddText(f_title, title_size, ImVec2(title_x + 1.0f, title_y + 1.0f), IM_COL32(0, 0, 0, 105), title_str);
-        dl->AddText(f_title, title_size, ImVec2(title_x, title_y), IM_COL32(255, 255, 255, 255), title_str);
-
-        // -----------------------------------------------------------------
-        // 2. Solid Black Breadcrumb Subheader Bar
-        // -----------------------------------------------------------------
-        dl->AddRectFilled(
             ImVec2(menu_x, sub_y),
             ImVec2(menu_x + menu_w, sub_y + sub_h),
-            scale_alpha(IM_COL32(0, 0, 0, 248), bg_opacity));
+            scale_alpha(imu(tone.crumb_top), bg_opacity),
+            scale_alpha(imu(tone.crumb_top), bg_opacity),
+            scale_alpha(imu(tone.crumb_bot), bg_opacity),
+            scale_alpha(imu(tone.crumb_bot), bg_opacity));
+        dl->AddRectFilled(
+            ImVec2(menu_x, sub_y),
+            ImVec2(menu_x + snap_px(std::clamp(3.0f * ui_scale, 2.0f, 5.0f)), sub_y + sub_h),
+            pal.accent);
         dl->AddLine(
             ImVec2(menu_x, sub_y + sub_h - 1.0f),
             ImVec2(menu_x + menu_w, sub_y + sub_h - 1.0f),
-            IM_COL32(255, 255, 255, 20), 1.0f);
+            scale_alpha(pal.accent, 0.35f), 1.0f);
 
         const ImVec2 cnt_sz = f_bold->CalcTextSizeA(sub_size, FLT_MAX, 0.0f, counter_buf);
         const float cnt_text_y = snap_px(sub_y + (sub_h - cnt_sz.y) * 0.5f);
@@ -2853,10 +3028,18 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     ImVec2(menu_x, bar_y0), ImVec2(bar_x1, bar_y1),
                     IM_COL32(244, 247, 252, 250), IM_COL32(244, 247, 252, 250),
                     IM_COL32(230, 236, 244, 248), IM_COL32(230, 236, 244, 248));
-                // Crisp 3px theme accent indicator on the left edge of active row
+                const float edge_w = snap_px(std::clamp(4.0f * ui_scale, 3.0f, 7.0f));
+                const float glow_w = snap_px(std::clamp(11.0f * ui_scale, edge_w + 4.0f, 18.0f));
                 dl->AddRectFilled(
-                    ImVec2(menu_x, bar_y0), ImVec2(menu_x + 3.0f, bar_y1),
+                    ImVec2(menu_x, bar_y0), ImVec2(menu_x + glow_w, bar_y1),
+                    scale_alpha(pal.accent, 0.20f));
+                dl->AddRectFilled(
+                    ImVec2(menu_x, bar_y0), ImVec2(menu_x + edge_w, bar_y1),
                     pal.accent);
+                dl->AddLine(ImVec2(menu_x, bar_y0), ImVec2(bar_x1, bar_y0),
+                            scale_alpha(pal.accent, 0.42f), 1.0f);
+                dl->AddLine(ImVec2(menu_x, bar_y1 - 1.0f), ImVec2(bar_x1, bar_y1 - 1.0f),
+                            scale_alpha(pal.accent, 0.26f), 1.0f);
             }
 
             const float scroll_reserve = has_scrollbar ? 7.0f : 0.0f;
@@ -3073,14 +3256,17 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         // -----------------------------------------------------------------
         // 4. Bottom Chevron Footer Bar
         // -----------------------------------------------------------------
-        dl->AddRectFilled(
+        dl->AddRectFilledMultiColor(
             ImVec2(menu_x, footer_y),
             ImVec2(menu_x + menu_w, footer_y + footer_h),
-            scale_alpha(pal.footer_bg, bg_opacity));
-        dl->AddLine(
+            scale_alpha(imu(tone.footer_top), bg_opacity),
+            scale_alpha(imu(tone.footer_top), bg_opacity),
+            scale_alpha(imu(tone.footer_bot), bg_opacity),
+            scale_alpha(imu(tone.footer_bot), bg_opacity));
+        dl->AddRectFilled(
             ImVec2(menu_x, footer_y),
-            ImVec2(menu_x + menu_w, footer_y),
-            IM_COL32(255, 255, 255, 26), 1.0f);
+            ImVec2(menu_x + menu_w, footer_y + snap_px(std::clamp(2.0f * ui_scale, 2.0f, 3.0f))),
+            pal.accent);
 
         const bool can_scroll_up = (scroll_offset_ > 0) || (selectable_total > 1);
         const bool can_scroll_dn = (scroll_offset_ + visible_rows < total_rows) || (selectable_total > 1);

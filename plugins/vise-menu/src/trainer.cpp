@@ -1,4 +1,5 @@
 #include "trainer.hpp"
+#include "vise_version.h"
 #include "addon_index.hpp"
 #include "menu_rows.hpp"
 #include "extra_catalog_data.hpp"
@@ -879,7 +880,7 @@ HazardKeep hazard_keep_for(const TrainerRuntimeExt& ext, vise::NativeHandle veh)
     return keep;
 }
 
-constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
+const char* const kViseMenuBuildInfo = kViseVersionText.build;
 
 [[nodiscard]] std::string lookup_vehicle_display_name(uint64_t model_hash) {
     if (model_hash == 0u) {
