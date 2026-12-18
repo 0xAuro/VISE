@@ -463,8 +463,9 @@ struct GameUiRuntime {
     // presented again before the queue moves on is not counted twice.
     void* phone_select_taken_record = nullptr;
     uint32_t phone_select_taken_hash = 0u;
-    // Unwatched select parameters already named in the log (8 per session).
-    std::array<uint32_t, 8> phone_select_seen{};
+    // Unwatched events (type << 32 | parameter) already named in the log
+    // (16 per session).
+    std::array<uint64_t, 16> phone_select_seen{};
     std::size_t phone_select_seen_count = 0u;
     struct PhoneMessageSource {
         uint64_t tables = 0u;

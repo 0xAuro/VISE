@@ -15881,6 +15881,44 @@ void phone_select_take_thunk(void* user)
     call.parameter = event[2];
 }
 
+// Names the first few other events seen while a watch is set, so a mod author
+// can find a row's parameter in the log.
+struct PhoneEventWords {
+    void* event = nullptr;
+    uint32_t words[4]{};
+};
+
+void phone_event_words_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneEventWords*>(user);
+    std::memcpy(call.words, call.event, sizeof(call.words));
+}
+
+void phone_select_name(GameUiRuntime& runtime, uint32_t channel, void* event) noexcept
+{
+    PhoneEventWords read{event};
+    if (invoke_guarded(phone_event_words_thunk, &read).faulted)
+        return;
+    const uint32_t type = read.words[0];
+    const uint32_t parameter = read.words[2];
+    const uint64_t key = (static_cast<uint64_t>(type ^ channel) << 32u) | parameter;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        for (std::size_t i = 0u; i < runtime.phone_select_seen_count; ++i) {
+            if (runtime.phone_select_seen[i] == key)
+                return;
+        }
+        if (runtime.phone_select_seen_count >= runtime.phone_select_seen.size())
+            return;
+        runtime.phone_select_seen[runtime.phone_select_seen_count++] = key;
+    }
+    char line[160] = {};
+    std::snprintf(line, sizeof(line),
+                  "game ui phone: channel 0x%08X event %08X %08X %08X %08X is not watched",
+                  channel, read.words[0], read.words[1], read.words[2], read.words[3]);
+    report(runtime, line);
+}
+
 // A Select whose parameter a mod watches (phone_select_watch) is taken from
 // the script: its type is cleared in the script's copy, as the home bridge does
 // for its own tiles, and the press is counted. True when the event was taken.
@@ -15889,8 +15927,10 @@ bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept
     PhoneSelectTakeCall call{event};
     if (invoke_guarded(phone_select_take_thunk, &call).faulted)
         return false;
-    if (call.type != phone_event_select || call.parameter == 0u)
+    if (call.type != phone_event_select || call.parameter == 0u) {
+        phone_select_name(runtime, phone_event_channel, event);
         return false;
+    }
     {
         std::unique_lock<std::mutex> guard(runtime.phone_mutex);
         GameUiRuntime::PhoneSelectWatch* watch = nullptr;
@@ -15901,20 +15941,8 @@ bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept
             }
         }
         if (!watch) {
-            // Name the first few other parameters seen while a watch is set,
-            // so a mod author can find a row's parameter in the log.
-            bool known = false;
-            for (const uint32_t seen : runtime.phone_select_seen)
-                known = known || seen == call.parameter;
-            if (!known && runtime.phone_select_seen_count < runtime.phone_select_seen.size()) {
-                runtime.phone_select_seen[runtime.phone_select_seen_count++] = call.parameter;
-                guard.unlock();
-                char line[96] = {};
-                std::snprintf(line, sizeof(line),
-                              "game ui phone: a select with parameter 0x%08X is not watched",
-                              call.parameter);
-                report(runtime, line);
-            }
+            guard.unlock();
+            phone_select_name(runtime, phone_event_channel, event);
             return false;
         }
         const bool again = runtime.phone_select_taken_record == event &&
@@ -15937,6 +15965,9 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
         g_phone_event_original.load(std::memory_order_acquire));
     const uint8_t present = original ? original(channel, event) : 0u;
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+    if (present && event && channel != phone_event_channel && runtime &&
+        runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u)
+        phone_select_name(*runtime, channel, event);
     if (!present || !event || channel != phone_event_channel) {
         if (runtime && channel == phone_event_channel && present == 0u) {
             phone_pager_gesture_close(*runtime);
