@@ -8092,10 +8092,27 @@ type ViseAnimPoseApi = {
     is_available: () -> boolean,
 }
 
+type ViseAnimGraphApi = {
+    list: () -> { ViseAnimCustomAsset },
+    has: (graph: string | number) -> boolean,
+    send_signal: (ped: number | string, signal: string | number) -> boolean,
+    trigger_event: (ped: number | string, event_hash: string | number) -> boolean,
+    set_bool: (ped: number | string, key: string | number, value: boolean, scope: number?) -> boolean,
+    set_float: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_int: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_hash: (ped: number | string, key: string | number, value: string | number, scope: number?) -> boolean,
+    get_bool: (ped: number | string, key: string | number) -> boolean,
+    get_float: (ped: number | string, key: string | number) -> number | boolean,
+    get_int: (ped: number | string, key: string | number) -> number | boolean,
+    get_hash: (ped: number | string, key: string | number) -> number | boolean,
+    request_transition: (ped: number | string, state: string | number, force: boolean?) -> boolean,
+}
+
 type ViseAnimApi = {
     flags: ViseAnimFlags,
     ik_flags: ViseAnimIkFlags,
     pose: ViseAnimPoseApi,
+    graph: ViseAnimGraphApi,
     hash: (value: string | number) -> number,
     dict_exists: (dict: string | number) -> boolean,
     request_dict: (dict: string | number) -> boolean,
