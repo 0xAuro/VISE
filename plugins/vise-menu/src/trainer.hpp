@@ -54,9 +54,9 @@
 
 namespace vise_menu {
 
-// Vehicle Cannon launch pose. Spawn is always in front of the ped along the
-// gameplay-camera yaw, never on the camera ray between an over-the-shoulder
-// camera and the ped's back.
+// Vehicle Cannon launch pose. Spawn sits ahead of the ped along the camera
+// yaw. A ray hit pulls the shell back so it does not embed in a wall, and a
+// blocked muzzle lifts it instead of stacking hulls on Jason.
 struct VehicleCannonLaunch {
     vise::Vec3 spawn_pos{};
     vise::Vec3 launch_dir{};
@@ -64,10 +64,14 @@ struct VehicleCannonLaunch {
 };
 
 [[nodiscard]] inline VehicleCannonLaunch compute_vehicle_cannon_launch(
-    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad) noexcept {
-    constexpr float kAheadOfPed = 8.0f;
-    constexpr float kPastPedOnCamRay = 7.5f;
-    constexpr float kLift = 0.6f;
+    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad,
+    float obstacle_dist = -1.0f) noexcept {
+    constexpr float kAheadOfPed = 14.0f;
+    constexpr float kPastPedOnCamRay = 12.0f;
+    constexpr float kLift = 1.35f;
+    constexpr float kHullClear = 4.5f;
+    constexpr float kMinAhead = 6.0f;
+    constexpr float kClearanceLift = 3.5f;
 
     const float yaw = std::isfinite(cam_rot_rad.z) ? cam_rot_rad.z : 0.0f;
     const float hx = -std::sin(yaw);
@@ -122,6 +126,45 @@ struct VehicleCannonLaunch {
     }
     out.launch_dir = aim;
     out.heading_rad = std::atan2(-hx, hy);
+
+    // obstacle_dist is metres from the camera along the aim. Pull the spawn
+    // back to hull-clear of that hit. If that point is still on the ped, lift
+    // over them and clip XY so the shell stays in front of the wall.
+    if (std::isfinite(obstacle_dist) && obstacle_dist > 1.0f) {
+        const float safe_along = std::max(0.75f, obstacle_dist - kHullClear);
+        const auto along_from_cam = [&](vise::Vec3 p) noexcept {
+            return (p.x - cam_pos.x) * aim.x +
+                   (p.y - cam_pos.y) * aim.y +
+                   (p.z - cam_pos.z) * aim.z;
+        };
+        if (along_from_cam(out.spawn_pos) > safe_along) {
+            const vise::Vec3 pulled{
+                cam_pos.x + aim.x * safe_along,
+                cam_pos.y + aim.y * safe_along,
+                cam_pos.z + aim.z * safe_along,
+            };
+            const float pulled_ahead =
+                (pulled.x - ped_pos.x) * hx + (pulled.y - ped_pos.y) * hy;
+            if (pulled_ahead >= kMinAhead) {
+                out.spawn_pos = pulled;
+            } else {
+                const vise::Vec3 high{
+                    ped_pos.x + hx * kMinAhead,
+                    ped_pos.y + hy * kMinAhead,
+                    ped_pos.z + kClearanceLift,
+                };
+                if (along_from_cam(high) > safe_along) {
+                    out.spawn_pos = {
+                        cam_pos.x + aim.x * safe_along,
+                        cam_pos.y + aim.y * safe_along,
+                        high.z,
+                    };
+                } else {
+                    out.spawn_pos = high;
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -1182,20 +1225,22 @@ private:
     enum class CannonVehiclePhase {
         Idle,
         WaitingModel,
+        WaitingTask,
         WaitingSettle,
-        WaitingPoolResult,
     };
 
+    // The async task holder is cannon_spawn_task_, not a field here.
+    // `pending = {}` would drop a pinned holder without unpinning it.
     struct AsyncCannonVehicle {
         CannonVehiclePhase phase = CannonVehiclePhase::Idle;
         uint64_t model_hash = 0u;
         vise::Vec3 spawn_pos{};
         vise::Vec3 launch_dir{};
         float spawn_heading = 0.0f;
-        scarlett::VehiclePoolSnapshot pool_before{};
+        vise::NativeHandle vehicle{};
+        bool made_room = false;
         double elapsed_sec = 0.0;
-        double poll_timer_sec = 0.0;
-        double settle_sec = 0.0;
+        double retry_sec = 0.0;
     };
 
     struct QueuedCannonShot {
@@ -1207,7 +1252,6 @@ private:
     struct CannonImpulse {
         vise::NativeHandle veh{};
         vise::Vec3 velocity{};
-        float heading_rad = 0.0f;
         int ticks_left = 0;
     };
 
@@ -1687,6 +1731,8 @@ private:
     double super_jump_cooldown_ = 0.0;
     float prev_ped_vel_z_ = 0.0f;
     double special_ammo_cooldown_ = 0.0;
+    // Vehicle Cannon only. Other fun guns keep special_ammo_cooldown_.
+    double cannon_shot_cooldown_sec_ = 0.0;
     double veh_repair_timer_ = 0.0;
     double veh_flip_timer_ = 0.0;
     double veh_burnout_timer_ = 0.0;
@@ -1791,6 +1837,8 @@ private:
         std::chrono::steady_clock::now().time_since_epoch().count())};
     uint32_t live_dressed_protag_ = 0u;
     AsyncCannonVehicle pending_cannon_veh_{};
+    // Separate from pending_cannon_veh_ so clearing the shot cannot leak a pin.
+    scarlett::AsyncEntityTask cannon_spawn_task_{};
     QueuedCannonShot queued_cannon_shot_{};
     std::vector<CannonImpulse> cannon_impulses_;
     uint64_t cannon_preloaded_model_ = 0u;

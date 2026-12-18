@@ -123,6 +123,9 @@ inline constexpr uint64_t GET_ID_OF_THIS_THREAD              = 0x9410969FAAADA3C
 inline constexpr uint64_t SET_ENTITY_COLLISION               = 0xF6BAC47309907DF6ULL; // (Entity, b, b, b) -> void (5 -> 0)
 inline constexpr uint64_t SET_ENTITY_COMPLETELY_DISABLE_COL  = 0xB7EC78A51FA7F137ULL; // (Entity, b, b) -> void (4 -> 0)
 inline constexpr uint64_t FREEZE_ENTITY_POSITION             = 0x294E68AB82610485ULL; // (Entity, b) -> void (3 -> 0)
+// Fresh mid-air creates stay kinematic until this is cleared (docs/re-shards/streaming-physics-ai-1.0.2.1.md).
+inline constexpr uint64_t SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION = 0x09FD360B8BF34B0CULL; // (Entity, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_ENTITY_LOAD_COLLISION_FLAG     = 0x12B7F8D164611CE5ULL; // (Entity, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_ENTITY_SPEED                   = 0x5ACC207E04945AEFULL; // (Entity) -> f32 (2 -> 1)
 inline constexpr uint64_t GET_ENTITY_SPEED_VECTOR            = 0x95BE623A0D24F67EULL; // (Entity, b) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_FORWARD_VECTOR          = 0xA44F6468DBED263FULL; // (Entity) -> Vec3 (2 -> 2)

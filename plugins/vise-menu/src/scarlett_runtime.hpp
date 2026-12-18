@@ -137,6 +137,17 @@ struct VehiclePoolSnapshot {
     std::vector<uint32_t> states;
 };
 
+// Counts raw vehicle-pool walks (snapshot, spawned-vehicle diff, nearby scan).
+// Vehicle Cannon must not touch this. Tests reset it to catch a regression.
+[[nodiscard]] inline std::uint64_t& vehicle_pool_scan_count() noexcept {
+    static std::uint64_t count = 0u;
+    return count;
+}
+
+inline void note_vehicle_pool_scan() noexcept {
+    ++vehicle_pool_scan_count();
+}
+
 [[nodiscard]] bool vehicle_spawner_ready() noexcept;
 [[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
 
