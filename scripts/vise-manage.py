@@ -2540,6 +2540,7 @@ def default_kerosene_settings_bytes() -> bytes:
         "; Written by VISE. Extra hotkeys are none so they do not collide with runner keys.",
         "; menu_key=auto keeps Kerosene's own menu binding.",
         "menu_key=auto",
+        "update_check=0",
     ]
     lines.extend(f"{key}=none" for key in KEROSENE_EXTRA_HOTKEYS)
     return ("\r\n".join(lines) + "\r\n").encode("utf-8")
@@ -2620,6 +2621,27 @@ def neutralize_kerosene_settings(raw: bytes) -> Optional[bytes]:
     return bom + "".join(out_lines).encode("utf-8", errors="surrogateescape")
 
 
+def disable_kerosene_update_check(raw: bytes) -> Optional[bytes]:
+    """Disable every active assignment, preserving comments, BOM, and line endings."""
+    bom, text = _decode_kerosene_settings(raw)
+    pattern = re.compile(r"(?:\A|(?<=[\r\n]))([ \t]*update_check[ \t]*=[ \t]*)([^;#\s]*)([^\r\n]*)", re.I | re.M)
+    found = False
+    changed = False
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal found, changed
+        found = True
+        changed = changed or match.group(2) != "0"
+        return match.group(1) + "0" + match.group(3)
+
+    updated = pattern.sub(replace, text)
+    if not found:
+        newline = "\r\n" if "\r\n" in text else "\r" if "\r" in text else "\n"
+        updated = "update_check=0" + newline + updated
+        changed = True
+    return bom + updated.encode("utf-8", errors="surrogateescape") if changed else None
+
+
 def _matching_child(parent: Path, name: str) -> Optional[Path]:
     """Child named `name`, case-insensitive. A missing parent yields None."""
     try:
@@ -2682,7 +2704,7 @@ def _kerosene_settings_dest(target_dir: Path) -> Optional[Path]:
 
 
 def plan_kerosene_hotkey_defaults(target_dir: Path, *, keep: bool) -> Optional[KeroseneHotkeyPlan]:
-    """Plan the Windows install edit for Kerosene's extra hotkeys. None if Kerosene is absent."""
+    """Plan Kerosene hotkey defaults and update-check suppression on Windows."""
     dest = _kerosene_settings_dest(target_dir)
     if dest is None:
         return None
@@ -2693,40 +2715,36 @@ def plan_kerosene_hotkey_defaults(target_dir: Path, *, keep: bool) -> Optional[K
         rel = KEROSENE_SETTINGS_REL
     if dest.exists() and not dest.is_file():
         raise CliError(f"Expected a regular file at '{dest}'.")
-    if keep:
-        return KeroseneHotkeyPlan(
-            action="keep",
-            rel=rel,
-            detail="Kerosene auto hotkeys left in place (--keep-kerosene-hotkeys)",
-            dest=dest,
-        )
     if dest.is_file():
         try:
             raw = dest.read_bytes()
         except OSError as exc:
             raise CliError(f"Cannot read '{dest}': {exc.strerror or exc}.") from exc
-        updated = neutralize_kerosene_settings(raw)
+        hotkeys = None if keep else neutralize_kerosene_settings(raw)
+        base = raw if hotkeys is None else hotkeys
+        quiet = disable_kerosene_update_check(base)
+        updated = quiet if quiet is not None else hotkeys
         if updated is None:
             return KeroseneHotkeyPlan(
-                action="unchanged",
+                action="keep" if keep else "unchanged",
                 rel=rel,
-                detail="Kerosene extra hotkeys already none or customized",
+                detail="Kerosene hotkeys kept; update_check=0" if keep else "Kerosene extra hotkeys already none or customized; update_check=0",
                 dest=dest,
             )
         names = ", ".join(kerosene_auto_extra_hotkeys(raw))
         return KeroseneHotkeyPlan(
             action="update",
             rel=rel,
-            detail=f"auto extra hotkeys set to none: {names} (menu_key and custom keys kept)",
+            detail=f"update_check=0; auto extra hotkeys: {names} (menu_key and custom keys kept)",
             dest=dest,
             payload=updated,
         )
     return KeroseneHotkeyPlan(
         action="create",
         rel=rel,
-        detail="menu_key=auto and extra hotkeys set to none so they do not collide with runner keys",
+        detail="update_check=0; hotkey defaults kept" if keep else "menu_key=auto, update_check=0 and extra hotkeys set to none",
         dest=dest,
-        payload=default_kerosene_settings_bytes(),
+        payload=b"update_check=0\r\n" if keep else default_kerosene_settings_bytes(),
     )
 
 

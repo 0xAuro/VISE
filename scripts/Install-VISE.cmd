@@ -2443,11 +2443,32 @@ function Get-NeutralizedKeroseneSettingsBytes {
     return ,$enc.GetBytes($sb.ToString())
 }
 
+function Get-QuietKeroseneSettingsBytes {
+    param([byte[]]$Raw)
+    $enc = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $enc.GetString($Raw)
+    $bom = ''
+    if ($text.StartsWith([string][char]0xEF + [char]0xBB + [char]0xBF)) {
+        $bom = $text.Substring(0, 3)
+        $text = $text.Substring(3)
+    }
+    $pattern = [regex]'(?im)(?:\A|(?<=[\r\n]))([ \t]*update_check[ \t]*=[ \t]*)([^;#\s]*)([^\r\n]*)'
+    if ($pattern.IsMatch($text)) {
+        $updated = $pattern.Replace($text, '${1}0${3}')
+    } else {
+        $newline = if ($text.Contains("`r`n")) { "`r`n" } elseif ($text.Contains("`r")) { "`r" } else { "`n" }
+        $updated = 'update_check=0' + $newline + $text
+    }
+    if ($updated -ceq $text) { return $null }
+    return ,$enc.GetBytes($bom + $updated)
+}
+
 function Get-DefaultKeroseneSettingsText {
     $lines = @(
         '; Written by VISE. Extra hotkeys are none so they do not collide with runner keys.'
         '; menu_key=auto keeps Kerosene''s own menu binding.'
         'menu_key=auto'
+        'update_check=0'
     )
     foreach ($key in $script:KeroseneExtraHotkeys) {
         $lines += "$key=none"
@@ -2487,11 +2508,13 @@ function Update-KeroseneAutoHotkeys {
     }
     if ($Keep) {
         Write-Ok 'Kerosene auto hotkeys left in place (--keep-kerosene-hotkeys)'
-        return
     }
     if ([System.IO.File]::Exists($dest)) {
         $raw = [System.IO.File]::ReadAllBytes($dest)
-        $updated = Get-NeutralizedKeroseneSettingsBytes -Raw $raw
+        $updated = if ($Keep) { $null } else { Get-NeutralizedKeroseneSettingsBytes -Raw $raw }
+        $base = if ($null -eq $updated) { $raw } else { $updated }
+        $quiet = Get-QuietKeroseneSettingsBytes -Raw $base
+        if ($null -ne $quiet) { $updated = $quiet }
         if ($null -eq $updated) {
             Write-Ok 'Kerosene extra hotkeys already none or customized'
             return
@@ -2504,16 +2527,19 @@ function Update-KeroseneAutoHotkeys {
             if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
         }
         Remove-TrackedKeroseneSettings -TrackedFiles $TrackedFiles -NewHashes $NewHashes
-        Write-Ok 'Set Kerosene auto extra hotkeys to none (menu_key and custom keys kept)'
+        if ($Keep) { Write-Ok 'Set Kerosene update_check=0 (hotkeys kept)' }
+        else { Write-Ok 'Set Kerosene auto extra hotkeys to none and update_check=0 (menu_key and custom keys kept)' }
         return
     }
     $parent = Split-Path -Parent $dest
     if (Test-IsReparsePointPath $parent) {
         throw "Refusing to follow symlink inside managed directory: $parent"
     }
-    Write-InstallFile -Destination $dest -Text (Get-DefaultKeroseneSettingsText) -Journal $Journal
+    $defaults = if ($Keep) { "update_check=0`r`n" } else { Get-DefaultKeroseneSettingsText }
+    Write-InstallFile -Destination $dest -Text $defaults -Journal $Journal
     Remove-TrackedKeroseneSettings -TrackedFiles $TrackedFiles -NewHashes $NewHashes
-    Write-Ok 'Wrote plugins/Kerosene/settings.ini with menu_key=auto and extra hotkeys set to none'
+    if ($Keep) { Write-Ok 'Wrote plugins/Kerosene/settings.ini with update_check=0 (hotkey defaults kept)' }
+    else { Write-Ok 'Wrote plugins/Kerosene/settings.ini with menu_key=auto, update_check=0 and extra hotkeys set to none' }
 }
 
 # ---------------------------------------------------------------------------
