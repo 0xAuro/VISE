@@ -49,6 +49,8 @@
 #include <vise/timecycle_vars.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
+#include <vise_startup_vfs.h>
+#include "../../plugins/vise-vfs/src/provider_session.hpp"
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <vise/dx12_hook_discovery.hpp>
@@ -3304,6 +3306,9 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_passed = 0u;
 }
 
+bool pin_vise_core() noexcept;
+#include "vehicle_labels.inc"
+
 constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
 
 struct FrameCountRead {
@@ -3510,8 +3515,10 @@ void script_tick_detour(void* script_thread)
                                     // Game text labels a script gave words: point them
                                     // at those words again if the game reloaded its
                                     // tables (at most once a second).
-                                    if (g_script_bridge.text_labels)
+                                    if (g_script_bridge.text_labels) {
+                                        vehicle_labels::start(*g_script_bridge.text_labels);
                                         vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
+                                    }
                                 }
                             } catch (...) {
                             }
@@ -4681,6 +4688,83 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
 
     return std::nullopt;
 }
+
+// The host owns the core module until all notifications have returned.
+// Never hand out plugin addresses. The first core session is the only one
+// eligible for startup, so a stale notification cannot enter a later session.
+struct StartupParticipation {
+    vise_vfs::ProviderSession users{};
+    vise_vfs_filesystem_ready_fn ready = nullptr;
+    std::atomic<DWORD> phase2_thread{0};
+    std::uintptr_t coordinator_image = 0;
+    DWORD loader_thread = 0;
+    using Mount1021 = int (VISE_CALL*)(std::uintptr_t);
+    Mount1021 mount = nullptr;
+    std::atomic<bool> delivered{false};
+
+    // Secondary rejection check only. The synchronous host event supplies
+    // ownership and ordering. Never use a state snapshot to schedule work.
+    bool in_startup_window() const noexcept
+    {
+        if (!coordinator_image || GetCurrentThreadId() == loader_thread)
+            return false;
+        struct States {
+            short current = 0;
+            short requested = 0;
+            short pending = 0;
+        } states{};
+        SIZE_T copied = 0;
+        // 1.0.2.1: 000661E4 selects the coordinator, 053EBED8 reads its states.
+        return ReadProcessMemory(GetCurrentProcess(),
+                                  reinterpret_cast<const void*>(coordinator_image + 0x071273B0u),
+                                  &states, sizeof(states), &copied) != FALSE &&
+               copied == sizeof(states) && states.current == 2 && states.requested == 2 &&
+               states.pending == -1;
+    }
+
+    void prepare(vise::offline::PluginManager& manager, std::uintptr_t supported_image)
+    {
+        auto query = manager.find_loaded_symbol<vise_vfs_startup_query_fn>(VISE_VFS_STARTUP_QUERY_V1);
+        auto fn = vise_vfs_discover_startup_v1(query);
+        if (!fn || !users.begin_publication())
+            return;
+        wchar_t opt[2]{};
+        if (supported_image &&
+            GetEnvironmentVariableW(L"VISE_PRIVATE_STARTUP_ADDONS", opt, 2) == 1 && opt[0] == L'1' &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_XML_CONTROL", nullptr, 0) &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_MOUNT_CONTROL", nullptr, 0)) {
+            mount = manager.find_loaded_symbol<Mount1021>("vise_vfs_private_mount_1021");
+        }
+        coordinator_image = supported_image;
+        loader_thread = GetCurrentThreadId();
+        ready = fn;
+        users.finish_publication(true);
+    }
+
+    void retire()
+    {
+        users.stop_acquisitions();
+        // Runs only on the owner worker, outside loader and dispatch locks.
+        while (!users.wait_for_adapter_drain(std::chrono::seconds(1))) {
+        }
+        mount = nullptr;
+        ready = nullptr;
+    }
+};
+
+StartupParticipation startup_participation;
+
+struct StartupRetirement {
+    bool active = true;
+    void stop()
+    {
+        if (active) {
+            startup_participation.retire();
+            active = false;
+        }
+    }
+    ~StartupRetirement() { stop(); }
+};
 
 struct TraceConfig {
     bool enabled = false;
@@ -7363,6 +7447,12 @@ private:
             }
 
             const auto report = manager.load_directory(plugins_dir);
+            StartupRetirement startup_retirement;
+            const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+                                          match->identity.image_size == 184995840u &&
+                                          match->identity.coff_timestamp == 0x6AF783D4u;
+            startup_participation.prepare(
+                manager, coordinator_1021 ? static_cast<std::uintptr_t>(matched_base) : 0u);
             for (const auto& plugin_name : manager.loaded_names()) {
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
             }
@@ -7918,6 +8008,10 @@ private:
             core.set_native_registry(nullptr);
             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
             log(VISE_LOG_INFO, "unloading plugins");
+            startup_retirement.stop();
+            const auto phase2_tid = startup_participation.phase2_thread.load();
+            if (phase2_tid != 0u)
+                log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
             manager.unload_all();
             vicehook_compat.detach();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -8011,6 +8105,55 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
+}
+
+// Only the original v1 filesystem barrier may trigger resolver installation.
+// A Phase 2 notification alone never calls this function.
+vise_vfs_startup_result VISE_CALL forward_filesystem_ready(void) noexcept
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease)
+            return VISE_VFS_NO_RUNTIME;
+        if (startup.delivered.exchange(true))
+            return VISE_VFS_UNAVAILABLE;
+        return startup.ready();
+    } catch (...) {
+        return VISE_VFS_UNAVAILABLE;
+    }
+}
+
+// Optional host adapter entry. Called synchronously by the lifecycle owner
+// at phase 2, never by plugin discovery. Private mount is explicitly opt-in.
+VISE_CORE_API int VISE_CALL vise_core_notify_phase2_v1(void)
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease || !startup.in_startup_window())
+            return 0;
+        DWORD empty = 0;
+        if (!startup.phase2_thread.compare_exchange_strong(empty, GetCurrentThreadId()))
+            return 0;
+        // The reference adapter disarms its per-thread trigger before entry.
+        // Never forward to the global resolver barrier from this context.
+        if (startup.mount) {
+            const int mounted = startup.mount(startup.coordinator_image);
+            std::fprintf(stderr, "VISE_NATIVE_MOUNT thread=%lu published=%d\n",
+                         static_cast<unsigned long>(GetCurrentThreadId()), mounted);
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+VISE_CORE_API const vise_vfs_startup_api_v1* VISE_CALL vise_vfs_query_startup_v1(void)
+{
+    static const vise_vfs_startup_api_v1 table{
+        sizeof(vise_vfs_startup_api_v1), 1u, &forward_filesystem_ready};
+    return &table;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

@@ -1,3 +1,5 @@
+#include "phase2_probe.hpp"
+#include "provider_session.hpp"
 #include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
@@ -13,8 +15,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <string>
 #include <string_view>
@@ -34,6 +39,59 @@ void check(bool cond, const char* msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         ++g_failures;
     }
+}
+
+void test_provider_session() {
+    vise_vfs::ProviderSession session;
+    std::atomic<int> winners{0};
+    std::vector<std::thread> publishers;
+    for (int i = 0; i < 8; ++i) {
+        publishers.emplace_back([&] {
+            if (session.begin_publication()) {
+                winners.fetch_add(1);
+            }
+        });
+    }
+    for (auto& publisher : publishers) {
+        publisher.join();
+    }
+    check(winners.load() == 1, "only one publisher can start");
+    check(!session.acquire(), "prefix setup still pending");
+    session.finish_publication(true);
+    auto attributes = session.acquire();
+    std::weak_ptr<const vise_vfs::ProviderSession::LeaseToken> observer = attributes;
+    auto selected = session.acquire();
+    check(static_cast<bool>(selected), "select after publication");
+    std::thread shutdown([&] { session.stop_acquisitions(); });
+    shutdown.join();
+    check(!session.acquire(), "reject new users during shutdown");
+    check(!session.adapter_drained(), "selected provider before Open still held");
+    auto stream = selected;
+    selected.reset();
+    check(!session.adapter_drained(), "open stream holds provider");
+    std::thread close([lease = std::move(stream)]() mutable { lease.reset(); });
+    close.join();
+    check(!session.wait_for_adapter_drain(std::chrono::milliseconds(1)),
+          "attributes still in use after stream closure");
+    auto waiter = std::async(std::launch::async, [&] {
+        return session.wait_for_adapter_drain(std::chrono::seconds(2));
+    });
+    attributes.reset();
+    check(waiter.get() && session.adapter_drained(), "last attribute reader released");
+    check(observer.expired(), "drain prevents reacquisition through a weak lease");
+    check(!session.begin_publication(), "no reactivation after shutdown");
+
+    vise_vfs::ProviderSession interrupted;
+    check(interrupted.begin_publication(), "start interrupted publication");
+    interrupted.stop_acquisitions();
+    check(!interrupted.adapter_drained(), "shutdown waits for publication");
+    interrupted.finish_publication(true);
+    check(interrupted.adapter_drained() && !interrupted.acquire(), "stop wins over publish");
+
+    vise_vfs::ProviderSession failed;
+    check(failed.begin_publication(), "start failed publication");
+    failed.finish_publication(false);
+    check(!failed.acquire() && failed.adapter_drained(), "failed provider stays unavailable");
 }
 
 void test_path_normalization() {
@@ -3031,9 +3089,82 @@ void test_stream_path_and_map_guardrails() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_phase2_probe() {
+    using namespace vise_vfs;
+    struct Directory {
+        std::filesystem::path file;
+        int closes = 0;
+        bool selected = true;
+        Directory* select(std::string_view path) noexcept {
+            return selected && path == "visetest:/probe.bin" ? this : nullptr;
+        }
+        Directory* provider() noexcept { return this; }
+        bool regular(Directory*, const char*) noexcept {
+            std::error_code ec;
+            return std::filesystem::is_regular_file(file, ec);
+        }
+        std::optional<FILE*> open(Directory*, const char*) noexcept {
+            FILE* handle = nullptr;
+#if defined(_MSC_VER)
+            if (_wfopen_s(&handle, file.c_str(), L"rb") != 0) {
+                return std::nullopt;
+            }
+#else
+            handle = std::fopen(file.c_str(), "rb");
+            if (handle == nullptr) {
+                return std::nullopt;
+            }
+#endif
+            return handle;
+        }
+        int read(Directory*, FILE* handle, char* dst, std::size_t) noexcept {
+            const auto n = std::fread(dst, 1, 3, handle);
+            return std::ferror(handle) ? -1 : static_cast<int>(n);
+        }
+        bool close(Directory*, FILE* handle) noexcept {
+            ++closes;
+            return std::fclose(handle) == 0;
+        }
+    };
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("vise-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(root)) {
+        check(false, "private directory");
+        return;
+    }
+    Directory backend{root / "probe.bin", 0, true};
+    const std::string bytes("VISE\0probe", 10);
+    std::ofstream(backend.file, std::ios::binary).write(bytes.data(), 10);
+    ProviderSession session;
+    check(session.begin_publication(), "fixture publication");
+    session.finish_publication(true);
+    using Probe = Phase2Probe<Directory>;
+    Probe probe{session, backend, bytes};
+    Probe::dispatch(&probe, 1);
+    check(probe.result.load() == ProbeResult::pending, "ignore other phases");
+    Probe::dispatch(&probe, 2);
+    Probe::dispatch(&probe, 2);
+    check(probe.result.load() == ProbeResult::passed && backend.closes == 1,
+          "one exact read across short chunks");
+    Probe mismatch{session, backend, std::string("VISE")};
+    Probe::dispatch(&mismatch, 2);
+    check(mismatch.result.load() == ProbeResult::content && backend.closes == 2,
+          "reject trailing data and close");
+    backend.selected = false;
+    Probe missing{session, backend, bytes};
+    Probe::dispatch(&missing, 2);
+    check(missing.result.load() == ProbeResult::selection && backend.closes == 2,
+          "reject missing provider");
+    session.stop_acquisitions();
+    std::filesystem::remove(backend.file);
+    std::filesystem::remove(root);
+}
+
 } // namespace
 
 int main() {
+    test_phase2_probe();
+    test_provider_session();
     test_path_normalization();
     test_config_parser();
     test_directory_scan_and_hot_rescan();
