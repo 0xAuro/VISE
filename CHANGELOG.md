@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Game atlas on the overlay (`core/`, `plugins/luau/`, #228):** `vise.ui.draw_game_atlas` samples one UV rectangle of the game atlas. The host keeps the RGBA picture and uploads it once. `vise.h` stays at ABI 1.10. Live canvases are unchanged.
 
 - **Phone rows without their section header (`core/`, `plugins/luau/`):** `vise.gameui.phone.label_rows(hash, true, false)` (C `phone_label_rows(hash, 2)`) shows the first plug-in row while keeping its section header hidden, so a script's row sits right under the stock rows with no blank header gap. `label_rows(hash, true)` (header shown) is unchanged.
+- **Open VISE Menu from other mods (`plugins/vise-menu/`, #330):** native plugins (`emit_event("vise.menu.open", "{}")`) and Luau scripts (`vise.events.emit("vise.menu.open")`) can ask the live menu to open. The request is idempotent (an open menu stays on its current page), is applied only by the overlay thread on its next foreground input pass, and is dropped while the game is in the background. No ABI change.
 
 ## [0.9.0] - 2026-12-19
 
