@@ -270,9 +270,10 @@ void Trainer::reset_garage_handling() {
 MenuPage Trainer::build_garage_page(const std::string& menu_id) {
     MenuPage page{};
     page.id = menu_id;
-    page.subtitle = "MY GARAGE";
     page.searchable = menu_id == "veh_garage";
     std::lock_guard snapshot_lock(state_mutex_);
+    page.subtitle = "SAVED GARAGE (" + std::to_string(garage_.entries().size()) + " / " +
+                    std::to_string(garage_.limit()) + ")";
     if (menu_id.starts_with(kGaragePrefix)) {
         const auto name = menu_id.substr(kGaragePrefix.size());
         const auto& entries = garage_.entries();
