@@ -3,6 +3,7 @@
 #include "first_person_controller.hpp"
 #include "ped_catalog_data.hpp"
 #include "relationship_logic.hpp"
+#include "title_tls_decode.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 
@@ -1050,7 +1051,58 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
 #endif
 }
 
+// Slot named by a host rewrite of pin_task+0xDC, keyed by image base.
+// -1 means this base was probed and the load is not a redirect thunk.
+std::atomic<int32_t> g_redirected_tls_slot{-1};
+std::atomic<uintptr_t> g_redirected_tls_base{0};
+
+// Hosts that map the title as a library rewrite `mov rax, gs:[0x58]` at
+// pin_task+0xDC into `call thunk; nop4` and zero the PE `_tls_index`. The thunk
+// (`mov rax, gs:[0x58]; lea rax, [rax + slot*8]; ret`) is the only place the
+// real slot is still written. Cached per base; a different base drops the cache
+// and probes again. A failed read is not cached, so a base that is not mapped
+// yet is tried again on the next call.
+int32_t probe_redirected_tls_slot(uintptr_t base) noexcept {
+    if (base == 0u) {
+        return -1;
+    }
+    const uintptr_t cached_base = g_redirected_tls_base.load(std::memory_order_acquire);
+    if (cached_base == base) {
+        return g_redirected_tls_slot.load(std::memory_order_acquire);
+    }
+    if (cached_base != 0u) {
+        g_redirected_tls_slot.store(-1, std::memory_order_relaxed);
+        g_redirected_tls_base.store(0u, std::memory_order_release);
+    }
+
+    std::array<uint8_t, tls_decode::kTitleTlsLoadSize> load{};
+    const uintptr_t at = base + kRvaTaskPin +
+                         static_cast<uintptr_t>(tls_decode::kPinTaskOwnerTlsLoadOffset);
+    if (!safe_read_bytes(at, load.data(), load.size())) {
+        return -1;
+    }
+
+    uintptr_t thunk = 0u;
+    int32_t slot = -1;
+    if (tls_decode::decode_title_tls_load(load.data(), at, thunk) == 1) {
+        std::array<uint8_t, tls_decode::kTitleTlsThunkSize> code{};
+        if (!safe_read_bytes(thunk, code.data(), code.size())) {
+            return -1;
+        }
+        slot = tls_decode::decode_title_tls_thunk(code.data());
+    }
+
+    // Slot is published before the base, so a reader that observes this base
+    // also observes the slot that belongs to it.
+    g_redirected_tls_slot.store(slot, std::memory_order_relaxed);
+    g_redirected_tls_base.store(base, std::memory_order_release);
+    return slot;
+}
+
 int32_t title_tls_slot(uintptr_t base) noexcept {
+    if (const int32_t redirected = probe_redirected_tls_slot(base); redirected >= 0) {
+        return redirected;
+    }
     constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
     uint32_t slot = 0u;
     if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {

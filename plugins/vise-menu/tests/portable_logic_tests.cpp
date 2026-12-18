@@ -24,6 +24,7 @@
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
+#include "title_tls_decode.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
@@ -4584,6 +4585,101 @@ void test_sony_hid_reports() {
     CHECK(!decode_sony_hid_report(0x0CE6u, {}, pad));
 }
 
+void test_title_tls_decode() {
+    using vise_menu::tls_decode::decode_title_tls_load;
+    using vise_menu::tls_decode::decode_title_tls_thunk;
+    using vise_menu::tls_decode::kPinTaskOwnerTlsLoadOffset;
+    using vise_menu::tls_decode::kTitleTlsLoadSize;
+    using vise_menu::tls_decode::kTitleTlsThunkSize;
+
+    static_assert(kTitleTlsLoadSize == 9u);
+    static_assert(kTitleTlsThunkSize == 17u);
+    static_assert(kPinTaskOwnerTlsLoadOffset == 0xDCu);
+
+    uintptr_t thunk = 1u;
+    const uint8_t original[kTitleTlsLoadSize]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    CHECK(decode_title_tls_load(original, 0x1000u, thunk) == 0);
+    CHECK(thunk == 0u);
+
+    // call +0x10; nop4 at 0x1000 -> thunk = 0x1000 + 5 + 0x10.
+    const uint8_t forward[kTitleTlsLoadSize]{0xE8, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(forward, 0x1000u, thunk) == 1);
+    CHECK(thunk == 0x1015u);
+
+    // call -16; nop4 at 0x1000 -> thunk = 0x1005 - 16.
+    const uint8_t backward[kTitleTlsLoadSize]{0xE8, 0xF0, 0xFF, 0xFF, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(backward, 0x1000u, thunk) == 1);
+    CHECK(thunk == 0x0FF5u);
+
+    // Bogdy v2.6.0 shape: the thunk sits at base-0x10000, so rel32 is negative
+    // and reaches behind the image. call site is `base` itself here.
+    // rel32 = (base - 0x10000) - (base + 5) = -0x10005 = FB FF FE FF.
+    constexpr uintptr_t base = 0x20000u;
+    const uint8_t behind[kTitleTlsLoadSize]{0xE8, 0xFB, 0xFF, 0xFE, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(behind, base, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    // Same displacement from the real pin_task+0xDC site, not from `base`.
+    constexpr uintptr_t pin_load = base + 0x0381A110u + kPinTaskOwnerTlsLoadOffset;
+    const auto pin_rel = static_cast<int32_t>(
+        static_cast<intptr_t>(base - 0x10000u) - static_cast<intptr_t>(pin_load) - 5);
+    uint8_t pin_call[kTitleTlsLoadSize]{0xE8, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    pin_call[1] = static_cast<uint8_t>(static_cast<uint32_t>(pin_rel) & 0xFFu);
+    pin_call[2] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 8) & 0xFFu);
+    pin_call[3] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 16) & 0xFFu);
+    pin_call[4] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 24) & 0xFFu);
+    CHECK(decode_title_tls_load(pin_call, pin_load, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    uint8_t other[kTitleTlsLoadSize]{0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00};
+    CHECK(decode_title_tls_load(other, 0x1000u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    uint8_t bad_nop[kTitleTlsLoadSize]{0xE8, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    for (std::size_t i = 5u; i < kTitleTlsLoadSize; ++i) {
+        const uint8_t saved = bad_nop[i];
+        bad_nop[i] = static_cast<uint8_t>(static_cast<unsigned>(saved) ^ 1u);
+        CHECK(decode_title_tls_load(bad_nop, 0x1000u, thunk) == -1);
+        CHECK(thunk == 0u);
+        bad_nop[i] = saved;
+    }
+    bad_nop[0] = 0xE9; // jmp rel32, not call
+    CHECK(decode_title_tls_load(bad_nop, 0x1000u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    thunk = 1u;
+    CHECK(decode_title_tls_load(nullptr, 0u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    auto thunk_bytes = [](uint32_t disp, uint8_t tail = 0xC3) {
+        std::array<uint8_t, kTitleTlsThunkSize> code{
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+            0x00, 0x00, 0x00, 0x00, tail};
+        code[12] = static_cast<uint8_t>(disp & 0xFFu);
+        code[13] = static_cast<uint8_t>((disp >> 8) & 0xFFu);
+        code[14] = static_cast<uint8_t>((disp >> 16) & 0xFFu);
+        code[15] = static_cast<uint8_t>((disp >> 24) & 0xFFu);
+        return code;
+    };
+
+    const auto slot0 = thunk_bytes(0u);
+    CHECK(decode_title_tls_thunk(slot0.data()) == 0);
+    const auto slot16 = thunk_bytes(0x80u);
+    CHECK(decode_title_tls_thunk(slot16.data()) == 16);
+    const auto slot127 = thunk_bytes(0x3F8u);
+    CHECK(decode_title_tls_thunk(slot127.data()) == 127);
+    const auto unaligned = thunk_bytes(0x84u);
+    CHECK(decode_title_tls_thunk(unaligned.data()) == -1);
+    const auto out_of_range = thunk_bytes(0x400u);
+    CHECK(decode_title_tls_thunk(out_of_range.data()) == -1);
+    const auto no_ret = thunk_bytes(0x80u, 0x90);
+    CHECK(decode_title_tls_thunk(no_ret.data()) == -1);
+    auto bad_head = thunk_bytes(0x80u);
+    bad_head[0] = 0x90;
+    CHECK(decode_title_tls_thunk(bad_head.data()) == -1);
+    CHECK(decode_title_tls_thunk(nullptr) == -1);
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -4641,6 +4737,7 @@ int main() {
     test_perf_profiler_rolling_stats();
     test_sdl3_gamepad_and_playstation_logic();
     test_sony_hid_reports();
+    test_title_tls_decode();
     test_criminal_record_logic();
     test_criminal_profile();
     test_relationship_logic();
