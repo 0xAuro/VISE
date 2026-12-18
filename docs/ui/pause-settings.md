@@ -31,6 +31,37 @@ before the parser, and the attached widget tree is walked to map our copies.
   and skipping this attach` and leaves `pause_ready` set. One bad node no longer turns the whole
   pause surface off; the next open retries.
 
+### Native entry icons and focus (ABI 1.9)
+
+`vise_pause_entry_desc_v1` retains its 48-byte ABI 1.5 prefix and appends a
+16-byte icon tail (64 bytes total). Sizes 48..63 use the default Settings
+template; sizes of at least 64 read `icon_kind`, `icon_index`, and `icon_key`.
+Larger future descriptors are accepted. `flags` remains zero.
+
+- `VISE_PAUSE_ICON_DEFAULT` (0) clones Settings, stock child 5.
+- `VISE_PAUSE_ICON_NONE` (1) returns `VISE_ERR_NOT_SUPPORTED`: hiding a pause
+  icon has no verified operation yet.
+- `VISE_PAUSE_ICON_STOCK` (2) clones stock child `icon_index` (0..5), including
+  its icon. The custom label replaces text hashes found on that template.
+- `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key:
+  no pause texture field has been verified. Phone texture offsets do not apply.
+
+Use a host with ABI minor 9 or later for icon selection. Older hosts accept
+the descriptor prefix and retain their default Settings icon. An older
+internal backend reports unsupported when it cannot honor another stock template.
+
+Focus transitions clear the cloned row's verified highlight bit `0x2000` at
+widget `+0x148`, under the fault guard and a row-vtable check. Stock-row focus
+also clears the custom focus index. Both native and Luau Accept routing require
+a visible PauseMenu and a router captured while its original dispatch delivers
+focus to an attached custom row. An Accept never establishes router ownership.
+Custom-page commands require the same router. The router's three binding-list
+counts must also match its focus-time stamp.
+Returning from a custom page restores the index but requires fresh focus to arm Accept.
+Closing Pause clears focus, router ownership, and cached widget pointers,
+including on the game-thread tick.
+The visibility check uses the live `0x052295A0` layout (`+0x1C`, `+0x20`, `+0x22`).
+
 ## Settings rows
 
 `settings.section_add(name)` adds one section at the end of the Display tab, and

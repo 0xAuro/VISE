@@ -379,6 +379,13 @@ struct PauseSettingsFake {
     int pause_attach_calls = 0;
     int pause_send_calls = 0;
     int pause_route_calls = 0;
+    bool pause_visible = true;
+    bool close_on_route = false;
+    void* focus_widget = nullptr;
+    void* focus_message = nullptr;
+    void* nested_focus_widget = nullptr;
+    void* nested_focus_message = nullptr;
+    std::array<void*, 8> pause_copy_sources{};
     int settings_count_calls = 0;
     int settings_maker_calls = 0;
     int settings_refresh_calls = 0;
@@ -393,10 +400,11 @@ struct PauseSettingsFake {
 
 PauseSettingsFake g_ps;
 
-void* fake_pause_copy_element(void*)
+void* fake_pause_copy_element(void* source)
 {
     if (g_ps.pause_copies >= static_cast<int>(g_ps.pause_copies_storage.size()))
         return nullptr;
+    g_ps.pause_copy_sources[static_cast<std::size_t>(g_ps.pause_copies)] = source;
     auto* const copy = g_ps.pause_copies_storage[g_ps.pause_copies++].data();
     return copy;
 }
@@ -419,11 +427,23 @@ void fake_pause_attach(void*, void*, uint8_t)
 void fake_pause_send(void*, void*)
 {
     ++g_ps.pause_send_calls;
+    if (g_ps.nested_focus_widget) {
+        void* const widget = g_ps.nested_focus_widget;
+        g_ps.nested_focus_widget = nullptr;
+        game_ui_pause_send(widget, g_ps.nested_focus_message);
+    }
 }
 
 int fake_pause_route(void*, void*)
 {
     ++g_ps.pause_route_calls;
+    if (g_ps.focus_widget) {
+        void* const widget = g_ps.focus_widget;
+        g_ps.focus_widget = nullptr;
+        game_ui_pause_send(widget, g_ps.focus_message);
+    }
+    if (g_ps.close_on_route)
+        g_ps.pause_visible = false;
     return 7;
 }
 
@@ -3865,6 +3885,206 @@ bool test_pause_parser_other_arrays()
     return true;
 }
 
+bool test_pause_visibility_predicate()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    (void)make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    alignas(8) std::array<uint8_t, 0x40> manager{};
+    alignas(8) std::array<uint8_t, 0x10> entry{};
+    alignas(8) std::array<uint8_t, 0x40> component{};
+    runtime.image_base = reinterpret_cast<uintptr_t>(manager.data()) - 0x0999ABD8u;
+    const uint16_t one = 1u;
+    const uint32_t pause_hash = 0x01C46AD2u;
+    void* entries = entry.data();
+    void* widget = component.data();
+    std::memcpy(manager.data() + 0x20u, &entries, sizeof(entries));
+    std::memcpy(manager.data() + 0x28u, &one, sizeof(one));
+    std::memcpy(entry.data(), &pause_hash, sizeof(pause_hash));
+    std::memcpy(entry.data() + 8u, &widget, sizeof(widget));
+    const auto probe = [&]() {
+        (void)game_ui_pause_route(nullptr, nullptr);
+        return runtime.pause_open;
+    };
+    CHECK(!probe()); // Component state must be 2.
+    component[0x22u] = 2u;
+    CHECK(probe());
+    component[0x20u] = 1u;
+    CHECK(!probe());
+    component[0x20u] = 0u;
+    for (uint32_t visibility = 0u; visibility < 8u; ++visibility) {
+        std::memcpy(component.data() + 0x1Cu, &visibility, sizeof(visibility));
+        CHECK(probe() == ((visibility & 2u) != 0u || (visibility & 1u) == 0u));
+    }
+    component[0x1Cu] = 0u;
+    component[0x38u] = 1u; // Old, unverified doc offsets must not gate visibility.
+    CHECK(probe());
+    entry[0] ^= 1u;
+    CHECK(!probe());
+    entry[0] ^= 1u;
+    widget = nullptr;
+    std::memcpy(entry.data() + 8u, &widget, sizeof(widget));
+    CHECK(!probe());
+    manager[0x28u] = 0u;
+    CHECK(!probe());
+    const uint16_t excessive = 513u;
+    std::memcpy(manager.data() + 0x28u, &excessive, sizeof(excessive));
+    CHECK(!probe());
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+    runtime.image_base = 0x1000u;
+    CHECK(!probe()); // Unreadable screen table fails closed.
+#endif
+    runtime.image_base = 0u;
+    CHECK(!probe());
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_luau_router_gate()
+{
+    reset_fake();
+    game_ui_page_events_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.pause_symbols_ok = true;
+    runtime.page_ready = true;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
+    game_ui_set_pause_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    uint32_t id = 0u;
+    CHECK(api->pause_row_add(api->ctx, "Script row", &id) == VISE_OK);
+    alignas(8) std::array<uint8_t, 0x200> row{};
+    alignas(8) std::array<uint8_t, 0x38> router{};
+    alignas(8) std::array<uint8_t, 0x38> phone{};
+    void* vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x6310470u));
+    std::memcpy(row.data(), &vtable, sizeof(vtable));
+    runtime.pause_rows[0].widget = row.data();
+    const auto message = [&](uint32_t rva) {
+        return runtime.image_base + rva;
+    };
+    uint64_t focus = message(0x6317300u);
+    uint64_t accept = message(0x6318160u);
+    const auto refocus = [&]() {
+        g_ps.focus_widget = row.data();
+        g_ps.focus_message = &focus;
+        (void)game_ui_pause_route(router.data(), nullptr);
+    };
+    refocus();
+    CHECK(runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(phone.data(), &accept) == 7);
+    CHECK(g_fake.page_push_calls == 0 && runtime.pause_focused == -1);
+    refocus();
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(router.data(), &accept) == 7);
+    CHECK(g_fake.page_push_calls == 0 && !runtime.pause_router);
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = row.data();
+    refocus();
+    CHECK(game_ui_pause_route(router.data(), &accept) == 1);
+    CHECK(g_fake.page_push_calls == 1 && runtime.pause_rows[0].page != 0u);
+    CHECK(api->pause_row_remove(api->ctx, id) == VISE_OK);
+    game_ui_page_events_reset();
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_stock_icons()
+{
+    for (uint32_t stock = 0u; stock <= 5u; ++stock) {
+        reset_fake();
+        GameUiRuntime runtime{};
+        configure_runtime(runtime, nullptr);
+        runtime.image_base = 0x140000000ull;
+        runtime.pause_symbols_ok = true;
+        game_ui_set_pause_ready(runtime, true);
+        (void)make_game_ui_api(runtime);
+        set_fake_pause_trampolines(true);
+        uint32_t id = 99u;
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_KEY,
+            0u, 0u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_NONE,
+            0u, 0u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            6u, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            stock, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            stock, 0u, &id) == VISE_OK);
+        CHECK(runtime.pause_rows[0].icon_index == stock);
+        const auto putptr = [](void* base, std::size_t offset, void* value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        std::array<uint8_t, 0x68> source{};
+        std::array<std::array<uint8_t, 0x68>, 7> elements{};
+        std::array<std::array<uint8_t, 0x68>, 7> leaves{};
+        for (std::size_t i = 0u; i < elements.size(); ++i) {
+            putptr(elements[i].data(), 0x48u, leaves[i].data());
+            if (i + 1u < elements.size())
+                putptr(elements[i].data(), 0x30u, elements[i + 1u].data());
+        }
+        putptr(source.data(), 0x48u, elements[0].data());
+        game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+        game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+        CHECK(g_ps.pause_copies == 1 && g_ps.pause_inserts == 1);
+        CHECK(g_ps.pause_copy_sources[0] == elements[stock].data());
+
+        // The runtime tree contains six stock rows and our clone, with several
+        // text nodes. Only hashes also found on the chosen template are replaced.
+        alignas(8) std::array<uint8_t, 0x200> panel{};
+        std::array<std::array<uint8_t, 0x200>, 7> rows{};
+        std::array<std::array<std::array<uint8_t, 0x200>, 3>, 7> text{};
+        std::array<void*, 7> row_pointers{};
+        std::array<std::array<void*, 3>, 7> text_pointers{};
+        std::array<uint32_t, 6> titles{};
+        for (std::size_t i = 0u; i < titles.size(); ++i)
+            titles[i] = i == 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(i);
+        const auto vtable = [&](uint32_t rva) {
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+        };
+        for (std::size_t i = 0u; i < rows.size(); ++i) {
+            row_pointers[i] = rows[i].data();
+            putptr(rows[i].data(), 0u, vtable(0x6310470u));
+            put32(rows[i].data(), 0x16Cu, 3u);
+            putptr(rows[i].data(), 0x170u, text_pointers[i].data());
+            const uint32_t index = i == 6u ? stock : static_cast<uint32_t>(i);
+            for (std::size_t j = 0u; j < text[i].size(); ++j) {
+                text_pointers[i][j] = text[i][j].data();
+                putptr(text[i][j].data(), 0u, vtable(j == 1u ? 0x61A38E0u : 0x61A2C90u));
+                const uint32_t hash = j == 0u ? titles[index] :
+                    (j == 1u ? 0x43210000u + index : (i == 6u ? 0xBADu : 0xABCu));
+                put32(text[i][j].data(), 0x198u, hash);
+                putptr(text[i][j].data(), 0x190u, &panel);
+            }
+        }
+        putptr(panel.data(), 0u, vtable(0x631AD00u));
+        put32(panel.data(), 0x16Cu, static_cast<uint32_t>(rows.size()));
+        putptr(panel.data(), 0x170u, row_pointers.data());
+        put32(rows[6].data(), 0x148u, 0xA0002001u);
+        game_ui_pause_attach(nullptr, panel.data(), 0u);
+        CHECK(runtime.pause_ready.load() && runtime.pause_rows[0].widget == rows[6].data());
+        CHECK(read_u32_test(text[6][0].data(), 0x198u) == runtime.pause_rows[0].label);
+        CHECK(read_u32_test(text[6][1].data(), 0x198u) == runtime.pause_rows[0].label);
+        CHECK(read_u32_test(text[6][2].data(), 0x198u) == 0xBADu);
+        CHECK(read_u32_test(rows[6].data(), 0x148u) == 0xA0000001u);
+        void* resolved = &panel;
+        std::memcpy(&resolved, text[6][0].data() + 0x190u, sizeof(resolved));
+        CHECK(resolved == nullptr);
+        for (std::size_t i = 0u; i < titles.size(); ++i)
+            CHECK(read_u32_test(text[i][0].data(), 0x198u) == titles[i]);
+        CHECK(game_ui_pause_plugin_row_remove(runtime, id) == VISE_OK);
+        set_fake_pause_trampolines(false);
+    }
+    return true;
+}
+
 // SET_MISSION_FLAG's setter, laid out as 1.0.2.1 has it, with the flag after it.
 bool test_mission_flag_get()
 {
@@ -6273,6 +6493,7 @@ bool test_pause_plugin_callbacks()
     GameUiRuntime runtime{};
     configure_runtime(runtime, nullptr);
     runtime.image_base = 0x140000000ull;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
     runtime.pause_symbols_ok = true;
     game_ui_set_override_ready(runtime, false);
     game_ui_set_pause_ready(runtime, true);
@@ -6296,7 +6517,10 @@ bool test_pause_plugin_callbacks()
     CHECK(api->pause_row_remove(api->ctx, plugin_row_id) == VISE_ERR_NOT_FOUND);
 
     // Attach a fake widget pointer to our plugin row and focus it via game_ui_pause_send.
-    int fake_widget = 0;
+    alignas(8) std::array<uint8_t, 0x200> fake_widget{};
+    void* row_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x6310470u));
+    std::memcpy(fake_widget.data(), &row_vtable, sizeof(row_vtable));
     {
         std::lock_guard<std::mutex> guard(runtime.pause_mutex);
         runtime.pause_rows[0].widget = &fake_widget;
@@ -6338,7 +6562,7 @@ bool test_pause_plugin_callbacks()
             ++h.command_count;
             h.last_rva = event_rva;
             h.last_kind = kind;
-            if (h.return_on_back && event_rva == kBackEventRva) {
+            if (h.return_on_back && event_rva == 0x6318170ull) {
                 (void)game_ui_pause_plugin_set_page_active(*h.rt, row_id, false, true);
                 return 1;
             }
@@ -6359,11 +6583,25 @@ bool test_pause_plugin_callbacks()
     auto accept_ev = make_msg(kAcceptEventRva);
     auto down_ev = make_msg(kDownEventRva);
     auto back_ev = make_msg(kBackEventRva);
-    int fake_router = 0;
+    alignas(8) std::array<uint8_t, 0x38> fake_router{};
 
-    // 1. Focus row and press Accept -> on_select opens plugin page and consumes A (no game route).
+    // An Accept cannot establish router ownership, even with a live focus index.
     game_ui_pause_send(&fake_widget, focus_gained.data());
     CHECK(runtime.pause_focused == 0);
+    CHECK(runtime.pause_router == nullptr);
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 0 && runtime.pause_focused == -1);
+    g_ps.pause_route_calls = 0;
+    const auto focus_on_pause = [&]() {
+        const int before = g_ps.pause_route_calls;
+        g_ps.focus_widget = &fake_widget;
+        g_ps.focus_message = focus_gained.data();
+        (void)game_ui_pause_route(&fake_router, down_ev.data());
+        g_ps.pause_route_calls = before;
+    };
+    // 1. Capture the router from its original focus dispatch, then select.
+    focus_on_pause();
+    CHECK(runtime.pause_router == &fake_router && runtime.pause_focused == 0);
     CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
     CHECK(harness.select_count == 1 && g_ps.pause_route_calls == 0);
     CHECK(runtime.pause_rows[0].custom_page_active);
@@ -6391,11 +6629,104 @@ bool test_pause_plugin_callbacks()
     CHECK(game_ui_pause_route(&fake_router, back_ev.data()) == 7);
     CHECK(g_ps.pause_route_calls == 2);
 
+    // A restored index alone cannot arm Accept; a fresh focus delivery is required.
+    CHECK(!runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 1);
+    focus_on_pause();
     // 6. Pressing Accept again re-enters the same pause menu entry cleanly.
     CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
     CHECK(harness.select_count == 2 && runtime.pause_rows[0].custom_page_active);
 
-    // 7. Cleanup and callback teardown.
+    // Foreign routers must neither select nor dispatch commands, even while paused.
+    alignas(8) std::array<uint8_t, 0x38> phone_router{};
+    const int commands_before = harness.command_count;
+    uint32_t flags = 0xA0002001u;
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2 && harness.command_count == commands_before);
+    CHECK(runtime.pause_focused == -1);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(game_ui_pause_route(nullptr, accept_ev.data()) == 7);
+    CHECK(harness.command_count == commands_before);
+    CHECK(game_ui_pause_plugin_set_page_active(runtime, plugin_row_id, false, false) == VISE_OK);
+
+    // The same address with changed binding lists is no longer the stamped router.
+    focus_on_pause();
+    const uint32_t changed_count = 1u;
+    for (const std::size_t offset : {0x0Cu, 0x1Cu, 0x2Cu}) {
+        std::memcpy(fake_router.data() + offset, &changed_count, sizeof(changed_count));
+        CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+        CHECK(harness.select_count == 2 && runtime.pause_focused == -1 &&
+              !runtime.pause_focus_live);
+        fake_router.fill(0u);
+        focus_on_pause();
+    }
+
+    // Two clones: focus moves without FocusLost on the first, then to a stock row.
+    uint32_t second_id = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Other row", &second_id) == VISE_OK);
+    alignas(8) std::array<uint8_t, 0x200> second_widget{};
+    std::memcpy(second_widget.data(), &row_vtable, sizeof(row_vtable));
+    runtime.pause_rows[1].widget = second_widget.data();
+    focus_on_pause();
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    std::memcpy(second_widget.data() + 0x148u, &flags, sizeof(flags));
+    game_ui_pause_send(second_widget.data(), focus_gained.data());
+    CHECK(runtime.pause_focused == 1);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(read_u32_test(second_widget.data(), 0x148u) == flags);
+    game_ui_pause_send(&fake_widget, focus_lost.data());
+    CHECK(runtime.pause_focused == 1); // Late loss for the previous row.
+    game_ui_pause_send(&fake_router, focus_gained.data());
+    CHECK(runtime.pause_focused == -1);
+    CHECK(read_u32_test(second_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2);
+
+    // A nested focus delivery from the original send takes precedence.
+    g_ps.nested_focus_widget = second_widget.data();
+    g_ps.nested_focus_message = focus_gained.data();
+    game_ui_pause_send(&fake_widget, focus_gained.data());
+    CHECK(runtime.pause_focused == 1 && runtime.pause_focus_live);
+
+    // Gameplay / Phone Accept after close clears focus, page ownership and widgets.
+    focus_on_pause();
+    CHECK(game_ui_pause_plugin_set_page_active(runtime, plugin_row_id, true, false) == VISE_OK);
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2 && harness.command_count == commands_before);
+    CHECK(!runtime.pause_open && !runtime.pause_router && runtime.pause_focused == -1);
+    CHECK(!runtime.pause_rows[0].custom_page_active && !runtime.pause_rows[0].widget);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+
+    // Closing inside the original router and closing without another route both reset state.
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = &fake_widget;
+    focus_on_pause();
+    g_ps.close_on_route = true;
+    CHECK(game_ui_pause_route(&fake_router, down_ev.data()) == 7);
+    CHECK(!runtime.pause_open && runtime.pause_focused == -1 && !runtime.pause_router);
+    g_ps.close_on_route = false;
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = &fake_widget;
+    focus_on_pause();
+    g_ps.pause_visible = false;
+    game_ui_game_thread_tick(runtime);
+    CHECK(!runtime.pause_open && runtime.pause_focused == -1 && !runtime.pause_router);
+
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+    // Stale / unreadable row and event pointers are guarded on our inspection path.
+    runtime.pause_rows[0].widget = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u));
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    g_ps.pause_visible = true;
+    runtime.pause_router = &fake_router;
+    CHECK(game_ui_pause_route(&fake_router,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u))) == 7);
+#endif
+    CHECK(game_ui_pause_plugin_row_remove(runtime, second_id) == VISE_OK);
+    // Cleanup and callback teardown.
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_ERR_NOT_FOUND);
@@ -8774,6 +9105,8 @@ int main()
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
+        !test_pause_visibility_predicate() || !test_pause_luau_router_gate() ||
+        !test_pause_stock_icons() ||
         !test_mission_flag_get() ||
         !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||

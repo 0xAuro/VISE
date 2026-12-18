@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 8
+#define VISE_ABI_MINOR 9
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -261,13 +261,28 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
     vise_handle_t entry,
     const vise_pause_command_v1 *command);
 
+/* ABI 1.5 callers retain their 48-byte prefix; incomplete tails are ignored. */
+#define VISE_PAUSE_ENTRY_DESC_V15_SIZE 48u
+#define VISE_PAUSE_ENTRY_DESC_ICON_SIZE 64u
+
+typedef enum vise_pause_icon_kind {
+    VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
+    VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
+    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5). */
+    VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
+} vise_pause_icon_kind_t;
+
 typedef struct vise_pause_entry_desc_v1 {
-    uint32_t size;                    /* Must be sizeof(vise_pause_entry_desc_v1) */
+    uint32_t size;                    /* sizeof, or the ABI 1.5 prefix size */
     uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
     void *user;                       /* Opaque pointer passed to callbacks */
+    /* ABI 1.9: present when size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE. */
+    uint32_t icon_kind;               /* vise_pause_icon_kind_t */
+    uint32_t icon_index;              /* Stock source child, only for STOCK */
+    uint64_t icon_key;                /* Reserved; KEY is not supported */
 } vise_pause_entry_desc_v1;
 
 /* A hook on one function of the matched game image (ABI 1.6, "hooks"

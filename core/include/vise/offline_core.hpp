@@ -49,6 +49,9 @@ public:
         vise_status_t (*remove_row)(void* user, uint32_t row_id) noexcept = nullptr;
         vise_status_t (*set_page_active)(void* user, uint32_t row_id, bool active,
                                          bool restore_focus) noexcept = nullptr;
+        vise_status_t (*add_row_ex)(void* user, std::string_view label,
+                                    uint32_t icon_kind, uint32_t icon_index,
+                                    uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
     };
 
     enum class StartFailure {
@@ -329,6 +332,8 @@ private:
         void* user = nullptr;
         uint32_t generation = 0;
         uint32_t backend_row_id = 0;
+        uint32_t icon_kind = VISE_PAUSE_ICON_DEFAULT;
+        uint32_t icon_index = 5u;
         bool page_active = false;
         std::array<char, max_pause_label> label{};
         std::size_t label_len = 0;

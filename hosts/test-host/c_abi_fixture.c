@@ -10,7 +10,10 @@ _Static_assert(sizeof(vise_target_image_info_v1) == 40, "x64 target image info l
 _Static_assert(sizeof(vise_draw_api_v1) == 80, "x64 draw api layout");
 _Static_assert(offsetof(vise_draw_api_v1, draw_text_px) == 64, "x64 ABI 1.8 draw_text_px offset");
 _Static_assert(sizeof(vise_pause_command_v1) == 32, "x64 pause command layout");
-_Static_assert(sizeof(vise_pause_entry_desc_v1) == 48, "x64 pause entry desc layout");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_kind) == 48, "ABI 1.5 pause prefix");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_index) == 52, "pause stock index offset");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_key) == 56, "pause texture key offset");
+_Static_assert(sizeof(vise_pause_entry_desc_v1) == 64, "x64 pause entry desc layout");
 _Static_assert(sizeof(vise_hook_desc_v1) == 48, "x64 hook desc layout");
 _Static_assert(sizeof(vise_host_api_v1) == 240, "x64 host table layout");
 _Static_assert(offsetof(vise_host_api_v1, ctx) == 8, "x64 context offset");

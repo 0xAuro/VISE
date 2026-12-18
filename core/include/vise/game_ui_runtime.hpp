@@ -122,6 +122,8 @@ struct GameUiGame {
     void* (*pause_find_attribute)(void* element, const char* name) = nullptr;
     // The title's own panel test: returns the widget when it can hold children.
     void* (*pause_is_panel)(void* node) = nullptr;
+    // Portable hosts can inject visibility; production reads the verified screen table.
+    bool (*pause_is_open)() = nullptr;
 
     // Settings rows: the native rows builder (byte-checked before use).
     int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
@@ -354,6 +356,7 @@ struct GameUiRuntime {
         uint32_t id = 0u;
         uint32_t label = 0u;  // text-hook heading hash
         uint32_t button = 0u; // text-hook button label hash
+        uint32_t icon_index = 5u; // stock source child (Settings by default)
         std::string body;
         void* widget = nullptr; // the row widget found at attach
         uint64_t page = 0u;     // open alert page, 0 when closed
@@ -373,6 +376,10 @@ struct GameUiRuntime {
     std::array<void*, 8> pause_sources{};
     std::atomic<std::size_t> pause_source_next{0u};
     int32_t pause_focused = -1;
+    bool pause_open = false;
+    bool pause_focus_live = false;
+    void* pause_router = nullptr; // original router delivering focus, never an Accept guess
+    std::array<uint32_t, 3> pause_router_counts{};
     int32_t (*pause_on_select)(void* user, uint32_t row_id) noexcept = nullptr;
     int32_t (*pause_on_command)(void* user, uint32_t row_id, uint32_t kind,
                                 uint64_t event_rva, void* router, void* event) noexcept = nullptr;
@@ -900,6 +907,9 @@ void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_settings_ready(GameUiRuntime& runtime, bool ready) noexcept;
 vise_status_t game_ui_pause_plugin_row_add(
     GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept;
+vise_status_t game_ui_pause_plugin_row_add_ex(
+    GameUiRuntime& runtime, std::string_view label, uint32_t icon_kind,
+    uint32_t icon_index, uint64_t icon_key, uint32_t* out_id) noexcept;
 vise_status_t game_ui_pause_plugin_row_remove(
     GameUiRuntime& runtime, uint32_t id) noexcept;
 vise_status_t game_ui_pause_plugin_set_page_active(
