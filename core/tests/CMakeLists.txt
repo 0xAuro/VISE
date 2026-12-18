@@ -149,3 +149,16 @@ else()
 endif()
 add_test(NAME vise.core.frame_gen_compat COMMAND vise_frame_gen_compat_tests)
 set_tests_properties(vise.core.frame_gen_compat PROPERTIES TIMEOUT 15)
+
+add_executable(vise_item_catalog_tests
+    item_catalog_tests.cpp
+)
+target_link_libraries(vise_item_catalog_tests PRIVATE vise::offline_core)
+target_compile_features(vise_item_catalog_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_item_catalog_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_item_catalog_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.item_catalog COMMAND vise_item_catalog_tests)
+set_tests_properties(vise.core.item_catalog PROPERTIES TIMEOUT 15)

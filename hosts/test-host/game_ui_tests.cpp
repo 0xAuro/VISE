@@ -3568,6 +3568,285 @@ bool test_phone_contacts_item_source_sync()
     return true;
 }
 
+bool test_phone_contacts_callable()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t id = 7u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", nullptr, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    CHECK(api->phone_contact_callable_remove(api->ctx, 1u) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_callable_clear(api->ctx) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_callable_choose(api->ctx, 1u, 0) == VISE_ERR_NOT_SUPPORTED);
+    vise_gameui_phone_contact_event_v1 missing{};
+    missing.size = static_cast<uint32_t>(sizeof(missing));
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, &missing) == VISE_ERR_NOT_SUPPORTED);
+    missing.size = 4u;
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, &missing) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", nullptr, nullptr) ==
+          VISE_ERR_INVALID_ARG);
+
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+
+    vise_gameui_phone_contact_opts_v1 bad{};
+    bad.size = 4u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    const char* empty_choice[] = {""};
+    bad.size = static_cast<uint32_t>(sizeof(bad));
+    bad.choices = empty_choice;
+    bad.choice_count = 1u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    const std::string long_choice(64u, 'a');
+    const char* long_choices[] = {long_choice.c_str()};
+    bad.choices = long_choices;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    bad.choices = nullptr;
+    bad.choice_count = 1u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+
+    vise_gameui_phone_contact_opts_v1 sized{};
+    sized.size = 0u;
+    sized.choice_count = 99u;
+    sized.arm_call = 0;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Temp", &sized, &id) == VISE_OK);
+    CHECK(id != 0u);
+    CHECK(api->phone_contact_callable_remove(api->ctx, id) == VISE_OK);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t main_list[0x20]{};
+    alignas(8) uint8_t all_list[0x20]{};
+    alignas(8) uint8_t main_array[0x40]{};
+    alignas(8) uint8_t all_array[0x40]{};
+    alignas(8) uint8_t main_wrapper[0x20]{};
+    alignas(8) uint8_t all_wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t main_row[0x28]{};
+    alignas(8) uint8_t all_row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+    const auto read32 = [](const uint8_t* base, std::size_t offset) {
+        uint32_t value = 0u;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto read_ptr = [](const uint8_t* base, std::size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto fill_list = [&](uint8_t* list, uint8_t* array, uint8_t* wrapper, uint8_t* row) {
+        store(list, 8u, array);
+        store(list, 0x10u, 1u);
+        store(array, 8u, 1u);
+        store(array, 0xCu, 4u);
+        store(array, 0x20u, &wrapper_class[0]);
+        store(array, 0x28u, wrapper);
+        store(wrapper, 0u, &wrapper_class[0]);
+        store(wrapper, 8u, row);
+        store(wrapper, 0x10u, uint64_t{0x56});
+        store(row, 0u, &row_class[0]);
+        store(row, 8u, 42u);
+        store(row, 0xCu, 0x8C36CF96u);
+        store(row, 0x18u, uint64_t{123});
+    };
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x38u, &main_list[0]);
+    store(contacts, 0x40u, &all_list[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    fill_list(main_list, main_array, main_wrapper, main_row);
+    fill_list(all_list, all_array, all_wrapper, all_row);
+    runtime.phone_contacts_obj.store(reinterpret_cast<uint64_t>(contacts), std::memory_order_release);
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = g_fake.phone_peek_has_event ? 1u : 0u;
+    })};
+    constexpr uint32_t select = 0xB841988Cu;
+    constexpr uint32_t call_hash = 0x6273D2EDu;
+    struct Event {
+        uint32_t type;
+        uint32_t index;
+        uint32_t hash;
+        uint32_t unused;
+        uint64_t extra;
+    };
+    const auto peek = [&](bool has_event, Event& event) {
+        g_fake.phone_peek_has_event = has_event;
+        uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+        return args[0];
+    };
+    int controller_calls = 0;
+    const auto stock_controller = [&](const Event& event) {
+        const bool live = event.type == select || event.hash == call_hash;
+        if (!live)
+            return false;
+        ++controller_calls;
+        return true;
+    };
+
+    const char* choices[] = {"Answer", "Decline"};
+    vise_gameui_phone_contact_opts_v1 opts{};
+    opts.size = static_cast<uint32_t>(sizeof(opts));
+    opts.subtitle = "Night desk";
+    opts.icon_key = 77u;
+    opts.choices = choices;
+    opts.choice_count = 2u;
+    opts.arm_call = 1;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &opts, &id) == VISE_OK);
+    const uint32_t diana = id;
+    Event event{};
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 2u && read32(all_list, 0x10u) == 2u);
+    auto* main_custom = read_ptr(read_ptr(main_array, 0x30u), 8u);
+    auto* all_custom = read_ptr(read_ptr(all_array, 0x30u), 8u);
+    CHECK(main_custom && all_custom);
+    CHECK(read32(main_custom, 8u) == diana && read32(all_custom, 8u) == diana);
+    CHECK(read32(main_custom, 0x10u) == game_ui_text_add("Diana"));
+    CHECK(read32(all_custom, 0x10u) == game_ui_text_add("Diana"));
+    CHECK(read32(main_custom, 0x18u) == 77u && read32(all_custom, 0x18u) == 77u);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    event = Event{select, 1u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u && event.index == 0u);
+    CHECK(!stock_controller(event) && controller_calls == 0);
+    CHECK(runtime.phone_callable_selected == 0u);
+    CHECK(runtime.phone_call.id == GameUiRuntime::first_phone_call_id);
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+    CHECK(runtime.phone_call.caller_label_hash == game_ui_text_add("Diana"));
+    CHECK(runtime.phone_call.status_label_hash == game_ui_text_add("Night desk"));
+    CHECK(runtime.phone_call.icon_key == 77u);
+    vise_gameui_phone_contact_event_v1 polled{};
+    polled.size = 0u;
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+    CHECK(polled.contact_id == diana && polled.choice == -1);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+
+    event = Event{select, 3u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u);
+    CHECK(!stock_controller(event) && controller_calls == 0);
+    CHECK(runtime.phone_callable_selected == 0u);
+    CHECK(runtime.phone_call.id == GameUiRuntime::first_phone_call_id);
+    polled = {};
+    polled.size = static_cast<uint32_t>(sizeof(polled));
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+
+    event = Event{select, 0u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == call_hash);
+    CHECK(stock_controller(event) && controller_calls == 1);
+
+    uint32_t called = 9u;
+    event = Event{select, 1u, diana, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == diana);
+    CHECK(api->phone_contact_poll(api->ctx, diana, &called) == VISE_OK && called == 0u);
+    CHECK(runtime.phone_callable_selected == diana);
+    polled = {};
+    polled.size = static_cast<uint32_t>(sizeof(polled));
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+    CHECK(runtime.phone_call.id == polled.call_id);
+
+    const int calls_before = controller_calls;
+    event = Event{select, 99u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u);
+    CHECK(!stock_controller(event) && controller_calls == calls_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+
+    event = Event{select, 0u, 42u, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == 42u);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    CHECK(api->phone_contact_callable_choose(api->ctx, diana, 1) == VISE_OK);
+    CHECK(controller_calls == calls_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE);
+    CHECK(polled.choice == 1 && polled.call_id == GameUiRuntime::first_phone_call_id);
+    CHECK(api->phone_contact_callable_choose(api->ctx, diana, 8) == VISE_ERR_INVALID_ARG);
+
+    CHECK(api->phone_call_update(api->ctx, runtime.phone_call.id, nullptr, "On the way", 0u, 0u, -1) ==
+          VISE_ERR_UNAVAILABLE);
+    CHECK(runtime.phone_call.status_label_hash == game_ui_text_add("On the way"));
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+    CHECK(api->phone_call_end(api->ctx, GameUiRuntime::first_phone_call_id) == VISE_OK);
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_ENDED);
+    CHECK(runtime.phone_call.id == 0u);
+
+    const int removed_before = g_fake.phone_removed_calls;
+    CHECK(api->phone_contact_callable_remove(api->ctx, diana) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 1u && read32(all_list, 0x10u) == 1u);
+    CHECK(g_fake.phone_removed_calls == removed_before + 2);
+
+    opts.arm_call = 1;
+    opts.subtitle = nullptr;
+    opts.choice_count = 0u;
+    opts.choices = nullptr;
+    uint32_t ada = 0u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Ada", &opts, &ada) == VISE_OK);
+    opts.arm_call = 0;
+    uint32_t bea = 0u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Bea", &opts, &bea) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 3u && read32(all_list, 0x10u) == 3u);
+    const uint32_t live_before = runtime.phone_call.id;
+    event = Event{select, 2u, bea, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == bea);
+    CHECK(runtime.phone_call.id == live_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, bea, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT && polled.call_id == 0u);
+
+    CHECK(api->phone_contact_callable_clear(api->ctx) == VISE_OK);
+    for (int step = 0; step < 8 && (read32(main_list, 0x10u) > 1u || read32(all_list, 0x10u) > 1u); ++step)
+        CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 1u && read32(all_list, 0x10u) == 1u);
+
+    uint32_t legacy = 0u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 412u, &legacy) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 2u && read32(all_list, 0x10u) == 2u);
+    event = Event{select, 1u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == call_hash);
+    CHECK(stock_controller(event) && controller_calls == calls_before + 1);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -5042,7 +5321,7 @@ bool test_text_override()
     CHECK(api->size >= offsetof(vise_gameui_api_v1, text_override) + sizeof api->text_override);
     CHECK(api->text_override != nullptr);
     static_assert(offsetof(vise_gameui_api_v1, text_override) >
-                  offsetof(vise_gameui_api_v1, phone_overlay_set));
+                  offsetof(vise_gameui_api_v1, phone_contact_callable_choose));
     runtime.game.text_exists = &fake_title_has_station;
     game_ui_set_text_ready(runtime, true);
 
@@ -9281,7 +9560,8 @@ int main()
 #endif
         !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
-        !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
+        !test_phone_contacts_bridge() || !test_phone_contacts_callable() ||
+        !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid() || !test_phone_app_clone() || !test_phone_app_multipage() ||

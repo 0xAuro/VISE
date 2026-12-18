@@ -531,12 +531,27 @@ struct GameUiRuntime {
     uint32_t next_phone_app_id = phone_first_app_id;
     uint64_t next_phone_app_order = 1u;
     struct PhoneContact {
+        struct CallableEvent {
+            uint32_t kind = 0u;
+            int32_t choice = -1;
+            uint32_t call_id = 0u;
+        };
         uint32_t id = 0u;
         uint32_t label_hash = 0u;
         uint32_t rendered_label_hash = 0u;
         uint64_t picture_key = 0u;
         uint32_t pending_calls = 0u;
         bool active = false;
+        bool callable = false;
+        bool arm_call = true;
+        uint32_t choice_count = 0u;
+        uint32_t armed_call_id = 0u;
+        uint32_t callable_event_head = 0u;
+        uint32_t callable_event_count = 0u;
+        char name[256]{};
+        char subtitle[256]{};
+        char choices[VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES][64]{};
+        CallableEvent callable_events[4]{};
     };
     bool phone_contact_symbols_ok = false;
     bool phone_item_source_symbols_ok = false;
@@ -547,6 +562,7 @@ struct GameUiRuntime {
     std::atomic<uint32_t> phone_contacts_total_count{0u};
     std::atomic<uint32_t> phone_contacts_row_prefab{0u};
     std::array<PhoneContact, 8> phone_contacts{};
+    uint32_t phone_callable_selected = 0u;
     static constexpr uint32_t first_phone_contact_id = 0x56430001u;
     static constexpr uint32_t phone_contact_id_count = 0xFFFFu;
     uint32_t next_phone_contact_id = first_phone_contact_id;

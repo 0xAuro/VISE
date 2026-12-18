@@ -1,6 +1,6 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
-#include <vise/compat/vicehook_v010.h>
+#include <vise/compat/vicehook_v015.h>
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/object_spawn.hpp>
@@ -28,6 +28,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <memory>
+#include <system_error>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -1270,6 +1271,7 @@ int probe_hook_feature(const char* name) noexcept
         "getPadState", "getPadKind", "getMouseState",
         "drawRect", "drawText", "drawTextFont", "drawPoly", "drawLine", "beginMask", "endMask",
         "createTexture", "createTextureFromPixels", "setTexturePixels", "drawImage", "drawImageAdd",
+        "drawImageFrame", "getImageInfo", "createFont", "getTextWidthFont",
         "preloadTextures", "releaseTexture", "showNotification", "getTextWidth", "keyToText",
         "spawnObject", "spawnVehicle", "spawnPed", "giveWeapon",
         "getVehicleParts", "addVehiclePart", "removeVehiclePart",
@@ -1764,7 +1766,11 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler)
 VH_API void blockGameInput(uint32_t what)
 {
     auto& rt = runtime();
-    const uint32_t masked = what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE);
+    uint32_t masked = what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE);
+    // Bit 8 is the 0.15 cursor flag. No clip layer: fold it into the mouse block and
+    // do not store the bit, so vh_mouse_eat keeps seeing VH_BLOCK_MOUSE.
+    if ((what & VH_BLOCK_MOUSE_POINTER) != 0u)
+        masked |= VH_BLOCK_MOUSE;
     if ((masked & VH_BLOCK_KEYBOARD) != 0u)
         ensure_keyboard_hooks();
     const uint32_t previous = rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
@@ -1928,14 +1934,24 @@ VH_API void drawImage(int texture, float x, float y, float w, float h, float opa
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
     const uint32_t rgba = 0xFFFFFF00u | alpha;
-    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba);
+    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, -1);
+}
+
+VH_API void drawImageFrame(int texture, int frame, float x, float y, float w, float h, float opacity)
+{
+    if (texture <= 0 || frame < 0 || !std::isfinite(opacity) || opacity <= 0.0f)
+        return;
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
+    const uint32_t rgba = 0xFFFFFF00u | alpha;
+    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, frame);
 }
 
 VH_API void drawImageAdd(int texture, float x, float y, float w, float h, uint32_t tint)
 {
     if (texture <= 0)
         return;
-    (void)runtime().overlay.add_image_additive(static_cast<uint32_t>(texture), x, y, w, h, tint);
+    (void)runtime().overlay.add_image_additive(static_cast<uint32_t>(texture), x, y, w, h, tint, -1);
 }
 
 VH_API void preloadTextures(const int* ids, int n)
@@ -3502,7 +3518,121 @@ VH_API float getTextWidth(const char* utf8, float size)
     }
     if (vw < 1.0f || vh < 1.0f)
         return 0.0f;
-    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh);
+    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh, 0);
+}
+
+namespace {
+
+bool vh_font_file_name(const char* utf8) noexcept
+{
+    if (std::strchr(utf8, '\\') != nullptr || std::strchr(utf8, '/') != nullptr)
+        return true;
+    const std::size_t n = std::strlen(utf8);
+    if (n < 4)
+        return false;
+    char ext[5]{};
+    for (int i = 0; i < 4; ++i) {
+        char c = utf8[n - 4u + static_cast<std::size_t>(i)];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        ext[i] = c;
+    }
+    return std::strcmp(ext, ".ttf") == 0 || std::strcmp(ext, ".otf") == 0 || std::strcmp(ext, ".ttc") == 0;
+}
+
+std::filesystem::path vh_utf8_path(std::string_view text)
+{
+    const auto* begin = reinterpret_cast<const char8_t*>(text.data());
+    return std::filesystem::path(std::u8string_view(begin, text.size()));
+}
+
+} // namespace
+
+VH_API int createFont(const char* utf8PathOrFamily, int weight, BOOL italic)
+{
+    if (!utf8PathOrFamily || utf8PathOrFamily[0] == '\0' || weight < 0 || weight > 999)
+        return -1;
+    try {
+        const bool italic_face = italic != FALSE;
+        if (vh_font_file_name(utf8PathOrFamily)) {
+            std::filesystem::path path = vh_utf8_path(utf8PathOrFamily);
+            if (path.is_relative()) {
+                const auto& base = runtime().self_dir;
+                if (base.empty())
+                    return -1;
+                path = base / path;
+            }
+            std::error_code ec;
+            const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+            const std::filesystem::path resolved = ec ? path : canon;
+            ec.clear();
+            if (!std::filesystem::is_regular_file(resolved, ec) || ec)
+                return -1;
+            return vise::compat::vicehook_create_font(resolved.c_str(), nullptr, weight, italic_face);
+        }
+        const int family_weight = weight == 0 ? 400 : weight;
+        return vise::compat::vicehook_create_font(nullptr, utf8PathOrFamily, family_weight, italic_face);
+    } catch (...) {
+        return -1;
+    }
+}
+
+VH_API float getTextWidthFont(const char* utf8, float size, int font)
+{
+    if (!utf8 || utf8[0] == '\0' || !std::isfinite(size) || size <= 0.0f || size > 1.0e6f)
+        return 0.0f;
+
+    auto& rt = runtime();
+    float vw = rt.viewport_w.load(std::memory_order_acquire);
+    float vh = rt.viewport_h.load(std::memory_order_acquire);
+    if ((vw < 1.0f || vh < 1.0f) && is_live_game_session()) {
+        if (query_live_window_client_size(vw, vh)) {
+            rt.viewport_w.store(vw, std::memory_order_release);
+            rt.viewport_h.store(vh, std::memory_order_release);
+        }
+    }
+    if (vw < 1.0f || vh < 1.0f)
+        return 0.0f;
+    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh, font);
+}
+
+VH_API BOOL getImageInfo(int texture, int* width, int* height, int* frames, int* durationMs)
+{
+    if (texture <= 0)
+        return FALSE;
+    try {
+        auto& overlay = runtime().overlay;
+        const auto id = static_cast<uint32_t>(texture);
+        if (!overlay.has_texture(id))
+            return FALSE;
+        int w = 0;
+        int h = 0;
+        int frame_count = 1;
+        int duration = 0;
+        if (overlay.texture_is_memory(id)) {
+            uint32_t mw = 0;
+            uint32_t mh = 0;
+            if (!overlay.memory_texture_size(id, mw, mh))
+                return FALSE;
+            w = static_cast<int>(mw);
+            h = static_cast<int>(mh);
+        } else {
+            const std::string path = overlay.texture_path(id);
+            if (path.empty() || !vise::compat::vicehook_image_info(path, w, h, frame_count, duration))
+                return FALSE;
+        }
+        if (width)
+            *width = w;
+        if (height)
+            *height = h;
+        if (frames)
+            *frames = frame_count;
+        if (durationMs)
+            *durationMs = duration;
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
 }
 
 VH_API void unloadHandlerRegister(HMODULE module, void (*handler)(void))

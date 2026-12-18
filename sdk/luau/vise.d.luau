@@ -7142,6 +7142,7 @@ type ViseBuiltinNativeName =
     | "VISE::_SHOW_OBJECTIVE"
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
+    | "VISE::_SET_ENTITY_CAN_BREAK"
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
     | "VISE::_LX_BANK"
@@ -7749,6 +7750,17 @@ type ViseGameUiPhoneApi = {
     screen_rect: () -> (number?, number?, number?, number?),
     -- Updates the normalized (0..1) phone screen rect calibration for custom resolutions/aspect ratios.
     set_screen_rect: (x: number, y: number, w: number, h: number) -> (boolean, string?),
+    -- Registers or updates a callable contact row in the phone Contacts app (main list and All Contacts).
+    -- Consumes Select/Call before the stock controller indexes its array and optionally arms UiCallScreen.
+    contact_add: (name: string, subtitle: string?, icon_key: ViseGameUiKey?, choices: { string }?, arm_call: boolean?, id: number?) -> (number | boolean, string?),
+    -- Removes a callable contact row registered by this script.
+    contact_remove: (id: number) -> (boolean, string?),
+    -- Removes every callable contact row registered by this script.
+    contact_clear: () -> (boolean, string?),
+    -- Polls one pending callable contact event ({ kind, contact_id, choice, call_id }) or nil when empty.
+    contact_poll: (id: number) -> ({ kind: string, contact_id: number, choice: number, call_id: number } | boolean | nil, string?),
+    -- Queues a 0-based in-call choice selection for a callable contact without touching the stock controller.
+    contact_choose: (id: number, index: number) -> (boolean, string?),
     -- Applies caller/status/icon/background/on-call fields to the native UiCallScreen (0xDD4396C6).
     -- Returns (id) when applied live, (id, "unavailable") when armed while UiCallScreen is closed, or (false, reason).
     call_show: (caller_name: string, status_text: string?, icon_key: ViseGameUiKey?, background_key: ViseGameUiKey?, state: ("ringing" | "connected")?) -> (number | boolean, string?),
@@ -8232,6 +8244,38 @@ type ViseShopApi = {
     observed_collections: () -> { ViseShopObservedCollection },
 }
 
+type ViseWheelItemOptions = {
+    -- Required. A string is a JOAAT32 name, not a hex literal. 0 is refused.
+    item_id: number | string,
+    -- 0 (the default) clones weaponspec_tool_camera_default (0xA6023444).
+    template_id: (number | string)?,
+    icon_hash: (number | string)?,
+    model_hash: (number | string)?,
+    -- Optional display name. Empty keeps the template name.
+    -- A custom name is stored as text label VISE_WHEEL_ plus eight uppercase hex digits of the item id.
+    name: string?,
+}
+
+type ViseWheelItem = {
+    item_id: number,
+    template_id: number,
+    icon_hash: number,
+    model_hash: number,
+    name_label: number,
+    name: string?,
+}
+
+type ViseItemApi = {
+    -- True once the 1.0.2.1 wheel catalogs can be read.
+    is_available: () -> boolean,
+    -- Clones one template row into the four wheel catalogs. The same id again is success
+    -- and does not change the first registration. False plus a status when refused
+    -- or the bridge is not bound. Rows stay until VISE shuts down.
+    register_wheel_item: (opts: ViseWheelItemOptions) -> (boolean, string?),
+    is_registered: (item_id: number | string) -> boolean,
+    list_registered: () -> { ViseWheelItem },
+}
+
 type ViseWeaponAmmoSlot = {
     slot_hash: number,
     -- 0 when the slot has no ammo entry, as on Combat Knife.
@@ -8324,6 +8368,7 @@ type ViseApi = {
     anim: ViseAnimApi,
     vehicle_addons: ViseVehicleAddonsApi,
     shop: ViseShopApi,
+    item: ViseItemApi,
     weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
 }

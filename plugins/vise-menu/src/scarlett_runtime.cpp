@@ -1798,6 +1798,7 @@ bool vehicle_spawner_ready() noexcept {
 }
 
 bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
+    note_vehicle_pool_scan();
     out = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -1847,6 +1848,7 @@ int find_spawned_vehicle(const natives::Invoker& inv,
                          uint64_t model_hash,
                          vise::Vec3 target_pos,
                          vise::NativeHandle& out_vehicle) noexcept {
+    note_vehicle_pool_scan();
     out_vehicle = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -2038,6 +2040,7 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
                                                      float max_distance,
                                                      vise::NativeHandle exclude_vehicle,
                                                      size_t max_results) noexcept {
+    note_vehicle_pool_scan();
     std::vector<vise::NativeHandle> out;
     if (!inv.ready() || max_results == 0u || !finite_vec3(center)) {
         return out;

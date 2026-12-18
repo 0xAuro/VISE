@@ -31,13 +31,21 @@
 -- `vise.anim` for that call so offline tests stay deterministic.
 --
 -- `:attach(ped)` starts/resets the graph; `:step(dt)` advances it. `:set_param`,
--- `:get_param`, `:force_state`, `:current_state`, and `:state_time` also work
--- alongside the original typed setters and start/tick/state/phase API.
+-- `:get_param`, `:force_state`, `:cancel`, `:restore`, `:current_state`, and
+-- `:state_time` also work alongside the original typed setters and start/tick API.
+-- `:cancel()` replays the state this layer just left, once, and does not rewind
+-- parameters. `:restore()` copies the parameter snapshot taken at the last
+-- successful start and returns every layer to its default without stopping the ped.
 -- Predicates receive a parameter snapshot and elapsed seconds (legacy graph
 -- getters remain available on that snapshot). `exit_time` alone enables the
 -- normalized exit gate. Triggers latch until a winning transition consumes them.
 -- `clip = { dict = "custom_dict", name = "clip" }` accepts streamed .zcd clips.
 -- Pose overrides are composed in layer order (last layer wins on shared bones).
+-- `scale` is a uniform number or `{x, y, z}` (or a 3-array) and is enough on
+-- its own. A partial scale is skipped. `ease` is `linear` (default), `ease_in`,
+-- `ease_out`, or `smoothstep` (`ease_in_out` is the same curve). Non-linear
+-- eases multiply pose weight by the curve over `blend_in` and are forwarded on
+-- play; linear omits `ease` and leaves the authored weight untouched.
 -- One graph must own pose overrides on its ped: the host can clear only a whole
 -- ped. Stop, ped replacement/loss, destroy, and unload release that ownership.
 -- Blend durations are seconds in [0, 1], matching the host's duration interface.
@@ -78,6 +86,7 @@ export type StateDef = {
     duration: number?,
     blend_in: number?,
     blend_out: number?,
+    ease: string?,
     upper_body: boolean?,
     secondary: boolean?,
     pose_overrides: { [string | number]: PoseOverride }?,
@@ -89,6 +98,7 @@ export type StateDef = {
 export type PoseOverride = {
     rot: { x: number?, y: number?, z: number?, w: number? }?,
     pos: { x: number?, y: number?, z: number? }?,
+    scale: ({ x: number?, y: number?, z: number? } | number)?,
     weight: number?,
     additive: boolean?,
 }
@@ -154,6 +164,7 @@ type StateRec = {
     duration: number,
     blend_in: number,
     blend_out: number,
+    ease: string,
     upper_body: boolean,
     secondary: boolean,
     on_enter: ((any, string) -> ())?,
@@ -194,6 +205,7 @@ type LayerRec = {
     active_blend_out: number,
     play_status: string?,
     elapsed: number,
+    previous: string?,
 }
 
 type ParamRec = {
@@ -467,13 +479,39 @@ local function compile_poses(raw: any, warnings: { string }, name: string): { [s
                     end
                 end
             end
+            local scale = item.scale
+            if scale ~= nil then
+                if type(scale) == "number" then
+                    if is_finite(scale) then
+                        rec.scale = { x = scale, y = scale, z = scale }
+                    else
+                        valid = false
+                    end
+                elseif type(scale) == "table" then
+                    local sx = scale.x
+                    local sy = scale.y
+                    local sz = scale.z
+                    if sx == nil and sy == nil and sz == nil then
+                        sx = scale[1]
+                        sy = scale[2]
+                        sz = scale[3]
+                    end
+                    if is_finite(sx) and is_finite(sy) and is_finite(sz) then
+                        rec.scale = { x = sx, y = sy, z = sz }
+                    else
+                        valid = false
+                    end
+                else
+                    valid = false
+                end
+            end
             if item.weight ~= nil and not is_finite(item.weight) then
                 valid = false
             end
             rec.weight = if is_finite(item.weight) then clamp(item.weight, 0, 1) else 1
             rec.additive = item.additive == true
         end
-        if valid and (rec.rot ~= nil or rec.pos ~= nil) then
+        if valid and (rec.rot ~= nil or rec.pos ~= nil or rec.scale ~= nil) then
             out[bone] = rec
         else
             table.insert(warnings, "state '" .. name .. "' skipped invalid pose for '" .. tostring(bone) .. "'")
@@ -609,6 +647,15 @@ local function compile_state(name: string, raw: any, warnings: { string }): Stat
         dict = clip.dict
         clip = clip.name
     end
+    local ease = "linear"
+    local raw_ease = raw.ease
+    if raw_ease ~= nil and raw_ease ~= "linear" then
+        if raw_ease == "ease_in" or raw_ease == "ease_out" or raw_ease == "smoothstep" or raw_ease == "ease_in_out" then
+            ease = if raw_ease == "ease_in_out" then "smoothstep" else raw_ease
+        else
+            table.insert(warnings, "state '" .. name .. "' ease is unknown; using linear")
+        end
+    end
     return {
         name = name,
         dict = asset_id(dict),
@@ -618,6 +665,7 @@ local function compile_state(name: string, raw: any, warnings: { string }): Stat
         duration = duration,
         blend_in = blend_of("blend_in", 0.25),
         blend_out = blend_of("blend_out", 0.25),
+        ease = ease,
         upper_body = raw.upper_body == true,
         secondary = raw.secondary == true,
         on_enter = callback("on_enter"),
@@ -818,6 +866,7 @@ local function compile_layer(
         active_blend_out = 4,
         play_status = nil,
         elapsed = 0,
+        previous = nil,
     }
 end
 
@@ -1021,18 +1070,62 @@ function Graph:_clear_pose()
     end
 end
 
+local function ease_alpha(ease: string, elapsed: number, blend_in: number): number
+    if ease == "linear" or blend_in <= 0 then
+        return 1
+    end
+    local t = elapsed / blend_in
+    if t <= 0 then
+        return 0
+    end
+    if t >= 1 then
+        return 1
+    end
+    if ease == "ease_in" then
+        return t * t
+    end
+    if ease == "ease_out" then
+        local inv = 1 - t
+        return 1 - inv * inv
+    end
+    return t * t * (3 - 2 * t)
+end
+
+-- Copy so a crossfade cannot write the compiled weight. Nil channels stay omitted.
+local function pose_playback_opts(opts: PoseOverride, alpha: number): any
+    local weight = if type(opts.weight) == "number" then opts.weight else 1
+    if alpha < 1 then
+        weight *= alpha
+    end
+    local out: any = {
+        weight = weight,
+        additive = opts.additive == true,
+    }
+    if opts.rot ~= nil then
+        out.rot = opts.rot
+    end
+    if opts.pos ~= nil then
+        out.pos = opts.pos
+    end
+    if opts.scale ~= nil then
+        out.scale = opts.scale
+    end
+    return out
+end
+
 function Graph:_sync_pose()
     self:_clear_pose()
     if self._ped == nil or not self._running or self._dead then
         return
     end
-    local bones: { [string | number]: PoseOverride } = {}
+    local bones: { [string | number]: any } = {}
     for _, layer in ipairs(self._layers) do
         local rec: LayerRec = layer
         local state = if rec.current ~= nil then rec.states[rec.current] else nil
         if state ~= nil then
+            local alpha = ease_alpha(state.ease, rec.elapsed, state.blend_in)
             for bone, opts in pairs(state.pose_overrides) do
-                bones[bone] = opts
+                bones[bone] = pose_playback_opts(opts, alpha)
             end
         end
     end
@@ -1098,6 +1191,8 @@ function Graph:_play(layer: LayerRec, state: StateRec)
         upper_body = upper,
         secondary = secondary,
         timeout = QUEUE_TIMEOUT,
+        -- Nil omits the key, so linear playback stays the exact option table.
+        ease = if state.ease ~= "linear" then state.ease else nil,
     }
     local result, err = anim_play(self._ped, state.dict, state.clip, opts)
     if err ~= nil then
@@ -1120,6 +1215,9 @@ function Graph:_enter(layer: LayerRec, name: string): boolean
     end
     local prev = layer.current
     if prev ~= nil then
+        -- Remember the state we left so :cancel can return once. Same-state
+        -- re-entry returns above and must not wipe this.
+        layer.previous = prev
         -- Detach before callbacks so destroy/stop from on_exit cannot exit twice.
         layer.current = nil
         local prev_state = layer.states[prev]
@@ -1232,40 +1330,49 @@ function Graph:_advance(layer: LayerRec, state: StateRec, travel: number)
 end
 
 function Graph:_prepare_advance(layer: LayerRec, state: StateRec, dt: number)
+    local elapsed_before = layer.elapsed
     layer.elapsed += dt
     local prev = layer.phase
     layer.prev_phase = prev
     layer.applied = 0
+    local waiting = false
     if layer.play_status == "queued" and self._ped ~= nil and layer.active_dict ~= nil and layer.active_clip ~= nil then
         if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == true then
             layer.play_status = "playing"
         elseif layer.elapsed < QUEUE_TIMEOUT then
             -- Exit gates follow playback, not dictionary streaming latency.
-            return
+            waiting = true
         else
             layer.play_status = "unavailable"
         end
     end
-    local travel = 0
-    if dt > 0 and state.duration > 0 then
-        travel = dt * state.rate / state.duration
-    end
-    self:_advance(layer, state, travel)
-    if not self._running or self._dead then
-        return
-    end
-    layer.prev_phase = prev
-    if not state.loop and layer.play_status == "playing" and layer.phase < 1 and self._ped ~= nil then
-        if layer.active_dict ~= nil and layer.active_clip ~= nil then
-            if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == false then
-                local name = layer.current
-                if name ~= nil then
-                    self:_emit_range(layer, state, name, layer.phase, 1)
-                end
-                if self._running and not self._dead then
-                    layer.phase = 1
+    if not waiting then
+        local travel = 0
+        if dt > 0 and state.duration > 0 then
+            travel = dt * state.rate / state.duration
+        end
+        self:_advance(layer, state, travel)
+        if not self._running or self._dead then
+            return
+        end
+        layer.prev_phase = prev
+        if not state.loop and layer.play_status == "playing" and layer.phase < 1 and self._ped ~= nil then
+            if layer.active_dict ~= nil and layer.active_clip ~= nil then
+                if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == false then
+                    local name = layer.current
+                    if name ~= nil then
+                        self:_emit_range(layer, state, name, layer.phase, 1)
+                    end
+                    if self._running and not self._dead then
+                        layer.phase = 1
+                    end
                 end
             end
+        end
+    end
+    if state.ease ~= "linear" and state.blend_in > 0 and elapsed_before < state.blend_in then
+        if self._running and not self._dead then
+            self:_sync_pose()
         end
     end
 end
@@ -1496,6 +1603,7 @@ function Graph:_shutdown(allow_anims: boolean)
             end
         end
         rec.current = nil
+        rec.previous = nil
         rec.phase = 0
         rec.prev_phase = 0
         rec.applied = 0
@@ -1713,12 +1821,31 @@ function Graph:start(ped: any?): boolean
         end
         local rec: LayerRec = layer
         rec.current = nil
+        rec.previous = nil
         rec.phase = 0
         rec.fired = {}
         self:_enter(rec, rec.default_state)
     end
     self._in_start = false
-    return self._running == true and self._dead ~= true
+    local started = self._running == true and self._dead ~= true
+    if started then
+        self:_capture_param_snapshot()
+    end
+    return started
+end
+
+function Graph:_capture_param_snapshot()
+    local snap: { [string]: ParamRec } = {}
+    for key, param in pairs(self._params) do
+        local rec: ParamRec = param
+        snap[key] = {
+            kind = rec.kind,
+            number_value = rec.number_value,
+            bool_value = rec.bool_value,
+            trigger_value = rec.trigger_value,
+        }
+    end
+    self._param_snapshot = snap
 end
 
 function Graph:_tick_body(step: number)
@@ -1856,6 +1983,72 @@ function Graph:force_state(name: string, layer_name: string?): boolean
         self:_report("force_state", result)
     end
     return ok and result == true
+end
+
+function Graph:cancel(layer_name: string?): boolean
+    if not self:is_running() or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local layer = self:_layer(layer_name)
+    if layer == nil then
+        return false
+    end
+    local prev = layer.previous
+    if prev == nil or prev == layer.current or layer.states[prev] == nil then
+        return false
+    end
+    self._changing = true
+    local ok, result = pcall(function()
+        return self:_enter(layer, prev)
+    end)
+    self._changing = false
+    if not ok then
+        self:_report("cancel", result)
+        return false
+    end
+    if result ~= true then
+        return false
+    end
+    -- One undo. A second cancel must not bounce back to the state we just left.
+    layer.previous = nil
+    return true
+end
+
+function Graph:restore(): boolean
+    if not self:is_running() or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local snap = self._param_snapshot
+    if type(snap) ~= "table" then
+        return false
+    end
+    self._changing = true
+    local ok, result = pcall(function()
+        for key, saved in pairs(snap) do
+            local param: ParamRec? = self._params[key]
+            if param ~= nil and type(saved) == "table" and param.kind == saved.kind then
+                param.number_value = saved.number_value
+                param.bool_value = saved.bool_value
+                param.trigger_value = saved.trigger_value
+            end
+        end
+        for _, layer in ipairs(self._layers) do
+            local rec: LayerRec = layer
+            if rec.current ~= rec.default_state then
+                if not self:_enter(rec, rec.default_state) then
+                    return false
+                end
+            end
+            rec.previous = nil
+        end
+        return self._running == true and self._dead ~= true
+    end)
+    self._changing = false
+    if not ok then
+        self:_report("restore", result)
+        return false
+    end
+    return result == true
 end
 
 function Graph:current_state(): string?

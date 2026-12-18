@@ -71,6 +71,7 @@ jobs:
               'plugins/vise-menu.asi'
               'plugins/vise-vfs.asi'
               'plugins/vise-mnk.asi'
+              'plugins/vise-textures.asi'
               'plugins/vise-luau.asi'
               'plugins/.disabled/hello.asi'
               'profiles/1.0.2.1.json'
@@ -103,7 +104,7 @@ jobs:
           Set-Content -LiteralPath (Join-Path $fakeRunner 'xinput1_4.dll') -Value 'orig-xinput' -NoNewline
           & $installerCmd /install (Join-Path $e2eRoot 'CNF-Larp (CI)')
           if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /install failed with exit code $LASTEXITCODE" }
-          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-luau.asi')) {
+          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-textures.asi', 'plugins\vise-luau.asi')) {
             if (-not (Test-Path -LiteralPath (Join-Path $fakeRunner $chk) -PathType Leaf)) {
               throw "Install-VISE.cmd CI E2E missing expected file '$chk'"
             }

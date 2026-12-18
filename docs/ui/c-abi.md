@@ -79,6 +79,8 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (*phone_overlay_set)(void* ctx, uint32_t token, int32_t active,
                                        const char* label);
 
+    /* ... phone_contact_callable_add through phone_contact_callable_choose */
+
     vise_status_t (*text_override)(void* ctx, uint32_t hash, const char* text);
     vise_status_t (*phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
     vise_status_t (*phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
@@ -132,7 +134,8 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 `map_sprite_swap` follows `picture_rgba` (see [Swapping a title sprite](map.md#swapping-a-title-sprite)).
 `text_set` and `text_clear` follow `map_sprite_swap`.
 `phone_screen_state` and `phone_overlay_set` follow `text_clear`.
-`text_override`, `phone_select_watch` and `phone_select_poll` follow `phone_overlay_set`.
+The `phone_contact_callable_*` entries follow `phone_overlay_set`;
+`text_override`, `phone_select_watch` and `phone_select_poll` follow `phone_contact_callable_choose`.
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns

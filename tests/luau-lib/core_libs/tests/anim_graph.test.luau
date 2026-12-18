@@ -541,3 +541,140 @@ case("pose errors, malformed poses and unload always release ownership", functio
     T.equal(g:attach(7), false)
     T.equal(AnimGraph.live_count(), 0)
 end)
+
+case("scale passes through and smoothstep eases pose weight across blend_in", function()
+    local played: any = nil
+    local poses: any = {}
+    local hooks = silent_hooks()
+    hooks.play = function(_ped: any, _dict: any, _clip: any, opts: any)
+        played = opts
+        return { status = "playing" }
+    end
+    hooks.pose_set = function(_ped: any, bone: any, opts: any)
+        poses[bone] = opts
+        return true
+    end
+    hooks.pose_clear = function()
+        poses = {}
+        return true
+    end
+    AnimGraph.hooks = hooks
+    local g = AnimGraph.new({ states = { wave = {
+        dict = "vise_anim_smoke", clip = "wave_test", blend_in = 0.4, ease = "smoothstep",
+        pose_overrides = {
+            skel_head = { scale = 1.25 },
+            skel_r_hand = { scale = { x = 1.5, y = 2, z = 0.5 }, weight = 0.8 },
+        },
+    } } })
+    g:attach(7)
+    T.equal(played.ease, "smoothstep")
+    T.near(poses.skel_head.scale.x, 1.25)
+    T.near(poses.skel_head.scale.y, 1.25)
+    T.near(poses.skel_head.scale.z, 1.25)
+    T.near(poses.skel_r_hand.scale.x, 1.5)
+    T.near(poses.skel_r_hand.scale.y, 2)
+    T.near(poses.skel_r_hand.scale.z, 0.5)
+    T.near(poses.skel_r_hand.weight, 0)
+    g:step(0.2)
+    T.near(poses.skel_r_hand.weight, 0.4)
+    g:step(0.2)
+    T.near(poses.skel_r_hand.weight, 0.8)
+    T.near(poses.skel_head.scale.z, 1.25)
+end)
+
+case("partial or non-finite scale is skipped and a 3-array scale is kept", function()
+    local warnings = 0
+    local poses: any = {}
+    local hooks = silent_hooks()
+    hooks.pose_set = function(_ped: any, bone: any, opts: any)
+        poses[bone] = opts
+        return true
+    end
+    AnimGraph.hooks = hooks
+    local g = AnimGraph.new({
+        states = { a = { pose_overrides = {
+            skel_head = { scale = { 1.5, 2, 0.5 } },
+            skel_spine = { scale = { x = 1 } },
+            skel_neck = { scale = "big" },
+        } } },
+        on_error = function() warnings += 1 end,
+    })
+    g:attach(7)
+    T.near(poses.skel_head.scale.y, 2)
+    T.equal(poses.skel_spine, nil)
+    T.equal(poses.skel_neck, nil)
+    T.equal(warnings, 2)
+    g:destroy()
+end)
+
+case("unknown ease falls back to linear and omits the play option", function()
+    local played: any = nil
+    local warnings = 0
+    local hooks = silent_hooks()
+    hooks.play = function(_ped: any, _dict: any, _clip: any, opts: any)
+        played = opts
+        return { status = "playing" }
+    end
+    AnimGraph.hooks = hooks
+    local g = AnimGraph.new({
+        states = { a = { dict = "d", clip = "c", ease = "bounce" } },
+        on_error = function() warnings += 1 end,
+    })
+    g:attach(7)
+    T.equal(played.ease, nil)
+    T.equal(warnings, 1)
+end)
+
+case("cancel returns to the previous state once and leaves parameters", function()
+    AnimGraph.hooks = silent_hooks()
+    local g = AnimGraph.new({
+        default = "idle",
+        params = { energy = { type = "number", default = 1 } },
+        states = { idle = {}, wave = {} },
+        transitions = { { from = "idle", to = "wave", trigger = "go" } },
+    })
+    g:attach(7)
+    T.equal(g:cancel(), false)
+    g:set_param("energy", 3)
+    g:trigger("go")
+    g:step(0)
+    T.equal(g:current_state(), "wave")
+    T.equal(g:cancel(), true)
+    T.equal(g:current_state(), "idle")
+    T.equal(g:get_param("energy"), 3)
+    T.equal(g:cancel(), false)
+    T.equal(g:current_state(), "idle")
+end)
+
+case("restore rewinds snapshotted params and defaults without dropping later params", function()
+    AnimGraph.hooks = silent_hooks()
+    local g = AnimGraph.new({
+        default = "idle",
+        params = {
+            energy = { type = "number", default = 1 },
+            saluting = { type = "boolean", default = false },
+            hold = { type = "trigger" },
+        },
+        states = { idle = {}, wave = {} },
+        transitions = { { from = "idle", to = "wave", trigger = "go" } },
+    })
+    T.equal(g:restore(), false)
+    g:attach(7)
+    g:set_param("energy", 4)
+    g:set_param("saluting", true)
+    g:set_param("extra", 9)
+    g:trigger("hold")
+    g:trigger("later")
+    g:trigger("go")
+    g:step(0)
+    T.equal(g:current_state(), "wave")
+    T.equal(g:restore(), true)
+    T.equal(g:current_state(), "idle")
+    T.equal(g:get_param("energy"), 1)
+    T.equal(g:get_param("saluting"), false)
+    T.equal(g:is_triggered("hold"), false)
+    T.equal(g:is_triggered("later"), true)
+    T.equal(g:get_param("extra"), 9)
+    T.equal(g:cancel(), false)
+    T.equal(g:is_running(), true)
+end)

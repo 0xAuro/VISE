@@ -7,11 +7,10 @@
 
 #ifdef _WIN32
 
-// VISE's ViceHook 0.14.2 surface is the 82 ordinals in compat/vicehook/vicehook.def.
-// Kerosene 0.13.5 (ViceHook 0.15.0) looks these extra names up with GetProcAddress
-// and degrades when they are missing: createFont, getTextWidthFont, getImageInfo,
-// drawImageFrame, audioPlay, audioStop. This test locks both facts. Adding one of
-// those exports is a real 0.15.0 feature and has to update this list with it.
+// VISE's ViceHook 0.14.2 surface is ordinals 1..82 in compat/vicehook/vicehook.def.
+// Those ordinals are never renumbered. ViceHook 0.15.0 appends createFont,
+// getTextWidthFont, getImageInfo, and drawImageFrame at 83..86. Audio and the
+// 0.16.0 text-label exports stay absent. Adding an export updates this list.
 
 namespace {
 
@@ -113,13 +112,16 @@ constexpr const char* kSurface0142[] = {
     "getHookFeature",
 };
 
-// Names Kerosene 0.13.5 resolves for themes, plus the 0.16.0 exports that
-// landed the same day. None of them are on the 0.14.2 surface.
-constexpr const char* kAbsentAfter0142[] = {
+// ViceHook 0.15.0, appended after ordinal 82. Kerosene resolves these by name.
+constexpr const char* kSurface0150[] = {
     "createFont",
     "getTextWidthFont",
     "getImageInfo",
     "drawImageFrame",
+};
+
+// Still absent: audio, and the 0.16.0 exports that are not part of this bridge.
+constexpr const char* kAbsentAfter0142[] = {
     "audioPlay",
     "audioStop",
     "audioPlayAt",
@@ -131,7 +133,8 @@ constexpr const char* kAbsentAfter0142[] = {
 };
 
 static_assert(std::size(kSurface0142) == 82);
-static_assert(std::size(kAbsentAfter0142) == 12);
+static_assert(std::size(kSurface0150) == 4);
+static_assert(std::size(kAbsentAfter0142) == 8);
 static_assert(VH_BLOCK_MOUSE == 4u);
 
 } // namespace
@@ -147,7 +150,13 @@ int test_vicehook_0142_parity()
         const auto by_ordinal = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ordinal);
     }
-    CHECK(GetProcAddress(dll, MAKEINTRESOURCEA(83)) == nullptr);
+    for (std::size_t i = 0; i < std::size(kSurface0150); ++i) {
+        const WORD ordinal = static_cast<WORD>(83u + i);
+        const auto by_name = GetProcAddress(dll, kSurface0150[i]);
+        const auto by_ordinal = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
+        CHECK(by_name != nullptr && by_name == by_ordinal);
+    }
+    CHECK(GetProcAddress(dll, MAKEINTRESOURCEA(87)) == nullptr);
 
     for (const char* name : kAbsentAfter0142) {
         CHECK(GetProcAddress(dll, name) == nullptr);
@@ -159,9 +168,8 @@ int test_vicehook_0142_parity()
 #error VH_BLOCK_MOUSE_POINTER is a ViceHook 0.15 flag and is not part of the 0.14.2 surface
 #endif
 
-    // Ready exports answer 1. The audio/hud prefixes answer 0 (known, not
-    // implemented). Font and GIF names are still unknown (-1): Kerosene treats
-    // a missing GetProcAddress as "older ViceHook" and falls back.
+    // Ready exports answer 1, including the 0.15.0 font and GIF names. The
+    // audio/hud prefixes answer 0 (known, not implemented).
     CHECK(getHookFeature("drawTextFont") == 1);
     CHECK(getHookFeature("drawPoly") == 1);
     CHECK(getHookFeature("beginMask") == 1);
@@ -172,10 +180,10 @@ int test_vicehook_0142_parity()
     CHECK(getHookFeature("audioStop") == 0);
     CHECK(getHookFeature("audioMove") == 0);
     CHECK(getHookFeature("hudPromptFor") == 0);
-    CHECK(getHookFeature("createFont") == -1);
-    CHECK(getHookFeature("getTextWidthFont") == -1);
-    CHECK(getHookFeature("getImageInfo") == -1);
-    CHECK(getHookFeature("drawImageFrame") == -1);
+    CHECK(getHookFeature("createFont") == 1);
+    CHECK(getHookFeature("getTextWidthFont") == 1);
+    CHECK(getHookFeature("getImageInfo") == 1);
+    CHECK(getHookFeature("drawImageFrame") == 1);
     CHECK(getHookFeature("textLabelSet") == -1);
     CHECK(getHookFeature(nullptr) == -1);
 

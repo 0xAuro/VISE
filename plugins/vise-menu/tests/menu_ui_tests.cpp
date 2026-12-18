@@ -936,6 +936,41 @@ void test_telemetry_hud_and_themes() {
     CHECK(vtx_without_protag > 80);
     CHECK(approx_eq(ui.current_fps(), 120.0f));
 
+    // Stalled game session must report 0 FPS instead of fabricating overlay ~57 FPS from dt_sec.
+    hud.natives_ready = true;
+    hud.fps = 0.0f;
+    hud.script_tick_status = vise_menu::ScriptTickStatus::Stalled;
+    (void)render_vtx(ui, hud, 1.0f / 57.0f);
+    CHECK(approx_eq(ui.current_fps(), 0.0f));
+    hud.script_tick_status = vise_menu::ScriptTickStatus::Live;
+
+    // Live tick_hz overrides overlay dt_sec when frame counter has not sampled yet.
+    hud.tick_hz = 34.0f;
+    (void)render_vtx(ui, hud, 1.0f / 57.0f);
+    CHECK(approx_eq(ui.current_fps(), 34.0f));
+    hud.tick_hz = 0.0f;
+
+    // GameFpsWindow tracks real game render FPS across 38 FPS, 3 FPS stalls, and duplicate ticks.
+    {
+        vise_menu::GameFpsWindow win{};
+        double t = 10.0;
+        for (std::uint32_t f = 100u; f <= 138u; ++f) {
+            win.record(f, t);
+            win.record(f, t + 0.004); // duplicate frame on same render frame ignored
+            t += (1.0 / 38.0);
+        }
+        CHECK(win.current_fps > 36.0 && win.current_fps < 40.0);
+
+        // Sudden drop to ~3 FPS (333 ms per frame) converges cleanly below 5 FPS.
+        for (std::uint32_t f = 139u; f <= 143u; ++f) {
+            t += (1.0 / 3.0);
+            win.record(f, t);
+        }
+        CHECK(win.current_fps > 2.5 && win.current_fps < 3.6);
+    }
+    hud.natives_ready = false;
+    hud.fps = 120.0f;
+
     // Telemetry HUD Protagonist Badge (Jason / Lucia) renders cleanly and adds badge geometry.
     hud.protagonist_name = "Jason";
     const int vtx_jason = render_vtx(ui, hud, 1.0f / 60.0f);
@@ -8843,6 +8878,68 @@ struct TrainerTestAccess {
     static int32_t fp_cam_handle(const Trainer& trainer) noexcept {
         return trainer.fp_cam_handle_;
     }
+
+    static void set_vehicle_cannon_enabled(Trainer& trainer, bool on) {
+        std::lock_guard<std::mutex> lk(trainer.state_mutex_);
+        trainer.weapon_.vehicle_cannon = on;
+    }
+
+    static void apply_weapon_tick(Trainer& trainer, vise::NativeHandle ped, double dt) {
+        trainer.apply_weapon_tick(ped, dt);
+    }
+
+    static void advance_cannon(Trainer& trainer, vise::NativeHandle ped, double dt) {
+        trainer.advance_cannon_vehicle(ped, dt);
+    }
+
+    static double cannon_cooldown(const Trainer& trainer) noexcept {
+        return trainer.cannon_shot_cooldown_sec_;
+    }
+
+    static int cannon_phase(const Trainer& trainer) noexcept {
+        return static_cast<int>(trainer.pending_cannon_veh_.phase);
+    }
+
+    static bool cannon_queued(const Trainer& trainer) noexcept {
+        return trainer.queued_cannon_shot_.valid;
+    }
+
+    static std::size_t cannon_shell_count(const Trainer& trainer) noexcept {
+        return trainer.cannon_vehicles_.size();
+    }
+
+    static vise::NativeHandle cannon_shell_at(const Trainer& trainer, std::size_t index) {
+        return trainer.cannon_vehicles_.at(index);
+    }
+
+    static void seed_cannon_waiting_model(Trainer& trainer, uint64_t model_hash) {
+        trainer.pending_cannon_veh_ = {};
+        trainer.pending_cannon_veh_.phase = Trainer::CannonVehiclePhase::WaitingModel;
+        trainer.pending_cannon_veh_.model_hash = model_hash;
+        trainer.pending_cannon_veh_.spawn_pos = {14.0f, 0.0f, 2.0f};
+        trainer.pending_cannon_veh_.launch_dir = {0.0f, 1.0f, 0.0f};
+        trainer.pending_cannon_veh_.spawn_heading = 0.0f;
+        trainer.cannon_preloaded_model_ = model_hash;
+        trainer.cannon_spawn_task_ = {};
+        set_vehicle_cannon_enabled(trainer, true);
+    }
+
+    static void seed_cannon_settle(Trainer& trainer,
+                                   std::deque<vise::NativeHandle> existing,
+                                   vise::NativeHandle shell,
+                                   vise::Vec3 launch_dir) {
+        trainer.cannon_vehicles_ = std::move(existing);
+        trainer.cannon_impulses_.clear();
+        trainer.cannon_spawn_task_ = {};
+        trainer.queued_cannon_shot_ = {};
+        trainer.pending_cannon_veh_ = {};
+        trainer.pending_cannon_veh_.phase = Trainer::CannonVehiclePhase::WaitingSettle;
+        trainer.pending_cannon_veh_.vehicle = shell;
+        trainer.pending_cannon_veh_.launch_dir = launch_dir;
+        trainer.pending_cannon_veh_.made_room = false;
+        trainer.pending_cannon_veh_.elapsed_sec = 0.2;
+        set_vehicle_cannon_enabled(trainer, true);
+    }
 };
 
 } // namespace vise_menu
@@ -12225,6 +12322,209 @@ void test_vehicle_cannon_spawn_and_abi() {
     CHECK(h > 0.9f);
 }
 
+void test_vehicle_cannon_wake_ring_cooldown_and_pool() {
+    using namespace vise_menu;
+    using sandbox::kVehicleCannonLaunchSpeedMps;
+    using sandbox::kVehicleCannonShotCooldownSec;
+    using sandbox::kVehicleCannonUpArcMps;
+
+    struct CallRec {
+        uint64_t hash = 0u;
+        uint32_t argc = 0u;
+        std::array<uint64_t, 8> args{};
+    };
+    struct Mock {
+        std::vector<CallRec> calls;
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static float unpack_f32(uint64_t bits) noexcept {
+            const uint32_t lo = static_cast<uint32_t>(bits);
+            float value = 0.0f;
+            std::memcpy(&value, &lo, sizeof(value));
+            return value;
+        }
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<Mock*>(ctx);
+            CallRec rec{};
+            rec.hash = hash;
+            rec.argc = nc->arg_count;
+            for (uint32_t i = 0u; i < nc->arg_count && i < rec.args.size(); ++i) {
+                rec.args[i] = nc->args[i];
+            }
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+            const bool truth = hash == natives::hash::IS_PED_SHOOTING ||
+                               hash == natives::hash::IS_MODEL_VALID ||
+                               hash == natives::hash::HAS_MODEL_LOADED ||
+                               (hash == natives::hash::DOES_ENTITY_EXIST &&
+                                nc->arg_count >= 2u && nc->args[0] != 0u && nc->args[1] != 0u);
+            if (truth) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            }
+            return VISE_OK;
+        }
+    } mock;
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &Mock::log_fn;
+    host.query_capability = &Mock::query_cap_fn;
+    host.invoke_native = &Mock::invoke_fn;
+
+    auto count_hash = [&](uint64_t hash) {
+        std::size_t n = 0u;
+        for (const CallRec& call : mock.calls) {
+            if (call.hash == hash) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    auto find_hash = [&](uint64_t hash) -> const CallRec* {
+        for (const CallRec& call : mock.calls) {
+            if (call.hash == hash) {
+                return &call;
+            }
+        }
+        return nullptr;
+    };
+
+    const std::uint64_t scans_base = scarlett::vehicle_pool_scan_count();
+    scarlett::VehiclePoolSnapshot snap{};
+    CHECK(!scarlett::snapshot_vehicle_pool(snap));
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_base + 1u);
+    const std::uint64_t scans_armed = scarlett::vehicle_pool_scan_count();
+
+    Trainer trainer;
+    trainer.attach_host(&host);
+    const vise::NativeHandle ped{0x3101ULL, 0x4101ULL};
+    TrainerTestAccess::set_vehicle_cannon_enabled(trainer, true);
+
+    TrainerTestAccess::seed_cannon_waiting_model(trainer, 0x81C17FD1616D25F4ULL);
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 0);
+    CHECK(count_hash(natives::hash::SET_ENTITY_HEADING) == 0u);
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_armed);
+
+    TrainerTestAccess::apply_weapon_tick(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 1);
+    CHECK(!TrainerTestAccess::cannon_queued(trainer));
+    CHECK(TrainerTestAccess::cannon_cooldown(trainer) == kVehicleCannonShotCooldownSec);
+
+    const double cooled = sandbox::cannon_cooldown_remaining(kVehicleCannonShotCooldownSec, 0.016);
+    TrainerTestAccess::apply_weapon_tick(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_cooldown(trainer) == cooled);
+    CHECK(cooled > 0.0);
+    CHECK(!TrainerTestAccess::cannon_queued(trainer));
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 1);
+
+    TrainerTestAccess::apply_weapon_tick(trainer, ped, 0.40);
+    CHECK(TrainerTestAccess::cannon_queued(trainer));
+    CHECK(TrainerTestAccess::cannon_cooldown(trainer) == kVehicleCannonShotCooldownSec);
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 1);
+    CHECK(count_hash(natives::hash::SET_ENTITY_HEADING) == 0u);
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_armed);
+
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 0);
+    CHECK(TrainerTestAccess::cannon_queued(trainer));
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_armed);
+
+    std::deque<vise::NativeHandle> ring;
+    for (std::uint64_t i = 1u; i <= 8u; ++i) {
+        ring.push_back(vise::NativeHandle{i, 0x11ULL});
+    }
+    const vise::NativeHandle shell{9ULL, 0x11ULL};
+    mock.calls.clear();
+    TrainerTestAccess::seed_cannon_settle(trainer, ring, shell, vise::Vec3{0.0f, 1.0f, -3.0f});
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+
+    CHECK(TrainerTestAccess::cannon_phase(trainer) == 0);
+    CHECK(TrainerTestAccess::cannon_shell_count(trainer) == 8u);
+    CHECK(TrainerTestAccess::cannon_shell_at(trainer, 0u).lo == 2u);
+    CHECK(TrainerTestAccess::cannon_shell_at(trainer, 7u).lo == shell.lo);
+    CHECK(count_hash(natives::hash::DELETE_ENTITY_DEFERRED) == 1u);
+    CHECK(count_hash(natives::hash::SET_ENTITY_HEADING) == 0u);
+    CHECK(count_hash(natives::hash::APPLY_FORCE_TO_ENTITY) == 1u);
+    CHECK(count_hash(natives::hash::SET_ENTITY_VELOCITY) == 1u);
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_armed);
+
+    const CallRec* deleted = find_hash(natives::hash::DELETE_ENTITY_DEFERRED);
+    CHECK(deleted != nullptr && deleted->args[0] == 1u && deleted->args[1] == 0x11ULL);
+
+    const uint64_t wake_order[] = {
+        natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
+        natives::hash::SET_ENTITY_LOAD_COLLISION_FLAG,
+        natives::hash::SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION,
+        natives::hash::SET_ENTITY_COLLISION,
+        natives::hash::FREEZE_ENTITY_POSITION,
+        natives::hash::SET_ENTITY_DYNAMIC,
+        natives::hash::SET_ENTITY_HAS_GRAVITY,
+        natives::hash::SET_VEHICLE_GRAVITY,
+        natives::hash::ACTIVATE_PHYSICS,
+        natives::hash::SET_VEHICLE_ENGINE_ON,
+        natives::hash::SET_VEHICLE_FORWARD_SPEED,
+        natives::hash::SET_ENTITY_VELOCITY,
+        natives::hash::APPLY_FORCE_TO_ENTITY,
+    };
+    std::size_t wake_at = mock.calls.size();
+    for (std::size_t i = 0u; i < mock.calls.size(); ++i) {
+        if (mock.calls[i].hash != natives::hash::DELETE_ENTITY_DEFERRED) {
+            continue;
+        }
+        bool match = i + 1u + (sizeof(wake_order) / sizeof(wake_order[0])) <= mock.calls.size();
+        for (std::size_t step = 0u; match && step < sizeof(wake_order) / sizeof(wake_order[0]); ++step) {
+            if (mock.calls[i + 1u + step].hash != wake_order[step]) {
+                match = false;
+            }
+        }
+        if (match) {
+            wake_at = i + 1u;
+            break;
+        }
+    }
+    CHECK(wake_at < mock.calls.size());
+    if (wake_at < mock.calls.size()) {
+        const CallRec& freeze_wait = mock.calls[wake_at + 2u];
+        const CallRec& collision = mock.calls[wake_at + 3u];
+        const CallRec& unfreeze = mock.calls[wake_at + 4u];
+        const CallRec& dynamic = mock.calls[wake_at + 5u];
+        const CallRec& forward = mock.calls[wake_at + 10u];
+        const CallRec& velocity = mock.calls[wake_at + 11u];
+        CHECK(freeze_wait.hash == natives::hash::SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION);
+        CHECK(freeze_wait.args[2] == 0u);
+        CHECK(collision.args[2] == 1u && collision.args[3] == 1u && collision.args[4] == 0u);
+        CHECK(unfreeze.args[2] == 0u);
+        CHECK(dynamic.args[2] == 1u);
+        CHECK(forward.args[0] == shell.lo && forward.args[1] == shell.hi);
+        CHECK(velocity.args[0] == shell.lo && velocity.args[1] == shell.hi);
+        const float speed = Mock::unpack_f32(forward.args[2]);
+        const float expect_speed = std::sqrt(kVehicleCannonLaunchSpeedMps * kVehicleCannonLaunchSpeedMps +
+                                              kVehicleCannonUpArcMps * kVehicleCannonUpArcMps);
+        CHECK(std::fabs(speed - expect_speed) < 0.02f);
+        const float vx = Mock::unpack_f32(velocity.args[2]);
+        const float vy = Mock::unpack_f32(velocity.args[2] >> 32u);
+        const float vz = Mock::unpack_f32(velocity.args[3]);
+        CHECK(std::fabs(vx) < 0.02f);
+        CHECK(std::fabs(vy - kVehicleCannonLaunchSpeedMps) < 0.02f);
+        CHECK(std::fabs(vz - kVehicleCannonUpArcMps) < 0.02f);
+    }
+
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(count_hash(natives::hash::APPLY_FORCE_TO_ENTITY) == 1u);
+    CHECK(count_hash(natives::hash::SET_ENTITY_HEADING) == 0u);
+    CHECK(scarlett::vehicle_pool_scan_count() == scans_armed);
+
+    trainer.detach_host();
+}
+
 } // namespace
 
 void test_script_thread_banner() {
@@ -12584,7 +12884,7 @@ void test_menu_layout_scales_with_ui_scale_and_resolution() {
     const auto l1080 = compute_menu_layout(s, 1920.0f, 1080.0f, false);
     CHECK(approx_eq(l1080.scale, 1.0f));
     CHECK(approx_eq(l1080.row_h, 38.0f));
-    CHECK(approx_eq(l1080.header_h, 103.0f));
+    CHECK(approx_eq(l1080.header_h, 121.0f));
     CHECK(approx_eq(l1080.body_size, 19.0f));
     CHECK(approx_eq(l1080.menu_w, 432.0f));
 
@@ -14377,6 +14677,7 @@ int main() {
     test_wave12_wardrobe_lucia_strip_and_retry();
     test_milestone15_persistence_io_and_longarm_sync();
     test_vehicle_cannon_spawn_and_abi();
+    test_vehicle_cannon_wake_ring_cooldown_and_pool();
     test_script_thread_banner();
     test_fast_run_scripted_multiplier();
     test_world_poi_and_scenario_catalogs();
