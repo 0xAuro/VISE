@@ -15590,6 +15590,11 @@ extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void*) noexcept
                         "game ui phone: the grid fill faulted");
 }
 
+namespace {
+bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept;
+void phone_select_taken_reset(GameUiRuntime& runtime) noexcept;
+} // namespace
+
 extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept
 {
     (void)invoke_guarded([](void*) { game_ui_map_rows_tick(); }, nullptr);
@@ -15613,15 +15618,23 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
     if (events_ready && !runtime->phone_disabled.load(std::memory_order_acquire)) {
         uint64_t has_event = 0u;
         const bool got_event = phone_read(call.result, has_event);
+        void* const record = reinterpret_cast<void*>(static_cast<uintptr_t>(call.record));
         if (got_event && has_event == 1u) {
-            PhoneEventCall ev_call{
-                *runtime, reinterpret_cast<void*>(static_cast<uintptr_t>(call.record)), false};
-            phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
-                                "game ui phone: handling a home event faulted");
+            // A row a mod watches (phone_select_watch) is taken before any
+            // other handling; the home's own events go on as before.
+            const bool taken =
+                runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u &&
+                phone_select_take(*runtime, record);
+            if (!taken) {
+                PhoneEventCall ev_call{*runtime, record, false};
+                phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
+                                    "game ui phone: handling a home event faulted");
+            }
         } else if (got_event) {
             // The queue is empty. The next Accept, even in the same script
             // record, is a new tap.
             phone_pager_gesture_close(*runtime);
+            phone_select_taken_reset(*runtime);
         }
     }
     if (!contacts_ready)
@@ -15881,6 +15894,16 @@ void phone_select_take_thunk(void* user)
     call.parameter = event[2];
 }
 
+// The queue is empty: the next press, even in the same script record, is new.
+void phone_select_taken_reset(GameUiRuntime& runtime) noexcept
+{
+    if (runtime.phone_select_watch_count.load(std::memory_order_acquire) == 0u)
+        return;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    runtime.phone_select_taken_record = nullptr;
+    runtime.phone_select_taken_hash = 0u;
+}
+
 // Names the first few other events seen while a watch is set, so a mod author
 // can find a row's parameter in the log.
 struct PhoneEventWords {
@@ -15971,11 +15994,7 @@ extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* ev
     if (!present || !event || channel != phone_event_channel) {
         if (runtime && channel == phone_event_channel && present == 0u) {
             phone_pager_gesture_close(*runtime);
-            if (runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u) {
-                std::lock_guard<std::mutex> guard(runtime->phone_mutex);
-                runtime->phone_select_taken_record = nullptr;
-                runtime->phone_select_taken_hash = 0u;
-            }
+            phone_select_taken_reset(*runtime);
         }
         return present;
     }

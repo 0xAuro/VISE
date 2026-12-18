@@ -5148,6 +5148,43 @@ bool test_phone_select_watch()
         CHECK(api->phone_select_watch(api->ctx, 0x1000u + i, 0) == VISE_OK);
     CHECK(runtime.phone_select_watch_count.load() == 0u);
     game_ui_phone_event_original().store(nullptr);
+
+    // The game's own path: the script's peek native, record in script storage.
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    static bool has_event = false;
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = has_event ? 1u : 0u;
+    })};
+    const auto native_peek = [&](bool present, uint32_t* record) {
+        has_event = present;
+        uint64_t args[]{channel, reinterpret_cast<uint64_t>(record)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+    };
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK);
+    uint32_t record[4] = {select, 0u, wallpaper, 0u};
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    record[0] = select;
+    native_peek(true, record); // the same record again: one press
+    CHECK(record[0] == 0u);
+    native_peek(false, record); // the queue is empty
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 2u);
+    uint32_t ring[4] = {select, 1u, ringtone, 0u};
+    native_peek(true, ring);
+    CHECK(ring[0] == select);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == select);
     return true;
 }
 
