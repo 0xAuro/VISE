@@ -147,8 +147,15 @@ public:
     vise_status_t dispatch_ui(UiTabObserver observer = nullptr,
                               void* observer_context = nullptr) noexcept;
     // Thread-safe per-frame HUD 2D draw dispatch (ABI 1.4). Safe to call from
-    // the overlay render thread concurrently with dispatch().
-    vise_status_t dispatch_hud(const vise_draw_api_v1* draw) noexcept;
+    // the overlay render thread concurrently with dispatch(). Optional scope
+    // callbacks let the overlay save/restore per-callback clip state.
+    struct HudCallbackScope {
+        void* context = nullptr;
+        uint64_t (*save)(void* context) noexcept = nullptr;
+        void (*restore)(void* context, uint64_t saved) noexcept = nullptr;
+    };
+    vise_status_t dispatch_hud(const vise_draw_api_v1* draw,
+                               const HudCallbackScope* scope = nullptr) noexcept;
     // Thread-safe game-window keyboard event dispatch (ABI 1.4). Safe to call
     // from the window thread concurrently with dispatch().
     vise_status_t dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers = 0u) noexcept;

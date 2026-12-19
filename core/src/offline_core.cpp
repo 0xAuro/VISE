@@ -1747,7 +1747,8 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
     return VISE_OK;
 }
 
-vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
+vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw,
+                                  const HudCallbackScope* scope) noexcept
 {
     if (!overlay_enabled_)
         return VISE_ERR_NOT_SUPPORTED;
@@ -1782,8 +1783,12 @@ vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
 
         {
             const AsyncFrameGuard frame(owner);
+            const bool use_scope = scope != nullptr && scope->save != nullptr && scope->restore != nullptr;
+            const uint64_t saved_clip = use_scope ? scope->save(scope->context) : 0u;
             HudInvokeContext invoke_ctx{callback, user, draw};
             const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+            if (use_scope)
+                scope->restore(scope->context, saved_clip);
             if (report.faulted) {
                 {
                     std::scoped_lock lock(hud_mutex_);

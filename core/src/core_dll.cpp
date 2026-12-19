@@ -8658,7 +8658,19 @@ private:
                         (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
                     if (core.hud_count() > 0u) {
                         const auto draw_api = vise::core::make_public_overlay_draw_api(&overlay);
-                        (void)core.dispatch_hud(&draw_api);
+                        vise::offline::Core::HudCallbackScope scope{};
+                        scope.context = &overlay;
+                        scope.save = [](void* ctx) noexcept -> uint64_t {
+                            const auto saved =
+                                static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->clip_depth();
+                            return static_cast<uint64_t>(saved.stack_depth);
+                        };
+                        scope.restore = [](void* ctx, uint64_t packed) noexcept {
+                            vise::core::Dx12ImGuiOverlay::ClipDepth saved{};
+                            saved.stack_depth = static_cast<std::size_t>(packed);
+                            static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
+                        };
+                        (void)core.dispatch_hud(&draw_api, &scope);
                     }
                 });
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {

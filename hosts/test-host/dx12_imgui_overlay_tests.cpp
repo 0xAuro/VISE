@@ -345,6 +345,8 @@ struct PluginTestState {
     bool abi110_api_present = false;
     bool abi110_canvas_ok = false;
     bool abi110_canvas_destroyed = false;
+    bool abi110_clip_isolated = false;
+    uint32_t abi110_canvas_id = 0u;
 };
 
 void log_sink(void* ctx, vise_log_level_t, vise_str_view_t message) noexcept
@@ -819,7 +821,17 @@ int run()
             draw.create_canvas != nullptr && draw.update_canvas != nullptr &&
             draw.draw_canvas != nullptr && draw.destroy_canvas != nullptr;
         if (state.abi110_api_present && state.cpp_render_callbacks == 1u) {
+            const auto saved_clip = overlay.clip_depth();
+            // Case 1: accepted -> rejected -> pop keeps accepted outer clip.
             draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 320.0f, 200.0f);
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
+            draw.pop_clip_rect(draw.ctx);
+            const auto after_rejected = overlay.clip_depth();
+            // Case 2: rejected -> accepted -> pop removes the newer accepted clip, not the rejection.
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 100.0f, 100.0f);
+            draw.pop_clip_rect(draw.ctx);
+            const auto after_reverse = overlay.clip_depth();
             draw.draw_rect_gradient(draw.ctx, 8.0f, 8.0f, 120.0f, 24.0f,
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.7f, 0.7f, 0.8f, 0.4f,
@@ -828,12 +840,25 @@ int run()
                                     0.3f, 0.14f, 0.34f, 1.0f,
                                     0.14f, 0.08f, 0.20f, 1.0f,
                                     VISE_GRADIENT_VERTICAL);
-            // Invalid / non-positive bounds must be safely ignored.
+            // Non-positive bounds and overflowing far corners must be safely ignored.
             draw.draw_rect_gradient(draw.ctx, 0.0f, 0.0f, 0.0f, -10.0f,
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.0f, 0.0f, 0.0f, 0.0f,
                                     VISE_GRADIENT_HORIZONTAL);
-            draw.pop_clip_rect(draw.ctx);
+            draw.draw_rect_gradient(draw.ctx, 3.0e38f, 0.0f, 1.0e38f, 10.0f,
+                                    1.0f, 1.0f, 1.0f, 1.0f,
+                                    0.0f, 0.0f, 0.0f, 0.0f,
+                                    VISE_GRADIENT_HORIZONTAL);
+            // Leave outer clip + earlier rejection pushed and verify restore_clip_depth unwinds cleanly.
+            overlay.restore_clip_depth(saved_clip);
+            const auto after_restore = overlay.clip_depth();
+            state.abi110_clip_isolated =
+                (after_rejected.pushed == saved_clip.pushed + 1 &&
+                 after_rejected.stack_depth == saved_clip.stack_depth + 1u &&
+                 after_reverse.pushed == saved_clip.pushed + 1 &&
+                 after_reverse.stack_depth == saved_clip.stack_depth + 2u &&
+                 after_restore.pushed == saved_clip.pushed &&
+                 after_restore.stack_depth == saved_clip.stack_depth);
 
             const uint32_t cid = draw.create_canvas(draw.ctx, 8u, 8u);
             std::vector<uint8_t> rgba(8u * 8u * 4u, 0xFFu);
@@ -841,10 +866,15 @@ int run()
             const int32_t drew = draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
                                                   1.0f, 1.0f, 1.0f, 1.0f);
             state.abi110_canvas_ok = (cid != 0u && upd == 1 && drew == 1);
-            draw.destroy_canvas(draw.ctx, cid);
+            // Keep canvas alive until frame 2 so frame 1 submits its uploaded SRV draw.
+            state.abi110_canvas_id = cid;
+        } else if (state.abi110_api_present && state.cpp_render_callbacks == 2u &&
+                   state.abi110_canvas_id != 0u) {
+            draw.destroy_canvas(draw.ctx, state.abi110_canvas_id);
             state.abi110_canvas_destroyed =
-                (draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
+                (draw.draw_canvas(draw.ctx, state.abi110_canvas_id, 16.0f, 84.0f, 24.0f, 24.0f,
                                   1.0f, 1.0f, 1.0f, 1.0f) == 0);
+            state.abi110_canvas_id = 0u;
         }
     });
 
@@ -1016,7 +1046,8 @@ int run()
                          semibold_on_disk ? 1 : 0);
             return fail("draw_text_px / measure_text_px sizes or weights are wrong");
         }
-        if (!state.abi110_api_present || !state.abi110_canvas_ok || !state.abi110_canvas_destroyed) {
+        if (!state.abi110_api_present || !state.abi110_canvas_ok || !state.abi110_canvas_destroyed ||
+            !state.abi110_clip_isolated) {
             return fail("ABI 1.10 draw_rect_gradient / clip / canvas public draw API failed");
         }
         if (!state.canvas_drew_frame2 ||
