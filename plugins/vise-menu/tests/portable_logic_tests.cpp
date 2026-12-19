@@ -3447,6 +3447,15 @@ void test_perf_profiler_rolling_stats() {
     prof.reset_peaks();
     const auto snap2 = prof.snapshot();
     CHECK(std::fabs(snap2.total().max_ms - 0.5) < 1e-6);
+
+    // JSON section keys for DevBridge /v1/menu telemetry.
+    CHECK(std::string_view(perf_section_json_key(PerfSection::TotalTick)) == "total");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ActionQueue)) == "action_queue");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::SelfAndCamera)) == "self_camera");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::WorldAndPop)) == "world_pop");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::VehicleAndWeapon)) == "vehicle_weapon");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::MissionsAnimsHud)) == "missions_anims_hud");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ExtensionsBridge)) == "extensions_bridge");
 }
 
 void test_sdl3_gamepad_and_playstation_logic() {

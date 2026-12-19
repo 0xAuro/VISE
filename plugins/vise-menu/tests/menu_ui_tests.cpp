@@ -8611,6 +8611,8 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(find_row(weap, "Delete Gun") != nullptr);
         CHECK(find_row(weap, "Vehicle Cannon") != nullptr);
         CHECK(find_row(weap, "Vehicle Cannon Ammo") != nullptr);
+        CHECK(find_row(weap, "Vehicle Cannon Speed") != nullptr);
+        CHECK(find_row(weap, "Vehicle Cannon Pitch Lift") != nullptr);
         CHECK(find_row(weap, "Launch / Gravity Gun") != nullptr);
 
         // Verify lazy IS_MODEL_A_PED category filtering hides unavailable entries unless Show All is ON.
@@ -8892,6 +8894,41 @@ struct TrainerTestAccess {
     static void set_vehicle_cannon_enabled(Trainer& trainer, bool on) {
         std::lock_guard<std::mutex> lk(trainer.state_mutex_);
         trainer.weapon_.vehicle_cannon = on;
+    }
+
+    static uint64_t cannon_preloaded_model(const Trainer& trainer) noexcept {
+        return trainer.cannon_preloaded_model_;
+    }
+
+    static void seed_dev_telemetry_sample(Trainer& trainer) {
+        trainer.perf_profiler_.reset_all();
+        trainer.perf_profiler_.record_tick_interval(1.0 / 60.0);
+        trainer.perf_profiler_.record_game_frame(100u, 1.0);
+        trainer.perf_profiler_.record_game_frame(160u, 2.0);
+        trainer.perf_profiler_.record_section(PerfSection::TotalTick, 1.25);
+        trainer.perf_profiler_.record_section(PerfSection::ActionQueue, 0.10);
+        trainer.perf_profiler_.record_section(PerfSection::SelfAndCamera, 0.20);
+        trainer.perf_profiler_.record_section(PerfSection::WorldAndPop, 0.30);
+        trainer.perf_profiler_.record_section(PerfSection::VehicleAndWeapon, 0.40);
+        trainer.perf_profiler_.record_section(PerfSection::MissionsAnimsHud, 0.15);
+        trainer.perf_profiler_.record_section(PerfSection::ExtensionsBridge, 0.05);
+
+        std::lock_guard<std::mutex> lk(trainer.state_mutex_);
+        trainer.self_.god_mode = true;
+        trainer.self_.fast_run_mult = 2.25f;
+        trainer.self_.noclip = true;
+        trainer.camera_.freecam = true;
+        trainer.vehicle_.horn_boost = true;
+        trainer.vehicle_.infinite_nitrous = true;
+        trainer.weapon_.infinite_ammo = true;
+        trainer.weapon_.vehicle_cannon = true;
+        trainer.weapon_.airstrike_gun = true;
+        trainer.pop_.ghost_town = true;
+        trainer.pop_.keep_area_clear = true;
+        trainer.world_.time_scale = 0.50f;
+        trainer.sandbox_cfg_.tornado = true;
+        trainer.sandbox_cfg_.black_hole = true;
+        trainer.sandbox_cfg_.fire_trail = true;
     }
 
     static void apply_weapon_tick(Trainer& trainer, vise::NativeHandle ped, double dt) {
@@ -12330,6 +12367,184 @@ void test_vehicle_cannon_spawn_and_abi() {
     const float h = std::sqrt(down_pose.launch_dir.x * down_pose.launch_dir.x +
                               down_pose.launch_dir.y * down_pose.launch_dir.y);
     CHECK(h > 0.9f);
+
+    // Spawn height tracks camera height instead of a fixed flat ped_pos.z + 1.35.
+    const vise::Vec3 high_cam{0.0f, -4.0f, 15.0f};
+    const VehicleCannonLaunch high_cam_pose = compute_vehicle_cannon_launch(ped, high_cam, rot);
+    CHECK(high_cam_pose.spawn_pos.z > pose.spawn_pos.z + 2.5f);
+    CHECK(std::fabs(high_cam_pose.spawn_pos.z - high_cam.z) < 0.05f);
+
+    // Aiming upward raises both spawn height and launch direction along the aim pitch.
+    const vise::Vec3 up{0.5235988f, 0.0f, 0.0f}; // +30 deg pitch
+    const VehicleCannonLaunch up_pose = compute_vehicle_cannon_launch(ped, cam, up);
+    CHECK(up_pose.spawn_pos.z > pose.spawn_pos.z + 4.0f);
+    CHECK(up_pose.launch_dir.z > 0.45f);
+    CHECK(up_pose.launch_dir.y > 0.80f);
+
+    // Low camera close to pavement still clears the ground safely.
+    const vise::Vec3 low_cam{0.0f, -4.0f, 10.1f};
+    const VehicleCannonLaunch low_pose = compute_vehicle_cannon_launch(ped, low_cam, rot);
+    CHECK(low_pose.spawn_pos.z >= ped.z + 0.95f);
+}
+
+void test_vehicle_cannon_preload_controls_and_dev_telemetry() {
+    using namespace vise_menu;
+
+    struct CallRec {
+        uint64_t hash = 0u;
+        uint32_t argc = 0u;
+        std::array<uint64_t, 8> args{};
+    };
+    struct Mock {
+        std::vector<CallRec> calls;
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static float unpack_f32(uint64_t bits) noexcept {
+            const uint32_t lo = static_cast<uint32_t>(bits);
+            float value = 0.0f;
+            std::memcpy(&value, &lo, sizeof(value));
+            return value;
+        }
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<Mock*>(ctx);
+            CallRec rec{};
+            rec.hash = hash;
+            rec.argc = nc->arg_count;
+            for (uint32_t i = 0u; i < nc->arg_count && i < rec.args.size(); ++i) {
+                rec.args[i] = nc->args[i];
+            }
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+            const bool truth = hash == natives::hash::IS_MODEL_VALID ||
+                               hash == natives::hash::HAS_MODEL_LOADED ||
+                               (hash == natives::hash::DOES_ENTITY_EXIST &&
+                                nc->arg_count >= 2u && nc->args[0] != 0u && nc->args[1] != 0u);
+            if (truth) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            }
+            return VISE_OK;
+        }
+    } mock;
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &Mock::log_fn;
+    host.query_capability = &Mock::query_cap_fn;
+    host.invoke_native = &Mock::invoke_fn;
+
+    auto find_call = [&](uint64_t hash, uint64_t arg0) -> bool {
+        for (const CallRec& c : mock.calls) {
+            if (c.hash == hash && c.argc >= 1u && c.args[0] == arg0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    Trainer trainer;
+    trainer.attach_host(&host);
+    const vise::NativeHandle ped{0x3101ULL, 0x4101ULL};
+
+    // 1. Preload as soon as vehicle_cannon is enabled (before any shot is fired).
+    CHECK(TrainerTestAccess::cannon_preloaded_model(trainer) == 0u);
+    TrainerTestAccess::set_vehicle_cannon_enabled(trainer, true);
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_preloaded_model(trainer) == sandbox::kVehicleCannonModelHashes[0]);
+    CHECK(find_call(natives::hash::REQUEST_MODEL, sandbox::kVehicleCannonModelHashes[0]));
+
+    // 2. Switching vehicle_cannon_model_idx while enabled releases old and preloads new immediately.
+    mock.calls.clear();
+    trainer.set_vehicle_cannon_model_index(2); // Progen Emerus
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_preloaded_model(trainer) == sandbox::kVehicleCannonModelHashes[2]);
+    CHECK(find_call(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, sandbox::kVehicleCannonModelHashes[0]));
+    CHECK(find_call(natives::hash::REQUEST_MODEL, sandbox::kVehicleCannonModelHashes[2]));
+
+    // 3. Toggling off releases the preloaded model cleanly.
+    mock.calls.clear();
+    TrainerTestAccess::set_vehicle_cannon_enabled(trainer, false);
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    CHECK(TrainerTestAccess::cannon_preloaded_model(trainer) == 0u);
+    CHECK(find_call(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, sandbox::kVehicleCannonModelHashes[2]));
+
+    // 4. Menu controls for launch speed + pitch lift update trainer state and shell velocity.
+    const MenuPage weap = trainer.build_page("weapon");
+    const MenuRow* speed_row = nullptr;
+    const MenuRow* lift_row = nullptr;
+    for (const MenuRow& r : weap.rows) {
+        if (r.label == "Vehicle Cannon Speed") speed_row = &r;
+        if (r.label == "Vehicle Cannon Pitch Lift") lift_row = &r;
+    }
+    CHECK(speed_row != nullptr && speed_row->on_float);
+    CHECK(lift_row != nullptr && lift_row->on_float);
+    if (speed_row && speed_row->on_float) {
+        speed_row->on_float(125.0f);
+    }
+    if (lift_row && lift_row->on_float) {
+        lift_row->on_float(22.0f);
+    }
+    CHECK(std::fabs(trainer.vehicle_cannon_launch_speed() - 125.0f) < 0.01f);
+    CHECK(std::fabs(trainer.vehicle_cannon_pitch_lift() - 22.0f) < 0.01f);
+
+    // Clamp verification on setters.
+    trainer.set_vehicle_cannon_launch_speed(999.0f);
+    CHECK(std::fabs(trainer.vehicle_cannon_launch_speed() - sandbox::kVehicleCannonMaxLaunchSpeedMps) < 0.01f);
+    trainer.set_vehicle_cannon_pitch_lift(-10.0f);
+    CHECK(std::fabs(trainer.vehicle_cannon_pitch_lift() - sandbox::kVehicleCannonMinPitchLiftMps) < 0.01f);
+
+    // Verify custom speed & pitch lift are passed into SET_ENTITY_VELOCITY on wake.
+    trainer.set_vehicle_cannon_launch_speed(110.0f);
+    trainer.set_vehicle_cannon_pitch_lift(16.0f);
+    mock.calls.clear();
+    TrainerTestAccess::seed_cannon_settle(
+        trainer, {}, vise::NativeHandle{0x501ULL, 0x11ULL}, vise::Vec3{0.0f, 1.0f, 0.0f});
+    TrainerTestAccess::advance_cannon(trainer, ped, 0.016);
+    bool saw_vel = false;
+    for (const CallRec& c : mock.calls) {
+        if (c.hash == natives::hash::SET_ENTITY_VELOCITY) {
+            saw_vel = true;
+            const float vx = Mock::unpack_f32(c.args[2]);
+            const float vy = Mock::unpack_f32(c.args[2] >> 32u);
+            const float vz = Mock::unpack_f32(c.args[3]);
+            CHECK(std::fabs(vx) < 0.05f);
+            CHECK(std::fabs(vy - 110.0f) < 0.05f);
+            CHECK(std::fabs(vz - 16.0f) < 0.05f);
+        }
+    }
+    CHECK(saw_vel);
+
+    // 5. DevBridge /v1/menu telemetry JSON includes perf & toggles.
+    TrainerTestAccess::seed_dev_telemetry_sample(trainer);
+    const std::string json = trainer.dev_state_json();
+    CHECK(json.find("\"perf\":{\"tick_hz\":60.00,\"game_fps\":60.00,\"sections\":{") != std::string::npos);
+    CHECK(json.find("\"total\":{\"last_ms\":1.250,\"avg_ms\":1.250,\"max_ms\":1.250}") != std::string::npos);
+    CHECK(json.find("\"action_queue\":{\"last_ms\":0.100") != std::string::npos);
+    CHECK(json.find("\"self_camera\":{\"last_ms\":0.200") != std::string::npos);
+    CHECK(json.find("\"world_pop\":{\"last_ms\":0.300") != std::string::npos);
+    CHECK(json.find("\"vehicle_weapon\":{\"last_ms\":0.400") != std::string::npos);
+    CHECK(json.find("\"missions_anims_hud\":{\"last_ms\":0.150") != std::string::npos);
+    CHECK(json.find("\"extensions_bridge\":{\"last_ms\":0.050") != std::string::npos);
+
+    CHECK(json.find("\"toggles\":{\"self\":{\"god_mode\":true,\"infinite_health\":false,"
+                    "\"infinite_stamina\":false,\"fast_run_mult\":2.25,\"super_jump\":false,"
+                    "\"noclip\":true,\"invisible\":false,\"no_ragdoll\":false,\"low_gravity\":false}") != std::string::npos);
+    CHECK(json.find("\"camera\":{\"freecam\":true,\"first_person\":false}") != std::string::npos);
+    CHECK(json.find("\"vehicle\":{\"god_mode\":false,\"auto_repair\":false,\"seatbelt\":false,"
+                    "\"horn_boost\":true,\"rainbow_paint\":false,\"no_gravity\":false,"
+                    "\"infinite_nitrous\":true}") != std::string::npos);
+    CHECK(json.find("\"weapon\":{\"infinite_ammo\":true,\"no_reload\":false,\"explosive_ammo\":false,"
+                    "\"fire_ammo\":false,\"one_hit_kill\":false,\"vehicle_cannon\":true,"
+                    "\"delete_gun\":false,\"launch_gun\":false,\"teleport_gun\":false,"
+                    "\"explosion_gun\":false,\"airstrike_gun\":true}") != std::string::npos);
+    CHECK(json.find("\"world\":{\"ghost_town\":true,\"keep_area_clear\":true,\"time_scale\":0.50}") != std::string::npos);
+    CHECK(json.find("\"sandbox_toys\":[\"tornado\",\"black_hole\",\"fire_trail\"]") != std::string::npos);
 }
 
 void test_vehicle_cannon_wake_ring_cooldown_and_pool() {
@@ -14687,6 +14902,7 @@ int main() {
     test_wave12_wardrobe_lucia_strip_and_retry();
     test_milestone15_persistence_io_and_longarm_sync();
     test_vehicle_cannon_spawn_and_abi();
+    test_vehicle_cannon_preload_controls_and_dev_telemetry();
     test_vehicle_cannon_wake_ring_cooldown_and_pool();
     test_script_thread_banner();
     test_fast_run_scripted_multiplier();

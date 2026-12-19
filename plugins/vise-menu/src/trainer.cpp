@@ -4038,17 +4038,7 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     const bool hit_ok = raycast_from_camera_ex(ignore_ent, 250.0f, impact, hit_ent, &aim_fwd);
 
     if (wst.vehicle_cannon && sandbox::cannon_shot_allowed(cannon_shot_cooldown_sec_)) {
-        constexpr std::array<uint64_t, 6> kCannonModels = {{
-            0x81C17FD1616D25F4ULL, // akane
-            0x4892BE1F9E76DE37ULL, // banshee
-            0x9132B1FA6B156C7CULL, // emerus
-            0xF061C09618DF81F2ULL, // comet7
-            0x96F79E5E3405B7E9ULL, // coquette4
-            0x98616824B640027AULL, // thrax
-        }};
-        const std::size_t idx = static_cast<std::size_t>(
-            std::clamp(wst.vehicle_cannon_model_idx, 0, static_cast<int>(kCannonModels.size()) - 1));
-        const uint64_t mhash = kCannonModels[idx];
+        const uint64_t mhash = sandbox::vehicle_cannon_model_hash(wst.vehicle_cannon_model_idx);
         const auto ped_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
         const auto cam_pos = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_COORD);
         const auto cam_rot = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
@@ -4066,14 +4056,7 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
             }
             const VehicleCannonLaunch pose =
                 compute_vehicle_cannon_launch(ped_pos, cam_pos, cam_rot, obstacle_dist);
-            if (cannon_preloaded_model_ != 0u && cannon_preloaded_model_ != mhash) {
-                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
-                cannon_preloaded_model_ = 0u;
-            }
-            if (cannon_preloaded_model_ != mhash) {
-                inv_.call<void>(natives::hash::REQUEST_MODEL, mhash);
-                cannon_preloaded_model_ = mhash;
-            }
+            sync_cannon_preloaded_model(true, wst.vehicle_cannon_model_idx);
             inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pose.spawn_pos);
             // The shell is created by the async task. Never snapshot the vehicle pool here.
             const bool slot_free = pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
@@ -7579,16 +7562,48 @@ std::string Trainer::dev_state_json() const {
         }
     };
 
+    auto append_bool = [](std::string& dst, bool v) {
+        dst += (v ? "true" : "false");
+    };
+    auto append_f2 = [](std::string& dst, double v) {
+        char buf[32]{};
+        const double safe = std::isfinite(v) ? v : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.2f", safe);
+        dst += buf;
+    };
+    auto append_f3 = [](std::string& dst, double v) {
+        char buf[32]{};
+        const double safe = std::isfinite(v) ? v : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.3f", safe);
+        dst += buf;
+    };
+
     const bool open = menu_open_.load(std::memory_order_acquire);
     const bool search_active = menu_search_active_.load(std::memory_order_acquire);
     const uint64_t ticks = script_tick_count_.load(std::memory_order_relaxed);
     std::string page_id;
     bool live_previews = false;
+    SelfState self_st{};
+    CameraState cam_st{};
+    VehicleState veh_st{};
+    WeaponState weap_st{};
+    WorldState world_st{};
+    PopulationState pop_st{};
+    sandbox::SandboxConfig sbx_st{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         page_id = open_menu_page_;
         live_previews = settings_.live_hover_previews;
+        self_st = self_;
+        cam_st = camera_;
+        veh_st = vehicle_;
+        weap_st = weapon_;
+        world_st = world_;
+        pop_st = pop_;
+        sbx_st = sandbox_cfg_;
     }
+    const PerfProfilerSnapshot perf = perf_profiler_.snapshot();
+    const std::vector<const char*> active_toys = sandbox::active_toggle_names(sbx_st);
     DevStateSnapshot snap{};
     {
         std::lock_guard<std::mutex> dlk(dev_state_mutex_);
@@ -7597,17 +7612,107 @@ std::string Trainer::dev_state_json() const {
 
     char hex_buf[32]{};
     std::string out;
-    out.reserve(1024u);
+    out.reserve(2048u);
     out += "{\"ok\":true,\"menu_open\":";
-    out += (open ? "true" : "false");
+    append_bool(out, open);
     out += ",\"search_active\":";
-    out += (search_active ? "true" : "false");
+    append_bool(out, search_active);
     out += ",\"current_page\":";
     append_escaped(out, page_id);
     out += ",\"live_hover_previews\":";
-    out += (live_previews ? "true" : "false");
+    append_bool(out, live_previews);
     out += ",\"script_ticks\":" + std::to_string(ticks);
-    out += ",\"hover_preview\":{\"kind\":";
+    out += ",\"perf\":{\"tick_hz\":";
+    append_f2(out, perf.tick_hz);
+    out += ",\"game_fps\":";
+    append_f2(out, perf.game_fps);
+    out += ",\"sections\":{";
+    for (std::size_t i = 0u; i < static_cast<std::size_t>(PerfSection::Count); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const auto& sec = perf.sections[i];
+        append_escaped(out, perf_section_json_key(static_cast<PerfSection>(i)));
+        out += ":{\"last_ms\":";
+        append_f3(out, sec.last_ms);
+        out += ",\"avg_ms\":";
+        append_f3(out, sec.avg_ms);
+        out += ",\"max_ms\":";
+        append_f3(out, sec.max_ms);
+        out.push_back('}');
+    }
+    out += "}},\"toggles\":{\"self\":{\"god_mode\":";
+    append_bool(out, self_st.god_mode);
+    out += ",\"infinite_health\":";
+    append_bool(out, self_st.infinite_health);
+    out += ",\"infinite_stamina\":";
+    append_bool(out, self_st.infinite_stamina);
+    out += ",\"fast_run_mult\":";
+    append_f2(out, static_cast<double>(self_st.fast_run_mult));
+    out += ",\"super_jump\":";
+    append_bool(out, self_st.super_jump);
+    out += ",\"noclip\":";
+    append_bool(out, self_st.noclip);
+    out += ",\"invisible\":";
+    append_bool(out, self_st.invisible);
+    out += ",\"no_ragdoll\":";
+    append_bool(out, self_st.no_ragdoll);
+    out += ",\"low_gravity\":";
+    append_bool(out, self_st.low_gravity);
+    out += "},\"camera\":{\"freecam\":";
+    append_bool(out, cam_st.freecam);
+    out += ",\"first_person\":";
+    append_bool(out, cam_st.first_person);
+    out += "},\"vehicle\":{\"god_mode\":";
+    append_bool(out, veh_st.god_mode);
+    out += ",\"auto_repair\":";
+    append_bool(out, veh_st.auto_repair);
+    out += ",\"seatbelt\":";
+    append_bool(out, veh_st.seatbelt);
+    out += ",\"horn_boost\":";
+    append_bool(out, veh_st.horn_boost);
+    out += ",\"rainbow_paint\":";
+    append_bool(out, veh_st.rainbow_paint);
+    out += ",\"no_gravity\":";
+    append_bool(out, veh_st.no_gravity);
+    out += ",\"infinite_nitrous\":";
+    append_bool(out, veh_st.infinite_nitrous);
+    out += "},\"weapon\":{\"infinite_ammo\":";
+    append_bool(out, weap_st.infinite_ammo);
+    out += ",\"no_reload\":";
+    append_bool(out, weap_st.no_reload);
+    out += ",\"explosive_ammo\":";
+    append_bool(out, weap_st.explosive_ammo);
+    out += ",\"fire_ammo\":";
+    append_bool(out, weap_st.fire_ammo);
+    out += ",\"one_hit_kill\":";
+    append_bool(out, weap_st.one_hit_kill);
+    out += ",\"vehicle_cannon\":";
+    append_bool(out, weap_st.vehicle_cannon);
+    out += ",\"delete_gun\":";
+    append_bool(out, weap_st.delete_gun);
+    out += ",\"launch_gun\":";
+    append_bool(out, weap_st.launch_gun);
+    out += ",\"teleport_gun\":";
+    append_bool(out, weap_st.teleport_gun);
+    out += ",\"explosion_gun\":";
+    append_bool(out, weap_st.explosion_gun);
+    out += ",\"airstrike_gun\":";
+    append_bool(out, weap_st.airstrike_gun);
+    out += "},\"world\":{\"ghost_town\":";
+    append_bool(out, pop_st.ghost_town);
+    out += ",\"keep_area_clear\":";
+    append_bool(out, pop_st.keep_area_clear);
+    out += ",\"time_scale\":";
+    append_f2(out, static_cast<double>(world_st.time_scale));
+    out += "},\"sandbox_toys\":[";
+    for (std::size_t i = 0u; i < active_toys.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        append_escaped(out, active_toys[i]);
+    }
+    out += "]},\"hover_preview\":{\"kind\":";
     append_escaped(out, kind_name(snap.hover.kind));
     std::snprintf(hex_buf, sizeof(hex_buf), "0x%llX",
                   static_cast<unsigned long long>(snap.hover.target_hash));
@@ -8052,6 +8157,12 @@ void Trainer::shutdown_restore() {
     if (pending_cannon_veh_.phase != CannonVehiclePhase::Idle && pending_cannon_veh_.model_hash != 0u &&
         pending_cannon_veh_.model_hash != cannon_preloaded_model_) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_cannon_veh_.model_hash);
+    }
+    if (queued_cannon_shot_.valid && queued_cannon_shot_.model_hash != 0u &&
+        queued_cannon_shot_.model_hash != cannon_preloaded_model_ &&
+        (pending_cannon_veh_.phase == CannonVehiclePhase::Idle ||
+         queued_cannon_shot_.model_hash != pending_cannon_veh_.model_hash)) {
+        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, queued_cannon_shot_.model_hash);
     }
     if (cannon_preloaded_model_ != 0u) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
@@ -12957,6 +13068,28 @@ MenuPage Trainer::build_weapon_page() {
             set_vehicle_cannon_model_index(idx);
         }));
 
+    p.rows.push_back(make_float_slider("Vehicle Cannon Speed",
+        "Launch velocity of fired vehicles (20-160 m/s).",
+        sandbox::sanitize_vehicle_cannon_speed(wst.vehicle_cannon_speed_mps),
+        sandbox::kVehicleCannonMinLaunchSpeedMps,
+        sandbox::kVehicleCannonMaxLaunchSpeedMps,
+        5.0f,
+        "%.0f m/s",
+        [this](float v) {
+            set_vehicle_cannon_launch_speed(v);
+        }));
+
+    p.rows.push_back(make_float_slider("Vehicle Cannon Pitch Lift",
+        "Extra upward arc added to the aim trajectory (0-40 m/s).",
+        sandbox::sanitize_vehicle_cannon_pitch_lift(wst.vehicle_cannon_pitch_lift_mps),
+        sandbox::kVehicleCannonMinPitchLiftMps,
+        sandbox::kVehicleCannonMaxPitchLiftMps,
+        1.0f,
+        "%.0f m/s",
+        [this](float v) {
+            set_vehicle_cannon_pitch_lift(v);
+        }));
+
     p.rows.push_back(make_toggle("Launch / Gravity Gun", "Launches any aimed vehicle, ped, or prop skyward when shot.", wst.launch_gun,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); weapon_.launch_gun = v; }
@@ -17276,19 +17409,98 @@ int Trainer::vehicle_cannon_model_index() const {
     return std::clamp(weapon_.vehicle_cannon_model_idx, 0, 5);
 }
 
+void Trainer::set_vehicle_cannon_launch_speed(float speed_mps) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_.vehicle_cannon_speed_mps = sandbox::sanitize_vehicle_cannon_speed(speed_mps);
+}
+
+float Trainer::vehicle_cannon_launch_speed() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sandbox::sanitize_vehicle_cannon_speed(weapon_.vehicle_cannon_speed_mps);
+}
+
+void Trainer::set_vehicle_cannon_pitch_lift(float lift_mps) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_.vehicle_cannon_pitch_lift_mps = sandbox::sanitize_vehicle_cannon_pitch_lift(lift_mps);
+}
+
+float Trainer::vehicle_cannon_pitch_lift() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sandbox::sanitize_vehicle_cannon_pitch_lift(weapon_.vehicle_cannon_pitch_lift_mps);
+}
+
+void Trainer::sync_cannon_preloaded_model(bool cannon_enabled, int model_idx) {
+    if (!inv_.ready()) {
+        return;
+    }
+    const auto model_in_use = [&](uint64_t hash) noexcept {
+        if (hash == 0u) {
+            return false;
+        }
+        const bool used_by_pending =
+            pending_cannon_veh_.phase != CannonVehiclePhase::Idle &&
+            pending_cannon_veh_.model_hash == hash;
+        const bool used_by_queued =
+            queued_cannon_shot_.valid &&
+            queued_cannon_shot_.model_hash == hash;
+        return used_by_pending || used_by_queued;
+    };
+
+    if (!cannon_enabled) {
+        if (queued_cannon_shot_.valid) {
+            const uint64_t qhash = queued_cannon_shot_.model_hash;
+            queued_cannon_shot_ = {};
+            if (qhash != 0u && qhash != cannon_preloaded_model_ &&
+                (pending_cannon_veh_.phase == CannonVehiclePhase::Idle ||
+                 pending_cannon_veh_.model_hash != qhash)) {
+                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, qhash);
+            }
+        }
+        if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
+            !scarlett::async_entity_task_pinned(cannon_spawn_task_) &&
+            cannon_preloaded_model_ != 0u) {
+            inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
+            cannon_preloaded_model_ = 0u;
+        }
+        return;
+    }
+
+    const uint64_t desired = sandbox::vehicle_cannon_model_hash(model_idx);
+    if (cannon_preloaded_model_ == desired) {
+        return;
+    }
+    const uint64_t old_model = cannon_preloaded_model_;
+    if (old_model != 0u && !model_in_use(old_model)) {
+        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, old_model);
+    }
+    cannon_preloaded_model_ = 0u;
+    if (inv_.call<bool>(natives::hash::IS_MODEL_VALID, desired)) {
+        inv_.call<void>(natives::hash::REQUEST_MODEL, desired);
+        cannon_preloaded_model_ = desired;
+    }
+}
+
 void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
     (void)ped;
     bool cannon_enabled = false;
+    int cannon_model_idx = 0;
+    float cannon_speed_mps = sandbox::kVehicleCannonLaunchSpeedMps;
+    float cannon_pitch_lift_mps = sandbox::kVehicleCannonUpArcMps;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cannon_enabled = weapon_.vehicle_cannon;
+        cannon_model_idx = weapon_.vehicle_cannon_model_idx;
+        cannon_speed_mps = weapon_.vehicle_cannon_speed_mps;
+        cannon_pitch_lift_mps = weapon_.vehicle_cannon_pitch_lift_mps;
     }
 
     const double step = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
 
     auto release_pending_model = [&]() {
         if (pending_cannon_veh_.model_hash != 0u &&
-            pending_cannon_veh_.model_hash != cannon_preloaded_model_) {
+            pending_cannon_veh_.model_hash != cannon_preloaded_model_ &&
+            (!queued_cannon_shot_.valid ||
+             queued_cannon_shot_.model_hash != pending_cannon_veh_.model_hash)) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_cannon_veh_.model_hash);
         }
     };
@@ -17356,12 +17568,9 @@ void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
         return true;
     };
 
-    if (!cannon_enabled && pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
-        !scarlett::async_entity_task_pinned(cannon_spawn_task_) && cannon_preloaded_model_ != 0u) {
-        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
-        cannon_preloaded_model_ = 0u;
-        queued_cannon_shot_ = {};
-    }
+    // Preload selected model as soon as cannon is enabled (or ammo changes),
+    // and release it cleanly once idle after being toggled off.
+    sync_cannon_preloaded_model(cannon_enabled, cannon_model_idx);
 
     // WaitingSettle is the tick AFTER the async create returned a handle.
     // Wake once here. Heading was applied at create; rewriting it after velocity zeroes the body.
@@ -17371,8 +17580,10 @@ void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
         if (shell_live(veh)) {
             if (!pending_cannon_veh_.made_room) {
                 commit_shell(veh);
-                const vise::Vec3 velocity =
-                    sandbox::compute_vehicle_cannon_velocity(pending_cannon_veh_.launch_dir);
+                const vise::Vec3 velocity = sandbox::compute_vehicle_cannon_velocity(
+                    pending_cannon_veh_.launch_dir,
+                    cannon_speed_mps,
+                    cannon_pitch_lift_mps);
                 sandbox::wake_cannon_vehicle(inv_, veh, velocity, true);
             }
             if (!abandon_spawn()) {
@@ -17392,8 +17603,14 @@ void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
         }
     }
 
-    if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle && !adopt_queued_shot()) {
-        return;
+    if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle) {
+        if (!cannon_enabled) {
+            sync_cannon_preloaded_model(false, cannon_model_idx);
+            return;
+        }
+        if (!adopt_queued_shot()) {
+            return;
+        }
     }
 
     pending_cannon_veh_.elapsed_sec += step;
