@@ -7146,6 +7146,8 @@ type ViseBuiltinNativeName =
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
     | "VISE::_LX_BANK"
+    | "VISE::_BANK_CREDIT"
+    | "VISE::_BANK_ROOM"
     | "VISE::_FLOW_RUN"
     | "VISE::_FLOW_STATUS"
     | "VISE::_FLOW_IS_RUNNING"
