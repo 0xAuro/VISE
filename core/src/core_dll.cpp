@@ -8300,10 +8300,12 @@ private:
             struct ViceHookServices {
                 vise::offline::Core& core;
                 const vise_gameui_api_v1* game_ui;
+                const vise_anim_pose_api_v1* anim_pose;
                 std::mutex& wait_mutex;
                 std::condition_variable& wait_cv;
                 std::atomic_bool reload_requested{false};
-            } vicehook_services{core, game_ui_api, wait_mutex_, wait_cv_};
+            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? &anim_pose_bridge.api_table : nullptr,
+                                wait_mutex_, wait_cv_};
             wchar_t launcher_path[MAX_PATH]{};
             const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
             const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
@@ -8349,6 +8351,9 @@ private:
             vicehook_options.autosave_running = [](void*) { return autosave_running(); };
             vicehook_options.get_gameui_api = [](void*, void* out_api, uint32_t api_size) -> int {
                 return vise_core_get_gameui_api(out_api, api_size);
+            };
+            vicehook_options.get_anim_pose_api = [](void* ctx) -> const vise_anim_pose_api_v1* {
+                return static_cast<ViceHookServices*>(ctx)->anim_pose;
             };
             vicehook_options.set_flow_running = [](void*, int run) -> int {
                 if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
