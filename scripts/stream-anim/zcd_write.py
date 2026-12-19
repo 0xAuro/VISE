@@ -211,8 +211,14 @@ def _build_channels(tracks, frames, bits, root_space="native"):
     return built_tracks, channels
 
 
-def _block_bytes(channels, frame_slice):
-    """frame_slice is a list of animation-frame indices included in this block."""
+def _block_bytes(channels, frame_slice, track_count):
+    """frame_slice is a list of animation-frame indices included in this block.
+
+    Each channel-list is padded to a multiple of 4 with `track_count << 2`.
+    That value is one past the last track (slot 0). A zero pad is track 0
+    slot 0; the game still walks it, and a kind-7 hit rereads track 0's
+    quaternion as (w, x, y, z).
+    """
     grouped = {k: [] for k in range(11)}
     for ch in channels:
         grouped[ch.kind].append(ch)
@@ -249,7 +255,10 @@ def _block_bytes(channels, frame_slice):
         for ch in items:
             tail += struct.pack("<H", ((ch.track & 0x3FFF) << 2) | (ch.slot & 3))
         pad = (4 - (len(items) % 4)) % 4
-        tail += b"\x00\x00" * pad
+        # One past the last track. Never 0: that aliases track 0, slot 0.
+        sentinel = (track_count & 0x3FFF) << 2
+        if pad:
+            tail += struct.pack("<" + "H" * pad, *([sentinel] * pad))
     data = bytes(params) + frame_blob + bytes(tail)
     header = struct.pack(
         "<5I5H2B",
@@ -359,7 +368,7 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         blocks = []
         for start, count in spans:
             indices = list(range(start, start + count))
-            blob, data_len = _block_bytes(channels, indices)
+            blob, data_len = _block_bytes(channels, indices, len(built_tracks))
             blocks.append((blob, data_len, count))
         block_frames = sum(c for _, _, c in blocks)
         if block_frames != frames + len(blocks) - 1:

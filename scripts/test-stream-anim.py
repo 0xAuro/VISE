@@ -354,6 +354,124 @@ class SpecTests(unittest.TestCase):
             self.assertEqual(zcd_inspect.inspect_bytes(raw, raw=True)["valid"], True)
 
 
+def _channel_list_pads(blob):
+    """Every padding u16 in every channel list, plus the sentinel it must match."""
+    report = zcd_inspect.inspect_bytes(blob)
+    found = []
+    if not report.get("valid"):
+        return report, found
+    for clip in report["clips"]:
+        for anim in clip["anims"]:
+            sentinel = (len(anim["tracks"]) & 0x3FFF) << 2
+            for block in anim["blocks"]:
+                found.append((sentinel, block["pads"], block))
+    return report, found
+
+
+class ChannelPadTests(unittest.TestCase):
+    def _assert_pads(self, blob):
+        report, found = _channel_list_pads(blob)
+        self.assertTrue(report["valid"], report.get("errors"))
+        self.assertGreater(len(found), 0)
+        saw_pad = False
+        residues = set()
+        for sentinel, pads, block in found:
+            self.assertNotEqual(sentinel, 0)
+            for kind, count in enumerate(block["counts"]):
+                residue = count % 4
+                residues.add(residue)
+                self.assertEqual(len(pads[kind]), (4 - residue) % 4)
+                for value in pads[kind]:
+                    saw_pad = True
+                    self.assertEqual(value, sentinel)
+                    self.assertNotEqual(value, 0)
+                    self.assertEqual(value & 3, 0)
+                    self.assertGreaterEqual(value >> 2, 1)
+        self.assertTrue(saw_pad)
+        return residues
+
+    def test_every_compiled_channel_list_pads_with_track_count(self):
+        """Padding is track_count<<2, including kind 7. A 0 pad is track 0 slot 0."""
+        static = zcd_write.compile_clips("custom@bone", [{
+            "name": "idle",
+            "fps": 30,
+            "frames": 2,
+            "tracks": [{"bone": "root", "kind": "boneRotation", "keyframes": [[0, 0, 0, 1]]}],
+        }])
+        smoke = zcd_write.compile_clips("vise_anim_smoke", zcd_write.smoke_clips(), 11)
+        spec_blob, _name, _clips = zcd_write.compile_spec(SpecTests.SPEC, bucket_count=11)
+        frames = 20
+        keys = [[i / (frames - 1), 0, 0] for i in range(frames)]
+        blocks = zcd_write.compile_clips("multi@block", [{
+            "name": "slide",
+            "fps": 30,
+            "frames": frames,
+            "max_block_frames": 8,
+            "tracks": [{"bone": "root", "kind": "boneTranslation", "keyframes": keys}],
+        }], 1)
+        # 1, 2, and 3 real channels so the pad length is 3, 2, and 1.
+        varied = []
+        for n in (1, 2, 3, 4, 5):
+            tracks = []
+            for i in range(n):
+                tracks.append({
+                    "bone": f"skel_r_finger{i:02d}",
+                    "kind": "boneRotation",
+                    "keyframes": [
+                        [0.1 * ((i % 3) + 1), 0.05, -0.2, 0.9],
+                        [0.05, 0.2 * ((i % 3) + 1), -0.1, 0.95],
+                    ],
+                })
+            varied.append(zcd_write.compile_clips(f"pad@{n}", [{
+                "name": "pose",
+                "frames": 2,
+                "tracks": tracks,
+            }], 1))
+        residues = set()
+        for blob in (static, smoke, spec_blob, blocks, *varied):
+            residues |= self._assert_pads(blob)
+        self.assertEqual(residues, {0, 1, 2, 3})
+
+        # Wave's four kind-7 channels are an exact multiple of 4 (no pad).
+        # A single animated bone emits one kind-7 item and three sentinel pads.
+        report = zcd_inspect.inspect_bytes(smoke)
+        wave = next(c for c in report["clips"] if c["name"].endswith("wave_test.clip"))
+        block = wave["anims"][0]["blocks"][0]
+        self.assertEqual(block["counts"][7], 4)
+        self.assertEqual(block["pads"][7], [])
+        one = zcd_inspect.inspect_bytes(varied[0])
+        pose = one["clips"][0]["anims"][0]
+        sentinel = (len(pose["tracks"]) & 0x3FFF) << 2
+        self.assertEqual(pose["blocks"][0]["counts"][7], 1)
+        self.assertEqual(pose["blocks"][0]["pads"][7], [sentinel, sentinel, sentinel])
+        self.assertNotIn(0, pose["blocks"][0]["pads"][7])
+
+    def test_zero_pad_is_rejected(self):
+        blob = bytearray(zcd_write.compile_clips("custom@bone", [{
+            "name": "idle",
+            "fps": 30,
+            "frames": 2,
+            "tracks": [{"bone": "root", "kind": "boneRotation", "keyframes": [[0, 0, 0, 1]]}],
+        }]))
+        report = zcd_inspect.inspect_bytes(bytes(blob))
+        self.assertTrue(report["valid"], report.get("errors"))
+        block = report["clips"][0]["anims"][0]["blocks"][0]
+        image_off = 16 + block["offset"] + 0x20
+        pos = block["frame_off"] + block["frames"] * block["frame_len"] + 22
+        patched = False
+        for count in block["counts"]:
+            pad = (4 - count % 4) % 4
+            if pad:
+                struct.pack_into("<H", blob, image_off + pos + count * 2, 0)
+                patched = True
+                break
+            pos += (count + pad) * 2
+        self.assertTrue(patched)
+        bad = zcd_inspect.inspect_bytes(bytes(blob))
+        self.assertFalse(bad["valid"])
+        self.assertTrue(any("track_count<<2" in e for e in bad["errors"]))
+
+
 class BlockTests(unittest.TestCase):
     def test_overlap(self):
         frames = 20
