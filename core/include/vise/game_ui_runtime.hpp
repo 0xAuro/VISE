@@ -361,6 +361,17 @@ struct GameUiRuntime {
         void* widget = nullptr; // the row widget found at attach
         uint64_t page = 0u;     // open alert page, 0 when closed
     };
+    struct PauseBuild {
+        struct Row {
+            uint32_t id = 0u;
+            uint32_t label = 0u;
+            uint32_t icon_index = 5u;
+        };
+        std::array<Row, 4> rows{};
+        std::size_t count = 0u;
+        bool valid = false;
+    };
+    PauseBuild pause_build{}; // guarded by pause_mutex; stable through parse/attach
     struct SettingsRowEntry {
         bool active = false;
         uint32_t id = 0u;
@@ -375,11 +386,15 @@ struct GameUiRuntime {
     std::atomic<uint32_t> pause_active_rows{0u};
     std::array<void*, 8> pause_sources{};
     std::atomic<std::size_t> pause_source_next{0u};
+    // Lists shaped like the pause list but not in a stack panel item, logged up to four.
+    std::atomic<uint32_t> pause_look_alike_reports{0u};
     int32_t pause_focused = -1;
     bool pause_open = false;
     bool pause_focus_live = false;
     void* pause_router = nullptr; // original router delivering focus, never an Accept guess
     std::array<uint32_t, 3> pause_router_counts{};
+    // Focus came inside the router's dispatch: restamp its counts when it returns.
+    bool pause_router_stamp_pending = false;
     int32_t (*pause_on_select)(void* user, uint32_t row_id) noexcept = nullptr;
     int32_t (*pause_on_command)(void* user, uint32_t row_id, uint32_t kind,
                                 uint64_t event_rva, void* router, void* event) noexcept = nullptr;
@@ -440,12 +455,14 @@ struct GameUiRuntime {
         uint8_t previous_visible = 0u;
         uint8_t previous_open = 0u;
     };
-    // One Accept on the pager tile. The script reuses a single event record,
-    // and the label notify inside a page swap can re-enter the peek before
-    // that record is popped, so the same confirm is presented twice. While
-    // this is open, that record does not advance the page again.
-    void* phone_pager_gesture_record = nullptr;
-    bool phone_pager_gesture_open = false;
+    // The same Accept can be peeked twice before the queue drains.
+    // Guarded by phone_mutex. The record is compared only, never dereferenced.
+    struct PhoneAccept {
+        void* record = nullptr;
+        uint32_t app_id = 0u;
+        uint32_t index = 0u;
+    };
+    PhoneAccept phone_accept{};
     // Accepts that mods take from the phone's script (phone_select_watch):
     // a Select event on the phone channel whose parameter is a watched hash is
     // cleared before the script reads it and counted for phone_select_poll.
@@ -479,6 +496,9 @@ struct GameUiRuntime {
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
+    // Offset from the registered object's fields (+8), selected by a validated clear.
+    // The script class layout survives home recreation; reset when hooks/runtime reset.
+    std::atomic<uint64_t> phone_grid_offset{0x28u};
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};

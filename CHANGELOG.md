@@ -36,6 +36,8 @@ Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
 
 ### Fixed
 
+- **Pause row routing and phone grid (`core/`, #357, #344, #351, #339):** reconcile #356/#346 without changing ABI 1.10: correct pause visibility/router stamps, keep each clone's identity, registration order and stock icon, consume custom-row Accept, and exclude the phone-pill parser look-alike. Deduplicate phone app Accept records from #354 and validate the alternate `home+0x30` app-grid field before using it for reads and notifications.
+
 - **Real Game FPS in Telemetry & Perf HUD (`plugins/vise-menu/`):** samples `MISC::GET_FRAME_COUNT` (`0x030EFF3E882056A7`) over a sliding 0.5 s window instead of reporting the external D3D11 overlay thread's ~57–60 Hz loop, with stall decay to `0` if the game freezes.
 - **Vehicle Cannon Physics & FPS Drop (`plugins/vise-menu/`):** wakes spawned cannon vehicles on the next tick, caps active shells, and drops per-shot pool scans so vehicles launch cleanly without stalling to single-digit FPS.
 - **God Mode Combat Action-Mode Latch (`plugins/vise-menu/`, #336):** stops calling `SET_PLAYER_INVINCIBLE` (`0x7FB384F8DD8F14DF`, which latches `CPedPlayerControlComponent+0x14C` action mode on 1.0.2.1) and uses `SET_ENTITY_INVINCIBLE` only with clean toggle-off.

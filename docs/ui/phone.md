@@ -12,6 +12,19 @@ script command stream and mutate those objects with the VM's type registration, 
 writes; VISE core has no general VM object writer, so calling a title constructor alone would produce
 an unregistered object and no draw.
 
+The app-grid field defaults to `home+0x28`, where `home` is the registered object's
+VM fields at object `+8`. Issue #339 reports `home+0x30` on `victory-amd.exe` / 1.0.2.1:
+script-heap field placement is not established by the executable profile alone. The bridge
+accepts that alternate only when the script clears that exact field on the registered home
+and a guarded probe validates its list, pointer-sized array elements, grid-wrapper class,
+and bounded count/length/capacity (including an empty array). Other nearby fields are ignored.
+The selected offset drives all grid reads and append/remove notifications and survives home
+recreation; hook/runtime reset restores the default. No other home-field offsets are inferred.
+
+Repeated peeks of an Accept record queue one pending app launch. Queue drain, another live
+event, a changed input index, or a fully polled app permits a later launch even when the script
+reuses its event buffer. Pager repeats are consumed without advancing again.
+
 | Surface | State | Missing piece |
 |---|---|---|
 | `phone.app_add` / `app_remove` | implemented | Tiles use an explicit picture key and land during the title?s fill window. |
