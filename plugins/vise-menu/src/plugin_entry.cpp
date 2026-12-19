@@ -399,6 +399,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
         return VISE_ERR_UNAVAILABLE;
     }
     try {
+        g_runtime->trainer.note_dev_state_requested();
         const std::string json = g_runtime->trainer.dev_state_json();
         *out_len = json.size();
         if (out_json == nullptr || out_cap < json.size() + 1u) {

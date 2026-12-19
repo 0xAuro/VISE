@@ -26,6 +26,7 @@
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
 #include "sdl3_gamepad.hpp"
 #include "title_tls_decode.hpp"
 #include "vehicle_catalog.hpp"
@@ -5272,6 +5273,39 @@ void test_vehicle_tracker_strip_logic() {
     }
 }
 
+void test_tick_poll_guards() {
+    using namespace vise_menu;
+    // 1. Dev outfit poll stays completely idle when menu is closed, DevBridge is idle,
+    //    and no wardrobe/preview activity is running (prevents 2 Hz VirtualQuery stalls).
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, true, "self", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(false, true, true, true, true, "wardrobe_all", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, false, true, true, true, "wardrobe_all", true, 1.0));
+
+    // Active DevBridge demand, wardrobe page, or wardrobe/preview activity enables polling.
+    CHECK(!should_poll_dev_outfit_state(true, true, true, false, false, "", false, 0.25));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", true, 0.0));
+    CHECK(should_poll_dev_outfit_state(true, true, false, true, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_clothing", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_cat_3", false, kDevOutfitPollIntervalSec));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "wardrobe_clothing", false, 1.0));
+
+    // 2. Mission replay poll runs only on World/Mission pages or during an active mission stream.
+    CHECK(!should_poll_mission_replay_page(false, "", false));
+    CHECK(!should_poll_mission_replay_page(false, "world_missions", false));
+    CHECK(!should_poll_mission_replay_page(true, "self", false));
+    CHECK(should_poll_mission_replay_page(true, "world", false));
+    CHECK(should_poll_mission_replay_page(true, "world_missions", false));
+    CHECK(should_poll_mission_replay_page(true, "mission_detail_0", false));
+    CHECK(should_poll_mission_replay_page(false, "", true));
+
+    // 3. Vehicle plate diagnostics refresh is gated on menu_open.
+    CHECK(!should_refresh_menu_diagnostics(false));
+    CHECK(should_refresh_menu_diagnostics(true));
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -5338,6 +5372,7 @@ int main() {
     test_menu_banner_geometry_and_theme_colors();
     test_menu_chrome_studio();
     test_vehicle_tracker_strip_logic();
+    test_tick_poll_guards();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

@@ -1377,10 +1377,37 @@ void Trainer::on_script_tick(double dt_seconds) {
             hp.preview_count + (hp.restore_count << 16u) + (hp.strip_count << 32u) +
             (hp.reapply_count << 48u);
         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
-        dev_outfit_poll_timer_sec_ += safe_dt;
-        const bool should_refresh_outfit =
-            ped.valid() && scarlett::game_image_base() != 0u &&
-            (dev_outfit_poll_timer_sec_ >= 0.5 || event_sig != dev_outfit_last_event_sig_);
+        const bool menu_open = menu_open_.load(std::memory_order_acquire);
+        std::string open_page;
+        if (menu_open) {
+            std::lock_guard<std::mutex> slk(state_mutex_);
+            open_page = open_menu_page_;
+        }
+        const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        const bool dev_watch_active =
+            now_ns < dev_state_requested_until_ns_.load(std::memory_order_acquire);
+        const bool wardrobe_activity =
+            pending_live_dress_cleanup_.active ||
+            pending_outfit_strip_.phase != OutfitStripPhase::Idle ||
+            pending_wardrobe_op_.phase != WardrobeOpPhase::Idle ||
+            hp.activated || hp.kind == HoverPreviewKind::Wardrobe;
+        const bool outfit_needed = dev_watch_active || wardrobe_activity ||
+                                   (menu_open && is_wardrobe_menu_page(open_page));
+        if (outfit_needed) {
+            dev_outfit_poll_timer_sec_ += safe_dt;
+        } else {
+            // Prime the timer so the first tick after DevBridge or wardrobe opens refreshes immediately.
+            dev_outfit_poll_timer_sec_ = kDevOutfitPollIntervalSec;
+        }
+        const bool should_refresh_outfit = should_poll_dev_outfit_state(
+            ped.valid(),
+            scarlett::game_image_base() != 0u,
+            dev_watch_active,
+            wardrobe_activity,
+            menu_open,
+            open_page,
+            event_sig != dev_outfit_last_event_sig_,
+            dev_outfit_poll_timer_sec_);
         std::vector<uint32_t> refreshed_items;
         bool refreshed_ok = false;
         uint32_t protag_hash = 0u;
@@ -6228,8 +6255,16 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
 
     const std::string zone_name = classify_leonida_region(pos.x, pos.y);
     const bool veh_changed = !handles_equal(veh, diag_last_veh_);
+    const bool menu_open_now = menu_open_.load(std::memory_order_acquire);
+    const bool menu_just_opened = menu_open_now && !prev_hud_menu_open_;
+    prev_hud_menu_open_ = menu_open_now;
+    const bool refresh_diag = should_refresh_menu_diagnostics(menu_open_now);
 
-    hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
+    if (menu_just_opened) {
+        hud_clock_timer_ = 15.0;
+    } else {
+        hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
+    }
     const bool refresh_due = hud_clock_timer_ >= 15.0;
     const bool can_refresh = (refresh_due || veh_changed) && gameplay_ped_ready(inv_, ped);
     const bool slow_refresh = refresh_due && can_refresh;
@@ -6304,9 +6339,13 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         } else {
             fuel_pct = -1.0f;
         }
-        std::string live_plate;
-        if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
-            plate_text = std::move(live_plate);
+        if (refresh_diag) {
+            std::string live_plate;
+            if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
+                plate_text = std::move(live_plate);
+            } else if (veh_changed) {
+                plate_text.clear();
+            }
         } else if (veh_changed) {
             plate_text.clear();
         }
@@ -7534,6 +7573,13 @@ void Trainer::set_open_menu_page(std::string_view page_id) {
 void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
     std::lock_guard<std::mutex> lk(state_mutex_);
     hover_preview_selection_ = selection;
+}
+
+void Trainer::note_dev_state_requested() noexcept {
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                           std::chrono::duration<double>(kDevStateDemandWindowSec));
+    dev_state_requested_until_ns_.store(until.time_since_epoch().count(), std::memory_order_release);
 }
 
 std::string Trainer::dev_state_json() const {
@@ -23668,19 +23714,32 @@ void Trainer::advance_mission_replay_tick(double dt) {
         }
     }
 
-    // Periodically sample live mission flag & active mission threads (1 Hz).
-    mission_poll_timer_sec_ -= safe_dt;
-    if (mission_poll_timer_sec_ <= 0.0) {
-        mission_poll_timer_sec_ = 1.0;
-        bool mflag = false;
-        const bool readable = missions::read_mission_flag_1021(mflag);
-        const auto active_threads = missions::scan_active_mission_threads(inv_);
+    // Periodically sample live mission flag & active mission threads (1 Hz) only while
+    // viewing World / Mission Replay pages or streaming a mission launch.
+    const bool menu_open = menu_open_.load(std::memory_order_acquire);
+    std::string open_page;
+    if (menu_open) {
         std::lock_guard<std::mutex> lk(state_mutex_);
-        mission_flag_readable_ = readable;
-        if (readable) {
-            mission_flag_live_ = mflag;
+        open_page = open_menu_page_;
+    }
+    const bool poll_missions = should_poll_mission_replay_page(
+        menu_open, open_page, mission_stream_.phase != missions::MissionStreamPhase::Idle);
+    if (poll_missions) {
+        mission_poll_timer_sec_ -= safe_dt;
+        if (mission_poll_timer_sec_ <= 0.0) {
+            mission_poll_timer_sec_ = 1.0;
+            bool mflag = false;
+            const bool readable = missions::read_mission_flag_1021(mflag);
+            const auto active_threads = missions::scan_active_mission_threads(inv_);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_flag_readable_ = readable;
+            if (readable) {
+                mission_flag_live_ = mflag;
+            }
+            active_mission_threads_cache_ = active_threads;
         }
-        active_mission_threads_cache_ = active_threads;
+    } else {
+        mission_poll_timer_sec_ = 0.0;
     }
 
     // Advance single-script async streaming request.

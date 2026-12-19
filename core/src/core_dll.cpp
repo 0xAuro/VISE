@@ -508,9 +508,14 @@ int32_t title_pe_tls_index() noexcept
 {
     constexpr uintptr_t index_rva = 0x06E08B2Cu;
     const auto& bridge = g_script_bridge;
-    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
-        !is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size)
         return -1;
+    static std::atomic<uintptr_t> s_verified_base{0u};
+    if (s_verified_base.load(std::memory_order_acquire) != bridge.image_base) {
+        if (!is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+            return -1;
+        s_verified_base.store(bridge.image_base, std::memory_order_release);
+    }
 
     uint32_t slot = 0u;
     std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
@@ -584,6 +589,59 @@ struct ScriptHandlerProbe {
     bool ready = false;
 };
 
+#if defined(_WIN64) && defined(_MSC_VER)
+struct ScriptHandlerProbeCache {
+    uintptr_t image_base = 0u;
+    uintptr_t tls_array = 0u;
+    int32_t cached_slot = -1;
+    std::array<ScriptReadableRegionEntry, 8> regions{};
+    std::size_t cursor = 0u;
+
+    void reset(uintptr_t base, uintptr_t tls) noexcept
+    {
+        image_base = base;
+        tls_array = tls;
+        cached_slot = -1;
+        regions.fill(ScriptReadableRegionEntry{});
+        cursor = 0u;
+    }
+
+    bool readable(uintptr_t addr, std::size_t bytes) noexcept
+    {
+        if (addr < 0x10000u || addr > 0x00007FFFFFFEFFFFull || bytes == 0u ||
+            addr > (std::numeric_limits<uintptr_t>::max)() - bytes ||
+            (addr + bytes) > 0x00007FFFFFFF0000ull) {
+            return false;
+        }
+        const uintptr_t end = addr + bytes;
+        for (const auto& entry : regions) {
+            if (addr >= entry.base && end <= entry.end)
+                return true;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)))
+            return false;
+        constexpr DWORD kReadMask =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+            (mbi.Protect & kReadMask) == 0u) {
+            return false;
+        }
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = region_base + mbi.RegionSize;
+        if (end > region_end)
+            return false;
+        regions[cursor] = ScriptReadableRegionEntry{region_base, region_end};
+        cursor = (cursor + 1u) % regions.size();
+        return true;
+    }
+};
+
+thread_local ScriptHandlerProbeCache g_script_handler_probe_cache{};
+#endif
+
 void script_handler_probe_thunk(void* user)
 {
     auto& probe = *static_cast<ScriptHandlerProbe*>(user);
@@ -592,19 +650,24 @@ void script_handler_probe_thunk(void* user)
     if (!tls_array)
         return;
 
+    auto& cache = g_script_handler_probe_cache;
+    const uintptr_t tls_addr = reinterpret_cast<uintptr_t>(tls_array);
+    if (cache.image_base != g_script_bridge.image_base || cache.tls_array != tls_addr)
+        cache.reset(g_script_bridge.image_base, tls_addr);
+
     const auto check_slot = [&](int32_t slot) -> bool {
         if (slot < 0 || slot >= 128)
             return false;
         const uintptr_t entry_addr =
-            reinterpret_cast<uintptr_t>(tls_array) + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
-        if (!is_readable_addr(entry_addr, sizeof(uintptr_t)))
+            tls_addr + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+        if (!cache.readable(entry_addr, sizeof(uintptr_t)))
             return false;
         const uintptr_t block = tls_array[slot];
-        if (block < 0x10000u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+        if (block < 0x10000u || !cache.readable(block + 0x1478u, sizeof(uintptr_t)))
             return false;
         uintptr_t read_machine = 0u;
         std::memcpy(&read_machine, reinterpret_cast<const void*>(block + 0x1478u), sizeof(read_machine));
-        if (read_machine < 0x10000u || !is_readable_addr(read_machine, 0x10u))
+        if (read_machine < 0x10000u || !cache.readable(read_machine, 0x10u))
             return false;
         if (g_script_bridge.image_base != 0u && g_script_bridge.image_size != 0u) {
             uintptr_t vtbl = 0u;
@@ -615,7 +678,7 @@ void script_handler_probe_thunk(void* user)
         }
         uintptr_t read_record = 0u;
         std::memcpy(&read_record, reinterpret_cast<const void*>(read_machine + 0x8u), sizeof(read_record));
-        if (read_record < 0x10000u || !is_readable_addr(read_record + 0x344u, 0x3Cu))
+        if (read_record < 0x10000u || !cache.readable(read_record + 0x344u, 0x3Cu))
             return false;
         uint32_t state = 0u;
         std::memcpy(&state, reinterpret_cast<const void*>(read_record + 0x344u), sizeof(state));
@@ -626,14 +689,24 @@ void script_handler_probe_thunk(void* user)
         return read_handler != 0u;
     };
 
+    if (cache.cached_slot >= 0 && check_slot(cache.cached_slot)) {
+        probe.ready = true;
+        return;
+    }
+
     // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
     // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
-    if (check_slot(title_tls_slot())) {
+    const int32_t preferred = title_tls_slot();
+    if (check_slot(preferred)) {
+        cache.cached_slot = preferred;
         probe.ready = true;
         return;
     }
     for (int32_t slot = 0; slot < 128; ++slot) {
+        if (slot == preferred || slot == cache.cached_slot)
+            continue;
         if (check_slot(slot)) {
+            cache.cached_slot = slot;
             probe.ready = true;
             return;
         }
@@ -647,6 +720,10 @@ bool has_valid_title_script() noexcept
 {
     ScriptHandlerProbe probe{};
     const auto report = vise::core::invoke_guarded(script_handler_probe_thunk, &probe);
+#if defined(_WIN64) && defined(_MSC_VER)
+    if (report.faulted)
+        g_script_handler_probe_cache.reset(0u, 0u);
+#endif
     return !report.faulted && probe.ready;
 }
 

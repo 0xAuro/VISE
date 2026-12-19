@@ -27,6 +27,7 @@
 #include "sandbox_toys.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
 #include "hid_gamepad.hpp"
 #include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
@@ -583,6 +584,7 @@ public:
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
     void set_hover_preview_selection(HoverPreviewSelection selection);
+    void note_dev_state_requested() noexcept;
     [[nodiscard]] std::string dev_state_json() const;
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
@@ -1919,6 +1921,8 @@ private:
     DevStateSnapshot dev_state_snapshot_{};
     double dev_outfit_poll_timer_sec_ = 0.0;
     uint64_t dev_outfit_last_event_sig_ = 0u;
+    std::atomic<int64_t> dev_state_requested_until_ns_{0};
+    bool prev_hud_menu_open_ = false;
 
     friend struct TrainerTestAccess;
 };
