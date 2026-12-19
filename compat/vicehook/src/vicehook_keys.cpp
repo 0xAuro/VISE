@@ -155,16 +155,17 @@ UINT WINAPI hk_raw_buffer(PRAWINPUT data, PUINT size, UINT header)
     auto* bytes = reinterpret_cast<uint8_t*>(data);
     uint32_t walked = 0;
     for (UINT i = 0; i < count; ++i) {
-        if (walked > kRawWalkCap)
+        if (walked > kRawWalkCap - sizeof(RAWINPUTHEADER))
             break;
         auto* raw = reinterpret_cast<RAWINPUT*>(bytes + walked);
         if (raw->header.dwSize < sizeof(RAWINPUTHEADER) || raw->header.dwSize > 65536u)
             break;
-        if (raw->header.dwSize > kRawWalkCap - walked)
+        const uint32_t stride = vh_keyboard_raw_stride(raw->header.dwSize);
+        if (stride > kRawWalkCap - walked)
             break;
         if (keyboard_packet_fits(raw, raw->header.dwSize))
             mask_keyboard_packet(raw);
-        walked += raw->header.dwSize;
+        walked += stride;
     }
     return count;
 }

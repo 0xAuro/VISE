@@ -1,5 +1,6 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
+#include <vise/compat/keyboard_poll.hpp>
 #include <vise/compat/vicehook_v017.h>
 #include <vise/text_labels.hpp>
 #include "vh_audio.hpp"
@@ -141,13 +142,7 @@ struct ViceHookRuntime {
     size_t key_event_count = 0;
     std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
-    // GetAsyncKeyState fallback (GameInput runners that never post WM_KEY*).
-    // Permanently suppressed once any real Win32 WM_KEY* arrives via bridge_key.
-    bool wndproc_keyboard_active = false;
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_first_seen{};
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_since{};
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_repeat{};
-    std::array<uint8_t, 256> key_poll_armed{};
+    std::array<vise::compat::KeyboardPollState, 256> key_poll{};
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
     // Release-stored after the flag / blocked-key bit, so a reader that acquires
@@ -545,15 +540,12 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
             std::copy_n(rt.key_events.begin(), key_count, keys.begin());
             notifications.swap(rt.queued_notifications);
             poll_pad = !rt.key_handlers.empty();
-            poll_kbd_fallback = poll_pad && !rt.wndproc_keyboard_active;
+            poll_kbd_fallback = poll_pad;
         } else {
             rt.pad_keys = 0;
             if (services.live_game) {
                 rt.key_down_state.fill(false);
-                rt.key_poll_first_seen.fill({});
-                rt.key_poll_since.fill({});
-                rt.key_poll_repeat.fill({});
-                rt.key_poll_armed.fill(0);
+                rt.key_poll.fill({});
             }
         }
         rt.key_event_count = 0;
@@ -764,9 +756,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 
 void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& seen_wndproc) noexcept
 {
-    constexpr auto kFallbackGrace = std::chrono::milliseconds(25);
-    constexpr auto kRepeatDelay = std::chrono::milliseconds(400);
-    constexpr auto kRepeatEvery = std::chrono::milliseconds(33);
     const auto now = std::chrono::steady_clock::now();
 
     uint32_t mods = VISE_KEY_MOD_NONE;
@@ -777,63 +766,22 @@ void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& se
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
         mods |= VISE_KEY_MOD_ALT;
 
-    // 0 = idle, 1 = rising, 2 = auto-repeat, 3 = falling. Handlers run after the lock drops.
-    std::array<uint8_t, 256> action{};
+    using Action = vise::compat::KeyboardPollAction;
+    std::array<Action, 256> action{};
     {
         std::scoped_lock lock(rt.mutex);
-        if (rt.wndproc_keyboard_active)
-            return;
-        for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-            if (vk >= static_cast<uint32_t>(VK_LBUTTON) && vk <= static_cast<uint32_t>(VK_XBUTTON2))
-                continue;
-            if (seen_wndproc[vk])
-                continue;
+        for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
             const bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-            const bool was = rt.key_down_state[vk];
-            if (down && !was) {
-                if (rt.key_poll_first_seen[vk].time_since_epoch().count() == 0) {
-                    rt.key_poll_first_seen[vk] = now;
-                    continue;
-                }
-                if ((now - rt.key_poll_first_seen[vk]) < kFallbackGrace)
-                    continue;
-                action[vk] = 1u;
-                rt.key_poll_first_seen[vk] = {};
-                rt.key_poll_since[vk] = now;
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 1u;
-            } else if (down && was) {
-                if (rt.key_poll_armed[vk] == 0u) {
-                    rt.key_poll_since[vk] = now;
-                    rt.key_poll_repeat[vk] = {};
-                    rt.key_poll_armed[vk] = 1u;
-                }
-                const auto since = rt.key_poll_since[vk];
-                const auto last = rt.key_poll_repeat[vk];
-                const bool delay_met = (now - since) >= kRepeatDelay;
-                const bool interval_met = last.time_since_epoch().count() == 0 || (now - last) >= kRepeatEvery;
-                if (delay_met && interval_met) {
-                    action[vk] = 2u;
-                    rt.key_poll_repeat[vk] = now;
-                }
-            } else if (!down && was) {
-                action[vk] = 3u;
-                rt.key_poll_first_seen[vk] = {};
-                rt.key_poll_since[vk] = {};
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 0u;
-            } else {
-                rt.key_poll_first_seen[vk] = {};
-            }
+            action[vk] = rt.key_poll[vk].update(now, down, rt.key_down_state[vk], seen_wndproc[vk]);
         }
     }
 
-    for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-        if (action[vk] == 1u)
+    for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
+        if (action[vk] == Action::press)
             dispatch_key(vk, 1, mods);
-        else if (action[vk] == 2u)
+        else if (action[vk] == Action::repeat)
             dispatch_key(vk, 1, mods | VISE_KEY_MOD_REPEAT);
-        else if (action[vk] == 3u)
+        else if (action[vk] == Action::release)
             dispatch_key(vk, 0, mods);
     }
 }
@@ -844,8 +792,6 @@ void VISE_CALL bridge_key(void*, uint32_t vk, int32_t down, uint32_t modifiers) 
     {
         std::scoped_lock lock(rt.mutex);
         if (rt.services.live_game) {
-            rt.wndproc_keyboard_active = true;
-            rt.key_poll_first_seen.fill({});
             if (rt.key_event_count < rt.key_events.size())
                 rt.key_events[rt.key_event_count++] = {vk, down, modifiers};
             return;
@@ -1473,12 +1419,8 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
-    rt.wndproc_keyboard_active = false;
     rt.key_down_state.fill(false);
-    rt.key_poll_first_seen.fill({});
-    rt.key_poll_since.fill({});
-    rt.key_poll_repeat.fill({});
-    rt.key_poll_armed.fill(0);
+    rt.key_poll.fill({});
     rt.key_event_count = 0;
     rt.pad_keys = 0;
     rt.queued_notifications.clear();

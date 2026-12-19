@@ -120,6 +120,14 @@ inline unsigned vh_keyboard_raw_message(unsigned message, bool force_up) noexcep
     return message;
 }
 
+/* GetRawInputBuffer aligns each following RAWINPUT block to a pointer boundary,
+   including when a variable-size HID packet precedes a keyboard packet. */
+inline uint32_t vh_keyboard_raw_stride(uint32_t bytes) noexcept
+{
+    constexpr uint32_t alignment = static_cast<uint32_t>(sizeof(uintptr_t));
+    return (bytes + alignment - 1u) & ~(alignment - 1u);
+}
+
 /* Clicks and wheel over the game window are eaten while VH_BLOCK_MOUSE is set.
    A release whose press the game already saw still goes through. */
 inline bool vh_mouse_eat(uint32_t block_flags, bool over_game, uint32_t bit, bool down,

@@ -222,6 +222,8 @@ int test_vicehook_p0()
         CHECK(vh_keyboard_raw_message(0x104u, true) == 0x105u);
         CHECK(vh_keyboard_raw_message(0x101u, true) == 0x101u);
         CHECK(vh_keyboard_raw_message(0x100u, false) == 0x100u);
+        CHECK(vh_keyboard_raw_stride(25u) == 32u);
+        CHECK(vh_keyboard_raw_stride(40u) == 40u);
         CHECK(vh_keyboard_raw_flags(0u, true) == 1u);
         CHECK(vh_keyboard_raw_flags(0x4u, true) == 0x5u);
         CHECK(vh_keyboard_raw_flags(0u, false) == 0u);
