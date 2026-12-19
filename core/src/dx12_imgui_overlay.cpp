@@ -4171,17 +4171,14 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         // draw data up onto the real surface below. Overriding DisplaySize with
         // the surface here instead put every window, the HUD and the cursor in
         // the top-left quarter.
-        float ui_scale = 1.0f;
-        if (target_w > 0u && target_h > 0u && io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f) {
-            const float sx = static_cast<float>(target_w) / io.DisplaySize.x;
-            const float sy = static_cast<float>(target_h) / io.DisplaySize.y;
-            ui_scale = std::min(sx, sy);
-            if (!(ui_scale > 0.25f)) {
-                ui_scale = 0.25f;
-            } else if (ui_scale > 4.0f) {
-                ui_scale = 4.0f;
-            }
-        }
+        // Keep the font rasterization scale independent of the framebuffer
+        // transform. A stretched client window must map both axes exactly.
+        const Dx12OverlayScaleTransform scale_xform =
+            compute_overlay_scale_transform(target_w, target_h,
+                                            io.DisplaySize.x, io.DisplaySize.y);
+        const float ui_scale_x = scale_xform.scale_x;
+        const float ui_scale_y = scale_xform.scale_y;
+        const float ui_scale = scale_xform.font_scale;
         ui_scale_ = ui_scale;
         g_text_pixel_scale = ui_scale;
         if (std::fabs(ui_scale - font_ui_scale_) > 0.01f) {
@@ -4219,18 +4216,18 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         flush_live_canvases(imgui_slot);
 
         ImDrawData* draw_data = ImGui::GetDrawData();
-        if (draw_data != nullptr && std::fabs(ui_scale - 1.0f) > 0.001f) {
+        if (draw_data != nullptr && scale_xform.scale_draw_data) {
             for (int list = 0; list < draw_data->CmdListsCount; ++list) {
                 ImDrawList* cmd_list = draw_data->CmdLists[list];
                 for (ImDrawVert& v : cmd_list->VtxBuffer) {
-                    v.pos.x *= ui_scale;
-                    v.pos.y *= ui_scale;
+                    v.pos.x *= ui_scale_x;
+                    v.pos.y *= ui_scale_y;
                 }
                 for (ImDrawCmd& cmd : cmd_list->CmdBuffer) {
-                    cmd.ClipRect.x *= ui_scale;
-                    cmd.ClipRect.y *= ui_scale;
-                    cmd.ClipRect.z *= ui_scale;
-                    cmd.ClipRect.w *= ui_scale;
+                    cmd.ClipRect.x *= ui_scale_x;
+                    cmd.ClipRect.y *= ui_scale_y;
+                    cmd.ClipRect.z *= ui_scale_x;
+                    cmd.ClipRect.w *= ui_scale_y;
                 }
             }
             draw_data->DisplaySize =

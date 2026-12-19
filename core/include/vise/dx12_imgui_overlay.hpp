@@ -101,6 +101,44 @@ constexpr Dx12ClientSize classify_overlay_client_size(double width, double heigh
     return classify_overlay_client_size(static_cast<int64_t>(width), static_cast<int64_t>(height));
 }
 
+struct Dx12OverlayScaleTransform {
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float font_scale = 1.0f;
+    bool scale_draw_data = false;
+};
+
+// Maps client-space ImGui layout and input onto the DX12 backbuffer. When the
+// window client area and swap-chain backbuffer have different aspect ratios
+// (stretched ultrawide or resized windowed mode), vertices and clip rects scale
+// independently per axis while text rasterization density stays scalar and
+// clamped to [0.25, 4.0].
+constexpr Dx12OverlayScaleTransform compute_overlay_scale_transform(
+    uint32_t target_w, uint32_t target_h,
+    float display_w, float display_h) noexcept
+{
+    Dx12OverlayScaleTransform out{};
+    const bool display_valid =
+        display_w > 1.0f && display_h > 1.0f &&
+        display_w <= 1.0e12f && display_h <= 1.0e12f;
+    if (target_w == 0u || target_h == 0u || !display_valid)
+        return out;
+
+    out.scale_x = static_cast<float>(target_w) / display_w;
+    out.scale_y = static_cast<float>(target_h) / display_h;
+    float font_scale = (out.scale_x < out.scale_y) ? out.scale_x : out.scale_y;
+    if (!(font_scale > 0.25f)) {
+        font_scale = 0.25f;
+    } else if (font_scale > 4.0f) {
+        font_scale = 4.0f;
+    }
+    out.font_scale = font_scale;
+    const float dx = (out.scale_x >= 1.0f) ? (out.scale_x - 1.0f) : (1.0f - out.scale_x);
+    const float dy = (out.scale_y >= 1.0f) ? (out.scale_y - 1.0f) : (1.0f - out.scale_y);
+    out.scale_draw_data = (dx > 0.001f) || (dy > 0.001f);
+    return out;
+}
+
 // DXGI documents 0 as "keep the current buffer count" (Frame Generation / Streamline
 // passes 0 or flips between 2 and 3+). 0 means the count cannot be used.
 constexpr uint32_t resolve_swapchain_buffer_count(uint32_t requested,

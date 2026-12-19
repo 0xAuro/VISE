@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -614,8 +615,74 @@ int test_swapchain_edge_policy()
         !should_retarget_output_window(false, false, false))
         return fail("output-window retarget policy mismatch");
 
+    const auto near_eq = [](float a, float b, float eps = 1e-4f) {
+        return std::fabs(a - b) <= eps;
+    };
+
+    // 1:1 native 16:9 needs no draw-data transform.
+    const auto native_1080 = vise::core::compute_overlay_scale_transform(1920u, 1080u, 1920.0f, 1080.0f);
+    if (!near_eq(native_1080.scale_x, 1.0f) || !near_eq(native_1080.scale_y, 1.0f) ||
+        !near_eq(native_1080.font_scale, 1.0f) || native_1080.scale_draw_data)
+        return fail("1:1 16:9 overlay transform should stay identity");
+
+    // Matching 16:9 aspect ratio (4K backbuffer on 1080p client) scales uniformly 2x.
+    const auto uniform_4k = vise::core::compute_overlay_scale_transform(3840u, 2160u, 1920.0f, 1080.0f);
+    if (!near_eq(uniform_4k.scale_x, 2.0f) || !near_eq(uniform_4k.scale_y, 2.0f) ||
+        !near_eq(uniform_4k.font_scale, 2.0f) || !uniform_4k.scale_draw_data)
+        return fail("matching 16:9 4K->1080p transform should scale uniformly 2x");
+
+    // Stretched ultrawide window (PR #363 repro: 3840x2160 backbuffer, 3734x1616 client).
+    const auto stretched_uw = vise::core::compute_overlay_scale_transform(3840u, 2160u, 3734.0f, 1616.0f);
+    const float expected_sx = 3840.0f / 3734.0f;
+    const float expected_sy = 2160.0f / 1616.0f;
+    if (!near_eq(stretched_uw.scale_x, expected_sx) ||
+        !near_eq(stretched_uw.scale_y, expected_sy) ||
+        !near_eq(stretched_uw.font_scale, expected_sx) ||
+        !stretched_uw.scale_draw_data)
+        return fail("stretched ultrawide transform must keep independent axis scales and min font scale");
+    const float hud_y_frac = 0.986f;
+    const float transformed_y_frac = (hud_y_frac * 1616.0f * stretched_uw.scale_y) / 2160.0f;
+    const float clip_right = 3734.0f * stretched_uw.scale_x;
+    const float clip_bottom = 1616.0f * stretched_uw.scale_y;
+    if (!near_eq(transformed_y_frac, hud_y_frac) ||
+        !near_eq(clip_right, 3840.0f, 1e-2f) || !near_eq(clip_bottom, 2160.0f, 1e-2f))
+        return fail("stretched ultrawide HUD Y fraction or clip rect drifted off backbuffer");
+
+    // 32:9 ultrawide where X is 1.0 and only Y differs (3840x2160 backbuffer, 3840x1080 client).
+    const auto uw_32_9 = vise::core::compute_overlay_scale_transform(3840u, 2160u, 3840.0f, 1080.0f);
+    if (!near_eq(uw_32_9.scale_x, 1.0f) || !near_eq(uw_32_9.scale_y, 2.0f) ||
+        !near_eq(uw_32_9.font_scale, 1.0f) || !uw_32_9.scale_draw_data)
+        return fail("32:9 window with unit X scale must still transform Y axis onto backbuffer");
+
+    // Narrower/taller window (3840x2160 backbuffer, 1440x1616 client).
+    const auto narrow = vise::core::compute_overlay_scale_transform(3840u, 2160u, 1440.0f, 1616.0f);
+    if (!near_eq(narrow.scale_x, 3840.0f / 1440.0f) ||
+        !near_eq(narrow.scale_y, 2160.0f / 1616.0f) ||
+        !near_eq(narrow.font_scale, 2160.0f / 1616.0f) ||
+        !narrow.scale_draw_data)
+        return fail("narrow window must map X/Y independently and keep min scalar font scale");
+
+    // Extreme ratios clamp font_scale to [0.25, 4.0] without clipping axis scales.
+    const auto huge_up = vise::core::compute_overlay_scale_transform(3840u, 2160u, 640.0f, 360.0f);
+    const auto tiny_down = vise::core::compute_overlay_scale_transform(320u, 180u, 3200.0f, 1800.0f);
+    if (!near_eq(huge_up.scale_x, 6.0f) || !near_eq(huge_up.scale_y, 6.0f) ||
+        !near_eq(huge_up.font_scale, 4.0f) || !huge_up.scale_draw_data ||
+        !near_eq(tiny_down.scale_x, 0.1f) || !near_eq(tiny_down.scale_y, 0.1f) ||
+        !near_eq(tiny_down.font_scale, 0.25f) || !tiny_down.scale_draw_data)
+        return fail("font_scale clamp [0.25, 4.0] must not clip independent axis transforms");
+
+    // Degenerate / non-finite dimensions fall back safely to identity.
+    const auto zero_target = vise::core::compute_overlay_scale_transform(0u, 2160u, 1920.0f, 1080.0f);
+    const auto nan_disp = vise::core::compute_overlay_scale_transform(
+        3840u, 2160u, std::numeric_limits<float>::quiet_NaN(), 1080.0f);
+    const auto inf_disp = vise::core::compute_overlay_scale_transform(
+        3840u, 2160u, std::numeric_limits<float>::infinity(), 1080.0f);
+    if (zero_target.scale_draw_data || nan_disp.scale_draw_data || inf_disp.scale_draw_data ||
+        !near_eq(nan_disp.font_scale, 1.0f) || !near_eq(inf_disp.font_scale, 1.0f))
+        return fail("degenerate or non-finite overlay transform inputs must stay identity");
+
     std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
-                "client clamp, and output-window retarget passed\n");
+                "client clamp, aspect-ratio scale, and output-window retarget passed\n");
     return 0;
 }
 
