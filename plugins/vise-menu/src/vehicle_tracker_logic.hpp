@@ -79,7 +79,7 @@ public:
         }
         remove(vehicle);
         if (jobs_.size() >= kMaxTrackerStripJobs) {
-            jobs_.erase(jobs_.begin());
+            erase_at(0u);
         }
         TrackerStripJob job{};
         job.vehicle = vehicle;
@@ -99,14 +99,13 @@ public:
         if (!vehicle.valid()) {
             return false;
         }
-        const auto it = std::find_if(jobs_.begin(), jobs_.end(), [&](const TrackerStripJob& j) {
-            return handles_same(j.vehicle, vehicle);
-        });
-        if (it == jobs_.end()) {
-            return false;
+        for (std::size_t idx = 0u; idx < jobs_.size(); ++idx) {
+            if (handles_same(jobs_[idx].vehicle, vehicle)) {
+                erase_at(idx);
+                return true;
+            }
         }
-        jobs_.erase(it);
-        return true;
+        return false;
     }
 
     void clear() noexcept {
@@ -142,7 +141,7 @@ public:
             job.elapsed_sec += step_dt;
             skip_inactive_stages(job);
             if (job.next_stage >= kTrackerStripStageCount) {
-                jobs_.erase(jobs_.begin() + static_cast<std::ptrdiff_t>(i));
+                erase_at(i);
                 continue;
             }
             if (job.elapsed_sec < kTrackerStripStageDelaysSec[job.next_stage]) {
@@ -151,7 +150,7 @@ public:
             }
             const vise::NativeHandle veh = job.vehicle;
             if (!entity_exists(veh)) {
-                jobs_.erase(jobs_.begin() + static_cast<std::ptrdiff_t>(i));
+                erase_at(i);
                 continue;
             }
             const std::size_t stage = job.next_stage;
@@ -160,7 +159,7 @@ public:
             skip_inactive_stages(job);
             const bool done = (job.next_stage >= kTrackerStripStageCount);
             if (done) {
-                jobs_.erase(jobs_.begin() + static_cast<std::ptrdiff_t>(i));
+                erase_at(i);
             } else {
                 ++i;
             }
@@ -171,6 +170,16 @@ public:
     }
 
 private:
+    void erase_at(std::size_t idx) noexcept {
+        if (idx >= jobs_.size()) {
+            return;
+        }
+        for (std::size_t k = idx + 1u; k < jobs_.size(); ++k) {
+            jobs_[k - 1u] = jobs_[k];
+        }
+        jobs_.pop_back();
+    }
+
     std::vector<TrackerStripJob> jobs_;
 };
 
