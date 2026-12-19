@@ -521,9 +521,11 @@ class KerosenePackStripTests(unittest.TestCase):
             "mods/Kerosene.asi",
             "Kerosene.asi",
             "Kerosene-0.12.1-alpha-larp/mods/Kerosene.asi",
+            "Kerosene-0.14.0-alpha-larp/mods/Kerosene.asi",
         )
         kept_tree = (
             "mods/Kerosene/scripts/main.lua",
+            "mods/Kerosene/locations_surveyed.txt",
             "Kerosene/config.ini",
             "drop/mods/Kerosene/readme.txt",
         )
@@ -533,6 +535,8 @@ class KerosenePackStripTests(unittest.TestCase):
             "bin/xinput1_4.dll",
             "SDL3.dll",
             "mods/Kerosene/updater/update.exe",
+            "mods/Kerosene/updater/install.bat",
+            "mods/Kerosene/updater/install.sh",
             "mods/Kerosene/.data/cache.bin",
             "mods/Kerosene/update.bat",
             "mods/Kerosene/update.sh",
