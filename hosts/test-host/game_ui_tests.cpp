@@ -1371,6 +1371,55 @@ bool test_picture_rgba()
     return true;
 }
 
+// Every slot of the picture table takes a picture, the image hooks answer the
+// last slot, and a release makes room for the next picture.
+bool test_picture_table_holds_64()
+{
+    reset_fake();
+    g_fake.replace_pictures = true;
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.picture_ready = true;
+    runtime.image_base = 0x140000000ull;
+    const uint64_t vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &vtable, sizeof(vtable));
+    const auto* api = make_game_ui_api(runtime);
+
+    CHECK(runtime.pictures.size() == 64u);
+    const std::array<uint8_t, 8> pixels{10, 20, 30, 255, 40, 50, 60, 255};
+    std::vector<uint64_t> keys;
+    for (std::size_t i = 0u; i < runtime.pictures.size(); ++i) {
+        const std::string name = "icon_" + std::to_string(i);
+        const uint32_t height = i + 1u == runtime.pictures.size() ? 2u : 1u;
+        uint64_t key = 0u;
+        CHECK(api->picture_rgba(api->ctx, name.c_str(), 1u, height, pixels.data(),
+                                4u * height, &key) == VISE_OK);
+        CHECK(key == game_ui_picture_key(name.c_str()) && runtime.pictures[i].key == key);
+        keys.push_back(key);
+    }
+    uint64_t extra = 0u;
+    CHECK(api->picture_rgba(api->ctx, "icon_extra", 1u, 1u, pixels.data(), 4u, &extra) ==
+          VISE_ERR_OUT_OF_MEMORY);
+    CHECK(extra == 0u);
+
+    // The image hooks find the picture in the last slot.
+    game_ui_set_override_ready(runtime, true);
+    uint64_t reference[2] = {0u, keys.back()};
+    CHECK(game_ui_picture_ready(reference) == 1u);
+    float size[2] = {};
+    game_ui_picture_size(size, keys.back());
+    CHECK(size[0] == 1.0f && size[1] == 2.0f);
+    game_ui_set_override_ready(runtime, false);
+
+    // A release makes room, and the next picture takes the freed slot.
+    CHECK(api->picture_release(api->ctx, keys[40]) == VISE_OK);
+    CHECK(api->picture_rgba(api->ctx, "icon_extra", 1u, 1u, pixels.data(), 4u, &extra) ==
+          VISE_OK);
+    CHECK(extra == game_ui_picture_key("icon_extra") && runtime.pictures[40].key == extra);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
 #ifdef _WIN32
 bool test_picture_insertion()
 {
@@ -10240,6 +10289,7 @@ int main()
         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
         !test_notice_table_reuses_oldest() ||
         !test_group_prompts() || !test_picture_key() || !test_picture_gate() || !test_picture_rgba() ||
+        !test_picture_table_holds_64() ||
 #ifdef _WIN32
         !test_picture_insertion() || !test_atlas_one_build_per_session() ||
         !test_atlas_waits_when_the_overlay_cannot_keep_it() ||

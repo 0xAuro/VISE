@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **64 pictures instead of 16 (`core/`):** `picture_load` and `picture_rgba` share 64 slots, for all scripts and plugins together. The UI kit's atlas and the game atlas take a slot each, and a phone-app mod such as Phone Kit holds one picture per app icon plus up to four while an app is open, so 16 slots ran out at about ten apps. The size limit for each picture is unchanged, and `picture_bind` keeps its 16 aliases.
+
 ## [0.9.1] - 2026-12-20
 
 Full release notes: [`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md).

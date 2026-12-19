@@ -33,7 +33,7 @@ Uploading again under the same name replaces the texture in its existing
 dictionary and keeps the key and its aliases. An image that already holds the
 previous texture can continue displaying it until it resolves the key again.
 If texture creation fails, the previous picture remains usable. Both kinds of
-picture share the 16 slots.
+picture share the 64 slots.
 
 `picture_release(key)` returns true when it removes a picture. The first
 result is false for an unknown key, an internal picture, or a picture still
@@ -66,7 +66,7 @@ consumer and retry on a subsequent frame.
   Drop the dictionary holder (`lock dec +0x18`, vtable slot 0 at zero), then
   `0x1425EFAF0(&store, slot)`. If either count is still higher the call answers `UNAVAILABLE`; retry
   after a frame or two.
-- **Ownership/cache:** at most 16 pictures, cached by canonical path and key. A second load of the same
+- **Ownership/cache:** at most 64 pictures, cached by canonical path and key. A second load of the same
   path returns the same key without creating again; the same file under a different name, or a key
   already in the TxdStore, is refused. Only entries the bridge inserted can be released.
 - **Threading:** the call runs on the game script thread under the scripts' UI lock, under the fault
