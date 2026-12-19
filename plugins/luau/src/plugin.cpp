@@ -2264,6 +2264,7 @@ private:
     static int ui_push_clip_rect(lua_State*);
     static int ui_pop_clip_rect(lua_State*);
     static int ui_draw_rect_outline(lua_State*);
+    static int ui_draw_game_atlas(lua_State*);
     static int gameui_available(lua_State*);
     static int gameui_generation(lua_State*);
     static int gameui_status(lua_State*);
@@ -3321,7 +3322,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "menu");
 
-    lua_createtable(vm, 0, 29);
+    lua_createtable(vm, 0, 30);
     lua_pushcfunction(vm, ui_available, "vise.ui.available");
     lua_setfield(vm, -2, "available");
     lua_pushcfunction(vm, ui_on_menu, "vise.ui.on_menu");
@@ -3380,6 +3381,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "pop_clip_rect");
     lua_pushcfunction(vm, ui_draw_rect_outline, "vise.ui.draw_rect_outline");
     lua_setfield(vm, -2, "draw_rect_outline");
+    lua_pushcfunction(vm, ui_draw_game_atlas, "vise.ui.draw_game_atlas");
+    lua_setfield(vm, -2, "draw_game_atlas");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "ui");
 
@@ -8466,6 +8469,33 @@ int Script::ui_draw_rect_outline(lua_State* vm)
         bridge.draw_rect_outline(bridge.ctx, x, y, w, h, r, g, b, a, rounding, thickness);
     }
     return 0;
+}
+
+int Script::ui_draw_game_atlas(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_game_atlas");
+    const float x = check_finite_float(vm, 1, "draw_game_atlas x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_game_atlas y must be finite");
+    const float w = check_finite_float(vm, 3, "draw_game_atlas w must be finite");
+    const float h = check_finite_float(vm, 4, "draw_game_atlas h must be finite");
+    const float u0 = check_finite_float(vm, 5, "draw_game_atlas u0 must be finite");
+    const float v0 = check_finite_float(vm, 6, "draw_game_atlas v0 must be finite");
+    const float u1 = check_finite_float(vm, 7, "draw_game_atlas u1 must be finite");
+    const float v1 = check_finite_float(vm, 8, "draw_game_atlas v1 must be finite");
+    const float r = opt_finite_float(vm, 9, 1.0f, "draw_game_atlas r must be finite");
+    const float g = opt_finite_float(vm, 10, 1.0f, "draw_game_atlas g must be finite");
+    const float b = opt_finite_float(vm, 11, 1.0f, "draw_game_atlas b must be finite");
+    const float a = opt_finite_float(vm, 12, 1.0f, "draw_game_atlas a must be finite");
+    if (w <= 0.0f || h <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_game_atlas),
+                       sizeof(bridge.draw_game_atlas)) ||
+        bridge.draw_game_atlas == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const int drawn = bridge.draw_game_atlas(bridge.ctx, x, y, w, h, u0, v0, u1, v1, r, g, b, a);
+    lua_pushboolean(vm, drawn != 0 ? 1 : 0);
+    return 1;
 }
 
 // The sound file a script names: a .wav or .opus file inside its scripts

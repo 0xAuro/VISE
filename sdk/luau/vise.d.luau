@@ -7529,6 +7529,23 @@ type ViseUiApi = {
         rounding: number?,
         thickness: number?
     ) -> (),
+    -- One rectangle of the static game atlas (UV 0..1). The host keeps that
+    -- picture and uploads it once. False when it is not ready or this call is
+    -- outside a HUD callback. Tint channels default to 1.
+    draw_game_atlas: (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        u0: number,
+        v0: number,
+        u1: number,
+        v1: number,
+        r: number?,
+        g: number?,
+        b: number?,
+        a: number?
+    ) -> boolean,
 }
 
 type ViseVersionInfo = {

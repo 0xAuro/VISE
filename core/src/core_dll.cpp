@@ -8716,6 +8716,7 @@ private:
                 // The asset root serves every caller of the UI draw bridge: vise-luau.asi
                 // and native plugins that take it from vise_core_get_ui_bridge.
                 overlay.set_asset_root(scripts_dir);
+                g_game_ui.overlay_game_atlas_store = &vise::core::store_installed_game_atlas;
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
                     luau_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
@@ -8748,6 +8749,7 @@ private:
                     luau_ui_bridge.push_clip_rect = imgui_bridge.push_clip_rect;
                     luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
                     luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
+                    luau_ui_bridge.draw_game_atlas = imgui_bridge.draw_game_atlas;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
                         log(VISE_LOG_INFO, "Luau custom UI/HUD bridge bound to DX12 ImGui overlay");

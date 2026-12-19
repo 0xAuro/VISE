@@ -1665,6 +1665,7 @@ bool test_atlas_one_build_per_session()
     CHECK(has_btn_a);
     CHECK(g_fake.create_calls == 1 && g_fake.register_calls == 1);
     CHECK(logs_starting("game ui atlas: built") == 1u);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
 
     const vise_gameui_atlas* again = nullptr;
     CHECK(api->game_atlas(api->ctx, &again, &why) == VISE_OK);
@@ -1676,6 +1677,35 @@ bool test_atlas_one_build_per_session()
     // The kit's atlas is not a script's to release.
     CHECK(api->picture_release(api->ctx, atlas->key) == VISE_ERR_INVALID_ARG);
     CHECK(g_fake.remove_calls == 0);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
+bool test_atlas_waits_when_the_overlay_cannot_keep_it()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_atlas_runtime(runtime, true);
+    runtime.overlay_game_atlas_store = [](const uint8_t*, uint32_t, uint32_t) noexcept -> bool {
+        return false;
+    };
+    const auto* api = make_game_ui_api(runtime);
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* why = nullptr;
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_ERR_UNAVAILABLE);
+    CHECK(why != nullptr && std::string_view(why) == "the overlay has not kept the atlas yet");
+    CHECK(runtime.game_atlas.overlay_stores == 0u);
+    CHECK(!runtime.game_atlas.atlas.rgba.empty());
+    runtime.overlay_game_atlas_store = [](const uint8_t* rgba, uint32_t width, uint32_t height) noexcept -> bool {
+        return rgba != nullptr && width == 2048u && height == 256u;
+    };
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(atlas != nullptr);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
+    CHECK(runtime.game_atlas.atlas.rgba.capacity() == 0u);
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
     game_ui_shutdown(runtime);
     return true;
 }
@@ -10153,6 +10183,7 @@ int main()
         !test_group_prompts() || !test_picture_key() || !test_picture_gate() || !test_picture_rgba() ||
 #ifdef _WIN32
         !test_picture_insertion() || !test_atlas_one_build_per_session() ||
+        !test_atlas_waits_when_the_overlay_cannot_keep_it() ||
         !test_atlas_failure_is_sticky() || !test_atlas_draws_on_a_worker() ||
         !test_atlas_says_what_the_game_refused() ||
         !test_atlas_waits_for_room_and_the_store() ||

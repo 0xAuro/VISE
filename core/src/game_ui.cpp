@@ -11433,6 +11433,14 @@ vise_status_t game_atlas_impl(
         }
         if (!runtime.picture_ready.load(std::memory_order_acquire))
             return fail(VISE_ERR_NOT_SUPPORTED, "the game's picture store is not available", {});
+        if (state.overlay_stores == 0u && !state.atlas.rgba.empty()) {
+            const bool kept = runtime.overlay_game_atlas_store == nullptr ||
+                runtime.overlay_game_atlas_store(state.atlas.rgba.data(), state.atlas.width,
+                                                 state.atlas.height);
+            if (!kept)
+                return waiting("the overlay has not kept the atlas yet");
+            state.overlay_stores = 1u;
+        }
         vise_status_t inserted = picture_insert_pixels(
             runtime, key, name, path, state.atlas.width, state.atlas.height, state.atlas.rgba, true);
         // The game's store already holds the atlas: VISE added it before a restart

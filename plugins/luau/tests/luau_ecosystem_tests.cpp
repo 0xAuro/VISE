@@ -12203,6 +12203,8 @@ bool phone_canvas_tests()
         int clip_depth = 0;
         int max_clip_depth = 0;
         unsigned rect_outline_calls = 0u;
+        unsigned atlas_calls = 0u;
+        float atlas_u0 = -1.0f;
         unsigned draw_rect_calls = 0u;
         unsigned draw_text_calls = 0u;
         float viewport_w = 1920.0f;
@@ -12291,6 +12293,15 @@ bool phone_canvas_tests()
     ui_bridge.draw_rect_outline = [](void* ctx, float, float, float, float, float, float, float, float, float, float) noexcept {
         ++static_cast<MockUi*>(ctx)->rect_outline_calls;
     };
+    ui_bridge.draw_game_atlas = [](void* ctx, float, float, float w, float h, float u0, float, float, float,
+                                   float, float, float, float) noexcept -> int {
+        auto& m = *static_cast<MockUi*>(ctx);
+        if (w <= 0.0f || h <= 0.0f)
+            return 0;
+        ++m.atlas_calls;
+        m.atlas_u0 = u0;
+        return 1;
+    };
 
     MockGameUi gameui{};
     vise_gameui_api_v1 gameui_api{};
@@ -12358,6 +12369,8 @@ bool phone_canvas_tests()
                 vise.ui.push_clip_rect(10, 20, 200, 300)
                 vise.ui.draw_rect_outline(10, 20, 200, 300, 1, 0.5, 0.2, 1, 8, 2)
                 assert(vise.ui.canvas_draw(cid, 12, 22, 196, 296) == true)
+                assert(vise.ui.draw_game_atlas(4, 8, 0, 16, 0, 0, 1, 1) == false)
+                assert(vise.ui.draw_game_atlas(4, 8, 32, 16, 0.25, 0, 0.5, 1) == true)
                 -- Intentionally leak one clip rect to verify auto-balancing!
             end)
             vise.log("canvas_part1_init")
@@ -12374,6 +12387,7 @@ bool phone_canvas_tests()
         CHECK(host.logs.ui_failures == 0u);
         CHECK(ui.draw_canvas_calls == 1u);
         CHECK(ui.rect_outline_calls == 1u);
+        CHECK(ui.atlas_calls == 1u && ui.atlas_u0 == 0.25f);
         CHECK(ui.max_clip_depth == 1);
         CHECK(ui.clip_depth == 0); // Leaked clip rect auto-popped!
 

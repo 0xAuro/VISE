@@ -44,6 +44,17 @@ inline bool validate_live_canvas_dimensions(uint32_t width, uint32_t height) noe
     return pixels > 0u && pixels <= kMaxLiveCanvasPixels;
 }
 
+// The game atlas is one static picture (2048x1024), not a live canvas.
+inline bool validate_static_atlas_dimensions(uint32_t width, uint32_t height) noexcept
+{
+    if (width == 0u || height == 0u ||
+        width > kMaxOverlayImageDim || height > kMaxOverlayImageDim) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    return pixels > 0u && pixels <= kMaxOverlayImagePixels;
+}
+
 inline bool validate_live_canvas_update(uint32_t width,
                                         uint32_t height,
                                         std::size_t byte_len,

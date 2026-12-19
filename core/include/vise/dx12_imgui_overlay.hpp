@@ -246,11 +246,22 @@ struct ViseUiDrawBridge {
     void (VISE_CALL* draw_rect_outline)(void* ctx, float x, float y, float w, float h,
                                         float r, float g, float b, float a,
                                         float rounding, float thickness) = nullptr;
+
+    // One UV rectangle of the static game atlas. The host uploads that picture
+    // once; this does not stream the RGBA buffer. Check size before calling.
+    int (VISE_CALL* draw_game_atlas)(void* ctx,
+                                     float x, float y, float w, float h,
+                                     float u0, float v0, float u1, float v1,
+                                     float r, float g, float b, float a) = nullptr;
 };
 
 // Returns a populated Dear ImGui-backed ViseUiDrawBridge (safe no-op if
 // called outside an active ImGui frame or when ImGui is disabled).
 ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept;
+
+// Copies the game atlas into the installed overlay. True when no overlay is
+// installed (nothing to keep) or the pixels are stored.
+bool store_installed_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height) noexcept;
 
 struct Dx12OverlayStatus {
     std::string vise_version = "0.1.0";
@@ -441,6 +452,13 @@ public:
     // RGBA8 picture (any thread), draw_compat_layer draws the last one (render thread).
     bool set_compat_layer(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride_bytes);
     bool draw_compat_layer(float x, float y, float w, float h);
+    // Keeps one RGBA copy of the game atlas and uploads it once on the render
+    // thread. A later call with the same size does not copy again.
+    bool upload_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height);
+    bool draw_game_atlas(float x, float y, float w, float h,
+                         float u0, float v0, float u1, float v1,
+                         float r, float g, float b, float a);
+    uint32_t game_atlas_stores() const noexcept;
     void get_viewport_size(float* out_w, float* out_h) const noexcept;
     void push_clip_rect(float x, float y, float w, float h) noexcept;
     void pop_clip_rect() noexcept;
@@ -578,6 +596,7 @@ private:
         bool resource_is_psr = false;
         bool gpu_failed = false;
         bool compat_layer = false;
+        bool static_atlas = false;
     };
     struct RetiredCanvas {
         uint32_t width = 0u;
@@ -699,6 +718,7 @@ private:
     std::mutex compat_layer_mutex_{};       // one picture handed over at a time
     std::vector<uint8_t> compat_layer_spare_{};
     std::atomic<uint32_t> compat_layer_id_{0u};
+    std::atomic<uint32_t> game_atlas_stores_{0u};
 
     std::atomic<bool> device_lost_{false};
     std::atomic<bool> device_lost_noted_{false};

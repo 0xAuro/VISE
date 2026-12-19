@@ -126,6 +126,8 @@ How the two files are reached (GTA VI 1.0.2.1):
 vise.gameui.game_atlas() -> atlas | nil, reason
 ```
 
+The overlay draws one rectangle of that picture with `vise.ui.draw_game_atlas(x, y, w, h, u0, v0, u1, v1)`. The host keeps the pixels and uploads them once. It does not stream the atlas through a live canvas. UV values are 0 to 1. The call returns false until the atlas is uploaded and the HUD callback is running.
+
 - `nil, "building"` while it runs; call again on a later tick.
 - `atlas = { key, name, hash, width, height, fonts, shapes, icons }`: `fonts` is a list of
   `{ face, size, line, ascent, descent, pad, cap_top, cap, glyphs }` with `glyphs` flat, seven numbers
