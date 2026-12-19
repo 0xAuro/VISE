@@ -895,10 +895,10 @@ void OverlayDx12::render() {
 
     ImGuiIO& io = ImGui::GetIO();
 
-    // Rasterise the glyphs at the density the draw data is scaled by, so 17/30 px
-    // text stays sharp when the UI fills a larger swap chain. The swap-chain size
-    // is only known once a frame has presented, so this waits for it (and reloads
-    // if it changes, e.g. after a resize).
+    // Rasterise body glyphs at the density the draw data is scaled by. The banner
+    // title is built at 72px (ASCII wordmark) so VISE stays sharp when the UI
+    // scale paints it at 50-75px. The swap-chain size is only known once a frame
+    // has presented, so this waits for it (and reloads if it changes).
     const auto font_stats = overlay_->stats();
     if (font_stats.width > 0u && font_stats.height > 0u && io.DisplaySize.y > 1.0f) {
         float density = static_cast<float>(font_stats.height) / io.DisplaySize.y;
@@ -910,7 +910,7 @@ void OverlayDx12::render() {
         if (std::fabs(density - font_density_) > 0.01f) {
             const auto body = overlay_->load_font("LiberationSans-Regular.ttf", 17.0f, density);
             const auto bold = overlay_->load_font("LiberationSans-Bold.ttf", 17.0f, density);
-            const auto title = overlay_->load_font("LiberationSans-Bold.ttf", 30.0f, density);
+            const auto title = overlay_->load_font("LiberationSans-Bold.ttf", 72.0f, density);
             if (body != 0u) {
                 font_body_ = body;
             }
