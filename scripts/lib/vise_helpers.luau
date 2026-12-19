@@ -309,6 +309,19 @@ function ViseHelpers.current_vehicle(ped: string?): string?
     return veh
 end
 
+-- Queries a vehicle's average engine RPM from GTA VI 1.0.2.1's powertrain component
+-- (`VEHICLE::GET_VEHICLE_ENVEFF_SCALE` returns rad/s * 9.549296, or -1 on error) -> (ok, rpm).
+function ViseHelpers.vehicle_rpm(vehicle: string): (boolean, number)
+    if not vise.native.available() or not vise.native.handle_valid(vehicle) then
+        return false, -1.0
+    end
+    local ok, rpm = pcall(vise.native.call, "VEHICLE::GET_VEHICLE_ENVEFF_SCALE", "h->f32", vehicle)
+    if not ok or type(rpm) ~= "number" or rpm ~= rpm or rpm < 0.0 then
+        return false, -1.0
+    end
+    return true, rpm
+end
+
 -- Safely queries an entity's world coordinates -> (ok, x, y, z).
 function ViseHelpers.entity_coords(entity: string, alive: boolean?): (boolean, number, number, number)
     if not vise.native.available() or not vise.native.handle_valid(entity) then

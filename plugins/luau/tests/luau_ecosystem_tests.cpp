@@ -7958,6 +7958,287 @@ bool audio_spatial_tests()
     return true;
 }
 
+struct EngineAudioTitle {
+    std::map<uint32_t, bool> loaded_banks;
+    std::vector<uint32_t> register_calls;
+    std::vector<uint32_t> unregister_calls;
+    float rpm = 3500.0f;
+    float throttle = 0.8f;
+    float x = 12.0f;
+    float y = 34.0f;
+    float z = 5.0f;
+    int rpm_calls = 0;
+    int throttle_calls = 0;
+    int coord_calls = 0;
+};
+
+vise_status_t mock_audio_bank_register(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
+    title.register_calls.push_back(hash);
+    title.loaded_banks[hash] = true;
+    ctx.set_return_u64(1u, 0u);
+    return VISE_OK;
+}
+
+vise_status_t mock_audio_bank_loaded(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
+    const auto it = title.loaded_banks.find(hash);
+    ctx.set_return_u64((it != title.loaded_banks.end() && it->second) ? 1u : 0u, 0u);
+    return VISE_OK;
+}
+
+vise_status_t mock_audio_bank_unregister(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
+    title.unregister_calls.push_back(hash);
+    title.loaded_banks.erase(hash);
+    return VISE_OK;
+}
+
+vise_status_t mock_engine_rpm(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    ++title.rpm_calls;
+    ctx.set_return_f32(title.rpm, 0u);
+    return VISE_OK;
+}
+
+vise_status_t mock_engine_throttle(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    ++title.throttle_calls;
+    ctx.set_return_f32(title.throttle, 0u);
+    return VISE_OK;
+}
+
+vise_status_t mock_engine_coords(void* ud, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& title = *static_cast<EngineAudioTitle*>(ud);
+    ++title.coord_calls;
+    const uint32_t bx = std::bit_cast<uint32_t>(title.x);
+    const uint32_t by = std::bit_cast<uint32_t>(title.y);
+    const uint32_t bz = std::bit_cast<uint32_t>(title.z);
+    ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+    ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+    return VISE_OK;
+}
+
+bool audio_engine_tests()
+{
+    TempDir dir("audio-engine");
+    CHECK(!dir.path.empty());
+
+    // Copy real scripts/lib/audio.luau and scripts/lib/vise_helpers.luau into temp scripts/lib/.
+    const std::filesystem::path repo_lib =
+        std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(dir.path / "lib", ec);
+        CHECK(!ec);
+        std::filesystem::copy_file(repo_lib / "audio.luau", dir.path / "lib" / "audio.luau",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        CHECK(!ec);
+        std::filesystem::copy_file(repo_lib / "vise_helpers.luau", dir.path / "lib" / "vise_helpers.luau",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        CHECK(!ec);
+    }
+
+    // Minimal valid 48 kHz 16-bit mono WAV loops.
+    std::string wav = "RIFF";
+    const auto put32 = [&wav](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            wav.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    const auto put16 = [&wav](std::uint16_t v) {
+        wav.push_back(static_cast<char>(v & 0xFFu));
+        wav.push_back(static_cast<char>(v >> 8));
+    };
+    put32(36u + 9600u);
+    wav += "WAVEfmt ";
+    put32(16u);
+    put16(1u);
+    put16(1u);
+    put32(48000u);
+    put32(96000u);
+    put16(2u);
+    put16(16u);
+    wav += "data";
+    put32(9600u);
+    wav.append(9600u, '\0');
+    CHECK(dir.write("idle.wav", wav));
+    CHECK(dir.write("mid.wav", wav));
+    CHECK(dir.write("high.wav", wav));
+
+    CHECK(dir.write("engine_test.luau", R"(
+        local Audio = require("audio")
+        local function fails(f, ...)
+            local ok = pcall(f, ...)
+            return not ok
+        end
+        local function make_handle(lo_byte)
+            return string.char(lo_byte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        end
+
+        -- Bank API validation and off-tick guard.
+        assert(fails(vise.audio.bank_register, ""))
+        assert(fails(vise.audio.bank_register, 0))
+        assert(fails(vise.audio.bank_loaded, true))
+        assert(vise.audio.bank_register("off_tick_bank") == false)
+        assert(vise.audio.bank_loaded("off_tick_bank") == false)
+
+        -- engine_bind validation.
+        assert(fails(vise.audio.engine_bind, 0, { loops = { { path = "idle.wav", rpm = 800 } } }))
+        assert(fails(vise.audio.engine_bind, "short", { loops = { { path = "idle.wav", rpm = 800 } } }))
+        assert(fails(vise.audio.engine_bind, 1, {}))
+        assert(fails(vise.audio.engine_bind, 1, { loops = {} }))
+        assert(fails(vise.audio.engine_bind, 1, {
+            loops = {
+                { path = "idle.wav", rpm = 3000 },
+                { path = "mid.wav", rpm = 1000 },
+            },
+        }))
+        assert(fails(vise.audio.engine_bind, 1, {
+            loops = { { path = "idle.wav", rpm = 800 } },
+            volume = 5,
+        }))
+        assert(fails(vise.audio.engine_bind, 1, {
+            loops = { { path = "idle.wav", rpm = 800 } },
+            ref_rpm = -10,
+        }))
+        assert(vise.audio.engine_bind(1, { loops = { { path = "missing.wav", rpm = 800 } } }) == nil)
+        assert(vise.audio.engine_unbind(9999) == false)
+
+        -- Offline test for scripts/lib/audio.luau model auto-watcher using Audio.hooks.
+        local fake_binds = {}
+        local next_fake_id = 10
+        local fake_veh = make_handle(77)
+        local fake_model = "0x4892BE1F9E76DE37" -- banshee
+        Audio.hooks.audio = {
+            engine_bind = function(veh, opts)
+                next_fake_id += 1
+                fake_binds[next_fake_id] = { veh = veh, opts = opts }
+                return next_fake_id
+            end,
+            engine_unbind = function(id)
+                local had = fake_binds[id] ~= nil
+                fake_binds[id] = nil
+                return had
+            end,
+            listener = function() end,
+        }
+        Audio.hooks.native = {
+            available = function() return true end,
+            handle_valid = function(h) return type(h) == "string" and #h == 16 end,
+            call = function(name)
+                if name == "PLAYER::PLAYER_PED_ID" then return make_handle(1) end
+                if name == "PED::GET_VEHICLE_PED_IS_USING" then return fake_veh end
+                if name == "ENTITY::DOES_ENTITY_EXIST" then return fake_veh ~= nil end
+                if name == "ENTITY::GET_ENTITY_MODEL" then return fake_model end
+                if name == "ENTITY::GET_ENTITY_COORDS" then return 1, 2, 3 end
+                if name == "ENTITY::GET_ENTITY_HEADING" then return 0 end
+                return nil
+            end,
+        }
+        assert(Audio.register_model_engine("banshee", {
+            loops = {
+                { path = "idle.wav", rpm = 800 },
+                { path = "mid.wav", rpm = 3500 },
+            },
+        }))
+        assert(Audio.tick_player_engine() == true)
+        local active_id = Audio.active_player_bind()
+        assert(active_id ~= nil and fake_binds[active_id] ~= nil)
+        -- Exiting vehicle unbinds automatically.
+        fake_veh = nil
+        assert(Audio.tick_player_engine() == false)
+        assert(Audio.active_player_bind() == nil)
+        assert(fake_binds[active_id] == nil)
+        Audio.hooks.audio = nil
+        Audio.hooks.native = nil
+
+        local tick_count = 0
+        local live_bind_id = nil
+        vise.on_tick(function()
+            tick_count += 1
+            if tick_count == 1 then
+                assert(Audio.bank_wait("adder_engine", 500) == true)
+                assert(vise.audio.bank_loaded("adder_engine") == true)
+                -- Leave bank registered via raw vise.audio to verify C++ auto-unregister on unload.
+                assert(vise.audio.bank_register("unload_cleanup_bank") == true)
+                assert(Audio.bank_unregister("adder_engine") == true)
+                assert(vise.audio.bank_loaded("adder_engine") == false)
+
+                local veh_handle = make_handle(99)
+                live_bind_id = Audio.engine_bind(veh_handle, {
+                    loops = {
+                        { path = "idle.wav", rpm = 800 },
+                        { path = "mid.wav", rpm = 3500 },
+                        { path = "high.wav", rpm = 7000 },
+                    },
+                    throttle_control = "INPUT_VEH_ACCELERATE",
+                    volume = 0.0,
+                })
+                vise.log("engine_bind_tick1:" .. (if live_bind_id ~= nil then "bound" else "no_device"))
+            elseif tick_count == 3 and live_bind_id ~= nil then
+                assert(Audio.engine_unbind(live_bind_id) == true)
+                assert(Audio.engine_unbind(live_bind_id) == false)
+                live_bind_id = nil
+            end
+        end)
+    )"));
+
+    EngineAudioTitle title{};
+    vise::core::NativeRegistry reg;
+    CHECK(reg.register_native(0x214EBCB20C3E758FULL, mock_audio_bank_register, &title,
+                              "AUDIO::_REGISTER_SCRIPT_AUDIO_BANK") == VISE_OK);
+    CHECK(reg.register_native(0x49243ABE3D72C715ULL, mock_audio_bank_loaded, &title,
+                              "AUDIO::_IS_SCRIPT_AUDIO_BANK_LOADED") == VISE_OK);
+    CHECK(reg.register_native(0xFE4F0E7CBEA7E1B1ULL, mock_audio_bank_unregister, &title,
+                              "AUDIO::_UNREGISTER_SCRIPT_AUDIO_BANK") == VISE_OK);
+    CHECK(reg.register_native(0xC69FD0AC27EBDCDCULL, mock_engine_rpm, &title,
+                              "VEHICLE::GET_VEHICLE_ENVEFF_SCALE") == VISE_OK);
+    CHECK(reg.register_native(0xACD84A9C13C36472ULL, mock_engine_throttle, &title,
+                              "PAD::GET_CONTROL_NORMAL") == VISE_OK);
+    CHECK(reg.register_native(0x6C660BB25792A0F9ULL, mock_engine_coords, &title,
+                              "ENTITY::GET_ENTITY_COORDS") == VISE_OK);
+
+    Host host;
+    host.core.set_native_registry(&reg);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(title.register_calls.size() == 2u);
+    CHECK(title.unregister_calls.size() == 1u);
+
+    // If a sound device was present and the engine bound, tick 1 and tick 2 queried RPM/throttle/coords.
+    if (has_info(host.logs, "engine_bind_tick1:bound")) {
+        CHECK(title.rpm_calls >= 2);
+        CHECK(title.throttle_calls >= 2);
+        CHECK(title.coord_calls >= 2);
+    }
+
+    // Removing the script triggers unload cleanup after two watcher polls and auto-unregisters unload_cleanup_bank.
+    std::error_code rm_ec;
+    std::filesystem::remove(dir.path / "engine_test.luau", rm_ec);
+    CHECK(!rm_ec);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(title.unregister_calls.size() == 2u);
+    CHECK(title.loaded_banks.empty());
+    host.plugin.stop();
+    host.core.set_native_registry(nullptr);
+    return true;
+}
+
 // scripts/lib/game_ui.luau's map points against fake blip natives that, as
 // the title does, answer MAP::DOES_BLIP_EXIST and MAP::REMOVE_BLIP only for
 // blips the calling script made, while MAP::GET_BLIP_COORDS answers for any
@@ -17657,6 +17938,8 @@ int main(int argc, char** argv)
         return audio_opus_tests() ? 0 : 1;
     if (scenario == "audio_spatial")
         return audio_spatial_tests() ? 0 : 1;
+    if (scenario == "audio_engine")
+        return audio_engine_tests() ? 0 : 1;
     if (scenario == "game_ui_map_points")
         return game_ui_map_points_tests() ? 0 : 1;
     if (scenario == "game_ui_labels")
@@ -17696,7 +17979,7 @@ int main(int argc, char** argv)
     if (scenario == "weapon_catalog")
         return weapon_catalog_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, vehicle_addons, or weapon_catalog\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, vehicle_addons, or weapon_catalog\n",
         stderr);
     return 2;
 }

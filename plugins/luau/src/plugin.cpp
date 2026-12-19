@@ -18,6 +18,7 @@
 #include "input_pad.hpp"
 #include "luau_config.hpp"
 #include "native_marshal.hpp"
+#include "engine_audio.hpp"
 #include "opus_audio.hpp"
 #include "spatial_audio.hpp"
 #include "storage.hpp"
@@ -2375,6 +2376,12 @@ private:
     static int audio_stop(lua_State*);
     static int audio_playing(lua_State*);
     static int audio_listener(lua_State*);
+    static int audio_bank_register(lua_State*);
+    static int audio_bank_loaded(lua_State*);
+    static int audio_bank_unregister(lua_State*);
+    static int audio_engine_bind(lua_State*);
+    static int audio_engine_unbind(lua_State*);
+    static std::optional<std::filesystem::path> resolve_audio_path(const Script& self, std::string_view raw_path);
     static std::optional<std::filesystem::path> audio_file(lua_State* vm, const char* api);
     static int prepare_thread(lua_State*);
     static int call_event_trampoline(lua_State*);
@@ -2561,6 +2568,7 @@ private:
     std::map<std::string, int> module_file_cache_;    // by the module file (see read_module)
     std::vector<std::string> module_loading_stack_;   // module files being loaded
     std::string last_error_;
+    vise::luau::EngineAudioScriptState engine_audio_;
     std::vector<std::string>* dev_eval_prints_ = nullptr;
     std::size_t dev_eval_print_bytes_ = 0u;
 };
@@ -3298,7 +3306,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "storage");
 
-    lua_createtable(vm, 0, 6);
+    lua_createtable(vm, 0, 11);
     lua_pushcfunction(vm, audio_play, "vise.audio.play");
     lua_setfield(vm, -2, "play");
     lua_pushcfunction(vm, audio_play_at, "vise.audio.play_at");
@@ -3311,6 +3319,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "playing");
     lua_pushcfunction(vm, audio_listener, "vise.audio.listener");
     lua_setfield(vm, -2, "listener");
+    lua_pushcfunction(vm, audio_bank_register, "vise.audio.bank_register");
+    lua_setfield(vm, -2, "bank_register");
+    lua_pushcfunction(vm, audio_bank_loaded, "vise.audio.bank_loaded");
+    lua_setfield(vm, -2, "bank_loaded");
+    lua_pushcfunction(vm, audio_bank_unregister, "vise.audio.bank_unregister");
+    lua_setfield(vm, -2, "bank_unregister");
+    lua_pushcfunction(vm, audio_engine_bind, "vise.audio.engine_bind");
+    lua_setfield(vm, -2, "engine_bind");
+    lua_pushcfunction(vm, audio_engine_unbind, "vise.audio.engine_unbind");
+    lua_setfield(vm, -2, "engine_unbind");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "audio");
 
@@ -7107,6 +7125,7 @@ void Script::unload(UnloadReason reason)
     release_pose_overrides();
     release_shop_entries();
     stop_script_audio();
+    vise::luau::engine_audio_release(this, host_, engine_audio_);
     vise::luau::spatial_stop_all(this);
 }
 
@@ -7152,6 +7171,7 @@ void Script::tick(double dt)
     pump_gameui_settings();
     for (std::size_t i = 0; i < handler_count_; ++i)
         step(handlers_[i], elapsed);
+    vise::luau::engine_audio_tick(this, host_, engine_audio_);
     const auto perf_end = std::chrono::steady_clock::now();
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(perf_end - perf_start).count();
@@ -8498,23 +8518,13 @@ int Script::ui_draw_game_atlas(lua_State* vm)
     return 1;
 }
 
-// The sound file a script names: a .wav or .opus file inside its scripts
-// directory. Errors for a path that is not a string, empty, over 1024 bytes or
-// with a NUL byte; empty for any other path that is no such file.
-std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const char* api)
+std::optional<std::filesystem::path> Script::resolve_audio_path(const Script& self, std::string_view raw_path)
 {
-    auto& self = script(vm);
-    std::size_t length = 0;
-    const char* path = luaL_checklstring(vm, 1, &length);
-    if (length == 0 || length > 1024)
-        luaL_errorL(vm, "%s path must be 1 to 1024 bytes", api);
-    if (std::memchr(path, '\0', length) != nullptr)
-        luaL_errorL(vm, "%s path must not contain NUL bytes", api);
     if (!self.runtime_ || !self.runtime_->directory.has_value())
         return std::nullopt;
 
     std::filesystem::path rel_input;
-    if (!is_relative_asset_subpath(std::string_view(path, length), rel_input))
+    if (!is_relative_asset_subpath(raw_path, rel_input))
         return std::nullopt;
     std::error_code ec;
     const std::filesystem::path root =
@@ -8536,6 +8546,21 @@ std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const cha
     if ((ext != ".wav" && ext != ".opus") || !std::filesystem::is_regular_file(target, ec) || ec)
         return std::nullopt;
     return target;
+}
+
+// The sound file a script names: a .wav or .opus file inside its scripts
+// directory. Errors for a path that is not a string, empty, over 1024 bytes or
+// with a NUL byte; empty for any other path that is no such file.
+std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const char* api)
+{
+    auto& self = script(vm);
+    std::size_t length = 0;
+    const char* path = luaL_checklstring(vm, 1, &length);
+    if (length == 0 || length > 1024)
+        luaL_errorL(vm, "%s path must be 1 to 1024 bytes", api);
+    if (std::memchr(path, '\0', length) != nullptr)
+        luaL_errorL(vm, "%s path must not contain NUL bytes", api);
+    return resolve_audio_path(self, std::string_view(path, length));
 }
 
 int Script::audio_play(lua_State* vm)
@@ -8633,6 +8658,234 @@ int Script::audio_listener(lua_State* vm)
         luaL_errorL(vm, "audio.listener heading must be a finite number");
     vise::luau::spatial_set_ears(&self, vise::luau::Ears{at[0], at[1], at[2], heading});
     return 0;
+}
+
+namespace {
+
+uint32_t check_audio_hash_arg(lua_State* vm, int idx, const char* api, const char* field)
+{
+    const int t = lua_type(vm, idx);
+    if (t == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, idx, &len);
+        if (text == nullptr || len == 0u || len > 256u)
+            luaL_errorL(vm, "%s %s must be 1 to 256 bytes", api, field);
+        if (std::memchr(text, '\0', len) != nullptr)
+            luaL_errorL(vm, "%s %s must not contain NUL bytes", api, field);
+        const std::string_view sv(text, len);
+        uint64_t hex = 0u;
+        if (sv.size() >= 3u && sv.size() <= 10u && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X') &&
+            vise::luau::parse_hex_u64(sv, hex) && hex >= 1u && hex <= 0xFFFFFFFFu) {
+            return static_cast<uint32_t>(hex);
+        }
+        const uint32_t hashed = compute_joaat(sv);
+        if (hashed == 0u)
+            luaL_errorL(vm, "%s %s resolved to zero hash", api, field);
+        return hashed;
+    }
+    if (t == LUA_TNUMBER) {
+        const double v = lua_tonumber(vm, idx);
+        if (!std::isfinite(v) || std::trunc(v) != v || v < 1.0 || v > 4294967295.0)
+            luaL_errorL(vm, "%s %s must be a non-zero uint32", api, field);
+        return static_cast<uint32_t>(v);
+    }
+    luaL_errorL(vm, "%s %s must be a string or uint32 number", api, field);
+}
+
+vise::NativeHandle check_engine_vehicle_arg(lua_State* vm, int idx)
+{
+    const int t = lua_type(vm, idx);
+    if (t == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* bytes = lua_tolstring(vm, idx, &len);
+        if (bytes == nullptr || len != 16u)
+            luaL_errorL(vm, "audio.engine_bind vehicle string must be a 16-byte handle");
+        vise::NativeHandle h{};
+        std::memcpy(&h.lo, bytes, sizeof(h.lo));
+        std::memcpy(&h.hi, bytes + sizeof(h.lo), sizeof(h.hi));
+        if (!h.valid())
+            luaL_errorL(vm, "audio.engine_bind vehicle handle must be non-zero");
+        return h;
+    }
+    if (t == LUA_TNUMBER) {
+        const double v = lua_tonumber(vm, idx);
+        if (!std::isfinite(v) || std::trunc(v) != v || v < 1.0 || v > 9007199254740991.0)
+            luaL_errorL(vm, "audio.engine_bind vehicle must be a positive integer or 16-byte handle");
+        return vise::NativeHandle{static_cast<uint64_t>(v), 0u};
+    }
+    luaL_errorL(vm, "audio.engine_bind vehicle must be a 16-byte handle or positive integer");
+}
+
+std::optional<std::vector<std::uint8_t>> load_decoded_audio_file(const std::filesystem::path& target)
+{
+    if (lowercase_extension(target) == ".opus") {
+        const auto file = read_sound_file(target, vise::luau::max_opus_file_bytes);
+        if (!file)
+            return std::nullopt;
+        return vise::luau::decode_ogg_opus_to_wav(*file);
+    }
+    return read_sound_file(target, vise::luau::max_spatial_wav_bytes);
+}
+
+} // namespace
+
+int Script::audio_bank_register(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_register", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_register(self.host_, self.engine_audio_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_bank_loaded(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_loaded", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_loaded(self.host_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_bank_unregister(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_unregister", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_unregister(self.host_, self.engine_audio_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_engine_bind(lua_State* vm)
+{
+    auto& self = script(vm);
+    const vise::NativeHandle vehicle = check_engine_vehicle_arg(vm, 1);
+    luaL_checktype(vm, 2, LUA_TTABLE);
+
+    vise::luau::EngineBindOptions opts{};
+    opts.reach.volume = read_sound_option(vm, 2, "volume", opts.reach.volume);
+    opts.reach.inner = read_sound_option(vm, 2, "near", opts.reach.inner);
+    opts.reach.outer = read_sound_option(vm, 2, "far", opts.reach.outer);
+    if (opts.reach.volume < 0.0 || opts.reach.volume > 4.0)
+        luaL_errorL(vm, "audio.engine_bind volume must be 0 to 4");
+    if (opts.reach.inner <= 0.0 || opts.reach.outer <= opts.reach.inner)
+        luaL_errorL(vm, "audio.engine_bind needs 0 < near < far");
+
+    lua_getfield(vm, 2, "ref_rpm");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_errorL(vm, "audio.engine_bind ref_rpm must be a finite positive number");
+        const double ref = lua_tonumber(vm, -1);
+        if (!std::isfinite(ref) || ref <= 0.0 || ref > 100000.0)
+            luaL_errorL(vm, "audio.engine_bind ref_rpm must be a finite positive number");
+        opts.ref_rpm_override = static_cast<float>(ref);
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 2, "throttle_control");
+    if (!lua_isnil(vm, -1))
+        opts.throttle_control = check_audio_hash_arg(vm, -1, "audio.engine_bind", "throttle_control");
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 2, "loops");
+    if (lua_type(vm, -1) != LUA_TTABLE)
+        luaL_errorL(vm, "audio.engine_bind requires opts.loops table");
+
+    const int raw_count = lua_objlen(vm, -1);
+    if (raw_count < static_cast<int>(vise::luau::min_engine_loops) ||
+        raw_count > static_cast<int>(vise::luau::max_engine_loops)) {
+        luaL_errorL(vm, "audio.engine_bind loops must contain 1 to 4 entries");
+    }
+
+    struct LoopSpec {
+        std::filesystem::path file;
+        float rpm = 0.0f;
+    };
+    std::vector<LoopSpec> specs;
+    specs.reserve(static_cast<std::size_t>(raw_count));
+    std::vector<float> rpms;
+    rpms.reserve(static_cast<std::size_t>(raw_count));
+
+    bool all_paths_resolved = true;
+    for (int i = 1; i <= raw_count; ++i) {
+        lua_rawgeti(vm, -1, i);
+        if (lua_type(vm, -1) != LUA_TTABLE)
+            luaL_errorL(vm, "audio.engine_bind loops[%d] must be a table", i);
+
+        lua_getfield(vm, -1, "path");
+        if (lua_type(vm, -1) != LUA_TSTRING)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].path must be a string", i);
+        std::size_t path_len = 0u;
+        const char* path_str = lua_tolstring(vm, -1, &path_len);
+        if (path_len == 0u || path_len > 1024u || std::memchr(path_str, '\0', path_len) != nullptr)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].path must be 1 to 1024 non-NUL bytes", i);
+        const std::optional<std::filesystem::path> resolved =
+            resolve_audio_path(self, std::string_view(path_str, path_len));
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, -1, "rpm");
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].rpm must be a finite positive number", i);
+        const double rpm_val = lua_tonumber(vm, -1);
+        lua_pop(vm, 1);
+        if (!std::isfinite(rpm_val) || rpm_val <= 0.0 || rpm_val > 100000.0)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].rpm must be a finite positive number", i);
+
+        const float rpm_f = static_cast<float>(rpm_val);
+        rpms.push_back(rpm_f);
+        if (resolved)
+            specs.push_back(LoopSpec{*resolved, rpm_f});
+        else
+            all_paths_resolved = false;
+
+        lua_pop(vm, 1); // loops[i]
+    }
+    lua_pop(vm, 1); // opts.loops
+
+    if (!vise::luau::validate_engine_bands(rpms))
+        luaL_errorL(vm, "audio.engine_bind loops must have strictly ascending positive rpm values");
+
+    if (!all_paths_resolved || self.engine_audio_.binds.size() >= vise::luau::max_engine_binds ||
+        !vise::luau::spatial_has_room(specs.size())) {
+        lua_pushnil(vm);
+        return 1;
+    }
+
+    std::vector<vise::luau::EngineLoopAsset> decoded;
+    decoded.reserve(specs.size());
+    for (const LoopSpec& spec : specs) {
+        auto wav = load_decoded_audio_file(spec.file);
+        if (!wav) {
+            lua_pushnil(vm);
+            return 1;
+        }
+        decoded.push_back(vise::luau::EngineLoopAsset{std::move(*wav), spec.rpm});
+    }
+
+    const std::uint32_t id =
+        vise::luau::engine_audio_bind(&self, self.engine_audio_, vehicle, std::move(decoded), opts);
+    if (id == 0u)
+        lua_pushnil(vm);
+    else
+        lua_pushnumber(vm, static_cast<double>(id));
+    return 1;
+}
+
+int Script::audio_engine_unbind(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::uint32_t> id = check_sound_id(vm);
+    lua_pushboolean(vm, id && vise::luau::engine_audio_unbind(&self, self.engine_audio_, *id) ? 1 : 0);
+    return 1;
 }
 
 int Script::require_module(lua_State* vm)
