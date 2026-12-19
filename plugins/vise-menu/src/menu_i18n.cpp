@@ -962,8 +962,13 @@ std::string zh_menu_fields(std::string_view key) {
     }
     if (auto x=between("Verified 1.0.2.1 surface anchor ", " with collision & ground probe."); !x.empty())
         return "已验证的地面定位点 " + std::string(x) + "，加载碰撞数据并探测地面。";
-    if (auto x=between("Plays '", " in place via TASK_START_SCENARIO_IN_PLACE_HASH."); !x.empty())
-        return "原地播放场景动作：" + std::string(x.substr(0,x.find('\''))) + "。";
+    if (auto x=between("Plays '", " in place via TASK_START_SCENARIO_IN_PLACE_HASH."); !x.empty()) {
+        // Keep the "(0xHASH)" field so description searches by hash still match.
+        const auto quote = x.find('\'');
+        std::string v = "原地播放场景动作：" + std::string(x.substr(0,quote));
+        if (quote != V::npos && quote + 1 < x.size()) v += std::string(x.substr(quote+1));
+        return v + "。";
+    }
     if (auto x=between("Enter: Play | Right/F7/X: Toggle Favorite | Key: ", ""); !x.empty())
         return "回车播放，右方向键、F7 或 X 切换收藏。动作标识：" + std::string(x);
     if (auto x=between("Enter to spawn '","]."); !x.empty()) {
@@ -1009,13 +1014,26 @@ std::string zh_menu_fields(std::string_view key) {
     if (auto x=between("Permanently deletes loadout '","' from loadouts.json.");!x.empty())
         return "永久删除配置“" + std::string(x) + "”。";
     if (auto x=between("Apply loadout '"," (Right/F7/X: Delete)");!x.empty()) {
-        std::string v(x);
-        replace(v, "'", "”");
-        replace(v, " | Vehicle: ", " · 载具：");
-        replace(v, " | Plate: ", " · 车牌：");
-        replace(v, " | Paint: ", " · 车漆：");
-        replace(v, " | Teleports to saved spot", " · 传送到保存地点");
-        return "应用配置“"+v+"（右方向键、F7 或 X 删除）";
+        // The loadout name is user text: split it off at the closing quote (the
+        // first quote followed by a known field separator or the end) and only
+        // rewrite the template fields that follow it.
+        std::size_t close = V::npos;
+        for (std::size_t q = x.find('\''); q != V::npos; q = x.find('\'', q + 1)) {
+            const auto after = x.substr(q + 1);
+            if (after.empty() || after.starts_with(" | Vehicle: ") || after.starts_with(" | Plate: ") ||
+                after.starts_with(" | Paint: ") || after.starts_with(" | Teleports to saved spot")) {
+                close = q;
+                break;
+            }
+        }
+        if (close != V::npos) {
+            std::string rest(x.substr(close + 1));
+            replace(rest, " | Vehicle: ", " · 载具：");
+            replace(rest, " | Plate: ", " · 车牌：");
+            replace(rest, " | Paint: ", " · 车漆：");
+            replace(rest, " | Teleports to saved spot", " · 传送到保存地点");
+            return "应用配置“" + std::string(x.substr(0, close)) + "”" + rest + "（右方向键、F7 或 X 删除）";
+        }
     }
     if (key.ends_with(" | Enter/A: Safe Warp | X/F7: Delete spot.") ||
         key.ends_with(" | Enter/A: Async Warp | X/F7/Right: Delete bookmark.")) {
@@ -1208,14 +1226,17 @@ std::string zh_menu_fields(std::string_view key) {
         {"Spawn verified preset: ","生成预设："},
         {"LOADED (","已加载（"},
     };
+    // Templates that carry a trailing field must win over the generic prefixes
+    // below, otherwise the prefix swallows the English suffix.
+    if (auto x=between("Law exemption for ", " s");num(x)) return "执法豁免时长："+std::string(x)+" 秒";
+    if (auto x=between("Law exemption for ", " min");num(x)) return "执法豁免时长："+std::string(x)+" 分钟";
+    if (auto x=between("Inventory rejected "," (slots full?)");!x.empty())
+        return "物品栏拒绝接收："+tr(x)+"（槽位可能已满）";
     for (const auto& [from,to] : prefixes) {
         if (key.starts_with(from) && key.size()>from.size()) return std::string(to)+tr(key.substr(from.size()));
     }
     if (auto x=between("Touches last-write timestamp of ", " so vise-luau.asi immediately reloads it in place."); !x.empty())
         return "更新脚本时间戳并立即重载："+std::string(x);
-    if (auto x=between("Law exemption for ", "s");num(x)) return "执法豁免时长："+std::string(x)+" 秒";
-    if (auto x=between(""," (slots full?)");!x.empty() && x.starts_with("Inventory rejected "))
-        return "物品栏拒绝接收："+std::string(x.substr(19))+"（槽位可能已满）";
     if (auto x=between("Added ", " to Favorites");!x.empty()) return "已收藏："+tr(x);
     if (auto x=between("Removed ", " from Favorites");!x.empty()) return "已取消收藏："+tr(x);
     if (auto x=between("Enable ", " first to hot-reload");!x.empty()) return "请先启用 "+std::string(x)+"，再进行热重载。";
@@ -1493,6 +1514,9 @@ std::string zh_menu_fields(std::string_view key) {
     if (key.starts_with(scene)) {
         auto words = key.substr(scene.size());
         std::string result;
+        // Adjacent translated words join without spaces; untranslated words and
+        // numbers keep their separators so partial packs still read correctly.
+        bool prev_raw=false, after_colon=false;
         while (!words.empty()) {
             auto pos=words.find(' ');
             auto word=words.substr(0,pos);
@@ -1500,8 +1524,12 @@ std::string zh_menu_fields(std::string_view key) {
             if (colon) word.remove_suffix(1);
             const auto& table=builtin_zh_cn_table();
             const auto it=table.find("scene.word."+std::string(word));
-            if (it==table.end()) result += word;
+            const bool raw = it==table.end();
+            if (!result.empty() && !after_colon && (raw || prev_raw)) result += ' ';
+            if (raw) result += word;
             else result += it->second;
+            prev_raw=raw;
+            after_colon=colon;
             if (colon) result += "：";
             if (pos==V::npos) break;
             words.remove_prefix(pos+1);
@@ -1784,7 +1812,11 @@ std::string zh_menu_fields(std::string_view key) {
             ++i;
         }
         // Trim any leading/trailing spaces produced by silenced prefix markers.
-        while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+        if (const auto first = out.find_first_not_of(' '); first == std::string::npos) {
+            out.clear();
+        } else if (first > 0u) {
+            out.erase(0u, first);
+        }
         while (!out.empty() && out.back() == ' ') out.pop_back();
         return out;
     }
@@ -2605,8 +2637,15 @@ std::string MenuI18n::translate(std::string_view key) const {
     std::lock_guard<std::mutex> lk(mutex_);
     auto text = translate_locked(active_language_, key);
     // Expand embedded IDs in help text and notifications, once. Do not rewrite input.
+    // Values returned by an exact locale override are final and never rewritten.
+    const auto exact_override = [this](std::string_view k) {
+        const auto pack = overrides_.find(active_language_);
+        if (pack == overrides_.end()) return false;
+        const auto hit = pack->second.strings.find(std::string(k));
+        return hit != pack->second.strings.end() && !hit->second.empty();
+    };
     if (active_language_ == "zh-CN" && text.find('_') != std::string::npos &&
-        text.find(" · ") == std::string::npos) {
+        text.find(" · ") == std::string::npos && !exact_override(key)) {
         if (auto it = overrides_.find(active_language_); it != overrides_.end()) {
             constexpr std::string_view chars = "abcdefghijklmnopqrstuvwxyz0123456789_";
             for (std::size_t i = text.find('_'); i != std::string::npos; i = text.find('_', i)) {
@@ -2623,6 +2662,25 @@ std::string MenuI18n::translate(std::string_view key) const {
         }
     }
     return text;
+}
+
+std::string MenuI18n::translate_builtin(std::string_view key) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (active_language_ == "zh-CN") {
+        const auto& tbl = builtin_zh_cn_table();
+        if (const auto it = tbl.find(key); it != tbl.end() && !it->second.empty()) {
+            return std::string(it->second);
+        }
+    }
+    return std::string(key);
+}
+
+bool MenuI18n::translate_scoped(std::string_view key, std::string& out) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto text = translate_locked(active_language_, key);
+    if (text.empty() || text == key) return false;
+    out = std::move(text);
+    return true;
 }
 
 std::string MenuI18n::translate_in(std::string_view code, std::string_view key) const {

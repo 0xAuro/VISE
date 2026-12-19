@@ -3156,6 +3156,58 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.data().ui.show_perf_hud);
 }
 
+void test_menu_i18n_review_regressions() {
+    using vise_menu::MenuI18n;
+
+    ScopedTempDir tmp("i18n_review");
+    {
+        std::ofstream zh(tmp.path / "zh-CN.json", std::ios::binary);
+        zh << R"json({
+            "Self Menu": "玩家选项 job_id",
+            "job_id": "任务 · job_id",
+            "prop_test_bare_override_99x": "工业门 · prop_test_bare_override_99x",
+            "NPC disguise active. Restore your original protagonist before saving.": "自定义"
+        })json";
+    }
+    MenuI18n i18n(tmp.path);
+    CHECK(i18n.set_language("zh-CN"));
+
+    // Exact overrides are returned verbatim; no identifier rewriting.
+    CHECK(i18n.translate("Self Menu") == "玩家选项 job_id");
+    CHECK(i18n.translate_in("zh-CN", "Self Menu") == "玩家选项 job_id");
+
+    // Scoped lookups distinguish a hit from a miss that only had its model id expanded.
+    std::string scoped;
+    CHECK(!i18n.translate_scoped("prop.model.prop_test_bare_override_99x", scoped));
+    CHECK(i18n.translate_scoped("Self Menu", scoped));
+    CHECK(scoped == "玩家选项 job_id");
+
+    // Save-safety wording cannot be replaced by a locale pack.
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+
+    // Specific notification templates win over generic prefixes.
+    CHECK(i18n.translate("Law exemption for 30 s") == "执法豁免时长：30 秒");
+    CHECK(i18n.translate("Law exemption for 5 min") == "执法豁免时长：5 分钟");
+    CHECK(i18n.translate("Inventory rejected Zzz Gun (slots full?)") ==
+          "物品栏拒绝接收：Zzz Gun（槽位可能已满）");
+
+    // Loadout names are user text and stay untouched.
+    CHECK(i18n.translate("Apply loadout 'Joe's Ride' | Vehicle: Banshee | Plate: A1 (Right/F7/X: Delete)") ==
+          "应用配置“Joe's Ride” · 载具：Banshee · 车牌：A1（右方向键、F7 或 X 删除）");
+    CHECK(i18n.translate("Apply loadout 'A | Plate: B' | Teleports to saved spot (Right/F7/X: Delete)") ==
+          "应用配置“A | Plate: B” · 传送到保存地点（右方向键、F7 或 X 删除）");
+
+    // Scenario descriptions keep the hash so description searches still match.
+    const auto scenario = i18n.translate(
+        "Plays 'carry_pickup_box_1' (0x779AF551) in place via TASK_START_SCENARIO_IN_PLACE_HASH.");
+    CHECK(scenario.find("0x779AF551") != std::string::npos);
+    CHECK(scenario.find("carry_pickup_box_1") != std::string::npos);
+
+    // Untranslated scene words keep their separators.
+    CHECK(i18n.translate("scene.label.Zzz Foo 1") == "Zzz Foo 1");
+}
+
 void test_menu_i18n_prefix_fallback() {
     using vise_menu::MenuI18n;
 
@@ -5377,6 +5429,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
     test_community_locale_packs();
     test_freecam_photo_math();

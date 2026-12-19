@@ -1008,7 +1008,7 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
                 row.label = i18n.translate("poi.label." + original);
             if (scenes && original == row.label && row.right_text == "PLAY")
                 row.label = i18n.translate("scene.label." + original);
-            if (wardrobe_labels && row.on_secondary && !original.starts_with("Item 0x") && !original.starts_with("Outfit 0x")) {
+            if (wardrobe_labels && original == row.label && row.on_secondary && !original.starts_with("Item 0x") && !original.starts_with("Outfit 0x")) {
                 const auto translated = i18n.translate("wardrobe.label." + original);
                 if (translated != original) row.label = translated;
             }
@@ -1016,9 +1016,11 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
                 std::string translated;
                 if (const auto slash = row.id.rfind('/'); slash != std::string::npos && slash + 1u < row.id.size()) {
                     const std::string model_key = "prop.model." + row.id.substr(slash + 1u);
-                    const auto by_model = i18n.translate(model_key);
-                    if (by_model != model_key) {
-                        translated = by_model;
+                    // Scoped lookup: an unresolved key that only had its embedded
+                    // model id expanded must not count as a translation.
+                    std::string by_model;
+                    if (i18n.translate_scoped(model_key, by_model)) {
+                        translated = std::move(by_model);
                     }
                 }
                 if (translated.empty()) {
@@ -1034,11 +1036,27 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
             }
             if (original != row.label) {
                 row.search_aliases = original;
-                auto stem = std::string_view(row.label);
-                stem = stem.substr(0, stem.rfind(" ("));
-                if (const auto it = pinyin.find(stem); it != pinyin.end()) {
-                    row.search_aliases += " ";
-                    row.search_aliases += it->second;
+                // Full label first (entries such as "救护车 · 1" own their aliases), then
+                // the name without its variant, then without a trailing " · model_id".
+                const std::string_view full(row.label);
+                const auto no_variant = full.substr(0, full.rfind(" ("));
+                std::string_view no_model_id{};
+                constexpr std::string_view kDotSep = " · ";
+                if (const auto dot = no_variant.rfind(kDotSep); dot != std::string_view::npos) {
+                    const auto suffix = no_variant.substr(dot + kDotSep.size());
+                    if (!suffix.empty() &&
+                        suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                            std::string_view::npos) {
+                        no_model_id = no_variant.substr(0, dot);
+                    }
+                }
+                for (const auto candidate : {full, no_variant, no_model_id}) {
+                    if (candidate.empty()) continue;
+                    if (const auto it = pinyin.find(candidate); it != pinyin.end()) {
+                        row.search_aliases += " ";
+                        row.search_aliases += it->second;
+                        break;
+                    }
                 }
             }
         }
@@ -1455,7 +1473,7 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
         protag_text = global_menu_i18n().translate(to_upper_ascii(hud.protagonist_name));
     }
 
-    const bool has_zone = !hud.zone_name.empty();
+    bool has_zone = !hud.zone_name.empty();
     std::string zone_text;
     if (has_zone) {
         zone_text = global_menu_i18n().translate(hud.zone_name);
@@ -1469,10 +1487,10 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     const ImVec2 protag_lbl_sz = has_protag
         ? measure_utf8_text(bold_font, label_sz, protag_text.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
-    const ImVec2 zone_lbl_sz = has_zone
+    ImVec2 zone_lbl_sz = has_zone
         ? measure_utf8_text(bold_font, label_sz, area_label.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
-    const ImVec2 zone_val_sz = has_zone
+    ImVec2 zone_val_sz = has_zone
         ? measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
     const ImVec2 xyz_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "XYZ");
@@ -1495,13 +1513,44 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     const float inner_gap = snap_px(5.0f * scale);
 
     const float seg0_w = has_protag ? (protag_pill_w + seg_gap * 2.0f) : 0.0f;
-    const float seg_zone_w = has_zone ? (zone_lbl_sz.x + inner_gap + zone_val_sz.x + seg_gap * 2.0f) : 0.0f;
     const float seg1_w = xyz_lbl_sz.x + inner_gap + xyz_val_sz.x;
     const float seg_hdg_w = hdg_lbl_sz.x + inner_gap + hdg_val_sz.x;
     const float seg2_w = clk_lbl_sz.x + inner_gap + clk_val_sz.x;
     const float seg3_w = stars_w;
     const float seg4_w = nc_pill_w;
     const float seg5_w = fps_lbl_sz.x + inner_gap + fps_val_sz.x;
+
+    // Reserve room for the fixed readings, then fit the (possibly very wide)
+    // translated area name into what is left. Fit by rendered width and trim
+    // whole UTF-8 code points so CJK text is never cut mid-character.
+    if (has_zone) {
+        const float fixed_w = pad_x * 2.0f + seg0_w + seg1_w + seg_hdg_w + seg2_w + seg3_w + seg4_w + seg5_w +
+                              seg_gap * 10.0f + zone_lbl_sz.x + inner_gap + seg_gap * 2.0f;
+        const float zone_max_w = (screen_w - margin_x * 2.0f) - fixed_w;
+        if (zone_val_sz.x > zone_max_w) {
+            const std::string ellipsis = "...";
+            const float ellipsis_w = measure_utf8_text(body_font, val_sz, ellipsis.c_str(), 0.0f, fb).x;
+            while (!zone_text.empty()) {
+                zone_text.pop_back();
+                while (!zone_text.empty() && (static_cast<unsigned char>(zone_text.back()) & 0xC0u) == 0x80u) {
+                    zone_text.pop_back();
+                }
+                if (zone_text.empty()) break;
+                if (measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb).x + ellipsis_w <= zone_max_w) {
+                    zone_text += ellipsis;
+                    break;
+                }
+            }
+            if (zone_text.empty()) {
+                has_zone = false;
+                zone_lbl_sz = ImVec2(0.0f, 0.0f);
+                zone_val_sz = ImVec2(0.0f, 0.0f);
+            } else {
+                zone_val_sz = measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb);
+            }
+        }
+    }
+    const float seg_zone_w = has_zone ? (zone_lbl_sz.x + inner_gap + zone_val_sz.x + seg_gap * 2.0f) : 0.0f;
 
     const float total_w = snap_px(
         pad_x * 2.0f + seg0_w + seg_zone_w + seg1_w + seg_hdg_w + seg2_w + seg3_w + seg4_w + seg5_w + seg_gap * 10.0f);
@@ -4069,7 +4118,9 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
     if (hud.save_warning != SaveWarning::none) {
         auto warning_palette = pal;
         warning_palette.accent = IM_COL32(255, 180, 62, 255);
-        const std::string warning = global_menu_i18n().translate(
+        // Save-safety wording stays built in: locale packs must not be able to
+        // drop the "restore your protagonist before saving" instruction.
+        const std::string warning = global_menu_i18n().translate_builtin(
             hud.save_warning == SaveWarning::save_submitted
                 ? "Story save submitted while disguised. Restore your protagonist before saving again."
                 : "NPC disguise active. Restore your original protagonist before saving.");

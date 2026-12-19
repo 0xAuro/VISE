@@ -13272,6 +13272,87 @@ void test_handling_submenu_and_i18n_ui_rendering() {
         CHECK(search_ui.filtered_row_count() == 1);
         search_ui.clear_filter();
         CHECK(search_ui.filtered_row_count() == 2);
+
+        // Regression checks for review findings: exact wardrobe override priority,
+        // scoped prop.model lookup vs bare-model expansion, and pinyin lookup with
+        // model-ID suffixes while keeping full-label aliases first.
+        std::error_code ec;
+        const auto tmp_dir = std::filesystem::temp_directory_path(ec) / "vise_menu_zhcn_review_ui";
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream zh(tmp_dir / "zh-CN.json", std::ios::binary);
+            zh << R"json({
+                "Blue Jacket": "自定义夹克",
+                "cnw.Blue Jacket": "蓝色夹克",
+                "cnw.Red Cap": "红帽",
+                "prop_test_bare_override_99x": "工业门 · prop_test_bare_override_99x",
+                "prop.model.prop_custom_explicit": "显式模型翻译",
+                "Bravado Banshee": "女妖 · banshee",
+                "Ambulance 1": "救护车 · 1"
+            })json";
+        }
+        MenuI18n review_i18n(tmp_dir);
+        CHECK(review_i18n.set_language("zh-CN"));
+
+        MenuPage ward_page{};
+        ward_page.id = "wardrobe_all";
+        {
+            MenuRow exact_row{};
+            exact_row.kind = RowKind::Action;
+            exact_row.label = "Blue Jacket";
+            exact_row.on_secondary = []() {};
+            ward_page.rows.push_back(std::move(exact_row));
+
+            MenuRow fallback_row{};
+            fallback_row.kind = RowKind::Action;
+            fallback_row.label = "Red Cap";
+            fallback_row.on_secondary = []() {};
+            ward_page.rows.push_back(std::move(fallback_row));
+        }
+        localize_menu_page(ward_page, review_i18n);
+        CHECK(ward_page.rows[0].label == "自定义夹克");
+        CHECK(ward_page.rows[1].label == "红帽");
+
+        MenuPage prop_page{};
+        prop_page.id = "obj_all";
+        {
+            MenuRow miss_scoped{};
+            miss_scoped.kind = RowKind::Action;
+            miss_scoped.id = "obj_all/prop_test_bare_override_99x";
+            miss_scoped.label = "Door 01A R";
+            prop_page.rows.push_back(std::move(miss_scoped));
+
+            MenuRow hit_scoped{};
+            hit_scoped.kind = RowKind::Action;
+            hit_scoped.id = "obj_all/prop_custom_explicit";
+            hit_scoped.label = "Custom Explicit";
+            prop_page.rows.push_back(std::move(hit_scoped));
+        }
+        localize_menu_page(prop_page, review_i18n);
+        CHECK(!prop_page.rows[0].label.starts_with("prop.model."));
+        CHECK(prop_page.rows[1].label == "显式模型翻译");
+
+        MenuPage model_pinyin_page{};
+        model_pinyin_page.id = "veh_cat_sports";
+        {
+            MenuRow banshee{};
+            banshee.kind = RowKind::Action;
+            banshee.label = "Bravado Banshee";
+            model_pinyin_page.rows.push_back(std::move(banshee));
+
+            MenuRow amb{};
+            amb.kind = RowKind::Action;
+            amb.label = "Ambulance 1";
+            model_pinyin_page.rows.push_back(std::move(amb));
+        }
+        localize_menu_page(model_pinyin_page, review_i18n);
+        CHECK(model_pinyin_page.rows[0].label == "女妖 · banshee");
+        CHECK(model_pinyin_page.rows[0].search_aliases.find("nvyao ny") != std::string::npos);
+        CHECK(model_pinyin_page.rows[1].label == "救护车 · 1");
+        CHECK(model_pinyin_page.rows[1].search_aliases.find("jiuhuche · 1") != std::string::npos);
+
+        std::filesystem::remove_all(tmp_dir, ec);
     }
 
     // Headless render with mock DX12 fallback glyph provider verifying CJK lookup + AddImage emission.
@@ -13318,6 +13399,29 @@ void test_handling_submenu_and_i18n_ui_rendering() {
 
     CHECK(cjk_lookups > 20);
     CHECK(ui.breadcrumb_text() == "主菜单");
+
+    // Verify telemetry bar fits a very long translated zone name inside the viewport
+    // without pushing coordinates/FPS off-screen.
+    {
+        auto hud_cfg = ui.settings();
+        hud_cfg.show_telemetry_hud = true;
+        ui.set_settings(hud_cfg);
+        ui.set_open(false);
+        ImGui::NewFrame();
+        ImDrawList* tdl = ImGui::GetForegroundDrawList();
+        HudState long_zone_hud{};
+        long_zone_hud.zone_name =
+            "罪恶都市超长自定义区域名称测试罪恶都市超长自定义区域名称测试罪恶都市超长自定义区域名称测试罪恶都市超长自定义区域名称测试";
+        long_zone_hud.protagonist_name = "Jason";
+        ui.render(tdl, 1280.0f, 720.0f, nullptr, nullptr, nullptr, long_zone_hud, 0.016f);
+        ImGui::Render();
+        float max_vtx_x = 0.0f;
+        for (const ImDrawVert& v : tdl->VtxBuffer) {
+            if (v.pos.x > max_vtx_x) max_vtx_x = v.pos.x;
+        }
+        CHECK(tdl->VtxBuffer.Size > 0);
+        CHECK(max_vtx_x <= 1280.0f);
+    }
     ImGui::DestroyContext(ctx);
 }
 
