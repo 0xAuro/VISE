@@ -7344,6 +7344,20 @@ private:
                     } else {
                         log(VISE_LOG_WARN, "VISE::_GET_BANK_BALANCE and VISE::_LX_BANK unavailable: bank sum differs from 1.0.2.1");
                     }
+
+                    if (cash_state.game.has_bank_credit()) {
+                        using namespace vise::core;
+                        if (native_registry.register_native(bank_credit_native_hash,
+                                                            &bank_credit_native, &cash_state,
+                                                            bank_credit_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_credit_native_name) + " ready");
+                        if (native_registry.register_native(bank_room_native_hash,
+                                                            &bank_room_native, &cash_state,
+                                                            bank_room_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_room_native_name) + " ready");
+                    } else {
+                        log(VISE_LOG_WARN, "VISE::_BANK_CREDIT and VISE::_BANK_ROOM unavailable: bank transaction prologues differ from 1.0.2.1");
+                    }
                 }
             }
 

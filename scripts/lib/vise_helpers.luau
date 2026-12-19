@@ -1221,6 +1221,35 @@ function ViseHelpers.get_currency_balance(inv_id: number, pathset_hash: number?)
     return ViseHelpers.get_item_quantity_in_pathset(inv_id, ViseHelpers.CURRENCY_HASHES.CURRENCY_CASH, bucket)
 end
 
+-- Credits up to `amount` to the player's BuckMe bank account through the game's
+-- own inventory transaction pipeline (respecting the current story cap).
+-- Returns (ok, credited) where credited is 0 when BuckMe is full, or (false, -1)
+-- when unavailable, invalid, or the inventory is not ready.
+function ViseHelpers.credit_bank_account(amount: number): (boolean, number)
+    if not vise.native.available() or type(amount) ~= "number" or amount < 1 then
+        return false, -1
+    end
+    local ok, fits = pcall(vise.native.call, "VISE::_BANK_CREDIT", "i64->i64", math.floor(amount))
+    if not ok or type(fits) ~= "number" or fits < 0 then
+        return false, -1
+    end
+    return true, fits
+end
+
+-- Queries remaining BuckMe bank account capacity without booking a transaction.
+-- Returns (ok, room) where room is 0 when BuckMe is full, or (false, -1) when
+-- unavailable or the inventory is not ready.
+function ViseHelpers.get_bank_room(): (boolean, number)
+    if not vise.native.available() then
+        return false, -1
+    end
+    local ok, room = pcall(vise.native.call, "VISE::_BANK_ROOM", "->i64")
+    if not ok or type(room) ~= "number" or room < 0 then
+        return false, -1
+    end
+    return true, room
+end
+
 -- ============================================================================
 -- Binary-Verified GTA VI 1.0.2.1 Weather, Clock & Ocean/Water Helpers
 -- ============================================================================
