@@ -5013,12 +5013,19 @@ GameUiRuntime::PauseBuild pause_build_snapshot(const GameUiRuntime& runtime) noe
 {
     GameUiRuntime::PauseBuild build{};
     for (const auto& row : runtime.pause_rows) {
-        if (row.active)
+        if (row.active && build.count < build.rows.size())
             build.rows[build.count++] = {row.id, row.label, row.icon_index};
     }
     // IDs follow registration order even when a removed entry's slot is reused.
-    std::sort(build.rows.begin(), build.rows.begin() + static_cast<std::ptrdiff_t>(build.count),
-              [](const auto& a, const auto& b) { return a.id < b.id; });
+    for (std::size_t i = 1u; i < build.count; ++i) {
+        const auto key = build.rows[i];
+        std::size_t j = i;
+        while (j > 0u && key.id < build.rows[j - 1u].id) {
+            build.rows[j] = build.rows[j - 1u];
+            --j;
+        }
+        build.rows[j] = key;
+    }
     build.valid = build.count != 0u;
     return build;
 }
