@@ -2202,9 +2202,9 @@ bool test_texture_set_hold()
     CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_ERR_NOT_SUPPORTED);
     runtime.texture_sets_ready = true;
 
-    // Unknown keys retain the same status on dictionary-only builds.
+    // Without the single pictures' calls an unknown key may still be a picture's.
     runtime.ui_pictures_ready = false;
-    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_FOUND);
+    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_SUPPORTED);
     runtime.ui_pictures_ready = true;
 
     // A hold the game has no room for, or one whose call failed, is not kept.
@@ -2666,7 +2666,7 @@ bool test_ui_pictures_live()
     CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_FOUND);
     runtime.ui_pictures_ready = false;
     const int finds_without = g_live.finds;
-    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_FOUND);
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_SUPPORTED);
     g_live.dictionary_loaded = false;
     CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 0);
     CHECK(g_live.dictionary_holds == 1 && g_live.finds == finds_without);

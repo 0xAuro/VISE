@@ -179,11 +179,12 @@ vise.gameui.texture_set_release(key) -> true | false, reason
 - A key that is not a non-zero 64-bit key (zero, negative, past 64 bits, text after the number)
   gets `nil` (`texture_set`) or `false` (`texture_set_release`) and the reason
   `"key must be a non-zero 64-bit key (number or 0x string)"`; nothing is asked of the game.
-- `texture_set` answers `nil, reason` with these reasons: `"not_found"`: the available loaders found no match.
+- `texture_set` answers `nil, reason` with these reasons: `"not_found"`: no set by that key.
   `"out_of_memory"`: see above.
   `"invalid_arg"`: a picture VISE added (`picture_load`, the kit atlas). `"unavailable"`: called off
-  the game thread, or VISE is unloading. `"not_supported"`: this game build's dictionary loader did
-  not match what VISE checks for. `"internal"`: a call into the game failed; texture sets stay off until
+  the game thread, or VISE is unloading. `"not_supported"`: this game build's loader did not match
+  what VISE checks for (when only its single-picture part did not, dictionaries still load and every
+  other key gets this answer). `"internal"`: a call into the game failed; texture sets stay off until
   the game restarts.
 - `texture_set_release` answers `false, reason`: `"not_found"`: this script holds no set by that key
   (a picture VISE added included). `"unavailable"`: called off the game thread. `"internal"`: the

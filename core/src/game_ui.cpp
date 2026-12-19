@@ -11582,9 +11582,12 @@ vise_status_t texture_set_request_impl(GameUiRuntime& runtime, uint64_t key, int
         return VISE_OK;
     }
     uint32_t index = 0u;
-    if (!calls.find(calls.user, key, &index))
-        return runtime.texture_sets_faulted.load(std::memory_order_acquire) ? VISE_ERR_INTERNAL
-                                                                            : VISE_ERR_NOT_FOUND;
+    if (!calls.find(calls.user, key, &index)) {
+        if (runtime.texture_sets_faulted.load(std::memory_order_acquire))
+            return VISE_ERR_INTERNAL;
+        // Without the picture calls nobody can tell whether the key is a picture's.
+        return runtime.ui_pictures_ready ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
+    }
     const int32_t loaded = calls.loaded(calls.user, key, index);
     if (loaded < 0)
         return VISE_ERR_INTERNAL;
