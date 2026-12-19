@@ -18,6 +18,7 @@
 #include "mission_replay.hpp"
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
@@ -799,6 +800,8 @@ private:
         bool infinite_focus = false;
         bool never_drown = false;
         bool infinite_breath = false;
+        bool sprint_indoors = false;
+        bool no_restricted_areas = false;
         bool noclip = false;
         float noclip_speed = 35.0f;
         int cash_bucket = 0; // 0 = Wallet (0x96F2DE61), 1 = Bank (0x545AA73A), 2 = Stash (0xA1768710)
@@ -857,6 +860,7 @@ private:
         bool auto_flip = false;
         bool no_gravity = false;
         bool horn_boost = false;
+        bool auto_drive = false;
         bool rainbow_paint = false;
         bool vehicle_invisible = false;
         bool infinite_nitrous = false;
@@ -1332,6 +1336,12 @@ private:
     void unsubscribe_custom_anim_events();
     static void VISE_CALL on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload);
     void handle_vfs_anim_event(std::string_view name, std::string_view payload);
+    // Opt-in native pause menu "Quit Game" row (Menu Settings > Pause Menu).
+    void sync_pause_quit_entry();
+    void release_pause_quit_entry();
+    static std::int32_t VISE_CALL on_pause_quit_select(void* user, vise_handle_t entry);
+    [[nodiscard]] std::int32_t handle_pause_quit_select();
+    void quit_game_now();
     void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
     void clear_all_bookmark_blips();
@@ -1890,6 +1900,14 @@ private:
     anims::AnimRequestState anim_request_{};
     custom_anims::CustomAnimCatalog custom_anim_catalog_{};
     vise_handle_t anim_registered_event_{};
+    // Pause menu Quit Game row. The mutex only guards the handle and the confirm gate;
+    // host calls are never made while it is held (an unregister drains in-flight selects).
+    std::mutex pause_quit_mutex_;
+    vise_handle_t pause_quit_handle_{};
+    pause_quit::ConfirmGate pause_quit_gate_{};
+    std::atomic<bool> pause_quit_exiting_{false};
+    double pause_quit_next_attempt_ = 0.0; // script thread only
+    bool pause_quit_warned_ = false;       // script thread only
     vise_handle_t anim_catalog_event_{};
     missions::MissionStreamState mission_stream_{};
     double mission_poll_timer_sec_ = 0.0;

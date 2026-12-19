@@ -165,6 +165,9 @@ struct MenuSettings {
     int gamepad_combo = 0;           // 0 = RB/R1 + D-Pad Left, 1 = RB/R1 + A/Cross, 2 = LB/L1 + D-Pad Left, 3 = LB/L1 + D-Pad Right
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
     bool live_hover_previews = true;
+    // Adds a "Quit Game" row (with a confirm press) to the game's pause menu. Off by
+    // default so it never doubles up with another mod that already adds one.
+    bool pause_quit_row = false;
     // Story-save banner only. Does not turn save protection on or off.
     SaveWarningMode save_warning_mode = SaveWarningMode::Temporary;
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)

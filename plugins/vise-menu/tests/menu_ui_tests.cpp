@@ -12536,11 +12536,12 @@ void test_vehicle_cannon_preload_controls_and_dev_telemetry() {
 
     CHECK(json.find("\"toggles\":{\"self\":{\"god_mode\":true,\"infinite_health\":false,"
                     "\"infinite_stamina\":false,\"fast_run_mult\":2.25,\"super_jump\":false,"
-                    "\"noclip\":true,\"invisible\":false,\"no_ragdoll\":false,\"low_gravity\":false}") != std::string::npos);
+                    "\"noclip\":true,\"invisible\":false,\"no_ragdoll\":false,\"low_gravity\":false,"
+                    "\"sprint_indoors\":false,\"no_restricted_areas\":false}") != std::string::npos);
     CHECK(json.find("\"camera\":{\"freecam\":true,\"first_person\":false}") != std::string::npos);
     CHECK(json.find("\"vehicle\":{\"god_mode\":false,\"auto_repair\":false,\"seatbelt\":false,"
                     "\"horn_boost\":true,\"rainbow_paint\":false,\"no_gravity\":false,"
-                    "\"infinite_nitrous\":true}") != std::string::npos);
+                    "\"infinite_nitrous\":true,\"auto_drive\":false}") != std::string::npos);
     CHECK(json.find("\"weapon\":{\"infinite_ammo\":true,\"no_reload\":false,\"explosive_ammo\":false,"
                     "\"fire_ammo\":false,\"one_hit_kill\":false,\"vehicle_cannon\":true,"
                     "\"delete_gun\":false,\"launch_gun\":false,\"teleport_gun\":false,"
@@ -15252,6 +15253,138 @@ void test_banner_render_vertices() {
     ImGui::DestroyContext(ctx);
 }
 
+void test_pause_quit_row_registration_and_toggle() {
+    struct MockPauseHost {
+        int register_calls = 0;
+        int unregister_calls = 0;
+        std::string last_label;
+        vise_pause_select_fn last_on_select = nullptr;
+        void* last_user = nullptr;
+        vise_handle_t active_handle{};
+        std::uint32_t next_id = 1u;
+    } mock{};
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = [](void*, vise_log_level_t, vise_str_view_t) {};
+    host.query_capability = [](void*, vise_str_view_t name, int32_t* out_supported) -> vise_status_t {
+        if (!out_supported) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        const std::string_view cap(name.data ? name.data : "", name.len);
+        *out_supported = (cap == "pause_menu") ? 1 : 0;
+        return VISE_OK;
+    };
+    host.register_pause_entry = [](void* ctx, const vise_pause_entry_desc_v1* desc,
+                                   vise_handle_t* out_handle) -> vise_status_t {
+        auto* m = static_cast<MockPauseHost*>(ctx);
+        if (!m || !desc || !out_handle || !desc->on_select || !desc->label.data) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        ++m->register_calls;
+        m->last_label.assign(desc->label.data, desc->label.len);
+        m->last_on_select = desc->on_select;
+        m->last_user = desc->user;
+        m->active_handle.id = m->next_id++;
+        *out_handle = m->active_handle;
+        return VISE_OK;
+    };
+    host.unregister_pause_entry = [](void* ctx, vise_handle_t handle) -> vise_status_t {
+        auto* m = static_cast<MockPauseHost*>(ctx);
+        if (!m || handle.id == 0u || handle.id != m->active_handle.id) {
+            return VISE_ERR_NOT_FOUND;
+        }
+        ++m->unregister_calls;
+        m->active_handle = {};
+        m->last_on_select = nullptr;
+        m->last_user = nullptr;
+        return VISE_OK;
+    };
+
+    vise_menu::Trainer trainer;
+    std::vector<std::string> toasts;
+    trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+
+    // Default OFF: ticking does not register any pause row.
+    trainer.on_script_tick(0.016);
+    CHECK(mock.register_calls == 0);
+    CHECK(mock.unregister_calls == 0);
+
+    // Find and enable the toggle on the Settings page.
+    auto find_quit_toggle = [&](vise_menu::MenuPage& page) -> vise_menu::MenuRow* {
+        for (auto& r : page.rows) {
+            if (r.kind == vise_menu::RowKind::Toggle && r.label == "Pause Menu: Quit Game") {
+                return &r;
+            }
+        }
+        return nullptr;
+    };
+
+    {
+        auto page = trainer.build_page("settings");
+        auto* row = find_quit_toggle(page);
+        CHECK(row != nullptr);
+        if (row) {
+            CHECK(!row->bool_val);
+            row->on_toggle(true);
+        }
+    }
+
+    trainer.on_script_tick(0.016);
+    CHECK(mock.register_calls == 1);
+    CHECK(mock.unregister_calls == 0);
+    CHECK(mock.last_label == "Quit Game");
+    CHECK(mock.last_on_select != nullptr);
+
+    // First selection arms confirmation (does not exit) and emits the confirm toast.
+    if (mock.last_on_select != nullptr) {
+        toasts.clear();
+        const std::int32_t handled = mock.last_on_select(mock.last_user, mock.active_handle);
+        CHECK(handled != 0);
+        bool saw_confirm_toast = false;
+        for (const auto& t : toasts) {
+            if (t.find("confirm") != std::string::npos) {
+                saw_confirm_toast = true;
+            }
+        }
+        CHECK(saw_confirm_toast);
+    }
+
+    // Turning the toggle OFF unregisters the pause row on the next tick.
+    {
+        auto page = trainer.build_page("settings");
+        auto* row = find_quit_toggle(page);
+        CHECK(row != nullptr);
+        if (row) {
+            CHECK(row->bool_val);
+            row->on_toggle(false);
+        }
+    }
+    trainer.on_script_tick(0.016);
+    CHECK(mock.unregister_calls == 1);
+    CHECK(mock.active_handle.id == 0u);
+
+    // Re-enabling registers again, and detach_host() cleans it up automatically.
+    {
+        auto page = trainer.build_page("settings");
+        auto* row = find_quit_toggle(page);
+        if (row) {
+            row->on_toggle(true);
+        }
+    }
+    trainer.on_script_tick(0.016);
+    CHECK(mock.register_calls == 2);
+    CHECK(mock.active_handle.id != 0u);
+
+    trainer.detach_host();
+    CHECK(mock.unregister_calls == 2);
+    CHECK(mock.active_handle.id == 0u);
+}
+
 int run_hover_preview_tests();
 
 int main() {
@@ -15314,6 +15447,7 @@ int main() {
     test_story_flow_page_gate_and_pass();
     test_playstation_hints_and_controller_diagnostics();
     test_row_key_bindings_menu_ui();
+    test_pause_quit_row_registration_and_toggle();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

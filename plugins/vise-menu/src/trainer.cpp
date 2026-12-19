@@ -6,7 +6,9 @@
 #include "factory_versions.hpp"
 #include "weapon_catalog.hpp"
 
+#include "auto_drive_logic.hpp"
 #include "carry_spawner_logic.hpp"
+#include "movement_freedom_logic.hpp"
 #include "cash_amount_logic.hpp"
 #include "leonida_landmarks.hpp"
 #include "scenario_catalog.hpp"
@@ -34,8 +36,10 @@
 #include <fstream>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace vise_menu {
 
@@ -587,6 +591,13 @@ struct TrainerRuntimeExt {
     vise::NativeHandle police_ignore_ped{};
     vise::NativeHandle everyone_ignore_ped{};
     vise::NativeHandle witness_reports_ped{};
+    bool sprint_cap_held = false;
+    double blocking_clear_age_sec = 1.0e9;
+    bool auto_drive_issued = false;
+    vise::NativeHandle auto_drive_veh{};
+    float auto_drive_x = 0.0f;
+    float auto_drive_y = 0.0f;
+    float auto_drive_z = 0.0f;
 
     void clear_all() noexcept {
         *this = TrainerRuntimeExt{};
@@ -1042,6 +1053,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
 
 void Trainer::detach_host() {
     shutting_down_.store(true, std::memory_order_release);
+    release_pause_quit_entry();
     unsubscribe_custom_anim_events();
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
@@ -1256,6 +1268,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
         clear_crash_guard();
     }
+    sync_pause_quit_entry();
 
     ext_json_sync_timer_ += dt;
     if (ext_json_sync_timer_ >= 1.0) {
@@ -3156,6 +3169,39 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         prev_never_drown_ = false;
     }
 
+    // Sprint indoors: while on foot in a valid interior, raise the move-blend cap to sprint.
+    // GET_INTERIOR_FROM_ENTITY + IS_VALID_INTERIOR + SET/CLEAR_PED_MAX_MOVE_BLEND_RATIO.
+    {
+        const bool walking = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
+        bool interior_valid = false;
+        if (st.sprint_indoors && walking) {
+            const int32_t interior_id = inv_.call<int32_t>(natives::hash::GET_INTERIOR_FROM_ENTITY, ped);
+            interior_valid = inv_.call<bool>(natives::hash::IS_VALID_INTERIOR, interior_id);
+        }
+        switch (movement::sprint_indoors(st.sprint_indoors, walking, interior_valid, ext.sprint_cap_held)) {
+        case movement::SprintCap::Apply:
+            inv_.call<void>(natives::hash::SET_PED_MAX_MOVE_BLEND_RATIO, ped, movement::kSprintBlendRatio);
+            ext.sprint_cap_held = true;
+            break;
+        case movement::SprintCap::Clear:
+            inv_.call<void>(natives::hash::CLEAR_PED_MAX_MOVE_BLEND_RATIO, ped);
+            ext.sprint_cap_held = false;
+            break;
+        case movement::SprintCap::None:
+        default:
+            break;
+        }
+    }
+
+    // No restricted areas: drop ambient blocking spheres on a one-second cadence.
+    ext.blocking_clear_age_sec += dt;
+    if (movement::clear_blocking_spheres(st.no_restricted_areas, ext.blocking_clear_age_sec)) {
+        inv_.call<void>(natives::hash::REMOVE_ALL_AMBIENT_BLOCKING_SPHERES);
+        ext.blocking_clear_age_sec = 0.0;
+    } else if (!st.no_restricted_areas) {
+        ext.blocking_clear_age_sec = movement::kBlockingClearPeriodSec;
+    }
+
     // Infinite breath underwater
     if (st.infinite_breath) {
         breath_timer_ += dt;
@@ -3434,6 +3480,39 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         }
         ext.inf_fuel_veh = {};
         prev_veh_inf_fuel_ = false;
+    }
+
+    // Auto drive to the player waypoint (TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2).
+    {
+        const bool waypoint_active = vst.auto_drive && veh.valid() &&
+                                     inv_.call<bool>(natives::hash::IS_WAYPOINT_ACTIVE);
+        auto_drive::Point wp{};
+        if (waypoint_active) {
+            const vise::Vec3 coords = inv_.call<vise::Vec3>(natives::hash::GET_WAYPOINT_COORDS);
+            wp.x = coords.x;
+            wp.y = coords.y;
+            wp.z = coords.z;
+        }
+        const auto_drive::Point last{ext.auto_drive_x, ext.auto_drive_y, ext.auto_drive_z};
+        const auto action = auto_drive::decide(
+            vst.auto_drive, veh.valid(), waypoint_active, wp, ext.auto_drive_issued, last,
+            handles_equal(ext.auto_drive_veh, veh));
+        if (action == auto_drive::Action::Issue) {
+            inv_.call<void>(natives::hash::TASK_VEHICLE_DRIVE_TO_COORD_2, veh, vise::Vec3{wp.x, wp.y, wp.z},
+                            auto_drive::kSpeedMps, auto_drive::kDrivingMode, auto_drive::kDrivingFlags,
+                            auto_drive::kStopRangeM, auto_drive::kStraightLineDistM);
+            ext.auto_drive_issued = true;
+            ext.auto_drive_veh = veh;
+            ext.auto_drive_x = wp.x;
+            ext.auto_drive_y = wp.y;
+            ext.auto_drive_z = wp.z;
+        } else if (action == auto_drive::Action::Cancel) {
+            if (ped.valid()) {
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+            }
+            ext.auto_drive_issued = false;
+            ext.auto_drive_veh = {};
+        }
     }
 
     if (!vst.burnout && (prev_veh_burnout_ || ext.burnout_veh.valid())) {
@@ -7705,6 +7784,10 @@ std::string Trainer::dev_state_json() const {
     append_bool(out, self_st.no_ragdoll);
     out += ",\"low_gravity\":";
     append_bool(out, self_st.low_gravity);
+    out += ",\"sprint_indoors\":";
+    append_bool(out, self_st.sprint_indoors);
+    out += ",\"no_restricted_areas\":";
+    append_bool(out, self_st.no_restricted_areas);
     out += "},\"camera\":{\"freecam\":";
     append_bool(out, cam_st.freecam);
     out += ",\"first_person\":";
@@ -7723,6 +7806,8 @@ std::string Trainer::dev_state_json() const {
     append_bool(out, veh_st.no_gravity);
     out += ",\"infinite_nitrous\":";
     append_bool(out, veh_st.infinite_nitrous);
+    out += ",\"auto_drive\":";
+    append_bool(out, veh_st.auto_drive);
     out += "},\"weapon\":{\"infinite_ammo\":";
     append_bool(out, weap_st.infinite_ammo);
     out += ",\"no_reload\":";
@@ -9489,6 +9574,16 @@ MenuPage Trainer::build_self_page() {
 
     p.rows.push_back(make_toggle("Infinite Stamina", "Keeps sprint and swim stamina permanently full (PCF_InfiniteStamina=540 + stamina multipliers).", st.infinite_stamina,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_stamina = v; }));
+
+    p.rows.push_back(make_toggle("Sprint Indoors",
+        "While on foot inside a valid interior, raises the move-blend cap to sprint (SET_PED_MAX_MOVE_BLEND_RATIO 3).",
+        st.sprint_indoors,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.sprint_indoors = v; }));
+
+    p.rows.push_back(make_toggle("No Restricted Areas",
+        "Clears ambient blocking spheres once a second (PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES).",
+        st.no_restricted_areas,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.no_restricted_areas = v; }));
 
     p.rows.push_back(make_toggle("Infinite Focus", "Refills Focus while the current character's special ability is unlocked.",
         st.infinite_focus, [this](bool v) {
@@ -11311,6 +11406,11 @@ MenuPage Trainer::build_vehicle_page() {
 
     p.rows.push_back(make_toggle("Horn Boost (Hold E)", "Hold Horn (E) while driving with menu closed for smooth forward boost.", vst.horn_boost,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.horn_boost = v; }));
+
+    p.rows.push_back(make_toggle("Auto Drive to Waypoint",
+        "Drives the current vehicle to the map waypoint (TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2). Set a pin first.",
+        vst.auto_drive,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_drive = v; }));
 
     p.rows.push_back(make_toggle("Rainbow Paint Cycle", "Cycles through verified 1.0.2.1 curated paint presets every ~0.45s while driving.", vst.rainbow_paint,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.rainbow_paint = v; }));
@@ -17249,6 +17349,19 @@ MenuPage Trainer::build_settings_page() {
             maybe_auto_save_profile();
         }));
 
+    p.rows.push_back(make_section("PAUSE MENU"));
+
+    p.rows.push_back(make_toggle("Pause Menu: Quit Game",
+        "Adds a Quit Game row to the game's pause menu. Select it twice to exit cleanly. Leave it off if another mod already adds one.",
+        cfg.pause_quit_row,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.pause_quit_row = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Pause menu Quit Game row ON" : "Pause menu Quit Game row OFF");
+        }));
+
     p.rows.push_back(make_section("DIAGNOSTICS"));
 
     p.rows.push_back(make_submenu(
@@ -22557,6 +22670,164 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
     } else if (outcome == anims::AnimTickOutcome::PlaybackFailed) {
         notify("Anim did not start: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
     }
+}
+
+namespace {
+
+BOOL CALLBACK collect_game_windows(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+        reinterpret_cast<std::vector<HWND>*>(lparam)->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+void ensure_module_pinned() noexcept {
+    HMODULE pinned = nullptr;
+    (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             reinterpret_cast<LPCWSTR>(&collect_game_windows), &pinned);
+}
+
+// Asks every visible top-level window of this process to close, which is what the title
+// bar close button does, so the game runs its own shutdown. If the process is still alive
+// after the grace period it is ended directly. Returns the number of windows asked.
+std::size_t request_clean_process_exit(double force_after_sec) {
+    std::vector<HWND> windows;
+    EnumWindows(&collect_game_windows, reinterpret_cast<LPARAM>(&windows));
+    for (HWND hwnd : windows) {
+        (void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    const DWORD grace_ms = windows.empty() ? 0u : static_cast<DWORD>(std::max(force_after_sec, 0.0) * 1000.0);
+    // The waiting thread runs this module's code, so keep the module mapped.
+    ensure_module_pinned();
+    try {
+        std::thread([grace_ms]() {
+            if (grace_ms > 0u) {
+                Sleep(grace_ms);
+            }
+            ExitProcess(0u);
+        }).detach();
+    } catch (...) {
+        if (windows.empty()) {
+            ExitProcess(0u);
+        }
+    }
+    return windows.size();
+}
+
+} // namespace
+
+void Trainer::sync_pause_quit_entry() {
+    if (host_ == nullptr) {
+        return;
+    }
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = settings_.pause_quit_row;
+    }
+    bool registered = false;
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        registered = vise_handle_valid(pause_quit_handle_);
+    }
+    if (!enabled && !registered) {
+        return;
+    }
+    if (enabled && !registered && uptime_seconds_ < pause_quit_next_attempt_) {
+        return;
+    }
+    vise::Host api(host_);
+    const bool can_register = enabled && !registered && api.has_pause_menu();
+    if (enabled && !registered && !can_register) {
+        pause_quit_next_attempt_ = uptime_seconds_ + 5.0; // host without pause menu support: look again later
+    }
+    switch (pause_quit::registration_action(enabled, registered, can_register)) {
+        case pause_quit::RegistrationAction::Register: {
+            vise_handle_t handle{};
+            const vise_status_t st = api.register_pause_entry(
+                pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
+            if (st == VISE_OK && vise_handle_valid(handle)) {
+                {
+                    std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+                    pause_quit_handle_ = handle;
+                    pause_quit_gate_.reset();
+                }
+                log(VISE_LOG_INFO, "[vise-menu] Pause menu Quit Game row registered");
+            } else {
+                pause_quit_next_attempt_ = uptime_seconds_ + 5.0;
+                if (!pause_quit_warned_) {
+                    pause_quit_warned_ = true;
+                    log(VISE_LOG_WARN, "[vise-menu] Pause menu Quit Game row could not be registered (status " +
+                                           std::to_string(static_cast<int>(st)) + "); retrying");
+                }
+            }
+            break;
+        }
+        case pause_quit::RegistrationAction::Unregister:
+            release_pause_quit_entry();
+            log(VISE_LOG_INFO, "[vise-menu] Pause menu Quit Game row removed");
+            break;
+        case pause_quit::RegistrationAction::None:
+        default:
+            break;
+    }
+}
+
+void Trainer::release_pause_quit_entry() {
+    vise_handle_t handle{};
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        handle = pause_quit_handle_;
+        pause_quit_handle_ = {};
+        pause_quit_gate_.reset();
+    }
+    pause_quit_warned_ = false;
+    pause_quit_next_attempt_ = 0.0;
+    if (host_ != nullptr && vise_handle_valid(handle)) {
+        (void)vise::Host(host_).unregister_pause_entry(handle);
+    }
+}
+
+std::int32_t VISE_CALL Trainer::on_pause_quit_select(void* user, vise_handle_t /*entry*/) {
+    if (user == nullptr) {
+        return 0;
+    }
+    try {
+        return static_cast<Trainer*>(user)->handle_pause_quit_select();
+    } catch (...) {
+        return 1;
+    }
+}
+
+std::int32_t Trainer::handle_pause_quit_select() {
+    if (shutting_down_.load(std::memory_order_acquire) || pause_quit_exiting_.load(std::memory_order_acquire)) {
+        return 1;
+    }
+    const double now_sec = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    pause_quit::SelectOutcome outcome{};
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        outcome = pause_quit_gate_.select(now_sec);
+    }
+    if (outcome == pause_quit::SelectOutcome::Armed) {
+        notify("Quit Game: select it again within 5 seconds to confirm");
+    } else {
+        quit_game_now();
+    }
+    return 1;
+}
+
+void Trainer::quit_game_now() {
+    if (pause_quit_exiting_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    notify("Quitting game...");
+    (void)save_profile();
+    const std::size_t asked = request_clean_process_exit(pause_quit::kForceExitGraceSec);
+    log(VISE_LOG_INFO, "[vise-menu] Quit Game confirmed; asked " + std::to_string(asked) +
+                           " window(s) to close");
 }
 
 void Trainer::subscribe_custom_anim_events() {

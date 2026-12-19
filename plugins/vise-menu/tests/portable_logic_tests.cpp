@@ -18,6 +18,9 @@
 #include "menu_settings.hpp"
 #include "vise_version.h"
 #include "object_ped_catalog.hpp"
+#include "auto_drive_logic.hpp"
+#include "movement_freedom_logic.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
@@ -5398,6 +5401,112 @@ void test_tick_poll_guards() {
     CHECK(should_refresh_menu_diagnostics(true));
 }
 
+void test_auto_drive_and_movement_logic() {
+    using vise_menu::auto_drive::Action;
+    using vise_menu::auto_drive::Point;
+    using vise_menu::auto_drive::decide;
+    using vise_menu::movement::SprintCap;
+    using vise_menu::movement::clear_blocking_spheres;
+    using vise_menu::movement::sprint_indoors;
+
+    const Point pin{100.0f, 20.0f, 5.0f};
+    CHECK(decide(false, true, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, false, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, false, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, pin, false, {}, true) == Action::Issue);
+    CHECK(decide(true, true, true, pin, true, pin, true) == Action::None);
+    CHECK(decide(true, true, true, pin, true, pin, false) == Action::Issue);
+    const Point moved{pin.x + 20.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, moved, true, pin, true) == Action::Issue);
+    const Point nearby{pin.x + 3.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, nearby, true, pin, true) == Action::None);
+    CHECK(decide(false, true, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, false, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, true, false, pin, true, pin, true) == Action::Cancel);
+    const Point bad{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    CHECK(decide(true, true, true, bad, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, bad, true, pin, true) == Action::Cancel);
+    CHECK(vise_menu::auto_drive::kDrivingFlags == 0x00104083);
+    CHECK(vise_menu::auto_drive::kDrivingMode == 0);
+
+    CHECK(sprint_indoors(false, true, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, false, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, false, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, true, false) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, true, true, true) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, false, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(false, true, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(true, true, false, true) == SprintCap::Clear);
+    CHECK(vise_menu::movement::kSprintBlendRatio == 3.0f);
+
+    CHECK(!clear_blocking_spheres(false, 100.0));
+    CHECK(clear_blocking_spheres(true, 1.0));
+    CHECK(clear_blocking_spheres(true, 5.0));
+    CHECK(!clear_blocking_spheres(true, 0.25));
+    CHECK(clear_blocking_spheres(true, std::numeric_limits<double>::quiet_NaN()));
+}
+
+void test_pause_quit_logic() {
+    using namespace vise_menu::pause_quit;
+
+    CHECK(registration_action(false, false, true) == RegistrationAction::None);
+    CHECK(registration_action(false, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, true) == RegistrationAction::Register);
+    CHECK(registration_action(true, true, true) == RegistrationAction::None);
+    CHECK(registration_action(true, true, false) == RegistrationAction::None);
+    CHECK(registration_action(false, true, true) == RegistrationAction::Unregister);
+    CHECK(registration_action(false, true, false) == RegistrationAction::Unregister);
+
+    ConfirmGate gate{};
+    CHECK(!gate.armed(0.0));
+    CHECK(gate.select(10.0) == SelectOutcome::Armed);
+    CHECK(gate.armed(10.0));
+    CHECK(gate.armed(10.0 + kConfirmWindowSec));
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec + 0.01));
+    CHECK(gate.select(10.0 + kConfirmWindowSec) == SelectOutcome::Confirmed);
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec));
+
+    // Expired window re-arms rather than confirming.
+    CHECK(gate.select(20.0) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 0.5) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 1.0) == SelectOutcome::Confirmed);
+
+    // Backwards or non-finite clock never confirms.
+    CHECK(gate.select(30.0) == SelectOutcome::Armed);
+    CHECK(gate.select(29.0) == SelectOutcome::Armed);
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!gate.armed(nan_val));
+    CHECK(gate.select(nan_val) == SelectOutcome::Armed);
+    CHECK(!gate.armed(30.0));
+
+    // Reset disarms.
+    CHECK(gate.select(40.0) == SelectOutcome::Armed);
+    gate.reset();
+    CHECK(!gate.armed(40.5));
+    CHECK(gate.select(40.5) == SelectOutcome::Armed);
+
+    // MenuSettingsStore JSON round-trip for pause_quit_row (default OFF).
+    vise_menu::MenuSettings defaults{};
+    CHECK(!defaults.pause_quit_row);
+
+    vise_menu::MenuSettingsStore store{};
+    vise_menu::MenuProfileData prof{};
+    prof.ui.pause_quit_row = true;
+    store.set_data(prof);
+    const std::string json_on = store.serialize_json();
+    CHECK(json_on.find("\"pause_quit_row\": true") != std::string::npos);
+
+    vise_menu::MenuProfileData reloaded{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json(json_on, reloaded));
+    CHECK(reloaded.ui.pause_quit_row);
+
+    // Legacy JSON without pause_quit_row keeps default OFF.
+    vise_menu::MenuProfileData legacy{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json("{\"ui\":{\"theme\":1}}", legacy));
+    CHECK(!legacy.ui.pause_quit_row);
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -5466,6 +5575,8 @@ int main() {
     test_menu_chrome_studio();
     test_vehicle_tracker_strip_logic();
     test_tick_poll_guards();
+    test_pause_quit_logic();
+    test_auto_drive_and_movement_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

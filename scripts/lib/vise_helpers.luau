@@ -1743,6 +1743,86 @@ function ViseHelpers.get_ped_relationship_group_hash(ped: string): (boolean, num
     return true, group_hash
 end
 
+-- Cruise speed and the verified 1.0.2.1 eDrivingFlags wander mask (0x00104083).
+-- mode 0 stays in forward gear. TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2 has no skipped cell.
+ViseHelpers.AUTO_DRIVE_SPEED = 20.0
+ViseHelpers.AUTO_DRIVE_MODE = 0
+ViseHelpers.AUTO_DRIVE_FLAGS = 0x104083
+ViseHelpers.AUTO_DRIVE_STOP_RANGE = 5.0
+ViseHelpers.AUTO_DRIVE_STRAIGHT_DIST = 8.0
+ViseHelpers.SPRINT_BLEND_RATIO = 3.0
+
+-- Drives `vehicle` to a world point. Call from vise.on_tick while a waypoint is set.
+function ViseHelpers.drive_vehicle_to_coord(
+    vehicle: string,
+    x: number,
+    y: number,
+    z: number,
+    speed: number?
+): boolean
+    if not vise.native.available() or not vise.native.handle_valid(vehicle) then
+        return false
+    end
+    if x ~= x or y ~= y or z ~= z then
+        return false
+    end
+    local ok = pcall(
+        vise.native.call,
+        "TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2",
+        "h,v3,f32,i32,i32,f32,f32->",
+        vehicle,
+        x,
+        y,
+        z,
+        speed or ViseHelpers.AUTO_DRIVE_SPEED,
+        ViseHelpers.AUTO_DRIVE_MODE,
+        ViseHelpers.AUTO_DRIVE_FLAGS,
+        ViseHelpers.AUTO_DRIVE_STOP_RANGE,
+        ViseHelpers.AUTO_DRIVE_STRAIGHT_DIST
+    )
+    return ok
+end
+
+-- While `enabled` and the ped is in a valid interior, raises the move-blend cap to sprint.
+-- Outside, or when turned off after it was applied, clears the cap.
+function ViseHelpers.apply_sprint_indoors(ped: string, enabled: boolean, cap_held: boolean): (boolean, boolean)
+    if not vise.native.available() or not vise.native.handle_valid(ped) then
+        return false, cap_held
+    end
+    local interior_valid = false
+    if enabled then
+        local ok_id, interior_id = pcall(vise.native.call, "INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+        if ok_id then
+            local ok_valid, valid = pcall(vise.native.call, "INTERIOR::IS_VALID_INTERIOR", "i32->b", interior_id)
+            interior_valid = ok_valid and valid == true
+        end
+    end
+    if enabled and interior_valid then
+        local ok = pcall(
+            vise.native.call,
+            "PED::SET_PED_MAX_MOVE_BLEND_RATIO",
+            "h,f32->",
+            ped,
+            ViseHelpers.SPRINT_BLEND_RATIO
+        )
+        return ok, true
+    end
+    if cap_held then
+        local ok = pcall(vise.native.call, "PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO", "h->", ped)
+        return ok, false
+    end
+    return true, false
+end
+
+-- Drops every ambient blocking sphere. The 1.0.2.1 native takes no script cells.
+function ViseHelpers.clear_ambient_blocking_spheres(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok = pcall(vise.native.call, "PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES", "->")
+    return ok
+end
+
 -- Idempotently cleans up cameras and persistent overrides created via this module instance.
 function ViseHelpers.cleanup(): boolean
     local cams, exp_idxs, fire_idxs, snap = {}, {}, {}, {}
