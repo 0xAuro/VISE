@@ -63,6 +63,16 @@ struct FrameGenSignals {
     bool in_process_overlay_required = false;
 };
 
+// A preloaded compatibility bridge registers a HUD forwarder even without an
+// .asi consumer. That plumbing must not force a dummy DX12 probe on VODKA.
+[[nodiscard]] constexpr bool frame_gen_overlay_required(bool vicehook_plugins,
+                                                         std::size_t hud_callbacks,
+                                                         std::size_t bridge_hud_callbacks,
+                                                         std::size_t ui_callbacks) noexcept
+{
+    return vicehook_plugins || hud_callbacks > bridge_hud_callbacks || ui_callbacks > 0u;
+}
+
 // FACILITY_ITF | code 0x0319. Severity bit set so SUCCEEDED() is false and the
 // installer stops instead of retrying, but it is not a device failure.
 inline constexpr std::uint32_t frame_gen_safe_skip_hr = 0x80040319u;

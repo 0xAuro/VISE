@@ -50,6 +50,18 @@ void test_install_decisions()
 {
     using namespace vise::core;
 
+    // The distributed bridge is preloaded on a clean install. Its forwarding
+    // callback alone must not override auto's no-probe decision on VODKA 0.8.1.
+    FrameGenSignals standby{};
+    standby.host_is_vodka_runner = true;
+    standby.in_process_overlay_required = frame_gen_overlay_required(false, 1u, 1u, 0u);
+    CHECK(!standby.in_process_overlay_required);
+    CHECK(decide_frame_gen_install(standby) == FrameGenInstallDecision::skip_shared_vtable);
+    CHECK(!frame_gen_overlay_required(false, 0u, 0u, 0u));
+    CHECK(frame_gen_overlay_required(true, 1u, 1u, 0u));
+    CHECK(frame_gen_overlay_required(false, 2u, 1u, 0u));
+    CHECK(frame_gen_overlay_required(false, 1u, 1u, 1u));
+
     // Pure VISE + VISE Menu on VODKA (no ViceHook/HUD consumer): skip raw vtable so Frame Gen works.
     {
         FrameGenSignals s{};

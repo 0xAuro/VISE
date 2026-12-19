@@ -18,6 +18,24 @@ else()
 endif()
 
 if(WIN32 AND BUILD_TESTING)
+    add_library(vise_xinput_reentrant_orig SHARED tests/reentrant_orig.cpp tests/reentrant_orig.def)
+    set_target_properties(vise_xinput_reentrant_orig PROPERTIES
+        OUTPUT_NAME "xinput1_4_orig"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/orig-fixture")
+    add_executable(vise_xinput_reentrant_chain_tests tests/reentrant_chain_tests.cpp)
+    foreach(target IN ITEMS vise_xinput_reentrant_orig vise_xinput_reentrant_chain_tests)
+        target_compile_features(${target} PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8)
+        else()
+            target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endforeach()
+    add_dependencies(vise_xinput_reentrant_chain_tests vise_xinput_reentrant_orig vise_adapter_xinput1_4)
+    add_test(NAME vise.adapter.xinput_reentrant_chain COMMAND vise_xinput_reentrant_chain_tests
+        "$<TARGET_FILE:vise_adapter_xinput1_4>" "$<TARGET_FILE:vise_xinput_reentrant_orig>"
+        "${CMAKE_CURRENT_BINARY_DIR}/chain-fixture")
+    set_tests_properties(vise.adapter.xinput_reentrant_chain PROPERTIES TIMEOUT 10)
     add_executable(vise_xinput_proxy_tests
         tests/xinput_proxy_tests.cpp
     )

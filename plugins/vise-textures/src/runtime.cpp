@@ -698,7 +698,7 @@ bool read_small_file(const std::filesystem::path& path, std::vector<std::uint8_t
     return in && static_cast<std::size_t>(in.gcount()) == out.size();
 }
 
-void scan_dgtex(const std::filesystem::path& base_dir, StockPoolReader& reader) {
+std::vector<std::filesystem::path> find_dgtex(const std::filesystem::path& base_dir) {
     namespace fs = std::filesystem;
     const fs::path textures_dir = base_dir / L"mods" / L"textures";
     std::vector<fs::path> paths;
@@ -725,10 +725,13 @@ void scan_dgtex(const std::filesystem::path& base_dir, StockPoolReader& reader) 
     std::sort(paths.begin(), paths.end());
     log_line("textures folder: " + narrow(textures_dir.wstring()) + " (" + std::to_string(paths.size()) + " .dgtex file(s))");
     if (paths.empty()) {
-        log_line("standby: no .dgtex texture files in mods/textures (put texture-add files there to apply them)");
-        return;
+        log_line("standby: no .dgtex texture files in mods/textures (nothing hooked)");
     }
+    return paths;
+}
 
+void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReader& reader) {
+    namespace fs = std::filesystem;
     std::vector<NamedDgtex> valid;
     valid.reserve(paths.size());
     std::uint64_t total_bytes = 0;
@@ -792,6 +795,11 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
         log_line("no matched game image from VISE; standby (nothing hooked)");
         return;
     }
+    // Empty installs never inspect game data, touch DirectStorage, or launch a worker.
+    const auto paths = find_dgtex(base_dir);
+    if (paths.empty()) {
+        return;
+    }
     if (target.build != "1.0.2.1" || target.image_size != kExpectedImageSize ||
         target.timestamp != kExpectedTimestamp || target.base == 0) {
         log_line("DirectStorage texture-add is only known for GTA VI 1.0.2.1; this image is build '" +
@@ -808,7 +816,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     StockPoolReader reader = [game_root](const std::string& rel, StockPool& out) {
         return read_stock_pool_file(game_root, rel, out);
     };
-    scan_dgtex(base_dir, reader);
+    stage_dgtex(paths, reader);
 }
 
 void stop() {

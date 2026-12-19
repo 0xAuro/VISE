@@ -40,6 +40,20 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    if(WIN32)
+        add_executable(vise_textures_standby_tests
+            tests/standby_tests.cpp src/runtime.cpp src/dgtex.cpp src/planner.cpp src/pool_io.cpp)
+        target_include_directories(vise_textures_standby_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_features(vise_textures_standby_tests PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(vise_textures_standby_tests PRIVATE /W4 /WX /permissive- /utf-8)
+        else()
+            target_compile_options(vise_textures_standby_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME vise.offline.textures_standby COMMAND vise_textures_standby_tests
+            "${CMAKE_CURRENT_BINARY_DIR}/standby-fixture")
+        set_tests_properties(vise.offline.textures_standby PROPERTIES TIMEOUT 10)
+    endif()
     add_executable(vise_textures_tests
         tests/texture_tests.cpp
         src/dgtex.cpp

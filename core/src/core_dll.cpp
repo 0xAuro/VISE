@@ -8324,13 +8324,16 @@ private:
             };
 #endif
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
+            std::size_t vicehook_hud_callbacks = 0u;
             using vise::offline::detail::inspect_vicehook_binary;
             using vise::offline::detail::ViceHookBinary;
             const auto attach_vicehook = [&] {
                 for (const auto& dir : {root_path, root_path / "compat", plugins_dir}) {
                     const auto candidate = dir / "ViceHook.dll";
+                    const auto hud_before = core.hud_count();
                     if (inspect_vicehook_binary(candidate) == ViceHookBinary::vise_bridge &&
                         vicehook_compat.attach_from_path(candidate, &vicehook_options)) {
+                        vicehook_hud_callbacks = core.hud_count() - hud_before;
                         log(VISE_LOG_INFO, "attached ViceHook compatibility bridge from '" +
                                                path_to_utf8(vicehook_compat.path()) + "'");
                         return true;
@@ -8597,7 +8600,8 @@ private:
                 overlay_cfg.use_default_window = false;
                 overlay_cfg.frame_gen_compat = config.frame_gen_compat;
                 overlay_cfg.in_process_overlay_required =
-                    vicehook_compat.attached() || core.hud_count() > 0u || core.ui_count() > 0u;
+                    vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
+                        core.hud_count(), vicehook_hud_callbacks, core.ui_count());
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
                     overlay_cfg.in_process_overlay_required &&
                     vise::core::frame_gen_stack_detected(

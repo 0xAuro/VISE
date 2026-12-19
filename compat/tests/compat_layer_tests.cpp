@@ -685,7 +685,11 @@ int test_vicehook_asi_integration()
             .vicehook_on_load = control.on_load,
             .vicehook_before_unload = control.before_unload,
         });
+        if (manager.has_vicehook_plugins())
+            return fail("empty manager reported a ViceHook consumer");
         const auto report = manager.load_directory(plugins_dir);
+        if (!manager.has_vicehook_plugins())
+            return fail("loaded plain ViceHook .asi was not counted as an overlay consumer");
         if (!report.failures.empty() || report.plain.size() != 1u)
             return fail("expected mock ViceHook .asi to load cleanly without failures");
 
@@ -771,6 +775,8 @@ int test_vicehook_asi_integration()
 
         // Unload .asi -> DllMain(DLL_PROCESS_DETACH) calls scriptUnregister + keyboardHandlerUnregister.
         manager.unload_all();
+        if (manager.has_vicehook_plugins())
+            return fail("unloaded manager retained a ViceHook overlay consumer");
         // Next tick drains scriptUnregister and cancels fibers cleanly.
         if (core.dispatch(0.016) != VISE_OK)
             return fail("post-unload ViceHook dispatch failed");
