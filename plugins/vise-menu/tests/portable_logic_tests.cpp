@@ -794,6 +794,21 @@ void test_first_person_controller() {
         CHECK(ctrl.faulted && !ctrl.applied && !ctrl.patched && ctrl.component == 0u);
         CHECK(!ctrl.supported(ops));
     }
+
+    // 6. Arm failure while component == 0 must back off instead of retrying every frame.
+    {
+        FakeFpHarness h{};
+        h.arm_ok = false;
+        const auto ops = h.ops();
+        FirstPersonController ctrl{};
+        ctrl.tick(true, false, 1.0, ops);
+        CHECK(h.arm_calls == 1 && !ctrl.patched && ctrl.component == 0u);
+        ctrl.tick(true, false, 1.016, ops);
+        ctrl.tick(true, false, 10.0, ops);
+        CHECK(h.arm_calls == 1);
+        ctrl.tick(true, false, 1.0 + kFpVerifyRetryBackoffSec + 0.1, ops);
+        CHECK(h.arm_calls == 2);
+    }
 }
 
 void test_loadout_presets() {

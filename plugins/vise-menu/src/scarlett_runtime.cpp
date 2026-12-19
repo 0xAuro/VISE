@@ -225,16 +225,25 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
 }
 
 bool safe_write_bytes(uintptr_t addr, const void* src, size_t len) noexcept {
-    if (!is_readable_region(addr, len)) {
+    if (!is_canonical_user_ptr(addr) || len == 0u ||
+        addr > std::numeric_limits<uintptr_t>::max() - len ||
+        (addr + len) > (kMaxUserAddress + 1u)) {
         return false;
     }
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
     constexpr DWORD kWriteMask = PAGE_READWRITE | PAGE_WRITECOPY |
                                  PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if ((mbi.Protect & kWriteMask) == 0u) {
+        return false;
+    }
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if ((addr + len) > region_end) {
         return false;
     }
 #if defined(_MSC_VER)
@@ -2328,10 +2337,14 @@ bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
     if (base == 0u || !is_exec_rva(kRvaEntityResolve) || !is_exec_rva(kRvaGetPedMoveComp)) {
         return false;
     }
-    uint8_t actual[12]{};
-    if (!safe_read_bytes(base + kRvaGetPedMoveComp, actual, sizeof(actual)) ||
-        std::memcmp(actual, kExpectedPrologue, sizeof(actual)) != 0) {
-        return false;
+    static std::atomic<uintptr_t> s_move_comp_verified_base{0u};
+    if (s_move_comp_verified_base.load(std::memory_order_acquire) != base) {
+        uint8_t actual[12]{};
+        if (!safe_read_bytes(base + kRvaGetPedMoveComp, actual, sizeof(actual)) ||
+            std::memcmp(actual, kExpectedPrologue, sizeof(actual)) != 0) {
+            return false;
+        }
+        s_move_comp_verified_base.store(base, std::memory_order_release);
     }
     const uintptr_t ent_ptr = seh_resolve_entity(base, kRvaEntityResolve, ped);
     uint32_t entity_id = 0u;
@@ -6048,25 +6061,60 @@ uint8_t* fp_alloc_near(uintptr_t target_addr) noexcept {
     const uintptr_t gran = si.dwAllocationGranularity ? static_cast<uintptr_t>(si.dwAllocationGranularity) : 0x10000u;
     const uintptr_t max_delta = 0x7FF00000u;
     const uintptr_t lo = (target_addr > max_delta) ? (target_addr - max_delta) : gran;
-    const uintptr_t hi = target_addr + max_delta;
-    for (uintptr_t d = gran; d < max_delta; d += gran) {
-        for (int sgn = 0; sgn < 2; ++sgn) {
-            const uintptr_t cand = sgn ? ((target_addr + d) & ~(gran - 1u))
-                                       : ((target_addr > d) ? ((target_addr - d) & ~(gran - 1u)) : 0u);
-            if (cand < lo || cand > hi) {
-                continue;
-            }
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!VirtualQuery(reinterpret_cast<const void*>(cand), &mbi, sizeof(mbi)) ||
-                mbi.State != MEM_FREE) {
-                continue;
-            }
-            void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000u,
-                                   MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (p != nullptr) {
-                return static_cast<uint8_t*>(p);
+    const uintptr_t hi = (target_addr <= std::numeric_limits<uintptr_t>::max() - max_delta)
+                             ? (target_addr + max_delta)
+                             : std::numeric_limits<uintptr_t>::max();
+    const auto align_up = [gran](uintptr_t v) noexcept -> uintptr_t {
+        return (v + (gran - 1u)) & ~(gran - 1u);
+    };
+
+    // Walk regions by mbi.RegionSize (O(regions) instead of 65k 64 KiB probes).
+    uintptr_t cursor = align_up(target_addr);
+    while (cursor < hi) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) == 0u) {
+            break;
+        }
+        const uintptr_t reg_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t reg_end = reg_base + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t cand = align_up(std::max(reg_base, cursor));
+            if (cand >= lo && cand < hi && cand + 0x1000u <= reg_end) {
+                void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000u,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+                if (p != nullptr) {
+                    return static_cast<uint8_t*>(p);
+                }
             }
         }
+        if (reg_end <= cursor) {
+            break;
+        }
+        cursor = align_up(reg_end);
+    }
+
+    uintptr_t down = (target_addr > gran) ? ((target_addr - gran) & ~(gran - 1u)) : 0u;
+    while (down >= lo) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(down), &mbi, sizeof(mbi)) == 0u) {
+            break;
+        }
+        const uintptr_t reg_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t reg_end = reg_base + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t upper = std::min(down, (reg_end >= 0x1000u) ? ((reg_end - 0x1000u) & ~(gran - 1u)) : 0u);
+            if (upper >= reg_base && upper >= lo && upper < hi) {
+                void* p = VirtualAlloc(reinterpret_cast<void*>(upper), 0x1000u,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+                if (p != nullptr) {
+                    return static_cast<uint8_t*>(p);
+                }
+            }
+        }
+        if (reg_base < lo + gran) {
+            break;
+        }
+        down = (reg_base - gran) & ~(gran - 1u);
     }
     return nullptr;
 }
