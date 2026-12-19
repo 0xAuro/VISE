@@ -2390,7 +2390,7 @@ bool test_lmb_symbol_verification()
         uint32_t verified = 0u;
         uint32_t missing = 0u;
         return init_game_ui(runtime, image.base(), static_cast<uint32_t>(TestImage::size),
-                            "1.0.2.1", {}, nullptr, &fake_thread_ready,
+                            "1.0.2.1", {}, {}, nullptr, &fake_thread_ready,
                             &fake_script_ready, nullptr, nullptr, verified, missing);
     };
     GameUiRuntime runtime;
@@ -3034,7 +3034,7 @@ bool test_text_set_lifecycle()
     // A core restart stops serving set texts; the same hash can be set again.
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, nullptr, nullptr, hud_verified, hud_missing));
     configure_runtime(runtime, nullptr);
     runtime.game.text_exists = &fake_title_has_station;
@@ -7553,7 +7553,7 @@ bool test_phone_lifecycle_and_overlay_interop()
     CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    (void)init_game_ui(runtime, 0u, 0u, "1.0.2.1", "", nullptr, &fake_thread_ready,
+    (void)init_game_ui(runtime, 0u, 0u, "1.0.2.1", "", {}, nullptr, &fake_thread_ready,
                        &fake_script_ready, &fake_log, nullptr, hud_verified, hud_missing);
     CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
     CHECK(state.home_active == 0u && state.home_fill_active == 0u);
@@ -9132,7 +9132,7 @@ bool test_map_sprite_jump_hooks_real_alignment()
     GameUiRuntime runtime{};
     uint32_t verified = 0u;
     uint32_t missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, &fake_log, nullptr, verified, missing));
     configure_map(runtime, title);
     runtime.picture_ready.store(true, std::memory_order_release);

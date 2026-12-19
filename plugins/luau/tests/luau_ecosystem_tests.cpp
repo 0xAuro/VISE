@@ -17648,21 +17648,6 @@ bool dev_bridge_tests()
     return true;
 }
 
-bool write_text_file(const std::filesystem::path& file, std::string_view content)
-{
-    std::error_code ec;
-    if (!file.parent_path().empty())
-        std::filesystem::create_directories(file.parent_path(), ec);
-    if (ec)
-        return false;
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.close();
-    return static_cast<bool>(out);
-}
-
 std::string addon_record(std::string_view id, std::string_view name)
 {
     const std::uint64_t hash = vise::luau::model_hash64(id);
