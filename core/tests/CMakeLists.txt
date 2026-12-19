@@ -163,6 +163,19 @@ endif()
 add_test(NAME vise.core.item_catalog COMMAND vise_item_catalog_tests)
 set_tests_properties(vise.core.item_catalog PROPERTIES TIMEOUT 15)
 
+add_executable(vise_vehicle_mod_shop_tests
+    vehicle_mod_shop_tests.cpp
+)
+target_link_libraries(vise_vehicle_mod_shop_tests PRIVATE vise::offline_core)
+target_compile_features(vise_vehicle_mod_shop_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_vehicle_mod_shop_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_vehicle_mod_shop_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.vehicle_mod_shop COMMAND vise_vehicle_mod_shop_tests)
+set_tests_properties(vise.core.vehicle_mod_shop PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)
