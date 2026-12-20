@@ -886,8 +886,8 @@ void VISE_CALL on_load(vise_vh_on_load_fn callback)
         log_to_host(VISE_LOG_ERROR, "[ViceHook] ViceHookOnLoad faulted");
 }
 
-// Game/runner polls only. Plugin and VISE Menu imports are not patched, so they
-// never enter this callback.
+// Host-exe polls only. Plugin, native mod and VISE Menu imports are not patched,
+// so they never enter this callback.
 bool game_hides_polled_key(int vk) noexcept
 {
     if (vk <= 0 || vk >= 256)

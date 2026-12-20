@@ -158,3 +158,74 @@ int test_vicehook_keyboard_search()
         std::fprintf(stderr, "keyboard search: %d failures\n", failures);
     return failures ? 1 : 0;
 }
+
+int test_vicehook_keyboard_imports()
+{
+    const auto dll = GetModuleHandleW(L"ViceHook.dll");
+    wchar_t path[MAX_PATH]{};
+    if (!dll || !GetModuleFileNameW(dll, path, MAX_PATH))
+        return 1;
+    const auto exe = GetModuleHandleW(nullptr);
+    ImportPatch host_async, host_key;
+    if (!host_async.install(exe, "GetAsyncKeyState", reinterpret_cast<void*>(&physical_key)) ||
+        !host_key.install(exe, "GetKeyState", reinterpret_cast<void*>(&physical_key)))
+        return 1;
+    physical[VK_INSERT].store(static_cast<SHORT>(0x8000u));
+    physical[VK_F4].store(static_cast<SHORT>(0x8000u));
+
+    int failures = 0;
+    const auto check = [&](bool ok) { if (!ok) ++failures; };
+    for (bool load_early : {true, false}) {
+        struct NativeModule {
+            HMODULE handle = nullptr;
+            ~NativeModule() { if (handle) FreeLibrary(handle); }
+        } mod;
+        ImportPatch mod_async, mod_key;
+        using Poll = SHORT(WINAPI*)(int);
+        Poll poll_async = nullptr, poll_key = nullptr;
+        const auto load_mod = [&]() {
+            mod.handle = LoadLibraryW(L"native_keyboard_fixture.dll");
+            if (!mod.handle)
+                return false;
+            const auto async_proc = GetProcAddress(mod.handle, "poll_async");
+            const auto key_proc = GetProcAddress(mod.handle, "poll_key");
+            std::memcpy(&poll_async, &async_proc, sizeof(poll_async));
+            std::memcpy(&poll_key, &key_proc, sizeof(poll_key));
+            return poll_async && poll_key &&
+                   mod_async.install(mod.handle, "GetAsyncKeyState", reinterpret_cast<void*>(&physical_key)) &&
+                   mod_key.install(mod.handle, "GetKeyState", reinterpret_cast<void*>(&physical_key));
+        };
+        vise::offline::Core core(nullptr, nullptr, true);
+        vise::compat::ViceHookHostAttachment attachment(core);
+        vise_vh_compat_services_v1 services{};
+        services.size = sizeof(services);
+        services.live_game = 1u;
+        if (load_early && !load_mod())
+            return 1;
+        if (!attachment.attach_from_path(path, &services))
+            return 1;
+        if (!load_early && !load_mod())
+            return 1;
+
+        // Keep the block armed across multiple polls. Both menu hotkeys must
+        // remain visible in native mods, while the host sees them as released.
+        for (int i = 0; i < 3; ++i) {
+            blockGameInput(VH_BLOCK_KEYBOARD);
+            for (int vk : {VK_INSERT, VK_F4}) {
+                check(GetAsyncKeyState(vk) == 0);
+                check(GetKeyState(vk) == 0);
+                check(poll_async(vk) == physical_key(vk));
+                check(poll_key(vk) == physical_key(vk));
+            }
+        }
+        Sleep(static_cast<DWORD>(vise::compat::kVhKeyboardBlockExpiryMs + 20u));
+        check(GetAsyncKeyState(VK_INSERT) == physical_key(VK_INSERT));
+        check(GetKeyState(VK_F4) == physical_key(VK_F4));
+        attachment.detach();
+        check(GetAsyncKeyState(VK_INSERT) == physical_key(VK_INSERT));
+        check(GetKeyState(VK_F4) == physical_key(VK_F4));
+    }
+    if (failures)
+        std::fprintf(stderr, "keyboard imports: %d failures\n", failures);
+    return failures ? 1 : 0;
+}

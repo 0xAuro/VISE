@@ -31,6 +31,7 @@ int test_vicehook_0142_parity();
 int test_vicehook_0150();
 int test_vicehook_overlay_layer();
 int test_vicehook_keyboard_search();
+int test_vicehook_keyboard_imports();
 #endif
 
 namespace {
@@ -1138,6 +1139,10 @@ int main(int argc, char** argv)
             return rc;
     }
 #ifdef _WIN32
+    if (scenario == "all" || scenario == "vicehook_keyboard_imports") {
+        if (int rc = test_vicehook_keyboard_imports(); rc != 0)
+            return rc;
+    }
     if (scenario == "all" || scenario == "vicehook_keyboard_search") {
         if (int rc = test_vicehook_keyboard_search(); rc != 0)
             return rc;

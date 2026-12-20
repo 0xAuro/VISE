@@ -88,6 +88,9 @@ target_link_libraries(vise_compat_stress_tests PRIVATE
     vise::compat_vicehook_headers
 )
 if(WIN32 AND TARGET vise_compat_vicehook)
+    add_library(native_keyboard_fixture SHARED native_keyboard_fixture.cpp)
+    target_link_libraries(native_keyboard_fixture PRIVATE user32)
+    vise_compat_warnings(native_keyboard_fixture)
     target_sources(vise_compat_stress_tests PRIVATE
         vicehook_091_tests.cpp
         vicehook_010_tests.cpp
@@ -98,6 +101,7 @@ if(WIN32 AND TARGET vise_compat_vicehook)
         keyboard_search_tests.cpp
     )
     target_link_libraries(vise_compat_stress_tests PRIVATE vise::compat_vicehook)
+    add_dependencies(vise_compat_stress_tests native_keyboard_fixture)
     add_custom_command(TARGET vise_compat_stress_tests POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:vise_compat_vicehook>"
@@ -115,7 +119,8 @@ endforeach()
 
 if(WIN32 AND TARGET vise_compat_vicehook)
     foreach(scenario IN ITEMS vicehook_fibers vicehook_keyboard_reentrant vicehook_natives_overlay vicehook_091
-                              vicehook_010 vicehook_p0 vicehook_0142 vicehook_0150 vicehook_overlay_layer vicehook_keyboard_search)
+                              vicehook_010 vicehook_p0 vicehook_0142 vicehook_0150 vicehook_overlay_layer vicehook_keyboard_search
+                              vicehook_keyboard_imports)
         add_test(NAME vise.compat.stress.${scenario}
                  COMMAND vise_compat_stress_tests ${scenario})
         set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15)
