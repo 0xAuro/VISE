@@ -1721,7 +1721,13 @@ struct ModuleFingerprint {
     // with 64 modules paid that on every 250 ms poll.
     std::filesystem::path path;
     std::optional<ModuleQuickStamp> quick;
+    // The folders from the scripts folder down to the module's: the full resolve
+    // rejects a link or reparse point on any of them, so the quick path checks them too.
+    std::vector<std::filesystem::path> folders;
 };
+
+// Folder checks already made this poll: every module of a mod shares the same few.
+using ModuleFolderChecks = std::map<std::filesystem::path, bool>;
 
 using ModuleFingerprintCache = std::map<std::string, ModuleFingerprint>;
 
@@ -1768,6 +1774,63 @@ std::optional<ModuleQuickStamp> module_quick_stamp(const std::filesystem::path& 
 #endif
 }
 
+// A plain folder: no link, no reparse point. One attribute read, without opening it.
+bool module_folder_plain(const std::filesystem::path& folder) noexcept
+{
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(folder.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+#else
+    struct stat info{};
+    return ::lstat(folder.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+bool module_folders_plain(const std::vector<std::filesystem::path>& folders,
+                          ModuleFolderChecks* checks) noexcept
+{
+    try {
+        for (const auto& folder : folders) {
+            if (checks) {
+                const auto [it, inserted] = checks->try_emplace(folder, false);
+                if (inserted)
+                    it->second = module_folder_plain(folder);
+                if (!it->second)
+                    return false;
+            } else if (!module_folder_plain(folder)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// The folders from `directory` down to `file`'s, or none when `file` is not under it
+// (the quick path is then never used for that module).
+std::vector<std::filesystem::path> module_folders(const std::filesystem::path& directory,
+                                                  const std::filesystem::path& file)
+{
+    auto trimmed = [](std::filesystem::path path) {
+        path = path.lexically_normal();
+        if (!path.has_filename() && path.has_relative_path())
+            path = path.parent_path();
+        return path;
+    };
+    const auto root = trimmed(directory);
+    std::vector<std::filesystem::path> folders;
+    for (auto folder = file.parent_path(); folders.size() < 64u; folder = folder.parent_path()) {
+        folders.push_back(folder);
+        if (trimmed(folder) == root)
+            return folders;
+        if (folder == folder.parent_path())
+            break;
+    }
+    return {};
+}
+
 // Size and mtime without opening the file. Symlinks are not modules.
 std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
 {
@@ -1788,18 +1851,26 @@ std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
     return stamp;
 }
 
-void store_module_fingerprint(ModuleFingerprintCache& cache, const std::string& key,
-                              const std::filesystem::path& path, const ModuleStamp& stamp,
-                              const std::string& source)
+void store_module_fingerprint(ModuleFingerprintCache& cache, const std::filesystem::path& directory,
+                              const std::string& key, const std::filesystem::path& path,
+                              const ModuleStamp& stamp, const std::string& source,
+                              std::optional<ModuleQuickStamp> quick)
 {
     ModuleFingerprint fresh;
     fresh.file_size = stamp.file_size;
     fresh.last_write_time = stamp.last_write_time;
     fresh.version = hash_module_source(source);
     fresh.path = path;
-    // Read after the full stamp: a write between the two leaves them different, and
-    // the next poll takes the full path again.
-    fresh.quick = module_quick_stamp(path);
+    // `quick` must have been read before the full stamp and the source: a write after
+    // it then leaves the file's attributes different from `quick`, and the next poll
+    // takes the full path. Read after the source, it could match newer bytes than the
+    // version kept here, and that edit would never be seen.
+    fresh.quick = quick;
+    if (fresh.quick) {
+        fresh.folders = module_folders(directory, path);
+        if (fresh.folders.empty())
+            fresh.quick.reset();
+    }
     cache.insert_or_assign(key, std::move(fresh));
 }
 
@@ -1809,14 +1880,16 @@ const char* read_module(const std::filesystem::path& directory, std::string_view
 // Hash of a require() module. Settled files reuse the cached hash and are not opened.
 ModuleVersion module_version_cached(const std::filesystem::path& directory, const std::string& key,
                                     std::size_t limit, std::string& source, bool force_reload,
-                                    ModuleFingerprintCache& cache)
+                                    ModuleFingerprintCache& cache,
+                                    ModuleFolderChecks* folder_checks = nullptr)
 {
     if (!force_reload) {
         const auto found = cache.find(key);
         if (found != cache.end() && found->second.version.has_value() && found->second.quick &&
             !vise::luau::metadata_within_grace(found->second.last_write_time)) {
             const auto quick = module_quick_stamp(found->second.path);
-            if (quick && *quick == *found->second.quick)
+            if (quick && *quick == *found->second.quick &&
+                module_folders_plain(found->second.folders, folder_checks))
                 return found->second.version;
         }
     }
@@ -1825,6 +1898,8 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
         cache.erase(key);
         return std::nullopt;
     }
+    // Before the full stamp and the read (see store_module_fingerprint).
+    const auto quick = module_quick_stamp(*path);
     const auto stamp = module_stamp(*path);
     if (!stamp) {
         cache.erase(key);
@@ -1836,6 +1911,16 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
             found->second.last_write_time == stamp->last_write_time &&
             found->second.version.has_value() &&
             !vise::luau::metadata_within_grace(stamp->last_write_time)) {
+            // The kept version matches this full stamp, read after `quick`: from now on
+            // the quick path may stand in for the resolve.
+            if (quick && (found->second.path != *path || found->second.quick != quick)) {
+                auto folders = module_folders(directory, *path);
+                if (!folders.empty()) {
+                    found->second.path = *path;
+                    found->second.quick = quick;
+                    found->second.folders = std::move(folders);
+                }
+            }
             return found->second.version;
         }
     }
@@ -1843,7 +1928,7 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
         cache.erase(key);
         return std::nullopt;
     }
-    store_module_fingerprint(cache, key, *path, *stamp, source);
+    store_module_fingerprint(cache, directory, key, *path, *stamp, source, quick);
     return hash_module_source(source);
 }
 
@@ -1860,7 +1945,9 @@ void remember_module_version(ModuleFingerprintCache& cache, const std::filesyste
         cache.erase(key);
         return;
     }
-    store_module_fingerprint(cache, key, *path, *stamp, source);
+    // The source was read before this stamp, so no quick stamp: the next poll's full
+    // check adds one once the stamp is confirmed.
+    store_module_fingerprint(cache, directory, key, *path, *stamp, source, std::nullopt);
 }
 
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
@@ -7747,6 +7834,7 @@ struct Runtime {
         // Resolve shared dependencies once per poll. Keep failed candidates separate
         // so fixing a newly introduced import retries the edit without losing the live VM.
         ModuleVersions current;
+        ModuleFolderChecks folder_checks;
         std::string buffer;
         for (const auto& [name, source] : *sources) {
             auto& entry = watched[name];
@@ -7758,7 +7846,8 @@ struct Runtime {
                     if (inserted)
                         it->second = module_version_cached(directory->directory(), key,
                                                            limits.max_source_bytes, buffer,
-                                                           force_reload, module_fingerprints);
+                                                           force_reload, module_fingerprints,
+                                                           &folder_checks);
                     return it->second;
                 };
                 auto matches = [&](const ModuleVersions& dependencies) {
@@ -8194,6 +8283,7 @@ struct Runtime {
         // Several packages may import the same shared module: cache its
         // fingerprint for the duration of this poll only.
         ModuleVersions shared_current;
+        ModuleFolderChecks shared_folder_checks;
         auto shared_version = [&](const std::string& key) {
             auto [it, inserted] = shared_current.try_emplace(key);
             if (inserted) {
@@ -8201,7 +8291,7 @@ struct Runtime {
                 // import on the 250 ms poll is a script-thread stall.
                 it->second = module_version_cached(directory->directory(), key,
                                                    limits.max_source_bytes, shared_buffer, false,
-                                                   module_fingerprints);
+                                                   module_fingerprints, &shared_folder_checks);
             }
             return it->second;
         };
