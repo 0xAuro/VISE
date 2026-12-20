@@ -6211,6 +6211,10 @@ bool test_phone_app_multipage()
     CHECK(focus_tile(14u, ids[0]));
     uint32_t tap[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
     CHECK(game_ui_phone_event_peek(channel, tap) == 1u && tap[0] == 0u);
+    // #377: rebuilding a page can emit another focus for the same tile before
+    // the select queue drains. Full-page navigation has no pager tile, but
+    // repeated focus must still preserve the pending custom app's Accept.
+    CHECK(focus_tile(14u, ids[0]));
     tap[0] = 0xB841988Cu;
     CHECK(game_ui_phone_event_peek(channel, tap) == 1u && tap[0] == 0u);
     drain_empty_peek();

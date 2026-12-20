@@ -6888,6 +6888,7 @@ void phone_event_checked(void* user)
                     next_page =
                         (runtime.phone_pages.page_index + 1u) % runtime.phone_pages.page_count;
                     advance_page = true;
+                    runtime.phone_accept = {call.event, phone_pager_app_id, event[1]};
                 }
             } else {
                 for (auto& app : runtime.phone_apps) {
@@ -6916,18 +6917,25 @@ void phone_event_checked(void* user)
         const uint32_t ignored_type = 0u;
         std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
         if (advance_page &&
-            phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock)) {
-            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-            runtime.phone_accept = {call.event, phone_pager_app_id};
-        }
+            !phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock))
+            phone_accept_reset(runtime);
         return;
     }
 
-    // A consumed record (type already cleared) is not a new gesture boundary.
-    // Focus, Back, and any other live event are.
+    // A consumed record or redundant focus on the selected tile is not a new
+    // gesture boundary. The view can repeat focus while an Accept is still on
+    // the queue. Keep its latch while refreshing the focus fields (#377).
     if (type == 0u)
         return;
-    phone_accept_reset(runtime);
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        const auto& focus = runtime.phone_focus;
+        const bool same_tile = type == phone_event_focus && focus.id != 0u &&
+                               runtime.phone_accept.app_id == focus.id &&
+                               focus.slot == event[1] && focus.tile_id == parameter;
+        if (!same_tile)
+            runtime.phone_accept = {};
+    }
 
     if (type != phone_event_focus_lost && type != phone_event_focus)
         return;

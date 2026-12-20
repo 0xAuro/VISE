@@ -13177,7 +13177,16 @@ bool phone_home_apps_tests()
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
         CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
-        CHECK(focus_and_click(14u, tile_id(14u))); // app #3
+        // A duplicate focus before the queue drains must not deliver app #3
+        // twice. The following script tick checks its callback count.
+        uint32_t repeated_focus[6] = {0x984750E7u, 14u, tile_id(14u)};
+        uint32_t repeated_accept[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
+        CHECK(vise::core::game_ui_phone_event_peek(channel, repeated_focus) == 1u && repeated_focus[0] == 0u);
+        CHECK(vise::core::game_ui_phone_event_peek(channel, repeated_accept) == 1u && repeated_accept[0] == 0u);
+        repeated_focus[0] = 0x984750E7u;
+        CHECK(vise::core::game_ui_phone_event_peek(channel, repeated_focus) == 1u && repeated_focus[0] == 0u);
+        repeated_accept[0] = 0xB841988Cu;
+        CHECK(vise::core::game_ui_phone_event_peek(channel, repeated_accept) == 1u && repeated_accept[0] == 0u);
 
         // Down on a page's bottom row and Up on its top row turn the page: the
         // keys come from a test source, and the game thread's tick turns.
