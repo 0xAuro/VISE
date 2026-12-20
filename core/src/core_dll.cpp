@@ -6181,13 +6181,22 @@ private:
     {
         vise::core::QolWorker qol_worker;
         if (config.hide_cursor || config.auto_skip_intro) {
-            qol_worker.start(
-                config.hide_cursor, config.auto_skip_intro,
-                [](void* user, const char* msg) noexcept {
-                    if (user && msg)
-                        static_cast<CoreRuntime*>(user)->log(VISE_LOG_INFO, msg);
-                },
-                this);
+            try {
+                qol_worker.start(
+                    config.hide_cursor, config.auto_skip_intro,
+                    [](void* user, const char* msg) noexcept {
+                        if (user && msg)
+                            static_cast<CoreRuntime*>(user)->log(VISE_LOG_INFO, msg);
+                    },
+                    this);
+            } catch (const std::exception& ex) {
+                log(VISE_LOG_WARN,
+                    std::string("qol: failed to start worker thread (continuing without QoL): ") +
+                        ex.what());
+            } catch (...) {
+                log(VISE_LOG_WARN,
+                    "qol: failed to start worker thread (continuing without QoL)");
+            }
         }
         try {
             struct DevBridgeRuntimeState {

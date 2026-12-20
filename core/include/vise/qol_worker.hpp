@@ -25,6 +25,7 @@ public:
     void stop() noexcept;
 
 private:
+#ifdef _WIN32
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> gameplay_started_{false};
     bool hide_cursor_ = false;
@@ -32,6 +33,7 @@ private:
     LogFn log_fn_ = nullptr;
     void* log_user_ = nullptr;
     std::thread thread_;
+#endif
 };
 
 } // namespace vise::core

@@ -233,7 +233,9 @@ private:
 // ---- Cursor hide hook (WH_CALLWNDPROCRET) -----------------------------------
 
 std::atomic<bool> g_hide_cursor{false};
+std::atomic<bool> g_cursor_refresh_pending{false};
 std::atomic<HHOOK> g_cursor_hook{nullptr};
+std::atomic<HWND> g_cursor_hwnd{nullptr};
 
 LRESULT CALLBACK after_window_message(int code, WPARAM wparam, LPARAM lparam)
 {
@@ -249,6 +251,7 @@ LRESULT CALLBACK after_window_message(int code, WPARAM wparam, LPARAM lparam)
 
 void ensure_cursor_hook(HWND hwnd) noexcept
 {
+    g_cursor_hwnd.store(hwnd, std::memory_order_release);
     if (g_cursor_hook.load(std::memory_order_acquire) != nullptr)
         return;
     const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
@@ -264,22 +267,37 @@ void ensure_cursor_hook(HWND hwnd) noexcept
     }
 }
 
+bool send_cursor_refresh(HWND hwnd) noexcept
+{
+    if (hwnd == nullptr || !IsWindow(hwnd))
+        return true;
+    const LPARAM lparam = static_cast<LPARAM>((static_cast<uintptr_t>(WM_MOUSEMOVE) << 16) | (HTCLIENT & 0xFFFF));
+    DWORD_PTR ignored = 0;
+    return SendMessageTimeoutW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), lparam,
+                               SMTO_ABORTIFHUNG, 100, &ignored) != 0;
+}
+
 void uninstall_cursor_hook() noexcept
 {
+    const bool was_hidden = g_hide_cursor.exchange(false, std::memory_order_acq_rel);
+    g_cursor_refresh_pending.store(false, std::memory_order_release);
+    const HWND hwnd = g_cursor_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+    if (was_hidden && hwnd != nullptr) {
+        (void)send_cursor_refresh(hwnd);
+    }
     if (HHOOK h = g_cursor_hook.exchange(nullptr, std::memory_order_acq_rel)) {
         UnhookWindowsHookEx(h);
     }
-    g_hide_cursor.store(false, std::memory_order_release);
 }
 
 void set_cursor_hidden(HWND hwnd, bool hide) noexcept
 {
+    g_cursor_hwnd.store(hwnd, std::memory_order_release);
     const bool prev = g_hide_cursor.exchange(hide, std::memory_order_acq_rel);
-    if (prev == hide)
+    if (prev == hide && !g_cursor_refresh_pending.load(std::memory_order_acquire))
         return;
-    const LPARAM lparam = static_cast<LPARAM>((static_cast<uintptr_t>(WM_MOUSEMOVE) << 16) | (HTCLIENT & 0xFFFF));
-    DWORD_PTR ignored = 0;
-    SendMessageTimeoutW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), lparam, SMTO_ABORTIFHUNG, 100, &ignored);
+    const bool delivered = send_cursor_refresh(hwnd);
+    g_cursor_refresh_pending.store(!delivered, std::memory_order_release);
 }
 
 // ---- Background-safe title screen detection & skip injection ----------------
@@ -537,9 +555,14 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         bool tried_pad_hook = false;
 
         while (!stop_flag_.load(std::memory_order_acquire)) {
+            const uint64_t now = GetTickCount64();
+            if (pad_until != 0 && now >= pad_until) {
+                g_inject_pad_buttons.store(0u, std::memory_order_release);
+                pad_until = 0;
+            }
+
             HWND hwnd = find_game_window();
             if (hwnd) {
-                const uint64_t now = GetTickCount64();
                 if (window_since == 0)
                     window_since = now;
 
@@ -565,12 +588,6 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     }
                 }
 
-                if (pad_until != 0 && now >= pad_until) {
-                    g_inject_pad_buttons.store(0u, std::memory_order_release);
-                    pad_until = 0;
-                }
-
-                bool title_up = false;
                 if (!title_done) {
                     if (gameplay_started_.load(std::memory_order_acquire)) {
                         title_done = true;
@@ -579,7 +596,6 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                         const bool focused = GetForegroundWindow() == hwnd;
                         const bool flat = sample_title_screen_bg(hwnd, focused);
                         if (flat) {
-                            title_up = true;
                             if (!seen_title) {
                                 seen_title = true;
                                 log_msg("qol: startup title screen detected (background-safe)");
@@ -615,7 +631,7 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                 }
 
                 if (hide_cursor_)
-                    set_cursor_hidden(hwnd, pad_active || title_up);
+                    set_cursor_hidden(hwnd, pad_active);
             }
 
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
