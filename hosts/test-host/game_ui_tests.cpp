@@ -4738,7 +4738,7 @@ bool test_pause_stock_icons()
         CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_NONE,
             0u, 0u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
         CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
-            6u, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
+            7u, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
         CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
             stock, 0u, nullptr) == VISE_ERR_INVALID_ARG);
         CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
@@ -4809,6 +4809,68 @@ bool test_pause_stock_icons()
         CHECK(resolved == nullptr);
         for (std::size_t i = 0u; i < titles.size(); ++i)
             CHECK(read_u32_test(text[i][0].data(), 0x198u) == titles[i]);
+        CHECK(game_ui_pause_plugin_row_remove(runtime, id) == VISE_OK);
+        set_fake_pause_trampolines(false);
+    }
+
+    // Stock icon index 6 clones Settings and rewrites its pause icon textures to Quit.
+    {
+        reset_fake();
+        GameUiRuntime runtime{};
+        configure_runtime(runtime, nullptr);
+        runtime.image_base = 0x140000000ull;
+        runtime.pause_symbols_ok = true;
+        game_ui_set_pause_ready(runtime, true);
+        (void)make_game_ui_api(runtime);
+        set_fake_pause_trampolines(true);
+        uint32_t id = 0u;
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Quit Game", VISE_PAUSE_ICON_STOCK,
+            6u, 0u, &id) == VISE_OK);
+        CHECK(runtime.pause_rows[0].icon_index == 5u);
+        CHECK(runtime.pause_rows[0].texture_icon == 7u);
+        const auto putptr = [](void* base, std::size_t offset, void* value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        const auto put64 = [](void* base, std::size_t offset, uint64_t value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        const auto vtable = [&](uint32_t rva) {
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+        };
+        alignas(8) std::array<uint8_t, 0x200> panel{};
+        std::array<std::array<uint8_t, 0x200>, 7> rows{};
+        std::array<std::array<uint8_t, 0x200>, 7> labels{};
+        std::array<std::array<uint8_t, 0x200>, 2> icons{};
+        std::array<void*, 7> row_pointers{};
+        std::array<std::array<void*, 3>, 7> child_pointers{};
+        for (std::size_t i = 0u; i < rows.size(); ++i) {
+            row_pointers[i] = rows[i].data();
+            putptr(rows[i].data(), 0u, vtable(0x6310470u));
+            putptr(labels[i].data(), 0u, vtable(0x61A2C90u));
+            put32(labels[i].data(), 0x198u, i >= 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(i));
+            child_pointers[i][0] = labels[i].data();
+            if (i == 6u) {
+                for (std::size_t k = 0u; k < icons.size(); ++k) {
+                    putptr(icons[k].data(), 0u, vtable(0x619DBA0u));
+                    put64(icons[k].data(), 0x188u, 0xF12C8D5E71C5119Bull);
+                    put32(icons[k].data(), 0x190u, k == 0u ? 0xEEEF2841u : 0xB832F9A3u);
+                    child_pointers[i][1u + k] = icons[k].data();
+                }
+                put32(rows[i].data(), 0x16Cu, 3u);
+            } else {
+                put32(rows[i].data(), 0x16Cu, 1u);
+            }
+            putptr(rows[i].data(), 0x170u, child_pointers[i].data());
+        }
+        putptr(panel.data(), 0u, vtable(0x631AD00u));
+        put32(panel.data(), 0x16Cu, static_cast<uint32_t>(rows.size()));
+        putptr(panel.data(), 0x170u, row_pointers.data());
+        game_ui_pause_attach(nullptr, panel.data(), 0u);
+        CHECK(read_u32_test(icons[0].data(), 0x190u) == 0x0BC80642u);
+        CHECK(read_u32_test(icons[1].data(), 0x190u) == 0xBD1D2485u);
         CHECK(game_ui_pause_plugin_row_remove(runtime, id) == VISE_OK);
         set_fake_pause_trampolines(false);
     }

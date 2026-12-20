@@ -311,7 +311,7 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
 typedef enum vise_pause_icon_kind {
     VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
     VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
-    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5). */
+    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5), or 6 for stock Quit icon. */
     VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
 } vise_pause_icon_kind_t;
 

@@ -2366,13 +2366,13 @@ bool abi_15_pause_menu()
         CHECK(state.icon_kind == VISE_PAUSE_ICON_DEFAULT && state.icon_index == 5u);
         CHECK(api.unregister_pause_entry(handle) == VISE_OK);
         desc.icon_kind = VISE_PAUSE_ICON_STOCK;
-        for (uint32_t index = 0u; index <= 5u; ++index) {
+        for (uint32_t index = 0u; index <= 6u; ++index) {
             desc.icon_index = index;
             CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
             CHECK(state.icon_kind == VISE_PAUSE_ICON_STOCK && state.icon_index == index);
             CHECK(api.unregister_pause_entry(handle) == VISE_OK);
         }
-        desc.icon_index = 6u;
+        desc.icon_index = 7u;
         CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_INVALID_ARG);
         desc.icon_kind = 4u;
         CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_INVALID_ARG);
