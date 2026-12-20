@@ -4627,6 +4627,73 @@ local api = require( --[[ shared API ]] "api")
                     if warnings:
                         self.assertIn("importer.asi", warnings[0]["detail"])
 
+    def test_vodka_linux_config_and_prefix_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            config = home / ".config" / "app.skuza.vodka" / "launcher-config.json"
+            config.parent.mkdir(parents=True)
+            linux_bundle = root / "linux.tar.gz"
+            windows_bundle = root / "windows.zip"
+            self._create_linux_bundle_tar(linux_bundle)
+            self._create_windows_bundle_zip(windows_bundle)
+            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                       XDG_DATA_HOME=str(home / ".local" / "share"), APPDATA=str(root / "roaming"),
+                       LOCALAPPDATA=str(root / "local"), VISE_SKIP_SYSTEM_SCAN="1")
+            for key in ("PENGVIN_DIR", "VISE_LINUX_RUNNERS_DIR", "WINEPREFIX", "STEAM_COMPAT_DATA_PATH"):
+                env.pop(key, None)
+            cases = (
+                (root / "custom directory" / "vodka", linux_bundle, True),
+                (home / ".local" / "share" / "app.skuza.vodka" / "versions" / "0.8.1" / "vodka", linux_bundle, False),
+                (home / ".local" / "share" / "app.skuza.vodka" / "runners" / "0.8.1" / "vodka", linux_bundle, False),
+                (home / "Games" / "larp-dilih" / "vodka-0.8.1" / "vodka.exe", windows_bundle, False),
+                (home / ".wine" / "drive_c" / "Games" / "vodka" / "vodka.exe", windows_bundle, False),
+                (home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "123" / "pfx" /
+                 "drive_c" / "Games" / "vodka" / "vodka.exe", windows_bundle, False),
+            )
+            for exe, bundle, configured in cases:
+                with self.subTest(exe=exe):
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.touch()
+                    config.write_text(json.dumps({"paths": {"larpExe": str(exe) if configured else ""}}),
+                                      encoding="utf-8")
+                    result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(Path(json.loads(result.stdout)["target"]), exe.parent)
+                    exe.unlink()
+
+            prefix = root / "custom wine prefix"
+            exe = prefix / "drive_c" / "custom directory" / "vodka.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            config = prefix / "drive_c" / "users" / "player" / "AppData" / "Roaming" / "app.skuza.vodka" / "launcher-config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"paths": {"larpExe": r"C:\custom directory\vodka.exe"}}), encoding="utf-8")
+            result = run_cli("install", "--bundle", str(windows_bundle), "--dry-run", "--json",
+                             env=dict(env, WINEPREFIX=str(prefix)))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), exe.parent)
+
+    def test_menu_key_preserves_settings_and_supports_fresh_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp).resolve()
+            (runner / "pengvin.exe").touch()
+            settings = runner / "plugins" / "vise-menu-settings.json"
+            result = run_cli("menu-key", "Home", "--target", str(runner), "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(settings.read_text())["ui"]["toggle_vk"], 36)
+            for original in ({"version": 1, "ui": {"toggle_vk": 45, "language": "en"}, "extra": [1]},
+                             {"toggle_vk": 45, "language": "en", "extra": [1]}):
+                settings.write_text(json.dumps(original), encoding="utf-8")
+                result = run_cli("menu-key", "F9", "--target", str(runner))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                original.get("ui", original)["toggle_vk"] = 120
+                self.assertEqual(json.loads(settings.read_text()), original)
+            settings.write_text("{bad", encoding="utf-8")
+            result = run_cli("menu-key", "Home", "--target", str(runner))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(settings.read_text(), "{bad")
+
     def test_install_autodetects_pengvin_and_linux_runners(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

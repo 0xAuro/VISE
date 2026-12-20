@@ -69,6 +69,37 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(res.returncode, expected, output)
         return output
 
+    def test_upgrade_replaces_readonly_managed_files_only(self) -> None:
+        self.make_bundle("1")
+        self.run_installer("/install")
+        managed = self.runner / "vise_core.dll"
+        plugin = self.runner / "plugins" / "vise-menu.asi"
+        unrelated = self.runner / "user-save.dat"
+        unrelated.write_bytes(b"save")
+        for file in (managed, plugin, unrelated):
+            file.chmod(0o444)
+            self.addCleanup(lambda path=file: path.chmod(0o666) if path.exists() else None)
+        self.make_bundle("2")
+        self.run_installer("/install")
+        self.assertEqual(managed.read_bytes(), b"core 2")
+        self.assertEqual(plugin.read_bytes(), b"menu 2")
+        self.assertTrue(managed.stat().st_mode & 0o200)
+        self.assertTrue(plugin.stat().st_mode & 0o200)
+        self.assertFalse(unrelated.stat().st_mode & 0o200)
+        self.assertEqual(unrelated.read_bytes(), b"save")
+
+    def test_permission_error_names_destination_and_explains_recovery(self) -> None:
+        self.make_bundle("1")
+        blocked = self.runner / "vise_core.dll"
+        blocked.mkdir()
+        output = self.run_installer("/install", 1)
+        self.assertIn(str(blocked), output)
+        self.assertIn("Destination is a directory", output)
+        self.assertIn("Read-only", output)
+        self.assertIn("Controlled Folder Access", output)
+        self.assertIn("Close the runner", output)
+        self.assertFalse((self.runner / "xinput1_4.dll").exists())
+
     def test_auto_detection_lists_americas_launcher_runner_patterns(self) -> None:
         self.make_bundle("1")
         sources = self.root / "local" / "AmericasLauncher" / "sources"
@@ -704,9 +735,15 @@ class InstallViseCmdTests(unittest.TestCase):
         self.make_bundle("2")
         manifest = self.runner / ".vise-install-manifest.json"
         previous = manifest.read_bytes()
+        core = self.runner / "vise_core.dll"
+        core.chmod(0o444)
+        self.addCleanup(lambda: core.chmod(0o666) if core.exists() else None)
         with manifest.open("rb"):
             output = self.run_installer("/install", expected=3)
+        self.assertIn(str(manifest), output)
+        self.assertIn("Controlled Folder Access", output)
         self.assertIn("Rolling back", output)
+        self.assertFalse(core.stat().st_mode & 0o200)
         self.assertEqual(self.read("vise_core.dll"), "core 1")
         self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
         self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")

@@ -302,11 +302,53 @@ function Normalize-DirPath {
     }
 }
 
+# PowerShell typed catches can unwrap MethodInvocationException, so keep the
+# destination on every level of the exception chain.
+function Set-InstallErrorPath {
+    param([System.Exception]$Exception, [string]$Path)
+    while ($null -ne $Exception) {
+        $Exception.Data['VISEPath'] = $Path
+        $Exception = $Exception.InnerException
+    }
+}
+
 function Ensure-Directory {
     param([Parameter(Mandatory = $true)][string]$DirPath)
     if (-not [System.IO.Directory]::Exists($DirPath)) {
-        [void][System.IO.Directory]::CreateDirectory($DirPath)
+        try {
+            [void][System.IO.Directory]::CreateDirectory($DirPath)
+        } catch {
+            Set-InstallErrorPath -Exception $_.Exception -Path $DirPath
+            throw
+        }
     }
+}
+
+function Move-InstallPath {
+    param([string]$Source, [string]$Destination, [switch]$Directory)
+    try {
+        if ($Directory) {
+            [System.IO.Directory]::Move($Source, $Destination)
+        } else {
+            [System.IO.File]::Move($Source, $Destination)
+        }
+    } catch {
+        Set-InstallErrorPath -Exception $_.Exception -Path "$Source -> $Destination"
+        throw
+    }
+}
+
+# Only change attributes on files the current install is replacing or staging.
+function Clear-InstallReadOnly {
+    param([string]$LiteralPath, [switch]$PassThru)
+    $attributes = [System.IO.File]::GetAttributes($LiteralPath)
+    if ($attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw [System.UnauthorizedAccessException]::new("Refusing to clear Read-only on a reparse point: $LiteralPath")
+        }
+        [System.IO.File]::SetAttributes($LiteralPath, ($attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+    }
+    if ($PassThru) { return $attributes }
 }
 
 # Stage each file beside its destination. Replace keeps the original in
@@ -319,27 +361,45 @@ function Write-InstallFile {
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal
     )
     $parent = [System.IO.Path]::GetDirectoryName($Destination)
-    Ensure-Directory -DirPath $parent
-    if ([System.IO.Directory]::Exists($Destination)) {
-        throw [System.UnauthorizedAccessException]::new("Destination is a directory: $Destination")
-    }
     $temp = Join-Path $parent ('.vise-new-' + [System.IO.Path]::GetRandomFileName())
     $backup = $null
+    $originalAttributes = $null
+    $replaced = $false
     try {
+        Ensure-Directory -DirPath $parent
+        if ([System.IO.Directory]::Exists($Destination)) {
+            throw [System.UnauthorizedAccessException]::new("Destination is a directory: $Destination")
+        }
         if ($PSCmdlet.ParameterSetName -eq 'File') {
             [System.IO.File]::Copy($Source, $temp, $false)
+            Clear-InstallReadOnly -LiteralPath $temp
         } else {
             [System.IO.File]::WriteAllText($temp, $Text, $UTF8_NO_BOM)
         }
         if ([System.IO.File]::Exists($Destination)) {
+            $originalAttributes = Clear-InstallReadOnly -LiteralPath $Destination -PassThru
             $backup = Join-Path $parent ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
             [System.IO.File]::Replace($temp, $Destination, $backup)
         } else {
             [System.IO.File]::Move($temp, $Destination)
         }
-        $Journal.Push(@{ Path = $Destination; Backup = $backup })
+        $Journal.Push(@{ Path = $Destination; Backup = $backup; OriginalAttributes = $originalAttributes })
+        $replaced = $true
+    } catch {
+        Set-InstallErrorPath -Exception $_.Exception -Path $Destination
+        throw
     } finally {
-        if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+        if (-not $replaced -and $null -ne $originalAttributes -and [System.IO.File]::Exists($Destination)) {
+            try { [System.IO.File]::SetAttributes($Destination, $originalAttributes) } catch {
+                Write-Warn "Could not restore attributes for '$Destination': $($_.Exception.Message)"
+            }
+        }
+        if ([System.IO.File]::Exists($temp)) {
+            try {
+                Clear-InstallReadOnly -LiteralPath $temp
+                [System.IO.File]::Delete($temp)
+            } catch { Write-Warn "Could not remove staging file '$temp': $($_.Exception.Message)" }
+        }
     }
 }
 
@@ -353,7 +413,10 @@ function Complete-InstallJournal {
         $entry = $Journal.Pop()
         try {
             if ($Committed) {
-                if ($entry.Backup) { [System.IO.File]::Delete($entry.Backup) }
+                if ($entry.Backup) {
+                    Clear-InstallReadOnly -LiteralPath $entry.Backup
+                    [System.IO.File]::Delete($entry.Backup)
+                }
             } elseif ($entry.ContainsKey('MovedTo') -and $entry.MovedTo) {
                 $restoreDir = $entry.ContainsKey('MovedDir') -and $entry.MovedDir
                 if ($restoreDir) {
@@ -369,6 +432,9 @@ function Complete-InstallJournal {
                 [System.IO.File]::Replace($entry.Backup, $entry.Path, [NullString]::Value)
             } else {
                 [System.IO.File]::Move($entry.Backup, $entry.Path)
+            }
+            if (-not $Committed -and $entry.ContainsKey('OriginalAttributes') -and $null -ne $entry.OriginalAttributes) {
+                [System.IO.File]::SetAttributes($entry.Path, $entry.OriginalAttributes)
             }
         } catch {
             Write-Warn "Could not finish recovery for $($entry.Path): $($_.Exception.Message)"
@@ -926,11 +992,7 @@ function Invoke-DisableBundledBogdyPayload {
         if (-not (Test-PathContainedIn -BaseDir $TargetDir -Candidate $dest)) {
             throw "Refusing to move '$($item.Src)' outside '$TargetDir'."
         }
-        if ($item.IsDir) {
-            [System.IO.Directory]::Move($item.Src, $dest)
-        } else {
-            [System.IO.File]::Move($item.Src, $dest)
-        }
+        Move-InstallPath -Source $item.Src -Destination $dest -Directory:([bool]$item.IsDir)
         $Journal.Push(@{ Path = $item.Src; Backup = $null; MovedTo = $dest; MovedDir = [bool]$item.IsDir })
         Write-Ok "Moved mods\$($item.Name) to mods_disabled_external\$(Split-Path -Leaf $dest)"
     }
@@ -1006,11 +1068,7 @@ function Move-InstallerPathTracked {
     }
     if (Test-Path -LiteralPath $Destination) { throw "Refusing to overwrite '$Destination'." }
     Ensure-Directory -DirPath (Split-Path -Parent $Destination)
-    if ($IsDirectory) {
-        [System.IO.Directory]::Move($Source, $Destination)
-    } else {
-        [System.IO.File]::Move($Source, $Destination)
-    }
+    Move-InstallPath -Source $Source -Destination $Destination -Directory:$IsDirectory
     $Journal.Push(@{ Path = $Source; Backup = $null; MovedTo = $Destination; MovedDir = $IsDirectory })
 }
 
@@ -1175,6 +1233,9 @@ function Get-FileSha256Lower {
         } finally {
             $fs.Dispose()
         }
+    } catch {
+        Set-InstallErrorPath -Exception $_.Exception -Path $LiteralPath
+        throw
     } finally {
         $sha.Dispose()
     }
@@ -1308,7 +1369,13 @@ function Backup-PreVise {
         $candidate = "$base-$n"
         $n++
     }
-    [System.IO.File]::Copy($LiteralPath, $candidate, $false)
+    try {
+        [System.IO.File]::Copy($LiteralPath, $candidate, $false)
+        Clear-InstallReadOnly -LiteralPath $candidate
+    } catch {
+        Set-InstallErrorPath -Exception $_.Exception -Path "$LiteralPath -> $candidate"
+        throw
+    }
     if ((Get-FileSha256Lower -LiteralPath $candidate) -cne $hash -or
         (Get-FileSha256Lower -LiteralPath $LiteralPath) -cne $hash) {
         throw "File changed while backing up $LiteralPath"
@@ -2049,6 +2116,8 @@ function Get-ViseMenuToggleKeyLabel {
     switch ($ToggleVk) {
         115 { return 'F4' }
         116 { return 'F5' }
+        119 { return 'F8' }
+        120 { return 'F9' }
         36  { return 'Home' }
         default { return 'Insert' }
     }
@@ -2354,7 +2423,8 @@ function Read-XInputImageBytes {
     try {
         return [System.IO.File]::ReadAllBytes($LiteralPath)
     } catch {
-        throw "Cannot read '$LiteralPath': $($_.Exception.Message)"
+        Set-InstallErrorPath -Exception $_.Exception -Path $LiteralPath
+        throw
     }
 }
 
@@ -2472,7 +2542,7 @@ function Restore-PreservedXInputOrig {
     $xinput = Join-Path $TargetDir 'xinput1_4.dll'
     if (Test-IsReparsePointPath $xinput) { return }
     if (-not [System.IO.File]::Exists($xinput) -and -not [System.IO.Directory]::Exists($xinput)) {
-        [System.IO.File]::Move($orig, $xinput)
+        Move-InstallPath -Source $orig -Destination $xinput
         Write-Ok 'Restored pre-existing xinput1_4.dll from xinput1_4_orig.dll'
         return
     }
@@ -2663,7 +2733,12 @@ function Update-KeroseneAutoHotkeys {
         Write-Ok 'Kerosene auto hotkeys left in place (--keep-kerosene-hotkeys)'
     }
     if ([System.IO.File]::Exists($dest)) {
-        $raw = [System.IO.File]::ReadAllBytes($dest)
+        try {
+            $raw = [System.IO.File]::ReadAllBytes($dest)
+        } catch {
+            Set-InstallErrorPath -Exception $_.Exception -Path $dest
+            throw
+        }
         $updated = if ($Keep) { $null } else { Get-NeutralizedKeroseneSettingsBytes -Raw $raw }
         $base = if ($null -eq $updated) { $raw } else { $updated }
         $quiet = Get-QuietKeroseneSettingsBytes -Raw $base
@@ -3116,6 +3191,28 @@ function Install-KeroseneFromArchive {
 # ---------------------------------------------------------------------------
 # Core Install / Upgrade Implementation (returns integer exit code)
 # ---------------------------------------------------------------------------
+function Write-InstallIOError {
+    param([string]$TargetDir, [System.Management.Automation.ErrorRecord]$Failure, [string]$Label)
+    $path = $null
+    $exception = $Failure.Exception
+    while ($null -ne $exception) {
+        if ($exception.Data.Contains('VISEPath')) { $path = $exception.Data['VISEPath']; break }
+        $exception = $exception.InnerException
+    }
+    if (-not $path -and $Failure.TargetObject) { $path = [string]$Failure.TargetObject }
+    if (-not $path) { $path = $TargetDir }
+    Write-Err "$Label '$path': $($Failure.Exception.Message)"
+    try {
+        $running = @(Get-RunningRunners -TargetDir $TargetDir)
+        if ($running.Count) {
+            Write-Warn ("Running runner processes: " + (($running | ForEach-Object { "$($_.Name) (PID $($_.Pid))" }) -join ', '))
+        }
+    } catch {}
+    Write-Host '      Close the runner/game completely (including launcher background processes) and retry.' -ForegroundColor Yellow
+    Write-Host '      Check the named file for a Read-only attribute and write permissions.' -ForegroundColor Yellow
+    Write-Host '      Check antivirus/Windows Defender protection history and Controlled Folder Access for blocked writes.' -ForegroundColor Yellow
+}
+
 function Invoke-InstallCore {
     param(
         [Parameter(Mandatory = $true)][string]$TargetDir,
@@ -3261,7 +3358,7 @@ function Invoke-InstallCore {
                 $bak = Backup-PreVise -LiteralPath $pluginViceHook
                 $retiredViceHooks.Add("plugins/ViceHook.dll to plugins/$bak")
                 $retired = Join-Path (Split-Path -Parent $pluginViceHook) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
-                [System.IO.File]::Move($pluginViceHook, $retired)
+                Move-InstallPath -Source $pluginViceHook -Destination $retired
                 $journal.Push(@{ Path = $pluginViceHook; Backup = $retired })
             }
         }
@@ -3313,7 +3410,12 @@ function Invoke-InstallCore {
                 $trackedFiles.Add('ViceHook.ini')
                 Write-Ok 'Configured ViceHook.ini (reload_key=145 / Scroll Lock; keeps Insert free for VISE Menu)'
             } else {
-                $existingVhText = [System.IO.File]::ReadAllText($targetVhIni)
+                try {
+                    $existingVhText = [System.IO.File]::ReadAllText($targetVhIni)
+                } catch {
+                    Set-InstallErrorPath -Exception $_.Exception -Path $targetVhIni
+                    throw
+                }
                 $updatedVhText = Get-UpdatedViceHookIniText -Text $existingVhText
                 if ($null -ne $updatedVhText) {
                     Write-InstallFile -Destination $targetVhIni -Text $updatedVhText -Journal $journal
@@ -3389,7 +3491,7 @@ function Invoke-InstallCore {
                         $record.Hashes[$TRAINER_PLUGIN] = Get-FileSha256Lower -LiteralPath $activeTrainer
                     }
                     Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
-                    [System.IO.File]::Move($activeTrainer, $disabledTrainer)
+                    Move-InstallPath -Source $activeTrainer -Destination $disabledTrainer
                     $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
                     Write-Ok 'Moved the bundled trainer to plugins/.disabled/vise-menu.asi'
                 }
@@ -3403,7 +3505,7 @@ function Invoke-InstallCore {
                     $isRecordedTrainer = ($record.Hashes[$TRAINER_PLUGIN] -and $currentTrainerHash -ceq $record.Hashes[$TRAINER_PLUGIN])
                     if ($isRecordedTrainer) {
                         $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
-                        [System.IO.File]::Move($activeTrainer, $retired)
+                        Move-InstallPath -Source $activeTrainer -Destination $retired
                         $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
                         Write-Ok 'Removed previous plugins/vise-menu.asi per selected menu option'
                     } elseif ($effectiveMenu -eq 'kerosene-only') {
@@ -3411,12 +3513,12 @@ function Invoke-InstallCore {
                         Write-Info "Backed up existing plugins/vise-menu.asi to $bak"
                         if (-not [System.IO.File]::Exists($disabledTrainer)) {
                             Ensure-Directory -DirPath (Split-Path -Parent $disabledTrainer)
-                            [System.IO.File]::Move($activeTrainer, $disabledTrainer)
+                            Move-InstallPath -Source $activeTrainer -Destination $disabledTrainer
                             $journal.Push(@{ Path = $activeTrainer; Backup = $null; MovedTo = $disabledTrainer })
                             Write-Ok 'Disabled existing plugins/vise-menu.asi (moved to plugins/.disabled/vise-menu.asi) for Kerosene-only mode'
                         } else {
                             $retired = Join-Path (Split-Path -Parent $activeTrainer) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
-                            [System.IO.File]::Move($activeTrainer, $retired)
+                            Move-InstallPath -Source $activeTrainer -Destination $retired
                             $journal.Push(@{ Path = $activeTrainer; Backup = $retired })
                             Write-Ok "Removed active plugins/vise-menu.asi (backup saved as $bak) for Kerosene-only mode"
                         }
@@ -3433,7 +3535,7 @@ function Invoke-InstallCore {
                 (Get-FileSha256Lower -LiteralPath $activeKerosene) -ceq $record.Hashes['plugins/Kerosene.asi'] -and
                 -not [System.IO.File]::Exists($disabledKerosene)) {
                 Ensure-Directory -DirPath (Split-Path -Parent $disabledKerosene)
-                [System.IO.File]::Move($activeKerosene, $disabledKerosene)
+                Move-InstallPath -Source $activeKerosene -Destination $disabledKerosene
                 $journal.Push(@{ Path = $activeKerosene; Backup = $null; MovedTo = $disabledKerosene })
                 $newHashes['plugins/Kerosene.asi'] = $record.Hashes['plugins/Kerosene.asi']
                 $trackedFiles.Add('plugins/Kerosene.asi')
@@ -3452,7 +3554,7 @@ function Invoke-InstallCore {
                     (Get-FileSha256Lower -LiteralPath $disabledTrainer) -cne $newHashes[$TRAINER_PLUGIN]) {
                     throw 'Cannot verify disabled vise-menu.asi. Install from a clean VISE bundle in a separate folder.'
                 }
-                [System.IO.File]::Move($disabledTrainer, $priorViseMenuPath)
+                Move-InstallPath -Source $disabledTrainer -Destination $priorViseMenuPath
                 $journal.Push(@{ Path = $disabledTrainer; Backup = $null; MovedTo = $priorViseMenuPath })
                 Write-Ok 'Enabled vise-menu.asi for Kerosene + VISE Menu'
             }
@@ -3513,7 +3615,7 @@ function Invoke-InstallCore {
                         }
                     }
                     $retired = Join-Path (Split-Path -Parent $oldFile) ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
-                    [System.IO.File]::Move($oldFile, $retired)
+                    Move-InstallPath -Source $oldFile -Destination $retired
                     $journal.Push(@{ Path = $oldFile; Backup = $retired })
                     Write-Ok "Removed retired starter '$($item.Active)' (now in $($item.Moved))"
                 } catch {}
@@ -3623,6 +3725,10 @@ function Invoke-InstallCore {
         } elseif ($installedPlugins -contains 'Kerosene.asi') {
             Write-Host '    2. Press F4 in-game to open Kerosene (powered by VISE ViceHook.dll bridge).' -ForegroundColor Gray
         }
+        if ($installedPlugins -contains 'vise-menu.asi') {
+            Write-Host '    If your runner captures Insert (e.g. PengVIn), close the game and set ui.toggle_vk to 36 (Home) in plugins/vise-menu-settings.json.' -ForegroundColor Gray
+            Write-Host '    Or run python tools\vise-manage.py menu-key Home --target "<runner_dir>".' -ForegroundColor Gray
+        }
         if ($installedPlugins -contains 'vise-mnk.asi') {
             Write-Host '    3. PC Mouse & Keyboard (vise-mnk.asi) is active by default (F2 = Mouse Look).' -ForegroundColor Gray
         }
@@ -3638,14 +3744,11 @@ function Invoke-InstallCore {
         return 0
     } catch [System.UnauthorizedAccessException] {
         Write-Host ''
-        Write-Err "Permission denied while writing to '$TargetDir'."
-        Write-Host '      Try right-clicking Install-VISE.cmd -> "Run as administrator",' -ForegroundColor Yellow
-        Write-Host '      or move your runner folder outside Program Files.' -ForegroundColor Yellow
+        Write-InstallIOError -TargetDir $TargetDir -Failure $_ -Label 'Permission denied while writing to'
         return 1
     } catch [System.IO.IOException] {
         Write-Host ''
-        Write-Err "File copy failed (file may be locked by a running runner): $($_.Exception.Message)"
-        Write-Host '      Close your runner completely and run Install-VISE.cmd again.' -ForegroundColor Yellow
+        Write-InstallIOError -TargetDir $TargetDir -Failure $_ -Label 'File copy failed for'
         return 3
     } catch {
         Write-Host ''

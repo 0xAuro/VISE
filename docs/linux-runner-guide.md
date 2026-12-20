@@ -169,6 +169,26 @@ Both `VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz` (for native Linux ELF runners
 
 `Install-VISE.sh` verifies `SHA256SUMS.txt`, automatically redirects into runner subfolders (`bin/`, `target/release/`, `target/x86_64-pc-windows-msvc/release/`, `target/x86_64-unknown-linux-gnu/release/`), preserves `vise.ini` and user edits, backs up pre-existing binaries, and prints the exact launch command for your runner. It requires Python 3.8+.
 
+VODKA auto-detection also checks `~/Games`, `~/.local/share` (or `XDG_DATA_HOME`), the VODKA launcher configuration at `~/.config/app.skuza.vodka/launcher-config.json` (or `XDG_CONFIG_HOME`), and common Wine/Steam Proton prefixes. Use the Windows ZIP for `vodka.exe` under Wine/Proton and the Linux tarball for native `vodka`. For custom prefixes, set `WINEPREFIX` or `STEAM_COMPAT_DATA_PATH`, or pass `--target /path/to/runner` directly.
+
+#### Change the VISE Menu key when PengVIn captures Insert
+
+Close the runner and run this command from the extracted VISE bundle.
+
+```bash
+python3 tools/vise-manage.py menu-key Home --target /path/to/runner
+```
+
+The command creates or updates `plugins/vise-menu-settings.json` beside the installed menu, preserving other settings. From a source checkout, use `python3 scripts/vise-manage.py` instead. On Windows, use `python tools/vise-manage.py` with the same arguments.
+
+For a manual edit, set the numeric `toggle_vk` field inside the existing `ui` object. If the settings file is missing, create it with the following contents.
+
+```json
+{"version": 1, "ui": {"toggle_vk": 36}}
+```
+
+Available keys are Insert (45), F4 (115), F5 (116), F8 (119), F9 (120), and Home (36). F4 also accepts Insert, so choose Home or another unclaimed key to avoid the conflict. Launch the runner again to apply the change.
+
 ### PengVIn (Linux)
 
 **PengVIn** installs appear in two layouts on Linux/SteamOS — pick the bundle that matches the executable inside your PengVIn directory (`vise-manage doctor` warns if the bundle and runner mode do not match):

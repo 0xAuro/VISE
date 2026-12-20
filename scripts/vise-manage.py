@@ -29,7 +29,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 CLI_VERSION = "0.1.0"
@@ -3377,6 +3377,9 @@ def cmd_install(args: argparse.Namespace) -> int:
             scripts_dir = target_dir / "scripts"
             if platform == "windows":
                 print(f"Drop .asi mods into {plugins_dir}{os.sep}")
+                if (plugins_dir / "vise-menu.asi").is_file():
+                    print("If Insert conflicts with your runner, close the game and run "
+                          f'vise-manage menu-key Home --target "{target_dir}".')
                 print("Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it.")
                 if xinput_orig_payload is not None:
                     print(
@@ -3800,7 +3803,7 @@ def _is_linux_runner_bin(entry: Path) -> bool:
     low = entry.name.lower()
     if _is_non_runner_exe(low):
         return False
-    return low in LINUX_RUNNER_BINS or fnmatchcase(low, "pengvin*")
+    return low in LINUX_RUNNER_BINS or fnmatchcase(low, "pengvin*") or fnmatchcase(low, "vodka-linux*")
 
 
 def _find_runner_executables(
@@ -3829,33 +3832,55 @@ def _find_runner_executables(
     return []
 
 
-def _configured_vodka_exe() -> Optional[Path]:
+def _vodka_config_paths() -> Iterable[Tuple[Path, Optional[Path]]]:
     appdata = os.environ.get("APPDATA")
-    if not appdata:
-        return None
-    config_path = Path(appdata) / "app.skuza.vodka" / "launcher-config.json"
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        paths = config.get("paths") if isinstance(config, dict) else None
-        raw_exe = paths.get("larpExe") if isinstance(paths, dict) else None
-        if isinstance(raw_exe, str) and raw_exe:
-            exe = Path(raw_exe)
-            if exe.is_absolute() and exe.suffix.lower() == ".exe" and "\0" not in raw_exe:
-                return exe
-    except (OSError, ValueError, RecursionError):
-        pass
-    return None
+    if appdata:
+        yield Path(appdata) / "app.skuza.vodka" / "launcher-config.json", None
+    for root in _linux_vodka_config_roots():
+        yield root / "app.skuza.vodka" / "launcher-config.json", None
+    for prefix in _wine_prefixes():
+        for user in _runner_dir_entries(prefix / "drive_c" / "users"):
+            yield user / "AppData" / "Roaming" / "app.skuza.vodka" / "launcher-config.json", prefix
 
 
-def _configured_vodka_runner() -> Optional[Path]:
-    exe = _configured_vodka_exe()
-    if exe is not None and fnmatchcase(exe.name.lower(), "vodka*.exe") and not _is_non_runner_exe(exe.name):
+def _configured_vodka_exes() -> Iterable[Path]:
+    for config_path, prefix in _vodka_config_paths():
         try:
-            if exe.is_file():
-                return exe.parent.resolve()
+            config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+            paths = config.get("paths") if isinstance(config, dict) else None
+            raw_exe = paths.get("larpExe") if isinstance(paths, dict) else None
+            if not isinstance(raw_exe, str) or not raw_exe or "\0" in raw_exe:
+                continue
+            exe = Path(raw_exe)
+            if prefix is not None:
+                windows_path = PureWindowsPath(raw_exe)
+                if windows_path.is_absolute():
+                    drive = windows_path.drive.lower()
+                    if drive == "c:":
+                        exe = prefix / "drive_c" / Path(*windows_path.parts[1:])
+                    elif drive == "z:" and os.name != "nt":
+                        exe = Path("/") / Path(*windows_path.parts[1:])
+            if exe.is_absolute() and (
+                exe.suffix.lower() == ".exe" or exe.name.lower() == "vodka"
+                or fnmatchcase(exe.name.lower(), "vodka-linux*")
+            ):
+                yield exe
+        except (OSError, ValueError, RecursionError):
+            continue
+
+
+def _configured_vodka_exe() -> Optional[Path]:
+    return next(iter(_configured_vodka_exes()), None)
+
+
+def _configured_vodka_runners(*, linux_only: bool) -> Iterable[Path]:
+    for exe in _configured_vodka_exes():
+        try:
+            windows_runner = fnmatchcase(exe.name.lower(), "vodka*.exe") and not _is_non_runner_exe(exe.name)
+            if exe.is_file() and (_is_linux_runner_bin(exe) if linux_only else windows_runner):
+                yield exe.parent.resolve()
         except (OSError, ValueError, RuntimeError):
-            pass
-    return None
+            continue
 
 
 def _appdata_roots() -> Iterable[Path]:
@@ -3923,6 +3948,11 @@ def _runner_packages(root: Path) -> Iterable[Path]:
     if launcher == "americaslauncher":
         for sources in _americas_sources(root):
             yield from (path for path in _runner_dir_entries(sources) if path.is_dir())
+    elif root.name.lower() in ("app.skuza.vodka", "vodka", "vodka launcher", "vodka-launcher"):
+        for subdir in ("runners", "builds", "runtime"):
+            container = root / subdir
+            yield container
+            yield from (child for child in _runner_dir_entries(container) if child.is_dir())
     elif launcher in ("xsemu", "vilauncher", "vicelauncher", "minixs-launcher"):
         subdir = {"xsemu": "runners", "vilauncher": "target", "vicelauncher": "ports", "minixs-launcher": "builds"}[launcher]
         containers = [root / subdir]
@@ -3980,6 +4010,39 @@ def _bundle_platform_hint(bundle: Optional[str]) -> Optional[str]:
     return None
 
 
+def _linux_vodka_config_roots() -> Iterable[Path]:
+    if os.environ.get("XDG_CONFIG_HOME"):
+        yield Path(os.environ["XDG_CONFIG_HOME"])
+    if os.environ.get("HOME"):
+        home = Path(os.environ["HOME"])
+        yield home / ".config"
+        yield home / ".var" / "app" / "app.skuza.vodka" / "config"
+
+
+def _steam_roots(home: Path) -> Iterable[Path]:
+    yield home / ".local" / "share" / "Steam"
+    yield home / ".steam" / "steam"
+    yield home / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam"
+
+
+def _wine_prefixes() -> Iterable[Path]:
+    wineprefix = os.environ.get("WINEPREFIX")
+    if wineprefix:
+        yield Path(wineprefix)
+    compat = os.environ.get("STEAM_COMPAT_DATA_PATH")
+    if compat:
+        yield Path(compat) / "pfx"
+    home_env = os.environ.get("HOME")
+    if not home_env:
+        return
+    home = Path(home_env)
+    yield home / ".wine"
+    for steam in _steam_roots(home):
+        for app in _runner_dir_entries(steam / "steamapps" / "compatdata"):
+            if app.name.isdigit() and app.is_dir():
+                yield app / "pfx"
+
+
 def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
     """Yield (directory, direct_scan) pairs for Linux / SteamOS / PengVIn runner discovery."""
     seen: set[Path] = set()
@@ -4030,11 +4093,14 @@ def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
                 home,
                 home / "Games",
                 home / "games",
+                home / "Downloads",
                 home / "opt",
                 home / ".local" / "share",
                 home / ".local" / "opt",
+                home / ".var" / "app" / "app.skuza.vodka" / "data",
             ]
         )
+        containers.extend(steam / "steamapps" / "common" for steam in _steam_roots(home))
         for candidate in (home / "pengvin", home / "PengVIn"):
             item = _emit(candidate, True)
             if item is not None:
@@ -4054,9 +4120,22 @@ def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
     if os.name != "nt" and not os.environ.get("VISE_SKIP_SYSTEM_SCAN"):
         containers.append(Path("/opt"))
 
+    # VODKA launcher data, native installs and Wine/Proton's Windows directories.
+    for config_root in _linux_vodka_config_roots():
+        containers.append(config_root)
+    for prefix in _wine_prefixes():
+        drive = prefix / "drive_c"
+        containers.extend((drive, drive / "Games", drive / "Program Files", drive / "Program Files (x86)"))
+        for user in _runner_dir_entries(drive / "users"):
+            if user.is_dir():
+                containers.extend((user / "Games", user / "Downloads", user / "AppData" / "Local",
+                                   user / "AppData" / "Local" / "Programs", user / "AppData" / "Roaming"))
     for container in containers:
         if not container.is_dir():
             continue
+        item = _emit(container, True)
+        if item is not None:
+            yield item
         for child in _runner_dir_entries(container):
             if child.is_dir() and (child.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(child.name)):
                 item = _emit(child, False)
@@ -4151,9 +4230,7 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
     )
     found: set[Path] = set()
     if effective_platform != "linux":
-        vodka_runner = _configured_vodka_runner()
-        if vodka_runner is not None:
-            found.add(vodka_runner)
+        found.update(_configured_vodka_runners(linux_only=False))
         xsemu_runners = Path(os.environ.get("XSEMU_RUNNERS_DIR", ""))
         if xsemu_runners.is_absolute():
             for package in _runner_dir_entries(xsemu_runners):
@@ -4168,6 +4245,10 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
             os.name != "nt"
             or os.environ.get("PENGVIN_DIR")
             or os.environ.get("VISE_LINUX_RUNNERS_DIR")
+            or os.environ.get("XDG_DATA_HOME")
+            or os.environ.get("XDG_CONFIG_HOME")
+            or os.environ.get("WINEPREFIX")
+            or os.environ.get("STEAM_COMPAT_DATA_PATH")
         ):
             for root, _ in _linux_runner_search_roots():
                 found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=False))
@@ -4180,8 +4261,13 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
             for root in roots:
                 found.update(folder.resolve() for folder, _ in _runner_locations(root))
     else:
+        found.update(_configured_vodka_runners(linux_only=True))
         for root, _ in _linux_runner_search_roots():
             found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=True))
+        if platform == "auto" and _bundle_platform_hint(bundle) is None:
+            found.update(_configured_vodka_runners(linux_only=False))
+            for root, _ in _linux_runner_search_roots():
+                found.update(folder.resolve() for folder, _ in _runner_locations(root))
         if not found:
             roots = {Path.cwd()}
             if bundle:
@@ -4190,6 +4276,8 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                     roots.add(bundle_path.resolve().parent)
             for root in roots:
                 found.update(folder.resolve() for folder, _ in _runner_locations(root, linux_only=True))
+                if platform == "auto" and _bundle_platform_hint(bundle) is None:
+                    found.update(folder.resolve() for folder, _ in _runner_locations(root))
     candidates = sorted(found)
     if len(candidates) == 1:
         return candidates[0]
@@ -8804,6 +8892,35 @@ def _serialize_mnk_ini(cfg: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+MENU_TOGGLE_KEYS = {"insert": 45, "f4": 115, "f5": 116, "f8": 119, "f9": 120, "home": 36}
+
+
+def cmd_menu_key(args: argparse.Namespace) -> int:
+    target_dir, _, _, _ = resolve_runner_dir(_extract_runner_dir_arg(args))
+    plugins_dir, _ = _resolve_managed_dirs(target_dir, "plugins_dir", "plugins")
+    path = ensure_safe_write_target(plugins_dir, plugins_dir / "vise-menu-settings.json")
+    settings: Dict[str, Any] = {"version": 1, "ui": {}}
+    if path.exists():
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (ValueError, UnicodeError) as exc:
+            raise CliError(f"Invalid menu settings '{path}': {exc}") from exc
+        if not isinstance(settings, dict) or ("ui" in settings and not isinstance(settings["ui"], dict)):
+            raise CliError(f"Invalid menu settings object in '{path}'.")
+    # Legacy settings store UI fields at the root; preserve their layout.
+    ui = settings.get("ui", settings)
+    ui["toggle_vk"] = MENU_TOGGLE_KEYS[args.key]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    if args.json:
+        print(json.dumps({"path": str(path), "toggle_vk": ui["toggle_vk"]}))
+    else:
+        print(f"VISE Menu toggle set to {args.key.upper()} in '{path}'. Launch the game to use it.")
+        if args.key == "f4":
+            print("F4 also keeps Insert active; choose Home, F5, F8 or F9 to avoid Insert.")
+    return 0
+
+
 def cmd_mnk(args: argparse.Namespace) -> int:
     raw_target = _extract_runner_dir_arg(args)
     target_dir, requested_dir, redirected, _ = resolve_runner_dir(raw_target)
@@ -9999,7 +10116,7 @@ def build_parser() -> argparse.ArgumentParser:
         "install",
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
-    p_install.add_argument("--target", help="Runner directory. If omitted, detect a Windows runner or launcher build.")
+    p_install.add_argument("--target", help="Runner directory. If omitted, detect a native or Windows runner or launcher build.")
     _add_pengvin_dir_aliases(p_install)
     p_install.add_argument(
         "--no-trainer", "--without-menu",
@@ -10048,6 +10165,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
+
+    p_menu_key = sub.add_parser("menu-key", help="Change the VISE Menu toggle key while the game is closed.")
+    p_menu_key.add_argument("key", type=str.lower, choices=tuple(MENU_TOGGLE_KEYS))
+    p_menu_key.add_argument("--target", help="Runner directory containing the VISE Menu settings.")
+    _add_pengvin_dir_aliases(p_menu_key)
+    p_menu_key.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_menu_key.set_defaults(func=cmd_menu_key)
 
     p_pengvin = sub.add_parser(
         "pengvin",
