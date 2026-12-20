@@ -612,6 +612,9 @@ public:
     void reset_settings_to_defaults();
     void set_menu_settings(const MenuSettings& settings);
     [[nodiscard]] MenuSettings menu_settings() const;
+    // [vise] update_reminder in vise.ini, applied live through VISE::_SET_UPDATE_REMINDER.
+    [[nodiscard]] bool update_reminder_enabled() const;
+    void set_update_reminder_enabled(bool enabled);
     [[nodiscard]] std::vector<CustomBookmark> custom_bookmarks() const;
 
     void set_saved_locations_file_path(std::filesystem::path path);
@@ -1642,6 +1645,8 @@ private:
     BodyguardState bodyguard_cfg_{};
     MiscState misc_{};
     MenuSettings settings_{};
+    // -1 until Settings reads vise.ini. 0 off, 1 on.
+    mutable std::atomic<int> update_reminder_cache_{-1};
     QuickHotkeyBindings quick_hotkeys_{};
     RowKeyBindingSet row_bindings_{};
     std::atomic<std::uint64_t> row_bindings_rev_{1u};

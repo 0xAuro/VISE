@@ -99,6 +99,16 @@
           "default": false,
           "description": "Automatically dismisses the startup title screen for both controller and keyboard players, including while the game window is unfocused in the background."
         },
+        "update_reminder": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, and enable_overlay is true, check GitHub once for a newer VISE release and show a faint bottom-right Outdated VISE watermark. When false, no request is made. Alias: check_updates."
+        },
+        "check_updates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Alias of update_reminder."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,

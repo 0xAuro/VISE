@@ -17,6 +17,7 @@
 #include "wardrobe_logic.hpp"
 #include "world_poi_catalog.hpp"
 
+#include <vise/update_reminder.hpp>
 #include <vise_story.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -10034,6 +10035,153 @@ void Trainer::reset_settings_to_defaults() {
     maybe_auto_save_profile();
 }
 
+namespace {
+
+void vise_ini_module_anchor() noexcept {}
+
+[[nodiscard]] std::filesystem::path module_file_path(const void* anchor)
+{
+    HMODULE module = nullptr;
+    if (anchor != nullptr) {
+        if (::GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(anchor), &module) == 0) {
+            return {};
+        }
+    }
+    std::wstring buffer(32768, L'\0');
+    const DWORD copied = ::GetModuleFileNameW(
+        module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (copied == 0u || copied >= buffer.size()) {
+        return {};
+    }
+    buffer.resize(copied);
+    return std::filesystem::path(std::move(buffer));
+}
+
+[[nodiscard]] bool is_vise_menu_filename(const std::filesystem::path& file)
+{
+    const std::wstring name = file.filename().wstring();
+    constexpr std::wstring_view expected = L"vise-menu.asi";
+    if (name.size() != expected.size()) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < name.size(); ++i) {
+        wchar_t got = name[i];
+        wchar_t want = expected[i];
+        if (got >= L'A' && got <= L'Z') {
+            got = static_cast<wchar_t>(got - L'A' + L'a');
+        }
+        if (want >= L'A' && want <= L'Z') {
+            want = static_cast<wchar_t>(want - L'A' + L'a');
+        }
+        if (got != want) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_regular_unlinked_file(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    return !ec && std::filesystem::is_regular_file(status);
+}
+
+[[nodiscard]] std::filesystem::path resolve_vise_ini_path()
+{
+    const std::filesystem::path module = module_file_path(
+        reinterpret_cast<const void*>(&vise_ini_module_anchor));
+    const std::filesystem::path executable = module_file_path(nullptr);
+    std::vector<std::filesystem::path> candidates;
+    if (!executable.empty() && !executable.parent_path().empty()) {
+        candidates.push_back(executable.parent_path() / L"vise.ini");
+    }
+    if (is_vise_menu_filename(module)) {
+        const std::filesystem::path plugins = module.parent_path();
+        if (!plugins.empty() && !plugins.parent_path().empty()) {
+            candidates.push_back(plugins.parent_path() / L"vise.ini");
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (is_regular_unlinked_file(candidate)) {
+            return candidate;
+        }
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        const auto parent = candidate.parent_path();
+        if (!parent.empty() && std::filesystem::is_directory(parent, ec) && !ec) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] bool read_vise_ini_text(const std::filesystem::path& path, std::string& text)
+{
+    if (!is_regular_unlinked_file(path)) {
+        text.clear();
+        return true;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 256u * 1024u) {
+        return false;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    text.assign(static_cast<std::size_t>(size), '\0');
+    if (size > 0u) {
+        input.read(text.data(), static_cast<std::streamsize>(size));
+        text.resize(static_cast<std::size_t>(input.gcount()));
+    }
+    return true;
+}
+
+bool write_vise_ini_reminder(bool enabled)
+{
+    const std::filesystem::path path = resolve_vise_ini_path();
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (!ec && (std::filesystem::is_symlink(status) || std::filesystem::is_directory(status))) {
+        return false;
+    }
+    std::string existing;
+    if (!read_vise_ini_text(path, existing)) {
+        return false;
+    }
+    const std::string updated = vise::core::rewrite_update_reminder_ini(existing, enabled);
+    const std::filesystem::path temp = path.parent_path() / L"vise.ini.vise-tmp";
+    {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            return false;
+        }
+        output.write(updated.data(), static_cast<std::streamsize>(updated.size()));
+        output.flush();
+        if (!output.good()) {
+            output.close();
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    if (::MoveFileExW(temp.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 void Trainer::set_menu_settings(const MenuSettings& settings) {
     const MenuSettings clean = sanitize_menu_settings(settings);
     {
@@ -10054,6 +10202,43 @@ void Trainer::set_menu_settings(const MenuSettings& settings) {
 MenuSettings Trainer::menu_settings() const {
     std::lock_guard<std::mutex> lk(state_mutex_);
     return settings_;
+}
+
+bool Trainer::update_reminder_enabled() const {
+    const int cached = update_reminder_cache_.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    bool enabled = true;
+    try {
+        const std::filesystem::path path = resolve_vise_ini_path();
+        std::string text;
+        if (!path.empty() && read_vise_ini_text(path, text)) {
+            enabled = vise::core::read_update_reminder_enabled(text);
+        }
+    } catch (...) {
+        enabled = true;
+    }
+    const int loaded = enabled ? 1 : 0;
+    int expected = -1;
+    if (update_reminder_cache_.compare_exchange_strong(
+            expected, loaded, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return enabled;
+    }
+    return expected != 0;
+}
+
+void Trainer::set_update_reminder_enabled(bool enabled) {
+    update_reminder_cache_.store(enabled ? 1 : 0, std::memory_order_release);
+    try {
+        (void)write_vise_ini_reminder(enabled);
+    } catch (...) {
+    }
+    enqueue([this, enabled]() {
+        (void)inv_.call<int32_t>(vise::core::update_reminder_set_native_hash,
+                                 enabled ? static_cast<int32_t>(1) : static_cast<int32_t>(0));
+    });
+    notify(enabled ? "Outdated VISE watermark ON" : "Outdated VISE watermark OFF");
 }
 
 std::vector<CustomBookmark> Trainer::custom_bookmarks() const {
@@ -18656,6 +18841,15 @@ MenuPage Trainer::build_settings_page() {
         "Diagnostics",
         "Built-in Plugin Performance profiler (tick timings, frame budget, Luau bridge) and live telemetry diagnostics.",
         "settings_diagnostics"));
+
+    p.rows.push_back(make_section("UPDATES"));
+    p.rows.push_back(make_toggle(
+        "Outdated VISE Watermark",
+        "Shows a faint bottom-right note when GitHub has a newer VISE release. Off skips the network check.",
+        update_reminder_enabled(),
+        [this](bool enabled) {
+            set_update_reminder_enabled(enabled);
+        }));
 
     p.rows.push_back(make_section("PERSISTENCE"));
 

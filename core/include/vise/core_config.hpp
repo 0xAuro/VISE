@@ -71,6 +71,11 @@ struct CoreConfig {
     // `auto_skip_intro` automatically dismisses the flat startup title screen,
     // working across all controller types and keyboard even in the background.
     bool auto_skip_intro = false;
+    // `update_reminder` or the alias `check_updates`. When true, and the DX12
+    // overlay is enabled, the core asks GitHub once whether a newer release
+    // exists and may draw the bottom-right "Outdated VISE" watermark.
+    // When false, no request is made and the watermark stays hidden.
+    bool update_reminder = true;
     uint32_t text_label_max_overrides = text_label_default_overrides;
     uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";

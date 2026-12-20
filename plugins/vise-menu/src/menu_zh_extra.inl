@@ -5873,3 +5873,8 @@
         {"Animal controls: R attack, Space jump", "动物控制：R 攻击，空格跳跃"},
         {"Bird flight, water handling, and attacks while you are an animal. Idle while human.", "变成动物后可飞行、适应水域并发动攻击。人类模型下保持空闲。"},
         {"Pounce or bite the nearest target. Also press R while Animal Controls is on.", "扑向或撕咬最近的目标。开启动物控制后也可按 R。"},
+        {"UPDATES", "更新"},
+        {"Outdated VISE Watermark", "过期 VISE 水印"},
+        {"Shows a faint bottom-right note when GitHub has a newer VISE release. Off skips the network check.", "当 GitHub 有更新的 VISE 版本时，在画面右下角显示淡淡的提示。关闭后不会联网检查。"},
+        {"Outdated VISE watermark ON", "过期 VISE 水印已开启"},
+        {"Outdated VISE watermark OFF", "过期 VISE 水印已关闭"},

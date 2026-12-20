@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/update_reminder.hpp>
 #include <vise/overlay_boot_gate.hpp>
 #include <vise/qol_worker.hpp>
 #include <vise/dev_bridge.hpp>
@@ -80,6 +81,10 @@
 #  define NOMINMAX
 #endif
 #include <windows.h>
+#include <winhttp.h>
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+#  include <imgui.h>
+#endif
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #endif
@@ -6077,6 +6082,7 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
            (config.auto_skip_intro ? " auto_skip_intro=true" : "") +
+           " update_reminder=" + std::string(config.update_reminder ? "true" : "false") +
            (config.dev_bridge_enabled
                 ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
                    (config.dev_bridge_token.empty() ? "" : " dev_bridge_auth=bearer"))
@@ -6309,6 +6315,376 @@ struct TraceSession {
     }
 };
 
+// One GitHub releases/latest GET for the bottom-right watermark.
+// The worker owns the session and joins it on the way out. A cancel that
+// ignores WinHttpCloseHandle is detached and the session is leaked so
+// shutdown cannot wait on the network.
+class UpdateCheckSession {
+public:
+    UpdateCheckSession(bool reminder_enabled, bool overlay_enabled)
+        : overlay_enabled_(overlay_enabled)
+    {
+        vise::core::update_reminder_state().set_enabled(reminder_enabled);
+    }
+
+    UpdateCheckSession(const UpdateCheckSession&) = delete;
+    UpdateCheckSession& operator=(const UpdateCheckSession&) = delete;
+
+    void start_if_enabled()
+    {
+        try {
+            std::lock_guard<std::mutex> lock(life_mu_);
+            if (stop_.load(std::memory_order_acquire) || started_ || !overlay_enabled_)
+                return;
+            if (!vise::core::update_reminder_state().enabled())
+                return;
+            thread_ = std::thread([this] { run(); });
+            started_ = true;
+        } catch (...) {
+        }
+    }
+
+    void request_stop()
+    {
+        try {
+            std::lock_guard<std::mutex> lock(life_mu_);
+            cancel_request_locked();
+        } catch (...) {
+            stop_.store(true, std::memory_order_release);
+        }
+    }
+
+    // true when the thread is finished and *this may be deleted.
+    bool stop_and_join(unsigned timeout_ms) noexcept
+    {
+        request_stop();
+        std::thread worker;
+        try {
+            std::lock_guard<std::mutex> lock(life_mu_);
+            if (!thread_.joinable())
+                return true;
+            worker = std::move(thread_);
+        } catch (...) {
+            return false;
+        }
+
+        if (WaitForSingleObject(worker.native_handle(), timeout_ms) == WAIT_OBJECT_0) {
+            worker.join();
+            return true;
+        }
+        void* request = request_.exchange(nullptr, std::memory_order_acq_rel);
+        if (request != nullptr)
+            WinHttpCloseHandle(static_cast<HINTERNET>(request));
+        if (WaitForSingleObject(worker.native_handle(), 500) == WAIT_OBJECT_0) {
+            worker.join();
+            return true;
+        }
+        worker.detach();
+        return false;
+    }
+
+    void release_request(void* request) noexcept
+    {
+        if (request == nullptr)
+            return;
+        void* current = request;
+        if (request_.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel))
+            WinHttpCloseHandle(static_cast<HINTERNET>(request));
+    }
+
+private:
+    void cancel_request_locked()
+    {
+        stop_.store(true, std::memory_order_release);
+        void* request = request_.exchange(nullptr, std::memory_order_acq_rel);
+        if (request != nullptr)
+            WinHttpCloseHandle(static_cast<HINTERNET>(request));
+    }
+
+    // Takes ownership. nullptr means the handle was closed (stop won the race).
+    void* adopt_request(void* request) noexcept
+    {
+        if (request == nullptr)
+            return nullptr;
+        if (stop_.load(std::memory_order_acquire)) {
+            WinHttpCloseHandle(static_cast<HINTERNET>(request));
+            return nullptr;
+        }
+        void* expected = nullptr;
+        if (!request_.compare_exchange_strong(expected, request, std::memory_order_acq_rel)) {
+            WinHttpCloseHandle(static_cast<HINTERNET>(request));
+            return nullptr;
+        }
+        if (stop_.load(std::memory_order_acquire)) {
+            void* current = request;
+            if (request_.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel))
+                WinHttpCloseHandle(static_cast<HINTERNET>(request));
+            return nullptr;
+        }
+        return request;
+    }
+
+    void run() noexcept
+    {
+        bool applied = false;
+        bool attempted = false;
+        try {
+            applied = fetch_latest(attempted);
+        } catch (...) {
+            attempted = true;
+            applied = false;
+        }
+        if (applied || stop_.load(std::memory_order_acquire) || !attempted)
+            return;
+        try {
+            vise::core::update_reminder_state().note_check_failed();
+        } catch (...) {
+        }
+    }
+
+    bool fetch_latest(bool& attempted)
+    {
+        attempted = false;
+        if (stop_.load(std::memory_order_acquire) || !overlay_enabled_)
+            return false;
+        if (!vise::core::update_reminder_state().enabled())
+            return false;
+
+        std::wstring agent = L"VISE/";
+        const std::string_view version = vise::core::kEmbeddedReleaseVersion.substr(0, 64);
+        agent.reserve(agent.size() + version.size());
+        for (const char c : version)
+            agent.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+
+        struct Handles {
+            UpdateCheckSession* owner = nullptr;
+            HINTERNET session = nullptr;
+            HINTERNET connection = nullptr;
+            HINTERNET request = nullptr;
+            bool adopted = false;
+
+            ~Handles()
+            {
+                if (request != nullptr) {
+                    if (adopted && owner != nullptr)
+                        owner->release_request(request);
+                    else
+                        WinHttpCloseHandle(request);
+                    request = nullptr;
+                }
+                if (connection != nullptr) {
+                    WinHttpCloseHandle(connection);
+                    connection = nullptr;
+                }
+                if (session != nullptr) {
+                    WinHttpCloseHandle(session);
+                    session = nullptr;
+                }
+            }
+        } http;
+        http.owner = this;
+
+        http.session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (http.session == nullptr)
+            return fail_attempt(attempted);
+        // Resolve, connect, send, receive. Four seconds each.
+        (void)WinHttpSetTimeouts(http.session, 4000, 4000, 4000, 4000);
+        if (stop_.load(std::memory_order_acquire) ||
+            !vise::core::update_reminder_state().enabled())
+            return false;
+
+        http.connection = WinHttpConnect(http.session, L"api.github.com",
+                                         static_cast<INTERNET_PORT>(443), 0);
+        if (http.connection == nullptr)
+            return fail_attempt(attempted);
+        if (stop_.load(std::memory_order_acquire) ||
+            !vise::core::update_reminder_state().enabled())
+            return false;
+
+        http.request = WinHttpOpenRequest(
+            http.connection, L"GET", L"/repos/letilav0/VISE/releases/latest",
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (http.request == nullptr)
+            return fail_attempt(attempted);
+
+        void* adopted = adopt_request(http.request);
+        if (adopted == nullptr) {
+            http.request = nullptr;
+            return false;
+        }
+        http.adopted = true;
+        if (stop_.load(std::memory_order_acquire) ||
+            !vise::core::update_reminder_state().enabled())
+            return false;
+
+        const wchar_t* accept = L"Accept: application/vnd.github+json\r\n";
+        (void)WinHttpAddRequestHeaders(
+            http.request, accept,
+            static_cast<DWORD>(std::char_traits<wchar_t>::length(accept)),
+            WINHTTP_ADDREQ_FLAG_ADD);
+        if (!WinHttpSendRequest(http.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+            return fail_attempt(attempted);
+        attempted = true;
+        if (stop_.load(std::memory_order_acquire))
+            return false;
+        if (!WinHttpReceiveResponse(http.request, nullptr))
+            return false;
+
+        DWORD status = 0;
+        DWORD status_size = sizeof(status);
+        if (!WinHttpQueryHeaders(http.request,
+                                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                                 WINHTTP_NO_HEADER_INDEX) ||
+            status != 200u)
+            return false;
+
+        std::string body;
+        body.reserve(8192u);
+        constexpr std::size_t kBodyCap = 64u * 1024u;
+        while (body.size() < kBodyCap && !stop_.load(std::memory_order_acquire)) {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(http.request, &available))
+                break;
+            if (available == 0u)
+                break;
+            const std::size_t room = kBodyCap - body.size();
+            const DWORD take = static_cast<DWORD>(
+                std::min<std::size_t>(room, std::min<std::size_t>(available, 8192u)));
+            const std::size_t at = body.size();
+            body.resize(at + static_cast<std::size_t>(take));
+            DWORD read = 0;
+            if (!WinHttpReadData(http.request, body.data() + at, take, &read)) {
+                body.resize(at);
+                break;
+            }
+            body.resize(at + static_cast<std::size_t>(read));
+            if (read == 0u)
+                break;
+        }
+        if (stop_.load(std::memory_order_acquire) || body.empty())
+            return false;
+
+        std::string tag;
+        if (!vise::core::extract_release_tag_name(body, tag))
+            return false;
+        vise::core::update_reminder_state().apply_fetched_release(
+            vise::core::kEmbeddedReleaseVersion, tag);
+        if (!stop_.load(std::memory_order_acquire) &&
+            vise::core::update_reminder_state().outdated()) {
+            const std::string latest = vise::core::update_reminder_state().latest_version();
+            if (!latest.empty())
+                log_runtime_message(VISE_LOG_INFO, "update reminder: newer release " + latest);
+        }
+        return true;
+    }
+
+    static bool fail_attempt(bool& attempted) noexcept
+    {
+        attempted = true;
+        return false;
+    }
+
+    bool overlay_enabled_ = false;
+    std::atomic<bool> stop_{false};
+    std::atomic<void*> request_{nullptr};
+    std::mutex life_mu_{};
+    std::thread thread_{};
+    bool started_ = false;
+};
+
+std::atomic<UpdateCheckSession*> g_update_check{nullptr};
+
+vise_status_t set_update_reminder_native(void*, vise::core::NativeCallContext& ctx) noexcept
+{
+    try {
+        auto& state = vise::core::update_reminder_state();
+        if (ctx.arg_count >= 1u) {
+            const bool on = ctx.arg_i32(0) != 0;
+            state.set_enabled(on);
+            if (on) {
+                if (UpdateCheckSession* session = g_update_check.load(std::memory_order_acquire))
+                    session->start_if_enabled();
+            }
+        }
+        (void)ctx.set_return_i32(state.enabled() ? 1 : 0);
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+struct UpdateCheckGuard {
+    UpdateCheckSession* session = nullptr;
+
+    UpdateCheckGuard() = default;
+    UpdateCheckGuard(const UpdateCheckGuard&) = delete;
+    UpdateCheckGuard& operator=(const UpdateCheckGuard&) = delete;
+
+    ~UpdateCheckGuard()
+    {
+        try {
+            g_update_check.store(nullptr, std::memory_order_release);
+            UpdateCheckSession* owned = session;
+            session = nullptr;
+            if (owned == nullptr)
+                return;
+            if (owned->stop_and_join(2000))
+                delete owned;
+        } catch (...) {
+        }
+    }
+};
+
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+void draw_outdated_release_watermark()
+{
+    try {
+        auto& state = vise::core::update_reminder_state();
+        if (!state.watermark_visible())
+            return;
+        const std::string update_line = state.watermark_update_line();
+        if (update_line.empty())
+            return;
+        const ImGuiIO& io = ImGui::GetIO();
+        if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
+            return;
+
+        constexpr float kMargin = 24.0f;
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - kMargin, io.DisplaySize.y - kMargin),
+                                ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f));
+        ImGui::PushStyleColor(
+            ImGuiCol_Text, ImVec4(210.0f / 255.0f, 210.0f / 255.0f, 210.0f / 255.0f, 110.0f / 255.0f));
+        const ImGuiWindowFlags flags =
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground |
+            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings;
+        if (ImGui::Begin("##vise_update_watermark", nullptr, flags)) {
+            const std::string_view title = vise::core::kOutdatedWatermarkTitle;
+            const float title_w = ImGui::CalcTextSize(title.data(), title.data() + title.size()).x;
+            const float line_w =
+                ImGui::CalcTextSize(update_line.data(), update_line.data() + update_line.size()).x;
+            const float block_w = title_w > line_w ? title_w : line_w;
+            if (title_w < block_w)
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (block_w - title_w));
+            ImGui::TextUnformatted(title.data(), title.data() + title.size());
+            if (line_w < block_w)
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (block_w - line_w));
+            ImGui::TextUnformatted(update_line.data(), update_line.data() + update_line.size());
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(3);
+    } catch (...) {
+    }
+}
+#endif
+
 class CoreRuntime {
 public:
     CoreRuntime() = default;
@@ -6421,6 +6797,7 @@ public:
         g_overlay_defer_until_ready.store(config.overlay_defer_until_ready, std::memory_order_release);
         g_overlay_init_delay_ms.store(config.overlay_init_delay_ms, std::memory_order_release);
 #endif
+        vise::core::update_reminder_state().set_enabled(config.update_reminder);
         g_state.store(VISE_CORE_WAITING_FOR_IMAGE, std::memory_order_release);
 
         {
@@ -6713,6 +7090,20 @@ private:
             }
         }
         try {
+            UpdateCheckGuard update_check;
+            try {
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                const bool update_overlay_allowed = config.enable_overlay;
+#else
+                const bool update_overlay_allowed = false;
+#endif
+                auto* session = new UpdateCheckSession(config.update_reminder, update_overlay_allowed);
+                update_check.session = session;
+                g_update_check.store(session, std::memory_order_release);
+                session->start_if_enabled();
+            } catch (...) {
+            }
+
             struct DevBridgeRuntimeState {
                 std::mutex mutex;
                 std::string build = "unmatched";
@@ -7039,6 +7430,10 @@ private:
             PhoneCommsLive phone_live{};
             vise::core::PhoneCommsNative phone_comms_state{};
             vise::core::NativeRegistry native_registry{};
+            if (native_registry.register_native(
+                    vise::core::update_reminder_set_native_hash, &set_update_reminder_native,
+                    nullptr, vise::core::update_reminder_set_native_name) == VISE_OK)
+                log(VISE_LOG_INFO, std::string(vise::core::update_reminder_set_native_name) + " ready");
             {
                 const vise_status_t phone_reg =
                     vise::core::register_phone_comms(native_registry, phone_comms_state);
@@ -9535,6 +9930,7 @@ private:
                     }
                 }
                 overlay.set_hud_fn([&overlay, &core, luau_ui_bound, luau_dispatch_ui]() {
+                    draw_outdated_release_watermark();
                     if (luau_ui_bound && luau_dispatch_ui != nullptr)
                         (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
                     if (core.hud_count() > 0u) {

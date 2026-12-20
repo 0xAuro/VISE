@@ -211,6 +211,19 @@ endif()
 add_test(NAME vise.core.vehicle_mod_shop COMMAND vise_vehicle_mod_shop_tests)
 set_tests_properties(vise.core.vehicle_mod_shop PROPERTIES TIMEOUT 15)
 
+add_executable(vise_update_reminder_tests
+    update_reminder_tests.cpp
+)
+target_link_libraries(vise_update_reminder_tests PRIVATE vise::offline_core)
+target_compile_features(vise_update_reminder_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_update_reminder_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_update_reminder_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.update_reminder COMMAND vise_update_reminder_tests)
+set_tests_properties(vise.core.update_reminder PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)

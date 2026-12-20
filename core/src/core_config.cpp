@@ -492,6 +492,13 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.auto_skip_intro = enabled;
+        } else if (key == "update_reminder" || key == "check_updates") {
+            bool enabled = true;
+            if (!parse_bool(value, enabled)) {
+                note(line_number, key + " must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.update_reminder = enabled;
         } else if (key == "text_label_max_overrides") {
             if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
                                    parsed.text_label_max_overrides))
