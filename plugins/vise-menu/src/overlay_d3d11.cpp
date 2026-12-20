@@ -577,7 +577,7 @@ void run_noexcept_action(const char* stage, Fn&& fn) noexcept {
 }
 
 struct InputPoller {
-    RepeatButtonState toggle{};
+    MenuToggleKeys toggle{};
     RepeatButtonState up{};
     RepeatButtonState down{};
     RepeatButtonState page_up{};
@@ -688,8 +688,7 @@ struct InputPoller {
         const MenuSettings cfg = ui->settings();
         const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
         const bool alt_down = vk_down(VK_MENU);
-        const bool toggle_pressed = !alt_down && (vk_down(toggle_keys[0]) || vk_down(toggle_keys[1]));
-        if (toggle.poll(toggle_pressed, now_ms, false)) {
+        if (toggle.poll(toggle_keys[0], toggle_keys[1], alt_down, &vk_down)) {
             last_input_was_gamepad = false;
             ui->toggle_open();
         }
@@ -882,10 +881,10 @@ BOOL CALLBACK enum_game_windows_proc(HWND hwnd, LPARAM lparam) {
 
     // Reject tool, layered, transparent, or non-activating helper/overlay windows
     // (e.g. ReVIctory/Vesper helper windows or other in-process overlays).
+    // A real game window can use WS_EX_NOREDIRECTIONBITMAP for composition.
     const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     constexpr LONG_PTR kExcludedExStyles =
-        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
     if ((ex_style & kExcludedExStyles) != 0) {
         return TRUE;
     }
@@ -1234,17 +1233,13 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             // Overlay geometry tracks the game window's physical client rect directly.
             return 0;
         case WM_CLOSE:
-            // Hide immediately so no frame ever lingers, and defer DestroyWindow
-            // until after D3D11/ImGui shutdown in thread_main().
+            // The overlay window is replaceable. Only stop() ends the worker;
+            // discard this HWND after releasing its graphics resources.
             ShowWindow(hwnd, SW_HIDE);
-            PostQuitMessage(0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
             return 0;
         case WM_DESTROY:
-            // Only terminate the overlay loop on unexpected/external destruction;
-            // internal HWND recreation during fallback/recovery marks GWLP_USERDATA = 1.
-            if (GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0) {
-                PostQuitMessage(0);
-            }
+            // thread_main() detects a destroyed HWND and recreates it on demand.
             return 0;
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1377,7 +1372,6 @@ struct D3D11State {
             if (io_hwnd) {
                 overlay_hwnd_atom.store(0, std::memory_order_release);
                 if (IsWindow(io_hwnd)) {
-                    SetWindowLongPtrW(io_hwnd, GWLP_USERDATA, 1);
                     DestroyWindow(io_hwnd);
                 }
                 io_hwnd = nullptr;
@@ -1385,7 +1379,7 @@ struct D3D11State {
         };
 
         if (allow_composition) {
-            if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
+            if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
                     hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
@@ -1415,7 +1409,7 @@ struct D3D11State {
         if (SUCCEEDED(hr))
             hr = dxgi_adapter->GetParent(IID_PPV_ARGS(dxgi_factory.GetAddressOf()));
         if (SUCCEEDED(hr)) {
-            if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+            if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
                     hinst, false, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
@@ -2040,6 +2034,19 @@ void OverlayD3D11::thread_main() {
         const float dt_sec = std::chrono::duration<float>(now - last_frame_time).count();
         last_frame_time = now;
 
+        if (hwnd && (!IsWindow(hwnd) || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0)) {
+            vise::Host(host_).log(VISE_LOG_WARN, "vise-menu: overlay window lost; recreating on demand");
+            run_guarded_phase("frame.window_reset", [&]() { shutdown_d3d_backends(); });
+            overlay_hwnd_.store(0, std::memory_order_release);
+            if (IsWindow(hwnd)) {
+                DestroyWindow(hwnd);
+            }
+            hwnd = nullptr;
+            graphics_ready = false;
+            overlay_visible = false;
+            next_device_retry = now;
+        }
+
         // Track the game process's primary visible non-overlay window.
         if (!target_hwnd || !IsWindow(target_hwnd) || !IsWindowVisible(target_hwnd) ||
             IsIconic(target_hwnd) || (now - last_window_scan) > std::chrono::milliseconds(500)) {
@@ -2058,6 +2065,12 @@ void OverlayD3D11::thread_main() {
 
         if (!target_ready) {
             ui_->apply_open_request(false);
+            if (ui_->is_open()) {
+                ui_->set_open(false);
+                if (hud_provider_) {
+                    (void)run_guarded_phase("frame.target_lost", [&]() { (void)hud_provider_(); });
+                }
+            }
             if (overlay_visible && hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
@@ -2082,6 +2095,12 @@ void OverlayD3D11::thread_main() {
         if (raw_w <= 0 || raw_h <= 0 ||
             raw_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             raw_h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+            if (ui_->is_open()) {
+                ui_->set_open(false);
+                if (hud_provider_) {
+                    (void)run_guarded_phase("frame.target_lost", [&]() { (void)hud_provider_(); });
+                }
+            }
             if (overlay_visible && hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
@@ -2231,15 +2250,15 @@ void OverlayD3D11::thread_main() {
                     composition_hr = resize_hr;
                     allow_composition = false;
                 }
-                if (!resize_no_fault || device_lost || composition_failed) {
-                    run_guarded_phase("frame.resize_reset", [&]() { shutdown_d3d_backends(); });
-                    graphics_ready = false;
-                    if (overlay_visible && hwnd) {
-                        ShowWindow(hwnd, SW_HIDE);
-                        overlay_visible = false;
-                    }
-                    next_device_retry = now + std::chrono::milliseconds(150);
+                // ResizeBuffers can fail without a device removal. Recreating
+                // the backends also recovers from an invalid swapchain/RTV.
+                run_guarded_phase("frame.resize_reset", [&]() { shutdown_d3d_backends(); });
+                graphics_ready = false;
+                if (overlay_visible && hwnd) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    overlay_visible = false;
                 }
+                next_device_retry = now + std::chrono::milliseconds(150);
                 Sleep(16);
                 continue;
             }

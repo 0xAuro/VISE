@@ -4550,6 +4550,29 @@ void test_kbd_nav_poller_text_input_and_repeat() {
     }
     down.fill(false);
 
+    // Both toggle aliases remain usable even if one never reports a release.
+    // Alt+F4 must not toggle when Alt is released before F4.
+    {
+        MenuToggleKeys toggle{};
+        down[0x2D] = true;
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = true;
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = false;
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = true;
+        CHECK(!toggle.poll(0x2D, 0x73, true, is_down));
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x2D] = false;
+        CHECK(!toggle.poll(0x2D, 0x73, true, is_down));
+        down[0x2D] = true;
+        CHECK(toggle.poll(0x2D, 0x73, true, is_down));
+        toggle.reset();
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        down.fill(false);
+    }
+
     // 2. Pressing Enter on a TextInput row opens text input on Frame 1, and keeping Enter held
     //    on Frame 2 (when filter_active is now true) MUST NOT double-submit!
     down[0x0D] = true; // VK_RETURN

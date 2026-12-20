@@ -113,6 +113,28 @@ struct RepeatButtonState {
     }
 };
 
+// Each toggle alias has its own edge. A held Insert must not prevent a new
+// F4 press (or vice versa), and Alt+F4 must remain the window-close shortcut.
+struct MenuToggleKeys {
+    std::array<bool, 2> held{};
+
+    void reset() noexcept { held = {}; }
+
+    template <typename KeyDownFn>
+    [[nodiscard]] bool poll(int primary, int secondary, bool alt, KeyDownFn&& is_down) noexcept {
+        const std::array<int, 2> keys{primary, secondary};
+        bool pressed = false;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const bool down = is_down(keys[i]);
+            if (down && !held[i] && !(alt && keys[i] == 0x73)) {
+                pressed = true;
+            }
+            held[i] = down;
+        }
+        return pressed;
+    }
+};
+
 struct GamepadNavActions {
     bool toggle    = false;
     bool up        = false;
@@ -539,10 +561,7 @@ public:
         constexpr int kVkOem2      = 0xBF;
 
         const bool alt_down = is_down(kVkMenu);
-        const bool toggle_down = !alt_down && (is_down(toggle_vk_0) || is_down(toggle_vk_1));
-        if (toggle_.poll(toggle_down, now_ms, false)) {
-            out.toggle = true;
-        }
+        out.toggle = toggle_.poll(toggle_vk_0, toggle_vk_1, alt_down, is_down);
 
         if (!menu_open) {
             reset_nav();
@@ -638,7 +657,7 @@ public:
     }
 
 private:
-    RepeatButtonState toggle_{};
+    MenuToggleKeys toggle_{};
     RepeatButtonState up_{};
     RepeatButtonState down_{};
     RepeatButtonState left_{};
