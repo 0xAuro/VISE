@@ -592,6 +592,9 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     if (gameplay_started_.load(std::memory_order_acquire)) {
                         title_done = true;
                         log_msg("qol: gameplay started; auto_skip_intro finished");
+                    } else if ((now - window_since) >= kTitleGiveUpMs) {
+                        title_done = true;
+                        log_msg("qol: startup title watcher timed out");
                     } else {
                         const bool focused = GetForegroundWindow() == hwnd;
                         const bool flat = sample_title_screen_bg(hwnd, focused);
@@ -622,7 +625,7 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                             }
                         } else {
                             flat_since = 0;
-                            if ((seen_title && tries > 0) || (now - window_since) >= kTitleGiveUpMs) {
+                            if (seen_title && tries > 0) {
                                 title_done = true;
                                 log_msg("qol: startup title watcher finished");
                             }
