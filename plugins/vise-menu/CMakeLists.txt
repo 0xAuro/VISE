@@ -42,6 +42,26 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
         COMMAND vise_menu_portable_tests
     )
 
+    add_executable(vise_menu_portable_unit_tests
+        tests/menu_portable_unit_tests.cpp
+    )
+    target_include_directories(vise_menu_portable_unit_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(vise_menu_portable_unit_tests PRIVATE
+        vise::sdk
+    )
+    target_compile_features(vise_menu_portable_unit_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_portable_unit_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_portable_unit_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(
+        NAME vise.offline.menu_chaos_expand_unit
+        COMMAND vise_menu_portable_unit_tests
+    )
+
     add_executable(vise_menu_missions_anims_stats_tests
         tests/missions_anims_stats_tests.cpp
     )

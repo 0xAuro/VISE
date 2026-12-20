@@ -49,14 +49,55 @@ enum TouchFlag : uint8_t {
     TouchDriver = 1u,
     TouchCombat = 2u,
     TouchGranted = 4u,
+    TouchArmed = 8u,
+    TouchAmbush = 16u,
+    TouchChase = 32u,
 };
+
+// Verified 1.0.2.1 relationship groups and the empty-hands weapon key.
+inline constexpr uint32_t kRelPlayer = 0x6F0783F5u;
+inline constexpr uint32_t kRelCop = 0xA49E591Cu;
+inline constexpr uint32_t kRelMilitary = 0xAD7B8C13u;
+inline constexpr uint32_t kRelLaw = 0x11CA4541u;
+inline constexpr uint32_t kRelCompanion = 0x880E50D5u;
+inline constexpr uint32_t kRelNone = 0x252FF97Du;
+inline constexpr uint32_t kUnarmedWeapon = 0xA2719263u;
+
+// Verified 1.0.2.1 ePedScriptConfigFlags used while a long arm is in hand.
+inline constexpr int32_t kFlagOpenDoorArmIk = 13;
+inline constexpr int32_t kFlagAllowEntryInterrupt = 44;
+
+inline constexpr int kAttrAlwaysFlee = 8;
+inline constexpr int kAttrFleeInVehicle = 65;
+
+inline constexpr int kSpeedPresetCount = 4;
+inline constexpr int kAmbushMax = 3;
+inline constexpr int kDispatchMax = 4;
+inline constexpr int kAmbushCombatMs = 12000;
+
+// WEAPON::GET_BEST_PED_WEAPON, WEAPON::_IS_WEAPON_A_LONGARM,
+// PED::SET_PED_ENABLE_WEAPON_BLOCKING, PED::IS_PED_HUMAN, PED::IS_PED_IN_COMBAT,
+// TASK::TASK_COMBAT_PED, PLAYER::SET_DISPATCH_COPS_FOR_PLAYER.
+inline constexpr uint64_t kGetBestPedWeapon = 0x7477751D7B7C1671ULL;
+inline constexpr uint64_t kIsWeaponLongarm = 0xDCA728E5A6798C28ULL;
+inline constexpr uint64_t kSetPedWeaponBlocking = 0x74A4D9418BADF123ULL;
+inline constexpr uint64_t kIsPedHuman = 0x566D8862467FF9E2ULL;
+inline constexpr uint64_t kIsPedInCombat = 0x9959D871B7A60E03ULL;
+inline constexpr uint64_t kTaskCombatPed = 0xF8453B7B0E991B7BULL;
+inline constexpr uint64_t kSetDispatchCops = 0x7042B9CCAD69C9ECULL;
 
 struct Config {
     bool rage_drivers = false;
+    bool rage_when_damaged = false;
     bool random_weapons = false;
+    bool arm_nearby = false;
     float traffic_speed_mult = 1.0f;
+    int gang_ambush = 0;
+    bool longarm_bypass = false;
     int wanted_floor = 0;
+    int starting_wanted = 0;
     int cop_scale = 0;
+    int dispatch_rate = 0;
 };
 
 struct TouchSlot {
@@ -94,6 +135,37 @@ struct CopScalePlan {
     bool force_max = false;
 };
 
+struct DamagedRagePlan {
+    bool apply = false;
+    bool suppress_flee = false;
+    DriverTune tune{};
+};
+
+struct DispatchPlan {
+    bool apply = false;
+    bool disable = false;
+    float difficulty = 0.0f;
+    bool chase = false;
+    bool response_flag = false;
+    bool force_max = false;
+    bool dispatch = false;
+    bool cops = false;
+};
+
+struct LongArmPlan {
+    bool apply = false;
+    bool weapon_blocking = true;
+    bool open_door_ik = false;
+    bool allow_entry_interrupt = false;
+};
+
+struct AmbushPlan {
+    bool apply = false;
+    int batch = 0;
+    double interval_sec = 0.0;
+    int combat_ms = 0;
+};
+
 struct ChaosWeapon {
     uint32_t key;
     int ammo;
@@ -128,6 +200,42 @@ inline constexpr std::array<const char*, 4> kCopToasts = {{
 
 inline constexpr std::array<float, 3> kCopDifficulty = {{0.35f, 0.70f, 1.0f}};
 
+inline constexpr std::array<float, kSpeedPresetCount> kSpeedPresets = {{1.0f, 1.5f, 2.0f, 2.5f}};
+
+inline constexpr std::array<const char*, kSpeedPresetCount> kSpeedPresetLabels = {{
+    "Normal (1.0x)", "Fast (1.5x)", "Reckless (2.0x)", "Highway Chaos (2.5x)",
+}};
+
+inline constexpr std::array<const char*, 4> kAmbushLabels = {{
+    "Off", "Low", "Medium", "High",
+}};
+
+inline constexpr std::array<const char*, 4> kAmbushToasts = {{
+    "Gang ambush off", "Gang ambush low", "Gang ambush medium", "Gang ambush high",
+}};
+
+inline constexpr std::array<double, 4> kAmbushIntervalSec = {{0.0, 6.0, 3.0, 1.5}};
+inline constexpr std::array<int, 4> kAmbushBatch = {{0, 1, 2, 4}};
+
+inline constexpr std::array<const char*, 7> kStartWantedLabels = {{
+    "Off", "1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars", "6 Stars",
+}};
+
+inline constexpr std::array<const char*, 7> kStartWantedToasts = {{
+    "Starting wanted off",   "Starting wanted 1 star",  "Starting wanted 2 stars",
+    "Starting wanted 3 stars", "Starting wanted 4 stars", "Starting wanted 5 stars",
+    "Starting wanted 6 stars",
+}};
+
+inline constexpr std::array<const char*, 5> kDispatchLabels = {{
+    "Normal", "Fast", "Instant", "Slow", "Disabled",
+}};
+
+inline constexpr std::array<const char*, 5> kDispatchToasts = {{
+    "Dispatch rate normal", "Dispatch rate fast", "Dispatch rate instant",
+    "Dispatch rate slow", "Dispatch rate disabled",
+}};
+
 class SweepTimer {
 public:
     [[nodiscard]] bool step(bool active, double dt) noexcept {
@@ -152,6 +260,32 @@ private:
     double accum_ = 0.0;
 };
 
+// Same step cap as SweepTimer, with a caller-supplied interval so gang
+// ambushes stay sparse. Inactive or a non-positive interval does no work.
+class IntervalTimer {
+public:
+    [[nodiscard]] bool step(bool active, double interval, double dt) noexcept {
+        if (!active || !(interval > 0.0) || !std::isfinite(interval)) {
+            accum_ = 0.0;
+            return false;
+        }
+        if (!(dt > 0.0) || !std::isfinite(dt)) {
+            return false;
+        }
+        accum_ += (dt < kMaxTickStepSec) ? dt : kMaxTickStepSec;
+        if (accum_ < interval) {
+            return false;
+        }
+        accum_ = 0.0;
+        return true;
+    }
+
+    void reset() noexcept { accum_ = 0.0; }
+
+private:
+    double accum_ = 0.0;
+};
+
 struct Runtime {
     SweepTimer sweep{};
     SweepTimer cop_sweep{};
@@ -164,7 +298,20 @@ struct Runtime {
     bool chase_forced = false;
     bool response_forced = false;
     bool force_max_sent = false;
+    bool dispatch_armed = false;
+    int applied_dispatch = 0;
+    int dispatch_incident = -1;
+    bool dispatch_chase = false;
+    bool dispatch_response = false;
+    bool dispatch_force = false;
+    bool arm_armed = false;
+    bool ambush_armed = false;
+    bool longarm_applied = false;
+    bool saved_door_ik = false;
+    bool saved_entry_interrupt = false;
     WantedMemory wanted{};
+    SweepTimer dispatch_sweep{};
+    IntervalTimer ambush_timer{};
     std::array<TouchSlot, kMaxTracked> touches{};
 
     [[nodiscard]] bool any_touch(uint8_t mask) const noexcept {
@@ -215,8 +362,8 @@ struct Runtime {
     }
 
     [[nodiscard]] bool busy() const noexcept {
-        return wanted.latched || cop_armed || drive_armed || weapons_armed || sweep_armed ||
-               any_touch(0xFFu);
+        return wanted.latched || cop_armed || dispatch_armed || drive_armed || weapons_armed ||
+               arm_armed || ambush_armed || longarm_applied || sweep_armed || any_touch(0xFFu);
     }
 
     void reset() noexcept { *this = {}; }
@@ -233,26 +380,81 @@ struct Runtime {
     return sanitize_speed(mult) > (kSpeedMin + kSpeedOffEpsilon);
 }
 
+[[nodiscard]] inline int clamp_speed_preset(int preset) noexcept {
+    return std::clamp(preset, 0, kSpeedPresetCount - 1);
+}
+
+[[nodiscard]] inline float speed_preset_value(int preset) noexcept {
+    return kSpeedPresets[static_cast<std::size_t>(clamp_speed_preset(preset))];
+}
+
+[[nodiscard]] inline const char* speed_preset_label(int preset) noexcept {
+    return kSpeedPresetLabels[static_cast<std::size_t>(clamp_speed_preset(preset))];
+}
+
+[[nodiscard]] inline int speed_preset_index(float mult) noexcept {
+    const float snapped = sanitize_speed(mult);
+    for (int i = 0; i < kSpeedPresetCount; ++i) {
+        if (std::fabs(snapped - kSpeedPresets[static_cast<std::size_t>(i)]) <= kSpeedOffEpsilon) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+[[nodiscard]] inline int clamp_ambush(int rate) noexcept {
+    return std::clamp(rate, 0, kAmbushMax);
+}
+
+[[nodiscard]] inline int clamp_dispatch(int rate) noexcept {
+    return std::clamp(rate, 0, kDispatchMax);
+}
+
 [[nodiscard]] inline Config sanitize(Config cfg) noexcept {
     cfg.traffic_speed_mult = sanitize_speed(cfg.traffic_speed_mult);
+    cfg.gang_ambush = clamp_ambush(cfg.gang_ambush);
     cfg.wanted_floor = std::clamp(cfg.wanted_floor, 0, kWantedFloorMax);
+    cfg.starting_wanted = std::clamp(cfg.starting_wanted, 0, kWantedFloorMax);
     cfg.cop_scale = std::clamp(cfg.cop_scale, 0, kCopScaleMax);
+    cfg.dispatch_rate = clamp_dispatch(cfg.dispatch_rate);
     return cfg;
 }
 
 [[nodiscard]] inline bool is_idle(const Config& cfg) noexcept {
     const Config clean = sanitize(cfg);
-    return !clean.rage_drivers && !clean.random_weapons && !speed_active(clean.traffic_speed_mult) &&
-           clean.wanted_floor <= 0 && clean.cop_scale <= 0;
+    return !clean.rage_drivers && !clean.rage_when_damaged && !clean.random_weapons &&
+           !clean.arm_nearby && !speed_active(clean.traffic_speed_mult) && clean.gang_ambush <= 0 &&
+           !clean.longarm_bypass && clean.wanted_floor <= 0 && clean.starting_wanted <= 0 &&
+           clean.cop_scale <= 0 && clean.dispatch_rate <= 0;
 }
 
 [[nodiscard]] inline bool wants_drive_scan(const Config& cfg) noexcept {
     const Config clean = sanitize(cfg);
-    return clean.rage_drivers || speed_active(clean.traffic_speed_mult);
+    return clean.rage_drivers || clean.rage_when_damaged || speed_active(clean.traffic_speed_mult);
 }
 
 [[nodiscard]] inline bool wants_weapon_scan(const Config& cfg) noexcept {
     return sanitize(cfg).random_weapons;
+}
+
+[[nodiscard]] inline bool wants_arm_scan(const Config& cfg) noexcept {
+    return sanitize(cfg).arm_nearby;
+}
+
+[[nodiscard]] inline bool wants_ambush(const Config& cfg) noexcept {
+    return sanitize(cfg).gang_ambush > 0;
+}
+
+[[nodiscard]] inline bool wants_longarm(const Config& cfg) noexcept {
+    return sanitize(cfg).longarm_bypass;
+}
+
+[[nodiscard]] inline bool wants_starting_wanted(const Config& cfg) noexcept {
+    return sanitize(cfg).starting_wanted > 0;
+}
+
+[[nodiscard]] inline bool wants_dispatch(const Config& cfg) noexcept {
+    return sanitize(cfg).dispatch_rate > 0;
 }
 
 [[nodiscard]] inline int active_feature_count(const Config& cfg) noexcept {
@@ -261,16 +463,76 @@ struct Runtime {
     if (clean.rage_drivers) {
         ++count;
     }
+    if (clean.rage_when_damaged) {
+        ++count;
+    }
     if (clean.random_weapons) {
+        ++count;
+    }
+    if (clean.arm_nearby) {
         ++count;
     }
     if (speed_active(clean.traffic_speed_mult)) {
         ++count;
     }
+    if (clean.gang_ambush > 0) {
+        ++count;
+    }
+    if (clean.longarm_bypass) {
+        ++count;
+    }
     if (clean.wanted_floor > 0) {
         ++count;
     }
+    if (clean.starting_wanted > 0) {
+        ++count;
+    }
     if (clean.cop_scale > 0) {
+        ++count;
+    }
+    if (clean.dispatch_rate > 0) {
+        ++count;
+    }
+    return count;
+}
+
+// How many chaos subsystems still owe a native this tick. Zero when every
+// control is at its default and nothing previously touched still needs a restore.
+[[nodiscard]] inline int native_work_units(const Config& cfg, const Runtime& rt) noexcept {
+    if (is_idle(cfg) && !rt.busy()) {
+        return 0;
+    }
+    const Config clean = sanitize(cfg);
+    int count = 0;
+    if (clean.rage_drivers || clean.rage_when_damaged || speed_active(clean.traffic_speed_mult) ||
+        rt.drive_armed) {
+        ++count;
+    }
+    if (clean.random_weapons || rt.weapons_armed) {
+        ++count;
+    }
+    if (clean.arm_nearby || rt.arm_armed) {
+        ++count;
+    }
+    if (clean.gang_ambush > 0 || rt.ambush_armed) {
+        ++count;
+    }
+    if (clean.longarm_bypass || rt.longarm_applied) {
+        ++count;
+    }
+    if (clean.wanted_floor > 0 || rt.wanted.latched) {
+        ++count;
+    }
+    if (clean.starting_wanted > 0) {
+        ++count;
+    }
+    if (clean.cop_scale > 0 || rt.cop_armed) {
+        ++count;
+    }
+    if (clean.dispatch_rate > 0 || rt.dispatch_armed) {
+        ++count;
+    }
+    if (rt.sweep_armed || rt.any_touch(0xFFu)) {
         ++count;
     }
     return count;
@@ -291,6 +553,32 @@ struct Runtime {
 [[nodiscard]] inline const char* cop_toast(int scale) noexcept {
     const int clamped = std::clamp(scale, 0, kCopScaleMax);
     return kCopToasts[static_cast<std::size_t>(clamped)];
+}
+
+[[nodiscard]] inline const char* ambush_label(int rate) noexcept {
+    return kAmbushLabels[static_cast<std::size_t>(clamp_ambush(rate))];
+}
+
+[[nodiscard]] inline const char* ambush_toast(int rate) noexcept {
+    return kAmbushToasts[static_cast<std::size_t>(clamp_ambush(rate))];
+}
+
+[[nodiscard]] inline const char* start_wanted_label(int floor) noexcept {
+    const int clamped = std::clamp(floor, 0, kWantedFloorMax);
+    return kStartWantedLabels[static_cast<std::size_t>(clamped)];
+}
+
+[[nodiscard]] inline const char* start_wanted_toast(int floor) noexcept {
+    const int clamped = std::clamp(floor, 0, kWantedFloorMax);
+    return kStartWantedToasts[static_cast<std::size_t>(clamped)];
+}
+
+[[nodiscard]] inline const char* dispatch_label(int rate) noexcept {
+    return kDispatchLabels[static_cast<std::size_t>(clamp_dispatch(rate))];
+}
+
+[[nodiscard]] inline const char* dispatch_toast(int rate) noexcept {
+    return kDispatchToasts[static_cast<std::size_t>(clamp_dispatch(rate))];
 }
 
 [[nodiscard]] inline WantedDecision decide_wanted(int floor, bool never_wanted, bool ped_alive,
@@ -381,11 +669,132 @@ struct Runtime {
     return max_health > 0 && health < max_health;
 }
 
+// Minimum starting stars. A clean player (0) stays clean. The first star, or
+// any wanted level still under the floor, jumps to the floor. A higher level
+// is left alone so later crimes can keep climbing.
+[[nodiscard]] inline WantedDecision decide_starting_wanted(int floor, int current) noexcept {
+    floor = std::clamp(floor, 0, kWantedFloorMax);
+    current = std::clamp(current, 0, kWantedFloorMax);
+    WantedDecision decision{};
+    if (floor <= 0 || current <= 0 || current >= floor) {
+        return decision;
+    }
+    decision.op = WantedOp::Set;
+    decision.level = floor;
+    return decision;
+}
+
+[[nodiscard]] inline DamagedRagePlan plan_damaged_rage(bool enabled, bool damaged,
+                                                       float speed_mult) noexcept {
+    DamagedRagePlan plan{};
+    if (!enabled || !damaged) {
+        return plan;
+    }
+    plan.apply = true;
+    plan.suppress_flee = true;
+    plan.tune = tune_driver(true, true, speed_mult);
+    return plan;
+}
+
+[[nodiscard]] inline bool weapon_is_unarmed(uint32_t weapon) noexcept {
+    return weapon == 0u || weapon == kUnarmedWeapon;
+}
+
+[[nodiscard]] inline AmbushPlan plan_ambush(int rate) noexcept {
+    AmbushPlan plan{};
+    const int clamped = clamp_ambush(rate);
+    if (clamped <= 0) {
+        return plan;
+    }
+    plan.apply = true;
+    plan.batch = kAmbushBatch[static_cast<std::size_t>(clamped)];
+    plan.interval_sec = kAmbushIntervalSec[static_cast<std::size_t>(clamped)];
+    plan.combat_ms = kAmbushCombatMs;
+    return plan;
+}
+
+[[nodiscard]] inline bool ambush_candidate(bool is_player, bool dead, uint32_t population,
+                                           uint32_t relation, uint32_t player_relation,
+                                           bool in_combat, bool armed) noexcept {
+    if (is_player || dead || population == kStoryPopulation) {
+        return false;
+    }
+    if (relation == kRelPlayer || relation == kRelCompanion) {
+        return false;
+    }
+    if (player_relation != 0u && relation == player_relation) {
+        return false;
+    }
+    if (relation == kRelCop || relation == kRelMilitary || relation == kRelLaw) {
+        return true;
+    }
+    if (in_combat) {
+        return true;
+    }
+    return armed && relation != 0u && relation != kRelNone;
+}
+
+[[nodiscard]] inline DispatchPlan plan_dispatch(int rate) noexcept {
+    DispatchPlan plan{};
+    switch (clamp_dispatch(rate)) {
+        case 1: // Fast
+            plan.apply = true;
+            plan.difficulty = 0.75f;
+            plan.chase = true;
+            plan.dispatch = true;
+            plan.cops = true;
+            break;
+        case 2: // Instant
+            plan.apply = true;
+            plan.difficulty = 1.0f;
+            plan.chase = true;
+            plan.response_flag = true;
+            plan.force_max = true;
+            plan.dispatch = true;
+            plan.cops = true;
+            break;
+        case 3: // Slow
+            plan.apply = true;
+            plan.difficulty = 0.20f;
+            plan.dispatch = true;
+            plan.cops = true;
+            break;
+        case 4: // Disabled
+            plan.apply = true;
+            plan.disable = true;
+            break;
+        default:
+            break;
+    }
+    return plan;
+}
+
+[[nodiscard]] inline LongArmPlan plan_longarm(bool enabled, bool holding_longarm) noexcept {
+    LongArmPlan plan{};
+    if (!enabled || !holding_longarm) {
+        return plan;
+    }
+    plan.apply = true;
+    plan.weapon_blocking = false;
+    plan.open_door_ik = true;
+    plan.allow_entry_interrupt = true;
+    return plan;
+}
+
 static_assert(kAggressiveDriveStyle == 0x00184200u);
 static_assert((kDefaultDriveStyle & 0x83u) == 0x83u);
 static_assert((kAggressiveDriveStyle & 0x83u) == 0u);
 static_assert((kAggressiveDriveStyle & 0x200u) == 0x200u);
 static_assert((kAggressiveDriveStyle & 0x80000u) == 0x80000u);
 static_assert(kChaosWeapons.size() == 24u);
+static_assert(kSpeedPresets.size() == 4u);
+static_assert(kAmbushBatch[1] == 1 && kAmbushBatch[3] == 4);
+static_assert(kFlagOpenDoorArmIk == 13 && kFlagAllowEntryInterrupt == 44);
+static_assert(kUnarmedWeapon == 0xA2719263u);
+static_assert(kGetBestPedWeapon == 0x7477751D7B7C1671ULL);
+static_assert(kIsWeaponLongarm == 0xDCA728E5A6798C28ULL);
+static_assert(kSetPedWeaponBlocking == 0x74A4D9418BADF123ULL);
+static_assert(kTaskCombatPed == 0xF8453B7B0E991B7BULL);
+static_assert(kSetDispatchCops == 0x7042B9CCAD69C9ECULL);
 
 } // namespace vise_menu::chaos_logic
