@@ -72,6 +72,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <pthread.h>
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -1703,10 +1704,23 @@ const char* read_module_file(const std::filesystem::path& path, std::size_t limi
     return nullptr;
 }
 
+// Size and write time as one attribute read returns them, for a file already resolved.
+struct ModuleQuickStamp {
+    std::uint64_t size = 0;
+    std::int64_t modified = 0;
+    bool operator==(const ModuleQuickStamp&) const = default;
+};
+
 struct ModuleFingerprint {
     std::uintmax_t file_size = 0;
     std::filesystem::file_time_type last_write_time{};
     ModuleVersion version;
+    // Where the module resolved and its attributes then. A settled module whose
+    // attributes still match is not resolved again: resolving checks every folder on
+    // the way for links, which cost about 0.3 ms a module on Windows, and a script
+    // with 64 modules paid that on every 250 ms poll.
+    std::filesystem::path path;
+    std::optional<ModuleQuickStamp> quick;
 };
 
 using ModuleFingerprintCache = std::map<std::string, ModuleFingerprint>;
@@ -1719,6 +1733,39 @@ struct ModuleStamp {
 ModuleVersion hash_module_source(const std::string& source)
 {
     return std::hash<std::string>{}(source);
+}
+
+// One attribute read without opening the file. None for a link, a reparse point, a
+// folder or a file that is gone: those take the full resolve.
+std::optional<ModuleQuickStamp> module_quick_stamp(const std::filesystem::path& file) noexcept
+{
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data))
+        return std::nullopt;
+    if ((data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        return std::nullopt;
+    ModuleQuickStamp stamp;
+    stamp.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    stamp.modified = static_cast<std::int64_t>(
+        (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+        data.ftLastWriteTime.dwLowDateTime);
+    return stamp;
+#else
+    struct stat info{};
+    if (::lstat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        return std::nullopt;
+    ModuleQuickStamp stamp;
+    stamp.size = static_cast<std::uint64_t>(info.st_size);
+#if defined(__APPLE__)
+    stamp.modified = static_cast<std::int64_t>(info.st_mtimespec.tv_sec) * 1000000000 +
+                     info.st_mtimespec.tv_nsec;
+#else
+    stamp.modified = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000000000 +
+                     info.st_mtim.tv_nsec;
+#endif
+    return stamp;
+#endif
 }
 
 // Size and mtime without opening the file. Symlinks are not modules.
@@ -1742,12 +1789,17 @@ std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
 }
 
 void store_module_fingerprint(ModuleFingerprintCache& cache, const std::string& key,
-                              const ModuleStamp& stamp, const std::string& source)
+                              const std::filesystem::path& path, const ModuleStamp& stamp,
+                              const std::string& source)
 {
     ModuleFingerprint fresh;
     fresh.file_size = stamp.file_size;
     fresh.last_write_time = stamp.last_write_time;
     fresh.version = hash_module_source(source);
+    fresh.path = path;
+    // Read after the full stamp: a write between the two leaves them different, and
+    // the next poll takes the full path again.
+    fresh.quick = module_quick_stamp(path);
     cache.insert_or_assign(key, std::move(fresh));
 }
 
@@ -1759,6 +1811,15 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
                                     std::size_t limit, std::string& source, bool force_reload,
                                     ModuleFingerprintCache& cache)
 {
+    if (!force_reload) {
+        const auto found = cache.find(key);
+        if (found != cache.end() && found->second.version.has_value() && found->second.quick &&
+            !vise::luau::metadata_within_grace(found->second.last_write_time)) {
+            const auto quick = module_quick_stamp(found->second.path);
+            if (quick && *quick == *found->second.quick)
+                return found->second.version;
+        }
+    }
     const auto path = vise::luau::resolve_module_path(directory, key);
     if (!path) {
         cache.erase(key);
@@ -1782,7 +1843,7 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
         cache.erase(key);
         return std::nullopt;
     }
-    store_module_fingerprint(cache, key, *stamp, source);
+    store_module_fingerprint(cache, key, *path, *stamp, source);
     return hash_module_source(source);
 }
 
@@ -1799,7 +1860,7 @@ void remember_module_version(ModuleFingerprintCache& cache, const std::filesyste
         cache.erase(key);
         return;
     }
-    store_module_fingerprint(cache, key, *stamp, source);
+    store_module_fingerprint(cache, key, *path, *stamp, source);
 }
 
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
