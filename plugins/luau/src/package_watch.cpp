@@ -768,7 +768,17 @@ void PackageWatch::scan_package(const PackageInfo& package, PackageRead& read)
     std::filesystem::path entry_path;
     // Containment is the component walk. Canonicalizing both paths on every poll
     // is a synchronous directory walk on the script thread.
-    const bool entry_ok = split_relative_segments(package.entry, entry_segments) &&
+    const bool have_segments = split_relative_segments(package.entry, entry_segments);
+    if (have_segments && entry_segments.size() > 1u) {
+        std::filesystem::path cursor = package.root;
+        for (std::size_t i = 0; i + 1u < entry_segments.size(); ++i) {
+            cursor /= utf8_path(entry_segments[i]);
+            if (!is_plain_directory(cursor))
+                break;
+            PackageWatchState::remember_dir(fresh, package.root, cursor);
+        }
+    }
+    const bool entry_ok = have_segments &&
                           plain_contained_file(package.root, entry_segments, entry_path);
     if (entry_ok) {
         const FileMeta meta = file_meta(entry_path);
@@ -976,6 +986,14 @@ void PackageWatch::fill_package(const PackageInfo& package, PackageRead& read)
     case WatchSignal::Absent:
         if (!valid || !it->second.complete)
             break;
+        if (!it->second.state.item && !it->second.state.oversized) {
+            std::vector<std::string_view> entry_segments;
+            std::filesystem::path entry_path;
+            if (split_relative_segments(package.entry, entry_segments) &&
+                plain_contained_file(package.root, entry_segments, entry_path)) {
+                break;
+            }
+        }
         plan = Plan::reuse;
         for (const auto& dir : it->second.dirs) {
             std::error_code ec;
