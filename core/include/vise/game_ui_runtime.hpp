@@ -836,7 +836,9 @@ struct GameUiRuntime {
     std::array<HeldTextureSet, max_texture_sets> texture_sets{};
     std::mutex picture_mutex; // guards `pictures` and `aliases`
     std::mutex picture_write_mutex; // serializes store changes across script and map calls
-    std::array<PictureEntry, 16> pictures{};
+    // picture_load and picture_rgba share these, for all scripts and plugins.
+    static constexpr std::size_t max_pictures = 64u;
+    std::array<PictureEntry, max_pictures> pictures{};
     std::array<PictureAlias, 16> aliases{};
     std::mutex track_mutex;
     std::array<NoticeEntry, 32> notices{};
