@@ -2,6 +2,7 @@
 #include <vise_story.hpp>
 #include <vise/clothing_inventory.hpp>
 #include <vise/item_catalog.hpp>
+#include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
@@ -312,6 +313,13 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 {
     return api && api->ctx && api->size >= sizeof(vise_item_catalog_api_v1) &&
            api->version == VISE_ITEM_CATALOG_API_VERSION && api->register_item &&
+           api->is_registered && api->registered_count && api->list_registered && api->is_available;
+}
+
+[[nodiscard]] bool weapon_api_usable(const vise_weapon_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_weapon_api_v1) &&
+           api->version == VISE_WEAPON_API_VERSION && api->register_weapon &&
            api->is_registered && api->registered_count && api->list_registered && api->is_available;
 }
 
@@ -2239,6 +2247,12 @@ private:
     static int item_is_registered(lua_State*);
     static int item_list_registered(lua_State*);
     static const vise_item_catalog_api_v1* item_api(lua_State* vm);
+    static int weapon_can_register(lua_State*);
+    static int weapon_register(lua_State*);
+    static int weapon_is_registered(lua_State*);
+    static int weapon_registered_count(lua_State*);
+    static int weapon_list_registered(lua_State*);
+    static const vise_weapon_api_v1* registered_weapon_api(lua_State* vm);
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
     static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
@@ -3261,7 +3275,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "vehicle_addons");
 
-    lua_createtable(vm, 0, 5);
+    lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, weapon_is_available, "vise.weapon.is_available");
     lua_setfield(vm, -2, "is_available");
     lua_pushcfunction(vm, weapon_catalog, "vise.weapon.catalog");
@@ -3272,6 +3286,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "ammo_catalog");
     lua_pushcfunction(vm, weapon_default_ammo, "vise.weapon.default_ammo");
     lua_setfield(vm, -2, "default_ammo");
+    lua_pushcfunction(vm, weapon_can_register, "vise.weapon.can_register");
+    lua_setfield(vm, -2, "can_register");
+    lua_pushcfunction(vm, weapon_register, "vise.weapon.register");
+    lua_setfield(vm, -2, "register");
+    lua_pushcfunction(vm, weapon_is_registered, "vise.weapon.is_registered");
+    lua_setfield(vm, -2, "is_registered");
+    lua_pushcfunction(vm, weapon_registered_count, "vise.weapon.registered_count");
+    lua_setfield(vm, -2, "registered_count");
+    lua_pushcfunction(vm, weapon_list_registered, "vise.weapon.list_registered");
+    lua_setfield(vm, -2, "list_registered");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "weapon");
 
@@ -8465,6 +8489,7 @@ struct Runtime {
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
     std::atomic<const vise_item_catalog_api_v1*> item_api{nullptr};
+    std::atomic<const vise_weapon_api_v1*> weapon_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -13623,6 +13648,15 @@ const vise_item_catalog_api_v1* Script::item_api(lua_State* vm)
     return item_api_usable(api) ? api : nullptr;
 }
 
+const vise_weapon_api_v1* Script::registered_weapon_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->weapon_api.load(std::memory_order_acquire);
+    return weapon_api_usable(api) ? api : nullptr;
+}
+
 void Script::release_shop_entries() noexcept
 {
     const auto* api = runtime_ ? runtime_->shop_api.load(std::memory_order_acquire) : nullptr;
@@ -13978,6 +14012,296 @@ int Script::item_list_registered(lua_State* vm)
             lua_pushstring(vm, rec.name);
             lua_setfield(vm, -2, "name");
         }
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+namespace {
+
+void push_weapon_key(lua_State* vm, const char* field, uint64_t key)
+{
+    if (key == 0u) {
+        lua_pushnil(vm);
+    } else {
+        char text[24];
+        std::snprintf(text, sizeof(text), "0x%016llX", static_cast<unsigned long long>(key));
+        lua_pushstring(vm, text);
+    }
+    lua_setfield(vm, -2, field);
+}
+
+void push_weapon_info_table(lua_State* vm, const vise_weapon_info_v1& info)
+{
+    lua_createtable(vm, 0, 12);
+    lua_pushnumber(vm, static_cast<double>(info.weapon_hash));
+    lua_setfield(vm, -2, "weapon_hash");
+    lua_pushnumber(vm, static_cast<double>(info.spec_hash));
+    lua_setfield(vm, -2, "spec_hash");
+    lua_pushnumber(vm, static_cast<double>(info.spec_hash));
+    lua_setfield(vm, -2, "item_hash");
+    lua_pushnumber(vm, static_cast<double>(info.template_weapon_hash));
+    lua_setfield(vm, -2, "template_weapon_hash");
+    lua_pushnumber(vm, static_cast<double>(info.template_spec_hash));
+    lua_setfield(vm, -2, "template_spec_hash");
+    lua_pushnumber(vm, static_cast<double>(info.label_text));
+    lua_setfield(vm, -2, "label_text");
+    if (info.label != nullptr)
+        lua_pushstring(vm, info.label);
+    else
+        lua_pushnil(vm);
+    lua_setfield(vm, -2, "label");
+    if (info.icon_name != nullptr)
+        lua_pushstring(vm, info.icon_name);
+    else
+        lua_pushnil(vm);
+    lua_setfield(vm, -2, "icon");
+    push_weapon_key(vm, "icon_key", info.icon_key);
+    push_weapon_key(vm, "template_icon_key", info.template_icon_key);
+    lua_pushnumber(vm, static_cast<double>(info.icon_swapped));
+    lua_setfield(vm, -2, "icon_swapped");
+    lua_pushboolean(vm, info.droppable != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "droppable");
+}
+
+bool parse_u64_hex(const char* text, size_t length, uint64_t& out) noexcept
+{
+    if (!text || length < 3u || length > 18u || text[0] != '0' || (text[1] != 'x' && text[1] != 'X'))
+        return false;
+    uint64_t value = 0u;
+    for (size_t i = 2u; i < length; ++i) {
+        const char ch = text[i];
+        uint32_t digit = 0u;
+        if (ch >= '0' && ch <= '9')
+            digit = static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f')
+            digit = static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F')
+            digit = static_cast<uint32_t>(ch - 'A' + 10);
+        else
+            return false;
+        // 16 hex digits fill a u64. Another digit would shift the top nibble out.
+        if (value > 0x0FFFFFFFFFFFFFFFull)
+            return false;
+        value = (value << 4u) | digit;
+    }
+    out = value;
+    return value != 0u;
+}
+
+bool copy_small_text(const char* text, size_t length, char* out, size_t cap) noexcept
+{
+    if (!text || length == 0u || length >= cap || length > 255u)
+        return false;
+    std::memcpy(out, text, length);
+    out[length] = '\0';
+    return true;
+}
+
+// Reads an optional icon option: nil/false -> none; string "0x..." -> u64 key;
+// number -> u64 key (exact up to 2^53); any other string -> texture name.
+const char* read_weapon_key_option(lua_State* vm, int table, const char* primary, const char* alias,
+                                   char* name_buf, size_t name_cap, uint64_t& key)
+{
+    key = 0u;
+    name_buf[0] = '\0';
+    push_shop_field(vm, table, primary, alias);
+    const int type = lua_type(vm, -1);
+    if (type == LUA_TNIL || type == LUA_TBOOLEAN) {
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    if (type == LUA_TSTRING) {
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (length >= 3u && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+            const bool ok = parse_u64_hex(text, length, key);
+            lua_pop(vm, 1);
+            return ok ? nullptr : "invalid icon key";
+        }
+        const bool ok = copy_small_text(text, length, name_buf, name_cap);
+        lua_pop(vm, 1);
+        return ok ? nullptr : "invalid icon";
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, -1);
+        if (!std::isfinite(value) || value < 0.0 || value > 9007199254740991.0 ||
+            std::floor(value) != value) {
+            lua_pop(vm, 1);
+            return "invalid icon";
+        }
+        key = static_cast<uint64_t>(value);
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    lua_pop(vm, 1);
+    return "invalid icon";
+}
+
+} // namespace
+
+int Script::weapon_can_register(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    const bool available = api && api->is_available && api->is_available(api->ctx) != 0;
+    lua_pushboolean(vm, available ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_register(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "weapon registration unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    vise_weapon_register_v1 item{};
+    item.size = static_cast<uint32_t>(sizeof(item));
+
+    push_shop_field(vm, 1, "name", "weapon");
+    if (!read_shop_u32(vm, -1, item.weapon_hash, false)) {
+        lua_pop(vm, 1);
+        return push_shop_fail(vm, "invalid name");
+    }
+    lua_pop(vm, 1);
+
+    push_shop_field(vm, 1, "spec", "spec_name");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_shop_u32(vm, -1, item.spec_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid spec");
+        }
+    }
+    lua_pop(vm, 1);
+    if (item.spec_hash == 0u)
+        item.spec_hash = item.weapon_hash;
+
+    char template_text[256]{};
+    push_shop_field(vm, 1, "template", "template_hash");
+    const int template_type = lua_type(vm, -1);
+    if (template_type == LUA_TSTRING) {
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (!copy_small_text(text, length, template_text, sizeof(template_text))) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+        if (!read_shop_u32(vm, -1, item.template_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+    } else if (template_type == LUA_TNUMBER) {
+        if (!read_shop_u32(vm, -1, item.template_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+    } else {
+        lua_pop(vm, 1);
+        return push_shop_fail(vm, "invalid template");
+    }
+    lua_pop(vm, 1);
+
+    char label_buf[256]{};
+    push_shop_field(vm, 1, "label", nullptr);
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TSTRING) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid label");
+        }
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (length != 0u && !copy_small_text(text, length, label_buf, sizeof(label_buf))) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid label");
+        }
+    }
+    lua_pop(vm, 1);
+    if (label_buf[0] != '\0')
+        item.label = label_buf;
+
+    char icon_buf[256]{};
+    if (const char* error = read_weapon_key_option(vm, 1, "icon", nullptr, icon_buf,
+                                                   sizeof(icon_buf), item.icon_key))
+        return push_shop_fail(vm, error);
+    if (icon_buf[0] != '\0')
+        item.icon_name = icon_buf;
+
+    char template_icon_buf[256]{};
+    push_shop_field(vm, 1, "template_icon", nullptr);
+    if (lua_isnil(vm, -1) && template_text[0] != '\0') {
+        lua_pop(vm, 1);
+        std::memcpy(template_icon_buf, template_text, sizeof(template_icon_buf));
+        item.template_icon_name = template_icon_buf;
+    } else {
+        lua_pop(vm, 1);
+        if (const char* error = read_weapon_key_option(vm, 1, "template_icon", nullptr,
+                                                       template_icon_buf,
+                                                       sizeof(template_icon_buf),
+                                                       item.template_icon_key))
+            return push_shop_fail(vm, error);
+        if (template_icon_buf[0] != '\0')
+            item.template_icon_name = template_icon_buf;
+    }
+
+    push_shop_field(vm, 1, "droppable", nullptr);
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TBOOLEAN) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid droppable");
+        }
+        const bool droppable = lua_toboolean(vm, -1) != 0;
+        lua_pop(vm, 1);
+        if (!droppable)
+            return push_shop_fail(vm, "droppable=false is not supported; weapons drop natively");
+    } else {
+        lua_pop(vm, 1);
+    }
+
+    vise_weapon_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    const vise_status_t status = api->register_weapon(api->ctx, &item, &info);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    push_weapon_info_table(vm, info);
+    return 2;
+}
+
+int Script::weapon_is_registered(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    uint32_t key = 0u;
+    const bool registered = api != nullptr && read_shop_u32(vm, 1, key, false) &&
+                            api->is_registered(api->ctx, key) != 0;
+    lua_pushboolean(vm, registered ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_registered_count(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    const uint32_t count = api ? api->registered_count(api->ctx) : 0u;
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+int Script::weapon_list_registered(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    std::array<vise_weapon_info_v1, vise::core::kWeaponMaxCustom> rows{};
+    uint32_t count = 0u;
+    if (api) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        const auto status = api->list_registered(api->ctx, rows.data(),
+                                                 static_cast<uint32_t>(rows.size()), &count);
+        if (status != VISE_OK || count > rows.size())
+            count = 0u;
+    }
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        push_weapon_info_table(vm, rows[i]);
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
     return 1;
@@ -14802,6 +15126,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->release_shop_resources();
         runtime->shop_api.store(nullptr, std::memory_order_release);
         runtime->item_api.store(nullptr, std::memory_order_release);
+        runtime->weapon_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -15036,6 +15361,17 @@ VISE_LUAU_SET_ITEM_CATALOG_BRIDGE(const vise_item_catalog_api_v1* bridge)
     if (bridge && !item_api_usable(bridge))
         return VISE_ERR_ABI_MISMATCH;
     runtime->item_api.store(bridge, std::memory_order_release);
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_WEAPON_BRIDGE(const vise_weapon_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !weapon_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    runtime->weapon_api.store(bridge, std::memory_order_release);
     return VISE_OK;
 }
 

@@ -84,6 +84,20 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
 void keep_native_items() noexcept;
 void shutdown_native_items() noexcept;
 bool native_mod_item_known(uint32_t hash) noexcept;
+
+// Programmatic item setup for the weapon registry (script thread, live game):
+// adds `hash` as a copy of `template_hash`'s item record and clones its UI
+// data (both as _ITEM_INFO_ADD would), swaps the 64-bit stock icon key
+// `template_icon_key` for `icon_key` inside the cloned UI raw records when both
+// are non-zero (reporting the replacement count), and gives the item's name
+// labels the words `label` through text hash joaat("vise_item_<hex>").
+// Returns 1 on success; 0 not ready/refused, -2 template not loaded, -4 text
+// lookup refused, other negatives: the UI data clone result (see
+// native_items.cpp). Out pointers may be null.
+int32_t native_item_register_labeled(uint32_t hash, uint32_t template_hash, const char* label,
+                                     uint64_t template_icon_key, uint64_t icon_key,
+                                     uint32_t* out_label_text, uint32_t* out_icon_swapped) noexcept;
+
 void restore_native_clothing_arrays(bool discard = true) noexcept;
 
 } // namespace vise::core

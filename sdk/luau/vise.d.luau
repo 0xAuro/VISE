@@ -8449,6 +8449,54 @@ type ViseAmmoCatalog = {
     ammo: { ViseAmmoEntry },
 }
 
+type ViseWeaponRegisterOptions = {
+    -- Required new weapon hash (CWeaponInfo key). A string is a JOAAT32 name
+    -- hashed with vise.joaat (not a hex literal); a number is the u32 hash. 0 is refused.
+    name: number | string,
+    -- Optional new weaponspec/item hash (weaponspec catalog key and item hash).
+    -- Defaults to the name hash. A string is hashed with JOAAT32.
+    spec: (number | string)?,
+    -- Required stock weapon or weaponspec hash/name to clone. Pass a
+    -- weaponspec name string (for example "weaponspec_melee_machete_default")
+    -- to also auto-detect its stock icon key for the icon swap.
+    template: number | string,
+    -- Optional display name (1..255 UTF-8 bytes, no control characters), served
+    -- for the new weaponspec label, the item UI name label and dropped pickups.
+    label: string?,
+    -- Optional icon. A plain string is the icon texture name (hashed with MM3-64
+    -- x64-128, the texture-pool key); a "0x..." string or number is an explicit
+    -- 64-bit key; false keeps the template icon.
+    icon: (string | number | boolean)?,
+    -- Optional stock icon texture name/key to swap inside the cloned item UI raw
+    -- records. When omitted, a weaponspec template name string is used automatically.
+    template_icon: (string | number | boolean)?,
+    -- Optional, default true. Dropped pickups are native and carry the new
+    -- weapon/spec hash, label and icon; false is refused on 1.0.2.1.
+    droppable: boolean?,
+}
+
+type ViseWeaponRegistration = {
+    weapon_hash: number,
+    spec_hash: number,
+    -- Same as spec_hash: the ITEMDATABASE item hash for this weapon.
+    item_hash: number,
+    template_weapon_hash: number,
+    template_spec_hash: number,
+    -- Display name (nil when the template label is kept).
+    label: string?,
+    -- Text hash holding the item name label (0 when no label was given).
+    label_text: number,
+    -- Icon texture name passed in the request (nil when none).
+    icon: string?,
+    -- New icon texture key as "0x..." text (nil when the template icon is kept).
+    icon_key: string?,
+    -- Stock icon key that the cloned UI records held (as "0x..." text; nil when not known).
+    template_icon_key: string?,
+    -- Number of 8-byte stock icon keys replaced in the cloned item UI raw records.
+    icon_swapped: number,
+    droppable: boolean,
+}
+
 type ViseWeaponApi = {
     -- True when the live 1.0.2.1 weapon and ammo catalogs can be read.
     is_available: () -> boolean,
@@ -8459,6 +8507,19 @@ type ViseWeaponApi = {
     ammo_catalog: () -> ViseAmmoCatalog,
     -- Nil when the catalog is unavailable, the weapon is absent, or it has no ammo.
     default_ammo: (key: number | string) -> number?,
+    -- True once the weapon registration bridge and 1.0.2.1 catalogs are available.
+    can_register: () -> boolean,
+    -- Registers a new standalone weapon: clones a stock template's CWeaponInfo and
+    -- weaponspec rows under the new weapon/spec hashes, publishes both sorted
+    -- catalogs, clones the template item record/UI data, serves the label and swaps
+    -- the icon key. Returns (true, registration) on success, or (false, reason).
+    -- The same request again is success and keeps the first registration. Rows stay
+    -- until VISE shuts down. Call from a script tick on the game script thread.
+    register: (opts: ViseWeaponRegisterOptions) -> (boolean, ViseWeaponRegistration | string?),
+    -- Hash of a registered weapon or weaponspec/item; a string is hashed with JOAAT32.
+    is_registered: (key: number | string) -> boolean,
+    registered_count: () -> number,
+    list_registered: () -> { ViseWeaponRegistration },
 }
 
 type ViseMod = {

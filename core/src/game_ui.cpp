@@ -19842,6 +19842,11 @@ static vise_status_t VISE_CALL api_prompt_stack_snapshot(
     return game_ui_prompt_stack_snapshot_at(*runtime, window_ms, now_ms, out_stack);
 }
 
+vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept
+{
+    return text_set_impl(runtime, hash, text, true);
+}
+
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
 {
     g_active_runtime.store(&runtime, std::memory_order_release);

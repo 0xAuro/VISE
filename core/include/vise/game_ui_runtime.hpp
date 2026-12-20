@@ -282,6 +282,12 @@ struct GameUiMapSprite {
 
 // Install the table's function pointers into runtime.api and return it.
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime);
+
+// Serves `text` for `hash` on the title's LocalizedText path (same rules as
+// the gameui API's text_override: the hash may be a new one or replace title
+// words). Used by the weapon registry for new weaponspec label keys.
+vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept;
+
 // Waits for work the game UI started on its own threads (the kit atlas
 // drawing). Call it once the scripts have stopped, before the runtime goes.
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept;

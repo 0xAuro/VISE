@@ -8,6 +8,7 @@
 // Wardrobe container = *(inv + 0x90): children at +0x08, u16 count at +0x10.
 // Item: +0x20 GUID (16 bytes), +0x38 info, +0x40 slot hash.
 #include <vise/native_items.hpp>
+#include <vise/weapon_register.hpp>
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
 #include <vise/fault_guard.hpp>
 #include <vise/jump_hook.hpp>
@@ -77,6 +78,10 @@ struct ModItem {
     uint32_t ui_source = 0u;
     uint32_t template_hash = 0u;
     uint32_t name_text = 0u;
+    // Icon key swap applied to the cloned UI raw records (0 = keep).
+    uint64_t icon_from = 0u;
+    uint64_t icon_to = 0u;
+    uint32_t last_icon_swapped = 0u;
     // Set once ui_apply has looked for the game's own UI entry of the hash
     // (items registered from the preload list get their UI data later, on
     // the script thread).
@@ -1249,7 +1254,7 @@ bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t
 // every name label hold exactly that text hash (adding a LABEL_TYPE_LABEL
 // label when the source has none).
 bool ui_clone(uintptr_t base, const uint8_t* src, uint32_t src_key, uint32_t key, uint32_t name_text,
-              uint8_t* out)
+              uint8_t* out, uint64_t icon_from, uint64_t icon_to, uint32_t& icon_swapped)
 {
     std::memcpy(out, src, ui_entry_size);
     std::memcpy(out, &key, 4u);
@@ -1314,6 +1319,9 @@ bool ui_clone(uintptr_t base, const uint8_t* src, uint32_t src_key, uint32_t key
         if (!nrecs)
             return false;
         std::memcpy(nrecs, recs, static_cast<std::size_t>(nr) * ui_record_size);
+        if (icon_from != 0u && icon_to != 0u && icon_from != icon_to)
+            icon_swapped = weapon_replace_u64(nrecs, static_cast<std::size_t>(nr) * ui_record_size,
+                                              icon_from, icon_to);
     }
     std::memcpy(out + 0x20u, &nrecs, 8u);
     return true;
@@ -1352,7 +1360,9 @@ void ui_thunk(void* user)
         }
         if (src) {
         alignas(16) uint8_t e[ui_entry_size];
-        if (!ui_clone(c.base, src, source_key, hash, item.name_text, e))
+        item.last_icon_swapped = 0u;
+        if (!ui_clone(c.base, src, source_key, hash, item.name_text, e, item.icon_from, item.icon_to,
+                      item.last_icon_swapped))
             c.result = -4;
         else
             c.result = table_put(c.base, mgr, ui_table, e) ? 1 : -5;
@@ -1880,6 +1890,73 @@ using native_clothing::bytes_match;
 
 } // namespace
 
+// Programmatic weapon-item setup: clone the template item record/UI data,
+// swap the stock icon key in the cloned raw records, and serve the label on
+// the item's name labels through joaat("vise_item_<hex>"). Script thread only.
+int32_t native_item_register_labeled(uint32_t hash, uint32_t template_hash, const char* label,
+                                     uint64_t template_icon_key, uint64_t icon_key,
+                                     uint32_t* out_label_text, uint32_t* out_icon_swapped) noexcept
+{
+    if (out_label_text)
+        *out_label_text = 0u;
+    if (out_icon_swapped)
+        *out_icon_swapped = 0u;
+    if (hash == 0u || template_hash == 0u)
+        return 0;
+    State* s = g_state;
+    if (!s || s->disabled || s->stopping || !ready())
+        return -1;
+    int32_t added = 0;
+    try {
+        std::lock_guard<std::mutex> lock(s->add_mu);
+        added = add_item_locked(hash, template_hash, true);
+    } catch (...) {
+        return -1;
+    }
+    if (added == -2)
+        return -2;
+    if (added != 1) {
+        // Already registered by an earlier call, or refused: only continue
+        // when the mod item exists so retries can finish label/icon setup.
+        if (!find_mod_item(hash))
+            return added == 0 ? 0 : added;
+    }
+    ModItem* item = find_mod_item(hash);
+    if (!item)
+        return 0;
+    item->icon_from = template_icon_key;
+    item->icon_to = icon_key;
+    item->last_icon_swapped = 0u;
+    uint32_t text = 0u;
+    const bool has_label = label != nullptr && label[0] != '\0';
+    if (has_label) {
+        WordsRead w{};
+        if (!read_words_arg(label, w))
+            return -4;
+        char name[32];
+        std::snprintf(name, sizeof(name), "vise_item_%08x", hash);
+        text = joaat(name);
+        if (text == 0u)
+            text = 1u;
+        try {
+            if (!ensure_text_hook() || !text_put(text, w))
+                return -4;
+        } catch (...) {
+            return -4;
+        }
+        item->name_dirty = item->name_dirty || item->name_text != text;
+        item->name_text = text;
+    }
+    const int32_t ui = ui_apply(*item, true);
+    if (out_label_text)
+        *out_label_text = has_label ? text : item->name_text;
+    if (out_icon_swapped)
+        *out_icon_swapped = item->last_icon_swapped;
+    logf(ui <= 0, "VISE weapon item %08X = \"%s\": UI data %d, icon swapped %u", hash,
+         has_label ? label : "", ui, item->last_icon_swapped);
+    return ui > 0 ? 1 : ui;
+}
+
 vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_base,
                                     uint32_t image_size, NativeItemsThreadReady thread_ready,
                                     NativeItemsLog log) noexcept
@@ -2035,6 +2112,7 @@ vise_status_t register_native_items(NativeRegistry&, uintptr_t, uint32_t, Native
 void keep_native_items() noexcept {}
 void shutdown_native_items() noexcept {}
 bool native_mod_item_known(uint32_t) noexcept { return false; }
+int32_t native_item_register_labeled(uint32_t, uint32_t, const char*, uint64_t, uint64_t, uint32_t*, uint32_t*) noexcept { return 0; }
 void restore_native_clothing_arrays(bool) noexcept {}
 } // namespace vise::core
 #endif

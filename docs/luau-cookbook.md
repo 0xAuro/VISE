@@ -1590,6 +1590,32 @@ local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PI
 - `count` is 1 to 65535; an item hash of 0, a count out of range or a fit above 3 is an invalid argument.
 - Offered only on build `1.0.2.1`, where the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_GIVE_ITEM_TO_PED")`.
 
+### Registering a Standalone Custom Weapon
+
+`vise.weapon.register(opts)` registers a full standalone weapon on build `1.0.2.1` - its own weapon hash and weaponspec/item hash, a display label, an icon key swap, and its own native drop identity - by cloning a stock weapon's `CWeaponInfo` and weaponspec rows plus its item record/UI data. No archive rebuild is needed:
+
+```luau
+if vise.weapon.can_register() then
+    local ok, info = vise.weapon.register({
+        name = "weapon_melee_katana",
+        spec = "weaponspec_melee_katana_default",
+        template = "weaponspec_melee_machete_default", -- stock template; also gives its icon key
+        label = "Katana",
+        icon = "weaponspec_melee_katana_default", -- add this texture with stream-texture.py add
+    })
+    if ok then
+        vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, info.item_hash, 1)
+    end
+end
+```
+
+- `name`/`spec` are strings hashed with `vise.joaat` or explicit u32 numbers. `spec` defaults to `name`.
+- `label` is served for the new weaponspec label, the cloned item name labels and dropped pickups. Omit it to keep the template name.
+- `icon` is a texture name (hashed with MM3-64, the pool key) or a `"0x..."` 64-bit key; `template_icon` overrides the stock key to swap in the cloned UI raw records (defaults to the `template` string when it is a `weaponspec_*` name).
+- Drops stay native: the cloned spec/item and served label/icon make the dropped pickup carry the new hashes. `droppable` defaults to `true`; `false` is refused.
+- Same request again is success and keeps the first registration; rows stay until VISE shuts down. Call it on a script tick.
+- Stats, animations, audio and model remain the template's. See [Custom weapons](custom-weapons.md) for the full options/result, icon texture steps, limits and the runnable `scripts/examples/custom_weapon_demo.luau`.
+
 ---
 
 ## Subtitles, wardrobe, and story-flow inspection

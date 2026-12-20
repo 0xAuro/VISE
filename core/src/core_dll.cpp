@@ -51,6 +51,7 @@
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
 #include <vise/item_catalog.hpp>
+#include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
 #include <vise/native_store.hpp>
@@ -4061,6 +4062,412 @@ private:
     }
 };
 
+
+// Standalone weapons and weaponspecs (vise.weapon.register_weapon). Clones
+// the stock template's CWeaponInfo and weaponspec rows into game-owned blocks
+// within the item DB offset window, publishes sorted offset tables, then lets
+// the item hook clone the template item record/UI data, swap the icon key and
+// serve the label through the game's text paths. See weapon_register.hpp for
+// the layout facts.
+struct WeaponRegisterBridge {
+    static constexpr uint32_t kGameAllocRva = 0x4D9C140u; // 0x04D9C140, (align, size) -> ptr
+    static constexpr std::array<uint8_t, 10> kGameAllocBytes{
+        0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1, 0x48, 0x89, 0xC2, 0xE9};
+    using GameAllocFn = void* (*)(uint64_t align, uint64_t size);
+
+    struct ReadyWork {
+        const WeaponRegisterBridge* self = nullptr;
+        bool ready = false;
+    };
+    struct RegisterWork {
+        WeaponRegisterBridge* self = nullptr;
+        vise::core::WeaponRegisterRequest request{};
+        vise::core::WeaponInfoRecord record{};
+        vise_status_t status = VISE_ERR_INTERNAL;
+    };
+    struct RestoreWork {
+        WeaponRegisterBridge* self = nullptr;
+    };
+
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    bool alloc_ok = false;
+    GameAllocFn alloc_fn = nullptr;
+    vise::core::WeaponRegistry registry{};
+    vise_weapon_api_v1 api_table{};
+    uint64_t last_label_tick_ms = 0u;
+
+    WeaponRegisterBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_weapon_api_v1));
+        api_table.version = VISE_WEAPON_API_VERSION;
+        api_table.ctx = this;
+        api_table.register_weapon = &WeaponRegisterBridge::c_register_weapon;
+        api_table.is_registered = &WeaponRegisterBridge::c_is_registered;
+        api_table.registered_count = &WeaponRegisterBridge::c_registered_count;
+        api_table.list_registered = &WeaponRegisterBridge::c_list_registered;
+        api_table.is_available = &WeaponRegisterBridge::c_is_available;
+    }
+
+    ~WeaponRegisterBridge() noexcept { shutdown(); }
+
+    void locate(uint64_t base, uint32_t size) noexcept
+    {
+        image_base = base;
+        image_size = size;
+        alloc_ok = false;
+        alloc_fn = nullptr;
+        const bool fits = size > 0x0AB83EC8u && 0x0AB83EC8u <= size && 0x04D9C140u + 10u <= size;
+        if (fits && base != 0u) {
+            const auto address = static_cast<uintptr_t>(base + kGameAllocRva);
+            // Faulted prologue reads as "no match" so a hole in the image cannot take down init.
+            alloc_ok = code_bytes_match(reinterpret_cast<const void*>(address), kGameAllocBytes);
+            if (alloc_ok)
+                alloc_fn = reinterpret_cast<GameAllocFn>(address);
+        }
+        log_runtime_message(fits ? VISE_LOG_INFO : VISE_LOG_WARN,
+                            fits ? "weapon catalog: watching 1.0.2.1 weapon and weaponspec singletons"
+                                 : "weapon catalog: weapon singleton RVAs are outside the image");
+        if (fits && !alloc_ok)
+            log_runtime_message(VISE_LOG_WARN,
+                                "weapon catalog: game allocator does not match 1.0.2.1; entries stay "
+                                "unavailable");
+    }
+
+    void shutdown() noexcept
+    {
+        if (!registry.enter())
+            return;
+        RestoreWork work{this};
+        const auto fault = vise::core::invoke_guarded(&WeaponRegisterBridge::restore_thunk, &work);
+        if (fault.faulted)
+            log_runtime_fault("weapon catalog restore faulted: ", nullptr, fault);
+        registry.leave();
+    }
+
+    void tick() noexcept
+    {
+        if (image_base == 0u)
+            return;
+        const uint64_t now = ::GetTickCount64();
+        if (last_label_tick_ms != 0u && now - last_label_tick_ms < 1000u)
+            return;
+        last_label_tick_ms = now;
+        if (!registry.enter())
+            return;
+        std::array<vise::core::WeaponInfoRecord, vise::core::kWeaponMaxCustom> rows{};
+        uint32_t count = 0u;
+        const auto listed = registry.list_registered(rows.data(), static_cast<uint32_t>(rows.size()),
+                                                     &count);
+        if (listed == VISE_OK) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                const auto& row = rows[i];
+                if (!row.label || row.label[0] == '\0')
+                    continue;
+                (void)vise::core::game_ui_text_override(g_game_ui, row.spec_hash, row.label);
+                if (row.label_text != 0u && row.label_text != row.spec_hash)
+                    (void)vise::core::game_ui_text_override(g_game_ui, row.label_text, row.label);
+            }
+        }
+        registry.leave();
+    }
+
+    const vise_weapon_api_v1* api() noexcept { return &api_table; }
+
+    // Must run under invoke_guarded. Reads the catalog globals and checks the
+    // two headers; fills the view with the live allocator and item hook.
+    bool resolve_live(vise::core::WeaponTablesView& view) const noexcept
+    {
+        if (image_base == 0u || image_size == 0u || !alloc_ok || !alloc_fn)
+            return false;
+        if (image_size < sizeof(uint64_t) || 0x0AB83EC0u + 8u > image_size ||
+            0x0A922FC0u + 8u > image_size || 0x0AAE38B8u + 8u > image_size)
+            return false;
+        const auto* image = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base));
+        uint8_t* db = nullptr;
+        auto* weapon_header = static_cast<vise::core::WeaponCatalogHeader*>(nullptr);
+        auto* spec_header = static_cast<vise::core::WeaponCatalogHeader*>(nullptr);
+        uint64_t weapon = 0u;
+        uint64_t spec = 0u;
+        std::memcpy(&db, image + 0x0AB83EC0u, sizeof(db));
+        std::memcpy(&weapon, image + 0x0A922FC0u, sizeof(weapon));
+        std::memcpy(&spec, image + 0x0AAE38B8u, sizeof(spec));
+        weapon_header = reinterpret_cast<vise::core::WeaponCatalogHeader*>(
+            static_cast<uintptr_t>(weapon));
+        spec_header = reinterpret_cast<vise::core::WeaponCatalogHeader*>(
+            static_cast<uintptr_t>(spec));
+        if (!sane(db) || !sane(weapon_header) || !sane(spec_header))
+            return false;
+        if (!header_usable(weapon_header) || !header_usable(spec_header))
+            return false;
+        view.db_base = db;
+        view.weapon_header = weapon_header;
+        view.spec_header = spec_header;
+        view.alloc = &WeaponRegisterBridge::live_alloc;
+        view.alloc_user = const_cast<WeaponRegisterBridge*>(this);
+        view.item_hook = &WeaponRegisterBridge::live_item_hook;
+        view.item_user = const_cast<WeaponRegisterBridge*>(this);
+        return true;
+    }
+
+    static bool sane(const void* pointer) noexcept
+    {
+        const auto address = reinterpret_cast<uintptr_t>(pointer);
+        return pointer != nullptr && address >= 0x10000u &&
+               address <= 0x00007FFFFFFEFFFFull;
+    }
+
+    static bool header_usable(const vise::core::WeaponCatalogHeader* header) noexcept
+    {
+        if (!header || !sane(header) || (reinterpret_cast<uintptr_t>(header) & 7u) != 0u)
+            return false;
+        if (header->capacity > vise::core::kWeaponMaxCatalogRows ||
+            header->count > header->capacity)
+            return false;
+        if (header->count > 0u && (header->offsets == 0u || (header->offsets & 3u) != 0u))
+            return false;
+        return true;
+    }
+
+    static void* live_alloc(void* user, size_t size) noexcept
+    {
+        auto* self = static_cast<WeaponRegisterBridge*>(user);
+        if (!self || !self->alloc_fn || size == 0u)
+            return nullptr;
+        return self->alloc_fn(16u, static_cast<uint64_t>(size));
+    }
+
+    static vise_status_t live_item_hook(void* user, const vise::core::WeaponItemHookRequest& request,
+                                        vise::core::WeaponItemHookResult& result) noexcept
+    {
+        (void)user;
+        uint32_t label_text = 0u;
+        uint32_t icon_swapped = 0u;
+        const int32_t status = vise::core::native_item_register_labeled(
+            request.item_hash, request.template_item_hash, request.label, request.template_icon_key,
+            request.icon_key, &label_text, &icon_swapped);
+        result.label_text = label_text;
+        result.icon_swapped = icon_swapped;
+        if (status != 1) {
+            try {
+                log_runtime_message(VISE_LOG_WARN,
+                                    "weapon catalog: item clone for " +
+                                        format_hex_u32(request.item_hash) + " failed (" +
+                                        std::to_string(status) + ")");
+            } catch (...) {
+            }
+            if (status == -2)
+                return VISE_ERR_NOT_FOUND;
+            if (status == -4)
+                return VISE_ERR_INVALID_ARG;
+            return VISE_ERR_UNAVAILABLE;
+        }
+        if (request.label && request.label[0] != '\0') {
+            const vise_status_t label_status =
+                vise::core::game_ui_text_override(g_game_ui, request.item_hash, request.label);
+            if (label_status == VISE_OK) {
+                if (label_text != 0u && label_text != request.item_hash)
+                    (void)vise::core::game_ui_text_override(g_game_ui, label_text, request.label);
+                result.label_served = 1u;
+            }
+        }
+        return VISE_OK;
+    }
+
+    static void ready_thunk(void* user)
+    {
+        auto& work = *static_cast<ReadyWork*>(user);
+        vise::core::WeaponTablesView view{};
+        work.ready = work.self && work.self->resolve_live(view);
+    }
+
+    static void register_thunk(void* user)
+    {
+        auto& work = *static_cast<RegisterWork*>(user);
+        vise::core::WeaponTablesView view{};
+        if (!work.self || !work.self->resolve_live(view)) {
+            work.status = VISE_ERR_UNAVAILABLE;
+            return;
+        }
+        work.status = work.self->registry.register_entered(view, work.request, work.record);
+    }
+
+    static void restore_thunk(void* user)
+    {
+        auto& work = *static_cast<RestoreWork*>(user);
+        if (!work.self)
+            return;
+        vise::core::WeaponTablesView view{};
+        work.self->registry.restore_entered(view);
+    }
+
+    vise_status_t register_live(const vise_weapon_register_v1& item,
+                                vise_weapon_info_v1& out) noexcept
+    {
+        if (!alloc_ok || image_base == 0u)
+            return VISE_ERR_UNAVAILABLE;
+        RegisterWork work{};
+        work.self = this;
+        work.request.weapon_hash = item.weapon_hash;
+        work.request.spec_hash = item.spec_hash;
+        work.request.template_hash = item.template_hash;
+        work.request.template_spec_hash = item.template_spec_hash;
+        work.request.flags = item.flags;
+        work.request.label = item.label;
+        work.request.icon_name = item.icon_name;
+        work.request.template_icon_name = item.template_icon_name;
+        work.request.icon_key = item.icon_key;
+        work.request.template_icon_key = item.template_icon_key;
+        if (!registry.enter())
+            return VISE_ERR_INTERNAL;
+        const auto fault = vise::core::invoke_guarded(&WeaponRegisterBridge::register_thunk, &work);
+        if (fault.faulted) {
+            RestoreWork restore{this};
+            const auto restore_fault =
+                vise::core::invoke_guarded(&WeaponRegisterBridge::restore_thunk, &restore);
+            registry.leave();
+            if (restore_fault.faulted)
+                log_runtime_fault("weapon catalog restore after register faulted: ", nullptr,
+                                  restore_fault);
+            log_runtime_fault("weapon catalog register faulted; rows rolled back: ", item.label, fault);
+            return VISE_ERR_INTERNAL;
+        }
+        registry.leave();
+        if (work.status != VISE_OK)
+            return work.status;
+        const uint32_t size = out.size;
+        out.weapon_hash = work.record.weapon_hash;
+        out.spec_hash = work.record.spec_hash;
+        out.template_weapon_hash = work.record.template_weapon_hash;
+        out.template_spec_hash = work.record.template_spec_hash;
+        out.label_text = work.record.label_text;
+        out.icon_key = work.record.icon_key;
+        out.template_icon_key = work.record.template_icon_key;
+        out.icon_swapped = work.record.icon_swapped;
+        out.droppable = work.record.droppable;
+        out.label = work.record.label;
+        out.icon_name = work.record.icon_name;
+        out.size = size;
+        log_runtime_message(VISE_LOG_INFO,
+                            "weapon catalog: registered " + format_hex_u32(out.weapon_hash) +
+                                " / spec " + format_hex_u32(out.spec_hash) + " from " +
+                                format_hex_u32(out.template_weapon_hash) + " / " +
+                                format_hex_u32(out.template_spec_hash));
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_register_weapon(void* ctx,
+                                                     const vise_weapon_register_v1* request,
+                                                     vise_weapon_info_v1* out) noexcept
+    {
+        if (!ctx || !request || !out)
+            return VISE_ERR_INVALID_ARG;
+        if (request->size < sizeof(vise_weapon_register_v1) || out->size < sizeof(vise_weapon_info_v1))
+            return VISE_ERR_ABI_MISMATCH;
+        try {
+            return static_cast<WeaponRegisterBridge*>(ctx)->register_live(*request, *out);
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_registered(void* ctx, uint32_t weapon_or_spec_hash) noexcept
+    {
+        if (!ctx)
+            return 0;
+        try {
+            return static_cast<WeaponRegisterBridge*>(ctx)->registry.is_registered(weapon_or_spec_hash)
+                       ? 1
+                       : 0;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    static uint32_t VISE_CALL c_registered_count(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0u;
+        try {
+            return static_cast<WeaponRegisterBridge*>(ctx)->registry.registered_count();
+        } catch (...) {
+            return 0u;
+        }
+    }
+
+    static vise_status_t VISE_CALL c_list_registered(void* ctx, vise_weapon_info_v1* out,
+                                                     uint32_t cap, uint32_t* out_count) noexcept
+    {
+        if (!ctx || !out_count)
+            return VISE_ERR_INVALID_ARG;
+        if (cap == 0u) {
+            *out_count = 0u;
+            return VISE_OK;
+        }
+        if (!out)
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t limit = std::min(cap, vise::core::kWeaponMaxCustom);
+        for (uint32_t i = 0u; i < limit; ++i) {
+            if (out[i].size < sizeof(vise_weapon_info_v1))
+                return VISE_ERR_ABI_MISMATCH;
+        }
+        try {
+            std::array<vise::core::WeaponInfoRecord, vise::core::kWeaponMaxCustom> rows{};
+            uint32_t count = 0u;
+            const auto status = static_cast<WeaponRegisterBridge*>(ctx)->registry.list_registered(
+                rows.data(), limit, &count);
+            if (status != VISE_OK)
+                return status;
+            if (count > limit)
+                count = limit;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t size = out[i].size;
+                out[i].weapon_hash = rows[i].weapon_hash;
+                out[i].spec_hash = rows[i].spec_hash;
+                out[i].template_weapon_hash = rows[i].template_weapon_hash;
+                out[i].template_spec_hash = rows[i].template_spec_hash;
+                out[i].label_text = rows[i].label_text;
+                out[i].icon_key = rows[i].icon_key;
+                out[i].template_icon_key = rows[i].template_icon_key;
+                out[i].icon_swapped = rows[i].icon_swapped;
+                out[i].droppable = rows[i].droppable;
+                out[i].label = rows[i].label;
+                out[i].icon_name = rows[i].icon_name;
+                out[i].size = size;
+            }
+            *out_count = count;
+            return VISE_OK;
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_available(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        try {
+            ReadyWork work{static_cast<const WeaponRegisterBridge*>(ctx), false};
+            const auto fault = vise::core::invoke_guarded(&WeaponRegisterBridge::ready_thunk, &work);
+            return !fault.faulted && work.ready ? 1 : 0;
+        } catch (...) {
+            return 0;
+        }
+    }
+};
+
+WeaponRegisterBridge* g_weapon_register_bridge = nullptr;
+
+void run_weapon_bridge_tick() noexcept
+{
+    if (g_weapon_register_bridge)
+        g_weapon_register_bridge->tick();
+}
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
@@ -4563,6 +4970,7 @@ void script_tick_detour(void* script_thread)
                                         vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
                                     }
                                     vise::core::keep_native_items();
+                                    run_weapon_bridge_tick();
                                     vise::core::keep_native_store();
                                 }
                             } catch (...) {
@@ -6610,6 +7018,8 @@ private:
             AnimPoseBridge anim_pose_bridge{};
             ShopCatalogBridge shop_catalog_bridge{};
             ItemCatalogBridge item_catalog_bridge{};
+            WeaponRegisterBridge weapon_register_bridge{};
+            g_weapon_register_bridge = &weapon_register_bridge;
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -7392,6 +7802,7 @@ private:
                 shop_catalog_bridge.locate(matched_base, match->identity.image_size);
                 item_catalog_bridge.locate(matched_base, match->identity.image_size,
                                            text_labels_offered ? &text_labels_state : nullptr);
+                weapon_register_bridge.locate(matched_base, match->identity.image_size);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -8935,6 +9346,27 @@ private:
                 }
             }
 
+            const auto luau_set_weapon_bridge =
+                manager.find_loaded_symbol<vise_luau_set_weapon_bridge_fn>(
+                    "vise_luau_set_weapon_bridge", "vise-luau.asi");
+            bool luau_weapon_bound = false;
+            if (luau_set_weapon_bridge != nullptr) {
+                const vise_status_t bound = luau_set_weapon_bridge(weapon_register_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_weapon_bound = true;
+                    const auto* weapon_api = weapon_register_bridge.api();
+                    const bool weapon_ready = weapon_api->is_available &&
+                                              weapon_api->is_available(weapon_api->ctx) != 0;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau weapon catalog bridge bound (ready=") +
+                            (weapon_ready ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau weapon catalog bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -9432,6 +9864,12 @@ private:
                 (void)luau_set_anim_pose_bridge(nullptr);
                 luau_anim_pose_bound = false;
             }
+            if (luau_weapon_bound && luau_set_weapon_bridge != nullptr) {
+                (void)luau_set_weapon_bridge(nullptr);
+                luau_weapon_bound = false;
+            }
+            g_weapon_register_bridge = nullptr;
+            weapon_register_bridge.shutdown();
             if (luau_item_bound && luau_set_item_catalog_bridge != nullptr) {
                 (void)luau_set_item_catalog_bridge(nullptr);
                 luau_item_bound = false;

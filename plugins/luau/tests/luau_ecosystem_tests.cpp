@@ -2,6 +2,7 @@
 #include <vise/game_ui_runtime.hpp>
 #include <vise/mod_package.hpp>
 #include <vise/subtitle.hpp>
+#include <vise/weapon_register.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
@@ -18730,6 +18731,145 @@ bool check_wide(const vise::luau::weapon::WeaponCatalogSnapshot& snap)
     return true;
 }
 
+struct FakeWeaponBridge {
+    uint32_t weapon_hash = 0u;
+    uint32_t spec_hash = 0u;
+    uint32_t template_hash = 0u;
+    uint32_t register_calls = 0u;
+    bool available = true;
+    char label[256]{};
+    char icon_name[256]{};
+    char template_icon_name[256]{};
+    uint64_t icon_key = 0u;
+    uint64_t template_icon_key = 0u;
+
+    static void copy_text(char* out, size_t cap, const char* text) noexcept
+    {
+        if (!out || cap == 0u)
+            return;
+        out[0] = '\0';
+        if (!text)
+            return;
+        size_t i = 0u;
+        for (; i + 1u < cap && text[i] != '\0'; ++i)
+            out[i] = text[i];
+        out[i] = '\0';
+    }
+
+    static vise_status_t VISE_CALL register_weapon(void* ctx,
+                                                   const vise_weapon_register_v1* request,
+                                                   vise_weapon_info_v1* out) noexcept
+    {
+        auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!request || !out)
+            return VISE_ERR_INVALID_ARG;
+        ++self.register_calls;
+        self.weapon_hash = request->weapon_hash;
+        self.spec_hash = request->spec_hash;
+        self.template_hash = request->template_hash;
+        self.icon_key = request->icon_key;
+        self.template_icon_key = request->template_icon_key;
+        copy_text(self.label, sizeof(self.label), request->label);
+        copy_text(self.icon_name, sizeof(self.icon_name), request->icon_name);
+        copy_text(self.template_icon_name, sizeof(self.template_icon_name),
+                  request->template_icon_name);
+        out->weapon_hash = request->weapon_hash;
+        out->spec_hash = request->spec_hash;
+        out->template_weapon_hash = 0x28950C71u;
+        out->template_spec_hash = 0xED6E6008u;
+        out->label_text = 0x1234u;
+        out->icon_key = request->icon_key != 0u ? request->icon_key : 0x0123456789ABCDEFull;
+        out->template_icon_key = request->template_icon_key != 0u ? request->template_icon_key
+                                                                   : 0x35033DB14F5A016Eull;
+        out->icon_swapped = 3u;
+        out->droppable = 1u;
+        out->label = request->label;
+        out->icon_name = request->icon_name;
+        return VISE_OK;
+    }
+
+    static int32_t VISE_CALL is_registered(void* ctx, uint32_t key) noexcept
+    {
+        const auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        return key != 0u && (key == self.weapon_hash || key == self.spec_hash) ? 1 : 0;
+    }
+
+    static uint32_t VISE_CALL registered_count(void* ctx) noexcept
+    {
+        return static_cast<FakeWeaponBridge*>(ctx)->register_calls != 0u ? 1u : 0u;
+    }
+
+    static vise_status_t VISE_CALL list_registered(void* ctx, vise_weapon_info_v1* out,
+                                                   uint32_t cap, uint32_t* out_count) noexcept
+    {
+        const auto& self = *static_cast<FakeWeaponBridge*>(ctx);
+        if (!out_count)
+            return VISE_ERR_INVALID_ARG;
+        if (cap == 0u || !out || self.register_calls == 0u) {
+            *out_count = 0u;
+            return VISE_OK;
+        }
+        if (out[0].size < sizeof(vise_weapon_info_v1))
+            return VISE_ERR_ABI_MISMATCH;
+        out[0].weapon_hash = self.weapon_hash;
+        out[0].spec_hash = self.spec_hash;
+        out[0].template_weapon_hash = 0x28950C71u;
+        out[0].template_spec_hash = 0xED6E6008u;
+        out[0].label_text = 0x1234u;
+        out[0].icon_key = self.icon_key;
+        out[0].template_icon_key = self.template_icon_key;
+        out[0].icon_swapped = 3u;
+        out[0].droppable = 1u;
+        out[0].label = self.label[0] != '\0' ? self.label : nullptr;
+        out[0].icon_name = self.icon_name[0] != '\0' ? self.icon_name : nullptr;
+        *out_count = 1u;
+        return VISE_OK;
+    }
+
+    static int32_t VISE_CALL is_available(void* ctx) noexcept
+    {
+        return static_cast<FakeWeaponBridge*>(ctx)->available ? 1 : 0;
+    }
+};
+
+const char kWeaponRegisterBridgeScript[] = R"lua(
+local ok, info = vise.weapon.register({
+    name = "WEAPON_VISE_KATANA",
+    spec = "WEAPONSPEC_VISE_KATANA_DEFAULT",
+    template = "WEAPONSPEC_MELEE_MACHETE_DEFAULT",
+    label = "Katana",
+    icon = "weaponspec_vise_katana_default",
+})
+assert(ok == true)
+assert(info.weapon_hash == vise.joaat("WEAPON_VISE_KATANA"))
+assert(info.spec_hash == vise.joaat("WEAPONSPEC_VISE_KATANA_DEFAULT"))
+assert(info.item_hash == info.spec_hash)
+assert(info.template_weapon_hash == 0x28950C71)
+assert(info.template_spec_hash == 0xED6E6008)
+assert(info.label == "Katana")
+assert(info.label_text == 0x1234)
+assert(info.icon == "weaponspec_vise_katana_default")
+assert(info.icon_key == "0x0123456789ABCDEF")
+assert(info.template_icon_key == "0x35033DB14F5A016E")
+assert(info.icon_swapped == 3)
+assert(info.droppable == true)
+assert(vise.weapon.can_register() == true)
+assert(vise.weapon.is_registered("WEAPON_VISE_KATANA") == true)
+assert(vise.weapon.is_registered("WEAPONSPEC_VISE_KATANA_DEFAULT") == true)
+assert(vise.weapon.is_registered("NOPE") == false)
+assert(vise.weapon.registered_count() == 1)
+local rows = vise.weapon.list_registered()
+assert(#rows == 1)
+assert(rows[1].weapon_hash == info.weapon_hash and rows[1].label == "Katana")
+local bad, why = vise.weapon.register({ name = "", template = "WEAPON_TEST_PISTOL" })
+assert(bad == false and type(why) == "string")
+bad, why = vise.weapon.register({ name = "X", template = "Y", droppable = false })
+assert(bad == false and why == "droppable=false is not supported; weapons drop natively")
+bad, why = vise.weapon.register({ name = "X", template = 1.5 })
+assert(bad == false and why == "invalid template")
+vise.log("weapon_register_bridge_ok")
+)lua";
+
 const char kOfflineWeaponScript[] = R"lua(
 assert(type(vise.weapon) == "table")
 assert(type(vise.weapon.is_available) == "function")
@@ -18775,6 +18915,24 @@ assert(#ammo.ammo == 0)
 assert(vise.weapon.default_ammo("WEAPON_TEST_PISTOL") == nil)
 assert(vise.weapon.default_ammo(0x14982FDF) == nil)
 assert(vise.weapon.default_ammo(1.5) == nil)
+assert(type(vise.weapon.can_register) == "function")
+assert(type(vise.weapon.register) == "function")
+assert(type(vise.weapon.is_registered) == "function")
+assert(type(vise.weapon.registered_count) == "function")
+assert(type(vise.weapon.list_registered) == "function")
+assert(vise.weapon.can_register() == false)
+local ok_register, reason = vise.weapon.register({
+    name = "WEAPON_TEST_OFFLINE",
+    template = "WEAPON_TEST_PISTOL",
+})
+assert(ok_register == false and reason == "weapon registration unavailable")
+assert(vise.weapon.is_registered("WEAPON_TEST_OFFLINE") == false)
+assert(vise.weapon.registered_count() == 0)
+assert(#vise.weapon.list_registered() == 0)
+local bad_call, bad_reason = vise.weapon.register()
+assert(bad_call == false and type(bad_reason) == "string")
+bad_call, bad_reason = vise.weapon.register(1)
+assert(bad_call == false and type(bad_reason) == "string")
 vise.log("weapon_catalog_offline_ok")
 )lua";
 
@@ -19081,6 +19239,32 @@ bool weapon_catalog_tests()
 
     Host live;
     CHECK(live.start());
+    {
+        using SetWeaponBridge = vise_status_t (VISE_CALL*)(const vise_weapon_api_v1*);
+        const auto set_bridge = live.module.symbol<SetWeaponBridge>("vise_luau_set_weapon_bridge");
+        CHECK(set_bridge != nullptr);
+        FakeWeaponBridge fake{};
+        vise_weapon_api_v1 api{};
+        api.size = static_cast<uint32_t>(sizeof(api));
+        api.version = VISE_WEAPON_API_VERSION;
+        api.ctx = &fake;
+        api.register_weapon = &FakeWeaponBridge::register_weapon;
+        api.is_registered = &FakeWeaponBridge::is_registered;
+        api.registered_count = &FakeWeaponBridge::registered_count;
+        api.list_registered = &FakeWeaponBridge::list_registered;
+        api.is_available = &FakeWeaponBridge::is_available;
+        CHECK(set_bridge(&api) == VISE_OK);
+        if (!run_logged(live, kWeaponRegisterBridgeScript, "weapon_register_bridge_ok"))
+            return false;
+        CHECK(fake.register_calls == 1u);
+        CHECK(fake.weapon_hash == vise::luau::weapon::joaat32("WEAPON_VISE_KATANA"));
+        CHECK(fake.spec_hash == vise::luau::weapon::joaat32("WEAPONSPEC_VISE_KATANA_DEFAULT"));
+        CHECK(fake.template_hash == vise::luau::weapon::joaat32("WEAPONSPEC_MELEE_MACHETE_DEFAULT"));
+        CHECK(std::strcmp(fake.label, "Katana") == 0);
+        CHECK(std::strcmp(fake.icon_name, "weaponspec_vise_katana_default") == 0);
+        CHECK(std::strcmp(fake.template_icon_name, "WEAPONSPEC_MELEE_MACHETE_DEFAULT") == 0);
+        CHECK(set_bridge(nullptr) == VISE_OK);
+    }
     using SetWeaponCatalog = void (VISE_CALL*)(std::uintptr_t, vise::luau::weapon::ReadMemFn, void*);
     const auto set_catalog = live.module.symbol<SetWeaponCatalog>("vise_luau_set_test_weapon_catalog");
     CHECK(set_catalog != nullptr);
