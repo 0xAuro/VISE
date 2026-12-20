@@ -4482,6 +4482,7 @@ vise_status_t pause_row_add_impl(
     free_slot->label = label_hash;
     free_slot->button = button_hash;
     free_slot->icon_index = 5u;
+    free_slot->texture_icon = 0u;
     free_slot->body = text;
     free_slot->widget = nullptr;
     free_slot->page = 0u;
@@ -18092,6 +18093,8 @@ vise_status_t game_ui_pause_plugin_row_remove(
             row.id = 0u;
             row.label = 0u;
             row.button = 0u;
+            row.icon_index = 5u;
+            row.texture_icon = 0u;
             row.body.clear();
             row.widget = nullptr;
             row.page = 0u;

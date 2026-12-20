@@ -49,9 +49,9 @@ Larger future descriptors are accepted. `flags` remains zero.
   icon has no verified operation yet.
 - `VISE_PAUSE_ICON_STOCK` (2) clones stock child `icon_index` (0..5), including
   its icon. `icon_index` 6 clones Settings and replaces its pause icon texture
-  pair (`0x0BC80642` / `0xBD1D2485` in texture set `0xF12C8D5E71C5119B`) with
-  the stock Quit door/exit icon. The custom label replaces text hashes found on
-  that template.
+  pair with the stock Quit door/exit icon (`0x0BC80642` normal / `0xBD1D2485`
+  focused in texture set `0xF12C8D5E71C5119B`). The custom label replaces text
+  hashes found on that template.
 - `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key:
   no pause texture field has been verified. Phone texture offsets do not apply.
 
