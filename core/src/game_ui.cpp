@@ -18691,6 +18691,7 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept
         std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
         runtime.prompt_stack_ready = false;
         runtime.prompt_stack_entries = {};
+        runtime.prompt_stack_seq = 0u;
         runtime.prompt_stack_overflow_ms = 0u;
     }
     stop_opened_poller(runtime);
@@ -18704,6 +18705,7 @@ void game_ui_set_prompt_stack_ready(GameUiRuntime& runtime, bool ready) noexcept
     runtime.prompt_stack_ready = ready;
     if (!ready) {
         runtime.prompt_stack_entries = {};
+        runtime.prompt_stack_seq = 0u;
         runtime.prompt_stack_overflow_ms = 0u;
     }
 }
@@ -18715,38 +18717,44 @@ void game_ui_record_observed_prompt(
         return;
     std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
     runtime.prompt_stack_ready = true;
+    const uint64_t next_seq = ++runtime.prompt_stack_seq;
     constexpr uint64_t kMaxKeepMs = 5000u;
     size_t free_idx = runtime.prompt_stack_entries.size();
     size_t oldest_idx = 0u;
     uint64_t oldest_ms = UINT64_MAX;
+    uint64_t oldest_seq = UINT64_MAX;
     for (size_t i = 0; i < runtime.prompt_stack_entries.size(); ++i) {
         auto& e = runtime.prompt_stack_entries[i];
         if (e.hash == hash) {
             e.seen_ms = now_ms;
+            e.seq = next_seq;
             return;
         }
         const bool stale = e.hash == 0u || (now_ms >= e.seen_ms && now_ms - e.seen_ms > kMaxKeepMs);
         if (stale && free_idx == runtime.prompt_stack_entries.size())
             free_idx = i;
-        if (e.seen_ms < oldest_ms) {
+        if (e.seen_ms < oldest_ms || (e.seen_ms == oldest_ms && e.seq < oldest_seq)) {
             oldest_ms = e.seen_ms;
+            oldest_seq = e.seq;
             oldest_idx = i;
         }
     }
     if (free_idx < runtime.prompt_stack_entries.size()) {
-        runtime.prompt_stack_entries[free_idx] = {hash, now_ms};
+        runtime.prompt_stack_entries[free_idx] = {hash, now_ms, next_seq};
     } else {
-        // Evict the oldest entry so the 16 most recent prompts are always retained.
-        runtime.prompt_stack_entries[oldest_idx] = {hash, now_ms};
+        // Evict the oldest entry (tie-broken by sequence order) so the 16 most recent stay.
+        runtime.prompt_stack_entries[oldest_idx] = {hash, now_ms, next_seq};
         runtime.prompt_stack_overflow_ms = now_ms;
     }
 }
 
-static vise_status_t VISE_CALL api_prompt_stack_snapshot(
-    void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack) noexcept
+vise_status_t game_ui_prompt_stack_snapshot_at(
+    GameUiRuntime& runtime,
+    uint32_t window_ms,
+    uint64_t now_ms,
+    vise_gameui_prompt_stack_v1* out_stack) noexcept
 {
-    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
-    if (!runtime || !out_stack || out_stack->size < sizeof(vise_gameui_prompt_stack_v1))
+    if (!out_stack || out_stack->size < sizeof(vise_gameui_prompt_stack_v1))
         return VISE_ERR_INVALID_ARG;
     const uint32_t kept_size = out_stack->size;
     *out_stack = {};
@@ -18754,25 +18762,34 @@ static vise_status_t VISE_CALL api_prompt_stack_snapshot(
 
     const uint64_t effective_window =
         window_ms == 0u ? 250u : (window_ms > 5000u ? 5000u : static_cast<uint64_t>(window_ms));
-    const uint64_t now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
 
-    std::lock_guard<std::mutex> guard(runtime->prompt_stack_mutex);
-    if (!runtime->prompt_stack_ready)
+    std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+    if (!runtime.prompt_stack_ready)
         return VISE_ERR_NOT_SUPPORTED;
     uint32_t out_n = 0u;
-    for (const auto& e : runtime->prompt_stack_entries) {
+    for (const auto& e : runtime.prompt_stack_entries) {
         if (e.hash == 0u || now_ms < e.seen_ms || (now_ms - e.seen_ms) > effective_window)
             continue;
         if (out_n < 16u)
             out_stack->hashes[out_n++] = e.hash;
     }
     out_stack->count = out_n;
-    const uint64_t ov = runtime->prompt_stack_overflow_ms;
+    const uint64_t ov = runtime.prompt_stack_overflow_ms;
     out_stack->truncated = (ov != 0u && now_ms >= ov && (now_ms - ov) <= effective_window) ? 1u : 0u;
     return VISE_OK;
+}
+
+static vise_status_t VISE_CALL api_prompt_stack_snapshot(
+    void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    return game_ui_prompt_stack_snapshot_at(*runtime, window_ms, now_ms, out_stack);
 }
 
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)

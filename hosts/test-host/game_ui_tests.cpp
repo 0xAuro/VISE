@@ -10296,29 +10296,41 @@ bool test_prompt_stack_snapshot()
     stack.size = sizeof(stack);
     CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_NOT_SUPPORTED);
 
-    // Ready with 0 entries returns VISE_OK and count 0
+    // Ready with 0 entries returns VISE_OK and count 0 (public API smoke check)
     game_ui_set_prompt_stack_ready(runtime, true);
     CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_OK);
     CHECK(stack.count == 0u && stack.truncated == 0u);
 
-    const uint64_t now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-
-    // Deduplication and window filtering
-    game_ui_record_observed_prompt(runtime, 0u, now_ms);
-    game_ui_record_observed_prompt(runtime, 0x5596A781u, now_ms);
-    game_ui_record_observed_prompt(runtime, 0x5596A781u, now_ms);
-    game_ui_record_observed_prompt(runtime, 0x11111111u, now_ms > 2000u ? now_ms - 2000u : 0u);
-    CHECK(api->prompt_stack_snapshot(api->ctx, 250u, &stack) == VISE_OK);
+    // Controlled clock: deduplication and window filtering
+    constexpr uint64_t kT0 = 10000u;
+    game_ui_record_observed_prompt(runtime, 0u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x11111111u, kT0 - 2000u);
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 50u, &stack) == VISE_OK);
     CHECK(stack.count == 1u && stack.hashes[0] == 0x5596A781u && stack.truncated == 0u);
 
-    // 16-entry cap + truncated flag
+    // Same-millisecond 18-entry insert retains the last 16 (hashes 0x1003..0x1012)
+    game_ui_set_prompt_stack_ready(runtime, false);
+    game_ui_set_prompt_stack_ready(runtime, true);
     for (uint32_t i = 1u; i <= 18u; ++i)
-        game_ui_record_observed_prompt(runtime, 0x1000u + i, now_ms);
-    CHECK(api->prompt_stack_snapshot(api->ctx, 500u, &stack) == VISE_OK);
+        game_ui_record_observed_prompt(runtime, 0x1000u + i, kT0);
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 500u, kT0, &stack) == VISE_OK);
     CHECK(stack.count == 16u && stack.truncated == 1u);
+    auto has_hash = [&](uint32_t h) {
+        for (uint32_t i = 0u; i < stack.count; ++i) {
+            if (stack.hashes[i] == h)
+                return true;
+        }
+        return false;
+    };
+    CHECK(!has_hash(0x1001u) && !has_hash(0x1002u));
+    for (uint32_t i = 3u; i <= 18u; ++i)
+        CHECK(has_hash(0x1000u + i));
+
+    // Overflow flag expires with the window
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 500u, &stack) == VISE_OK);
+    CHECK(stack.count == 0u && stack.truncated == 0u);
 
     // Shutdown clears state
     game_ui_shutdown(runtime);
