@@ -1,0 +1,156 @@
+#pragma once
+
+#include <vise/fault_guard.hpp>
+#include <vise/jump_hook.hpp>
+#include <vise/native_registry.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+namespace vise::core::native_clothing {
+
+inline bool image_range(uintptr_t base, uint32_t size, uintptr_t rva, std::size_t length) noexcept
+{
+    return base != 0u && base <= UINTPTR_MAX - size && rva <= size && length <= size - rva;
+}
+
+inline bool read_bytes(const void* source, void* destination, std::size_t size) noexcept
+{
+    struct Copy { const void* source; void* destination; std::size_t size; } copy{source, destination, size};
+    return !invoke_guarded([](void* user) {
+        const auto& c = *static_cast<Copy*>(user);
+        std::memcpy(c.destination, c.source, c.size);
+    }, &copy).faulted;
+}
+
+inline bool bytes_match(uintptr_t base, uint32_t size, uintptr_t rva, const uint8_t* bytes,
+                        std::size_t length) noexcept
+{
+    std::array<uint8_t, 64> actual{};
+    return length <= actual.size() && image_range(base, size, rva, length) &&
+           read_bytes(reinterpret_cast<const void*>(base + rva), actual.data(), length) &&
+           std::memcmp(actual.data(), bytes, length) == 0;
+}
+
+// JumpHook keeps published trampolines mapped. On restart keep the first
+// trampoline immutable, including for calls already entering an old detour.
+inline bool install_hook(JumpHook& hook, std::atomic<void*>& original, uintptr_t base, uint32_t size,
+                         uintptr_t rva, void* detour, std::span<const uint8_t> bytes,
+                         std::size_t move_len, std::string& error)
+{
+    if (hook.installed())
+        return true;
+    if (!bytes_match(base, size, rva, bytes.data(), bytes.size())) {
+        error = "game code does not match";
+        return false;
+    }
+    return hook.install(reinterpret_cast<void*>(base + rva), detour, bytes, move_len, std::nullopt,
+                        &error, original.load(std::memory_order_acquire) ? nullptr : &original);
+}
+
+inline bool remove_hook(JumpHook& hook) noexcept
+{
+    return !hook.installed() || hook.uninstall();
+}
+
+// The game owns the replacement arrays and may reclaim them on a database
+// reload. Keep only a bounded journal of published headers. Restore a header
+// only while its owner and our exact replacement are still current.
+struct ArrayEdit {
+    uint8_t* const* owner_slot = nullptr;
+    uint8_t* owner = nullptr;
+    uint8_t* header = nullptr;
+    uint8_t* original = nullptr;
+    uint8_t* replacement = nullptr;
+    uint16_t original_count = 0, original_cap = 0, count = 0, cap = 0;
+};
+inline std::array<ArrayEdit, 8192> array_edits{};
+inline std::size_t array_edit_count = 0u;
+
+template <typename T>
+T read(const uint8_t* p)
+{
+    T result{};
+    std::memcpy(&result, p, sizeof(result));
+    return result;
+}
+
+template <typename T>
+void publish(uint8_t* p, T value)
+{
+    // All game array headers are naturally aligned. Refuse malformed ones
+    // before publishing rather than issuing a torn pointer store.
+    std::atomic_ref<T>(*reinterpret_cast<T*>(p)).store(value, std::memory_order_release);
+}
+
+// Called only on the serialized script dispatch, inside a fault guard.
+inline bool publish_array(uintptr_t owner_slot, uint8_t* owner, uint8_t* header,
+                          uint8_t* replacement, uint16_t count, const uint8_t* expected,
+                          uint16_t expected_count, bool update_capacity = true)
+{
+    if (!owner || !header || !replacement || (reinterpret_cast<uintptr_t>(header) & 7u) != 0u)
+        return false;
+    auto* slot = reinterpret_cast<uint8_t* const*>(owner_slot);
+    if (*slot != owner)
+        return false;
+    const auto old = read<uint8_t*>(header);
+    const auto old_count = read<uint16_t>(header + 8u);
+    const auto old_cap = read<uint16_t>(header + 10u);
+    if (old != expected || old_count != expected_count || count < old_count)
+        return false;
+    const auto cap = update_capacity ? count : old_cap;
+    ArrayEdit* edit = nullptr;
+    for (std::size_t i = array_edit_count; i > 0u; --i) {
+        auto& e = array_edits[i - 1u];
+        if (e.owner_slot == slot && e.owner == owner && e.header == header &&
+            e.replacement == old && e.count == old_count && e.cap == old_cap) {
+            edit = &e;
+            break;
+        }
+    }
+    if (!edit) {
+        if (array_edit_count == array_edits.size())
+            return false;
+        edit = &array_edits[array_edit_count++];
+        *edit = {slot, owner, header, old, replacement, old_count, old_cap, count, cap};
+    } else {
+        edit->replacement = replacement;
+        edit->count = count;
+        edit->cap = cap;
+    }
+    if (update_capacity)
+        publish<uint16_t>(header + 10u, cap);
+    publish<uint8_t*>(header, replacement);
+    publish<uint16_t>(header + 8u, count);
+    return true;
+}
+
+inline void restore_arrays(bool discard = true) noexcept
+{
+    // The dispatch is drained before this runs. A game reload or another
+    // catalog editing a header can invalidate a journal entry; leave it alone.
+    for (std::size_t i = array_edit_count; i > 0u; --i) {
+        auto& e = array_edits[i - 1u];
+        if (!e.owner_slot)
+            continue;
+        (void)invoke_guarded([](void* user) {
+            auto& a = *static_cast<ArrayEdit*>(user);
+            if (*a.owner_slot != a.owner || read<uint8_t*>(a.header) != a.replacement ||
+                read<uint16_t>(a.header + 8u) != a.count || read<uint16_t>(a.header + 10u) != a.cap)
+                return;
+            publish<uint16_t>(a.header + 8u, a.original_count);
+            publish<uint8_t*>(a.header, a.original);
+            publish<uint16_t>(a.header + 10u, a.original_cap);
+            a = {};
+        }, &e);
+        if (discard)
+            e = {};
+    }
+    if (discard)
+        array_edit_count = 0u;
+}
+
+} // namespace vise::core::native_clothing

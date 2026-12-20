@@ -8,7 +8,8 @@
 //     when the game's table has no record for the hash. 1 = ready, 0 = refused.
 // VISE::_WARDROBE_GRANT(hash, slot, mode) -> i32
 //     Creates the item with the game's own item factory and puts it in the
-//     player's wardrobe. slot = wardrobe slot hash (0 = the template's slot).
+//     player's wardrobe. slot = a nonzero wardrobe slot hash (look it up with _WARDROBE_SLOT_OF
+//     when the template is owned).
 //     mode is reserved (pass 1): the item is inserted as a wardrobe child and
 //     registered in the inventory's GUID map.
 //     0 = added, 1 = already owned, negative = refused (see native_items.cpp).
@@ -31,8 +32,7 @@
 //     lookup doesn't know. template_hash 0 takes it off the list. 1 = done,
 //     0 = file not written, -1 = not ready. At start, a non-empty list
 //     installs the lookup hook, a hook on the item loader 0x00CEE290
-//     (registers a listed item the moment the save brings one) and a worker
-//     that registers each listed item once its template is loaded.
+//     (registers a listed item the moment the save brings one).
 // VISE::_WARDROBE_SLOT_OF(hash) -> u32
 //     Slot hash of an owned wardrobe item with that item hash, 0 when none.
 // VISE::_ITEM_SET_ADD_LIKE(item_hash, template_hash) -> i32
@@ -61,10 +61,10 @@
 // FILLOUT_UI_DATA, the LOCALIZATION natives and engine name lookups find the
 // item; keep_native_items() puts the clones back after a table reload.
 //
-// Set arrays are replaced, never edited in place; new memory comes from
-// VirtualAlloc and is never freed, since the game may hold the old pointers.
+// Set arrays are replaced using the game allocator and retained while the
+// game may hold the pointers. Current owned headers are restored at shutdown.
 //
-// Build 1.0.2.1 only: every function used is checked byte for byte first.
+// Build 1.0.2.1 only: selected entry bytes are checked before hooks and calls.
 #include <vise.h>
 #include <vise/native_registry.hpp>
 
@@ -82,5 +82,8 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
 // Call on the game script thread each tick; at most once a second it puts
 // cloned UI data back if the game reloaded its item UI table.
 void keep_native_items() noexcept;
+void shutdown_native_items() noexcept;
+bool native_mod_item_known(uint32_t hash) noexcept;
+void restore_native_clothing_arrays(bool discard = true) noexcept;
 
 } // namespace vise::core

@@ -7423,6 +7423,23 @@ private:
                 }
             }
 
+            struct NativeClothingTeardown {
+                bool active = true;
+                void stop(bool discard = true) noexcept
+                {
+                    if (!active)
+                        return;
+                    active = false;
+                    vise::core::shutdown_native_counter();
+                    vise::core::shutdown_native_store();
+                    vise::core::shutdown_native_items();
+                    vise::core::restore_native_clothing_arrays(discard);
+                }
+                ~NativeClothingTeardown() {
+                    stop();
+                    vise::core::restore_native_clothing_arrays();
+                }
+            } native_clothing_teardown;
             // VISE::_WARDROBE_*: 1.0.2.1 only, verified byte-for-byte against game_scarlett_master.exe.
             if (matched_profile->build == "1.0.2.1" &&
                 !native_registry.contains(vise::core::wardrobe_item_count_native_hash)) {
@@ -9255,6 +9272,7 @@ private:
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
             }
 
+            native_clothing_teardown.stop(false);
             remove_native_watches(native_watches);
             if (timecycle_hook_state != nullptr && timecycle_hook_state->hook.installed()) {
                 const bool removed = timecycle_hook_state->hook.uninstall();
@@ -9281,6 +9299,7 @@ private:
                 luau_item_bound = false;
             }
             item_catalog_bridge.shutdown();
+            vise::core::restore_native_clothing_arrays();
             if (luau_shop_bound && luau_set_shop_bridge != nullptr) {
                 (void)luau_set_shop_bridge(nullptr);
                 luau_shop_bound = false;

@@ -44,7 +44,7 @@
 //     often the source-list hook said yes for it; returns that count (-1 when
 //     the item is not on sale).
 //
-// Build 1.0.2.1 only: every function used is checked byte for byte first.
+// Build 1.0.2.1 only: selected entry bytes are checked before hooks and calls.
 #include <vise.h>
 #include <vise/native_registry.hpp>
 
@@ -62,6 +62,7 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
 // price records back if the game reloaded its cost table, and prices items
 // whose table was not loaded when _STORE_ITEM_ADD ran.
 void keep_native_store() noexcept;
+void shutdown_native_store() noexcept;
 
 // Narrows a running _STORE_OPEN_SECTION redirect to the one rack list
 // node_key (the copies in every other list stay hidden). False when no

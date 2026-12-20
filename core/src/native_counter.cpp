@@ -8,10 +8,11 @@
 //   0x04465310  SCRIPT::_SUBMIT_SCRIPT_EVENT            args: data*, script type object* (+0x10 type info:
 //               +0x18 u32 type name hash, +0x70 u16 size); queues the event through 0x012CB120.
 #include <vise/native_counter.hpp>
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
 #include <vise/fault_guard.hpp>
 #include <vise/jump_hook.hpp>
 #include <vise/native_store.hpp>
+#include "native_clothing_memory.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -23,6 +24,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <new>
 #include <span>
 #include <string>
@@ -81,7 +83,8 @@ struct State {
     bool code_ok = false;
     bool hooks_tried = false;
     bool hooks_ok = false;
-    bool disabled = false;
+    std::atomic<bool> disabled{false};
+    std::atomic<bool> stopping{false};
     HookSlot reg_group, add_option, set_label, unreg_group;
     SRWLOCK lock = SRWLOCK_INIT;
     std::array<Rack, max_racks> racks{};
@@ -92,7 +95,7 @@ struct State {
 
 State* g_state = nullptr; // never freed: the hooks may run on any script thread
 
-void logf(bool warn, const char* fmt, ...)
+void logf(bool warn, const char* fmt, ...) noexcept
 {
     if (!g_state || !g_state->log)
         return;
@@ -101,15 +104,10 @@ void logf(bool warn, const char* fmt, ...)
     va_start(ap, fmt);
     std::vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    g_state->log(warn, line);
+    try { g_state->log(warn, line); } catch (...) {}
 }
 
-bool bytes_match(uintptr_t base, uint32_t image_size, uintptr_t rva, const uint8_t* bytes, std::size_t n)
-{
-    if (rva + n > image_size)
-        return false;
-    return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes, n) == 0;
-}
+using native_clothing::bytes_match;
 
 float bits_f32(uint64_t cell, bool high)
 {
@@ -119,16 +117,39 @@ float bits_f32(uint64_t cell, bool high)
     return f;
 }
 
-void call_original(HookSlot& slot, GameCtx* ctx)
+bool call_original(HookSlot& slot, GameCtx* ctx) noexcept
 {
-    auto fn = reinterpret_cast<HandlerFn>(slot.original.load(std::memory_order_acquire));
-    if (fn)
-        fn(ctx);
+    struct Call { HandlerFn fn; GameCtx* ctx; } call{
+        reinterpret_cast<HandlerFn>(slot.original.load(std::memory_order_acquire)), ctx};
+    if (!call.fn)
+        return false;
+    const auto report = invoke_guarded([](void* user) {
+        auto& c = *static_cast<Call*>(user);
+        c.fn(c.ctx);
+    }, &call);
+    if (report.faulted)
+        g_state->disabled.store(true, std::memory_order_release);
+    return !report.faulted;
 }
 
-bool ctx_ok(const GameCtx* ctx, int32_t args) noexcept
+struct ContextSnapshot {
+    uint64_t args[3]{};
+    uint64_t result = 0u;
+};
+
+bool read_context(const GameCtx* ctx, int32_t count, bool with_result, ContextSnapshot& out) noexcept
 {
-    return ctx && ctx->arg_count >= args && ctx->args;
+    struct Call { const GameCtx* ctx; int32_t count; bool result; ContextSnapshot* out; bool valid; } call{
+        ctx, count, with_result, &out, false};
+    return !invoke_guarded([](void* user) {
+        auto& c = *static_cast<Call*>(user);
+        if (!c.ctx || !c.ctx->args || c.ctx->arg_count < c.count || (c.result && !c.ctx->result))
+            return;
+        std::memcpy(c.out->args, c.ctx->args, static_cast<std::size_t>(c.count) * sizeof(uint64_t));
+        if (c.result)
+            c.out->result = c.ctx->result[0];
+        c.valid = true;
+    }, &call).faulted && call.valid;
 }
 
 // ---- capture ----------------------------------------------------------------
@@ -136,14 +157,15 @@ bool ctx_ok(const GameCtx* ctx, int32_t args) noexcept
 void reg_group_detour(GameCtx* ctx)
 {
     State* s = g_state;
-    call_original(s->reg_group, ctx);
-    if (!ctx_ok(ctx, 3) || !ctx->result || static_cast<uint32_t>(ctx->args[0]) != rack_group_name)
+    ContextSnapshot snap{};
+    if (!call_original(s->reg_group, ctx) || s->stopping || s->disabled ||
+        !read_context(ctx, 3, true, snap) || static_cast<uint32_t>(snap.args[0]) != rack_group_name)
         return;
     Rack r{};
-    r.group = static_cast<int64_t>(ctx->result[0]);
-    r.x = bits_f32(ctx->args[1], false);
-    r.y = bits_f32(ctx->args[1], true);
-    r.z = bits_f32(ctx->args[2], false);
+    r.group = static_cast<int32_t>(snap.result);
+    r.x = bits_f32(snap.args[1], false);
+    r.y = bits_f32(snap.args[1], true);
+    r.z = bits_f32(snap.args[2], false);
     r.live = r.group != 0;
     if (!r.live || !std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.z))
         return;
@@ -164,18 +186,19 @@ void reg_group_detour(GameCtx* ctx)
     ReleaseSRWLockExclusive(&s->lock);
     if (s->captured.fetch_add(1u, std::memory_order_relaxed) < 64u)
         logf(false, "VISE store rack registered: group %lld at %.2f %.2f %.2f (raw %016llX %016llX)",
-             static_cast<long long>(r.group), r.x, r.y, r.z, static_cast<unsigned long long>(ctx->args[1]),
-             static_cast<unsigned long long>(ctx->args[2]));
+             static_cast<long long>(r.group), r.x, r.y, r.z, static_cast<unsigned long long>(snap.args[1]),
+             static_cast<unsigned long long>(snap.args[2]));
 }
 
 void add_option_detour(GameCtx* ctx)
 {
     State* s = g_state;
-    call_original(s->add_option, ctx);
-    if (!ctx_ok(ctx, 2) || !ctx->result || static_cast<uint32_t>(ctx->args[1]) != rack_browse_action)
+    ContextSnapshot snap{};
+    if (!call_original(s->add_option, ctx) || s->stopping || s->disabled ||
+        !read_context(ctx, 2, true, snap) || static_cast<uint32_t>(snap.args[1]) != rack_browse_action)
         return;
-    const auto group = static_cast<int64_t>(static_cast<int32_t>(ctx->args[0]));
-    const auto option = static_cast<int64_t>(ctx->result[0]);
+    const auto group = static_cast<int32_t>(snap.args[0]);
+    const auto option = static_cast<int32_t>(snap.result);
     AcquireSRWLockExclusive(&s->lock);
     for (auto& e : s->racks) {
         if (e.live && static_cast<int32_t>(e.group) == static_cast<int32_t>(group)) {
@@ -189,11 +212,11 @@ void add_option_detour(GameCtx* ctx)
 void set_label_detour(GameCtx* ctx)
 {
     State* s = g_state;
-    call_original(s->set_label, ctx);
-    if (!ctx_ok(ctx, 2))
+    ContextSnapshot snap{};
+    if (!call_original(s->set_label, ctx) || s->stopping || s->disabled || !read_context(ctx, 2, false, snap))
         return;
-    const auto option = static_cast<int32_t>(ctx->args[0]);
-    const auto label = static_cast<uint32_t>(ctx->args[1]);
+    const auto option = static_cast<int32_t>(snap.args[0]);
+    const auto label = static_cast<uint32_t>(snap.args[1]);
     if (option == 0 || label == 0u)
         return;
     Rack found{};
@@ -203,9 +226,13 @@ void set_label_detour(GameCtx* ctx)
         if (e.live && e.option != 0 && static_cast<int32_t>(e.option) == option) {
             e.category = label;
             found = e;
+            uint32_t x = 0u, y = 0u, z = 0u;
+            std::memcpy(&x, &e.x, sizeof(x));
+            std::memcpy(&y, &e.y, sizeof(y));
+            std::memcpy(&z, &e.z, sizeof(z));
             const uint64_t key = (static_cast<uint64_t>(label) << 32) ^
-                                 static_cast<uint64_t>(static_cast<int64_t>(std::lround(e.x * 4.0f)) * 73856093) ^
-                                 static_cast<uint64_t>(static_cast<int64_t>(std::lround(e.y * 4.0f)) * 19349663);
+                (static_cast<uint64_t>(x) * 73856093ull) ^ (static_cast<uint64_t>(y) * 19349663ull) ^
+                (static_cast<uint64_t>(z) * 83492791ull);
             bool seen = false;
             for (std::size_t i = 0u; i < s->logged_count && !seen; ++i)
                 seen = s->logged[i] == key;
@@ -228,8 +255,9 @@ void set_label_detour(GameCtx* ctx)
 void unreg_group_detour(GameCtx* ctx)
 {
     State* s = g_state;
-    if (ctx_ok(ctx, 1)) {
-        const auto group = static_cast<int32_t>(ctx->args[0]);
+    ContextSnapshot snap{};
+    if (!s->stopping && !s->disabled && read_context(ctx, 1, false, snap)) {
+        const auto group = static_cast<int32_t>(snap.args[0]);
         AcquireSRWLockExclusive(&s->lock);
         for (auto& e : s->racks) {
             if (e.live && static_cast<int32_t>(e.group) == group)
@@ -244,9 +272,8 @@ bool install_one(HookSlot& slot, uintptr_t rva, const uint8_t* bytes, std::size_
 {
     State* s = g_state;
     std::string err;
-    const bool ok = slot.hook.install(reinterpret_cast<void*>(s->base + rva), detour,
-                                      std::span<const uint8_t>(bytes, n), move_len, std::nullopt, &err,
-                                      &slot.original);
+    const bool ok = native_clothing::install_hook(slot.hook, slot.original, s->base, s->image_size, rva,
+        detour, std::span<const uint8_t>(bytes, n), move_len, err);
     if (!ok)
         logf(true, "VISE::_STORE_RACKS_WATCH: %s hook refused: %s", name, err.c_str());
     return ok;
@@ -274,13 +301,20 @@ bool ensure_hooks()
     } catch (...) {
         s->hooks_ok = false;
     }
+    if (!s->hooks_ok) {
+        for (HookSlot* slot : {&s->reg_group, &s->add_option, &s->set_label, &s->unreg_group}) {
+            if (!native_clothing::remove_hook(slot->hook))
+                logf(true, "VISE clothing: rack hook rollback refused");
+        }
+    }
     logf(!s->hooks_ok, "VISE::_STORE_RACKS_WATCH: rack hooks %s", s->hooks_ok ? "installed" : "off");
     return s->hooks_ok;
 }
 
 bool ready() noexcept
 {
-    return g_state && !g_state->disabled && (!g_state->thread_ready || g_state->thread_ready());
+    return g_state && !g_state->disabled && !g_state->stopping &&
+           g_state->thread_ready && g_state->thread_ready();
 }
 
 uint32_t live_racks()
@@ -298,6 +332,8 @@ uint32_t live_racks()
 
 vise_status_t racks_watch_native(void*, NativeCallContext& ctx) noexcept
 {
+    if (ctx.arg_count != 0u)
+        return VISE_ERR_INVALID_ARG;
     ctx.set_return_i32(-1);
     if (!ready() || !ensure_hooks())
         return VISE_OK;
@@ -324,7 +360,7 @@ void submit_thunk(void* user)
 
 vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
 {
-    if (ctx.arg_count < 4u)
+    if (ctx.arg_count != 4u)
         return VISE_ERR_INVALID_ARG;
     ctx.set_return_i32(-1);
     State* s = g_state;
@@ -332,20 +368,22 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
         return VISE_OK;
     const float px = ctx.arg_f32(0), py = ctx.arg_f32(1), pz = ctx.arg_f32(2);
     float reach = ctx.arg_f32(3);
-    if (!(reach > 0.0f) || !std::isfinite(reach))
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) || !std::isfinite(reach) || reach < 0.0f)
+        return VISE_ERR_INVALID_ARG;
+    if (reach == 0.0f)
         reach = default_reach;
     // racks in reach, nearest first
     std::array<Rack, max_racks> cand{};
-    std::array<float, max_racks> dist{};
+    std::array<double, max_racks> dist{};
     std::size_t nc = 0u;
     AcquireSRWLockShared(&s->lock);
     for (const auto& e : s->racks) {
-        // racks with no seen option/label still count: the listener needs only
-        // the position and the action (category 0 = keep the whole redirect)
-        if (!e.live || (e.x == 0.0f && e.y == 0.0f))
+        if (!e.live || e.category == 0u)
             continue;
-        const float dx = e.x - px, dy = e.y - py;
-        const float d = std::sqrt(dx * dx + dy * dy);
+        const double dx = static_cast<double>(e.x) - px;
+        const double dy = static_cast<double>(e.y) - py;
+        const double dz = static_cast<double>(e.z) - pz;
+        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (!(d <= reach))
             continue;
         std::size_t i = nc++;
@@ -361,18 +399,11 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
     if (nc == 0u) {
         logf(true, "VISE::_STORE_COUNTER_OPEN: no registered rack within %.1f m of %.2f %.2f %.2f (%u racks live)",
              reach, px, py, pz, live_racks());
-        AcquireSRWLockShared(&s->lock);
-        for (const auto& e : s->racks) {
-            if (e.live)
-                logf(false, "VISE store rack live: group %lld option %lld at %.2f %.2f %.2f category %08X",
-                     static_cast<long long>(e.group), static_cast<long long>(e.option), e.x, e.y, e.z, e.category);
-        }
-        ReleaseSRWLockShared(&s->lock);
         ctx.set_return_i32(0);
         return VISE_OK;
     }
     const Rack* pick = nullptr;
-    float pick_d = 0.0f;
+    double pick_d = 0.0;
     for (std::size_t i = 0u; i < nc && !pick; ++i) {
         if (store_redirect_only(cand[i].category)) {
             pick = &cand[i];
@@ -416,9 +447,8 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
         ctx.set_return_i32(-2);
         return VISE_OK;
     }
-    logf(false, "VISE::_STORE_COUNTER_OPEN: rack %08X at %.2f %.2f %.2f (%.1f m) used; %s",
-         pick->category, pick->x, pick->y, pick->z, pick_d,
-         pick->category ? "redirect on that list only" : "redirect narrows to the list the menu opens");
+    logf(false, "VISE::_STORE_COUNTER_OPEN: rack %08X at %.2f %.2f %.2f (%.1f m) used",
+         pick->category, pick->x, pick->y, pick->z, pick_d);
     ctx.set_return_i32(1);
     return VISE_OK;
 }
@@ -428,9 +458,8 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
 vise_status_t register_native_counter(NativeRegistry& registry, uintptr_t image_base, uint32_t image_size,
                                       NativeCounterThreadReady thread_ready, NativeCounterLog log) noexcept
 {
-    if (g_state)
-        return VISE_OK;
-    State* s = nullptr;
+    State* s = g_state;
+    if (!s) {
     try {
         s = new State();
     } catch (...) {
@@ -449,6 +478,11 @@ vise_status_t register_native_counter(NativeRegistry& registry, uintptr_t image_
     if (log && !s->code_ok)
         log(true, "VISE store counter natives off: game code does not match 1.0.2.1");
     g_state = s;
+    } else if (s->base != image_base || s->image_size != image_size) {
+        return VISE_ERR_INVALID_ARG;
+    } else {
+        s->stopping.store(false, std::memory_order_release);
+    }
     const struct {
         uint64_t hash;
         NativeHandler handler;
@@ -457,6 +491,7 @@ vise_status_t register_native_counter(NativeRegistry& registry, uintptr_t image_
         {0x56495345524B5754ull, &racks_watch_native, "VISE::_STORE_RACKS_WATCH"}, // "VISERKWT"
         {0x56495345434E5452ull, &counter_open_native, "VISE::_STORE_COUNTER_OPEN"}, // "VISECNTR"
     };
+    try {
     for (const auto& e : entries) {
         if (registry.contains(e.hash))
             continue;
@@ -464,8 +499,31 @@ vise_status_t register_native_counter(NativeRegistry& registry, uintptr_t image_
         if (st != VISE_OK)
             return st;
     }
+    } catch (...) { return VISE_ERR_INTERNAL; }
     return VISE_OK;
 }
 
+void shutdown_native_counter() noexcept
+{
+    State* s = g_state;
+    if (!s || s->stopping.exchange(true))
+        return;
+    bool ok = true;
+    for (HookSlot* slot : {&s->reg_group, &s->add_option, &s->set_label, &s->unreg_group})
+        ok = native_clothing::remove_hook(slot->hook) && ok;
+    s->hooks_tried = s->hooks_ok = false;
+    AcquireSRWLockExclusive(&s->lock);
+    s->racks = {};
+    ReleaseSRWLockExclusive(&s->lock);
+    if (!ok)
+        logf(true, "VISE clothing: one or more rack hooks could not be removed");
+}
+
 } // namespace vise::core
-#endif // _WIN32
+#else
+namespace vise::core {
+vise_status_t register_native_counter(NativeRegistry&, uintptr_t, uint32_t, NativeCounterThreadReady,
+                                    NativeCounterLog) noexcept { return VISE_ERR_UNAVAILABLE; }
+void shutdown_native_counter() noexcept {}
+} // namespace vise::core
+#endif

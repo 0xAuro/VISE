@@ -107,7 +107,8 @@ void resolve_thunk(void* user)
         in_image(call.offsets.inventory_manager, sizeof(void*), call.image_size) &&
         match_prologue(call.base, call.image_size, call.offsets.inventory_by_id,
                        clothing_inventory_by_id_prologue_1_0_2_1);
-    call.has_item_info = match_prologue(call.base, call.image_size, item_info_lookup_rva_1_0_2_1,
+    call.has_item_info = in_image(item_info_manager_rva_1_0_2_1, sizeof(void*), call.image_size) &&
+                         match_prologue(call.base, call.image_size, item_info_lookup_rva_1_0_2_1,
                                         item_info_lookup_prologue_1_0_2_1);
     call.has_no_tx_id = in_image(call.offsets.no_transaction_id, sizeof(uint32_t), call.image_size);
     call.matched = true;
@@ -725,8 +726,11 @@ uint64_t item_info_find(ClothingInventoryNative& state, uint32_t item_hash) noex
     if (item_hash == 0u || !state.game.item_info_manager || !can_run(state))
         return 0u;
     ItemInfoCall call{state.game.item_info_manager, item_hash};
-    if (invoke_guarded(item_info_find_thunk, &call).faulted)
+    const FaultReport report = invoke_guarded(item_info_find_thunk, &call);
+    if (report.faulted) {
+        record_fault(state, "item_info_find", state.game.item_info_manager, report);
         return 0u;
+    }
     return call.found;
 }
 
@@ -735,8 +739,11 @@ uint32_t item_info_count(ClothingInventoryNative& state) noexcept
     if (!state.game.item_info_manager || !can_run(state))
         return 0u;
     ItemInfoCall call{state.game.item_info_manager};
-    if (invoke_guarded(item_info_count_thunk, &call).faulted)
+    const FaultReport report = invoke_guarded(item_info_count_thunk, &call);
+    if (report.faulted) {
+        record_fault(state, "item_info_count", state.game.item_info_manager, report);
         return 0u;
+    }
     return call.count;
 }
 
@@ -746,8 +753,11 @@ uint32_t item_info_hash_at(ClothingInventoryNative& state, uint32_t index) noexc
         return 0u;
     ItemInfoCall call{state.game.item_info_manager};
     call.index = index;
-    if (invoke_guarded(item_info_hash_at_thunk, &call).faulted)
+    const FaultReport report = invoke_guarded(item_info_hash_at_thunk, &call);
+    if (report.faulted) {
+        record_fault(state, "item_info_hash_at", state.game.item_info_manager, report);
         return 0u;
+    }
     return call.hash_at;
 }
 

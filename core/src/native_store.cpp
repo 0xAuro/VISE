@@ -9,15 +9,19 @@
 //   0x0ABB8E50  item set db slot (records +0x10, u16 count +0x18, stride 0x28)
 //   0x04D9C140  game allocator (align, size)
 #include <vise/native_store.hpp>
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
 #include <vise/fault_guard.hpp>
 #include <vise/jump_hook.hpp>
+#include <vise/native_items.hpp>
+#include "native_clothing_memory.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #undef exception_code
 
 #include <array>
+#include <bitset>
+#include <cstdint>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -56,7 +60,6 @@ constexpr std::array<uint32_t, 4> special_cost_ids{0x82F1E033u, 0x3B79583Bu, 0x0
 constexpr std::size_t max_items = 256u;
 constexpr uint32_t store_root_key = 0x44C6B5A1u; // root node of the clothing store sets 0x39C5D33F / 0x9D28EA9C
 constexpr std::size_t max_spread_keys = 512u;   // store lists a section was spread into (about 240 per set)
-constexpr std::size_t max_home_keys = 64u;      // lists that show mod items always (sections, _ITEM_SET_ADD_TO_NODE)
 constexpr uint64_t open_keep_ms = 20000u;       // a rack menu built from a spread list keeps the redirect this long
 constexpr uint64_t open_max_seconds = 900u;
 
@@ -65,7 +68,8 @@ using GameAllocFn = void* (*)(uint64_t align, uint64_t size);
 
 struct StoreItem {
     std::atomic<uint32_t> hash{0u};
-    std::atomic<uint32_t> hits{0u}; // source-list answers given for it
+    std::atomic<uint32_t> hits{0u};
+    std::atomic<bool> on_sale{false}; // source-list answers given for it
     uint32_t price = 0u;            // script thread only
     uint32_t template_hash = 0u;
     uint8_t* variant = nullptr;     // our variant, once priced
@@ -75,29 +79,36 @@ struct StoreItem {
 
 struct State {
     uintptr_t base = 0u;
+    uint32_t image_size = 0u;
     NativeStoreThreadReady thread_ready = nullptr;
     NativeStoreLog log = nullptr;
     bool price_ok = false; // allocator and cost table reader matched
-    bool disabled = false;
+    std::atomic<bool> disabled{false};
+    std::atomic<bool> stopping{false};
     JumpHook source_hook;
     std::atomic<void*> source_original{nullptr};
     bool source_hook_tried = false;
     std::array<StoreItem, max_items> items{};
     std::atomic<uint32_t> item_count{0u};
     uint64_t last_keep_ms = 0u;
-    // _STORE_OPEN_SECTION: lists the open section was copied into (append only),
-    // lists that show mod items at all times, and until when the redirect runs.
-    std::array<std::atomic<uint32_t>, max_spread_keys> spread_keys{};
-    std::atomic<uint32_t> spread_count{0u};
-    std::array<std::atomic<uint32_t>, max_home_keys> home_keys{};
-    std::atomic<uint32_t> home_count{0u};
-    std::atomic<uint32_t> open_key{0u};
+    // Protect a redirect as one coherent snapshot. Only the serialized script
+    // dispatch edits the arrays, and source-list calls never read game memory here.
+    struct List {
+        uint32_t set = 0u;
+        uint32_t key = 0u;
+        std::bitset<max_items> copied;
+        std::bitset<max_items> selected;
+        const uint8_t* node = nullptr;
+        const uint8_t* entries = nullptr;
+    };
+    SRWLOCK redirect_lock = SRWLOCK_INIT;
+    std::array<List, max_spread_keys> lists{};
+    std::size_t list_count = 0u;
     std::atomic<uint64_t> open_until_ms{0u};
-    std::atomic<uint32_t> open_hits{0u}; // source-list answers given while the redirect ran
-    // store_redirect_only (counter, native_counter.cpp): while set, the redirect
-    // applies to this one rack list only; other copies stay hidden.
-    std::atomic<uint32_t> open_only_key{0u};
-    std::atomic<bool> open_latch{false}; // the next redirected list asked for becomes open_only_key
+    uint32_t open_hits = 0u;
+    const uint8_t* spread_db = nullptr;
+    const uint8_t* spread_records = nullptr;
+    uint32_t open_only_key = 0u;
     // Outfit fit check (see "outfit fit hook" below).
     JumpHook fit_hook;
     JumpHook fit_ov_hook;
@@ -114,7 +125,7 @@ struct State {
 
 State* g_state = nullptr; // never freed: the hook may run on any thread
 
-void logf(bool warn, const char* fmt, ...)
+void logf(bool warn, const char* fmt, ...) noexcept
 {
     if (!g_state || !g_state->log)
         return;
@@ -123,12 +134,13 @@ void logf(bool warn, const char* fmt, ...)
     va_start(ap, fmt);
     std::vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    g_state->log(warn, line);
+    try { g_state->log(warn, line); } catch (...) {}
 }
 
 bool ready() noexcept
 {
-    return g_state && !g_state->disabled && (!g_state->thread_ready || g_state->thread_ready());
+    return g_state && !g_state->disabled && !g_state->stopping &&
+           g_state->thread_ready && g_state->thread_ready();
 }
 
 StoreItem* find_item(uint32_t hash) noexcept
@@ -150,25 +162,13 @@ T rd(const uint8_t* p)
     return v;
 }
 
-template <typename T>
-void publish(uint8_t* p, T v)
-{
-    std::atomic_thread_fence(std::memory_order_release);
-    *reinterpret_cast<volatile T*>(p) = v;
-}
-
 bool sane_ptr(const void* p) noexcept
 {
     const auto v = reinterpret_cast<uintptr_t>(p);
     return v >= 0x10000u && v < 0x00007FFFFFFF0000ull && (v & 7u) == 0u;
 }
 
-bool bytes_match(uintptr_t base, uint32_t image_size, uintptr_t rva, const uint8_t* bytes, std::size_t n)
-{
-    if (rva + n > image_size)
-        return false;
-    return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes, n) == 0;
-}
+using native_clothing::bytes_match;
 
 // ---- source-list hook -------------------------------------------------------
 //
@@ -176,88 +176,74 @@ bool bytes_match(uintptr_t base, uint32_t image_size, uintptr_t rva, const uint8
 // IS_SOURCE_LIST_ITEM(item, shop set, store rules key, list node key) is true
 // (shared.cs func_77B02C / func_6D2EB1). Mod items are in no source list.
 
-template <std::size_t N>
-bool key_in(const std::array<std::atomic<uint32_t>, N>& keys, const std::atomic<uint32_t>& count, uint32_t key) noexcept
+// Called with redirect_lock held. Nodes can be shared between sets; the
+// native's set and node arguments identify which list is being queried.
+State::List* find_list(State& s, uint32_t set, uint32_t key) noexcept
 {
-    const uint32_t n = count.load(std::memory_order_acquire);
-    for (uint32_t i = 0u; i < n && i < N; ++i) {
-        if (keys[i].load(std::memory_order_relaxed) == key)
-            return true;
+    for (std::size_t i = 0; i < s.list_count; ++i) {
+        if (s.lists[i].set == set && s.lists[i].key == key)
+            return &s.lists[i];
     }
-    return false;
+    return nullptr;
 }
 
-template <std::size_t N>
-void key_add(std::array<std::atomic<uint32_t>, N>& keys, std::atomic<uint32_t>& count, uint32_t key) noexcept
+void end_redirect(State& s) noexcept
 {
-    if (key == 0u || key_in(keys, count, key))
-        return;
-    const uint32_t n = count.load(std::memory_order_relaxed);
-    if (n >= N)
-        return;
-    keys[n].store(key, std::memory_order_relaxed);
-    count.store(n + 1u, std::memory_order_release); // script thread is the only writer
+    AcquireSRWLockExclusive(&s.redirect_lock);
+    s.open_until_ms.store(0u, std::memory_order_release);
+    s.open_only_key = 0u;
+    for (std::size_t i = 0; i < s.list_count; ++i)
+        s.lists[i].selected.reset();
+    ReleaseSRWLockExclusive(&s.redirect_lock);
 }
 
-// While _STORE_OPEN_SECTION runs, every store list the section was copied
-// into shows the mod's store items only (the game's own items answer no);
-// otherwise those copies stay hidden, and mod items show in their own lists.
 uint8_t source_detour(uint32_t item, uint32_t set, uint32_t rules, uint32_t node, uint32_t extra)
 {
     State* s = g_state;
+    auto original = reinterpret_cast<SourceListFn>(s->source_original.load(std::memory_order_acquire));
+    if (s->stopping || s->disabled)
+        return original ? original(item, set, rules, node, extra) : 0u;
     StoreItem* it = find_item(item);
-    if (s->spread_count.load(std::memory_order_acquire) != 0u) {
-        const bool spread = node == s->open_key.load(std::memory_order_relaxed) ||
-                            key_in(s->spread_keys, s->spread_count, node);
-        if (spread) {
-            uint32_t only = s->open_only_key.load(std::memory_order_relaxed);
-            if (only == 0u && s->open_latch.load(std::memory_order_relaxed)) {
-                // the counter used a rack whose list isn't known: the first
-                // redirected list the menu asks for is that rack's
-                uint32_t expected = 0u;
-                if (s->open_only_key.compare_exchange_strong(expected, node, std::memory_order_relaxed))
-                    only = node;
-                else
-                    only = expected;
-                s->open_latch.store(false, std::memory_order_relaxed);
-            }
-            const uint64_t until =
-                only == 0u || node == only ? s->open_until_ms.load(std::memory_order_relaxed) : 0u;
-            const uint64_t now = until != 0u ? ::GetTickCount64() : 0u;
-            if (until != 0u && now < until) {
-                // a menu is being built from a redirected list: keep the redirect a while
-                if (until < now + open_keep_ms)
-                    s->open_until_ms.store(now + open_keep_ms, std::memory_order_relaxed);
-                s->open_hits.fetch_add(1u, std::memory_order_relaxed);
-                if (it)
-                    it->hits.fetch_add(1u, std::memory_order_relaxed);
-                return it ? 1u : 0u;
-            }
-            if (it && !key_in(s->home_keys, s->home_count, node))
-                return 0u; // a copy made for the redirect, not one of the item's own lists
+    if (it && !it->on_sale.load(std::memory_order_acquire))
+        it = nullptr;
+    const auto index = it ? static_cast<std::size_t>(it - s->items.data()) : max_items;
+    bool override = false;
+    bool show = false;
+    AcquireSRWLockExclusive(&s->redirect_lock);
+    if (const auto* list = find_list(*s, set, node)) {
+        const uint64_t until = s->open_until_ms.load(std::memory_order_relaxed);
+        const uint64_t now = until != 0u ? ::GetTickCount64() : 0u;
+        if (list->selected.any() && until > now && (s->open_only_key == 0u || s->open_only_key == node)) {
+            override = true;
+            show = it && list->selected.test(index);
+            if (until < now + open_keep_ms)
+                s->open_until_ms.store(now + open_keep_ms, std::memory_order_relaxed);
+            ++s->open_hits;
+        } else if (it && list->copied.test(index)) {
+            override = true;
         }
     }
+    ReleaseSRWLockExclusive(&s->redirect_lock);
+    if (override && !show)
+        return 0u;
     if (it) {
         it->hits.fetch_add(1u, std::memory_order_relaxed);
         return 1u;
     }
-    auto original = reinterpret_cast<SourceListFn>(g_state->source_original.load(std::memory_order_acquire));
     return original ? original(item, set, rules, node, extra) : 0u;
 }
 
 bool ensure_source_hook()
 {
     State* s = g_state;
-    if (s->source_original.load(std::memory_order_acquire))
+    if (s->source_hook.installed())
         return true;
     if (s->source_hook_tried)
         return false;
     s->source_hook_tried = true;
     std::string err;
-    const bool ok = s->source_hook.install(
-        reinterpret_cast<void*>(s->base + source_list_rva), reinterpret_cast<void*>(&source_detour),
-        std::span<const uint8_t>(source_list_bytes.data(), source_list_bytes.size()), 6u, std::nullopt, &err,
-        &s->source_original);
+    const bool ok = native_clothing::install_hook(s->source_hook, s->source_original, s->base, s->image_size,
+        source_list_rva, reinterpret_cast<void*>(&source_detour), source_list_bytes, 6u, err);
     logf(!ok, "VISE::_STORE_ITEM_ADD: source list hook %s%s", ok ? "installed" : "refused: ", ok ? "" : err.c_str());
     return ok;
 }
@@ -290,10 +276,14 @@ using FitOvFn = uint8_t (*)(uint32_t coll, uint64_t kit, const uint8_t* ped, uin
 uint8_t fit_answer(uint8_t original, uint32_t coll, uint64_t kit, const uint8_t* ped, uint32_t flags) noexcept
 {
     State* s = g_state;
-    if (!find_item(static_cast<uint32_t>(kit)))
+    const auto* it = find_item(static_cast<uint32_t>(kit));
+    if (s->stopping || s->disabled || !it || !it->on_sale.load(std::memory_order_acquire))
         return original;
     s->fit_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (original != 0u || (coll & 0xFFFFu) == 0xFFFFu || !ped || rd<uint64_t>(ped) == 0u)
+    if (original != 0u || (coll & 0xFFFFu) == 0xFFFFu || !ped)
+        return original;
+    uint64_t handle = 0u;
+    if (!native_clothing::read_bytes(ped, &handle, sizeof(handle)) || handle == 0u)
         return original;
     s->fit_forced.fetch_add(1u, std::memory_order_relaxed);
     s->fit_last.store(kit, std::memory_order_relaxed);
@@ -335,12 +325,12 @@ using KitExistsFn = uint8_t (*)(uint8_t set, uint32_t kit);
 int32_t kit_loaded(uint32_t kit) noexcept
 {
     State* s = g_state;
-    const auto* p = reinterpret_cast<const uint8_t*>(s->base + kit_exists_rva);
-    if (std::memcmp(p, kit_exists_bytes.data(), kit_exists_bytes.size()) != 0)
+    if (!bytes_match(s->base, s->image_size, kit_exists_rva, kit_exists_bytes.data(), kit_exists_bytes.size()) ||
+        !native_clothing::image_range(s->base, s->image_size, kit_exists_rva, 9u))
         return -1;
     int32_t rel = 0;
-    std::memcpy(&rel, p + 5u, 4u);
-    if (kit_exists_rva + 9u + static_cast<int64_t>(rel) != kit_lookup_rva)
+    if (!native_clothing::read_bytes(reinterpret_cast<const void*>(s->base + kit_exists_rva + 5u), &rel, sizeof(rel)) ||
+        static_cast<int64_t>(kit_exists_rva) + 9 + rel != static_cast<int64_t>(kit_lookup_rva))
         return -1;
     struct KitCall {
         uintptr_t fn;
@@ -392,9 +382,8 @@ void ensure_fit_hooks()
     };
     for (const auto& h : hooks) {
         std::string err;
-        const bool ok = h.hook->install(reinterpret_cast<void*>(s->base + h.rva), h.detour,
-                                        std::span<const uint8_t>(h.bytes->data(), h.bytes->size()), fit_move_len,
-                                        std::nullopt, &err, h.original);
+        const bool ok = native_clothing::install_hook(*h.hook, *h.original, s->base, s->image_size, h.rva,
+                                                     h.detour, *h.bytes, fit_move_len, err);
         logf(!ok, "VISE::_STORE_ITEM_ADD: %s hook %s%s", h.name, ok ? "installed" : "refused: ",
              ok ? "" : err.c_str());
     }
@@ -471,19 +460,25 @@ void price_thunk(void* user)
         return;
     }
     const uint32_t hash = it.hash.load(std::memory_order_relaxed);
-    if (const uint8_t* mine = find_record(db, hash)) {
-        if (it.variant && rd<uint8_t*>(mine + 0x18u) == it.variant) {
-            c.result = 1; // already in, and ours
-        } else if (!it.variant) {
-            it.own_price = true;
-            c.result = 3;
-        } else {
-            c.result = 1; // ours, in a reloaded table already (should not happen): leave it
-        }
-        return;
-    }
+    const uint8_t* mine = find_record(db, hash);
     const uint8_t* templ = nullptr;
-    if (it.template_hash != 0u) {
+    if (mine) {
+        const uint8_t* variant = rd<uint8_t*>(mine + 0x18u);
+        if (!it.variant || variant != it.variant || !cash_only(mine)) {
+            it.own_price = true;
+            it.variant = nullptr;
+            c.result = 3;
+            return;
+        }
+        const uint8_t* currency = rd<uint8_t*>(variant + 0x10u);
+        if (rd<uint32_t>(currency + 4u) == it.price) {
+            c.result = 1;
+            return;
+        }
+        templ = mine;
+    }
+    it.own_price = false;
+    if (!templ && it.template_hash != 0u) {
         templ = find_record(db, it.template_hash);
         if (templ && !cash_only(templ))
             templ = nullptr;
@@ -512,7 +507,6 @@ void price_thunk(void* user)
     // No record for the item: first time, or the game rebuilt the table, in
     // which case its teardown may have freed our old variant. Always build a
     // fresh one.
-    it.variant = nullptr;
     uint8_t* var = nullptr;
     {
         var = game_alloc(c.base, cost_variant_size);
@@ -529,7 +523,6 @@ void price_thunk(void* user)
         std::memcpy(var + 0x18u, &one, 2u);
         std::memcpy(var + 0x1Au, &one, 2u);
         std::memset(var + 0x20u, 0, 0x10u); // no unlock requirements
-        it.variant = var;
     }
     alignas(16) uint8_t rec[cost_record_size];
     std::memcpy(rec, templ, cost_record_size);
@@ -544,11 +537,12 @@ void price_thunk(void* user)
     // The old array is never freed (the game may still be reading it).
     const uint8_t* arr = rd<uint8_t*>(db + cost_table_ptr);
     const uint16_t n = rd<uint16_t>(db + cost_table_count);
-    if (n == 0xFFFFu) {
+    if (!sane_ptr(arr) || (!mine && n == 0xFFFFu)) {
         c.result = -6;
         return;
     }
-    uint8_t* fresh = game_alloc(c.base, (static_cast<std::size_t>(n) + 1u) * cost_record_size);
+    const uint16_t count = mine ? n : static_cast<uint16_t>(n + 1u);
+    uint8_t* fresh = game_alloc(c.base, static_cast<std::size_t>(count) * cost_record_size);
     if (!fresh) {
         c.result = -5;
         return;
@@ -559,13 +553,15 @@ void price_thunk(void* user)
     if (head)
         std::memcpy(fresh, arr, head);
     std::memcpy(fresh + head, rec, cost_record_size);
-    if (total > head)
-        std::memcpy(fresh + head + cost_record_size, arr + head, total - head);
+    const std::size_t tail = head + (mine ? cost_record_size : 0u);
+    if (total > tail)
+        std::memcpy(fresh + head + cost_record_size, arr + tail, total - tail);
     const uint16_t cap = rd<uint16_t>(db + cost_table_cap);
-    publish<uint8_t*>(db + cost_table_ptr, fresh);
-    publish<uint16_t>(db + cost_table_count, static_cast<uint16_t>(n + 1u));
-    if (cap >= n)
-        publish<uint16_t>(db + cost_table_cap, static_cast<uint16_t>(n + 1u));
+    if (!native_clothing::publish_array(c.base + cost_db_rva, db, db + cost_table_ptr, fresh, count, arr, n, cap >= n)) {
+        c.result = -5;
+        return;
+    }
+    it.variant = var;
     c.result = 1;
 }
 
@@ -597,7 +593,7 @@ vise_status_t store_item_add_native(void*, NativeCallContext& ctx) noexcept
     const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
     const uint32_t price = static_cast<uint32_t>(ctx.arg_u64(1));
     const uint32_t templ = static_cast<uint32_t>(ctx.arg_u64(2));
-    if (hash == 0u || price > 10000000u || !ready())
+    if (hash == 0u || ctx.arg_u64(1) > 10000000u || !ready() || !native_mod_item_known(hash))
         return VISE_OK;
     try {
         if (!ensure_source_hook())
@@ -617,16 +613,14 @@ vise_status_t store_item_add_native(void*, NativeCallContext& ctx) noexcept
         it->template_hash = templ;
         it->hash.store(hash, std::memory_order_relaxed);
         s->item_count.store(n + 1u, std::memory_order_release);
-    } else if (it->price != price && it->variant) {
-        // new price: write it into our own currency entry
-        uint8_t* cur = rd<uint8_t*>(it->variant + 0x10u);
-        if (sane_ptr(cur))
-            std::memcpy(cur + 4u, &price, 4u);
+    } else {
         it->price = price;
+        it->template_hash = templ;
     }
     int32_t r = price_apply(*it);
     if (r == -7)
         r = 4; // on sale, but prices are off for this build
+    it->on_sale.store(r > 0, std::memory_order_release);
     logf(r < 0 || r == 4, "VISE::_STORE_ITEM_ADD %08X $%u -> %d", hash, price, r);
     ctx.set_return_i32(r);
     return VISE_OK;
@@ -637,7 +631,7 @@ vise_status_t store_item_info_native(void*, NativeCallContext& ctx) noexcept
     if (ctx.arg_count != 1u)
         return VISE_ERR_INVALID_ARG;
     ctx.set_return_i32(-1);
-    if (!g_state)
+    if (!ready() || !g_state->price_ok)
         return VISE_OK;
     const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
     StoreItem* it = find_item(hash);
@@ -678,7 +672,8 @@ vise_status_t store_item_info_native(void*, NativeCallContext& ctx) noexcept
         &c);
     const uint32_t hits = it->hits.load(std::memory_order_relaxed);
     if (r.faulted) {
-        logf(true, "VISE::_STORE_ITEM_INFO %08X: read faulted", hash);
+        g_state->disabled = true;
+        logf(true, "VISE::_STORE_ITEM_INFO %08X: read faulted; store natives off", hash);
     } else {
         logf(false,
              "VISE::_STORE_ITEM_INFO %08X: on sale, $%u, source-list yes x%u, cost table %s, record %s "
@@ -714,10 +709,11 @@ struct NodeTargets {
     bool overflow = false;
 };
 
-void visit_node(uint8_t* node, int depth, NodeTargets& t)
+void visit_node(uint8_t* node, int depth, NodeTargets& t, std::size_t& budget)
 {
-    if (!sane_ptr(node) || depth >= max_set_depth)
+    if (!sane_ptr(node) || depth >= max_set_depth || budget == 0u)
         return;
+    --budget;
     if (rd<uint32_t>(node) == t.key) {
         const uint8_t* ents = rd<uint8_t*>(node + 0x28u);
         const uint16_t ne = rd<uint16_t>(node + 0x30u);
@@ -740,8 +736,8 @@ void visit_node(uint8_t* node, int depth, NodeTargets& t)
     const uint16_t nk = rd<uint16_t>(node + 0x20u);
     if (nk == 0u || nk >= max_set_count || !sane_ptr(kids))
         return;
-    for (uint16_t i = 0u; i < nk; ++i)
-        visit_node(rd<uint8_t*>(reinterpret_cast<uint8_t*>(kids + i)), depth + 1, t);
+    for (uint16_t i = 0u; i < nk && budget != 0u; ++i)
+        visit_node(rd<uint8_t*>(reinterpret_cast<uint8_t*>(kids + i)), depth + 1, t, budget);
 }
 
 struct AddCall {
@@ -764,21 +760,28 @@ void add_thunk(void* user)
     if (n == 0u || n >= max_set_count || !sane_ptr(recs))
         return;
     c.loaded = true;
-    for (uint16_t i = 0u; i < n; ++i) {
+    std::size_t budget = 65536u;
+    for (uint16_t i = 0u; i < n && budget != 0u; ++i) {
         const uint8_t* rec = recs + static_cast<std::size_t>(i) * set_record_stride;
         auto* list = rd<uint8_t**>(rec + 0x08u);
         const uint16_t nl = rd<uint16_t>(rec + 0x10u);
         if (nl == 0u || nl >= max_set_count || !sane_ptr(list))
             continue;
-        for (uint16_t j = 0u; j < nl; ++j)
-            visit_node(rd<uint8_t*>(reinterpret_cast<uint8_t*>(list + j)), 1, t);
+        for (uint16_t j = 0u; j < nl && budget != 0u; ++j)
+            visit_node(rd<uint8_t*>(reinterpret_cast<uint8_t*>(list + j)), 1, t, budget);
+    }
+    if (budget == 0u) {
+        c.loaded = false;
+        return;
     }
     for (std::size_t k = 0u; k < t.count; ++k) {
         uint8_t* node = t.nodes[k];
         const uint8_t* old = rd<uint8_t*>(node + 0x28u);
         uint16_t ne = rd<uint16_t>(node + 0x30u);
-        if (ne >= max_set_count || (ne != 0u && !sane_ptr(old)))
-            ne = 0u;
+        if (ne >= max_set_count || (ne != 0u && !sane_ptr(old))) {
+            ++c.failed;
+            continue;
+        }
         const uint32_t tag = ne != 0u ? rd<uint32_t>(old + 4u) : item_tag;
         uint8_t* fresh = game_alloc(c.base, (static_cast<std::size_t>(ne) + 1u) * set_entry_size);
         if (!fresh) {
@@ -790,10 +793,11 @@ void add_thunk(void* user)
         uint8_t* e = fresh + static_cast<std::size_t>(ne) * set_entry_size;
         std::memcpy(e, &t.item, 4u);
         std::memcpy(e + 4u, &tag, 4u);
-        publish<uint8_t*>(node + 0x28u, fresh);
-        publish<uint16_t>(node + 0x30u, static_cast<uint16_t>(ne + 1u));
-        publish<uint16_t>(node + 0x32u, static_cast<uint16_t>(ne + 1u));
-        ++c.added;
+        if (native_clothing::publish_array(c.base + set_db_rva, db, node + 0x28u, fresh,
+                                            static_cast<uint16_t>(ne + 1u), old, ne))
+            ++c.added;
+        else
+            ++c.failed;
     }
 }
 
@@ -821,7 +825,18 @@ vise_status_t add_to_node_native(void*, NativeCallContext& ctx) noexcept
     }
     if (!c.loaded)
         return VISE_OK;
-    key_add(g_state->home_keys, g_state->home_count, key); // the item's own list: shown even when spread
+    if (c.added != 0 || targets.already != 0u) {
+        if (const auto* it = find_item(item)) {
+            State* s = g_state;
+            const auto index = static_cast<std::size_t>(it - s->items.data());
+            AcquireSRWLockExclusive(&s->redirect_lock);
+            for (std::size_t i = 0; i < s->list_count; ++i) {
+                if (s->lists[i].key == key)
+                    s->lists[i].copied.reset(index);
+            }
+            ReleaseSRWLockExclusive(&s->redirect_lock);
+        }
+    }
     logf(c.failed != 0u || targets.overflow,
          "VISE::_ITEM_SET_ADD_TO_NODE %08X += %08X: %d node(s) changed, %u already%s%s", key, item, c.added,
          targets.already, targets.overflow ? ", too many nodes" : "", c.failed ? ", allocation failed" : "");
@@ -858,7 +873,7 @@ struct SpreadCall {
     uint32_t section_items;
 };
 
-void spread_root(SpreadCall& c, uint8_t* root)
+void spread_root(SpreadCall& c, uint8_t* db, uint32_t set, uint8_t* root)
 {
     State* s = g_state;
     auto* kids = rd<uint8_t**>(root + 0x18u);
@@ -879,12 +894,20 @@ void spread_root(SpreadCall& c, uint8_t* root)
         return;
     ++c.sections;
     std::array<uint32_t, max_section_items> items{};
+    std::bitset<max_items> selected;
     std::size_t ni = 0u;
     for (uint16_t i = 0u; i < sne && ni < items.size(); ++i) {
         const uint32_t h = rd<uint32_t>(sents + static_cast<std::size_t>(i) * set_entry_size);
-        if (h != 0u)
-            items[ni++] = h;
+        if (const auto* it = find_item(h); it && it->on_sale.load(std::memory_order_acquire)) {
+            const auto index = static_cast<std::size_t>(it - s->items.data());
+            if (!selected.test(index)) {
+                selected.set(index);
+                items[ni++] = h;
+            }
+        }
     }
+    if (ni == 0u)
+        return;
     if (c.section_items < ni)
         c.section_items = static_cast<uint32_t>(ni);
     for (uint16_t k = 0u; k < nk; ++k) {
@@ -910,6 +933,28 @@ void spread_root(SpreadCall& c, uint8_t* root)
             if (!has)
                 missing[nm++] = items[j];
         }
+        // Reserve tracking space before publishing a copy. No game-memory
+        // access is made while the lock is held.
+        AcquireSRWLockExclusive(&s->redirect_lock);
+        auto* tracking = find_list(*s, set, key);
+        if (!tracking && s->list_count < s->lists.size()) {
+            tracking = &s->lists[s->list_count++];
+            tracking->set = set;
+            tracking->key = key;
+        }
+        if (tracking && (tracking->node != node || tracking->entries != old)) {
+            // Preserve copy membership when a different list editor appended
+            // entries to the same node; a rebuilt node starts fresh.
+            if (tracking->node != node)
+                tracking->copied.reset();
+            tracking->node = node;
+            tracking->entries = old;
+        }
+        ReleaseSRWLockExclusive(&s->redirect_lock);
+        if (!tracking) {
+            ++c.failed;
+            continue;
+        }
         if (nm != 0u) {
             if (static_cast<std::size_t>(ne) + nm >= max_set_count) {
                 ++c.failed;
@@ -926,19 +971,44 @@ void spread_root(SpreadCall& c, uint8_t* root)
                 std::memcpy(e, &missing[j], 4u);
                 std::memcpy(e + 4u, &item_tag, 4u);
             }
-            // the hook must know the list before the new entries can be seen
-            key_add(s->spread_keys, s->spread_count, key);
-            publish<uint8_t*>(node + 0x28u, fresh);
-            publish<uint16_t>(node + 0x30u, static_cast<uint16_t>(ne + nm));
-            publish<uint16_t>(node + 0x32u, static_cast<uint16_t>(ne + nm));
+            // Mark only entries actually copied, before they become visible.
+            AcquireSRWLockExclusive(&s->redirect_lock);
+            for (std::size_t j = 0u; j < nm; ++j) {
+                const auto* it = find_item(missing[j]);
+                if (it)
+                    tracking->copied.set(static_cast<std::size_t>(it - s->items.data()));
+            }
+            ReleaseSRWLockExclusive(&s->redirect_lock);
+            if (!native_clothing::publish_array(c.base + set_db_rva, db, node + 0x28u, fresh,
+                                                static_cast<uint16_t>(ne + nm), old, ne)) {
+                ++c.failed;
+                continue;
+            }
+            tracking->entries = fresh;
             ++c.changed;
         }
-        key_add(s->spread_keys, s->spread_count, key);
-        if (key_in(s->spread_keys, s->spread_count, key))
-            ++c.lists;
-        else
-            ++c.failed; // more lists than the hook can track
+        AcquireSRWLockExclusive(&s->redirect_lock);
+        tracking->selected = selected;
+        ReleaseSRWLockExclusive(&s->redirect_lock);
+        ++c.lists;
     }
+}
+
+// Called under the game-memory guard, with no game pointers read while locked.
+void observe_set_database(const uint8_t* db, const uint8_t* records) noexcept
+{
+    auto& s = *g_state;
+    AcquireSRWLockExclusive(&s.redirect_lock);
+    if (s.spread_db != db || s.spread_records != records) {
+        s.open_until_ms.store(0u, std::memory_order_release);
+        s.open_only_key = 0u;
+        for (std::size_t i = 0; i < s.list_count; ++i)
+            s.lists[i] = {};
+        s.list_count = 0u;
+        s.spread_db = db;
+        s.spread_records = records;
+    }
+    ReleaseSRWLockExclusive(&s.redirect_lock);
 }
 
 void spread_thunk(void* user)
@@ -951,6 +1021,7 @@ void spread_thunk(void* user)
     const uint16_t n = rd<uint16_t>(db + 0x18u);
     if (n == 0u || n >= max_set_count || !sane_ptr(recs))
         return;
+    observe_set_database(db, recs);
     c.loaded = true;
     for (uint16_t i = 0u; i < n; ++i) {
         const uint8_t* rec = recs + static_cast<std::size_t>(i) * set_record_stride;
@@ -961,7 +1032,7 @@ void spread_thunk(void* user)
         for (uint16_t j = 0u; j < nl; ++j) {
             uint8_t* root = rd<uint8_t*>(reinterpret_cast<uint8_t*>(list + j));
             if (sane_ptr(root) && rd<uint32_t>(root) == store_root_key)
-                spread_root(c, root);
+                spread_root(c, db, rd<uint32_t>(rec), root);
         }
     }
 }
@@ -973,14 +1044,11 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
     ctx.set_return_i32(-1);
     const uint32_t key = static_cast<uint32_t>(ctx.arg_u64(0));
     uint64_t seconds = ctx.arg_u64(1);
-    if (!g_state)
+    if (!ready())
         return VISE_OK;
     State* s = g_state;
     if (key == 0u || seconds == 0u) {
-        const bool was = s->open_until_ms.exchange(0u, std::memory_order_relaxed) != 0u;
-        if (was)
-            logf(false, "VISE::_STORE_OPEN_SECTION: redirect off (%u answers given)",
-                 s->open_hits.load(std::memory_order_relaxed));
+        end_redirect(*s);
         ctx.set_return_i32(0);
         return VISE_OK;
     }
@@ -995,10 +1063,7 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
     if (seconds > open_max_seconds)
         seconds = open_max_seconds;
     // stop answering for an older redirect while the lists change
-    s->open_until_ms.store(0u, std::memory_order_relaxed);
-    s->open_only_key.store(0u, std::memory_order_relaxed); // all racks until store_redirect_only narrows it
-    s->open_latch.store(false, std::memory_order_relaxed);
-    key_add(s->home_keys, s->home_count, key);
+    end_redirect(*s);
     SpreadCall c{s->base, key, false, 0u, 0u, 0u, 0u, 0u, 0u};
     const FaultReport r = invoke_guarded(spread_thunk, &c);
     if (r.faulted) {
@@ -1017,9 +1082,10 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
         ctx.set_return_i32(-3);
         return VISE_OK;
     }
-    s->open_key.store(key, std::memory_order_relaxed);
-    s->open_hits.store(0u, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&s->redirect_lock);
+    s->open_hits = 0u;
     s->open_until_ms.store(::GetTickCount64() + seconds * 1000u, std::memory_order_release);
+    ReleaseSRWLockExclusive(&s->redirect_lock);
     logf(c.failed != 0u,
          "VISE::_STORE_OPEN_SECTION %08X for %llus: %u items on %u rack lists (%u changed, %u other kinds, %u "
          "failed) in %u store set(s)",
@@ -1036,40 +1102,42 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
 bool store_redirect_only(uint32_t node_key) noexcept
 {
     State* s = g_state;
-    if (!s || s->disabled)
+    if (!ready() || node_key == 0u)
         return false;
-    if (s->open_until_ms.load(std::memory_order_relaxed) <= ::GetTickCount64())
-        return false; // no redirect running
-    if (node_key == 0u) {
-        // list not known: narrow to the first redirected list the menu asks for
-        s->open_only_key.store(0u, std::memory_order_relaxed);
-        s->open_latch.store(true, std::memory_order_relaxed);
-        return true;
+    bool found = false;
+    AcquireSRWLockExclusive(&s->redirect_lock);
+    if (s->open_until_ms.load(std::memory_order_relaxed) > ::GetTickCount64()) {
+        for (std::size_t i = 0; i < s->list_count; ++i) {
+            if (s->lists[i].key == node_key && s->lists[i].selected.any()) {
+                s->open_only_key = node_key;
+                found = true;
+                break;
+            }
+        }
     }
-    if (!key_in(s->spread_keys, s->spread_count, node_key))
-        return false; // not a rack list holding the section's copies
-    s->open_only_key.store(node_key, std::memory_order_relaxed);
-    return true;
+    ReleaseSRWLockExclusive(&s->redirect_lock);
+    return found;
 }
 
 vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_base, uint32_t image_size,
                                     NativeStoreThreadReady thread_ready, NativeStoreLog log) noexcept
 {
-    if (g_state)
-        return VISE_OK;
-    if (!bytes_match(image_base, image_size, source_list_rva, source_list_bytes.data(), source_list_bytes.size()) ||
-        cost_db_rva + 8u > image_size || set_db_rva + 8u > image_size) {
+    if (!g_state && (!bytes_match(image_base, image_size, source_list_rva, source_list_bytes.data(), source_list_bytes.size()) ||
+        !native_clothing::image_range(image_base, image_size, cost_db_rva, 8u) ||
+        !native_clothing::image_range(image_base, image_size, set_db_rva, 8u))) {
         if (log)
             log(true, "VISE store natives not offered: game code does not match 1.0.2.1");
         return VISE_ERR_INVALID_ARG;
     }
-    State* s = nullptr;
+    State* s = g_state;
+    if (!s) {
     try {
         s = new State();
     } catch (...) {
         return VISE_ERR_INVALID_ARG;
     }
     s->base = image_base;
+    s->image_size = image_size;
     s->thread_ready = thread_ready;
     s->log = log;
     // The cost-variant reader must read the table at the slot we write:
@@ -1078,14 +1146,23 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
                                cost_variant_bytes.size());
     if (cost_ok) {
         int32_t disp = 0;
-        std::memcpy(&disp, reinterpret_cast<const void*>(image_base + cost_variant_rva + 0x0Eu), 4u);
-        cost_ok = cost_variant_rva + 0x12u + static_cast<int64_t>(disp) == cost_db_rva;
+        cost_ok = native_clothing::image_range(image_base, image_size, cost_variant_rva, 0x12u) &&
+            native_clothing::read_bytes(reinterpret_cast<const void*>(image_base + cost_variant_rva + 0x0Eu), &disp, sizeof(disp)) &&
+            static_cast<int64_t>(cost_variant_rva) + 0x12 + disp == static_cast<int64_t>(cost_db_rva);
     }
     s->price_ok =
         cost_ok && bytes_match(image_base, image_size, game_alloc_rva, game_alloc_bytes.data(), game_alloc_bytes.size());
     if (log && !s->price_ok)
         log(true, "VISE store prices and list edits off: cost table or allocator does not match 1.0.2.1");
     g_state = s;
+    } else if (s->base != image_base || s->image_size != image_size) {
+        return VISE_ERR_INVALID_ARG;
+    } else if (s->stopping.exchange(false) && !s->disabled && s->item_count.load() != 0u) {
+        try {
+            (void)ensure_source_hook();
+            ensure_fit_hooks();
+        } catch (...) { s->disabled = true; }
+    }
 
     const struct {
         uint64_t hash;
@@ -1098,6 +1175,7 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
         {0x564953454F50534Eull, &store_open_section_native, "VISE::_STORE_OPEN_SECTION"}, // "VISEOPSN"
         {0x56495345534B4954ull, &store_kit_loaded_native, "VISE::_STORE_KIT_LOADED"}, // "VISESKIT"
     };
+    try {
     for (const auto& e : entries) {
         if (registry.contains(e.hash))
             continue;
@@ -1105,7 +1183,27 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
         if (st != VISE_OK)
             return st;
     }
+    } catch (...) { return VISE_ERR_INTERNAL; }
     return VISE_OK;
+}
+
+void shutdown_native_store() noexcept
+{
+    State* s = g_state;
+    if (s && !s->stopping.exchange(true)) {
+        end_redirect(*s);
+        bool ok = true;
+        for (JumpHook* hook : {&s->fit_ov_hook, &s->fit_hook, &s->source_hook})
+            ok = native_clothing::remove_hook(*hook) && ok;
+        s->source_hook_tried = s->fit_hooks_tried = false;
+        if (!ok)
+            logf(true, "VISE clothing: one or more store hooks could not be removed");
+        AcquireSRWLockExclusive(&s->redirect_lock);
+        s->list_count = 0u;
+        for (auto& list : s->lists)
+            list = {};
+        ReleaseSRWLockExclusive(&s->redirect_lock);
+    }
 }
 
 void keep_native_store() noexcept
@@ -1117,6 +1215,17 @@ void keep_native_store() noexcept
     if (now - s->last_keep_ms < 1000u)
         return;
     s->last_keep_ms = now;
+    if (invoke_guarded([](void* user) {
+            auto& state = *static_cast<State*>(user);
+            auto* db = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(state.base + set_db_rva));
+            auto* records = sane_ptr(db) ? rd<uint8_t*>(db + 0x10u) : nullptr;
+            observe_set_database(db, records);
+        }, s).faulted) {
+        s->disabled = true;
+        end_redirect(*s);
+        logf(true, "VISE store: set database maintenance faulted; store natives off");
+        return;
+    }
     const uint32_t fit_calls = s->fit_calls.load(std::memory_order_relaxed);
     const uint32_t fit_forced = s->fit_forced.load(std::memory_order_relaxed);
     if (fit_forced != s->fit_logged_forced || (fit_calls != 0u && s->fit_logged_calls == 0u)) {
@@ -1148,10 +1257,10 @@ void keep_native_store() noexcept
     const uint32_t n = s->item_count.load(std::memory_order_acquire);
     for (uint32_t i = 0u; i < n && !s->disabled; ++i) {
         StoreItem& it = s->items[i];
-        if (it.own_price)
-            continue;
         const bool was_priced = it.variant != nullptr;
         const int32_t r = price_apply(it);
+        if (r > 0)
+            it.on_sale.store(true, std::memory_order_release);
         // price_apply logs a fresh insert itself; say why when it was a put-back.
         if (r == 1 && was_priced)
             continue;
@@ -1161,4 +1270,12 @@ void keep_native_store() noexcept
 }
 
 } // namespace vise::core
-#endif // _WIN32
+#else
+namespace vise::core {
+vise_status_t register_native_store(NativeRegistry&, uintptr_t, uint32_t, NativeStoreThreadReady,
+                                    NativeStoreLog) noexcept { return VISE_ERR_UNAVAILABLE; }
+void keep_native_store() noexcept {}
+void shutdown_native_store() noexcept {}
+bool store_redirect_only(uint32_t) noexcept { return false; }
+} // namespace vise::core
+#endif

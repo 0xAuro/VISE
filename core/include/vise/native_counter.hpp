@@ -43,5 +43,6 @@ using NativeCounterThreadReady = bool (*)() noexcept;
 
 vise_status_t register_native_counter(NativeRegistry& registry, uintptr_t image_base, uint32_t image_size,
                                       NativeCounterThreadReady thread_ready, NativeCounterLog log) noexcept;
+void shutdown_native_counter() noexcept;
 
 } // namespace vise::core
