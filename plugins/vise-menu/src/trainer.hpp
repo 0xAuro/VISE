@@ -38,6 +38,7 @@
 #include "hover_preview.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_random.hpp"
+#include "world_chaos_logic.hpp"
 
 #include <vise.hpp>
 
@@ -1303,6 +1304,16 @@ private:
     void apply_first_person_tick(vise::NativeHandle ped, double dt);
     void stop_first_person_unconditionally(bool is_shutdown = false);
     void apply_population_tick(double dt);
+    void apply_chaos_tick(vise::NativeHandle ped, double dt);
+    void restore_world_chaos();
+    void chaos_restore_wanted(vise::NativeHandle ped);
+    void chaos_restore_cop(vise::NativeHandle ped);
+    void chaos_restore_drivers();
+    void chaos_restore_weapons();
+    void chaos_apply_cop(vise::NativeHandle ped, int scale);
+    void chaos_sweep_drivers(vise::NativeHandle ped, const chaos_logic::Config& cfg);
+    void chaos_sweep_weapons(vise::NativeHandle ped);
+    void chaos_retire_gives() noexcept;
     ClearAreaResult clear_area_entities(ClearAreaMode mode, float radius, bool silent = false);
     void apply_world_tick(double dt);
     void apply_wanted_tick(vise::NativeHandle ped);
@@ -1522,6 +1533,7 @@ private:
     MenuPage build_water_page();
     MenuPage build_world_fx_page();
     MenuPage build_world_pop_page();
+    MenuPage build_world_chaos_page();
     MenuPage build_time_page();
     MenuPage build_luau_scripts_page();
     MenuPage build_luau_examples_page();
@@ -1612,6 +1624,7 @@ private:
     CameraState camera_{};
     VisualFxState fx_{};
     PopulationState pop_{};
+    chaos_logic::Config chaos_{};
     BodyguardState bodyguard_cfg_{};
     MiscState misc_{};
     MenuSettings settings_{};
@@ -1914,6 +1927,9 @@ private:
     double core_stats_poll_timer_sec_ = 0.0;
     training::TrainingRuntime training_rt_{};
     sandbox::SandboxRuntime sandbox_rt_{};
+    // Script-thread only. Toggles live in chaos_ under state_mutex_.
+    chaos_logic::Runtime chaos_rt_{};
+    std::array<scarlett::AsyncEntityTask, 4> chaos_gives_{};
 
     double uptime_seconds_ = 0.0;
     bool crash_guard_active_ = false;

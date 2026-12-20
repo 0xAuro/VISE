@@ -569,6 +569,23 @@ inline constexpr uint64_t SET_RANDOM_BOATS                   = 0xB1C924780BB2BB9
 inline constexpr uint64_t SET_RANDOM_TRAINS                  = 0x817D5675EEA93911ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_CREATE_RANDOM_COPS             = 0xFDB2AC92EFD1974DULL; // (b) -> void (1 -> 0)
 
+// World chaos traffic + law response. Verified 1.0.2.1 hashes (handlers + catalog).
+// Incident setters take the id from GET_WANTED_INCIDENT_FOR_PED, never a guessed type index.
+// SET_DRIVE_TASK_MAX_CRUISE_SPEED is a no-op and is intentionally absent.
+// SET_WANTED_LEVEL_DIFFICULTY_FOR_PED clamps to [0, 1]. The default -1 lives behind RESET.
+inline constexpr uint64_t SET_DRIVER_ABILITY                 = 0xFBD03A3C4E6A0057ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVER_AGGRESSIVENESS          = 0x35EFB1C358CE09F7ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_CRUISE_SPEED        = 0x82CE26F7A3647B42ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_DRIVING_STYLE       = 0x827750982531E41CULL; // (Ped, u32) -> void (3 -> 0)
+inline constexpr uint64_t GET_WANTED_INCIDENT_FOR_PED        = 0xC6083B9EAAA46238ULL; // (Ped, i32 slot, b incInactive) -> i32 (4 -> 1, -1 none)
+inline constexpr uint64_t SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_USE_DISPATCH_RESPONSE          = 0x83959D5574D7F0BEULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_CHASE_ENABLED           = 0x21BDB85D84375015ULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_DISPATCH_RESPONSE_FLAG  = 0xDE3A98CC00C0AD3DULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_FORCE_MAX_RESPONSE      = 0xD83248EA117A958CULL; // (i32 incident) -> void (1 -> 0)
+inline constexpr uint64_t SET_WANTED_LEVEL_DIFFICULTY_FOR_PED = 0x6A7ECA88BD1256CEULL; // (Ped, f32 [0, 1]) -> void (3 -> 0)
+inline constexpr uint64_t RESET_WANTED_LEVEL_DIFFICULTY      = 0x7174F351F9D2EB0EULL; // (Ped) -> void (2 -> 0, restores -1)
+
 // Water (13/13 binary-verified WATER:: natives)
 inline constexpr uint64_t OVERRIDE_OCEAN_BEAUFORT_SCALE      = 0x077EC09603F21411ULL; // (i32, b) -> void (2 -> 0)
 inline constexpr uint64_t GET_WATER_HEIGHT                   = 0xD77EC09603574DC0ULL; // (Vec3, f32*) -> b (3 -> 1)

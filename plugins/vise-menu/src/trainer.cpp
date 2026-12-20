@@ -1557,6 +1557,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     apply_world_tick(dt);
     apply_population_tick(dt);
     apply_wanted_tick(ped);
+    apply_chaos_tick(ped, dt);
     apply_criminal_profile_tick(ped, dt);
     apply_carry_tick(ped, dt);
     apply_sandbox_toys_tick(ped, dt);
@@ -3371,6 +3372,372 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         ext.everyone_ignore_ped = {};
         prev_everyone_ignore_ = false;
     }
+}
+
+void Trainer::chaos_retire_gives() noexcept {
+    for (scarlett::AsyncEntityTask& task : chaos_gives_) {
+        if (!scarlett::async_entity_task_pinned(task)) {
+            task = {};
+            continue;
+        }
+        if (scarlett::retire_async_entity_task(task)) {
+            continue;
+        }
+        vise::NativeHandle unused{};
+        bool refused = false;
+        if (scarlett::poll_async_entity_task(task, unused, refused) != 0) {
+            task = {};
+        }
+    }
+}
+
+void Trainer::chaos_restore_wanted(vise::NativeHandle ped) {
+    if (!chaos_rt_.wanted.latched) {
+        return;
+    }
+    if (ped.valid() && !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped)) {
+        const int current = inv_.call<int32_t>(natives::hash::GET_PLAYER_WANTED_LEVEL, ped);
+        const auto decision = chaos_logic::decide_wanted(
+            0, false, true, current, chaos_rt_.wanted);
+        if (decision.op == chaos_logic::WantedOp::Set) {
+            inv_.call<void>(natives::hash::SET_PLAYER_WANTED_LEVEL, ped,
+                            static_cast<int32_t>(decision.level));
+        }
+    }
+    chaos_rt_.wanted = {};
+}
+
+void Trainer::chaos_restore_cop(vise::NativeHandle ped) {
+    if (!chaos_rt_.cop_armed) {
+        return;
+    }
+    if (ped.valid()) {
+        inv_.call<void>(natives::hash::RESET_WANTED_LEVEL_DIFFICULTY, ped);
+    }
+    inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    if (chaos_rt_.last_incident >= 0) {
+        const int32_t incident = static_cast<int32_t>(chaos_rt_.last_incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, incident, true);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, incident, true);
+        if (chaos_rt_.chase_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, incident, false);
+        }
+        if (chaos_rt_.response_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, incident, false);
+        }
+    }
+    chaos_rt_.cop_armed = false;
+    chaos_rt_.applied_cop_scale = 0;
+    chaos_rt_.last_incident = -1;
+    chaos_rt_.chase_forced = false;
+    chaos_rt_.response_forced = false;
+    chaos_rt_.force_max_sent = false;
+    chaos_rt_.cop_sweep.reset();
+}
+
+void Trainer::chaos_apply_cop(vise::NativeHandle ped, int scale) {
+    const chaos_logic::CopScalePlan plan = chaos_logic::plan_cop_scale(scale);
+    if (!plan.apply || !ped.valid()) {
+        return;
+    }
+    inv_.call<void>(natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED, ped, plan.difficulty);
+    inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    const int incident = inv_.call<int32_t>(
+        natives::hash::GET_WANTED_INCIDENT_FOR_PED, ped, static_cast<int32_t>(0), false);
+    chaos_rt_.last_incident = incident;
+    if (incident >= 0) {
+        const int32_t id = static_cast<int32_t>(incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, id, true);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, id, true);
+        if (plan.chase) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, true);
+            chaos_rt_.chase_forced = true;
+        } else if (chaos_rt_.chase_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, false);
+            chaos_rt_.chase_forced = false;
+        }
+        if (plan.response_flag) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, true);
+            chaos_rt_.response_forced = true;
+        } else if (chaos_rt_.response_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, false);
+            chaos_rt_.response_forced = false;
+        }
+        if (plan.force_max && !chaos_rt_.force_max_sent) {
+            inv_.call<void>(natives::hash::SET_WANTED_FORCE_MAX_RESPONSE, id);
+            chaos_rt_.force_max_sent = true;
+        }
+    }
+    chaos_rt_.cop_armed = true;
+    chaos_rt_.applied_cop_scale = std::clamp(scale, 0, chaos_logic::kCopScaleMax);
+}
+
+void Trainer::chaos_restore_drivers() {
+    if (!chaos_rt_.drive_armed && !chaos_rt_.any_touch(chaos_logic::TouchDriver)) {
+        return;
+    }
+    const chaos_logic::DriverTune calm = chaos_logic::calm_driver();
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & chaos_logic::TouchDriver) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle driver{slot.lo, slot.hi};
+        if (!driver.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, driver)) {
+            continue;
+        }
+        inv_.call<void>(natives::hash::SET_DRIVER_AGGRESSIVENESS, driver, calm.aggressiveness);
+        inv_.call<void>(natives::hash::SET_DRIVER_ABILITY, driver, calm.ability);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED, driver, calm.cruise_mps);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE, driver, calm.style);
+    }
+    chaos_rt_.clear_mask(chaos_logic::TouchDriver);
+    chaos_rt_.drive_armed = false;
+}
+
+void Trainer::chaos_restore_weapons() {
+    const uint8_t weapon_mask = static_cast<uint8_t>(chaos_logic::TouchCombat | chaos_logic::TouchGranted);
+    if (!chaos_rt_.weapons_armed && !chaos_rt_.any_touch(weapon_mask)) {
+        chaos_retire_gives();
+        return;
+    }
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & weapon_mask) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle ambient{slot.lo, slot.hi};
+        if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        if ((slot.flags & chaos_logic::TouchGranted) != 0u) {
+            inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
+        }
+        if ((slot.flags & chaos_logic::TouchCombat) != 0u) {
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
+                            static_cast<int32_t>(chaos_logic::kCombatAbilityPoor));
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                            static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), false);
+        }
+    }
+    chaos_rt_.clear_mask(weapon_mask);
+    chaos_rt_.weapons_armed = false;
+    chaos_retire_gives();
+}
+
+void Trainer::chaos_sweep_drivers(vise::NativeHandle ped, const chaos_logic::Config& cfg) {
+    const vise::NativeHandle player_veh = get_player_vehicle(ped);
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_VEHICLES, ped, buf);
+    std::vector<vise::NativeHandle> vehicles;
+    if (!scarlett::scan_managed_entity_array(
+            buf, vehicles, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    int applied = 0;
+    for (const vise::NativeHandle& veh : vehicles) {
+        if (applied >= chaos_logic::kMaxDriversPerSweep) {
+            break;
+        }
+        if (!veh.valid() || (player_veh.valid() && handles_equal(veh, player_veh))) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
+            continue;
+        }
+        const vise::NativeHandle driver = inv_.call<vise::NativeHandle>(
+            natives::hash::GET_PED_IN_VEHICLE_SEAT, veh, static_cast<int32_t>(-1));
+        if (!driver.valid() || handles_equal(driver, ped)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, driver);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, driver);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, driver);
+        if (chaos_logic::skip_ambient_driver(is_player, dead, population, false)) {
+            continue;
+        }
+        bool damaged = false;
+        if (cfg.rage_drivers) {
+            const int health = inv_.call<int32_t>(natives::hash::GET_ENTITY_HEALTH, veh);
+            const int max_health = inv_.call<int32_t>(natives::hash::GET_ENTITY_MAX_HEALTH, veh, false);
+            damaged = chaos_logic::damaged_vehicle(health, max_health);
+        }
+        if (!chaos_rt_.note(driver.lo, driver.hi, chaos_logic::TouchDriver)) {
+            continue;
+        }
+        const chaos_logic::DriverTune tune =
+            chaos_logic::tune_driver(cfg.rage_drivers, damaged, cfg.traffic_speed_mult);
+        inv_.call<void>(natives::hash::SET_DRIVER_AGGRESSIVENESS, driver, tune.aggressiveness);
+        inv_.call<void>(natives::hash::SET_DRIVER_ABILITY, driver, tune.ability);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED, driver, tune.cruise_mps);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE, driver, tune.style);
+        if (tune.surge) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_FORWARD_SPEED, veh, tune.cruise_mps, true);
+        }
+        chaos_rt_.drive_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
+    std::vector<vise::NativeHandle> peds;
+    if (!scarlett::scan_managed_entity_array(
+            buf, peds, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    int applied = 0;
+    for (const vise::NativeHandle& ambient : peds) {
+        if (applied >= chaos_logic::kMaxWeaponPedsPerSweep) {
+            break;
+        }
+        if (!ambient.valid() || handles_equal(ambient, ped)) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, ambient);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ambient);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, ambient);
+        const bool in_vehicle = inv_.call<bool>(
+            natives::hash::IS_PED_IN_ANY_VEHICLE, ambient, false, false, false);
+        if (chaos_logic::skip_ambient_ped(is_player, dead, population, in_vehicle)) {
+            continue;
+        }
+        const chaos_logic::ChaosWeapon& weapon = chaos_logic::pick_weapon(ambient.lo);
+        if (!inv_.call<bool>(natives::hash::IS_WEAPON_VALID, weapon.key)) {
+            continue;
+        }
+        if (!chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchCombat)) {
+            continue;
+        }
+        const bool owned = inv_.call<bool>(
+            natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        if (owned) {
+            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
+                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+        } else {
+            int free_slot = -1;
+            for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                    free_slot = i;
+                    break;
+                }
+            }
+            if (free_slot < 0) {
+                chaos_retire_gives();
+                for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                    if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                        free_slot = i;
+                        break;
+                    }
+                }
+            }
+            if (free_slot >= 0) {
+                scarlett::AsyncEntityTask& slot = chaos_gives_[static_cast<std::size_t>(free_slot)];
+                slot = {};
+                if (scarlett::submit_give_item_task(inv_, ambient, weapon.key, weapon.ammo, slot)) {
+                    (void)chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchGranted);
+                    if (scarlett::async_entity_task_pinned(slot)) {
+                        (void)scarlett::retire_async_entity_task(slot);
+                    }
+                }
+            }
+        }
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
+                        static_cast<int32_t>(chaos_logic::kCombatAbilityProfessional));
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), true);
+        chaos_rt_.weapons_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::apply_chaos_tick(vise::NativeHandle ped, double dt) {
+    chaos_logic::Config cfg{};
+    bool never_wanted = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cfg = chaos_logic::sanitize(chaos_);
+        never_wanted = wanted_.never_wanted;
+    }
+    const bool pins = std::any_of(chaos_gives_.begin(), chaos_gives_.end(), [](const scarlett::AsyncEntityTask& task) {
+        return scarlett::async_entity_task_pinned(task);
+    });
+    if (chaos_logic::is_idle(cfg) && !chaos_rt_.busy() && !pins) {
+        return;
+    }
+    if (!ped.valid()) {
+        return;
+    }
+
+    if (cfg.wanted_floor > 0 || chaos_rt_.wanted.latched) {
+        const bool alive = !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped);
+        const int current = inv_.call<int32_t>(natives::hash::GET_PLAYER_WANTED_LEVEL, ped);
+        const chaos_logic::WantedDecision decision = chaos_logic::decide_wanted(
+            cfg.wanted_floor, never_wanted, alive, current, chaos_rt_.wanted);
+        if (decision.op == chaos_logic::WantedOp::Set) {
+            inv_.call<void>(natives::hash::SET_PLAYER_WANTED_LEVEL, ped,
+                            static_cast<int32_t>(decision.level));
+        }
+    }
+
+    const bool cop_on = cfg.cop_scale > 0;
+    const bool cop_change = cop_on && (!chaos_rt_.cop_armed || chaos_rt_.applied_cop_scale != cfg.cop_scale);
+    const bool cop_due = cop_change || chaos_rt_.cop_sweep.step(cop_on, dt);
+    if (cop_on && cop_due) {
+        if (cop_change) {
+            chaos_rt_.cop_sweep.reset();
+        }
+        chaos_apply_cop(ped, cfg.cop_scale);
+    } else if (!cop_on && chaos_rt_.cop_armed) {
+        chaos_restore_cop(ped);
+    }
+
+    const bool drive = chaos_logic::wants_drive_scan(cfg);
+    const bool weapons = chaos_logic::wants_weapon_scan(cfg);
+    if (!drive && chaos_rt_.drive_armed) {
+        chaos_restore_drivers();
+    }
+    if (!weapons && (chaos_rt_.weapons_armed || pins)) {
+        chaos_restore_weapons();
+    }
+
+    const bool scan = drive || weapons;
+    const bool rising = scan && !chaos_rt_.sweep_armed;
+    if (!scan) {
+        chaos_rt_.sweep_armed = false;
+        chaos_rt_.sweep.reset();
+    }
+    if (scan && (rising || chaos_rt_.sweep.step(scan, dt))) {
+        if (rising) {
+            chaos_rt_.sweep.reset();
+        }
+        chaos_rt_.sweep_armed = true;
+        if (drive) {
+            chaos_sweep_drivers(ped, cfg);
+        }
+        if (weapons) {
+            chaos_sweep_weapons(ped);
+        }
+    }
+}
+
+void Trainer::restore_world_chaos() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        chaos_ = {};
+    }
+    if (inv_.ready()) {
+        const vise::NativeHandle ped = get_player_ped();
+        chaos_restore_wanted(ped);
+        chaos_restore_cop(ped);
+        chaos_restore_drivers();
+        chaos_restore_weapons();
+    } else {
+        chaos_retire_gives();
+    }
+    chaos_rt_.reset();
 }
 
 bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset) {
@@ -7987,6 +8354,7 @@ void Trainer::shutdown_restore() {
     auto& ext = runtime_ext(this);
 
     if (!inv_.ready()) {
+        restore_world_chaos();
         ext.clear_all();
         pending_spawn_ = {};
         if (release_pending_weapon()) {
@@ -8064,6 +8432,8 @@ void Trainer::shutdown_restore() {
         }
         return;
     }
+
+    restore_world_chaos();
 
     if (menu_control_suppressed_) {
         inv_.call<void>(natives::hash::SET_PLAYER_CONTROL,
@@ -9237,6 +9607,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "world_water")     return build_water_page();
     if (menu_id == "world_fx")        return build_world_fx_page();
     if (menu_id == "world_pop")       return build_world_pop_page();
+    if (menu_id == "world_chaos")     return build_world_chaos_page();
     if (menu_id == "world_time")      return build_time_page();
     if (menu_id == "luau_scripts")    return build_luau_scripts_page();
     if (menu_id == "luau_examples")   return build_luau_examples_page();
@@ -14754,6 +15125,21 @@ MenuPage Trainer::build_world_page() {
     p.rows.push_back(make_submenu("Audio & Radio",          "Skip radio forward (+5 min), turn vehicle radio off, inspect hash.", "world_audio"));
     p.rows.push_back(make_submenu("Visual FX / PostFX",     "Verified 1.0.2.1 AnimPostFX stacks, vision modes, and timecycles.", "world_fx"));
     p.rows.push_back(make_submenu("Traffic & Population",   "Ghost Town 0x, Rush Hour 3x cap bypass, ped crowds, Clear Area.", "world_pop"));
+    {
+        chaos_logic::Config chaos_cfg{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            chaos_cfg = chaos_;
+        }
+        MenuRow chaos_row = make_submenu(
+            "World Chaos",
+            "Rage drivers, random ped weapons, traffic speed, wanted floor, and cop response.",
+            "world_chaos");
+        if (chaos_logic::active_feature_count(chaos_cfg) > 0) {
+            chaos_row.right_text = "ON";
+        }
+        p.rows.push_back(std::move(chaos_row));
+    }
     p.rows.push_back(make_submenu("Object Spawner", "Place props and manage saved layouts.", "obj_spawner"));
     {
         CarryState cst{};
@@ -15183,6 +15569,87 @@ MenuPage Trainer::build_world_zones_page() {
             std::lock_guard<std::mutex> lk(state_mutex_);
             pop_.ped_density = clamped;
             if (clamped > 0.0f) pop_.ghost_town = false;
+        }));
+
+    return p;
+}
+
+MenuPage Trainer::build_world_chaos_page() {
+    chaos_logic::Config cfg{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cfg = chaos_;
+    }
+    cfg = chaos_logic::sanitize(cfg);
+
+    MenuPage p{};
+    p.id = "world_chaos";
+    p.subtitle = "WORLD CHAOS";
+
+    p.rows.push_back(make_section("CHAOS CONTROLS"));
+
+    p.rows.push_back(make_toggle(
+        "Rage Drivers",
+        "Nearby ambient drivers ignore traffic and drive hot. Damaged cars surge forward.",
+        cfg.rage_drivers,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.rage_drivers = v;
+            }
+            notify(v ? "Rage Drivers ON" : "Rage Drivers OFF");
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Random Ped Weapons",
+        "Give nearby ambient peds a random verified weapon and make them fight.",
+        cfg.random_weapons,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.random_weapons = v;
+            }
+            notify(v ? "Random Ped Weapons ON" : "Random Ped Weapons OFF");
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Traffic Speed Multiplier",
+        "Scale ambient cruise speed and driver aggressiveness. 1.0x stays off.",
+        cfg.traffic_speed_mult, chaos_logic::kSpeedMin, chaos_logic::kSpeedMax, 0.25f, "%.2fx",
+        [this](float v) {
+            const float clamped = chaos_logic::sanitize_speed(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.traffic_speed_mult = clamped;
+            }
+            notify(chaos_logic::speed_toast(clamped));
+        }));
+
+    p.rows.push_back(make_int_slider(
+        "Minimum Wanted Stars",
+        "Hold wanted level at least this many stars. 0 releases the floor.",
+        cfg.wanted_floor, 0, chaos_logic::kWantedFloorMax, 1,
+        [this](int v) {
+            const int clamped = std::clamp(v, 0, chaos_logic::kWantedFloorMax);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.wanted_floor = clamped;
+            }
+            notify(chaos_logic::wanted_toast(clamped));
+        }));
+
+    p.rows.push_back(make_choice(
+        "Cop Response Scale",
+        "Scale police dispatch and pursuit pressure.",
+        {"Off", "Steady", "Heavy", "Maximum"},
+        cfg.cop_scale,
+        [this](int v) {
+            const int clamped = std::clamp(v, 0, chaos_logic::kCopScaleMax);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.cop_scale = clamped;
+            }
+            notify(chaos_logic::cop_toast(clamped));
         }));
 
     return p;

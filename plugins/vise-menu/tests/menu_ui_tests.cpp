@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -15637,6 +15638,391 @@ void test_pause_quit_row_registration_and_toggle() {
     CHECK(mock.active_handle.id == 0u);
 }
 
+void test_world_chaos_menu() {
+    using namespace vise_menu;
+
+    struct RecordedCall {
+        uint64_t hash = 0u;
+        uint32_t arg_count = 0u;
+        std::array<uint64_t, VISE_NATIVE_MAX_ARGS> args{};
+    };
+    struct NearbyBlob {
+        alignas(16) uint8_t raw[128]{};
+        void set_one(uint64_t lo, uint64_t hi) {
+            std::memset(raw, 0, sizeof(raw));
+            auto* words = reinterpret_cast<uint64_t*>(raw);
+            words[2] = 1u;
+            auto* handle = reinterpret_cast<uint64_t*>(raw + 0x28);
+            handle[0] = lo;
+            handle[1] = hi;
+        }
+    };
+    struct MockHostState {
+        vise::NativeHandle ped{0x1111ULL, 0x4ULL};
+        vise::NativeHandle driver{0xD00DULL, 0x1ULL};
+        vise::NativeHandle vehicle{0xCE110ULL, 0x2ULL};
+        vise::NativeHandle ambient{0xA11BULL, 0x3ULL};
+        int32_t wanted_level = 1;
+        bool weapon_owned = true;
+        NearbyBlob vehicles{};
+        NearbyBlob peds{};
+        std::vector<RecordedCall> calls;
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t VISE_CALL query_cap_fn(void*, vise_str_view_t name, int32_t* out_present) {
+            if (!out_present) return VISE_ERR_INVALID_ARG;
+            const std::string_view sv(name.data, name.len);
+            *out_present = (sv == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke_fn(void* ctx, uint64_t h, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<MockHostState*>(ctx);
+            if (!st || !nc) return VISE_ERR_INVALID_ARG;
+            RecordedCall rec{};
+            rec.hash = h;
+            rec.arg_count = nc->arg_count;
+            for (uint32_t i = 0; i < nc->arg_count && i < VISE_NATIVE_MAX_ARGS; ++i) rec.args[i] = nc->args[i];
+            st->calls.push_back(rec);
+            nc->return_count = 0u;
+            auto ret_bool = [&](bool v) { nc->returns[0] = v ? 1u : 0u; nc->return_count = 1u; };
+            auto ret_i32 = [&](int32_t v) {
+                nc->returns[0] = static_cast<uint64_t>(static_cast<uint32_t>(v));
+                nc->return_count = 1u;
+            };
+            auto ret_handle = [&](vise::NativeHandle hd) {
+                nc->returns[0] = hd.lo;
+                nc->returns[1] = hd.hi;
+                nc->return_count = 2u;
+            };
+            auto ret_vec3 = [&](float x, float y, float z) {
+                uint32_t bx = 0u, by = 0u, bz = 0u;
+                std::memcpy(&bx, &x, sizeof(bx));
+                std::memcpy(&by, &y, sizeof(by));
+                std::memcpy(&bz, &z, sizeof(bz));
+                nc->returns[0] = static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u);
+                nc->returns[1] = static_cast<uint64_t>(bz);
+                nc->return_count = 2u;
+            };
+            auto write_nearby = [&](NearbyBlob& blob) {
+                if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                    *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(nc->args[2])) =
+                        reinterpret_cast<uintptr_t>(blob.raw);
+                }
+            };
+            switch (h) {
+                case natives::hash::GET_PLAYER_PED:
+                case natives::hash::PLAYER_PED_ID:
+                    ret_handle(st->ped);
+                    break;
+                case natives::hash::DOES_ENTITY_EXIST:
+                    ret_bool(true);
+                    break;
+                case natives::hash::GET_ENTITY_COORDS:
+                    ret_vec3(10.0f, 20.0f, 5.0f);
+                    break;
+                case natives::hash::GET_ENTITY_HEADING:
+                    nc->returns[0] = 0u;
+                    nc->return_count = 1u;
+                    break;
+                case natives::hash::IS_ENTITY_DEAD:
+                case natives::hash::IS_PED_A_PLAYER:
+                    ret_bool(false);
+                    break;
+                case natives::hash::GET_ENTITY_POPULATION_TYPE:
+                    ret_i32(0);
+                    break;
+                case natives::hash::GET_ENTITY_HEALTH:
+                    ret_i32(40);
+                    break;
+                case natives::hash::GET_ENTITY_MAX_HEALTH:
+                case natives::hash::GET_PED_MAX_HEALTH:
+                    ret_i32(1000);
+                    break;
+                case natives::hash::GET_PLAYER_WANTED_LEVEL:
+                    ret_i32(st->wanted_level);
+                    break;
+                case natives::hash::SET_PLAYER_WANTED_LEVEL:
+                    if (nc->arg_count >= 3u) st->wanted_level = static_cast<int32_t>(nc->args[2]);
+                    break;
+                case natives::hash::GET_WANTED_INCIDENT_FOR_PED:
+                    ret_i32(42);
+                    break;
+                case natives::hash::GET_PED_NEARBY_VEHICLES:
+                    write_nearby(st->vehicles);
+                    break;
+                case natives::hash::GET_PED_NEARBY_PEDS:
+                    write_nearby(st->peds);
+                    break;
+                case natives::hash::GET_PED_IN_VEHICLE_SEAT:
+                    ret_handle(st->driver);
+                    break;
+                case natives::hash::IS_PED_IN_ANY_VEHICLE:
+                    ret_bool(nc->arg_count >= 1u && nc->args[0] == st->driver.lo);
+                    break;
+                case natives::hash::IS_WEAPON_VALID:
+                    ret_bool(true);
+                    break;
+                case natives::hash::HAS_PED_GOT_WEAPON:
+                    ret_bool(st->weapon_owned);
+                    break;
+                default:
+                    break;
+            }
+            return VISE_OK;
+        }
+    };
+
+    MockHostState mock{};
+    mock.vehicles.set_one(mock.vehicle.lo, mock.vehicle.hi);
+    mock.peds.set_one(mock.ambient.lo, mock.ambient.hi);
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &MockHostState::log_fn;
+    host.query_capability = &MockHostState::query_cap_fn;
+    host.invoke_native = &MockHostState::invoke_fn;
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto favs = tmp / L"vise_menu_chaos_favs.json";
+    const auto cfg = tmp / L"vise_menu_chaos_settings.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(favs, ec);
+        std::filesystem::remove(cfg, ec);
+    }
+    Trainer trainer{};
+    trainer.set_favorites_file_path(favs);
+    trainer.set_settings_file_path(cfg);
+    trainer.attach_host(&host);
+    std::vector<std::string> toasts;
+    trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) {
+            if (row.label == label) return &row;
+        }
+        return nullptr;
+    };
+    auto count_hash = [&](uint64_t hash) {
+        int n = 0;
+        for (const auto& call : mock.calls) n += (call.hash == hash) ? 1 : 0;
+        return n;
+    };
+    auto last_call = [&](uint64_t hash) -> const RecordedCall* {
+        for (auto it = mock.calls.rbegin(); it != mock.calls.rend(); ++it) {
+            if (it->hash == hash) return &(*it);
+        }
+        return nullptr;
+    };
+    auto float_arg = [](const RecordedCall& call, uint32_t index) {
+        float value = 0.0f;
+        const uint32_t bits = static_cast<uint32_t>(call.args[index]);
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    const uint64_t chaos_hashes[] = {
+        natives::hash::SET_DRIVER_AGGRESSIVENESS,
+        natives::hash::SET_DRIVER_ABILITY,
+        natives::hash::SET_DRIVE_TASK_CRUISE_SPEED,
+        natives::hash::SET_DRIVE_TASK_DRIVING_STYLE,
+        natives::hash::SET_VEHICLE_FORWARD_SPEED,
+        natives::hash::GET_PED_NEARBY_VEHICLES,
+        natives::hash::GET_PED_NEARBY_PEDS,
+        natives::hash::GET_WANTED_INCIDENT_FOR_PED,
+        natives::hash::SET_INCIDENT_DISPATCH_ENABLED,
+        natives::hash::SET_USE_DISPATCH_RESPONSE,
+        natives::hash::SET_WANTED_CHASE_ENABLED,
+        natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG,
+        natives::hash::SET_WANTED_FORCE_MAX_RESPONSE,
+        natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED,
+        natives::hash::RESET_WANTED_LEVEL_DIFFICULTY,
+        natives::hash::SET_PED_COMBAT_ABILITY,
+        natives::hash::SET_PED_COMBAT_ATTRIBUTES,
+        natives::hash::SET_CURRENT_PED_WEAPON,
+        natives::hash::REMOVE_PED_ALL_WEAPONS,
+        natives::hash::GIVE_ITEM_TO_PED_ASYNC,
+        natives::hash::SET_PLAYER_WANTED_LEVEL,
+    };
+    auto chaos_calls = [&]() {
+        int n = 0;
+        for (uint64_t hash : chaos_hashes) n += count_hash(hash);
+        return n;
+    };
+
+    const MenuPage world = trainer.build_page("world");
+    const MenuRow* link = find_row(world, "World Chaos");
+    CHECK(link != nullptr && link->target_menu == "world_chaos");
+    CHECK(link->right_text.empty());
+
+    const MenuPage page = trainer.build_page("world_chaos");
+    CHECK(page.id == "world_chaos");
+    CHECK(page.subtitle == "WORLD CHAOS");
+    const MenuRow* section = find_row(page, "CHAOS CONTROLS");
+    const MenuRow* rage = find_row(page, "Rage Drivers");
+    const MenuRow* weapons = find_row(page, "Random Ped Weapons");
+    const MenuRow* speed = find_row(page, "Traffic Speed Multiplier");
+    const MenuRow* floor = find_row(page, "Minimum Wanted Stars");
+    const MenuRow* cops = find_row(page, "Cop Response Scale");
+    CHECK(section != nullptr && section->kind == RowKind::SectionHeader);
+    CHECK(rage && !rage->bool_val && weapons && !weapons->bool_val);
+    CHECK(speed && speed->float_val == 1.0f && speed->float_min == 1.0f && speed->float_max == 3.0f);
+    CHECK(floor && floor->int_val == 0 && floor->int_min == 0 && floor->int_max == 6);
+    CHECK(cops && cops->choice_index == 0 && cops->choices.size() == 4u);
+    CHECK(cops->choices[0] == "Off" && cops->choices[1] == "Steady" &&
+          cops->choices[2] == "Heavy" && cops->choices[3] == "Maximum");
+
+    for (int i = 0; i < 40; ++i) trainer.on_script_tick(0.016);
+    CHECK(chaos_calls() == 0);
+    mock.calls.clear();
+
+    rage->on_toggle(true);
+    weapons->on_toggle(true);
+    speed->on_float(2.0f);
+    floor->on_int(3);
+    cops->on_choice(2);
+    CHECK(!toasts.empty());
+    bool saw_rage = false;
+    bool saw_speed = false;
+    bool saw_floor = false;
+    bool saw_cops = false;
+    for (const auto& toast : toasts) {
+        if (toast == "Rage Drivers ON") saw_rage = true;
+        if (toast == "Traffic speed 2.00x") saw_speed = true;
+        if (toast == "Wanted floor 3 stars") saw_floor = true;
+        if (toast == "Cop response heavy") saw_cops = true;
+    }
+    CHECK(saw_rage && saw_speed && saw_floor && saw_cops);
+
+    const MenuPage armed = trainer.build_page("world");
+    const MenuRow* armed_link = find_row(armed, "World Chaos");
+    CHECK(armed_link && armed_link->right_text == "ON");
+
+    trainer.on_script_tick(0.016);
+    const RecordedCall* nearby_veh = last_call(natives::hash::GET_PED_NEARBY_VEHICLES);
+    const RecordedCall* nearby_ped = last_call(natives::hash::GET_PED_NEARBY_PEDS);
+    CHECK(nearby_veh && nearby_veh->arg_count == 3u);
+    CHECK(nearby_ped && nearby_ped->arg_count == 4u);
+    const RecordedCall* agg = last_call(natives::hash::SET_DRIVER_AGGRESSIVENESS);
+    const RecordedCall* ability = last_call(natives::hash::SET_DRIVER_ABILITY);
+    const RecordedCall* cruise = last_call(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED);
+    const RecordedCall* style = last_call(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE);
+    const RecordedCall* surge = last_call(natives::hash::SET_VEHICLE_FORWARD_SPEED);
+    CHECK(agg && agg->arg_count == 3u && agg->args[0] == mock.driver.lo && float_arg(*agg, 2) == 1.0f);
+    CHECK(ability && ability->arg_count == 3u && float_arg(*ability, 2) == 1.0f);
+    CHECK(cruise && cruise->arg_count == 3u && float_arg(*cruise, 2) == 32.0f);
+    CHECK(style && style->arg_count == 3u && style->args[2] == 0x00184200u);
+    CHECK(surge && surge->arg_count == 4u && surge->args[0] == mock.vehicle.lo &&
+          float_arg(*surge, 2) == 32.0f && surge->args[3] == 1u);
+    const RecordedCall* equip = last_call(natives::hash::SET_CURRENT_PED_WEAPON);
+    const RecordedCall* fight = last_call(natives::hash::SET_PED_COMBAT_ABILITY);
+    const RecordedCall* attr = last_call(natives::hash::SET_PED_COMBAT_ATTRIBUTES);
+    CHECK(equip && equip->arg_count == 8u && equip->args[0] == mock.ambient.lo && equip->args[2] == 0x42A2194Au);
+    CHECK(fight && fight->arg_count == 3u && static_cast<int32_t>(fight->args[2]) == 2);
+    CHECK(attr && attr->arg_count == 4u && static_cast<int32_t>(attr->args[2]) == 7 && attr->args[3] == 1u);
+    CHECK(count_hash(natives::hash::GIVE_ITEM_TO_PED_ASYNC) == 0);
+    const RecordedCall* wanted = last_call(natives::hash::SET_PLAYER_WANTED_LEVEL);
+    CHECK(wanted && wanted->arg_count == 3u && wanted->args[0] == mock.ped.lo &&
+          static_cast<int32_t>(wanted->args[2]) == 3);
+    CHECK(mock.wanted_level == 3);
+    const RecordedCall* incident = last_call(natives::hash::GET_WANTED_INCIDENT_FOR_PED);
+    CHECK(incident && incident->arg_count == 4u);
+    const RecordedCall* difficulty = last_call(natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED);
+    CHECK(difficulty && difficulty->arg_count == 3u && float_arg(*difficulty, 2) == 0.70f);
+    const RecordedCall* chase = last_call(natives::hash::SET_WANTED_CHASE_ENABLED);
+    CHECK(chase && chase->arg_count == 2u && static_cast<int32_t>(chase->args[0]) == 42 && chase->args[1] == 1u);
+    const RecordedCall* dispatch = last_call(natives::hash::SET_INCIDENT_DISPATCH_ENABLED);
+    CHECK(dispatch && dispatch->arg_count == 2u && dispatch->args[1] == 1u);
+    const RecordedCall* use_dispatch = last_call(natives::hash::SET_USE_DISPATCH_RESPONSE);
+    CHECK(use_dispatch && use_dispatch->arg_count == 2u);
+    CHECK(count_hash(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG) == 0);
+    CHECK(count_hash(natives::hash::SET_WANTED_FORCE_MAX_RESPONSE) == 0);
+    const RecordedCall* create_cops = last_call(natives::hash::SET_CREATE_RANDOM_COPS);
+    CHECK(create_cops && create_cops->arg_count == 1u && create_cops->args[0] == 1u);
+
+    const int nearby_after_arm = count_hash(natives::hash::GET_PED_NEARBY_VEHICLES);
+    for (int i = 0; i < 10; ++i) trainer.on_script_tick(0.016);
+    CHECK(count_hash(natives::hash::GET_PED_NEARBY_VEHICLES) == nearby_after_arm);
+    CHECK(count_hash(natives::hash::GET_PED_NEARBY_PEDS) == 1);
+
+    rage->on_toggle(false);
+    weapons->on_toggle(false);
+    speed->on_float(1.0f);
+    floor->on_int(0);
+    cops->on_choice(0);
+    const int before_restore = static_cast<int>(mock.calls.size());
+    trainer.on_script_tick(0.016);
+    const RecordedCall* calm_agg = last_call(natives::hash::SET_DRIVER_AGGRESSIVENESS);
+    const RecordedCall* calm_style = last_call(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE);
+    CHECK(calm_agg && float_arg(*calm_agg, 2) == 0.5f);
+    CHECK(calm_style && calm_style->args[2] == 0x00104083u);
+    const RecordedCall* calm_cruise = last_call(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED);
+    CHECK(calm_cruise && float_arg(*calm_cruise, 2) == 12.0f);
+    const RecordedCall* calm_ability = last_call(natives::hash::SET_PED_COMBAT_ABILITY);
+    const RecordedCall* calm_attr = last_call(natives::hash::SET_PED_COMBAT_ATTRIBUTES);
+    CHECK(calm_ability && static_cast<int32_t>(calm_ability->args[2]) == 0);
+    CHECK(calm_attr && calm_attr->args[3] == 0u);
+    CHECK(count_hash(natives::hash::REMOVE_PED_ALL_WEAPONS) == 0);
+    const RecordedCall* restored_wanted = last_call(natives::hash::SET_PLAYER_WANTED_LEVEL);
+    CHECK(restored_wanted && static_cast<int32_t>(restored_wanted->args[2]) == 1);
+    CHECK(mock.wanted_level == 1);
+    const RecordedCall* reset_diff = last_call(natives::hash::RESET_WANTED_LEVEL_DIFFICULTY);
+    CHECK(reset_diff && reset_diff->arg_count == 2u && reset_diff->args[0] == mock.ped.lo);
+    const RecordedCall* chase_off = last_call(natives::hash::SET_WANTED_CHASE_ENABLED);
+    CHECK(chase_off && chase_off->args[1] == 0u);
+    CHECK(before_restore < static_cast<int>(mock.calls.size()));
+
+    const int quiet = chaos_calls();
+    for (int i = 0; i < 30; ++i) trainer.on_script_tick(0.016);
+    CHECK(chaos_calls() == quiet);
+
+    mock.weapon_owned = false;
+    mock.calls.clear();
+    weapons->on_toggle(true);
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(natives::hash::SET_CURRENT_PED_WEAPON) == 0);
+    CHECK(count_hash(natives::hash::GIVE_ITEM_TO_PED_ASYNC) == 0);
+    CHECK(count_hash(natives::hash::SET_PED_COMBAT_ABILITY) == 1);
+    weapons->on_toggle(false);
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(natives::hash::REMOVE_PED_ALL_WEAPONS) == 0);
+    const int after_weapon_off = chaos_calls();
+    for (int i = 0; i < 8; ++i) trainer.on_script_tick(0.016);
+    CHECK(chaos_calls() == after_weapon_off);
+
+    floor->on_int(4);
+    cops->on_choice(3);
+    trainer.on_script_tick(0.016);
+    CHECK(last_call(natives::hash::SET_WANTED_FORCE_MAX_RESPONSE) != nullptr);
+    CHECK(last_call(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG) != nullptr);
+    const std::size_t shutdown_at = mock.calls.size();
+    trainer.shutdown_restore();
+    bool saw_reset = false;
+    bool saw_floor_restore = false;
+    for (std::size_t i = shutdown_at; i < mock.calls.size(); ++i) {
+        if (mock.calls[i].hash == natives::hash::RESET_WANTED_LEVEL_DIFFICULTY) saw_reset = true;
+        if (mock.calls[i].hash == natives::hash::SET_PLAYER_WANTED_LEVEL &&
+            static_cast<int32_t>(mock.calls[i].args[2]) == 1) {
+            saw_floor_restore = true;
+        }
+    }
+    CHECK(saw_reset);
+    CHECK(saw_floor_restore);
+    const MenuPage cleared = trainer.build_page("world_chaos");
+    const MenuRow* cleared_rage = find_row(cleared, "Rage Drivers");
+    const MenuRow* cleared_floor = find_row(cleared, "Minimum Wanted Stars");
+    const MenuRow* cleared_cops = find_row(cleared, "Cop Response Scale");
+    const MenuRow* cleared_speed = find_row(cleared, "Traffic Speed Multiplier");
+    const MenuRow* cleared_weapons = find_row(cleared, "Random Ped Weapons");
+    CHECK(cleared_rage && !cleared_rage->bool_val);
+    CHECK(cleared_weapons && !cleared_weapons->bool_val);
+    CHECK(cleared_speed && cleared_speed->float_val == 1.0f);
+    CHECK(cleared_floor && cleared_floor->int_val == 0);
+    CHECK(cleared_cops && cleared_cops->choice_index == 0);
+}
+
 int run_hover_preview_tests();
 
 int main() {
@@ -15702,6 +16088,7 @@ int main() {
     test_playstation_hints_and_controller_diagnostics();
     test_row_key_bindings_menu_ui();
     test_pause_quit_row_registration_and_toggle();
+    test_world_chaos_menu();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

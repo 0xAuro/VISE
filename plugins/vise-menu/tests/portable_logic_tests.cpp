@@ -38,6 +38,8 @@
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "vehicle_hazard_logic.hpp"
+#include "weapon_catalog.hpp"
+#include "world_chaos_logic.hpp"
 #include "vehicle_tracker_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
@@ -5660,6 +5662,187 @@ void test_pause_quit_logic() {
     CHECK(!legacy.ui.pause_quit_row);
 }
 
+void test_world_chaos_logic() {
+    using namespace vise_menu::chaos_logic;
+
+    const Config defaults{};
+    CHECK(is_idle(defaults));
+    CHECK(active_feature_count(defaults) == 0);
+    CHECK(!wants_drive_scan(defaults));
+    CHECK(!wants_weapon_scan(defaults));
+    CHECK(!defaults.rage_drivers);
+    CHECK(!defaults.random_weapons);
+    CHECK(defaults.wanted_floor == 0);
+    CHECK(defaults.cop_scale == 0);
+    CHECK(!speed_active(defaults.traffic_speed_mult));
+
+    Config rage = defaults;
+    rage.rage_drivers = true;
+    CHECK(!is_idle(rage));
+    CHECK(wants_drive_scan(rage));
+    Config armed = defaults;
+    armed.random_weapons = true;
+    CHECK(wants_weapon_scan(armed));
+    CHECK(!wants_drive_scan(armed));
+    Config fast = defaults;
+    fast.traffic_speed_mult = 2.0f;
+    CHECK(speed_active(fast.traffic_speed_mult));
+    CHECK(wants_drive_scan(fast));
+    CHECK(!speed_active(1.0f));
+    CHECK(!speed_active(std::numeric_limits<float>::quiet_NaN()));
+    Config floor = defaults;
+    floor.wanted_floor = 3;
+    CHECK(!is_idle(floor));
+    Config cops = defaults;
+    cops.cop_scale = 2;
+    CHECK(!is_idle(cops));
+    CHECK(active_feature_count(cops) == 1);
+
+    SweepTimer timer;
+    CHECK(!timer.step(false, 1.0));
+    CHECK(!timer.step(true, 0.0));
+    CHECK(!timer.step(true, -1.0));
+    CHECK(!timer.step(true, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(timer.step(true, 0.25));
+    CHECK(!timer.step(true, 10.0));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(false, 0.5));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(timer.step(true, 0.25));
+
+    WantedMemory mem{};
+    auto held = decide_wanted(3, false, true, 1, mem);
+    CHECK(held.op == WantedOp::Set);
+    CHECK(held.level == 3);
+    CHECK(mem.latched);
+    CHECK(mem.remembered == 1);
+    CHECK(mem.forced == 3);
+    auto still = decide_wanted(3, false, true, 3, mem);
+    CHECK(still.op == WantedOp::None);
+    CHECK(mem.remembered == 1);
+    auto earned = decide_wanted(3, false, true, 5, mem);
+    CHECK(earned.op == WantedOp::None);
+    CHECK(mem.remembered == 1);
+    auto drop = decide_wanted(3, false, true, 0, mem);
+    CHECK(drop.op == WantedOp::Set);
+    CHECK(drop.level == 3);
+    CHECK(mem.remembered == 1);
+    auto release_high = decide_wanted(0, false, true, 5, mem);
+    CHECK(release_high.op == WantedOp::None);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(4, false, true, 2, mem);
+    auto release_floor = decide_wanted(0, false, true, 4, mem);
+    CHECK(release_floor.op == WantedOp::Set);
+    CHECK(release_floor.level == 2);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(2, false, true, 0, mem);
+    auto blocked = decide_wanted(2, true, true, 0, mem);
+    CHECK(blocked.op == WantedOp::None);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(2, false, true, 0, mem);
+    auto dead = decide_wanted(2, false, false, 0, mem);
+    CHECK(dead.op == WantedOp::None);
+    CHECK(mem.latched);
+
+    const DriverTune hot = tune_driver(true, true, 2.0f);
+    CHECK(hot.aggressiveness == kRageRating);
+    CHECK(hot.ability == kRageRating);
+    CHECK(hot.cruise_mps == kRageCruiseMps);
+    CHECK(hot.style == kAggressiveDriveStyle);
+    CHECK(hot.surge);
+    const DriverTune fast_only = tune_driver(false, true, 2.0f);
+    CHECK(fast_only.aggressiveness == 0.5f);
+    CHECK(fast_only.cruise_mps == 30.0f);
+    CHECK(fast_only.style == kDefaultDriveStyle);
+    CHECK(!fast_only.surge);
+    const DriverTune calm = calm_driver();
+    CHECK(calm.style == kDefaultDriveStyle);
+    CHECK(calm.cruise_mps == kCalmCruiseMps);
+
+    CHECK(skip_ambient_driver(false, false, 7u, false));
+    CHECK(skip_ambient_driver(true, false, 1u, false));
+    CHECK(!skip_ambient_driver(false, false, 1u, false));
+    CHECK(skip_ambient_driver(false, false, 1u, true));
+    CHECK(skip_ambient_ped(false, false, 1u, true));
+    CHECK(!skip_ambient_ped(false, false, 1u, false));
+    CHECK(damaged_vehicle(40, 1000));
+    CHECK(!damaged_vehicle(1000, 1000));
+    CHECK(!damaged_vehicle(10, 0));
+
+    const ChaosWeapon& first = pick_weapon(0u);
+    CHECK(first.key == kChaosWeapons[0].key);
+    const ChaosWeapon& again = pick_weapon(kChaosWeapons.size());
+    CHECK(again.key == first.key);
+    CHECK(pick_weapon(11u).key == kChaosWeapons[11].key);
+    for (const ChaosWeapon& weapon : kChaosWeapons) {
+        bool found = false;
+        for (const auto& entry : vise_menu::kWeaponCatalog) {
+            if (entry.key == weapon.key) {
+                found = true;
+                break;
+            }
+        }
+        CHECK(found);
+        CHECK(weapon.ammo > 0);
+    }
+
+    const CopScalePlan off = plan_cop_scale(0);
+    CHECK(!off.apply);
+    const CopScalePlan steady = plan_cop_scale(1);
+    CHECK(steady.apply);
+    CHECK(steady.difficulty == 0.35f);
+    CHECK(!steady.chase);
+    CHECK(!steady.force_max);
+    const CopScalePlan heavy = plan_cop_scale(2);
+    CHECK(heavy.chase);
+    CHECK(heavy.difficulty == 0.70f);
+    CHECK(!heavy.response_flag);
+    const CopScalePlan maxed = plan_cop_scale(3);
+    CHECK(maxed.response_flag);
+    CHECK(maxed.force_max);
+    CHECK(maxed.difficulty == 1.0f);
+
+    CHECK(std::string_view(speed_toast(1.0f)) == "Traffic speed 1.00x");
+    CHECK(std::string_view(speed_toast(2.0f)) == "Traffic speed 2.00x");
+    CHECK(std::string_view(wanted_toast(0)) == "Wanted floor off");
+    CHECK(std::string_view(wanted_toast(3)) == "Wanted floor 3 stars");
+    CHECK(std::string_view(cop_toast(2)) == "Cop response heavy");
+
+    Runtime runtime;
+    CHECK(!runtime.busy());
+    CHECK(runtime.note(0x11u, 0x22u, TouchDriver));
+    CHECK(runtime.busy());
+    CHECK(!runtime.note(0u, 0u, TouchDriver));
+    CHECK(runtime.note(0x11u, 0x22u, TouchCombat));
+    CHECK((runtime.find(0x11u, 0x22u)->flags & TouchDriver) != 0u);
+    CHECK((runtime.find(0x11u, 0x22u)->flags & TouchCombat) != 0u);
+    runtime.clear_mask(TouchDriver);
+    CHECK(!runtime.any_touch(TouchDriver));
+    CHECK(runtime.any_touch(TouchCombat));
+    runtime.reset();
+    CHECK(!runtime.busy());
+
+    CHECK(vise_menu::natives::hash::SET_DRIVER_AGGRESSIVENESS == 0x35EFB1C358CE09F7ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVER_ABILITY == 0xFBD03A3C4E6A0057ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVE_TASK_CRUISE_SPEED == 0x82CE26F7A3647B42ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVE_TASK_DRIVING_STYLE == 0x827750982531E41CULL);
+    CHECK(vise_menu::natives::hash::GET_WANTED_INCIDENT_FOR_PED == 0xC6083B9EAAA46238ULL);
+    CHECK(vise_menu::natives::hash::SET_INCIDENT_DISPATCH_ENABLED == 0x37C62CA51CFFFBFFULL);
+    CHECK(vise_menu::natives::hash::SET_USE_DISPATCH_RESPONSE == 0x83959D5574D7F0BEULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_CHASE_ENABLED == 0x21BDB85D84375015ULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG == 0xDE3A98CC00C0AD3DULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_FORCE_MAX_RESPONSE == 0xD83248EA117A958CULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED == 0x6A7ECA88BD1256CEULL);
+    CHECK(vise_menu::natives::hash::RESET_WANTED_LEVEL_DIFFICULTY == 0x7174F351F9D2EB0EULL);
+    CHECK(vise_menu::natives::hash::SET_CREATE_RANDOM_COPS == 0xFDB2AC92EFD1974DULL);
+}
+
 int main() {
     test_core_attribute_writes_and_restore();
     {
@@ -5731,6 +5914,7 @@ int main() {
     test_tick_poll_guards();
     test_pause_quit_logic();
     test_auto_drive_and_movement_logic();
+    test_world_chaos_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
