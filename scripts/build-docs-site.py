@@ -69,6 +69,7 @@ PED_FLAGS_ANIMS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "ped-flags-anims-task
 VEHICLE_PAINTS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-paints-cosmetics-1.0.2.1.json"
 PED_SPAWNING_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "ped-spawning-population-1.0.2.1.json"
 ZONES_PATHFIND_SCRIPTS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "zones-pathfind-scripts-1.0.2.1.json"
+SOCIAL_APP_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "social-app-1021.json"
 PROMOTION_CANDIDATES_PATH = REPO_ROOT / "docs" / "re-deep" / "promotion-candidates-v0.3.json"
 RE_DEEP_DIR = REPO_ROOT / "docs" / "re-deep"
 RELEASES_DIR = REPO_ROOT / "docs" / "releases"
@@ -113,6 +114,7 @@ DEEP_RE_DATASET_PATHS = (
 )
 INDEXED_RE_DEEP_JSON_PATHS = (
     *DEEP_RE_DATASET_PATHS,
+    SOCIAL_APP_RE_PATH,
     PROMOTION_CANDIDATES_PATH,
 )
 LANDMARKS_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "leonida_landmarks.hpp"

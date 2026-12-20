@@ -352,6 +352,46 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345434E5452",
         "signature": "f32,f32,f32,f32->i32",  # x, y, z, max distance
     },
+    "VISE::_PHONE_NOTIFY": {
+        "name": "VISE::_PHONE_NOTIFY",
+        "hash": "0x5649534550484E31",
+        "signature": "u32,buf,buf,buf,u32->u32",  # transient phone notification
+    },
+    "VISE::_SMS_SEND": {
+        "name": "VISE::_SMS_SEND",
+        "hash": "0x56495345534D5331",
+        "signature": "u32,buf,i32,u32->u32",  # append transient sms message
+    },
+    "VISE::_SMS_SET_REPLIES": {
+        "name": "VISE::_SMS_SET_REPLIES",
+        "hash": "0x56495345534D5332",
+        "signature": "u32,buf->i32",  # set text-back reply options
+    },
+    "VISE::_SMS_POLL_REPLY": {
+        "name": "VISE::_SMS_POLL_REPLY",
+        "hash": "0x56495345534D5333",
+        "signature": "u32,i32->i32,u32",  # poll player sms reply choice
+    },
+    "VISE::_SMS_CLEAR_THREAD": {
+        "name": "VISE::_SMS_CLEAR_THREAD",
+        "hash": "0x56495345534D5330",
+        "signature": "u32->b",  # clear transient sms thread
+    },
+    "VISE::_PHONE_INCOMING_CALL": {
+        "name": "VISE::_PHONE_INCOMING_CALL",
+        "hash": "0x5649534550484331",
+        "signature": "u32,buf,buf,u32->u32",  # trigger incoming phone call
+    },
+    "VISE::_PHONE_CALL_STATE": {
+        "name": "VISE::_PHONE_CALL_STATE",
+        "hash": "0x5649534550484332",
+        "signature": "i32->u32,u32,u32",  # query/transition call phase
+    },
+    "VISE::_PHONE_END_CALL": {
+        "name": "VISE::_PHONE_END_CALL",
+        "hash": "0x5649534550484330",
+        "signature": "u32->b",  # end active or ringing phone call
+    },
     "VISE::_SOCIAL_REGISTER_PROFILE": {
         "name": "VISE::_SOCIAL_REGISTER_PROFILE",
         "hash": "0x56495345534F4331",
