@@ -93,6 +93,15 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
     set_tests_properties(vise.offline.luau_lib.core_libs PROPERTIES TIMEOUT 60)
 
     add_test(
+        NAME vise.offline.luau_lib.anim_visualizer
+        COMMAND "$<TARGET_FILE:vise_mod_test>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/samples/anim_visualizer"
+            --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
+            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+    )
+    set_tests_properties(vise.offline.luau_lib.anim_visualizer PROPERTIES TIMEOUT 60)
+
+    add_test(
         NAME vise.offline.luau_lib.gameplay_frameworks
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/gameplay_frameworks"

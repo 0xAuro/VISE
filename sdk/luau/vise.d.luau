@@ -7592,6 +7592,42 @@ type ViseUiApi = {
         rounding: number?,
         thickness: number?
     ) -> (),
+    -- Hardware linear gradient. direction 0 fades left to right, 1 fades top to
+    -- bottom. Channels are 0..1. False when the overlay has no gradient (the
+    -- caller should fill with draw_rect). Requires an active HUD callback.
+    draw_rect_gradient: (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        r0: number,
+        g0: number,
+        b0: number,
+        a0: number,
+        r1: number,
+        g1: number,
+        b1: number,
+        a1: number,
+        direction: number?
+    ) -> boolean,
+    -- Text in the overlay typeface at size_px (positive). weight is 0 regular,
+    -- 1 semibold, 2 bold. align is 0 left, 1 center, 2 right. False when the
+    -- overlay cannot draw at that size. Requires an active HUD callback.
+    draw_text_px: (
+        x: number,
+        y: number,
+        text: string,
+        size_px: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        weight: number?,
+        align: number?
+    ) -> boolean,
+    -- Pixel size of text at size_px and weight (same codes as draw_text_px).
+    -- Returns 0, 0 when the overlay cannot measure. Requires an active HUD callback.
+    measure_text_px: (text: string, size_px: number, weight: number?) -> (number, number),
     -- One rectangle of the static game atlas (UV 0..1). The host keeps that
     -- picture and uploads it once. False when it is not ready or this call is
     -- outside a HUD callback. Tint channels default to 1.

@@ -253,6 +253,22 @@ struct ViseUiDrawBridge {
                                      float x, float y, float w, float h,
                                      float u0, float v0, float u1, float v1,
                                      float r, float g, float b, float a) = nullptr;
+
+    // Appended. Same pixels as vise_draw_api_v1::draw_rect_gradient /
+    // draw_text_px / measure_text_px. Callers check size before use.
+    void (VISE_CALL* draw_rect_gradient)(void* ctx,
+                                         float x, float y, float w, float h,
+                                         float r0, float g0, float b0, float a0,
+                                         float r1, float g1, float b1, float a1,
+                                         int32_t direction) = nullptr;
+    void (VISE_CALL* draw_text_px)(void* ctx,
+                                   float x, float y, const char* text,
+                                   float size_px, int32_t weight,
+                                   float r, float g, float b, float a,
+                                   int32_t align) = nullptr;
+    void (VISE_CALL* measure_text_px)(void* ctx, const char* text,
+                                      float size_px, int32_t weight,
+                                      float* out_w, float* out_h) = nullptr;
 };
 
 // Returns a populated Dear ImGui-backed ViseUiDrawBridge (safe no-op if

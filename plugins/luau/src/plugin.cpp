@@ -2313,6 +2313,9 @@ private:
     static int ui_pop_clip_rect(lua_State*);
     static int ui_draw_rect_outline(lua_State*);
     static int ui_draw_game_atlas(lua_State*);
+    static int ui_draw_rect_gradient(lua_State*);
+    static int ui_draw_text_px(lua_State*);
+    static int ui_measure_text_px(lua_State*);
     static int gameui_available(lua_State*);
     static int gameui_generation(lua_State*);
     static int gameui_status(lua_State*);
@@ -3388,7 +3391,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "menu");
 
-    lua_createtable(vm, 0, 30);
+    lua_createtable(vm, 0, 33);
     lua_pushcfunction(vm, ui_available, "vise.ui.available");
     lua_setfield(vm, -2, "available");
     lua_pushcfunction(vm, ui_on_menu, "vise.ui.on_menu");
@@ -3449,6 +3452,12 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "draw_rect_outline");
     lua_pushcfunction(vm, ui_draw_game_atlas, "vise.ui.draw_game_atlas");
     lua_setfield(vm, -2, "draw_game_atlas");
+    lua_pushcfunction(vm, ui_draw_rect_gradient, "vise.ui.draw_rect_gradient");
+    lua_setfield(vm, -2, "draw_rect_gradient");
+    lua_pushcfunction(vm, ui_draw_text_px, "vise.ui.draw_text_px");
+    lua_setfield(vm, -2, "draw_text_px");
+    lua_pushcfunction(vm, ui_measure_text_px, "vise.ui.measure_text_px");
+    lua_setfield(vm, -2, "measure_text_px");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "ui");
 
@@ -8970,6 +8979,90 @@ int Script::ui_draw_game_atlas(lua_State* vm)
     const int drawn = bridge.draw_game_atlas(bridge.ctx, x, y, w, h, u0, v0, u1, v1, r, g, b, a);
     lua_pushboolean(vm, drawn != 0 ? 1 : 0);
     return 1;
+}
+
+int32_t opt_i32_arg(lua_State* vm, int idx, int32_t fallback, const char* err_msg)
+{
+    if (lua_isnoneornil(vm, idx))
+        return fallback;
+    const double value = luaL_checknumber(vm, idx);
+    if (!std::isfinite(value) || std::trunc(value) != value || value < -2147483648.0 ||
+        value > 2147483647.0) {
+        luaL_argerror(vm, idx, err_msg);
+    }
+    return static_cast<int32_t>(value);
+}
+
+int Script::ui_draw_rect_gradient(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_rect_gradient");
+    const float x = check_finite_float(vm, 1, "draw_rect_gradient x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_rect_gradient y must be finite");
+    const float w = check_finite_float(vm, 3, "draw_rect_gradient w must be finite");
+    const float h = check_finite_float(vm, 4, "draw_rect_gradient h must be finite");
+    const float r0 = check_finite_float(vm, 5, "draw_rect_gradient r0 must be finite");
+    const float g0 = check_finite_float(vm, 6, "draw_rect_gradient g0 must be finite");
+    const float b0 = check_finite_float(vm, 7, "draw_rect_gradient b0 must be finite");
+    const float a0 = check_finite_float(vm, 8, "draw_rect_gradient a0 must be finite");
+    const float r1 = check_finite_float(vm, 9, "draw_rect_gradient r1 must be finite");
+    const float g1 = check_finite_float(vm, 10, "draw_rect_gradient g1 must be finite");
+    const float b1 = check_finite_float(vm, 11, "draw_rect_gradient b1 must be finite");
+    const float a1 = check_finite_float(vm, 12, "draw_rect_gradient a1 must be finite");
+    const int32_t direction = opt_i32_arg(vm, 13, 0, "draw_rect_gradient direction must be an integer");
+    if (w <= 0.0f || h <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_rect_gradient),
+                       sizeof(bridge.draw_rect_gradient)) ||
+        bridge.draw_rect_gradient == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    bridge.draw_rect_gradient(bridge.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction);
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::ui_draw_text_px(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_text_px");
+    const float x = check_finite_float(vm, 1, "draw_text_px x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_text_px y must be finite");
+    const char* text = luaL_checkstring(vm, 3);
+    const float size_px = check_finite_float(vm, 4, "draw_text_px size_px must be finite");
+    const float r = check_finite_float(vm, 5, "draw_text_px r must be finite");
+    const float g = check_finite_float(vm, 6, "draw_text_px g must be finite");
+    const float b = check_finite_float(vm, 7, "draw_text_px b must be finite");
+    const float a = check_finite_float(vm, 8, "draw_text_px a must be finite");
+    const int32_t weight = opt_i32_arg(vm, 9, 0, "draw_text_px weight must be an integer");
+    const int32_t align = opt_i32_arg(vm, 10, 0, "draw_text_px align must be an integer");
+    if (size_px <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_text_px),
+                       sizeof(bridge.draw_text_px)) ||
+        bridge.draw_text_px == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    bridge.draw_text_px(bridge.ctx, x, y, text, size_px, weight, r, g, b, a, align);
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::ui_measure_text_px(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "measure_text_px");
+    const char* text = luaL_checkstring(vm, 1);
+    const float size_px = check_finite_float(vm, 2, "measure_text_px size_px must be finite");
+    const int32_t weight = opt_i32_arg(vm, 3, 0, "measure_text_px weight must be an integer");
+    float width = 0.0f;
+    float height = 0.0f;
+    if (size_px > 0.0f &&
+        ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, measure_text_px),
+                      sizeof(bridge.measure_text_px)) &&
+        bridge.measure_text_px != nullptr) {
+        bridge.measure_text_px(bridge.ctx, text, size_px, weight, &width, &height);
+    }
+    lua_pushnumber(vm, static_cast<double>(width));
+    lua_pushnumber(vm, static_cast<double>(height));
+    return 2;
 }
 
 std::optional<std::filesystem::path> Script::resolve_audio_path(const Script& self, std::string_view raw_path)

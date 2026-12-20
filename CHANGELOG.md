@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **In-game AnimGraph visualizer (`scripts/lib/anim_visualizer.luau`):** live HUD for an `anim_graph` state machine and mounted `.mrf` networks. Nodes, the last transition, blackboard meters, clip timeline, pose overrides, and a rolling trace. `snapshot()` publishes `vise.anim_visualizer.snapshot.v1` on `anim_visualizer:snapshot`, `vise.storage`, and `vise.exports`. `vise.ui` gains `draw_rect_gradient`, `draw_text_px`, and `measure_text_px` (already on ABI 1.10 `vise.h`; older hosts fall back to solid rects and `draw_text`). Demo: [`scripts/examples/anim_visualizer_demo.luau`](scripts/examples/anim_visualizer_demo.luau). Guide: [`docs/anim-visualizer.md`](docs/anim-visualizer.md).
+
 - **Mod clothing in the game's own wardrobe and clothing stores (`core/`, 1.0.2.1):** `VISE::_ITEM_INFO_ADD` / `_ITEM_INFO_PRELOAD` give a new item hash a record cloned from an existing item, `_ITEM_SET_ADD_LIKE` / `_ITEM_SET_ADD_SECTION` / `_ITEM_SET_ADD_TO_NODE` list it in wardrobe and store menus (a new wardrobe section included), `_TEXT_SET` / `_ITEM_SET_NAME` name it, `_WARDROBE_GRANT` / `_WARDROBE_GRANT_V` / `_WARDROBE_SLOT_OF` put it in the player's wardrobe, `_STORE_ITEM_ADD` / `_STORE_OPEN_SECTION` / `_STORE_RACKS_WATCH` / `_STORE_COUNTER_OPEN` sell it through the game's own clothing store menu, and read-only `_ITEM_INFO_FIND` / `_ITEM_INFO_COUNT` / `_ITEM_INFO_HASH_AT` / `_GAME_IMAGE_BASE` help find items. Every function used is checked byte for byte; see [`docs/native-wardrobe-store.md`](docs/native-wardrobe-store.md).
 
 ### Changed

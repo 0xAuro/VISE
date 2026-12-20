@@ -8959,6 +8959,9 @@ private:
                     luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
                     luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
                     luau_ui_bridge.draw_game_atlas = imgui_bridge.draw_game_atlas;
+                    luau_ui_bridge.draw_rect_gradient = imgui_bridge.draw_rect_gradient;
+                    luau_ui_bridge.draw_text_px = imgui_bridge.draw_text_px;
+                    luau_ui_bridge.measure_text_px = imgui_bridge.measure_text_px;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
                         log(VISE_LOG_INFO, "Luau custom UI/HUD bridge bound to DX12 ImGui overlay");

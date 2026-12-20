@@ -217,6 +217,46 @@ typedef struct vise_luau_ui_bridge_v1 {
         float g,
         float b,
         float a);
+
+    /* Appended from vise_draw_api_v1 (ABI 1.8 text, ABI 1.10 gradient).
+     * Check size >= offsetof(field) + sizeof(field) before calling. Older hosts
+     * leave these null. direction is VISE_GRADIENT_HORIZONTAL (0) or
+     * VISE_GRADIENT_VERTICAL (1). weight is VISE_TEXT_WEIGHT_*. align is
+     * VISE_TEXT_ALIGN_*. */
+    void (VISE_CALL *draw_rect_gradient)(
+        void *ctx,
+        float x,
+        float y,
+        float w,
+        float h,
+        float r0,
+        float g0,
+        float b0,
+        float a0,
+        float r1,
+        float g1,
+        float b1,
+        float a1,
+        int32_t direction);
+    void (VISE_CALL *draw_text_px)(
+        void *ctx,
+        float x,
+        float y,
+        const char *text,
+        float size_px,
+        int32_t weight,
+        float r,
+        float g,
+        float b,
+        float a,
+        int32_t align);
+    void (VISE_CALL *measure_text_px)(
+        void *ctx,
+        const char *text,
+        float size_px,
+        int32_t weight,
+        float *out_w,
+        float *out_h);
 } vise_luau_ui_bridge_v1;
 
 /* Bind or clear the optional host UI bridge. Passing NULL clears the bridge.

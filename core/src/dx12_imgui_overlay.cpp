@@ -1026,6 +1026,38 @@ void VISE_CALL public_draw_rect_gradient(void*, float x, float y, float w, float
     }
 }
 
+vise_str_view_t cstr_view(const char* text)
+{
+    vise_str_view_t view{};
+    view.data = text;
+    view.len = 0;
+    if (text != nullptr) {
+        while (text[view.len] != '\0' && view.len < 4096u)
+            ++view.len;
+    }
+    return view;
+}
+
+void VISE_CALL bridge_draw_rect_gradient(void*, float x, float y, float w, float h,
+                                         float r0, float g0, float b0, float a0,
+                                         float r1, float g1, float b1, float a1,
+                                         int32_t direction)
+{
+    public_draw_rect_gradient(nullptr, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction);
+}
+
+void VISE_CALL bridge_draw_text_px(void*, float x, float y, const char* text, float size_px,
+                                   int32_t weight, float r, float g, float b, float a, int32_t align)
+{
+    public_draw_text_px(nullptr, x, y, cstr_view(text), size_px, weight, r, g, b, a, align);
+}
+
+void VISE_CALL bridge_measure_text_px(void*, const char* text, float size_px, int32_t weight,
+                                      float* out_w, float* out_h)
+{
+    public_measure_text_px(nullptr, cstr_view(text), size_px, weight, out_w, out_h);
+}
+
 int32_t VISE_CALL public_update_canvas(void* ctx, uint32_t canvas_id,
                                        const uint8_t* rgba, std::size_t byte_len,
                                        uint32_t stride_bytes)
@@ -1118,6 +1150,20 @@ void VISE_CALL public_draw_rect_gradient(void*, float, float, float, float,
                                          float, float, float, float,
                                          float, float, float, float, int32_t) {}
 
+void VISE_CALL bridge_draw_rect_gradient(void*, float, float, float, float,
+                                         float, float, float, float,
+                                         float, float, float, float, int32_t) {}
+void VISE_CALL bridge_draw_text_px(void*, float, float, const char*, float, int32_t,
+                                   float, float, float, float, int32_t) {}
+void VISE_CALL bridge_measure_text_px(void*, const char*, float, int32_t,
+                                      float* out_w, float* out_h)
+{
+    if (out_w != nullptr)
+        *out_w = 0.0f;
+    if (out_h != nullptr)
+        *out_h = 0.0f;
+}
+
 int32_t VISE_CALL public_update_canvas(void*, uint32_t, const uint8_t*, std::size_t, uint32_t)
 {
     return 0;
@@ -1167,6 +1213,9 @@ ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept
     bridge.pop_clip_rect = &bridge_pop_clip_rect;
     bridge.draw_rect_outline = &bridge_draw_rect_outline;
     bridge.draw_game_atlas = &bridge_draw_game_atlas;
+    bridge.draw_rect_gradient = &bridge_draw_rect_gradient;
+    bridge.draw_text_px = &bridge_draw_text_px;
+    bridge.measure_text_px = &bridge_measure_text_px;
     return bridge;
 }
 

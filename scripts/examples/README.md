@@ -76,7 +76,13 @@ Add VISE's generated type definitions to `.vscode/settings.json` for instant Int
 [`anim_state_machine_demo.luau`](anim_state_machine_demo.luau) demonstrates named
 states, trigger and parameter conditions, priority, exit time, blend durations,
 upper-body playback, and hand pose layering through
-[`anim_graph.luau`](../lib/anim_graph.luau). Compile the smoke dictionary with
+[`anim_graph.luau`](../lib/anim_graph.luau).
+[`anim_visualizer_demo.luau`](anim_visualizer_demo.luau) draws that kind of machine
+live: four states (idle, wave, salute, walk), signal meters, the clip timeline,
+and a pose row, through [`anim_visualizer.luau`](../lib/anim_visualizer.luau).
+**F4** hides the panel and **F5** turns on keyboard and pad editing (those keys
+also belong to the trainer and the UI kit; the doc shows how to rebind them).
+See [anim visualizer](../../docs/anim-visualizer.md). Compile the smoke dictionary with
 `python scripts/stream-anim/zcd_write.py --smoke --out <runner>/mods/stream`.
 Copy the example and `lib/` into the watched scripts folder. **F8** waves,
 **F9** toggles the layered wave, and **F10** resets. `salute_test` is the second
@@ -92,6 +98,7 @@ are included automatically by the offline package inventory.
 | [`../lib/prompt_helpers.luau`](../lib/prompt_helpers.luau) | Game interaction prompts with custom words: `Prompt.at(x, y, z, text)` at a world position, `Prompt.on(entity, text, ox, oy, oz)` on any object, vehicle or ped (optional offset), `Prompt.pressed(id)` (once per press), `Prompt.set_text`, `Prompt.exists`, `Prompt.remove`, `Prompt.remove_all`. | `require("prompt_helpers")`; call it inside `vise.on_tick`. Words need the profile's `hooks.interaction_text` (`profiles/1.0.2.1.json` has it). |
 | [`../lib/list_menu_helpers.luau`](../lib/list_menu_helpers.luau) | The game's own vertical list menu with your own rows: `ListMenu.open(rows, options)` (rows are your words or game text labels, or `{ text = ..., enabled = false }` for a greyed row; options `highlight`, `stay_open`, `x, y, z`), `ListMenu.update()` every tick (returns `"picked"`, `"blocked"` (A on a greyed row) or `"back"` and the row), `ListMenu.set_enabled`, `ListMenu.is_enabled`, `ListMenu.close`, `ListMenu.is_open`, `ListMenu.highlighted`. Lends labels from `ListMenu.LABEL_POOL` to rows of your own words while the list is open. | `require("list_menu_helpers")`; call it inside `vise.on_tick`. Rows of your own words need the profile's `hooks.text_labels` (`profiles/1.0.2.1.json` has it). |
 | [`../lib/game_ui.luau`](../lib/game_ui.luau) | One facade over the title's own UI: `hint`/`notice` (hint subset today), `prompt`/`prompt_at`/`prompt_on`, `group`, `menu`/`ask`, `page`/`movie`, `hud`, `phone`, `pause`, `settings`, `radio` (read-only now; stations with a bridge), `blip`, `map` (categories, POIs, saved POIs), `set_label`/`clear_label`, `image`, `sound`, plus `update`, `close_all` and `capabilities` (`"luau"`, `"native"` or `false`). Native-only surfaces return "not installed" until the separate `vise.gameui` bridge exists. | `require("game_ui")`; call `GameUI.update()` every tick. See [docs/game-ui-framework.md](../../docs/game-ui-framework.md) for the API and provider contract. |
+| [`../lib/anim_visualizer.luau`](../lib/anim_visualizer.luau) | In-game AnimGraph canvas: live nodes and edges, blackboard and `.mrf` signals, clip and pose inspectors, a transition trace, and a JSON snapshot (`vise.anim_visualizer.snapshot.v1`). | `require("anim_visualizer")`. **F4** hides the panel, **F5** edits it. See [anim visualizer](../../docs/anim-visualizer.md). |
 
 ### UI Kit Examples
 
