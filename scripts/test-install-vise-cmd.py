@@ -774,11 +774,16 @@ class InstallViseCmdTests(unittest.TestCase):
         plugin.write_bytes(b"menu 2")
         extra = self.bundle / "plugins/extra.asi"
         extra.write_bytes(b"extra")
-        self.assertIn("no checksum", self.run_installer("/install", expected=1))
+        skipped = self.run_installer("/install")
+        self.assertIn("[!]", skipped)
+        self.assertIn("Skipping extra non-VISE file(s) in bundle folder: plugins/extra.asi.", skipped)
+        self.assertIn(
+            r"Install your own mods directly into the runner's plugins\ or scripts\ folder after VISE finishes.",
+            skipped,
+        )
         self.assertFalse(self.exists("plugins/extra.asi"))
-        extra.unlink()
-        self.run_installer("/install")
         self.assertEqual(self.read("vise_core.dll"), "core 2")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 2")
 
     def test_disabled_proxy_upgrade_and_uninstall(self) -> None:
         self.write("xinput1_4.dll", "original")
@@ -1822,21 +1827,64 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertNotIn(r"Found .asi mod(s) in mods\:", output)
 
     def test_bundle_with_foreign_plugin_explains_how_to_recover(self) -> None:
-        # Issue #312: a bundle folder (for example the game's mods\ folder) that
-        # also holds another mod's plugins\*.asi must fail with an actionable message.
+        # A third-party file dropped into the extracted bundle is not part of the
+        # release. Install the verified VISE files, warn, and leave the extra file behind.
         self.make_bundle("1")
-        (self.bundle / "plugins/modmee.asi").write_bytes(b"third party")
+        foreign = {
+            "plugins/modmee.asi": b"third party",
+            "scripts/helpme.luau": b"-- help",
+            "profiles/extra.json": b"{}\n",
+            "tools/extra.py": b"# extra\n",
+            "mods/stream/extra.ztd": b"asset",
+            "plugins/another.asi": b"sixth",
+        }
+        for rel, data in foreign.items():
+            path = self.bundle / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
-                 for p in self.bundle.rglob("*") if p.is_file() and p.name != "modmee.asi"]
+                 for p in self.bundle.rglob("*") if p.is_file() and p.relative_to(self.bundle).as_posix() not in foreign]
         (self.bundle / "SHA256SUMS.txt").write_text("".join(lines))
-        output = self.run_installer("/install", expected=1)
-        self.assertIn("SHA256SUMS.txt has no checksum for plugins/modmee.asi", output)
-        self.assertIn("own empty folder", output)
-        self.assertIn(r"plugins\ folder", output)
-        self.assertFalse(self.exists("xinput1_4.dll"))
-        (self.bundle / "plugins/modmee.asi").unlink()
-        self.run_installer("/install")
-        self.assertTrue(self.exists("xinput1_4.dll"))
+        output = self.run_installer("/install")
+        self.assertIn("VISE INSTALLED SUCCESSFULLY", output)
+        self.assertIn("[!]", output)
+        self.assertIn("Skipping extra non-VISE file(s) in bundle folder:", output)
+        for rel in (
+            "mods/stream/extra.ztd",
+            "plugins/another.asi",
+            "plugins/modmee.asi",
+            "profiles/extra.json",
+            "scripts/helpme.luau",
+        ):
+            self.assertIn(rel, output)
+        self.assertIn("(+1 more)", output)
+        self.assertNotIn("tools/extra.py", output)
+        self.assertIn(
+            r"Install your own mods directly into the runner's plugins\ or scripts\ folder after VISE finishes.",
+            output,
+        )
+        for rel in foreign:
+            self.assertFalse(self.exists(rel), rel)
+        self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertTrue(set(foreign).isdisjoint(manifest["installed_files"]))
+
+        plugin = self.bundle / "plugins/vise-menu.asi"
+        plugin.write_bytes(b"tampered")
+        mismatched = self.run_installer("/install", expected=1)
+        self.assertIn("SHA256SUMS.txt mismatch for plugins/vise-menu.asi", mismatched)
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/modmee.asi"))
+
+        plugin.write_bytes(b"menu 1")
+        (self.bundle / "scripts/mymod.luau").unlink()
+        missing = self.run_installer("/install", expected=1)
+        self.assertIn("Missing files from SHA256SUMS.txt:", missing)
+        self.assertIn("scripts/mymod.luau", missing)
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
+        self.assertFalse(self.exists("scripts/helpme.luau"))
 
     def test_bundle_extracted_inside_runner_mods_folder_is_rejected_with_hint(self) -> None:
         # Exact Issue #312 layout: user extracted the VISE ZIP into <runner>\mods\

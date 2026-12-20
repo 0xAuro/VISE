@@ -1310,10 +1310,26 @@ function Read-BundleChecksums {
     return $expected
 }
 
+# $null means this bundle has no SHA256SUMS.txt, so every bundled payload may be copied.
+# A hashtable is the set of paths whose bytes already matched the list.
+function Test-VerifiedBundleFile {
+    param(
+        [AllowNull()][hashtable]$VerifiedFiles,
+        [Parameter(Mandatory = $true)][string]$Rel
+    )
+    if ($null -eq $VerifiedFiles) { return $true }
+    return [bool]$VerifiedFiles.ContainsKey(($Rel -replace '\\', '/'))
+}
+
 function Assert-BundleChecksums {
-    if (-not [System.IO.File]::Exists((Join-Path $BundleDir 'SHA256SUMS.txt'))) { return }
+    if (-not [System.IO.File]::Exists((Join-Path $BundleDir 'SHA256SUMS.txt'))) { return $null }
     $expected = Read-BundleChecksums
+    # Keep the full list. $expected is emptied as each on-disk file is checked,
+    # and what remains is a listed file the bundle does not contain.
+    $verified = @{}
+    foreach ($key in @($expected.Keys)) { $verified[$key] = $expected[$key] }
     $unlisted = [System.Collections.Generic.List[string]]::new()
+    $requiredMissing = [System.Collections.Generic.List[string]]::new()
     foreach ($file in Get-ChildItem -LiteralPath $BundleDir -File -Recurse -Force -ErrorAction Stop) {
         $rel = $file.FullName.Substring($BundleDir.Length).TrimStart('\', '/') -replace '\\', '/'
         if ($rel -ieq 'SHA256SUMS.txt') { continue }
@@ -1323,19 +1339,28 @@ function Assert-BundleChecksums {
             }
             $expected.Remove($rel)
         } elseif ($rel -match '^(xinput1_4\.dll$|vise_core\.dll$|ViceHook\.dll$|vise\.ini$|vise-bundle\.json$|(profiles|plugins|scripts|mods|tools)/)') {
-            $unlisted.Add($rel)
+            # Required runtime files without a checksum are not user mods.
+            if ($rel -ieq 'xinput1_4.dll' -or $rel -ieq 'vise_core.dll') {
+                $requiredMissing.Add($rel)
+            } else {
+                $unlisted.Add($rel)
+            }
         }
     }
-    if ($unlisted.Count) {
-        # The bundle folder holds files VISE did not ship (another mod's .asi, personal scripts).
-        # Installing them unverified is unsafe, so stop and say exactly how to proceed.
-        $shown = @($unlisted | Select-Object -First 5) -join ', '
-        $more = if ($unlisted.Count -gt 5) { " (+$($unlisted.Count - 5) more)" } else { '' }
-        $hint = "Bundle folder '$BundleDir' contains files that are not part of the VISE release. Extract the VISE ZIP into its own empty folder (not the game's mods folder) and run Install-VISE.cmd from there; your own .asi mods belong in the runner's plugins\ folder afterwards."
-        throw "SHA256SUMS.txt has no checksum for $shown$more. $hint"
+    if ($requiredMissing.Count) {
+        throw "SHA256SUMS.txt has no checksum for required VISE file $($requiredMissing -join ', ')"
     }
     if ($expected.Count) { throw "Missing files from SHA256SUMS.txt: $($expected.Keys -join ', ')" }
+    if ($unlisted.Count) {
+        # Another mod's .asi or a personal script dropped into the extracted bundle.
+        # Do not install it. The copy loops below only read $verified.
+        $sorted = @($unlisted | Sort-Object)
+        $shown = @($sorted | Select-Object -First 5) -join ', '
+        $more = if ($sorted.Count -gt 5) { " (+$($sorted.Count - 5) more)" } else { '' }
+        Write-Warn "Skipping extra non-VISE file(s) in bundle folder: $shown$more. Install your own mods directly into the runner's plugins\ or scripts\ folder after VISE finishes."
+    }
     Write-Ok 'Verified bundle SHA-256 checksums'
+    return ,$verified
 }
 
 # Where a file lives now: a plugin or script the user moved into .disabled/ stays there.
@@ -2023,7 +2048,8 @@ function Copy-DirectoryRecursiveTracked {
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal,
         [string[]]$PreserveIfExists = @(),
-        [string]$SkipFile = ''
+        [string]$SkipFile = '',
+        [AllowNull()][hashtable]$VerifiedFiles = $null
     )
     $normSrc = Normalize-DirPath $SourceDir
     if ([string]::IsNullOrWhiteSpace($normSrc) -or -not [System.IO.Directory]::Exists($normSrc)) {
@@ -2044,6 +2070,8 @@ function Copy-DirectoryRecursiveTracked {
         $relTarget = ($RelRoot + '/' + ($relInside -replace '\\', '/'))
         if (-not (Test-ManagedPayload -Rel $relTarget)) { continue }
         if ($relTarget -ieq $SkipFile) { continue }
+        # With SHA256SUMS.txt present, a file that is not in the list was never verified.
+        if ($null -ne $VerifiedFiles -and -not $VerifiedFiles.ContainsKey($relTarget)) { continue }
         $trackKey = $relTarget
         if ($SameFolder -and -not $OldHashes[$trackKey]) {
             if ($relTarget -match '^(plugins|scripts)/\.disabled/([^/]+)$') {
@@ -3247,6 +3275,7 @@ function Invoke-InstallCore {
     $iniStatus = 'created'
     $journal = [System.Collections.Stack]::new()
     $committed = $false
+    $verifiedBundle = $null
     $effectiveMenu = $MenuChoice
     $keroseneTempDir = $null
     $keroseneArchive = $null
@@ -3259,7 +3288,7 @@ function Invoke-InstallCore {
                     throw "Bundle folder '$BundleDir' is inside the target runner's $liveSub\ folder. Extract the VISE ZIP into its own separate empty folder (for example Downloads\VISE) and run Install-VISE.cmd from there; do not extract VISE into $liveSub\."
                 }
             }
-            Assert-BundleChecksums
+            $verifiedBundle = Assert-BundleChecksums
         }
         Resolve-BundledBogdyConflict -TargetDir $TargetDir -Interactive $Interactive -DisableBundledViceHook $DisableBundledViceHook -Journal $journal
 
@@ -3349,7 +3378,8 @@ function Invoke-InstallCore {
         $vicehookBak = Join-Path $TargetDir 'ViceHook.dll.pre-vise.bak'
         $coreDlls = @('xinput1_4.dll', 'vise_core.dll')
         $retiredViceHooks = [System.Collections.Generic.List[string]]::new()
-        if ([System.IO.File]::Exists((Join-Path $BundleDir 'ViceHook.dll'))) {
+        if ([System.IO.File]::Exists((Join-Path $BundleDir 'ViceHook.dll')) -and
+            (Test-VerifiedBundleFile -VerifiedFiles $verifiedBundle -Rel 'ViceHook.dll')) {
             $coreDlls += 'ViceHook.dll'
             $pluginViceHook = Join-Path $TargetDir 'plugins/ViceHook.dll'
             if ([System.IO.File]::Exists($pluginViceHook) -and
@@ -3436,7 +3466,8 @@ function Invoke-InstallCore {
 
         # 2b. Machine-readable bundle manifest (when present in bundle).
         $srcBundleManifest = Join-Path $BundleDir 'vise-bundle.json'
-        if ([System.IO.File]::Exists($srcBundleManifest)) {
+        if ([System.IO.File]::Exists($srcBundleManifest) -and
+            (Test-VerifiedBundleFile -VerifiedFiles $verifiedBundle -Rel 'vise-bundle.json')) {
             $dstBundleManifest = Join-Path $TargetDir 'vise-bundle.json'
             if (-not $sameFolder) {
                 Write-InstallFile -Source $srcBundleManifest -Destination $dstBundleManifest -Journal $journal
@@ -3462,7 +3493,8 @@ function Invoke-InstallCore {
             if ($record.Hashes['vise.ini']) { $newHashes['vise.ini'] = $record.Hashes['vise.ini'] }
             Write-Ok 'Preserved existing vise.ini'
         } else {
-            $bundleIniText = if ([System.IO.File]::Exists($bundleIni)) {
+            $bundleIniText = if ([System.IO.File]::Exists($bundleIni) -and
+                (Test-VerifiedBundleFile -VerifiedFiles $verifiedBundle -Rel 'vise.ini')) {
                 Set-BundleIniDefaults -Text ([System.IO.File]::ReadAllText($bundleIni))
             } else {
                 $DEFAULT_VISE_INI
@@ -3475,7 +3507,7 @@ function Invoke-InstallCore {
         if ($newHashes['vise.ini']) { $trackedFiles.Add('vise.ini') }
 
         # 4. Copy profiles/, plugins/ (preserving user plugin configs), scripts/ (preserving user scripts), tools/.
-        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
+        $profilesCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'profiles') -DestRoot $TargetDir -RelRoot 'profiles' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -VerifiedFiles $verifiedBundle
         Write-Ok "Installed profiles/ ($profilesCount file(s))"
 
         $skipPlugin = if ($installViseMenu) { '' } else { $TRAINER_PLUGIN }
@@ -3542,7 +3574,7 @@ function Invoke-InstallCore {
                 Write-Ok 'Moved previous VISE-installed Kerosene.asi to plugins/.disabled/Kerosene.asi'
             }
         }
-        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin
+        $pluginsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'plugins') -DestRoot $TargetDir -RelRoot 'plugins' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -PreserveIfExists $PRESERVED_PLUGIN_FILES -SkipFile $skipPlugin -VerifiedFiles $verifiedBundle
         Write-Ok "Installed plugins/ ($pluginsCount file(s))"
 
         if ($installKerosene) {
@@ -3584,7 +3616,7 @@ function Invoke-InstallCore {
 
         Update-KeroseneAutoHotkeys -TargetDir $TargetDir -Journal $journal -TrackedFiles $trackedFiles -NewHashes $newHashes -Keep $KeepKeroseneHotkeys
 
-        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
+        $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -VerifiedFiles $verifiedBundle
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
 
         # Clean up legacy pre-v0.4 active starter files that were moved into
@@ -3624,7 +3656,7 @@ function Invoke-InstallCore {
 
         $bundleToolsDir = Join-Path $BundleDir 'tools'
         if ([System.IO.Directory]::Exists($bundleToolsDir)) {
-            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
+            $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal -VerifiedFiles $verifiedBundle
             Write-Ok "Installed tools/ ($toolsCount file(s))"
         }
 
@@ -3638,11 +3670,12 @@ function Invoke-InstallCore {
         foreach ($rel in @('mods/README.txt', 'mods/stream/README.txt')) {
             $dst = Join-Path $TargetDir $rel
             $src = Join-Path $BundleDir $rel
+            $srcVerified = [System.IO.File]::Exists($src) -and (Test-VerifiedBundleFile -VerifiedFiles $verifiedBundle -Rel $rel)
             if ([System.IO.File]::Exists($dst)) {
                 if (-not $record.Hashes[$rel]) { continue }
                 $newHashes[$rel] = $record.Hashes[$rel]
             } else {
-                if ([System.IO.File]::Exists($src)) {
+                if ($srcVerified) {
                     Write-InstallFile -Source $src -Destination $dst -Journal $journal
                 } else {
                     $guide = if ($rel -eq 'mods/README.txt') { $DEFAULT_MODS_README } else { $DEFAULT_STREAM_README }
