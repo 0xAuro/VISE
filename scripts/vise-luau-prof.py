@@ -249,6 +249,109 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534557524441",
         "signature": "h,u32,u32->b",
     },
+    # Clothing, wardrobe, and store natives. Signatures and hashes match
+    # scripts/validate-luau-scripts.py. Behavior is documented in
+    # docs/native-wardrobe-store.md.
+    "VISE::_ITEM_INFO_FIND": {
+        "name": "VISE::_ITEM_INFO_FIND",
+        "hash": "0x564953454954464E",
+        "signature": "u64->u64",  # address of the item record, 0 when the game has none
+    },
+    "VISE::_ITEM_INFO_COUNT": {
+        "name": "VISE::_ITEM_INFO_COUNT",
+        "hash": "0x5649534549544354",
+        "signature": "->u32",  # number of item records
+    },
+    "VISE::_ITEM_INFO_HASH_AT": {
+        "name": "VISE::_ITEM_INFO_HASH_AT",
+        "hash": "0x5649534549544841",
+        "signature": "u32->u32",  # item hash at a sorted index
+    },
+    "VISE::_GAME_IMAGE_BASE": {
+        "name": "VISE::_GAME_IMAGE_BASE",
+        "hash": "0x5649534547424153",
+        "signature": "->u64",  # load address of the game executable
+    },
+    "VISE::_ITEM_INFO_ADD": {
+        "name": "VISE::_ITEM_INFO_ADD",
+        "hash": "0x5649534549494144",
+        "signature": "u64,u64->i32",  # item, template -> 1 when the cloned record is ready
+    },
+    "VISE::_WARDROBE_GRANT": {
+        "name": "VISE::_WARDROBE_GRANT",
+        "hash": "0x5649534557475254",
+        "signature": "u64,u64,u64->i32",  # item, slot, mode -> 0 added, 1 owned, negative refused
+    },
+    "VISE::_WARDROBE_GRANT_V": {
+        "name": "VISE::_WARDROBE_GRANT_V",
+        "hash": "0x5649534557475256",
+        "signature": "u64,u64,u64,u64->i32",  # item, slot, mode, variant
+    },
+    "VISE::_ITEM_INFO_PRELOAD": {
+        "name": "VISE::_ITEM_INFO_PRELOAD",
+        "hash": "0x5649534549505245",
+        "signature": "u64,u64->i32",  # item, template -> register before the next save load
+    },
+    "VISE::_WARDROBE_SLOT_OF": {
+        "name": "VISE::_WARDROBE_SLOT_OF",
+        "hash": "0x5649534557534C54",
+        "signature": "u64->u32",  # slot hash of an owned item, 0 when none
+    },
+    "VISE::_ITEM_SET_ADD_LIKE": {
+        "name": "VISE::_ITEM_SET_ADD_LIKE",
+        "hash": "0x564953455341444C",
+        "signature": "u64,u64->i32",  # item, template -> lists changed
+    },
+    "VISE::_ITEM_SET_ADD_SECTION": {
+        "name": "VISE::_ITEM_SET_ADD_SECTION",
+        "hash": "0x5649534553414453",
+        "signature": "u64,u64,u64,u64->i32",  # parent, new key, template key, item
+    },
+    "VISE::_TEXT_SET": {
+        "name": "VISE::_TEXT_SET",
+        "hash": "0x5649534554585354",
+        "signature": "u64,buf->i32",  # text hash, words
+    },
+    "VISE::_ITEM_SET_NAME": {
+        "name": "VISE::_ITEM_SET_NAME",
+        "hash": "0x56495345494E414D",
+        "signature": "u64,buf->i32",  # item, words
+    },
+    "VISE::_STORE_ITEM_ADD": {
+        "name": "VISE::_STORE_ITEM_ADD",
+        "hash": "0x5649534553544941",
+        "signature": "u64,u64,u64->i32",  # item, cash price, template
+    },
+    "VISE::_ITEM_SET_ADD_TO_NODE": {
+        "name": "VISE::_ITEM_SET_ADD_TO_NODE",
+        "hash": "0x564953455341544E",
+        "signature": "u64,u64->i32",  # node key, item
+    },
+    "VISE::_STORE_ITEM_INFO": {
+        "name": "VISE::_STORE_ITEM_INFO",
+        "hash": "0x5649534553544946",
+        "signature": "u64->i32",  # diagnostics for an item on sale
+    },
+    "VISE::_STORE_OPEN_SECTION": {
+        "name": "VISE::_STORE_OPEN_SECTION",
+        "hash": "0x564953454F50534E",
+        "signature": "u64,u64->i32",  # node key, seconds
+    },
+    "VISE::_STORE_KIT_LOADED": {
+        "name": "VISE::_STORE_KIT_LOADED",
+        "hash": "0x56495345534B4954",
+        "signature": "u64->i32",  # 1 when the item's clothing kit is loaded
+    },
+    "VISE::_STORE_RACKS_WATCH": {
+        "name": "VISE::_STORE_RACKS_WATCH",
+        "hash": "0x56495345524B5754",
+        "signature": "->i32",  # start recording clothing store racks
+    },
+    "VISE::_STORE_COUNTER_OPEN": {
+        "name": "VISE::_STORE_COUNTER_OPEN",
+        "hash": "0x56495345434E5452",
+        "signature": "f32,f32,f32,f32->i32",  # x, y, z, max distance
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()
