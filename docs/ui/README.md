@@ -18,6 +18,7 @@ required by this bridge.
 | [Pages](pages.md) | the alert screen, our text hook, buttons and polling |
 | [Pause and Settings rows](pause-settings.md) | layout-source insertion, the attach walk, Settings switches |
 | [Phone](phone.md) | wallpaper (M0), the grid app (M1), the remaining API |
+| [Phone comms](phone-comms.md) | one contact for a Contacts row, two-way texts, calls, and notifications |
 | [Radio](radio.md) | the wheel registry, station replacement, the tile picture |
 | [UI kit](kit.md) | your own menus, Settings and Help pages, alerts and questions, HUD pieces, a quick-pick wheel, text entry and one shared Mods menu, in the game's own look, drawn with its sprites (Luau); every piece with a picture in the [gallery](gallery.md) |
 | [Map blip styles](map.md) | styles of a mod's own: the style search, the filters, holds and hot reload |

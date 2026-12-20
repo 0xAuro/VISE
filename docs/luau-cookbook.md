@@ -966,6 +966,12 @@ end)
 
 A runnable version is [`scripts/examples/text_message.luau`](../scripts/examples/text_message.luau).
 
+## Custom contacts, texts, and calls
+
+A contact of your own — a Contacts row, a thread the player answers, a call, and a notification — is [`scripts/lib/phone_comms.luau`](../scripts/lib/phone_comms.luau). The guide is [Phone contacts, texts, and calls](ui/phone-comms.md). A runnable Manny is [`scripts/examples/phone_comms_demo.luau`](../scripts/examples/phone_comms_demo.luau).
+
+`VISE::_ADD_TEXT_MESSAGE` still delivers one of the game's own messages into a save. The helper keeps custom threads in memory and does not write that save unless a notification is asked to deliver a real message hash.
+
 ## Dressing a Ped From an Outfit Collection
 
 The game keeps clothes in outfit collections. `MISC::_REQUEST_OUTFIT_COLLECTION` makes an empty one, and natives such as `MISC::_COPY_PED_OUTFIT_TO_COLLECTION` fill it with what a ped wears. To put a collection on a ped, the game has to load its look first. Its own scripts do that through a script task a mod can't wait on, so `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION` only gives the empty default. `VISE::_LOAD_OUTFIT_COLLECTION` asks the game to load it. After that the game's natives finish the job: read the collection's request, wait until it has streamed in, apply it.

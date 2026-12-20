@@ -118,4 +118,13 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.devbridge_shop PROPERTIES TIMEOUT 60)
+
+    add_test(
+        NAME vise.offline.luau_lib.phone_comms
+        COMMAND "$<TARGET_FILE:vise_mod_test>"
+            "${PROJECT_SOURCE_DIR}/tests/luau-lib/phone_comms"
+            --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
+            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+    )
+    set_tests_properties(vise.offline.luau_lib.phone_comms PROPERTIES TIMEOUT 60)
 endif()
