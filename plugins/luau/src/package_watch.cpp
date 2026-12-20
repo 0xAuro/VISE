@@ -650,10 +650,8 @@ bool PackageWatch::reread_cached(const PackageInfo& package, PackageRead& read)
     if (it == state_->caches.end() || !it->second.valid)
         return false;
     auto& cache = it->second;
-    if (!cache.complete) {
-        reuse_cached(package, read);
-        return true;
-    }
+    if (!cache.complete)
+        return false;
 
     struct Fresh {
         std::uintmax_t size = 0;
@@ -976,7 +974,7 @@ void PackageWatch::fill_package(const PackageInfo& package, PackageRead& read)
         plan = Plan::full;
         break;
     case WatchSignal::Absent:
-        if (!valid)
+        if (!valid || !it->second.complete)
             break;
         plan = Plan::reuse;
         for (const auto& dir : it->second.dirs) {

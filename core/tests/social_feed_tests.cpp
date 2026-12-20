@@ -1,5 +1,6 @@
 #include <vise/social_feed.hpp>
 
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -74,15 +75,25 @@ bool zero_read(void*, uint32_t, uint8_t* out, uint32_t length) noexcept
     return true;
 }
 
+void trigger_fault() noexcept
+{
+#if defined(_WIN32)
+    const volatile uintptr_t addr = 0x40u;
+    *reinterpret_cast<volatile uint8_t*>(addr) = 1u;
+#else
+    std::raise(SIGSEGV);
+#endif
+}
+
 bool fault_read(void*, uint32_t, uint8_t*, uint32_t) noexcept
 {
-    *reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(1)) = 1u;
+    trigger_fault();
     return false;
 }
 
 bool fault_publish(void*, uint32_t, uint64_t) noexcept
 {
-    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(1)) = 1u;
+    trigger_fault();
     return false;
 }
 
