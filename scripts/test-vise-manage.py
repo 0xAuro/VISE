@@ -816,7 +816,7 @@ class ViseManageTests(unittest.TestCase):
             # Verify the new defaults on a fresh install.
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("enable_overlay = true", ini_text)
-            self.assertIn("max_scripts = 32", ini_text)
+            self.assertIn("max_scripts = 64", ini_text)
 
             # Verify user saves & runner config untouched
             self.assertEqual(save_file.read_bytes(), save_payload)
@@ -852,7 +852,7 @@ class ViseManageTests(unittest.TestCase):
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
             self.assertIn("enable_overlay = true", forced_ini)
-            self.assertIn("max_scripts = 32", forced_ini)
+            self.assertIn("max_scripts = 64", forced_ini)
             self.assertEqual(save_file.read_bytes(), save_payload)
 
     def test_install_linux_tar_gz_and_directory_bundle(self) -> None:
@@ -1646,7 +1646,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertNotIn("VISE.ini", {p.name for p in target.iterdir()})
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("enable_overlay = true", ini_text)
-            self.assertIn("max_scripts = 32", ini_text)
+            self.assertIn("max_scripts = 64", ini_text)
 
             # Customize vise.ini and re-install without --force-config -> preserved
             custom_ini = "[vise]\ntick_hz = 120\nenable_overlay = false\n"
@@ -1673,7 +1673,7 @@ class ViseManageTests(unittest.TestCase):
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
             self.assertIn("enable_overlay = true", forced_ini)
-            self.assertIn("max_scripts = 32", forced_ini)
+            self.assertIn("max_scripts = 64", forced_ini)
 
     def test_lookup_protagonist_and_landmark_kinds(self) -> None:
         res_prot = run_cli("lookup", "jason", "--kind", "protagonist", "--json")
@@ -1811,11 +1811,12 @@ class ViseManageTests(unittest.TestCase):
                 any(c["id"] == "manifest.integrity" and c["status"] == "ok" for c in rep_ok["checks"])
             )
 
-            # Modify one installed file, delete another, and exceed 128 entries in scripts/
+            # Modify one installed file, delete another, and exceed the default
+            # directory limit (max_scripts 64 * 4 = 256).
             (target / "scripts" / "vise_trainer.luau").write_text("-- modified\n", encoding="utf-8")
             (target / "plugins" / "vise-menu.asi").unlink()
-            for idx in range(129):
-                (target / "scripts" / f"extra_{idx:02d}.txt").write_text("x", encoding="utf-8")
+            for idx in range(257):
+                (target / "scripts" / f"extra_{idx:03d}.txt").write_text("x", encoding="utf-8")
 
             res_warn = run_cli("doctor", "--target", str(target), "--json")
             self.assertEqual(res_warn.returncode, 0, res_warn.stdout + res_warn.stderr)
@@ -1826,7 +1827,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(checks_by_id["manifest.modified"]["status"], "warn")
             self.assertEqual(checks_by_id["manifest.missing"]["status"], "warn")
             self.assertEqual(checks_by_id["scripts.directory_limit"]["status"], "warn")
-            self.assertIn("128", checks_by_id["scripts.directory_limit"]["message"])
+            self.assertIn("256", checks_by_id["scripts.directory_limit"]["message"])
 
     def test_toggle_item_already_enabled_and_already_disabled_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1994,7 +1995,7 @@ class ViseManageTests(unittest.TestCase):
             checks_bad = {c["id"]: c for c in doc_bad["checks"]}
             self.assertEqual(checks_bad["config.vise_ini"]["status"], "error")
             self.assertEqual(checks_bad["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("clamped to 64", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("clamped to 256", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
 
     def test_doctor_warns_when_the_game_watchdog_is_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2046,7 +2047,7 @@ class ViseManageTests(unittest.TestCase):
             # Configure all three Luau limits outside vise-luau clamp bounds.
             (target / "vise.ini").write_text(
                 "[vise]\n"
-                "max_scripts = 128\n"
+                "max_scripts = 512\n"
                 "max_source_bytes = 1024\n"
                 "max_storage_bytes = 2097152\n"
                 "max_memory_bytes = 1073741824\n",
@@ -2057,14 +2058,14 @@ class ViseManageTests(unittest.TestCase):
             report = json.loads(res.stdout)
             checks = {c["id"]: c for c in report["checks"]}
             self.assertEqual(checks["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("64", checks["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("256", checks["config.luau_limit_clamped.max_scripts"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_source_bytes"]["status"], "warn")
             self.assertIn("4096", checks["config.luau_limit_clamped.max_source_bytes"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_storage_bytes"]["status"], "warn")
             self.assertIn("1048576", checks["config.luau_limit_clamped.max_storage_bytes"]["message"])
 
             clamped = {item["key"]: item for item in report["config"]["clamped_limits"]}
-            self.assertEqual(clamped["max_scripts"]["clamped"], 64)
+            self.assertEqual(clamped["max_scripts"]["clamped"], 256)
             self.assertEqual(clamped["max_source_bytes"]["clamped"], 4096)
             self.assertEqual(clamped["max_storage_bytes"]["clamped"], 1048576)
             self.assertEqual(checks["config.luau_limit_clamped.max_memory_bytes"]["status"], "warn")
@@ -3400,7 +3401,7 @@ local api = require( --[[ shared API ]] "api")
             parsed = mod.parse_vise_ini_text(safe)
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertIs(parsed.config["enable_overlay"], True)
-            self.assertEqual(parsed.config["max_scripts"], 32)
+            self.assertEqual(parsed.config["max_scripts"], 64)
             self.assertEqual(parsed.duplicate_keys, [])
             self.assertEqual(safe.lower().count("enable_overlay"), 1)
 
@@ -3470,7 +3471,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(rep_ign["status"], "warnings")
             self.assertTrue(rep_ign["config"]["ok"])
             self.assertEqual(rep_ign["config"]["values"]["tick_hz"], 60)
-            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 32)
+            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 64)
             fixes = {
                 c["id"].rsplit(".", 1)[-1]: c["fix"]
                 for c in rep_ign["checks"]

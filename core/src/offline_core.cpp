@@ -591,8 +591,10 @@ vise_status_t Core::add_script(Plugin& owner, vise_script_fn callback, void* use
         if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
             available = &slot;
     }
-    if (!available)
+    if (!available) {
+        note_script_pool_exhausted();
         return VISE_ERR_OUT_OF_MEMORY;
+    }
 
     const auto index = static_cast<std::size_t>(available - script_slots_.data());
     const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity + 1 + index);
@@ -611,13 +613,31 @@ vise_status_t Core::add_script(Plugin& owner, vise_script_fn callback, void* use
     if (status != VISE_OK) {
         *available = ScriptSlot{};
         available->generation = generation;
+        if (status == VISE_ERR_OUT_OF_MEMORY)
+            note_script_pool_exhausted();
         return status;
     }
 
     available->fiber_handle = fiber_handle;
     ++script_count_;
+    script_pool_warned_ = false;
     handle = {id, generation};
     return VISE_OK;
+}
+
+void Core::note_script_pool_exhausted() noexcept
+{
+    if (script_pool_warned_)
+        return;
+    script_pool_warned_ = true;
+    char message[160];
+    const int wrote = std::snprintf(
+        message, sizeof(message),
+        "script fiber pool exhausted: %llu active, max_fibers %llu",
+        static_cast<unsigned long long>(fiber_scheduler_.active_count()),
+        static_cast<unsigned long long>(vise::core::FiberScheduler::max_fibers));
+    if (wrote > 0)
+        log(VISE_LOG_WARN, message);
 }
 
 Core::HudSlot* Core::find_hud_locked(vise_handle_t handle) noexcept

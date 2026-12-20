@@ -164,7 +164,7 @@ $DEFAULT_VISE_INI = @(
     'auto_skip_intro = false'
     ''
     '[luau]'
-    'max_scripts = 32'
+    'max_scripts = 64'
 ) -join "`n"
 $DEFAULT_VISE_INI += "`n"
 
@@ -1193,7 +1193,7 @@ function Write-GameDataTargetError {
 
 function Set-BundleIniDefaults {
     param([string]$Text)
-    $defaults = @{ '[vise]' = 'enable_overlay = true'; '[luau]' = 'max_scripts = 32' }
+    $defaults = @{ '[vise]' = 'enable_overlay = true'; '[luau]' = 'max_scripts = 64' }
     $lines = @(foreach ($line in ($Text.TrimEnd([char[]]"`r`n") -split '\r?\n')) {
         if ($line -match '^\s*(enable_overlay|max_scripts)\s*=') { continue }
         $line

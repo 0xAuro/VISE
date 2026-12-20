@@ -116,6 +116,8 @@ struct ScriptRecord {
     vise_handle_t fiber_handle{};
     bool pending_spawn = true;
     bool unregister_requested = false;
+    // Set after register_script fails so bridge_tick does not retry every frame.
+    bool spawn_refused = false;
     void* running_fiber = nullptr;
 };
 
@@ -511,6 +513,30 @@ void submit_raster_frame(ViceHookRuntime& rt) noexcept
     }
 }
 
+void format_module_basename(HMODULE module, char* out, int cap) noexcept
+{
+    if (out == nullptr || cap <= 0)
+        return;
+    out[0] = '\0';
+    wchar_t wide[MAX_PATH]{};
+    const wchar_t* base = L"unknown";
+    const DWORD length = module != nullptr
+        ? GetModuleFileNameW(module, wide, static_cast<DWORD>(std::size(wide)))
+        : 0u;
+    if (length > 0u && length < std::size(wide)) {
+        base = wide;
+        for (const wchar_t* cursor = wide; *cursor != L'\0'; ++cursor) {
+            if (*cursor == L'\\' || *cursor == L'/')
+                base = cursor + 1;
+        }
+        if (*base == L'\0')
+            base = L"unknown";
+    }
+    const int wrote = WideCharToMultiByte(CP_UTF8, 0, base, -1, out, cap, nullptr, nullptr);
+    if (wrote <= 0)
+        std::snprintf(out, static_cast<std::size_t>(cap), "unknown");
+}
+
 void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 {
     auto& rt = runtime();
@@ -531,6 +557,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     bool poll_pad = false;
     bool poll_kbd_fallback = false;
     std::vector<std::string> notifications;
+    std::vector<std::string> spawn_notes;
     {
         std::scoped_lock lock(rt.mutex);
         host = rt.host;
@@ -558,18 +585,45 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
                 to_cancel.push_back(std::move(rec));
                 it = rt.scripts.erase(it);
             } else {
-                if (rec->pending_spawn && rec->entry && host->register_script) {
+                if (rec->pending_spawn && !rec->spawn_refused && rec->entry &&
+                    host->register_script) {
                     vise_handle_t handle{};
-                    if (host->register_script(host->ctx, &script_fiber_trampoline,
-                                              rec.get(), &handle) == VISE_OK) {
+                    const vise_status_t status = host->register_script(
+                        host->ctx, &script_fiber_trampoline, rec.get(), &handle);
+                    if (status == VISE_OK) {
                         rec->fiber_handle = handle;
                         rec->pending_spawn = false;
+                    } else {
+                        rec->spawn_refused = true;
+                        char module_name[256]{};
+                        format_module_basename(rec->module, module_name, 256);
+                        std::uintptr_t entry_bits = 0;
+                        static_assert(sizeof(rec->entry) <= sizeof(entry_bits));
+                        std::memcpy(&entry_bits, &rec->entry, sizeof(rec->entry));
+                        const char* reason = vise_status_name(status);
+                        char line[512];
+                        const int wrote = std::snprintf(
+                            line, sizeof(line),
+                            "[ViceHook] scriptRegister failed for %s entry 0x%llx: %s%s",
+                            module_name,
+                            static_cast<unsigned long long>(entry_bits),
+                            reason != nullptr ? reason : "unknown",
+                            status == VISE_ERR_OUT_OF_MEMORY ? " (fiber pool full)" : "");
+                        if (wrote > 0) {
+                            try {
+                                spawn_notes.emplace_back(line);
+                            } catch (...) {
+                            }
+                        }
                     }
                 }
                 ++it;
             }
         }
     }
+
+    for (const auto& line : spawn_notes)
+        log_to_host(VISE_LOG_WARN, line);
 
     for (const auto& record : to_cancel) {
         if (host->unregister_script && vise_handle_valid(record->fiber_handle))
@@ -1362,6 +1416,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
             if (!rec->unregister_requested) {
                 rec->fiber_handle = {};
                 rec->pending_spawn = true;
+                rec->spawn_refused = false;
                 rec->running_fiber = nullptr;
             }
         }
@@ -1415,6 +1470,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     for (auto& rec : rt.scripts) {
         rec->fiber_handle = {};
         rec->pending_spawn = true;
+        rec->spawn_refused = false;
         rec->running_fiber = nullptr;
     }
     rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);

@@ -50,7 +50,7 @@ DEFAULT_VISE_INI = (
     "plugins_dir = plugins\n"
     "scripts_dir = scripts\n"
     "\n[luau]\n"
-    "max_scripts = 32\n"
+    "max_scripts = 64\n"
 )
 
 DEFAULT_VICEHOOK_INI = b"[keys]\r\nreload_key=145\r\n"
@@ -75,7 +75,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "profiles_dir": "profiles",
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
-    "max_scripts": 32,
+    "max_scripts": 64,
     "max_source_bytes": 256 * 1024,
     "max_storage_bytes": 64 * 1024,
     "max_memory_bytes": 16 * 1024 * 1024,
@@ -87,7 +87,7 @@ VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
-LUAU_MAX_SCRIPTS_UPPER = 64
+LUAU_MAX_SCRIPTS_UPPER = 256
 LUAU_MIN_SOURCE_BYTES = 4 * 1024
 LUAU_MAX_SOURCE_BYTES_UPPER = 1024 * 1024
 LUAU_MIN_STORAGE_BYTES = 4 * 1024
@@ -858,7 +858,7 @@ def apply_install_ini_defaults(raw_bytes: Optional[bytes]) -> bytes:
     if not parse_vise_ini_text(text).ok:
         return DEFAULT_VISE_INI.encode("utf-8")
 
-    defaults = {"[vise]": "enable_overlay = true", "[luau]": "max_scripts = 32"}
+    defaults = {"[vise]": "enable_overlay = true", "[luau]": "max_scripts = 64"}
     written = set()
     lines = []
     for line in text.splitlines():
@@ -3000,7 +3000,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             {
                 "action": act,
                 "path": "vise.ini",
-                "detail": "enable_overlay=true and max_scripts=32",
+                "detail": "enable_overlay=true and max_scripts=64",
             }
         )
         if act != "unchanged":

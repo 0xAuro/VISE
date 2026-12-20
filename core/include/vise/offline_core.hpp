@@ -400,6 +400,7 @@ private:
                             void* user, vise_handle_t& handle) noexcept;
     vise_status_t add_script(Plugin& owner, vise_script_fn callback, void* user,
                              vise_handle_t& handle) noexcept;
+    void note_script_pool_exhausted() noexcept;
     vise_status_t add_hud(Plugin& owner, vise_hud_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
@@ -436,6 +437,7 @@ private:
     std::size_t event_emit_depth_ = 0;
     std::array<ScriptSlot, script_capacity> script_slots_{};
     std::size_t script_count_ = 0;
+    bool script_pool_warned_ = false;
     bool in_fiber_tick_ = false;
     std::vector<Plugin*> deferred_fiber_stops_;
     mutable std::mutex hud_mutex_;

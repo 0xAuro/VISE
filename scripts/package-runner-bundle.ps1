@@ -272,7 +272,7 @@ $viseIniText = @(
 $viseIniText += "`n"
 if ($Kelvaroq) {
     # These are normally added by Install-VISE.cmd.
-    $viseIniText += "enable_overlay = true`n`n[luau]`nmax_scripts = 32`n"
+    $viseIniText += "enable_overlay = true`n`n[luau]`nmax_scripts = 64`n"
 }
 $viseIniBytes = $Utf8NoBom.GetBytes($viseIniText)
 

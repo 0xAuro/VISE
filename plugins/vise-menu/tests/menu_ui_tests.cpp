@@ -1551,7 +1551,7 @@ void test_luau_script_manager() {
     CHECK(!bad_dis_mgr.disable_script("one.luau").ok);
     CHECK(fs::exists(bad_dis_root / L"one.luau", ec));
 
-    // Active script cap (default 32/32 and vise.ini [luau] max_scripts override).
+    // Active script cap (default 64/64 and vise.ini [luau] max_scripts override).
     const fs::path cap_dir = temp_root / L"cap_scripts";
     for (int i = 1; i <= static_cast<int>(kLuauActiveScriptLimit); ++i) {
         CHECK(write_text(cap_dir / (L"mod_" + std::to_wstring(i) + L".luau"), "return 0\n"));
@@ -1564,7 +1564,7 @@ void test_luau_script_manager() {
     CHECK(cap_snap.active_script_limit == kLuauActiveScriptLimit);
     const auto blocked_enable = cap_mgr.enable_script("extra_disabled.luau");
     CHECK(!blocked_enable.ok);
-    CHECK(blocked_enable.message.find("32/32") != std::string::npos);
+    CHECK(blocked_enable.message.find("64/64") != std::string::npos);
     CHECK(!cap_mgr.install_example("extra.luau").ok);
 
     // Raising max_scripts in ../vise.ini unlocks enabling additional scripts cleanly.

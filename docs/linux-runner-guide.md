@@ -344,7 +344,7 @@ When `libvise_core.so` matches the title image and loads `plugins/*.so`, it auto
 - **Live edits:** Save changes to any direct regular `.luau` file in `<vise-root>/scripts/` while `xmem` is running. `libvise-luau.so` polls the directory on the host tick and commits changes once two consecutive snapshots (250 ms apart) match.
 - **Fault tolerance:** Syntax errors, init errors, and execution/memory budget violations reject the edit and keep the previous working VM running.
 - **Linux input API:** `vise.input.is_key_down(vk)` safely returns `false` on Linux without linking X11 or Win32 libraries. Use `vise.on_tick`, `WAIT(ms)`, `vise.log`, `vise.joaat`, `vise.native.call`, and `vise.native.interface_call` identically to Windows.
-- **Directory constraints:** `<vise-root>/scripts` must be a regular directory (not a symlink) containing direct regular `.luau` files (32 scripts by default, 256 KiB each).
+- **Directory constraints:** `<vise-root>/scripts` must be a regular directory (not a symlink) containing direct regular `.luau` files (64 scripts by default, 256 max, 256 KiB each).
 
 ---
 

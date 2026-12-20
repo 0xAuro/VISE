@@ -4999,7 +4999,7 @@ bool require_and_config_limits()
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
     {
         const auto defaults = vise::luau::parse_luau_limits_from_ini("");
-        CHECK(defaults.max_scripts == 32u);
+        CHECK(defaults.max_scripts == 64u);
         CHECK(defaults.max_source_bytes == vise::luau::default_max_source_bytes);
         CHECK(defaults.max_storage_bytes == vise::luau::default_max_storage_bytes);
         CHECK(defaults.max_memory_bytes == 16u * 1024u * 1024u);
@@ -12733,7 +12733,7 @@ bool error_messages_tests()
         CHECK(host.logs.warns.size() == 1u);
         CHECK(host.logs.warns[0] ==
               "Luau scripts folder has 3 .luau scripts, over max_scripts = 2, so new scripts and "
-              "edits are not loaded; raise max_scripts under [luau] in vise.ini (up to 64) or run "
+              "edits are not loaded; raise max_scripts under [luau] in vise.ini (up to 256) or run "
               "'vise-manage scripts disable <name> --target <game folder>'");
 
         // Logged once, not on every poll.

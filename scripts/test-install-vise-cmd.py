@@ -353,7 +353,7 @@ class InstallViseCmdTests(unittest.TestCase):
         ini = self.read("vise.ini")
         self.assertIn("log_level = debug", ini)
         self.assertIn("enable_overlay = true", ini)
-        self.assertIn("[luau]\nmax_scripts = 32", ini)
+        self.assertIn("[luau]\nmax_scripts = 64", ini)
         self.assertNotIn("enable_overlay = false", ini)
         self.assertNotIn("max_scripts = 8", ini)
         self.assertIn(f"Drop .asi mods into {self.runner / 'plugins'}", output)
@@ -377,7 +377,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 1")
         ini = self.read("vise.ini")
         self.assertIn("enable_overlay = true", ini)
-        self.assertIn("max_scripts = 32", ini)
+        self.assertIn("max_scripts = 64", ini)
 
     def install(self, version: str) -> str:
         self.make_bundle(version)
@@ -480,7 +480,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertIn("log_level = debug", self.read("vise.ini"))
         self.assertIn("enable_overlay = true", self.read("vise.ini"))
-        self.assertIn("max_scripts = 32", self.read("vise.ini"))
+        self.assertIn("max_scripts = 64", self.read("vise.ini"))
         self.run_installer("/install")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertTrue(set(local).isdisjoint(manifest["installed_files"]))

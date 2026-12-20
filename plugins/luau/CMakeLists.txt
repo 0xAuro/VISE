@@ -179,6 +179,10 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
     endif()
     if(MSVC)
         target_compile_options(vise_luau_ecosystem_tests PRIVATE /W4 /WX /permissive- /utf-8)
+        # Each scenario keeps Host, and therefore Core, on the stack. 128 script
+        # slots plus the fiber pool overflow the default 1 MiB stack on the
+        # deeper diagnostics and package paths.
+        target_link_options(vise_luau_ecosystem_tests PRIVATE "/STACK:8388608")
     else()
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()

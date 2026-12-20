@@ -6,6 +6,7 @@
 
 #include "core_test_paths.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1380,6 +1381,69 @@ bool test_plugin_worker_watchdog_wakes_and_retires()
     return true;
 }
 
+void fiber_pool_probe(void* user)
+{
+    auto* runs = static_cast<int*>(user);
+    for (;;) {
+        ++*runs;
+        if (vise::core::FiberScheduler::yield_ms(0.0) != VISE_OK)
+            return;
+    }
+}
+
+bool test_fiber_pool_above_16()
+{
+    using vise::core::FiberScheduler;
+    static_assert(FiberScheduler::max_fibers == 128u);
+
+#if defined(_WIN32) || defined(__linux__)
+    FiberScheduler scheduler;
+    constexpr std::size_t kBatch = 64u;
+    static_assert(kBatch > 16u);
+    static_assert(kBatch < FiberScheduler::max_fibers);
+
+    std::array<int, FiberScheduler::max_fibers> runs{};
+    std::array<vise_handle_t, FiberScheduler::max_fibers> handles{};
+    for (std::size_t i = 0; i < kBatch; ++i) {
+        CHECK(scheduler.spawn(fiber_pool_probe, &runs[i], &handles[i]) == VISE_OK);
+        CHECK(vise_handle_valid(handles[i]));
+    }
+    CHECK(scheduler.active_count() == kBatch);
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    for (std::size_t i = 0; i < kBatch; ++i)
+        CHECK(runs[i] == 1);
+
+    for (std::size_t i = kBatch; i < FiberScheduler::max_fibers; ++i) {
+        CHECK(scheduler.spawn(fiber_pool_probe, &runs[i], &handles[i]) == VISE_OK);
+        CHECK(vise_handle_valid(handles[i]));
+    }
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    vise_handle_t overflow{9u, 9u};
+    CHECK(scheduler.spawn(fiber_pool_probe, &runs[0], &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(overflow.id == 0u);
+    CHECK(overflow.generation == 0u);
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    for (std::size_t i = 0; i < FiberScheduler::max_fibers; ++i)
+        CHECK(runs[i] == (i < kBatch ? 2 : 1));
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    scheduler.clear();
+    CHECK(scheduler.active_count() == 0u);
+#else
+    FiberScheduler scheduler;
+    vise_handle_t handle{1u, 1u};
+    int runs = 0;
+    CHECK(scheduler.spawn(fiber_pool_probe, &runs, &handle) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(handle.id == 0u);
+    CHECK(handle.generation == 0u);
+    CHECK(scheduler.active_count() == 0u);
+#endif
+    return true;
+}
+
 bool test_plugin_worker_watchdog_stops_without_fallback()
 {
     using Watchdog = vise::core::ScriptHookWatchdog;
@@ -1462,6 +1526,7 @@ int main()
          test_profile_directory_skips_schemas_without_warnings},
         {"repo_profiles_directory_clean", test_repo_profiles_directory_clean},
         {"core_plugin_tick_perf", test_core_plugin_tick_perf},
+        {"fiber_pool_above_16", test_fiber_pool_above_16},
     };
 
     int failed = 0;

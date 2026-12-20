@@ -632,7 +632,7 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `auto_skip_intro` | `false` | `true`, `false`, `1`, `0` | Opt-in QoL: automatically dismisses the flat startup title screen for both controller and keyboard players, including while the game window is unfocused in the background. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
 | `plugins_dir` | `plugins` | Safe relative subdirectory | Directory under `<root_dir>` containing `.asi` / `.so` plugins, loaded in deterministic filename order. |
-| `max_scripts` (in `[luau]`) | `32` | Integer in `[1, 64]` | Maximum active Luau scripts in the watched directory. |
+| `max_scripts` (in `[luau]`) | `64` | Integer in `[1, 256]` | Maximum active Luau scripts in the watched directory. |
 | `scripts_dir` | `scripts` | Safe relative subdirectory | Directory under `<root_dir>` watched for `.luau` scripts when `enable_luau_watch = true`. |
 
 > [!IMPORTANT]
@@ -655,7 +655,7 @@ plugins_dir = plugins
 scripts_dir = scripts
 
 [luau]
-max_scripts = 32
+max_scripts = 64
 ```
 
 ### Reloading native plugins
