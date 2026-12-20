@@ -478,6 +478,20 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.stop_game_watchdog = enabled;
+        } else if (key == "hide_cursor") {
+            bool enabled = true;
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "hide_cursor must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.hide_cursor = enabled;
+        } else if (key == "auto_skip_intro") {
+            bool enabled = true;
+            if (!parse_bool(value, enabled)) {
+                note(line_number, "auto_skip_intro must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.auto_skip_intro = enabled;
         } else if (key == "text_label_max_overrides") {
             if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
                                    parsed.text_label_max_overrides))

@@ -3,6 +3,7 @@
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
 #include <vise/overlay_boot_gate.hpp>
+#include <vise/qol_worker.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
@@ -6176,6 +6177,16 @@ private:
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
+        vise::core::QolWorker qol_worker;
+        if (config.hide_cursor || config.auto_skip_intro) {
+            qol_worker.start(
+                config.hide_cursor, config.auto_skip_intro,
+                [](void* user, const char* msg) noexcept {
+                    if (user && msg)
+                        static_cast<CoreRuntime*>(user)->log(VISE_LOG_INFO, msg);
+                },
+                this);
+        }
         try {
             struct DevBridgeRuntimeState {
                 std::mutex mutex;
@@ -9255,6 +9266,7 @@ private:
                         "; vise_core stays loaded until the game exits");
             // UI threads may still be in the pick: its trampoline stays.
             (void)phone_focus_pick_hook.uninstall_keep_trampoline();
+            qol_worker.stop();
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();
