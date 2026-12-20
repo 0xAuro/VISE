@@ -2558,7 +2558,7 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         return VISE_ERR_INVALID_ARG;
     if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {
         if (desc->icon_kind > VISE_PAUSE_ICON_KEY ||
-            (desc->icon_kind == VISE_PAUSE_ICON_STOCK && desc->icon_index > 5u))
+            (desc->icon_kind == VISE_PAUSE_ICON_STOCK && desc->icon_index > 6u))
             return VISE_ERR_INVALID_ARG;
         if (desc->icon_kind == VISE_PAUSE_ICON_NONE || desc->icon_kind == VISE_PAUSE_ICON_KEY)
             return VISE_ERR_NOT_SUPPORTED;
