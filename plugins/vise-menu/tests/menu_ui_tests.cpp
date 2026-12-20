@@ -14344,6 +14344,153 @@ void test_save_warning_settings_row() {
     CHECK(warning_again->choice_index == save_warning_mode_index(SaveWarningMode::Always));
 }
 
+void test_core_stats_attribute_routes() {
+    using namespace vise_menu;
+    namespace hash = natives::hash;
+    struct Write {
+        uint64_t native;
+        uint64_t ped;
+        int32_t index;
+        int32_t rank;
+    };
+    struct Mock {
+        vise::NativeHandle active{10, 20};
+        std::array<std::array<int32_t, 32>, 2> ranks{};
+        std::vector<Write> writes;
+
+        static vise_status_t invoke(void* ctx, uint64_t native, vise_native_ctx_v1* nc) {
+            auto& m = *static_cast<Mock*>(ctx);
+            nc->return_count = 0;
+            auto ret = [&](uint64_t value) {
+                nc->returns[0] = value;
+                nc->return_count = 1;
+            };
+            if (native == hash::GET_PLAYER_PED || native == hash::PLAYER_PED_ID) {
+                ret(m.active.lo);
+                nc->returns[1] = m.active.hi;
+                nc->return_count = 2;
+            } else if (native == hash::DOES_ENTITY_EXIST) {
+                ret(nc->args[0] == 10 || nc->args[0] == 11);
+            } else if (native == hash::GET_PLAYER_CHARACTER_HASH) {
+                ret(training::kCharacterHashes[m.active.lo == 10 ? 0 : 1]);
+            } else if (native == hash::GET_PLAYER_ID_FROM_PLAYER_CHARACTER_HASH) {
+                ret(nc->args[0] == training::kCharacterHashes[0] ? 0 : 1);
+            } else if (native == hash::GET_PED_MAX_HEALTH || native == hash::GET_ENTITY_HEALTH) {
+                ret(200);
+            } else if (native == hash::GET_ATTRIBUTE_RANK || native == hash::SET_ATTRIBUTE_BASE_RANK ||
+                       native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT) {
+                const auto index = static_cast<int32_t>(nc->args[2]);
+                CHECK(attributes::find_attribute(index) != nullptr);
+                if (!attributes::find_attribute(index)) return VISE_ERR_INVALID_ARG;
+                auto& rank = m.ranks[nc->args[0] == 10 ? 0 : 1][index];
+                if (native == hash::GET_ATTRIBUTE_RANK) {
+                    ret(rank);
+                } else {
+                    rank = native == hash::SET_ATTRIBUTE_BASE_RANK ? static_cast<int32_t>(nc->args[3]) : 80;
+                    m.writes.push_back({native, nc->args[0], index, rank});
+                }
+            } else if (native == hash::GET_CHARACTER_STAT_VALUE) {
+                // Force the fitness edit to exercise both character and live ped writes.
+                ret(80);
+            } else if (native == hash::SET_CHARACTER_STAT_VALUE) {
+                const auto index = static_cast<int32_t>(nc->args[1]);
+                CHECK(attributes::find_attribute(index) != nullptr);
+                m.writes.push_back({native, nc->args[0], index, static_cast<int32_t>(nc->args[2])});
+            }
+            return VISE_OK;
+        }
+    } mock;
+    for (auto& ranks : mock.ranks) ranks.fill(80);
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = [](void*, vise_log_level_t, vise_str_view_t) {};
+    host.query_capability = [](void*, vise_str_view_t, int32_t* out) -> vise_status_t {
+        *out = 1;
+        return VISE_OK;
+    };
+    host.invoke_native = &Mock::invoke;
+    Trainer trainer;
+    trainer.attach_host(&host);
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& row : page.rows) if (row.label == label) return &row;
+        return nullptr;
+    };
+    auto activate = [&](const MenuPage& page, std::string_view label) {
+        const auto* row = find_row(page, label);
+        CHECK(row && row->on_activate);
+        if (row && row->on_activate) row->on_activate();
+        trainer.on_script_tick(0.016);
+    };
+    auto set_rank = [&](const MenuPage& page, std::string_view label, int rank) {
+        const auto* row = find_row(page, label);
+        CHECK(row && row->on_int);
+        if (row && row->on_int) row->on_int(rank);
+        trainer.on_script_tick(0.016);
+    };
+
+    const auto core = trainer.build_page("self_core_stats");
+    const auto fitness = trainer.build_page("self_training_jason");
+    CHECK(!find_row(core, "Focus / Special Rank"));
+    CHECK(!find_row(core, "Melee / Grit Rank"));
+    const auto* focus = find_row(core, "Refill Focus / Special Ability");
+    CHECK(focus && focus->description.find("duration and depletion controls are unverified") != std::string::npos);
+    activate(core, "Restore Default Core Stats");
+    CHECK(mock.writes.empty());
+    activate(core, "Max Out Protagonist Cores (HP 500 + Boosts)");
+    CHECK(mock.writes.empty());
+
+    constexpr std::array<int32_t, 4> indices{30, 31, 29, 14};
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto& attr = stats::kCoreAttributes[i];
+        const auto* cr = find_row(core, attr.name);
+        const auto* fr = find_row(fitness, attr.name);
+        CHECK(cr && fr);
+        if (cr && fr) {
+            CHECK(cr->int_min == fr->int_min && cr->int_max == fr->int_max);
+        }
+        set_rank(core, attr.name, 9999);
+        CHECK(mock.ranks[0][indices[i]] == (i < 2 ? 1000 : 100));
+    }
+    CHECK(mock.writes.size() == 4);
+    mock.writes.clear();
+    // Switch protagonists: restoration must target the ped whose ranks were edited.
+    mock.active = {11, 21};
+    activate(core, "Restore Default Core Stats");
+    CHECK(mock.writes.size() == 4);
+    for (const auto& write : mock.writes) {
+        CHECK(write.native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(write.ped == 10);
+        CHECK(attributes::find_attribute(write.index) != nullptr);
+    }
+    mock.writes.clear();
+    activate(core, "Restore Default Core Stats");
+    CHECK(mock.writes.empty());
+
+    mock.active = {10, 20};
+    set_rank(core, "Max Health Rank (Attr 30)", 300);
+    mock.writes.clear();
+    for (const auto& attr : stats::kCoreAttributes) set_rank(fitness, attr.name, 90);
+    CHECK(mock.writes.size() == 8);
+    for (const auto& write : mock.writes) {
+        CHECK(attributes::find_attribute(write.index) != nullptr);
+        CHECK(write.native == hash::SET_ATTRIBUTE_BASE_RANK || write.native == hash::SET_CHARACTER_STAT_VALUE);
+    }
+    mock.writes.clear();
+    activate(core, "Restore Default Core Stats");
+    CHECK(mock.writes.empty());
+    set_rank(core, "Max Stamina Rank (Attr 31)", 200);
+    mock.writes.clear();
+    trainer.shutdown_restore();
+    CHECK(mock.writes.size() == 1);
+    if (!mock.writes.empty()) {
+        CHECK(mock.writes.front().native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(mock.writes.front().index == 31 && mock.writes.front().ped == 10);
+    }
+}
+
 void test_training_and_sandbox_pages() {
     vise_menu::Trainer trainer;
     const auto self_page = trainer.build_page("self");
@@ -15497,6 +15644,7 @@ int main() {
     test_save_protection_warning();
     test_save_warning_settings_row();
     test_training_and_sandbox_pages();
+    test_core_stats_attribute_routes();
     test_menu_audit_fixes();
     test_open_request();
     test_open_close_and_settings();

@@ -23,6 +23,7 @@
 #include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
+#include "protagonist_stats.hpp"
 #include "plugin_menu_registry.hpp"
 #include "relationship_logic.hpp"
 #include "row_key_bindings.hpp"
@@ -32,6 +33,7 @@
 #include "tick_poll_guards.hpp"
 #include "sdl3_gamepad.hpp"
 #include "title_tls_decode.hpp"
+#include "training_levels.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
@@ -74,6 +76,134 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
+
+void test_core_attribute_writes_and_restore() {
+    using namespace vise_menu;
+    using namespace vise_menu::stats;
+    namespace hash = natives::hash;
+
+    struct Mock {
+        std::array<int32_t, 32> ranks{};
+        std::vector<std::pair<uint64_t, int32_t>> writes;
+        int32_t max_health = 340;
+        int32_t fail_index = -1;
+        bool fail_reset = false;
+
+        static vise_status_t invoke(void* ctx, uint64_t native, vise_native_ctx_v1* nc) {
+            auto& m = *static_cast<Mock*>(ctx);
+            nc->return_count = 0;
+            if (native == hash::GET_ATTRIBUTE_RANK || native == hash::SET_ATTRIBUTE_BASE_RANK ||
+                native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT) {
+                const int32_t index = static_cast<int32_t>(nc->args[2]);
+                CHECK(attributes::find_attribute(index) != nullptr);
+                if (!attributes::find_attribute(index)) return VISE_ERR_INVALID_ARG;
+                if (native == hash::GET_ATTRIBUTE_RANK) {
+                    nc->returns[0] = m.ranks[index];
+                    nc->return_count = 1;
+                } else {
+                    m.writes.emplace_back(native, index);
+                    if (index == m.fail_index || (m.fail_reset && native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT)) {
+                        return VISE_ERR_INTERNAL;
+                    }
+                    m.ranks[index] = native == hash::SET_ATTRIBUTE_BASE_RANK ? static_cast<int32_t>(nc->args[3]) : 80;
+                }
+            } else if (native == hash::DOES_ENTITY_EXIST || native == hash::GET_PED_MAX_HEALTH) {
+                nc->returns[0] = native == hash::DOES_ENTITY_EXIST ? 1 : m.max_health;
+                nc->return_count = 1;
+            } else if (native == hash::SET_PED_MAX_HEALTH) {
+                m.max_health = static_cast<int32_t>(nc->args[2]);
+                m.writes.emplace_back(native, m.max_health);
+            }
+            return VISE_OK;
+        }
+    } mock;
+    mock.ranks.fill(80);
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.query_capability = [](void*, vise_str_view_t, int32_t* out) -> vise_status_t {
+        *out = 1;
+        return VISE_OK;
+    };
+    host.invoke_native = &Mock::invoke;
+    natives::Invoker inv;
+    inv.bind(&host);
+    const vise::NativeHandle ped{10, 20};
+    CoreStatsState state{};
+
+    restore_core_stats_defaults(inv, ped, state);
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.empty());
+    CHECK(mock.max_health == 340);
+
+    for (int index = 0; index < 4; ++index) {
+        CHECK(!set_core_attribute_rank(inv, ped, state, index, 100));
+        CHECK(training::clamp_fitness_attr(index, 100) == -1);
+    }
+    CHECK(mock.writes.empty());
+    CHECK(!set_core_attribute_rank(inv, {}, state, 30, 500));
+
+    constexpr std::array<int32_t, 4> indices{30, 31, 29, 14};
+    const auto snapshot = sample_core_stats(inv, ped);
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        CHECK(kCoreAttributes[i].index == indices[i]);
+        CHECK(snapshot.attr_ranks[i] == 80);
+        CHECK(training::clamp_fitness_attr(indices[i], 9999) == (i < 2 ? 1000 : 100));
+        CHECK(set_core_attribute_rank(inv, ped, state, indices[i], 9999));
+        CHECK(mock.ranks[indices[i]] == (i < 2 ? 1000 : 100));
+    }
+    CHECK(mock.writes.size() == 4);
+    mock.writes.clear();
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.writes.size() == 4);
+    for (const auto& [native, index] : mock.writes) {
+        CHECK(native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(attributes::find_attribute(index) != nullptr);
+        CHECK(mock.ranks[index] == 80);
+    }
+    CHECK(state.ped_edits.empty());
+    mock.writes.clear();
+
+    // No-op writes and failed native dispatches never acquire restore ownership.
+    CHECK(set_core_attribute_rank(inv, ped, state, 14, 80));
+    mock.fail_index = 29;
+    CHECK(!set_core_attribute_rank(inv, ped, state, 29, 60));
+    mock.fail_index = -1;
+    CHECK(set_core_attribute_rank(inv, ped, state, 31, 250));
+    mock.writes.clear();
+    mock.fail_reset = true;
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(!state.ped_edits.empty());
+    mock.fail_reset = false;
+    mock.writes.clear();
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.size() == 1);
+    if (!mock.writes.empty()) {
+        CHECK(mock.writes.front().first == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(mock.writes.front().second == 31);
+    }
+    CHECK(state.ped_edits.empty());
+    mock.writes.clear();
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.empty());
+
+    CHECK(set_core_attribute_rank(inv, ped, state, 30, 400));
+    mock.ranks[30] = 450; // A later fitness or story progression change belongs to the game.
+    mock.writes.clear();
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.writes.empty());
+    CHECK(mock.ranks[30] == 450);
+    CHECK(state.ped_edits.empty());
+
+    CHECK(apply_max_health(inv, ped, state, 500));
+    CHECK(apply_max_health(inv, ped, state, 600));
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.max_health == 340);
+    CHECK(state.ped_edits.empty());
+    CHECK(training::reward_steps_delta(training::Skill::Focus, 0, 3) == 0);
+}
 
 struct ScopedTempDir {
     std::filesystem::path path;
@@ -5531,6 +5661,7 @@ void test_pause_quit_logic() {
 }
 
 int main() {
+    test_core_attribute_writes_and_restore();
     {
         ScopedTempDir fixture("addon_profiles");
         const auto old = fixture.path / "VehicleSDKStudio";

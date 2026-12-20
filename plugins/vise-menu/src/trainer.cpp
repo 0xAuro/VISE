@@ -8449,22 +8449,6 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p,
                         natives::ped_config_flag::PREVENT_AUTO_SHUFFLE_TO_DRIVERS_SEAT, false);
         anims::stop_active_animation(inv_, p, anim_request_);
-        {
-            stats::CoreStatsState ccopy{};
-            {
-                std::lock_guard<std::mutex> lk(state_mutex_);
-                ccopy = core_stats_;
-                core_stats_.health_boost_active = false;
-                core_stats_.stamina_boost_active = false;
-                core_stats_.focus_boost_active = false;
-                core_stats_.infinite_breath_flag = false;
-                core_stats_.health_recharge_mult = 1.0f;
-                core_stats_.max_health_recharge_pct = 1.0f;
-                core_stats_.stamina_depletion_mult = 1.0f;
-                core_stats_.stamina_recharge_mult = 1.0f;
-            }
-            stats::restore_core_stats_on_unload(inv_, p, ccopy);
-        }
         if (mission_stream_.script_requested && mission_stream_.script_hash != 0u) {
             inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, mission_stream_.script_hash);
             mission_stream_.script_requested = false;
@@ -8483,6 +8467,18 @@ void Trainer::shutdown_restore() {
     };
 
     const vise::NativeHandle active_ped = restored_ped.valid() ? restored_ped : ped;
+    {
+        stats::CoreStatsState ccopy{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            ccopy = core_stats_;
+        }
+        stats::restore_core_stats_defaults(inv_, active_ped, ccopy);
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            core_stats_ = std::move(ccopy);
+        }
+    }
     if (active_ped.valid()) {
         restore_ped_runtime_state(active_ped);
     }
@@ -23524,6 +23520,7 @@ void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
     core_stats_snap_ = snap;
     if (snap.valid) {
         core_stats_.attr_ranks = snap.attr_ranks;
+        core_stats_.max_health = snap.max_health;
     }
 }
 
@@ -23561,8 +23558,8 @@ MenuPage Trainer::build_self_core_stats_page() {
         snap.valid ? stats::format_core_summary(snap) : "REFILL"));
 
     p.rows.push_back(make_action(
-        "Max Out Protagonist Cores (HP 500 + Boosts + Max Ranks)",
-        "Sets Max Health to 500, enables Health/Stamina/Focus core boosts, maxes core attribute ranks (10), and refills all cores.",
+        "Max Out Protagonist Cores (HP 500 + Boosts)",
+        "Sets Max Health to 500, enables Health/Stamina/Focus boosts, increases recovery, removes stamina drain, and refills all cores.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
@@ -23575,28 +23572,33 @@ MenuPage Trainer::build_self_core_stats_page() {
                 core_stats_.stamina_boost_active = true;
                 core_stats_.focus_boost_active = true;
                 core_stats_.modified_any = true;
-                core_stats_.attr_ranks.fill(stats::kMaxAttributeRank);
             }
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (!ped.valid()) return;
-                stats::apply_max_health(inv_, ped, 500, true);
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::apply_max_health(inv_, ped, updated, 500, true);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_.ped_edits = std::move(updated.ped_edits);
+                }
                 stats::apply_health_recharge_tuning(inv_, ped, 4.0f, 1.0f);
                 stats::apply_stamina_tuning(inv_, ped, 0.0f, 5.0f);
                 stats::apply_core_boosts(inv_, ped, true, true, true);
-                for (const auto& attr : stats::kCoreAttributes) {
-                    stats::set_core_attribute_rank(inv_, ped, attr.index, stats::kMaxAttributeRank);
-                }
                 (void)stats::refill_all_cores(inv_, ped);
                 core_stats_poll_timer_sec_ = 0.0;
-                notify("Protagonist cores maxed (HP 500, Boosts ON, Ranks 10)");
+                notify("Protagonist cores maxed (HP 500, Boosts ON)");
             });
         },
         "MAX"));
 
     p.rows.push_back(make_action(
         "Restore Default Core Stats",
-        "Restores Max Health (200), default recharge/depletion multipliers, disables core boosts, and resets core attribute ranks.",
+        "Restores session-edited Max Health, recharge/depletion multipliers, boosts, breath flag, and live attribute ranks.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -23606,12 +23608,13 @@ MenuPage Trainer::build_self_core_stats_page() {
                     updated = core_stats_;
                 }
                 stats::restore_core_stats_defaults(inv_, ped, updated);
+                const bool pending = !updated.ped_edits.empty();
                 {
                     std::lock_guard<std::mutex> lk(state_mutex_);
                     core_stats_ = updated;
                 }
                 core_stats_poll_timer_sec_ = 0.0;
-                notify("Protagonist core stats restored to defaults");
+                notify(pending ? "Some core stat edits could not be restored yet" : "Protagonist core stats restored to defaults");
             });
         },
         "RESET"));
@@ -23632,7 +23635,16 @@ MenuPage Trainer::build_self_core_stats_page() {
             }
             enqueue([this, clamped]() {
                 const auto ped = get_player_ped();
-                stats::apply_max_health(inv_, ped, clamped, true);
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::apply_max_health(inv_, ped, updated, clamped, true);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_.ped_edits = std::move(updated.ped_edits);
+                }
                 core_stats_poll_timer_sec_ = 0.0;
             });
         }));
@@ -23769,7 +23781,7 @@ MenuPage Trainer::build_self_core_stats_page() {
         }
         p.rows.push_back(make_action(
             "Refill Focus / Special Ability",
-            "Iteratively fills the Focus meter via _CHANGE_PED_SPECIAL_ABILITY_METER when unlocked for this character.",
+            "Refills the unlocked Focus meter. Focus duration and depletion controls are unverified in 1.0.2.1.",
             [this]() {
                 enqueue([this]() {
                     const auto ped = get_player_ped();
@@ -23820,7 +23832,7 @@ MenuPage Trainer::build_self_core_stats_page() {
 
     p.rows.push_back(make_toggle(
         "Focus Core Boost",
-        "Toggles protagonist Special Ability Boost via PLAYER::_SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE (0x21568C7116B0B85B).",
+        "Toggles the verified Special Ability Boost flag. Focus duration and depletion controls are unverified in 1.0.2.1.",
         cs.focus_boost_active,
         [this](bool v) {
             {
@@ -23855,24 +23867,28 @@ MenuPage Trainer::build_self_core_stats_page() {
             });
         }));
 
-    p.rows.push_back(make_section("PROTAGONIST BASE ATTRIBUTE RANKS (0-10)"));
+    p.rows.push_back(make_section("LIVE PROTAGONIST ATTRIBUTE RANKS"));
     for (std::size_t i = 0u; i < stats::kCoreAttributes.size(); ++i) {
         const auto& attr = stats::kCoreAttributes[i];
+        const auto& bounds = *attributes::find_attribute(attr.index);
         p.rows.push_back(make_int_slider(
             attr.name,
             attr.description,
-            stats::sanitize_attribute_rank(cs.attr_ranks[i]),
-            stats::kMinAttributeRank, stats::kMaxAttributeRank, 1,
+            attributes::clamp_rank(attr.index, cs.attr_ranks[i]),
+            bounds.min_rank, bounds.max_rank, 10,
             [this, i, attr](int v) {
-                const int32_t rank = stats::sanitize_attribute_rank(v);
-                {
-                    std::lock_guard<std::mutex> lk(state_mutex_);
-                    core_stats_.attr_ranks[i] = rank;
-                    core_stats_.modified_any = true;
-                }
-                enqueue([this, attr, rank]() {
+                enqueue([this, i, attr, v]() {
                     const auto ped = get_player_ped();
-                    stats::set_core_attribute_rank(inv_, ped, attr.index, rank);
+                    stats::CoreStatsState updated{};
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        updated = core_stats_;
+                    }
+                    if (stats::set_core_attribute_rank(inv_, ped, updated, attr.index, v)) {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        core_stats_.attr_ranks[i] = updated.attr_ranks[i];
+                        core_stats_.ped_edits = std::move(updated.ped_edits);
+                    }
                     core_stats_poll_timer_sec_ = 0.0;
                 });
             }));
