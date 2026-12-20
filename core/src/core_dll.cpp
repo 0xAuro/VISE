@@ -5561,6 +5561,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
+           (!config.hide_cursor ? " hide_cursor=false" : "") +
+           (!config.auto_skip_intro ? " auto_skip_intro=false" : "") +
            (config.dev_bridge_enabled
                 ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
                    (config.dev_bridge_token.empty() ? "" : " dev_bridge_auth=bearer"))

@@ -265,6 +265,8 @@ $viseIniText = @(
     'game_tick = frame'
     'log_level = info'
     'enable_luau_watch = true'
+    'hide_cursor = true'
+    'auto_skip_intro = true'
 ) -join "`n"
 $viseIniText += "`n"
 if ($Kelvaroq) {

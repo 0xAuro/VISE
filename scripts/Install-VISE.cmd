@@ -159,6 +159,8 @@ $DEFAULT_VISE_INI = @(
     'log_level = info'
     'enable_luau_watch = true'
     'enable_overlay = true'
+    'hide_cursor = true'
+    'auto_skip_intro = true'
     ''
     '[luau]'
     'max_scripts = 32'
