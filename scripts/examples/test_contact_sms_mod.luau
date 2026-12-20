@@ -1,7 +1,9 @@
 --!strict
--- Phone contact, 2-way SMS, and a linked Social Feed profile.
--- Contact Leti (`leti_vice` / `@leti_vice`). Four seconds after load she
--- notifies and texts with three replies; each reply gets a follow-up text.
+-- Native 3D Phone Contact, Notification, 2-Way SMS, Calls & Linked Social Feed test mod.
+-- Waits until the player is actually spawned in-world (never pops anything on Account Picker!).
+--   * Contacts app (native 3D phone): "Leti" (@leti_vice) — callable!
+--   * 3D Phone home screen: "Messages" & "Snapmatic" app tiles (only draw inside the 3D phone when open!)
+--   * 4s after spawning in-world: fires a native notification + queues Leti's 2-way SMS (3 replies).
 -- VISE Menu: Extensions & Custom Menus -> "Test: Phone & Social".
 
 local PhoneComms = require("phone_comms")
@@ -16,6 +18,28 @@ local function now_seconds(): number
         return value
     end
     return 0
+end
+
+local function is_in_world(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+    if not ok_ped or not vise.native.handle_valid(ped) then
+        return false
+    end
+    local ok_pos, x, y, z = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not ok_pos or type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+        return false
+    end
+    if math.abs(x) < 0.01 and math.abs(y) < 0.01 and math.abs(z) < 0.01 then
+        return false
+    end
+    local ok_fade, faded = pcall(vise.native.call, "CAMERA::IS_SCREEN_FADED_OUT", "->b")
+    if ok_fade and faded == true then
+        return false
+    end
+    return true
 end
 
 SocialFeed.configure({
@@ -91,11 +115,11 @@ local function send_sms_and_notify()
     if leti == nil then
         return
     end
-    leti:notify("You up?")
+    leti:notify("Neon's on. Open Phone -> Messages to reply.")
     leti:send_text("Neon's on. You coming out?", {
         replies = sms_replies(),
     })
-    leti:open_thread()
+    vise.log("test phone: sent SMS + native notification from Leti (open Phone -> Messages).")
 end
 
 local function incoming_call()
@@ -129,32 +153,31 @@ local function new_social_post()
         },
         reply_choices = { "Coming", "Later", "Where?" },
     })
-    SocialFeed.open()
-end
-
-if leti ~= nil then
-    vise.timer.after(4000, send_sms_and_notify)
+    if leti ~= nil then
+        leti:notify("New Snapmatic post from @leti_vice! Open Phone -> Snapmatic.")
+    end
 end
 
 local bridge = MenuBridge.new()
 local page = bridge:add_menu(
     "test_phone_social",
     "Test: Phone & Social",
-    "Leti SMS, calls, and the linked feed."
+    "Leti contact in 3D Phone, Messages & Snapmatic apps."
 )
-page:add_action("send_sms", "Send SMS + Notif", "Notify Leti and open a 3-reply text.", send_sms_and_notify)
-page:add_action("incoming_call", "Incoming Call", "Leti rings the phone.", incoming_call)
-page:add_action("open_messages", "Open Messages Hub", "Open the Messages hub.", function()
-    PhoneComms.open_messages()
+page:add_action("sms", "Send Test SMS + Notif", "Send a native notification and 2-way SMS from Leti.", send_sms_and_notify)
+page:add_action("call", "Trigger Incoming Call", "Start an incoming call from Leti.", incoming_call)
+page:add_action("hub", "Open Messages Hub (with Phone open)", "Open Messages inside the 3D phone.", function()
+    PhoneComms.open_hub()
 end)
-page:add_action("open_feed", "Open Social Feed", "Open the Snapmatic feed.", function()
+page:add_action("social", "Open Snapmatic (with Phone open)", "Open Snapmatic inside the 3D phone.", function()
     SocialFeed.open()
 end)
-page:add_action("new_post", "New Social Post", "Publish another photo post.", new_social_post)
+page:add_action("post", "Publish New Social Post", "Add another photo post from @leti_vice.", new_social_post)
 bridge:sync(true)
 
-local linked = false
 local sync_accum = 0.0
+local world_ready_sec = 0.0
+local sent_welcome = false
 
 vise.on_tick(function(dt: number)
     bridge:poll()
@@ -164,26 +187,26 @@ vise.on_tick(function(dt: number)
         sync_accum = 0.0
         bridge:sync(false)
     end
-    if not linked and profile ~= nil and leti ~= nil and type(leti.native_id) == "number" then
-        if profile:link_contact(leti.native_id) then
-            linked = true
-            vise.log("test phone: linked @leti_vice")
+    if not sent_welcome and leti ~= nil then
+        if is_in_world() then
+            world_ready_sec += step
+            if world_ready_sec >= 4.0 then
+                sent_welcome = true
+                send_sms_and_notify()
+            end
+        else
+            world_ready_sec = 0.0
         end
     end
-    SocialFeed.tick(dt)
-end)
-
-vise.ui.on_hud(function()
-    SocialFeed.draw()
 end)
 
 vise.on_unload(function(_reason: string)
-    PhoneComms.clear()
     SocialFeed.unmount()
+    PhoneComms.clear()
     local menu = (vise :: any).menu
     if type(menu) == "table" and type(menu.sync) == "function" then
         pcall(menu.sync, '{"menus":[]}')
     end
 end)
 
-vise.log("test phone: Leti (@leti_vice) is in Contacts. SMS in 4s. Menu: Test: Phone & Social.")
+vise.log("test phone: waiting for in-world spawn; Leti is in 3D Phone Contacts, Messages & Snapmatic on home screen.")

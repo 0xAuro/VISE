@@ -1963,13 +1963,30 @@ local function poll_open_key(inp: any)
 	end
 end
 
+local function phone_live_and_closed(): boolean
+	local gui = (vise :: any).gameui
+	if type(gui) ~= "table" or type(gui.available) ~= "function" then
+		return false
+	end
+	local ok_av, avail = pcall(gui.available)
+	if not ok_av or avail ~= true then
+		return false
+	end
+	local phone = gui.phone
+	if type(phone) ~= "table" or type(phone.is_open) ~= "function" then
+		return false
+	end
+	local ok_open, is_open = pcall(phone.is_open)
+	return ok_open and is_open == false
+end
+
 local function handle_input(dt: number)
 	local inp = (vise :: any).input
 	if type(inp) ~= "table" then
 		return
 	end
 	poll_open_key(inp)
-	if not nav.open then
+	if not nav.open or phone_live_and_closed() then
 		return
 	end
 	local function down_key(name: string): boolean
@@ -3447,7 +3464,7 @@ local function offline_ui(ui: any): any
 end
 
 function SocialFeed.draw()
-	if not nav.open or not is_host() then
+	if not nav.open or not is_host() or phone_live_and_closed() then
 		return
 	end
 	local ui = (vise :: any).ui

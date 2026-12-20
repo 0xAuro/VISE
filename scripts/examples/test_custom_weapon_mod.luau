@@ -1,34 +1,27 @@
 --!strict
--- Standalone custom weapon (`scripts/examples/test_custom_weapon_mod.luau`)
--- Clones the stock Klose K17 pistol (weaponspec_pistol_polymer_default,
--- catalog 0x5875B5DC) when vise.weapon.register is present. Gives, equips,
--- and loads ammo 3 seconds after load.
+-- Standalone custom weapon test mod (`vise.weapon.register`).
+-- Waits until spawned in-world so both weapon catalogs and ITEMDATABASE are loaded!
+-- Registers "VISE Neon Pulse Pistol" (cloned from Klose K17; falls back to Machete if needed),
+-- then gives, equips, and fills 120 ammo 2 seconds after registration.
 -- VISE Menu: Extensions & Custom Menus -> "Test: Custom Weapon".
 
 local MenuBridge = require("menu_bridge")
 
-local WEAPON_LABEL = "VISE Neon Pulse Pistol"
 local WEAPON_NAME = "weapon_pistol_neon_pulse"
 local SPEC_NAME = "weaponspec_pistol_neon_pulse_default"
-local TEMPLATE = "weaponspec_pistol_polymer_default"
-local ICON_TEXTURE = "weaponspec_pistol_polymer_default"
+local PRIMARY_TEMPLATE = "weaponspec_pistol_polymer_default"
+local FALLBACK_TEMPLATE = "weaponspec_melee_machete_default"
+local WEAPON_LABEL = "VISE Neon Pulse Pistol"
 local AMMO = 120
 
 local registration: any = nil
-local refused = false
-local logged_idle = false
+local attempts = 0
+local MAX_ATTEMPTS = 30
+local retry_accum = 0.0
 local give_requested = false
 local equip_requested = false
 local ammo_requested = false
-
-local function weapon_api(): any
-    local root = vise :: any
-    local api = root.weapon
-    if type(api) ~= "table" then
-        return nil
-    end
-    return api
-end
+local logged_waiting = false
 
 local function hex32(value: any): string
     if type(value) ~= "number" then
@@ -37,48 +30,88 @@ local function hex32(value: any): string
     return string.format("0x%08X", value)
 end
 
+local function is_in_world(): boolean
+    if not vise.native.available() then
+        return false
+    end
+    local ok_ped, ped = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->h")
+    if not ok_ped or not vise.native.handle_valid(ped) then
+        return false
+    end
+    local ok_pos, x, y, z = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+    if not ok_pos or type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+        return false
+    end
+    if math.abs(x) < 0.01 and math.abs(y) < 0.01 and math.abs(z) < 0.01 then
+        return false
+    end
+    local ok_fade, faded = pcall(vise.native.call, "CAMERA::IS_SCREEN_FADED_OUT", "->b")
+    if ok_fade and faded == true then
+        return false
+    end
+    return true
+end
+
+local function weapon_api(): any
+    local api = (vise :: any).weapon
+    if type(api) ~= "table" then
+        return nil
+    end
+    return api
+end
+
 local function try_register(): boolean
-    if registration ~= nil or refused then
-        return registration ~= nil
+    if registration ~= nil then
+        return true
     end
     local api = weapon_api()
-    if api == nil or type(api.can_register) ~= "function" or type(api.register) ~= "function" then
-        if not logged_idle then
-            logged_idle = true
-            vise.log("test_custom_weapon: vise.weapon.register is not available")
-        end
+    if api == nil or type(api.register) ~= "function" then
         return false
     end
-    if api.can_register() ~= true then
-        if not logged_idle then
-            logged_idle = true
-            vise.log("test_custom_weapon: weapon catalogs are not ready yet")
+    if type(api.can_register) == "function" then
+        local ok_ready, ready = pcall(api.can_register)
+        if not ok_ready or ready ~= true then
+            if not logged_waiting then
+                logged_waiting = true
+                vise.log("test_custom_weapon: waiting for weapon catalogs")
+            end
+            return false
         end
-        return false
     end
-    local ok, info = api.register({
+    attempts += 1
+    local tpl = if attempts > 6 then FALLBACK_TEMPLATE else PRIMARY_TEMPLATE
+    local ok_call, registered, info = pcall(api.register, {
         name = WEAPON_NAME,
         spec = SPEC_NAME,
-        template = TEMPLATE,
+        template = tpl,
         label = WEAPON_LABEL,
-        icon = ICON_TEXTURE,
+        icon = tpl,
         droppable = true,
     })
-    if not ok then
-        refused = true
-        vise.log("test_custom_weapon: register refused (" .. tostring(info) .. ")")
+    if not ok_call or registered ~= true or type(info) ~= "table" then
+        if attempts == 1 or attempts == 7 or attempts == MAX_ATTEMPTS then
+            vise.log(string.format(
+                "test_custom_weapon: register attempt %d/%d (%s) -> %s",
+                attempts,
+                MAX_ATTEMPTS,
+                tpl,
+                tostring(if ok_call then info else registered)
+            ))
+        end
         return false
     end
     registration = info
     vise.log(string.format(
-        "test_custom_weapon: %s (%s / %s) registered from %s / %s (icon swapped %s)",
+        "test_custom_weapon: READY! %s (%s / %s) cloned from %s (%s / %s, icon_swapped=%s)",
         WEAPON_LABEL,
         WEAPON_NAME,
         SPEC_NAME,
+        tpl,
         hex32(info.template_weapon_hash),
         hex32(info.template_spec_hash),
         tostring(info.icon_swapped)
     ))
+    give_requested = true
     return true
 end
 
@@ -217,15 +250,13 @@ local function refill_ammo()
     end
 end
 
-vise.timer.after(3000, give_and_equip)
-
 local bridge = MenuBridge.new()
 local page = bridge:add_menu(
     "test_custom_weapon",
     "Test: Custom Weapon",
-    "Neon Pulse Pistol, cloned from the Klose K17."
+    "VISE Neon Pulse Pistol (standalone registered weapon)."
 )
-page:add_action("give_equip", "Give & Equip", "Give the pistol and put it in hand.", give_and_equip)
+page:add_action("give_equip", "Give & Equip", "Register (if needed), give, and equip the weapon.", give_and_equip)
 page:add_action("refill", "Refill Ammo", "Fill the equipped clip.", function()
     ammo_requested = true
 end)
@@ -241,8 +272,14 @@ vise.on_tick(function(dt: number)
         sync_accum = 0.0
         bridge:sync(false)
     end
-    if registration == nil and not refused then
-        try_register()
+    if registration == nil and attempts < MAX_ATTEMPTS then
+        if is_in_world() then
+            retry_accum += step
+            if attempts == 0 or retry_accum >= 1.5 then
+                retry_accum = 0.0
+                try_register()
+            end
+        end
     end
     if give_requested then
         give_and_equip()
@@ -263,4 +300,4 @@ vise.on_unload(function(_reason: string)
     vise.log("test_custom_weapon: unloaded " .. WEAPON_LABEL)
 end)
 
-vise.log("test_custom_weapon: " .. WEAPON_LABEL .. " gives in 3s. Menu: Test: Custom Weapon.")
+vise.log("test_custom_weapon: waiting for in-world spawn to register " .. WEAPON_LABEL .. ".")

@@ -1593,8 +1593,25 @@ local function just_pad(name: string): boolean
     return ok and down == true
 end
 
+local function phone_is_live_and_closed(): boolean
+    local gui = game_ui()
+    if gui == nil or type(gui.available) ~= "function" then
+        return false
+    end
+    local ok_av, avail = pcall(gui.available)
+    if not ok_av or avail ~= true then
+        return false
+    end
+    local phone = phone_api()
+    if phone == nil or type(phone.is_open) ~= "function" then
+        return false
+    end
+    local ok_open, is_open = pcall(phone.is_open)
+    return ok_open and is_open == false
+end
+
 local function poll_keys()
-    if screen == "none" then
+    if screen == "none" or phone_is_live_and_closed() then
         return
     end
     if just_key("UP") or just_key("LEFT") or just_pad("DPAD_UP") or just_pad("DPAD_LEFT") then
@@ -1854,7 +1871,7 @@ local function paint(rect: any)
 end
 
 local function draw_screen()
-    if screen == "none" or not overlay_available() then
+    if screen == "none" or not overlay_available() or phone_is_live_and_closed() then
         return
     end
     local ok_app, phone_app = pcall(require, "phone_app")
@@ -1934,6 +1951,10 @@ local function on_tick(dt: number)
     poll_contacts()
     mount_app()
     poll_app()
+    if (screen == "hub" or screen == "thread") and phone_is_live_and_closed() and overlay_on then
+        set_screen("none", nil)
+        close_list()
+    end
     if list_owned then
         poll_list()
     else
