@@ -14989,6 +14989,12 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
         return;
     runtime->script_thread_token.store(current_thread_token(), std::memory_order_release);
     vise::luau::poll_input_backend();
+    std::uint64_t image_base = 0u;
+    vise_target_image_info_v1 image{};
+    image.size = sizeof(image);
+    if (runtime->host.target_image(&image) == VISE_OK)
+        image_base = image.base_address;
+    vise::luau::set_pad_game_image_base(image_base);
     vise::luau::poll_pad_backend();
     runtime->tick_locked(dt);
 }
