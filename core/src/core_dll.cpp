@@ -30,6 +30,7 @@
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/subtitle.hpp>
+#include <vise/social_feed.hpp>
 #include <vise/frag_breaking.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
@@ -6638,6 +6639,7 @@ private:
             vise::core::ItemGiveNative item_give_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
+            vise::core::SocialFeed social_feed;
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
             // Process lifetime, not this worker's: a core restart has to put
@@ -7537,6 +7539,25 @@ private:
                     log(VISE_LOG_WARN, std::string(vise::core::subtitle_show_native_name) +
                                            " not offered: " + refused);
                 }
+            }
+
+            // Custom feed. Catalog bytes are checked on 1.0.2.1; the phone feed
+            // itself stays a script heap and is never written.
+            social_feed.reload_persist();
+            if (matched_profile->build == "1.0.2.1") {
+                (void)social_feed.bind_game_image(static_cast<uintptr_t>(matched_base),
+                                                 match->identity.image_size);
+            }
+            social_feed.attach_bridge();
+            if (native_registry.contains(vise::core::social_register_profile_hash)) {
+                log(VISE_LOG_WARN, "VISE::_SOCIAL_* not offered: hash already registered");
+            } else if (vise::core::register_social_natives(native_registry, social_feed) != VISE_OK) {
+                log(VISE_LOG_WARN, "VISE::_SOCIAL_* not offered: registration failed");
+            } else {
+                log(VISE_LOG_INFO,
+                    std::string("VISE::_SOCIAL_* ready (catalog ") +
+                        (social_feed.catalog_matched() ? "matched" : "unmatched") +
+                        ", feed writer unverified)");
             }
 
             struct NativeClothingTeardown {

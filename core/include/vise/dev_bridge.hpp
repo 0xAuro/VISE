@@ -189,6 +189,7 @@ private:
     HttpResponse handle_reload() const;
     HttpResponse handle_eval(std::string_view body) const;
     HttpResponse handle_menu() const;
+    HttpResponse handle_social() const;
     HttpResponse handle_screenshot(std::string_view query) const;
     bool check_auth(const HttpRequest& req) const noexcept;
     void close_listen_socket() noexcept;

@@ -56,6 +56,7 @@ add_library(vise_offline_core STATIC
     src/profile.cpp
     src/spawn_intercept.cpp
     src/subtitle.cpp
+    src/social_feed.cpp
     src/text_labels.cpp
     src/text_messages.cpp
     src/phone_comms.cpp

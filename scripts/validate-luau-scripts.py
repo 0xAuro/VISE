@@ -377,6 +377,16 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_PHONE_INCOMING_CALL": "u32,buf,buf,u32->u32",
     "VISE::_PHONE_CALL_STATE": "i32->u32,u32,u32",
     "VISE::_PHONE_END_CALL": "u32->b",
+    "VISE::_SOCIAL_REGISTER_PROFILE": "buf,buf,buf,u64,u32,u32,u32,u32,u32->u32",
+    "VISE::_SOCIAL_ADD_POST": "u32,u64,buf,buf,buf,u32,u32,buf->u32",
+    "VISE::_SOCIAL_ADD_COMMENT": "u32,u32,buf,buf,buf,u32->u32",
+    "VISE::_SOCIAL_SET_LIKE": "u32,u32,b->i32",
+    "VISE::_SOCIAL_POLL_EVENT": "->u32,u32,u32",
+    "VISE::_SOCIAL_CLEAR": "->b",
+    "VISE::_SOCIAL_SNAPSHOT": "buf,i32->i32",
+    "VISE::_SOCIAL_REMOVE": "u32,u32->b",
+    "VISE::_SOCIAL_SET_IMAGE": "u32,u64,f32,f32,f32,f32->b",
+    "VISE::_SOCIAL_SET_INTERACT": "u32,buf->b",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
@@ -393,6 +403,7 @@ VISE_BUILTIN_ALT_SIGNATURES: dict[str, tuple[str, ...]] = {
 # `buf` arguments a native writes into: these take a buffer, never a `str` in its place.
 VISE_BUILTIN_OUT_BUFFERS: dict[str, frozenset[int]] = {
     "VISE::_GET_TEXT_LABEL": frozenset({1}),
+    "VISE::_SOCIAL_SNAPSHOT": frozenset({0}),
 }
 
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
@@ -466,6 +477,16 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534550484331": "VISE::_PHONE_INCOMING_CALL",
     "0X5649534550484332": "VISE::_PHONE_CALL_STATE",
     "0X5649534550484330": "VISE::_PHONE_END_CALL",
+    "0X56495345534F4331": "VISE::_SOCIAL_REGISTER_PROFILE",
+    "0X56495345534F4332": "VISE::_SOCIAL_ADD_POST",
+    "0X56495345534F4333": "VISE::_SOCIAL_ADD_COMMENT",
+    "0X56495345534F4334": "VISE::_SOCIAL_SET_LIKE",
+    "0X56495345534F4335": "VISE::_SOCIAL_POLL_EVENT",
+    "0X56495345534F4336": "VISE::_SOCIAL_CLEAR",
+    "0X56495345534F4337": "VISE::_SOCIAL_SNAPSHOT",
+    "0X56495345534F4338": "VISE::_SOCIAL_REMOVE",
+    "0X56495345534F4339": "VISE::_SOCIAL_SET_IMAGE",
+    "0X56495345534F4341": "VISE::_SOCIAL_SET_INTERACT",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

@@ -1,4 +1,5 @@
 #include <vise/dev_bridge.hpp>
+#include <vise/social_feed.hpp>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -1737,6 +1738,11 @@ DevBridge::HttpResponse DevBridge::route_request(const HttpRequest& req)
             return HttpResponse::json(405, make_error_json("method not allowed"));
         return handle_menu();
     }
+    if (req.path == "/v1/social") {
+        if (req.method != "GET")
+            return HttpResponse::json(405, make_error_json("method not allowed"));
+        return handle_social();
+    }
     if (req.path == "/v1/screenshot") {
         if (req.method != "GET")
             return HttpResponse::json(405, make_error_json("method not allowed"));
@@ -1987,6 +1993,15 @@ DevBridge::HttpResponse DevBridge::handle_eval(std::string_view body) const
         status,
         payload);
     return HttpResponse::json(status, payload);
+}
+
+DevBridge::HttpResponse DevBridge::handle_social() const
+{
+    try {
+        return HttpResponse::json(200, social_bridge_json());
+    } catch (...) {
+        return HttpResponse::json(500, make_error_json("social snapshot failed"));
+    }
 }
 
 DevBridge::HttpResponse DevBridge::handle_menu() const

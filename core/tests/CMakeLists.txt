@@ -89,6 +89,17 @@ endif()
 add_test(NAME vise.core.bank_balance COMMAND vise_bank_balance_tests)
 set_tests_properties(vise.core.bank_balance PROPERTIES TIMEOUT 15)
 
+add_executable(vise_social_feed_tests social_feed_tests.cpp)
+target_link_libraries(vise_social_feed_tests PRIVATE vise::offline_core)
+target_compile_features(vise_social_feed_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_social_feed_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_social_feed_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.social_feed COMMAND vise_social_feed_tests)
+set_tests_properties(vise.core.social_feed PROPERTIES TIMEOUT 15)
+
 add_executable(vise_subtitle_tests subtitle_tests.cpp)
 target_link_libraries(vise_subtitle_tests PRIVATE vise::offline_core)
 target_compile_features(vise_subtitle_tests PRIVATE cxx_std_20)
@@ -242,6 +253,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_bank_balance_tests
     vise_subtitle_tests
     vise_phone_comms_tests
+    vise_social_feed_tests
     vise_log_writer_tests
     vise_clothing_inventory_tests
     vise_overlay_boot_gate_tests

@@ -7191,6 +7191,16 @@ type ViseBuiltinNativeName =
     | "VISE::_PHONE_INCOMING_CALL"
     | "VISE::_PHONE_CALL_STATE"
     | "VISE::_PHONE_END_CALL"
+    | "VISE::_SOCIAL_REGISTER_PROFILE"
+    | "VISE::_SOCIAL_ADD_POST"
+    | "VISE::_SOCIAL_ADD_COMMENT"
+    | "VISE::_SOCIAL_SET_LIKE"
+    | "VISE::_SOCIAL_POLL_EVENT"
+    | "VISE::_SOCIAL_CLEAR"
+    | "VISE::_SOCIAL_SNAPSHOT"
+    | "VISE::_SOCIAL_REMOVE"
+    | "VISE::_SOCIAL_SET_IMAGE"
+    | "VISE::_SOCIAL_SET_INTERACT"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').

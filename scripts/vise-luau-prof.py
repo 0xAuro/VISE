@@ -352,6 +352,56 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345434E5452",
         "signature": "f32,f32,f32,f32->i32",  # x, y, z, max distance
     },
+    "VISE::_SOCIAL_REGISTER_PROFILE": {
+        "name": "VISE::_SOCIAL_REGISTER_PROFILE",
+        "hash": "0x56495345534F4331",
+        "signature": "buf,buf,buf,u64,u32,u32,u32,u32,u32->u32",
+    },
+    "VISE::_SOCIAL_ADD_POST": {
+        "name": "VISE::_SOCIAL_ADD_POST",
+        "hash": "0x56495345534F4332",
+        "signature": "u32,u64,buf,buf,buf,u32,u32,buf->u32",
+    },
+    "VISE::_SOCIAL_ADD_COMMENT": {
+        "name": "VISE::_SOCIAL_ADD_COMMENT",
+        "hash": "0x56495345534F4333",
+        "signature": "u32,u32,buf,buf,buf,u32->u32",
+    },
+    "VISE::_SOCIAL_SET_LIKE": {
+        "name": "VISE::_SOCIAL_SET_LIKE",
+        "hash": "0x56495345534F4334",
+        "signature": "u32,u32,b->i32",
+    },
+    "VISE::_SOCIAL_POLL_EVENT": {
+        "name": "VISE::_SOCIAL_POLL_EVENT",
+        "hash": "0x56495345534F4335",
+        "signature": "->u32,u32,u32",
+    },
+    "VISE::_SOCIAL_CLEAR": {
+        "name": "VISE::_SOCIAL_CLEAR",
+        "hash": "0x56495345534F4336",
+        "signature": "->b",
+    },
+    "VISE::_SOCIAL_SNAPSHOT": {
+        "name": "VISE::_SOCIAL_SNAPSHOT",
+        "hash": "0x56495345534F4337",
+        "signature": "buf,i32->i32",
+    },
+    "VISE::_SOCIAL_REMOVE": {
+        "name": "VISE::_SOCIAL_REMOVE",
+        "hash": "0x56495345534F4338",
+        "signature": "u32,u32->b",
+    },
+    "VISE::_SOCIAL_SET_IMAGE": {
+        "name": "VISE::_SOCIAL_SET_IMAGE",
+        "hash": "0x56495345534F4339",
+        "signature": "u32,u64,f32,f32,f32,f32->b",
+    },
+    "VISE::_SOCIAL_SET_INTERACT": {
+        "name": "VISE::_SOCIAL_SET_INTERACT",
+        "hash": "0x56495345534F4341",
+        "signature": "u32,buf->b",
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()
