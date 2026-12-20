@@ -499,6 +499,24 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::wardrobe_get_item_native_hash, vise::core::wardrobe_get_item_native_name},
     {vise::core::wardrobe_has_item_native_hash, vise::core::wardrobe_has_item_native_name},
     {vise::core::wardrobe_add_item_native_hash, vise::core::wardrobe_add_item_native_name},
+    // Clothing items, store racks and the store counter. Same hashes core registers
+    // on 1.0.2.1, so a test can fake them. Offline they answer zero until faked.
+    {0x5649534549494144ull, "VISE::_ITEM_INFO_ADD"},
+    {0x5649534557475254ull, "VISE::_WARDROBE_GRANT"},
+    {0x5649534557475256ull, "VISE::_WARDROBE_GRANT_V"},
+    {0x5649534549505245ull, "VISE::_ITEM_INFO_PRELOAD"},
+    {0x5649534557534C54ull, "VISE::_WARDROBE_SLOT_OF"},
+    {0x564953455341444Cull, "VISE::_ITEM_SET_ADD_LIKE"},
+    {0x5649534553414453ull, "VISE::_ITEM_SET_ADD_SECTION"},
+    {0x5649534554585354ull, "VISE::_TEXT_SET"},
+    {0x56495345494E414Dull, "VISE::_ITEM_SET_NAME"},
+    {0x5649534553544941ull, "VISE::_STORE_ITEM_ADD"},
+    {0x564953455341544Eull, "VISE::_ITEM_SET_ADD_TO_NODE"},
+    {0x5649534553544946ull, "VISE::_STORE_ITEM_INFO"},
+    {0x564953454F50534Eull, "VISE::_STORE_OPEN_SECTION"},
+    {0x56495345534B4954ull, "VISE::_STORE_KIT_LOADED"},
+    {0x56495345524B5754ull, "VISE::_STORE_RACKS_WATCH"},
+    {0x56495345434E5452ull, "VISE::_STORE_COUNTER_OPEN"},
 };
 
 // The fake game and what one test file reported.

@@ -22,6 +22,7 @@ required by this bridge.
 | [Radio](radio.md) | the wheel registry, station replacement, the tile picture |
 | [UI kit](kit.md) | your own menus, Settings and Help pages, alerts and questions, HUD pieces, a quick-pick wheel, text entry and one shared Mods menu, in the game's own look, drawn with its sprites (Luau); every piece with a picture in the [gallery](gallery.md) |
 | [Map blip styles](map.md) | styles of a mod's own: the style search, the filters, holds and hot reload |
+| [Wardrobe shop](wardrobe-shop-sdk.md) | Luau helper that registers clothing in the game's wardrobe and clothing store |
 
 ## What works now
 

@@ -120,6 +120,8 @@ refuses only because the item is new to it.
 
 ## Typical use
 
+[`scripts/lib/wardrobe_shop.luau`](../scripts/lib/wardrobe_shop.luau) wraps the calls below: register an item, put it in a section, price it, and open the store. See [Wardrobe and clothing store SDK](ui/wardrobe-shop-sdk.md).
+
 As in the gloves mod, each session (records and menu entries last until the game closes):
 
 1. `_ITEM_INFO_ADD(item, watch)`: the item gets a record cloned from a watch; `_ITEM_SET_NAME`
