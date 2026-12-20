@@ -10343,6 +10343,63 @@ bool test_map_row_registry_and_styles()
     return true;
 }
 
+bool test_prompt_stack_snapshot()
+{
+    GameUiRuntime runtime{};
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->prompt_stack_snapshot != nullptr);
+
+    // Invalid args
+    vise_gameui_prompt_stack_v1 stack{};
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_INVALID_ARG);
+
+    // Not supported until observer is ready
+    stack.size = sizeof(stack);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_NOT_SUPPORTED);
+
+    // Ready with 0 entries returns VISE_OK and count 0 (public API smoke check)
+    game_ui_set_prompt_stack_ready(runtime, true);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_OK);
+    CHECK(stack.count == 0u && stack.truncated == 0u);
+
+    // Controlled clock: deduplication and window filtering
+    constexpr uint64_t kT0 = 10000u;
+    game_ui_record_observed_prompt(runtime, 0u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+    game_ui_record_observed_prompt(runtime, 0x11111111u, kT0 - 2000u);
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 50u, &stack) == VISE_OK);
+    CHECK(stack.count == 1u && stack.hashes[0] == 0x5596A781u && stack.truncated == 0u);
+
+    // Same-millisecond 18-entry insert retains the last 16 (hashes 0x1003..0x1012)
+    game_ui_set_prompt_stack_ready(runtime, false);
+    game_ui_set_prompt_stack_ready(runtime, true);
+    for (uint32_t i = 1u; i <= 18u; ++i)
+        game_ui_record_observed_prompt(runtime, 0x1000u + i, kT0);
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 500u, kT0, &stack) == VISE_OK);
+    CHECK(stack.count == 16u && stack.truncated == 1u);
+    auto has_hash = [&](uint32_t h) {
+        for (uint32_t i = 0u; i < stack.count; ++i) {
+            if (stack.hashes[i] == h)
+                return true;
+        }
+        return false;
+    };
+    CHECK(!has_hash(0x1001u) && !has_hash(0x1002u));
+    for (uint32_t i = 3u; i <= 18u; ++i)
+        CHECK(has_hash(0x1000u + i));
+
+    // Overflow flag expires with the window
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 500u, &stack) == VISE_OK);
+    CHECK(stack.count == 0u && stack.truncated == 0u);
+
+    // Shutdown clears state
+    game_ui_shutdown(runtime);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_NOT_SUPPORTED);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -10425,7 +10482,7 @@ int main()
 #endif
         !test_map_style_limits() ||
         !test_map_row_list_state() || !test_map_row_heap_ops() ||
-        !test_map_row_registry_and_styles()) {
+        !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");
