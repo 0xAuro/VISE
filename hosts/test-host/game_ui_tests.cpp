@@ -1397,7 +1397,7 @@ bool test_picture_table_holds_64()
         CHECK(key == game_ui_picture_key(name.c_str()) && runtime.pictures[i].key == key);
         keys.push_back(key);
     }
-    uint64_t extra = 0u;
+    uint64_t extra = 0xDEADBEEFu; // the refused call must clear it
     CHECK(api->picture_rgba(api->ctx, "icon_extra", 1u, 1u, pixels.data(), 4u, &extra) ==
           VISE_ERR_OUT_OF_MEMORY);
     CHECK(extra == 0u);

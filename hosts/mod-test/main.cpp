@@ -602,7 +602,7 @@ vise_status_t fake_picture_store(Game& game, std::string_view name, fs::path fil
             return VISE_ERR_INVALID_ARG;
         existing->second.file = std::move(file);
     } else {
-        if (game.pictures.size() >= 16u)
+        if (game.pictures.size() >= vise::core::GameUiRuntime::max_pictures)
             return VISE_ERR_OUT_OF_MEMORY;
         if (!file.empty() && std::any_of(game.pictures.begin(), game.pictures.end(), [&](const auto& entry) {
                 return entry.second.file == file;
