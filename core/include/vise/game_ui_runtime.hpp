@@ -352,6 +352,14 @@ struct GameUiRuntime {
     std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
     std::atomic<bool> hud_disabled{false};
     std::atomic<bool> prompt_disabled{false};
+    bool prompt_stack_ready = false;
+    struct ObservedPromptEntry {
+        uint32_t hash = 0u;
+        uint64_t seen_ms = 0u;
+    };
+    std::mutex prompt_stack_mutex;
+    std::array<ObservedPromptEntry, 16> prompt_stack_entries{};
+    uint64_t prompt_stack_overflow_ms = 0u;
 
     struct PauseRowEntry {
         bool active = false;
@@ -1152,6 +1160,10 @@ extern "C" void VISE_CALL game_ui_map_row_register_type(void* cell, void* contex
 extern "C" void VISE_CALL game_ui_map_row_event_deliver(
     const uint32_t* listener, const uint32_t* event) noexcept;
 extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept;
+
+void game_ui_set_prompt_stack_ready(GameUiRuntime& runtime, bool ready) noexcept;
+void game_ui_record_observed_prompt(
+    GameUiRuntime& runtime, uint32_t hash, uint64_t now_ms) noexcept;
 
 } // namespace vise::core
 

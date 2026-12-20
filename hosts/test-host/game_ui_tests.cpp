@@ -10281,6 +10281,51 @@ bool test_map_row_registry_and_styles()
     return true;
 }
 
+bool test_prompt_stack_snapshot()
+{
+    GameUiRuntime runtime{};
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->prompt_stack_snapshot != nullptr);
+
+    // Invalid args
+    vise_gameui_prompt_stack_v1 stack{};
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_INVALID_ARG);
+
+    // Not supported until observer is ready
+    stack.size = sizeof(stack);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_NOT_SUPPORTED);
+
+    // Ready with 0 entries returns VISE_OK and count 0
+    game_ui_set_prompt_stack_ready(runtime, true);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_OK);
+    CHECK(stack.count == 0u && stack.truncated == 0u);
+
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+
+    // Deduplication and window filtering
+    game_ui_record_observed_prompt(runtime, 0u, now_ms);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, now_ms);
+    game_ui_record_observed_prompt(runtime, 0x5596A781u, now_ms);
+    game_ui_record_observed_prompt(runtime, 0x11111111u, now_ms > 2000u ? now_ms - 2000u : 0u);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 250u, &stack) == VISE_OK);
+    CHECK(stack.count == 1u && stack.hashes[0] == 0x5596A781u && stack.truncated == 0u);
+
+    // 16-entry cap + truncated flag
+    for (uint32_t i = 1u; i <= 18u; ++i)
+        game_ui_record_observed_prompt(runtime, 0x1000u + i, now_ms);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 500u, &stack) == VISE_OK);
+    CHECK(stack.count == 16u && stack.truncated == 1u);
+
+    // Shutdown clears state
+    game_ui_shutdown(runtime);
+    CHECK(api->prompt_stack_snapshot(api->ctx, 0u, &stack) == VISE_ERR_NOT_SUPPORTED);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -10363,7 +10408,7 @@ int main()
 #endif
         !test_map_style_limits() ||
         !test_map_row_list_state() || !test_map_row_heap_ops() ||
-        !test_map_row_registry_and_styles()) {
+        !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

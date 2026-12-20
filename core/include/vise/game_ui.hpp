@@ -294,6 +294,16 @@ typedef struct vise_gameui_phone_contact_event_v1 {
     uint32_t call_id;          /* armed UiCallScreen id, or 0 */
 } vise_gameui_phone_contact_event_v1;
 
+/* Read-only snapshot of prompt hashes recently observed on the title's
+ * prompt manager (see prompt_stack_snapshot). */
+typedef struct vise_gameui_prompt_stack_v1 {
+    uint32_t size;        /* Must be sizeof(vise_gameui_prompt_stack_v1) */
+    uint32_t count;       /* Unique hashes valid in hashes[0..count) (0..16) */
+    uint32_t truncated;   /* Non-zero if more than 16 unique hashes were seen */
+    uint32_t reserved;
+    uint32_t hashes[16];
+} vise_gameui_prompt_stack_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -859,6 +869,16 @@ typedef struct vise_gameui_api_v1 {
      * a watch is game-wide. */
     vise_status_t (VISE_CALL* phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
     vise_status_t (VISE_CALL* phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
+
+    /* Check size before use. prompt_stack_snapshot() fills a read-only snapshot
+     * of unique prompt hashes observed on the title's prompt manager within the
+     * last `window_ms` milliseconds (window_ms 0 defaults to 250 ms; clamped to
+     * 5000 ms). Plugins drawing custom rows alongside the camera-menu column can
+     * inspect this instead of installing competing hooks on register_prompt.
+     * Returns VISE_ERR_NOT_SUPPORTED when prompt-stack observation is unavailable
+     * on the active build, or VISE_ERR_INVALID_ARG for null/undersized output. */
+    vise_status_t (VISE_CALL* prompt_stack_snapshot)(
+        void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
