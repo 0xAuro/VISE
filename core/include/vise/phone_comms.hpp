@@ -132,6 +132,9 @@ struct PhoneCommsHooks {
     bool (*call_update)(void* user, uint32_t screen_id, const char* caller, const char* status,
                         int32_t state) = nullptr;
     bool (*call_end)(void* user, uint32_t screen_id) = nullptr;
+    bool (*messenger_upsert)(void* user, uint32_t contact, const char* body, bool unread) = nullptr;
+    bool (*messenger_remove)(void* user, uint32_t contact) = nullptr;
+    bool (*messenger_poll_open)(void* user, uint32_t contact) = nullptr;
     void* user = nullptr;
     void (*on_fault)(const char* step, const void* target, const FaultReport& report) noexcept =
         nullptr;

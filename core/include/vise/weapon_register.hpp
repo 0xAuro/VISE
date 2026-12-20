@@ -208,6 +208,8 @@ struct WeaponItemHookRequest {
     const char* icon_name = nullptr; // icon texture name, nullable
     uint64_t icon_key = 0;          // new icon key, 0 = keep
     uint64_t template_icon_key = 0; // stock icon key to swap, 0 = none
+    uint32_t weapon_hash = 0;       // new weapon catalog hash (0x0A922FC0)
+    uint32_t template_weapon_hash = 0; // stock weapon catalog hash (fallback ITEMDATABASE key)
 };
 
 struct WeaponItemHookResult {

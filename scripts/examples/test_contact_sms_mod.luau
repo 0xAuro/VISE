@@ -1,24 +1,13 @@
 --!strict
--- Native 3D Phone Contact, Notification, 2-Way SMS, Calls & Linked Social Feed test mod.
--- Waits until the player is actually spawned in-world (never pops anything on Account Picker!).
---   * Contacts app (native 3D phone): "Leti" (@leti_vice) — callable!
---   * 3D Phone home screen: "Messages" & "Snapmatic" app tiles (only draw inside the 3D phone when open!)
---   * 4s after spawning in-world: fires a native notification + queues Leti's 2-way SMS (3 replies).
+-- Native 3D Phone Contact, Notification, 2-Way Messages & Calls test mod.
+-- Waits until the player is spawned in-world (never pops anything on Account Picker!).
+--   * Native 3D Phone -> Contacts: "Leti" (@leti_vice) — callable!
+--   * Native 3D Phone -> Messages: "Leti" with live preview & unread dot — click to reply natively!
+--   * 4s after spawning in-world: fires a native notification + delivers Leti's SMS with 3 replies.
 -- VISE Menu: Extensions & Custom Menus -> "Test: Phone & Social".
 
 local PhoneComms = require("phone_comms")
-local SocialFeed = require("social_feed")
 local MenuBridge = require("menu_bridge")
-
-local function now_seconds(): number
-    local ok, value = pcall(function()
-        return vise.time.now()
-    end)
-    if ok and type(value) == "number" then
-        return value
-    end
-    return 0
-end
 
 local function is_in_world(): boolean
     if not vise.native.available() then
@@ -42,21 +31,6 @@ local function is_in_world(): boolean
     return true
 end
 
-SocialFeed.configure({
-    title = "Snapmatic",
-    accent = { 0.93, 0.22, 0.55, 1 },
-    card_style = "photo",
-    max_visible_comments = 2,
-    persist = false,
-    mod_id = "test_contact_sms",
-    icon_path = "examples/ui_kit_examples/icon_heart.png",
-    player = { id = "jason", handle = "jason", name = "Jason" },
-    tabs = {
-        { id = "for_you", label = "For You", kind = "all" },
-        { id = "following", label = "Following", kind = "following" },
-    },
-})
-
 local leti = PhoneComms.contact({
     id = "leti_vice",
     name = "Leti",
@@ -70,38 +44,6 @@ local leti = PhoneComms.contact({
         })
     end,
 })
-
-PhoneComms.mount_messages_app({ id = "test_leti_messages", label = "Messages" })
-
-local profile = SocialFeed.profile({
-    id = "leti_vice",
-    handle = "@leti_vice",
-    name = "Leti",
-    bio = "Ocean Drive, neon still on. Vice City.",
-    avatar = "examples/ui_kit_examples/contact.png",
-    banner = "examples/ui_kit_examples/banner.png",
-    verified = true,
-    followers = 2401,
-    following = 88,
-})
-
-if profile ~= nil then
-    profile:post({
-        id = "neon_drive",
-        image = "examples/ui_kit_examples/sky_night.png",
-        caption = "Neon on the jacket, copper on the water. Don't be late.",
-        location = "Ocean Drive",
-        timestamp = now_seconds() - 600,
-        likes = 128,
-        comments = {
-            { author_handle = "@leti_vice", author_name = "Leti", text = "The jacket stays on.", verified = true },
-            { author_handle = "jason", author_name = "Jason", text = "Save me a spot on the wall." },
-        },
-        reply_choices = { "On my way", "That jacket though", "Ocean Drive" },
-    })
-end
-
-SocialFeed.mount()
 
 local function sms_replies(): { any }
     return {
@@ -119,7 +61,7 @@ local function send_sms_and_notify()
     leti:send_text("Neon's on. You coming out?", {
         replies = sms_replies(),
     })
-    vise.log("test phone: sent SMS + native notification from Leti (open Phone -> Messages).")
+    vise.log("test phone: sent native SMS + notification from Leti (open Phone -> Messages).")
 end
 
 local function incoming_call()
@@ -135,44 +77,14 @@ local function incoming_call()
     })
 end
 
-local extra_posts = 0
-local function new_social_post()
-    if profile == nil then
-        return
-    end
-    extra_posts += 1
-    profile:post({
-        id = "leti_extra_" .. tostring(extra_posts),
-        image = "examples/ui_kit_examples/sky_sunset.png",
-        caption = "Still out. The grid looks poured from a glass.",
-        location = "Vice City",
-        timestamp = now_seconds(),
-        likes = 12,
-        comments = {
-            { author_handle = "@leti_vice", author_name = "Leti", text = "Come through.", verified = true },
-        },
-        reply_choices = { "Coming", "Later", "Where?" },
-    })
-    if leti ~= nil then
-        leti:notify("New Snapmatic post from @leti_vice! Open Phone -> Snapmatic.")
-    end
-end
-
 local bridge = MenuBridge.new()
 local page = bridge:add_menu(
     "test_phone_social",
-    "Test: Phone & Social",
-    "Leti contact in 3D Phone, Messages & Snapmatic apps."
+    "Test: Phone & Messages",
+    "Native 3D Phone Contacts, Messages & Calls for Leti."
 )
 page:add_action("sms", "Send Test SMS + Notif", "Send a native notification and 2-way SMS from Leti.", send_sms_and_notify)
 page:add_action("call", "Trigger Incoming Call", "Start an incoming call from Leti.", incoming_call)
-page:add_action("hub", "Open Messages Hub (with Phone open)", "Open Messages inside the 3D phone.", function()
-    PhoneComms.open_hub()
-end)
-page:add_action("social", "Open Snapmatic (with Phone open)", "Open Snapmatic inside the 3D phone.", function()
-    SocialFeed.open()
-end)
-page:add_action("post", "Publish New Social Post", "Add another photo post from @leti_vice.", new_social_post)
 bridge:sync(true)
 
 local sync_accum = 0.0
@@ -201,7 +113,6 @@ vise.on_tick(function(dt: number)
 end)
 
 vise.on_unload(function(_reason: string)
-    SocialFeed.unmount()
     PhoneComms.clear()
     local menu = (vise :: any).menu
     if type(menu) == "table" and type(menu.sync) == "function" then
@@ -209,4 +120,4 @@ vise.on_unload(function(_reason: string)
     end
 end)
 
-vise.log("test phone: waiting for in-world spawn; Leti is in 3D Phone Contacts, Messages & Snapmatic on home screen.")
+vise.log("test phone: waiting for in-world spawn; Leti will appear in native 3D Phone Contacts & Messages.")

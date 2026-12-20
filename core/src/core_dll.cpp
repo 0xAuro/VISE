@@ -1039,6 +1039,7 @@ struct PhoneCommsLive {
     vise::core::HudHintNative* hint = nullptr;
     vise::core::TextLabelsNative* labels = nullptr;
     const vise_gameui_api_v1* ui = nullptr;
+    vise::core::GameUiRuntime* game_ui = nullptr;
 };
 
 static_assert(vise::core::phone_call_idle == VISE_GAMEUI_PHONE_CALL_IDLE);
@@ -1132,6 +1133,31 @@ bool phone_comms_call_end(void* user, uint32_t screen_id)
         return false;
     const vise_status_t status = live->ui->phone_call_end(live->ui->ctx, screen_id);
     return status == VISE_OK || status == VISE_ERR_UNAVAILABLE;
+}
+
+bool phone_comms_messenger_upsert(void* user, uint32_t contact, const char* body, bool unread)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u || !body)
+        return false;
+    return vise::core::game_ui_phone_messenger_upsert(*live->game_ui, contact, nullptr, body, unread, 0u) ==
+           VISE_OK;
+}
+
+bool phone_comms_messenger_remove(void* user, uint32_t contact)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return false;
+    return vise::core::game_ui_phone_messenger_remove(*live->game_ui, contact) == VISE_OK;
+}
+
+bool phone_comms_messenger_poll_open(void* user, uint32_t contact)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return false;
+    return vise::core::game_ui_phone_messenger_poll_open(*live->game_ui, contact);
 }
 
 // VISE::_SHOW_HINT turns itself off after a fault; this says where.
@@ -4248,16 +4274,28 @@ struct WeaponRegisterBridge {
         (void)user;
         uint32_t label_text = 0u;
         uint32_t icon_swapped = 0u;
-        const int32_t status = vise::core::native_item_register_labeled(
-            request.item_hash, request.template_item_hash, request.label, request.template_icon_key,
+        uint32_t effective_template = request.template_item_hash;
+        int32_t status = vise::core::native_item_register_labeled(
+            request.item_hash, effective_template, request.label, request.template_icon_key,
             request.icon_key, &label_text, &icon_swapped);
+        if (status == -2 && request.template_weapon_hash != 0u &&
+            request.template_weapon_hash != effective_template) {
+            // In GTA VI 1.0.2.1, catalog A (0x0A922FC0) holds the ITEMDATABASE
+            // weaponspec_*_default keys while catalog B (0x0AAE38B8) holds
+            // child spec keys absent from ITEMDATABASE. Fall back cleanly.
+            effective_template = request.template_weapon_hash;
+            status = vise::core::native_item_register_labeled(
+                request.item_hash, effective_template, request.label, request.template_icon_key,
+                request.icon_key, &label_text, &icon_swapped);
+        }
         result.label_text = label_text;
         result.icon_swapped = icon_swapped;
         if (status != 1) {
             try {
                 log_runtime_message(VISE_LOG_WARN,
                                     "weapon catalog: item clone for " +
-                                        format_hex_u32(request.item_hash) + " failed (" +
+                                        format_hex_u32(request.item_hash) + " (template " +
+                                        format_hex_u32(effective_template) + ") failed (" +
                                         std::to_string(status) + ")");
             } catch (...) {
             }
@@ -4266,6 +4304,18 @@ struct WeaponRegisterBridge {
             if (status == -4)
                 return VISE_ERR_INVALID_ARG;
             return VISE_ERR_UNAVAILABLE;
+        }
+        if (request.weapon_hash != 0u && request.weapon_hash != request.item_hash) {
+            uint32_t w_label_text = 0u;
+            uint32_t w_icon_swapped = 0u;
+            (void)vise::core::native_item_register_labeled(
+                request.weapon_hash, effective_template, request.label, request.template_icon_key,
+                request.icon_key, &w_label_text, &w_icon_swapped);
+            if (request.label && request.label[0] != '\0') {
+                (void)vise::core::game_ui_text_override(g_game_ui, request.weapon_hash, request.label);
+                if (w_label_text != 0u && w_label_text != request.weapon_hash)
+                    (void)vise::core::game_ui_text_override(g_game_ui, w_label_text, request.label);
+            }
         }
         if (request.label && request.label[0] != '\0') {
             const vise_status_t label_status =
@@ -8839,6 +8889,7 @@ private:
 
             phone_live.hint = &hud_hint_state;
             phone_live.labels = &text_labels_state;
+            phone_live.game_ui = &g_game_ui;
             if (game_ui_ready)
                 phone_live.ui = vise::core::make_game_ui_api(g_game_ui);
             {
@@ -8855,6 +8906,9 @@ private:
                     phone_hooks.call_show = &phone_comms_call_show;
                     phone_hooks.call_update = &phone_comms_call_update;
                     phone_hooks.call_end = &phone_comms_call_end;
+                    phone_hooks.messenger_upsert = &phone_comms_messenger_upsert;
+                    phone_hooks.messenger_remove = &phone_comms_messenger_remove;
+                    phone_hooks.messenger_poll_open = &phone_comms_messenger_poll_open;
                 }
                 vise::core::phone_comms_set_hooks(phone_comms_state, phone_hooks);
             }

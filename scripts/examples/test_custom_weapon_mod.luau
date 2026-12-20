@@ -1,13 +1,15 @@
 --!strict
 -- Standalone custom weapon test mod (`vise.weapon.register`).
--- Waits until spawned in-world so both weapon catalogs and ITEMDATABASE are loaded!
--- Registers "VISE Neon Pulse Pistol" (cloned from Klose K17; falls back to Machete if needed),
--- then gives, equips, and fills 120 ammo 2 seconds after registration.
+-- Waits until spawned in-world so both weapon catalogs and ITEMDATABASE are loaded.
+-- Registers "VISE Neon Pulse Pistol" (cloned from live 1.0.2.1 weaponspec_pistol_polymer_default),
+-- then gives, equips, and fills 120 ammo.
 -- VISE Menu: Extensions & Custom Menus -> "Test: Custom Weapon".
 
 local MenuBridge = require("menu_bridge")
 
-local WEAPON_NAME = "weapon_pistol_neon_pulse"
+-- In GTA VI 1.0.2.1, catalog A (0x0A922FC0) and ITEMDATABASE share the weaponspec_* key,
+-- so using the same name/spec puts the identical hash in both catalogs and ITEMDATABASE.
+local WEAPON_NAME = "weaponspec_pistol_neon_pulse_default"
 local SPEC_NAME = "weaponspec_pistol_neon_pulse_default"
 local PRIMARY_TEMPLATE = "weaponspec_pistol_polymer_default"
 local FALLBACK_TEMPLATE = "weaponspec_melee_machete_default"
@@ -102,10 +104,9 @@ local function try_register(): boolean
     end
     registration = info
     vise.log(string.format(
-        "test_custom_weapon: READY! %s (%s / %s) cloned from %s (%s / %s, icon_swapped=%s)",
+        "test_custom_weapon: READY! %s (%s) cloned from %s (%s / %s, icon_swapped=%s)",
         WEAPON_LABEL,
         WEAPON_NAME,
-        SPEC_NAME,
         tpl,
         hex32(info.template_weapon_hash),
         hex32(info.template_spec_hash),
@@ -130,26 +131,15 @@ local function item_hash(): number?
     if type(registration) ~= "table" then
         return nil
     end
-    local hash = registration.item_hash
+    local hash = registration.weapon_hash
     if type(hash) == "number" and hash ~= 0 then
         return hash
     end
-    hash = registration.weapon_hash
+    hash = registration.item_hash
     if type(hash) == "number" and hash ~= 0 then
         return hash
     end
     return nil
-end
-
-local function weapon_hash(): number?
-    if type(registration) == "table" and type(registration.weapon_hash) == "number" and registration.weapon_hash ~= 0 then
-        return registration.weapon_hash
-    end
-    local hashed = vise.joaat(WEAPON_NAME)
-    if type(hashed) == "number" and hashed ~= 0 then
-        return hashed
-    end
-    return item_hash()
 end
 
 local function give_and_equip()
@@ -173,8 +163,9 @@ local function give_and_equip()
         2
     )
     vise.log(string.format(
-        "test_custom_weapon: give %s -> %s",
+        "test_custom_weapon: give %s (0x%08X) -> %s",
         WEAPON_LABEL,
+        hash,
         tostring(ok_give and result or false)
     ))
     give_requested = false
@@ -184,7 +175,7 @@ end
 
 local function equip_current()
     local ped = player_ped()
-    local hash = weapon_hash()
+    local hash = item_hash()
     if ped == nil or hash == nil then
         return
     end
@@ -254,15 +245,21 @@ local bridge = MenuBridge.new()
 local page = bridge:add_menu(
     "test_custom_weapon",
     "Test: Custom Weapon",
-    "VISE Neon Pulse Pistol (standalone registered weapon)."
+    "VISE Neon Pulse Pistol (cloned from Klose K17)."
 )
-page:add_action("give_equip", "Give & Equip", "Register (if needed), give, and equip the weapon.", give_and_equip)
-page:add_action("refill", "Refill Ammo", "Fill the equipped clip.", function()
-    ammo_requested = true
+page:add_action("give", "Give Custom Weapon", "Register, give, and equip VISE Neon Pulse Pistol.", give_and_equip)
+page:add_action("ammo", "Refill Ammo", "Set current clip ammo to 120.", refill_ammo)
+page:add_action("log_hash", "Log Weapon Hashes", "Print weapon/spec/template hashes.", function()
+    vise.log(string.format(
+        "test_custom_weapon: %s | hash=%s",
+        WEAPON_LABEL,
+        hex32(item_hash())
+    ))
 end)
 bridge:sync(true)
 
 local sync_accum = 0.0
+local world_ready_sec = 0.0
 
 vise.on_tick(function(dt: number)
     bridge:poll()
@@ -274,11 +271,14 @@ vise.on_tick(function(dt: number)
     end
     if registration == nil and attempts < MAX_ATTEMPTS then
         if is_in_world() then
+            world_ready_sec += step
             retry_accum += step
-            if attempts == 0 or retry_accum >= 1.5 then
+            if world_ready_sec >= 2.0 and (attempts == 0 or retry_accum >= 1.5) then
                 retry_accum = 0.0
                 try_register()
             end
+        else
+            world_ready_sec = 0.0
         end
     end
     if give_requested then
@@ -287,7 +287,7 @@ vise.on_tick(function(dt: number)
     if equip_requested then
         equip_current()
     end
-    if ammo_requested then
+    if ammo_requested and not equip_requested then
         refill_ammo()
     end
 end)
@@ -297,7 +297,6 @@ vise.on_unload(function(_reason: string)
     if type(menu) == "table" and type(menu.sync) == "function" then
         pcall(menu.sync, '{"menus":[]}')
     end
-    vise.log("test_custom_weapon: unloaded " .. WEAPON_LABEL)
 end)
 
 vise.log("test_custom_weapon: waiting for in-world spawn to register " .. WEAPON_LABEL .. ".")

@@ -545,6 +545,10 @@ constexpr uint32_t phone_contacts_class = 0x3EE8D224u;
 constexpr uint32_t phone_contact_row_class = 0xAD18E33Au;
 constexpr uint32_t phone_contacts_all_screen = 0xF462DF36u;
 constexpr uint32_t phone_standard_row = 0x8C36CF96u;
+constexpr uint32_t phone_messenger_name = 0xFACE6FBEu;
+constexpr uint32_t phone_messenger_class = 0xCBA665B2u;
+constexpr uint32_t phone_messenger_row_class = 0xE6AAEE78u;
+constexpr uint64_t messenger_conv_list_field = 0x38u; // object + 8 + 0x30 (_conversationsDataList)
 
 constexpr uint32_t phone_item_source_request_rva = 0x023039C0u;
 constexpr uint32_t phone_item_source_bind_rva = 0x0230E230u;
@@ -5719,7 +5723,8 @@ void phone_register_checked(void* user)
     const uint32_t name = static_cast<uint32_t>(args[0]);
     const uint64_t object = args[1];
     if (object == 0u ||
-        (name != phone_name_home && name != phone_contacts_name && name != phone_call_screen_name))
+        (name != phone_name_home && name != phone_contacts_name &&
+         name != phone_call_screen_name && name != phone_messenger_name))
         return;
 
     void* klass = nullptr;
@@ -5729,6 +5734,18 @@ void phone_register_checked(void* user)
         return;
     uint32_t type = 0u;
     std::memcpy(&type, static_cast<uint8_t*>(klass) + 0x18u, sizeof(type));
+    if (name == phone_messenger_name) {
+        if (type != phone_messenger_class)
+            return;
+        const uint64_t prev = call.runtime->phone_messenger_obj.exchange(object, std::memory_order_acq_rel);
+        if (prev != object) {
+            char line[140] = {};
+            std::snprintf(line, sizeof(line), "game ui phone: messenger registered object=%p",
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(object)));
+            report(*call.runtime, line);
+        }
+        return;
+    }
     if (name == phone_call_screen_name) {
         if (type != phone_call_screen_class)
             return;
@@ -5794,6 +5811,11 @@ void phone_unregister_checked(void* user)
         call.runtime->phone_contacts_item_source_base.store(0u, std::memory_order_release);
         call.runtime->phone_contacts_stock_count.store(0u, std::memory_order_release);
         call.runtime->phone_contacts_total_count.store(0u, std::memory_order_release);
+        return;
+    }
+    const uint64_t messenger = call.runtime->phone_messenger_obj.load(std::memory_order_acquire);
+    if (messenger != 0u && args[0] == messenger) {
+        call.runtime->phone_messenger_obj.store(0u, std::memory_order_release);
         return;
     }
     const uint64_t call_screen = call.runtime->phone_call_screen.load(std::memory_order_acquire);
@@ -9733,6 +9755,325 @@ bool consume_callable_call(PhoneContactPeek& call, const PhoneUiEvent& event,
     return true;
 }
 
+struct PhoneMessengerRow {
+    uint64_t wrapper = 0u; // non-zero if wrapped, 0 if direct row in array
+    uint64_t object = 0u;
+    uint64_t klass = 0u;
+    uint32_t conv_id = 0u;
+    bool wrapped = false;
+};
+
+struct PhoneMessengerRoot {
+    GameUiRuntime* runtime;
+    uint32_t thread;
+    uint64_t object = 0u;
+};
+
+void resolve_phone_messenger(void* user)
+{
+    auto& state = *static_cast<PhoneMessengerRoot*>(user);
+    const auto& game = state.runtime->game;
+    const uint64_t registry = reinterpret_cast<uint64_t>(game.phone_binding_registry);
+    uint32_t groups = 0u;
+    uint64_t storage = 0u;
+    if (!registry || !phone_read(registry, groups) || groups == 0u || groups > 4096u ||
+        (groups & (groups - 1u)) != 0u || !phone_read(registry + 8u, storage) || !storage)
+        return;
+
+    uint32_t hash = phone_messenger_name;
+    hash = (hash ^ (hash >> 16u)) * 0x85EBCA6Bu;
+    hash = (hash ^ (hash >> 13u)) * 0xC2B2AE35u;
+    hash ^= hash >> 16u;
+    for (uint32_t probe = 0u; probe < groups; ++probe) {
+        const uint32_t index = ((hash >> 7u) + probe) & (groups - 1u);
+        const uint64_t group = storage + static_cast<uint64_t>(index) * 0x190u;
+        bool has_empty = false;
+        for (uint32_t slot = 0u; slot < 16u; ++slot) {
+            uint8_t control = 0u;
+            phone_read(group + slot, control);
+            has_empty = has_empty || control == 0x80u;
+            if (control != (hash & 0x7Fu))
+                continue;
+            const uint64_t entry = group + 0x10u + static_cast<uint64_t>(slot) * 0x18u;
+            uint32_t key = 0u;
+            if (!phone_read(entry, key) || key != phone_messenger_name)
+                continue;
+
+            uint64_t binding = 0u;
+            uint32_t handle = 0u;
+            uint32_t owner = 0u;
+            uint32_t class_id = 0u;
+            if (!phone_read(entry + 8u, binding) || !binding ||
+                !phone_read(binding + 0x4C0u, handle) ||
+                (handle & 0x8000000Fu) != 0x80000002u ||
+                !phone_read(binding + 0x4C4u, owner) ||
+                (state.thread != 0u && owner != state.thread) ||
+                !phone_read(binding + 0x4C8u, class_id) || class_id != phone_messenger_class)
+                return;
+            const uint64_t object = reinterpret_cast<uint64_t>(game.phone_resolve_ui_handle(handle));
+            uint64_t klass = 0u;
+            if (object && phone_read(object, klass) && klass &&
+                phone_read(klass + 0x18u, class_id) && class_id == phone_messenger_class)
+                state.object = object;
+            return;
+        }
+        if (has_empty)
+            break;
+    }
+}
+
+uint64_t phone_messenger_object(GameUiRuntime& runtime, uint32_t thread) noexcept
+{
+    const uint64_t direct = runtime.phone_messenger_obj.load(std::memory_order_acquire);
+    if (direct != 0u) {
+        uint64_t klass = 0u;
+        uint32_t class_id = 0u;
+        if (phone_read(direct, klass) && klass &&
+            phone_read(klass + 0x18u, class_id) && class_id == phone_messenger_class)
+            return direct;
+    }
+    const bool mocked_thread =
+        runtime.game.phone_vm_thread_id && runtime.game.phone_vm_thread_id != &phone_vm_thread_id;
+    if (!runtime.game.phone_resolve_ui_handle || (mocked_thread && !thread) ||
+        !phone_take_lock(runtime, true))
+        return 0u;
+    PhoneMessengerRoot root{&runtime, thread};
+    const auto fault = invoke_guarded(resolve_phone_messenger, &root);
+    const bool unlocked = phone_take_lock(runtime, false);
+    if (fault.faulted)
+        disable_phone(runtime, "game ui phone: resolving the Messages binding faulted");
+    if (!fault.faulted && unlocked && root.object != 0u)
+        runtime.phone_messenger_obj.store(root.object, std::memory_order_release);
+    return fault.faulted || !unlocked ? 0u : root.object;
+}
+
+PhoneMessengerRow phone_messenger_row(const PhoneContactList& list, uint32_t index) noexcept
+{
+    PhoneMessengerRow row{};
+    if (index >= list.count)
+        return {};
+    uint64_t elem = 0u;
+    uint64_t elem_class = 0u;
+    uint32_t elem_type = 0u;
+    if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u, elem) ||
+        !elem || !phone_read(elem, elem_class) || !elem_class ||
+        !phone_read(elem_class + 0x18u, elem_type))
+        return {};
+    if (elem_type == phone_messenger_row_class) {
+        row.object = elem;
+        row.klass = elem_class;
+        row.wrapped = false;
+    } else {
+        uint64_t inner = 0u;
+        uint64_t inner_class = 0u;
+        uint32_t inner_type = 0u;
+        if (!phone_read(elem + phone_wrapper_item, inner) || !inner ||
+            !phone_read(inner, inner_class) || !inner_class ||
+            !phone_read(inner_class + 0x18u, inner_type) ||
+            inner_type != phone_messenger_row_class)
+            return {};
+        row.wrapper = elem;
+        row.object = inner;
+        row.klass = inner_class;
+        row.wrapped = true;
+    }
+    if (!phone_read(row.object + 0x08u, row.conv_id))
+        return {};
+    return row;
+}
+
+bool refresh_phone_messenger_list(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list) noexcept
+{
+    const uint64_t object = phone_messenger_object(runtime, thread);
+    if (!object)
+        return false;
+    return read_phone_contact_vm_list(object, messenger_conv_list_field, list);
+}
+
+bool grow_phone_messenger_list(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list)
+{
+    if (list.count < list.room)
+        return true;
+    if (list.count >= contacts_max_rows)
+        return false;
+    const uint32_t capacity = std::min(contacts_max_rows, std::max(8u, list.room * 2u));
+    const uint64_t element_class = list.wrapper_class;
+    const uint64_t storage = reinterpret_cast<uint64_t>(runtime.game.phone_new_array(
+        list.count, capacity, reinterpret_cast<void*>(element_class)));
+    if (!storage || !refresh_phone_messenger_list(runtime, thread, list) ||
+        element_class != list.wrapper_class)
+        return false;
+    uint32_t length = 0u;
+    uint32_t room = 0u;
+    if (!phone_read(storage + phone_array_length, length) || length != list.count ||
+        !phone_read(storage + phone_array_room, room) || room != capacity)
+        return false;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        uint64_t element = 0u;
+        phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(i) * 8u, element);
+        if (!phone_store_item(runtime, storage, i, reinterpret_cast<void*>(element)))
+            return false;
+    }
+    if (!store_phone_reference(runtime.game, list.list + phone_list_storage, storage))
+        return false;
+    list.storage = storage;
+    list.room = capacity;
+    return true;
+}
+
+void write_messenger_row_fields(uint64_t row, const GameUiRuntime::PhoneMessengerThread& entry,
+                                uint64_t stock_picture) noexcept
+{
+    // list_item_conversation (0xE6AAEE78): VM field base = row + 8.
+    // +0x00 (_objectId) -> row+0x08
+    // +0x04 (_headerLabel) -> row+0x0C
+    // +0x10 (_bodyLabel) -> row+0x18
+    // +0x20 (_iconTiledTextureId) -> row+0x28
+    // +0x3D (_showAppIcon) -> row+0x45
+    // +0x3E (_hasUnreadMessages) -> row+0x46
+    phone_write(row + 0x08u, entry.conv_id);
+    phone_write(row + 0x0Cu, entry.header_label_hash);
+    phone_write(row + 0x18u, entry.body_label_hash);
+    phone_write(row + 0x28u, entry.picture_key ? entry.picture_key : stock_picture);
+    phone_write(row + 0x45u, uint8_t{0u});
+    phone_write(row + 0x46u, entry.unread);
+}
+
+void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
+                                const PhoneMessengerRow& source,
+                                GameUiRuntime::PhoneMessengerThread& entry)
+{
+    uint64_t wrapper_kind = 0u;
+    uint64_t stock_picture = 0u;
+    if (source.wrapped)
+        phone_read(source.wrapper + phone_wrapper_word, wrapper_kind);
+    phone_read(source.object + 0x28u, stock_picture);
+    uint32_t row_flags = 0u;
+    if (!phone_read(source.klass + 0x6Cu, row_flags) || (row_flags & 0x405Cu) != 0u ||
+        !grow_phone_messenger_list(runtime, thread, list))
+        return;
+
+    const uint32_t index = list.count;
+    const uint64_t elem_class = list.wrapper_class;
+    if (source.wrapped) {
+        void* wrapper = nullptr;
+        if (!phone_new_object(runtime, reinterpret_cast<void*>(elem_class), wrapper) ||
+            !refresh_phone_messenger_list(runtime, thread, list) ||
+            list.wrapper_class != elem_class || list.count != index || index >= list.room ||
+            !phone_store_item(runtime, list.storage, index, wrapper))
+            return;
+        phone_write(list.storage + phone_array_length, index + 1u);
+
+        void* item = nullptr;
+        if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
+            !refresh_phone_messenger_list(runtime, thread, list) ||
+            list.wrapper_class != elem_class || list.count != index || index >= list.room)
+            return;
+        uint64_t rooted_wrapper = 0u;
+        uint64_t rooted_class = 0u;
+        if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
+                        rooted_wrapper) || !rooted_wrapper ||
+            !phone_read(rooted_wrapper, rooted_class) || rooted_class != elem_class)
+            return;
+        const uint64_t row = reinterpret_cast<uint64_t>(item);
+        write_messenger_row_fields(row, entry, stock_picture);
+        phone_write(rooted_wrapper + phone_wrapper_word, wrapper_kind);
+        if (!store_phone_reference(runtime.game, rooted_wrapper + phone_wrapper_item, row))
+            return;
+    } else {
+        void* item = nullptr;
+        if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
+            !refresh_phone_messenger_list(runtime, thread, list) ||
+            list.wrapper_class != elem_class || list.count != index || index >= list.room ||
+            !phone_store_item(runtime, list.storage, index, item))
+            return;
+        phone_write(list.storage + phone_array_length, index + 1u);
+        const uint64_t row = reinterpret_cast<uint64_t>(item);
+        write_messenger_row_fields(row, entry, stock_picture);
+    }
+
+    entry.rendered_header = entry.header_label_hash;
+    entry.rendered_body = entry.body_label_hash;
+    entry.rendered_unread = entry.unread;
+    const uint32_t slot = entry.conv_id - GameUiRuntime::first_phone_messenger_id;
+    if (slot < GameUiRuntime::phone_messenger_max_threads)
+        runtime.published_phone_messenger[slot] = true;
+    phone_write(list.list + phone_list_count, index + 1u);
+    phone_write(list.list + phone_list_changes, list.changes + 1u);
+    list.count = index + 1u;
+    ++list.changes;
+    (void)phone_notify_appended(runtime, list.field);
+    char line[160] = {};
+    std::snprintf(line, sizeof(line),
+                  "game ui phone: messenger row added id=0x%08X count=%u wrapped=%u",
+                  entry.conv_id, index + 1u, source.wrapped ? 1u : 0u);
+    report(runtime, line);
+}
+
+void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
+{
+    const uint64_t object = phone_messenger_object(runtime, thread);
+    if (!object)
+        return;
+    PhoneContactList list{};
+    if (!read_phone_contact_vm_list(object, messenger_conv_list_field, list))
+        return;
+
+    PhoneMessengerRow stock_source{};
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        const auto row = phone_messenger_row(list, i);
+        if (row.object &&
+            (row.conv_id < GameUiRuntime::first_phone_messenger_id ||
+             row.conv_id >= GameUiRuntime::first_phone_messenger_id +
+                                GameUiRuntime::phone_messenger_max_threads)) {
+            stock_source = row;
+            break;
+        }
+    }
+
+    for (auto& entry : runtime.phone_messenger_threads) {
+        if (entry.conv_id == 0u)
+            continue;
+        bool present = false;
+        uint32_t found_index = 0u;
+        PhoneMessengerRow found_row{};
+        for (uint32_t i = 0u; i < list.count; ++i) {
+            const auto row = phone_messenger_row(list, i);
+            if (row.object && row.conv_id == entry.conv_id) {
+                present = true;
+                found_index = i;
+                found_row = row;
+                break;
+            }
+        }
+        if (!entry.active) {
+            if (present)
+                remove_phone_contact(runtime, list, found_index);
+            entry = {};
+            return;
+        }
+        if (!present) {
+            if (stock_source.object)
+                append_phone_messenger_row(runtime, thread, list, stock_source, entry);
+            return;
+        }
+        if (entry.rendered_header != entry.header_label_hash ||
+            entry.rendered_body != entry.body_label_hash ||
+            entry.rendered_unread != entry.unread) {
+            phone_write(found_row.object + 0x0Cu, entry.header_label_hash);
+            phone_write(found_row.object + 0x18u, entry.body_label_hash);
+            phone_write(found_row.object + 0x46u, entry.unread);
+            (void)phone_notify_field(runtime, found_row.object + 0x0Cu);
+            (void)phone_notify_field(runtime, found_row.object + 0x18u);
+            (void)phone_notify_field(runtime, found_row.object + 0x46u);
+            entry.rendered_header = entry.header_label_hash;
+            entry.rendered_body = entry.body_label_hash;
+            entry.rendered_unread = entry.unread;
+            return;
+        }
+    }
+}
+
 void read_phone_peek_args(void* user)
 {
     auto& call = *static_cast<PhoneContactPeek*>(user);
@@ -9754,6 +10095,37 @@ void phone_contact_peek_checked(void* user)
     PhoneUiEvent event{};
     if (has_event && !phone_read(call.record, event))
         return;
+
+    // Native Messages app (UiTextMessengerApp): intercept clicks on our custom
+    // conversation rows (_objectId in 0x564D0001..0x564D0010) before the stock
+    // controller indexes its own table, and sync rows on idle polls.
+    if (has_event && event.hash >= GameUiRuntime::first_phone_messenger_id &&
+        event.hash < GameUiRuntime::first_phone_messenger_id +
+                         GameUiRuntime::phone_messenger_max_threads) {
+        const uint32_t slot = event.hash - GameUiRuntime::first_phone_messenger_id;
+        if (runtime.published_phone_messenger[slot]) {
+            phone_write(call.record, uint32_t{0});
+            phone_write(call.record + 4u, uint32_t{0});
+            phone_write(call.record + 8u, uint32_t{0});
+            if (event.type == phone_event_select) {
+                auto& entry = runtime.phone_messenger_threads[slot];
+                if (entry.active && entry.conv_id == event.hash) {
+                    entry.unread = 0u;
+                    entry.pending_open = true;
+                    char line[140] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "game ui phone: messenger row selected id=0x%08X contact=0x%08X",
+                                  entry.conv_id, entry.contact_id);
+                    report(runtime, line);
+                }
+            }
+            return;
+        }
+    }
+    if (!has_event && !runtime.phone_disabled.load(std::memory_order_acquire)) {
+        const uint32_t m_thread = phone_contact_thread(runtime);
+        update_phone_messenger(runtime, m_thread);
+    }
 
     // Call is matched before a select, including a select whose hash is the Call
     // button. An unmatched Call is left intact for the stock controller.
@@ -17499,6 +17871,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_messenger_obj.store(0u, std::memory_order_release);
     runtime.phone_call_screen.store(0u, std::memory_order_release);
     runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE, std::memory_order_release);
     runtime.phone_call_live_id.store(0u, std::memory_order_release);
@@ -17512,6 +17885,8 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
+        runtime.phone_messenger_threads.fill({});
+        runtime.published_phone_messenger.reset();
         runtime.phone_pages = {};
         runtime.phone_focus = {};
         runtime.phone_accept = {};
@@ -19869,6 +20244,115 @@ vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const
     return text_set_impl(runtime, hash, text, true);
 }
 
+vise_status_t game_ui_phone_messenger_upsert(GameUiRuntime& runtime, uint32_t contact_id,
+                                             const char* sender, const char* preview, bool unread,
+                                             uint64_t picture_key) noexcept
+{
+    if (contact_id == 0u || !preview || preview[0] == '\0')
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    if (runtime.phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+
+    std::string sender_text;
+    std::string preview_text;
+    if (!read_text(preview, preview_text) || preview_text.empty())
+        return VISE_ERR_INVALID_ARG;
+    if (sender && sender[0] != '\0')
+        (void)read_text(sender, sender_text);
+
+    std::size_t slot_index = GameUiRuntime::phone_messenger_max_threads;
+    uint32_t header_hash = 0u;
+    uint32_t body_hash = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        if (sender_text.empty() || picture_key == 0u) {
+            for (const auto& c : runtime.phone_contacts) {
+                if (c.active && c.id == contact_id) {
+                    if (sender_text.empty() && c.name[0] != '\0')
+                        sender_text = c.name;
+                    if (picture_key == 0u)
+                        picture_key = c.picture_key;
+                    break;
+                }
+            }
+        }
+        if (sender_text.empty())
+            sender_text = "Contact";
+
+        for (std::size_t i = 0u; i < GameUiRuntime::phone_messenger_max_threads; ++i) {
+            if (runtime.phone_messenger_threads[i].active &&
+                runtime.phone_messenger_threads[i].contact_id == contact_id) {
+                slot_index = i;
+                break;
+            }
+        }
+        if (slot_index == GameUiRuntime::phone_messenger_max_threads) {
+            for (std::size_t i = 0u; i < GameUiRuntime::phone_messenger_max_threads; ++i) {
+                if (!runtime.phone_messenger_threads[i].active &&
+                    runtime.phone_messenger_threads[i].conv_id == 0u) {
+                    slot_index = i;
+                    break;
+                }
+            }
+        }
+        if (slot_index == GameUiRuntime::phone_messenger_max_threads)
+            return VISE_ERR_OUT_OF_MEMORY;
+
+        header_hash = 0x564D1000u + static_cast<uint32_t>(slot_index) * 2u;
+        body_hash = header_hash + 1u;
+    }
+
+    if (text_set_impl(runtime, header_hash, sender_text.c_str(), true) != VISE_OK ||
+        text_set_impl(runtime, body_hash, preview_text.c_str(), true) != VISE_OK)
+        return VISE_ERR_OUT_OF_MEMORY;
+
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        auto& entry = runtime.phone_messenger_threads[slot_index];
+        entry.conv_id = GameUiRuntime::first_phone_messenger_id + static_cast<uint32_t>(slot_index);
+        entry.contact_id = contact_id;
+        entry.header_label_hash = header_hash;
+        entry.body_label_hash = body_hash;
+        entry.rendered_body = 0u; // force live row notify when text updates
+        if (picture_key != 0u)
+            entry.picture_key = picture_key;
+        entry.unread = unread ? 1u : 0u;
+        entry.active = true;
+    }
+    return VISE_OK;
+}
+
+vise_status_t game_ui_phone_messenger_remove(GameUiRuntime& runtime, uint32_t contact_id) noexcept
+{
+    if (contact_id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    for (auto& entry : runtime.phone_messenger_threads) {
+        if (entry.active && entry.contact_id == contact_id) {
+            entry.active = false;
+            entry.pending_open = false;
+            return VISE_OK;
+        }
+    }
+    return VISE_OK;
+}
+
+bool game_ui_phone_messenger_poll_open(GameUiRuntime& runtime, uint32_t contact_id) noexcept
+{
+    if (contact_id == 0u)
+        return false;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    for (auto& entry : runtime.phone_messenger_threads) {
+        if (entry.active && entry.contact_id == contact_id && entry.pending_open) {
+            entry.pending_open = false;
+            return true;
+        }
+    }
+    return false;
+}
+
 const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
 {
     g_active_runtime.store(&runtime, std::memory_order_release);
@@ -20138,6 +20622,7 @@ bool init_game_ui(
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
+    runtime.phone_messenger_obj.store(0u, std::memory_order_release);
     runtime.phone_call_screen.store(0u, std::memory_order_release);
     runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE, std::memory_order_release);
     runtime.phone_call_live_id.store(0u, std::memory_order_release);
@@ -20151,6 +20636,8 @@ bool init_game_ui(
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         runtime.phone_apps.fill({});
+        runtime.phone_messenger_threads.fill({});
+        runtime.published_phone_messenger.reset();
         runtime.phone_pages = {};
         runtime.phone_focus = {};
         runtime.phone_accept = {};

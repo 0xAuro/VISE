@@ -662,6 +662,8 @@ vise_status_t WeaponRegistry::register_entered(WeaponTablesView& view,
             WeaponItemHookRequest hook_request{};
             hook_request.item_hash = spec_hash;
             hook_request.template_item_hash = template_spec_hash;
+            hook_request.weapon_hash = weapon_hash;
+            hook_request.template_weapon_hash = template_weapon_hash;
             hook_request.label = request.label;
             hook_request.icon_name = request.icon_name;
             hook_request.icon_key = icon_key;

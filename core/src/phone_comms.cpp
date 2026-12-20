@@ -916,8 +916,16 @@ vise_status_t phone_sms_send(PhoneCommsNative& native, uint32_t contact, const c
             hook_user = native.hooks.user;
         }
     }
-    if (committed)
+    if (committed) {
+        if (hooks.messenger_upsert) {
+            try {
+                (void)hooks.messenger_upsert(hooks.user, contact, body_buf,
+                                             direction == static_cast<int32_t>(phone_sms_incoming));
+            } catch (...) {
+            }
+        }
         return VISE_OK;
+    }
     if (staged && undo) {
         StockCall call{undo, hook_user, stock_hash, false};
         (void)guard_stock(native, call, true);
@@ -974,6 +982,29 @@ vise_status_t phone_sms_poll_reply(PhoneCommsNative& native, uint32_t contact, i
     out_unread = 0u;
     if (contact == 0u)
         return VISE_ERR_INVALID_ARG;
+    if (choice == -2) {
+        bool (*poll_open)(void*, uint32_t) = nullptr;
+        void* hook_user = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(native.mutex);
+            if (!ensure_open(native))
+                return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
+            poll_open = native.hooks.messenger_poll_open;
+            hook_user = native.hooks.user;
+            if (SmsThread* t = find_thread(*native.store, contact))
+                out_unread = t->unread;
+        }
+        if (poll_open) {
+            try {
+                out_reply = poll_open(hook_user, contact) ? 1 : 0;
+            } catch (...) {
+                out_reply = 0;
+            }
+        } else {
+            out_reply = 0;
+        }
+        return VISE_OK;
+    }
     std::lock_guard<std::mutex> lock(native.mutex);
     if (!ensure_open(native))
         return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
@@ -1029,16 +1060,28 @@ vise_status_t phone_sms_clear(PhoneCommsNative& native, uint32_t contact, bool& 
     if (!undo_staged(native, contact))
         return VISE_OK;
     withdraw_labels(native, contact);
-    std::lock_guard<std::mutex> lock(native.mutex);
-    if (!ensure_open(native))
-        return native.closed ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
-    SmsThread* thread = find_thread(*native.store, contact);
-    if (!thread)
-        return VISE_OK;
-    *thread = SmsThread{};
-    if (native.store->thread_count != 0u)
-        --native.store->thread_count;
-    out_ok = true;
+    bool (*remove_fn)(void*, uint32_t) = nullptr;
+    void* hook_user = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(native.mutex);
+        if (!ensure_open(native))
+            return native.closed ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
+        remove_fn = native.hooks.messenger_remove;
+        hook_user = native.hooks.user;
+        SmsThread* thread = find_thread(*native.store, contact);
+        if (!thread)
+            return VISE_OK;
+        *thread = SmsThread{};
+        if (native.store->thread_count != 0u)
+            --native.store->thread_count;
+        out_ok = true;
+    }
+    if (remove_fn) {
+        try {
+            (void)remove_fn(hook_user, contact);
+        } catch (...) {
+        }
+    }
     return VISE_OK;
 }
 

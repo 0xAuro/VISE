@@ -1,18 +1,19 @@
 --!strict
--- Custom gloves in the game's real Wardrobe and Clothing Stores.
--- Waits until spawned in-world before registering so the 1.0.2.1 item database is loaded!
---   * Item name: "VISE Neon Vice Gloves" ($0 / Free)
---   * Section:   "VISE Neon Gloves" (Wardrobe -> Accessories -> VISE Neon Gloves, and Suburban store)
+-- Custom clothing item in the game's real Wardrobe and Suburban Clothing Store.
+-- Uses a verified 1.0.2.1 T-Shirt template (0x42A8120A) present in ITEMDATABASE,
+-- Suburban's real T-Shirts rack (0x28ABCF3B), and Jason's Wardrobe!
+--   * Item name: "VISE Neon Vice Tee" ($0 / Free)
+--   * Rack/Cat:  T-Shirts (Suburban T-Shirts rack + Jason's House Wardrobe)
 --   * Locations: Suburban (-548.40, -45.00, 5.80) | Jason's House Wardrobe (-2351.60, -5522.80, 8.40)
 -- VISE Menu: Extensions & Custom Menus -> "Test: Custom Clothing".
 
 local WardrobeShop = require("wardrobe_shop")
 local MenuBridge = require("menu_bridge")
 
-local ITEM_ID = "vise_neon_vice_gloves"
-local ITEM_NAME = "VISE Neon Vice Gloves"
-local CATEGORY = "VISE Neon Gloves"
-local TEMPLATE = 0x20F4D4A8 -- verified 1.0.2.1 glove model the wardrobe draws
+local ITEM_ID = "vise_neon_vice_tee"
+local ITEM_NAME = "VISE Neon Vice Tee"
+local CATEGORY = "t-shirts"
+local TEMPLATE = 0x42A8120A -- verified live 1.0.2.1 T-Shirt in Suburban + Jason's Wardrobe
 
 local CLOTHING_STORE = { name = "Suburban", x = -548.40, y = -45.00, z = 5.80 }
 local WARDROBE_SPOT = { name = "Jason's House", x = -2351.60, y = -5522.80, z = 8.40 }
@@ -41,7 +42,7 @@ end
 
 local function location_line(): string
     return string.format(
-        "%s | section %s | template 0x%08X | wardrobe %s (%.2f, %.2f, %.2f) | store %s (%.2f, %.2f, %.2f)",
+        "%s | rack %s | template 0x%08X | wardrobe %s (%.2f, %.2f, %.2f) | store %s (%.2f, %.2f, %.2f)",
         ITEM_NAME,
         CATEGORY,
         TEMPLATE,
@@ -91,7 +92,7 @@ local function try_register(): boolean
         id = "vise_neon_vice",
         name = ITEM_NAME,
         items = { ITEM_ID },
-        prices = { vise_neon_vice_gloves = 0 },
+        prices = { vise_neon_vice_tee = 0 },
         section = CATEGORY,
         counter = {
             x = CLOTHING_STORE.x,
@@ -106,7 +107,7 @@ local function try_register(): boolean
         "test clothing: item=true (%s) store=%s (%s)",
         ITEM_NAME,
         tostring(store_ok),
-        tostring(if store_ok then "Suburban" else store_or_err)
+        tostring(if store_ok then "Suburban T-Shirts rack" else store_or_err)
     ))
     return true
 end
@@ -120,28 +121,28 @@ end
 local function equip_now()
     try_register()
     local ok, result = WardrobeShop.equip_item(ITEM_ID)
-    vise.log(string.format("test clothing: equip %s -> %s", ITEM_NAME, tostring(ok and result or result)))
+    vise.log(string.format("test clothing: equip %s -> ok=%s (%s)", ITEM_NAME, tostring(ok), tostring(result)))
 end
 
 local bridge = MenuBridge.new()
 local page = bridge:add_menu(
     "test_custom_clothing",
     "Test: Custom Clothing",
-    "VISE Neon Vice Gloves in Wardrobe and Suburban."
+    "VISE Neon Vice Tee in Suburban T-Shirts rack and Jason's Wardrobe."
 )
-page:add_action("open_store", "Open Store Menu Now", "Open the native clothing store menu for this pack.", function()
+page:add_action("equip", "Equip Now", "Grant and equip VISE Neon Vice Tee immediately.", equip_now)
+page:add_action("tp_store", "Teleport to Suburban Store", "Suburban clothing store (-548.4, -45.0, 5.8) — check T-Shirts rack.", function()
+    queue_teleport(CLOTHING_STORE)
+end)
+page:add_action("tp_wardrobe", "Teleport to Jason's Wardrobe", "Jason's House safehouse (-2351.6, -5522.8, 8.4).", function()
+    queue_teleport(WARDROBE_SPOT)
+end)
+page:add_action("open_store", "Open Store Menu Now", "Open the clothing store menu for this pack.", function()
     try_register()
     local ok, err = WardrobeShop.open_store("vise_neon_vice")
     vise.log(string.format("test clothing: open_store -> %s (%s)", tostring(ok), tostring(err or "ok")))
 end)
-page:add_action("tp_store", "Teleport to Clothing Store", "Suburban clothing store (-548.4, -45.0, 5.8).", function()
-    queue_teleport(CLOTHING_STORE)
-end)
-page:add_action("tp_wardrobe", "Teleport to Wardrobe", "Jason's House safehouse (-2351.6, -5522.8, 8.4).", function()
-    queue_teleport(WARDROBE_SPOT)
-end)
-page:add_action("equip", "Equip Now", "Grant and equip VISE Neon Vice Gloves.", equip_now)
-page:add_action("log_location", "Log Exact Location & Category", "Print name, category, and both spots.", function()
+page:add_action("log_location", "Log Exact Location & Rack", "Print name, rack, and both spots.", function()
     vise.log(location_line())
 end)
 bridge:sync(true)
