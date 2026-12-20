@@ -22733,8 +22733,14 @@ void Trainer::sync_pause_quit_entry() {
     switch (pause_quit::registration_action(enabled, registered, can_register)) {
         case pause_quit::RegistrationAction::Register: {
             vise_handle_t handle{};
-            const vise_status_t st = api.register_pause_entry(
-                pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
+            vise_status_t st = api.register_pause_entry(
+                pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this,
+                VISE_PAUSE_ICON_STOCK, 6u, &handle);
+            if (st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
+                // Older hosts may not support the stock Quit icon.
+                st = api.register_pause_entry(
+                    pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
+            }
             if (st == VISE_OK && vise_handle_valid(handle)) {
                 {
                     std::lock_guard<std::mutex> lk(pause_quit_mutex_);

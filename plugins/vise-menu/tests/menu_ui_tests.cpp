@@ -15342,6 +15342,10 @@ void test_pause_quit_row_registration_and_toggle() {
     struct MockPauseHost {
         int register_calls = 0;
         int unregister_calls = 0;
+        int stock_icon_requests = 0;
+        bool supports_quit_icon = true;
+        std::uint32_t last_icon_kind = VISE_PAUSE_ICON_DEFAULT;
+        std::uint32_t last_icon_index = 0u;
         std::string last_label;
         vise_pause_select_fn last_on_select = nullptr;
         void* last_user = nullptr;
@@ -15369,7 +15373,16 @@ void test_pause_quit_row_registration_and_toggle() {
         if (!m || !desc || !out_handle || !desc->on_select || !desc->label.data) {
             return VISE_ERR_INVALID_ARG;
         }
+        if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE &&
+            desc->icon_kind == VISE_PAUSE_ICON_STOCK) {
+            ++m->stock_icon_requests;
+            if (!m->supports_quit_icon) {
+                return VISE_ERR_INVALID_ARG;
+            }
+        }
         ++m->register_calls;
+        m->last_icon_kind = desc->icon_kind;
+        m->last_icon_index = desc->icon_index;
         m->last_label.assign(desc->label.data, desc->label.len);
         m->last_on_select = desc->on_select;
         m->last_user = desc->user;
@@ -15397,6 +15410,7 @@ void test_pause_quit_row_registration_and_toggle() {
     // Default OFF: ticking does not register any pause row.
     trainer.on_script_tick(0.016);
     CHECK(mock.register_calls == 0);
+    CHECK(mock.stock_icon_requests == 0);
     CHECK(mock.unregister_calls == 0);
 
     // Find and enable the toggle on the Settings page.
@@ -15423,6 +15437,9 @@ void test_pause_quit_row_registration_and_toggle() {
     CHECK(mock.register_calls == 1);
     CHECK(mock.unregister_calls == 0);
     CHECK(mock.last_label == "Quit Game");
+    CHECK(mock.stock_icon_requests == 1);
+    CHECK(mock.last_icon_kind == VISE_PAUSE_ICON_STOCK);
+    CHECK(mock.last_icon_index == 6u);
     CHECK(mock.last_on_select != nullptr);
 
     // First selection arms confirmation (does not exit) and emits the confirm toast.
@@ -15453,7 +15470,8 @@ void test_pause_quit_row_registration_and_toggle() {
     CHECK(mock.unregister_calls == 1);
     CHECK(mock.active_handle.id == 0u);
 
-    // Re-enabling registers again, and detach_host() cleans it up automatically.
+    // Older hosts may reject the Quit icon. Re-enabling falls back to the default icon.
+    mock.supports_quit_icon = false;
     {
         auto page = trainer.build_page("settings");
         auto* row = find_quit_toggle(page);
@@ -15463,6 +15481,8 @@ void test_pause_quit_row_registration_and_toggle() {
     }
     trainer.on_script_tick(0.016);
     CHECK(mock.register_calls == 2);
+    CHECK(mock.stock_icon_requests == 2);
+    CHECK(mock.last_icon_kind == VISE_PAUSE_ICON_DEFAULT);
     CHECK(mock.active_handle.id != 0u);
 
     trainer.detach_host();
