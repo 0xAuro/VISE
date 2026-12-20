@@ -203,7 +203,9 @@ overlay, and releasing while already idle returns `VISE_OK`. Any active overlay
 is automatically cleared (and `home_change_generation` incremented) on phone
 unregister/close, fresh home registration, home-grid clear/fill, and core
 restart, so a crashed or non-cooperative native overlay cannot deadlock folder
-or shell mods.
+or shell mods. After a launch from the phone home, an idle release under the id
+of the app that launch opened lets the home's pages turn again: an app that
+shows no screen of its own says it is done this way.
 
 `map_style_add` makes a blip style of the caller's on the game thread and returns its hash in
 `out_style`; pass the hash as a blip's style. `size` is `sizeof(vise_gameui_map_style_v1)`.

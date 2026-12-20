@@ -402,8 +402,9 @@ typedef struct vise_gameui_api_v1 {
 
     /* Home-grid apps require a nonzero icon key. app_add allocates a synthetic
      * id and inserts the tile during the title's grid fill (up to 32 custom
-     * apps; when more custom apps are registered than fit in the home grid's
-     * free slots, VISE automatically pages them with a "Next Page (2/N)" tile).
+     * apps; the custom apps that don't fit in the home grid's free slots go on
+     * more home pages, turned with Down on the grid's bottom row and Up on
+     * its top row).
      * When the home is closed, it returns VISE_ERR_UNAVAILABLE with the queued
      * id in out_id. wallpaper_set keeps the key and re-applies it at each phone
      * open. A call before the home object exists still returns VISE_OK once the
@@ -808,7 +809,10 @@ typedef struct vise_gameui_api_v1 {
      * chars). Claiming while the phone home is closed returns
      * VISE_ERR_UNAVAILABLE. Releasing with a non-zero token that does not match
      * the active overlay returns VISE_ERR_NOT_FOUND; token 0 releases any active
-     * overlay, and releasing while already idle returns VISE_OK. Active overlay
+     * overlay, and releasing while already idle returns VISE_OK; after a launch,
+     * such a release under the id of the app that launch opened lets the home's
+     * pages turn again (an app that shows no screen of its own says it is done
+     * this way). Active overlay
      * state is automatically cleared (and home_change_generation incremented) on
      * phone unregister/close, new home registration, home-grid clear/fill, and
      * core restart. */

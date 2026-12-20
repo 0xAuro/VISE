@@ -7450,6 +7450,7 @@ private:
             vise::core::NearHook phone_text_hook{};
             vise::core::NearHook phone_contact_peek_hook{};
             vise::core::InlineHook phone_item_source_hook{};
+            vise::core::InlineHook phone_focus_pick_hook{};
             vise::core::JumpHook map_search_hook{};
             vise::core::CallHook map_style_test_hook{};
             vise::core::JumpHook map_sprite_lookup_hook{};
@@ -7828,6 +7829,46 @@ private:
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));
+
+            // Page turns keep the column. After the grid's refill the view's
+            // focus reset asks the grid's panel for its first tile through the
+            // focus pick (0x14232F000, called at 0x1457CEFB6 with its result
+            // at rsp+0x38, which the focus call at 0x1457CEFD3 takes); the
+            // detour turns that pick to the tile in the turn's column, on the
+            // phone grid's panel class (vtable 0x14631B7F0) only.
+            if (g_game_ui.phone_ready) {
+                constexpr std::array<uint8_t, 15> pick_prologue = {
+                    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                    0xEC, 0x40, 0x89, 0xCD, 0x4C, 0x89, 0xC1,
+                };
+                constexpr std::array<uint8_t, 49> reset_pick_and_focus = {
+                    0x88, 0x5C, 0x24, 0x28, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00,
+                    0x00, 0x00, 0x4D, 0x89, 0xE0, 0xE8, 0x45, 0x00, 0xB6, 0xFC,
+                    0x41, 0x8B, 0x44, 0x24, 0x0C, 0x45, 0x8B, 0x4C, 0x24, 0x08,
+                    0x4D, 0x8B, 0x04, 0x24, 0x4C, 0x89, 0xF9, 0x4C, 0x89, 0xF2,
+                    0x89, 0x44, 0x24, 0x20, 0xE8, 0x08, 0xC7, 0xB3, 0xFC,
+                };
+                const auto at = [matched_base](uint32_t rva) {
+                    return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
+                };
+                std::string hook_error = "the view's focus reset differs";
+                bool focus_pick_ok = false;
+                if (code_bytes_match(at(0x57CEFA7u), reset_pick_and_focus)) {
+                    hook_error.clear();
+                    vise::core::game_ui_phone_focus_pick_install(at(0x57CEFBBu), at(0x631B7F0u));
+                    focus_pick_ok = phone_focus_pick_hook.install(
+                        at(0x232F000u),
+                        reinterpret_cast<void*>(&vise::core::game_ui_phone_focus_pick),
+                        pick_prologue, pick_prologue.size(), &hook_error,
+                        &vise::core::game_ui_phone_focus_pick_original());
+                }
+                if (focus_pick_ok)
+                    log(VISE_LOG_INFO, "game ui phone: page turns keep the column (focus pick hook "
+                                       "installed)");
+                else
+                    log(VISE_LOG_WARN, "game ui phone: page turns land on the first tile (focus "
+                                       "pick hook not installed: " + hook_error + ")");
+            }
 
             // vise_core is already pinned for live detours and blip records.
             bool map_ok = false;
@@ -9212,6 +9253,8 @@ private:
                     std::string("game ui: map ") +
                         (map_removed ? "detour call still running" : "hooks left in place") +
                         "; vise_core stays loaded until the game exits");
+            // UI threads may still be in the pick: its trampoline stays.
+            (void)phone_focus_pick_hook.uninstall_keep_trampoline();
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();

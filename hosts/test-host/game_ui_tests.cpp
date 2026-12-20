@@ -119,12 +119,17 @@ struct Fake {
     int phone_notify_calls = 0;
     int phone_appended_calls = 0;
     int phone_removed_calls = 0;
+    int phone_cleared_calls = 0;
     uint32_t phone_removed_index = 0u;
-    std::array<uint8_t, 64u * 0x40u> phone_pool{};
+    // Fake game objects, each with its class pointer at +0. Words keep the pool
+    // 8-aligned, whatever the fields above it add up to (alignas on a member
+    // makes MSVC warn C4324).
+    std::array<uint64_t, 64u * 0x40u / 8u> phone_pool{};
     uint32_t phone_pool_used = 0u;
     uint8_t* phone_bound_object = nullptr;
     uint8_t* phone_grown_array = nullptr;
     bool phone_peek_has_event = false;
+    void (*phone_lock_hook)() = nullptr; // runs inside the next phone_lock
 };
 
 Fake g_fake;
@@ -562,6 +567,10 @@ void fake_settings_value_change(void*, void*)
 void fake_phone_lock(void* lock)
 {
     g_fake.calls.push_back(lock == &g_fake.lock_object ? "phone_lock" : "phone_lock?");
+    if (const auto hook = g_fake.phone_lock_hook) {
+        g_fake.phone_lock_hook = nullptr;
+        hook();
+    }
 }
 
 void fake_phone_unlock(void* lock)
@@ -572,6 +581,12 @@ void fake_phone_unlock(void* lock)
 void fake_phone_notify_field(void* field)
 {
     ++g_fake.phone_notify_calls;
+    g_fake.phone_fields.push_back(reinterpret_cast<uint64_t>(field));
+}
+
+void fake_phone_notify_cleared(void* field)
+{
+    ++g_fake.phone_cleared_calls;
     g_fake.phone_fields.push_back(reinterpret_cast<uint64_t>(field));
 }
 
@@ -595,7 +610,8 @@ void fake_phone_new(void** out, void* klass)
             *out = nullptr;
         return;
     }
-    uint8_t* const slot = g_fake.phone_pool.data() + g_fake.phone_pool_used * 0x40u;
+    uint8_t* const slot =
+        reinterpret_cast<uint8_t*>(g_fake.phone_pool.data()) + g_fake.phone_pool_used * 0x40u;
     ++g_fake.phone_pool_used;
     std::memset(slot, 0, 0x40u);
     *reinterpret_cast<void**>(slot) = klass;
@@ -726,7 +742,7 @@ GameUiGame fake_game()
     game.phone_lock = &fake_phone_lock;
     game.phone_unlock = &fake_phone_unlock;
     game.phone_notify_field = &fake_phone_notify_field;
-    game.phone_notify_cleared = nullptr;
+    game.phone_notify_cleared = &fake_phone_notify_cleared;
     game.phone_notify_appended = &fake_phone_notify_appended;
     game.phone_notify_removed = &fake_phone_notify_removed;
     game.phone_new = &fake_phone_new;
@@ -5622,6 +5638,42 @@ bool test_phone_stored_messages()
     return true;
 }
 
+// Page turns keep the column: Down lands on the new page's top row and Up on
+// the column's lowest tile (the bottom row, or the row above a short one); a
+// page with fewer tiles than the column lands on its last tile.
+bool test_phone_column_slot()
+{
+    struct Case {
+        uint32_t from;
+        bool down;
+        uint32_t count;
+        uint32_t slot;
+    };
+    constexpr Case cases[] = {
+        {14u, true, 5u, 2u},   // column 2 to a page of five
+        {12u, true, 16u, 0u},
+        {15u, true, 5u, 3u},
+        {15u, true, 3u, 2u},   // column 3 on a page of three: its last tile
+        {13u, true, 1u, 0u},
+        {11u, true, 2u, 1u},   // column 3 on a page of two
+        {0u, false, 16u, 12u}, // column 0 back to a full page
+        {2u, false, 16u, 14u},
+        {3u, false, 14u, 11u}, // a bottom row of two: column 3 ends a row higher
+        {2u, false, 14u, 10u},
+        {1u, false, 14u, 13u},
+        {0u, false, 14u, 12u},
+        {1u, false, 6u, 5u},
+        {0u, false, 6u, 4u},
+        {2u, false, 6u, 2u},   // column 2 has one tile on a page of six
+        {3u, false, 4u, 3u},   // a page of one row
+        {3u, false, 2u, 1u},   // a page of two: column 3 is short
+        {2u, false, 0u, 0u},
+    };
+    for (const Case& c : cases)
+        CHECK(game_ui_phone_column_slot(c.from, c.down, c.count) == c.slot);
+    return true;
+}
+
 bool test_phone_app_multipage()
 {
     reset_fake();
@@ -5685,6 +5737,8 @@ bool test_phone_app_multipage()
             *reinterpret_cast<uint32_t*>(items[i] + 8u) = 0x1000u + i;
             *reinterpret_cast<uint32_t*>(items[i] + 0xCu) = 0x2000u + i;
             *reinterpret_cast<uint64_t*>(items[i] + 0x10u) = 0x3000u + i;
+            std::memset(items[i] + 0x18u, 0, 8u); // a fresh tile: no dot, no pulse,
+            items[i][0x19u] = 1u;                 // and an available app
             *reinterpret_cast<void**>(array + 0x28u + i * 8u) = wrappers[i];
         }
     };
@@ -5725,6 +5779,11 @@ bool test_phone_app_multipage()
         uint32_t ev[6] = {0x984750E7u, idx, id};
         return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
     };
+    // A stock tile's focus is recorded but goes on to the script untouched.
+    auto focus_stock = [&](uint32_t idx, uint32_t id) -> bool {
+        uint32_t ev[6] = {0x984750E7u, idx, id};
+        return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0x984750E7u;
+    };
     auto drain_empty_peek = [&]() {
         uint32_t empty[6] = {};
         (void)game_ui_phone_event_peek(channel, empty);
@@ -5734,6 +5793,28 @@ bool test_phone_app_multipage()
         const bool ok = game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
         drain_empty_peek();
         return ok;
+    };
+
+    // The view's side of a page turn: a panel of the phone grid's class whose
+    // children are the tiles. After the refill the view's focus reset picks
+    // the panel's first tile; VISE turns that pick to the column's tile.
+    alignas(8) static uint8_t grid_panel_class[16]{};
+    alignas(8) static uint8_t other_panel_class[16]{};
+    alignas(8) uint8_t view_panel[0x180]{};
+    alignas(8) uint8_t view_tiles[16][0x80]{};
+    void* view_children[16]{};
+    *reinterpret_cast<void**>(view_panel) = grid_panel_class;
+    *reinterpret_cast<void**>(view_panel + 0x170u) = view_children;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        view_children[i] = view_tiles[i];
+        *reinterpret_cast<void**>(view_tiles[i] + 0x70u) = view_panel;
+    }
+    game_ui_phone_focus_pick_install(nullptr, grid_panel_class);
+    auto view_reset = [&](uint32_t count) -> GameUiFocusPick {
+        *reinterpret_cast<uint32_t*>(view_panel + 0x16Cu) = count;
+        GameUiFocusPick pick{view_tiles[0], 0, -1, 0, -1};
+        (void)game_ui_phone_column_pick(runtime, pick);
+        return pick;
     };
 
     reset_stock_grid(12u); // 4 free slots in room 16
@@ -5765,7 +5846,9 @@ bool test_phone_app_multipage()
     uint32_t opened = 0u;
     CHECK(api->phone_app_poll(api->ctx, ids[2], &opened) == VISE_OK && opened == ids[2]);
 
-    // 2. > single-page capacity: add 6 more apps (10 total -> 4 pages of 3,3,3,1 + pager).
+    // 2. More apps than free slots: full pages, no pager tile. 10 apps, 12 stock
+    // tiles, 4 free slots: page 1 is the stock tiles and ids[0..3], page 2 is
+    // ids[4..9] from slot 0, over the stock tiles.
     for (uint32_t i = 4u; i < 10u; ++i) {
         char name[32] = {};
         char label[32] = {};
@@ -5779,113 +5862,353 @@ bool test_phone_app_multipage()
     trigger_fill();
     CHECK(grid_count() == 16u);
     const uint32_t pool_after_fill = g_fake.phone_pool_used;
-    // Page 1: [Pager("Next Page (2/4)"), app_0, app_1, app_2]
-    CHECK(tile_id(12u) == phone_pager_app_id);
-    CHECK(tile_icon(12u) != 0u);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (2/4)");
-    CHECK(tile_id(13u) == ids[0] && tile_id(14u) == ids[1] && tile_id(15u) == ids[2]);
-    // Set a notification dot on app_1 and lock app_1 to verify preservation across page cycles.
-    tile_item(14u)[0x18u] = 1u;
+    for (uint32_t i = 0u; i < 4u; ++i)
+        CHECK(tile_id(12u + i) == ids[i]);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        CHECK(tile_id(i) != phone_pager_app_id);
+    vise_gameui_phone_home_v1 snapshot{};
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 2u &&
+          snapshot.page_index == 0u && snapshot.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_PAGER);
+    // A dot and a lock on app_1 (slot 13) survive the pages.
+    tile_item(13u)[0x18u] = 1u;
     CHECK(api->phone_app_lock(api->ctx, ids[1], 1) == VISE_OK);
 
-    // Focus pager, click through Page 1 -> 2 -> 3 -> 4 -> 1 with ZERO VM allocations!
-    CHECK(focus_tile(12u, phone_pager_app_id));
-    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (2/4)");
-    CHECK(launch_focused()); // -> Page 2
+    static bool keys[256] = {};
+    game_ui_set_phone_key_source(+[](int vk) noexcept { return vk >= 0 && vk < 256 && keys[vk]; });
+    constexpr int key_down = 0x28;
+    constexpr int key_up = 0x26;
+    auto tick = [&]() { game_ui_game_thread_tick(runtime); };
+    constexpr int release_ticks = 5; // the turn comes on the 5th tick after the key up
+    auto press = [&](int vk) {
+        tick();
+        keys[vk] = true;
+        tick();
+        keys[vk] = false;
+        for (int i = 0; i < release_ticks; ++i)
+            tick();
+    };
+    auto shown_label = [&]() { return lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)); };
+    // A script can open an app before the first tick meets a new home: that
+    // launch holds the pages past that tick too, until the next focus.
+    CHECK(api->phone_open_app(api->ctx, ids[0], nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, ids[0], &opened) == VISE_OK && opened == ids[0]);
+    tick(); // the first tick only meets the home
+    CHECK(runtime.phone_nav_paused.load());
+
+    // Down off a row above the bottom one turns nothing.
+    CHECK(focus_stock(9u, 0x1009u));
+    CHECK(!runtime.phone_nav_paused.load());
+    press(key_down);
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u);
+    // Nor does the press that moves the focus onto the bottom row.
+    CHECK(focus_stock(9u, 0x1009u));
+    tick();
+    keys[key_down] = true;
+    CHECK(focus_tile(13u, ids[1]));
+    tick();
+    keys[key_down] = false;
+    tick();
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u);
+    // The stock apps are available but app 2, which shows faded (its
+    // wrapper keeps that look whatever its item says).
+    for (uint32_t i = 0u; i < 12u; ++i)
+        items[i][0x19u] = i == 2u ? 0u : 1u;
+    uint8_t* const app0_item = tile_item(12u);
+    // The press only arms the turn: the page turns a few ticks after the
+    // key comes up.
+    CHECK(focus_tile(13u, ids[1]));
+    tick();
+    keys[key_down] = true;
+    tick();
+    tick();
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u);
+    const int cleared_before = g_fake.phone_cleared_calls;
+    const int appended_before = g_fake.phone_appended_calls;
+    keys[key_down] = false;
+    for (int i = 1; i < release_ticks; ++i)
+        tick();
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u);
+    tick();
+    // Page 2 from slot 0: the grid emptied and filled again, so the view
+    // makes every tile anew. Stock app 2's faded wrapper is parked, and the
+    // first parked wrapper of ours shows a tile in its place.
     CHECK(g_fake.phone_pool_used == pool_after_fill);
-    CHECK(grid_count() == 16u);
-    CHECK(tile_id(12u) == phone_pager_app_id);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (3/4)");
-    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (3/4)");
-    CHECK(tile_id(13u) == ids[3] && tile_id(14u) == ids[4] && tile_id(15u) == ids[5]);
-    CHECK(tile_icon(14u) == 0xA004ull);
-    // Launch app_4 on Page 2; ensure only app_4 receives the event.
-    CHECK(focus_tile(14u, ids[4]));
-    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "App 4");
+    CHECK(grid_count() == 6u);
+    CHECK(g_fake.phone_cleared_calls == cleared_before + 1 &&
+          g_fake.phone_appended_calls == appended_before + 6);
+    for (uint32_t i = 0u; i < 6u; ++i)
+        CHECK(tile_id(i) == ids[4u + i] && tile_icon(i) == 0xA004ull + i &&
+              tile_item(i)[0x19u] == 1u);
+    CHECK(tile_item(2u) == app0_item && tile_item(12u) == items[2]);
+    CHECK(*reinterpret_cast<uint32_t*>(items[2] + 8u) == 0x1002u && items[2][0x19u] == 0u);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_index == 1u &&
+          snapshot.count == 6u && snapshot.apps[0].custom && snapshot.apps[0].id == ids[4]);
+    // The view puts its focus on the first tile and says so; when it says
+    // nothing, VISE takes the first tile as focused after half a second.
+    vise_gameui_phone_app_v1 picked{};
+    for (int i = 0; i < 29; ++i)
+        tick();
+    CHECK(shown_label() != "App 4");
+    tick();
+    CHECK(shown_label() == "App 4");
+    CHECK(api->phone_selected_app(api->ctx, &picked) == VISE_OK && picked.id == ids[4] &&
+          picked.slot == 0u && picked.custom);
+    // A focus moved while the key is down, or before the turn after it came
+    // up, calls the turn off.
+    CHECK(focus_tile(0u, ids[4]));
+    tick();
+    keys[key_up] = true;
+    tick();
+    CHECK(focus_tile(1u, ids[5]));
+    tick();
+    keys[key_up] = false;
+    for (int i = 0; i < release_ticks + 2; ++i)
+        tick();
+    CHECK(grid_count() == 6u && tile_id(0u) == ids[4]);
+    CHECK(focus_tile(0u, ids[4]));
+    tick();
+    keys[key_up] = true;
+    tick();
+    keys[key_up] = false;
+    tick();
+    tick();
+    CHECK(focus_tile(1u, ids[5]));
+    for (int i = 0; i < release_ticks + 2; ++i)
+        tick();
+    CHECK(grid_count() == 6u && tile_id(0u) == ids[4]);
+    // An app of ours on a stock slot gets its own focus and launch.
+    CHECK(focus_tile(2u, ids[6]));
+    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "App 6");
     CHECK(launch_focused());
-    CHECK(api->phone_app_poll(api->ctx, ids[4], &opened) == VISE_OK && opened == ids[4]);
-    CHECK(api->phone_app_poll(api->ctx, ids[1], &opened) == VISE_OK && opened == 0u);
-
-    // Advance to Page 3 -> Page 4 (partial page: 1 pager + 1 app = 14 tiles total, no blank tiles)
-    CHECK(focus_tile(12u, phone_pager_app_id));
-    CHECK(launch_focused()); // -> Page 3
-    CHECK(grid_count() == 16u);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (4/4)");
-    CHECK(tile_id(13u) == ids[6] && tile_id(14u) == ids[7] && tile_id(15u) == ids[8]);
-
-    CHECK(launch_focused()); // -> Page 4 (partial!)
-    CHECK(g_fake.phone_pool_used == pool_after_fill);
-    CHECK(grid_count() == 14u);
-    CHECK(tile_id(12u) == phone_pager_app_id);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (1/4)");
-    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (1/4)");
-    CHECK(tile_id(13u) == ids[9] && tile_icon(13u) == 0xA009ull);
-    CHECK(focus_tile(13u, ids[9]));
+    CHECK(api->phone_app_poll(api->ctx, ids[6], &opened) == VISE_OK && opened == ids[6]);
+    // After a launch the pages hold until the next focus (an app is open).
+    press(key_up);
+    CHECK(grid_count() == 6u);
+    // So does a launch through the API, and the next focus ends that hold too.
+    CHECK(focus_tile(1u, ids[5]));
+    CHECK(api->phone_open_app(api->ctx, ids[5], nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, ids[5], &opened) == VISE_OK && opened == ids[5]);
+    press(key_up);
+    CHECK(grid_count() == 6u);
+    // An app that shows nothing over the home says it is done with a release
+    // under its own id, nothing claimed (on a page with a single tile the focus
+    // could not move to end the hold); another app's release leaves the hold.
+    CHECK(api->phone_overlay_set(api->ctx, ids[6], 0, nullptr) == VISE_OK);
+    CHECK(runtime.phone_nav_paused.load());
+    CHECK(api->phone_overlay_set(api->ctx, ids[5], 0, nullptr) == VISE_OK);
+    CHECK(!runtime.phone_nav_paused.load());
+    // A launch from the tile holds for the app on it the same way.
+    CHECK(focus_tile(2u, ids[6]));
     CHECK(launch_focused());
-    CHECK(api->phone_app_poll(api->ctx, ids[9], &opened) == VISE_OK && opened == ids[9]);
-
-    // Wrap Page 4 -> Page 1 and verify app_1 dot + lock + icon + label were preserved.
-    CHECK(focus_tile(12u, phone_pager_app_id));
-    CHECK(launch_focused()); // -> Page 1
+    CHECK(api->phone_app_poll(api->ctx, ids[6], &opened) == VISE_OK && opened == ids[6]);
+    CHECK(api->phone_overlay_set(api->ctx, ids[5], 0, nullptr) == VISE_OK);
+    CHECK(runtime.phone_nav_paused.load());
+    CHECK(api->phone_overlay_set(api->ctx, ids[6], 0, nullptr) == VISE_OK);
+    CHECK(!runtime.phone_nav_paused.load());
+    // A launch made while a screen is claimed holds past that claim's release,
+    // which ends only a hold made before the claim. A new label for the claim
+    // up is no new claim; another token's claim is one.
+    constexpr uint32_t screen_token = 0x53430001u;
+    constexpr uint32_t other_token = 0x53430002u;
+    CHECK(api->phone_overlay_set(api->ctx, screen_token, 1, "Screen") == VISE_OK);
+    CHECK(api->phone_open_app(api->ctx, ids[5], nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, ids[5], &opened) == VISE_OK && opened == ids[5]);
+    CHECK(api->phone_overlay_set(api->ctx, screen_token, 1, "Screen 2") == VISE_OK);
+    CHECK(api->phone_overlay_set(api->ctx, screen_token, 0, nullptr) == VISE_OK);
+    CHECK(runtime.phone_nav_paused.load());
+    CHECK(api->phone_overlay_set(api->ctx, screen_token, 1, "Screen") == VISE_OK);
+    CHECK(api->phone_open_app(api->ctx, ids[5], nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, ids[5], &opened) == VISE_OK && opened == ids[5]);
+    CHECK(api->phone_overlay_set(api->ctx, other_token, 1, "Other") == VISE_OK);
+    CHECK(api->phone_overlay_set(api->ctx, 0u, 0, nullptr) == VISE_OK);
+    CHECK(!runtime.phone_nav_paused.load());
+    // Held again for what follows, where the next focus ends the hold.
+    CHECK(api->phone_open_app(api->ctx, ids[5], nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, ids[5], &opened) == VISE_OK && opened == ids[5]);
+    // The script sets stock app 0's dot meanwhile (its item shows app_4 now).
+    items[0][0x18u] = 1u;
+    // The collector moves two wrappers meanwhile and updates the storage's
+    // references to them: stock app 0's, in its own slot, and stock app 2's
+    // faded one, parked in slot 12. Page 1 takes them from the storage, not
+    // from addresses kept since the last turn.
+    alignas(8) uint8_t moved[2][0x20]{};
+    CHECK(*reinterpret_cast<void**>(array + 0x28u) == wrappers[0] &&
+          *reinterpret_cast<void**>(array + 0x28u + 12u * 8u) == wrappers[2]);
+    std::memcpy(moved[0], wrappers[0], sizeof(moved[0]));
+    std::memcpy(moved[1], wrappers[2], sizeof(moved[1]));
+    *reinterpret_cast<void**>(array + 0x28u) = moved[0];
+    *reinterpret_cast<void**>(array + 0x28u + 12u * 8u) = moved[1];
+    std::memset(wrappers[0], 0, sizeof(wrappers[0]));
+    std::memset(wrappers[2], 0, sizeof(wrappers[2]));
+    // Up on the top row: page 1, the stock tiles back, the focus on the bottom row.
+    // A refused launch through the API starts no hold.
+    CHECK(focus_tile(1u, ids[5]));
+    CHECK(api->phone_open_app(api->ctx, 0u, "no_such_app") == VISE_ERR_NOT_FOUND);
+    press(key_up);
+    // The view's reset picks the first tile; VISE turns the pick to the bottom
+    // row's tile in the column the turn came from (slot 1: slot 13), once.
+    const GameUiFocusPick up_pick = view_reset(16u);
+    CHECK(up_pick.widget == view_tiles[13] && up_pick.index == 13 && up_pick.index_b == -1 &&
+          up_pick.position == 13 && up_pick.position_b == -1);
+    CHECK(view_reset(16u).widget == view_tiles[0]);
     CHECK(g_fake.phone_pool_used == pool_after_fill);
     CHECK(grid_count() == 16u);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (2/4)");
-    CHECK(tile_id(13u) == ids[0] && tile_id(14u) == ids[1] && tile_id(15u) == ids[2]);
-    CHECK(tile_item(14u)[0x18u] == 1u); // dot preserved!
-    CHECK(focus_tile(14u, ids[1]));
-    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x44u) == 0x29A913F4u); // lock preserved!
+    CHECK(*reinterpret_cast<void**>(array + 0x28u) == moved[0] &&
+          *reinterpret_cast<void**>(array + 0x28u + 2u * 8u) == moved[1]);
+    for (uint32_t i = 0u; i < 12u; ++i)
+        CHECK(tile_item(i) == items[i] && tile_id(i) == 0x1000u + i &&
+              tile_label(i) == 0x2000u + i && tile_icon(i) == 0x3000ull + i &&
+              items[i][0x19u] == (i == 2u ? 0u : 1u));
+    CHECK(items[0][0x18u] == 1u); // the script's newer dot is kept
+    CHECK(items[1][0x18u] == 0u);
+    CHECK(tile_item(12u) == app0_item); // the fill's order is back
+    for (uint32_t i = 0u; i < 4u; ++i)
+        CHECK(tile_id(12u + i) == ids[i]);
+    CHECK(tile_item(13u)[0x18u] == 1u); // app_1's dot is kept
+    CHECK(focus_tile(13u, ids[1]));
+    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x44u) == 0x29A913F4u); // and its lock
     CHECK(fields[0x98u] == 0u);
-
-    // 3. Removing the sole app on the last page clamps active page back to Page 3 cleanly.
-    CHECK(focus_tile(12u, phone_pager_app_id));
-    CHECK(launch_focused()); // Page 2
-    CHECK(launch_focused()); // Page 3
-    CHECK(launch_focused()); // Page 4 (ids[9] only)
-    CHECK(grid_count() == 14u);
-    CHECK(api->phone_app_remove(api->ctx, ids[9]) == VISE_OK);
-    CHECK(g_fake.phone_pool_used == pool_after_fill);
-    CHECK(grid_count() == 16u); // clamped to full Page 3 (ids[6..8])
-    CHECK(tile_id(12u) == phone_pager_app_id);
-    CHECK(lookup_text(tile_label(12u)) == "Next Page (1/3)");
-    CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (1/3)");
-    CHECK(tile_id(13u) == ids[6] && tile_id(14u) == ids[7] && tile_id(15u) == ids[8]);
-
-    // 4. Removing apps back within single-page capacity (4 apps) collapses pager completely.
-    CHECK(api->phone_app_remove(api->ctx, ids[1]) == VISE_OK); // 8 left
-    CHECK(api->phone_app_remove(api->ctx, ids[3]) == VISE_OK); // 7 left
-    CHECK(api->phone_app_remove(api->ctx, ids[5]) == VISE_OK); // 6 left
-    CHECK(api->phone_app_remove(api->ctx, ids[7]) == VISE_OK); // 5 left (still paged)
-    CHECK(tile_id(12u) == phone_pager_app_id);
-    CHECK(api->phone_app_remove(api->ctx, ids[8]) == VISE_OK); // 4 left -> collapses!
+    // Up on the first page and Down on the last page's bottom row turn nothing.
+    CHECK(focus_stock(2u, 0x1002u));
+    press(key_up);
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u);
+    // An overlay claimed after the tick looked, while the turn waited for the
+    // UI lock (the render thread can claim one then), calls the turn off.
+    static decltype(api) lock_api = nullptr;
+    static bool lock_claimed = false;
+    static constexpr uint32_t late_token = 0x4C540001u;
+    lock_api = api;
+    lock_claimed = false;
+    CHECK(focus_tile(13u, ids[1]));
+    tick();
+    keys[key_down] = true;
+    tick();
+    keys[key_down] = false;
+    for (int i = 1; i < release_ticks; ++i)
+        tick();
+    g_fake.phone_lock_hook = +[]() {
+        lock_claimed = lock_api->phone_overlay_set(lock_api->ctx, late_token, 1, "Late") == VISE_OK;
+    };
+    tick();
+    CHECK(lock_claimed && g_fake.phone_lock_hook == nullptr);
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u && tile_id(13u) == ids[1]);
+    CHECK(api->phone_overlay_set(api->ctx, late_token, 0, nullptr) == VISE_OK);
+    // So does a launch made meanwhile.
+    static uint32_t lock_open = 0u;
+    lock_open = ids[2];
+    lock_claimed = false;
+    CHECK(focus_tile(13u, ids[1]));
+    tick();
+    keys[key_down] = true;
+    tick();
+    keys[key_down] = false;
+    for (int i = 1; i < release_ticks; ++i)
+        tick();
+    g_fake.phone_lock_hook = +[]() {
+        lock_claimed = lock_api->phone_open_app(lock_api->ctx, lock_open, nullptr) == VISE_OK;
+    };
+    tick();
+    CHECK(lock_claimed && runtime.phone_nav_paused.load());
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u && tile_id(13u) == ids[1]);
+    CHECK(api->phone_app_poll(api->ctx, ids[2], &opened) == VISE_OK && opened == ids[2]);
+    CHECK(api->phone_overlay_set(api->ctx, ids[2], 0, nullptr) == VISE_OK);
+    CHECK(!runtime.phone_nav_paused.load());
+    // A turn cut short keeps what it wrote. Page 2 writes app_7 into stock
+    // app 3's item, which is then of another class for a turn: Up puts the
+    // fill's order back and stock apps 0 and 1, and stops at app 3. The next
+    // turn finds the wrappers where that one left them and puts back only the
+    // stock tiles still covered. (Without the field notify a turn writes
+    // nothing at all: each in-place write would write its tile, then fail.)
+    const auto notify_field = runtime.game.phone_notify_field;
+    CHECK(focus_tile(13u, ids[1]));
+    runtime.game.phone_notify_field = nullptr;
+    press(key_down);
+    runtime.game.phone_notify_field = notify_field;
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u && tile_item(2u) == items[2]);
+    CHECK(focus_tile(13u, ids[1]));
+    press(key_down);
+    (void)view_reset(6u);
+    CHECK(grid_count() == 6u && tile_id(3u) == ids[7] && tile_item(2u) == app0_item);
+    *reinterpret_cast<void**>(items[3]) = wrapper_class;
+    CHECK(focus_tile(3u, ids[7]));
+    press(key_up);
+    CHECK(grid_count() == 6u && tile_id(0u) == 0x1000u && tile_id(1u) == 0x1001u &&
+          tile_item(2u) == items[2] && tile_item(12u) == app0_item && tile_id(3u) == ids[7]);
+    *reinterpret_cast<void**>(items[3]) = item_class;
+    CHECK(focus_tile(3u, ids[7]));
+    press(key_up);
+    (void)view_reset(16u);
     CHECK(grid_count() == 16u);
-    CHECK(tile_id(12u) == ids[0]);
-    CHECK(tile_id(13u) == ids[2]);
-    CHECK(tile_id(14u) == ids[4]);
-    CHECK(tile_id(15u) == ids[6]);
-    CHECK(*reinterpret_cast<uint32_t*>(fields + 0x44u) == 111u); // pager focus restored!
+    for (uint32_t i = 0u; i < 12u; ++i)
+        CHECK(tile_item(i) == items[i] && tile_id(i) == 0x1000u + i &&
+              tile_label(i) == 0x2000u + i && tile_icon(i) == 0x3000ull + i);
+    CHECK(tile_item(12u) == app0_item && items[2][0x19u] == 0u);
+    for (uint32_t i = 0u; i < 4u; ++i)
+        CHECK(tile_id(12u + i) == ids[i]);
+    CHECK(focus_tile(13u, ids[1]));
+    press(key_down);
+    CHECK(grid_count() == 6u && tile_id(0u) == ids[4]);
+    // Down from slot 13 (column 1): a pick on another panel class, or on the
+    // grid at another count, is left alone; the phone's own reset lands on
+    // slot 1.
+    *reinterpret_cast<void**>(view_panel) = other_panel_class;
+    CHECK(view_reset(6u).widget == view_tiles[0]);
+    *reinterpret_cast<void**>(view_panel) = grid_panel_class;
+    CHECK(view_reset(16u).widget == view_tiles[0]);
+    const GameUiFocusPick down_pick = view_reset(6u);
+    CHECK(down_pick.widget == view_tiles[1] && down_pick.index == 1 && down_pick.position == 1);
+    // No focus event after it: VISE takes the column's tile as focused.
+    for (int i = 0; i < 30; ++i)
+        tick();
+    CHECK(shown_label() == "App 5");
+    CHECK(api->phone_selected_app(api->ctx, &picked) == VISE_OK && picked.id == ids[5] &&
+          picked.slot == 1u && picked.custom);
+    CHECK(focus_tile(5u, ids[9]));
+    press(key_down);
+    CHECK(grid_count() == 6u && tile_id(5u) == ids[9]);
+
+    // 3. Removing apps while page 2 is up shrinks it; with 4 apps left it is
+    // gone and page 1 comes back with its stock tiles.
+    CHECK(api->phone_app_remove(api->ctx, ids[9]) == VISE_OK);
+    CHECK(grid_count() == 5u && tile_id(4u) == ids[8]);
+    CHECK(api->phone_app_remove(api->ctx, ids[4]) == VISE_OK);
+    CHECK(grid_count() == 4u && tile_id(0u) == ids[5]);
+    CHECK(api->phone_app_remove(api->ctx, ids[5]) == VISE_OK);
+    CHECK(api->phone_app_remove(api->ctx, ids[6]) == VISE_OK);
+    CHECK(api->phone_app_remove(api->ctx, ids[7]) == VISE_OK);
+    CHECK(grid_count() == 1u && tile_id(0u) == ids[8]);
+    CHECK(api->phone_app_remove(api->ctx, ids[8]) == VISE_OK); // 4 left: one page
+    CHECK(g_fake.phone_pool_used == pool_after_fill);
+    CHECK(grid_count() == 16u);
+    for (uint32_t i = 0u; i < 12u; ++i)
+        CHECK(tile_id(i) == 0x1000u + i);
+    for (uint32_t i = 0u; i < 4u; ++i)
+        CHECK(tile_id(12u + i) == ids[i]);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 1u &&
+          snapshot.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_NONE);
 
     // Deterministic registration order after remove + add: new app goes at the end.
-    CHECK(api->phone_app_remove(api->ctx, ids[2]) == VISE_OK); // 3 left: 0, 4, 6
+    CHECK(api->phone_app_remove(api->ctx, ids[2]) == VISE_OK); // 3 left: 0, 1, 3
     CHECK(grid_count() == 15u);
     uint32_t newcomer = 0u;
     CHECK(api->phone_app_add(api->ctx, "app_new", "Newcomer", 0xBEEFull, &newcomer) == VISE_OK);
     reset_stock_grid(12u);
     trigger_fill();
     CHECK(grid_count() == 16u);
-    CHECK(tile_id(12u) == ids[0] && tile_id(13u) == ids[4] && tile_id(14u) == ids[6] &&
+    CHECK(tile_id(12u) == ids[0] && tile_id(13u) == ids[1] && tile_id(14u) == ids[3] &&
           tile_id(15u) == newcomer);
 
-    // Issue #335 regression: 14 stock tiles, 16-slot grid (2 free slots), 4 custom apps.
-    // Two duplicate Accept peeks on the same script record without an empty peek between them
-    // must advance only ONE page (1 -> 2 -> 3 -> 4 -> 1), never skipping pages 2 and 4.
+    // 4. Tight late-game grid (14 stock apps in room 16, 2 free slots), 5 apps:
+    // page 1 has two of them, page 2 the other three.
+    uint32_t extra_a = 0u;
+    CHECK(api->phone_app_add(api->ctx, "app_extra", "Extra", 0xC001ull, &extra_a) == VISE_OK);
     reset_stock_grid(14u);
     trigger_fill();
-    CHECK(grid_count() == 16u);
-    CHECK(tile_id(14u) == phone_pager_app_id);
-    CHECK(tile_id(15u) == ids[0]);
-    // A second peek of a tile Accept must not leave a pending launch
-    // for the old app when the player advances the page.
-    CHECK(focus_tile(15u, ids[0]));
+    CHECK(grid_count() == 16u && tile_id(14u) == ids[0] && tile_id(15u) == ids[1]);
+    // A second peek of a tile Accept queues no second launch, and the same
+    // record after a queue drain is a new tap. The launch holds page turns
+    // until the next focus.
+    CHECK(focus_tile(14u, ids[0]));
     uint32_t tap[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
     CHECK(game_ui_phone_event_peek(channel, tap) == 1u && tap[0] == 0u);
     tap[0] = 0xB841988Cu;
@@ -5893,50 +6216,27 @@ bool test_phone_app_multipage()
     drain_empty_peek();
     CHECK(api->phone_app_poll(api->ctx, ids[0], &opened) == VISE_OK && opened == ids[0]);
     CHECK(api->phone_app_poll(api->ctx, ids[0], &opened) == VISE_OK && opened == 0u);
-
-    // The same record after a queue drain is a new tap.
     tap[0] = 0xB841988Cu;
     CHECK(game_ui_phone_event_peek(channel, tap) == 1u && tap[0] == 0u);
     drain_empty_peek();
     CHECK(api->phone_app_poll(api->ctx, ids[0], &opened) == VISE_OK && opened == ids[0]);
+    CHECK(focus_tile(15u, ids[1]));
+    press(key_down);
+    CHECK(grid_count() == 3u && tile_id(0u) == ids[3] && tile_id(1u) == newcomer &&
+          tile_id(2u) == extra_a);
+    CHECK(focus_tile(2u, extra_a));
+    press(key_up);
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u && tile_id(2u) == 0x1002u &&
+          tile_id(14u) == ids[0] && tile_id(15u) == ids[1]);
 
-    CHECK(focus_tile(14u, phone_pager_app_id));
-    const uint32_t expected_order[4] = {ids[4], ids[6], newcomer, ids[0]};
-    for (uint32_t step = 0u; step < 4u; ++step) {
-        uint32_t dup_ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
-        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
-        // Immediate duplicate Accept in the same record before queue drains must be ignored.
-        dup_ev[0] = 0xB841988Cu;
-        dup_ev[2] = 0xE15DE0A1u;
-        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
-        CHECK(tile_id(15u) == expected_order[step]);
-        CHECK(api->phone_app_poll(api->ctx, ids[0], &opened) == VISE_OK && opened == 0u);
-        drain_empty_peek();
-    }
-
-    // 5. Tight late-game grid (14 stock apps in room 16 -> 2 free slots -> page_size = 1).
-    uint32_t extra_a = 0u;
-    CHECK(api->phone_app_add(api->ctx, "app_extra", "Extra", 0xC001ull, &extra_a) == VISE_OK);
-    reset_stock_grid(14u); // 2 free slots, 5 apps -> 5 pages of 1 app + pager
-    trigger_fill();
-    CHECK(grid_count() == 16u);
-    const std::array<uint32_t, 5> expected5 = {ids[0], ids[4], ids[6], newcomer, extra_a};
-    CHECK(focus_tile(14u, phone_pager_app_id));
-    for (uint32_t p = 0u; p < 5u; ++p) {
-        CHECK(tile_id(14u) == phone_pager_app_id);
-        CHECK(tile_id(15u) == expected5[p]);
-        CHECK(launch_focused());
-    }
-    CHECK(tile_id(15u) == expected5[0]); // wrapped cleanly to page 1
-
-    // 6. Capacity cap (32 custom apps max, 33rd returns OUT_OF_MEMORY) + pager id safety.
+    // 5. Capacity cap (32 custom apps max, 33rd returns OUT_OF_MEMORY) + pager id safety.
     CHECK(api->phone_app_remove(api->ctx, phone_pager_app_id) == VISE_ERR_NOT_FOUND);
     CHECK(api->phone_app_poll(api->ctx, phone_pager_app_id, &opened) == VISE_ERR_NOT_FOUND);
     CHECK(api->phone_app_lock(api->ctx, phone_pager_app_id, 1) == VISE_ERR_NOT_FOUND);
     uint32_t bad_clone = 0u;
     CHECK(api->phone_app_add_clone(api->ctx, "bad_pager_clone", "Bad", 0xAAull,
                                    phone_pager_app_id, &bad_clone) == VISE_ERR_INVALID_ARG);
-    std::vector<uint32_t> all_ids = {ids[0], ids[4], ids[6], newcomer, extra_a};
+    std::vector<uint32_t> all_ids = {ids[0], ids[1], ids[3], newcomer, extra_a};
     for (std::size_t i = all_ids.size(); i < phone_max_apps; ++i) {
         char name[32] = {};
         char label[32] = {};
@@ -5951,76 +6251,268 @@ bool test_phone_app_multipage()
     CHECK(api->phone_app_add(api->ctx, "cap_overflow", "Overflow", 0xE000ull, &overflow_id) ==
           VISE_ERR_OUT_OF_MEMORY);
     CHECK(overflow_id == 0u);
-    // Walk all 11 pages (32 apps with 4 free slots -> page_size 3: 10*3 + 2).
+    // 32 apps with 4 free slots: page 1 has 4, page 2 has 16, page 3 has 12.
     reset_stock_grid(12u);
     trigger_fill();
-    CHECK(focus_tile(12u, phone_pager_app_id));
-    std::size_t seen = 0u;
-    for (uint32_t p = 0u; p < 11u; ++p) {
-        const uint32_t expected_apps = p < 10u ? 3u : 2u;
-        CHECK(grid_count() == 12u + 1u + expected_apps);
-        for (uint32_t k = 0u; k < expected_apps; ++k) {
-            CHECK(tile_id(13u + k) == all_ids[seen]);
-            ++seen;
-        }
-        CHECK(launch_focused());
-    }
-    CHECK(seen == phone_max_apps);
-    CHECK(tile_id(13u) == all_ids[0]); // wrapped cleanly to page 1
+    const uint32_t pool_32 = g_fake.phone_pool_used;
+    CHECK(grid_count() == 16u);
+    for (uint32_t k = 0u; k < 4u; ++k)
+        CHECK(tile_id(12u + k) == all_ids[k]);
+    CHECK(focus_tile(12u, all_ids[0]));
+    press(key_down);
+    CHECK(grid_count() == 16u);
+    for (uint32_t k = 0u; k < 16u; ++k)
+        CHECK(tile_id(k) == all_ids[4u + k]);
+    CHECK(focus_tile(12u, all_ids[16]));
+    press(key_down);
+    CHECK(grid_count() == 12u);
+    for (uint32_t k = 0u; k < 12u; ++k)
+        CHECK(tile_id(k) == all_ids[20u + k]);
+    CHECK(g_fake.phone_pool_used == pool_32);
 
-    vise_gameui_phone_home_v1 snapshot{};
     vise_gameui_phone_app_v1 selected{};
     CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
-    CHECK(snapshot.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_PAGER && snapshot.free_slots == 4u);
+    CHECK(snapshot.overflow_mode == VISE_GAMEUI_PHONE_OVERFLOW_PAGER && snapshot.free_slots == 4u &&
+          snapshot.page_count == 3u && snapshot.page_index == 2u && snapshot.count == 12u);
+    CHECK(focus_tile(3u, all_ids[23]));
     CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
-    CHECK(selected.id == phone_pager_app_id && selected.slot == 12u);
+    CHECK(selected.id == all_ids[23] && selected.slot == 3u && selected.custom);
 
-    // One free wrapper must serve every registered app without another allocation.
+    // A controller turns the pages too: its D-pad, or its left stick leaning
+    // up or down past half way and more than sideways.
+    static GameUiPhonePad pad_now{};
+    game_ui_set_phone_pad_source(+[](GameUiPhonePad& pad) noexcept {
+        pad = pad_now;
+        return true;
+    });
+    auto pad_press = [&](uint16_t buttons, int16_t x, int16_t y) {
+        tick();
+        pad_now = GameUiPhonePad{buttons, x, y};
+        tick();
+        pad_now = GameUiPhonePad{};
+        for (int i = 0; i < release_ticks; ++i)
+            tick();
+    };
+    auto shows_page = [&](uint32_t first, uint32_t count) {
+        if (grid_count() != count)
+            return false;
+        for (uint32_t k = 0u; k < count; ++k) {
+            if (tile_id(k) != all_ids[first + k])
+                return false;
+        }
+        return true;
+    };
+    pad_press(0u, 20000, 18000); // more sideways than up
+    CHECK(shows_page(20u, 12u));
+    pad_press(0u, 0, 12000); // not half way up
+    CHECK(shows_page(20u, 12u));
+    pad_press(0u, 0, 20000); // the stick up: page 2
+    CHECK(shows_page(4u, 16u));
+    CHECK(focus_tile(1u, all_ids[5]));
+    pad_press(0x0001u, 0, 0); // the D-pad up: page 1
+    CHECK(grid_count() == 16u && tile_id(12u) == all_ids[0] && tile_id(0u) == 0x1000u);
+    CHECK(focus_tile(13u, all_ids[1]));
+    pad_press(0x0002u, 0, 0); // the D-pad down: page 2
+    CHECK(shows_page(4u, 16u));
+    CHECK(focus_tile(14u, all_ids[18]));
+    pad_press(0u, 0, -20000); // the stick down: page 3
+    CHECK(shows_page(20u, 12u));
+    game_ui_set_phone_pad_source(nullptr);
+
+    // A dot the script puts on a stock app's item while a later page borrows
+    // it stays the stock app's through a turn to another later page and back:
+    // the tile of ours shown on it doesn't take it, and page 1 shows it.
+    CHECK(focus_tile(0u, all_ids[20]));
+    press(key_up);
+    CHECK(shows_page(4u, 16u));
+    CHECK(tile_item(0u) == items[0] && items[0][0x18u] == 0u);
+    items[0][0x18u] = 1u; // the script: stock app 0's dot (its item shows all_ids[4] now)
+    CHECK(focus_tile(12u, all_ids[16]));
+    press(key_down);
+    CHECK(shows_page(20u, 12u));
+    CHECK(tile_item(0u) == items[0] && items[0][0x18u] == 0u); // all_ids[20]'s own dot
+    CHECK(focus_tile(0u, all_ids[20]));
+    press(key_up);
+    CHECK(shows_page(4u, 16u));
+    CHECK(tile_item(0u) == items[0] && items[0][0x18u] == 0u); // all_ids[4] didn't take it
+    CHECK(focus_tile(0u, all_ids[4]));
+    press(key_up);
+    CHECK(grid_count() == 16u && tile_id(0u) == 0x1000u && tile_id(12u) == all_ids[0]);
+    CHECK(items[0][0x18u] == 1u); // stock app 0 has its new dot
+    CHECK(items[1][0x18u] == 0u);
+
+    // Late game with unavailable apps: 14 stock tiles in room 16, stock apps
+    // 4 and 12 faded. Their wrappers keep that look, so a later page holds 14
+    // apps and parks both out of sight: 32 apps make pages of 2, 14, 14 and 2.
+    reset_stock_grid(14u);
+    items[4][0x19u] = 0u;
+    items[12][0x19u] = 0u;
+    trigger_fill();
+    const uint32_t pool_late = g_fake.phone_pool_used;
+    CHECK(grid_count() == 16u && tile_id(14u) == all_ids[0] && tile_id(15u) == all_ids[1]);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 4u &&
+          snapshot.free_slots == 2u);
+    auto shows_late_page = [&](uint32_t first, uint32_t count) {
+        if (grid_count() != count)
+            return false;
+        for (uint32_t k = 0u; k < count; ++k) {
+            if (tile_id(k) != all_ids[first + k] || tile_item(k) == items[4] ||
+                tile_item(k) == items[12] || tile_item(k)[0x19u] != 1u)
+                return false;
+        }
+        return true;
+    };
+    // The script greys Select out (app_enabled 0) when an unavailable stock
+    // app has the focus, and a turn from stock app 12 leaves that there. Our
+    // focus never reaches the script, so VISE gives Select back for an app of
+    // ours, and the script's value when the focus leaves it.
+    CHECK(focus_stock(12u, 0x100Cu));
+    fields[0x98u] = 0u;
+    press(key_down);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[0]);
+    CHECK(fields[0x98u] == 0u);
+    CHECK(focus_tile(0u, all_ids[2]));
+    CHECK(fields[0x98u] == 1u);
+    fields[0x98u] = 0u; // the script writes it while ours has the focus
+    {
+        uint64_t field_args[1] = {reinterpret_cast<uint64_t>(fields) + 0x98u};
+        void* field_cell[1] = {field_args};
+        game_ui_phone_field_changed(field_cell, nullptr);
+    }
+    CHECK(fields[0x98u] == 1u);
+    // The app on stock app 12's slot opens like any other.
+    CHECK(focus_tile(12u, all_ids[14]));
+    CHECK(fields[0x98u] == 1u);
+    CHECK(launch_focused());
+    CHECK(api->phone_app_poll(api->ctx, all_ids[14], &opened) == VISE_OK && opened == all_ids[14]);
+    // An app with its own screen over the home sends no focus event when it
+    // closes. Its overlay holds the pages while it is up, and releasing it ends
+    // the hold the launch set, so Down on the bottom row turns at once.
+    press(key_down);
+    CHECK(shows_late_page(2u, 14u));
+    constexpr uint32_t kit_token = 0x504B0001u;
+    CHECK(api->phone_overlay_set(api->ctx, kit_token, 1, "Kit") == VISE_OK);
+    press(key_down);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(api->phone_overlay_set(api->ctx, kit_token, 0, nullptr) == VISE_OK);
+    press(key_down);
+    CHECK(shows_late_page(16u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[0]);
+    CHECK(focus_tile(0u, all_ids[16]));
+    press(key_up);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[12]);
+    CHECK(focus_tile(12u, all_ids[14]));
+    // Down from slot 10 turns nothing: nothing is below it, and there the
+    // view takes the focus to the page's last tile itself. Down from that
+    // one turns, in its column.
+    CHECK(focus_tile(10u, all_ids[12]));
+    press(key_down);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(focus_tile(13u, all_ids[15]));
+    press(key_down);
+    CHECK(shows_late_page(16u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[1]);
+    // Up from slots 2 and 3: page 2 at their column's lowest tile, slots 10
+    // and 11 (the page ends in a row of two).
+    CHECK(focus_tile(2u, all_ids[18]));
+    press(key_up);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[10]);
+    CHECK(focus_tile(13u, all_ids[15]));
+    press(key_down);
+    CHECK(shows_late_page(16u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[1]);
+    CHECK(focus_tile(3u, all_ids[19]));
+    press(key_up);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[11]);
+    // To page 3 again, and from its slot 13 to the last page, which has two
+    // tiles: column 1 lands on slot 1.
+    CHECK(focus_tile(13u, all_ids[15]));
+    press(key_down);
+    CHECK(shows_late_page(16u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[1]);
+    // The script sets stock app 5's dot while its item shows all_ids[21] on
+    // page 3, and clears it while the last page parks that item: page 1 shows
+    // the stock app without it, and all_ids[21] takes neither.
+    CHECK(tile_item(5u) == items[5] && tile_id(5u) == all_ids[21] && items[5][0x18u] == 0u);
+    items[5][0x18u] = 1u;
+    CHECK(focus_tile(13u, all_ids[29]));
+    press(key_down);
+    CHECK(shows_late_page(30u, 2u));
+    CHECK(view_reset(2u).widget == view_tiles[1]);
+    CHECK(fields[0x98u] == 0u); // a turn gives the script's value back
+    // Down on the last page turns nothing.
+    CHECK(focus_tile(1u, all_ids[31]));
+    press(key_down);
+    CHECK(shows_late_page(30u, 2u));
+    CHECK(g_fake.phone_pool_used == pool_late);
+    items[5][0x18u] = 0u; // the script clears it, the item parked
+    // Up from each top row back to page 1: its stock tiles and their faded
+    // wrappers are back in place.
+    CHECK(focus_tile(0u, all_ids[30]));
+    press(key_up);
+    CHECK(shows_late_page(16u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[12]);
+    CHECK(tile_item(5u) == items[5] && tile_id(5u) == all_ids[21] && items[5][0x18u] == 0u);
+    CHECK(focus_tile(0u, all_ids[16]));
+    press(key_up);
+    CHECK(shows_late_page(2u, 14u));
+    CHECK(view_reset(14u).widget == view_tiles[12]);
+    CHECK(focus_tile(0u, all_ids[2]));
+    press(key_up);
+    CHECK(view_reset(16u).widget == view_tiles[12]);
+    CHECK(grid_count() == 16u && tile_item(4u) == items[4] && tile_item(12u) == items[12] &&
+          items[4][0x19u] == 0u && items[12][0x19u] == 0u && tile_id(14u) == all_ids[0] &&
+          tile_id(15u) == all_ids[1]);
+    CHECK(g_fake.phone_pool_used == pool_late);
+    CHECK(tile_item(5u) == items[5] && tile_id(5u) == 0x1005u && items[5][0x18u] == 0u);
+    CHECK(fields[0x98u] == 0u);
+    fields[0x98u] = 1u;
+
+    // One free slot, and stock app 0 unavailable (faded): page 1 shows one app
+    // of ours, every later page 15, and page turns never allocate. Up from
+    // page 2.. brings the stock tiles back.
     for (const uint32_t total : {32u, 10u, 3u, 2u, 1u}) {
         while (all_ids.size() > total) {
             CHECK(api->phone_app_remove(api->ctx, all_ids.back()) == VISE_OK);
             all_ids.pop_back();
         }
         reset_stock_grid(15u);
-        items[1][0x19u] = 1u;
+        items[0][0x19u] = 0u;
         trigger_fill();
         const uint32_t fixed = g_fake.phone_pool_used;
-        CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_ERR_NOT_FOUND);
-        uint32_t stock[6] = {0x984750E7u, 1u, 0x1001u};
-        CHECK(game_ui_phone_event_peek(channel, stock) && stock[0] == 0x984750E7u);
-        CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
-        CHECK(selected.id == 0x1001u && !selected.custom && selected.slot == 1u &&
-              selected.label_hash == 0x2001u && !selected.locked && !selected.display_name[0]);
-        CHECK(api->phone_open_app(api->ctx, selected.id, nullptr) == VISE_ERR_NOT_SUPPORTED);
-        CHECK(api->phone_open_app(api->ctx, all_ids.back(), nullptr) == VISE_OK);
-        CHECK(api->phone_app_poll(api->ctx, all_ids.back(), &opened) == VISE_OK &&
-              opened == all_ids.back());
-        tile_item(15u)[0x18u] = 1u;
-        for (uint32_t i = 0u; i < total; ++i) {
-            CHECK(grid_count() == 16u && tile_id(15u) == all_ids[i]);
-            CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
-            CHECK(snapshot.free_slots == 1u && snapshot.page_count == total &&
-                  snapshot.page_index == i && snapshot.count == 16u);
-            CHECK(snapshot.overflow_mode == (total == 1u ? VISE_GAMEUI_PHONE_OVERFLOW_NONE :
-                                                            VISE_GAMEUI_PHONE_OVERFLOW_CYCLE));
-            CHECK(snapshot.apps[0].locked && !snapshot.apps[1].locked);
-            CHECK(snapshot.apps[15].custom && snapshot.apps[15].id == all_ids[i]);
-            CHECK(focus_tile(15u, all_ids[i]));
-            CHECK(focus_tile(15u, all_ids[i]));
-            CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_OK);
-            CHECK(selected.slot == 15u && selected.id == all_ids[i] && selected.custom);
-            CHECK(lookup_text(tile_label(15u)) == selected.display_name);
-            CHECK(launch_focused());
-            uint32_t lost[6] = {0xDA4D50F6u, 15u, all_ids[i]};
-            CHECK(game_ui_phone_event_peek(channel, lost));
-            CHECK(game_ui_phone_event_peek(channel, lost));
-            CHECK(api->phone_selected_app(api->ctx, &selected) == VISE_ERR_NOT_FOUND);
-            CHECK(api->phone_app_poll(api->ctx, all_ids[i], &opened) == VISE_OK &&
-                  opened == all_ids[i]);
-            CHECK(api->phone_app_poll(api->ctx, all_ids[i], &opened) == VISE_OK && !opened);
+        CHECK(grid_count() == 16u && tile_id(15u) == all_ids[0]);
+        const uint32_t pages = 1u + (total - 1u + 14u) / 15u;
+        CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
+        CHECK(snapshot.free_slots == 1u && snapshot.page_count == pages && snapshot.page_index == 0u &&
+              snapshot.count == 16u);
+        CHECK(snapshot.overflow_mode == (pages == 1u ? VISE_GAMEUI_PHONE_OVERFLOW_NONE :
+                                                        VISE_GAMEUI_PHONE_OVERFLOW_PAGER));
+        CHECK(snapshot.apps[0].locked && !snapshot.apps[1].locked);
+        CHECK(snapshot.apps[15].custom && snapshot.apps[15].id == all_ids[0]);
+        std::size_t seen = 1u;
+        CHECK(focus_tile(15u, all_ids[0]));
+        for (uint32_t page = 1u; page < pages; ++page) {
+            press(key_down);
+            const uint32_t on_page = std::min<uint32_t>(15u, static_cast<uint32_t>(total - seen));
+            CHECK(grid_count() == on_page);
+            for (uint32_t k = 0u; k < on_page; ++k)
+                CHECK(tile_id(k) == all_ids[seen + k] && tile_item(k) != items[0]);
+            CHECK(focus_tile(on_page - 1u, all_ids[seen + on_page - 1u]));
+            seen += on_page;
             CHECK(g_fake.phone_pool_used == fixed);
         }
-        CHECK(tile_id(15u) == all_ids.front() && tile_item(15u)[0x18u] == 1u);
+        CHECK(seen == total);
+        for (uint32_t page = pages; page > 1u; --page) {
+            CHECK(focus_tile(0u, tile_id(0u)));
+            press(key_up);
+        }
+        CHECK(grid_count() == 16u && tile_id(15u) == all_ids[0] && tile_id(1u) == 0x1001u &&
+              items[1][0x19u] == 1u && items[0][0x19u] == 0u);
+        CHECK(g_fake.phone_pool_used == fixed);
     }
     uint32_t added = 0u;
     CHECK(api->phone_app_add(api->ctx, "last", "Last", 0x1122u, &added) == VISE_OK);
@@ -6030,18 +6522,97 @@ bool test_phone_app_multipage()
     CHECK(api->phone_app_lock(api->ctx, added, 1) == VISE_OK);
     CHECK(api->phone_open_app(api->ctx, added, nullptr) == VISE_ERR_UNAVAILABLE);
     CHECK(focus_tile(15u, all_ids.front()));
-    uint32_t other[6] = {0x984750E7u, 1u, 0x1001u};
-    CHECK(game_ui_phone_event_peek(channel, other) && tile_id(15u) == added);
+    press(key_down);
+    CHECK(grid_count() == 1u && tile_id(0u) == added);
     CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK);
-    CHECK(snapshot.apps[15].slot == 15u && snapshot.apps[15].locked);
+    CHECK(snapshot.apps[0].slot == 0u && snapshot.apps[0].locked && snapshot.apps[0].custom &&
+          snapshot.apps[0].id == added);
     CHECK(api->phone_app_remove(api->ctx, added) == VISE_OK);
-    CHECK(tile_id(15u) == all_ids.front());
+    CHECK(grid_count() == 16u && tile_id(15u) == all_ids.front() && tile_id(0u) == 0x1000u);
     CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 1u);
     CHECK(api->phone_open_app(api->ctx, added, nullptr) == VISE_ERR_NOT_FOUND);
     fields[0x40u] = 0u;
     CHECK(api->phone_open_app(api->ctx, all_ids.front(), nullptr) == VISE_ERR_UNAVAILABLE);
     *reinterpret_cast<uint32_t*>(list + 0x10u) = 17u;
     CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_ERR_UNAVAILABLE && !snapshot.count);
+    fields[0x40u] = 1u;
+
+    // A removal while paged that leaves none of ours to show keeps page 1 with
+    // its stock tiles. A clone counts only while the stock app it opens is on
+    // the home, so a clone of a stock app that left shows nowhere.
+    uint32_t clone_gone = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "clone_gone", "Gone", 0x1123ull, 0x1003u,
+                                   &clone_gone) == VISE_OK);
+    reset_stock_grid(15u);
+    trigger_fill();
+    CHECK(grid_count() == 16u && tile_id(15u) == all_ids.front());
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 2u);
+    *reinterpret_cast<uint32_t*>(items[3] + 8u) = 0x1F03u; // the script swaps stock app 3 out
+    CHECK(api->phone_app_remove(api->ctx, all_ids.front()) == VISE_OK);
+    CHECK(grid_count() == 15u);
+    for (uint32_t i = 0u; i < 15u; ++i)
+        CHECK(tile_item(i) == items[i]);
+    CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_count == 1u);
+    CHECK(api->phone_app_remove(api->ctx, clone_gone) == VISE_OK);
+
+    // A clone on page 1 is still there on the way back from page 2: while a
+    // later page is up, its stock app is found among the saved stock tiles.
+    uint32_t clone_five = 0u;
+    CHECK(api->phone_app_add_clone(api->ctx, "clone_five", "Five", 0x1124ull, 0x1005u,
+                                   &clone_five) == VISE_OK);
+    std::array<uint32_t, 5> more{};
+    for (uint32_t i = 0u; i < more.size(); ++i) {
+        const std::string name = "more_" + std::to_string(i);
+        CHECK(api->phone_app_add(api->ctx, name.c_str(), name.c_str(), 0x1130ull + i, &more[i]) ==
+              VISE_OK);
+    }
+    reset_stock_grid(12u);
+    trigger_fill();
+    // Page 1: the stock tiles, the clone (stock app 5's tile), more_0..2;
+    // page 2: more_3 and more_4.
+    CHECK(grid_count() == 16u && tile_id(12u) == 0x1005u && tile_id(13u) == more[0] &&
+          tile_id(15u) == more[2]);
+    CHECK(focus_tile(13u, more[0]));
+    press(key_down);
+    CHECK(grid_count() == 2u && tile_id(0u) == more[3] && tile_id(1u) == more[4]);
+    CHECK(focus_tile(0u, more[3]));
+    press(key_up);
+    CHECK(grid_count() == 16u && tile_id(5u) == 0x1005u && tile_id(12u) == 0x1005u &&
+          tile_id(13u) == more[0] && tile_id(15u) == more[2]);
+
+    // A script write of the value an app of ours shows is still the script's
+    // newest: a focus leaving ours gives that back, not the value from before.
+    CHECK(focus_stock(9u, 0x1009u));
+    fields[0x98u] = 0u; // the script greys Select out for that stock app
+    CHECK(focus_tile(14u, more[1]));
+    CHECK(fields[0x98u] == 1u);
+    fields[0x98u] = 1u; // and writes 1 itself while ours has the focus
+    {
+        uint64_t field_args[1] = {reinterpret_cast<uint64_t>(fields) + 0x98u};
+        void* field_cell[1] = {field_args};
+        game_ui_phone_field_changed(field_cell, nullptr);
+    }
+    CHECK(fields[0x98u] == 1u);
+    CHECK(focus_stock(10u, 0x100Au));
+    CHECK(fields[0x98u] == 1u);
+    CHECK(api->phone_app_remove(api->ctx, clone_five) == VISE_OK);
+    for (const uint32_t id : more)
+        CHECK(api->phone_app_remove(api->ctx, id) == VISE_OK);
+    // A hold a launch left on a home that closed goes with it: the tick that
+    // meets the next home (here none) ends it.
+    uint32_t held = 0u;
+    CHECK(api->phone_app_add(api->ctx, "app_held", "Held", 0xC0DEull, &held) == VISE_OK);
+    CHECK(api->phone_open_app(api->ctx, held, nullptr) == VISE_OK);
+    CHECK(api->phone_app_poll(api->ctx, held, &opened) == VISE_OK && opened == held);
+    CHECK(runtime.phone_nav_paused.load());
+    {
+        uint64_t close_args[1] = {reinterpret_cast<uint64_t>(home)};
+        void* close_cell[1] = {close_args};
+        game_ui_phone_unregister_object(close_cell, nullptr);
+    }
+    tick();
+    CHECK(!runtime.phone_nav_paused.load());
+    game_ui_set_phone_key_source(nullptr);
 
     game_ui_phone_event_original().store(nullptr);
     game_ui_set_phone_ready(runtime, false);
@@ -10441,6 +11012,7 @@ int main()
         !test_phone_wallpaper() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid(0x28u) || !test_phone_app_grid(0x30u) || !test_phone_app_clone() || !test_phone_app_multipage() ||
+        !test_phone_column_slot() ||
         !test_phone_stored_messages() ||
         !test_phone_label_watch_show_rows() || !test_text_override() ||
         !test_phone_select_watch() || !test_thread_gate() ||

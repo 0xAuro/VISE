@@ -12927,6 +12927,7 @@ bool phone_home_apps_tests()
         runtime.game.phone_unlock = +[](void*) {};
         runtime.game.phone_notify_field = +[](void*) {};
         runtime.game.phone_notify_appended = +[](void*) {};
+        runtime.game.phone_notify_cleared = +[](void*) {};
         runtime.game.phone_notify_removed = +[](void*, uint32_t) {};
         runtime.game.phone_new = +[](void** out, void* klass) {
             if (!out || s_grid.pool_used >= 64u) {
@@ -13072,7 +13073,7 @@ bool phone_home_apps_tests()
                     vise.log("MP_TEN_READY")
                 elseif tick == 3 then
                     assert(opened[5] == 1 and opened[10] == 1 and opened[1] == nil)
-                    -- Remove 6 apps (down to 4: #1, #2, #3, #4) to collapse pager cleanly
+                    -- Remove 6 apps (down to 4: #1, #2, #3, #4): one page again
                     for i = 5, 10 do
                         assert(GameUI.phone.remove("app", ids[i]))
                     end
@@ -13096,22 +13097,31 @@ bool phone_home_apps_tests()
                         slot = 1
                         return
                     end
+                    -- One free slot and every stock app unavailable: page 1 holds
+                    -- app #1 on slot 15, and each later page one app on slot 0.
                     local home = phone.home_status()
                     assert(home.free_slots == 1 and home.page_count == count)
-                    assert(home.overflow_mode == (count == 1 and "none" or "cycle"))
+                    assert(home.overflow_mode == (count == 1 and "none" or "pager"))
                     local rows = phone.home_apps()
-                    assert(#rows == 16 and rows[1].id == 0x1000 and not rows[1].custom)
-                    assert(rows[1].locked and rows[1].label_hash == 0x2000)
-                    assert(#phone.unlocked_apps() == 1 and phone.unlocked_apps()[1].slot == 15)
+                    local at = home.page_index == 0 and 15 or 0
+                    if at == 15 then
+                        assert(#rows == 16 and rows[1].id == 0x1000 and not rows[1].custom)
+                        assert(rows[1].locked and rows[1].label_hash == 0x2000)
+                    else
+                        assert(#rows == 1 and rows[1].custom)
+                    end
+                    assert(#phone.unlocked_apps() == 1 and phone.unlocked_apps()[1].slot == at)
                     if slot <= count then
                         local app = phone.selected_app()
-                        assert(app.id == ids[slot] and app.id == rows[16].id)
-                        assert(app.slot == 15 and app.tile_id == app.id and app.custom)
+                        assert(app.id == ids[slot] and app.id == rows[at + 1].id)
+                        assert(app.slot == at and app.tile_id == app.id and app.custom)
                         assert(app.display_name == "MP " .. slot and not app.locked)
                         assert(home.page_index == slot - 1 and opened[slot] == 1)
                         if slot == count then
-                            local ok, why = phone.open_app(rows[1].id)
-                            assert(ok == false and why == "not_supported")
+                            -- A stock app opens only from its own tile, and only
+                            -- while it is on screen.
+                            local ok, why = phone.open_app(0x1000)
+                            assert(ok == false and why == (at == 15 and "not_supported" or "not_found"))
                             assert(phone.open_app(ids[1]))
                             assert(phone.open_app("mp_" .. count))
                             assert(phone.open_app("") == false)
@@ -13148,36 +13158,67 @@ bool phone_home_apps_tests()
         CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
         CHECK(focus_and_click(14u, tile_id(14u))); // app #3
 
-        // Tick 2: app #3 callback fired; Luau registers apps #5..#10 (10 total -> 4 pages).
+        // Down on a page's bottom row and Up on its top row turn the page: the
+        // keys come from a test source, and the game thread's tick turns.
+        static bool keys[256] = {};
+        vise::core::game_ui_set_phone_key_source(
+            +[](int vk) noexcept { return vk >= 0 && vk < 256 && keys[vk]; });
+        constexpr int key_down = 0x28;
+        constexpr int key_up = 0x26;
+        auto press = [&](int vk) {
+            vise::core::game_ui_game_thread_tick(runtime);
+            keys[vk] = true;
+            vise::core::game_ui_game_thread_tick(runtime);
+            keys[vk] = false;
+            for (int i = 0; i < 5; ++i) // the turn comes on the 5th tick after the key up
+                vise::core::game_ui_game_thread_tick(runtime);
+        };
+        auto focus = [&](uint32_t idx) -> bool {
+            uint32_t f[6] = {0x984750E7u, idx, tile_id(idx)};
+            return vise::core::game_ui_phone_event_peek(channel, f) == 1u && f[0] == 0u;
+        };
+
+        // Tick 2: app #3 callback fired; Luau registers apps #5..#10. The fake's
+        // stock items are zeroed, so every stock app shows as unavailable, and a
+        // later page parks all 12 faded wrappers: pages of 4, 4 and 2.
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_TEN_READY"));
         reset_grid();
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
-        CHECK(tile_id(12u) == vise::core::phone_pager_app_id);
+        const uint32_t first_app = tile_id(12u);
+        CHECK(first_app != 0u && first_app != vise::core::phone_pager_app_id);
         const uint32_t pool_fixed = s_grid.pool_used;
-        // Page 1 -> Page 2, launch app #5 (middle slot 14)
-        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
+        vise::core::game_ui_game_thread_tick(runtime); // the first tick only meets the home
+        // Page 1 -> Page 2 (Down from app #2), launch app #5 (slot 0)
+        CHECK(focus(13u));
+        press(key_down);
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 4u);
         CHECK(s_grid.pool_used == pool_fixed);
-        CHECK(focus_and_click(14u, tile_id(14u)));
-        // Page 2 -> Page 3 -> Page 4 (partial: 14 tiles), launch app #10 (slot 13)
-        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
-        CHECK(focus_and_click(12u, vise::core::phone_pager_app_id));
-        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 14u);
+        CHECK(focus_and_click(0u, tile_id(0u)));
+        // Page 2 -> Page 3 (2 tiles), launch app #10 (slot 1). A launch holds the
+        // pages until the next focus.
+        CHECK(focus(3u));
+        press(key_down);
+        CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
         CHECK(s_grid.pool_used == pool_fixed);
-        CHECK(focus_and_click(13u, tile_id(13u)));
+        CHECK(focus_and_click(1u, tile_id(1u)));
 
-        // Tick 3: app #5 & #10 callbacks fired; Luau removes #5..#10 -> collapses back to single-page!
+        // Tick 3: app #5 & #10 callbacks fired; Luau removes #5..#10 while page 3 is
+        // up: one page again, with the stock tiles back.
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_COLLAPSED"));
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
-        CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
+        CHECK(tile_id(0u) == 0x1000u && tile_id(12u) == first_app);
 
         // Tick 4: 32 apps cap + 33rd rejected + GameUI.close_all() cleans everything up.
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_CAP_AND_CLOSE_OK"));
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == stock_count);
 
+        // One free slot, every stock app unavailable: app #1 on page 1's slot 15
+        // and one app on each later page's slot 0. Down turns from each app in
+        // turn, and Up comes back.
         stock_count = 15u;
         for (const uint32_t total : {1u, 2u, 3u, 10u}) {
             CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
@@ -13186,15 +13227,25 @@ bool phone_home_apps_tests()
             const uint32_t first = tile_id(15u);
             const uint32_t fixed = s_grid.pool_used;
             for (uint32_t i = 0u; i < total; ++i) {
-                const uint32_t id = tile_id(15u);
+                const uint32_t slot = i == 0u ? 15u : 0u;
+                const uint32_t id = tile_id(slot);
                 CHECK(id && id != vise::core::phone_pager_app_id);
-                CHECK(focus_and_click(15u, id));
+                CHECK(focus_and_click(slot, id));
                 CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
-                uint32_t lost[6] = {0xDA4D50F6u, 15u, id};
-                CHECK(vise::core::game_ui_phone_event_peek(channel, lost) == 1u);
+                if (i + 1u < total) {
+                    CHECK(focus(slot));
+                    press(key_down);
+                    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 1u);
+                }
                 CHECK(s_grid.pool_used == fixed);
             }
+            for (uint32_t page = total; page > 1u; --page) {
+                CHECK(focus(0u));
+                press(key_up);
+            }
             CHECK(tile_id(15u) == first);
+            uint32_t lost[6] = {0xDA4D50F6u, 15u, first}; // the focus leaves app #1
+            CHECK(vise::core::game_ui_phone_event_peek(channel, lost) == 1u);
             CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
             CHECK(has_info(mp_host.logs, "ONE_SLOT_" + std::to_string(total) + "_OK"));
             CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == stock_count);
@@ -13202,6 +13253,7 @@ bool phone_home_apps_tests()
 
         mp_host.plugin.stop();
         CHECK(mp_host.logs.reload_failures == 0u && mp_host.logs.tick_failures == 0u);
+        vise::core::game_ui_set_phone_key_source(nullptr);
         vise::core::game_ui_phone_event_original().store(nullptr);
         vise::core::game_ui_set_phone_ready(runtime, false);
     }

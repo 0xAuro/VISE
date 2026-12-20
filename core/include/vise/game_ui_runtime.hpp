@@ -458,6 +458,32 @@ struct GameUiRuntime {
         bool paged = false;             // pager or one-slot cycling
         bool cycling = false;
         bool grid_filled = false;       // true once flush_phone_apps filled this home
+        // Full pages, no pager tile: the first page is the stock apps and
+        // first_page_apps of ours after them; each later page shows up to
+        // page_size of ours from grid slot 0, over the stock tiles, whose
+        // fields stock_saved keeps for the way back to the first page.
+        uint32_t first_page_apps = 0u;
+        uint32_t stock_overwritten = 0u; // stock slots [0, n) carry tiles of ours
+        struct SavedTile {
+            uint32_t id = 0u;
+            uint32_t label = 0u;
+            uint64_t icon = 0u;
+            uint8_t dot = 0u;
+            uint8_t enabled = 0u;
+            uint8_t pulse = 0u;
+            uint8_t written_dot = 0u; // the dot the tile of ours there was given
+            bool written = false;     // the stock item shows a tile of ours
+        };
+        // Indexed by the stock tile's slot in the fill's order.
+        std::array<SavedTile, VISE_GAMEUI_PHONE_HOME_MAX> stock_saved{};
+        // While a later page is up, the slot in the fill's order of the
+        // wrapper each storage slot holds: an unavailable stock app's faded
+        // look stays with its wrapper, so a later page shows a parked unfaded
+        // wrapper in its place, and the first page puts the fill's order back.
+        // Slots, not addresses: the game's collector moves objects and
+        // updates the storage's references to them, not copies kept here.
+        std::array<uint32_t, VISE_GAMEUI_PHONE_HOME_MAX> fill_slot_at{};
+        bool order_saved = false;
     };
     struct PhoneFocus {
         uint32_t id = 0u;
@@ -530,6 +556,9 @@ struct GameUiRuntime {
         bool overlay_active = false;
         uint32_t overlay_token = 0u;
         std::array<char, 64> overlay_label{};
+        // phone_nav_hold_serial when the claim up was made: its release ends
+        // only a hold that a launch made before it.
+        uint64_t overlay_hold_serial = 0u;
     };
     std::mutex phone_lifecycle_mutex; // leaf lock; never touch game memory while held
     PhoneLifecycle phone_lifecycle{};
@@ -564,6 +593,52 @@ struct GameUiRuntime {
     std::array<PhoneApp, phone_max_apps> phone_apps{};
     PhonePagination phone_pages{};
     PhoneFocus phone_focus{};
+    // Page turns from the keyboard or a controller: Down on the grid's bottom
+    // row, Up on its top row. Game thread only, except the phone_nav_paused* hold below
+    // (set by a launch, from a tile or open_app; cleared by the next focus, a release,
+    // or the tick that meets another home).
+    struct PhoneNav {
+        int32_t last_slot = -1;
+        bool down_held = false;
+        bool up_held = false;
+        uint64_t quiet_until = 0u; // steady clock ms: no turn before this
+        uint64_t home = 0u;
+        int8_t armed = 0;          // +1 Down, -1 Up: pressed where the page turns
+        int32_t armed_slot = -1;   // the focus at that press; the turn comes after the key up
+        uint32_t release_ticks = 0u; // ticks since the armed key came up
+        uint32_t focus_wait = 0u;  // ticks left for the view's focus after a turn
+        uint32_t column_serial = 0u; // the last key turn's serial (phone_column_turn)
+        int32_t column_target = -1;  // the slot that turn aims at, while it waits
+    };
+    PhoneNav phone_nav{};
+    // Held to set the hold below, and from a check of whose hold it is to the
+    // clear that follows (an app's own release, a claim's release, the tick that
+    // meets a new home), so a release on the UI thread cannot clear a hold that a
+    // launch on the script thread made after the check. A plain clear and a read
+    // need no lock. Innermost: it may be taken under phone_mutex, never under
+    // phone_lifecycle_mutex (a leaf), and nothing is taken under it.
+    std::mutex phone_nav_hold_mutex;
+    std::atomic<bool> phone_nav_paused{false};
+    // Counts the launches that made the hold, so a claim's release can tell a
+    // hold made before the claim (it ends) from one made while it was up.
+    std::atomic<uint64_t> phone_nav_hold_serial{0u};
+    // The home a launch made that hold on. The tick that meets a new home ends only
+    // a hold made on another home: a script can open an app before that tick.
+    std::atomic<uint64_t> phone_nav_paused_home{0u};
+    // The app that launch opened. A release under its id ends the hold even with
+    // nothing claimed (an app that shows no screen of its own); a release under
+    // another token, with nothing claimed, leaves it.
+    std::atomic<uint32_t> phone_nav_paused_app{0u};
+    // A key turn keeps the column through the view's focus reset after the
+    // refill (the focus pick detour, on a UI thread). phone_column_turn: the
+    // slot the turn came from (bits 0-7), Down (bit 8), the new page's tile
+    // count (bits 16-23) and the turn's serial (bits 32-63); 0 while no turn
+    // waits. A turn waits until phone_column_until (steady clock, ms).
+    // phone_column_landed: the slot the reset was turned to (bits 0-7) and
+    // that turn's serial (bits 32-63).
+    std::atomic<uint64_t> phone_column_turn{0u};
+    std::atomic<uint64_t> phone_column_until{0u};
+    std::atomic<uint64_t> phone_column_landed{0u};
     uint32_t next_phone_app_id = phone_first_app_id;
     uint64_t next_phone_app_order = 1u;
     struct PhoneContact {
@@ -1028,6 +1103,45 @@ void game_ui_phone_hook_install(
     void* cleared_original,
     void* text_original) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
+// Where the phone's page keys are read (tests). With neither source set: the
+// keyboard's arrow keys (GetAsyncKeyState) and an XInput controller's D-pad
+// and left stick, while the game window is in front. Either source set takes
+// the place of both devices.
+using GameUiPhoneKeyFn = bool (*)(int virtual_key) noexcept;
+// A controller: XInput's button bits and the left stick (up is positive).
+struct GameUiPhonePad {
+    uint16_t buttons;
+    int16_t stick_x;
+    int16_t stick_y;
+};
+using GameUiPhonePadFn = bool (*)(GameUiPhonePad& pad) noexcept;
+void game_ui_set_phone_key_source(GameUiPhoneKeyFn fn) noexcept;
+void game_ui_set_phone_pad_source(GameUiPhonePadFn fn) noexcept;
+// Page turns keep the column: Down lands on the new page's top row and Up on
+// the column's lowest tile (the bottom row, or the row above a short one), in
+// the column the turn came from (on the page's last tile when the page has
+// fewer tiles than that).
+uint32_t game_ui_phone_column_slot(uint32_t from, bool down, uint32_t count) noexcept;
+// What the view's focus pick (0x14232F000) fills in. On the phone grid's
+// panel the position is the child index and both second values are -1.
+struct GameUiFocusPick {
+    void* widget;       // the tile
+    int32_t index;      // its child index in the panel
+    int32_t index_b;
+    int32_t position;   // where the arrow keys move on from
+    int32_t position_b;
+};
+static_assert(sizeof(GameUiFocusPick) == 24u);
+std::atomic<void*>& game_ui_phone_focus_pick_original() noexcept;
+// The return address of the view reset's pick call and the vtable of the
+// phone grid's panel class, for the focus pick detour.
+void game_ui_phone_focus_pick_install(const void* reset_return, const void* grid_panel_vtable) noexcept;
+// The detour's work on the reset's pick (tests call it directly): after a
+// key turn, a pick of the phone grid's first tile becomes the tile in the
+// turn's column. True when the pick was changed.
+bool game_ui_phone_column_pick(GameUiRuntime& runtime, GameUiFocusPick& pick) noexcept;
+extern "C" void VISE_CALL game_ui_phone_focus_pick(
+    uint32_t skip, uint32_t option, void* out, void* panel, uint32_t mode, uint8_t flag) noexcept;
 void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_installed) noexcept;
 void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
