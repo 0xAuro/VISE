@@ -8136,11 +8136,11 @@ struct Runtime {
         auto shared_version = [&](const std::string& key) {
             auto [it, inserted] = shared_current.try_emplace(key);
             if (inserted) {
-                ModuleVersion current;
-                if (!read_module(directory->directory(), key, limits.max_source_bytes,
-                                 shared_buffer))
-                    current = std::hash<std::string>{}(shared_buffer);
-                it->second = current;
+                // Settled shared modules reuse the fingerprint. Opening every
+                // import on the 250 ms poll is a script-thread stall.
+                it->second = module_version_cached(directory->directory(), key,
+                                                   limits.max_source_bytes, shared_buffer, false,
+                                                   module_fingerprints);
             }
             return it->second;
         };

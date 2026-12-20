@@ -1783,7 +1783,8 @@ bool query_spawn_region(uintptr_t address, vise::core::ScriptMemoryRegion& regio
     if (mbi.RegionSize > UINTPTR_MAX - base)
         return false;
     region = {base, base + mbi.RegionSize, (mbi.Protect & read_mask) != 0u,
-              (mbi.Protect & exec_mask) != 0u};
+              (mbi.Protect & exec_mask) != 0u,
+              reinterpret_cast<uintptr_t>(mbi.AllocationBase)};
     return true;
 }
 
@@ -2457,28 +2458,11 @@ constexpr uint8_t kScriptTaskFlagPed     = 0x01u;
 constexpr uint8_t kScriptTaskFlagObject  = 0x02u;
 constexpr uint8_t kScriptTaskFlagVehicle = 0x04u;
 
-constexpr uintptr_t kMaxUserAddress = 0x00007FFFFFFEFFFFull;
-constexpr DWORD kReadProtectMask =
-    PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept
 {
-    if (addr < 0x10000u || addr > kMaxUserAddress || bytes == 0u)
-        return false;
-    if (addr > (std::numeric_limits<uintptr_t>::max)() - bytes ||
-        (addr + bytes) > (kMaxUserAddress + 1u))
-        return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)))
-        return false;
-    if (mbi.State != MEM_COMMIT)
-        return false;
-    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
-        (mbi.Protect & kReadProtectMask) == 0u)
-        return false;
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (addr + bytes) <= region_end;
+    // One uncached VirtualQuery holds the process address-space lock. The
+    // thread-local region cache answers repeats; a fault still clears it.
+    return spawn_readable(addr, bytes);
 }
 
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept
@@ -2504,30 +2488,21 @@ bool has_readable_script_frame_stack(uintptr_t thread) noexcept
 // script heap is one such run; what the game maps after it is not searched.
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept
 {
-    if (address < 0x10000u || address > kMaxUserAddress)
+    // A full run is reused until the cache is cleared. A short run rechecks the
+    // first unreadable page at most once a second, not on every call.
+    constexpr uint64_t kMaxUser = vise::core::script_max_user_address;
+    if (address < 0x10000u || address > kMaxUser)
         return 0u;
-    uint64_t at = address;
-    const uint64_t end = address + std::min<uint64_t>(max, kMaxUserAddress + 1u - address);
-    const void* allocation = nullptr;
-    while (at < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(at)), &mbi,
-                          sizeof(mbi)))
-            break;
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
-            (mbi.Protect & kReadProtectMask) == 0u)
-            break;
-        if (!allocation)
-            allocation = mbi.AllocationBase;
-        else if (mbi.AllocationBase != allocation)
-            break;
-        const uint64_t region_end =
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
-        if (region_end <= at)
-            break;
-        at = region_end;
-    }
-    return static_cast<std::size_t>(std::min(at, end) - address);
+    const uint64_t room = kMaxUser + 1u - address;
+    if (static_cast<uint64_t>(max) > room)
+        max = static_cast<std::size_t>(room);
+    thread_local uint64_t last_refresh = 0u;
+    const uint64_t now = GetTickCount64();
+    const bool refresh = last_refresh == 0u || now - last_refresh >= 1000u;
+    if (refresh)
+        last_refresh = now;
+    return spawn_memory().regions.readable_span(static_cast<uintptr_t>(address), max, refresh,
+                                                query_spawn_region);
 }
 
 bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_size) noexcept
@@ -2750,6 +2725,7 @@ void pose_fk_detour(void* state, float* frame, const vise::ChannelRecord* record
         const auto fault = vise::core::invoke_guarded(&pose_fk_apply_thunk, &ctx);
         if (fault.faulted) {
             bridge->disabled.store(true, std::memory_order_release);
+            clear_spawn_regions();
             log_runtime_fault("anim pose FK detour faulted; disabled: ", state, fault);
         }
     }

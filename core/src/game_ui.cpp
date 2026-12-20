@@ -5,6 +5,7 @@
 #include <vise/map_shapes.hpp>
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/save_blob.hpp>
+#include <vise/script_memory_cache.hpp>
 #include <vise/text_messages.hpp>
 
 #include <algorithm>
@@ -5657,8 +5658,12 @@ void phone_lifecycle_on_home_unregister(GameUiRuntime& runtime) noexcept
     ++lc.home_change_generation;
 }
 
+std::atomic<bool> g_phone_text_fill_logged{false};
+
 void phone_lifecycle_on_grid_clear(GameUiRuntime& runtime) noexcept
 {
+    // One sample per fill. Distinct text arguments were a log line per call.
+    g_phone_text_fill_logged.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
     runtime.phone_fill_active.store(true, std::memory_order_release);
     auto& lc = runtime.phone_lifecycle;
@@ -5936,11 +5941,9 @@ void phone_text_checked(void* user)
         for (const uint32_t hash : phone_text_card_counts)
             is_card_text = is_card_text || static_cast<uint32_t>(arg) == hash;
     if (!is_card_text) {
-        // Keep one line per distinct call while the window is open so the next
-        // run shows the actual end marker if the hash moved.
-        static std::atomic<uint64_t> last_args{0u};
-        const uint64_t key = args[0] * 0x9E3779B97F4A7C15ull ^ args[1] ^ (args[2] << 1u);
-        if (last_args.exchange(key) != key) {
+        // One sample for the whole fill. A line per distinct argument triple
+        // ran on every text call and stalled the frame that opens the phone.
+        if (!g_phone_text_fill_logged.exchange(true, std::memory_order_acq_rel)) {
             char line[200] = {};
             std::snprintf(line, sizeof(line),
                           "game ui phone: text during fill args=0x%016llX,0x%016llX,0x%016llX",
@@ -8909,24 +8912,43 @@ std::atomic<int32_t> g_phone_tls_slot{-1};
 std::atomic<uint64_t> g_phone_image_base{0u};
 std::atomic<uint32_t> g_phone_image_size{0u};
 
-bool tls_addr_readable(uint64_t addr, std::size_t size) noexcept
+struct PhoneTlsMemory {
+    vise::core::ScriptMemoryCache<> regions{};
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    uint64_t negative_until = 0u;
+    bool negative = false;
+};
+
+PhoneTlsMemory& phone_tls_memory() noexcept
 {
-    if (addr < 0x10000u || size == 0u)
-        return false;
+    thread_local PhoneTlsMemory memory{};
+    return memory;
+}
+
+bool query_phone_tls_region(uintptr_t address, vise::core::ScriptMemoryRegion& region) noexcept
+{
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), &mbi,
-                     sizeof(mbi)) == 0)
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) == 0)
         return false;
     if (mbi.State != MEM_COMMIT)
         return false;
     const DWORD prot = mbi.Protect & 0xFFu;
-    if (prot != PAGE_READONLY && prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
-        prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE &&
-        prot != PAGE_EXECUTE_WRITECOPY)
+    const bool readable = prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+                          prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
+                          prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (mbi.RegionSize > UINTPTR_MAX - base)
         return false;
-    const uint64_t end =
-        reinterpret_cast<uint64_t>(mbi.BaseAddress) + static_cast<uint64_t>(mbi.RegionSize);
-    return addr <= end && size <= end - addr;
+    region = {base, base + mbi.RegionSize, readable, false,
+              reinterpret_cast<uintptr_t>(mbi.AllocationBase)};
+    return true;
+}
+
+bool tls_addr_readable(uint64_t addr, std::size_t size) noexcept
+{
+    return phone_tls_memory().regions.contains(static_cast<uintptr_t>(addr), size, false,
+                                               query_phone_tls_region);
 }
 
 // Locate the title's static TLS block across both native launches (slot 0) and
@@ -8945,6 +8967,17 @@ uint64_t phone_title_tls_block() noexcept
 
     const uint64_t img_base = g_phone_image_base.load(std::memory_order_acquire);
     const uint32_t img_size = g_phone_image_size.load(std::memory_order_acquire);
+    auto& memory = phone_tls_memory();
+    if (memory.image_base != img_base || memory.image_size != img_size) {
+        memory.regions.clear();
+        memory.image_base = img_base;
+        memory.image_size = img_size;
+        memory.negative = false;
+    }
+    const uint64_t now = GetTickCount64();
+    // A failed scan of every TLS slot is not repeated on the next phone call.
+    if (memory.negative && now < memory.negative_until)
+        return 0u;
 
     auto probe_slot = [&](int32_t slot) noexcept -> uint64_t {
         if (slot < 0 || slot >= 128)
@@ -8982,6 +9015,7 @@ uint64_t phone_title_tls_block() noexcept
         if (phone_read(img_base + kGameTlsIndexRva, idx) && idx < 128u) {
             if (const uint64_t block = probe_slot(static_cast<int32_t>(idx))) {
                 g_phone_tls_slot.store(static_cast<int32_t>(idx), std::memory_order_release);
+                memory.negative = false;
                 return block;
             }
         }
@@ -8989,9 +9023,12 @@ uint64_t phone_title_tls_block() noexcept
     for (int32_t slot = 0; slot < 128; ++slot) {
         if (const uint64_t block = probe_slot(slot)) {
             g_phone_tls_slot.store(slot, std::memory_order_release);
+            memory.negative = false;
             return block;
         }
     }
+    memory.negative = true;
+    memory.negative_until = now + 1000u;
     return 0u;
 }
 #endif
@@ -10158,27 +10195,45 @@ constexpr SymbolSpec phone_message_symbols[] = {
      "48 8D 4C 24 28 48 2B 0D 22 07 DD 06 41 0F 92 C0 48 81 F9 00 00 00 01"},
 };
 
+#ifdef _WIN32
+struct PhoneSpanCache {
+    vise::core::ScriptMemoryCache<> regions{};
+    uint64_t last_refresh = 0u;
+};
+
+PhoneSpanCache& phone_span_cache() noexcept
+{
+    thread_local PhoneSpanCache cache{};
+    return cache;
+}
+
+bool query_phone_span_region(uintptr_t address, vise::core::ScriptMemoryRegion& region) noexcept
+{
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
+        info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u)
+        return false;
+    constexpr DWORD read_mask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    if (info.RegionSize > UINTPTR_MAX - base)
+        return false;
+    region = {base, base + info.RegionSize, (info.Protect & read_mask) != 0u, false,
+              reinterpret_cast<uintptr_t>(info.AllocationBase)};
+    return true;
+}
+#endif
+
 std::size_t readable_allocation_span(uint64_t base, std::size_t limit) noexcept
 {
 #ifdef _WIN32
-    const void* allocation = nullptr;
-    std::size_t size = 0u;
-    while (size < limit) {
-        const auto at = static_cast<uintptr_t>(base + size);
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) ||
-            info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
-            !(info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
-            (allocation && allocation != info.AllocationBase))
-            break;
-        allocation = info.AllocationBase;
-        const auto end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-        if (end <= at)
-            break;
-        size += std::min<std::size_t>(limit - size, end - at);
-    }
-    return size;
+    auto& cache = phone_span_cache();
+    const uint64_t now = GetTickCount64();
+    const bool refresh = cache.last_refresh == 0u || now - cache.last_refresh >= 1000u;
+    if (refresh)
+        cache.last_refresh = now;
+    return cache.regions.readable_span(static_cast<uintptr_t>(base), limit, refresh,
+                                       query_phone_span_region);
 #else
     (void)base;
     (void)limit;
@@ -10324,7 +10379,14 @@ vise_status_t VISE_CALL api_phone_messages(void* ctx, vise_gameui_phone_message_
         !runtime.script_ready || !runtime.script_ready())
         return VISE_ERR_UNAVAILABLE;
     PhoneMessageRead read{runtime.phone_messages, rows, capacity};
-    if (invoke_guarded(phone_messages_checked, &read).faulted || !read.valid)
+    const auto scanned = invoke_guarded(phone_messages_checked, &read);
+    if (scanned.faulted) {
+#ifdef _WIN32
+        phone_span_cache() = {};
+#endif
+        return VISE_ERR_UNAVAILABLE;
+    }
+    if (!read.valid)
         return VISE_ERR_UNAVAILABLE;
     *count = read.count;
     return rows && read.count > capacity ? VISE_ERR_OUT_OF_MEMORY : VISE_OK;

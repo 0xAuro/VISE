@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -84,15 +85,17 @@ struct PackageSnapshot {
 
 // Polls package entries exactly like DirectoryWatch polls flat scripts: a stable
 // snapshot must match on two consecutive reads 250 ms apart, and only the entry plus
-// `scripts/lib/**/*.luau` are read. Assets are never opened.
+// `scripts/lib/**/*.luau` are read. Assets are never opened. A settled package is
+// not opened or walked again until its files or directories change.
 class PackageWatch {
 public:
     using Log = std::function<void(std::string_view)>;
 
     PackageWatch(std::filesystem::path packages_dir, std::size_t max_source_bytes,
                  Log log = {});
-    PackageWatch(PackageWatch&&) noexcept = default;
-    PackageWatch& operator=(PackageWatch&&) noexcept = default;
+    ~PackageWatch();
+    PackageWatch(PackageWatch&&) noexcept;
+    PackageWatch& operator=(PackageWatch&&) noexcept;
     PackageWatch(const PackageWatch&) = delete;
     PackageWatch& operator=(const PackageWatch&) = delete;
 
@@ -101,6 +104,11 @@ public:
     std::size_t max_source_bytes() const noexcept { return max_source_bytes_; }
 
     const PackageSnapshot* poll(double seconds, bool include_unchanged = false);
+    // Opens performed by the poll that just ran. Zero when every settled file was reused.
+    std::size_t last_content_reads() const noexcept { return last_content_reads_; }
+    // Recursive package walks (module tree or the shared file/byte cap) performed
+    // by the poll that just ran. Zero when the previous walk is still current.
+    std::size_t last_tree_scans() const noexcept { return last_tree_scans_; }
     const std::set<std::u8string>& oversized() const noexcept;
     void accept() noexcept { pending_ = false; }
     bool unavailable() const noexcept { return unavailable_; }
@@ -125,10 +133,19 @@ private:
         PackageState state;
         bool complete = true;
         bool over_caps = false;
+        bool caps_evaluated = false;
         std::string cap_error;
     };
 
+    struct PackageWatchState;
+
     bool read_packages(std::vector<PackageRead>& reads);
+    bool caches_settled() const;
+    void reuse_cached(const PackageInfo& package, PackageRead& read) const;
+    bool reread_cached(const PackageInfo& package, PackageRead& read);
+    void rescan_caps(const PackageInfo& package, PackageRead& read);
+    void scan_package(const PackageInfo& package, PackageRead& read);
+    void fill_package(const PackageInfo& package, PackageRead& read);
 
     std::filesystem::path directory_;
     std::size_t max_source_bytes_ = default_max_source_bytes;
@@ -141,6 +158,9 @@ private:
     std::map<std::u8string, std::string> cap_reported_;
     std::set<std::u8string> incomplete_reported_;
     PackageSnapshot snapshot_;
+    std::unique_ptr<PackageWatchState> state_;
+    std::size_t last_content_reads_ = 0;
+    std::size_t last_tree_scans_ = 0;
     double until_poll_ = 0;
     bool pending_ = false;
     bool unavailable_ = false;

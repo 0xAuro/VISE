@@ -278,6 +278,60 @@ void test_memory_region_cache()
     CHECK(queries == 6); // An unreadable region does not poison later reads.
 }
 
+void test_readable_span_reuses_and_refreshes_frontier()
+{
+    vise::core::ScriptMemoryCache<4u> cache{};
+    int queries = 0;
+    bool hole = true;
+    auto query = [&](uintptr_t addr, vise::core::ScriptMemoryRegion& region) noexcept {
+        ++queries;
+        if (hole && addr >= 0x11000u) {
+            region = {addr, addr + 0x1000u, false, false, 0x10000u};
+            return true;
+        }
+        const uintptr_t base = addr & ~uintptr_t{0xFFFu};
+        region = {base, base + 0x1000u, true, false, 0x10000u};
+        return true;
+    };
+
+    CHECK(cache.readable_span(0x10000u, 0x800u, true, query) == 0x800u);
+    const int covered = queries;
+    CHECK(covered >= 1);
+    CHECK(cache.readable_span(0x10000u, 0x800u, true, query) == 0x800u);
+    CHECK(queries == covered);
+
+    cache.clear();
+    queries = 0;
+    hole = true;
+    CHECK(cache.readable_span(0x10000u, 0x3000u, true, query) == 0x1000u);
+    const int cold = queries;
+    CHECK(cold >= 2);
+    CHECK(cache.readable_span(0x10000u, 0x3000u, false, query) == 0x1000u);
+    CHECK(queries == cold);
+    CHECK(cache.readable_span(0x10000u, 0x3000u, true, query) == 0x1000u);
+    CHECK(queries == cold + 1);
+
+    hole = false;
+    CHECK(cache.readable_span(0x10000u, 0x3000u, true, query) == 0x3000u);
+    const int grown = queries;
+    CHECK(cache.readable_span(0x10000u, 0x3000u, true, query) == 0x3000u);
+    CHECK(queries == grown);
+
+    cache.clear();
+    queries = 0;
+    auto fail = [&](uintptr_t, vise::core::ScriptMemoryRegion& region) noexcept {
+        ++queries;
+        region = {};
+        return false;
+    };
+    CHECK(cache.readable_span(0x20000u, 0x1000u, true, fail) == 0u);
+    CHECK(queries == 1);
+    CHECK(cache.readable_span(0x20000u, 0x1000u, false, fail) == 0u);
+    CHECK(queries == 1);
+    CHECK(!cache.contains(0x20000u, 1u, false, fail));
+    CHECK(queries == 2);
+}
+
 #if defined(_WIN32) && defined(_MSC_VER)
 void test_cached_page_protection_change()
 {
@@ -322,6 +376,7 @@ int main()
     test_incremental_token_discovery_and_validation();
     test_query_deferral_and_range_budget();
     test_memory_region_cache();
+    test_readable_span_reuses_and_refreshes_frontier();
 #if defined(_WIN32) && defined(_MSC_VER)
     test_cached_page_protection_change();
 #endif

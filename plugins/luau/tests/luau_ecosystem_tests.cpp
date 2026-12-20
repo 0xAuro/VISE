@@ -6879,8 +6879,115 @@ bool write_text_file(const std::filesystem::path& file, std::string_view text)
     return !!out;
 }
 
+bool package_watch_fast_poll_tests()
+{
+    const std::string body_a = "return 1\n";
+    const std::string body_b = "return 2\n";
+    CHECK(body_a.size() == body_b.size());
+
+    // A missing packages directory is one existence check, never a tree walk.
+    {
+        TempDir root("package-watch-missing");
+        CHECK(!root.path.empty());
+        vise::luau::PackageWatch watch(root.path / "packages", vise::luau::default_max_source_bytes);
+        for (int i = 0; i < 6; ++i) {
+            CHECK(watch.poll(0.25, true) == nullptr);
+            CHECK(watch.last_content_reads() == 0u);
+            CHECK(watch.last_tree_scans() == 0u);
+        }
+    }
+
+    // Settled packages are not opened or walked. A same-size edit that puts the
+    // old timestamp back is not opened either. A new file still trips the cap.
+    {
+        TempDir root("package-watch-fast");
+        CHECK(!root.path.empty());
+        const auto packages = root.path / "packages";
+        const auto pkg = packages / "fast_pkg";
+        CHECK(write_text_file(pkg / "vise.mod.json",
+                              "{\"schema\":\"vise.mod.v1\",\"id\":\"fast_pkg\","
+                              "\"entry\":\"scripts/main.luau\"}"));
+        CHECK(write_text_file(pkg / "scripts/main.luau", body_a));
+        CHECK(write_text_file(pkg / "scripts/lib/mod.luau", "return {}\n"));
+        CHECK(write_text_file(pkg / "assets/icon.png", "png"));
+        CHECK(age_file(pkg / "scripts/main.luau", std::chrono::seconds(30)));
+        CHECK(age_file(pkg / "scripts/lib/mod.luau", std::chrono::seconds(30)));
+        CHECK(age_file(pkg / "assets/icon.png", std::chrono::seconds(30)));
+
+        vise::luau::PackageWatch watch(packages, vise::luau::default_max_source_bytes);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 2u);
+        CHECK(watch.last_tree_scans() >= 1u);
+        const auto* snapshot = watch.poll(0.25, true);
+        CHECK(snapshot != nullptr && snapshot->scripts.size() == 1u);
+        CHECK(snapshot->scripts[0].source == body_a);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.last_tree_scans() == 0u);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.last_tree_scans() == 0u);
+
+        std::error_code ec;
+        const auto settled_mtime = std::filesystem::last_write_time(pkg / "scripts/main.luau", ec);
+        CHECK(!ec);
+        CHECK(write_text_file(pkg / "scripts/main.luau", body_b));
+        std::filesystem::last_write_time(pkg / "scripts/main.luau", settled_mtime, ec);
+        CHECK(!ec);
+        const auto* held = watch.poll(0.25, true);
+        CHECK(held != nullptr && held->scripts.size() == 1u);
+        CHECK(held->scripts[0].source == body_a);
+        CHECK(watch.last_content_reads() == 0u);
+        {
+#if !defined(_WIN32)
+            if (::geteuid() != 0)
+#endif
+            {
+                ContentLock lock(pkg / "scripts/main.luau");
+                CHECK(lock.ok());
+                const auto* locked = watch.poll(0.25, true);
+                CHECK(locked != nullptr && locked->scripts[0].source == body_a);
+                CHECK(watch.last_content_reads() == 0u);
+                CHECK(watch.last_tree_scans() == 0u);
+            }
+        }
+
+        CHECK(write_text_file(pkg / "scripts/main.luau", body_b));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() >= 1u);
+        snapshot = watch.poll(0.25, true);
+        CHECK(snapshot != nullptr && snapshot->scripts[0].source == body_b);
+
+        const auto bulk = pkg / "bulk";
+        for (int i = 0; i < 260; ++i)
+            CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
+        const auto* capped = watch.poll(0.25, true);
+        CHECK(capped != nullptr);
+        const std::u8string key = u8"fast_pkg/scripts/main.luau";
+        if (capped) {
+            CHECK(capped->cap_rejected.contains(key));
+            CHECK(capped->scripts.size() == 1u);
+            CHECK(capped->scripts[0].source == body_b);
+        }
+        CHECK(watch.last_tree_scans() >= 1u);
+
+        std::error_code rm_ec;
+        std::filesystem::remove_all(bulk, rm_ec);
+        CHECK(!rm_ec);
+        const auto* pending = watch.poll(0.25, true);
+        CHECK(pending != nullptr && pending->scripts[0].source == body_b);
+        CHECK(write_text_file(pkg / "scripts/main.luau", body_a));
+        const auto* first = watch.poll(0.25, true);
+        CHECK(first != nullptr && first->scripts[0].source == body_b);
+        const auto* published = watch.poll(0.25, true);
+        CHECK(published != nullptr && published->scripts[0].source == body_a);
+        CHECK(published && !published->cap_rejected.contains(key));
+    }
+    return true;
+}
+
 bool packages_tests()
 {
+    CHECK(package_watch_fast_poll_tests());
     // 1. Manifest validation, id rules, entry containment and discovery.
     {
         TempDir dir("packages-manifest");

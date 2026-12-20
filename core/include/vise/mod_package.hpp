@@ -813,10 +813,22 @@ inline bool contained_declared_file(const std::filesystem::path& path,
 }
 
 // Enforces max_package_files/max_package_bytes for one package. Symlinks and
-// reparse points are never followed or counted.
-inline bool package_within_caps(const std::filesystem::path& package_root,
-                                std::string& reason)
+// reparse points are never followed or counted. `directories`, when set, receives
+// the package root and every real directory the walk visited, with the mtime
+// already known from that walk.
+inline bool package_within_caps(
+    const std::filesystem::path& package_root, std::string& reason,
+    std::vector<std::pair<std::filesystem::path, std::filesystem::file_time_type>>* directories =
+        nullptr)
 {
+    if (directories)
+        directories->clear();
+    std::error_code root_ec;
+    if (directories) {
+        const auto root_mtime = std::filesystem::last_write_time(package_root, root_ec);
+        if (!root_ec)
+            directories->emplace_back(package_root, root_mtime);
+    }
     std::error_code ec;
     std::filesystem::recursive_directory_iterator it(
         package_root, std::filesystem::directory_options::skip_permission_denied, ec), end;
@@ -837,17 +849,37 @@ inline bool package_within_caps(const std::filesystem::path& package_root,
                      " entries";
             return false;
         }
-        if (is_link_or_reparse_point(it->path())) {
-            std::error_code status_ec;
-            if (std::filesystem::is_directory(it->status(status_ec)) && !status_ec)
-                it.disable_recursion_pending();
-            continue;
-        }
         std::error_code status_ec;
         const auto status = it->symlink_status(status_ec);
         if (status_ec) {
             reason = "a package entry cannot be read: " + status_ec.message();
             return false;
+        }
+        // symlink_status names symlinks, and MSVC names mount points as
+        // file_type::junction. Other NT reparse tags still need the attribute.
+        bool reparse = std::filesystem::is_symlink(status);
+#if defined(_MSC_VER)
+        if (!reparse && status.type() == std::filesystem::file_type::junction)
+            reparse = true;
+#endif
+#ifdef _WIN32
+        if (!reparse) {
+            const auto attributes = GetFileAttributesW(it->path().c_str());
+            reparse = attributes != INVALID_FILE_ATTRIBUTES &&
+                      (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+#endif
+        if (reparse) {
+            std::error_code follow_ec;
+            if (std::filesystem::is_directory(it->status(follow_ec)) && !follow_ec)
+                it.disable_recursion_pending();
+            continue;
+        }
+        if (directories && std::filesystem::is_directory(status)) {
+            std::error_code time_ec;
+            const auto mtime = it->last_write_time(time_ec);
+            if (!time_ec)
+                directories->emplace_back(it->path(), mtime);
         }
         if (!std::filesystem::is_regular_file(status))
             continue;
