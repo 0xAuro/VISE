@@ -89,6 +89,16 @@
           "default": false,
           "description": "For debugging plugins only: stops the game's own watchdog, which otherwise ends the game after 30 s without progress. A real hang then lasts until the game is closed."
         },
+        "hide_cursor": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hides the OS mouse cursor over the game window while a controller is active (XInput, SDL3, or WinMM HID) and restores it on mouse or keyboard input."
+        },
+        "auto_skip_intro": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically dismisses the startup title screen for both controller and keyboard players, including while the game window is unfocused in the background."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,

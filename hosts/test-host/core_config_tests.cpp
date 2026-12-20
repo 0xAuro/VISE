@@ -476,6 +476,40 @@ bool test_accept_luau_section_and_limits()
     return true;
 }
 
+bool test_qol_opt_in_defaults_and_overrides()
+{
+    const auto def = parse_core_config("");
+    CHECK(def.ok);
+    CHECK(!def.config.hide_cursor);
+    CHECK(!def.config.auto_skip_intro);
+
+    const auto on = parse_core_config("hide_cursor = true\nauto_skip_intro = true\n");
+    CHECK(on.ok);
+    CHECK(on.config.hide_cursor);
+    CHECK(on.config.auto_skip_intro);
+
+    const auto cursor_only = parse_core_config("hide_cursor = 1\n");
+    CHECK(cursor_only.ok);
+    CHECK(cursor_only.config.hide_cursor);
+    CHECK(!cursor_only.config.auto_skip_intro);
+
+    const auto skip_only = parse_core_config("auto_skip_intro = 1\n");
+    CHECK(skip_only.ok);
+    CHECK(!skip_only.config.hide_cursor);
+    CHECK(skip_only.config.auto_skip_intro);
+
+    const auto off = parse_core_config("hide_cursor = false\nauto_skip_intro = 0\n");
+    CHECK(off.ok);
+    CHECK(!off.config.hide_cursor);
+    CHECK(!off.config.auto_skip_intro);
+
+    const auto bad = parse_core_config("hide_cursor = maybe\nauto_skip_intro = nope\n");
+    CHECK(!bad.ok);
+    CHECK(!bad.config.hide_cursor);
+    CHECK(!bad.config.auto_skip_intro);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -501,6 +535,8 @@ int main()
     if (!test_reject_nul_and_oversized_configs())
         return 1;
     if (!test_accept_luau_section_and_limits())
+        return 1;
+    if (!test_qol_opt_in_defaults_and_overrides())
         return 1;
 
     std::puts("VISE core config tests passed");

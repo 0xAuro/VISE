@@ -43,6 +43,9 @@ DEFAULT_VISE_INI = (
     "enable_luau_watch = true\n"
     "enable_plugin_watch = false\n"
     "enable_overlay = true\n"
+    "# Optional QoL: set either to true to enable.\n"
+    "hide_cursor = false\n"
+    "auto_skip_intro = false\n"
     "profiles_dir = profiles\n"
     "plugins_dir = plugins\n"
     "scripts_dir = scripts\n"
@@ -65,6 +68,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "frame_gen_compat": "auto",
     "enable_save_blob": True,
     "stop_game_watchdog": False,
+    "hide_cursor": False,
+    "auto_skip_intro": False,
     "text_label_max_overrides": 256,
     "text_label_store_kib": 256,
     "profiles_dir": "profiles",
@@ -127,6 +132,8 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "frame_gen_compat",
     "enable_save_blob",
     "stop_game_watchdog",
+    "hide_cursor",
+    "auto_skip_intro",
     *TEXT_LABEL_LIMIT_BOUNDS,
     "profiles_dir",
     "plugins_dir",
@@ -697,6 +704,8 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "overlay_defer_until_ready",
             "enable_save_blob",
             "stop_game_watchdog",
+            "hide_cursor",
+            "auto_skip_intro",
         ):
             lower = value.lower()
             if lower in ("true", "1"):

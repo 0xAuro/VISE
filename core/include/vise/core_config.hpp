@@ -63,6 +63,14 @@ struct CoreConfig {
     // For debugging plugins: stop the game's own 30 s hang check (see
     // vise/game_watchdog.hpp), so a breakpoint does not end the game.
     bool stop_game_watchdog = false;
+    // Built-in QoL (opt-in, off by default):
+    // `hide_cursor` hides the OS mouse cursor over the game window while a
+    // controller is active (XInput, SDL3, or WinMM HID) and restores it on
+    // mouse or keyboard activity.
+    bool hide_cursor = false;
+    // `auto_skip_intro` automatically dismisses the flat startup title screen,
+    // working across all controller types and keyboard even in the background.
+    bool auto_skip_intro = false;
     uint32_t text_label_max_overrides = text_label_default_overrides;
     uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";

@@ -3,6 +3,7 @@
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
 #include <vise/overlay_boot_gate.hpp>
+#include <vise/qol_worker.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
@@ -5560,6 +5561,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
+           (config.hide_cursor ? " hide_cursor=true" : "") +
+           (config.auto_skip_intro ? " auto_skip_intro=true" : "") +
            (config.dev_bridge_enabled
                 ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
                    (config.dev_bridge_token.empty() ? "" : " dev_bridge_auth=bearer"))
@@ -6176,6 +6179,25 @@ private:
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
+        std::optional<vise::core::QolWorker> qol_worker;
+        if (config.hide_cursor || config.auto_skip_intro) {
+            try {
+                qol_worker.emplace().start(
+                    config.hide_cursor, config.auto_skip_intro,
+                    [](void* user, const char* msg) noexcept {
+                        if (user && msg)
+                            static_cast<CoreRuntime*>(user)->log(VISE_LOG_INFO, msg);
+                    },
+                    this);
+            } catch (const std::exception& ex) {
+                log(VISE_LOG_WARN,
+                    std::string("qol: failed to start worker thread (continuing without QoL): ") +
+                        ex.what());
+            } catch (...) {
+                log(VISE_LOG_WARN,
+                    "qol: failed to start worker thread (continuing without QoL)");
+            }
+        }
         try {
             struct DevBridgeRuntimeState {
                 std::mutex mutex;
@@ -9255,6 +9277,8 @@ private:
                         "; vise_core stays loaded until the game exits");
             // UI threads may still be in the pick: its trampoline stays.
             (void)phone_focus_pick_hook.uninstall_keep_trampoline();
+            if (qol_worker)
+                qol_worker->stop();
             vise::core::game_ui_shutdown(g_game_ui);
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();

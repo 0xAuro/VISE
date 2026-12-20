@@ -18,6 +18,7 @@ add_library(vise_offline_core STATIC
     src/game_ui.cpp
     src/map_rows.cpp
     src/game_watchdog.cpp
+    src/qol_worker.cpp
     src/frag_breaking.cpp
     src/gps_route.cpp
     src/cash.cpp

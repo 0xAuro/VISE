@@ -354,6 +354,24 @@ class ViseManageTests(unittest.TestCase):
         # A likely typo points at the key.
         self.assertEqual(mod.INI_KEY_ALIAS_HINTS.get("tick_mode"), "game_tick")
 
+    def test_qol_config_is_opt_in(self) -> None:
+        spec = importlib.util.spec_from_file_location("vise_manage_qol", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_qol"] = mod
+        spec.loader.exec_module(mod)
+
+        for text in ("[vise]\n", mod.DEFAULT_VISE_INI):
+            parsed = mod.parse_vise_ini_text(text)
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertFalse(parsed.config["hide_cursor"])
+            self.assertFalse(parsed.config["auto_skip_intro"])
+        for key in ("hide_cursor", "auto_skip_intro"):
+            self.assertIn(f"{key} = false", mod.DEFAULT_VISE_INI)
+            parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = true\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertTrue(parsed.config[key])
+
     def test_text_label_limits_in_vise_ini(self) -> None:
         spec = importlib.util.spec_from_file_location("vise_manage_text_labels", str(CLI_PATH))
         assert spec is not None and spec.loader is not None
