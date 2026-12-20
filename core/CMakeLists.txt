@@ -58,6 +58,7 @@ add_library(vise_offline_core STATIC
     src/subtitle.cpp
     src/text_labels.cpp
     src/text_messages.cpp
+    src/phone_comms.cpp
     src/thread_suspend.cpp
     "${PROJECT_SOURCE_DIR}/compat/scripthookvi/src/shvi_bridge.cpp"
 )

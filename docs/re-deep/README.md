@@ -31,5 +31,6 @@ One line per report. **Static** reports come from disassembly. **In game** repor
 | [law-peds-world](law-peds-world-1.0.2.1.md) | static | law system, world peds |
 | [weather-time-water](weather-time-water-1.0.2.1.md) | static | weather, wind, clock and time, water and ocean |
 | [cam-hud-streaming](cam-hud-streaming-1.0.2.1.md), [explosions-radio-weapons](explosions-radio-weapons-1.0.2.1.md), [interiors-props-timecycles](interiors-props-timecycles-1.0.2.1.md), [inventory-weapons-combat](inventory-weapons-combat-1.0.2.1.md), [player-swap-and-mods](player-swap-and-mods-1.0.2.1.md), [vehicle-paints-cosmetics](vehicle-paints-cosmetics-1.0.2.1.md), [zones-pathfind-scripts](zones-pathfind-scripts-1.0.2.1.md) | static | camera and HUD, explosions and weapons, interiors, inventory (`CInventory::Ext4` wardrobe, `HUD_SHOP_MENU`, `CPhotoManager`), player swap, paints, zones and scripts |
+| [phone-sms-notifs](phone-sms-notifs-1021.md) | static | transient phone notify, sms threads, incoming calls; save slots left alone |
 
 Native-name discovery and file-system reports (`discovered-unnamed-natives*`, `promotion-candidates-v0.3`, `rage9-fidevice-vfs`, `scarlett-1.0.2.1-assets`) are generated or file-format reports and are not listed.

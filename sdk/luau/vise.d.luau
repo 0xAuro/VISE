@@ -7124,7 +7124,7 @@ type ViseKnownNativeName =
 
 -- VISE host-provided built-in natives (hud_hint, interaction_text, text_labels,
 -- text_messages, outfit_collections, model_outfits, outfit_items, vehicle_create,
--- ped_create, objective_text).
+-- ped_create, objective_text, phone_comms).
 type ViseBuiltinNativeName =
     | "VISE::_SHOW_HINT"
     | "VISE::_SET_INTERACTION_PROMPT_TEXT"
@@ -7183,6 +7183,14 @@ type ViseBuiltinNativeName =
     | "VISE::_STORE_KIT_LOADED"
     | "VISE::_STORE_RACKS_WATCH"
     | "VISE::_STORE_COUNTER_OPEN"
+    | "VISE::_PHONE_NOTIFY"
+    | "VISE::_SMS_SEND"
+    | "VISE::_SMS_SET_REPLIES"
+    | "VISE::_SMS_POLL_REPLY"
+    | "VISE::_SMS_CLEAR_THREAD"
+    | "VISE::_PHONE_INCOMING_CALL"
+    | "VISE::_PHONE_CALL_STATE"
+    | "VISE::_PHONE_END_CALL"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').

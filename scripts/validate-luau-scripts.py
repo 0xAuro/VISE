@@ -369,6 +369,14 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_STORE_KIT_LOADED": "u64->i32",
     "VISE::_STORE_RACKS_WATCH": "->i32",
     "VISE::_STORE_COUNTER_OPEN": "f32,f32,f32,f32->i32",
+    "VISE::_PHONE_NOTIFY": "u32,buf,buf,buf,u32->u32",
+    "VISE::_SMS_SEND": "u32,buf,i32,u32->u32",
+    "VISE::_SMS_SET_REPLIES": "u32,buf->i32",
+    "VISE::_SMS_POLL_REPLY": "u32,i32->i32,u32",
+    "VISE::_SMS_CLEAR_THREAD": "u32->b",
+    "VISE::_PHONE_INCOMING_CALL": "u32,buf,buf,u32->u32",
+    "VISE::_PHONE_CALL_STATE": "i32->u32,u32,u32",
+    "VISE::_PHONE_END_CALL": "u32->b",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
@@ -388,7 +396,7 @@ VISE_BUILTIN_OUT_BUFFERS: dict[str, frozenset[int]] = {
 }
 
 # Exact 64-bit hashes for VISE's built-in natives (hud_hint.hpp, interaction_text.hpp, text_labels.hpp,
-# text_messages.hpp, outfit_collections.hpp, vehicle_create.hpp, timecycle_vars.hpp).
+# text_messages.hpp, phone_comms.hpp, outfit_collections.hpp, vehicle_create.hpp, timecycle_vars.hpp).
 VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X56495345484E5431": "VISE::_SHOW_HINT",
     "0X5649534549505431": "VISE::_SET_INTERACTION_PROMPT_TEXT",
@@ -450,6 +458,14 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X56495345534B4954": "VISE::_STORE_KIT_LOADED",
     "0X56495345524B5754": "VISE::_STORE_RACKS_WATCH",
     "0X56495345434E5452": "VISE::_STORE_COUNTER_OPEN",
+    "0X5649534550484E31": "VISE::_PHONE_NOTIFY",
+    "0X56495345534D5331": "VISE::_SMS_SEND",
+    "0X56495345534D5332": "VISE::_SMS_SET_REPLIES",
+    "0X56495345534D5333": "VISE::_SMS_POLL_REPLY",
+    "0X56495345534D5330": "VISE::_SMS_CLEAR_THREAD",
+    "0X5649534550484331": "VISE::_PHONE_INCOMING_CALL",
+    "0X5649534550484332": "VISE::_PHONE_CALL_STATE",
+    "0X5649534550484330": "VISE::_PHONE_END_CALL",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

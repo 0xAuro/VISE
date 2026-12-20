@@ -595,7 +595,7 @@ def build_luau_definitions(
         [
             "-- VISE host-provided built-in natives (hud_hint, interaction_text, text_labels,",
             "-- text_messages, outfit_collections, model_outfits, outfit_items, vehicle_create,",
-            "-- ped_create, objective_text).",
+            "-- ped_create, objective_text, phone_comms).",
             "type ViseBuiltinNativeName =",
             *(f'    | "{name}"' for name in VISE_BUILTIN_NATIVE_NAMES),
             "",
@@ -1976,6 +1976,14 @@ VISE_BUILTIN_NATIVE_NAMES: tuple[str, ...] = (
     "VISE::_STORE_KIT_LOADED",
     "VISE::_STORE_RACKS_WATCH",
     "VISE::_STORE_COUNTER_OPEN",
+    "VISE::_PHONE_NOTIFY",
+    "VISE::_SMS_SEND",
+    "VISE::_SMS_SET_REPLIES",
+    "VISE::_SMS_POLL_REPLY",
+    "VISE::_SMS_CLEAR_THREAD",
+    "VISE::_PHONE_INCOMING_CALL",
+    "VISE::_PHONE_CALL_STATE",
+    "VISE::_PHONE_END_CALL",
 )
 
 

@@ -57,6 +57,7 @@
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
+#include <vise/phone_comms.hpp>
 #include <vise/timecycle_vars.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
@@ -1022,6 +1023,109 @@ void note_vicehook_overlay_draw_skipped() noexcept
 std::string format_hex_u32(uint32_t value);
 std::string format_hex_u64(uint64_t value);
 bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_size) noexcept;
+
+// Live phone delivery. The in-memory natives are registered even when none of
+// these pointers are set. Stock message add/undo are never bound here:
+// VISE::_ADD_TEXT_MESSAGE writes a saved slot (state 0x00102010) and nothing
+// removes it.
+struct PhoneCommsLive {
+    vise::core::HudHintNative* hint = nullptr;
+    vise::core::TextLabelsNative* labels = nullptr;
+    const vise_gameui_api_v1* ui = nullptr;
+};
+
+static_assert(vise::core::phone_call_idle == VISE_GAMEUI_PHONE_CALL_IDLE);
+static_assert(vise::core::phone_call_ringing == VISE_GAMEUI_PHONE_CALL_RINGING);
+static_assert(vise::core::phone_call_active == VISE_GAMEUI_PHONE_CALL_CONNECTED);
+static_assert(vise::core::phone_call_ended == VISE_GAMEUI_PHONE_CALL_ENDED);
+
+uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->hint || !title || !body)
+        return 0u;
+    vise::core::NativeCallContext ctx;
+    if (!ctx.push_ptr(title) || !ctx.push_ptr(body) || !ctx.push_f32(6.0f) || !ctx.push_u64(style) ||
+        !ctx.push_u64(0u) || !ctx.push_u64(0u) || !ctx.push_u64(0u))
+        return 0u;
+    if (vise::core::hud_hint_native(live->hint, ctx) != VISE_OK)
+        return 0u;
+    const uint64_t id = ctx.return_u64();
+    if (id == 0u || id > 0xffffffffull)
+        return 0u;
+    return static_cast<uint32_t>(id);
+}
+
+bool phone_comms_set_label(void* user, uint32_t hash, const char* text)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->labels || hash == 0u || !text)
+        return false;
+    vise::core::NativeCallContext ctx;
+    if (!ctx.push_u64(hash) || !ctx.push_ptr(text))
+        return false;
+    if (vise::core::text_label_set_native(live->labels, ctx) != VISE_OK)
+        return false;
+    return ctx.return_u64() == 1u;
+}
+
+bool phone_comms_clear_label(void* user, uint32_t hash)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->labels || hash == 0u)
+        return false;
+    vise::core::NativeCallContext ctx;
+    if (!ctx.push_u64(hash))
+        return false;
+    if (vise::core::text_label_clear_native(live->labels, ctx) != VISE_OK)
+        return false;
+    return ctx.return_u64() == 1u;
+}
+
+uint32_t phone_comms_post_feed(void* user, const char* title, const char* body, uint32_t)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->ui || !live->ui->phone_feed_post || !title || !body)
+        return 0u;
+    uint32_t id = 0u;
+    const vise_status_t status = live->ui->phone_feed_post(live->ui->ctx, title, body, 0u, &id);
+    if (status != VISE_OK || id == 0u)
+        return 0u;
+    return id;
+}
+
+uint32_t phone_comms_call_show(void* user, const char* caller, const char* status, uint64_t icon_key)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->ui || !live->ui->phone_call_show || !caller)
+        return 0u;
+    uint32_t id = 0u;
+    const vise_status_t result = live->ui->phone_call_show(
+        live->ui->ctx, caller, status, icon_key, 0u, VISE_GAMEUI_PHONE_CALL_RINGING, &id);
+    if (result != VISE_OK && result != VISE_ERR_UNAVAILABLE)
+        return 0u;
+    return id;
+}
+
+bool phone_comms_call_update(void* user, uint32_t screen_id, const char* caller, const char* status,
+                             int32_t state)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->ui || !live->ui->phone_call_update || screen_id == 0u)
+        return false;
+    const vise_status_t result =
+        live->ui->phone_call_update(live->ui->ctx, screen_id, caller, status, 0u, 0u, state);
+    return result == VISE_OK || result == VISE_ERR_UNAVAILABLE;
+}
+
+bool phone_comms_call_end(void* user, uint32_t screen_id)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->ui || !live->ui->phone_call_end || screen_id == 0u)
+        return false;
+    const vise_status_t status = live->ui->phone_call_end(live->ui->ctx, screen_id);
+    return status == VISE_OK || status == VISE_ERR_UNAVAILABLE;
+}
 
 // VISE::_SHOW_HINT turns itself off after a fault; this says where.
 void log_hud_hint_fault(const char* step,
@@ -6542,7 +6646,19 @@ private:
             vise::core::ClothingInventoryNative clothing_inventory_state{};
             vise::core::StoryFlow story_state{};
             bool text_labels_offered = false;
+            // Dies after the registry and before the hint and label state its
+            // hooks call. Stock add/undo stay unbound (see PhoneCommsLive).
+            PhoneCommsLive phone_live{};
+            vise::core::PhoneCommsNative phone_comms_state{};
             vise::core::NativeRegistry native_registry{};
+            {
+                const vise_status_t phone_reg =
+                    vise::core::register_phone_comms(native_registry, phone_comms_state);
+                if (phone_reg == VISE_OK)
+                    log(VISE_LOG_INFO, "phone comms: notifications, sms, and calls registered");
+                else
+                    log(VISE_LOG_WARN, "phone comms: registration failed");
+            }
             vise::core::NativeTracer::Names known_native_names;
             auto hashes = std::make_shared<HandlerHashes>();
             std::size_t named_natives = 0u;
@@ -7917,6 +8033,28 @@ private:
             log(VISE_LOG_INFO,
                 std::string("game ui phone: ") +
                     (g_game_ui.phone_ready ? "ready" : "unavailable"));
+
+            phone_live.hint = &hud_hint_state;
+            phone_live.labels = &text_labels_state;
+            if (game_ui_ready)
+                phone_live.ui = vise::core::make_game_ui_api(g_game_ui);
+            {
+                vise::core::PhoneCommsHooks phone_hooks{};
+                phone_hooks.user = &phone_live;
+                if (hud_hint_state.game.post)
+                    phone_hooks.post_hint = &phone_comms_post_hint;
+                if (text_labels_state.game.find_entry) {
+                    phone_hooks.set_label = &phone_comms_set_label;
+                    phone_hooks.clear_label = &phone_comms_clear_label;
+                }
+                if (phone_live.ui) {
+                    phone_hooks.post_feed = &phone_comms_post_feed;
+                    phone_hooks.call_show = &phone_comms_call_show;
+                    phone_hooks.call_update = &phone_comms_call_update;
+                    phone_hooks.call_end = &phone_comms_call_end;
+                }
+                vise::core::phone_comms_set_hooks(phone_comms_state, phone_hooks);
+            }
 
             // Page turns keep the column. After the grid's refill the view's
             // focus reset asks the grid's panel for its first tile through the
