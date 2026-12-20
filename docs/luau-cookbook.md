@@ -920,6 +920,16 @@ end)
 - The helper closes its open list and returns borrowed labels on script reload or removal. Use `ListMenu.close()` when disabling the feature while the script stays loaded, so gameplay input resumes immediately.
 - Underneath: `TASK::_TASK_CLEAR_LIST_MENU_ITEMS`, then per row `HUD::_CREATE_LOCALIZED_TEXT(0, label, 0)` and `HUD::_INSERT_LIST_MENU_ITEM(text, true, enabled, true, -1)`, then `HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT(row - 1)` and `HUD::_OPEN_LIST_MENU_AT_COORDS(x, y, z, 0, 0)`; `HUD::_UPDATE_LIST_MENU_ITEM_STATE(enabled, row - 1)` greys a row of the open list or makes it white again; `PAD::IS_CONTROL_PRESSED(0, action)` for the buttons and `HUD::_CLOSE_LIST_MENU` to close.
 
+**Row styling (1.0.2.1).** The native HUD list uses the game's own font size
+and colours. `enabled = false` is the supported way to grey a disabled row.
+There are no verified native parameters for custom row text colour or for
+changing the text scale of a row or the whole list. The label hook passes
+strings through verbatim. RAGE colour tokens (`~g~`, `~p~`, `~c~`, `~s~`) and
+Scaleform HTML (`<font color='...' size='...'>`) have no verified rendering
+behaviour in this particular list. Consequently `color`, `text_color` and
+`text_scale` are unsupported on the native list. For custom-drawn text with
+explicit size and colour, see [`UI.text`](ui/kit.md#your-own-pieces) in the UI kit.
+
 A runnable version is [`scripts/examples/list_menu.luau`](../scripts/examples/list_menu.luau).
 
 ---

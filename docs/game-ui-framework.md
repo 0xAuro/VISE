@@ -238,6 +238,12 @@ receives `(row, label)` once per pick; `label` is the original string or label
 hash. `on_cancel` runs on B. A pick closes the menu unless `stay_open` is true.
 `"blocked"` (A on a greyed row) is ignored by the facade.
 
+The built-in `menu` and `ask` use the game's HUD list via
+`list_menu_helpers`. Custom row text colour and menu or row text scale are
+unsupported on 1.0.2.1. The game supplies the greyed style for
+`enabled = false`; inline RAGE tokens and Scaleform HTML colour/size markup
+are unverified in this list. See [the game's list menu](luau-cookbook.md#7-the-games-list-menu).
+
 `ask` adds a hint (default 8 seconds) above the menu:
 
 ```luau

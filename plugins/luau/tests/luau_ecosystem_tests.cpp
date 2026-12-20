@@ -6119,6 +6119,10 @@ local commands = {
     end,
     [16] = function() try({ { text = "Alpha", enabled = "no" } }) end,
     [17] = function() try({ { enabled = false } }) end,
+    [18] = function()
+        try({ "~g~Cash~s~", "~p~BuckMe~s~", { text = "~c~Unavailable~s~", enabled = false },
+            "<font color='#00FF00' size='18'>Cash</font>" })
+    end,
 }
 
 vise.on_tick(function()
@@ -6382,6 +6386,23 @@ bool list_menu_helpers_tests()
         CHECK(list_tick(host, st, cancel));
         CHECK(list_logged(host, "EVENT back 1"));
         CHECK(list_calls_are(st, "back from greyed rows", {"close", "clear INTERACT_DEFUSE", "clear INTERACT_INTIMIDATE"}));
+        CHECK(list_quiet_ticks(host, st, 2));
+
+        // Text markup reaches the native label verbatim, with regular row
+        // arguments. This mock cannot determine how the game renders it.
+        host.logs.infos.clear();
+        CHECK(list_tick(host, st, 0u, 18));
+        CHECK(list_logged(host, "OPEN ok"));
+        CHECK(list_calls_are(st, "markup in label words", {
+            "set INTERACT_DEFUSE = ~g~Cash~s~", "set INTERACT_THREATEN missing",
+            "set INTERACT_INTIMIDATE = ~p~BuckMe~s~", "set INTERACT_LOOT = ~c~Unavailable~s~",
+            "set INTERACT_ROB = <font color='#00FF00' size='18'>Cash</font>",
+            "items cleared", "row ~g~Cash~s~", "row ~p~BuckMe~s~", "row ~c~Unavailable~s~ (grey)",
+            "row <font color='#00FF00' size='18'>Cash</font>", "highlight 0", "open 0 0 0"}));
+        CHECK(list_tick(host, st, 0u, 9));
+        CHECK(list_calls_are(st, "close markup labels", {"close", "clear INTERACT_DEFUSE",
+            "clear INTERACT_INTIMIDATE", "clear INTERACT_LOOT", "clear INTERACT_ROB"}));
+        CHECK(st.words.empty());
         CHECK(list_quiet_ticks(host, st, 2));
 
         // Refused before any call: too many rows, empty words, a control
