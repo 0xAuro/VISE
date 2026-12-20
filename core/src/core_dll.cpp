@@ -45,6 +45,8 @@
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
 #include <vise/script_hook_watchdog.hpp>
+#include <vise/script_memory_cache.hpp>
+#include <vise/script_task_tokens.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
 #include <vise/item_catalog.hpp>
@@ -224,16 +226,6 @@ struct ScriptReadableRegionEntry {
     uintptr_t end = 0u;
 };
 
-struct ProgramTaskScan {
-    uintptr_t program = 0u;
-    uint32_t range_count = 0u;
-    uintptr_t table = 0u;
-    uint32_t range_index = 0u;
-    uint32_t next_record = 0u;
-    uint8_t flags = 0u;
-    bool readable = false;
-};
-
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
     std::atomic<uint64_t> hook_entries{0u};
@@ -261,12 +253,9 @@ struct LiveScriptBridge {
     vise::core::ScriptTickScheduler scheduler{};
     std::atomic<uint64_t> total_ticks{0u};
     std::atomic<bool> logged_rich_program{false};
-    vise::core::ProgramTaskFlagsCache<256u> program_cache{};
-    std::array<ProgramTaskScan, 32u> program_scans{};
-    std::size_t next_program_scan_slot = 0u;
+    vise::core::ScriptTaskTokenCache<> program_cache{};
     std::chrono::steady_clock::time_point next_program_scan_at{};
-    std::array<ScriptReadableRegionEntry, 8> region_cache{};
-    std::size_t region_cache_cursor = 0u;
+    std::atomic<uint64_t> memory_epoch{0u};
     uintptr_t cached_vtbl = 0u;
     uintptr_t cached_get_program_fn = 0u;
 
@@ -291,6 +280,8 @@ struct LiveScriptBridge {
 };
 
 LiveScriptBridge g_script_bridge{};
+// Set only during dispatch, while this thread owns the bridge's dispatch lock.
+thread_local uintptr_t g_active_script_thread = 0u;
 vise::core::GameUiRuntime g_game_ui{};
 vise::core::SpawnInterceptor g_spawn_interceptor{};
 
@@ -495,6 +486,8 @@ struct ReadTitleTlsContext {
 
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
+bool spawn_readable(uintptr_t addr, std::size_t size) noexcept;
+void clear_spawn_regions() noexcept;
 
 // The slot a host's rewrite of the title's TLS loads adds (see ped_spawn.hpp). -1 until a look
 // actually reads that slot. A published slot sticks: a later offer must not wipe it.
@@ -502,8 +495,8 @@ std::atomic<int32_t> g_title_load_slot{-1};
 // pin_task + 0xDC once a spawn native is offered; 0 before that.
 std::atomic<uintptr_t> g_title_tls_load_at{0};
 // True once a look finished: a redirect slot was published, or the load is not a redirect.
-// An unreadable load or thunk leaves this false so the next look tries again. A zeroed PE
-// index reopens a settled "not a redirect" on the next spawn.
+// An unreadable load or thunk leaves this false for a throttled retry. A zeroed PE
+// index reopens a settled "not a redirect" only if the load has been rewritten.
 std::atomic<bool> g_title_tls_load_settled{false};
 
 // Scarlett 1.0.2.1's PE `_tls_index` (RVA 0x06E08B2C). larp-loader writes 0 here after it
@@ -514,12 +507,8 @@ int32_t title_pe_tls_index() noexcept
     const auto& bridge = g_script_bridge;
     if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size)
         return -1;
-    static std::atomic<uintptr_t> s_verified_base{0u};
-    if (s_verified_base.load(std::memory_order_acquire) != bridge.image_base) {
-        if (!is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
-            return -1;
-        s_verified_base.store(bridge.image_base, std::memory_order_release);
-    }
+    if (!spawn_readable(bridge.image_base + index_rva, sizeof(uint32_t)))
+        return -1;
 
     uint32_t slot = 0u;
     std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
@@ -536,6 +525,11 @@ int32_t title_tls_slot() noexcept
     if (const int32_t redirected = g_title_load_slot.load(std::memory_order_acquire); redirected >= 0)
         return redirected;
     if (!g_title_tls_load_settled.load(std::memory_order_acquire)) {
+        thread_local std::chrono::steady_clock::time_point next_probe{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_probe)
+            return title_pe_tls_index();
+        next_probe = now + std::chrono::milliseconds(100);
         const int32_t looked = read_redirected_title_tls_slot();
         if (looked >= 0) {
             remember_title_tls_slot(looked);
@@ -563,12 +557,9 @@ void read_title_tls_thunk(void* user)
     // catch a fault: a fault costs far more than the check (a host may log a report for
     // each one), and this runs on every due script tick. A block that passed once is
     // remembered for its thread; the guard still covers a block freed after that.
-    thread_local uintptr_t readable_slot0 = 0u;
-    if (slot0 != readable_slot0) {
-        if (!is_readable_addr(slot0 + 0x1454u, sizeof(uint32_t)))
-            return;
-        readable_slot0 = slot0;
-    }
+    if (slot0 > UINTPTR_MAX - 0x1458u ||
+        !spawn_readable(slot0 + 0x1454u, sizeof(uint32_t)))
+        return;
     uint32_t tid = 0xFFFFFFFFu;
     std::memcpy(&tid, reinterpret_cast<const void*>(slot0 + 0x1454u), sizeof(tid));
     ctx.thread_id = tid;
@@ -581,6 +572,8 @@ bool has_valid_title_thread_tls() noexcept
 {
     ReadTitleTlsContext ctx{};
     const auto report = vise::core::invoke_guarded(read_title_tls_thunk, &ctx);
+    if (report.faulted)
+        clear_spawn_regions();
     return !report.faulted && ctx.thread_id != 0xFFFFFFFFu;
 }
 
@@ -1642,15 +1635,59 @@ std::string offer_text_messages(const vise::core::TextMessagesHook& hook,
 }
 
 // --- Async spawn task tokens ----------------------------------------------
-// An async spawn is bound to the current script program's task record.
-// PED::_CREATE_PED_OUTFIT_VARIANT and OBJECT::CREATE_OBJECT_NO_OFFSET take that
-// record's token in their last cell; without it the dispatcher cannot bind the
-// task and the next heap scan crashes. The token is found the same way
-// vise-menu finds it: the current program comes from the script thread in TLS,
-// then its type-range table is scanned for the task type hash.
-constexpr uint64_t kPedTaskTypeHash = 0x50C400F33D4A0D55ull;
-constexpr uint64_t kObjectTaskTypeHash = 0x5A67CA801EB43EC7ull;
-constexpr uint64_t kVehicleTaskTypeHash = 0xB160382E3F59FF92ull;
+// A token is bound to the current script program. Share the scheduler's
+// incremental discovery with spawns so the script thread scans each program
+// once, and revalidate the live record before submitting an async task.
+struct SpawnMemoryState {
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    uint64_t epoch = 0u;
+    vise::core::ScriptMemoryCache<> regions{};
+    vise::core::ScriptTaskTokenCache<8u> fallback_tokens{};
+    int32_t collector_slot = -1;
+};
+
+SpawnMemoryState& spawn_memory() noexcept
+{
+    thread_local SpawnMemoryState state{};
+    const auto epoch = g_script_bridge.memory_epoch.load(std::memory_order_acquire);
+    if (state.epoch != epoch || state.image_base != g_script_bridge.image_base ||
+        state.image_size != g_script_bridge.image_size) {
+        state = {};
+        state.image_base = g_script_bridge.image_base;
+        state.image_size = g_script_bridge.image_size;
+        state.epoch = epoch;
+    }
+    return state;
+}
+
+bool query_spawn_region(uintptr_t address, vise::core::ScriptMemoryRegion& region) noexcept
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u)
+        return false;
+    constexpr DWORD read_mask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    constexpr DWORD exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ |
+        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (mbi.RegionSize > UINTPTR_MAX - base)
+        return false;
+    region = {base, base + mbi.RegionSize, (mbi.Protect & read_mask) != 0u,
+              (mbi.Protect & exec_mask) != 0u};
+    return true;
+}
+
+bool spawn_readable(uintptr_t addr, std::size_t size) noexcept
+{
+    return spawn_memory().regions.contains(addr, size, false, query_spawn_region);
+}
+
+void clear_spawn_regions() noexcept
+{
+    spawn_memory().regions.clear();
+}
 
 uintptr_t read_tls_block(int32_t slot) noexcept
 {
@@ -1658,17 +1695,15 @@ uintptr_t read_tls_block(int32_t slot) noexcept
         return 0u;
 #if defined(_MSC_VER) && defined(_M_X64)
     const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58u));
-    if (tls_array < 0x10000u)
+    if (tls_array < 0x10000u || tls_array > UINTPTR_MAX - 128u * sizeof(uintptr_t))
         return 0u;
+    const uintptr_t entry = tls_array + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
     uintptr_t block = 0u;
-    if (!is_readable_addr(tls_array + static_cast<uintptr_t>(slot) * sizeof(uintptr_t),
-                          sizeof(block)))
+    if (!spawn_readable(entry, sizeof(block)))
         return 0u;
-    std::memcpy(&block,
-                reinterpret_cast<const void*>(tls_array +
-                                              static_cast<uintptr_t>(slot) * sizeof(uintptr_t)),
-                sizeof(block));
-    return block >= 0x10000u ? block : 0u;
+    std::memcpy(&block, reinterpret_cast<const void*>(entry), sizeof(block));
+    return block >= 0x10000u && block <= vise::core::script_max_user_address - 0x1480u
+        ? block : 0u;
 #else
     return 0u;
 #endif
@@ -1677,11 +1712,12 @@ uintptr_t read_tls_block(int32_t slot) noexcept
 uintptr_t program_via_tls_slot(int32_t slot) noexcept
 {
     const uintptr_t block = read_tls_block(slot);
-    if (block == 0u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+    if (block == 0u || !spawn_readable(block + 0x1478u, sizeof(uintptr_t)))
         return 0u;
     uintptr_t ctx = 0u;
     std::memcpy(&ctx, reinterpret_cast<const void*>(block + 0x1478u), sizeof(ctx));
-    if (ctx < 0x10000u || !is_readable_addr(ctx, 0x40u + 2u * sizeof(uintptr_t)))
+    if ((g_active_script_thread != 0u && ctx != g_active_script_thread) ||
+        !spawn_readable(ctx, 0x40u + 2u * sizeof(uintptr_t)))
         return 0u;
     uintptr_t vtbl = 0u;
     std::memcpy(&vtbl, reinterpret_cast<const void*>(ctx), sizeof(vtbl));
@@ -1690,192 +1726,292 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
     constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
     if (image_base == 0u || image_size < getter_end || vtbl < image_base ||
         vtbl - image_base > image_size - getter_end ||
-        !is_readable_addr(vtbl + 0x20u, sizeof(uintptr_t)))
+        !spawn_readable(vtbl + 0x20u, sizeof(uintptr_t)))
         return 0u;
     uintptr_t get_program = 0u;
     std::memcpy(&get_program, reinterpret_cast<const void*>(vtbl + 0x20u),
                 sizeof(get_program));
-    if (!is_exec_in_image_bounds(get_program, image_base, image_size) ||
+    if (get_program < image_base || get_program - image_base >= image_size ||
+        !spawn_memory().regions.contains(get_program, 1u, true, query_spawn_region) ||
         !has_readable_script_frame_stack(ctx))
         return 0u;
     return reinterpret_cast<uintptr_t (*)(uintptr_t)>(get_program)(ctx);
 }
 
-struct TaskTokenCache {
-    uintptr_t program = 0u;
-    uintptr_t table = 0u;
-    uint32_t range_count = 0u;
+bool read_program_task_table(uintptr_t program, uintptr_t& table, uint32_t& count) noexcept
+{
+    if (program < 0x10000u || program > UINTPTR_MAX - 0x150u ||
+        !spawn_readable(program + 0x144u, 12u))
+        return false;
+    std::memcpy(&count, reinterpret_cast<const void*>(program + 0x144u), sizeof(count));
+    std::memcpy(&table, reinterpret_cast<const void*>(program + 0x148u), sizeof(table));
+    return count != 0u && count <= 64u &&
+        spawn_readable(table, static_cast<std::size_t>(count) * 24u);
+}
+
+// Limit cold queries as well as record reads. A busy VAD lock must not turn a
+// single scan slice into hundreds of synchronous kernel calls.
+struct TaskScanReader {
+    uintptr_t table;
+    uint32_t count;
+    unsigned queries_left = 2u;
+    vise::core::ScriptMemoryCache<>& regions = spawn_memory().regions;
+
+    vise::core::TaskReadResult read(uintptr_t addr, void* out, std::size_t size) noexcept
+    {
+        bool deferred = false;
+        const bool readable = regions.contains(addr, size, false,
+            [&](uintptr_t address, vise::core::ScriptMemoryRegion& region) noexcept {
+                if (queries_left == 0u) {
+                    deferred = true;
+                    return false;
+                }
+                --queries_left;
+                return query_spawn_region(address, region);
+            });
+        if (!readable)
+            return deferred ? vise::core::TaskReadResult::deferred
+                            : vise::core::TaskReadResult::unavailable;
+        std::memcpy(out, reinterpret_cast<const void*>(addr), size);
+        return vise::core::TaskReadResult::ready;
+    }
+
+    vise::core::TaskReadResult range(uint32_t index, vise::core::ScriptTaskRange& out) noexcept
+    {
+        struct TypeRangeEntry {
+            uintptr_t mod;
+            uint64_t reserved;
+            uint32_t base_token;
+            uint32_t end_token;
+        };
+        static_assert(sizeof(TypeRangeEntry) == 24u);
+        if (index >= count)
+            return vise::core::TaskReadResult::unavailable;
+        TypeRangeEntry entry{};
+        const auto result = read(table + static_cast<uintptr_t>(index) * sizeof(entry),
+                                 &entry, sizeof(entry));
+        if (result != vise::core::TaskReadResult::ready)
+            return result;
+        if (entry.mod < 0x10000u || entry.mod > UINTPTR_MAX - 0x38u ||
+            entry.end_token <= entry.base_token || entry.end_token - entry.base_token > 200000u)
+            return vise::core::TaskReadResult::unavailable;
+        out.base_token = entry.base_token;
+        out.end_token = entry.end_token;
+        return read(entry.mod + 0x30u, &out.records, sizeof(out.records));
+    }
+
+    vise::core::TaskReadResult hash(const vise::core::ScriptTaskRange& range,
+                                    uint32_t record, uint64_t& out) noexcept
+    {
+        constexpr uintptr_t stride = 136u;
+        const uintptr_t offset = static_cast<uintptr_t>(record) * stride + 0x10u;
+        if (range.records < 0x10000u || range.records > UINTPTR_MAX - offset - sizeof(out))
+            return vise::core::TaskReadResult::unavailable;
+        return read(range.records + offset, &out, sizeof(out));
+    }
+
+    void advance(vise::core::ScriptTaskScan& scan, uint32_t budget = 4096u) noexcept
+    {
+        scan.advance(
+            [this](uint32_t index, auto& out) { return range(index, out); },
+            [this](const auto& entry, uint32_t index, auto& out) { return hash(entry, index, out); },
+            budget);
+        if (scan.complete())
+            scan.retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    }
+
+    vise::core::TaskReadResult validate(vise::core::ScriptTaskScan& scan, std::size_t type) noexcept
+    {
+        return scan.validate(type,
+            [this](uint32_t index, auto& out) { return range(index, out); },
+            [this](const auto& entry, uint32_t index, auto& out) { return hash(entry, index, out); });
+    }
+};
+
+struct TaskTokenLookup {
+    std::size_t type;
+    vise::core::ScriptTaskScan* scan = nullptr;
     uint32_t token = 0u;
 };
 
-uint32_t scan_script_task_token(uint64_t type_hash, TaskTokenCache& cache) noexcept
+void scan_script_task_token(void* user)
 {
-    // A settled "not a redirect" with a zeroed PE index is reopened here only.
-    // Script-handler probes must not re-read the title on every tick, and a
-    // found redirect slot is left alone.
+    auto& lookup = *static_cast<TaskTokenLookup*>(user);
     reconsider_zeroed_title_tls_index();
-    // Foreign TLS blocks may be smaller than the script context offset.
-    const uintptr_t program = program_via_tls_slot(title_tls_slot());
-
-    uint32_t range_count = 0u;
+    const int32_t preferred = title_tls_slot();
+    const int32_t hint = spawn_memory().collector_slot;
+    const bool use_hint = g_active_script_thread != 0u && hint >= 0 &&
+        preferred <= 0 && g_title_load_slot.load(std::memory_order_acquire) < 0;
+    uintptr_t program = program_via_tls_slot(use_hint ? hint : preferred);
+    if (program == 0u && use_hint && hint != preferred)
+        program = program_via_tls_slot(preferred);
     uintptr_t table = 0u;
-    if (program < 0x10000u || program > UINTPTR_MAX - 0x150u ||
-        !is_readable_addr(program + 0x144u, 12u))
-        return 0u;
-    std::memcpy(&range_count, reinterpret_cast<const void*>(program + 0x144u),
-                sizeof(range_count));
-    std::memcpy(&table, reinterpret_cast<const void*>(program + 0x148u), sizeof(table));
-    if (range_count == 0u || range_count > 64u ||
-        !is_readable_addr(table, static_cast<std::size_t>(range_count) * 24u))
-        return 0u;
-    if (program == cache.program && table == cache.table && range_count == cache.range_count)
-        return cache.token;
+    uint32_t count = 0u;
+    if (!read_program_task_table(program, table, count))
+        return;
 
-    struct TypeRangeEntry {
-        uintptr_t mod;
-        uint64_t reserved;
-        uint32_t base_token;
-        uint32_t end_token;
-    };
-    static_assert(sizeof(TypeRangeEntry) == 24u);
-    constexpr uint32_t kRecordStride = 136u;
-    constexpr uint32_t kBatch = 64u;
-    // One spawn scans a bounded number of blocks; a missing token refuses the
-    // spawn instead of stalling the script thread.
-    constexpr uint32_t kMaxBlocks = 8192u;
-    uint32_t blocks = 0u;
-
-    for (uint32_t i = 0u; i < range_count; ++i) {
-        if (blocks >= kMaxBlocks)
-            break;
-        TypeRangeEntry entry{};
-        std::memcpy(&entry,
-                    reinterpret_cast<const void*>(table +
-                                                  static_cast<uintptr_t>(i) * sizeof(entry)),
-                    sizeof(entry));
-        if (entry.mod < 0x10000u || entry.mod > UINTPTR_MAX - 0x30u ||
-            entry.end_token <= entry.base_token ||
-            (entry.end_token - entry.base_token) > 200000u ||
-            !is_readable_addr(entry.mod + 0x30u, sizeof(uintptr_t)))
-            continue;
-        uintptr_t records = 0u;
-        std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u),
-                    sizeof(records));
-        if (records < 0x10000u ||
-            records > UINTPTR_MAX - static_cast<uintptr_t>(entry.end_token - entry.base_token) *
-                                       kRecordStride)
-            continue;
-        for (uint32_t first = entry.base_token; first < entry.end_token;) {
-            if (blocks >= kMaxBlocks)
-                break;
-            ++blocks;
-            const uint32_t n = std::min<uint32_t>(kBatch, entry.end_token - first);
-            const uintptr_t block =
-                records + static_cast<uintptr_t>(first - entry.base_token) * kRecordStride;
-            const std::size_t bytes = static_cast<std::size_t>(n) * kRecordStride;
-            if (!is_readable_addr(block, bytes))
-                break;
-            for (uint32_t t = 0u; t < n; ++t) {
-                uint64_t hash = 0u;
-                std::memcpy(&hash,
-                            reinterpret_cast<const void*>(block +
-                                                          static_cast<uintptr_t>(t) *
-                                                              kRecordStride + 0x10u),
-                            sizeof(hash));
-                if (hash == type_hash) {
-                    cache = {program, table, range_count, first + t};
-                    return cache.token;
-                }
-            }
-            first += n;
-        }
+    // Only the dispatching thread may touch the bridge cache. Other native
+    // callers have their own bounded discovery state.
+    auto& scan = g_active_script_thread != 0u
+        ? g_script_bridge.program_cache.lookup(program, table, count)
+        : spawn_memory().fallback_tokens.lookup(program, table, count);
+    lookup.scan = &scan;
+    TaskScanReader reader{table, count};
+    if (scan.matches[lookup.type].token != 0u) {
+        const auto result = reader.validate(scan, lookup.type);
+        if (result == vise::core::TaskReadResult::ready)
+            lookup.token = scan.matches[lookup.type].token;
+        return;
     }
-    cache = {program, table, range_count, 0u};
-    return 0u;
+    if (scan.complete()) {
+        if (std::chrono::steady_clock::now() < scan.retry_at)
+            return;
+        // A program's ranges can be populated in place after a miss.
+        scan.restart();
+    }
+    reader.advance(scan, 1024u);
+    if (reader.validate(scan, lookup.type) == vise::core::TaskReadResult::ready)
+        lookup.token = scan.matches[lookup.type].token;
 }
 
-uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) noexcept
+uint32_t find_script_task_token_impl(std::size_t type) noexcept
 {
-    struct Lookup {
-        uint64_t type_hash;
-        TaskTokenCache& cache;
-        uint32_t token = 0u;
-    } lookup{type_hash, cache};
-    const auto report = vise::core::invoke_guarded([](void* user) {
-        auto& call = *static_cast<Lookup*>(user);
-        call.token = scan_script_task_token(call.type_hash, call.cache);
-    }, &lookup);
+    TaskTokenLookup lookup{type};
+    const auto report = vise::core::invoke_guarded(scan_script_task_token, &lookup);
     if (report.faulted) {
-        cache = {};
+        spawn_memory().regions.clear();
+        if (lookup.scan)
+            lookup.scan->restart();
         return 0u;
     }
     return lookup.token;
 }
 
-uint32_t find_ped_task_token_impl() noexcept
-{
-    thread_local TaskTokenCache cache{};
-    return find_script_task_token_impl(kPedTaskTypeHash, cache);
-}
+uint32_t find_ped_task_token_impl() noexcept { return find_script_task_token_impl(0u); }
+uint32_t find_object_task_token_impl() noexcept { return find_script_task_token_impl(1u); }
+uint32_t find_vehicle_task_token_impl() noexcept { return find_script_task_token_impl(2u); }
 
-uint32_t find_object_task_token_impl() noexcept
-{
-    thread_local TaskTokenCache cache{};
-    return find_script_task_token_impl(kObjectTaskTypeHash, cache);
-}
-
-uint32_t find_vehicle_task_token_impl() noexcept
-{
-    thread_local TaskTokenCache cache{};
-    return find_script_task_token_impl(kVehicleTaskTypeHash, cache);
-}
-
+// The caller is inside invoke_guarded. Keep the pointer/region checks but
+// avoid ReadProcessMemory on each field of every pending task.
 template <typename T>
 bool read_ped_field(uintptr_t base, uintptr_t offset, T& out) noexcept
 {
-    if (base < 0x10000u || base > UINTPTR_MAX - offset - sizeof(T))
+    if (base < 0x10000u || offset > UINTPTR_MAX - sizeof(T) ||
+        base > UINTPTR_MAX - offset - sizeof(T) ||
+        !spawn_readable(base + offset, sizeof(T)))
         return false;
+#if defined(_MSC_VER)
+    std::memcpy(&out, reinterpret_cast<const void*>(base + offset), sizeof(T));
+    return true;
+#else
     SIZE_T copied = 0u;
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(base + offset),
                              &out, sizeof(T), &copied) && copied == sizeof(T);
+#endif
 }
 
-uintptr_t ped_collector_via_tls_slot(int32_t slot) noexcept
-{
-    const auto block = read_tls_block(slot);
-    if (block == 0u)
-        return 0u;
+struct CollectorLookup {
+    int32_t slot;
     uintptr_t owner = 0u;
-    uintptr_t thread = 0u;
+    bool current_context = false;
+};
+
+void ped_collector_via_tls_slot(void* user)
+{
+    auto& lookup = *static_cast<CollectorLookup*>(user);
+    const auto block = read_tls_block(lookup.slot);
+    if (block == 0u)
+        return;
+    struct CollectorContext {
+        uintptr_t owner;
+        uintptr_t thread;
+    } context{};
     uint32_t index = 0u;
     uintptr_t state = 0u;
     const auto& bridge = g_script_bridge;
     constexpr uintptr_t states = 0x0ABC3B80u + 0xB8u;
-    if (!read_ped_field(block, 0x1470u, owner) || owner < 0x10000u ||
-        !read_ped_field(block, 0x1478u, thread) || !is_readable_addr(thread, 16u) ||
+    if (!read_ped_field(block, 0x1470u, context) ||
+        (g_active_script_thread != 0u && context.thread != g_active_script_thread) ||
+        !spawn_readable(context.thread, 16u))
+        return;
+    lookup.current_context = g_active_script_thread != 0u;
+    if (context.owner < 0x10000u ||
         !read_ped_field(block, 0x1458u, index) || index >= 1024u ||
         states + (index + 1u) * sizeof(state) > bridge.image_size ||
         !read_ped_field(bridge.image_base, states + index * sizeof(state), state) ||
-        state < 0x10000u || !is_readable_addr(state, 0xA0u) ||
-        !is_readable_addr(owner, 0x17D4u))
-        return 0u;
-    return owner;
+        state < 0x10000u || !spawn_readable(state, 0xA0u) ||
+        !spawn_readable(context.owner, 0x17D4u))
+        return;
+    lookup.owner = context.owner;
+}
+
+CollectorLookup guarded_ped_collector(int32_t slot) noexcept
+{
+    CollectorLookup lookup{slot};
+    const auto report = vise::core::invoke_guarded(ped_collector_via_tls_slot, &lookup);
+    if (report.faulted) {
+        clear_spawn_regions();
+        return {slot};
+    }
+    return lookup;
 }
 
 uintptr_t ped_collector() noexcept
 {
-    static std::atomic<int32_t> cached_slot{-1};
-    const int32_t hint = cached_slot.load(std::memory_order_relaxed);
-    if (hint >= 0 && hint < 128) {
-        if (const uintptr_t owner = ped_collector_via_tls_slot(hint); owner != 0u)
-            return owner;
+    struct SlotProbe { int32_t slot = -1; } preferred;
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        reconsider_zeroed_title_tls_index();
+        static_cast<SlotProbe*>(user)->slot = title_tls_slot();
+    }, &preferred);
+    if (report.faulted) {
+        clear_spawn_regions();
+        return 0u;
     }
-    for (int32_t slot = 0; slot < 128; ++slot) {
-        if (slot == hint)
+    struct SlotCache {
+        uint64_t epoch = 0u;
+        int32_t next_slot = 0;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+    thread_local SlotCache cache{};
+    const auto epoch = g_script_bridge.memory_epoch.load(std::memory_order_acquire);
+    if (cache.epoch != epoch)
+        cache = {epoch};
+    auto& cached_slot = spawn_memory().collector_slot;
+
+    // A resolved redirect or nonzero PE index names the actual title slot.
+    // Only the unresolved/zero-index case needs a foreign-slot fallback.
+    const bool authoritative = g_title_load_slot.load(std::memory_order_acquire) >= 0 ||
+                               preferred.slot > 0;
+    const int32_t first = !authoritative && cached_slot >= 0 ? cached_slot : preferred.slot;
+    const auto found = guarded_ped_collector(first);
+    if (found.owner != 0u || found.current_context) {
+        cached_slot = first;
+        return found.owner;
+    }
+    if (authoritative)
+        return 0u;
+    cached_slot = -1;
+    if (first != preferred.slot) {
+        const auto alternative = guarded_ped_collector(preferred.slot);
+        if (alternative.owner != 0u || alternative.current_context) {
+            cached_slot = preferred.slot;
+            return alternative.owner;
+        }
+    }
+    // Bound recovery even when a host's title slot has not been published.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < cache.retry_at)
+        return 0u;
+    cache.retry_at = now + std::chrono::milliseconds(100);
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const int32_t slot = cache.next_slot;
+        cache.next_slot = (cache.next_slot + 1) % 128;
+        if (slot == first || slot == preferred.slot)
             continue;
-        if (const uintptr_t owner = ped_collector_via_tls_slot(slot); owner != 0u) {
-            cached_slot.store(slot, std::memory_order_relaxed);
-            return owner;
+        const auto candidate = guarded_ped_collector(slot);
+        if (candidate.owner != 0u || candidate.current_context) {
+            cached_slot = slot;
+            return candidate.owner;
         }
     }
     return 0u;
@@ -1883,19 +2019,23 @@ uintptr_t ped_collector() noexcept
 
 bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
 {
-    const auto index = (handle >> 4u) & 0xFFFFFFu;
-    uintptr_t table = 0u;
-    uint32_t count = 0u;
-    uint32_t stride = 0u;
-    uint64_t tagged = 0u;
-    uint8_t status = 0u;
-    return (handle & 0x8000000Fu) == 0x80000002u &&
-           read_ped_field(owner, 0x1610u, table) &&
-           read_ped_field(owner, 0x1618u, count) && index < count && count <= 65536u &&
-           read_ped_field(owner, 0x161Cu, stride) && stride >= sizeof(tagged) && stride <= 4096u &&
-           read_ped_field(table, index * stride, tagged) && (tagged >> 56u) != 0u &&
-           read_ped_field(static_cast<uintptr_t>(tagged & 0x00FFFFFFFFFFFFFFull), 0x12u, status) &&
-           status >= 5u;
+    struct Probe { uintptr_t owner; uint32_t handle; bool finished = false; } probe{owner, handle};
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        auto& p = *static_cast<Probe*>(user);
+        const auto index = (p.handle >> 4u) & 0xFFFFFFu;
+        struct TaskTable { uintptr_t records; uint32_t count; uint32_t stride; } table{};
+        uint64_t tagged = 0u;
+        uint8_t status = 0u;
+        p.finished = (p.handle & 0x8000000Fu) == 0x80000002u &&
+            read_ped_field(p.owner, 0x1610u, table) && index < table.count && table.count <= 65536u &&
+            table.stride >= sizeof(tagged) && table.stride <= 4096u &&
+            read_ped_field(table.records, index * table.stride, tagged) && (tagged >> 56u) != 0u &&
+            read_ped_field(static_cast<uintptr_t>(tagged & 0x00FFFFFFFFFFFFFFull), 0x12u, status) &&
+            status >= 5u;
+    }, &probe);
+    if (report.faulted)
+        spawn_memory().regions.clear();
+    return !report.faulted && probe.finished;
 }
 
 // Direct copy when VirtualQuery says the page is readable. ReadProcessMemory can fail on an
@@ -1905,9 +2045,16 @@ bool read_title_code(uintptr_t addr, void* out, std::size_t size) noexcept
 {
     if (!out || size == 0u || addr < 0x10000u || addr > UINTPTR_MAX - size)
         return false;
-    if (is_readable_addr(addr, size)) {
-        std::memcpy(out, reinterpret_cast<const void*>(addr), size);
-        return true;
+    if (spawn_readable(addr, size)) {
+        struct Copy { uintptr_t address; void* out; std::size_t size; } copy{addr, out, size};
+        const auto report = vise::core::invoke_guarded([](void* user) {
+            const auto& c = *static_cast<Copy*>(user);
+            std::memcpy(c.out, reinterpret_cast<const void*>(c.address), c.size);
+        }, &copy);
+        if (!report.faulted)
+            return true;
+        spawn_memory().regions.clear();
+        return false;
     }
     SIZE_T copied = 0u;
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr),
@@ -1959,7 +2106,17 @@ void reconsider_zeroed_title_tls_index() noexcept
         return;
     if (title_pe_tls_index() != 0)
         return;
-    g_title_tls_load_settled.store(false, std::memory_order_release);
+    // Slot zero is legitimate in an unmodified title. Check the cached code
+    // region for a late rewrite before reopening discovery; an unchanged mov
+    // never triggers a second probe or a new VirtualQuery.
+    uint8_t load[vise::core::title_tls_load_size]{};
+    const auto at = g_title_tls_load_at.load(std::memory_order_acquire);
+    uintptr_t thunk = 0u;
+    if (at == 0u || !spawn_readable(at, sizeof(load)))
+        return;
+    std::memcpy(load, reinterpret_cast<const void*>(at), sizeof(load));
+    if (vise::core::decode_title_tls_load(load, at, thunk) == 1)
+        g_title_tls_load_settled.store(false, std::memory_order_release);
 }
 
 // pin_task reads the collector owner after this load of the TLS array. Rewritten by the host, it names the slot of
@@ -1971,8 +2128,11 @@ void note_title_tls_load(uint64_t pin_task) noexcept
         return;
     const auto at = static_cast<uintptr_t>(pin_task) + owner_tls_load_offset;
     const uintptr_t previous_at = g_title_tls_load_at.exchange(at, std::memory_order_acq_rel);
-    if (previous_at != at)
+    if (previous_at != at) {
         g_title_tls_load_settled.store(false, std::memory_order_release);
+        if (previous_at != 0u)
+            g_title_load_slot.store(-1, std::memory_order_release);
+    }
     // A slot already learned from this load (or an earlier offer of the same pin) sticks.
     if (g_title_load_slot.load(std::memory_order_acquire) >= 0)
         return;
@@ -2185,14 +2345,9 @@ vise_status_t live_gta6_native_trampoline(void* user,
     return VISE_OK;
 }
 
-constexpr uint64_t kScriptPedTaskTypeHash     = 0x50C400F33D4A0D55ULL;
-constexpr uint64_t kScriptObjectTaskTypeHash  = 0x5A67CA801EB43EC7ULL;
-constexpr uint64_t kScriptVehicleTaskTypeHash = 0xB160382E3F59FF92ULL;
-
 constexpr uint8_t kScriptTaskFlagPed     = 0x01u;
 constexpr uint8_t kScriptTaskFlagObject  = 0x02u;
 constexpr uint8_t kScriptTaskFlagVehicle = 0x04u;
-constexpr uint8_t kScriptTaskFlagAll     = kScriptTaskFlagPed | kScriptTaskFlagObject | kScriptTaskFlagVehicle;
 
 constexpr uintptr_t kMaxUserAddress = 0x00007FFFFFFEFFFFull;
 constexpr DWORD kReadProtectMask =
@@ -2233,7 +2388,7 @@ bool has_readable_script_frame_stack(uintptr_t thread) noexcept
     const uintptr_t span = cur_frame - frame_base;
     return frame_base % alignof(uintptr_t) == 0u &&
            span <= max_frame_stack_span && span % frame_stride == 0u &&
-           is_readable_addr(frame_base, span + frame_stride);
+           spawn_readable(frame_base, span + frame_stride);
 }
 
 // How far memory can be read from `address` on, `max` at most: the committed,
@@ -2265,53 +2420,6 @@ std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept
         at = region_end;
     }
     return static_cast<std::size_t>(std::min(at, end) - address);
-}
-
-bool is_readable_addr_cached_locked(uintptr_t addr, std::size_t bytes) noexcept
-{
-    if (addr < 0x10000u || addr > kMaxUserAddress || bytes == 0u ||
-        addr > (std::numeric_limits<uintptr_t>::max)() - bytes ||
-        (addr + bytes) > (kMaxUserAddress + 1u)) {
-        return false;
-    }
-    const uintptr_t end = addr + bytes;
-    for (const auto& entry : g_script_bridge.region_cache) {
-        if (addr >= entry.base && end <= entry.end)
-            return true;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)))
-        return false;
-    if (mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
-        (mbi.Protect & kReadProtectMask) == 0u) {
-        return false;
-    }
-    const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    const uintptr_t region_end = region_base + mbi.RegionSize;
-    if (end > region_end)
-        return false;
-    g_script_bridge.region_cache[g_script_bridge.region_cache_cursor] =
-        ScriptReadableRegionEntry{region_base, region_end};
-    g_script_bridge.region_cache_cursor =
-        (g_script_bridge.region_cache_cursor + 1u) % g_script_bridge.region_cache.size();
-    return true;
-}
-
-bool has_readable_script_frame_stack_cached_locked(uintptr_t thread) noexcept
-{
-    constexpr uintptr_t frame_stride = 0x38u;
-    constexpr uintptr_t max_frame_stack_span = 64u * 0x1000u;
-    uintptr_t frame_base = 0u;
-    uintptr_t cur_frame = 0u;
-    std::memcpy(&frame_base, reinterpret_cast<const void*>(thread + 0x40u), sizeof(frame_base));
-    std::memcpy(&cur_frame, reinterpret_cast<const void*>(thread + 0x48u), sizeof(cur_frame));
-    if (cur_frame < frame_base)
-        return false;
-    const uintptr_t span = cur_frame - frame_base;
-    return frame_base % alignof(uintptr_t) == 0u &&
-           span <= max_frame_stack_span && span % frame_stride == 0u &&
-           is_readable_addr_cached_locked(frame_base, span + frame_stride);
 }
 
 bool is_exec_in_image_bounds(uintptr_t addr, uint64_t img_base, uint32_t img_size) noexcept
@@ -3877,6 +3985,7 @@ struct ScriptThreadProbeContext {
     bool usable = false;
     uint8_t vm_state = 0u;
     uintptr_t program = 0u;
+    uintptr_t table = 0u;
     uint32_t range_count = 0u;
     uint32_t script_hash = 0u;
 };
@@ -3885,7 +3994,7 @@ void probe_script_thread_thunk(void* user)
 {
     auto& ctx = *static_cast<ScriptThreadProbeContext*>(user);
     const auto thread_addr = reinterpret_cast<uintptr_t>(ctx.script_thread);
-    if (!is_readable_addr_cached_locked(thread_addr, 0x58u))
+    if (!spawn_readable(thread_addr, 0x58u))
         return;
 
     std::memcpy(&ctx.vm_state, reinterpret_cast<const void*>(thread_addr + 0x10u), sizeof(ctx.vm_state));
@@ -3895,7 +4004,7 @@ void probe_script_thread_thunk(void* user)
         std::memcpy(&owner_thread, reinterpret_cast<const void*>(thread_addr + 0x08u), sizeof(owner_thread));
         if (owner_thread >= 0x10000u &&
             owner_thread <= (std::numeric_limits<uintptr_t>::max)() - 0x2BCu &&
-            is_readable_addr_cached_locked(owner_thread + 0x2B8u, sizeof(ctx.script_hash))) {
+            spawn_readable(owner_thread + 0x2B8u, sizeof(ctx.script_hash))) {
             std::memcpy(&ctx.script_hash, reinterpret_cast<const void*>(owner_thread + 0x2B8u), sizeof(ctx.script_hash));
         }
     }
@@ -3913,149 +4022,59 @@ void probe_script_thread_thunk(void* user)
     } else {
         if (ctx.img_base == 0u || ctx.img_size == 0u ||
             vtbl < ctx.img_base || vtbl >= ctx.img_base + ctx.img_size ||
-            !is_readable_addr_cached_locked(vtbl + 0x20u, sizeof(uintptr_t))) {
+            !spawn_readable(vtbl + 0x20u, sizeof(uintptr_t))) {
             return;
         }
         std::memcpy(&fn4, reinterpret_cast<const void*>(vtbl + 0x20u), sizeof(fn4));
-        if (!is_exec_in_image_bounds(fn4, ctx.img_base, ctx.img_size))
+        if (fn4 < ctx.img_base || fn4 - ctx.img_base >= ctx.img_size ||
+            !spawn_memory().regions.contains(fn4, 1u, true, query_spawn_region))
             return;
         g_script_bridge.cached_vtbl = vtbl;
         g_script_bridge.cached_get_program_fn = fn4;
     }
 
     using GetProgramFn = uintptr_t (*)(void*);
-    if (!has_readable_script_frame_stack_cached_locked(thread_addr))
+    if (!has_readable_script_frame_stack(thread_addr))
         return;
     const uintptr_t prog = reinterpret_cast<GetProgramFn>(fn4)(ctx.script_thread);
-    if (!is_readable_addr_cached_locked(prog, 0x150u))
-        return;
-
     uint32_t count = 0u;
     uintptr_t tab = 0u;
-    std::memcpy(&count, reinterpret_cast<const void*>(prog + 0x144u), sizeof(count));
-    std::memcpy(&tab, reinterpret_cast<const void*>(prog + 0x148u), sizeof(tab));
-    if (count == 0u || count > 64u || !is_readable_addr_cached_locked(tab, 24u))
+    if (!read_program_task_table(prog, tab, count))
         return;
 
     ctx.program = prog;
+    ctx.table = tab;
     ctx.range_count = count;
     ctx.usable = true;
 }
 
-void scan_program_task_flags_thunk(void* user)
+uint8_t lookup_program_task_flags_locked(uintptr_t program, uintptr_t table,
+                                         uint32_t count, bool& faulted) noexcept
 {
-    auto& scan = *static_cast<ProgramTaskScan*>(user);
-    scan.readable = false;
-    if (scan.program > UINTPTR_MAX - 0x150u || !is_readable_addr(scan.program + 0x144u, 12u))
-        return;
+    auto& bridge = g_script_bridge;
+    auto& scan = bridge.program_cache.lookup(program, table, count);
+    if (scan.complete())
+        return scan.flags;
+    if (std::chrono::steady_clock::now() < bridge.next_program_scan_at)
+        return 0u;
 
-    uint32_t count = 0u;
-    uintptr_t table = 0u;
-    std::memcpy(&count, reinterpret_cast<const void*>(scan.program + 0x144u), sizeof(count));
-    std::memcpy(&table, reinterpret_cast<const void*>(scan.program + 0x148u), sizeof(table));
-    if (count != scan.range_count || count == 0u || count > 64u ||
-        !is_readable_addr(table, static_cast<std::size_t>(count) * 24u))
-        return;
-    if (table != scan.table) {
-        scan.table = table;
-        scan.range_index = 0u;
-        scan.next_record = 0u;
-        scan.flags = 0u;
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        auto& pending = *static_cast<vise::core::ScriptTaskScan*>(user);
+        TaskScanReader reader{pending.table, pending.range_count};
+        reader.advance(pending);
+    }, &scan);
+    if (report.faulted) {
+        faulted = true;
+        scan.restart();
+        spawn_memory().regions.clear();
+        return 0u;
     }
-    scan.readable = true;
-
-    struct TypeRangeEntry {
-        uintptr_t mod;
-        uint64_t reserved;
-        uint32_t base_token;
-        uint32_t end_token;
-    };
-    static_assert(sizeof(TypeRangeEntry) == 24u);
-
-    constexpr uint32_t record_stride = 136u;
-    uint32_t budget = 4096u;
-    while (scan.range_index < count && scan.flags != kScriptTaskFlagAll && budget != 0u) {
-        TypeRangeEntry entry{};
-        std::memcpy(&entry, reinterpret_cast<const void*>(table + scan.range_index * sizeof(entry)),
-                    sizeof(entry));
-        uintptr_t records = 0u;
-        if (entry.mod >= 0x10000u && entry.mod <= kMaxUserAddress &&
-            is_readable_addr(entry.mod + 0x30u, sizeof(records))) {
-            std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u), sizeof(records));
-        }
-        const uint32_t total = entry.end_token > entry.base_token ? entry.end_token - entry.base_token : 0u;
-        if (records < 0x10000u || records > kMaxUserAddress || total > 200000u || scan.next_record >= total) {
-            ++scan.range_index;
-            scan.next_record = 0u;
-            continue;
-        }
-
-        const uint32_t requested = std::min(budget, total - scan.next_record);
-        const uintptr_t first = records + static_cast<uintptr_t>(scan.next_record) * record_stride;
-        // Check each mapped region once and stop at an unreadable page or a new allocation.
-        const auto readable = static_cast<uint32_t>(
-            readable_run_from(first, requested * record_stride) / record_stride);
-        for (uint32_t i = 0u; i < readable && scan.flags != kScriptTaskFlagAll; ++i) {
-            uint64_t hash = 0u;
-            std::memcpy(&hash, reinterpret_cast<const void*>(first + i * record_stride + 0x10u),
-                        sizeof(hash));
-            if (hash == kScriptPedTaskTypeHash)
-                scan.flags |= kScriptTaskFlagPed;
-            else if (hash == kScriptObjectTaskTypeHash)
-                scan.flags |= kScriptTaskFlagObject;
-            else if (hash == kScriptVehicleTaskTypeHash)
-                scan.flags |= kScriptTaskFlagVehicle;
-        }
-        budget -= readable;
-        scan.next_record += readable;
-        if (readable < requested || scan.next_record == total) {
-            ++scan.range_index;
-            scan.next_record = 0u;
-        }
+    if (!scan.complete()) {
+        // A due tick can see several interpreter visits in one frame.
+        bridge.next_program_scan_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        return 0u;
     }
-}
-
-uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
-                                        bool& faulted) noexcept
-{
-    return g_script_bridge.program_cache.lookup_or_scan(
-        prog,
-        range_count,
-        [&faulted](uintptr_t program, uint32_t ranges) noexcept -> std::optional<uint8_t> {
-            auto& bridge = g_script_bridge;
-            if (std::chrono::steady_clock::now() < bridge.next_program_scan_at)
-                return std::nullopt;
-            auto& pending = bridge.program_scans;
-            auto scan = std::find_if(pending.begin(), pending.end(), [program](const auto& entry) {
-                return entry.program == program;
-            });
-            if (scan == pending.end()) {
-                scan = std::find_if(pending.begin(), pending.end(), [](const auto& entry) {
-                    return entry.program == 0u;
-                });
-                if (scan == pending.end()) {
-                    scan = pending.begin() + bridge.next_program_scan_slot;
-                    bridge.next_program_scan_slot = (bridge.next_program_scan_slot + 1u) % pending.size();
-                }
-            }
-            if (scan->program != program || scan->range_count != ranges)
-                *scan = {program, ranges};
-
-            const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &*scan);
-            if (report.faulted || !scan->readable) {
-                faulted = true;
-                *scan = {};
-                return std::nullopt;
-            }
-            if (scan->range_index < ranges && scan->flags != kScriptTaskFlagAll) {
-                // A due tick can see several interpreter visits in one frame.
-                bridge.next_program_scan_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
-                return std::nullopt;
-            }
-            const uint8_t flags = scan->flags;
-            *scan = {};
-            return flags;
-        });
+    return scan.flags;
 }
 
 // Caller holds dispatch_lock (or no script thread can be in the hook).
@@ -4288,7 +4307,6 @@ std::optional<uint32_t> read_game_frame_count() noexcept
 }
 
 thread_local bool g_in_story_tick = false;
-thread_local uintptr_t g_active_script_thread = 0u;
 
 void script_tick_detour(void* script_thread)
 {
@@ -4387,8 +4405,7 @@ void script_tick_detour(void* script_thread)
                         probe.want_script_hash = !g_script_bridge.logged_rich_program.load(std::memory_order_relaxed);
                         const auto probe_report = vise::core::invoke_guarded(probe_script_thread_thunk, &probe);
                         if (probe_report.faulted) {
-                            g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
-                            g_script_bridge.region_cache_cursor = 0u;
+                            spawn_memory().regions.clear();
                             g_script_bridge.cached_vtbl = 0u;
                             g_script_bridge.cached_get_program_fn = 0u;
                         }
@@ -4396,8 +4413,8 @@ void script_tick_detour(void* script_thread)
                         const bool vm_running =
                             !probe_report.faulted && probe.usable && probe.vm_state == 1u;
                         const uint8_t task_flags = vm_running
-                            ? lookup_program_task_flags_locked(probe.program, probe.range_count,
-                                                               scan_faulted)
+                            ? lookup_program_task_flags_locked(probe.program, probe.table,
+                                                               probe.range_count, scan_faulted)
                             : 0u;
                         const bool has_ped = (task_flags & kScriptTaskFlagPed) != 0u;
                         const bool has_obj = (task_flags & kScriptTaskFlagObject) != 0u;
@@ -8277,11 +8294,8 @@ private:
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
                 g_script_bridge.program_cache.clear();
-                g_script_bridge.program_scans.fill({});
-                g_script_bridge.next_program_scan_slot = 0u;
                 g_script_bridge.next_program_scan_at = {};
-                g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
-                g_script_bridge.region_cache_cursor = 0u;
+                g_script_bridge.memory_epoch.fetch_add(1u, std::memory_order_release);
                 g_script_bridge.cached_vtbl = 0u;
                 g_script_bridge.cached_get_program_fn = 0u;
                 g_script_bridge.original_interp.store(nullptr, std::memory_order_release);

@@ -241,6 +241,12 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     const auto owner = native.collector ? native.collector() : 0u;
     if (native.unpin_task && (!native.finished || !native.pin_task))
         return VISE_ERR_UNAVAILABLE;
+    // Collector discovery can span script visits on an unresolved TLS slot.
+    // Wait for a tracked holder before submitting a production async task.
+    if (use_variant_path && native.collector && native.unpin_task && owner == 0u) {
+        ctx.set_return_i32(0);
+        return VISE_OK;
+    }
     // Refuse the request before dispatch if every holder is still in use
     // (when collector tracking is active); if collector lookup fell back to 0,
     // recycle the oldest untracked holder so spawns remain available.

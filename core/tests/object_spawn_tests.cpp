@@ -304,6 +304,33 @@ void test_refuses_without_task_token()
     CHECK(g_pin_calls == 0);
 }
 
+void test_waits_for_collector_discovery()
+{
+    reset_fakes();
+    g_collector_owner = 0u;
+    g_pin_write_handle = true;
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0xB5D931480F975EE7ull, &fake_dispatch_create_object) == VISE_OK);
+    vise::core::ObjectSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.natives = &registry;
+    native.find_object_task_token = &fake_find_token;
+    native.collector = &fake_collector;
+    native.finished = &fake_finished;
+    native.pin_task = &fake_pin_task;
+    native.unpin_task = &fake_unpin_task;
+    native.thread_ready = &thread_ready;
+
+    auto ctx = make_call_4(1u, 0.0f, 0.0f, 30.0f, true);
+    CHECK(vise::core::object_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 0);
+    CHECK(g_request_calls == 0 && g_dispatch_calls == 0 && g_pin_calls == 0);
+    g_collector_owner = 1u;
+    CHECK(vise::core::object_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 1);
+    CHECK(native.pending.load() == 1u && g_pin_calls == 1);
+}
+
 void test_rejects_bad_input_without_calling_game()
 {
     reset_fakes();
@@ -600,6 +627,7 @@ int main()
     test_direct_handler_dynamic_true_false_and_default();
     test_dispatches_with_token_and_pins();
     test_refuses_without_task_token();
+    test_waits_for_collector_discovery();
     test_rejects_bad_input_without_calling_game();
     test_refuses_coordinate_bounds_without_calling_game();
     test_reports_game_and_dispatcher_refusal();

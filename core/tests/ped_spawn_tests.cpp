@@ -320,6 +320,34 @@ void test_refuses_without_a_task_token()
     CHECK(g_pin_calls == 0);
 }
 
+void test_waits_for_collector_discovery()
+{
+    reset_fakes();
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x84FAC91ED5FE7B56ull, &fake_variant_native) == VISE_OK);
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.natives = &registry;
+    native.find_ped_task_token = &fake_find_token;
+    native.collector = []() noexcept -> uintptr_t { return 0u; };
+    native.finished = [](uintptr_t, uint32_t) noexcept { return false; };
+    native.pin_task = [](void* holder, void* task) {
+        fake_pin_task(holder, task);
+        *static_cast<uint32_t*>(holder) = 1u;
+    };
+    native.unpin_task = [](void*, void*) {};
+    native.thread_ready = &thread_ready;
+
+    auto ctx = valid_call(1u, 0.0f, 0.0f, 30.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 0);
+    CHECK(g_request_calls == 0 && g_variant_calls == 0 && g_pin_calls == 0);
+    native.collector = []() noexcept -> uintptr_t { return 1u; };
+    CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 1);
+    CHECK(native.pending.load() == 1u && g_pin_calls == 1);
+}
+
 void test_rejects_null_user_and_missing_handlers_without_side_effects()
 {
     reset_fakes();
@@ -417,6 +445,7 @@ int main()
     test_pin_fault_disables_the_native();
     test_dispatches_variant_with_token_and_pins();
     test_refuses_without_a_task_token();
+    test_waits_for_collector_discovery();
     test_rejects_null_user_and_missing_handlers_without_side_effects();
     test_classifies_a_redirect_behind_the_image();
     if (g_failures != 0) {
