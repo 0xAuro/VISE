@@ -1258,9 +1258,19 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (inv_.ready() &&
         (last_fps_native_sample_sec_ < 0.0 || (tick_now_sec - last_fps_native_sample_sec_) >= 0.15)) {
         last_fps_native_sample_sec_ = tick_now_sec;
+        // Render frame time, not the script-tick rate. A counter that never
+        // advances (empty return, or one step per script visit) used to leave
+        // the HUD on the ~57 Hz tick fallback.
+        vise::NativeCall ft{};
+        if (inv_.call_raw(natives::hash::GET_FRAME_TIME, ft) && ft.ctx.return_count >= 1u) {
+            perf_profiler_.record_render_frame_dt(ft.return_f32(), tick_now_sec);
+        }
         vise::NativeCall fc{};
-        if (inv_.call_raw(natives::hash::GET_FRAME_COUNT, fc)) {
-            perf_profiler_.record_game_frame(static_cast<std::uint32_t>(fc.return_u64()), tick_now_sec);
+        if (inv_.call_raw(natives::hash::GET_FRAME_COUNT, fc) && fc.ctx.return_count >= 1u) {
+            const auto count = static_cast<std::uint32_t>(fc.return_u64());
+            if (count != 0u) {
+                perf_profiler_.record_game_frame(count, tick_now_sec);
+            }
         }
     }
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
@@ -1413,9 +1423,12 @@ void Trainer::on_script_tick(double dt_seconds) {
             // Prime the timer so the first tick after DevBridge or wardrobe opens refreshes immediately.
             dev_outfit_poll_timer_sec_ = kDevOutfitPollIntervalSec;
         }
+        // game_image_base() walks the whole address space on a cache miss.
+        // Ask only when an outfit poll can actually run.
+        const bool image_ready = outfit_needed && scarlett::game_image_base() != 0u;
         const bool should_refresh_outfit = should_poll_dev_outfit_state(
             ped.valid(),
-            scarlett::game_image_base() != 0u,
+            image_ready,
             dev_watch_active,
             wardrobe_activity,
             menu_open,
@@ -1681,6 +1694,13 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         noclip_force_release_ = false;
         god_mode_on = self_.god_mode;
         veh_god_on = vehicle_.god_mode;
+    }
+
+    // Vehicle lookup is a native. Skip it when noclip has nothing to release.
+    if (!noclip_enabled && !prev_noclip_ && !noclip_target_.valid() && !ext.noclip_entity.valid() &&
+        !force_release && !noclip_lock_has_tid_ && !noclip_locked_ent_.valid() &&
+        noclip_release_ticks_ <= 0 && noclip_land_grace_sec_ <= 0.0) {
+        return;
     }
 
     const auto target = get_move_target(ped);
@@ -2056,7 +2076,7 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     if (!cst.first_person || cst.freecam) {
         if (prev_first_person_ || fp_cam_handle_ >= 0 || fp_using_script_cam_) {
             stop_first_person_unconditionally(false);
-        } else {
+        } else if (scarlett::firstperson_native_busy()) {
             // Allow any pending native third-person transition restore to finish cleanly.
             scarlett::firstperson_native_tick(false, false, fp_clock_sec_);
         }
@@ -2210,6 +2230,10 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid()) {
             stop_freecam_unconditionally(ped);
         }
+        if (!cst.first_person && !prev_first_person_ && fp_cam_handle_ < 0 && !fp_using_script_cam_ &&
+            !scarlett::firstperson_native_busy()) {
+            return;
+        }
         apply_first_person_tick(ped, dt);
         return;
     }
@@ -2217,7 +2241,7 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
     fp_clock_sec_ += (std::isfinite(dt) && dt > 0.0) ? dt : 0.016;
     if (prev_first_person_ || fp_cam_handle_ >= 0 || fp_using_script_cam_) {
         stop_first_person_unconditionally(false);
-    } else {
+    } else if (scarlett::firstperson_native_busy()) {
         scarlett::firstperson_native_tick(false, false, fp_clock_sec_);
     }
 
@@ -2875,6 +2899,41 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         freecam = camera_.freecam || freecam_has_state_;
     }
 
+    const bool fast_run_reset = fast_run_needs_reset(
+        st.fast_run_mult,
+        fast_run_reset_pending_.load(std::memory_order_acquire),
+        last_fast_run_mult_ > kNormalRunSpeed || ext.fast_run_ped.valid() || ext.fast_run_scripted ||
+            ext.fast_run_has_prev || fast_run_engine_.is_active());
+    const bool self_feature_on =
+        st.god_mode || st.infinite_health || st.bulletproof || st.fireproof || st.explosionproof ||
+        st.meleeproof || st.no_critical_hits || st.no_ragdoll || st.invisible || st.low_gravity ||
+        st.super_jump || st.fast_run_mult > kNormalRunSpeed || st.infinite_stamina || st.infinite_focus ||
+        st.never_drown || st.infinite_breath || st.sprint_indoors || st.no_restricted_areas || st.noclip;
+    const bool self_cleanup =
+        prev_god_mode_ || ext.god_mode_ped.valid() || last_proofs_mask_ != 0u || ext.proofs_ped.valid() ||
+        prev_no_critical_hits_ || ext.no_critical_hits_ped.valid() || prev_no_ragdoll_ ||
+        ext.no_ragdoll_ped.valid() || prev_invisible_ || ext.invisible_ped.valid() || fast_run_reset ||
+        prev_inf_stamina_ || ext.inf_stamina_ped.valid() || prev_never_drown_ || ext.never_drown_ped.valid() ||
+        ext.sprint_cap_held || prev_noclip_ || noclip_target_.valid() || ext.noclip_entity.valid() ||
+        noclip_force_release_ || noclip_lock_has_tid_ || noclip_locked_ent_.valid() ||
+        noclip_release_ticks_ > 0 || noclip_land_grace_sec_ > 0.0 || prev_low_gravity_ ||
+        ext.no_gravity_ped.valid();
+    // All self toggles off and nothing left to undo: no vehicle natives, no
+    // foreground query, no GetAsyncKeyState. Those user32 calls stall the
+    // script thread (about 15 ms, and past a second when the input lock is held).
+    if (!self_feature_on && !self_cleanup) {
+        focus_refresh_timer_ = 0.0;
+        prev_ped_vel_z_ = 0.0f;
+        // Key state was not sampled. Latch it down so the next enable cannot
+        // treat a release that happened while idle as a fresh press.
+        prev_space_down_ = true;
+        if (super_jump_cooldown_ > 0.0) {
+            super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);
+        }
+        ext.blocking_clear_age_sec = movement::kBlockingClearPeriodSec;
+        return;
+    }
+
     if (st.god_mode) {
         const bool changed_ped = !handles_equal(ext.god_mode_ped, ped);
         if (ext.god_mode_ped.valid() && changed_ped &&
@@ -3051,7 +3110,8 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
             inv_.call<void>(natives::hash::CLEAR_PED_MOVE_RATE_OVERRIDE, who);
         }
     };
-    const bool on_foot = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
+    const bool fast_run_hot = st.fast_run_mult > kNormalRunSpeed || fast_run_reset;
+    const bool on_foot = fast_run_hot && !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
     if (st.fast_run_mult > kNormalRunSpeed && on_foot) {
         const bool same_ped = handles_equal(ext.fast_run_ped, ped);
         if (ext.fast_run_ped.valid() && !same_ped) {
@@ -3085,9 +3145,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         }
         ext.fast_run_ped = ped;
         last_fast_run_mult_ = st.fast_run_mult;
-    } else if (fast_run_needs_reset(st.fast_run_mult, fast_run_reset_pending_.load(std::memory_order_acquire),
-                                   last_fast_run_mult_ > kNormalRunSpeed || ext.fast_run_ped.valid() ||
-                                   ext.fast_run_scripted || ext.fast_run_has_prev || fast_run_engine_.is_active())) {
+    } else if (fast_run_reset) {
         if (st.fast_run_mult == kNormalRunSpeed) {
             fast_run_reset_pending_.store(false, std::memory_order_release);
         }
@@ -3174,7 +3232,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
 
     // Sprint indoors: while on foot in a valid interior, raise the move-blend cap to sprint.
     // GET_INTERIOR_FROM_ENTITY + IS_VALID_INTERIOR + SET/CLEAR_PED_MAX_MOVE_BLEND_RATIO.
-    {
+    if (st.sprint_indoors || ext.sprint_cap_held) {
         const bool walking = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
         bool interior_valid = false;
         if (st.sprint_indoors && walking) {
@@ -3216,12 +3274,24 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
 
     apply_noclip_tick(ped, dt);
 
-    // No Gravity & Super Jump (only when on foot and not in noclip)
+    // No Gravity & Super Jump (only when on foot and not in noclip).
+    // Foreground + Space are user32 calls; skip them unless a jump feature is live.
+    const bool jump_or_grav = st.low_gravity || st.super_jump || prev_low_gravity_ || ext.no_gravity_ped.valid();
+    if (!jump_or_grav) {
+        prev_ped_vel_z_ = 0.0f;
+        prev_space_down_ = true;
+        if (super_jump_cooldown_ > 0.0) {
+            super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);
+        }
+        return;
+    }
     const bool in_veh = get_player_vehicle(ped).valid();
-    const bool fg = is_game_foreground();
-    const bool space_now = fg && key_down(VK_SPACE);
+    const bool sample_jump_key = st.low_gravity || st.super_jump;
+    const bool space_now = sample_jump_key && is_game_foreground() && key_down(VK_SPACE);
     const bool space_edge = space_now && !prev_space_down_;
-    prev_space_down_ = space_now;
+    if (sample_jump_key) {
+        prev_space_down_ = space_now;
+    }
 
     if (super_jump_cooldown_ > 0.0) {
         super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);

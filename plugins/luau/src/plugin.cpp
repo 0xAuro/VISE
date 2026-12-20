@@ -2000,6 +2000,13 @@ public:
     }
     void activate();
     void tick(double dt);
+    // O(1). False when this script has no on_tick and no other per-tick work.
+    bool needs_tick() const noexcept
+    {
+        return handler_count_ != 0u || input_watch_count_ != 0 || pad_watched_ || dropped_logs_ != 0u ||
+               !timers_.empty() || !gameui_setting_rows_.empty() || !anim_resources_.pending.empty() ||
+               !engine_audio_.binds.empty() || used_ >= (memory_budget_ * 7u) / 8u;
+    }
     void report_dropped_logs() noexcept;
     void unload(UnloadReason reason);
     // On a reload: calls this version's vise.hot.keep function and copies what it returns.
@@ -2537,6 +2544,7 @@ private:
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
+    uint16_t input_watch_count_ = 0;
     std::array<uint8_t, 256> input_prev_{};
     std::array<uint8_t, 256> input_curr_{};
     bool pad_watched_ = false;
@@ -5840,6 +5848,8 @@ int Script::input_just_pressed(lua_State* vm)
     const auto idx = static_cast<std::size_t>(vk);
     if (self.input_watched_[idx] == 0u) {
         self.input_watched_[idx] = 1u;
+        if (self.input_watch_count_ < 256)
+            ++self.input_watch_count_;
         self.input_prev_[idx] = 0u;
         self.input_curr_[idx] = vise::luau::is_virtual_key_down_foreground(vk) ? 1u : 0u;
     }
@@ -7572,10 +7582,10 @@ struct Runtime {
         } catch (const std::filesystem::filesystem_error&) {
             host.log(VISE_LOG_ERROR, "Luau directory scan failed");
         }
-        if (active)
+        if (active && active->needs_tick())
             active->tick(dt);
         for (auto& entry : watched) {
-            if (entry.second.active)
+            if (entry.second.active && entry.second.active->needs_tick())
                 entry.second.active->tick(dt);
         }
         process_dev_evals_locked();

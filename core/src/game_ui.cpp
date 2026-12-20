@@ -8338,6 +8338,14 @@ void phone_nav_tick(GameUiRuntime& runtime) noexcept
     }
     bool down = false;
     bool up = false;
+    // Phone closed and no turn in flight: skip GetForegroundWindow / GetAsyncKeyState.
+    if (!scripted && home == 0u && nav.home == 0u && !overlay && slot < 0 && nav.focus_wait == 0u &&
+        nav.armed == 0 && nav.release_ticks == 0u && nav.column_target < 0) {
+        nav.down_held = false;
+        nav.up_held = false;
+        nav.last_slot = slot;
+        return;
+    }
     if (scripted) {
         if (key_source) {
             down = key_source(phone_key_down);
@@ -19657,7 +19665,21 @@ void game_ui_set_phone_pad_source(GameUiPhonePadFn fn) noexcept
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
     phone_nav_tick(runtime);
-    if (!pause_is_open(runtime)) {
+    bool pause_needs_clear = false;
+    {
+        std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+        pause_needs_clear = runtime.pause_open || runtime.pause_focus_live || runtime.pause_focused >= 0;
+        if (!pause_needs_clear) {
+            for (const auto& row : runtime.pause_rows) {
+                if (row.widget != nullptr || row.custom_page_active) {
+                    pause_needs_clear = true;
+                    break;
+                }
+            }
+        }
+    }
+    // Pause closed and every row already cleared: do not walk widgets or the HUD manager.
+    if (pause_needs_clear && !pause_is_open(runtime)) {
         std::lock_guard<std::mutex> guard(runtime.pause_mutex);
         pause_clear_focus(runtime, true);
     }

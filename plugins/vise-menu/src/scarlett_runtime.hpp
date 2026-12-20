@@ -917,6 +917,9 @@ struct PedPoolSnapshot {
 // ---------------------------------------------------------------------------
 [[nodiscard]] bool firstperson_native_supported(std::string* out_why = nullptr) noexcept;
 void firstperson_native_tick(bool want_on, bool paused, double now_seconds) noexcept;
+// True while an off-tick still has a hook, an applied mode, or a restore to finish.
+// A leftover component pointer is not work.
+[[nodiscard]] bool firstperson_native_busy() noexcept;
 void firstperson_native_shutdown() noexcept;
 [[nodiscard]] int firstperson_native_mode() noexcept;
 [[nodiscard]] const char* firstperson_native_status(bool want_on,

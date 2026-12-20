@@ -520,6 +520,7 @@ inline constexpr uint64_t CLEAR_WETNESS_OVERRIDE             = 0xA117AF47CF2C2E1
 inline constexpr uint64_t SET_WIND_SPEED                     = 0x23FB56602FF3D27DULL; // (f32) -> void (1 -> 0, min floor; < 0.0f clears)
 inline constexpr uint64_t SET_TIME_SCALE                     = 0xAF7AB7A9697D509FULL; // (f32) -> void (1 -> 0)
 inline constexpr uint64_t GET_FRAME_COUNT                    = 0x030EFF3E882056A7ULL; // () -> u32 (0 -> 1, MISC::GET_FRAME_COUNT)
+inline constexpr uint64_t GET_FRAME_TIME                     = 0xEB31C3C7A18DFDD6ULL; // () -> f32 (0 -> 1, seconds of the last rendered frame)
 inline constexpr uint64_t SET_GAME_PAUSED                    = 0xD74E21B50513F772ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t CLEAR_AREA                         = 0x15882A4EC477D569ULL; // (Vec3, f32, u64 clearFlagsMask) -> void (4 -> 0)
 inline constexpr uint64_t CLEAR_AREA_OF_PEDS                 = 0x13EF4B1E67AE2185ULL; // (Vec3, f32, b, b, i32) -> void (6 -> 0)
@@ -833,7 +834,8 @@ public:
     [[nodiscard]] static constexpr bool keeps_memo(uint64_t native_hash) noexcept {
         return native_hash == hash::GET_ENTITY_COORDS || native_hash == hash::GET_ENTITY_HEADING ||
                native_hash == hash::GET_ENTITY_SPEED || native_hash == hash::GET_VEHICLE_ENVEFF_SCALE ||
-               native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL;
+               native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL ||
+               native_hash == hash::GET_FRAME_TIME || native_hash == hash::GET_FRAME_COUNT;
     }
 
     [[nodiscard]] static constexpr bool memo_read(uint64_t native_hash) noexcept {

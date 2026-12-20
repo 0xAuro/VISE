@@ -6352,6 +6352,14 @@ void firstperson_native_tick(bool want_on, bool paused, double now_seconds) noex
     g_fp.tick(want_on, paused, now_seconds, fp_win32_ops());
 }
 
+bool firstperson_native_busy() noexcept {
+    // put_back / disarm / finish_restore are no-ops unless one of these is set.
+    // component stays non-zero after a clean off, so treating it as busy kept
+    // the native tick alive for the rest of the session.
+    return !g_fp.faulted && g_fp.check_state > 0 &&
+           (g_fp.patched || g_fp.applied || g_fp.restoring);
+}
+
 void firstperson_native_shutdown() noexcept {
     g_fp.shutdown(fp_win32_ops());
 }
