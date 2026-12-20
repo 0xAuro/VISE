@@ -44,6 +44,7 @@
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
+#include <vise/script_hook_watchdog.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
 #include <vise/item_catalog.hpp>
@@ -235,6 +236,7 @@ struct ProgramTaskScan {
 
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
+    std::atomic<uint64_t> hook_entries{0u};
     std::atomic<uint32_t> in_dispatch{0u};
     std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
     // A copy of scheduler.rich_pin that other script threads read without
@@ -4290,6 +4292,7 @@ thread_local uintptr_t g_active_script_thread = 0u;
 
 void script_tick_detour(void* script_thread)
 {
+    g_script_bridge.hook_entries.fetch_add(1u, std::memory_order_relaxed);
     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
 
     // Story work needs its own interpreter visit even when the trainer is
@@ -8249,6 +8252,7 @@ private:
 
             vise::core::InlineHook script_hook{};
             bool using_script_thread_hook = false;
+            std::optional<vise::core::ScriptHookWatchdog> script_hook_watchdog;
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
                 const auto& hook_cfg = *matched_profile->script_tick;
@@ -8257,6 +8261,7 @@ private:
                 std::string hook_error;
 
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
+                g_script_bridge.hook_entries.store(0u, std::memory_order_relaxed);
                 g_script_bridge.ped_spawn = &ped_spawn_state;
                 g_script_bridge.object_spawn = &object_spawn_state;
                 g_script_bridge.item_give = &item_give_state;
@@ -8326,6 +8331,8 @@ private:
                                         &hook_error,
                                         &g_script_bridge.original_interp)) {
                     using_script_thread_hook = true;
+                    script_hook_watchdog.emplace(g_script_bridge.hook_entries,
+                                                 std::chrono::steady_clock::now());
                     log(VISE_LOG_INFO,
                         "script-thread inline hook installed at " +
                             format_hex_u64(matched_base + hook_cfg.rva) +
@@ -9118,15 +9125,32 @@ private:
                     g_story_save_hold.enable(supported);
             }
 #endif
+            const auto dispatch_worker_tick = [&](double dt_seconds, uint64_t ticks) {
+                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                if (script_hook_watchdog && script_hook_watchdog->hook_entered())
+                    return;
+                (void)core.dispatch(dt_seconds);
+                note_perf_hitch(core);
+                if (script_hook_watchdog) {
+                    // Carry the cadence and tick count across the handoff. The
+                    // watchdog holds dispatch_lock until publication is complete.
+                    (void)g_script_bridge.scheduler.commit_dispatch(std::chrono::steady_clock::now());
+                    ticks = g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                }
+                publish_runtime_tick_count(ticks);
+            };
             auto total_ticks = vise::offline::run_plugin_worker(
                 manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_,
                           &vicehook_services.reload_requested},
                 config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
-                [&core](double dt_seconds, uint64_t ticks) {
-                    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                    (void)core.dispatch(dt_seconds);
-                    note_perf_hitch(core);
-                    publish_runtime_tick_count(ticks);
+                [&](double dt_seconds, uint64_t ticks) {
+                    if (script_hook_watchdog) {
+                        script_hook_watchdog->dispatch_if_unentered(g_script_bridge.dispatch_lock, [&] {
+                            dispatch_worker_tick(dt_seconds, ticks);
+                        });
+                    } else {
+                        dispatch_worker_tick(dt_seconds, ticks);
+                    }
                 },
                 publish_plugin_counts, [&] {
                     const auto& control = vicehook_compat.control();
@@ -9138,6 +9162,9 @@ private:
                         }
                         control.finish_reload();
                     }
+                }, script_hook_watchdog ? &*script_hook_watchdog : nullptr, [] {
+                    log_runtime_message(VISE_LOG_WARN,
+                        "script-thread hook installed but never entered after 20s; starting fallback worker tick loop");
                 });
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             if (overlay_install.joinable()) {

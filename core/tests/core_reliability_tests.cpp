@@ -1,20 +1,28 @@
 #include <vise/offline_core.hpp>
+#include <vise/plugin_worker.hpp>
 #include <vise/profile.hpp>
+#include <vise/script_hook_watchdog.hpp>
 #include <vise/script_tick_scheduler.hpp>
 
 #include "core_test_paths.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 extern "C" int vise_core_runtime_c11_header_check(void);
 
@@ -1239,6 +1247,172 @@ bool test_scheduler_every_frame_guards()
     return true;
 }
 
+bool test_script_hook_watchdog_entered_during_boot()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    using Decision = Watchdog::Decision;
+    const TimePoint installed = TimePoint{} + ms(100);
+    const auto deadline = installed + Watchdog::grace_period;
+    std::atomic<uint64_t> hook_entries{0u};
+    Watchdog watchdog(hook_entries, installed);
+    CHECK(watchdog.next_check() == deadline);
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::waiting);
+
+    // The detour ran, but its resource-container gate never let a tick through.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::retired);
+    CHECK(watchdog.poll(deadline + std::chrono::hours(1)) == Decision::retired);
+    CHECK(watchdog.next_check() == TimePoint::max());
+    return true;
+}
+
+bool test_script_hook_watchdog_starts_once()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    using Decision = Watchdog::Decision;
+    const TimePoint installed = TimePoint{} + ms(100);
+    const auto deadline = installed + Watchdog::grace_period;
+    std::atomic<uint64_t> hook_entries{0u};
+    std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
+    Watchdog watchdog(hook_entries, installed);
+    int ticks = 0;
+    const auto tick = [&] { ++ticks; };
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::waiting);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 0);
+    CHECK(watchdog.poll(deadline) == Decision::start_fallback);
+    CHECK(watchdog.next_check() == TimePoint::max());
+    CHECK(watchdog.poll(deadline) == Decision::fallback_running);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(watchdog.poll(deadline + ms(1)) == Decision::fallback_running);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 2);
+
+    // Entry between the worker's scheduling decision and dispatch cancels it.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 2);
+    CHECK(watchdog.poll(deadline + ms(2)) == Decision::retired);
+    CHECK(watchdog.poll(deadline + std::chrono::hours(1)) == Decision::retired);
+    return true;
+}
+
+bool test_script_hook_watchdog_handoff_in_flight()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    const TimePoint installed{};
+    std::atomic<uint64_t> hook_entries{0u};
+    std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
+    Watchdog watchdog(hook_entries, installed);
+    CHECK(watchdog.poll(installed + Watchdog::grace_period) == Watchdog::Decision::start_fallback);
+
+    std::latch inside_worker(1);
+    std::latch hook_visited(1);
+    int worker_ticks = 0;
+    std::thread worker([&] {
+        watchdog.dispatch_if_unentered(dispatch_lock, [&] {
+            inside_worker.count_down();
+            hook_visited.wait();
+            ++worker_ticks;
+        });
+    });
+    inside_worker.wait();
+
+    // The real hook records entry first and tries the same dispatch lock.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    const bool hook_acquired = !dispatch_lock.test_and_set(std::memory_order_acquire);
+    if (hook_acquired)
+        dispatch_lock.clear(std::memory_order_release);
+    hook_visited.count_down();
+    worker.join();
+
+    CHECK(!hook_acquired);
+    CHECK(worker_ticks == 1);
+    // Once the in-flight worker tick drains, the hook owns dispatch again.
+    CHECK(!dispatch_lock.test_and_set(std::memory_order_acquire));
+    dispatch_lock.clear(std::memory_order_release);
+    watchdog.dispatch_if_unentered(dispatch_lock, [&] { ++worker_ticks; });
+    CHECK(worker_ticks == 1);
+    CHECK(watchdog.poll(installed + Watchdog::grace_period) == Watchdog::Decision::retired);
+    return true;
+}
+
+bool test_plugin_worker_watchdog_wakes_and_retires()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    std::atomic<uint64_t> hook_entries{0u};
+    // Inject an elapsed grace period so the real worker wait path is exercised
+    // with plugin watching disabled and without a 20-second test delay.
+    Watchdog watchdog(hook_entries, Clock::now() - Watchdog::grace_period);
+    vise::offline::Core core;
+    vise::offline::PluginManager manager(core);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    std::vector<std::filesystem::path> requests;
+    uint64_t ticks = 0u;
+    uint64_t total = 0u;
+    static int starts = 0;
+    starts = 0;
+    std::thread worker([&] {
+        total = vise::offline::run_plugin_worker(
+            manager, {mutex, cv, stop, requests}, false, false, ms(1),
+            [&](double, uint64_t) {
+                std::lock_guard lock(mutex);
+                ++ticks;
+                hook_entries.fetch_add(1u, std::memory_order_relaxed);
+                cv.notify_all();
+            }, [](auto) {}, [] {}, &watchdog, [] { ++starts; });
+    });
+    std::unique_lock lock(mutex);
+    const bool started = cv.wait_for(lock, std::chrono::seconds(2), [&] { return ticks != 0u; });
+    const bool repeated = cv.wait_for(lock, ms(50), [&] { return ticks > 1u; });
+    stop = true;
+    lock.unlock();
+    cv.notify_all();
+    worker.join();
+
+    CHECK(started);
+    CHECK(!repeated);
+    CHECK(ticks == 1u);
+    CHECK(total == 1u);
+    CHECK(starts == 1);
+    return true;
+}
+
+bool test_plugin_worker_watchdog_stops_without_fallback()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    for (const bool entered : {false, true}) {
+        std::atomic<uint64_t> hook_entries{entered ? 1u : 0u};
+        // Shutdown during the grace period, or after the deadline with an
+        // observed hook. Both paths must wake a worker with watching disabled.
+        Watchdog watchdog(hook_entries,
+                          entered ? Clock::now() - Watchdog::grace_period : Clock::now());
+        vise::offline::Core core;
+        vise::offline::PluginManager manager(core);
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stop = false;
+        std::vector<std::filesystem::path> requests;
+        uint64_t total = 0u;
+        std::thread worker([&] {
+            total = vise::offline::run_plugin_worker(
+                manager, {mutex, cv, stop, requests}, false, false, ms(1),
+                [](double, uint64_t) {}, [](auto) {}, [] {}, &watchdog);
+        });
+        std::this_thread::sleep_for(ms(20));
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        worker.join();
+        CHECK(total == 0u);
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1278,6 +1452,11 @@ int main()
         {"scheduler_commit_and_reset_invariants", test_scheduler_commit_and_reset_invariants},
         {"scheduler_commit_extreme_timestamp_overflow",
          test_scheduler_commit_extreme_timestamp_overflow},
+        {"script_hook_watchdog_entered_during_boot", test_script_hook_watchdog_entered_during_boot},
+        {"script_hook_watchdog_starts_once", test_script_hook_watchdog_starts_once},
+        {"script_hook_watchdog_handoff_in_flight", test_script_hook_watchdog_handoff_in_flight},
+        {"plugin_worker_watchdog_wakes_and_retires", test_plugin_worker_watchdog_wakes_and_retires},
+        {"plugin_worker_watchdog_stops_without_fallback", test_plugin_worker_watchdog_stops_without_fallback},
         {"profile_schema_filename_helpers", test_profile_schema_filename_helpers},
         {"profile_directory_skips_schemas_without_warnings",
          test_profile_directory_skips_schemas_without_warnings},
