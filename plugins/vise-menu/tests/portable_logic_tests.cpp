@@ -40,6 +40,7 @@
 #include "vehicle_hazard_logic.hpp"
 #include "weapon_catalog.hpp"
 #include "world_chaos_logic.hpp"
+#include "animal_controls_logic.hpp"
 #include "vehicle_tracker_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
@@ -5843,6 +5844,376 @@ void test_world_chaos_logic() {
     CHECK(vise_menu::natives::hash::SET_CREATE_RANDOM_COPS == 0xFDB2AC92EFD1974DULL);
 }
 
+#include "animal_controls_logic.hpp"
+#include "menu_i18n.hpp"
+
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+using vise_menu::animal_controls::AttackPhase;
+using vise_menu::animal_controls::Classification;
+using vise_menu::animal_controls::DriftAction;
+using vise_menu::animal_controls::FlightPhase;
+using vise_menu::animal_controls::Sense;
+using vise_menu::animal_controls::Session;
+using vise_menu::animal_controls::Size;
+using vise_menu::animal_controls::Species;
+using vise_menu::animal_controls::Vec3;
+using vise_menu::animal_controls::classify_model_name;
+using vise_menu::animal_controls::damage_of;
+using vise_menu::animal_controls::evaluate;
+using vise_menu::animal_controls::pounce_of;
+using vise_menu::animal_controls::reach_of;
+using vise_menu::MenuI18n;
+
+bool close_to(float a, float b, float eps = 0.02f) {
+    return std::fabs(a - b) <= eps;
+}
+
+bool same_session(const Session& a, const Session& b) {
+    return std::memcmp(&a, &b, sizeof(Session)) == 0;
+}
+
+Sense busy_sense() {
+    Sense sense{};
+    sense.takeoff_edge = true;
+    sense.land_edge = true;
+    sense.attack_edge = true;
+    sense.stick.forward = 1.0f;
+    sense.stick.yaw = 1.0f;
+    sense.stick.pitch = 1.0f;
+    sense.stick.boost = true;
+    sense.target_valid = true;
+    sense.target_distance = 1.0f;
+    sense.target_pos = {2.0f, 0.0f, 0.0f};
+    sense.player_moving = true;
+    sense.drift_input = true;
+    sense.horizontal_speed = 6.0f;
+    sense.pose.origin = {10.0f, 20.0f, 5.0f};
+    sense.pose.heading = 0.4f;
+    sense.pose.in_air = true;
+    return sense;
+}
+
+void test_animal_controls_logic() {
+    const Classification human = classify_model_name("player_story000_00");
+    const Classification cop = classify_model_name("s_m_x_vc_policedispatch_00");
+    const Classification bird = classify_model_name("crb_mockingbird_northern_m_00");
+    const Classification chicken = classify_model_name("crb_chicken_leghorn_m_00");
+    const Classification shark = classify_model_name("crf_shark_bull_m_00");
+    const Classification whale = classify_model_name("crm_whale_orca_m_00");
+    const Classification deer = classify_model_name("crm_deer_agh_m_00");
+    const Classification dog = classify_model_name("crm_dog_boxer_m_00");
+    const Classification gator = classify_model_name("crr_alligator_american_m_02");
+    CHECK(human.species == Species::Human);
+    CHECK(cop.species == Species::Human);
+    CHECK(bird.species == Species::Bird && bird.can_fly && bird.size == Size::Small);
+    CHECK(chicken.species == Species::Bird && !chicken.can_fly);
+    CHECK(shark.species == Species::Aquatic && shark.size == Size::Large);
+    CHECK(whale.species == Species::Aquatic && whale.size == Size::Large);
+    CHECK(deer.species == Species::Quadruped && deer.size == Size::Medium && !deer.dog);
+    CHECK(dog.species == Species::Quadruped && dog.dog);
+    CHECK(gator.species == Species::Quadruped && gator.size == Size::Large);
+    CHECK(reach_of(Size::Large) == 3.2f);
+    CHECK(reach_of(Size::Medium) == 2.4f);
+    CHECK(reach_of(Size::Small) == 1.4f);
+    CHECK(close_to(pounce_of(Size::Medium), 5.9f));
+    CHECK(damage_of(Size::Large) == 90);
+    CHECK(damage_of(Size::Medium) == 45);
+    CHECK(damage_of(Size::Small) == 10);
+
+    // Human and a disabled toggle do no work and do not touch session state.
+    {
+        Session session{};
+        session.flight.phase = FlightPhase::Flying;
+        session.flight.phase_start = 4.0;
+        session.flight.next_step = 8.0;
+        session.attack.phase = AttackPhase::Bite;
+        session.attack.until = 9.0;
+        session.attack.pounce_frames = 2;
+        session.drift.stage = 1;
+        session.drift.last_input = 2.0;
+        session.drift.stage_at = 3.0;
+        const Session saved = session;
+        const Sense sense = busy_sense();
+        const auto as_human = evaluate(session, true, human, sense, 10.0);
+        CHECK(!as_human.ran);
+        CHECK(as_human.hint == nullptr);
+        CHECK(!as_human.flight.issue);
+        CHECK(!as_human.attack.charge);
+        CHECK(as_human.drift.action == DriftAction::None);
+        CHECK(same_session(session, saved));
+
+        const auto disabled = evaluate(session, false, bird, sense, 10.0);
+        CHECK(!disabled.ran);
+        CHECK(disabled.hint == nullptr);
+        CHECK(same_session(session, saved));
+
+        const auto chicken_flightless = evaluate(session, false, chicken, sense, 10.0);
+        CHECK(!chicken_flightless.ran);
+        CHECK(same_session(session, saved));
+    }
+
+    // Takeoff, glide, boost, pitch, yaw, ground clamp, and a smooth landing.
+    {
+        Session session{};
+        Sense sense{};
+        sense.pose.origin = {10.0f, 20.0f, 5.0f};
+        sense.pose.heading = 0.0f;
+        sense.takeoff_edge = true;
+        const auto takeoff = evaluate(session, true, bird, sense, 1.0);
+        CHECK(takeoff.ran);
+        CHECK(takeoff.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+        CHECK(close_to(takeoff.flight.speed, 2.0f));
+        CHECK(close_to(takeoff.flight.target.x, 10.0f));
+        CHECK(close_to(takeoff.flight.target.y, 28.0f));
+        CHECK(close_to(takeoff.flight.target.z, 17.0f));
+        CHECK(std::strcmp(takeoff.hint, "Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land") == 0);
+
+        sense.takeoff_edge = false;
+        const auto throttled = evaluate(session, true, bird, sense, 1.1);
+        CHECK(throttled.ran);
+        CHECK(!throttled.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+
+        sense.pose.in_air = false;
+        const auto still_climbing = evaluate(session, true, bird, sense, 1.5);
+        CHECK(still_climbing.flight.issue);
+        CHECK(!still_climbing.flight.failed_takeoff);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+
+        const auto failed = evaluate(session, true, bird, sense, 2.55);
+        CHECK(failed.flight.failed_takeoff);
+        CHECK(failed.flight.clear_tasks);
+        CHECK(!failed.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+
+        sense.takeoff_edge = true;
+        const auto again = evaluate(session, true, bird, sense, 3.0);
+        CHECK(again.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+        sense.takeoff_edge = false;
+        sense.pose.in_air = true;
+        sense.stick.forward = 1.0f;
+        sense.pose.cam_yaw = 0.0f;
+        sense.pose.cam_pitch = 0.0f;
+        const auto glide = evaluate(session, true, bird, sense, 3.3);
+        CHECK(glide.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Flying);
+        CHECK(close_to(glide.flight.speed, 2.0f));
+        CHECK(close_to(glide.flight.target.x, 10.0f));
+        CHECK(close_to(glide.flight.target.y, 50.0f));
+        CHECK(close_to(glide.flight.target.z, 5.0f));
+
+        sense.stick.forward = 4.0f;
+        sense.stick.boost = true;
+        const auto boost = evaluate(session, true, bird, sense, 3.6);
+        CHECK(close_to(boost.flight.speed, 3.0f));
+        CHECK(boost.flight.speed <= 3.0f);
+        CHECK(close_to(boost.flight.target.y, 20.0f + 37.5f));
+        CHECK(boost.flight.target.z >= 5.0f - 0.05f);
+
+        sense.stick.forward = 1.0f;
+        sense.stick.boost = false;
+        sense.stick.pitch = 1.0f;
+        const auto pitched = evaluate(session, true, bird, sense, 3.9);
+        const float pitch = 0.45f;
+        const float expect_z = 5.0f + std::sin(pitch) * 30.0f + 10.0f;
+        CHECK(close_to(pitched.flight.target.z, expect_z, 0.05f));
+        CHECK(pitched.flight.target.z <= expect_z + 0.05f);
+
+        sense.stick.pitch = -2.0f;
+        sense.pose.ground_known = true;
+        sense.pose.ground_z = 40.0f;
+        const auto clamped = evaluate(session, true, bird, sense, 4.2);
+        CHECK(clamped.flight.target.z >= 42.0f - 0.001f);
+
+        sense.pose.ground_known = false;
+        sense.stick.pitch = 0.0f;
+        sense.stick.yaw = 1.0f;
+        sense.stick.forward = 1.0f;
+        const auto yawed = evaluate(session, true, bird, sense, 4.5);
+        const float yaw = 0.65f;
+        CHECK(close_to(yawed.flight.target.x, 10.0f - std::sin(yaw) * 30.0f, 0.05f));
+        CHECK(close_to(yawed.flight.target.y, 20.0f + std::cos(yaw) * 30.0f, 0.05f));
+
+        sense.stick = {};
+        sense.land_edge = true;
+        sense.pose.in_air = true;
+        sense.pose.origin.z = 15.0f;
+        sense.pose.cam_yaw = 0.0f;
+        sense.pose.ground_known = true;
+        sense.pose.ground_z = 4.0f;
+        const auto land = evaluate(session, true, bird, sense, 4.5);
+        CHECK(session.flight.phase == FlightPhase::Landing);
+        CHECK(land.flight.issue);
+        CHECK(close_to(land.flight.speed, 1.0f));
+        CHECK(land.flight.target.z < 15.0f);
+        CHECK(land.flight.target.z >= 4.35f - 0.001f);
+        const float sink = std::clamp((15.0f - 4.0f) * 0.45f, 1.2f, 8.0f);
+        CHECK(close_to(land.flight.target.z, 15.0f - sink, 0.05f));
+
+        sense.land_edge = false;
+        sense.pose.in_air = false;
+        const auto landed = evaluate(session, true, bird, sense, 4.8);
+        CHECK(landed.flight.clear_tasks);
+        CHECK(!landed.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+        CHECK(std::strcmp(landed.hint, "Animal controls: R attack, Space jump") == 0);
+    }
+
+    // A flightless bird ignores takeoff and stays grounded.
+    {
+        Session session{};
+        Sense sense = busy_sense();
+        sense.pose.in_air = false;
+        const auto order = evaluate(session, true, chicken, sense, 1.0);
+        CHECK(order.ran);
+        CHECK(!order.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+    }
+
+    // Attack pounce, bite, cooldown, and the lockout that rejects a second press.
+    {
+        Session session{};
+        Sense sense{};
+        sense.pose.origin = {0.0f, 0.0f, 0.0f};
+        sense.target_valid = true;
+        sense.target_pos = {0.0f, 5.0f, 0.0f};
+        sense.target_distance = 5.0f;
+        sense.attack_edge = true;
+        const auto pounce = evaluate(session, true, deer, sense, 10.0);
+        CHECK(pounce.attack.velocity);
+        CHECK(pounce.attack.face);
+        CHECK(!pounce.attack.charge);
+        CHECK(session.attack.phase == AttackPhase::Pounce);
+        CHECK(session.attack.pounce_frames == 2);
+        const float travel = (5.0f - 2.4f * 0.6f) / 0.6f;
+        CHECK(close_to(session.attack.pounce_speed, travel, 0.05f));
+        CHECK(session.attack.pounce_speed >= 3.0f && session.attack.pounce_speed <= 13.0f);
+        CHECK(close_to(pounce.attack.vz, 3.0f));
+
+        sense.attack_edge = true;
+        const auto ignored = evaluate(session, true, deer, sense, 10.05);
+        CHECK(session.attack.phase == AttackPhase::Pounce);
+        CHECK(session.attack.pounce_frames == 1);
+        CHECK(!ignored.attack.charge);
+        (void)evaluate(session, true, deer, sense, 10.10);
+        CHECK(session.attack.pounce_frames == 0);
+
+        sense.target_distance = 2.0f;
+        const auto bite = evaluate(session, true, deer, sense, 10.20);
+        CHECK(bite.attack.charge);
+        CHECK(bite.attack.apply_damage);
+        CHECK(bite.attack.damage == 45);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+
+        sense.player_moving = false;
+        sense.moved_since_bite = 0.2f;
+        const auto held = evaluate(session, true, deer, sense, 10.50);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+        CHECK(!held.attack.clear_tasks);
+
+        sense.moved_since_bite = 1.4f;
+        const auto chased = evaluate(session, true, deer, sense, 10.55);
+        CHECK(chased.attack.clear_tasks);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+
+        sense.attack_edge = true;
+        sense.moved_since_bite = 0.0f;
+        sense.target_distance = 1.0f;
+        const auto locked = evaluate(session, true, deer, sense, 10.70);
+        CHECK(!locked.attack.charge);
+        CHECK(!locked.attack.velocity);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+
+        const auto idle = evaluate(session, true, deer, sense, 11.10);
+        CHECK(session.attack.phase == AttackPhase::Idle);
+        CHECK(!idle.attack.charge);
+
+        sense.target_distance = 1.0f;
+        const auto close = evaluate(session, true, deer, sense, 11.20);
+        CHECK(close.attack.charge);
+        CHECK(close.attack.apply_damage);
+        CHECK(close.attack.damage == 45);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+
+        sense.player_moving = false;
+        sense.target_valid = true;
+        const auto cooled = evaluate(session, true, deer, sense, 11.20 + 0.70);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+        CHECK(cooled.attack.clear_tasks);
+
+        // No target: a snap, and the attack stays idle so it can be tried again.
+        Session snap_session{};
+        sense.target_valid = false;
+        sense.attack_edge = true;
+        const auto snap = evaluate(snap_session, true, gator, sense, 1.0);
+        CHECK(snap.attack.snap);
+        CHECK(!snap.attack.charge);
+        CHECK(snap_session.attack.phase == AttackPhase::Idle);
+        CHECK(snap.attack.damage == 0);
+
+        // Large pounce speed is clamped at 13 m/s.
+        Session distant{};
+        sense.target_valid = true;
+        sense.target_distance = 40.0f;
+        const auto capped = evaluate(distant, true, gator, sense, 2.0);
+        CHECK(capped.attack.velocity);
+        CHECK(close_to(distant.attack.pounce_speed, 13.0f));
+        CHECK(capped.attack.damage == 0);
+    }
+
+    // Drift: tasks clear, then clear immediately. Swimming aquatics skip the hard clear.
+    {
+        Session session{};
+        Sense sense{};
+        sense.horizontal_speed = 2.0f;
+        sense.in_water = true;
+        const auto first = evaluate(session, true, deer, sense, 0.7);
+        CHECK(first.drift.action == DriftAction::ClearTasks);
+        CHECK(session.drift.stage == 1);
+        const auto second = evaluate(session, true, deer, sense, 1.4);
+        CHECK(second.drift.action == DriftAction::ClearImmediate);
+        CHECK(session.drift.stage == 2);
+
+        sense.drift_input = true;
+        const auto held = evaluate(session, true, deer, sense, 2.0);
+        CHECK(held.drift.action == DriftAction::None);
+        CHECK(session.drift.stage == 0);
+
+        Session swimmer{};
+        sense.drift_input = false;
+        sense.swimming = true;
+        const auto swim_clear = evaluate(swimmer, true, shark, sense, 0.7);
+        CHECK(swim_clear.drift.action == DriftAction::ClearTasks);
+        const auto swim_hold = evaluate(swimmer, true, shark, sense, 1.4);
+        CHECK(swim_hold.drift.action == DriftAction::None);
+        CHECK(swimmer.drift.stage == 1);
+        CHECK(std::strcmp(swim_hold.hint, "Animal controls: R attack, Space jump") == 0);
+
+        sense.swimming = false;
+        sense.in_water = false;
+        Session dry{};
+        const auto dry_hint = evaluate(dry, true, shark, sense, 0.1);
+        CHECK(std::strcmp(dry_hint.hint, "This animal needs water") == 0);
+    }
+
+    MenuI18n i18n;
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.translate("Animal Controls") == "动物控制");
+    CHECK(i18n.translate("Trigger Animal Attack") == "发动动物攻击");
+    CHECK(i18n.translate("ANIMAL CONTROLS") == "动物控制");
+    CHECK(i18n.translate("Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land") !=
+          "Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land");
+    CHECK(i18n.translate("This animal needs water") == "这种动物需要待在水里");
+}
+
+} // namespace
+
 int main() {
     test_core_attribute_writes_and_restore();
     {
@@ -5915,6 +6286,7 @@ int main() {
     test_pause_quit_logic();
     test_auto_drive_and_movement_logic();
     test_world_chaos_logic();
+    test_animal_controls_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

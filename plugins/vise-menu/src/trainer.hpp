@@ -39,6 +39,7 @@
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_random.hpp"
 #include "world_chaos_logic.hpp"
+#include "animal_controls_logic.hpp"
 
 #include <vise.hpp>
 
@@ -805,6 +806,7 @@ private:
         bool no_restricted_areas = false;
         bool noclip = false;
         float noclip_speed = 35.0f;
+        bool animal_controls = false;
         int cash_bucket = 0; // 0 = Wallet (0x96F2DE61), 1 = Bank (0x545AA73A), 2 = Stash (0xA1768710)
         int cash_transfer_from = 1; // Transfer Money source bucket (same indices as cash_bucket)
         int cash_transfer_to = 0;   // Transfer Money destination bucket
@@ -1289,6 +1291,9 @@ private:
     [[nodiscard]] vise::NativeHandle get_move_target(vise::NativeHandle ped) const noexcept;
 
     void apply_self_tick(vise::NativeHandle ped, double dt);
+    void apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle, bool noclip, bool freecam);
+    void add_animal_control_rows(MenuPage& page);
+    void refresh_animal_classification(vise::NativeHandle ped);
     void poll_quick_hotkeys();
     void poll_quick_hotkeys_with_state(bool foreground,
                                        bool suppressed,
@@ -1764,6 +1769,21 @@ private:
     bool prev_seatbelt_ = false;
     bool prev_prevent_auto_shuffle_ = false;
     bool prev_space_down_ = false;
+    bool prev_animal_space_ = false;
+    bool prev_animal_land_ = false;
+    bool prev_animal_attack_ = false;
+    bool animal_latched_ = false;
+    bool animal_task_held_ = false;
+    bool animal_bite_valid_ = false;
+    std::atomic<bool> animal_attack_pulse_{false};
+    animal_controls::Session animal_session_{};
+    animal_controls::Classification animal_cls_{};
+    animal_controls::Vec3 animal_bite_from_{};
+    vise::NativeHandle animal_ped_{};
+    vise::NativeHandle animal_target_{};
+    uint64_t animal_model_hash_ = 0u;
+    uint64_t animal_named_hash_ = 0u;
+    std::string animal_model_name_;
     bool prev_hk_noclip_down_ = false;
     bool prev_hk_freecam_down_ = false;
     bool prev_hk_waypoint_down_ = false;

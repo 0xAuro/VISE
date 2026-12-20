@@ -1324,6 +1324,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         hud_.natives_ready = false;
         hud_.in_vehicle = false;
         hud_.noclip_active = false;
+        hud_.animal_hint.clear();
         hud_.fps = static_cast<float>(ps.game_fps);
         hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
         hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
@@ -1482,6 +1483,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = true;
         hud_.in_vehicle = false;
+        hud_.animal_hint.clear();
         hud_.fps = static_cast<float>(ps.game_fps);
         hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
         hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
@@ -3270,6 +3272,265 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         }
     } else {
         prev_ped_vel_z_ = 0.0f;
+    }
+
+    apply_animal_controls_tick(ped, in_veh, st.noclip, freecam);
+}
+
+void Trainer::add_animal_control_rows(MenuPage& page) {
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = self_.animal_controls;
+    }
+    page.rows.push_back(make_section("ANIMAL CONTROLS"));
+    page.rows.push_back(make_toggle(
+        "Animal Controls",
+        "Bird flight, water handling, and attacks while you are an animal. Idle while human.",
+        enabled,
+        [this](bool on) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.animal_controls = on;
+        }));
+    page.rows.push_back(make_action(
+        "Trigger Animal Attack",
+        "Pounce or bite the nearest target. Also press R while Animal Controls is on.",
+        [this]() { animal_attack_pulse_.store(true, std::memory_order_release); },
+        "R"));
+}
+
+void Trainer::refresh_animal_classification(vise::NativeHandle ped) {
+    const uint64_t hash = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped);
+    const char* catalog_name = ped_catalog::lookup_ped_catalog_name(hash);
+    std::string_view name = catalog_name != nullptr ? catalog_name : "";
+    if (name.empty() && hash != 0u && hash == animal_named_hash_) {
+        name = animal_model_name_;
+    }
+    animal_cls_ = animal_controls::classify_model_name(name);
+    animal_model_hash_ = hash;
+    animal_ped_ = ped;
+    animal_session_ = {};
+    animal_bite_valid_ = false;
+    animal_target_ = {};
+}
+
+void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle, bool noclip, bool freecam) {
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = self_.animal_controls;
+    }
+
+    auto clear_hint = [this]() {
+        std::lock_guard<std::mutex> lk(hud_mutex_);
+        if (!hud_.animal_hint.empty()) {
+            hud_.animal_hint.clear();
+        }
+    };
+    auto release_tasks = [&]() {
+        if (!animal_task_held_ || !ped.valid()) {
+            animal_task_held_ = false;
+            return;
+        }
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS, ped, false, false);
+        animal_task_held_ = false;
+    };
+    auto disarm = [&]() {
+        if (animal_attack_pulse_.load(std::memory_order_acquire)) {
+            animal_attack_pulse_.store(false, std::memory_order_release);
+        }
+        if (!animal_latched_ && !animal_task_held_) {
+            return;
+        }
+        release_tasks();
+        animal_latched_ = false;
+        animal_session_ = {};
+        animal_bite_valid_ = false;
+        animal_target_ = {};
+        clear_hint();
+    };
+
+    // Disabled or a human ped: no control reads, probes, or tasks.
+    if (!enabled) {
+        disarm();
+        return;
+    }
+    if (!handles_equal(animal_ped_, ped)) {
+        refresh_animal_classification(ped);
+    }
+    if (!animal_controls::engaged(true, animal_cls_.species) || in_vehicle || noclip || freecam) {
+        disarm();
+        return;
+    }
+
+    const bool fg = is_game_foreground() && !menu_open_.load(std::memory_order_acquire);
+    const bool key_w = fg && key_down('W');
+    const bool key_a = fg && key_down('A');
+    const bool key_s = fg && key_down('S');
+    const bool key_d = fg && key_down('D');
+    const bool key_space = fg && key_down(VK_SPACE);
+    const bool key_ctrl = fg && (key_down(VK_CONTROL) || key_down(VK_LCONTROL));
+    const bool key_shift = fg && (key_down(VK_SHIFT) || key_down(VK_LSHIFT));
+    const bool key_land = fg && key_down('X');
+    const bool key_attack = fg && key_down('R');
+    const bool attack_pulse = animal_attack_pulse_.exchange(false, std::memory_order_acq_rel);
+
+    animal_controls::Sense sense{};
+    sense.stick.forward = (key_w ? 1.0f : 0.0f) - (key_s ? 1.0f : 0.0f);
+    sense.stick.yaw = (key_d ? 1.0f : 0.0f) - (key_a ? 1.0f : 0.0f);
+    sense.stick.pitch = (key_space ? 1.0f : 0.0f) - (key_ctrl ? 1.0f : 0.0f);
+    sense.stick.boost = key_shift;
+    sense.takeoff_edge = key_space && !prev_animal_space_;
+    sense.land_edge = key_land && !prev_animal_land_;
+    sense.attack_edge = (key_attack && !prev_animal_attack_) || attack_pulse;
+    sense.drift_input = key_w || key_a || key_s || key_d || key_space || key_attack || key_ctrl;
+    prev_animal_space_ = key_space;
+    prev_animal_land_ = key_land;
+    prev_animal_attack_ = key_attack;
+
+    const vise::Vec3 pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+    sense.pose.origin = {pos.x, pos.y, pos.z};
+    const float heading = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+    sense.pose.heading = std::isfinite(heading) ? heading : 0.0f;
+    if (animal_cls_.can_fly) {
+        const vise::Vec3 cam = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
+        sense.pose.cam_yaw = std::isfinite(cam.z) ? cam.z : sense.pose.heading;
+        sense.pose.cam_pitch = std::isfinite(cam.x) ? cam.x : 0.0f;
+        const vise::Vec3 probe{pos.x, pos.y, pos.z + 2.2f};
+        natives::AlignedVec3 normal{};
+        float ground_z = 0.0f;
+        if (inv_.call<bool>(natives::hash::GET_GROUND_Z_AND_NORMAL, probe, &ground_z, &normal) &&
+            std::isfinite(ground_z)) {
+            sense.pose.ground_known = true;
+            sense.pose.ground_z = ground_z;
+        }
+    }
+
+    const bool in_air = inv_.call<bool>(natives::hash::IS_ENTITY_IN_AIR, ped);
+    sense.pose.in_air = in_air;
+    sense.in_air = in_air;
+    sense.in_water = inv_.call<bool>(natives::hash::IS_ENTITY_IN_WATER, ped);
+    sense.swimming = inv_.call<bool>(natives::hash::IS_PED_SWIMMING, ped);
+    sense.ragdoll = inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped);
+    sense.jumping = inv_.call<bool>(natives::hash::IS_PED_JUMPING, ped);
+
+    const vise::Vec3 vel = get_entity_root_velocity(inv_, ped);
+    if (std::isfinite(vel.x) && std::isfinite(vel.y) && std::isfinite(vel.z)) {
+        sense.vertical_speed = vel.z;
+        sense.horizontal_speed = std::hypot(vel.x, vel.y);
+    }
+    sense.player_moving = sense.drift_input || sense.horizontal_speed > 0.35f;
+
+    if (animal_session_.attack.phase == animal_controls::AttackPhase::Bite && animal_bite_valid_) {
+        const float dx = pos.x - animal_bite_from_.x;
+        const float dy = pos.y - animal_bite_from_.y;
+        const float dz = pos.z - animal_bite_from_.z;
+        sense.moved_since_bite = std::sqrt(dx * dx + dy * dy + dz * dz);
+    } else {
+        animal_bite_from_ = sense.pose.origin;
+        animal_bite_valid_ = animal_session_.attack.phase == animal_controls::AttackPhase::Bite;
+    }
+
+    const bool need_target = sense.attack_edge ||
+                             animal_session_.attack.phase != animal_controls::AttackPhase::Idle;
+    if (need_target) {
+        auto accept_target = [&](vise::NativeHandle candidate) {
+            if (!candidate.valid() || handles_equal(candidate, ped)) {
+                return;
+            }
+            if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, candidate) ||
+                inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, candidate) ||
+                inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, candidate)) {
+                return;
+            }
+            const vise::Vec3 at = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, candidate, true);
+            if (!std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z)) {
+                return;
+            }
+            const float dx = at.x - pos.x;
+            const float dy = at.y - pos.y;
+            const float dz = at.z - pos.z;
+            animal_target_ = candidate;
+            sense.target_valid = true;
+            sense.target_pos = {at.x, at.y, at.z};
+            sense.target_distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        natives::AlignedHandle aimed{};
+        const int32_t player = inv_.call<int32_t>(natives::hash::PLAYER_ID);
+        if (inv_.call<bool>(natives::hash::GET_PLAYER_TARGET_ENTITY, player, &aimed)) {
+            accept_target(aimed.to_handle());
+        }
+        if (!sense.target_valid) {
+            natives::AlignedHandle closest{};
+            if (inv_.call<bool>(natives::hash::GET_CLOSEST_PED, pos, 18.0f, true, true, &closest,
+                                false, false, static_cast<int32_t>(-1), false)) {
+                accept_target(closest.to_handle());
+            }
+        }
+    } else {
+        animal_target_ = {};
+    }
+
+    const animal_controls::Orders orders = animal_controls::evaluate(
+        animal_session_, true, animal_cls_, sense, uptime_seconds_);
+    animal_latched_ = orders.ran;
+    if (animal_session_.attack.phase == animal_controls::AttackPhase::Bite && !animal_bite_valid_) {
+        animal_bite_from_ = sense.pose.origin;
+        animal_bite_valid_ = true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(hud_mutex_);
+        if (orders.hint != nullptr) {
+            if (hud_.animal_hint != orders.hint) {
+                hud_.animal_hint.assign(orders.hint);
+            }
+        } else if (!hud_.animal_hint.empty()) {
+            hud_.animal_hint.clear();
+        }
+    }
+    if (!orders.ran) {
+        return;
+    }
+
+    if (orders.drift.action == animal_controls::DriftAction::ClearImmediate) {
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+        animal_task_held_ = false;
+    } else if (orders.drift.action == animal_controls::DriftAction::ClearTasks ||
+               orders.attack.clear_tasks || orders.flight.clear_tasks) {
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS, ped, false, false);
+        animal_task_held_ = false;
+    }
+
+    if (orders.attack.face && std::isfinite(orders.attack.heading)) {
+        inv_.call<void>(natives::hash::SET_PED_DESIRED_HEADING, ped, orders.attack.heading);
+    }
+    if (orders.attack.velocity) {
+        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, ped,
+                        vise::Vec3{orders.attack.vx, orders.attack.vy, orders.attack.vz});
+        animal_task_held_ = true;
+    }
+    if (orders.attack.charge && animal_target_.valid()) {
+        inv_.call<void>(natives::hash::TASK_COMBAT_ANIMAL_CHARGE_PED, ped, animal_target_);
+        animal_task_held_ = true;
+    }
+    if (orders.attack.apply_damage && animal_target_.valid() && orders.attack.damage > 0) {
+        inv_.call<void>(natives::hash::APPLY_DAMAGE_TO_PED, animal_target_,
+                        static_cast<int32_t>(orders.attack.damage), static_cast<int32_t>(0),
+                        ped, false, static_cast<uint32_t>(0));
+    }
+    if (orders.attack.snap) {
+        inv_.call<void>(natives::hash::SET_PED_DESIRED_HEADING, ped, sense.pose.heading + 0.6f);
+    }
+    if (orders.flight.issue && std::isfinite(orders.flight.speed) &&
+        std::isfinite(orders.flight.target.x) && std::isfinite(orders.flight.target.y) &&
+        std::isfinite(orders.flight.target.z)) {
+        inv_.call<void>(natives::hash::TASK_FLY_TO_COORD, ped, orders.flight.speed,
+                        vise::Vec3{orders.flight.target.x, orders.flight.target.y, orders.flight.target.z},
+                        false, false);
+        animal_task_held_ = true;
+    }
+    if (animal_session_.flight.phase != animal_controls::FlightPhase::Grounded) {
+        disable_flight_controls(inv_);
     }
 }
 
@@ -8739,6 +9000,13 @@ void Trainer::shutdown_restore() {
     unsubscribe_custom_anim_events();
     park_live_async_tasks();
     if (inv_.ready()) {
+        if (animal_task_held_) {
+            const vise::NativeHandle animal_ped = get_player_ped();
+            if (animal_ped.valid()) {
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS, animal_ped, false, false);
+            }
+            animal_task_held_ = false;
+        }
         scarlett::poll_retired_async_tasks(inv_);
         flush_deferred_outfit_collections();
     }
@@ -10372,6 +10640,8 @@ MenuPage Trainer::build_self_page() {
 
     p.rows.push_back(make_toggle("Noclip", "Fly freely with WASD, Space/Ctrl, Shift turbo, Alt slow.", st.noclip,
         [this](bool v) { set_noclip_enabled(v); }));
+
+    add_animal_control_rows(p);
 
     p.rows.push_back(make_float_slider("Noclip Speed", "Base flight speed in meters per second.",
         st.noclip_speed, 5.0f, 150.0f, 5.0f, "%.0f m/s",
@@ -19764,6 +20034,8 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             cached_player_model_hash_ = (actual_model != 0u) ? actual_model : pending_ped_morph_.model_hash;
+            animal_named_hash_ = cached_player_model_hash_;
+            animal_model_name_ = pending_ped_morph_.label;
             // Restart the Temporary banner for this swap. Protection state is untouched.
             if (!handles_equal(np, original_protagonist_ped_)) {
                 save_warning_banner_.note_model_swap();
@@ -22571,6 +22843,7 @@ MenuPage Trainer::build_model_changer_page() {
         [this]() { restore_protagonist(true); },
         "LUCIA"));
 
+    add_animal_control_rows(p);
     return p;
 }
 

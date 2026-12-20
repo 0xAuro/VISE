@@ -2262,7 +2262,8 @@ void MenuUi::push_toast(std::string message, double duration_sec) {
 
 bool MenuUi::has_visible_content(const HudState& hud) const noexcept {
     if (open_ || settings_.show_telemetry_hud || settings_.show_perf_hud ||
-        hud.save_warning != SaveWarning::none || (hud.show_speedometer && hud.in_vehicle)) {
+        hud.save_warning != SaveWarning::none || (hud.show_speedometer && hud.in_vehicle) ||
+        !hud.animal_hint.empty()) {
         return true;
     }
     std::lock_guard<std::mutex> lock(g_toast_mutex);
@@ -4126,6 +4127,11 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                 : "NPC disguise active. Restore your original protagonist before saving.");
         const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
         draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true);
+    }
+    if (!hud.animal_hint.empty()) {
+        const std::string hint = global_menu_i18n().translate(hud.animal_hint);
+        draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal, hud_scale, fb,
+                   hud.save_warning == SaveWarning::none);
     }
 }
 
