@@ -9,11 +9,21 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+// K32EnumProcessModules lives in kernel32 on Win7+. psapi.h maps the
+// EnumProcessModules declaration onto it when PSAPI_VERSION is 2.
+#  if defined(PSAPI_VERSION) && PSAPI_VERSION < 2
+#    undef PSAPI_VERSION
+#  endif
+#  ifndef PSAPI_VERSION
+#    define PSAPI_VERSION 2
+#  endif
+#  include <psapi.h>
 #  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_WIN64 0
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +31,7 @@
 #include <limits>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace vise_vfs {
 
@@ -118,6 +129,30 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
 #endif
 }
 
+bool image_code_is_executable(uintptr_t base) noexcept {
+    // Header pages of a real image are read-only. Probe a known .text RVA so a
+    // read-only copy of the same PE (VODKA maps one) cannot match.
+    if (base > std::numeric_limits<uintptr_t>::max() - kRvaGetDeviceThunk) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(base + kRvaGetDeviceThunk), &mbi, sizeof(mbi))) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
+    switch (mbi.Protect & 0xFFu) {
+    case PAGE_EXECUTE:
+    case PAGE_EXECUTE_READ:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool match_scarlett_image_at(uintptr_t base) noexcept {
     IMAGE_DOS_HEADER dos{};
     if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
@@ -135,7 +170,72 @@ bool match_scarlett_image_at(uintptr_t base) noexcept {
         return false;
     }
     return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
+           nt.FileHeader.TimeDateStamp == kScarlettTimestamp &&
+           image_code_is_executable(base);
+}
+
+uintptr_t first_matching_module(const HMODULE* mods, size_t count) noexcept {
+    if (mods == nullptr) {
+        return 0u;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mods[i]);
+        if (base != 0u && match_scarlett_image_at(base)) {
+            return base;
+        }
+    }
+    return 0u;
+}
+
+// Loaded modules, not a raw address walk. Returns 0 when the list is empty or
+// the call fails so the caller can fall through without treating that as a miss.
+uintptr_t find_loaded_scarlett_module() noexcept {
+    constexpr size_t kStackModules = 1024u;
+    constexpr size_t kMaxModules = 65536u;
+    HMODULE mods[kStackModules]{};
+    static_assert(sizeof(mods) == kStackModules * sizeof(HMODULE));
+    static_assert(sizeof(mods) <= static_cast<size_t>(std::numeric_limits<DWORD>::max()));
+
+    DWORD need = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, static_cast<DWORD>(sizeof(mods)), &need) == FALSE ||
+        need == 0u) {
+        return 0u;
+    }
+
+    const size_t stacked = std::min(kStackModules, static_cast<size_t>(need / sizeof(HMODULE)));
+    if (need <= static_cast<DWORD>(sizeof(mods))) {
+        return first_matching_module(mods, stacked);
+    }
+
+    const uintptr_t early = first_matching_module(mods, stacked);
+    if (early != 0u) {
+        return early;
+    }
+
+    size_t slots = static_cast<size_t>(need / sizeof(HMODULE));
+    if (slots > kMaxModules) {
+        slots = kMaxModules;
+    }
+    if (slots == 0u) {
+        return 0u;
+    }
+
+    try {
+        std::vector<HMODULE> buf(slots);
+        const size_t bytes = buf.size() * sizeof(HMODULE);
+        if (bytes == 0u || bytes > static_cast<size_t>(std::numeric_limits<DWORD>::max())) {
+            return 0u;
+        }
+        DWORD need2 = 0;
+        if (K32EnumProcessModules(GetCurrentProcess(), buf.data(), static_cast<DWORD>(bytes), &need2) == FALSE ||
+            need2 == 0u) {
+            return 0u;
+        }
+        const size_t count = std::min(buf.size(), static_cast<size_t>(need2 / sizeof(HMODULE)));
+        return first_matching_module(buf.data(), count);
+    } catch (...) {
+        return 0u;
+    }
 }
 
 // Last base found, so the early-attach watcher (polling every 1 ms) doesn't walk the
@@ -161,7 +261,17 @@ uintptr_t find_scarlett_game_base_uncached() noexcept {
         return kDefaultBase;
     }
 
-    // Fallback: scan committed allocation bases via VirtualQuery
+    // VODKA maps a read-only copy of this PE below the running larp-image DLL.
+    // The loader list names the live module. A failed or empty enum falls
+    // through to the walk and is not itself a cached miss.
+    const uintptr_t loaded = find_loaded_scarlett_module();
+    if (loaded != 0u) {
+        return loaded;
+    }
+
+    // Non-LDR loaders never show up above. Prefer a MEM_IMAGE mapping, and
+    // keep the first other executable mapping for a manual map.
+    uintptr_t plain_match = 0u;
     uintptr_t cursor = 0x10000u;
     constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
     while (cursor < kMaxUserAddr) {
@@ -176,14 +286,18 @@ uintptr_t find_scarlett_game_base_uncached() noexcept {
         }
         if (mbi.State == MEM_COMMIT &&
             reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u) {
-            if (match_scarlett_image_at(region_base)) {
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
+            match_scarlett_image_at(region_base)) {
+            if (mbi.Type == MEM_IMAGE) {
                 return region_base;
+            }
+            if (plain_match == 0u) {
+                plain_match = region_base;
             }
         }
         cursor = next;
     }
-    return 0u;
+    return plain_match;
 }
 
 FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {

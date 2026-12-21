@@ -8,9 +8,11 @@
 #include "vfs_device_wrapper.hpp"
 #include "vfs_index.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -3459,6 +3461,140 @@ void test_audio_bank_stream_overrides_and_addons() {
 
 } // namespace
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  if defined(PSAPI_VERSION) && PSAPI_VERSION < 2
+#    undef PSAPI_VERSION
+#  endif
+#  ifndef PSAPI_VERSION
+#    define PSAPI_VERSION 2
+#  endif
+#  include <Windows.h>
+#  include <psapi.h>
+#endif
+
+namespace {
+
+// Same order as find_scarlett_game_base: a loader-module hit wins over any
+// earlier VirtualQuery hit. Query entries are already fingerprint matches.
+// An empty module list (enum failed or found nothing) falls through. A
+// MEM_IMAGE hit beats an earlier non-image hit; a lone non-image hit is kept
+// for loaders that never register the image.
+enum class ScarlettMapKind { Image, Other };
+
+struct ScarlettQueryHit {
+    uintptr_t base = 0u;
+    ScarlettMapKind kind = ScarlettMapKind::Other;
+};
+
+uintptr_t select_scarlett_base(const uintptr_t* modules, std::size_t module_count,
+                               const ScarlettQueryHit* query, std::size_t query_count) noexcept {
+    if (modules != nullptr) {
+        for (std::size_t i = 0; i < module_count; ++i) {
+            if (modules[i] != 0u) {
+                return modules[i];
+            }
+        }
+    }
+    uintptr_t plain = 0u;
+    if (query != nullptr) {
+        for (std::size_t i = 0; i < query_count; ++i) {
+            if (query[i].base == 0u) {
+                continue;
+            }
+            if (query[i].kind == ScarlettMapKind::Image) {
+                return query[i].base;
+            }
+            if (plain == 0u) {
+                plain = query[i].base;
+            }
+        }
+    }
+    return plain;
+}
+
+std::size_t clamped_module_slots(std::size_t buf_slots, std::uint32_t need_bytes) noexcept {
+    constexpr std::size_t slot_bytes = sizeof(void*);
+    return std::min(buf_slots, static_cast<std::size_t>(need_bytes / slot_bytes));
+}
+
+void test_scarlett_loader_module_preference() {
+    constexpr uintptr_t kDeadCopy = 0x20EDF500000ull;
+    constexpr uintptr_t kLiveModule = 0x7FFC00000000ull;
+    const uintptr_t modules[] = {kLiveModule};
+    const ScarlettQueryHit query[] = {
+        {kDeadCopy, ScarlettMapKind::Image},
+        {kLiveModule, ScarlettMapKind::Image},
+    };
+    check(select_scarlett_base(modules, 1u, query, 2u) == kLiveModule,
+          "loaded module beats VODKA's lower read-only PE copy");
+
+    const uintptr_t with_null[] = {0u, kLiveModule};
+    check(select_scarlett_base(with_null, 2u, query, 2u) == kLiveModule,
+          "null module handle is skipped");
+
+    check(select_scarlett_base(nullptr, 0u, query, 2u) == kDeadCopy,
+          "enum miss falls through and keeps the first MEM_IMAGE hit");
+
+    const ScarlettQueryHit plain_then_image[] = {
+        {kDeadCopy, ScarlettMapKind::Other},
+        {kLiveModule, ScarlettMapKind::Image},
+    };
+    check(select_scarlett_base(nullptr, 0u, plain_then_image, 2u) == kLiveModule,
+          "VirtualQuery prefers MEM_IMAGE over an earlier non-image copy");
+
+    const ScarlettQueryHit custom[] = {{0x180000000ull, ScarlettMapKind::Other}};
+    check(select_scarlett_base(nullptr, 0u, custom, 1u) == 0x180000000ull,
+          "non-LDR mapping is kept when nothing else matches");
+
+    check(select_scarlett_base(nullptr, 0u, nullptr, 0u) == 0u,
+          "failed enum and empty walk do not invent a base");
+
+    constexpr std::size_t kSlot = sizeof(void*);
+    check(clamped_module_slots(1024u, 0u) == 0u, "need == 0 yields no modules");
+    check(clamped_module_slots(1024u, static_cast<std::uint32_t>(kSlot / 2u)) == 0u,
+          "partial slot is dropped");
+    check(clamped_module_slots(1024u, static_cast<std::uint32_t>(kSlot)) == 1u, "one full slot");
+    check(clamped_module_slots(1024u, static_cast<std::uint32_t>(100u * kSlot + 3u)) == 100u,
+          "non-multiple need truncates");
+    check(clamped_module_slots(1024u, static_cast<std::uint32_t>(1024u * kSlot + (kSlot - 1u))) == 1024u,
+          "byte count just past the buffer clamps");
+    check(clamped_module_slots(1024u, static_cast<std::uint32_t>(2000u * kSlot)) == 1024u,
+          "a list that grew past the buffer clamps to the buffer");
+}
+
+#if defined(_WIN32)
+void test_current_process_module_enum() {
+    constexpr std::size_t kStackModules = 1024u;
+    HMODULE mods[kStackModules]{};
+    DWORD need = 0;
+    const BOOL ok = K32EnumProcessModules(GetCurrentProcess(), mods,
+                                          static_cast<DWORD>(sizeof(mods)), &need);
+    if (ok == FALSE) {
+        std::fprintf(stderr, "K32EnumProcessModules GetLastError=%lu\n",
+                     static_cast<unsigned long>(GetLastError()));
+    }
+    check(ok != FALSE && need >= sizeof(HMODULE), "current process module list is enumerable");
+    const std::size_t count =
+        std::min(kStackModules, static_cast<std::size_t>(need / sizeof(HMODULE)));
+    check(count >= 1u && count <= kStackModules, "clamped module count stays inside the stack buffer");
+    bool saw_module = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (mods[i] != nullptr) {
+            saw_module = true;
+        }
+    }
+    check(saw_module, "enumerated at least one module handle");
+}
+#endif
+
+} // namespace
+
 int main() {
     test_phase2_probe();
     test_provider_session();
@@ -3483,6 +3619,10 @@ int main() {
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();
     test_audio_bank_stream_overrides_and_addons();
+    test_scarlett_loader_module_preference();
+#if defined(_WIN32)
+    test_current_process_module_enum();
+#endif
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);
