@@ -9,6 +9,7 @@ if(WIN32)
         src/native_probe_1021.cpp
         src/fidevice_hook.cpp
         src/stream_hook.cpp
+        "${PROJECT_SOURCE_DIR}/core/src/call_hook.cpp"
         "${PROJECT_SOURCE_DIR}/core/src/hook_memory.cpp"
         "${PROJECT_SOURCE_DIR}/core/src/thread_suspend.cpp"
     )
