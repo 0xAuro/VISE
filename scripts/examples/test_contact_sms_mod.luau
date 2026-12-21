@@ -31,20 +31,25 @@ local function is_in_world(): boolean
     return true
 end
 
-local leti = PhoneComms.contact({
-    id = "leti_vice",
-    name = "Leti",
-    subtitle = "@leti_vice",
-    avatar = "examples/ui_kit_examples/contact.png",
-    color = { 255, 45, 168 },
-    on_call = function(contact)
-        contact:start_call({
-            lines = {
-                { text = "You called. Talk to me.", delay_ms = 700 },
-            },
-        })
-    end,
-})
+local function register_leti(avatar_key: any?)
+    return PhoneComms.contact({
+        id = "leti_vice",
+        name = "Leti",
+        subtitle = "@leti_vice",
+        avatar = avatar_key,
+        color = { 255, 45, 168 },
+        on_call = function(contact)
+            contact:start_call({
+                lines = {
+                    { text = "You called. Talk to me.", delay_ms = 700 },
+                },
+            })
+        end,
+    })
+end
+
+local leti = register_leti(nil)
+local avatar_loaded = false
 
 local function sms_replies(): { any }
     return {
@@ -102,6 +107,16 @@ vise.on_tick(function(dt: number)
     if not sent_welcome and leti ~= nil then
         if is_in_world() then
             world_ready_sec += step
+            if not avatar_loaded and world_ready_sec >= 2.0 then
+                avatar_loaded = true
+                local gui = (vise :: any).gameui
+                if type(gui) == "table" and type(gui.picture_load) == "function" then
+                    local ok_pic, pic_key = pcall(gui.picture_load, "examples/ui_kit_examples/contact.png", "leti_vice_avatar")
+                    if ok_pic and pic_key ~= nil and pic_key ~= 0 and pic_key ~= "" then
+                        leti = register_leti(pic_key)
+                    end
+                end
+            end
             if world_ready_sec >= 4.0 then
                 sent_welcome = true
                 send_sms_and_notify()

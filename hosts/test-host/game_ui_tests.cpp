@@ -7432,9 +7432,9 @@ bool test_radio()
                 sizeof(metadata));
     uint32_t key = 0u;
     std::memcpy(&key, static_cast<const uint8_t*>(metadata) + 8u, sizeof(key));
-    // The registry slot keeps the stock key (slot 20 -> 0x1014 in the fake
-    // table); the label is relabelled separately.
-    CHECK(key == 0x1014u);
+    // When the text hook is active, the replacement station uses its custom
+    // display hash so the wheel resolves the station's own name and icon.
+    CHECK(key == display);
 
     // A second station takes the next visible slot, not the same one.
     uint32_t second_id = 0u;

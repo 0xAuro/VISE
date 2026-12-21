@@ -718,6 +718,7 @@ struct GameUiRuntime {
         uint32_t rendered_header = 0u;
         uint32_t rendered_body = 0u;
         uint64_t picture_key = 0u;
+        uint64_t rendered_picture = 0u;
         uint8_t unread = 0u;
         uint8_t rendered_unread = 0u;
         bool active = false;

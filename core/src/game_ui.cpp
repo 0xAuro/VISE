@@ -3989,10 +3989,9 @@ void radio_publish_thunk(void* user)
         call.outcome = RadioPublishCall::Outcome::not_supported;
         return;
     }
-    // The wheel resolves the label through the stock key's text; keep the stock
-    // key and relabel it separately. A text-hook-only key can leave the station
-    // entry without a resolved label. Use the broadcast category like the mod.
-    const uint32_t key = stock_key;
+    // Use the custom station's display hash when the text hook is active so
+    // custom radio station names/icons resolve cleanly; fall back to stock key otherwise.
+    const uint32_t key = (call.text_ready && call.display_hash != 0u) ? call.display_hash : stock_key;
     flags &= ~radio_metadata_category_mask;
     std::memcpy(descriptor.data() + radio_metadata_flags_offset, &flags, sizeof(flags));
     std::memcpy(descriptor.data() + radio_metadata_key_offset, &key, sizeof(key));
@@ -10122,15 +10121,19 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
         }
         if (entry.rendered_header != entry.header_label_hash ||
             entry.rendered_body != entry.body_label_hash ||
-            entry.rendered_unread != entry.unread) {
+            entry.rendered_unread != entry.unread ||
+            entry.rendered_picture != entry.picture_key) {
             phone_write(found_row.object + 0x0Cu, entry.header_label_hash);
             phone_write(found_row.object + 0x18u, entry.body_label_hash);
+            phone_write(found_row.object + 0x28u, entry.picture_key);
             phone_write(found_row.object + 0x46u, entry.unread);
             (void)phone_notify_field(runtime, found_row.object + 0x0Cu);
             (void)phone_notify_field(runtime, found_row.object + 0x18u);
+            (void)phone_notify_field(runtime, found_row.object + 0x28u);
             (void)phone_notify_field(runtime, found_row.object + 0x46u);
             entry.rendered_header = entry.header_label_hash;
             entry.rendered_body = entry.body_label_hash;
+            entry.rendered_picture = entry.picture_key;
             entry.rendered_unread = entry.unread;
             return;
         }
@@ -10463,27 +10466,32 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
     (void)phone_notify_field(runtime, object + messenger_icon_field);
 
     const uint32_t prior_count = chat_list.count;
-    uint32_t appended = 0u;
-    for (uint32_t i = 0u; i < entry.msg_count; ++i) {
-        const auto& m = entry.msgs[i];
-        if (m.label_hash == 0u)
-            continue;
-        if (append_messenger_chat_bubble(runtime, thread, chat_list, tpl, 0x564D2000u + i,
-                                         m.label_hash, entry.header_label_hash, entry.picture_key,
-                                         m.outgoing)) {
-            ++appended;
-        }
-    }
-    for (uint32_t r = 0u; r < entry.reply_count; ++r) {
+    // _conversationViewDataList uses VERTICAL_SCROLL_ORIGIN_BOTTOM + reverseContentOrder=true,
+    // so index 0 sits at the very bottom. Emit replies first (reverse choice order) so reply
+    // options appear right at the bottom, followed by messages newest-first.
+    uint32_t replies_appended = 0u;
+    for (uint32_t r = entry.reply_count; r-- > 0u;) {
         if (entry.reply_label_hash[r] == 0u)
             continue;
         if (append_messenger_chat_bubble(runtime, thread, chat_list, tpl,
                                          GameUiRuntime::first_phone_messenger_reply_id + r,
                                          entry.reply_label_hash[r], entry.header_label_hash, 0u,
                                          true)) {
-            ++appended;
+            ++replies_appended;
         }
     }
+    uint32_t msgs_appended = 0u;
+    for (uint32_t i = entry.msg_count; i-- > 0u;) {
+        const auto& m = entry.msgs[i];
+        if (m.label_hash == 0u)
+            continue;
+        if (append_messenger_chat_bubble(runtime, thread, chat_list, tpl, 0x564D2000u + i,
+                                         m.label_hash, entry.header_label_hash, entry.picture_key,
+                                         m.outgoing)) {
+            ++msgs_appended;
+        }
+    }
+    const uint32_t appended = msgs_appended + replies_appended;
     if (appended == 0u)
         return;
 
@@ -10495,7 +10503,7 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
     char line[160] = {};
     std::snprintf(line, sizeof(line),
                   "game ui phone: messenger chat rendered id=0x%08X msgs=%u replies=%u",
-                  entry.conv_id, entry.msg_count, entry.reply_count);
+                  entry.conv_id, msgs_appended, replies_appended);
     report(runtime, line);
 }
 
@@ -20877,10 +20885,17 @@ vise_status_t game_ui_phone_messenger_set_replies(GameUiRuntime& runtime, uint32
     {
         std::lock_guard<std::mutex> guard(runtime.phone_mutex);
         auto& entry = runtime.phone_messenger_threads[slot_index];
+        bool changed = (entry.reply_count != out_n);
         entry.reply_count = out_n;
-        for (uint32_t i = 0u; i < GameUiRuntime::phone_messenger_max_replies; ++i)
-            entry.reply_label_hash[i] = i < out_n ? hashes[i] : 0u;
-        ++entry.chat_generation;
+        for (uint32_t i = 0u; i < GameUiRuntime::phone_messenger_max_replies; ++i) {
+            const uint32_t h = i < out_n ? hashes[i] : 0u;
+            if (entry.reply_label_hash[i] != h) {
+                entry.reply_label_hash[i] = h;
+                changed = true;
+            }
+        }
+        if (changed)
+            ++entry.chat_generation;
     }
     return VISE_OK;
 }

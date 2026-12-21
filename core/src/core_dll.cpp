@@ -1052,21 +1052,12 @@ uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, 
     auto* const live = static_cast<PhoneCommsLive*>(user);
     if (!live || !live->ui || !live->ui->notice_show || !body)
         return 0u;
-    std::string combined;
-    if (title && title[0] != '\0') {
-        combined.assign(title);
-        if (body[0] != '\0') {
-            combined.append(": ");
-            combined.append(body);
-        }
-    } else {
-        combined.assign(body);
-    }
-    if (combined.empty())
+    const char* safe_title = title ? title : "";
+    if (safe_title[0] == '\0' && body[0] == '\0')
         return 0u;
     uint32_t id = 0u;
     const vise_status_t status = live->ui->notice_show(
-        live->ui->ctx, VISE_GAMEUI_NOTICE_TOAST, "", combined.c_str(), 0u, 4.0f, nullptr, 0u, &id);
+        live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title, body, 0u, 4.0f, nullptr, 0u, &id);
     if (status != VISE_OK || id == 0u)
         return 0u;
     return id;
@@ -3299,52 +3290,60 @@ void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
     }
 }
 
-struct ShopCostPostCtx {
-    ShopCatalogHookState* state = nullptr;
-    Gta6NativeCallCtx* call = nullptr;
+using ShopCostImplFn = uint8_t (*)(uint32_t, int32_t, uint8_t*, uint32_t, uint32_t, uint32_t);
+
+struct ShopCostPatchCtx {
+    uint8_t* out = nullptr;
+    uint32_t price = 0u;
 };
 
-// Handler 0x03E8DA70 is a Gta6NativeCallCtx (cmp dword [rcx+0x10], 0).
-// Both signatures agree args[0] is the item hash and the return cell is a bool.
-// The cash byte inside the out-buffer is not published, so this does not store.
-void shop_cost_post_thunk(void* raw)
+// Common 1.0.2.1 shop cost implementation (0x01906B90) populates a currency array
+// at *(out + 0x10): count (+0x08), stride (+0x10), currency hash (+0x28), amount (+0x2C).
+void shop_cost_patch_cash_thunk(void* raw)
 {
-    auto& ctx = *static_cast<ShopCostPostCtx*>(raw);
-    if (!ctx.state || !ctx.state->manager || !ctx.call)
+    auto& p = *static_cast<ShopCostPatchCtx*>(raw);
+    if (!p.out)
         return;
-    if (ctx.call->args == nullptr || ctx.call->arg_count < 1)
+    uint8_t* arr = nullptr;
+    std::memcpy(&arr, p.out + 0x10u, sizeof(arr));
+    if (!arr)
         return;
-    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
-    int32_t price = 0;
-    if (!ctx.state->manager->lookup_price_override(hash, price))
+    uint32_t count = 0u;
+    uint32_t stride = 0u;
+    uint32_t currency = 0u;
+    std::memcpy(&count, arr + 0x08u, sizeof(count));
+    std::memcpy(&stride, arr + 0x10u, sizeof(stride));
+    if (count != 1u || stride != 8u)
         return;
-    // price >= 0 is a real override, including 0. The cash byte inside the
-    // out-buffer is not published (kItemDbShopCostPriceOffset), so this
-    // leaves the game's shop-cost result untouched.
-    if (price < 0)
-        return;
+    std::memcpy(&currency, arr + 0x28u, sizeof(currency));
+    if (currency == vise::core::kShopCashCurrencyHash)
+        std::memcpy(arr + vise::core::kItemDbShopCostPriceOffset, &p.price, sizeof(p.price));
 }
 
-void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+uint8_t shop_item_cost_detour(uint32_t hash, int32_t index, uint8_t* out,
+                              uint32_t a, uint32_t b, uint32_t c)
 {
     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
     if (!state)
-        return;
-    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        return 0u;
+    auto* const original = reinterpret_cast<ShopCostImplFn>(
         state->cost_original.load(std::memory_order_acquire));
     if (!original)
-        return;
-    original(ctx);
-    if (state->disabled.load(std::memory_order_acquire))
-        return;
-    ShopCostPostCtx post{state, ctx};
-    const auto fault = vise::core::invoke_guarded(&shop_cost_post_thunk, &post);
-    if (fault.faulted) {
-        state->disabled.store(true, std::memory_order_release);
-        if (state->manager)
+        return 0u;
+    const uint8_t ok = original(hash, index, out, a, b, c);
+    if (ok == 0u || !out || state->disabled.load(std::memory_order_acquire) || !state->manager)
+        return ok;
+    int32_t price = -1;
+    if (state->manager->lookup_price_override(hash, price) && price >= 0) {
+        ShopCostPatchCtx patch{out, static_cast<uint32_t>(price)};
+        const auto fault = vise::core::invoke_guarded(&shop_cost_patch_cash_thunk, &patch);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
             state->manager->set_available(false);
-        log_runtime_fault("shop catalog price detour faulted; disabled: ", ctx, fault);
+            log_runtime_fault("shop catalog price detour faulted; disabled: ", out, fault);
+        }
     }
+    return ok;
 }
 
 struct ShopCatalogBridge {
@@ -3379,8 +3378,8 @@ struct ShopCatalogBridge {
                                           vise::core::kItemDbCreateCollectionImplPrologue);
         blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
                                            vise::core::kItemDbIsItemBlockedHandlerPrologue);
-        cost_target = verified_prologue(vise::core::kItemDbGetItemShopCostHandlerRva,
-                                        vise::core::kItemDbGetItemShopCostHandlerPrologue);
+        cost_target = verified_prologue(vise::core::kShopCostImplRva,
+                                        vise::core::kShopCostImplPrologue);
         manager.set_available(ready());
         log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
                             ready() ? "shop catalog: 1.0.2.1 prologues verified"
@@ -3493,8 +3492,8 @@ private:
             std::string cost_error;
             if (!state->cost_hook.install(
                     cost_target, reinterpret_cast<void*>(&shop_item_cost_detour),
-                    std::span<const uint8_t>(vise::core::kItemDbGetItemShopCostHandlerPrologue.data(),
-                                             vise::core::kItemDbGetItemShopCostHandlerPrologue.size()),
+                    std::span<const uint8_t>(vise::core::kShopCostImplPrologue.data(),
+                                             vise::core::kShopCostImplPrologue.size()),
                     6u, std::nullopt, &cost_error, &state->cost_original)) {
                 log_runtime_message(VISE_LOG_WARN,
                                     std::string("shop catalog price hook install failed; "
@@ -3506,7 +3505,7 @@ private:
         const bool price_hook = state->cost_hook.installed();
         hook_state.store(state.release(), std::memory_order_release);
         log_runtime_info(price_hook
-                             ? "shop catalog hooks installed; price hook armed, cash store gated"
+                             ? "shop catalog hooks installed; price override hook armed (0x01906B90)"
                              : "shop catalog hooks installed; price hook not armed");
         return true;
     }
