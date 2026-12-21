@@ -562,7 +562,6 @@ constexpr uint32_t messenger_response_class = 0x5946FA20u;
 constexpr uint64_t messenger_response_uid = 0x08u;
 constexpr uint64_t messenger_response_text = 0x10u;
 constexpr uint64_t messenger_response_raw = 0x18u;
-constexpr uint64_t messenger_accept_label = 0x64u;
 constexpr uint64_t messenger_accept_visible = 0x69u;
 constexpr uint64_t messenger_app_script_offset = 0x3BCEF8u;
 constexpr uint64_t messenger_response_script_offset = 0x2F9670u;

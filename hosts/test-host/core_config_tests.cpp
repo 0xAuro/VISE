@@ -1,4 +1,5 @@
 #include <vise/core_config.hpp>
+#include <vise/game_input_pad.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -510,6 +511,64 @@ bool test_qol_opt_in_defaults_and_overrides()
     return true;
 }
 
+bool native_input_probe_yes() noexcept
+{
+    return true;
+}
+
+bool test_game_input_fallback_config()
+{
+    const auto defaults = parse_core_config("[vise]\n");
+    CHECK(defaults.ok);
+    CHECK(defaults.config.game_input_fallback == vise::core::GameInputFallbackMode::automatic);
+
+    const char* on_values[] = {"on", "true", "yes", "1", "ON"};
+    for (const char* text : on_values) {
+        const auto parsed = parse_core_config(std::string("[vise]\ngame_input_fallback = ") + text + "\n");
+        CHECK(parsed.ok);
+        CHECK(parsed.config.game_input_fallback == vise::core::GameInputFallbackMode::on);
+    }
+    const char* off_values[] = {"off", "false", "no", "0", "OFF"};
+    for (const char* text : off_values) {
+        const auto parsed = parse_core_config(std::string("[vise]\ngame_input_fallback = ") + text + "\n");
+        CHECK(parsed.ok);
+        CHECK(parsed.config.game_input_fallback == vise::core::GameInputFallbackMode::off);
+    }
+    const auto automatic = parse_core_config("[vise]\ngame_input_fallback = automatic\n");
+    CHECK(automatic.ok);
+    CHECK(automatic.config.game_input_fallback == vise::core::GameInputFallbackMode::automatic);
+    const auto spaced = parse_core_config("[vise]\ngame_input_fallback =  off \n");
+    CHECK(spaced.ok);
+    CHECK(spaced.config.game_input_fallback == vise::core::GameInputFallbackMode::off);
+
+    const auto bogus = parse_core_config("[vise]\ngame_input_fallback = sometimes\n");
+    CHECK(!bogus.ok);
+    CHECK(bogus.config.game_input_fallback == vise::core::GameInputFallbackMode::automatic);
+
+    vise::core::GameInputFallbackMode unchanged = vise::core::GameInputFallbackMode::on;
+    CHECK(!vise::core::game_input_fallback_from_text("nope", unchanged));
+    CHECK(unchanged == vise::core::GameInputFallbackMode::on);
+    CHECK(!vise::core::game_input_fallback_should_query(vise::core::GameInputFallbackMode::off, false));
+    CHECK(vise::core::game_input_fallback_should_query(vise::core::GameInputFallbackMode::on, true));
+    CHECK(!vise::core::game_input_fallback_should_query(vise::core::GameInputFallbackMode::automatic, true));
+
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::off);
+    vise::core::GameInputPadState pad{};
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(&native_input_probe_yes);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::on);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -537,6 +596,8 @@ int main()
     if (!test_accept_luau_section_and_limits())
         return 1;
     if (!test_qol_opt_in_defaults_and_overrides())
+        return 1;
+    if (!test_game_input_fallback_config())
         return 1;
 
     std::puts("VISE core config tests passed");

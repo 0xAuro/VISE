@@ -84,6 +84,12 @@
           "default": "auto",
           "description": "DLSS-G / FSR3 / XeSS frame generation compatibility mode. auto skips raw dxgi/d3d12 vtable patches when no in-process ViceHook overlay is loaded; safe always prioritizes frame generation; off always hooks DX12."
         },
+        "game_input_fallback": {
+          "type": "string",
+          "enum": ["auto", "automatic", "on", "true", "yes", "1", "off", "false", "no", "0"],
+          "default": "auto",
+          "description": "Title GameInput pad fallback. auto skips it when native_input.dll is loaded. on forces the extra GetCurrentReading. off never calls GameInputCreate."
+        },
         "stop_game_watchdog": {
           "type": "boolean",
           "default": false,

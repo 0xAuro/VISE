@@ -121,6 +121,8 @@ static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
 
+void (*g_vise_note_game_input_fallback)() noexcept = nullptr;
+
 namespace {
 
 HMODULE g_core_module = nullptr;
@@ -6170,6 +6172,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " overlay_init_delay_ms=" + std::to_string(config.overlay_init_delay_ms) +
            " frame_gen_compat=" +
            std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
+           " game_input_fallback=" +
+           std::string(vise::core::game_input_fallback_mode_name(config.game_input_fallback)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
@@ -6872,6 +6876,7 @@ public:
                 "problem in 'vise.ini' (" + config_result.error +
                     "); using: " + format_config_summary(config));
         }
+        vise::core::set_game_input_fallback_mode(config.game_input_fallback);
         min_log_level_.store(static_cast<int32_t>(config.min_log_level),
                              std::memory_order_relaxed);
 
@@ -10552,6 +10557,23 @@ void log_runtime_message(vise_log_level_t level, std::string_view message) noexc
     runtime().log_message(level, message);
 }
 
+void note_game_input_fallback_suppressed_impl() noexcept
+{
+    static std::atomic<std::uint8_t> once{0u};
+    if (once.exchange(1u, std::memory_order_acq_rel) != 0u)
+        return;
+    log_runtime_message(VISE_LOG_INFO, vise::core::game_input_fallback_native_input_notice());
+}
+
+struct GameInputFallbackNoteHook {
+    GameInputFallbackNoteHook() noexcept
+    {
+        g_vise_note_game_input_fallback = &note_game_input_fallback_suppressed_impl;
+    }
+};
+
+const GameInputFallbackNoteHook g_game_input_fallback_note_hook{};
+
 } // namespace
 
 extern "C" {
@@ -10620,6 +10642,17 @@ VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, ui
     std::scoped_lock lock(g_image_hint_mutex);
     g_image_hint_base = image_base;
     g_image_hint_size = image_size;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_game_input_fallback_mode(void)
+{
+    return static_cast<int>(vise::core::game_input_fallback_mode());
+}
+
+VISE_CORE_API void VISE_CALL vise_core_note_game_input_fallback_suppressed(void)
+{
+    if (g_vise_note_game_input_fallback != nullptr)
+        g_vise_note_game_input_fallback();
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

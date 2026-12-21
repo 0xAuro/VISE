@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,6 +29,178 @@
 #endif
 
 namespace vise::core {
+
+// vise.ini `game_input_fallback`.
+//   automatic: read the title GameInput snapshot when SDL3 and XInput have no
+//     pad, unless native_input.dll (JF Native Keyboard and Mouse) is loaded or
+//     owns GameInputCreate. That module delivers a virtual pad through
+//     GameInput; a second GetCurrentReading steals those presses.
+//   on: always read, even when native_input.dll is loaded.
+//   off: never call GameInputCreate or GetCurrentReading.
+enum class GameInputFallbackMode : std::uint8_t {
+    automatic = 0,
+    on = 1,
+    off = 2,
+};
+
+// One slot per module. vise_core.dll and vise-luau.asi each compile this
+// header, so the atomic is not process-wide. core pins the vise.ini value.
+// A module that has not pinned adopts core's export on each read.
+struct GameInputFallbackSlot {
+    std::atomic<std::uint8_t> mode{static_cast<std::uint8_t>(GameInputFallbackMode::automatic)};
+    std::atomic<std::uint8_t> pinned{0};
+};
+
+inline GameInputFallbackSlot& game_input_fallback_slot() noexcept
+{
+    static GameInputFallbackSlot slot;
+    return slot;
+}
+
+inline void set_game_input_fallback_mode(GameInputFallbackMode mode) noexcept
+{
+    auto& slot = game_input_fallback_slot();
+    slot.mode.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
+    slot.pinned.store(1u, std::memory_order_release);
+}
+
+[[nodiscard]] inline GameInputFallbackMode game_input_fallback_mode() noexcept
+{
+    return static_cast<GameInputFallbackMode>(
+        game_input_fallback_slot().mode.load(std::memory_order_acquire));
+}
+
+using GameInputNativeInputProbe = bool (*)() noexcept;
+
+inline std::atomic<GameInputNativeInputProbe>& game_input_native_input_probe() noexcept
+{
+    static std::atomic<GameInputNativeInputProbe> probe{nullptr};
+    return probe;
+}
+
+inline void set_game_input_native_input_probe_for_tests(GameInputNativeInputProbe probe) noexcept
+{
+    game_input_native_input_probe().store(probe, std::memory_order_release);
+}
+
+[[nodiscard]] constexpr bool game_input_fallback_should_query(GameInputFallbackMode mode,
+                                                             bool native_input_blocks) noexcept
+{
+    if (mode == GameInputFallbackMode::off)
+        return false;
+    if (mode == GameInputFallbackMode::on)
+        return true;
+    return !native_input_blocks;
+}
+
+[[nodiscard]] constexpr const char* game_input_fallback_mode_name(GameInputFallbackMode mode) noexcept
+{
+    if (mode == GameInputFallbackMode::on)
+        return "on";
+    if (mode == GameInputFallbackMode::off)
+        return "off";
+    return "auto";
+}
+
+[[nodiscard]] constexpr const char* game_input_fallback_native_input_notice() noexcept
+{
+    return "GameInput fallback skipped: native_input.dll (JF Native Keyboard and Mouse) is loaded. "
+           "An extra GetCurrentReading steals its virtual pad (prompt presses, safe cracking, bag "
+           "stowing) and can page the phone with Ctrl/Shift. Set game_input_fallback = on in "
+           "vise.ini to force the fallback.";
+}
+
+[[nodiscard]] constexpr unsigned char game_input_ascii_lower(unsigned char c) noexcept
+{
+    if (c >= static_cast<unsigned char>('A') && c <= static_cast<unsigned char>('Z'))
+        return static_cast<unsigned char>(c - static_cast<unsigned char>('A') +
+                                           static_cast<unsigned char>('a'));
+    return c;
+}
+
+[[nodiscard]] constexpr bool game_input_ascii_ieq(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0u; i < a.size(); ++i) {
+        if (game_input_ascii_lower(static_cast<unsigned char>(a[i])) !=
+            game_input_ascii_lower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+// Accepts auto/automatic, on/true/yes/1, off/false/no/0. On failure `out` is unchanged.
+[[nodiscard]] constexpr bool game_input_fallback_from_text(std::string_view text,
+                                                          GameInputFallbackMode& out) noexcept
+{
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
+        text.remove_prefix(1u);
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
+        text.remove_suffix(1u);
+    if (game_input_ascii_ieq(text, "auto") || game_input_ascii_ieq(text, "automatic")) {
+        out = GameInputFallbackMode::automatic;
+        return true;
+    }
+    if (game_input_ascii_ieq(text, "on") || game_input_ascii_ieq(text, "true") ||
+        game_input_ascii_ieq(text, "yes") || game_input_ascii_ieq(text, "1")) {
+        out = GameInputFallbackMode::on;
+        return true;
+    }
+    if (game_input_ascii_ieq(text, "off") || game_input_ascii_ieq(text, "false") ||
+        game_input_ascii_ieq(text, "no") || game_input_ascii_ieq(text, "0")) {
+        out = GameInputFallbackMode::off;
+        return true;
+    }
+    return false;
+}
+
+inline void adopt_game_input_fallback_from_core() noexcept
+{
+    if (game_input_fallback_slot().pinned.load(std::memory_order_acquire) != 0u)
+        return;
+#ifdef _WIN32
+    using ModeFn = int(__cdecl*)();
+    static std::atomic<ModeFn> cached{nullptr};
+    ModeFn fn = cached.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        if (HMODULE core = ::GetModuleHandleW(L"vise_core.dll"))
+            fn = reinterpret_cast<ModeFn>(::GetProcAddress(core, "vise_core_game_input_fallback_mode"));
+        if (fn != nullptr)
+            cached.store(fn, std::memory_order_release);
+    }
+    if (fn != nullptr) {
+        const int mode = fn();
+        if (mode >= 0 && mode <= 2)
+            game_input_fallback_slot().mode.store(static_cast<std::uint8_t>(mode),
+                                                  std::memory_order_release);
+    }
+#endif
+}
+
+inline void note_game_input_fallback_suppressed() noexcept
+{
+#ifdef _WIN32
+    using NoteFn = void(__cdecl*)();
+    static std::atomic<NoteFn> cached{nullptr};
+    NoteFn fn = cached.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        if (HMODULE core = ::GetModuleHandleW(L"vise_core.dll"))
+            fn = reinterpret_cast<NoteFn>(
+                ::GetProcAddress(core, "vise_core_note_game_input_fallback_suppressed"));
+        if (fn != nullptr)
+            cached.store(fn, std::memory_order_release);
+    }
+    if (fn != nullptr) {
+        fn();
+        return;
+    }
+#endif
+    static std::atomic<std::uint8_t> once{0};
+    if (once.exchange(1u, std::memory_order_acq_rel) != 0u)
+        return;
+}
 
 #ifdef _WIN32
 
@@ -245,21 +418,103 @@ inline void* game_input_create_fn(uint64_t image_base) noexcept
     return found;
 }
 
+inline void release_unknown(void* object) noexcept
+{
+    if (object == nullptr)
+        return;
+    void** const vtable = static_cast<void**>(read_pointer(object));
+    void* const release_slot = read_vtable_slot(vtable, 2u);
+    if (release_slot == nullptr || !executable_memory(release_slot))
+        return;
+    using ReleaseFn = uint32_t(WINAPI*)(void*);
+    reinterpret_cast<ReleaseFn>(release_slot)(object);
+}
+
+inline bool path_basename_is_native_input(const wchar_t* path) noexcept
+{
+    if (path == nullptr || path[0] == L'\0')
+        return false;
+    const wchar_t* base = path;
+    for (const wchar_t* cursor = path; *cursor != L'\0'; ++cursor) {
+        if (*cursor == L'\\' || *cursor == L'/')
+            base = cursor + 1;
+    }
+    return ::_wcsicmp(base, L"native_input.dll") == 0;
+}
+
+inline bool create_fn_owned_by_native_input(void* create_fn) noexcept
+{
+    if (create_fn == nullptr)
+        return false;
+    HMODULE owner = nullptr;
+    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(create_fn), &owner) == 0 ||
+        owner == nullptr)
+        return false;
+    wchar_t path[4096]{};
+    const DWORD copied = ::GetModuleFileNameW(owner, path, 4096u);
+    if (copied == 0u || copied >= 4096u)
+        return false;
+    return path_basename_is_native_input(path);
+}
+
+// Present stays cached. Absent is rechecked about every 64 polls so a module
+// that loads after the first miss is still noticed. A test probe replaces this.
+inline bool native_input_blocks_fallback(uint64_t image_base) noexcept
+{
+    if (const GameInputNativeInputProbe probe =
+            game_input_native_input_probe().load(std::memory_order_acquire))
+        return probe();
+
+    static std::atomic<std::uint8_t> state{0u}; // 0 unknown, 1 absent, 2 present
+    static std::atomic<std::uint32_t> absent_polls{0u};
+    const std::uint8_t known = state.load(std::memory_order_acquire);
+    if (known == 2u)
+        return true;
+    if (known == 1u) {
+        const std::uint32_t poll = absent_polls.fetch_add(1u, std::memory_order_relaxed);
+        if ((poll % 64u) != 0u)
+            return false;
+    }
+
+    bool present = ::GetModuleHandleW(L"native_input.dll") != nullptr;
+    if (!present)
+        present = create_fn_owned_by_native_input(find_game_input_create(image_base));
+    state.store(present ? 2u : 1u, std::memory_order_release);
+    return present;
+}
+
 inline void* input_object(uint64_t image_base) noexcept
 {
     static std::atomic<void*> cached{nullptr};
     void* object = cached.load(std::memory_order_acquire);
-    if (object != nullptr)
-        return object;
+    if (object != nullptr) {
+        if (readable_memory(object, sizeof(void*)))
+            return object;
+        void* stale = object;
+        if (cached.compare_exchange_strong(stale, nullptr, std::memory_order_acq_rel))
+            object = nullptr;
+        else if (stale != nullptr && readable_memory(stale, sizeof(void*)))
+            return stale;
+    }
     void* const create_addr = game_input_create_fn(image_base);
     if (create_addr == nullptr)
         return nullptr;
     using CreateFn = int32_t(WINAPI*)(void**);
     const auto create = reinterpret_cast<CreateFn>(create_addr);
     void* made = nullptr;
-    if (create(&made) < 0 || made == nullptr)
+    const int32_t created = create(&made);
+    if (created < 0 || made == nullptr) {
+        if (made != nullptr)
+            release_unknown(made);
         return nullptr;
-    cached.store(made, std::memory_order_release);
+    }
+    void* expected = nullptr;
+    if (!cached.compare_exchange_strong(expected, made, std::memory_order_acq_rel)) {
+        release_unknown(made);
+        return expected;
+    }
     return made;
 }
 
@@ -280,6 +535,15 @@ struct GameInputPadState {
 inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noexcept
 {
     out = GameInputPadState{};
+    adopt_game_input_fallback_from_core();
+    const GameInputFallbackMode mode = game_input_fallback_mode();
+    if (mode == GameInputFallbackMode::off)
+        return false;
+    if (mode == GameInputFallbackMode::automatic &&
+        game_input_detail::native_input_blocks_fallback(image_base)) {
+        note_game_input_fallback_suppressed();
+        return false;
+    }
     void* const object = game_input_detail::input_object(image_base);
     if (object == nullptr)
         return false;
@@ -292,13 +556,18 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
     const auto current = reinterpret_cast<CurrentReadingFn>(current_slot);
     constexpr uint32_t game_input_kind_gamepad = 0x00040000u;
     void* reading = nullptr;
-    if (current(object, game_input_kind_gamepad, nullptr, &reading) < 0 || reading == nullptr)
+    const int32_t hr = current(object, game_input_kind_gamepad, nullptr, &reading);
+    if (hr < 0 || reading == nullptr) {
+        if (reading != nullptr)
+            game_input_detail::release_unknown(reading);
         return false;
+    }
 
     void** const reading_vtable = static_cast<void**>(game_input_detail::read_pointer(reading));
     bool ok = false;
     void* const gamepad_slot = game_input_detail::read_vtable_slot(reading_vtable, 22u);
-    if (gamepad_slot != nullptr && game_input_detail::executable_memory(gamepad_slot)) {
+    if (reading_vtable != nullptr && gamepad_slot != nullptr &&
+        game_input_detail::executable_memory(gamepad_slot)) {
         struct RawGamepad {
             uint32_t buttons;
             float left_trigger;
@@ -324,11 +593,7 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
             ok = true;
         }
     }
-    void* const release_slot = game_input_detail::read_vtable_slot(reading_vtable, 2u);
-    if (release_slot != nullptr && game_input_detail::executable_memory(release_slot)) {
-        using ReleaseFn = uint32_t(WINAPI*)(void*);
-        reinterpret_cast<ReleaseFn>(release_slot)(reading);
-    }
+    game_input_detail::release_unknown(reading);
     return ok;
 }
 
@@ -345,9 +610,23 @@ struct GameInputPadState {
     float right_y = 0.0f;
 };
 
-inline bool read_game_input_pad(uint64_t, GameInputPadState& out) noexcept
+inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noexcept
 {
+    (void)image_base;
     out = GameInputPadState{};
+    adopt_game_input_fallback_from_core();
+    const GameInputFallbackMode mode = game_input_fallback_mode();
+    if (mode == GameInputFallbackMode::off)
+        return false;
+    if (mode == GameInputFallbackMode::automatic) {
+        if (const GameInputNativeInputProbe probe =
+                game_input_native_input_probe().load(std::memory_order_acquire)) {
+            if (probe()) {
+                note_game_input_fallback_suppressed();
+                return false;
+            }
+        }
+    }
     return false;
 }
 

@@ -464,6 +464,13 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.frame_gen_compat = mode;
+        } else if (key == "game_input_fallback") {
+            GameInputFallbackMode mode = GameInputFallbackMode::automatic;
+            if (!game_input_fallback_from_text(value, mode)) {
+                note(line_number, "game_input_fallback must be auto, on, or off");
+                continue;
+            }
+            parsed.game_input_fallback = mode;
         } else if (key == "enable_save_blob") {
             bool enabled = true;
             if (!parse_bool(value, enabled)) {

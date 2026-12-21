@@ -3,6 +3,7 @@
 #include <vise/mod_package.hpp>
 #include <vise/subtitle.hpp>
 #include <vise/weapon_register.hpp>
+#include <vise/game_input_pad.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
@@ -374,6 +375,28 @@ bool unit_storage_and_input()
         CHECK(gi_rest.axes[pad_axis_rx] == 0.0f && gi_rest.axes[pad_axis_ry] == 0.0f);
         CHECK(gi_rest.axes[pad_axis_lt] > 0.04f && gi_rest.axes[pad_axis_lt] < 0.06f);
         CHECK(gi_rest.axes[pad_axis_rt] == 0.0f);
+
+        // game_input_fallback is per module. off never reads, auto skips a native_input
+        // probe, on still attempts the read (a bad image base just misses).
+        {
+            auto blocks = []() noexcept { return true; };
+            vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::off);
+            vise::core::GameInputPadState gated{};
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
+            vise::core::GameInputFallbackMode unchanged = vise::core::GameInputFallbackMode::on;
+            CHECK(!vise::core::game_input_fallback_from_text("sometimes", unchanged));
+            CHECK(unchanged == vise::core::GameInputFallbackMode::on);
+            CHECK(vise::core::game_input_fallback_from_text("automatic", unchanged));
+            CHECK(unchanged == vise::core::GameInputFallbackMode::automatic);
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
+            vise::core::set_game_input_native_input_probe_for_tests(+blocks);
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::on);
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
+            vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+        }
 
         // Offline SDL3 mock injection seam (exercises DualSense reading and runner safety
         // cross-platform without physical hardware).

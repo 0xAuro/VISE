@@ -3,6 +3,7 @@
 #include <vise.h>
 
 #include <vise/frame_gen_compat.hpp>
+#include <vise/game_input_pad.hpp>
 #include <vise/overlay_boot_gate.hpp>
 
 #include <cstdint>
@@ -57,6 +58,9 @@ struct CoreConfig {
     // overlay). A loaded ViceHook overlay plugin keeps the shared hook instead,
     // so Kerosene does not go invisible on Bogdy or VODKA.
     FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
+    // `game_input_fallback` = auto | on | off. auto skips the title GameInput
+    // snapshot when native_input.dll is loaded. off never calls GameInputCreate.
+    GameInputFallbackMode game_input_fallback = GameInputFallbackMode::automatic;
     // Set false in vise.ini to disable hooking xgameruntime.dll story-save blobs
     // (workaround for runners whose save subsystem rejects external runtime hooks).
     bool enable_save_blob = true;

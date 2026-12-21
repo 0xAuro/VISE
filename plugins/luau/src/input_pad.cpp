@@ -838,6 +838,7 @@ bool poll_game_input(PadState& out_state) noexcept
     if (base == 0u)
         return false;
     vise::core::GameInputPadState raw{};
+    // Adopts vise_core's game_input_fallback. auto skips native_input.dll.
     if (!vise::core::read_game_input_pad(base, raw) || !raw.connected)
         return false;
     out_state = make_game_input_pad_state(raw.buttons, raw.left_trigger, raw.right_trigger,

@@ -5,6 +5,7 @@
 #include "gfx_test_files.hpp"
 
 #include <vise/core_config.hpp>
+#include <vise/game_input_pad.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/jump_hook.hpp>
@@ -10977,8 +10978,41 @@ bool test_prompt_stack_snapshot()
 
 } // namespace
 
+namespace {
+
+bool game_input_probe_blocks() noexcept
+{
+    return true;
+}
+
+bool test_game_input_fallback_gate()
+{
+    using vise::core::GameInputFallbackMode;
+    using vise::core::GameInputPadState;
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::off);
+    GameInputPadState pad{};
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+    CHECK(!pad.connected);
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(&game_input_probe_blocks);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::on);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    return true;
+}
+
+} // namespace
+
 int main()
 {
+    if (!test_game_input_fallback_gate())
+        return 1;
     if (!test_tip_notice() || !test_card_notice() || !test_banner_and_big() ||
         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
         !test_notice_table_reuses_oldest() ||
