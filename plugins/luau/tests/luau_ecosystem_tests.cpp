@@ -346,6 +346,35 @@ bool unit_storage_and_input()
         CHECK(ds_snap.axes[pad_axis_lt] == 1.0f);
         CHECK(ds_snap.axes[pad_axis_rt] == 0.0f);
 
+        // GameInput snapshot normalization: GameInputGamepadButtons bits
+        // (A=0x4, B=0x8, X=0x10, Y=0x20, DPad=0x40..0x200, shoulders=0x400/0x800,
+        // sticks=0x1000/0x2000, Menu=0x1, View=0x2) and native up-positive sticks.
+        const PadState gi_all = make_game_input_pad_state(
+            0x3FFFu, 0.5f, 0.9f, 0.25f, -0.5f, 0.75f, -1.0f);
+        CHECK(gi_all.connected);
+        CHECK(gi_all.type == PadType::Generic);
+        CHECK(gi_all.backend == PadBackendKind::GameInput);
+        CHECK(gi_all.name_view() == "GameInput Controller");
+        CHECK(gi_all.buttons ==
+              (pad_start | pad_back | pad_a | pad_b | pad_x | pad_y | pad_dpad_up |
+               pad_dpad_down | pad_dpad_left | pad_dpad_right | pad_left_shoulder |
+               pad_right_shoulder | pad_left_stick | pad_right_stick | pad_left_trigger |
+               pad_right_trigger));
+        CHECK(gi_all.axes[pad_axis_lx] == 0.25f && gi_all.axes[pad_axis_ly] == -0.5f);
+        CHECK(gi_all.axes[pad_axis_rx] == 0.75f && gi_all.axes[pad_axis_ry] == -1.0f);
+        CHECK(gi_all.axes[pad_axis_lt] > 0.49f && gi_all.axes[pad_axis_lt] < 0.51f);
+        CHECK(gi_all.axes[pad_axis_rt] > 0.89f && gi_all.axes[pad_axis_rt] < 0.91f);
+
+        // Under the trigger threshold, clamped/non-finite axes become 0, unknown bits ignored.
+        const PadState gi_rest =
+            make_game_input_pad_state(0x0040u | 0x80000000u, 0.05f, -1.0f, 1.5f, std::nanf(""),
+                                      std::numeric_limits<float>::infinity(), 0.0f);
+        CHECK(gi_rest.buttons == pad_dpad_up);
+        CHECK(gi_rest.axes[pad_axis_lx] == 1.0f && gi_rest.axes[pad_axis_ly] == 0.0f);
+        CHECK(gi_rest.axes[pad_axis_rx] == 0.0f && gi_rest.axes[pad_axis_ry] == 0.0f);
+        CHECK(gi_rest.axes[pad_axis_lt] > 0.04f && gi_rest.axes[pad_axis_lt] < 0.06f);
+        CHECK(gi_rest.axes[pad_axis_rt] == 0.0f);
+
         // Offline SDL3 mock injection seam (exercises DualSense reading and runner safety
         // cross-platform without physical hardware).
         struct MockSdl3 {

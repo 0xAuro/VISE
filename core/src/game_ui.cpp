@@ -1,6 +1,7 @@
 #include <vise/game_ui_runtime.hpp>
 
 #include <vise/fault_guard.hpp>
+#include <vise/game_input_pad.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/map_shapes.hpp>
 #include <vise/overlay_asset_validation.hpp>
@@ -8319,6 +8320,30 @@ bool phone_xinput_pad(GameUiPhonePad& out) noexcept
     return false;
 }
 
+// The title's GameInput device snapshot when no XInput pad answered: this is
+// also the controller the runner feeds the title outside XInput (VODKA's
+// native PlayStation HID reader keeps DualSense adaptive triggers there).
+bool phone_game_input_pad(GameUiRuntime& runtime, GameUiPhonePad& out) noexcept
+{
+    vise::core::GameInputPadState raw{};
+    if (!vise::core::read_game_input_pad(runtime.image_base, raw) || !raw.connected)
+        return false;
+    // GameInputGamepadButtons: DPadUp 0x40, DPadDown 0x80.
+    uint16_t buttons = 0u;
+    if ((raw.buttons & 0x0040u) != 0u)
+        buttons |= phone_pad_dpad_up;
+    if ((raw.buttons & 0x0080u) != 0u)
+        buttons |= phone_pad_dpad_down;
+    const auto stick = [](float value) noexcept -> int16_t {
+        if (!std::isfinite(value))
+            return 0;
+        const float clamped = std::clamp(value, -1.0f, 1.0f);
+        return static_cast<int16_t>(clamped * 32767.0f);
+    };
+    out = GameUiPhonePad{buttons, stick(raw.left_x), stick(raw.left_y)};
+    return true;
+}
+
 // Whether the open home has pages to turn (controllers are read only then).
 bool phone_pages_to_turn(GameUiRuntime& runtime) noexcept
 {
@@ -8389,7 +8414,8 @@ void phone_nav_tick(GameUiRuntime& runtime) noexcept
             down = (key_state(phone_key_down) & 0x8000) != 0;
             up = (key_state(phone_key_up) & 0x8000) != 0;
             GameUiPhonePad pad{};
-            if (home != 0u && phone_pages_to_turn(runtime) && phone_xinput_pad(pad))
+            if (home != 0u && phone_pages_to_turn(runtime) &&
+                (phone_xinput_pad(pad) || phone_game_input_pad(runtime, pad)))
                 phone_pad_directions(pad, up, down);
         }
 #endif

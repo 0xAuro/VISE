@@ -249,13 +249,19 @@ the faked input, never the real keyboard or controllers. Game hosts never call t
   threshold. `pad_just_pressed` is a per-script rising edge that holds for one
   tick. `pad_axis` takes `"LX"`, `"LY"`, `"RX"`, `"RY"` (-1 to 1, dead zone
   removed, up and right positive) or `"LT"`, `"RT"` (0 to 1). On Windows the
-  state comes from `XInputGetState` in the XInput module the process already
-  has, which in the game is VISE's `xinput1_4.dll`: scripts see what the game
-  sees, the physical pad or the `vise-mnk` virtual pad, without the buttons
-  `vise-menu` masks while it is open. Nothing is polled until a script asks,
-  and no XInput module is loaded for it. With no such module (offline hosts),
-  on Linux, with no pad, and for unknown names, the answers are `false` and
-  `0`.
+  backend prefers a PlayStation/Nintendo pad from the runner's SDL3 runtime,
+  then `XInputGetState` in the XInput module the process already has, which in
+  the game is VISE's `xinput1_4.dll`: scripts see the physical pad or the
+  `vise-mnk` virtual pad, without the buttons `vise-menu` masks while it is
+  open. If neither has a pad, it reads the title's GameInput device snapshot
+  (`IGameInput::GetCurrentReading`), covering controllers the runner feeds the
+  title outside XInput/SDL, such as VODKA's native PlayStation HID DualSense;
+  that fallback reports backend `"gameinput"`, type `"generic"`, and name
+  `"GameInput Controller"`, and leaves triggers/lightbar/rumble with the
+  runner. `pad_backend()` returns `"sdl3"`, `"xinput"`, `"gameinput"`,
+  `"evdev"`, or `"none"`. Nothing is polled until a script asks, and no
+  controller module is loaded for it. With no such module (offline hosts), on
+  Linux, with no pad, and for unknown names, the answers are `false` and `0`.
 - `vise.events.on(name, fn) -> token`, `vise.events.off(token) -> boolean`,
   and `vise.events.emit(name, payload?) -> number` provide a cross-script
   pub/sub event bus with isolated value marshaling, recursion-depth caps, and
