@@ -1262,6 +1262,133 @@ function WardrobeShop.grant_item(item_id: string): (boolean, any)
     return true, item
 end
 
+local BODY_MALE_HASH = 0x28B9713F
+local BODY_FEMALE_HASH = 0xF31883A7
+local DEFAULT_OUTFIT_VARIANT = 0x44E21C90
+
+type PendingOutfitJob = {
+    phase: string,
+    ped: any,
+    inv_id: number,
+    guid: buffer,
+    item: any,
+    old_kits: { number },
+    packed_pair: string,
+    collection: number?,
+    elapsed: number,
+}
+
+local pending_outfit: PendingOutfitJob? = nil
+
+local function cancel_pending_outfit()
+    local job = pending_outfit
+    pending_outfit = nil
+    if job ~= nil and job.collection ~= nil and not skip_native_cleanup then
+        call_native("MISC::_RELEASE_OUTFIT_COLLECTION", "u32->", job.collection)
+    end
+end
+
+local function resolve_outfit_pair(item: any): string
+    local kit = item.template
+    if native_present("ITEMDATABASE::ITEMDATABASE_FILLOUT_ITEM_INFO") then
+        local info = buffer.create(128)
+        local ok_info, filled = call_native("ITEMDATABASE::ITEMDATABASE_FILLOUT_ITEM_INFO", "u32,buf->b", item.hash, info)
+        if ok_info and filled == true then
+            local k = buffer.readu32(info, 0x18)
+            if type(k) == "number" and k ~= 0 then
+                kit = k
+            end
+        end
+    end
+    local variant = if type(item.variant) == "number" and item.variant ~= 0 then item.variant else DEFAULT_OUTFIT_VARIANT
+    return string.format("0x%08X%08X", variant, kit)
+end
+
+local function start_outfit_collection_apply(job: PendingOutfitJob): boolean
+    if not native_present("MISC::_REQUEST_OUTFIT_COLLECTION") or
+       not native_present("MISC::_COPY_PED_OUTFIT_TO_COLLECTION") or
+       not native_present("MISC::_INSERT_OUTFIT_COLLECTION_ITEM") or
+       not native_present("VISE::_LOAD_OUTFIT_COLLECTION") then
+        return false
+    end
+    local ok_req, c = call_native("MISC::_REQUEST_OUTFIT_COLLECTION", "->u32")
+    if not ok_req or type(c) ~= "number" or (c % 65536) == 65535 then
+        return false
+    end
+    local ok_cp, copied = call_native("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,u32->b", job.ped, c)
+    if not ok_cp or copied ~= true then
+        call_native("MISC::_RELEASE_OUTFIT_COLLECTION", "u32->", c)
+        return false
+    end
+    for _, old_kit in job.old_kits do
+        call_native("MISC::_REMOVE_OUTFIT_COLLECTION_ITEM", "u32,u32->b", c, old_kit)
+    end
+    local ok_ins, inserted = call_native("MISC::_INSERT_OUTFIT_COLLECTION_ITEM", "u32,u64->b", c, job.packed_pair)
+    if not ok_ins or inserted ~= true then
+        call_native("MISC::_RELEASE_OUTFIT_COLLECTION", "u32->", c)
+        return false
+    end
+    local ok_ld, loaded = call_native("VISE::_LOAD_OUTFIT_COLLECTION", "u32->b", c)
+    if not ok_ld or loaded ~= true then
+        call_native("MISC::_RELEASE_OUTFIT_COLLECTION", "u32->", c)
+        return false
+    end
+    job.collection = c
+    job.phase = "loading"
+    job.elapsed = 0
+    return true
+end
+
+local function tick_pending_outfit(dt: number)
+    local job = pending_outfit
+    if job == nil then
+        return
+    end
+    job.elapsed += dt
+    if job.phase == "wait_worn" then
+        local ready_to_stream = job.elapsed >= 0.05
+        if not ready_to_stream and native_present("INVENTORY::INVENTORY_GET_INVENTORY_ITEM") then
+            local rec = buffer.create(128)
+            local ok_r, got = call_native("INVENTORY::INVENTORY_GET_INVENTORY_ITEM", "i32,buf,buf,b->b", job.inv_id, job.guid, rec, false)
+            if ok_r and got == true and buffer.readu8(rec, 0x28) ~= 0 then
+                ready_to_stream = true
+            end
+        end
+        if ready_to_stream then
+            if not start_outfit_collection_apply(job) then
+                cancel_pending_outfit()
+            end
+        elseif job.elapsed >= 1.5 then
+            cancel_pending_outfit()
+        end
+    elseif job.phase == "loading" then
+        local c = job.collection
+        if c == nil then
+            pending_outfit = nil
+            return
+        end
+        local ok_app, req = call_native("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "u32->h", c)
+        if ok_app and req ~= nil and req ~= 0 then
+            local ok_has, loaded = call_native("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", req)
+            if ok_has and loaded == true then
+                call_native("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", job.ped, req, false)
+                local ok_ch, ch = call_native("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", 0)
+                if ok_ch and type(ch) == "number" and ch ~= 0 then
+                    call_native("PERSCHAR::_SET_PERSCHAR_OUTFIT", "u32,u32->", ch, 0)
+                end
+                call_native("PED::_SET_PRESET_OUTFIT_FOR_PED", "h,u32->b", job.ped, 0)
+                call_native("MISC::_RELEASE_OUTFIT_COLLECTION", "u32->", c)
+                job.collection = nil
+                pending_outfit = nil
+                return
+            end
+        end
+        if job.elapsed >= 5.0 then
+            cancel_pending_outfit()
+        end
+    end
+end
+
 local function equip_granted_guid_live(item: any): (boolean, string?)
     if not native_present("INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED") or
        not native_present("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID") then
@@ -1292,19 +1419,64 @@ local function equip_granted_guid_live(item: any): (boolean, string?)
     buffer.writeu32(guid, 4, 0)
     buffer.writeu32(guid, 8, 0x56495345)
     buffer.writeu32(guid, 12, item.hash)
-    local ok_eq, eq_res = call_native("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", inv_id, guid, true, 0)
-    if not ok_eq then
-        return false, "inventory equip call failed"
+
+    local old_kits: { number } = {}
+    local already_worn = false
+    if native_present("INVENTORY::INVENTORY_GET_INVENTORY_ITEM") and
+       native_present("INVENTORY::_INVENTORY_GET_INVENTORY_ITEM_CHILD") then
+        local target = buffer.create(128)
+        local ok_t, got_t = call_native("INVENTORY::INVENTORY_GET_INVENTORY_ITEM", "i32,buf,buf,b->b", inv_id, guid, target, false)
+        if ok_t and got_t == true then
+            already_worn = buffer.readu8(target, 0x28) ~= 0
+            local slot = buffer.readu32(target, 0x24)
+            local parent = buffer.create(32)
+            buffer.copy(parent, 0, target, 0x14, 16)
+            local wardrobe = buffer.create(128)
+            local ok_w, got_w = call_native("INVENTORY::INVENTORY_GET_INVENTORY_ITEM", "i32,buf,buf,b->b", inv_id, parent, wardrobe, false)
+            if ok_w and got_w == true and slot ~= 0 then
+                local count = math.min(buffer.readu32(wardrobe, 0x38), 8192)
+                for i = 0, count - 1 do
+                    local child = buffer.create(128)
+                    local ok_c, got_c = call_native("INVENTORY::_INVENTORY_GET_INVENTORY_ITEM_CHILD", "i32,buf,i32,buf->b", inv_id, parent, i, child)
+                    if ok_c and got_c == true then
+                        local h = buffer.readu32(child, 0x10)
+                        if buffer.readu8(child, 0x28) ~= 0 and
+                           buffer.readu32(child, 0x24) == slot and
+                           h ~= item.hash and
+                           h ~= BODY_MALE_HASH and
+                           h ~= BODY_FEMALE_HASH then
+                            table.insert(old_kits, h)
+                            call_native("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", inv_id, child, false, 0)
+                        end
+                    end
+                end
+            end
+        end
     end
-    if type(eq_res) == "number" and eq_res == 0 then
-        return false, "inventory equip refused"
+
+    if not already_worn then
+        local ok_eq, eq_res = call_native("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", inv_id, guid, true, 0)
+        if not ok_eq then
+            return false, "inventory equip call failed"
+        end
+        if type(eq_res) == "number" and eq_res == 0 then
+            return false, "inventory equip refused"
+        end
     end
-    -- Clear story/preset outfit overrides so the newly equipped wardrobe item renders on the ped.
-    local ok_ch, ch = call_native("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", 0)
-    if ok_ch and type(ch) == "number" and ch ~= 0 then
-        call_native("PERSCHAR::_SET_PERSCHAR_OUTFIT", "u32,u32->", ch, 0)
-    end
-    call_native("PED::_SET_PRESET_OUTFIT_FOR_PED", "h,u32->b", ped, 0)
+
+    -- Inventory equip alone doesn't update the live ped model; stream and apply the outfit collection.
+    cancel_pending_outfit()
+    pending_outfit = {
+        phase = "wait_worn",
+        ped = ped,
+        inv_id = inv_id,
+        guid = guid,
+        item = item,
+        old_kits = old_kits,
+        packed_pair = resolve_outfit_pair(item),
+        collection = nil,
+        elapsed = 0,
+    }
     return true, nil
 end
 
@@ -1565,6 +1737,7 @@ function WardrobeShop.cleanup(): number
             call_native("VISE::_STORE_OPEN_SECTION", "u64,u64->i32", 0, 0)
         end
     end
+    cancel_pending_outfit()
     items_by_id = {}
     items_order = {}
     hash_owner = {}
@@ -1659,6 +1832,7 @@ local function on_tick(dt: number)
     thread_ok = true
     flush_queue()
     local step = if type(dt) == "number" then dt else 0
+    tick_pending_outfit(step)
     flush_retries(step)
     watch_acc += step
     if watch_acc >= WATCH_SECONDS then

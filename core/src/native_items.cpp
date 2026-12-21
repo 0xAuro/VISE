@@ -1348,8 +1348,10 @@ bool ui_clone(uintptr_t base, const uint8_t* src, uint32_t src_key, uint32_t key
 {
     std::memcpy(out, src, ui_entry_size);
     std::memcpy(out, &key, 4u);
-    // Preserve template UI identity at +0x08 so store/wardrobe thumbnail lookup resolves cleanly.
-    (void)src_key;
+    // Keep cloned UI identity distinct from template so shop cost & metadata
+    // lookups resolve the cloned item rather than falling back to template price.
+    if (rd<uint32_t>(out + 0x08u) == src_key)
+        std::memcpy(out + 0x08u, &key, 4u);
 
     const uint8_t* labels = rd<uint8_t*>(src + 0x10u);
     const uint16_t nl = rd<uint16_t>(src + 0x18u);
