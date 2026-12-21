@@ -262,7 +262,12 @@ Core::Core(LogSink sink, void* log_context, bool enable_overlay) noexcept
 
 bool Core::overlay_enabled() const noexcept
 {
-    return overlay_enabled_;
+    return overlay_enabled_.load(std::memory_order_acquire);
+}
+
+void Core::set_overlay_enabled(bool enabled) noexcept
+{
+    overlay_enabled_.store(enabled, std::memory_order_release);
 }
 
 std::size_t Core::ui_count() const noexcept
@@ -1740,7 +1745,7 @@ void Core::reset_plugin_tick_perf() noexcept
 
 vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) noexcept
 {
-    if (!overlay_enabled_)
+    if (!overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (lifecycle_active_ || dispatching_)
         return VISE_ERR_UNAVAILABLE;
@@ -1776,7 +1781,7 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
 vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw,
                                   const HudCallbackScope* scope) noexcept
 {
-    if (!overlay_enabled_)
+    if (!overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!draw || draw->size < sizeof(vise_draw_api_v1))
         return VISE_ERR_INVALID_ARG;
@@ -2191,7 +2196,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       capability == "events" ||
                       capability == "keyboard" ||
                       (fibers_supported && capability == "fibers") ||
-                      (plugin.core_.overlay_enabled_ &&
+                      (plugin.core_.overlay_enabled() &&
                        (capability == "overlay" || capability == "overlay_draw")) ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
@@ -2233,7 +2238,7 @@ vise_status_t VISE_CALL Core::Plugin::register_ui(void* ctx, vise_str_view_t tab
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_ == State::stopped)
         return VISE_ERR_UNAVAILABLE;
-    if (!plugin.core_.overlay_enabled_)
+    if (!plugin.core_.overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!out || !callback || !tab_name.data || tab_name.len == 0 ||
         tab_name.len > max_ui_tab_name)
@@ -2250,12 +2255,9 @@ vise_status_t VISE_CALL Core::Plugin::unregister_ui(void* ctx, vise_handle_t han
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_ == State::stopped)
         return VISE_ERR_NOT_FOUND;
-    if (!plugin.core_.overlay_enabled_)
-        return VISE_ERR_NOT_SUPPORTED;
-
     auto* slot = plugin.core_.find_ui(handle);
     if (!slot || slot->owner != &plugin)
-        return VISE_ERR_NOT_FOUND;
+        return plugin.core_.overlay_enabled() ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
 
     plugin.core_.erase_ui(*slot);
     return VISE_OK;
@@ -2505,7 +2507,7 @@ vise_status_t VISE_CALL Core::Plugin::register_hud(void* ctx, vise_hud_fn callba
     const auto st = plugin.state_.load(std::memory_order_acquire);
     if (st == State::stopped)
         return VISE_ERR_UNAVAILABLE;
-    if (!plugin.core_.overlay_enabled_)
+    if (!plugin.core_.overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!out || !callback)
         return VISE_ERR_INVALID_ARG;
@@ -2521,13 +2523,10 @@ vise_status_t VISE_CALL Core::Plugin::unregister_hud(void* ctx, vise_handle_t ha
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
         return VISE_ERR_NOT_FOUND;
-    if (!plugin.core_.overlay_enabled_)
-        return VISE_ERR_NOT_SUPPORTED;
-
     std::scoped_lock lock(plugin.core_.hud_mutex_);
     auto* slot = plugin.core_.find_hud_locked(handle);
     if (!slot || slot->owner != &plugin)
-        return VISE_ERR_NOT_FOUND;
+        return plugin.core_.overlay_enabled() ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
 
     plugin.core_.erase_hud_locked(*slot);
     return VISE_OK;

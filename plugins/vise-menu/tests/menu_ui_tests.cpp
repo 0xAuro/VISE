@@ -13338,6 +13338,9 @@ void test_handling_submenu_and_i18n_ui_rendering() {
                 CHECK(a.target_menu == b.target_menu);
                 CHECK(a.input_initial == b.input_initial);
                 CHECK(a.choices.size() == b.choices.size());
+                // Skip host-machine user mod entries from %LOCALAPPDATA%\VISE\custom_menu.json.
+                if (id == "extensions" && a.target_menu.starts_with("ext_") && a.target_menu != "ext_empty")
+                    continue;
                 if (a.label != b.label) CHECK(b.search_aliases.starts_with(a.label));
                 if(!a.target_menu.empty()) ids.push_back(a.target_menu);
                 record(int(k),"label",a.label,b.label);

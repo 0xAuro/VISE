@@ -9386,8 +9386,12 @@ private:
                                         &hook_error,
                                         &g_script_bridge.original_interp)) {
                     using_script_thread_hook = true;
-                    script_hook_watchdog.emplace(g_script_bridge.hook_entries,
-                                                 std::chrono::steady_clock::now());
+                    // Never dispatch script fibers from the host worker thread while
+                    // the real script-thread inline hook is installed (#386): slow
+                    // boots (25-95s on shader compile / runner startup) enter the hook
+                    // legitimately once the world loads, and ticking off-thread without
+                    // a RAGE scrThread crashes native-calling plugins (e.g. Homestead)
+                    // and Luau scripts.
                     log(VISE_LOG_INFO,
                         "script-thread inline hook installed at " +
                             format_hex_u64(matched_base + hook_cfg.rva) +
@@ -10054,6 +10058,7 @@ private:
                                 if (vise::core::is_frame_gen_safe_skip(hr_bits)) {
                                     // The in-process DX12 hook stays off. vise-menu.asi
                                     // keeps drawing on its external D3D11 overlay.
+                                    core.set_overlay_enabled(false);
                                     overlay_teardown.reset();
                                     log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
                                     return;
@@ -10078,6 +10083,7 @@ private:
                                     continue;
                                 }
 
+                                core.set_overlay_enabled(false);
                                 overlay_teardown.reset();
                                 log(VISE_LOG_WARN,
                                     "DX12 ImGui overlay installation failed (hr=" +
@@ -10086,6 +10092,7 @@ private:
                                 return;
                             }
                         } catch (...) {
+                            core.set_overlay_enabled(false);
                             overlay_teardown.reset();
                             log(VISE_LOG_WARN, "DX12 ImGui overlay installation failed");
                         }
@@ -10096,6 +10103,7 @@ private:
                         overlay_stop_ = overlay_install.get_stop_source();
                     }
                 } catch (...) {
+                    core.set_overlay_enabled(false);
                     overlay_teardown.reset();
                     log(VISE_LOG_WARN, "failed to spawn DX12 ImGui overlay installer");
                 }

@@ -96,6 +96,7 @@ public:
     Core& operator=(const Core&) = delete;
 
     bool overlay_enabled() const noexcept;
+    void set_overlay_enabled(bool enabled) noexcept;
     std::size_t ui_count() const noexcept;
     std::size_t event_subscription_count() const noexcept;
     std::size_t script_count() const noexcept;
@@ -469,7 +470,7 @@ private:
     const vise::core::NativeRegistry* native_registry_ = nullptr;
     std::atomic<const vise::core::LogHistory*> log_history_{nullptr};
     std::atomic<std::size_t> plugin_objects_{0}; // Live Plugin objects; see set_log_history.
-    bool overlay_enabled_ = false;
+    std::atomic<bool> overlay_enabled_{false};
     bool lifecycle_active_ = false;
     bool dispatching_ = false;
     bool in_script_tick_ = false;
