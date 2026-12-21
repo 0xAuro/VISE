@@ -306,6 +306,12 @@ int test_vicehook_091()
     CHECK(!setHookKey(VH_KEY_RELOAD, VK_GAMEPAD_A) && !setHookKey(VH_KEY_RELOAD, -1));
     CHECK(setHookKey(VH_KEY_RELOAD, chosen) && getHookKey(VH_KEY_RELOAD) == chosen);
     CHECK(!setHookKey(VH_KEY_CONSOLE, chosen));
+    CHECK(getHookKey(VH_KEY_CONSOLE) == 0);
+    CHECK(setHookKey(VH_KEY_CONSOLE, 0));
+    CHECK(!setHookKey(VH_KEY_CONSOLE, VK_OEM_3));
+    CHECK(!setHookKey(VH_KEY_CONSOLE, VK_F9));
+    CHECK(!setHookKey(VH_KEY_RELOAD, VK_OEM_3));
+    CHECK(control.key_blocked(VK_OEM_3) == 0);
     const auto ini = std::filesystem::path(file).parent_path() / L"ViceHook.ini";
     CHECK(GetPrivateProfileIntW(L"keys", L"reload_key", 0, ini.c_str()) == static_cast<UINT>(chosen));
     CHECK(control.key_blocked(static_cast<uint32_t>(chosen)) == 1);

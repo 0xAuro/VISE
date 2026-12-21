@@ -154,7 +154,7 @@ struct ViceHookRuntime {
     // tick must expire through the 500 ms check, not wipe a call that just landed.
     std::atomic<uint64_t> keyboard_block_armed_ms{0u};
     std::array<std::atomic_bool, 256> blocked_keys{};
-    std::array<int, VH_KEY_COUNT> hook_keys{VK_OEM_3, VK_INSERT};
+    std::array<int, VH_KEY_COUNT> hook_keys{0, VK_INSERT};
     bool perf_log = false;
     std::chrono::steady_clock::time_point perf_since{};
     std::chrono::nanoseconds perf_ticks{};
@@ -739,7 +739,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
     std::vector<KeyboardHandler> handlers;
     bool was_down = false;
     bool reload = false;
-    bool console = false;
     {
         std::scoped_lock lock(rt.mutex);
         if (vk_code < rt.key_down_state.size()) {
@@ -754,8 +753,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
             return;
         if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD])) {
             reload = down && !was_down && !(modifiers & VISE_KEY_MOD_REPEAT);
-        } else if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE])) {
-            console = down && !was_down && !(modifiers & VISE_KEY_MOD_REPEAT);
         } else {
             try {
                 handlers = rt.key_handlers;
@@ -767,18 +764,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 
     if (reload)
         requestPluginReload();
-    if (console) {
-        const auto* host = game_host();
-        if (host && host->emit_event) {
-            constexpr std::string_view event = "vise.console.compat-toggle";
-            char payload[3]{};
-            const auto result = std::to_chars(payload, payload + sizeof(payload), vk_code);
-            if (result.ec == std::errc{}) {
-                (void)host->emit_event(host->ctx, {event.data(), event.size()},
-                                       {payload, static_cast<size_t>(result.ptr - payload)}, 0);
-            }
-        }
-    }
 
     if (handlers.empty())
         return;
@@ -982,8 +967,7 @@ int VISE_CALL key_blocked(uint32_t vk)
     if (vk < rt.blocked_keys.size() && game_hides_polled_key(static_cast<int>(vk)))
         return 1;
     std::scoped_lock lock(rt.mutex);
-    return vk && (vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE]) ||
-                  vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]));
+    return vk && vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]);
 }
 
 void VISE_CALL before_unload(void* module)
@@ -1038,16 +1022,9 @@ constexpr const wchar_t* kHookKeyNames[VH_KEY_COUNT]{L"console_key", L"reload_ke
 void read_hook_settings(ViceHookRuntime& rt)
 {
     const auto path = rt.self_dir / L"ViceHook.ini";
-    std::array<int, VH_KEY_COUNT> keys{VK_OEM_3, VK_INSERT};
-    for (int which = 0; which < VH_KEY_COUNT; ++which) {
-        const int value = static_cast<int>(
-            GetPrivateProfileIntW(L"keys", kHookKeyNames[which], keys[which], path.c_str()));
-        if (valid_hook_key(value))
-            keys[which] = value;
-    }
-    if (keys[VH_KEY_CONSOLE] != 0 && keys[VH_KEY_CONSOLE] == keys[VH_KEY_RELOAD])
-        keys[VH_KEY_RELOAD] = 0;
-    rt.hook_keys = keys;
+    const int reload = static_cast<int>(
+        GetPrivateProfileIntW(L"keys", kHookKeyNames[VH_KEY_RELOAD], VK_INSERT, path.c_str()));
+    rt.hook_keys = {0, (valid_hook_key(reload) && reload != VK_OEM_3) ? reload : VK_INSERT};
     rt.perf_log = GetPrivateProfileIntW(L"debug", L"perf_log", 0, path.c_str()) != 0;
     rt.perf_since = std::chrono::steady_clock::now();
 }
@@ -2693,6 +2670,10 @@ VH_API int getHookKey(int which)
 VH_API BOOL setHookKey(int which, int vk)
 {
     if (which < 0 || which >= VH_KEY_COUNT || !valid_hook_key(vk))
+        return FALSE;
+    if (which == VH_KEY_CONSOLE)
+        return vk == 0 ? TRUE : FALSE;
+    if (vk == VK_OEM_3)
         return FALSE;
     auto& rt = runtime();
     std::scoped_lock lock(rt.mutex);

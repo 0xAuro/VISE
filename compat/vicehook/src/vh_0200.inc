@@ -212,8 +212,6 @@ int collect_claim_conflicts_locked(const Extended020State& state, const InputCla
     };
     if (target.count == 1) {
         const int vk = target.keys[0];
-        if (hook_keys[VH_KEY_CONSOLE] != 0 && normalize_claim_vk(hook_keys[VH_KEY_CONSOLE]) == vk)
-            add_who("ViceHook (console)");
         if (hook_keys[VH_KEY_RELOAD] != 0 && normalize_claim_vk(hook_keys[VH_KEY_RELOAD]) == vk)
             add_who("ViceHook (reload)");
     }
@@ -967,10 +965,6 @@ VH_API int inputClaimsText(char* out, int cap)
             }
         }
         text += "--\n";
-        if (hook_keys[VH_KEY_CONSOLE] != 0) {
-            const std::array<int, 3> k{hook_keys[VH_KEY_CONSOLE], 0, 0};
-            text += format_key_combo(k, 1) + ": ViceHook - Console\n";
-        }
         if (hook_keys[VH_KEY_RELOAD] != 0) {
             const std::array<int, 3> k{hook_keys[VH_KEY_RELOAD], 0, 0};
             text += format_key_combo(k, 1) + ": ViceHook - Reload plugins\n";

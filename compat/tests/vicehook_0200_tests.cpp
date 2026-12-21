@@ -360,6 +360,7 @@ int main()
     CHECK(claims_dump.find("ModA - Boost") != std::string::npos);
     CHECK(claims_dump.find("ModB - Turbo") != std::string::npos);
     CHECK(claims_dump.find("\n--\n") != std::string::npos);
+    CHECK(claims_dump.find("ViceHook - Console") == std::string::npos);
     inputRelease(claim2);
     CHECK(inputConflicts(claim2, buf, sizeof(buf)) == -1);
     CHECK(inputConflicts(claim1, buf, sizeof(buf)) == 0);
