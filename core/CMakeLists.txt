@@ -160,6 +160,7 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         PREFIX ""
         SUFFIX ".dll"
     )
+    vise_attach_win32_version(vise_core_dll DESCRIPTION "VISE core runtime")
     target_compile_definitions(vise_core_dll PRIVATE VISE_BUILDING_CORE_DLL)
     target_link_libraries(vise_core_dll PRIVATE
         vise::offline_core

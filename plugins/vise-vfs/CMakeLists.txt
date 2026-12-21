@@ -19,6 +19,7 @@ if(WIN32)
         OUTPUT_NAME "vise-vfs"
         SUFFIX ".asi"
     )
+    vise_attach_win32_version(vise_vfs_asi DESCRIPTION "VISE virtual filesystem plugin")
 
     target_include_directories(vise_vfs_asi PRIVATE
         "${PROJECT_SOURCE_DIR}/core/include"

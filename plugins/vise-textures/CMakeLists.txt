@@ -18,6 +18,7 @@ if(WIN32)
         OUTPUT_NAME "vise-textures"
         SUFFIX ".asi"
     )
+    vise_attach_win32_version(vise_textures_asi DESCRIPTION "VISE texture plugin")
 
     target_link_libraries(vise_textures_asi PRIVATE vise::sdk)
     target_compile_definitions(vise_textures_asi PRIVATE

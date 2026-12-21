@@ -68,6 +68,7 @@ if(WIN32)
         OUTPUT_NAME "vise-luau"
         SUFFIX ".asi"
     )
+    vise_attach_win32_version(vise_luau_plugin DESCRIPTION "VISE Luau plugin")
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(vise_luau_plugin PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

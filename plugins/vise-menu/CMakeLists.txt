@@ -247,6 +247,7 @@ set_target_properties(vise_menu_asi PROPERTIES
     OUTPUT_NAME "vise-menu"
     SUFFIX ".asi"
 )
+vise_attach_win32_version(vise_menu_asi DESCRIPTION "VISE menu plugin")
 
 target_compile_definitions(vise_menu_asi PRIVATE
     UNICODE

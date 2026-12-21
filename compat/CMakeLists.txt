@@ -51,6 +51,7 @@ if(WIN32)
         PREFIX ""
         SUFFIX ".dll"
     )
+    vise_attach_win32_version(vise_compat_vicehook DESCRIPTION "VISE ViceHook compatibility layer")
     target_include_directories(vise_compat_vicehook PRIVATE
         "${PROJECT_SOURCE_DIR}/core/include"
         "${PROJECT_SOURCE_DIR}/plugins/vise-menu/src"

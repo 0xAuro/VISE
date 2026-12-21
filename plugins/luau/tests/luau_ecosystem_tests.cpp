@@ -3466,6 +3466,36 @@ bool runtime_diagnostics_and_telemetry()
             CHECK(VirtualQuery(guard, &mbi, sizeof(mbi)) != 0 && (mbi.Protect & PAGE_GUARD) != 0u);
             VirtualFree(guard, 0, MEM_RELEASE);
         }
+
+        // Reserved pages are not mapped. A read that starts in the hole, or that
+        // runs off a committed page into it, fails and does not fault the test.
+        {
+            constexpr std::size_t page = EdgePages::page;
+            void* hole = VirtualAlloc(nullptr, 2u * page, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(hole != nullptr);
+            CHECK(VirtualAlloc(hole, page, MEM_COMMIT, PAGE_READWRITE) == hole);
+            auto* base = static_cast<char*>(hole);
+            std::memcpy(base + page - 4u, "abcd", 4u);
+            CHECK(read_bytes(addr(base + page - 4u), block.data(), 4u) &&
+                  std::string_view(block.data(), 4u) == "abcd");
+            CHECK(!read_bytes(addr(base + page - 4u), block.data(), 5u));
+            got = read_c_string(addr(base + page - 4u), out.data(), out.size());
+            CHECK(!got.ok && got.length == 0u);
+            CHECK(!read_bytes(addr(base + page), block.data(), 1u));
+            got = read_c_string(addr(base + page), out.data(), out.size());
+            CHECK(!got.ok && got.length == 0u);
+            VirtualFree(hole, 0, MEM_RELEASE);
+        }
+        // A committed page with no access is the same answer.
+        {
+            void* denied =
+                VirtualAlloc(nullptr, EdgePages::page, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(denied != nullptr);
+            CHECK(!read_bytes(addr(denied), block.data(), 1u));
+            got = read_c_string(addr(denied), out.data(), out.size());
+            CHECK(!got.ok && got.length == 0u);
+            VirtualFree(denied, 0, MEM_RELEASE);
+        }
 #endif
 
         struct StrNatives {
