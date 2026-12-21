@@ -497,6 +497,14 @@ struct MockLuauState {
 };
 
 MockLuauState* g_mock_luau = nullptr;
+std::atomic<int> g_menu_action_status{VISE_OK};
+
+vise_status_t VISE_CALL mock_menu_dev_action(const char* kind, const char* key)
+{
+    (void)kind;
+    (void)key;
+    return static_cast<vise_status_t>(g_menu_action_status.load());
+}
 
 vise_status_t VISE_CALL mock_luau_list_scripts(char* out_json, size_t out_cap, size_t* out_len)
 {
@@ -595,6 +603,7 @@ bool test_loopback_rejection_and_http_endpoints()
     g_mock_luau = &mock_luau;
     std::atomic<bool> luau_available{false};
     std::atomic<bool> screenshot_available{false};
+    std::atomic<bool> menu_action_available{false};
 
     vise::core::DevBridge bridge{};
     vise::core::DevBridgeConfig cfg{};
@@ -633,6 +642,9 @@ bool test_loopback_rejection_and_http_endpoints()
     };
     cb.get_luau_eval = [&]() -> vise_luau_dev_eval_fn {
         return luau_available.load() ? &mock_luau_eval : nullptr;
+    };
+    cb.get_menu_action = [&]() -> vise_menu_dev_action_fn {
+        return menu_action_available.load() ? &mock_menu_dev_action : nullptr;
     };
     cb.capture_screenshot = [&](uint32_t) {
         vise::core::DevBridgeScreenshot s{};
@@ -723,6 +735,7 @@ bool test_loopback_rejection_and_http_endpoints()
         CHECK(http_request(port, "POST", "/v1/reload").status == 503);
         CHECK(http_request(port, "POST", "/v1/eval", "{\"code\":\"1+1\"}").status == 503);
         CHECK(http_request(port, "GET", "/v1/screenshot").status == 503);
+        CHECK(http_request(port, "POST", "/v1/menu/action", "{\"action\":\"toggle\"}").status == 503);
     }
 
     // Enable Luau + screenshot mocks
@@ -780,6 +793,29 @@ bool test_loopback_rejection_and_http_endpoints()
         CHECK(jbody.find("\"format\":\"png\"") != std::string::npos);
         // Base64 of PNG signature \x89PNG\r\n\x1a\n always begins with "iVBORw0KGgo"
         CHECK(jbody.find("\"base64\":\"iVBORw0KGgo") != std::string::npos);
+    }
+
+    // POST /v1/menu/action
+    {
+        menu_action_available.store(true);
+        g_menu_action_status.store(VISE_OK);
+        const auto ok = http_request(port, "POST", "/v1/menu/action",
+                                     "{\"action\":\"toggle\"}");
+        CHECK(ok.status == 200);
+        CHECK(ok.body_str().find("\"queued\":true") != std::string::npos);
+
+        CHECK(http_request(port, "POST", "/v1/menu/action", "not json").status == 400);
+        CHECK(http_request(port, "POST", "/v1/menu/action", "{}").status == 400);
+        CHECK(http_request(port, "POST", "/v1/menu/action", "{\"action\":\"\"}").status == 400);
+        CHECK(http_request(port, "POST", "/v1/menu/action",
+                           "{\"action\":\"open\\u0000\"}").status == 400);
+
+        g_menu_action_status.store(VISE_ERR_OUT_OF_MEMORY);
+        CHECK(http_request(port, "POST", "/v1/menu/action", "{\"action\":\"open\"}").status == 429);
+        g_menu_action_status.store(VISE_OK);
+
+        CHECK(http_request(port, "GET", "/v1/menu/action").status == 405);
+        menu_action_available.store(false);
     }
 
     // 405 & 404
