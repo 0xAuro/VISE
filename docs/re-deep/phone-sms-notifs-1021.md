@@ -1,12 +1,77 @@
 # Phone notifications, SMS threads, and incoming calls (1.0.2.1)
 
-Static notes for the transient phone engine in `core/src/phone_comms.cpp`. The
-game executable was not on this machine (`game_scarlett_master.exe` was not
-under `D:\Games`, `F:\Games`, `C:\Users\GHOST\AppData\Local\VIctoryBogdy`,
-`F:\temp\gta6_re`, `D:\Temp`, or `F:\temp`). Nothing below is a new disassembly.
-Addresses are the ones already recorded in the committed native map and in
-[phone-contacts](phone-contacts-1.0.2.1.md) and
-[phone-3d-apps](phone-3d-apps-1.0.2.1.md).
+## Live checks on victory-amd.exe 1.0.2.1
+
+The following checks used the mapped image, read-only VM inspection, extracted
+phone XML, and DevBridge native calls. RVAs are relative to the live image.
+The probes exercised individual natives on the running build. The new DLL
+was tested offline.
+
+### Call route and handset
+
+`UIAPPS::_PUSH_UI_NAVIGATION` at `0x044CCD60` copies 20 inline bytes from
+three cells (`u64,u64,i32`) through `0x044D0F90` to `0x02318F60`.
+`0x023291F0` initializes the request. The app hash starts at byte 0.
+The internal queue record adds `-1` at `+0x14` and zero at `+0x18`
+(`0x02309DD0`). These two values fall outside the input. The role of bytes
+`0x04..0x13` in selecting a phone route remains unknown.
+
+The game accepted `(0xC44A10D7, 0, 0)`. The phone controller byte at
+`+0x3A` changed from 1 to 2. The home and call models remained unregistered
+and the screenshot showed no phone UI. The live app table contained 13
+entries and no direct call entry. XML 000785 and the live graph put
+`to_app_calls` (`0x33AC4916`) on `phone_launcher` (`0xDAF7463E`).
+It targets `app_calls` (`0x317631A1`). XML 000985 leads to
+`SCRN_App_Calls` (`0x56D7EC50`). XML 000175 uses one changing call icon.
+No independent duration field or pair of answer and decline events was
+identified. See the [Contacts analysis](phone-contacts-1.0.2.1.md) for
+the script controller's selection requirements.
+
+The live `UiCallScreen` descriptor matches resource `0x31DD38` (payload
+`0x58`). Add 8 bytes to the VM offsets below for the object header.
+MOBILE takes a two-cell ped handle. CREATE reads state at argument byte
+`0x18` and model at `0x30`. Screenshots confirmed looking at the handset
+(4, with transient 5) and holding it to the ear (7). Lowering (8) and
+destroying the task returned the ped to idle (-1). The Luau prompts use
+the native group API independently of screen registration.
+
+### Notifications and sound
+
+The provider binding `0x82EA56E5` resolved to class `0x16978FA7`
+(resource `0x3A0260`). Its list at object `+0x28` was empty.
+XML 000136 and class metadata identify `CondensedMessage` discriminator
+`0xE6C53148`, class `0x4C7E4923`, resource `0x385498`, payload `0x68`.
+Object offsets include the header.
+
+| Field | Offset |
+| --- | --- |
+| `_uId` | `0x08` |
+| `_headerText` | `0x14` |
+| `_dynamicContentList` | `0x28` |
+| `_appTiledTextureId` | `0x30` |
+| `_contactTiledTextureId` | `0x38` |
+| `_enterAnimationType` | `0x68` |
+
+No live instance was observed to verify nested content construction, GC
+ownership or the animation enum. The implementation keeps the native Type 12
+card. A DevBridge screenshot confirmed the sender and message in the upper
+right. That probe omitted the avatar.
+
+The string at RVA `0x0677A662` identifies `Phone_SoundSet_Default`
+(`0x028C8633`). Its category 1 dictionary contains 33 entries.
+`_AUDIO_SOUNDBANK_CREATE` resolved the bank. Each cue passed the membership,
+prepared and playing checks. The engine accepted voice handle zero.
+
+| Cue | Hash | Observed playback |
+| --- | --- | --- |
+| `notification` | `0x175D347A` | Playing at 0.77 s, finished by 1.77 s |
+| `phone_default_ring` | `0xE078DA14` | Playing at 1.77 s, stopped explicitly |
+| `hang_up` | `0xC45824E7` | Playing at 0.12 s, finished by 0.77 s |
+
+The zeroed options struct starts with an 8-byte header followed by a
+16-byte-aligned payload. PLAY reads an aligned vector at payload `+0x20`.
+The notification also played when prepared and started in one eval.
+These checks measure engine playback only. No connect cue was verified.
 
 ## Save slots stay out of this path
 
@@ -38,8 +103,8 @@ here:
 
 HUD hint message type 7 (`VISE::_SHOW_HINT`, `0x56495345484E5431`) posts a box
 and does not write the phone's saved message tables. Title may be empty. Body
-is required. Seconds stay in 0..60. The phone notify hook asks for 6 seconds
-and puts the style flags in the message field at `+0x34`.
+is required. Seconds stay in 0..60. The production phone notify hook uses a
+four-second Type 12 card and requests the notification cue for the SMS flag.
 
 Text labels (`VISE::_SET_TEXT_LABEL` / `VISE::_CLEAR_TEXT_LABEL`) swap a
 pointer on a loaded label and put the old pointer back on clear. A missing

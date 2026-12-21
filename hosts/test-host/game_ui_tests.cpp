@@ -7065,6 +7065,136 @@ bool test_phone_wallpaper()
     return true;
 }
 
+struct PhoneNativeProbe {
+    uint64_t hash;
+    int32_t result;
+    uint32_t calls = 0u;
+    NativeCallContext last{};
+    bool options_ok = true;
+
+    static vise_status_t invoke(void* user, NativeCallContext& args) noexcept
+    {
+        auto& probe = *static_cast<PhoneNativeProbe*>(user);
+        probe.last = args;
+        ++probe.calls;
+        if (probe.hash == 0x6471F11FF69D8A77ull) {
+            args.set_return_u64(0x123456789ABCDEF0ull);
+            args.set_return_u64(0xFEDCBA9876543210ull, 1);
+        } else if (probe.hash == 0xC9C4698B309482AEull) {
+            args.set_return_u64(0x27FF07A669B198F4ull);
+        } else {
+            if (probe.hash == 0xEA8BDD2E7DA931BAull || probe.hash == 0x8EC3AB43B3C128B2ull) {
+                const auto* ptr = static_cast<const unsigned char*>(args.arg_ptr(args.arg_count - 1u));
+                probe.options_ok = ptr && reinterpret_cast<uintptr_t>(ptr) % 16u == 8u &&
+                    std::all_of(ptr, ptr + 80, [](unsigned char c) { return c == 0; });
+            }
+            args.set_return_i32(probe.result);
+        }
+        return VISE_OK;
+    }
+};
+
+bool test_phone_handset_and_sounds()
+{
+    reset_fake();
+    NativeRegistry natives;
+    PhoneNativeProbe ped{0x6471F11FF69D8A77ull, 0}, model{0xC9C4698B309482AEull, 0};
+    PhoneNativeProbe allowed{0xC8FCA87ACD4A3FA2ull, 1}, state{0xA0567FFC02A30D36ull, -1};
+    PhoneNativeProbe create{0x2EFDEBB5CEDC5AA1ull, 0}, set{0xC0E4642E65478112ull, 0};
+    PhoneNativeProbe destroy{0x90BBF18029130F9Dull, 0}, bank{0x75974C32670BA685ull, 3};
+    PhoneNativeProbe exists{0xD98399CEB2DD4D4Bull, 1}, drop_bank{0x8CEF1452C8BFAFA2ull, 0};
+    PhoneNativeProbe sound{0xEA8BDD2E7DA931BAull, 0}, prepare{0x7D02B81E75B54F63ull, 0};
+    PhoneNativeProbe play{0x8EC3AB43B3C128B2ull, 0}, playing{0xCC76678D9B79D22Dull, 1};
+    PhoneNativeProbe stop{0x39C7B1995522E6E6ull, 0}, cleanup{0x06400395719392FDull, 0};
+    for (auto* stub : {&ped, &model, &allowed, &state, &create, &set, &destroy, &bank, &exists,
+                       &drop_bank, &sound, &prepare, &play, &playing, &stop, &cleanup})
+        CHECK(natives.register_native(stub->hash, &PhoneNativeProbe::invoke, stub) == VISE_OK);
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &natives);
+    runtime.phone_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t id = 0;
+    auto ring = [&]() {
+        return api->phone_call_show(api->ctx, "Leti", "Incoming call", 0, 0,
+                                    VISE_GAMEUI_PHONE_CALL_RINGING, &id);
+    };
+    CHECK(!game_ui_phone_sound(runtime, phone_ring_sound));
+    CHECK(ring() == VISE_ERR_UNAVAILABLE && id != 0);
+    CHECK(create.calls == 1 && create.last.arg_count == 8);
+    CHECK(create.last.arg_u64(0) == 0x123456789ABCDEF0ull);
+    CHECK(create.last.arg_u64(1) == 0xFEDCBA9876543210ull);
+    CHECK(create.last.arg_i32(2) == 0 && create.last.arg_i32(3) == 4);
+    CHECK(create.last.arg_f32(4) == -1.0f && create.last.arg_i32(5) == 0);
+    CHECK(create.last.arg_u64(6) == 0x27FF07A669B198F4ull && create.last.arg_i32(7) == 0);
+    CHECK(game_ui_phone_sound(runtime, phone_ring_sound));
+    CHECK(game_ui_phone_sound(runtime, phone_ring_sound));
+    CHECK(bank.calls == 1 && bank.last.arg_u64(0) == 0x028C8633u && bank.last.arg_i32(1) == 0);
+    CHECK(sound.last.arg_i32(0) == 3 && sound.last.arg_u64(1) == 0xE078DA14u);
+    CHECK(sound.options_ok && play.options_ok && play.calls == 1 && prepare.calls == 1);
+    CHECK(runtime.phone_ringtone.sound == 0 && runtime.phone_ringtone.ringing_call == id);
+    CHECK(api->phone_call_update(api->ctx, id, nullptr, "00:00", 0, 0,
+                                 VISE_GAMEUI_PHONE_CALL_CONNECTED) == VISE_ERR_UNAVAILABLE);
+    CHECK(set.calls == 0 && runtime.phone_handset.call_id == id);
+    state.result = 4;
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.phone_handset.seen && runtime.phone_handset.at_ear);
+    CHECK(set.calls == 1 && set.last.arg_i32(2) == 7);
+    CHECK(stop.calls == 1 && cleanup.calls == 1 && drop_bank.calls == 1);
+    CHECK(stop.last.arg_i32(0) == 0 && stop.last.arg_i32(1) == 0);
+    state.result = 7;
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK);
+    CHECK(set.calls == 2 && set.last.arg_i32(2) == 8 && destroy.calls == 1);
+    CHECK(destroy.last.arg_count == 4 && !destroy.last.arg_i32(2) && !destroy.last.arg_i32(3));
+    CHECK(runtime.phone_handset.call_id == 0 && sound.last.arg_u64(1) == 0xC45824E7u);
+    runtime.phone_chime.started_ms = 0;
+    playing.result = 0;
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.phone_chime.sound == -1 && cleanup.calls == 2 && drop_bank.calls == 2);
+
+    NativeCallContext sms{};
+    CHECK(phone_sound_native(&runtime, sms) == VISE_ERR_INVALID_ARG);
+    sms.push_u64(phone_notification_sound);
+    exists.result = 0;
+    CHECK(phone_sound_native(&runtime, sms) == VISE_OK && !sms.return_i32());
+    CHECK(drop_bank.calls == 3 && sound.calls == 2);
+    exists.result = 1;
+    CHECK(phone_sound_native(&runtime, sms) == VISE_OK && sms.return_i32());
+    CHECK(sound.last.arg_u64(1) == 0x175D347Au);
+    runtime.phone_chime.started_ms = 0;
+    game_ui_game_thread_tick(runtime);
+    CHECK(cleanup.calls == 3 && drop_bank.calls == 4);
+    // A stock task is already active. Neither answer nor end may take it over.
+    state.result = 4;
+    CHECK(ring() == VISE_ERR_UNAVAILABLE);
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK);
+    CHECK(create.calls == 1 && destroy.calls == 1);
+    state.result = -1;
+    CHECK(ring() == VISE_ERR_UNAVAILABLE);
+    state.result = 5;
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK);
+    CHECK(create.calls == 2 && destroy.calls == 2 && play.calls == 3);
+    state.result = -1;
+    CHECK(ring() == VISE_ERR_UNAVAILABLE);
+    runtime.phone_handset.requested_ms = 0;
+    game_ui_game_thread_tick(runtime);
+    CHECK(!runtime.phone_handset.call_id);
+    state.result = 4;
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK && destroy.calls == 2);
+    // Shutdown is requested by a worker. Only the next game tick may free live resources.
+    state.result = -1;
+    CHECK(ring() == VISE_ERR_UNAVAILABLE && game_ui_phone_sound(runtime, phone_ring_sound));
+    state.result = 4;
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+    CHECK(destroy.calls == 2 && cleanup.calls == 3 && runtime.phone_resources_live.load());
+    game_ui_game_thread_tick(runtime);
+    CHECK(destroy.calls == 3 && cleanup.calls == 4 && drop_bank.calls == 5);
+    CHECK(!runtime.phone_resources_live.load() && !runtime.phone_handset.call_id);
+    CHECK(!game_ui_phone_sound(runtime, phone_notification_sound));
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
 bool test_phone_call_screen()
 {
     reset_fake();
@@ -11221,7 +11351,7 @@ int main()
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
         !test_phone_contacts_bridge() || !test_phone_contacts_callable() ||
         !test_phone_contacts_item_source_sync() ||
-        !test_phone_wallpaper() || !test_phone_call_screen() ||
+        !test_phone_wallpaper() || !test_phone_handset_and_sounds() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid(0x28u) || !test_phone_app_grid(0x30u) || !test_phone_app_clone() || !test_phone_app_multipage() ||
         !test_phone_column_slot() ||

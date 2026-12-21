@@ -1049,7 +1049,7 @@ static_assert(vise::core::phone_call_ringing == VISE_GAMEUI_PHONE_CALL_RINGING);
 static_assert(vise::core::phone_call_active == VISE_GAMEUI_PHONE_CALL_CONNECTED);
 static_assert(vise::core::phone_call_ended == VISE_GAMEUI_PHONE_CALL_ENDED);
 
-uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t /*style*/)
+uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style)
 {
     auto* const live = static_cast<PhoneCommsLive*>(user);
     if (!live || !live->ui || !live->ui->notice_show || !body)
@@ -1062,6 +1062,8 @@ uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, 
         live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title, body, 0u, 4.0f, nullptr, 0u, &id);
     if (status != VISE_OK || id == 0u)
         return 0u;
+    if ((style & vise::core::phone_notify_sms) != 0u)
+        (void)vise::core::game_ui_phone_sound(g_game_ui, vise::core::phone_notification_sound);
     return id;
 }
 
@@ -1113,6 +1115,8 @@ uint32_t phone_comms_call_show(void* user, const char* caller, const char* statu
         live->ui->ctx, caller, status, icon_key, 0u, VISE_GAMEUI_PHONE_CALL_RINGING, &id);
     if (result != VISE_OK && result != VISE_ERR_UNAVAILABLE)
         return 0u;
+    if (id)
+        (void)vise::core::game_ui_phone_sound(g_game_ui, vise::core::phone_ring_sound);
     return id;
 }
 
@@ -7748,6 +7752,8 @@ private:
             {
                 const vise_status_t phone_reg =
                     vise::core::register_phone_comms(native_registry, phone_comms_state);
+                (void)native_registry.register_native(0x5649534550485331ull,
+                    &vise::core::phone_sound_native, &g_game_ui, "VISE::_PHONE_PLAY_SOUND");
                 if (phone_reg == VISE_OK)
                     log(VISE_LOG_INFO, "phone comms: notifications, sms, and calls registered");
                 else
@@ -10547,7 +10553,7 @@ private:
             }
             if ((using_script_thread_hook || g_game_ui.map_rows_peek_only) &&
                 !vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
-                log(VISE_LOG_WARN, "game ui: texture set and map row picture cleanup incomplete");
+                log(VISE_LOG_WARN, "game ui: phone, texture set or map row picture cleanup incomplete");
             if (using_script_thread_hook) {
                 // Only a live script thread may drop completed task handles.
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);

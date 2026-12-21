@@ -76,18 +76,18 @@ The handle's fields are `id`, `name`, `subtitle`, and `native_id` (`nil` until t
 
 ## Notifications
 
-`contact:notify(body, opts?)` shows a banner, then a sound if `opts.sound` is a `.wav` or `.opus` path (`vise.audio.play`), and a short pad shake unless `opts.vibrate` is `false`. `opts.seconds` is how long the banner stays, clamped to 0..60 (default 4). `opts.title` defaults to the contact's name.
+`contact:notify(body, opts?)` requests a native Type 12 card. When the request succeeds, the library asks the game's phone soundbank to play `notification`. Pass `sound = false` to mute it or a `.wav` or `.opus` path to play a custom sound. Set `vibrate = false` to skip the short pad shake. The picture card accepts `seconds` from 0 to 60 (default 4). The title defaults to the contact's name.
 
-The banner tries a phone notification native when the host actually has one, then `require("ui_kit")` with kind `"banner"`, then `VISE::_SHOW_HINT`. Custom text is not written into the game save. Pass `deliver = true` and a real `message_hash` only when you mean `VISE::_ADD_TEXT_MESSAGE` to append one of the game's own messages. That write stays in the save. `label = true` with the same hash sets `VISE::_SET_TEXT_LABEL` for those words and clears the label when the script unloads. See [Phone text messages](../luau-cookbook.md) for what that hash is.
+The library tries the picture card first for contacts with an avatar, then `VISE::_PHONE_NOTIFY`, then the GameUI card API. The stock `CondensedMessage` path remains [unverified](../re-deep/phone-sms-notifs-1021.md). Custom text stays out of the game save. Pass `deliver = true` and a real `message_hash` only when you mean `VISE::_ADD_TEXT_MESSAGE` to append one of the game's own messages. That write stays in the save. `label = true` with the same hash sets `VISE::_SET_TEXT_LABEL` for those words and clears the label when the script unloads. See [Phone text messages](../luau-cookbook.md) for what that hash is.
 
 ## Calls
 
-`contact:call_incoming(opts?)` rings. The screen shows Answer and Decline. `contact:answer`, `decline`, and `hangup` do the same thing from script, which is what a test or a hotkey should call.
+`PhoneComms.incoming_call(contactOrId, opts?)` and `contact:call_incoming(opts?)` start an incoming call. The library requests native **Answer** and **Decline** prompts. Answering replaces them with **Hang up**. Scripts can also call `contact:answer()`, `contact:decline()`, and `contact:hangup()`.
 
 | Option | Meaning |
 |---|---|
 | `timeout_ms` | Missed if nobody answers. Default 20000. |
-| `ringtone` | A `.wav` or `.opus` path, replayed while it rings. |
+| `ringtone` | A `.wav` or `.opus` path to override the incoming call's native `phone_default_ring`. |
 | `missed_text` | Thread line after a miss. Default `"Missed your call."`. `""` or `false` skips the line. The missed banner still shows. |
 | `lines` | `{ text, delay_ms?, audio?, duration_ms? }` spoken after the call connects, via `vise.subtitle.show` and `vise.audio.play`. |
 | `on_answer(contact)` | Player answered an incoming ring. |
@@ -96,13 +96,11 @@ The banner tries a phone notification native when the host actually has one, the
 
 `contact:start_call(opts?)` is the outgoing side. It shows Calling…, then connects after `connect_ms` (default 700). Do not call it from anywhere except `on_call` and your own script. `start_call` does not call `on_call`.
 
-`contact:call_info()` is `nil` when this contact is not in the live call, otherwise `{ phase = "ringing"|"connected", direction = "in"|"out", elapsed_ms, status }`. `elapsed_ms` counts from the moment the call connects.
+`contact:call_info()` is `nil` when this contact is not in the live call, otherwise `{ phase = "ringing"|"connected", direction = "in"|"out", elapsed_ms, status }`. `elapsed_ms` counts from the moment the call connects. The connected status updates once a second as `mm:ss`. Dialogue uses subtitles.
 
 `hangup` ends a connected call with `"hangup"`, an incoming ring with `"decline"`, and an outgoing ring with `"cancel"`. A timeout ends with `"timeout"`. A second incoming call while one is already up returns `false, "busy"`, shows a missed banner, and files the missed line. It does not emit `call_started` or `call_ended`, and it does not replace the live call.
 
-The native call screen is updated with `vise.gameui.phone.call_show` / `call_update` / `call_end` when that bridge is present. The script's own screen still runs when the native screen is unavailable.
-
-While the phone screen is up, Up/Down or Left/Right move the highlight, Enter or A accepts, Backspace or B goes back (and declines or hangs up on a call). With no overlay, the same choices open in the game's list menu.
+On 1.0.2.1 the bridge can raise an idle handset, move it to the player's ear on answer, and lower it at the end. The game must register `UiCallScreen` before the bridge can display the caller, avatar and status there. Launching that scene from a closed phone remains unresolved. Check `vise.gameui.phone.call_state().applied` to see whether the override took effect. The prompts work independently of the scene. Calls have no overlay or list-menu fallback.
 
 ## Messages app
 
@@ -129,4 +127,4 @@ Other scripts can listen with `vise.events.on`. Payloads are plain tables (id, n
 
 ## Drawing
 
-The thread, the hub, and the call are drawn in the phone rectangle from [`phone_app.luau`](../../scripts/lib/phone_app.luau) when `vise.ui.available()` was true at the moment this module loaded (`enable_overlay` in `vise.ini`, as in [Phone](phone.md)). Incoming lines sit on the left, the player's on the right, and the reply labels are buttons under the thread. Without the overlay, input falls through to the list menu in [`list_menu_helpers.luau`](../../scripts/lib/list_menu_helpers.luau). Banners go through the [UI kit](kit.md) when the game can show one.
+The thread and hub can use the phone rectangle from [`phone_app.luau`](../../scripts/lib/phone_app.luau) when `vise.ui.available()` was true at module load. Incoming lines sit on the left and the player's on the right. Without the overlay, the thread and hub can use [`list_menu_helpers.luau`](../../scripts/lib/list_menu_helpers.luau).

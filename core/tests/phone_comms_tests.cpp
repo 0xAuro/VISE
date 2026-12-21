@@ -593,6 +593,9 @@ int test_calls()
     CHECK(mock.last_state == static_cast<int32_t>(phone_call_active));
     CHECK(mock.last_screen == mock.screen_id);
     CHECK(std::strcmp(mock.last_status, "Connected") == 0);
+    // Repeated answer polls must not restart the native handset transition.
+    CHECK(phone_call_state(native, phone_call_answer, phase, call_id, contact) == VISE_OK);
+    CHECK(phase == phone_call_active && call_id == id && mock.update_calls == 1);
     CHECK(phone_end_call(native, phone_end_decline, ended) == VISE_OK);
     CHECK(!ended);
     CHECK(phone_comms_call_info(native, info));

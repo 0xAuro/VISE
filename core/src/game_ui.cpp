@@ -12097,6 +12097,166 @@ vise_status_t VISE_CALL api_phone_overlay_set(
 // Native UiCallScreen (0xDD4396C6, class 0x15D17818) phone call support.
 // ---------------------------------------------------------------------------
 
+// AUDIO::_AUDIO_SOUNDBANK_* (1.0.2.1). The separate SOUND_SET natives
+// search a different table and cannot resolve Phone_SoundSet_Default.
+constexpr uint64_t bank_create = 0x75974C32670BA685ull;
+constexpr uint64_t bank_exists = 0xD98399CEB2DD4D4Bull;
+constexpr uint64_t bank_cleanup = 0x8CEF1452C8BFAFA2ull;
+constexpr uint64_t sound_create = 0xEA8BDD2E7DA931BAull;
+constexpr uint64_t sound_prepare = 0x7D02B81E75B54F63ull;
+constexpr uint64_t sound_play = 0x8EC3AB43B3C128B2ull;
+constexpr uint64_t sound_playing = 0xCC76678D9B79D22Dull;
+constexpr uint64_t sound_stop = 0x39C7B1995522E6E6ull;
+constexpr uint64_t sound_cleanup = 0x06400395719392FDull;
+
+void release_phone_sound(GameUiRuntime& runtime, GameUiRuntime::PhoneSound& voice) noexcept
+{
+    if (voice.sound >= 0) {
+        NativeCallContext stop{};
+        stop.push_i32(voice.sound);
+        stop.push_i32(0);
+        (void)invoke_native(runtime, sound_stop, stop);
+        NativeCallContext cleanup{};
+        cleanup.push_i32(voice.sound);
+        (void)invoke_native(runtime, sound_cleanup, cleanup);
+    }
+    if (voice.bank >= 0) {
+        NativeCallContext cleanup{};
+        cleanup.push_i32(voice.bank);
+        (void)invoke_native(runtime, bank_cleanup, cleanup);
+    }
+    voice = {};
+}
+
+void tick_phone_sound(GameUiRuntime& runtime, GameUiRuntime::PhoneSound& voice) noexcept
+{
+    if (voice.sound < 0)
+        return;
+    if (voice.ringing_call && (runtime.phone_disabled.load() || !runtime.phone_ready.load() ||
+                               runtime.phone_call_live_id.load() != voice.ringing_call ||
+                               runtime.phone_call_live_state.load() != VISE_GAMEUI_PHONE_CALL_RINGING)) {
+        release_phone_sound(runtime, voice);
+        return;
+    }
+    // IS_PLAYING is false in the submission frame, even for a prepared cue.
+    if (phone_now_ms() - voice.started_ms < 250u)
+        return;
+    NativeCallContext playing{};
+    playing.push_i32(voice.sound);
+    if (invoke_native(runtime, sound_playing, playing) != VISE_OK || !playing.return_i32())
+        release_phone_sound(runtime, voice);
+}
+
+// 1.0.2.1 MOBILE takes a two-slot ped handle. CREATE skips the following
+// slot and reads the state at byte 0x18, the model at 0x30.
+constexpr uint64_t player_ped_native = 0x6471F11FF69D8A77ull;
+constexpr uint64_t mobile_can_use = 0xC8FCA87ACD4A3FA2ull;
+constexpr uint64_t mobile_model = 0xC9C4698B309482AEull;
+constexpr uint64_t mobile_state = 0xA0567FFC02A30D36ull;
+constexpr uint64_t mobile_set = 0xC0E4642E65478112ull;
+constexpr uint64_t mobile_create = 0x2EFDEBB5CEDC5AA1ull;
+constexpr uint64_t mobile_destroy = 0x90BBF18029130F9Dull;
+
+NativeCallContext handset_args(const GameUiRuntime::PhoneHandset& task) noexcept
+{
+    NativeCallContext args{};
+    args.push_u64(task.ped[0]);
+    args.push_u64(task.ped[1]);
+    return args;
+}
+
+bool handset_player(GameUiRuntime& runtime, GameUiRuntime::PhoneHandset& task) noexcept
+{
+    NativeCallContext player{};
+    if (invoke_native(runtime, player_ped_native, player) != VISE_OK ||
+        player.return_count < 2u || !player.return_u64())
+        return false;
+    task.ped = {player.return_u64(), player.return_u64(1)};
+    return true;
+}
+
+void start_handset(GameUiRuntime& runtime, uint32_t id) noexcept
+{
+    if (!runtime.natives || !runtime.natives->contains(mobile_destroy) ||
+        !runtime.natives->contains(mobile_set) || runtime.phone_disabled.load() ||
+        runtime.phone_home.load() || runtime.phone_handset.call_id || runtime.texture_sets_closing.load())
+        return;
+    GameUiRuntime::PhoneHandset task{};
+    if (!handset_player(runtime, task))
+        return;
+    auto state = handset_args(task);
+    auto allowed = handset_args(task);
+    auto model = handset_args(task);
+    if (invoke_native(runtime, mobile_state, state) != VISE_OK || state.return_i32() != -1 ||
+        invoke_native(runtime, mobile_can_use, allowed) != VISE_OK || !allowed.return_i32() ||
+        invoke_native(runtime, mobile_model, model) != VISE_OK || !model.return_u64())
+        return;
+    auto create = handset_args(task);
+    create.push_i32(0);
+    create.push_i32(4); // look at handset
+    create.push_f32(-1.0f);
+    create.push_i32(0);
+    create.push_u64(model.return_u64());
+    create.push_i32(0);
+    if (invoke_native(runtime, mobile_create, create) == VISE_OK) {
+        task.call_id = id;
+        task.requested_ms = phone_now_ms();
+        runtime.phone_handset = task;
+        runtime.phone_resources_live.store(true);
+    }
+}
+
+void sync_handset(GameUiRuntime& runtime, bool closing = false) noexcept
+{
+    tick_phone_sound(runtime, runtime.phone_ringtone);
+    auto& task = runtime.phone_handset;
+    if (!task.call_id)
+        return;
+    const bool ending = closing || runtime.phone_call_live_id.load() != task.call_id ||
+                        runtime.phone_disabled.load() || !runtime.phone_ready.load();
+    const bool connected = runtime.phone_call_live_state.load() == VISE_GAMEUI_PHONE_CALL_CONNECTED;
+    GameUiRuntime::PhoneHandset player{};
+    auto current = handset_args(task);
+    if (!handset_player(runtime, player) || player.ped != task.ped ||
+        invoke_native(runtime, mobile_state, current) != VISE_OK) {
+        task = {};
+        return;
+    }
+    const int32_t state = current.return_i32();
+    // CREATE can return before the task appears. A same-frame answer or
+    // decline still needs to be delivered once the handset is raised.
+    if (!closing && state == -1 && !task.seen && phone_now_ms() - task.requested_ms < 1500u)
+        return;
+    // While raising the phone the game can report 5. Leave other tasks alone.
+    if (state != 4 && state != 5 && state != 7) {
+        task = {};
+        return;
+    }
+    task.seen = true;
+    if (!ending && task.at_ear == connected)
+        return;
+    auto set = handset_args(task);
+    set.push_i32(ending ? 8 : (connected ? 7 : 4));
+    const auto result = invoke_native(runtime, mobile_set, set);
+    if (ending) {
+        auto destroy = handset_args(task);
+        destroy.push_i32(0);
+        destroy.push_i32(0);
+        task = {};
+        (void)invoke_native(runtime, mobile_destroy, destroy);
+    } else if (result == VISE_OK) {
+        task.at_ear = connected;
+    }
+}
+
+void release_phone_resources(GameUiRuntime& runtime) noexcept
+{
+    release_phone_sound(runtime, runtime.phone_chime);
+    release_phone_sound(runtime, runtime.phone_ringtone);
+    sync_handset(runtime, true);
+    runtime.phone_resources_live.store(false);
+}
+
 void phone_call_sync_atomics_locked(GameUiRuntime& runtime) noexcept
 {
     runtime.phone_call_live_state.store(runtime.phone_call.state, std::memory_order_release);
@@ -12802,6 +12962,10 @@ vise_status_t VISE_CALL api_phone_call_show(
     *out_id = id;
 
     const uint64_t screen = phone_call_resolve_screen(*runtime);
+    if (runtime->phone_handset.call_id)
+        runtime->phone_handset.call_id = id;
+    else if (screen == 0u)
+        start_handset(*runtime, id);
     if (screen == 0u) {
         char line[180] = {};
         std::snprintf(
@@ -12891,6 +13055,7 @@ vise_status_t VISE_CALL api_phone_call_update(
         phone_call_sync_atomics_locked(*runtime);
     }
 
+    sync_handset(*runtime);
     const uint64_t screen = phone_call_resolve_screen(*runtime);
     if (screen == 0u)
         return VISE_ERR_UNAVAILABLE;
@@ -12923,6 +13088,9 @@ vise_status_t VISE_CALL api_phone_call_end(void* ctx, uint32_t id) noexcept
         phone_call_sync_atomics_locked(*runtime);
     }
 
+    sync_handset(*runtime);
+    if (prev.state == VISE_GAMEUI_PHONE_CALL_CONNECTED)
+        (void)game_ui_phone_sound(*runtime, phone_hangup_sound);
     const uint64_t screen = runtime->phone_call_screen.load(std::memory_order_acquire);
     if (screen != 0u && prev.applied) {
         struct RestoreCall {
@@ -20794,8 +20962,82 @@ void game_ui_set_phone_pad_source(GameUiPhonePadFn fn) noexcept
     g_phone_pad_source.store(fn, std::memory_order_release);
 }
 
+bool game_ui_phone_sound(GameUiRuntime& runtime, uint32_t cue) noexcept
+{
+    if (!runtime.natives || !runtime.thread_ready || !runtime.thread_ready() ||
+        runtime.texture_sets_closing.load() ||
+        !runtime.natives->contains(bank_cleanup) || !runtime.natives->contains(sound_cleanup) ||
+        !runtime.natives->contains(sound_stop) || !runtime.natives->contains(sound_playing))
+        return false;
+    const bool ring = cue == phone_ring_sound;
+    if (!ring && cue != phone_notification_sound && cue != phone_hangup_sound)
+        return false;
+    const uint32_t owner = ring ? runtime.phone_call_live_id.load() : 0u;
+    if (ring && (!owner || runtime.phone_call_live_state.load() != VISE_GAMEUI_PHONE_CALL_RINGING))
+        return false;
+    auto& voice = ring ? runtime.phone_ringtone : runtime.phone_chime;
+    if (ring && owner == voice.ringing_call)
+        return true;
+    release_phone_sound(runtime, voice);
+
+    NativeCallContext bank{};
+    bank.push_u64(0x028C8633u); // joaat("Phone_SoundSet_Default")
+    bank.push_i32(0);
+    if (invoke_native(runtime, bank_create, bank) != VISE_OK || !bank.return_count ||
+        bank.return_i32() < 0)
+        return false;
+    voice.bank = bank.return_i32();
+    auto fail = [&]() {
+        release_phone_sound(runtime, voice);
+        return false;
+    };
+    NativeCallContext exists{};
+    exists.push_i32(voice.bank);
+    exists.push_u64(cue);
+    if (invoke_native(runtime, bank_exists, exists) != VISE_OK || !exists.return_i32())
+        return fail();
+
+    // Script structs have an 8-byte header before their aligned payload.
+    // CREATE reads through payload+0x15, PLAY uses vmovaps at payload+0x20.
+    alignas(16) std::array<uint64_t, 11> options{};
+    NativeCallContext create{};
+    create.push_i32(voice.bank);
+    create.push_u64(cue);
+    create.push_ptr(options.data() + 1);
+    if (invoke_native(runtime, sound_create, create) != VISE_OK || !create.return_count ||
+        create.return_i32() < 0)
+        return fail();
+    voice.sound = create.return_i32();
+    NativeCallContext prepare{};
+    prepare.push_i32(voice.sound);
+    NativeCallContext play{};
+    play.push_i32(voice.sound);
+    play.push_ptr(options.data() + 1);
+    if (invoke_native(runtime, sound_prepare, prepare) != VISE_OK ||
+        invoke_native(runtime, sound_play, play) != VISE_OK)
+        return fail();
+    voice.ringing_call = owner;
+    voice.started_ms = phone_now_ms();
+    runtime.phone_resources_live.store(true);
+    return true;
+}
+
+vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept
+{
+    if (!user || ctx.arg_count != 1u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_u64(game_ui_phone_sound(*static_cast<GameUiRuntime*>(user),
+                                           static_cast<uint32_t>(ctx.arg_u64(0))) ? 1u : 0u);
+    return VISE_OK;
+}
+
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    tick_phone_sound(runtime, runtime.phone_chime);
+    sync_handset(runtime);
+    if (runtime.phone_resources_live.load() && !runtime.phone_handset.call_id &&
+        runtime.phone_chime.sound < 0 && runtime.phone_ringtone.sound < 0)
+        runtime.phone_resources_live.store(false);
     phone_nav_tick(runtime);
     bool pause_needs_clear = false;
     {
@@ -20823,6 +21065,7 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
         return;
     }
     runtime.texture_sets_closing.store(true, std::memory_order_release);
+    release_phone_resources(runtime);
     // Holds left in place (wrong thread, or release returned 0) must be tried
     // again on a later tick. Marking the request done would skip that.
     const bool texture_sets_clear = release_texture_sets(runtime);
@@ -20859,7 +21102,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
                !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
     };
     runtime.texture_sets_closing.store(true, std::memory_order_release); // no new holds
-    bool any = false;
+    bool any = runtime.phone_resources_live.load();
     {
         std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
         for (const auto& held : runtime.texture_sets)
@@ -20887,6 +21130,8 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
 {
+    if (runtime.thread_ready && runtime.thread_ready())
+        release_phone_resources(runtime);
     {
         std::lock_guard<std::mutex> guard(runtime.picture_write_mutex);
         runtime.picture_ready.store(false, std::memory_order_release);

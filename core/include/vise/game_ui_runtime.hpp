@@ -307,8 +307,13 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept;
 
 // Drain queued row pictures and answer shutdown requests on the game thread.
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
+inline constexpr uint32_t phone_notification_sound = 0x175D347Au;
+inline constexpr uint32_t phone_ring_sound = 0xE078DA14u;
+inline constexpr uint32_t phone_hangup_sound = 0xC45824E7u;
+bool game_ui_phone_sound(GameUiRuntime& runtime, uint32_t cue) noexcept;
+vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept;
 
-// Ask the next game-thread tick to release texture sets and row pictures.
+// Ask the next game-thread tick to release phone tasks, sounds, texture sets and row pictures.
 // Returns false on timeout or a failed picture release.
 bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept;
 
@@ -593,6 +598,24 @@ struct GameUiRuntime {
     std::atomic<uint32_t> phone_call_live_id{0u};
     std::atomic<uint32_t> phone_call_live_applied{0u};
     std::atomic<uint32_t> phone_call_live_on_call{0u};
+    // Game thread only. VM registration callbacks never invoke MOBILE natives.
+    struct PhoneHandset {
+        uint32_t call_id = 0u;
+        std::array<uint64_t, 2> ped{};
+        uint64_t requested_ms = 0u;
+        bool seen = false;
+        bool at_ear = false;
+    };
+    PhoneHandset phone_handset{};
+    struct PhoneSound {
+        int32_t bank = -1;
+        int32_t sound = -1;
+        uint32_t ringing_call = 0u;
+        uint64_t started_ms = 0u;
+    };
+    PhoneSound phone_chime{};
+    PhoneSound phone_ringtone{};
+    std::atomic<bool> phone_resources_live{false};
     std::mutex phone_mutex; // guards the fields below
     struct PhoneCallState {
         uint32_t id = 0u;
