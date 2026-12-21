@@ -2712,37 +2712,7 @@ void pose_fk_apply_thunk(void* raw)
     // group+0x6C is a u16 bone count. A cutscene, streamed, or non-human
     // skeleton that does not match this layout must miss. Channel indices
     // must not invent a write window of their own.
-    constexpr std::size_t kGroupCountOffset = 0x14u;
-    constexpr std::size_t kGroupArrayOffset = 0x18u;
-    constexpr std::size_t kGroupBoneCountOffset = 0x6Cu;
-    constexpr uint32_t kMaxGroups = 64u;
-    constexpr std::size_t kMaxBones = 4096u;
-    const auto state_bytes = reinterpret_cast<uintptr_t>(ctx.state);
-    if (!is_readable_addr(state_bytes + kGroupCountOffset, sizeof(uint32_t)))
-        return;
-    uint32_t group_count = 0u;
-    std::memcpy(&group_count, reinterpret_cast<const uint8_t*>(ctx.state) + kGroupCountOffset,
-                sizeof(group_count));
-    if (group_count == 0u || group_count > kMaxGroups)
-        return;
-    const std::size_t group_bytes = static_cast<std::size_t>(group_count) * sizeof(uintptr_t);
-    if (!is_readable_addr(state_bytes + kGroupArrayOffset, group_bytes))
-        return;
-
-    std::size_t bone_count = 0u;
-    const auto* group_ptrs = reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<const uint8_t*>(ctx.state) + kGroupArrayOffset);
-    for (uint32_t g = 0u; g < group_count; ++g) {
-        const uintptr_t group = group_ptrs[g];
-        if (!is_readable_addr(group, kGroupBoneCountOffset + sizeof(uint16_t)))
-            return;
-        uint16_t count = 0u;
-        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + kGroupBoneCountOffset,
-                    sizeof(count));
-        if (count > kMaxBones || bone_count > kMaxBones - count)
-            return;
-        bone_count += count;
-    }
+    const uint32_t bone_count = vise::pose_skeleton_bone_count(ctx.state, &is_readable_addr);
     if (bone_count == 0u)
         return;
     const std::size_t record_bytes = bone_count * sizeof(vise::ChannelRecord);
@@ -2794,32 +2764,42 @@ struct AnimPoseBridge {
     struct PedResolveCtx {
         PedFromHandleFn ped_from_handle = nullptr;
         PedSkeletonOfFn ped_skeleton_of = nullptr;
-        uint64_t ped_id = 0u;
+        uint64_t ped_lo = 0u;
+        uint64_t ped_hi = 0u;
         uint64_t out_state = 0u;
+        uint32_t out_bone_count = 0u;
     };
 
     static void resolve_pose_state_thunk(void* raw)
     {
         auto& ctx = *static_cast<PedResolveCtx*>(raw);
-        void* ped_ptr = nullptr;
-        if (ctx.ped_from_handle) {
-            const uint64_t handle[2] = {ctx.ped_id, 0u};
-            ped_ptr = ctx.ped_from_handle(handle);
-        }
-        if (!ped_ptr && ctx.ped_id >= 0x100000000ULL &&
-            is_readable_addr(static_cast<uintptr_t>(ctx.ped_id), 0x100u)) {
-            ped_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.ped_id));
-        }
-        if (!ped_ptr || !ctx.ped_skeleton_of)
-            return;
-        void* const state = ctx.ped_skeleton_of(ped_ptr);
-        if (state && is_readable_addr(reinterpret_cast<uintptr_t>(state), 0x200u))
-            ctx.out_state = reinterpret_cast<uint64_t>(state);
+        vise::PoseResolveFns fns;
+        fns.ped_from_handle = ctx.ped_from_handle;
+        fns.ped_skeleton_of = ctx.ped_skeleton_of;
+        fns.readable = &is_readable_addr;
+        const vise::PoseResolveResult resolved = vise::resolve_pose_ped(ctx.ped_lo, ctx.ped_hi, fns);
+        if (resolved.state != nullptr)
+            ctx.out_state = reinterpret_cast<uint64_t>(resolved.state);
+        ctx.out_bone_count = resolved.bone_count;
+    }
+
+    static PedResolveCtx resolve_handle_locked(const AnimPoseBridge& self, uint64_t ped_lo, uint64_t ped_hi)
+    {
+        PedResolveCtx rctx;
+        rctx.ped_from_handle = self.ped_from_handle;
+        rctx.ped_skeleton_of = self.ped_skeleton_of;
+        rctx.ped_lo = ped_lo;
+        rctx.ped_hi = ped_hi;
+        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+        if (fault.faulted)
+            rctx.out_state = 0u;
+        return rctx;
     }
 
     struct OwnerPedEntry {
         uint64_t owner = 0u;
-        uint64_t ped_key = 0u;
+        uint64_t ped_lo = 0u;
+        uint64_t ped_hi = 0u;
         uint64_t state_addr = 0u;
         float weight = 1.0f;
         vise::PoseBlend blend = vise::PoseBlend::replace;
@@ -2833,17 +2813,22 @@ struct AnimPoseBridge {
     AnimPoseHookState* hook_state = nullptr;
     std::mutex mutex{};
     std::vector<OwnerPedEntry> entries{};
-    vise_anim_pose_api_v1 api_table{};
+    vise::AnimPoseApiExt api_table{};
 
     AnimPoseBridge() noexcept
     {
-        api_table.size = static_cast<uint32_t>(sizeof(vise_anim_pose_api_v1));
-        api_table.reserved = 0u;
-        api_table.ctx = this;
-        api_table.set_override = &AnimPoseBridge::c_set_override;
-        api_table.clear_ped = &AnimPoseBridge::c_clear_ped;
-        api_table.clear_owner = &AnimPoseBridge::c_clear_owner;
-        api_table.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+        api_table.base.size = static_cast<uint32_t>(sizeof(api_table));
+        api_table.base.reserved = 0u;
+        api_table.base.ctx = this;
+        api_table.base.set_override = &AnimPoseBridge::c_set_override;
+        api_table.base.clear_ped = &AnimPoseBridge::c_clear_ped;
+        api_table.base.clear_owner = &AnimPoseBridge::c_clear_owner;
+        api_table.base.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+        api_table.set_override_handle = &AnimPoseBridge::c_set_override_handle;
+        api_table.clear_ped_handle = &AnimPoseBridge::c_clear_ped_handle;
+        api_table.clear_bone_handle = &AnimPoseBridge::c_clear_bone_handle;
+        api_table.bone_count = &AnimPoseBridge::c_bone_count;
+        api_table.resolve_bone_name = &AnimPoseBridge::c_resolve_bone_name;
     }
 
     void locate(uint64_t image_base, uint32_t image_size) noexcept
@@ -2903,10 +2888,18 @@ struct AnimPoseBridge {
         }
     }
 
-    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
-                                                  const vise_anim_pose_override_v1* ov) noexcept
+    static bool entry_matches(const OwnerPedEntry& entry, uint64_t ped_lo, uint64_t ped_hi,
+                              uint64_t state_addr) noexcept
     {
-        if (!ctx || !ov || ped == 0u || owner_tag == 0u)
+        if (entry.ped_lo == ped_lo && entry.ped_hi == ped_hi)
+            return true;
+        return state_addr != 0u && entry.state_addr == state_addr;
+    }
+
+    static vise_status_t set_override_impl(void* ctx, uint64_t ped_lo, uint64_t ped_hi, uint64_t owner_tag,
+                                           const vise_anim_pose_override_v1* ov) noexcept
+    {
+        if (!ctx || !ov || owner_tag == 0u || (ped_lo == 0u && ped_hi == 0u))
             return VISE_ERR_INVALID_ARG;
         constexpr uint32_t kKnownPoseFlags =
             VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
@@ -2934,9 +2927,10 @@ struct AnimPoseBridge {
         if (!self.ensure_installed_locked())
             return VISE_ERR_UNAVAILABLE;
 
-        PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
-        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
-        if (fault.faulted || rctx.out_state == 0u)
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        if (rctx.out_bone_count > 0u && ov->bone >= rctx.out_bone_count)
             return VISE_ERR_NOT_FOUND;
 
         vise::BoneOverride bone{};
@@ -2950,32 +2944,37 @@ struct AnimPoseBridge {
             bone.scale = {ov->scale_x, ov->scale_y, ov->scale_z};
 
         OwnerPedEntry* target_entry = nullptr;
-        for (auto& e : self.entries) {
-            if (e.owner == owner_tag && (e.ped_key == ped || e.state_addr == rctx.out_state)) {
-                e.ped_key = ped;
-                e.state_addr = rctx.out_state;
-                target_entry = &e;
+        for (auto& entry : self.entries) {
+            if (entry.owner == owner_tag && entry_matches(entry, ped_lo, ped_hi, rctx.out_state)) {
+                entry.ped_lo = ped_lo;
+                entry.ped_hi = ped_hi;
+                entry.state_addr = rctx.out_state;
+                target_entry = &entry;
                 break;
             }
         }
         if (!target_entry) {
-            self.entries.push_back(OwnerPedEntry{owner_tag, ped, rctx.out_state, ov->weight,
-                                                 (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
-                                                     ? vise::PoseBlend::additive
-                                                     : vise::PoseBlend::replace,
-                                                 ov->ttl_ms, {}});
+            OwnerPedEntry created;
+            created.owner = owner_tag;
+            created.ped_lo = ped_lo;
+            created.ped_hi = ped_hi;
+            created.state_addr = rctx.out_state;
+            created.weight = ov->weight;
+            created.blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u ? vise::PoseBlend::additive
+                                                                        : vise::PoseBlend::replace;
+            created.ttl_ms = ov->ttl_ms;
+            self.entries.push_back(std::move(created));
             target_entry = &self.entries.back();
         } else {
             target_entry->weight = ov->weight;
-            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
-                                      ? vise::PoseBlend::additive
-                                      : vise::PoseBlend::replace;
+            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u ? vise::PoseBlend::additive
+                                                                              : vise::PoseBlend::replace;
             target_entry->ttl_ms = ov->ttl_ms;
         }
         bool updated = false;
-        for (auto& b : target_entry->bones) {
-            if (b.bone == bone.bone) {
-                b = bone;
+        for (auto& stored : target_entry->bones) {
+            if (stored.bone == bone.bone) {
+                stored = bone;
                 updated = true;
                 break;
             }
@@ -2999,21 +2998,32 @@ struct AnimPoseBridge {
         return VISE_OK;
     }
 
-    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
+                                                  const vise_anim_pose_override_v1* ov) noexcept
     {
-        if (!ctx || ped == 0u)
+        return set_override_impl(ctx, ped, 0u, owner_tag, ov);
+    }
+
+    static vise_status_t VISE_CALL c_set_override_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                        uint64_t owner_tag,
+                                                        const vise_anim_pose_override_v1* ov) noexcept
+    {
+        return set_override_impl(ctx, ped_lo, ped_hi, owner_tag, ov);
+    }
+
+    static vise_status_t clear_ped_impl(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept
+    {
+        if (!ctx || (ped_lo == 0u && ped_hi == 0u))
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
         uint64_t state_addr = 0u;
         if (self.ready()) {
-            PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
-            const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
-            if (!fault.faulted)
-                state_addr = rctx.out_state;
+            const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+            state_addr = rctx.out_state;
         }
         for (auto it = self.entries.begin(); it != self.entries.end();) {
-            if (it->ped_key == ped || (state_addr != 0u && it->state_addr == state_addr)) {
+            if (entry_matches(*it, ped_lo, ped_hi, state_addr)) {
                 if (self.hook_state)
                     (void)self.hook_state->manager.clear_ped(it->state_addr);
                 it = self.entries.erase(it);
@@ -3024,6 +3034,92 @@ struct AnimPoseBridge {
         if (self.hook_state && state_addr != 0u)
             (void)self.hook_state->manager.clear_ped(state_addr);
         self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    {
+        return clear_ped_impl(ctx, ped, 0u);
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept
+    {
+        return clear_ped_impl(ctx, ped_lo, ped_hi);
+    }
+
+    static vise_status_t VISE_CALL c_clear_bone_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                      uint32_t bone) noexcept
+    {
+        if (!ctx || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        uint64_t state_addr = 0u;
+        uint32_t bone_count = 0u;
+        if (self.ped_from_handle != nullptr || self.ped_skeleton_of != nullptr) {
+            const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+            state_addr = rctx.out_state;
+            bone_count = rctx.out_bone_count;
+        }
+        if (bone_count > 0u && bone >= bone_count)
+            return VISE_ERR_NOT_FOUND;
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (!entry_matches(*it, ped_lo, ped_hi, state_addr)) {
+                ++it;
+                continue;
+            }
+            bool removed = false;
+            for (auto bone_it = it->bones.begin(); bone_it != it->bones.end();) {
+                if (bone_it->bone == bone) {
+                    bone_it = it->bones.erase(bone_it);
+                    removed = true;
+                } else {
+                    ++bone_it;
+                }
+            }
+            if (removed && self.hook_state)
+                (void)self.hook_state->manager.clear_bone(it->state_addr, bone);
+            if (it->bones.empty())
+                it = self.entries.erase(it);
+            else
+                ++it;
+        }
+        if (self.hook_state && state_addr != 0u)
+            (void)self.hook_state->manager.clear_bone(state_addr, bone);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_bone_count(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                uint32_t* out_count) noexcept
+    {
+        if (!ctx || out_count == nullptr || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        *out_count = rctx.out_bone_count;
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_resolve_bone_name(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                      uint32_t name_hash, uint32_t* out_index) noexcept
+    {
+        if (!ctx || out_index == nullptr || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        const int index = vise::pose_bone_index_from_state(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(rctx.out_state)), &is_readable_addr,
+            name_hash);
+        if (index < 0)
+            return VISE_ERR_NOT_FOUND;
+        *out_index = static_cast<uint32_t>(index);
         return VISE_OK;
     }
 
@@ -3057,7 +3153,7 @@ struct AnimPoseBridge {
         return 1;
     }
 
-    const vise_anim_pose_api_v1* api() const noexcept { return &api_table; }
+    const vise_anim_pose_api_v1* api() const noexcept { return &api_table.base; }
 
     ~AnimPoseBridge() noexcept
     {
@@ -9491,7 +9587,7 @@ private:
                 std::mutex& wait_mutex;
                 std::condition_variable& wait_cv;
                 std::atomic_bool reload_requested{false};
-            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? &anim_pose_bridge.api_table : nullptr,
+            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? anim_pose_bridge.api() : nullptr,
                                 wait_mutex_, wait_cv_};
             wchar_t launcher_path[MAX_PATH]{};
             const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);

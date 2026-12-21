@@ -395,7 +395,7 @@ GameUI.image(path, x, y, w, h, r, g, b, a) -> boolean
 GameUI.sound(path) -> boolean
 ```
 
-`set_label` words are 1..255 bytes, no control characters. Words stay until
+`set_label` words are 1..511 bytes (`VISE::_SET_TEXT_LABEL`, `text_label_max`), no control characters. Words stay until
 cleared or the game exits; `close_all` clears labels this module set.
 
 `blip` takes exactly one of `coords = { x, y, z }` or `entity = <16-byte
@@ -782,8 +782,10 @@ mints an id for the facade and `phone.remove("picture", id)` returns a reason.
   when disabling a feature while the script stays loaded. A later call retries
   pause rows, Settings entries and radio stations the bridge could not release.
   Cleanup during unload is best effort because the old VM gets no more ticks.
-- **Text bytes.** Every title text is UTF-8, at most 255 bytes, with no control
-  characters. The facade rejects the call before a native sees it.
+- **Text bytes.** Hints, prompts, and free-text are UTF-8, at most 255 bytes,
+  with no control characters. Text labels (`VISE::_SET_TEXT_LABEL` /
+  `_GET_TEXT_LABEL`) are at most 511 bytes. The facade rejects an over-long
+  string before a native sees it.
 - **Menu rows of your words** borrow labels from `ListMenu.LABEL_POOL` while the
   list is open. Each row borrows one label. Long or changing words can fill the
   configured text store, so keep row words fixed.
@@ -812,7 +814,7 @@ VISE overlay.
 - One menu; another script or a save load can replace it without notice.
 - Interaction prompts: 255 bytes, no control characters; a prompt needs the
   profile's `hooks.interaction_text` for words.
-- Labels: 255 bytes; one label can be lent to one menu row at a time.
+- Labels: 511 bytes (`text_label_max`); one label can be lent to one menu row at a time.
 - Blips: styles, colours and sprites are joaat hashes; `remove_blip` zeroes a
   4-byte out-ref.
 - Free-text labels (`text`): the native bridge's text hook; 1..255 bytes; at

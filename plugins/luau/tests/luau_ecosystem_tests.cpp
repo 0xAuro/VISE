@@ -1,3 +1,4 @@
+#include <vise/anim_pose.hpp>
 #include <vise/clothing_inventory.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/mod_package.hpp>
@@ -17417,7 +17418,7 @@ bool anim_pose_scale_tests()
             assert(string.find(tostring(err), needle, 1, true) ~= nil, tostring(err))
         end
         assert(vise.anim.pose.is_available() == true)
-        local ok_scale, err_scale = vise.anim.pose.set(7, "skel_head", {
+        local ok_scale, err_scale = vise.anim.pose.set(7, 0, {
             scale = { x = 1.5, y = 2.0, z = 0.5 },
         })
         assert(ok_scale == true, tostring(err_scale))
@@ -17429,7 +17430,7 @@ bool anim_pose_scale_tests()
             additive = true,
         })
         assert(ok_both == true, tostring(err_both))
-        local ok_uniform, err_uniform = vise.anim.pose.set(7, "skel_spine", { scale = 1.25 })
+        local ok_uniform, err_uniform = vise.anim.pose.set(7, 3, { scale = 1.25 })
         assert(ok_uniform == true, tostring(err_uniform))
         fails_with(function()
             vise.anim.pose.set(7, "skel_head", { scale = { x = 0/0, y = 1, z = 1 } })
@@ -17451,7 +17452,7 @@ bool anim_pose_scale_tests()
     CHECK(capture.count == 3);
     CHECK(capture.peds[0] == 7u && capture.owners[0] != 0u);
     CHECK(capture.sets[0].size == static_cast<uint32_t>(sizeof(vise_anim_pose_override_v1)));
-    CHECK(capture.sets[0].bone == vise::luau::anim::joaat32_lower("skel_head"));
+    CHECK(capture.sets[0].bone == 0u);
     CHECK(capture.sets[0].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
     CHECK(capture.sets[0].weight == 1.0f);
     CHECK(capture.sets[0].scale_x == 1.5f);
@@ -17474,12 +17475,229 @@ bool anim_pose_scale_tests()
     CHECK(capture.sets[1].pos_x == 0.25f && capture.sets[1].pos_y == -1.0f && capture.sets[1].pos_z == 3.0f);
     CHECK(capture.sets[1].scale_x == 1.5f && capture.sets[1].scale_y == 2.0f && capture.sets[1].scale_z == 0.5f);
 
-    CHECK(capture.sets[2].bone == vise::luau::anim::joaat32_lower("skel_spine"));
+    CHECK(capture.sets[2].bone == 3u);
     CHECK(capture.sets[2].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
     CHECK(capture.sets[2].scale_x == 1.25f && capture.sets[2].scale_y == 1.25f && capture.sets[2].scale_z == 1.25f);
 
     host.plugin.stop();
     CHECK(capture.clears >= 1);
+    return true;
+}
+
+struct PoseHandleSet {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+    uint64_t owner = 0u;
+    uint32_t bone = 0u;
+};
+
+struct PoseHandleClear {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+    uint32_t bone = 0u;
+    int one_bone = 0;
+};
+
+struct PoseHandleCapture {
+    PoseHandleSet sets[12]{};
+    int set_count = 0;
+    PoseHandleClear clears[12]{};
+    int clear_count = 0;
+    int public_calls = 0;
+    int owner_clears = 0;
+};
+
+vise_status_t VISE_CALL pose_handle_public_set(void* ctx, uint64_t, uint64_t,
+                                               const vise_anim_pose_override_v1*) noexcept
+{
+    ++static_cast<PoseHandleCapture*>(ctx)->public_calls;
+    return VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL pose_handle_public_clear(void* ctx, uint64_t) noexcept
+{
+    ++static_cast<PoseHandleCapture*>(ctx)->public_calls;
+    return VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL pose_handle_clear_owner(void* ctx, uint64_t) noexcept
+{
+    ++static_cast<PoseHandleCapture*>(ctx)->owner_clears;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_handle_set(void* ctx, uint64_t ped_lo, uint64_t ped_hi, uint64_t owner,
+                                        const vise_anim_pose_override_v1* ov) noexcept
+{
+    auto& cap = *static_cast<PoseHandleCapture*>(ctx);
+    if (ov == nullptr || cap.set_count >= 12)
+        return VISE_ERR_INVALID_ARG;
+    PoseHandleSet& slot = cap.sets[cap.set_count++];
+    slot.lo = ped_lo;
+    slot.hi = ped_hi;
+    slot.owner = owner;
+    slot.bone = ov->bone;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_handle_clear_ped(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept
+{
+    auto& cap = *static_cast<PoseHandleCapture*>(ctx);
+    if (cap.clear_count >= 12)
+        return VISE_ERR_INVALID_ARG;
+    PoseHandleClear& slot = cap.clears[cap.clear_count++];
+    slot.lo = ped_lo;
+    slot.hi = ped_hi;
+    slot.one_bone = 0;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_handle_clear_bone(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                               uint32_t bone) noexcept
+{
+    auto& cap = *static_cast<PoseHandleCapture*>(ctx);
+    if (cap.clear_count >= 12)
+        return VISE_ERR_INVALID_ARG;
+    PoseHandleClear& slot = cap.clears[cap.clear_count++];
+    slot.lo = ped_lo;
+    slot.hi = ped_hi;
+    slot.bone = bone;
+    slot.one_bone = 1;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_handle_bone_count(void*, uint64_t, uint64_t, uint32_t* out_count) noexcept
+{
+    if (out_count == nullptr)
+        return VISE_ERR_INVALID_ARG;
+    *out_count = 8u;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_handle_resolve_name(void*, uint64_t, uint64_t, uint32_t name_hash,
+                                                 uint32_t* out_index) noexcept
+{
+    if (out_index == nullptr)
+        return VISE_ERR_INVALID_ARG;
+    if (name_hash == vise::luau::anim::joaat32_lower("skel_head")) {
+        *out_index = 2u;
+        return VISE_OK;
+    }
+    if (name_hash == vise::luau::anim::joaat32_lower("skel_tail0")) {
+        *out_index = 4u;
+        return VISE_OK;
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+bool anim_pose_handle_bone_tests()
+{
+    PoseHandleCapture capture;
+    vise::AnimPoseApiExt api{};
+    api.base.size = static_cast<uint32_t>(sizeof(api));
+    api.base.ctx = &capture;
+    api.base.set_override = &pose_handle_public_set;
+    api.base.clear_ped = &pose_handle_public_clear;
+    api.base.clear_owner = &pose_handle_clear_owner;
+    api.base.is_hook_active = &pose_scale_test_active;
+    api.set_override_handle = &pose_handle_set;
+    api.clear_ped_handle = &pose_handle_clear_ped;
+    api.clear_bone_handle = &pose_handle_clear_bone;
+    api.bone_count = &pose_handle_bone_count;
+    api.resolve_bone_name = &pose_handle_resolve_name;
+
+    Host host;
+    const auto bind = host.module.symbol<vise_luau_set_anim_pose_bridge_fn>("vise_luau_set_anim_pose_bridge");
+    CHECK(bind != nullptr);
+    CHECK(host.start());
+    CHECK(bind(&api.base) == VISE_OK);
+    CHECK(host.queue(R"lua(
+        local function fails_with(fn, needle)
+            local ok, err = pcall(fn)
+            assert(ok == false, "expected an error")
+            assert(string.find(tostring(err), needle, 1, true) ~= nil, tostring(err))
+        end
+        local function u64le(n)
+            local parts = {}
+            for i = 1, 8 do
+                parts[i] = string.char(n % 256)
+                n = math.floor(n / 256)
+            end
+            return table.concat(parts)
+        end
+        local lo = 17
+        local hi1 = 34
+        local hi2 = 51
+        local h1 = u64le(lo) .. u64le(hi1)
+        local h2 = u64le(lo) .. u64le(hi2)
+        assert(#h1 == 16 and #h2 == 16)
+
+        local ok, err = vise.anim.pose.set(h1, "skel_head", { scale = 1 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set(h1, "no_such_bone", { scale = 1 })
+        assert(ok == false and err == "bone_not_found", tostring(err))
+        ok, err = vise.anim.pose.set(h1, 8, { scale = 1 })
+        assert(ok == false and err == "bone_out_of_range", tostring(err))
+        ok, err = vise.anim.pose.set(h2, 3, { scale = 1.5 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set({ lo = lo, hi = hi2 }, 1, { pos = { x = 0, y = 0, z = 1 } })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set({ lo, hi2 }, 6, { scale = 1 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set("00000000000000110000000000000022", "skel_tail0", { scale = 2 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set("0x00000000000000110000000000000022", 5, { scale = 1 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set("0x100000001", 0, { scale = 1 })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set(h2, 7, { scale = 1 })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.clear(h1, "skel_head")
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.clear(h1, "no_such_bone")
+        assert(ok == false and err == "bone_not_found", tostring(err))
+        ok, err = vise.anim.pose.clear(h1, 8)
+        assert(ok == false and err == "bone_out_of_range", tostring(err))
+        ok, err = vise.anim.pose.clear(h2)
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.clear(h1, 7)
+        assert(ok == true, tostring(err))
+
+        fails_with(function() vise.anim.pose.set("", 0, { scale = 1 }) end, "ped")
+        fails_with(function() vise.anim.pose.set("abcdefgh", 0, { scale = 1 }) end, "ped")
+        fails_with(function() vise.anim.pose.set(h1, "", { scale = 1 }) end, "empty")
+        fails_with(function() vise.anim.pose.set(h1, -1, { scale = 1 }) end, "uint32")
+        fails_with(function() vise.anim.pose.set(h1, 0/0, { scale = 1 }) end, "uint32")
+        fails_with(function() vise.anim.pose.set(h1, math.huge, { scale = 1 }) end, "uint32")
+        vise.log("pose_handle_ok")
+    )lua") == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    CHECK(host.logs.last_info() == "pose_handle_ok");
+    CHECK(capture.public_calls == 0);
+    CHECK(capture.set_count == 8);
+    const PoseHandleSet expect_sets[8] = {
+        {17u, 34u, 0u, 2u}, {17u, 51u, 0u, 3u}, {17u, 51u, 0u, 1u}, {17u, 51u, 0u, 6u},
+        {17u, 34u, 0u, 4u}, {17u, 34u, 0u, 5u}, {0x100000001ull, 0u, 0u, 0u}, {17u, 51u, 0u, 7u},
+    };
+    for (int i = 0; i < 8; ++i) {
+        CHECK(capture.sets[i].lo == expect_sets[i].lo);
+        CHECK(capture.sets[i].hi == expect_sets[i].hi);
+        CHECK(capture.sets[i].bone == expect_sets[i].bone);
+        CHECK(capture.sets[i].owner != 0u);
+    }
+    CHECK(capture.sets[0].lo == capture.sets[1].lo);
+    CHECK(capture.sets[0].hi != capture.sets[1].hi);
+    CHECK(capture.clear_count == 3);
+    CHECK(capture.clears[0].one_bone == 1 && capture.clears[0].lo == 17u && capture.clears[0].hi == 34u &&
+          capture.clears[0].bone == 2u);
+    CHECK(capture.clears[1].one_bone == 0 && capture.clears[1].lo == 17u && capture.clears[1].hi == 51u);
+    CHECK(capture.clears[2].one_bone == 1 && capture.clears[2].lo == 17u && capture.clears[2].hi == 34u &&
+          capture.clears[2].bone == 7u);
+
+    host.plugin.stop();
+    CHECK(capture.owner_clears >= 1);
     return true;
 }
 
@@ -19461,7 +19679,7 @@ int main(int argc, char** argv)
     if (scenario == "v070")
         return v070_api_tests() ? 0 : 1;
     if (scenario == "anim")
-        return anim_library_tests() && anim_pose_scale_tests() ? 0 : 1;
+        return anim_library_tests() && anim_pose_scale_tests() && anim_pose_handle_bone_tests() ? 0 : 1;
     if (scenario == "vehicle_addons")
         return vehicle_addons_tests() ? 0 : 1;
     if (scenario == "weapon_catalog")

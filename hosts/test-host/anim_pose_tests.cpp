@@ -585,6 +585,210 @@ bool test_frame_span_ignores_wild_channel_index()
     return true;
 }
 
+struct PoseProbe {
+    int calls = 0;
+    std::uint64_t seen_lo[4]{};
+    std::uint64_t seen_hi[4]{};
+    void* ped_a = nullptr;
+    void* ped_b = nullptr;
+    void* state_a = nullptr;
+    void* state_b = nullptr;
+    bool allow_raw = false;
+    std::uint64_t raw_ped = 0;
+    const std::uint32_t* hashes = nullptr;
+    std::size_t hash_bytes = 0;
+};
+
+PoseProbe g_pose_probe{};
+alignas(16) unsigned char g_pose_state_a[0x200];
+alignas(16) unsigned char g_pose_state_b[0x200];
+alignas(16) unsigned char g_pose_group[0x80];
+std::uint32_t g_pose_hashes[4]{};
+
+bool probe_covers(const void* block, std::size_t block_size, std::uintptr_t address, std::size_t size) noexcept
+{
+    if (block == nullptr || size == 0u) {
+        return false;
+    }
+    const auto begin = reinterpret_cast<std::uintptr_t>(block);
+    if (address < begin) {
+        return false;
+    }
+    const std::size_t offset = static_cast<std::size_t>(address - begin);
+    return offset <= block_size && size <= block_size - offset;
+}
+
+bool probe_readable(std::uintptr_t address, std::size_t size) noexcept
+{
+    if (g_pose_probe.allow_raw && address == static_cast<std::uintptr_t>(g_pose_probe.raw_ped) && size <= 0x100u) {
+        return true;
+    }
+    if (probe_covers(g_pose_state_a, sizeof g_pose_state_a, address, size) ||
+        probe_covers(g_pose_state_b, sizeof g_pose_state_b, address, size) ||
+        probe_covers(g_pose_group, sizeof g_pose_group, address, size)) {
+        return true;
+    }
+    return g_pose_probe.hashes != nullptr &&
+           probe_covers(g_pose_probe.hashes, g_pose_probe.hash_bytes, address, size);
+}
+
+void* probe_from_handle(const std::uint64_t* handle)
+{
+    if (g_pose_probe.calls < 4) {
+        g_pose_probe.seen_lo[g_pose_probe.calls] = handle[0];
+        g_pose_probe.seen_hi[g_pose_probe.calls] = handle[1];
+    }
+    ++g_pose_probe.calls;
+    constexpr std::uint64_t kLo = 0x1111222233334444ull;
+    if (handle[0] == kLo && handle[1] == 0xAAAABBBBCCCCDDDDull) {
+        return g_pose_probe.ped_a;
+    }
+    if (handle[0] == kLo && handle[1] == 0x11110000EEEEull) {
+        return g_pose_probe.ped_b;
+    }
+    return nullptr;
+}
+
+void* probe_skeleton(void* ped)
+{
+    if (ped == g_pose_probe.ped_a) {
+        return g_pose_probe.state_a;
+    }
+    if (ped == g_pose_probe.ped_b) {
+        return g_pose_probe.state_b;
+    }
+    if (g_pose_probe.allow_raw &&
+        ped == reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_pose_probe.raw_ped))) {
+        return g_pose_probe.state_a;
+    }
+    return nullptr;
+}
+
+bool test_resolve_pose_ped_keeps_both_handle_halves()
+{
+    std::memset(g_pose_state_a, 0, sizeof g_pose_state_a);
+    std::memset(g_pose_state_b, 0, sizeof g_pose_state_b);
+    g_pose_probe = PoseProbe{};
+    g_pose_probe.ped_a = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x220000000ull));
+    g_pose_probe.ped_b = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x220000100ull));
+    g_pose_probe.state_a = g_pose_state_a;
+    g_pose_probe.state_b = g_pose_state_b;
+
+    vise::PoseResolveFns fns;
+    fns.ped_from_handle = &probe_from_handle;
+    fns.ped_skeleton_of = &probe_skeleton;
+    fns.readable = &probe_readable;
+
+    constexpr std::uint64_t kLo = 0x1111222233334444ull;
+    constexpr std::uint64_t kHiA = 0xAAAABBBBCCCCDDDDull;
+    constexpr std::uint64_t kHiB = 0x11110000EEEEull;
+    const vise::PoseResolveResult first = vise::resolve_pose_ped(kLo, kHiA, fns);
+    const vise::PoseResolveResult second = vise::resolve_pose_ped(kLo, kHiB, fns);
+    CHECK(g_pose_probe.calls == 2);
+    CHECK(g_pose_probe.seen_lo[0] == kLo && g_pose_probe.seen_hi[0] == kHiA);
+    CHECK(g_pose_probe.seen_lo[1] == kLo && g_pose_probe.seen_hi[1] == kHiB);
+    CHECK(g_pose_probe.seen_hi[0] != g_pose_probe.seen_hi[1]);
+    CHECK(first.ped == g_pose_probe.ped_a && first.state == g_pose_state_a);
+    CHECK(second.ped == g_pose_probe.ped_b && second.state == g_pose_state_b);
+
+    g_pose_probe.allow_raw = true;
+    g_pose_probe.raw_ped = 0x140001000ull;
+    const vise::PoseResolveResult blocked = vise::resolve_pose_ped(g_pose_probe.raw_ped, 0x99ull, fns);
+    CHECK(g_pose_probe.calls == 3);
+    CHECK(g_pose_probe.seen_lo[2] == g_pose_probe.raw_ped);
+    CHECK(g_pose_probe.seen_hi[2] == 0x99ull);
+    CHECK(blocked.ped == nullptr);
+    CHECK(blocked.state == nullptr);
+
+    const vise::PoseResolveResult raw = vise::resolve_pose_ped(g_pose_probe.raw_ped, 0u, fns);
+    CHECK(raw.ped == reinterpret_cast<void*>(static_cast<std::uintptr_t>(g_pose_probe.raw_ped)));
+    CHECK(raw.state == g_pose_state_a);
+    return true;
+}
+
+bool test_bone_directory_and_out_of_range_apply()
+{
+    CHECK(vise::pose_bone_index_for_hash(nullptr, 1u, 1u) == -1);
+    const std::uint32_t sample[3] = {0x10u, 0x20u, 0x30u};
+    CHECK(vise::pose_bone_index_for_hash(sample, 3u, 0x20u) == 1);
+    CHECK(vise::pose_bone_index_for_hash(sample, 3u, 0x99u) == -1);
+
+    std::memset(g_pose_state_a, 0, sizeof g_pose_state_a);
+    std::memset(g_pose_group, 0, sizeof g_pose_group);
+    g_pose_probe = PoseProbe{};
+    CHECK(vise::pose_skeleton_bone_count(g_pose_state_a, &probe_readable) == 0u);
+    CHECK(vise::pose_bone_index_from_state(g_pose_state_a, &probe_readable, 0x20u) == -1);
+
+    const std::uint32_t group_count = 1u;
+    std::memcpy(g_pose_state_a + 0x14u, &group_count, sizeof group_count);
+    const auto group_ptr = reinterpret_cast<std::uintptr_t>(g_pose_group);
+    std::memcpy(g_pose_state_a + 0x18u, &group_ptr, sizeof group_ptr);
+    const std::uint16_t group_bones = 3u;
+    std::memcpy(g_pose_group + 0x6Cu, &group_bones, sizeof group_bones);
+    CHECK(vise::pose_skeleton_bone_count(g_pose_state_a, &probe_readable) == 3u);
+
+    g_pose_hashes[0] = 0x111u;
+    g_pose_hashes[1] = 0x222u;
+    g_pose_hashes[2] = 0x333u;
+    g_pose_probe.hashes = g_pose_hashes;
+    g_pose_probe.hash_bytes = sizeof g_pose_hashes;
+    const std::uint32_t magic = vise::kPoseBoneDirectoryMagic;
+    const std::uint32_t directory_count = 3u;
+    const auto hash_ptr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(g_pose_hashes));
+    std::memcpy(g_pose_state_a + vise::kPoseBoneDirectoryOffset, &magic, sizeof magic);
+    std::memcpy(g_pose_state_a + vise::kPoseBoneDirectoryOffset + 4u, &directory_count, sizeof directory_count);
+    std::memcpy(g_pose_state_a + vise::kPoseBoneDirectoryOffset + 8u, &hash_ptr, sizeof hash_ptr);
+    CHECK(vise::pose_bone_index_from_state(g_pose_state_a, &probe_readable, 0x222u) == 1);
+    CHECK(vise::pose_bone_index_from_state(g_pose_state_a, &probe_readable, 0x999u) == -1);
+
+    const std::uint32_t mismatched = 2u;
+    std::memcpy(g_pose_state_a + vise::kPoseBoneDirectoryOffset + 4u, &mismatched, sizeof mismatched);
+    CHECK(vise::pose_bone_index_from_state(g_pose_state_a, &probe_readable, 0x222u) == -1);
+
+    AnimPoseManager poses;
+    BoneOverride past{};
+    past.bone = 5u;
+    past.write_translation = true;
+    past.translation = PoseVec3{9.0f, 8.0f, 7.0f};
+    const auto now = AnimPoseManager::Clock::now();
+    CHECK(poses.set_override(desc_of(4u, 2u, &past, 1u), now) == PoseStatus::ok);
+    float frame[16];
+    write_identity(frame, 16u);
+    ChannelRecord records[3] = {};
+    records[0].translation = 0u;
+    records[0].rotation = 4u;
+    records[0].scale = 8u;
+    CHECK(!poses.apply_to_frame(frame, 16u, records, 3u, 4u, now));
+    for (std::size_t i = 0u; i < 16u; i += 4u) {
+        CHECK(near(frame[i], 0.0f));
+        CHECK(near(frame[i + 1u], 0.0f));
+        CHECK(near(frame[i + 2u], 0.0f));
+        CHECK(near(frame[i + 3u], 1.0f));
+    }
+
+    BoneOverride kept[2] = {};
+    kept[0].bone = 1u;
+    kept[0].write_translation = true;
+    kept[0].translation = PoseVec3{3.0f, 0.0f, 0.0f};
+    kept[1].bone = 2u;
+    kept[1].write_translation = true;
+    kept[1].translation = PoseVec3{4.0f, 0.0f, 0.0f};
+    CHECK(poses.set_override(desc_of(9u, 1u, kept, 2u), now) == PoseStatus::ok);
+    CHECK(poses.clear_bone(9u, 1u) == 1u);
+    float wide[16];
+    write_identity(wide, 16u);
+    ChannelRecord wide_records[3] = {};
+    wide_records[1].translation = 0u;
+    wide_records[2].translation = 4u;
+    CHECK(poses.apply_to_frame(wide, 16u, wide_records, 3u, 9u, now));
+    CHECK(near(wide[0], 0.0f));
+    CHECK(near(wide[4], 4.0f));
+    CHECK(poses.clear_bone(9u, 2u) == 1u);
+    CHECK(poses.acquire().ped_count() == 1u);
+    CHECK(poses.clear_bone(9u, 2u) == 0u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -603,6 +807,8 @@ int main()
         {"apply_blend_mask_and_bounds", test_apply_blend_mask_and_bounds},
         {"apply_scale", test_apply_scale},
         {"frame_span_ignores_wild_channel_index", test_frame_span_ignores_wild_channel_index},
+        {"resolve_pose_ped_keeps_both_handle_halves", test_resolve_pose_ped_keeps_both_handle_halves},
+        {"bone_directory_and_out_of_range_apply", test_bone_directory_and_out_of_range_apply},
     };
     int failed = 0;
     for (const Test& test : tests) {

@@ -566,7 +566,7 @@ vise.on_unload(function(reason: string)
         return -- not a script tick: natives are unavailable, and the game is closing anyway
     end
     for _, entity in spawned do
-        pcall(vise.native.call, "ENTITY::DELETE_ENTITY", "h->", entity)
+        pcall(vise.native.call, "ENTITY::DELETE_ENTITY", "buf->", buffer.fromstring(entity))
     end
     restore_world_state()
 end)
@@ -612,7 +612,7 @@ vise.on_unload(function(reason: string)
         return -- the next version owns state.spawned now
     end
     for _, entity in state.spawned do
-        pcall(vise.native.call, "ENTITY::DELETE_ENTITY", "h->", entity)
+        pcall(vise.native.call, "ENTITY::DELETE_ENTITY", "buf->", buffer.fromstring(entity))
     end
 end)
 ```
@@ -876,10 +876,10 @@ vise.on_tick(function(_dt: number)
 end)
 ```
 
-- Words are UTF-8, 1 to 255 bytes, no control characters, in a buffer that ends with a NUL byte (the call gets no length). Anything else is refused with an error.
+- Words are UTF-8, 1 to 511 bytes, no control characters, in a buffer that ends with a NUL byte (the call gets no length). Anything else is refused with an error.
 - Label overrides are shared across scripts. Clear your own labels when disabling the feature and in `vise.on_unload` for `"reload"` and `"removed"`. Native calls are unavailable at load and shutdown. Clear them once on your script's first tick too, in case an earlier run never got to unload.
 - When the game reloads its text tables, VISE points the label at your words again within about a second. A label the game no longer has is dropped (clear then returns false).
-- To show the game's own words in your mod, in the player's language, read a label with `VISE::_GET_TEXT_LABEL` (`"u32,buf,i32->i32"`: the label, an out buffer, its size). It writes the words with a NUL and returns their length in bytes; words a mod set on that label are left out, so you always get the game's. It returns 0 when the label is not loaded, is no plain text entry, or its words do not fit (at most 255 bytes); Pass a writable Luau buffer and a size from 1 to `buffer.len(out)`. For example, `local out = buffer.create(256); local n = vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", LABEL, out, 256); local words = n > 0 and buffer.readstring(out, 0, n) or nil`.
+- To show the game's own words in your mod, in the player's language, read a label with `VISE::_GET_TEXT_LABEL` (`"u32,buf,i32->i32"`: the label, an out buffer, its size). It writes the words with a NUL and returns their length in bytes; words a mod set on that label are left out, so you always get the game's. It returns 0 when the label is not loaded, is no plain text entry, or its words do not fit (at most 511 bytes, plus the NUL the buffer must also hold). Pass a writable Luau buffer and a size from 1 to `buffer.len(out)`. For example, `local out = buffer.create(512); local n = vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", LABEL, out, 512); local words = n > 0 and buffer.readstring(out, 0, n) or nil`.
 - VISE keeps every set of words it is given for as long as the game runs (the game may still read one after it changes); the same words reuse one copy. By default, VISE stores up to 256 KiB of words and allows 256 active overrides across all scripts. Set returns false when a new override or new words would exceed either limit. The `[vise]` keys `text_label_max_overrides` and `text_label_store_kib` configure these limits.
 - Offered when the game's profile has `hooks.text_labels` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 

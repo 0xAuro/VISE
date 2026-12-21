@@ -8243,12 +8243,24 @@ type ViseAnimPoseOptions = {
     ttl: number?,
 }
 
+type ViseAnimPoseHandle = {
+    lo: number,
+    hi: number,
+}
+
 type ViseAnimPoseApi = {
-    -- Bone is a lowercase JOAAT32 name ("skel_r_upperarm") or a u32 hash.
-    -- Ped is a non-zero number or a hex string. Options need rot, pos, or scale.
+    -- Ped accepts a 16-byte binary handle (the string from native "->h": little-endian
+    -- lo then hi), a { lo, hi } table, a 32-hex-digit string of lo then hi (optional
+    -- "0x" prefix), or a non-zero number / "0x..." string holding a raw CPed*.
+    -- Bone is a skeleton index, or a bone name such as "skel_head". A name that is
+    -- not on that ped returns false, "bone_not_found". An index at or past the
+    -- skeleton's bone count returns false, "bone_out_of_range". When the bone count
+    -- is unknown, a numeric index is accepted and resolved later by the pose hook.
+    -- Options need rot, pos, or scale.
     -- False plus "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
-    set: (ped: number | string, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
-    clear: (ped: number | string) -> (boolean, string?),
+    set: (ped: number | string | ViseAnimPoseHandle, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
+    -- No bone clears every override on the ped. A bone clears that one bone.
+    clear: (ped: number | string | ViseAnimPoseHandle, bone: (number | string)?) -> (boolean, string?),
     -- Drops every override this script published.
     clear_all: () -> (boolean, string?),
     is_available: () -> boolean,

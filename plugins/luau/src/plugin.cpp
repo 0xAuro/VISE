@@ -1,5 +1,6 @@
 #include <vise.hpp>
 #include <vise_story.hpp>
+#include <vise/anim_pose.hpp>
 #include <vise/clothing_inventory.hpp>
 #include <vise/item_catalog.hpp>
 #include <vise/weapon_register.hpp>
@@ -5583,14 +5584,146 @@ int push_pose_unavailable(lua_State* vm)
     return 2;
 }
 
-[[nodiscard]] bool read_pose_ped(lua_State* vm, int index, uint64_t& out)
+struct PosePedArg {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+    bool script_handle = false;
+};
+
+struct PoseBoneArg {
+    bool is_name = false;
+    uint32_t value = 0u;
+};
+
+constexpr const char* kPosePedError =
+    "ped must be a non-zero integer, a 16-byte handle, {lo, hi}, or a hex string";
+
+[[nodiscard]] bool hex_nibble(char ch, int& out) noexcept
 {
-    if (!read_exact_u64(vm, index, out) || out == 0u)
-        luaL_error(vm, "ped must be a non-zero integer");
+    if (ch >= '0' && ch <= '9') {
+        out = ch - '0';
+        return true;
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        out = 10 + (ch - 'a');
+        return true;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        out = 10 + (ch - 'A');
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool parse_hex_qword16(std::string_view hex, uint64_t& out) noexcept
+{
+    if (hex.size() != 16u)
+        return false;
+    uint64_t value = 0u;
+    for (const char ch : hex) {
+        int digit = 0;
+        if (!hex_nibble(ch, digit))
+            return false;
+        value = (value << 4u) | static_cast<uint64_t>(digit);
+    }
+    out = value;
     return true;
 }
 
-[[nodiscard]] bool read_pose_bone(lua_State* vm, int index, uint32_t& out)
+[[nodiscard]] bool read_pose_handle_half(lua_State* vm, int table, const char* key, int array_index,
+                                         uint64_t& out, bool& present)
+{
+    lua_getfield(vm, table, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        lua_rawgeti(vm, table, array_index);
+    }
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        present = false;
+        out = 0u;
+        return true;
+    }
+    present = true;
+    const bool ok = read_exact_u64(vm, -1, out);
+    lua_pop(vm, 1);
+    return ok;
+}
+
+[[nodiscard]] bool read_pose_ped(lua_State* vm, int index, PosePedArg& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        uint64_t value = 0u;
+        if (!read_exact_u64(vm, index, value) || value == 0u)
+            luaL_error(vm, kPosePedError);
+        out.lo = value;
+        out.hi = 0u;
+        out.script_handle = false;
+        return true;
+    }
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (text == nullptr)
+            luaL_error(vm, kPosePedError);
+        if (length == 16u) {
+            uint64_t lo = 0u;
+            uint64_t hi = 0u;
+            std::memcpy(&lo, text, sizeof(lo));
+            std::memcpy(&hi, text + sizeof(lo), sizeof(hi));
+            if (lo == 0u && hi == 0u)
+                luaL_error(vm, kPosePedError);
+            out.lo = lo;
+            out.hi = hi;
+            out.script_handle = true;
+            return true;
+        }
+        const std::string_view view(text, length);
+        std::string_view hex = view;
+        if (length == 34u && view[0] == '0' && (view[1] == 'x' || view[1] == 'X'))
+            hex = view.substr(2u);
+        if (hex.size() == 32u) {
+            uint64_t lo = 0u;
+            uint64_t hi = 0u;
+            if (!parse_hex_qword16(hex.substr(0u, 16u), lo) || !parse_hex_qword16(hex.substr(16u), hi) ||
+                (lo == 0u && hi == 0u)) {
+                luaL_error(vm, kPosePedError);
+            }
+            out.lo = lo;
+            out.hi = hi;
+            out.script_handle = true;
+            return true;
+        }
+        uint64_t value = 0u;
+        if (!parse_u64_string(view, value) || value == 0u)
+            luaL_error(vm, kPosePedError);
+        out.lo = value;
+        out.hi = 0u;
+        out.script_handle = false;
+        return true;
+    }
+    if (type == LUA_TTABLE) {
+        const int table = lua_absindex(vm, index);
+        uint64_t lo = 0u;
+        uint64_t hi = 0u;
+        bool has_lo = false;
+        bool has_hi = false;
+        if (!read_pose_handle_half(vm, table, "lo", 1, lo, has_lo) ||
+            !read_pose_handle_half(vm, table, "hi", 2, hi, has_hi)) {
+            luaL_error(vm, kPosePedError);
+        }
+        if ((!has_lo && !has_hi) || (lo == 0u && hi == 0u))
+            luaL_error(vm, kPosePedError);
+        out.lo = lo;
+        out.hi = hi;
+        out.script_handle = true;
+        return true;
+    }
+    luaL_error(vm, kPosePedError);
+}
+
+[[nodiscard]] bool read_pose_bone(lua_State* vm, int index, PoseBoneArg& out)
 {
     const int type = lua_type(vm, index);
     if (type == LUA_TSTRING) {
@@ -5598,17 +5731,93 @@ int push_pose_unavailable(lua_State* vm)
         const char* text = lua_tolstring(vm, index, &length);
         if (!text || length == 0u)
             luaL_error(vm, "bone name is empty");
-        out = compute_joaat(std::string_view(text, length));
+        out.is_name = true;
+        out.value = compute_joaat(std::string_view(text, length));
         return true;
     }
     if (type == LUA_TNUMBER) {
         const double value = lua_tonumber(vm, index);
         if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
             luaL_error(vm, "bone hash must be a uint32");
-        out = static_cast<uint32_t>(value);
+        out.is_name = false;
+        out.value = static_cast<uint32_t>(value);
         return true;
     }
     luaL_typeerror(vm, index, "string or number");
+}
+
+[[nodiscard]] const vise::AnimPoseApiExt* pose_api_ext(const vise_anim_pose_api_v1* api) noexcept
+{
+    if (api == nullptr || static_cast<std::size_t>(api->size) < sizeof(vise::AnimPoseApiExt))
+        return nullptr;
+    const auto* ext = reinterpret_cast<const vise::AnimPoseApiExt*>(api);
+    if (ext->set_override_handle == nullptr || ext->clear_ped_handle == nullptr ||
+        ext->clear_bone_handle == nullptr) {
+        return nullptr;
+    }
+    return ext;
+}
+
+[[nodiscard]] int32_t native_bone_index(vise::Host& host, uint64_t lo, uint64_t hi, uint32_t name_hash)
+{
+    vise::NativeCall call;
+    if (!call.push_handle(vise::NativeHandle{lo, hi}) || !call.push_i32(static_cast<int32_t>(name_hash)))
+        return -1;
+    constexpr uint64_t kGetEntityBoneIndexByName = 0x3893EDB145357016ull;
+    const auto status = host.invoke_native(kGetEntityBoneIndexByName, call);
+    if (status != VISE_OK)
+        return -1;
+    const int32_t index = call.return_i32();
+    return index >= 0 ? index : -1;
+}
+
+[[nodiscard]] bool query_pose_bone_count(const vise_anim_pose_api_v1* api, const PosePedArg& ped,
+                                         uint32_t& out_count)
+{
+    const vise::AnimPoseApiExt* ext = pose_api_ext(api);
+    if (ext == nullptr || ext->bone_count == nullptr)
+        return false;
+    uint32_t count = 0u;
+    if (ext->bone_count(api->ctx, ped.lo, ped.hi, &count) != VISE_OK)
+        return false;
+    out_count = count;
+    return true;
+}
+
+[[nodiscard]] bool resolve_pose_bone(vise::Host& host, const vise_anim_pose_api_v1* api, const PosePedArg& ped,
+                                     const PoseBoneArg& bone, uint32_t& out_index, const char*& error)
+{
+    if (bone.is_name) {
+        int32_t found = -1;
+        if (ped.script_handle)
+            found = native_bone_index(host, ped.lo, ped.hi, bone.value);
+        if (found < 0) {
+            const vise::AnimPoseApiExt* ext = pose_api_ext(api);
+            if (ext != nullptr && ext->resolve_bone_name != nullptr) {
+                uint32_t index = 0u;
+                if (ext->resolve_bone_name(api->ctx, ped.lo, ped.hi, bone.value, &index) == VISE_OK)
+                    found = static_cast<int32_t>(index);
+            }
+        }
+        if (found < 0) {
+            error = "bone_not_found";
+            return false;
+        }
+        uint32_t count = 0u;
+        if (query_pose_bone_count(api, ped, count) && count > 0u && static_cast<uint32_t>(found) >= count) {
+            error = "bone_not_found";
+            return false;
+        }
+        out_index = static_cast<uint32_t>(found);
+        return true;
+    }
+    uint32_t count = 0u;
+    if (query_pose_bone_count(api, ped, count) && count > 0u && bone.value >= count) {
+        error = "bone_out_of_range";
+        return false;
+    }
+    out_index = bone.value;
+    return true;
 }
 
 [[nodiscard]] bool read_finite_f32(double value, float& out)
@@ -5650,14 +5859,13 @@ int Script::anim_pose_set(lua_State* vm)
     if (!api)
         return push_pose_unavailable(vm);
 
-    uint64_t ped = 0u;
-    uint32_t bone = 0u;
+    PosePedArg ped{};
+    PoseBoneArg bone{};
     (void)read_pose_ped(vm, 1, ped);
     (void)read_pose_bone(vm, 2, bone);
 
     vise_anim_pose_override_v1 override{};
     override.size = sizeof(override);
-    override.bone = bone;
     override.weight = 1.0f;
     override.rot_w = 1.0f;
 
@@ -5745,7 +5953,24 @@ int Script::anim_pose_set(lua_State* vm)
         luaL_error(vm, "pose options need rot, pos, or scale");
 
     auto& self = script(vm);
-    const auto status = api->set_override(api->ctx, ped, self.pose_owner_id_, &override);
+    const char* bone_error = nullptr;
+    uint32_t bone_index = 0u;
+    if (!resolve_pose_bone(self.host_, api, ped, bone, bone_index, bone_error)) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, bone_error);
+        return 2;
+    }
+    override.bone = bone_index;
+
+    const vise::AnimPoseApiExt* ext = pose_api_ext(api);
+    vise_status_t status = VISE_ERR_UNAVAILABLE;
+    if (ext != nullptr) {
+        status = ext->set_override_handle(api->ctx, ped.lo, ped.hi, self.pose_owner_id_, &override);
+    } else if (!ped.script_handle && ped.hi == 0u) {
+        status = api->set_override(api->ctx, ped.lo, self.pose_owner_id_, &override);
+    } else {
+        return push_pose_unavailable(vm);
+    }
     if (status != VISE_OK) {
         lua_pushboolean(vm, 0);
         lua_pushstring(vm, vise_status_name(status));
@@ -5760,9 +5985,31 @@ int Script::anim_pose_clear(lua_State* vm)
     const auto* api = pose_api(vm);
     if (!api)
         return push_pose_unavailable(vm);
-    uint64_t ped = 0u;
+    PosePedArg ped{};
     (void)read_pose_ped(vm, 1, ped);
-    const auto status = api->clear_ped(api->ctx, ped);
+    const vise::AnimPoseApiExt* ext = pose_api_ext(api);
+    vise_status_t status = VISE_ERR_UNAVAILABLE;
+    if (!lua_isnoneornil(vm, 2)) {
+        PoseBoneArg bone{};
+        (void)read_pose_bone(vm, 2, bone);
+        auto& self = script(vm);
+        const char* bone_error = nullptr;
+        uint32_t bone_index = 0u;
+        if (!resolve_pose_bone(self.host_, api, ped, bone, bone_index, bone_error)) {
+            lua_pushboolean(vm, 0);
+            lua_pushstring(vm, bone_error);
+            return 2;
+        }
+        if (ext == nullptr)
+            return push_pose_unavailable(vm);
+        status = ext->clear_bone_handle(api->ctx, ped.lo, ped.hi, bone_index);
+    } else if (ext != nullptr) {
+        status = ext->clear_ped_handle(api->ctx, ped.lo, ped.hi);
+    } else if (!ped.script_handle && ped.hi == 0u) {
+        status = api->clear_ped(api->ctx, ped.lo);
+    } else {
+        return push_pose_unavailable(vm);
+    }
     if (status != VISE_OK) {
         lua_pushboolean(vm, 0);
         lua_pushstring(vm, vise_status_name(status));
