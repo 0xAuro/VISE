@@ -75,7 +75,7 @@ local function try_register(): boolean
         template = TEMPLATE,
         section = CATEGORY,
         price = 0,
-        protagonist = "both",
+        protagonist = "jason",
     })
     if not ok_item then
         if attempts == 1 or attempts == MAX_ATTEMPTS then
@@ -95,13 +95,13 @@ local function try_register(): boolean
         prices = { vise_neon_vice_tee = 0 },
         section = CATEGORY,
         counter = {
-            x = 0.0,
-            y = 0.0,
-            z = 0.0,
-            max_dist = 0,
+            x = CLOTHING_STORE.x,
+            y = CLOTHING_STORE.y,
+            z = CLOTHING_STORE.z,
+            max_dist = 25,
         },
     })
-    registered = true
+    registered = store_ok == true
     vise.log("test clothing: READY! " .. location_line())
     vise.log(string.format(
         "test clothing: item=true (%s) store=%s (%s)",

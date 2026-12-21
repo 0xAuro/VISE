@@ -363,10 +363,38 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     if (!entry)
         return 0;
     std::memcpy(entry, c.template_entry, entry_size);
-    // entry+0 key, info+0x08 hash, info+0x28 hash again
+    // entry+0 key, info+0x08 hash. For info+0x28 (outfit/wearable kit hash):
+    // preserve the template's kit when `hash` is a synthetic item hash whose
+    // own kit does not exist in the title's kit store (0x01A67880), while still
+    // setting `hash` when a real kit exists for `hash` (e.g. streamed gloves) or
+    // when the template had no kit at +0x28.
     std::memcpy(entry + 0x00u, &hash, 4u);
     std::memcpy(entry + 0x08u + 0x08u, &hash, 4u);
-    std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
+    uint32_t template_kit = 0u;
+    std::memcpy(&template_kit, entry + 0x08u + 0x28u, 4u);
+    bool hash_has_kit = true;
+    constexpr uintptr_t kit_exists_rva = 0x01A67880u;
+    constexpr std::array<uint8_t, 5> kit_exists_bytes{0x48, 0x83, 0xEC, 0x28, 0xE8};
+    if (template_kit != 0u &&
+        native_clothing::bytes_match(s->base, s->image_size, kit_exists_rva,
+                                     kit_exists_bytes.data(), kit_exists_bytes.size())) {
+        struct KitProbe {
+            uintptr_t base;
+            uint32_t kit;
+            uint8_t exists;
+        } kp{s->base, hash, 0u};
+        const auto kr = invoke_guarded(
+            [](void* u) {
+                auto& p = *static_cast<KitProbe*>(u);
+                using KitFn = uint8_t (*)(uint8_t, uint32_t);
+                p.exists = reinterpret_cast<KitFn>(p.base + kit_exists_rva)(0u, p.kit);
+            },
+            &kp);
+        if (!kr.faulted && kp.exists == 0u)
+            hash_has_kit = false;
+    }
+    if (hash_has_kit)
+        std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
     s->items[n].entry = entry;
     s->items[n].ui_source = template_hash;
     s->items[n].template_hash = template_hash;

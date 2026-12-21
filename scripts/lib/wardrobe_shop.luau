@@ -432,6 +432,10 @@ local function apply_place(record: any, plan: any)
                 schedule(record.id)
             end
         end
+        -- Also place next to the template in every wardrobe and store rack list
+        -- holding it (deduplicated natively), so store racks with alternate node
+        -- keys still display the item alongside its template.
+        call_native("VISE::_ITEM_SET_ADD_LIKE", "u64,u64->i32", record.hash, record.template)
         return
     end
 
@@ -1258,6 +1262,51 @@ function WardrobeShop.grant_item(item_id: string): (boolean, any)
     return true, item
 end
 
+local function equip_granted_guid_live(item: any): (boolean, string?)
+    if not native_present("INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED") or
+       not native_present("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID") then
+        return true, nil -- offline stand-in without inventory natives
+    end
+    local ok_ped, ped = call_native("PLAYER::PLAYER_PED_ID", "->h")
+    if not ok_ped or ped == nil or ped == 0 then
+        return true, nil -- offline test host with no live ped
+    end
+    local ok_inv, inv_id = call_native("INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED", "h->i32", ped)
+    if not ok_inv or type(inv_id) ~= "number" or inv_id == 0 then
+        return true, nil -- offline test host with default unmocked inventory id
+    end
+    if inv_id == -1 then
+        return false, "player inventory unavailable"
+    end
+    if not native_has(item) then
+        local granted, grant_err = grant_now(item)
+        if not granted then
+            return false, grant_err
+        end
+    end
+    -- Deterministic GUID assigned by VISE::_WARDROBE_GRANT:
+    -- { 0x8000000000000000, 0x5649534500000000 | item.hash } (little-endian).
+    local guid = buffer.create(32)
+    buffer.writeu32(guid, 0, 0)
+    buffer.writeu32(guid, 4, 0x80000000)
+    buffer.writeu32(guid, 8, item.hash)
+    buffer.writeu32(guid, 12, 0x56495345)
+    local ok_eq, eq_res = call_native("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", inv_id, guid, true, 0)
+    if not ok_eq then
+        return false, "inventory equip call failed"
+    end
+    -- Clear story/preset outfit overrides so the newly equipped wardrobe item renders on the ped.
+    local ok_ch, ch = call_native("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", 0)
+    if ok_ch and type(ch) == "number" and ch ~= 0 then
+        call_native("PERSCHAR::_SET_PERSCHAR_OUTFIT", "u32,u32->", ch, 0)
+    end
+    call_native("PED::_SET_PRESET_OUTFIT_FOR_PED", "h,u32->b", ped, 0)
+    if type(eq_res) == "number" and eq_res == 0 then
+        return false, "inventory equip refused"
+    end
+    return true, nil
+end
+
 function WardrobeShop.equip_item(item_id: string): (boolean, any)
     if type(item_id) ~= "string" then
         return false, "unknown item"
@@ -1276,6 +1325,10 @@ function WardrobeShop.equip_item(item_id: string): (boolean, any)
         if not allowed then
             return false, why
         end
+    end
+    local dressed, dress_why = equip_granted_guid_live(item)
+    if not dressed then
+        return false, dress_why
     end
     item.equipped = true
     emit_event("vise.wardrobe_shop.equipped", equipped_payload(item, item.price))
@@ -1348,6 +1401,7 @@ function WardrobeShop.purchase(item_id: string, opts: any?): (boolean, any)
         equip = false
     end
     if equip then
+        equip_granted_guid_live(item)
         item.equipped = true
         emit_event("vise.wardrobe_shop.equipped", equipped_payload(item, price))
     end
@@ -1417,15 +1471,27 @@ function WardrobeShop.open_store(store_id: string): (boolean, any)
     redirected = true
     if store.counter ~= nil then
         local counter = store.counter
+        local cx, cy, cz = counter.x, counter.y, counter.z
+        if cx == 0 and cy == 0 and cz == 0 then
+            local ok_ped, ped = call_native("PLAYER::PLAYER_PED_ID", "->h")
+            if ok_ped and ped ~= nil and ped ~= 0 then
+                local ok_pos, px, py, pz = call_native("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+                if ok_pos and type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+                    cx, cy, cz = px, py, pz
+                end
+            end
+        end
         local opened, code = call_native(
             "VISE::_STORE_COUNTER_OPEN",
             "f32,f32,f32,f32->i32",
-            counter.x,
-            counter.y,
-            counter.z,
+            cx,
+            cy,
+            cz,
             counter.max_dist
         )
         if not opened or code ~= 1 then
+            call_native("VISE::_STORE_OPEN_SECTION", "u64,u64->i32", 0, 0)
+            redirected = false
             if code == 0 then
                 return false, "no rack in reach"
             end

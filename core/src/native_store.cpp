@@ -912,8 +912,9 @@ void spread_root(SpreadCall& c, uint8_t* db, uint32_t set, uint8_t* root)
         c.section_items = static_cast<uint32_t>(ni);
     for (uint16_t k = 0u; k < nk; ++k) {
         uint8_t* node = rd<uint8_t*>(reinterpret_cast<uint8_t*>(kids + k));
-        if (!sane_ptr(node) || node == section)
+        if (!sane_ptr(node))
             continue;
+        const bool is_source = (node == section);
         const uint32_t key = rd<uint32_t>(node);
         const uint8_t* old = rd<uint8_t*>(node + 0x28u);
         const uint16_t ne = rd<uint16_t>(node + 0x30u);
@@ -926,12 +927,14 @@ void spread_root(SpreadCall& c, uint8_t* db, uint32_t set, uint8_t* root)
         }
         std::array<uint32_t, max_section_items> missing{};
         std::size_t nm = 0u;
-        for (std::size_t j = 0u; j < ni; ++j) {
-            bool has = false;
-            for (uint16_t i = 0u; i < ne && !has; ++i)
-                has = rd<uint32_t>(old + static_cast<std::size_t>(i) * set_entry_size) == items[j];
-            if (!has)
-                missing[nm++] = items[j];
+        if (!is_source) {
+            for (std::size_t j = 0u; j < ni; ++j) {
+                bool has = false;
+                for (uint16_t i = 0u; i < ne && !has; ++i)
+                    has = rd<uint32_t>(old + static_cast<std::size_t>(i) * set_entry_size) == items[j];
+                if (!has)
+                    missing[nm++] = items[j];
+            }
         }
         // Reserve tracking space before publishing a copy. No game-memory
         // access is made while the lock is held.
