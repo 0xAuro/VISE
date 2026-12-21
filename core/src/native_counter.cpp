@@ -169,6 +169,8 @@ void reg_group_detour(GameCtx* ctx)
     r.live = r.group != 0;
     if (!r.live || !std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.z))
         return;
+    if (r.x == 0.0f && r.y == 0.0f && r.z == 0.0f)
+        return;
     AcquireSRWLockExclusive(&s->lock);
     Rack* slot = nullptr;
     for (auto& e : s->racks) {
@@ -360,8 +362,9 @@ void submit_thunk(void* user)
 
 vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
 {
-    if (ctx.arg_count != 4u)
+    if (ctx.arg_count != 4u && ctx.arg_count != 5u)
         return VISE_ERR_INVALID_ARG;
+    const uint32_t wanted_category = ctx.arg_count == 5u ? static_cast<uint32_t>(ctx.arg_u64(4)) : 0u;
     ctx.set_return_i32(-1);
     State* s = g_state;
     if (!ready() || !ensure_hooks())
@@ -378,7 +381,7 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
     std::size_t nc = 0u;
     AcquireSRWLockShared(&s->lock);
     for (const auto& e : s->racks) {
-        if (!e.live || e.category == 0u)
+        if (!e.live || e.category == 0u || (wanted_category != 0u && e.category != wanted_category))
             continue;
         const double dx = static_cast<double>(e.x) - px;
         const double dy = static_cast<double>(e.y) - py;

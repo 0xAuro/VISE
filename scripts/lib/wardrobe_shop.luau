@@ -1285,15 +1285,19 @@ local function equip_granted_guid_live(item: any): (boolean, string?)
         end
     end
     -- Deterministic GUID assigned by VISE::_WARDROBE_GRANT:
-    -- { 0x8000000000000000, 0x5649534500000000 | item.hash } (little-endian).
+    -- { 0x8000000000000000, 0x5649534500000000 | item.hash }.
+    -- 1.0.2.1 script GUID converter (0x010FF7B0) reads high DWORD first per 64-bit half.
     local guid = buffer.create(32)
-    buffer.writeu32(guid, 0, 0)
-    buffer.writeu32(guid, 4, 0x80000000)
-    buffer.writeu32(guid, 8, item.hash)
-    buffer.writeu32(guid, 12, 0x56495345)
+    buffer.writeu32(guid, 0, 0x80000000)
+    buffer.writeu32(guid, 4, 0)
+    buffer.writeu32(guid, 8, 0x56495345)
+    buffer.writeu32(guid, 12, item.hash)
     local ok_eq, eq_res = call_native("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", inv_id, guid, true, 0)
     if not ok_eq then
         return false, "inventory equip call failed"
+    end
+    if type(eq_res) == "number" and eq_res == 0 then
+        return false, "inventory equip refused"
     end
     -- Clear story/preset outfit overrides so the newly equipped wardrobe item renders on the ped.
     local ok_ch, ch = call_native("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", 0)
@@ -1301,9 +1305,6 @@ local function equip_granted_guid_live(item: any): (boolean, string?)
         call_native("PERSCHAR::_SET_PERSCHAR_OUTFIT", "u32,u32->", ch, 0)
     end
     call_native("PED::_SET_PRESET_OUTFIT_FOR_PED", "h,u32->b", ped, 0)
-    if type(eq_res) == "number" and eq_res == 0 then
-        return false, "inventory equip refused"
-    end
     return true, nil
 end
 
@@ -1401,9 +1402,13 @@ function WardrobeShop.purchase(item_id: string, opts: any?): (boolean, any)
         equip = false
     end
     if equip then
-        equip_granted_guid_live(item)
-        item.equipped = true
-        emit_event("vise.wardrobe_shop.equipped", equipped_payload(item, price))
+        local dressed, dress_why = equip_granted_guid_live(item)
+        if dressed then
+            item.equipped = true
+            emit_event("vise.wardrobe_shop.equipped", equipped_payload(item, price))
+        else
+            warn(item, dress_why or "equip failed")
+        end
     end
     return true, item
 end
@@ -1483,11 +1488,12 @@ function WardrobeShop.open_store(store_id: string): (boolean, any)
         end
         local opened, code = call_native(
             "VISE::_STORE_COUNTER_OPEN",
-            "f32,f32,f32,f32->i32",
+            "f32,f32,f32,f32,u32->i32",
             cx,
             cy,
             cz,
-            counter.max_dist
+            counter.max_dist,
+            store.section_key or 0
         )
         if not opened or code ~= 1 then
             call_native("VISE::_STORE_OPEN_SECTION", "u64,u64->i32", 0, 0)
