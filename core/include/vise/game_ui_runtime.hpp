@@ -293,9 +293,13 @@ vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const
 // without mutating game saves, and polls user click events on those rows.
 vise_status_t game_ui_phone_messenger_upsert(GameUiRuntime& runtime, uint32_t contact_id,
                                              const char* sender, const char* preview, bool unread,
-                                             uint64_t picture_key) noexcept;
+                                             uint64_t picture_key, bool outgoing = false) noexcept;
+vise_status_t game_ui_phone_messenger_set_replies(GameUiRuntime& runtime, uint32_t contact_id,
+                                                  const char* const* replies,
+                                                  uint32_t count) noexcept;
 vise_status_t game_ui_phone_messenger_remove(GameUiRuntime& runtime, uint32_t contact_id) noexcept;
 bool game_ui_phone_messenger_poll_open(GameUiRuntime& runtime, uint32_t contact_id) noexcept;
+int32_t game_ui_phone_messenger_poll_reply(GameUiRuntime& runtime, uint32_t contact_id) noexcept;
 
 // Waits for work the game UI started on its own threads (the kit atlas
 // drawing). Call it once the scripts have stopped, before the runtime goes.
@@ -559,6 +563,8 @@ struct GameUiRuntime {
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_messenger_obj{0u};
     std::atomic<uint32_t> phone_messenger_focused_conv{0u};
+    std::atomic<uint32_t> phone_messenger_active_conv{0u};
+    std::atomic<uint32_t> phone_messenger_focused_reply{0u};
     std::atomic<uint64_t> phone_social_obj{0u};
     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};
@@ -697,6 +703,13 @@ struct GameUiRuntime {
     uint32_t next_phone_contact_id = first_phone_contact_id;
     std::bitset<phone_contact_id_count> published_phone_contacts;
 
+    struct PhoneMessengerChatMessage {
+        uint32_t label_hash = 0u;
+        bool outgoing = false;
+    };
+    static constexpr std::size_t phone_messenger_max_msgs = 16u;
+    static constexpr std::size_t phone_messenger_max_replies = 8u;
+    static constexpr uint32_t first_phone_messenger_reply_id = 0x564E0001u;
     struct PhoneMessengerThread {
         uint32_t conv_id = 0u;           // 0x564D0001 + slot (_objectId in list_item_conversation)
         uint32_t contact_id = 0u;        // caller contact hash / native contact id
@@ -709,6 +722,13 @@ struct GameUiRuntime {
         uint8_t rendered_unread = 0u;
         bool active = false;
         bool pending_open = false;
+        std::array<PhoneMessengerChatMessage, phone_messenger_max_msgs> msgs{};
+        uint32_t msg_count = 0u;
+        std::array<uint32_t, phone_messenger_max_replies> reply_label_hash{};
+        uint32_t reply_count = 0u;
+        uint32_t chat_generation = 0u;
+        uint32_t rendered_chat_generation = 0u;
+        int32_t pending_reply = -1;
     };
     static constexpr uint32_t first_phone_messenger_id = 0x564D0001u;
     static constexpr std::size_t phone_messenger_max_threads = 16u;

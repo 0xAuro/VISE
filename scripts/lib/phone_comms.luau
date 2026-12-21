@@ -626,10 +626,15 @@ local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
     local cid = rec.native_id or vise.joaat(rec.id)
     local shown = try_phone_notify(cid, rec.name, title, text)
     if not shown then
-        shown = try_kit_banner(title, text, seconds)
+        local g = game_ui()
+        if g ~= nil and type(g.notice) == "function" then
+            local combined = if title ~= "" then (title .. ": " .. text) else text
+            local ok_n, nid = pcall(g.notice, "toast", "", combined, 0, seconds)
+            shown = ok_n and type(nid) == "number" and nid > 0
+        end
     end
     if not shown then
-        show_hint(sanitize(title, 48), sanitize(text, 120), seconds)
+        shown = try_kit_banner(title, text, seconds)
     end
     if type(o.sound) == "string" then
         play_sound(o.sound)
@@ -687,32 +692,28 @@ close_native_group = function()
     end
 end
 
+local function native_sms_sync_replies(rec: ContactRec)
+    if rec.native_id == nil or not native_ready() then
+        return
+    end
+    local lines: { string } = {}
+    for _, r in rec.replies do
+        local lbl = sanitize(r.label, 63)
+        if lbl ~= "" then
+            table.insert(lines, lbl)
+        end
+    end
+    local blob = table.concat(lines, "\n")
+    pcall((vise :: any).native.call, "VISE::_SMS_SET_REPLIES", "u32,buf->i32", rec.native_id, make_cstr(blob))
+end
+
 open_native_reply_picker = function(rec: ContactRec)
     close_native_group()
     rec.unread = 0
     if rec.on_text_open ~= nil then
         pcall(rec.on_text_open, rec.handle)
     end
-    local last = rec.messages[#rec.messages]
-    local heading = if last ~= nil then (rec.name .. ": " .. sanitize(last.text, 120)) else rec.name
-    if #rec.replies > 0 then
-        local gameui = (vise :: any).gameui
-        if type(gameui) == "table" and type(gameui.group_show) == "function" then
-            local choices: { string } = {}
-            for i, r in rec.replies do
-                choices[i] = r.label
-            end
-            local ok, gid = pcall(gameui.group_show, heading, choices)
-            if ok and type(gid) == "number" and gid > 0 then
-                native_group_id = gid
-                native_group_contact = rec.id
-                return
-            end
-        end
-    end
-    if last ~= nil then
-        show_notice(rec, last.text, nil)
-    end
+    native_sms_sync_replies(rec)
 end
 
 local function deliver_text(rec: ContactRec, text: string, silent: boolean, replies: { ReplySpec }?)
@@ -723,6 +724,7 @@ local function deliver_text(rec: ContactRec, text: string, silent: boolean, repl
     push_message(rec, "contact", clean, nil)
     if replies ~= nil then
         rec.replies = replies
+        native_sms_sync_replies(rec)
     end
     note_unread(rec)
     if not silent then
@@ -1574,31 +1576,15 @@ local function bind_pending()
             if not had_id and rec.native_id ~= nil and #rec.messages > 0 then
                 local last = rec.messages[#rec.messages]
                 native_sms_sync(rec, last.text, last.from ~= "player")
+                if #rec.replies > 0 then
+                    native_sms_sync_replies(rec)
+                end
             end
         end
     end
 end
 
 local function poll_native_messenger()
-    if native_group_id ~= nil then
-        local gameui = (vise :: any).gameui
-        if type(gameui) == "table" and type(gameui.group_poll) == "function" then
-            local ok, choice = pcall(gameui.group_poll, native_group_id)
-            if ok and type(choice) == "number" and choice ~= 0 then
-                local cid = native_group_contact
-                close_native_group()
-                if choice > 0 and cid ~= nil then
-                    local rec = contacts[cid]
-                    if rec ~= nil and not rec.removed then
-                        local r = rec.replies[choice]
-                        if r ~= nil then
-                            rec.handle:send_reply(r.id)
-                        end
-                    end
-                end
-            end
-        end
-    end
     if not native_ready() then
         return
     end
@@ -1608,6 +1594,14 @@ local function poll_native_messenger()
             local ok, opened = pcall((vise :: any).native.call, "VISE::_SMS_POLL_REPLY", "u32,i32->i32,u32", rec.native_id, -2)
             if ok and opened == 1 then
                 open_native_reply_picker(rec)
+            end
+            local ok_r, picked = pcall((vise :: any).native.call, "VISE::_SMS_POLL_REPLY", "u32,i32->i32,u32", rec.native_id, -3)
+            if ok_r and type(picked) == "number" and picked >= 0 then
+                local r = rec.replies[picked + 1]
+                if r ~= nil then
+                    rec.handle:send_reply(r.id)
+                    native_sms_sync_replies(rec)
+                end
             end
         end
     end

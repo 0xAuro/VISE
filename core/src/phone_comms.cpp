@@ -954,24 +954,39 @@ vise_status_t phone_sms_set_replies(PhoneCommsNative& native, uint32_t contact, 
     if (!parse_replies(blob, length, parsed, parsed_count))
         return VISE_ERR_INVALID_ARG;
 
-    std::lock_guard<std::mutex> lock(native.mutex);
-    if (!ensure_open(native))
-        return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
-    SmsThread* thread = find_thread(*native.store, contact);
-    if (!thread) {
-        if (parsed_count == 0u) {
-            out_count = 0;
-            return VISE_OK;
+    bool (*set_replies_hook)(void*, uint32_t, const char* const*, uint32_t) = nullptr;
+    void* hook_user = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(native.mutex);
+        if (!ensure_open(native))
+            return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
+        SmsThread* thread = find_thread(*native.store, contact);
+        if (!thread) {
+            if (parsed_count == 0u) {
+                out_count = 0;
+                return VISE_OK;
+            }
+            thread = alloc_thread(*native.store, contact);
+            if (!thread)
+                return VISE_ERR_OUT_OF_MEMORY;
         }
-        thread = alloc_thread(*native.store, contact);
-        if (!thread)
-            return VISE_ERR_OUT_OF_MEMORY;
+        thread->reply_count = parsed_count;
+        thread->pending_count = 0u;
+        for (uint32_t i = 0u; i < phone_comms_max_replies; ++i)
+            thread->replies[i] = i < parsed_count ? parsed[i] : SmsReply{};
+        out_count = static_cast<int32_t>(parsed_count);
+        set_replies_hook = native.hooks.messenger_set_replies;
+        hook_user = native.hooks.user;
     }
-    thread->reply_count = parsed_count;
-    thread->pending_count = 0u;
-    for (uint32_t i = 0u; i < phone_comms_max_replies; ++i)
-        thread->replies[i] = i < parsed_count ? parsed[i] : SmsReply{};
-    out_count = static_cast<int32_t>(parsed_count);
+    if (set_replies_hook) {
+        const char* ptrs[phone_comms_max_replies]{};
+        for (uint32_t i = 0u; i < parsed_count; ++i)
+            ptrs[i] = parsed[i].text;
+        try {
+            (void)set_replies_hook(hook_user, contact, ptrs, parsed_count);
+        } catch (...) {
+        }
+    }
     return VISE_OK;
 }
 
@@ -1002,6 +1017,29 @@ vise_status_t phone_sms_poll_reply(PhoneCommsNative& native, uint32_t contact, i
             }
         } else {
             out_reply = 0;
+        }
+        return VISE_OK;
+    }
+    if (choice == -3) {
+        int32_t (*poll_reply)(void*, uint32_t) = nullptr;
+        void* hook_user = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(native.mutex);
+            if (!ensure_open(native))
+                return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
+            poll_reply = native.hooks.messenger_poll_reply;
+            hook_user = native.hooks.user;
+            if (SmsThread* t = find_thread(*native.store, contact))
+                out_unread = t->unread;
+        }
+        if (poll_reply) {
+            try {
+                out_reply = poll_reply(hook_user, contact);
+            } catch (...) {
+                out_reply = -1;
+            }
+        } else {
+            out_reply = -1;
         }
         return VISE_OK;
     }

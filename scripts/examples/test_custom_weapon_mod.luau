@@ -121,8 +121,15 @@ local function try_register(): boolean
         WEAPON_PRICE,
         info.template_weapon_hash
     )
+    local set_ok, set_res = pcall(
+        vise.native.call,
+        "VISE::_ITEM_SET_ADD_LIKE",
+        "u64,u64->i32",
+        info.weapon_hash,
+        info.template_weapon_hash
+    )
     vise.log(string.format(
-        "test_custom_weapon: READY! %s (%s) cloned from %s (%s / %s, shop=%s/%s, price=$%d/%s)",
+        "test_custom_weapon: READY! %s (%s) cloned from %s (%s / %s, shop=%s/%s, price=$%d/%s, item_set=%s)",
         WEAPON_LABEL,
         WEAPON_NAME,
         tpl,
@@ -131,9 +138,9 @@ local function try_register(): boolean
         tostring(shop_ok),
         tostring(shop_res),
         WEAPON_PRICE,
-        tostring(price_ok and price_res or false)
+        tostring(price_ok and price_res or false),
+        tostring(set_ok and set_res or false)
     ))
-    give_requested = true
     return true
 end
 

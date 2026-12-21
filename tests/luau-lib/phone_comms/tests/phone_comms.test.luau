@@ -147,7 +147,7 @@ T.test("notify shakes, hints, and does not write a save unless asked", function(
     T.reset()
     local ok = lee:notify("You around?")
     T.equal(ok, true)
-    T.truthy(#T.calls("VISE::_SHOW_HINT") >= 1)
+    T.equal(#T.calls("VISE::_SHOW_HINT"), 0)
     T.truthy(#T.calls("PAD::SET_CONTROL_SHAKE") >= 1)
     T.equal(#T.calls("VISE::_ADD_TEXT_MESSAGE"), 0)
     local notes = T.events("vise.phone.notify")

@@ -1047,21 +1047,29 @@ static_assert(vise::core::phone_call_ringing == VISE_GAMEUI_PHONE_CALL_RINGING);
 static_assert(vise::core::phone_call_active == VISE_GAMEUI_PHONE_CALL_CONNECTED);
 static_assert(vise::core::phone_call_ended == VISE_GAMEUI_PHONE_CALL_ENDED);
 
-uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style)
+uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t /*style*/)
 {
     auto* const live = static_cast<PhoneCommsLive*>(user);
-    if (!live || !live->hint || !title || !body)
+    if (!live || !live->ui || !live->ui->notice_show || !body)
         return 0u;
-    vise::core::NativeCallContext ctx;
-    if (!ctx.push_ptr(title) || !ctx.push_ptr(body) || !ctx.push_f32(6.0f) || !ctx.push_u64(style) ||
-        !ctx.push_u64(0u) || !ctx.push_u64(0u) || !ctx.push_u64(0u))
+    std::string combined;
+    if (title && title[0] != '\0') {
+        combined.assign(title);
+        if (body[0] != '\0') {
+            combined.append(": ");
+            combined.append(body);
+        }
+    } else {
+        combined.assign(body);
+    }
+    if (combined.empty())
         return 0u;
-    if (vise::core::hud_hint_native(live->hint, ctx) != VISE_OK)
+    uint32_t id = 0u;
+    const vise_status_t status = live->ui->notice_show(
+        live->ui->ctx, VISE_GAMEUI_NOTICE_TOAST, "", combined.c_str(), 0u, 4.0f, nullptr, 0u, &id);
+    if (status != VISE_OK || id == 0u)
         return 0u;
-    const uint64_t id = ctx.return_u64();
-    if (id == 0u || id > 0xffffffffull)
-        return 0u;
-    return static_cast<uint32_t>(id);
+    return id;
 }
 
 bool phone_comms_set_label(void* user, uint32_t hash, const char* text)
@@ -1140,7 +1148,17 @@ bool phone_comms_messenger_upsert(void* user, uint32_t contact, const char* body
     auto* const live = static_cast<PhoneCommsLive*>(user);
     if (!live || !live->game_ui || contact == 0u || !body)
         return false;
-    return vise::core::game_ui_phone_messenger_upsert(*live->game_ui, contact, nullptr, body, unread, 0u) ==
+    return vise::core::game_ui_phone_messenger_upsert(*live->game_ui, contact, nullptr, body, unread, 0u,
+                                                      !unread) == VISE_OK;
+}
+
+bool phone_comms_messenger_set_replies(void* user, uint32_t contact, const char* const* replies,
+                                       uint32_t count)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return false;
+    return vise::core::game_ui_phone_messenger_set_replies(*live->game_ui, contact, replies, count) ==
            VISE_OK;
 }
 
@@ -1158,6 +1176,14 @@ bool phone_comms_messenger_poll_open(void* user, uint32_t contact)
     if (!live || !live->game_ui || contact == 0u)
         return false;
     return vise::core::game_ui_phone_messenger_poll_open(*live->game_ui, contact);
+}
+
+int32_t phone_comms_messenger_poll_reply(void* user, uint32_t contact)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return -1;
+    return vise::core::game_ui_phone_messenger_poll_reply(*live->game_ui, contact);
 }
 
 // VISE::_SHOW_HINT turns itself off after a fault; this says where.
@@ -3068,29 +3094,28 @@ struct ShopCatalogHookState {
 
 std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
 
-// Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
-// calls this impl. MSVC passes the 48-byte filter by pointer. The other five
-// slots are forwarded whole so the original keeps every bit the handler wrote.
+// Impl ABI at 0x03E9F360 verified directly from game_scarlett_master.exe 1.0.2.1:
+//   RCX = const void* filter48, RDX = const uint8_t* flags9, R8 = int32_t* out_size,
+//   R9D = int32_t arg3, [rsp+0x28] = int32_t arg4.
 using ShopCreateCollectionFn = int32_t (*)(const void* filter48,
-                                           uint64_t arg1,
-                                           uint64_t arg2,
-                                           uint64_t arg3,
-                                           uint64_t arg4,
-                                           uint64_t arg5);
+                                           const uint8_t* flags9,
+                                           int32_t* out_size,
+                                           int32_t arg3,
+                                           int32_t arg4);
 
-// Nine flag bytes (qword + trailing byte) pack into bits 0..8. Weights match
-// the fill helper at 0x03E9F480: +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
-uint32_t shop_filter_mask_from_flags(uint64_t flags8, uint64_t flag9) noexcept
+// Nine flag bytes at flags9[0..8] pack into bits 0..8 matching 0x03E9F480:
+// +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
+uint32_t shop_filter_mask_from_flags(const uint8_t* flags9) noexcept
 {
-    uint8_t bytes[8]{};
-    std::memcpy(bytes, &flags8, sizeof(bytes));
+    if (!flags9 || !is_readable_addr(reinterpret_cast<uintptr_t>(flags9), 9u))
+        return 0u;
+    uint8_t bytes[9]{};
+    std::memcpy(bytes, flags9, sizeof(bytes));
     uint32_t mask = 0u;
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < 9u; ++i) {
         if (bytes[i] != 0u)
             mask |= (1u << i);
     }
-    if (static_cast<uint8_t>(flag9) != 0u)
-        mask |= 0x100u;
     return mask;
 }
 
@@ -3111,6 +3136,7 @@ void* shop_pool_base(uint64_t image_base) noexcept
 
 struct ShopRestoreCtx {
     ShopCatalogHookState* state = nullptr;
+    bool released_only = false;
 };
 
 void shop_restore_thunk(void* raw)
@@ -3121,14 +3147,26 @@ void shop_restore_thunk(void* raw)
     void* const pool = shop_pool_base(ctx.state->image_base);
     if (!pool)
         return;
-    (void)ctx.state->manager->restore_pool(pool);
+    if (!ctx.released_only) {
+        (void)ctx.state->manager->restore_pool(pool);
+        return;
+    }
+    auto* const base = static_cast<uint8_t*>(pool);
+    for (std::size_t i = 0u; i < vise::core::kItemDbCollectionSlotCount; ++i) {
+        uint8_t* const slot_base = base + i * vise::core::kItemDbCollectionSlotStride;
+        int32_t slot_id = 0;
+        std::memcpy(&slot_id, slot_base + vise::core::kItemDbCollectionSlotIdOffset,
+                    sizeof(slot_id));
+        if (slot_id == -1)
+            (void)ctx.state->manager->restore_collection_slot(slot_base, i);
+    }
 }
 
 struct ShopCreatePostCtx {
     ShopCatalogHookState* state = nullptr;
     const void* filter48 = nullptr;
-    uint64_t flags8 = 0u;
-    uint64_t flag9 = 0u;
+    const uint8_t* flags9 = nullptr;
+    int32_t* out_size = nullptr;
     int32_t slot = -1;
 };
 
@@ -3174,14 +3212,19 @@ void shop_create_post_thunk(void* raw)
             sample_count = 0u;
     }
 
-    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags8, ctx.flag9);
+    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags9);
     ctx.state->manager->record_observed_collection(slot_index, filter_ptr, stock_count,
                                                    samples.data(), sample_count, filter_mask);
-    (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+    const auto applied =
+        ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+    if (applied.applied && ctx.out_size != nullptr &&
+        is_readable_addr(reinterpret_cast<uintptr_t>(ctx.out_size), sizeof(int32_t))) {
+        *ctx.out_size = static_cast<int32_t>(applied.final_count);
+    }
 }
 
-int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
-                                      uint64_t arg3, uint64_t arg4, uint64_t arg5)
+int32_t shop_create_collection_detour(const void* filter48, const uint8_t* flags9,
+                                      int32_t* out_size, int32_t arg3, int32_t arg4)
 {
     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
     if (!state)
@@ -3192,9 +3235,9 @@ int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint6
         return 0;
 
     if (!state->disabled.load(std::memory_order_acquire)) {
-        // The fill path may free [slot+0x00]. Put the game pointer back first
-        // so RAGE never frees a VISE buffer on slot reuse.
-        ShopRestoreCtx restore{state};
+        // Only restore released slots (slot+0x78 == -1) so active shop menus
+        // keep their injected buffers while RAGE never frees a VISE buffer on reuse.
+        ShopRestoreCtx restore{state, true};
         const auto fault = vise::core::invoke_guarded(&shop_restore_thunk, &restore);
         if (fault.faulted) {
             state->disabled.store(true, std::memory_order_release);
@@ -3204,10 +3247,10 @@ int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint6
         }
     }
 
-    const int32_t slot = original(filter48, arg1, arg2, arg3, arg4, arg5);
+    const int32_t slot = original(filter48, flags9, out_size, arg3, arg4);
     if (!state->disabled.load(std::memory_order_acquire) && slot >= 0 &&
         static_cast<std::size_t>(slot) < vise::core::kItemDbCollectionSlotCount) {
-        ShopCreatePostCtx post{state, filter48, arg1, arg2, slot};
+        ShopCreatePostCtx post{state, filter48, flags9, out_size, slot};
         const auto fault = vise::core::invoke_guarded(&shop_create_post_thunk, &post);
         if (fault.faulted) {
             state->disabled.store(true, std::memory_order_release);
@@ -8895,7 +8938,7 @@ private:
             {
                 vise::core::PhoneCommsHooks phone_hooks{};
                 phone_hooks.user = &phone_live;
-                if (hud_hint_state.game.post)
+                if (phone_live.ui && phone_live.ui->notice_show)
                     phone_hooks.post_hint = &phone_comms_post_hint;
                 if (text_labels_state.game.find_entry) {
                     phone_hooks.set_label = &phone_comms_set_label;
@@ -8907,8 +8950,10 @@ private:
                     phone_hooks.call_update = &phone_comms_call_update;
                     phone_hooks.call_end = &phone_comms_call_end;
                     phone_hooks.messenger_upsert = &phone_comms_messenger_upsert;
+                    phone_hooks.messenger_set_replies = &phone_comms_messenger_set_replies;
                     phone_hooks.messenger_remove = &phone_comms_messenger_remove;
                     phone_hooks.messenger_poll_open = &phone_comms_messenger_poll_open;
+                    phone_hooks.messenger_poll_reply = &phone_comms_messenger_poll_reply;
                 }
                 vise::core::phone_comms_set_hooks(phone_comms_state, phone_hooks);
             }
