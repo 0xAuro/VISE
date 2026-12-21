@@ -625,16 +625,19 @@ local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
     end
     local seconds = finite(o.seconds, 4, 0, 60)
     local cid = rec.native_id or vise.joaat(rec.id)
-    local shown = try_phone_notify(cid, rec.name, title, text)
-    if not shown then
-        local g = game_ui()
-        if g ~= nil and type(g.notice) == "function" then
-            local ok_n, nid = pcall(g.notice, "card", title, text, icon_key(rec.avatar) or 0, seconds)
-            shown = ok_n and type(nid) == "number" and nid > 0
-        end
+    local g = game_ui()
+    local picture = icon_key(rec.avatar)
+    local shown = false
+    if picture ~= nil and g ~= nil and type(g.notice) == "function" then
+        local ok_n, nid = pcall(g.notice, "card", title, text, picture, seconds)
+        shown = ok_n and type(nid) == "number" and nid > 0
     end
     if not shown then
-        shown = try_kit_banner(title, text, seconds)
+        shown = try_phone_notify(cid, rec.name, title, text)
+    end
+    if not shown and g ~= nil and type(g.notice) == "function" then
+        local ok_n, nid = pcall(g.notice, "card", title, text, picture or 0, seconds)
+        shown = ok_n and type(nid) == "number" and nid > 0
     end
     if type(o.sound) == "string" then
         play_sound(o.sound)
@@ -1725,12 +1728,8 @@ local function phone_is_live_and_closed(): boolean
     return ok_open and is_open == false
 end
 
-local function incoming_call_fallback_active(): boolean
-    return screen == "call" and live_call ~= nil and live_call.native_call_unavailable == true
-end
-
 local function poll_keys()
-    if screen == "none" or (phone_is_live_and_closed() and not incoming_call_fallback_active()) then
+    if screen == "none" or phone_is_live_and_closed() then
         return
     end
     if just_key("UP") or just_key("LEFT") or just_pad("DPAD_UP") or just_pad("DPAD_LEFT") then
@@ -1838,7 +1837,7 @@ local function poll_list()
 end
 
 local function sync_list()
-    if overlay_available() or screen == "none" then
+    if overlay_available() or screen == "none" or screen == "call" or live_call ~= nil then
         if list_owned then
             close_list()
         end
@@ -1990,7 +1989,7 @@ local function paint(rect: any)
 end
 
 local function draw_screen()
-    if screen == "none" or not overlay_available() or (phone_is_live_and_closed() and not incoming_call_fallback_active()) then
+    if screen == "none" or screen == "call" or live_call ~= nil or not overlay_available() or phone_is_live_and_closed() then
         return
     end
     local ok_app, phone_app = pcall(require, "phone_app")

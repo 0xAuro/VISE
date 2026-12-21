@@ -557,6 +557,15 @@ constexpr uint64_t messenger_icon_field = 0x58u;         // object + 8 + 0x50 (_
 constexpr uint32_t messenger_bubble_class = 0x01085BC9u;
 constexpr uint32_t messenger_disc_incoming = 0xA51F28D6u;
 constexpr uint32_t messenger_disc_outgoing = 0x6851355Fu;
+constexpr uint32_t messenger_disc_response = 0x31863B16u;
+constexpr uint32_t messenger_response_class = 0x5946FA20u;
+constexpr uint64_t messenger_response_uid = 0x08u;
+constexpr uint64_t messenger_response_text = 0x10u;
+constexpr uint64_t messenger_response_raw = 0x18u;
+constexpr uint64_t messenger_accept_label = 0x64u;
+constexpr uint64_t messenger_accept_visible = 0x69u;
+constexpr uint64_t messenger_app_script_offset = 0x3BCEF8u;
+constexpr uint64_t messenger_response_script_offset = 0x2F9670u;
 constexpr uint32_t phone_social_name = 0xAFA03EAFu;
 constexpr uint32_t phone_social_class = 0x09D28E26u;
 constexpr uint32_t phone_accept_hash_lower = 0x5DAFDC72u; // joaat("accept")
@@ -10281,6 +10290,102 @@ bool inspect_messenger_bubble_template(const PhoneContactList& chat_list,
     return false;
 }
 
+void set_messenger_accept_visible(GameUiRuntime& runtime, uint8_t visible) noexcept
+{
+    const uint64_t app = runtime.phone_messenger_obj.load(std::memory_order_acquire);
+    uint64_t klass = 0u;
+    uint32_t type = 0u;
+    if (app && phone_read(app, klass) && klass && phone_read(klass + 0x18u, type) &&
+        type == phone_messenger_class) {
+        const uint64_t field = app + messenger_accept_visible;
+        phone_write(field, visible);
+        (void)phone_notify_field(runtime, field);
+    }
+}
+
+bool append_messenger_response(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
+                               uint32_t uid, uint32_t label)
+{
+    const uint64_t app = phone_messenger_object(runtime, thread);
+    uint64_t app_class = 0u;
+    uint64_t program = 0u;
+    uint32_t kind = 0u;
+    if (!app || !label || !phone_read(app, app_class) || !app_class ||
+        !phone_read(app_class + 0x18u, kind) || kind != phone_messenger_class ||
+        !phone_read(app_class + 0x50u, program) || !program ||
+        program + messenger_app_script_offset != app_class) {
+        return false;
+    }
+
+    const uint64_t klass = program + messenger_response_script_offset;
+    uint32_t flags = 0u;
+    uint16_t size = 0u;
+    if (!phone_read(klass + 0x18u, kind) || kind != messenger_response_class ||
+        !phone_read(klass + 0x6Cu, flags) || (flags & 0x405Cu) != 0u ||
+        !phone_read(klass + 0x70u, size) || size != 0x18u) {
+        return false;
+    }
+
+    if (!grow_phone_messenger_chat_list(runtime, thread, list))
+        return false;
+
+    const uint32_t index = list.count;
+    const uint64_t wrapper_class = list.wrapper_class;
+    void* wrapper = nullptr;
+    if (!phone_new_object(runtime, reinterpret_cast<void*>(wrapper_class), wrapper) ||
+        !refresh_phone_messenger_chat_list(runtime, thread, list) ||
+        list.wrapper_class != wrapper_class || list.count != index || index >= list.room ||
+        !phone_store_item(runtime, list.storage, index, wrapper)) {
+        return false;
+    }
+
+    // Root the wrapper before allocating the Response VM object.
+    phone_write(list.storage + phone_array_length, index + 1u);
+
+    auto rollback_wrapper = [&]() noexcept {
+        (void)phone_store_item(runtime, list.storage, index, nullptr);
+        phone_write(list.storage + phone_array_length, index);
+    };
+
+    void* response = nullptr;
+    if (!phone_new_object(runtime, reinterpret_cast<void*>(klass), response) ||
+        !refresh_phone_messenger_chat_list(runtime, thread, list) || list.count != index ||
+        index >= list.room) {
+        rollback_wrapper();
+        return false;
+    }
+
+    uint64_t rooted = 0u;
+    uint64_t rooted_class = 0u;
+    if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
+                    rooted) ||
+        !rooted || !phone_read(rooted, rooted_class) || rooted_class != wrapper_class) {
+        rollback_wrapper();
+        return false;
+    }
+
+    const auto obj = reinterpret_cast<uint64_t>(response);
+    phone_write(obj + messenger_response_uid, uid);
+    phone_write(obj + messenger_response_text, label);
+    if (!store_phone_reference(runtime.game, obj + messenger_response_raw, 0u)) {
+        rollback_wrapper();
+        return false;
+    }
+
+    phone_write(rooted + phone_wrapper_word, uint64_t{messenger_disc_response});
+    if (!store_phone_reference(runtime.game, rooted + phone_wrapper_item, obj)) {
+        rollback_wrapper();
+        return false;
+    }
+
+    phone_write(list.list + phone_list_count, index + 1u);
+    phone_write(list.list + phone_list_changes, list.changes + 1u);
+    ++list.count;
+    ++list.changes;
+    (void)phone_notify_appended(runtime, list.field);
+    return true;
+}
+
 bool append_messenger_chat_bubble(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
                                   const MessengerBubbleTemplate& tpl, uint32_t uid,
                                   uint32_t body_label_hash, uint32_t sender_label_hash,
@@ -10467,17 +10572,19 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
 
     const uint32_t prior_count = chat_list.count;
     // _conversationViewDataList uses VERTICAL_SCROLL_ORIGIN_BOTTOM + reverseContentOrder=true,
-    // so index 0 sits at the very bottom. Emit replies first (reverse choice order) so reply
-    // options appear right at the bottom, followed by messages newest-first.
+    // so index 0 sits at the very bottom. Emit native Response objects (0x5946FA20) first in
+    // reverse choice order so selectable reply choices appear right at the bottom, followed
+    // by messages newest-first.
     uint32_t replies_appended = 0u;
-    for (uint32_t r = entry.reply_count; r-- > 0u;) {
-        if (entry.reply_label_hash[r] == 0u)
-            continue;
-        if (append_messenger_chat_bubble(runtime, thread, chat_list, tpl,
-                                         GameUiRuntime::first_phone_messenger_reply_id + r,
-                                         entry.reply_label_hash[r], entry.header_label_hash, 0u,
-                                         true)) {
-            ++replies_appended;
+    if (tpl.bubble_wrapped) {
+        for (uint32_t r = entry.reply_count; r-- > 0u;) {
+            if (entry.reply_label_hash[r] == 0u)
+                continue;
+            if (append_messenger_response(runtime, thread, chat_list,
+                                          GameUiRuntime::first_phone_messenger_reply_id + r,
+                                          entry.reply_label_hash[r])) {
+                ++replies_appended;
+            }
         }
     }
     uint32_t msgs_appended = 0u;
@@ -10535,10 +10642,13 @@ void phone_contact_peek_checked(void* user)
         phone_write(call.record + 8u, uint32_t{0});
         if (event.type == phone_event_focus) {
             runtime.phone_messenger_focused_reply.store(event.hash, std::memory_order_release);
+            set_messenger_accept_visible(runtime, 1u);
         } else if (event.type == phone_event_focus_lost) {
             uint32_t expected = event.hash;
-            runtime.phone_messenger_focused_reply.compare_exchange_strong(
-                expected, 0u, std::memory_order_acq_rel);
+            if (runtime.phone_messenger_focused_reply.compare_exchange_strong(
+                    expected, 0u, std::memory_order_acq_rel)) {
+                set_messenger_accept_visible(runtime, 0u);
+            }
         }
         return;
     }
@@ -10573,6 +10683,7 @@ void phone_contact_peek_checked(void* user)
             if (event.hash == phone_exit_hash || event.hash == phone_back_hash) {
                 runtime.phone_messenger_active_conv.store(0u, std::memory_order_release);
                 runtime.phone_messenger_focused_reply.store(0u, std::memory_order_release);
+                set_messenger_accept_visible(runtime, 0u);
             } else if ((event.hash == phone_accept_hash_lower || event.hash == phone_accept_hash_cs) &&
                        focused_reply >= GameUiRuntime::first_phone_messenger_reply_id &&
                        focused_reply < GameUiRuntime::first_phone_messenger_reply_id +
@@ -20877,9 +20988,8 @@ vise_status_t game_ui_phone_messenger_set_replies(GameUiRuntime& runtime, uint32
         std::string text;
         if (!read_text(replies[i], text) || text.empty())
             continue;
-        std::string labeled = "> " + text;
         const uint32_t h = base_hash + out_n;
-        if (text_set_impl(runtime, h, labeled.c_str(), true) == VISE_OK)
+        if (text_set_impl(runtime, h, text.c_str(), true) == VISE_OK)
             hashes[out_n++] = h;
     }
     {
