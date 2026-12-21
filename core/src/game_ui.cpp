@@ -10571,6 +10571,21 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
     (void)phone_notify_field(runtime, object + messenger_icon_field);
 
     const uint32_t prior_count = chat_list.count;
+    // Clear prior items BEFORE appending (using phone_notify_cleared) so the
+    // VERTICAL_SCROLL_ORIGIN_BOTTOM ListView never loses layout/scroll state
+    // when a reply appends new bubbles and removes old Response buttons.
+    if (prior_count > 0u && runtime.game.phone_notify_cleared) {
+        for (uint32_t i = 0u; i < prior_count; ++i)
+            (void)phone_store_item(runtime, chat_list.storage, i, nullptr);
+        phone_write(chat_list.storage + phone_array_length, uint32_t{0u});
+        phone_write(chat_list.list + phone_list_count, uint32_t{0u});
+        phone_write(chat_list.list + phone_list_changes, chat_list.changes + 1u);
+        chat_list.count = 0u;
+        ++chat_list.changes;
+        (void)phone_notify_one(runtime, runtime.game.phone_notify_cleared, chat_list.field);
+    }
+    const uint32_t remaining_prior = chat_list.count;
+
     // _conversationViewDataList uses VERTICAL_SCROLL_ORIGIN_BOTTOM + reverseContentOrder=true,
     // so index 0 sits at the very bottom. Emit native Response objects (0x5946FA20) first in
     // reverse choice order so selectable reply choices appear right at the bottom, followed
@@ -10602,8 +10617,8 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
     if (appended == 0u)
         return;
 
-    // Remove the prior bubbles (stock Bret Vogel or previous generation) from the front.
-    for (uint32_t i = 0u; i < prior_count && chat_list.count > appended; ++i)
+    // Fallback removal only when phone_notify_cleared was unavailable.
+    for (uint32_t i = 0u; i < remaining_prior && chat_list.count > appended; ++i)
         remove_phone_contact(runtime, chat_list, 0u);
 
     entry.rendered_chat_generation = entry.chat_generation;
