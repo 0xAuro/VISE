@@ -263,11 +263,47 @@ inline constexpr std::size_t kPoseBoneDirectoryOffset = 0x1E0u;
 int pose_bone_index_from_state(const void* state, PoseReadableFn readable,
                                std::uint32_t name_hash) noexcept;
 
+// One set_many / set_overrides_batch. Same cap AnimPoseManager uses per ped.
+inline constexpr std::uint32_t kPoseBatchMaxOverrides = 4096u;
+
+enum class PoseBatchPrep : std::uint8_t { ok = 0, invalid_argument = 1, not_found = 2 };
+
+// Called at most once, and only after every row has passed structural checks
+// (flags, finite channels, weight, ttl, and agreement on the ped-level fields).
+using PoseBatchResolveFn = PoseResolveResult (*)(std::uint64_t ped_lo, std::uint64_t ped_hi, void* user);
+
+// Read the bones already stored for this skeleton. Null bones and a zero count
+// mean there is no entry yet. Not called when a row fails validation.
+using PoseBatchExistingFn = void (*)(std::uint64_t state_addr, const BoneOverride** out_bones,
+                                     std::size_t* out_count, void* user);
+
+// Called once with the merged bone list. Weight, blend, and ttl_ms are the
+// ped entry's single values: every input row carried the same ones.
+using PoseBatchPublishFn = PoseStatus (*)(std::uint64_t state_addr, float weight, PoseBlend blend,
+                                          std::int64_t ttl_ms, const BoneOverride* bones,
+                                          std::size_t bone_count, void* user);
+
+// Validates every override before resolve. `resolve` runs once. Bone indices
+// are checked against that skeleton before any callback that could publish.
+// A repeated bone index keeps the last row. `existing` rows stay, with updates
+// replaced in place. `publish` runs once. Weight, the additive flag, and
+// ttl_ms are one value for the ped; a batch whose rows disagree is
+// invalid_argument and does not resolve.
+[[nodiscard]] PoseBatchPrep commit_pose_override_batch(std::uint64_t ped_lo, std::uint64_t ped_hi,
+                                                       const vise_anim_pose_override_v1* overrides,
+                                                       std::uint32_t count, PoseBatchResolveFn resolve,
+                                                       void* resolve_user, PoseBatchExistingFn existing,
+                                                       void* existing_user, PoseBatchPublishFn publish,
+                                                       void* publish_user);
+
 // In-process extension of vise_anim_pose_api_v1. `base` is at offset 0 so a
 // caller that only knows the public struct still sees the four public
 // functions. vise.h itself is unchanged. `size` is sizeof(AnimPoseApiExt).
 // bone_count and resolve_bone_name may be null on their own. The three
-// handle callbacks are required together.
+// handle callbacks are required together. `set_overrides_batch` is appended:
+// a table is new enough when size >= sizeof(AnimPoseApiExt) and the pointer
+// is set. Older tables stay usable through the handle callbacks when size
+// reaches `set_overrides_batch`.
 struct AnimPoseApiExt {
     vise_anim_pose_api_v1 base;
     vise_status_t(VISE_CALL* set_override_handle)(void* ctx, std::uint64_t ped_lo, std::uint64_t ped_hi,
@@ -280,8 +316,22 @@ struct AnimPoseApiExt {
                                          std::uint32_t* out_count);
     vise_status_t(VISE_CALL* resolve_bone_name)(void* ctx, std::uint64_t ped_lo, std::uint64_t ped_hi,
                                                 std::uint32_t name_hash, std::uint32_t* out_index);
+    // One lock, one ped resolve, one snapshot for every bone in `overrides`.
+    // Weight, additive, and ttl_ms live on the ped entry (same as
+    // set_override_handle). Every row must carry the same three. A duplicate
+    // bone index keeps the last row and does not append a second one.
+    vise_status_t(VISE_CALL* set_overrides_batch)(void* ctx, std::uint64_t ped_lo, std::uint64_t ped_hi,
+                                                  std::uint64_t owner_tag,
+                                                  const vise_anim_pose_override_v1* overrides,
+                                                  std::uint32_t count);
 };
 
 static_assert(offsetof(AnimPoseApiExt, base) == 0u, "public pose api stays at offset 0");
+static_assert(offsetof(AnimPoseApiExt, set_overrides_batch) > offsetof(AnimPoseApiExt, resolve_bone_name),
+              "batch callback is appended");
+static_assert(offsetof(AnimPoseApiExt, resolve_bone_name) +
+                      sizeof(decltype(AnimPoseApiExt::resolve_bone_name)) ==
+                  offsetof(AnimPoseApiExt, set_overrides_batch),
+              "batch callback follows resolve_bone_name with no gap");
 
 } // namespace vise

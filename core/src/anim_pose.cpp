@@ -10,7 +10,7 @@
 namespace vise {
 namespace {
 
-constexpr std::size_t kMaxBonesPerOverride = 4096u;
+constexpr std::size_t kMaxBonesPerOverride = kPoseBatchMaxOverrides;
 constexpr std::size_t kMaxOverrides = 4096u;
 constexpr std::int64_t kMaxTtlMs = 86400000LL * 365LL;
 constexpr float kSlerpNlerpDot = 0.9995f;
@@ -724,6 +724,164 @@ int pose_bone_index_from_state(const void* state, PoseReadableFn readable,
     }
     return pose_bone_index_for_hash(reinterpret_cast<const std::uint32_t*>(hash_address), count,
                                     name_hash);
+}
+
+namespace {
+
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(offsetof(vise_anim_pose_override_v1, scale_x) == 56u, "legacy pose override ends at scale_x");
+static_assert(sizeof(vise_anim_pose_override_v1) == 72u, "pose override with scale is 72 bytes");
+#endif
+
+bool finite_quat(const vise_anim_pose_override_v1& ov) noexcept
+{
+    return std::isfinite(ov.rot_x) && std::isfinite(ov.rot_y) && std::isfinite(ov.rot_z) &&
+           std::isfinite(ov.rot_w);
+}
+
+bool finite_pos(const vise_anim_pose_override_v1& ov) noexcept
+{
+    return std::isfinite(ov.pos_x) && std::isfinite(ov.pos_y) && std::isfinite(ov.pos_z);
+}
+
+bool finite_scale(const vise_anim_pose_override_v1& ov) noexcept
+{
+    return std::isfinite(ov.scale_x) && std::isfinite(ov.scale_y) && std::isfinite(ov.scale_z);
+}
+
+bool pose_batch_row_valid(const vise_anim_pose_override_v1& ov) noexcept
+{
+    constexpr std::uint32_t kKnown =
+        VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION | VISE_ANIM_POSE_WRITE_SCALE |
+        VISE_ANIM_POSE_ADDITIVE;
+    if ((ov.flags & ~kKnown) != 0u) {
+        return false;
+    }
+    const bool wants_scale = (ov.flags & VISE_ANIM_POSE_WRITE_SCALE) != 0u;
+    const auto legacy = static_cast<std::uint32_t>(offsetof(vise_anim_pose_override_v1, scale_x));
+    const auto full = static_cast<std::uint32_t>(sizeof(vise_anim_pose_override_v1));
+    if (ov.size < (wants_scale ? full : legacy)) {
+        return false;
+    }
+    if (!weight_ok(ov.weight)) {
+        return false;
+    }
+    if (ov.ttl_ms < 0 || ov.ttl_ms > kMaxTtlMs) {
+        return false;
+    }
+    constexpr std::uint32_t kWrites =
+        VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION | VISE_ANIM_POSE_WRITE_SCALE;
+    if ((ov.flags & kWrites) == 0u) {
+        return false;
+    }
+    if ((ov.flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u && !finite_quat(ov)) {
+        return false;
+    }
+    if ((ov.flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u && !finite_pos(ov)) {
+        return false;
+    }
+    if (wants_scale && !finite_scale(ov)) {
+        return false;
+    }
+    return true;
+}
+
+bool same_ped_entry_opts(const vise_anim_pose_override_v1& a, const vise_anim_pose_override_v1& b) noexcept
+{
+    const bool add_a = (a.flags & VISE_ANIM_POSE_ADDITIVE) != 0u;
+    const bool add_b = (b.flags & VISE_ANIM_POSE_ADDITIVE) != 0u;
+    return a.weight == b.weight && a.ttl_ms == b.ttl_ms && add_a == add_b;
+}
+
+BoneOverride bone_from_override(const vise_anim_pose_override_v1& ov) noexcept
+{
+    BoneOverride bone;
+    bone.bone = ov.bone;
+    bone.write_rotation = (ov.flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u;
+    bone.write_translation = (ov.flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u;
+    bone.write_scale = (ov.flags & VISE_ANIM_POSE_WRITE_SCALE) != 0u;
+    bone.rotation = PoseQuat{ov.rot_x, ov.rot_y, ov.rot_z, ov.rot_w};
+    bone.translation = PoseVec3{ov.pos_x, ov.pos_y, ov.pos_z};
+    if (bone.write_scale) {
+        bone.scale = PoseVec3{ov.scale_x, ov.scale_y, ov.scale_z};
+    }
+    return bone;
+}
+
+void fold_last_bone(std::vector<BoneOverride>& updates, const BoneOverride& bone)
+{
+    for (BoneOverride& slot : updates) {
+        if (slot.bone == bone.bone) {
+            slot = bone;
+            return;
+        }
+    }
+    updates.push_back(bone);
+}
+
+} // namespace
+
+PoseBatchPrep commit_pose_override_batch(std::uint64_t ped_lo, std::uint64_t ped_hi,
+                                         const vise_anim_pose_override_v1* overrides, std::uint32_t count,
+                                         PoseBatchResolveFn resolve, void* resolve_user,
+                                         PoseBatchExistingFn existing, void* existing_user,
+                                         PoseBatchPublishFn publish, void* publish_user)
+{
+    if (resolve == nullptr || publish == nullptr || overrides == nullptr || count == 0u ||
+        count > kPoseBatchMaxOverrides || (ped_lo == 0u && ped_hi == 0u)) {
+        return PoseBatchPrep::invalid_argument;
+    }
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        if (!pose_batch_row_valid(overrides[i]) || !same_ped_entry_opts(overrides[0], overrides[i])) {
+            return PoseBatchPrep::invalid_argument;
+        }
+    }
+
+    const PoseResolveResult resolved = resolve(ped_lo, ped_hi, resolve_user);
+    const auto state_addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(resolved.state));
+    if (state_addr == 0u) {
+        return PoseBatchPrep::not_found;
+    }
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        if (resolved.bone_count > 0u && overrides[i].bone >= resolved.bone_count) {
+            return PoseBatchPrep::not_found;
+        }
+    }
+
+    const BoneOverride* existing_bones = nullptr;
+    std::size_t existing_count = 0u;
+    if (existing != nullptr) {
+        existing(state_addr, &existing_bones, &existing_count, existing_user);
+    }
+    if (existing_bones == nullptr) {
+        existing_count = 0u;
+    }
+    if (existing_count > kPoseBatchMaxOverrides) {
+        return PoseBatchPrep::invalid_argument;
+    }
+
+    std::vector<BoneOverride> updates;
+    updates.reserve(count);
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        fold_last_bone(updates, bone_from_override(overrides[i]));
+    }
+
+    std::vector<BoneOverride> merged;
+    if (existing_count > 0u) {
+        merged.assign(existing_bones, existing_bones + existing_count);
+    }
+    for (const BoneOverride& update : updates) {
+        fold_last_bone(merged, update);
+    }
+    if (merged.empty() || merged.size() > kPoseBatchMaxOverrides) {
+        return PoseBatchPrep::invalid_argument;
+    }
+
+    const bool additive = (overrides[0].flags & VISE_ANIM_POSE_ADDITIVE) != 0u;
+    const PoseStatus published = publish(state_addr, overrides[0].weight,
+                                         additive ? PoseBlend::additive : PoseBlend::replace,
+                                         overrides[0].ttl_ms, merged.data(), merged.size(), publish_user);
+    return published == PoseStatus::ok ? PoseBatchPrep::ok : PoseBatchPrep::invalid_argument;
 }
 
 } // namespace vise

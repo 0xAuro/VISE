@@ -1554,6 +1554,24 @@ end)
 
 Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
 
+### Posing several bones in one tick
+
+`vise.anim.pose.set` writes one bone and publishes the ped again. A tick that poses many bones on one ped should call `set_many`: the ped is resolved once, every bone is written, and one snapshot is published.
+
+```luau
+vise.anim.pose.set_many(ped, {
+    [0] = { rot = { x = 0, y = 0, z = 0, w = 1 } },
+    skel_head = { pos = { x = 0, y = 0, z = 0.02 } },
+}, { weight = 1 })
+
+vise.anim.pose.set_many(ped, {
+    { bone = "skel_spine0", rot = { x = 0, y = 0, z = 0, w = 1 } },
+    { bone = 8, scale = 1.1 },
+})
+```
+
+The map uses the key as the bone. `[0]` is the skeleton root and `[1]` is bone 1. The list uses each row's `bone` field, so `{ { bone = 1, rot = ... } }` is bone 1 and not "the first array slot". Weight, `additive`, and `ttl` / `ttl_ms` are one value for the ped. The third table fills anything a row omits. A row that sets one of them sets it for the whole call. Two rows that disagree return `false, "pose_option_conflict"`. An empty table returns `false, "pose batch is empty"`. A missing bone name returns `false, "bone_not_found"` and leaves the pose as it was. The same bone twice keeps the last row.
+
 ### Creating an Object
 
 `VISE::_CREATE_OBJECT` asks the game to spawn one prop/object at a world position through `OBJECT::CREATE_OBJECT_NO_OFFSET` with the active script's object task token and a pinned async task holder:

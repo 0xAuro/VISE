@@ -2796,6 +2796,9 @@ struct AnimPoseBridge {
         return rctx;
     }
 
+    // weight, blend, and ttl_ms are one value for every bone on this owner+ped.
+    // set_override_handle writes them from that call. A batch writes them once;
+    // every row must already agree. Bones differ only in rot, pos, and scale.
     struct OwnerPedEntry {
         uint64_t owner = 0u;
         uint64_t ped_lo = 0u;
@@ -2805,6 +2808,14 @@ struct AnimPoseBridge {
         vise::PoseBlend blend = vise::PoseBlend::replace;
         int64_t ttl_ms = 0;
         std::vector<vise::BoneOverride> bones;
+    };
+
+    struct BatchApplyUser {
+        AnimPoseBridge* self = nullptr;
+        uint64_t ped_lo = 0u;
+        uint64_t ped_hi = 0u;
+        uint64_t owner = 0u;
+        OwnerPedEntry* entry = nullptr;
     };
 
     void* fk_target = nullptr;
@@ -2829,6 +2840,7 @@ struct AnimPoseBridge {
         api_table.clear_bone_handle = &AnimPoseBridge::c_clear_bone_handle;
         api_table.bone_count = &AnimPoseBridge::c_bone_count;
         api_table.resolve_bone_name = &AnimPoseBridge::c_resolve_bone_name;
+        api_table.set_overrides_batch = &AnimPoseBridge::c_set_overrides_batch;
     }
 
     void locate(uint64_t image_base, uint32_t image_size) noexcept
@@ -3009,6 +3021,106 @@ struct AnimPoseBridge {
                                                         const vise_anim_pose_override_v1* ov) noexcept
     {
         return set_override_impl(ctx, ped_lo, ped_hi, owner_tag, ov);
+    }
+
+    static vise::PoseResolveResult batch_resolve_ped(uint64_t ped_lo, uint64_t ped_hi, void* user)
+    {
+        auto& self = *static_cast<AnimPoseBridge*>(user);
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        vise::PoseResolveResult out;
+        if (rctx.out_state != 0u)
+            out.state = reinterpret_cast<void*>(static_cast<uintptr_t>(rctx.out_state));
+        out.bone_count = rctx.out_bone_count;
+        return out;
+    }
+
+    static void batch_existing(uint64_t state_addr, const vise::BoneOverride** out_bones, size_t* out_count,
+                               void* user)
+    {
+        auto& ctx = *static_cast<BatchApplyUser*>(user);
+        ctx.entry = nullptr;
+        *out_bones = nullptr;
+        *out_count = 0u;
+        for (auto& entry : ctx.self->entries) {
+            if (entry.owner != ctx.owner || !entry_matches(entry, ctx.ped_lo, ctx.ped_hi, state_addr))
+                continue;
+            ctx.entry = &entry;
+            *out_bones = entry.bones.data();
+            *out_count = entry.bones.size();
+            return;
+        }
+    }
+
+    static vise::PoseStatus batch_publish(uint64_t state_addr, float weight, vise::PoseBlend blend, int64_t ttl_ms,
+                                          const vise::BoneOverride* bones, size_t bone_count, void* user)
+    {
+        auto& ctx = *static_cast<BatchApplyUser*>(user);
+        auto& self = *ctx.self;
+        if (bones == nullptr || bone_count == 0u || self.hook_state == nullptr)
+            return vise::PoseStatus::invalid_argument;
+        vise::PoseOverrideDesc desc{};
+        desc.ped = state_addr;
+        desc.owner = ctx.owner;
+        desc.weight = weight;
+        desc.blend = blend;
+        desc.mask = vise::PoseMask::full;
+        desc.ttl_ms = ttl_ms;
+        desc.bones = bones;
+        desc.bone_count = bone_count;
+        if (self.hook_state->manager.set_override(desc) != vise::PoseStatus::ok)
+            return vise::PoseStatus::invalid_argument;
+        if (ctx.entry == nullptr) {
+            OwnerPedEntry created;
+            created.owner = ctx.owner;
+            created.ped_lo = ctx.ped_lo;
+            created.ped_hi = ctx.ped_hi;
+            created.state_addr = state_addr;
+            created.weight = weight;
+            created.blend = blend;
+            created.ttl_ms = ttl_ms;
+            created.bones.assign(bones, bones + bone_count);
+            self.entries.push_back(std::move(created));
+        } else {
+            ctx.entry->ped_lo = ctx.ped_lo;
+            ctx.entry->ped_hi = ctx.ped_hi;
+            ctx.entry->state_addr = state_addr;
+            ctx.entry->weight = weight;
+            ctx.entry->blend = blend;
+            ctx.entry->ttl_ms = ttl_ms;
+            ctx.entry->bones.assign(bones, bones + bone_count);
+        }
+        self.sync_has_overrides_locked();
+        return vise::PoseStatus::ok;
+    }
+
+    // Holds the mutex once, installs the FK hook once, resolves the ped once,
+    // and publishes one snapshot. commit_pose_override_batch rejects the whole
+    // table before that resolve when a row is invalid, and it does not publish
+    // when a bone index is past the skeleton.
+    static vise_status_t VISE_CALL c_set_overrides_batch(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                        uint64_t owner_tag,
+                                                        const vise_anim_pose_override_v1* overrides,
+                                                        uint32_t count) noexcept
+    {
+        if (!ctx || owner_tag == 0u || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        if (!self.ensure_installed_locked())
+            return VISE_ERR_UNAVAILABLE;
+        BatchApplyUser user;
+        user.self = &self;
+        user.ped_lo = ped_lo;
+        user.ped_hi = ped_hi;
+        user.owner = owner_tag;
+        const vise::PoseBatchPrep prep = vise::commit_pose_override_batch(
+            ped_lo, ped_hi, overrides, count, &AnimPoseBridge::batch_resolve_ped, &self,
+            &AnimPoseBridge::batch_existing, &user, &AnimPoseBridge::batch_publish, &user);
+        if (prep == vise::PoseBatchPrep::ok)
+            return VISE_OK;
+        if (prep == vise::PoseBatchPrep::not_found)
+            return VISE_ERR_NOT_FOUND;
+        return VISE_ERR_INVALID_ARG;
     }
 
     static vise_status_t clear_ped_impl(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept

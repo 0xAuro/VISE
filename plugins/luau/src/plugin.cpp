@@ -2387,6 +2387,7 @@ private:
     static int anim_graph_get_hash(lua_State*);
     static int anim_graph_request_transition(lua_State*);
     static int anim_pose_set(lua_State*);
+    static int anim_pose_set_many(lua_State*);
     static int anim_pose_clear(lua_State*);
     static int anim_pose_clear_all(lua_State*);
     static int anim_pose_is_available(lua_State*);
@@ -3351,9 +3352,11 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_playing");
     lua_pushcfunction(vm, anim_list_custom, "vise.anim.list_custom");
     lua_setfield(vm, -2, "list_custom");
-    lua_createtable(vm, 0, 4);
+    lua_createtable(vm, 0, 5);
     lua_pushcfunction(vm, anim_pose_set, "vise.anim.pose.set");
     lua_setfield(vm, -2, "set");
+    lua_pushcfunction(vm, anim_pose_set_many, "vise.anim.pose.set_many");
+    lua_setfield(vm, -2, "set_many");
     lua_pushcfunction(vm, anim_pose_clear, "vise.anim.pose.clear");
     lua_setfield(vm, -2, "clear");
     lua_pushcfunction(vm, anim_pose_clear_all, "vise.anim.pose.clear_all");
@@ -5751,7 +5754,10 @@ constexpr const char* kPosePedError =
 
 [[nodiscard]] const vise::AnimPoseApiExt* pose_api_ext(const vise_anim_pose_api_v1* api) noexcept
 {
-    if (api == nullptr || static_cast<std::size_t>(api->size) < sizeof(vise::AnimPoseApiExt))
+    // set_overrides_batch is appended. A host built before that field still
+    // exposes the handle callbacks when size reaches the new field.
+    if (api == nullptr ||
+        static_cast<std::size_t>(api->size) < offsetof(vise::AnimPoseApiExt, set_overrides_batch))
         return nullptr;
     const auto* ext = reinterpret_cast<const vise::AnimPoseApiExt*>(api);
     if (ext->set_override_handle == nullptr || ext->clear_ped_handle == nullptr ||
@@ -5759,6 +5765,13 @@ constexpr const char* kPosePedError =
         return nullptr;
     }
     return ext;
+}
+
+[[nodiscard]] bool pose_batch_ready(const vise_anim_pose_api_v1* api, const vise::AnimPoseApiExt* ext) noexcept
+{
+    return ext != nullptr && api != nullptr &&
+           static_cast<std::size_t>(api->size) >= sizeof(vise::AnimPoseApiExt) &&
+           ext->set_overrides_batch != nullptr;
 }
 
 [[nodiscard]] int32_t native_bone_index(vise::Host& host, uint64_t lo, uint64_t hi, uint32_t name_hash)
@@ -5787,8 +5800,9 @@ constexpr const char* kPosePedError =
     return true;
 }
 
-[[nodiscard]] bool resolve_pose_bone(vise::Host& host, const vise_anim_pose_api_v1* api, const PosePedArg& ped,
-                                     const PoseBoneArg& bone, uint32_t& out_index, const char*& error)
+[[nodiscard]] bool resolve_pose_bone_known(vise::Host& host, const vise_anim_pose_api_v1* api, const PosePedArg& ped,
+                                           const PoseBoneArg& bone, bool have_count, uint32_t count,
+                                           uint32_t& out_index, const char*& error)
 {
     if (bone.is_name) {
         int32_t found = -1;
@@ -5806,21 +5820,27 @@ constexpr const char* kPosePedError =
             error = "bone_not_found";
             return false;
         }
-        uint32_t count = 0u;
-        if (query_pose_bone_count(api, ped, count) && count > 0u && static_cast<uint32_t>(found) >= count) {
+        if (have_count && count > 0u && static_cast<uint32_t>(found) >= count) {
             error = "bone_not_found";
             return false;
         }
         out_index = static_cast<uint32_t>(found);
         return true;
     }
-    uint32_t count = 0u;
-    if (query_pose_bone_count(api, ped, count) && count > 0u && bone.value >= count) {
+    if (have_count && count > 0u && bone.value >= count) {
         error = "bone_out_of_range";
         return false;
     }
     out_index = bone.value;
     return true;
+}
+
+[[nodiscard]] bool resolve_pose_bone(vise::Host& host, const vise_anim_pose_api_v1* api, const PosePedArg& ped,
+                                     const PoseBoneArg& bone, uint32_t& out_index, const char*& error)
+{
+    uint32_t count = 0u;
+    const bool have_count = query_pose_bone_count(api, ped, count);
+    return resolve_pose_bone_known(host, api, ped, bone, have_count, count, out_index, error);
 }
 
 [[nodiscard]] bool read_finite_f32(double value, float& out)
@@ -5845,6 +5865,276 @@ void read_pose_component(lua_State* vm, const char* key, int axis, float& out)
     if (!read_finite_f32(lua_tonumber(vm, -1), out))
         luaL_error(vm, "pose component must be finite");
     lua_pop(vm, 1);
+}
+
+struct PoseOptionPresence {
+    bool weight = false;
+    bool additive = false;
+    bool ttl = false;
+};
+
+void read_pose_ttl_field(lua_State* vm, int table, const char* key, int64_t& out, bool& present)
+{
+    lua_getfield(vm, table, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        present = false;
+        return;
+    }
+    if (lua_type(vm, -1) != LUA_TNUMBER)
+        luaL_error(vm, "pose option '%s' must be an integer", key);
+    const double value = lua_tonumber(vm, -1);
+    lua_pop(vm, 1);
+    if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(kPoseMaxTtlMs) ||
+        std::floor(value) != value) {
+        luaL_error(vm, "pose option '%s' is out of range", key);
+    }
+    out = static_cast<int64_t>(value);
+    present = true;
+}
+
+void read_pose_weight_additive_ttl(lua_State* vm, int table_index, vise_anim_pose_override_v1& override,
+                                   PoseOptionPresence& presence, bool allow_ttl_ms)
+{
+    const int table = lua_absindex(vm, table_index);
+    lua_getfield(vm, table, "weight");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_error(vm, "pose option 'weight' must be a number");
+        float weight = 0.0f;
+        if (!read_finite_f32(lua_tonumber(vm, -1), weight) || weight < 0.0f || weight > 1.0f)
+            luaL_error(vm, "pose option 'weight' must be from 0 to 1");
+        override.weight = weight;
+        presence.weight = true;
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, table, "additive");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TBOOLEAN)
+            luaL_error(vm, "anim option 'additive' must be a boolean");
+        const bool additive = lua_toboolean(vm, -1) != 0;
+        if (additive)
+            override.flags |= VISE_ANIM_POSE_ADDITIVE;
+        else
+            override.flags &= ~static_cast<uint32_t>(VISE_ANIM_POSE_ADDITIVE);
+        presence.additive = true;
+    }
+    lua_pop(vm, 1);
+
+    bool saw_ttl = false;
+    int64_t ttl_value = override.ttl_ms;
+    read_pose_ttl_field(vm, table, "ttl", ttl_value, saw_ttl);
+    if (allow_ttl_ms) {
+        bool saw_ttl_ms = false;
+        int64_t ttl_ms_value = override.ttl_ms;
+        read_pose_ttl_field(vm, table, "ttl_ms", ttl_ms_value, saw_ttl_ms);
+        if (saw_ttl && saw_ttl_ms && ttl_value != ttl_ms_value)
+            luaL_error(vm, "pose option 'ttl_ms' conflicts with 'ttl'");
+        if (saw_ttl_ms) {
+            ttl_value = ttl_ms_value;
+            saw_ttl = true;
+        }
+    }
+    if (saw_ttl) {
+        override.ttl_ms = ttl_value;
+        presence.ttl = true;
+    }
+}
+
+void read_pose_channels(lua_State* vm, int table_index, vise_anim_pose_override_v1& override)
+{
+    const int table = lua_absindex(vm, table_index);
+    lua_getfield(vm, table, "rot");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TTABLE)
+            luaL_error(vm, "pose option 'rot' must be a table");
+        read_pose_component(vm, "x", 1, override.rot_x);
+        read_pose_component(vm, "y", 2, override.rot_y);
+        read_pose_component(vm, "z", 3, override.rot_z);
+        read_pose_component(vm, "w", 4, override.rot_w);
+        override.flags |= VISE_ANIM_POSE_WRITE_ROTATION;
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, table, "pos");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TTABLE)
+            luaL_error(vm, "pose option 'pos' must be a table");
+        read_pose_component(vm, "x", 1, override.pos_x);
+        read_pose_component(vm, "y", 2, override.pos_y);
+        read_pose_component(vm, "z", 3, override.pos_z);
+        override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, table, "scale");
+    if (!lua_isnil(vm, -1)) {
+        const int scale_type = lua_type(vm, -1);
+        if (scale_type == LUA_TNUMBER) {
+            float uniform = 0.0f;
+            if (!read_finite_f32(lua_tonumber(vm, -1), uniform))
+                luaL_error(vm, "pose option 'scale' must be finite");
+            override.scale_x = uniform;
+            override.scale_y = uniform;
+            override.scale_z = uniform;
+            override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+        } else if (scale_type == LUA_TTABLE) {
+            read_pose_component(vm, "x", 1, override.scale_x);
+            read_pose_component(vm, "y", 2, override.scale_y);
+            read_pose_component(vm, "z", 3, override.scale_z);
+            override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+        } else {
+            luaL_error(vm, "pose option 'scale' must be a table or a number");
+        }
+    }
+    lua_pop(vm, 1);
+}
+
+void read_pose_options(lua_State* vm, int table_index, vise_anim_pose_override_v1& override,
+                       PoseOptionPresence& presence, bool allow_ttl_ms)
+{
+    read_pose_weight_additive_ttl(vm, table_index, override, presence, allow_ttl_ms);
+    read_pose_channels(vm, table_index, override);
+}
+
+struct PoseBatchItem {
+    PoseBoneArg bone{};
+    vise_anim_pose_override_v1 ov{};
+    PoseOptionPresence presence{};
+};
+
+enum class PoseBatchRead : std::uint8_t { ok = 0, empty = 1, too_large = 2 };
+
+constexpr uint32_t kPoseWriteMask = VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
+                                    VISE_ANIM_POSE_WRITE_SCALE;
+
+void fill_batch_item(lua_State* vm, int key_index, int value_index, bool from_list,
+                     const vise_anim_pose_override_v1& shared, PoseBatchItem& out)
+{
+    if (lua_type(vm, value_index) != LUA_TTABLE)
+        luaL_error(vm, "pose batch entry must be a table");
+    const int value = lua_absindex(vm, value_index);
+    out.ov = shared;
+    out.presence = {};
+    lua_getfield(vm, value, "bone");
+    const bool has_bone = !lua_isnil(vm, -1);
+    if (from_list || has_bone) {
+        if (!has_bone)
+            luaL_error(vm, "pose batch entry needs a bone");
+        (void)read_pose_bone(vm, -1, out.bone);
+        lua_pop(vm, 1);
+    } else {
+        lua_pop(vm, 1);
+        (void)read_pose_bone(vm, key_index, out.bone);
+    }
+    read_pose_options(vm, value, out.ov, out.presence, true);
+    if ((out.ov.flags & kPoseWriteMask) == 0u)
+        luaL_error(vm, "pose options need rot, pos, or scale");
+}
+
+[[nodiscard]] bool pose_batch_key_in_list(lua_State* vm, int key, int len)
+{
+    if (lua_type(vm, key) != LUA_TNUMBER)
+        return false;
+    const double k = lua_tonumber(vm, key);
+    return std::isfinite(k) && std::floor(k) == k && k >= 1.0 && k <= static_cast<double>(len);
+}
+
+// A dense 1..n array whose elements each carry `bone` is the list form.
+// `{ [1] = { rot = ... } }` is not: that key is bone 1.
+[[nodiscard]] bool pose_batch_dense_list(lua_State* vm, int table, int& len)
+{
+    len = lua_objlen(vm, table);
+    const int cap = static_cast<int>(vise::kPoseBatchMaxOverrides);
+    if (len <= 0 || len > cap)
+        return false;
+    for (int i = 1; i <= len; ++i) {
+        lua_rawgeti(vm, table, i);
+        if (lua_type(vm, -1) != LUA_TTABLE) {
+            lua_pop(vm, 1);
+            return false;
+        }
+        lua_getfield(vm, -1, "bone");
+        const bool has_bone = !lua_isnil(vm, -1);
+        lua_pop(vm, 2);
+        if (!has_bone)
+            return false;
+    }
+    lua_pushnil(vm);
+    while (lua_next(vm, table) != 0) {
+        const bool in_list = pose_batch_key_in_list(vm, -2, len);
+        lua_pop(vm, 1);
+        if (!in_list) {
+            lua_pop(vm, 1);
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] PoseBatchRead collect_pose_batch(lua_State* vm, int table, const vise_anim_pose_override_v1& shared,
+                                               std::vector<PoseBatchItem>& items)
+{
+    luaL_checkstack(vm, 8, "pose batch");
+    int len = 0;
+    if (pose_batch_dense_list(vm, table, len)) {
+        items.reserve(static_cast<std::size_t>(len));
+        for (int i = 1; i <= len; ++i) {
+            lua_rawgeti(vm, table, i);
+            PoseBatchItem item;
+            fill_batch_item(vm, 0, -1, true, shared, item);
+            lua_pop(vm, 1);
+            items.push_back(std::move(item));
+        }
+    } else {
+        lua_pushnil(vm);
+        while (lua_next(vm, table) != 0) {
+            if (items.size() >= static_cast<std::size_t>(vise::kPoseBatchMaxOverrides)) {
+                lua_pop(vm, 2);
+                return PoseBatchRead::too_large;
+            }
+            const int value = lua_absindex(vm, -1);
+            const int key = lua_absindex(vm, -2);
+            PoseBatchItem item;
+            fill_batch_item(vm, key, value, false, shared, item);
+            items.push_back(std::move(item));
+            lua_pop(vm, 1);
+        }
+    }
+    if (items.empty())
+        return PoseBatchRead::empty;
+    return PoseBatchRead::ok;
+}
+
+[[nodiscard]] bool pose_batch_options_agree(const std::vector<PoseBatchItem>& items, float& weight, bool& additive,
+                                            int64_t& ttl_ms)
+{
+    bool saw_weight = false;
+    bool saw_additive = false;
+    bool saw_ttl = false;
+    for (const PoseBatchItem& item : items) {
+        if (item.presence.weight) {
+            if (saw_weight && item.ov.weight != weight)
+                return false;
+            saw_weight = true;
+            weight = item.ov.weight;
+        }
+        if (item.presence.additive) {
+            const bool bit = (item.ov.flags & VISE_ANIM_POSE_ADDITIVE) != 0u;
+            if (saw_additive && bit != additive)
+                return false;
+            saw_additive = true;
+            additive = bit;
+        }
+        if (item.presence.ttl) {
+            if (saw_ttl && item.ov.ttl_ms != ttl_ms)
+                return false;
+            saw_ttl = true;
+            ttl_ms = item.ov.ttl_ms;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -5875,80 +6165,9 @@ int Script::anim_pose_set(lua_State* vm)
     if (!lua_isnoneornil(vm, 3)) {
         if (lua_type(vm, 3) != LUA_TTABLE)
             luaL_typeerror(vm, 3, "table");
-
-        lua_getfield(vm, 3, "weight");
-        if (!lua_isnil(vm, -1)) {
-            if (lua_type(vm, -1) != LUA_TNUMBER)
-                luaL_error(vm, "pose option 'weight' must be a number");
-            float weight = 0.0f;
-            if (!read_finite_f32(lua_tonumber(vm, -1), weight) || weight < 0.0f || weight > 1.0f)
-                luaL_error(vm, "pose option 'weight' must be from 0 to 1");
-            override.weight = weight;
-        }
-        lua_pop(vm, 1);
-
-        bool additive = false;
-        (void)read_opt_bool_field(vm, 3, "additive", additive);
-        if (additive)
-            override.flags |= VISE_ANIM_POSE_ADDITIVE;
-
-        lua_getfield(vm, 3, "ttl");
-        if (!lua_isnil(vm, -1)) {
-            if (lua_type(vm, -1) != LUA_TNUMBER)
-                luaL_error(vm, "pose option 'ttl' must be an integer");
-            const double value = lua_tonumber(vm, -1);
-            if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(kPoseMaxTtlMs) ||
-                std::floor(value) != value) {
-                luaL_error(vm, "pose option 'ttl' is out of range");
-            }
-            override.ttl_ms = static_cast<int64_t>(value);
-        }
-        lua_pop(vm, 1);
-
-        lua_getfield(vm, 3, "rot");
-        if (!lua_isnil(vm, -1)) {
-            if (lua_type(vm, -1) != LUA_TTABLE)
-                luaL_error(vm, "pose option 'rot' must be a table");
-            read_pose_component(vm, "x", 1, override.rot_x);
-            read_pose_component(vm, "y", 2, override.rot_y);
-            read_pose_component(vm, "z", 3, override.rot_z);
-            read_pose_component(vm, "w", 4, override.rot_w);
-            override.flags |= VISE_ANIM_POSE_WRITE_ROTATION;
-        }
-        lua_pop(vm, 1);
-
-        lua_getfield(vm, 3, "pos");
-        if (!lua_isnil(vm, -1)) {
-            if (lua_type(vm, -1) != LUA_TTABLE)
-                luaL_error(vm, "pose option 'pos' must be a table");
-            read_pose_component(vm, "x", 1, override.pos_x);
-            read_pose_component(vm, "y", 2, override.pos_y);
-            read_pose_component(vm, "z", 3, override.pos_z);
-            override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
-        }
-        lua_pop(vm, 1);
-
-        lua_getfield(vm, 3, "scale");
-        if (!lua_isnil(vm, -1)) {
-            const int scale_type = lua_type(vm, -1);
-            if (scale_type == LUA_TNUMBER) {
-                float uniform = 0.0f;
-                if (!read_finite_f32(lua_tonumber(vm, -1), uniform))
-                    luaL_error(vm, "pose option 'scale' must be finite");
-                override.scale_x = uniform;
-                override.scale_y = uniform;
-                override.scale_z = uniform;
-                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
-            } else if (scale_type == LUA_TTABLE) {
-                read_pose_component(vm, "x", 1, override.scale_x);
-                read_pose_component(vm, "y", 2, override.scale_y);
-                read_pose_component(vm, "z", 3, override.scale_z);
-                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
-            } else {
-                luaL_error(vm, "pose option 'scale' must be a table or a number");
-            }
-        }
-        lua_pop(vm, 1);
+        PoseOptionPresence presence;
+        read_pose_options(vm, 3, override, presence, false);
+        (void)presence;
     }
 
     if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
@@ -5971,6 +6190,108 @@ int Script::anim_pose_set(lua_State* vm)
         status = ext->set_override_handle(api->ctx, ped.lo, ped.hi, self.pose_owner_id_, &override);
     } else if (!ped.script_handle && ped.hi == 0u) {
         status = api->set_override(api->ctx, ped.lo, self.pose_owner_id_, &override);
+    } else {
+        return push_pose_unavailable(vm);
+    }
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::anim_pose_set_many(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+    PosePedArg ped{};
+    (void)read_pose_ped(vm, 1, ped);
+    if (lua_type(vm, 2) != LUA_TTABLE)
+        luaL_typeerror(vm, 2, "table");
+
+    vise_anim_pose_override_v1 shared{};
+    shared.size = static_cast<uint32_t>(sizeof(shared));
+    shared.weight = 1.0f;
+    shared.rot_w = 1.0f;
+    if (!lua_isnoneornil(vm, 3)) {
+        if (lua_type(vm, 3) != LUA_TTABLE)
+            luaL_typeerror(vm, 3, "table");
+        PoseOptionPresence shared_presence;
+        read_pose_weight_additive_ttl(vm, 3, shared, shared_presence, true);
+        (void)shared_presence;
+    }
+
+    const int bones = lua_absindex(vm, 2);
+    std::vector<PoseBatchItem> items;
+    switch (collect_pose_batch(vm, bones, shared, items)) {
+    case PoseBatchRead::empty:
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "pose batch is empty");
+        return 2;
+    case PoseBatchRead::too_large:
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "pose batch is too large");
+        return 2;
+    case PoseBatchRead::ok:
+        break;
+    }
+
+    float weight = shared.weight;
+    bool additive = (shared.flags & VISE_ANIM_POSE_ADDITIVE) != 0u;
+    int64_t ttl_ms = shared.ttl_ms;
+    if (!pose_batch_options_agree(items, weight, additive, ttl_ms)) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "pose_option_conflict");
+        return 2;
+    }
+
+    auto& self = script(vm);
+    uint32_t bone_count = 0u;
+    const bool have_count = query_pose_bone_count(api, ped, bone_count);
+    std::vector<vise_anim_pose_override_v1> rows;
+    rows.reserve(items.size());
+    for (PoseBatchItem& item : items) {
+        const char* bone_error = nullptr;
+        uint32_t bone_index = 0u;
+        if (!resolve_pose_bone_known(self.host_, api, ped, item.bone, have_count, bone_count, bone_index,
+                                     bone_error)) {
+            lua_pushboolean(vm, 0);
+            lua_pushstring(vm, bone_error);
+            return 2;
+        }
+        item.ov.bone = bone_index;
+        item.ov.weight = weight;
+        item.ov.ttl_ms = ttl_ms;
+        item.ov.size = static_cast<uint32_t>(sizeof(item.ov));
+        if (additive)
+            item.ov.flags |= VISE_ANIM_POSE_ADDITIVE;
+        else
+            item.ov.flags &= ~static_cast<uint32_t>(VISE_ANIM_POSE_ADDITIVE);
+        rows.push_back(item.ov);
+    }
+
+    const vise::AnimPoseApiExt* ext = pose_api_ext(api);
+    const auto count = static_cast<uint32_t>(rows.size());
+    vise_status_t status = VISE_ERR_UNAVAILABLE;
+    if (pose_batch_ready(api, ext)) {
+        status = ext->set_overrides_batch(api->ctx, ped.lo, ped.hi, self.pose_owner_id_, rows.data(), count);
+    } else if (ext != nullptr) {
+        status = VISE_OK;
+        for (const vise_anim_pose_override_v1& row : rows) {
+            status = ext->set_override_handle(api->ctx, ped.lo, ped.hi, self.pose_owner_id_, &row);
+            if (status != VISE_OK)
+                break;
+        }
+    } else if (!ped.script_handle && ped.hi == 0u) {
+        status = VISE_OK;
+        for (const vise_anim_pose_override_v1& row : rows) {
+            status = api->set_override(api->ctx, ped.lo, self.pose_owner_id_, &row);
+            if (status != VISE_OK)
+                break;
+        }
     } else {
         return push_pose_unavailable(vm);
     }
