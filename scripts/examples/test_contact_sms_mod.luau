@@ -35,6 +35,7 @@ local leti = PhoneComms.contact({
     id = "leti_vice",
     name = "Leti",
     subtitle = "@leti_vice",
+    avatar = "examples/ui_kit_examples/contact.png",
     color = { 255, 45, 168 },
     on_call = function(contact)
         contact:start_call({
@@ -57,11 +58,10 @@ local function send_sms_and_notify()
     if leti == nil then
         return
     end
-    leti:notify("Neon's on. Open Phone -> Messages to reply.")
     leti:send_text("Neon's on. You coming out?", {
         replies = sms_replies(),
     })
-    vise.log("test phone: sent native SMS + notification from Leti (open Phone -> Messages).")
+    vise.log("test phone: sent native SMS + toast notification from Leti (open Phone -> Messages).")
 end
 
 local function incoming_call()

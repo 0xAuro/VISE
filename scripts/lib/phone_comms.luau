@@ -584,7 +584,7 @@ local function show_hint(title: string, body: string, seconds: number)
     )
 end
 
-local function try_phone_notify(title: string, body: string): boolean
+local function try_phone_notify(contact_hash: number, sender: string, title: string, body: string): boolean
     local native = (vise :: any).native
     if not native_ready() or type(native.resolve) ~= "function" then
         return false
@@ -593,8 +593,14 @@ local function try_phone_notify(title: string, body: string): boolean
     if not ok_hash or type(hash) ~= "string" or hash == "" then
         return false
     end
-    local ok, result = pcall(native.call, PHONE_NOTIFY, "buf,buf->", title, body)
-    return ok and result ~= nil and result ~= false
+    local s_buf = buffer.create(#sender + 1)
+    buffer.writestring(s_buf, 0, sender)
+    local t_buf = buffer.create(#title + 1)
+    buffer.writestring(t_buf, 0, title)
+    local b_buf = buffer.create(#body + 1)
+    buffer.writestring(b_buf, 0, body)
+    local ok, result = pcall(native.call, PHONE_NOTIFY, "u32,buf,buf,buf,u32->u32", contact_hash, s_buf, t_buf, b_buf, 1)
+    return ok and type(result) == "number" and result > 0
 end
 
 local function try_kit_banner(title: string, body: string, seconds: number): boolean
@@ -602,7 +608,7 @@ local function try_kit_banner(title: string, body: string, seconds: number): boo
     if type(ui) ~= "table" or type(ui.notify) ~= "function" then
         return false
     end
-    local ok, id = pcall(ui.notify, body, { title = title, kind = "banner", seconds = seconds })
+    local ok, id = pcall(ui.notify, body, { title = title, kind = "toast", seconds = seconds })
     return ok and id ~= nil and id ~= false
 end
 
@@ -617,7 +623,8 @@ local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
         title = rec.name
     end
     local seconds = finite(o.seconds, 4, 0, 60)
-    local shown = try_phone_notify(title, text)
+    local cid = rec.native_id or vise.joaat(rec.id)
+    local shown = try_phone_notify(cid, rec.name, title, text)
     if not shown then
         shown = try_kit_banner(title, text, seconds)
     end

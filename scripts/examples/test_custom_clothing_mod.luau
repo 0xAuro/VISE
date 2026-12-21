@@ -95,9 +95,9 @@ local function try_register(): boolean
         prices = { vise_neon_vice_tee = 0 },
         section = CATEGORY,
         counter = {
-            x = CLOTHING_STORE.x,
-            y = CLOTHING_STORE.y,
-            z = CLOTHING_STORE.z,
+            x = 0.0,
+            y = 0.0,
+            z = 0.0,
             max_dist = 0,
         },
     })

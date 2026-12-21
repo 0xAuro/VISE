@@ -558,6 +558,8 @@ struct GameUiRuntime {
     std::atomic<uint64_t> phone_grid_offset{0x28u};
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_messenger_obj{0u};
+    std::atomic<uint32_t> phone_messenger_focused_conv{0u};
+    std::atomic<uint64_t> phone_social_obj{0u};
     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};
     std::atomic<bool> phone_fill_active{false};

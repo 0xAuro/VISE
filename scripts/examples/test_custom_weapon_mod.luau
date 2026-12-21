@@ -6,6 +6,7 @@
 -- VISE Menu: Extensions & Custom Menus -> "Test: Custom Weapon".
 
 local MenuBridge = require("menu_bridge")
+local Shop = require("shop")
 
 -- In GTA VI 1.0.2.1, catalog A (0x0A922FC0) and ITEMDATABASE share the weaponspec_* key,
 -- so using the same name/spec puts the identical hash in both catalogs and ITEMDATABASE.
@@ -14,7 +15,11 @@ local SPEC_NAME = "weaponspec_pistol_neon_pulse_default"
 local PRIMARY_TEMPLATE = "weaponspec_pistol_polymer_default"
 local FALLBACK_TEMPLATE = "weaponspec_melee_machete_default"
 local WEAPON_LABEL = "VISE Neon Pulse Pistol"
+local WEAPON_PRICE = 2500
 local AMMO = 120
+local PAWN_GUN_SPOT = { name = "Pawn & Gun - Crosstown", x = -759.80, y = 651.20, z = 3.90 }
+local CHUCKS_SPOT = { name = "Chuck's Tackle & Shot", x = -2143.30, y = -5533.00, z = 5.90 }
+local pending_tp: { x: number, y: number, z: number, label: string }? = nil
 
 local registration: any = nil
 local attempts = 0
@@ -103,14 +108,30 @@ local function try_register(): boolean
         return false
     end
     registration = info
+    local shop_ok, shop_res = Shop.add_item(WEAPON_NAME, {
+        filter_mask_match = 0,
+        price_override = WEAPON_PRICE,
+        force_unlock = true,
+    })
+    local price_ok, price_res = pcall(
+        vise.native.call,
+        "VISE::_STORE_ITEM_ADD",
+        "u64,u64,u64->i32",
+        info.weapon_hash,
+        WEAPON_PRICE,
+        info.template_weapon_hash
+    )
     vise.log(string.format(
-        "test_custom_weapon: READY! %s (%s) cloned from %s (%s / %s, icon_swapped=%s)",
+        "test_custom_weapon: READY! %s (%s) cloned from %s (%s / %s, shop=%s/%s, price=$%d/%s)",
         WEAPON_LABEL,
         WEAPON_NAME,
         tpl,
         hex32(info.template_weapon_hash),
         hex32(info.template_spec_hash),
-        tostring(info.icon_swapped)
+        tostring(shop_ok),
+        tostring(shop_res),
+        WEAPON_PRICE,
+        tostring(price_ok and price_res or false)
     ))
     give_requested = true
     return true
@@ -249,6 +270,12 @@ local page = bridge:add_menu(
 )
 page:add_action("give", "Give Custom Weapon", "Register, give, and equip VISE Neon Pulse Pistol.", give_and_equip)
 page:add_action("ammo", "Refill Ammo", "Set current clip ammo to 120.", refill_ammo)
+page:add_action("tp_pawn", "Teleport to Pawn & Gun", "Crosstown Pawn & Gun (-759.8, 651.2, 3.9).", function()
+    pending_tp = { x = PAWN_GUN_SPOT.x, y = PAWN_GUN_SPOT.y, z = PAWN_GUN_SPOT.z, label = PAWN_GUN_SPOT.name }
+end)
+page:add_action("tp_chucks", "Teleport to Chuck's Gun Shop", "Chuck's Tackle & Shot (-2143.3, -5533.0, 5.9).", function()
+    pending_tp = { x = CHUCKS_SPOT.x, y = CHUCKS_SPOT.y, z = CHUCKS_SPOT.z, label = CHUCKS_SPOT.name }
+end)
 page:add_action("log_hash", "Log Weapon Hashes", "Print weapon/spec/template hashes.", function()
     vise.log(string.format(
         "test_custom_weapon: %s | hash=%s",
@@ -290,9 +317,34 @@ vise.on_tick(function(dt: number)
     if ammo_requested and not equip_requested then
         refill_ammo()
     end
+    local spot = pending_tp
+    if spot ~= nil and vise.native.available() then
+        local ped = player_ped()
+        if ped ~= nil then
+            pcall(vise.native.call, "STREAMING::REQUEST_COLLISION_AT_COORD", "v3->", spot.x, spot.y, spot.z)
+            local moved = pcall(
+                vise.native.call,
+                "ENTITY::SET_ENTITY_COORDS_NO_OFFSET",
+                "h,v3,b,b,b,f32->",
+                ped,
+                spot.x,
+                spot.y,
+                spot.z,
+                false,
+                false,
+                false,
+                0.0
+            )
+            if moved then
+                pending_tp = nil
+                vise.log("test_custom_weapon: teleported to " .. spot.label)
+            end
+        end
+    end
 end)
 
 vise.on_unload(function(_reason: string)
+    Shop.clear()
     local menu = (vise :: any).menu
     if type(menu) == "table" and type(menu.sync) == "function" then
         pcall(menu.sync, '{"menus":[]}')

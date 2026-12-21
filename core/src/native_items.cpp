@@ -446,6 +446,38 @@ uint32_t item_hash(const uint8_t* item)
     return h;
 }
 
+uint32_t item_category_from_info(const uint8_t* info) noexcept
+{
+    if (!info)
+        return 0u;
+    uint32_t cat = 0u;
+    // In 1.0.2.1 ITEMDATABASE entries (stride 0x68), info = entry + 8;
+    // entry + 0x14 (info + 0x0C) holds the item's category hash (e.g.
+    // 0xE1452659 T-Shirts, 0x4A82D6BD Watches, 0x851EBBD3 Caps).
+    std::memcpy(&cat, info + 0x0Cu, 4u);
+    return cat;
+}
+
+uint32_t item_category(const uint8_t* item) noexcept
+{
+    const uint8_t* info = nullptr;
+    std::memcpy(&info, item + 0x38u, 8u);
+    return item_category_from_info(info);
+}
+
+const uint8_t* lookup_info_any(uintptr_t base, uint32_t hash) noexcept
+{
+    if (uint8_t* mod = find_mod_entry(hash))
+        return mod + 8u;
+    void* mgr = *reinterpret_cast<void* const*>(base + manager_rva);
+    if (!mgr)
+        return nullptr;
+    LookupFn original = reinterpret_cast<LookupFn>(g_state->original.load(std::memory_order_acquire));
+    if (!original)
+        original = reinterpret_cast<LookupFn>(base + lookup_rva);
+    return static_cast<const uint8_t*>(original(mgr, hash));
+}
+
 struct SlotCall {
     uintptr_t base;
     uint32_t hash;
@@ -462,6 +494,20 @@ void slot_thunk(void* user)
         if (w.items[i] && item_hash(w.items[i]) == c.hash) {
             std::memcpy(&c.slot, w.items[i] + 0x40u, 4u);
             return;
+        }
+    }
+    // Category fallback: if the template/item isn't owned yet in the player's
+    // wardrobe, resolve its ITEMDATABASE category (info + 0x0C) and borrow the
+    // slot hash from any owned wardrobe item in the same clothing category.
+    const uint8_t* info = lookup_info_any(c.base, c.hash);
+    const uint32_t target_cat = item_category_from_info(info);
+    if (target_cat == 0u)
+        return;
+    for (uint16_t i = 0u; i < w.count; ++i) {
+        if (w.items[i] && item_category(w.items[i]) == target_cat) {
+            std::memcpy(&c.slot, w.items[i] + 0x40u, 4u);
+            if (c.slot != 0u)
+                return;
         }
     }
 }
@@ -517,6 +563,22 @@ void set_owner(const Wardrobe& w, uint32_t template_hash, uint32_t variant, uint
             if (t && t != item && item_hash(t) == template_hash) {
                 std::memcpy(&from, t + 0x50u, 8u);
                 break;
+            }
+        }
+    }
+    if (from == 0u) {
+        const uint32_t target_cat = item_category(item);
+        if (target_cat != 0u) {
+            for (uint16_t i = 0u; i < w.count; ++i) {
+                const uint8_t* t = w.items[i];
+                if (t && t != item && item_category(t) == target_cat) {
+                    uint64_t cand = 0u;
+                    std::memcpy(&cand, t + 0x50u, 8u);
+                    if (cand != 0u) {
+                        from = cand;
+                        break;
+                    }
+                }
             }
         }
     }
