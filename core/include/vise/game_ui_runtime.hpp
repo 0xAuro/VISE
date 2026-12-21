@@ -628,6 +628,7 @@ struct GameUiRuntime {
         int32_t last_slot = -1;
         bool down_held = false;
         bool up_held = false;
+        uint8_t pad_source = 0u;   // 0 keyboard/none, 1 XInput, 2 GameInput (changes cancel a turn)
         uint64_t quiet_until = 0u; // steady clock ms: no turn before this
         uint64_t home = 0u;
         int8_t armed = 0;          // +1 Down, -1 Up: pressed where the page turns

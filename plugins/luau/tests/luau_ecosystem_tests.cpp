@@ -350,9 +350,10 @@ bool unit_storage_and_input()
 
         // GameInput snapshot normalization: GameInputGamepadButtons bits
         // (A=0x4, B=0x8, X=0x10, Y=0x20, DPad=0x40..0x200, shoulders=0x400/0x800,
-        // sticks=0x1000/0x2000, Menu=0x1, View=0x2) and native up-positive sticks.
+        // sticks=0x1000/0x2000, Menu=0x1, View=0x2), native up-positive sticks and
+        // the same left/right dead zones as XInput and SDL3.
         const PadState gi_all = make_game_input_pad_state(
-            0x3FFFu, 0.5f, 0.9f, 0.25f, -0.5f, 0.75f, -1.0f);
+            0x3FFFu, 0.5f, 0.9f, 1.0f, -1.0f, 0.5f, -0.25f);
         CHECK(gi_all.connected);
         CHECK(gi_all.type == PadType::Generic);
         CHECK(gi_all.backend == PadBackendKind::GameInput);
@@ -362,10 +363,17 @@ bool unit_storage_and_input()
                pad_dpad_down | pad_dpad_left | pad_dpad_right | pad_left_shoulder |
                pad_right_shoulder | pad_left_stick | pad_right_stick | pad_left_trigger |
                pad_right_trigger));
-        CHECK(gi_all.axes[pad_axis_lx] == 0.25f && gi_all.axes[pad_axis_ly] == -0.5f);
-        CHECK(gi_all.axes[pad_axis_rx] == 0.75f && gi_all.axes[pad_axis_ry] == -1.0f);
+        CHECK(gi_all.axes[pad_axis_lx] == 1.0f && gi_all.axes[pad_axis_ly] == -1.0f);
+        CHECK(gi_all.axes[pad_axis_rx] > 0.31f && gi_all.axes[pad_axis_rx] < 0.33f);
+        CHECK(gi_all.axes[pad_axis_ry] == 0.0f);
         CHECK(gi_all.axes[pad_axis_lt] > 0.49f && gi_all.axes[pad_axis_lt] < 0.51f);
         CHECK(gi_all.axes[pad_axis_rt] > 0.89f && gi_all.axes[pad_axis_rt] < 0.91f);
+
+        // Stick drift inside the left/right dead zones is removed.
+        const PadState gi_drift =
+            make_game_input_pad_state(0u, 0.0f, 0.0f, 0.1f, -0.2f, 0.2f, -0.25f);
+        CHECK(gi_drift.axes[pad_axis_lx] == 0.0f && gi_drift.axes[pad_axis_ly] == 0.0f);
+        CHECK(gi_drift.axes[pad_axis_rx] == 0.0f && gi_drift.axes[pad_axis_ry] == 0.0f);
 
         // Under the trigger threshold, clamped/non-finite axes become 0, unknown bits ignored.
         const PadState gi_rest =

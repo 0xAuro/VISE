@@ -207,7 +207,8 @@ void poll_pad_backend() noexcept;
 void set_pad_game_image_base(std::uint64_t image_base) noexcept;
 
 // Converts one title GameInput gamepad reading (GameInputGamepadButtons bits, triggers 0..1,
-// sticks -1..1 up/right positive) into a VISE PadState (backend "gameinput", generic type).
+// sticks -1..1 up/right positive) into a VISE PadState (backend "gameinput", generic type),
+// removing the stick dead zones as the XInput and SDL3 readers do.
 PadState make_game_input_pad_state(std::uint32_t buttons, float left_trigger, float right_trigger,
                                    float left_x, float left_y, float right_x,
                                    float right_y) noexcept;

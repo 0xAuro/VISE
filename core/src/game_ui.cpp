@@ -8434,6 +8434,7 @@ void phone_nav_tick(GameUiRuntime& runtime) noexcept
     }
     bool down = false;
     bool up = false;
+    uint8_t active_pad = 0u; // 1 XInput, 2 GameInput: a source change cancels an armed turn
     // Phone closed and no turn in flight: skip GetForegroundWindow / GetAsyncKeyState.
     if (!scripted && home == 0u && nav.home == 0u && !overlay && slot < 0 && nav.focus_wait == 0u &&
         nav.armed == 0 && nav.release_ticks == 0u && nav.column_target < 0) {
@@ -8463,11 +8464,23 @@ void phone_nav_tick(GameUiRuntime& runtime) noexcept
             down = (key_state(phone_key_down) & 0x8000) != 0;
             up = (key_state(phone_key_up) & 0x8000) != 0;
             GameUiPhonePad pad{};
-            if (home != 0u && phone_pages_to_turn(runtime) &&
-                (phone_xinput_pad(pad) || phone_game_input_pad(runtime, pad)))
-                phone_pad_directions(pad, up, down);
+            if (home != 0u && phone_pages_to_turn(runtime)) {
+                if (phone_xinput_pad(pad))
+                    active_pad = 1u;
+                else if (phone_game_input_pad(runtime, pad))
+                    active_pad = 2u;
+                if (active_pad != 0u)
+                    phone_pad_directions(pad, up, down);
+            }
         }
 #endif
+    }
+    if (active_pad != nav.pad_source) {
+        // A release seen only because another pad source answered is not a
+        // release: drop any armed turn instead of turning the page on it.
+        nav.pad_source = active_pad;
+        nav.armed = 0;
+        nav.release_ticks = 0u;
     }
     const bool down_edge = down && !nav.down_held;
     const bool up_edge = up && !nav.up_held;

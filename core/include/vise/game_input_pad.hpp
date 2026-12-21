@@ -536,17 +536,34 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
 {
     out = GameInputPadState{};
     adopt_game_input_fallback_from_core();
+    // First answering gamepad. A null device filter returns whichever device
+    // wrote last, so a later poll can see a different pad's release.
+    static SRWLOCK device_lock = SRWLOCK_INIT;
+    static void* device = nullptr;
+    const auto drop_device = []() noexcept {
+        AcquireSRWLockExclusive(&device_lock);
+        void* const held = device;
+        device = nullptr;
+        ReleaseSRWLockExclusive(&device_lock);
+        game_input_detail::release_unknown(held);
+    };
+
     const GameInputFallbackMode mode = game_input_fallback_mode();
-    if (mode == GameInputFallbackMode::off)
+    if (mode == GameInputFallbackMode::off) {
+        drop_device();
         return false;
+    }
     if (mode == GameInputFallbackMode::automatic &&
         game_input_detail::native_input_blocks_fallback(image_base)) {
         note_game_input_fallback_suppressed();
+        drop_device();
         return false;
     }
     void* const object = game_input_detail::input_object(image_base);
-    if (object == nullptr)
+    if (object == nullptr) {
+        drop_device();
         return false;
+    }
     void** const vtable = static_cast<void**>(game_input_detail::read_pointer(object));
     void* const current_slot = game_input_detail::read_vtable_slot(vtable, 4u);
     if (current_slot == nullptr || !game_input_detail::executable_memory(current_slot))
@@ -555,15 +572,31 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
     using CurrentReadingFn = int32_t(WINAPI*)(void*, uint32_t, const void*, void**);
     const auto current = reinterpret_cast<CurrentReadingFn>(current_slot);
     constexpr uint32_t game_input_kind_gamepad = 0x00040000u;
+    AcquireSRWLockExclusive(&device_lock);
     void* reading = nullptr;
-    const int32_t hr = current(object, game_input_kind_gamepad, nullptr, &reading);
+    const int32_t hr = current(object, game_input_kind_gamepad, device, &reading);
     if (hr < 0 || reading == nullptr) {
+        void* const disconnected = device;
+        device = nullptr;
+        ReleaseSRWLockExclusive(&device_lock);
         if (reading != nullptr)
             game_input_detail::release_unknown(reading);
+        game_input_detail::release_unknown(disconnected);
         return false;
     }
 
     void** const reading_vtable = static_cast<void**>(game_input_detail::read_pointer(reading));
+    if (device == nullptr && reading_vtable != nullptr) {
+        void* const get_device_slot = game_input_detail::read_vtable_slot(reading_vtable, 6u);
+        if (get_device_slot != nullptr && game_input_detail::executable_memory(get_device_slot)) {
+            using GetDeviceFn = void(WINAPI*)(void*, void**);
+            void* found = nullptr;
+            reinterpret_cast<GetDeviceFn>(get_device_slot)(reading, &found);
+            if (found != nullptr)
+                device = found;
+        }
+    }
+
     bool ok = false;
     void* const gamepad_slot = game_input_detail::read_vtable_slot(reading_vtable, 22u);
     if (reading_vtable != nullptr && gamepad_slot != nullptr &&
@@ -594,6 +627,7 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
         }
     }
     game_input_detail::release_unknown(reading);
+    ReleaseSRWLockExclusive(&device_lock);
     return ok;
 }
 

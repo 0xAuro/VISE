@@ -852,10 +852,17 @@ PadState make_game_input_pad_state(std::uint32_t buttons, float left_trigger,
                                    float right_trigger, float left_x, float left_y,
                                    float right_x, float right_y) noexcept
 {
-    const auto clamp_axis = [](float value, float lo, float hi) noexcept -> float {
+    const auto clamp_trigger = [](float value) noexcept -> float {
         if (!std::isfinite(value))
             return 0.0f;
-        return std::clamp(value, lo, hi);
+        return std::clamp(value, 0.0f, 1.0f);
+    };
+    const auto normalize_game_input_stick = [](float value, int dead_zone) noexcept -> float {
+        if (!std::isfinite(value))
+            return 0.0f;
+        const float clamped = std::clamp(value, -1.0f, 1.0f);
+        const auto raw = static_cast<std::int16_t>(clamped * static_cast<float>(stick_max));
+        return normalize_stick(raw, dead_zone);
     };
     PadState state{};
     state.connected = true;
@@ -889,12 +896,12 @@ PadState make_game_input_pad_state(std::uint32_t buttons, float left_trigger,
     if (buttons & 0x2000u)
         state.buttons |= pad_right_stick;
     constexpr float trigger_edge = static_cast<float>(trigger_threshold) / 255.0f;
-    state.axes[pad_axis_lx] = clamp_axis(left_x, -1.0f, 1.0f);
-    state.axes[pad_axis_ly] = clamp_axis(left_y, -1.0f, 1.0f);
-    state.axes[pad_axis_rx] = clamp_axis(right_x, -1.0f, 1.0f);
-    state.axes[pad_axis_ry] = clamp_axis(right_y, -1.0f, 1.0f);
-    state.axes[pad_axis_lt] = clamp_axis(left_trigger, 0.0f, 1.0f);
-    state.axes[pad_axis_rt] = clamp_axis(right_trigger, 0.0f, 1.0f);
+    state.axes[pad_axis_lx] = normalize_game_input_stick(left_x, left_stick_dead_zone);
+    state.axes[pad_axis_ly] = normalize_game_input_stick(left_y, left_stick_dead_zone);
+    state.axes[pad_axis_rx] = normalize_game_input_stick(right_x, right_stick_dead_zone);
+    state.axes[pad_axis_ry] = normalize_game_input_stick(right_y, right_stick_dead_zone);
+    state.axes[pad_axis_lt] = clamp_trigger(left_trigger);
+    state.axes[pad_axis_rt] = clamp_trigger(right_trigger);
     if (state.axes[pad_axis_lt] > trigger_edge)
         state.buttons |= pad_left_trigger;
     if (state.axes[pad_axis_rt] > trigger_edge)
