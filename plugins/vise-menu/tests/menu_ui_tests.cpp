@@ -8799,6 +8799,156 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
     }
 }
 
+void test_criminal_profile_lock_persists() {
+    using namespace vise_menu;
+    constexpr std::uint32_t kLockKey = 0x257E5BACu;
+
+    MenuProfileData profile{};
+    profile.ui.theme = static_cast<int>(ThemeId::ViceDusk);
+    profile.ui.pos_x = 0.22f;
+    profile.prefs.criminal_profile_lock = true;
+    profile.prefs.criminal_profile_lock_key = kLockKey;
+    profile.prefs.criminal_profile_lock_value = -26.0f;
+    profile.prefs.criminal_profile_lock_condition = 0;
+    profile.prefs.criminal_profile_character = 1;
+    profile.prefs.fast_run_mult = 1.5f;
+
+    MenuSettingsStore round_trip;
+    round_trip.set_data(profile);
+    MenuProfileData loaded{};
+    CHECK(MenuSettingsStore::parse_json(round_trip.serialize_json(), loaded));
+    CHECK(loaded.ui.theme == static_cast<int>(ThemeId::ViceDusk));
+    CHECK(approx_eq(loaded.ui.pos_x, 0.22f));
+    CHECK(loaded.prefs.criminal_profile_lock);
+    CHECK(loaded.prefs.criminal_profile_lock_key == kLockKey);
+    CHECK(approx_eq(loaded.prefs.criminal_profile_lock_value, -26.0f));
+    CHECK(loaded.prefs.criminal_profile_lock_condition == 0);
+    CHECK(loaded.prefs.criminal_profile_character == 1);
+    CHECK(approx_eq(loaded.prefs.fast_run_mult, 1.5f));
+
+    const std::string partial =
+        std::string("{\n  \"version\": 1,\n  \"ui\": {\"theme\": ") +
+        std::to_string(static_cast<int>(ThemeId::ViceDusk)) +
+        ", \"pos_x\": 0.22, \"unknown_ui\": 7},\n"
+        "  \"tuning\": {\"criminal_profile_lock\": true, \"criminal_profile_lock_key\": " +
+        std::to_string(kLockKey) +
+        ", \"criminal_profile_lock_value\": -26, \"criminal_profile_lock_condition\": 0,"
+        " \"criminal_profile_character\": 1, \"not_a_real_setting\": 123},\n"
+        "  \"bookmarks\": [\n"
+        "    {\"name\": \"Kept\", \"x\": 1, \"y\": 2, \"z\": 3, \"heading_rad\": 0.5},\n"
+        "    {\"name\": \"Cut\", \"x\": 4\n"
+        "  ]\n}\n";
+    MenuProfileData partial_data{};
+    CHECK(MenuSettingsStore::parse_json(partial, partial_data));
+    CHECK(partial_data.ui.theme == static_cast<int>(ThemeId::ViceDusk));
+    CHECK(partial_data.prefs.criminal_profile_lock);
+    CHECK(partial_data.prefs.criminal_profile_lock_key == kLockKey);
+    CHECK(partial_data.bookmarks.size() == 1u);
+    if (!partial_data.bookmarks.empty()) {
+        CHECK(partial_data.bookmarks[0].name == "Kept");
+    }
+
+    const std::string cutoff =
+        std::string("{\n  \"ui\": {\"theme\": ") +
+        std::to_string(static_cast<int>(ThemeId::ViceDusk)) +
+        ", \"pos_x\": 0.22},\n"
+        "  \"tuning\": {\"criminal_profile_lock\": true, \"criminal_profile_lock_key\": " +
+        std::to_string(kLockKey) +
+        ", \"criminal_profile_lock_value\": -26, \"criminal_profile_lock_condition\": 3,"
+        " \"criminal_profile_character\": 2},\n"
+        "  \"bookmarks\": [{\"name\": \"Dropped\", \"x\": 1";
+    MenuProfileData cutoff_data{};
+    CHECK(MenuSettingsStore::parse_json(cutoff, cutoff_data));
+    CHECK(cutoff_data.prefs.criminal_profile_lock);
+    CHECK(cutoff_data.prefs.criminal_profile_lock_key == kLockKey);
+    CHECK(cutoff_data.prefs.criminal_profile_lock_condition == 3);
+    CHECK(cutoff_data.prefs.criminal_profile_character == 2);
+    CHECK(cutoff_data.bookmarks.empty());
+
+    MenuProfileData garbage{};
+    CHECK(!MenuSettingsStore::parse_json("not valid json {{{ !!!", garbage));
+
+    std::error_code ec;
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path(ec) /
+        ("vise_menu_criminal_lock_" + std::to_string(stamp));
+    std::filesystem::create_directories(root, ec);
+    CHECK(!ec);
+
+    const std::filesystem::path case_dir = root / L"case";
+    std::filesystem::create_directories(case_dir, ec);
+    {
+        std::ofstream upper(case_dir / L"VISE-MENU-SETTINGS.JSON", std::ios::binary | std::ios::trunc);
+        const std::string body = round_trip.serialize_json();
+        upper.write(body.data(), static_cast<std::streamsize>(body.size()));
+        CHECK(upper.good());
+    }
+    MenuSettingsStore cased(case_dir / L"vise-menu-settings.json");
+    CHECK(cased.load());
+    CHECK(cased.data().prefs.criminal_profile_lock);
+    CHECK(cased.data().prefs.criminal_profile_lock_key == kLockKey);
+    {
+        const std::wstring got = cased.path().filename().wstring();
+        const std::wstring want = L"vise-menu-settings.json";
+        CHECK(got.size() == want.size());
+        if (got.size() == want.size()) {
+            for (std::size_t i = 0u; i < got.size(); ++i) {
+                wchar_t a = got[i];
+                wchar_t b = want[i];
+                if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+                if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+                CHECK(a == b);
+            }
+        }
+    }
+
+    const std::filesystem::path real_dir = root / L"real";
+    std::filesystem::create_directories(real_dir, ec);
+    const std::filesystem::path link_dir = root / L"link";
+    std::filesystem::create_directory_symlink(real_dir, link_dir, ec);
+    if (!ec) {
+        MenuSettingsStore linked(link_dir / L"vise-menu-settings.json");
+        linked.set_data(profile);
+        CHECK(linked.save());
+        MenuSettingsStore linked_load(link_dir / L"vise-menu-settings.json");
+        CHECK(linked_load.load());
+        CHECK(linked_load.data().prefs.criminal_profile_lock);
+        CHECK(linked_load.data().ui.theme == static_cast<int>(ThemeId::ViceDusk));
+    }
+
+    const std::filesystem::path real_file = root / L"vise-menu-settings.json";
+    {
+        MenuSettingsStore direct(real_file);
+        direct.set_data(profile);
+        CHECK(direct.save());
+    }
+    const std::filesystem::path file_link = root / L"settings-link.json";
+    ec.clear();
+    std::filesystem::create_symlink(real_file, file_link, ec);
+    if (!ec) {
+        MenuSettingsStore linked_file(file_link);
+        CHECK(!linked_file.load());
+        CHECK(!linked_file.save());
+    }
+
+    Trainer trainer;
+    trainer.set_settings_file_path(real_file);
+    (void)trainer.load_settings();
+    const MenuPage page = trainer.build_page("self_criminal_profile");
+    const MenuRow* lock_row = nullptr;
+    const MenuRow* character_row = nullptr;
+    for (const MenuRow& row : page.rows) {
+        if (row.label == "Lock Profile") lock_row = &row;
+        if (row.label == "Character") character_row = &row;
+    }
+    CHECK(lock_row != nullptr && lock_row->bool_val);
+    CHECK(character_row != nullptr && character_row->choice_index == 1);
+
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 namespace vise_menu {
@@ -16057,6 +16207,7 @@ int main() {
     test_invoker_frame_memo();
     test_1021_native_abi_fixes();
     test_menu_settings_and_bookmarks();
+    test_criminal_profile_lock_persists();
     test_paints_rpm_hazards_light_groups_and_plates();
     test_overlay_visibility_and_panel_bounds();
     test_interactive_catalog_search_filter();

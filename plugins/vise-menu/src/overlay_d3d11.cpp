@@ -1006,35 +1006,132 @@ void clamp_rect_to_target_monitor(HWND target_hwnd, const RECT& target_rect, REC
     io_rect.bottom = io_rect.top + h;
 }
 
-// Keep the overlay immediately above the game window without activating it.
-// While the game process is foreground the overlay stays TOPMOST (it only
-// covers the game client rect). When another app is focused, drop TOPMOST and
-// insert directly above the game HWND so a maximized window on the same
-// monitor covers the menu instead of the menu floating over it.
-void place_overlay_above_game(HWND overlay, HWND game, bool game_foreground) noexcept {
-    if (!overlay || !IsWindow(overlay) || !game || !IsWindow(game)) {
+bool overlay_window_alive(HWND hwnd) noexcept {
+    return hwnd != nullptr && IsWindow(hwnd) != FALSE;
+}
+
+HWND overlay_owner_hwnd(HWND overlay) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return nullptr;
+    }
+    return reinterpret_cast<HWND>(GetWindowLongPtrW(overlay, GWLP_HWNDPARENT));
+}
+
+// Minimized, destroyed, or the overlay itself is not a usable owner. An owned
+// popup is hidden while its owner is iconic, and it is destroyed with the owner.
+HWND desired_overlay_owner(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(game) || game == overlay || IsIconic(game)) {
+        return nullptr;
+    }
+    return game;
+}
+
+void bind_overlay_owner(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(overlay)) {
         return;
     }
-    LONG_PTR ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
-    if (game_foreground) {
+    const HWND desired = desired_overlay_owner(overlay, game);
+    if (overlay_owner_hwnd(overlay) == desired) {
+        return;
+    }
+    SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desired));
+}
+
+bool game_window_looks_exclusive_fullscreen(HWND game) noexcept {
+    if (!overlay_window_alive(game) || IsIconic(game)) {
+        return false;
+    }
+    RECT window_rect{};
+    if (!GetWindowRect(game, &window_rect)) {
+        return false;
+    }
+    const HMONITOR monitor = MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST);
+    if (monitor == nullptr) {
+        return false;
+    }
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return false;
+    }
+    constexpr LONG slop = 2;
+    const RECT& monitor_rect = info.rcMonitor;
+    if (window_rect.left > monitor_rect.left + slop ||
+        window_rect.top > monitor_rect.top + slop ||
+        window_rect.right < monitor_rect.right - slop ||
+        window_rect.bottom < monitor_rect.bottom - slop) {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(game, GWL_STYLE);
+    return (style & (WS_CAPTION | WS_THICKFRAME)) == 0;
+}
+
+// GW_HWNDPREV is the window above us. The game, or any non-topmost window,
+// means the overlay has been buried.
+bool overlay_z_order_stale(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return false;
+    }
+    const HWND previous = GetWindow(overlay, GW_HWNDPREV);
+    if (previous == nullptr) {
+        return false;
+    }
+    if (previous == game) {
+        return true;
+    }
+    if (!overlay_window_alive(previous)) {
+        return false;
+    }
+    return (GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+}
+
+UINT overlay_pos_flags(HWND overlay, UINT extra) noexcept {
+    UINT flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | extra;
+    if (!overlay_window_alive(overlay_owner_hwnd(overlay))) {
+        flags |= SWP_NOOWNERZORDER;
+    }
+    return flags;
+}
+
+HWND overlay_insert_after(bool wine_runtime, bool game_foreground, HWND game) noexcept {
+    if (wine_runtime || game_foreground) {
+        return HWND_TOPMOST;
+    }
+    return game;
+}
+
+void sync_overlay_topmost_style(HWND overlay, bool want_topmost) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+    if (want_topmost) {
         if ((ex & WS_EX_TOPMOST) == 0) {
             SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
         }
     } else if ((ex & WS_EX_TOPMOST) != 0) {
         SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_TOPMOST));
     }
-    const HWND insert_after = game_foreground ? HWND_TOPMOST : game;
-    SetWindowPos(
-        overlay,
-        insert_after,
-        0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+}
+
+// Raise only when asked. Wine keeps TOPMOST for the whole time the overlay is
+// shown so a Wayland compositor does not bury the unowned popup. On Windows,
+// drop TOPMOST while the game is not the foreground app.
+void raise_overlay_above_game(HWND overlay, HWND game, bool wine_runtime,
+                              bool game_foreground, bool show) noexcept {
+    if (!overlay_window_alive(overlay) || !overlay_window_alive(game)) {
+        return;
+    }
+    const bool want_topmost = wine_runtime || game_foreground;
+    sync_overlay_topmost_style(overlay, want_topmost);
+    const UINT extra = SWP_NOMOVE | SWP_NOSIZE | (show ? SWP_SHOWWINDOW : 0u);
+    SetWindowPos(overlay, overlay_insert_after(wine_runtime, game_foreground, game),
+                 0, 0, 0, 0, overlay_pos_flags(overlay, extra));
 }
 
 // Verifies and enforces mandatory click-through extended window styles so mouse
-// input to the game window is NEVER intercepted. TOPMOST is applied per frame
-// (only while the game is foreground) so a covering window on the same monitor
-// can hide the overlay with the game.
+// input to the game window is NEVER intercepted. TOPMOST is adjusted when the
+// overlay is shown, focus or owner changes, or z-order has gone stale.
 void ensure_click_through_styles(HWND hwnd, bool use_noredirection_bitmap) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
@@ -1257,22 +1354,44 @@ constexpr DXGI_FORMAT kOverlayFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 HWND create_overlay_window(HINSTANCE hinst,
                            bool use_noredirection_bitmap,
-                           int x, int y, int w, int h) noexcept {
+                           int x, int y, int w, int h,
+                           HWND owner) noexcept {
     // WS_EX_LAYERED | WS_EX_TRANSPARENT is mandatory on Windows 10/11 for cross-thread
     // top-level mouse click-through; WS_EX_TRANSPARENT alone still intercepts mouse input
     // from other threads (breaking native mouse capture such as CNF-Larp).
+    // The game HWND is the owner so Win32 and Wine publish WM_TRANSIENT_FOR and the
+    // popup stays above an exclusive-fullscreen client. A failed owned create retries
+    // unowned. Never destroy the game window.
     DWORD ex_style = static_cast<DWORD>(overlay_window_ex_style(use_noredirection_bitmap));
+    HWND parent = nullptr;
+    if (owner != nullptr && IsWindow(owner) && !IsIconic(owner)) {
+        parent = owner;
+    }
 
+    const int width = std::max(w, 16);
+    const int height = std::max(h, 16);
     HWND hwnd = CreateWindowExW(
         ex_style,
         kOverlayClassName,
         L"VISE Menu Overlay",
         WS_POPUP,
-        x, y, std::max(w, 16), std::max(h, 16),
-        nullptr,
+        x, y, width, height,
+        parent,
         nullptr,
         hinst,
         nullptr);
+    if (!hwnd && parent != nullptr) {
+        hwnd = CreateWindowExW(
+            ex_style,
+            kOverlayClassName,
+            L"VISE Menu Overlay",
+            WS_POPUP,
+            x, y, width, height,
+            nullptr,
+            nullptr,
+            hinst,
+            nullptr);
+    }
     if (!hwnd) {
         return nullptr;
     }
@@ -1308,6 +1427,7 @@ struct D3D11State {
                 std::atomic<std::uintptr_t>& overlay_hwnd_atom,
                 int init_x, int init_y,
                 UINT init_w, UINT init_h,
+                HWND owner,
                 bool allow_composition, HRESULT& composition_hr) {
         release();
         if (init_w == 0 || init_h == 0 ||
@@ -1382,7 +1502,8 @@ struct D3D11State {
             if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
-                    hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
+                    hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h),
+                    owner);
                 overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
             }
             composition_hr = E_FAIL;
@@ -1412,7 +1533,8 @@ struct D3D11State {
             if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
-                    hinst, false, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
+                    hinst, false, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h),
+                    owner);
                 overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
             }
 
@@ -1861,13 +1983,13 @@ void OverlayD3D11::thread_main() {
     bool allow_composition = !wine_runtime;
     HRESULT composition_hr = S_OK;
     RenderMode logged_mode = RenderMode::None;
-    auto init_graphics = [&](int init_x, int init_y, UINT init_w, UINT init_h) -> bool {
+    auto init_graphics = [&](int init_x, int init_y, UINT init_w, UINT init_h, HWND owner) -> bool {
         shutdown_d3d_backends();
         if (!ensure_imgui_context()) {
             return false;
         }
         if (!d3d.create(hinst, hwnd, overlay_hwnd_, init_x, init_y, init_w, init_h,
-                        allow_composition, composition_hr) || !hwnd) {
+                        owner, allow_composition, composition_hr) || !hwnd) {
             return false;
         }
         imgui_win32_inited = ImGui_ImplWin32_Init(hwnd);
@@ -1943,6 +2065,9 @@ void OverlayD3D11::thread_main() {
     auto last_frame_time = start_time;
     auto last_window_scan = Clock::time_point{};
     auto next_device_retry = Clock::time_point{};
+    auto last_z_raise = Clock::time_point{};
+    bool last_game_foreground = false;
+    bool logged_exclusive_hint = false;
 
     // Unconditional RAII teardown guard: guarantees that on ANY exit path (normal stop,
     // C++ exception, or early return) the overlay HWND is hidden and destroyed, input
@@ -2165,7 +2290,7 @@ void OverlayD3D11::thread_main() {
             }
             bool init_ok = false;
             (void)run_guarded_phase("frame.init_graphics", [&]() {
-                init_ok = init_graphics(target_x, target_y, target_w, target_h);
+                init_ok = init_graphics(target_x, target_y, target_w, target_h, target_hwnd);
             });
             if (init_ok) {
                 graphics_ready = true;
@@ -2217,24 +2342,51 @@ void OverlayD3D11::thread_main() {
                                   (desired_rect.right != last_overlay_rect.right) ||
                                   (desired_rect.bottom != last_overlay_rect.bottom);
 
-        if (rect_changed || !overlay_visible) {
+        const bool became_visible = !overlay_visible;
+        const bool foreground_changed = game_foreground != last_game_foreground;
+        const bool owner_mismatch =
+            overlay_owner_hwnd(hwnd) != desired_overlay_owner(hwnd, target_hwnd);
+        const bool z_stale = overlay_z_order_stale(hwnd, target_hwnd);
+        const bool z_due = z_stale &&
+            (last_z_raise == Clock::time_point{} ||
+             (now - last_z_raise) >= std::chrono::milliseconds(200));
+        if (owner_mismatch) {
+            bind_overlay_owner(hwnd, target_hwnd);
+        }
+
+        if (rect_changed || became_visible) {
             ensure_click_through_styles(hwnd, d3d.mode == RenderMode::DirectComposition);
-            const HWND insert_after = game_foreground ? HWND_TOPMOST : target_hwnd;
+            const bool want_topmost = wine_runtime || game_foreground;
+            sync_overlay_topmost_style(hwnd, want_topmost);
             SetWindowPos(
                 hwnd,
-                insert_after,
+                overlay_insert_after(wine_runtime, game_foreground, target_hwnd),
                 desired_rect.left,
                 desired_rect.top,
                 static_cast<int>(desired_w),
                 static_cast<int>(desired_h),
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+                overlay_pos_flags(hwnd, SWP_SHOWWINDOW));
             if (!overlay_visible) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 overlay_visible = true;
             }
             last_overlay_rect = desired_rect;
+            last_z_raise = now;
+        } else if (foreground_changed || owner_mismatch || z_due) {
+            raise_overlay_above_game(hwnd, target_hwnd, wine_runtime, game_foreground, false);
+            last_z_raise = now;
         }
-        place_overlay_above_game(hwnd, target_hwnd, game_foreground);
+        last_game_foreground = game_foreground;
+
+        if (!logged_exclusive_hint && wine_runtime && d3d.mode == RenderMode::HwndFallback &&
+            overlay_visible && game_window_looks_exclusive_fullscreen(target_hwnd)) {
+            logged_exclusive_hint = true;
+            vise::Host(host_).log(
+                VISE_LOG_INFO,
+                "vise-menu: D3D11 overlay is a separate window and the game looks exclusive-fullscreen, "
+                "so it can stay behind the game on Wine/Wayland. Press Alt+Enter for borderless, or set "
+                "frame_gen_compat = off in vise.ini.");
+        }
 
         if (desired_w != d3d.width || desired_h != d3d.height || d3d.rtv == nullptr) {
             HRESULT resize_hr = E_FAIL;

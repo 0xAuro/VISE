@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **GameInput fallback skips `native_input.dll` (`game_input_fallback`, #407):** `auto` (the default) does not call `GameInputCreate` or `GetCurrentReading` while JF Native Keyboard and Mouse is loaded, in both `vise_core.dll` and `vise-luau.asi`. `on` forces the fallback and `off` disables it. An invalid `vise.ini` value stays `auto`.
+- **D3D11 menu overlay stays above the game on Wine (#395):** the HWND fallback is owned by the live game window and reasserts topmost on show, focus, owner, and stale z-order. Native Windows still drops topmost when the game is not the foreground app.
+- **Menu profile keeps Criminal Profile Lock across a restart:** the lock, key, value, condition, and character are stored in `vise-menu-settings.json`. Settings next to a symlink install directory save, a cut-off file keeps the last complete section, and a case-different filename is picked up on load.
+
 - **Script watch: settled `require()` modules no longer resolved on every 250 ms poll (`plugins/luau/src/plugin.cpp`):** the module fingerprint cache keeps each module's resolved path and the size and write time one `GetFileAttributesExW` (`lstat` elsewhere) returns; a settled module whose attributes still match reuses its version, and a link, reparse point, missing file or any change takes the full resolve and read as before. A script with 64 modules spent 19-24 ms of the game thread on each poll (about 0.3 ms a module for the per-folder link checks on Windows), four times a second; measured 24.3 ms to 1.8 ms a poll in the offline host.
 
 ## [0.9.5] - 2026-12-21

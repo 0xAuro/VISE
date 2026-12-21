@@ -746,7 +746,7 @@
   "Warning: Changes Your Story Save": "Uyarı: Hikâye Kaydınızı Değiştirir",
   "The Criminal Profile is story progress: the next save (or autosave) keeps what you apply here. The pause menu and the check-in screen follow it.": "Suç Profili hikâye ilerlemesidir: sonraki kayıt (veya otomatik kayıt) burada uyguladığınızı korur. Duraklatma menüsü ve giriş ekranı bunu izler.",
   "Lock Profile": "Profili Kilitle",
-  "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Not saved between sessions.": "Bu karakterin puanını ve durumunu şu an olduğu (veya Uygula'nın ayarladığı) yerde tutar: her 3 saniyede denetlenir ve oyun onları oynattığında delta native'i ile geri konur. Oturumlar arasında kaydedilmez.",
+  "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Saved with the menu profile and put back after a restart.": "Bu karakterin puanını ve durumunu şu an olduğu (veya Uygula'nın ayarladığı) yerde tutar: her 3 saniyede denetlenir ve oyun onları oynattığında delta native'i ile geri konur. Menü profiliyle kaydedilir ve yeniden başlatmadan sonra geri yüklenir.",
   "Criminal Profile: nothing to lock (no story protagonist or natives unavailable)": "Suç Profili: kilitlenecek bir şey yok (hikâye başrolü yok veya native'ler kullanılamıyor)",
   "Recruit Partner as Bodyguard": "Partneri Koruma Olarak Al",
   "Recruits your active partner (GET_PARTNER_PED) into your 16B CPedGroup with full combat & Buddy AI.": "Etkin partnerinizi (GET_PARTNER_PED) tam savaş ve Buddy YZ'si ile 16B CPedGroup'unuza alır.",

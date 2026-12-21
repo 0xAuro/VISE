@@ -1696,7 +1696,7 @@
         {"Warning: Changes Your Story Save", "注意：此操作会修改剧情存档"},
         {"The Criminal Profile is story progress: the next save (or autosave) keeps what you apply here. The pause menu and the check-in screen follow it.", "犯罪档案属于剧情进度，下次手动或自动存档时会保存更改。"},
         {"Lock Profile", "锁定档案"},
-        {"Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Not saved between sessions.", "保持所选角色当前的档案分数和状态。"},
+        {"Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Saved with the menu profile and put back after a restart.", "保持所选角色当前的档案分数和状态，并随菜单配置保存，重启后自动恢复。"},
         {"JASON & LUCIA RELATIONSHIP", "杰森与露西娅的关系"},
         {"Warning: Apply and Lock change your story save", "注意：应用和锁定都会影响剧情存档"},
         {"The relationship value is story progress: the next save keeps what you set here. Back up your save first. (unconfirmed on 1.0.2.1)", "关系值属于剧情进度，下次存档会保留更改。"},

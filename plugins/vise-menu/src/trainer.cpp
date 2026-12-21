@@ -9884,6 +9884,11 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.waypoint_tp_hotkey_vk = quick_hotkeys_.waypoint_tp_vk;
     prof.prefs.heal_hotkey_vk = quick_hotkeys_.heal_vk;
     prof.prefs.firstperson_hotkey_vk = quick_hotkeys_.firstperson_vk;
+    prof.prefs.criminal_profile_lock = criminal_.lock;
+    prof.prefs.criminal_profile_lock_key = criminal_.lock ? criminal_.lock_key : 0u;
+    prof.prefs.criminal_profile_lock_value = criminal_.lock_value;
+    prof.prefs.criminal_profile_lock_condition = criminal_.lock_condition;
+    prof.prefs.criminal_profile_character = criminal_.character;
     prof.prefs = sanitize_trainer_prefs(prof.prefs);
     prof.bookmarks = settings_store_.bookmarks();
     prof.row_bindings = row_bindings_;
@@ -9950,7 +9955,17 @@ MenuSettings Trainer::load_settings() {
         quick_hotkeys_.waypoint_tp_vk = clean_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = clean_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = clean_prefs.firstperson_hotkey_vk;
+        criminal_.lock = clean_prefs.criminal_profile_lock;
+        criminal_.lock_key = clean_prefs.criminal_profile_lock ? clean_prefs.criminal_profile_lock_key : 0u;
+        criminal_.lock_value = clean_prefs.criminal_profile_lock_value;
+        criminal_.lock_condition = clean_prefs.criminal_profile_lock_condition;
+        criminal_.character = clean_prefs.criminal_profile_character;
+        criminal_.lock_timer = 0.0;
+        if (criminal_.lock) {
+            criminal_.refresh_timer = 1.0;
+        }
         row_bindings_ = sanitize_row_key_bindings(profile.row_bindings);
+        settings_store_.set_path(loader.path());
         auto_save_enabled_ = true;
     }
     row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
@@ -10016,6 +10031,12 @@ void Trainer::reset_settings_to_defaults() {
         quick_hotkeys_.waypoint_tp_vk = default_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = default_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = default_prefs.firstperson_hotkey_vk;
+        criminal_.lock = false;
+        criminal_.lock_key = 0u;
+        criminal_.lock_value = 0.0f;
+        criminal_.lock_condition = 0;
+        criminal_.character = 0;
+        criminal_.lock_timer = 0.0;
         // Like bookmarks, the bound rows are kept; only the master switch goes back to Off.
         row_bindings_.enabled = false;
         settings_store_.reset_settings_to_defaults(true);
@@ -11839,7 +11860,7 @@ MenuPage Trainer::build_criminal_profile_page() {
         "!"));
     p.rows.push_back(make_toggle(
         "Lock Profile",
-        "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Not saved between sessions.",
+        "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Saved with the menu profile and put back after a restart.",
         st.lock,
         [this](bool on) {
             {
@@ -11847,8 +11868,11 @@ MenuPage Trainer::build_criminal_profile_page() {
                 criminal_.lock = on;
                 if (!on) {
                     criminal_.lock_key = 0u;
-                    return;
                 }
+            }
+            if (!on) {
+                maybe_auto_save_profile();
+                return;
             }
             enqueue([this]() {
                 int character = 0;
@@ -11875,8 +11899,10 @@ MenuPage Trainer::build_criminal_profile_page() {
                 }
                 if (!ok) {
                     notify("Criminal Profile: nothing to lock (no story protagonist or natives unavailable)");
+                    maybe_auto_save_profile();
                     return;
                 }
+                maybe_auto_save_profile();
                 notify(std::string(criminal_profile::name_for_key(key)) + "'s Criminal Profile locked on " +
                        criminal_profile::status_text(criminal_profile::tier_from_game(level, condition, value), value));
             });
