@@ -365,6 +365,52 @@ bool test_late_read_set_first()
     return true;
 }
 
+// A loaded story, then a new game that never reads a save: the old blob is
+// gone, a late read of that container cannot bring it back, and the next
+// save writes none of it.
+bool test_new_game_drops_loaded_blobs()
+{
+    with_fake(SaveBlobLateRead::found, "old-bank");
+    CHECK(save_blob_state::loaded("SARC0002", {{"Banka Modu", "old-bank"}}, 100000u));
+    Got got = get("Banka Modu");
+    CHECK(got.generation == 1u && got.known && got.present && got.data == "old-bank");
+    const int reads_before = fake.calls;
+
+    const std::uint64_t generation = save_blob_state::reset_for_new_game();
+    CHECK(generation == 2u);
+    got = get("Banka Modu");
+    CHECK(got.status == SaveBlobStatus::ok && got.generation == 2u && got.known && !got.present &&
+          got.data.empty());
+    CHECK(fake.calls == reads_before);
+
+    fake.result = SaveBlobLateRead::found;
+    fake.data = "resurrected";
+    const Got fresh_name = get("Other Mod");
+    CHECK(fake.calls == reads_before && fresh_name.generation == 2u && fresh_name.known &&
+          !fresh_name.present && fresh_name.data.empty());
+
+    std::map<std::string, std::string> write;
+    std::vector<std::string> erase;
+    save_blob_state::to_write(write, erase);
+    CHECK(write.empty());
+    CHECK(erase.size() == 2u);
+
+    CHECK(set("Banka Modu", 1u, "stale") == SaveBlobStatus::stale);
+    CHECK(set("Banka Modu", 2u, "new-bank") == SaveBlobStatus::ok);
+    write.clear();
+    erase.clear();
+    save_blob_state::to_write(write, erase);
+    CHECK(write.size() == 1u && write["Banka Modu"] == "new-bank");
+    CHECK(write.count("old-bank") == 0u);
+
+    // A real load after that still starts another generation and does not
+    // treat the new game as the same read of SARC0002.
+    CHECK(save_blob_state::loaded("SARC0002", {{"Banka Modu", "from-disk"}}, 120000u));
+    got = get("Banka Modu");
+    CHECK(got.generation == 3u && got.data == "from-disk");
+    return true;
+}
+
 bool test_not_installed()
 {
     CHECK(!save_blob_installed());
@@ -507,6 +553,7 @@ int main()
         {"late_read_none", test_late_read_none},
         {"late_read_during_read", test_late_read_during_read},
         {"late_read_set_first", test_late_read_set_first},
+        {"new_game_drops_loaded_blobs", test_new_game_drops_loaded_blobs},
         {"not_installed", test_not_installed},
 #ifdef _WIN32
         {"unbound_imports", test_unbound_imports},

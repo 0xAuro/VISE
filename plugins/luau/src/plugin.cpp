@@ -2506,6 +2506,7 @@ private:
     static int gameui_mission_flag(lua_State*);
     static int gameui_save_get(lua_State*);
     static int gameui_save_set(lua_State*);
+    static int gameui_save_reset(lua_State*);
     static int gameui_phone_app_add(lua_State*);
     static int gameui_phone_app_remove(lua_State*);
     static int gameui_phone_app_poll(lua_State*);
@@ -3689,6 +3690,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "save_get");
     lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
     lua_setfield(vm, -2, "save_set");
+    lua_pushcfunction(vm, gameui_save_reset, "vise.gameui.save_reset");
+    lua_setfield(vm, -2, "save_reset");
 
     lua_createtable(vm, 0, 33);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
@@ -12915,6 +12918,36 @@ int Script::gameui_save_set(lua_State* vm)
         luaL_argerror(vm, 3, "at most 4096 bytes");
     return push_gameui_ok(vm, bridge->save_data_set(bridge->ctx, name, static_cast<uint64_t>(generation),
                                                     data, static_cast<uint32_t>(size)));
+}
+
+// vise.gameui.save_reset() -> generation now current, or false and why.
+// Emits vise.save.new_game with { generation = n } when the bus is up.
+int Script::gameui_save_reset(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, save_data_reset),
+                           sizeof(bridge->save_data_reset)) ||
+        !bridge->save_data_reset)
+        return push_gameui_unavailable(vm);
+    if (self.loading_)
+        luaL_errorL(vm, "vise.gameui.save_reset is not available while the script loads; call it from a tick");
+    uint64_t generation = 0u;
+    const vise_status_t status = bridge->save_data_reset(bridge->ctx, &generation);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    if (self.event_bus_ && self.event_bus_->emit_depth() < max_event_emit_depth) {
+        vise::luau::DataObject body;
+        body.emplace("generation", vise::luau::DataValue(static_cast<double>(generation)));
+        const vise::luau::DataValue payload(std::move(body));
+        const bool allow_natives =
+            (self.ui_bridge_active_ == nullptr) && (self.current_ != nullptr || self.in_tick_event_);
+        (void)self.event_bus_->emit(&self, "vise.save.new_game", payload, allow_natives, false, false);
+        self.forward_event_to_host("vise.save.new_game", payload);
+    }
+    lua_pushnumber(vm, static_cast<double>(generation));
+    return 1;
 }
 
 int Script::gameui_picture_bind(lua_State* vm)

@@ -1,6 +1,7 @@
 #include <vise/save_blob.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <optional>
 
@@ -53,6 +54,7 @@ struct State {
     bool set_since_read = false;
     bool reading = false;
     SaveBlobLateReader late_reader = nullptr;
+    SaveBlobLog log = nullptr;
 };
 
 State& state()
@@ -77,7 +79,9 @@ Entry* entry_for(State& s, std::string_view name)
     const auto [made_it, inserted] = s.entries.emplace(std::string(name), Entry{});
     (void)inserted;
     Entry& made = made_it->second;
-    made.known = s.generation == 0u;
+    // No container to read from (no load yet, or a new game dropped it): the
+    // name is empty and known, and a late read must not reopen the old save.
+    made.known = s.generation == 0u || (!s.reading && s.last_read_container.empty());
     if (!made.known && !s.reading && s.late_reader && !s.last_read_container.empty()) {
         std::string read;
         const SaveBlobLateRead result = s.late_reader(s.last_read_container, made_it->first, read);
@@ -148,6 +152,13 @@ void set_late_reader(SaveBlobLateReader reader)
     s.late_reader = reader;
 }
 
+void set_log(SaveBlobLog log)
+{
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    s.log = log;
+}
+
 std::map<std::string, bool> names()
 {
     State& s = state();
@@ -207,6 +218,31 @@ void to_write(std::map<std::string, std::string>& write, std::vector<std::string
         else if (entry.known)
             erase.push_back(name);
     }
+}
+
+std::uint64_t reset_for_new_game()
+{
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    ++s.generation;
+    s.set_since_read = false;
+    s.reading = false;
+    s.last_read_container.clear();
+    s.last_read_at = 0u;
+    for (auto& [name, entry] : s.entries) {
+        (void)name;
+        entry.data.clear();
+        entry.present = false;
+        entry.known = true;
+    }
+    if (s.log) {
+        char line[96];
+        std::snprintf(line, sizeof(line),
+                      "save blob: playthrough reset; cleared blobs, generation %llu",
+                      static_cast<unsigned long long>(s.generation));
+        s.log(false, line);
+    }
+    return s.generation;
 }
 
 void reset()
@@ -752,6 +788,7 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
         return "a game save slot could not be swapped";
     }
     save_blob_state::set_late_reader(&late_read);
+    save_blob_state::set_log(log);
     g_installed.store(true);
     return nullptr;
 }

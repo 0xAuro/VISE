@@ -10930,6 +10930,20 @@ vise_status_t VISE_CALL api_save_data_set(void* ctx, const char* name, uint64_t 
     }
 }
 
+vise_status_t VISE_CALL api_save_data_reset(void* ctx, uint64_t* out_generation) noexcept
+{
+    if (!ctx || !out_generation)
+        return VISE_ERR_INVALID_ARG;
+    if (!save_blob_installed())
+        return VISE_ERR_UNAVAILABLE;
+    try {
+        *out_generation = save_blob_state::reset_for_new_game();
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Table entry points. Unimplemented surfaces answer VISE_ERR_NOT_SUPPORTED
 // with their API shape in place, so a script can rely on the table existing.
@@ -21112,6 +21126,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_app_remove = &api_phone_app_remove;
     api.save_data_get = &api_save_data_get;
     api.save_data_set = &api_save_data_set;
+    api.save_data_reset = &api_save_data_reset;
     api.phone_reminder_add = &api_phone_reminder_add;
     api.phone_message_send = &api_phone_message_send;
     api.phone_feed_post = &api_phone_feed_post;

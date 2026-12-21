@@ -883,6 +883,13 @@ typedef struct vise_gameui_api_v1 {
      * on the active build, or VISE_ERR_INVALID_ARG for null/undersized output. */
     vise_status_t (VISE_CALL* prompt_stack_snapshot)(
         void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack);
+
+    /* Check size before use. Drops the blobs held for the loaded playthrough
+     * and advances the generation, without writing a save. *out_generation
+     * receives the generation now current. UNAVAILABLE when the game save API
+     * could not be wrapped. A pause-menu New Game does not read a save, so
+     * nothing else clears that state. */
+    vise_status_t (VISE_CALL* save_data_reset)(void* ctx, uint64_t* out_generation);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

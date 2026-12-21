@@ -25,6 +25,12 @@
 //
 // A failed blob write or delete never fails the title's save: that save keeps
 // the blob it had, and VISE logs a warning.
+//
+// Starting a story over (pause-menu New Game) does not read a save, so the
+// blobs of the loaded playthrough would otherwise be written into every save
+// the new story makes. reset_for_new_game drops those payloads, forgets which
+// container the late read would open, and advances the generation. The title
+// has no verified signal that this happened, so a script calls it.
 
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +101,9 @@ namespace save_blob_state {
 // Set once by install_save_blob; the test host sets its own. reset() keeps it.
 void set_late_reader(SaveBlobLateReader reader);
 
+// Set once by install_save_blob. reset() keeps it.
+void set_log(SaveBlobLog log);
+
 // The names asked for, each with whether it is known for the current
 // generation (read at its load, or asked for before any load).
 std::map<std::string, bool> names();
@@ -115,6 +124,13 @@ bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_
 // What to write into a story save now: a payload per name to write, and the
 // names whose blob to delete.
 void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase);
+
+// Drops every payload held for the current playthrough and the container a
+// late read would use, then advances the generation by one. Names already
+// asked for stay known and empty, so a script can set them for the new story
+// and a following save writes none of the previous playthrough. Does not
+// touch a save file. Returns the generation now current.
+std::uint64_t reset_for_new_game();
 
 void reset();
 

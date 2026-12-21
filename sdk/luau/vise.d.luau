@@ -8007,6 +8007,10 @@ type ViseGameUiApi = {
     mission_flag: () -> (boolean?, string?),
     save_get: (name: string) -> (number | boolean, string?, string?),
     save_set: (name: string, generation: number, payload: string) -> (boolean, string?),
+    -- Drops the loaded playthrough's blobs and advances the generation. Does not write a save.
+    -- Returns the generation now current, or false and why. Emits vise.save.new_game
+    -- with { generation = number } when it takes effect.
+    save_reset: () -> (number | boolean, string?),
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
