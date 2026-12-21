@@ -426,6 +426,9 @@ struct GameUiRuntime {
     int32_t pause_focused = -1;
     bool pause_open = false;
     bool pause_focus_live = false;
+    // Row whose FocusGained is waiting for this router's top-level counts. -1 = none.
+    // An Accept never arms this; only a focus delivery does.
+    int32_t pause_focus_arm = -1;
     void* pause_router = nullptr; // original router delivering focus, never an Accept guess
     std::array<uint32_t, 3> pause_router_counts{};
     // Focus came inside the router's dispatch: restamp its counts when it returns.

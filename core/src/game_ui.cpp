@@ -470,6 +470,8 @@ constexpr uint32_t settings_text_vtable_rva = 0x61A2C90u;
 constexpr uint32_t settings_text_derived_vtable_rva = 0x61A38E0u;
 constexpr std::size_t pause_row_text_label_offset = 0x198u;
 constexpr std::size_t pause_row_text_resolved_offset = 0x190u;
+// fwui widget parent. Pause rows and phone tiles share it (children at +0x16C/+0x170).
+constexpr std::size_t pause_row_parent_offset = 0x70u;
 constexpr std::size_t row_children_count_offset = 0x16Cu;
 constexpr std::size_t row_children_array_offset = 0x170u;
 constexpr std::size_t widget_vtable_offset = 0x0u;
@@ -4389,6 +4391,7 @@ void pause_clear_focus(GameUiRuntime& runtime, bool closing, void* keep_widget =
 {
     runtime.pause_focused = -1;
     runtime.pause_focus_live = false;
+    runtime.pause_focus_arm = -1;
     for (auto& row : runtime.pause_rows) {
         if (row.widget != keep_widget)
             pause_clear_highlight(runtime, row.widget);
@@ -4550,6 +4553,8 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
             runtime.pause_focused = -1;
             runtime.pause_focus_live = false;
         }
+        if (index >= 0 && runtime.pause_focus_arm == index)
+            runtime.pause_focus_arm = -1;
     }
     if (index < 0)
         return VISE_ERR_NOT_FOUND;
@@ -20091,6 +20096,8 @@ vise_status_t game_ui_pause_plugin_row_remove(
                 runtime.pause_focused = -1;
                 runtime.pause_focus_live = false;
             }
+            if (runtime.pause_focus_arm == static_cast<int32_t>(i))
+                runtime.pause_focus_arm = -1;
             return VISE_OK;
         }
     }
@@ -20289,6 +20296,84 @@ extern "C" void VISE_CALL game_ui_pause_attach(
     original(node, root, first);
 }
 
+namespace {
+
+struct PauseParentCall {
+    GameUiRuntime* runtime = nullptr;
+    void* widget = nullptr;
+    void* parent = nullptr;
+    bool row = false;
+};
+
+void pause_parent_thunk(void* user) noexcept
+{
+    auto& call = *static_cast<PauseParentCall*>(user);
+    if (!call.runtime || !widget_class_is(*call.runtime, call.widget, pause_row_vtable_rva))
+        return;
+    call.row = true;
+    call.parent = read_pointer(call.widget, pause_row_parent_offset);
+}
+
+// A stock row of the pause list: the row vtable and the same non-null parent as
+// one of our clones. Game/Settings submenu rows use another parent. A null
+// parent is never the list (an unattached test widget must not capture it).
+bool pause_list_sibling(GameUiRuntime& runtime, void* widget) noexcept
+{
+    PauseParentCall incoming{&runtime, widget};
+    if (invoke_guarded(pause_parent_thunk, &incoming).faulted || !incoming.row || !incoming.parent)
+        return false;
+    for (const auto& row : runtime.pause_rows) {
+        if (!row.active || !row.widget || row.widget == widget)
+            continue;
+        PauseParentCall owner{&runtime, row.widget};
+        if (!invoke_guarded(pause_parent_thunk, &owner).faulted && owner.row &&
+            owner.parent == incoming.parent)
+            return true;
+    }
+    return false;
+}
+
+// Caller holds pause_mutex. `sibling` is a stock row of the pause list.
+void pause_note_list_focus(GameUiRuntime& runtime, int32_t focused, bool sibling) noexcept
+{
+    std::array<uint32_t, 3> counts{};
+    void* const scope = PauseRouteScope::current;
+    if (scope && pause_router_counts(scope, counts)) {
+        const bool same = runtime.pause_router == nullptr || runtime.pause_router == scope;
+        if (sibling || same) {
+            // A stock sibling's dispatch is the top-level pause router, including
+            // the focus the menu gives Map/Game on open and again on the way
+            // back from a submenu. Counts are mid-rebind here; the return stamps
+            // the settled ones.
+            runtime.pause_router = scope;
+            runtime.pause_router_counts = counts;
+            runtime.pause_router_stamp_pending = true;
+            runtime.pause_focus_live = focused >= 0;
+            runtime.pause_focus_arm = -1;
+            return;
+        }
+        // Another router's focus (the phone, a submenu back dispatch) must not
+        // take the pause list or arm Accept on it.
+        runtime.pause_focus_live = false;
+        runtime.pause_focus_arm = -1;
+        return;
+    }
+    if (focused < 0 || !runtime.pause_router)
+        return;
+    if (pause_router_counts(runtime.pause_router, counts) &&
+        counts == runtime.pause_router_counts) {
+        runtime.pause_focus_live = true;
+        runtime.pause_focus_arm = -1;
+        return;
+    }
+    // Mouse / back-out focus arrived outside the dispatch, before the list's
+    // counts were the top-level ones again. Arm when they are.
+    runtime.pause_focus_live = false;
+    runtime.pause_focus_arm = focused;
+}
+
+} // namespace
+
 extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, void*)>(
@@ -20320,24 +20405,19 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
                 }
             }
             if (offset == pause_focus_gained_rva) {
+                const bool sibling = focused < 0 && pause_list_sibling(*runtime, widget);
                 pause_clear_focus(*runtime, false, focused >= 0 ? widget : nullptr);
                 runtime->pause_focused = focused; // Includes stock / foreign focus.
-                if (focused >= 0) {
-                    std::array<uint32_t, 3> counts{};
-                    if (pause_router_counts(PauseRouteScope::current, counts)) {
-                        runtime->pause_router = PauseRouteScope::current;
-                        runtime->pause_router_counts = counts;
-                        runtime->pause_router_stamp_pending = true;
-                        runtime->pause_focus_live = true;
-                    } else if (runtime->pause_router &&
-                               pause_router_counts(runtime->pause_router, counts) &&
-                               counts == runtime->pause_router_counts) {
-                        runtime->pause_focus_live = true;
-                    }
+                if (focused >= 0 || sibling)
+                    pause_note_list_focus(*runtime, focused, sibling);
+            } else if (focused >= 0 &&
+                       (runtime->pause_focused == focused || runtime->pause_focus_arm == focused)) {
+                if (runtime->pause_focused == focused) {
+                    runtime->pause_focused = -1;
+                    runtime->pause_focus_live = false;
                 }
-            } else if (focused >= 0 && runtime->pause_focused == focused) {
-                runtime->pause_focused = -1;
-                runtime->pause_focus_live = false;
+                if (runtime->pause_focus_arm == focused)
+                    runtime->pause_focus_arm = -1;
             }
         }
     }
@@ -20375,8 +20455,25 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             owns_router = router && router == runtime->pause_router &&
                           pause_router_counts(router, counts) &&
                           counts == runtime->pause_router_counts;
-            if (!owns_router)
-                pause_clear_focus(*runtime, false);
+            if (owns_router && runtime->pause_focus_arm >= 0) {
+                runtime->pause_focused = runtime->pause_focus_arm;
+                runtime->pause_focus_live = true;
+                runtime->pause_focus_arm = -1;
+            } else if (!owns_router) {
+                const bool same = router && router == runtime->pause_router;
+                // This dispatch moved focus and has not returned: its counts are
+                // still the empty mid-rebind lists. Leave the row to that stamp.
+                const bool settling = same && runtime->pause_router_stamp_pending;
+                if (!settling) {
+                    int32_t arm = -1;
+                    if (same && runtime->pause_focus_arm >= 0)
+                        arm = runtime->pause_focus_arm;
+                    else if (same && runtime->pause_focus_live && runtime->pause_focused >= 0)
+                        arm = runtime->pause_focused;
+                    pause_clear_focus(*runtime, false);
+                    runtime->pause_focus_arm = arm;
+                }
+            }
         }
     }
     const bool ready = runtime && runtime->pause_ready.load(std::memory_order_acquire) &&
@@ -20480,11 +20577,13 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             // The router rebinds the focused row's commands while it moves
             // focus: in game its second binding list reads 0 at FocusGained and
             // its settled count once this dispatch returns, which is what a
-            // later Accept through it reads. Stamp the settled counts. A call
-            // nested in a dispatch of the same router leaves it to that one.
+            // later Accept through it reads. Stamp that for a custom row and
+            // for a stock row of the same list (its focus is not ours, so
+            // pause_focus_live stays clear). A call nested in a dispatch of
+            // the same router leaves the stamp to the outer one.
             runtime->pause_router_stamp_pending = false;
             std::array<uint32_t, 3> counts{};
-            if (runtime->pause_focus_live && pause_router_counts(router, counts))
+            if (pause_router_counts(router, counts))
                 runtime->pause_router_counts = counts;
         }
     }
@@ -21470,6 +21569,7 @@ bool init_game_ui(
         runtime.pause_focused = -1;
         runtime.pause_open = false;
         runtime.pause_focus_live = false;
+        runtime.pause_focus_arm = -1;
         runtime.pause_router = nullptr;
         runtime.pause_router_counts.fill(0u);
         runtime.pause_router_stamp_pending = false;
