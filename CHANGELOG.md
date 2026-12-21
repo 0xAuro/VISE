@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Script watch: settled `require()` modules no longer resolved on every 250 ms poll (`plugins/luau/src/plugin.cpp`):** the module fingerprint cache keeps each module's resolved path and the size and write time one `GetFileAttributesExW` (`lstat` elsewhere) returns; a settled module whose attributes still match reuses its version, and a link, reparse point, missing file or any change takes the full resolve and read as before. A script with 64 modules spent 19-24 ms of the game thread on each poll (about 0.3 ms a module for the per-folder link checks on Windows), four times a second; measured 24.3 ms to 1.8 ms a poll in the offline host.
+
 ## [0.9.5] - 2026-12-21
 
 Full release notes: [`docs/releases/v0.9.5.md`](docs/releases/v0.9.5.md).
