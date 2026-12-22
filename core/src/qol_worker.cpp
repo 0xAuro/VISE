@@ -433,11 +433,14 @@ bool ensure_pad_hook() noexcept
 
 bool pixel_matches_title(int r, int g, int b) noexcept
 {
+    // Require a clear blue bias before either branch so neutral grey frames
+    // (e.g. RGB(32, 32, 32)) are always rejected.
+    if (b < r + 4 || b < g + 4)
+        return false;
     const bool near_sdr = std::abs(r - kTitleRgb[0]) <= kTitleTol &&
                           std::abs(g - kTitleRgb[1]) <= kTitleTol &&
                           std::abs(b - kTitleRgb[2]) <= kTitleBlueTol;
-    const bool dark_slate = r >= 12 && r <= 72 && std::abs(r - g) <= 10 &&
-                            b >= r + 4 && b <= 96;
+    const bool dark_slate = r >= 12 && r <= 72 && std::abs(r - g) <= 10 && b <= 96;
     return near_sdr || dark_slate;
 }
 
