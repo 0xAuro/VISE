@@ -9424,6 +9424,42 @@ bool test_pause_list_reentry_and_mouse()
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
     CHECK(harness.selects == 4 && !runtime.pause_open && !runtime.pause_router);
     CHECK(runtime.pause_focused < 0 && runtime.pause_focus_arm < 0);
+    CHECK(runtime.pause_rows[0].widget == nullptr);
+
+    // Native submenu (e.g. Settings) temporarily hid the pause list without
+    // rebuilding its widgets: row.widget was cleared while hidden, then the
+    // surviving custom row regains focus carrying its stamped label hash.
+    alignas(8) std::array<uint8_t, 0x200> custom_label{};
+    void* text_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x61A2C90u));
+    std::memcpy(custom_label.data(), &text_vtable, sizeof(text_vtable));
+    const uint32_t row_label = runtime.pause_rows[0].label;
+    std::memcpy(custom_label.data() + 0x198u, &row_label, sizeof(row_label));
+    void* label_children[1] = {custom_label.data()};
+    const uint32_t child_count = 1u;
+    void* child_array = label_children;
+    std::memcpy(custom.data() + 0x16Cu, &child_count, sizeof(child_count));
+    std::memcpy(custom.data() + 0x170u, &child_array, sizeof(child_array));
+
+    g_ps.pause_visible = true;
+    put_counts(2u, 2u, 1u);
+    focus_inside(custom.data(), router.data());
+    CHECK(runtime.pause_rows[0].widget == custom.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 5);
+
+    // Removing and re-adding a row with the same label must not hijack the old
+    // row's surviving clone before the next pause-list rebuild.
+    CHECK(game_ui_pause_plugin_row_remove(runtime, harness.row) == VISE_OK);
+    uint32_t replacement_row = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Plugin", &replacement_row) == VISE_OK);
+    harness.row = replacement_row;
+    focus_inside(custom.data(), router.data());
+    CHECK(runtime.pause_rows[0].widget == nullptr);
+    CHECK(runtime.pause_focused < 0 && !runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 5);
 
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
     set_fake_pause_trampolines(false);
