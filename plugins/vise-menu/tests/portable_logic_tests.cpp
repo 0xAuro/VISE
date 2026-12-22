@@ -3318,6 +3318,10 @@ void test_menu_i18n_review_regressions() {
 
     ScopedTempDir tmp("i18n_review");
     {
+        std::ofstream ko(tmp.path / "ko-KR.json", std::ios::binary);
+        ko << R"json({"Settings":"Custom"})json";
+    }
+    {
         std::ofstream zh(tmp.path / "zh-CN.json", std::ios::binary);
         zh << R"json({
             "Self Menu": "玩家选项 job_id",
@@ -3327,6 +3331,15 @@ void test_menu_i18n_review_regressions() {
         })json";
     }
     MenuI18n i18n(tmp.path);
+    CHECK(i18n.set_language("ko-KR"));
+    CHECK(i18n.active_language_needs_cjk());
+    const auto corpus = i18n.collect_active_utf8_corpus();
+    for (const auto* warning : {"NPC disguise active. Restore your original protagonist before saving.",
+                                "Story save submitted while disguised. Restore your protagonist before saving again."}) {
+        const auto text = i18n.translate_builtin(warning);
+        CHECK(text != warning);
+        CHECK(corpus.find(text) != std::string::npos);
+    }
     CHECK(i18n.set_language("zh-CN"));
 
     // Exact overrides are returned verbatim; no identifier rewriting.
@@ -3448,13 +3461,14 @@ void test_community_locale_packs() {
         bool require_cyrillic;
         bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 7> kPacks = {{
+    static constexpr std::array<PackExpect, 8> kPacks = {{
         {"es",    "es.json",    "Español",        false, false},
         {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
         {"de",    "de.json",    "Deutsch",        false, false},
         {"fr",    "fr.json",    "Français",       false, false},
         {"ru",    "ru.json",    "Русский",        true,  false},
         {"tr",    "tr.json",    "Türkçe",         false, false},
+        {"ko-KR", "ko-KR.json", "한국어",         false, true},
         {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
 
@@ -3527,10 +3541,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 7 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 8 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 9u); // en, zh-CN, de, es, fr, pt-BR, ru, tr, zh-TW
+    CHECK(avail.size() >= 10u); // en, zh-CN, de, es, fr, ko-KR, pt-BR, ru, tr, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
@@ -3544,6 +3558,39 @@ void test_community_locale_packs() {
         // range for all of them (see active_language_needs_cjk).
         CHECK(i18n.active_language_needs_cjk());
     }
+
+    CHECK(i18n.set_language("ko-KR"));
+    CHECK(i18n.translate("MAIN MENU") == "메인 메뉴");
+    CHECK(i18n.translate("Apply loadout 'Night' | Vehicle: Bravado Banshee (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' | 차량: Bravado Banshee (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'A | Plate: B' | Plate: ABC | Paint: Red | Teleports to saved spot (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'A | Plate: B' | 번호판: ABC | 도색: Red | 저장한 위치로 순간이동 (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Joe's Ride' | Vehicle: Banshee | Plate: ABC' (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Joe's Ride' | 차량: Banshee | 번호판: ABC' (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Night' | Plate: ABC' | Paint: Red (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' | 번호판: ABC' | 도색: Red (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Night' (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("model_id | FILTER: Banshee") == "model_id | 필터: Banshee");
+    CHECK(i18n.translate("Vehicle Menu") == "차량 메뉴");
+    CHECK(i18n.translate("Wardrobe") == "옷장");
+    CHECK(i18n.translate("World Chaos") == "도시 대혼란");
+    CHECK(i18n.translate("dog | Enter to spawn 'Dog' as bodyguard [0x01].") ==
+          "dog | Enter 키로 경호원 소환: 'Dog' [0x01].");
+    CHECK(i18n.translate("Enter: Play | Right/F7/X: Toggle Favorite | Key: dance") ==
+          "Enter: 재생 | 오른쪽/F7/X: 즐겨찾기 전환 | 키: dance");
+    CHECK(i18n.translate("Animals | Enter to morph [0x1234].") == "동물 | Enter 키로 변신 [0x1234].");
+    CHECK(i18n.translate("model_id | Choose a factory preset.") == "model_id | 출고 사양을 선택합니다.");
+    CHECK(i18n.translate("Vice City \u2014 (1, 2, 3) [0x1234] via safe ground-sweep teleport.") ==
+          "바이스 시티 (1, 2, 3) [0x1234] 안전한 지면을 찾아 순간이동합니다.");
+    CHECK(i18n.translate("Animal Controls") == "동물 조작");
+    CHECK(i18n.translate("Outdated VISE Watermark") == "새 버전 알림 표시");
+    CHECK(i18n.translate("FILTER: Banshee") == "필터: Banshee");
+    CHECK(i18n.translate("Recently Spawned Vehicles (3)") == "최근 소환한 차량 (3)");
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "NPC로 변신 중입니다. 저장하기 전에 원래 주인공을 복원하세요.");
+    CHECK(i18n.translate_builtin("Story save submitted while disguised. Restore your protagonist before saving again.") ==
+          "NPC로 변신한 상태에서 저장을 요청했습니다. 다시 저장하기 전에 주인공을 복원하세요.");
 
     // zh-TW ships Traditional forms, so it must not collide with the built-in
     // Simplified catalog even though both are Chinese.

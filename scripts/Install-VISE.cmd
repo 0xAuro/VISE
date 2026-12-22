@@ -2027,6 +2027,8 @@ function Get-InPlaceFallbackFiles {
     $found = @{}
     foreach ($raw in $candidates) {
         $rel = ($raw -replace '\\', '/').Trim()
+        # An in-place community translation is not proof of a bundled pack.
+        if ($rel -ieq 'plugins/locales/ko-KR.json') { continue }
         if ($found.ContainsKey($rel) -or -not (Test-ManagedPayload -Rel $rel)) { continue }
         $liveRel = Resolve-DisabledRel -Dir $Dir -Rel $rel
         $full = Join-Path $Dir ($liveRel -replace '/', '\')
@@ -2094,6 +2096,12 @@ function Copy-DirectoryRecursiveTracked {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
             $NewHashes[$trackKey] = $oldHash
         } else {
+            # Korean was previously a community override. Only replace our own unedited copy.
+            if ($trackKey -ieq 'plugins/locales/ko-KR.json' -and [System.IO.File]::Exists($destFile) -and
+                (-not $oldHash -or (Get-FileSha256Lower -LiteralPath $destFile) -cne $oldHash)) {
+                Write-Info "Preserved existing $destRel"
+                continue
+            }
             $plugin = $trackKey -like 'plugins/*.asi'
             if (($plugin -or $trackKey -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
                 $current = Get-FileSha256Lower -LiteralPath $destFile
@@ -3894,7 +3902,8 @@ function Invoke-UninstallCore {
         $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
-        if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or $normRel -like 'mods/*') -and
+        if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or
+             $normRel -ieq 'plugins/locales/ko-KR.json' -or $normRel -like 'mods/*') -and
             (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
             $keptEdited.Add($liveRel)
             continue

@@ -891,6 +891,46 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertTrue(self.exists("plugins/hello.asi"))
 
+    def test_korean_locale_preserves_community_override(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        pack = self.bundle / rel
+        pack.parent.mkdir()
+        pack.write_text('{"Settings":"bundle"}')
+        self.write(rel, '{"Settings":"custom"}')
+        self.run_installer("/install")
+        self.assertEqual(self.read(rel), '{"Settings":"custom"}')
+        self.assertNotIn(rel, json.loads(self.read(".vise-install-manifest.json"))["installed_files"])
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), '{"Settings":"custom"}')
+
+    def test_korean_locale_upgrade_and_local_edits(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        pack = self.bundle / rel
+        pack.parent.mkdir()
+        for version in ("1", "2"):
+            pack.write_text(version)
+            self.run_installer("/install")
+            self.assertEqual(self.read(rel), version)
+        self.write(rel, "edited")
+        pack.write_text("3")
+        self.run_installer("/install")
+        self.assertEqual(self.read(rel), "edited")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), "edited")
+
+    def test_korean_locale_in_place_without_inventory(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        self.write(rel, "personal")
+        self.run_installer("/install")
+        self.assertNotIn(rel, json.loads(self.read(".vise-install-manifest.json"))["installed_files"])
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), "personal")
+
     def test_vicehook_install_upgrade_backup_uninstall_and_locales_preserved(self) -> None:
         self.write("ViceHook.dll", "upstream vicehook")
         self.write("plugins/locales/pt-BR.json", '{"_name": "Portugues BR"}\n')

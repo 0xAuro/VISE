@@ -1249,6 +1249,13 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
         "C:\\Windows\\Fonts\\georgiab.ttf",
         "C:\\Windows\\Fonts\\timesbi.ttf",
     };
+    static constexpr const char* kKoreanBodyFonts[] = {
+        "C:\\Windows\\Fonts\\malgun.ttf",
+    };
+    static constexpr const char* kKoreanBoldFonts[] = {
+        "C:\\Windows\\Fonts\\malgunbd.ttf",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+    };
     static constexpr const char* kCjkBodyFonts[] = {
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyh.ttf",
@@ -1267,6 +1274,7 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
     // while YaHei merges cleanly for CJK and other scripts).
     cjk_ranges.clear();
     ImFontGlyphRangesBuilder builder;
+    bool has_hangul = false;
     const std::string corpus = global_menu_i18n().collect_active_utf8_corpus();
     if (!corpus.empty()) {
         std::size_t cpos = 0u;
@@ -1280,6 +1288,9 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
                 (cp >= 0x2190u && cp <= 0x2199u);
             if (!in_primary && cp > 0x007Fu && cp <= 0xFFFFu) {
                 builder.AddChar(static_cast<ImWchar>(cp));
+                if (cp >= 0xAC00u && cp <= 0xD7A3u) {
+                    has_hangul = true;
+                }
             }
         }
     }
@@ -1301,11 +1312,17 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
     }
     if (body_font && ranges_ptr) {
         merge_cjk_fallback_font(io, kCjkBodyFonts, 4, 17.5f, ranges_ptr);
+        if (has_hangul) {
+            merge_cjk_fallback_font(io, kKoreanBodyFonts, 1, 17.5f, ranges_ptr);
+        }
     }
 
     bold_font = load_first_font(io, kBoldFonts, 2, 17.0f);
     if (bold_font && ranges_ptr) {
         merge_cjk_fallback_font(io, kCjkBoldFonts, 4, 17.5f, ranges_ptr);
+        if (has_hangul) {
+            merge_cjk_fallback_font(io, kKoreanBoldFonts, 2, 17.5f, ranges_ptr);
+        }
     } else if (!bold_font) {
         bold_font = body_font;
     }

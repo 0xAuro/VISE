@@ -2030,6 +2030,7 @@ _OFFICIAL_LOCALE_FILES = frozenset({
     "plugins/locales/de.json",
     "plugins/locales/es.json",
     "plugins/locales/fr.json",
+    "plugins/locales/ko-kr.json",
     "plugins/locales/pt-br.json",
     "plugins/locales/ru.json",
     "plugins/locales/tr.json",
@@ -3156,12 +3157,18 @@ def cmd_install(args: argparse.Namespace) -> int:
             actions.append({"action": "create", "path": rel, "detail": f"{len(payload)} bytes"})
             continue
         current = sha256_file(dest)
+        previous = installed.get(rel.lower() if platform == "windows" else rel)
+        # A community Korean pack can predate official support. Even identical
+        # bytes do not establish ownership for a later uninstall.
+        if rel.lower() == "plugins/locales/ko-kr.json" and current != previous:
+            selected.pop(rel)
+            actions.append({"action": "keep", "path": rel, "detail": "preserved custom Korean translation"})
+            continue
         if current == sha256_bytes(payload):
             unchanged.add(rel)
             actions.append({"action": "unchanged", "path": rel, "detail": f"already up to date{note}"})
             continue
         is_script = rel.lower().startswith("scripts/")
-        previous = installed.get(rel.lower() if platform == "windows" else rel)
         changed_since_install = previous is not None and current != previous
         if is_script and previous is not None and changed_since_install:
             kept[rel] = previous

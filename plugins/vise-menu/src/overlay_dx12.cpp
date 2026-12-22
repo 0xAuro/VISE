@@ -485,9 +485,11 @@ struct OverlayDx12::CjkGlyphAtlas {
     HDC hdc = nullptr;
     HFONT font = nullptr;
     HFONT latin_font = nullptr;
+    HFONT korean_font = nullptr;
     HGDIOBJ old_font = nullptr;
     TEXTMETRICW tm{};
     TEXTMETRICW latin_tm{};
+    TEXTMETRICW korean_tm{};
     std::vector<std::uint8_t> rgba;
     std::unordered_map<std::uint32_t, FallbackGlyphMetrics> cache;
     std::uint32_t pen_x = 1u;
@@ -542,6 +544,15 @@ struct OverlayDx12::CjkGlyphAtlas {
         } else if (latin_font) {
             tm = latin_tm;
         }
+        korean_font = CreateFontW(
+            -static_cast<int>(kRefFontPx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            HANGEUL_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Malgun Gothic");
+        if (korean_font) {
+            HGDIOBJ prev = SelectObject(hdc, korean_font);
+            GetTextMetricsW(hdc, &korean_tm);
+            SelectObject(hdc, prev);
+        }
     }
 
     ~CjkGlyphAtlas() {
@@ -558,6 +569,10 @@ struct OverlayDx12::CjkGlyphAtlas {
                 DeleteObject(latin_font);
                 latin_font = nullptr;
             }
+            if (korean_font) {
+                DeleteObject(korean_font);
+                korean_font = nullptr;
+            }
             DeleteDC(hdc);
             hdc = nullptr;
         }
@@ -571,7 +586,7 @@ struct OverlayDx12::CjkGlyphAtlas {
             out = it->second;
             return out.valid;
         }
-        if (!hdc || (!font && !latin_font) || cp == 0u || cp > 0xFFFFu) {
+        if (!hdc || (!font && !latin_font && !korean_font) || cp == 0u || cp > 0xFFFFu) {
             return false;
         }
 
@@ -579,6 +594,13 @@ struct OverlayDx12::CjkGlyphAtlas {
         const bool prefer_latin = (cp < 0x2E80u) && (latin_font != nullptr);
         HFONT primary = prefer_latin ? latin_font : (font ? font : latin_font);
         const TEXTMETRICW* active_tm = prefer_latin ? &latin_tm : (font ? &tm : &latin_tm);
+        if (cp >= 0xAC00u && cp <= 0xD7A3u && korean_font) {
+            primary = korean_font;
+            active_tm = &korean_tm;
+        }
+        if (!primary) {
+            return false;
+        }
         SelectObject(hdc, primary);
 
         MAT2 mat{};
@@ -1063,7 +1085,7 @@ void OverlayDx12::render() {
             cjk_atlas_ = std::make_unique<CjkGlyphAtlas>();
             // Pre-warm built-in and community locale names (CJK, Latin-Extended, Cyrillic)
             // so the Language picker renders every option crisply on the first frame.
-            const std::string_view warm = "简体中文 Español Português Deutsch Français Русский";
+            const std::string_view warm = "简体中文 한국어 Español Português Deutsch Français Русский";
             std::size_t wpos = 0u;
             std::uint32_t wcp = 0u;
             FallbackGlyphMetrics wm{};
