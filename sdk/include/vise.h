@@ -315,9 +315,14 @@ typedef enum vise_pause_icon_kind {
     VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
 } vise_pause_icon_kind_t;
 
+typedef enum vise_pause_entry_flags {
+    VISE_PAUSE_ENTRY_FLAG_NONE = 0u,      /* Default: grouped inside Pause Menu "Mods" drawer */
+    VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL = 1u << 0u /* Place directly at top level of Pause Menu */
+} vise_pause_entry_flags_t;
+
 typedef struct vise_pause_entry_desc_v1 {
     uint32_t size;                    /* sizeof, or the ABI 1.5 prefix size */
-    uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
+    uint32_t flags;                   /* vise_pause_entry_flags_t (0 = default/bundled) */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */

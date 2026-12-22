@@ -1,5 +1,18 @@
 #include <vise/offline_core.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef exception_code
+#undef exception_code
+#endif
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -795,10 +808,25 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
 {
     const uint32_t generation = slot.generation;
     const uint32_t row_id = slot.backend_row_id;
+    const bool was_bundled = slot.owner != nullptr && !slot.top_level;
     if (slot.owner && pause_count_ > 0u)
         --pause_count_;
     slot = PauseSlot{};
     slot.generation = generation;
+    if (was_bundled && mods_row_id_ != 0u && row_id == mods_row_id_) {
+        bool any_bundled = false;
+        for (const auto& other : pause_slots_) {
+            if (other.owner && !other.top_level && other.backend_row_id == mods_row_id_) {
+                any_bundled = true;
+                break;
+            }
+        }
+        if (any_bundled)
+            return 0u;
+        mods_row_id_ = 0u;
+        mods_drawer_closing_ = false;
+        mods_drawer_open_.store(false, std::memory_order_release);
+    }
     return row_id;
 }
 
@@ -844,22 +872,47 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     const uint32_t icon_kind = has_icon ? desc.icon_kind :
         static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT);
     const uint32_t icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc.icon_index : 5u;
+    const bool top_level =
+        !pause_mods_drawer_enabled_ || ((desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) != 0u);
     uint32_t row_id = 0u;
-    if (pause_backend_.add_row_ex || pause_backend_.add_row) {
-        if (!pause_backend_.add_row_ex && icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u)
-            return VISE_ERR_NOT_SUPPORTED;
-        const vise_status_t status = pause_backend_.add_row_ex
-            ? pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
-                                        has_icon ? desc.icon_key : 0u, &row_id)
-            : pause_backend_.add_row(pause_backend_.user, label, &row_id);
-        if (status != VISE_OK)
-            return status;
-        if (row_id == 0u)
-            return VISE_ERR_INTERNAL;
-    } else {
-        row_id = next_synthetic_pause_row_id_++;
-        if (row_id == 0u)
+    if (top_level) {
+        if (pause_backend_.add_row_ex || pause_backend_.add_row) {
+            if (!pause_backend_.add_row_ex && icon_kind == VISE_PAUSE_ICON_STOCK &&
+                icon_index != 5u)
+                return VISE_ERR_NOT_SUPPORTED;
+            const vise_status_t status = pause_backend_.add_row_ex
+                ? pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
+                                            has_icon ? desc.icon_key : 0u, &row_id)
+                : pause_backend_.add_row(pause_backend_.user, label, &row_id);
+            if (status != VISE_OK)
+                return status;
+            if (row_id == 0u)
+                return VISE_ERR_INTERNAL;
+        } else {
             row_id = next_synthetic_pause_row_id_++;
+            if (row_id == 0u)
+                row_id = next_synthetic_pause_row_id_++;
+        }
+    } else {
+        if (mods_row_id_ == 0u) {
+            uint32_t shared_id = 0u;
+            if (pause_backend_.add_row_ex || pause_backend_.add_row) {
+                const vise_status_t status = pause_backend_.add_row_ex
+                    ? pause_backend_.add_row_ex(pause_backend_.user, "VISE Plugins",
+                                                VISE_PAUSE_ICON_DEFAULT, 5u, 0u, &shared_id)
+                    : pause_backend_.add_row(pause_backend_.user, "VISE Plugins", &shared_id);
+                if (status != VISE_OK)
+                    return status;
+                if (shared_id == 0u)
+                    return VISE_ERR_INTERNAL;
+            } else {
+                shared_id = next_synthetic_pause_row_id_++;
+                if (shared_id == 0u)
+                    shared_id = next_synthetic_pause_row_id_++;
+            }
+            mods_row_id_ = shared_id;
+        }
+        row_id = mods_row_id_;
     }
 
     const uint32_t generation = available->generation + 1u;
@@ -872,6 +925,7 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     available->backend_row_id = row_id;
     available->icon_kind = icon_kind;
     available->icon_index = icon_index;
+    available->top_level = top_level;
     available->page_active = false;
     std::memcpy(available->label.data(), label.data(), label.size());
     available->label_len = label.size();
@@ -1029,6 +1083,10 @@ vise_status_t Core::remove_pause_entry(Plugin& owner, vise_handle_t handle) noex
     return VISE_OK;
 }
 
+namespace {
+uint64_t drawer_now_ms() noexcept;
+} // namespace
+
 vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
                                             bool restore_focus) noexcept
 {
@@ -1042,6 +1100,22 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
         for (const auto& other : pause_slots_) {
             if (other.owner && &other != slot && other.page_active)
                 return VISE_ERR_ALREADY_REGISTERED;
+        }
+    }
+    if (!active && restore_focus && !slot->top_level && pause_mods_drawer_enabled_ &&
+        mods_row_id_ != 0u) {
+        const bool pause_open =
+            !pause_backend_.is_pause_open || pause_backend_.is_pause_open(pause_backend_.user);
+        if (pause_open) {
+            slot->page_active = false;
+            open_mods_drawer_locked(drawer_now_ms());
+            if (pause_backend_.set_page_active) {
+                const vise_status_t status = pause_backend_.set_page_active(
+                    pause_backend_.user, mods_row_id_, true, false);
+                if (status != VISE_OK)
+                    return status;
+            }
+            return VISE_OK;
         }
     }
     if (pause_backend_.set_page_active) {
@@ -1149,6 +1223,299 @@ bool Core::dispatch_pause_select(vise_handle_t handle) noexcept
     return invoke_pause_select(owner, handle, callback, user);
 }
 
+namespace {
+
+uint64_t drawer_now_ms() noexcept
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+#ifdef _WIN32
+constexpr uint16_t kDrawerBitUp = 1u << 0u;
+constexpr uint16_t kDrawerBitDown = 1u << 1u;
+constexpr uint16_t kDrawerBitLeft = 1u << 2u;
+constexpr uint16_t kDrawerBitConfirm = 1u << 3u;
+constexpr uint16_t kDrawerBitCancel = 1u << 4u;
+
+struct DrawerXInputGamepad {
+    uint16_t buttons;
+    uint8_t left_trigger;
+    uint8_t right_trigger;
+    int16_t thumb_lx;
+    int16_t thumb_ly;
+    int16_t thumb_rx;
+    int16_t thumb_ry;
+};
+
+struct DrawerXInputState {
+    uint32_t packet_number;
+    DrawerXInputGamepad gamepad;
+};
+
+using DrawerXInputGetStateFn = uint32_t(WINAPI*)(uint32_t, DrawerXInputState*);
+
+uint16_t sample_drawer_xinput_mask() noexcept
+{
+    static DrawerXInputGetStateFn fn = []() noexcept -> DrawerXInputGetStateFn {
+        const char* const dlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
+        for (const char* name : dlls) {
+            HMODULE mod = GetModuleHandleA(name);
+            if (!mod)
+                mod = LoadLibraryA(name);
+            if (mod) {
+                if (auto p = reinterpret_cast<DrawerXInputGetStateFn>(
+                        GetProcAddress(mod, "XInputGetState")))
+                    return p;
+            }
+        }
+        return nullptr;
+    }();
+    if (!fn)
+        return 0u;
+    uint16_t mask = 0u;
+    for (uint32_t idx = 0u; idx < 4u; ++idx) {
+        DrawerXInputState st{};
+        if (fn(idx, &st) != 0u)
+            continue;
+        const auto& g = st.gamepad;
+        if ((g.buttons & 0x0001u) != 0u || g.thumb_ly > 14000)
+            mask |= kDrawerBitUp;
+        if ((g.buttons & 0x0002u) != 0u || g.thumb_ly < -14000)
+            mask |= kDrawerBitDown;
+        if ((g.buttons & 0x0004u) != 0u || g.thumb_lx < -14000)
+            mask |= kDrawerBitLeft;
+        if ((g.buttons & 0x1000u) != 0u)
+            mask |= kDrawerBitConfirm;
+        if ((g.buttons & 0x2000u) != 0u)
+            mask |= kDrawerBitCancel;
+    }
+    return mask;
+}
+
+uint16_t sample_drawer_sdl3_mask() noexcept
+{
+    using GetGamepadsFn = uint32_t* (*)(int*);
+    using GetGamepadFromIdFn = void* (*)(uint32_t);
+    using OpenGamepadFn = void* (*)(uint32_t);
+    using CloseGamepadFn = void (*)(void*);
+    using GetButtonFn = bool (*)(void*, int);
+    using GetAxisFn = int16_t (*)(void*, int);
+    using FreeFn = void (*)(void*);
+
+    struct Sdl3Api {
+        bool resolved = false;
+        GetGamepadsFn get_gamepads = nullptr;
+        GetGamepadFromIdFn get_from_id = nullptr;
+        OpenGamepadFn open_pad = nullptr;
+        CloseGamepadFn close_pad = nullptr;
+        GetButtonFn get_button = nullptr;
+        GetAxisFn get_axis = nullptr;
+        FreeFn free_fn = nullptr;
+    };
+    static Sdl3Api api{};
+    if (!api.resolved) {
+        api.resolved = true;
+        if (HMODULE h = GetModuleHandleA("SDL3.dll")) {
+            api.get_gamepads =
+                reinterpret_cast<GetGamepadsFn>(GetProcAddress(h, "SDL_GetGamepads"));
+            api.get_from_id =
+                reinterpret_cast<GetGamepadFromIdFn>(GetProcAddress(h, "SDL_GetGamepadFromID"));
+            api.open_pad = reinterpret_cast<OpenGamepadFn>(GetProcAddress(h, "SDL_OpenGamepad"));
+            api.close_pad =
+                reinterpret_cast<CloseGamepadFn>(GetProcAddress(h, "SDL_CloseGamepad"));
+            api.get_button =
+                reinterpret_cast<GetButtonFn>(GetProcAddress(h, "SDL_GetGamepadButton"));
+            api.get_axis = reinterpret_cast<GetAxisFn>(GetProcAddress(h, "SDL_GetGamepadAxis"));
+            api.free_fn = reinterpret_cast<FreeFn>(GetProcAddress(h, "SDL_free"));
+        }
+    }
+    if (!api.get_gamepads || !api.get_from_id || !api.open_pad || !api.close_pad ||
+        !api.get_button || !api.get_axis || !api.free_fn)
+        return 0u;
+
+    int count = 0;
+    uint32_t* ids = api.get_gamepads(&count);
+    if (!ids || count <= 0) {
+        if (ids)
+            api.free_fn(ids);
+        return 0u;
+    }
+    uint16_t mask = 0u;
+    for (int i = 0; i < count; ++i) {
+        void* pad = api.get_from_id(ids[i]);
+        bool owned = false;
+        if (!pad) {
+            pad = api.open_pad(ids[i]);
+            if (!pad)
+                continue;
+            owned = true;
+        }
+        // SDL3 gamepad buttons: 0=South, 1=East, 11=DPadUp, 12=DPadDown, 13=DPadLeft
+        // SDL3 axes: 0=LeftX, 1=LeftY (down is positive)
+        if (api.get_button(pad, 11) || api.get_axis(pad, 1) < -14000)
+            mask |= kDrawerBitUp;
+        if (api.get_button(pad, 12) || api.get_axis(pad, 1) > 14000)
+            mask |= kDrawerBitDown;
+        if (api.get_button(pad, 13) || api.get_axis(pad, 0) < -14000)
+            mask |= kDrawerBitLeft;
+        if (api.get_button(pad, 0))
+            mask |= kDrawerBitConfirm;
+        if (api.get_button(pad, 1))
+            mask |= kDrawerBitCancel;
+        if (owned)
+            api.close_pad(pad);
+    }
+    api.free_fn(ids);
+    return mask;
+}
+
+uint16_t sample_drawer_key_mask() noexcept
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg)
+        return 0u;
+    DWORD pid = 0u;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId())
+        return 0u;
+    auto down = [](int vk) noexcept -> bool {
+        return (static_cast<uint16_t>(GetAsyncKeyState(vk)) & 0x8000u) != 0u;
+    };
+    uint16_t mask = 0u;
+    if (down(VK_UP) || down('W'))
+        mask |= kDrawerBitUp;
+    if (down(VK_DOWN) || down('S'))
+        mask |= kDrawerBitDown;
+    if (down(VK_LEFT) || down('A'))
+        mask |= kDrawerBitLeft;
+    if (down(VK_RETURN) || down(VK_SPACE))
+        mask |= kDrawerBitConfirm;
+    if (down(VK_ESCAPE) || down(VK_BACK))
+        mask |= kDrawerBitCancel;
+    return mask;
+}
+#endif
+
+void drawer_draw_text(const vise_draw_api_v1& d, float x, float y, std::string_view text,
+                      float size_px, int32_t weight, float r, float g, float b, float a,
+                      int32_t align) noexcept
+{
+    const vise_str_view_t sv{text.data(), text.size()};
+    const float sx = std::round(x);
+    const float sy = std::round(y);
+    const std::size_t min_px =
+        offsetof(vise_draw_api_v1, draw_text_px) + sizeof(d.draw_text_px);
+    if (d.size >= min_px && d.draw_text_px) {
+        d.draw_text_px(d.ctx, sx, sy, sv, std::round(size_px), weight, r, g, b, a, align);
+    } else if (d.draw_text) {
+        d.draw_text(d.ctx, sx, sy, sv, size_px / 16.0f, r, g, b, a, align);
+    }
+}
+
+void drawer_draw_gradient(const vise_draw_api_v1& d, float x, float y, float w, float h,
+                          float r0, float g0, float b0, float a0, float r1, float g1, float b1,
+                          float a1) noexcept
+{
+    const std::size_t min_grad =
+        offsetof(vise_draw_api_v1, draw_rect_gradient) + sizeof(d.draw_rect_gradient);
+    if (d.size >= min_grad && d.draw_rect_gradient) {
+        d.draw_rect_gradient(d.ctx, std::round(x), std::round(y), std::round(w), std::round(h),
+                             r0, g0, b0, a0, r1, g1, b1, a1, 0);
+        return;
+    }
+    if (!d.draw_rect)
+        return;
+    constexpr int kSteps = 16;
+    const float sw = w / static_cast<float>(kSteps);
+    for (int i = 0; i < kSteps; ++i) {
+        const float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(kSteps);
+        const float r = r0 + (r1 - r0) * t;
+        const float g = g0 + (g1 - g0) * t;
+        const float b = b0 + (b1 - b0) * t;
+        const float a = a0 + (a1 - a0) * t;
+        d.draw_rect(d.ctx, x + static_cast<float>(i) * sw, y, sw + 1.0f, h, r, g, b, a, 0.0f);
+    }
+}
+
+} // namespace
+
+void Core::set_pause_mods_drawer_enabled(bool enabled) noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    pause_mods_drawer_enabled_ = enabled;
+}
+
+bool Core::pause_mods_drawer_enabled() const noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    return pause_mods_drawer_enabled_;
+}
+
+bool Core::pause_mods_drawer_open() const noexcept
+{
+    return mods_drawer_open_.load(std::memory_order_acquire);
+}
+
+void Core::open_mods_drawer_locked(uint64_t now_ms) noexcept
+{
+    mods_drawer_closing_ = false;
+    mods_drawer_closing_ms_ = 0u;
+    mods_drawer_opened_ms_ = now_ms;
+    mods_drawer_pending_key_action_ = 0;
+    mods_drawer_repeat_dir_ = 0;
+    mods_drawer_repeat_ms_ = 0u;
+    mods_drawer_has_mouse_pos_ = false;
+    mods_drawer_prev_mouse_down_ = true;
+#ifdef _WIN32
+    mods_drawer_prev_pad_mask_ = static_cast<uint16_t>(
+        sample_drawer_xinput_mask() | sample_drawer_sdl3_mask() | kDrawerBitConfirm |
+        kDrawerBitCancel);
+    mods_drawer_prev_key_mask_ =
+        static_cast<uint16_t>(sample_drawer_key_mask() | kDrawerBitConfirm | kDrawerBitCancel);
+#endif
+    mods_drawer_open_.store(true, std::memory_order_release);
+}
+
+bool Core::handle_pause_mods_drawer_key(uint32_t vk_code, bool down, uint32_t modifiers) noexcept
+{
+    if (!mods_drawer_open_.load(std::memory_order_acquire))
+        return false;
+    if (!down || (modifiers & VISE_KEY_MOD_REPEAT) != 0u)
+        return true;
+    std::scoped_lock lock(pause_mutex_);
+    if (!mods_drawer_open_.load(std::memory_order_acquire))
+        return false;
+    if (mods_drawer_closing_)
+        return true;
+    if (drawer_now_ms() - mods_drawer_opened_ms_ < 180u)
+        return true;
+    switch (vk_code) {
+    case 0x26u: // VK_UP
+    case 0x57u: // 'W'
+        mods_drawer_pending_key_action_ = 1;
+        break;
+    case 0x28u: // VK_DOWN
+    case 0x53u: // 'S'
+        mods_drawer_pending_key_action_ = 2;
+        break;
+    case 0x0Du: // VK_RETURN
+    case 0x20u: // VK_SPACE
+        mods_drawer_pending_key_action_ = 3;
+        break;
+    case 0x1Bu: // VK_ESCAPE
+    case 0x08u: // VK_BACK
+    case 0x25u: // VK_LEFT
+    case 0x41u: // 'A'
+        mods_drawer_pending_key_action_ = 4;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
 bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
 {
     Plugin* owner = nullptr;
@@ -1157,6 +1524,22 @@ bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
     void* user = nullptr;
     {
         std::scoped_lock lock(pause_mutex_);
+        if (mods_row_id_ != 0u && backend_row_id == mods_row_id_) {
+            const uint64_t now = drawer_now_ms();
+            if (mods_drawer_open_.load(std::memory_order_acquire))
+                return true;
+            if (mods_drawer_closed_ms_ != 0u && now - mods_drawer_closed_ms_ < 220u)
+                return true;
+            for (const auto& s : pause_slots_) {
+                if (s.owner && !s.top_level && s.page_active)
+                    return true;
+            }
+            open_mods_drawer_locked(now);
+            if (pause_backend_.set_page_active)
+                (void)pause_backend_.set_page_active(pause_backend_.user, mods_row_id_, true,
+                                                     false);
+            return true;
+        }
         const auto* slot = find_pause_by_row_locked(backend_row_id);
         if (!slot || !slot->owner || !slot->on_select)
             return true;
@@ -1208,16 +1591,35 @@ bool Core::dispatch_pause_command_row(uint32_t backend_row_id,
     void* user = nullptr;
     {
         std::scoped_lock lock(pause_mutex_);
-        const auto* slot = find_pause_by_row_locked(backend_row_id);
-        if (!slot || !slot->owner || !slot->page_active || !slot->on_command)
-            return false;
-        if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
-            return false;
-        owner = slot->owner;
-        handle = pause_handle_for_slot(*slot);
-        callback = slot->on_command;
-        user = slot->user;
-        begin_async_callback(*owner);
+        if (mods_row_id_ != 0u && backend_row_id == mods_row_id_) {
+            if (mods_drawer_open_.load(std::memory_order_acquire))
+                return true;
+            for (const auto& s : pause_slots_) {
+                if (!s.owner || s.top_level || !s.page_active || !s.on_command)
+                    continue;
+                if (s.owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                    continue;
+                owner = s.owner;
+                handle = pause_handle_for_slot(s);
+                callback = s.on_command;
+                user = s.user;
+                begin_async_callback(*owner);
+                break;
+            }
+            if (!owner)
+                return false;
+        } else {
+            const auto* slot = find_pause_by_row_locked(backend_row_id);
+            if (!slot || !slot->owner || !slot->page_active || !slot->on_command)
+                return false;
+            if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                return false;
+            owner = slot->owner;
+            handle = pause_handle_for_slot(*slot);
+            callback = slot->on_command;
+            user = slot->user;
+            begin_async_callback(*owner);
+        }
     }
     return invoke_pause_command(owner, handle, callback, user, command);
 }
@@ -1225,8 +1627,387 @@ bool Core::dispatch_pause_command_row(uint32_t backend_row_id,
 void Core::notify_pause_menu_rebuilt() noexcept
 {
     std::scoped_lock lock(pause_mutex_);
+    mods_drawer_closing_ = false;
+    mods_drawer_open_.store(false, std::memory_order_release);
     for (auto& slot : pause_slots_)
         slot.page_active = false;
+}
+
+void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_menu_open) noexcept
+{
+    if (!mods_drawer_open_.load(std::memory_order_acquire) || !draw || !draw->draw_rect)
+        return;
+
+    const float vw = draw->viewport_width;
+    const float vh = draw->viewport_height;
+    if (vw < 320.0f || vh < 240.0f)
+        return;
+
+    struct DrawerItem {
+        std::string label;
+        Plugin* owner = nullptr;
+        vise_handle_t handle{};
+        vise_pause_select_fn on_select = nullptr;
+        void* user = nullptr;
+    };
+
+    std::vector<DrawerItem> items;
+    std::size_t selected = 0u;
+    uint64_t opened_ms = 0u;
+    bool closing = false;
+    uint64_t closing_ms = 0u;
+    bool trigger_close = false;
+    bool trigger_close_no_focus = false;
+    bool trigger_confirm = false;
+    PauseMenuBackend backend{};
+    uint32_t mods_row_id = 0u;
+
+    const float scale = std::clamp(vh / 1080.0f, 0.75f, 2.0f);
+    const float sidebar_w = std::round(544.0f * scale);
+    const float drawer_w =
+        std::clamp(std::round(420.0f * scale), 280.0f, std::max(280.0f, vw - sidebar_w - 24.0f));
+    const float list_y = std::round(216.0f * scale);
+    const float list_bottom = std::max(list_y + std::round(60.0f * scale), vh - std::round(40.0f * scale));
+    const float list_viewport_h = list_bottom - list_y;
+    const float row_h = std::round(60.0f * scale);
+    const float row_gap = std::round(6.0f * scale);
+    const float row_stride = row_h + row_gap;
+    float scroll_y = 0.0f;
+
+    int hovered_idx = -1;
+
+    {
+        std::scoped_lock lock(pause_mutex_);
+        if (!mods_drawer_open_.load(std::memory_order_acquire))
+            return;
+        backend = pause_backend_;
+        mods_row_id = mods_row_id_;
+        if (!pause_menu_open) {
+            mods_drawer_open_.store(false, std::memory_order_release);
+            mods_drawer_closing_ = false;
+            mods_drawer_closed_ms_ = drawer_now_ms();
+            trigger_close_no_focus = true;
+        }
+        for (const auto& s : pause_slots_) {
+            if (!s.owner || s.top_level || !s.on_select)
+                continue;
+            if (s.owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                continue;
+            DrawerItem it{};
+            it.label.assign(s.label.data(), s.label_len);
+            it.owner = s.owner;
+            it.handle = pause_handle_for_slot(s);
+            it.on_select = s.on_select;
+            it.user = s.user;
+            items.push_back(std::move(it));
+        }
+        if (trigger_close_no_focus) {
+            // Pause menu closed externally; clear custom_page_active outside lock.
+        } else if (items.empty()) {
+            mods_drawer_open_.store(false, std::memory_order_release);
+            mods_drawer_closing_ = false;
+            mods_drawer_closed_ms_ = drawer_now_ms();
+            trigger_close = true;
+        } else if (mods_drawer_closing_) {
+            const uint64_t now = drawer_now_ms();
+            bool cancel_held = false;
+#ifdef _WIN32
+            const uint16_t pad_mask =
+                static_cast<uint16_t>(sample_drawer_xinput_mask() | sample_drawer_sdl3_mask());
+            const uint16_t key_mask = sample_drawer_key_mask();
+            mods_drawer_prev_pad_mask_ = pad_mask;
+            mods_drawer_prev_key_mask_ = key_mask;
+            cancel_held = ((pad_mask | key_mask) & (kDrawerBitCancel | kDrawerBitLeft)) != 0u;
+#endif
+            const uint64_t close_elapsed = now - mods_drawer_closing_ms_;
+            if (close_elapsed >= 140u && (!cancel_held || close_elapsed >= 320u)) {
+                mods_drawer_open_.store(false, std::memory_order_release);
+                mods_drawer_closing_ = false;
+                mods_drawer_closed_ms_ = now;
+                trigger_close = true;
+            }
+            if (mods_drawer_selected_ >= items.size())
+                mods_drawer_selected_ = items.size() - 1u;
+            selected = mods_drawer_selected_;
+            opened_ms = mods_drawer_opened_ms_;
+            closing = true;
+            closing_ms = mods_drawer_closing_ms_;
+        } else {
+            if (mods_drawer_selected_ >= items.size())
+                mods_drawer_selected_ = items.size() - 1u;
+            opened_ms = mods_drawer_opened_ms_;
+            const uint64_t now = drawer_now_ms();
+            const bool debounced = (now - opened_ms) >= 180u;
+
+            int32_t action = mods_drawer_pending_key_action_;
+            mods_drawer_pending_key_action_ = 0;
+
+#ifdef _WIN32
+            const uint16_t pad_mask =
+                static_cast<uint16_t>(sample_drawer_xinput_mask() | sample_drawer_sdl3_mask());
+            const uint16_t pad_pressed = static_cast<uint16_t>(pad_mask & ~mods_drawer_prev_pad_mask_);
+            mods_drawer_prev_pad_mask_ =
+                debounced ? pad_mask
+                          : static_cast<uint16_t>(pad_mask | kDrawerBitConfirm | kDrawerBitCancel);
+
+            const uint16_t key_mask = sample_drawer_key_mask();
+            const uint16_t key_pressed = static_cast<uint16_t>(key_mask & ~mods_drawer_prev_key_mask_);
+            mods_drawer_prev_key_mask_ =
+                debounced ? key_mask
+                          : static_cast<uint16_t>(key_mask | kDrawerBitConfirm | kDrawerBitCancel);
+
+            if (debounced && action == 0) {
+                const uint16_t combined = static_cast<uint16_t>(pad_pressed | key_pressed);
+                if ((combined & kDrawerBitUp) != 0u) {
+                    action = 1;
+                    mods_drawer_repeat_dir_ = -1;
+                    mods_drawer_repeat_ms_ = now + 320u;
+                } else if ((combined & kDrawerBitDown) != 0u) {
+                    action = 2;
+                    mods_drawer_repeat_dir_ = 1;
+                    mods_drawer_repeat_ms_ = now + 320u;
+                } else if ((combined & kDrawerBitConfirm) != 0u) {
+                    action = 3;
+                    mods_drawer_repeat_dir_ = 0;
+                } else if ((combined & (kDrawerBitCancel | kDrawerBitLeft)) != 0u) {
+                    action = 4;
+                    mods_drawer_repeat_dir_ = 0;
+                } else {
+                    const uint16_t held = static_cast<uint16_t>(pad_mask | key_mask);
+                    const bool hold_up = (held & kDrawerBitUp) != 0u;
+                    const bool hold_down = (held & kDrawerBitDown) != 0u;
+                    if (hold_up && !hold_down) {
+                        if (mods_drawer_repeat_dir_ != -1) {
+                            mods_drawer_repeat_dir_ = -1;
+                            mods_drawer_repeat_ms_ = now + 320u;
+                        } else if (now >= mods_drawer_repeat_ms_) {
+                            action = 1;
+                            mods_drawer_repeat_ms_ = now + 95u;
+                        }
+                    } else if (hold_down && !hold_up) {
+                        if (mods_drawer_repeat_dir_ != 1) {
+                            mods_drawer_repeat_dir_ = 1;
+                            mods_drawer_repeat_ms_ = now + 320u;
+                        } else if (now >= mods_drawer_repeat_ms_) {
+                            action = 2;
+                            mods_drawer_repeat_ms_ = now + 95u;
+                        }
+                    } else {
+                        mods_drawer_repeat_dir_ = 0;
+                    }
+                }
+            }
+
+            HWND fg = GetForegroundWindow();
+            if (fg) {
+                DWORD pid = 0u;
+                GetWindowThreadProcessId(fg, &pid);
+                POINT pt{};
+                if (pid == GetCurrentProcessId() && GetCursorPos(&pt) != 0) {
+                    ScreenToClient(fg, &pt);
+                    const float mx = static_cast<float>(pt.x);
+                    const float my = static_cast<float>(pt.y);
+                    const bool down =
+                        (static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) != 0u;
+                    const bool clicked = down && !mods_drawer_prev_mouse_down_;
+                    mods_drawer_prev_mouse_down_ = down;
+                    const bool moved = mods_drawer_has_mouse_pos_ &&
+                        (std::fabs(mx - mods_drawer_last_mouse_x_) > 1.5f ||
+                         std::fabs(my - mods_drawer_last_mouse_y_) > 1.5f);
+                    if (moved || !mods_drawer_has_mouse_pos_) {
+                        mods_drawer_last_mouse_x_ = mx;
+                        mods_drawer_last_mouse_y_ = my;
+                        mods_drawer_has_mouse_pos_ = true;
+                    }
+                    const bool in_drawer = mx >= sidebar_w && mx <= sidebar_w + drawer_w;
+                    if (in_drawer) {
+                        if (my >= list_y && my <= list_bottom) {
+                            for (std::size_t i = 0; i < items.size(); ++i) {
+                                const float ry =
+                                    list_y + static_cast<float>(i) * row_stride - mods_drawer_scroll_y_;
+                                if (my >= ry && my <= ry + row_h) {
+                                    hovered_idx = static_cast<int>(i);
+                                    if (moved)
+                                        mods_drawer_selected_ = i;
+                                    if (debounced && clicked) {
+                                        mods_drawer_selected_ = i;
+                                        action = 3;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (debounced && clicked) {
+                        action = 4;
+                    }
+                }
+            }
+#endif
+
+            if (action == 1) {
+                mods_drawer_selected_ =
+                    (mods_drawer_selected_ == 0u) ? (items.size() - 1u) : (mods_drawer_selected_ - 1u);
+            } else if (action == 2) {
+                mods_drawer_selected_ = (mods_drawer_selected_ + 1u) % items.size();
+            } else if (action == 3) {
+                mods_drawer_open_.store(false, std::memory_order_release);
+                mods_drawer_closing_ = false;
+                mods_drawer_closed_ms_ = now;
+                trigger_confirm = true;
+            } else if (action == 4) {
+                mods_drawer_closing_ = true;
+                mods_drawer_closing_ms_ = now;
+                closing = true;
+                closing_ms = now;
+            }
+            selected = mods_drawer_selected_;
+            const float content_h = items.empty()
+                ? 0.0f
+                : (static_cast<float>(items.size()) * row_stride - row_gap);
+            const float max_scroll = std::max(0.0f, content_h - list_viewport_h);
+            const float sel_top = static_cast<float>(selected) * row_stride;
+            const float sel_bottom = sel_top + row_h;
+            if (sel_top < mods_drawer_scroll_y_)
+                mods_drawer_scroll_y_ = sel_top;
+            else if (sel_bottom > mods_drawer_scroll_y_ + list_viewport_h)
+                mods_drawer_scroll_y_ = sel_bottom - list_viewport_h;
+            mods_drawer_scroll_y_ = std::clamp(mods_drawer_scroll_y_, 0.0f, max_scroll);
+            scroll_y = mods_drawer_scroll_y_;
+        }
+        if (mods_drawer_closing_) {
+            const float content_h = items.empty()
+                ? 0.0f
+                : (static_cast<float>(items.size()) * row_stride - row_gap);
+            const float max_scroll = std::max(0.0f, content_h - list_viewport_h);
+            mods_drawer_scroll_y_ = std::clamp(mods_drawer_scroll_y_, 0.0f, max_scroll);
+            scroll_y = mods_drawer_scroll_y_;
+        }
+    }
+
+    if (trigger_close_no_focus) {
+        if (backend.set_page_active && mods_row_id != 0u)
+            (void)backend.set_page_active(backend.user, mods_row_id, false, false);
+        return;
+    }
+
+    if (trigger_close) {
+        if (backend.set_page_active && mods_row_id != 0u)
+            (void)backend.set_page_active(backend.user, mods_row_id, false, true);
+        return;
+    }
+
+    if (trigger_confirm && selected < items.size()) {
+        if (backend.set_page_active && mods_row_id != 0u)
+            (void)backend.set_page_active(backend.user, mods_row_id, false, false);
+        const auto& chosen = items[selected];
+        {
+            std::scoped_lock lock(pause_mutex_);
+            if (chosen.owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+                return;
+            begin_async_callback(*chosen.owner);
+        }
+        (void)invoke_pause_select(chosen.owner, chosen.handle, chosen.on_select, chosen.user);
+        return;
+    }
+
+    float ease = 1.0f;
+    if (closing) {
+        const float close_s = static_cast<float>(drawer_now_ms() - closing_ms) / 1000.0f;
+        const float ct = std::clamp(close_s / 0.12f, 0.0f, 1.0f);
+        const float inv = 1.0f - ct;
+        ease = inv * inv * inv;
+    } else {
+        const float elapsed_s = static_cast<float>(drawer_now_ms() - opened_ms) / 1000.0f;
+        const float t = std::clamp(elapsed_s / 0.14f, 0.0f, 1.0f);
+        const float inv = 1.0f - t;
+        ease = 1.0f - inv * inv * inv;
+    }
+    const float alpha = ease;
+    const float slide_x = std::round((1.0f - ease) * (-18.0f * scale));
+    const float x = sidebar_w + slide_x;
+
+    // Soft drop shadow along the right edge of the extended drawer.
+    drawer_draw_gradient(*draw, x + drawer_w, 0.0f, 24.0f * scale, vh, 0.0f, 0.0f, 0.0f,
+                         0.36f * alpha, 0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Full-height panel matching the native Pause Menu sidebar (#20202C).
+    draw->draw_rect(draw->ctx, x, 0.0f, drawer_w, vh, 0.125f, 0.125f, 0.173f, 0.96f * alpha, 0.0f);
+
+    // Subtle 1px divider separating the Pause Menu sidebar from the VISE Plugins drawer.
+    draw->draw_rect(draw->ctx, x, 0.0f, 1.0f, vh, 0.306f, 0.275f, 0.376f, 0.70f * alpha, 0.0f);
+
+    const float pad_x = std::round(32.0f * scale);
+    // Header: "VISE PLUGINS" + native fading pink accent rule (#F06EA0 -> transparent).
+    drawer_draw_text(*draw, x + pad_x, 76.0f * scale, "VISE PLUGINS", 38.0f * scale, 1, 0.97f,
+                     0.97f, 0.99f, alpha, 0);
+    drawer_draw_gradient(*draw, x + pad_x, 130.0f * scale, drawer_w - pad_x * 2.0f,
+                         std::max(1.0f, std::round(2.0f * scale)), 0.94f, 0.43f, 0.63f,
+                         0.85f * alpha, 0.94f, 0.43f, 0.63f, 0.0f);
+
+    std::string count_label =
+        std::to_string(items.size()) + (items.size() == 1u ? " PLUGIN" : " PLUGINS");
+    drawer_draw_text(*draw, x + pad_x, 146.0f * scale, count_label, 16.0f * scale, 0, 0.68f,
+                     0.67f, 0.76f, 0.90f * alpha, 0);
+
+    const float content_h = items.empty()
+        ? 0.0f
+        : (static_cast<float>(items.size()) * row_stride - row_gap);
+    const float max_scroll = std::max(0.0f, content_h - list_viewport_h);
+    const bool has_scrollbar = max_scroll > 0.5f;
+    const float scrollbar_reserve = has_scrollbar ? std::round(14.0f * scale) : 0.0f;
+
+    const std::size_t min_clip =
+        offsetof(vise_draw_api_v1, pop_clip_rect) + sizeof(draw->pop_clip_rect);
+    const bool use_clip =
+        draw->size >= min_clip && draw->push_clip_rect != nullptr && draw->pop_clip_rect != nullptr;
+    if (use_clip)
+        draw->push_clip_rect(draw->ctx, x, list_y, drawer_w, list_viewport_h);
+
+    // Plugin rows aligned with the Pause Menu list.
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const float ry = list_y + static_cast<float>(i) * row_stride - scroll_y;
+        if (ry + row_h < list_y || ry > list_bottom)
+            continue;
+        if (!use_clip && (ry < list_y || ry + row_h > list_bottom))
+            continue;
+        const bool is_selected = (i == selected);
+        const bool is_hovered = (static_cast<int>(i) == hovered_idx);
+        const float row_x = x + std::round(18.0f * scale);
+        const float row_w = drawer_w - std::round(36.0f * scale) - scrollbar_reserve;
+
+        if (is_selected) {
+            drawer_draw_gradient(*draw, row_x, ry, row_w, row_h, 1.0f, 1.0f, 1.0f, 0.96f * alpha,
+                                 1.0f, 1.0f, 1.0f, 0.06f * alpha);
+        } else if (is_hovered) {
+            draw->draw_rect(draw->ctx, row_x, ry, row_w, row_h, 1.0f, 1.0f, 1.0f, 0.09f * alpha,
+                            0.0f);
+        }
+
+        const float text_px = 24.0f * scale;
+        const float text_y = ry + (row_h - text_px) * 0.5f - 1.0f * scale;
+        if (is_selected) {
+            drawer_draw_text(*draw, row_x + std::round(18.0f * scale), text_y, items[i].label,
+                             text_px, 1, 0.08f, 0.08f, 0.12f, alpha, 0);
+        } else {
+            drawer_draw_text(*draw, row_x + std::round(18.0f * scale), text_y, items[i].label,
+                             text_px, 0, 0.92f, 0.92f, 0.96f, 0.94f * alpha, 0);
+        }
+    }
+
+    if (use_clip)
+        draw->pop_clip_rect(draw->ctx);
+
+    if (has_scrollbar) {
+        const float track_w = std::max(3.0f, std::round(4.0f * scale));
+        const float track_x = x + drawer_w - std::round(12.0f * scale) - track_w;
+        draw->draw_rect(draw->ctx, track_x, list_y, track_w, list_viewport_h, 1.0f, 1.0f, 1.0f,
+                        0.12f * alpha, track_w * 0.5f);
+        const float thumb_h =
+            std::max(std::round(28.0f * scale), list_viewport_h * (list_viewport_h / content_h));
+        const float thumb_y = list_y + (list_viewport_h - thumb_h) * (scroll_y / max_scroll);
+        draw->draw_rect(draw->ctx, track_x, thumb_y, track_w, thumb_h, 0.94f, 0.43f, 0.63f,
+                        0.85f * alpha, track_w * 0.5f);
+    }
 }
 
 void Core::record_async_fault(Plugin* owner, const char* prefix,
@@ -2572,7 +3353,8 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         *out = {};
     if (!ctx || !desc || !out)
         return VISE_ERR_INVALID_ARG;
-    if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE || desc->flags != 0u ||
+    if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE ||
+        (desc->flags & ~static_cast<uint32_t>(VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL)) != 0u ||
         !desc->on_select || !valid_pause_label(desc->label))
         return VISE_ERR_INVALID_ARG;
     if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {

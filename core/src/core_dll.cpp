@@ -9563,8 +9563,14 @@ private:
                                 *static_cast<vise::core::GameUiRuntime*>(user), label,
                                 icon_kind, icon_index, icon_key, out_id);
                         },
+                        [](void* user) noexcept -> bool {
+                            auto& ui = *static_cast<vise::core::GameUiRuntime*>(user);
+                            std::lock_guard<std::mutex> lock(ui.pause_mutex);
+                            return ui.pause_open;
+                        },
                     };
                     core_ref.set_pause_menu_backend(&backend);
+                    core_ref.set_pause_mods_drawer_enabled(true);
                     vise::core::game_ui_set_pause_callbacks(
                         g_game_ui,
                         [](void* user, uint32_t row_id) noexcept -> int32_t {
@@ -10296,24 +10302,37 @@ private:
                     draw_outdated_release_watermark();
                     if (luau_ui_bound && luau_dispatch_ui != nullptr)
                         (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
-                    if (core.hud_count() > 0u) {
+                    if (core.hud_count() > 0u || core.pause_mods_drawer_open()) {
                         const auto draw_api = vise::core::make_public_overlay_draw_api(&overlay);
-                        vise::offline::Core::HudCallbackScope scope{};
-                        scope.context = &overlay;
-                        scope.save = [](void* ctx) noexcept -> uint64_t {
-                            const auto saved =
-                                static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->clip_depth();
-                            return static_cast<uint64_t>(saved.stack_depth);
-                        };
-                        scope.restore = [](void* ctx, uint64_t packed) noexcept {
-                            vise::core::Dx12ImGuiOverlay::ClipDepth saved{};
-                            saved.stack_depth = static_cast<std::size_t>(packed);
-                            static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
-                        };
-                        (void)core.dispatch_hud(&draw_api, &scope);
+                        if (core.hud_count() > 0u) {
+                            vise::offline::Core::HudCallbackScope scope{};
+                            scope.context = &overlay;
+                            scope.save = [](void* ctx) noexcept -> uint64_t {
+                                const auto saved =
+                                    static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->clip_depth();
+                                return static_cast<uint64_t>(saved.stack_depth);
+                            };
+                            scope.restore = [](void* ctx, uint64_t packed) noexcept {
+                                vise::core::Dx12ImGuiOverlay::ClipDepth saved{};
+                                saved.stack_depth = static_cast<std::size_t>(packed);
+                                static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)
+                                    ->restore_clip_depth(saved);
+                            };
+                            (void)core.dispatch_hud(&draw_api, &scope);
+                        }
+                        if (core.pause_mods_drawer_open()) {
+                            bool pause_open = false;
+                            {
+                                std::lock_guard<std::mutex> pause_lock(g_game_ui.pause_mutex);
+                                pause_open = g_game_ui.pause_open;
+                            }
+                            core.render_pause_mods_drawer(&draw_api, pause_open);
+                        }
                     }
                 });
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
+                    if (core.handle_pause_mods_drawer_key(vk, down, mods))
+                        return;
                     if (core.key_count() > 0u)
                         (void)core.dispatch_key(vk, down, mods);
                 }, [&vicehook_compat](uint32_t vk) {

@@ -2440,7 +2440,7 @@ bool abi_15_pause_menu()
         vise_pause_entry_desc_v1 bad{};
         CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
         bad.size = sizeof(bad);
-        bad.flags = 1u;
+        bad.flags = 1u << 1u;
         bad.label = vise::view("Radio");
         bad.on_select = pause_test_select;
         CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
@@ -2591,6 +2591,101 @@ bool abi_15_pause_menu()
         CHECK(!state.shutdown_seen_in_callback);
         CHECK(state.shutdown_ran.load() && stopped.load());
         CHECK(core.pause_entry_count() == 0u);
+    }
+
+    // 6. VISE Plugins drawer bundling, top-level override, 20+ bundled entries,
+    //    return-to-drawer on bundled page close, and shared-row cleanup.
+    {
+        struct DrawerBackendState {
+            MockPauseBackendState base{};
+            bool pause_open = true;
+            std::vector<std::string> added_labels;
+        } drawer_state{};
+        const Core::PauseMenuBackend backend{
+            &drawer_state,
+            [](void* user, std::string_view label, uint32_t* out_id) noexcept {
+                auto& s = *static_cast<DrawerBackendState*>(user);
+                s.added_labels.emplace_back(label);
+                return mock_pause_add(&s.base, label, out_id);
+            },
+            [](void* user, uint32_t row_id) noexcept {
+                auto& s = *static_cast<DrawerBackendState*>(user);
+                return mock_pause_remove(&s.base, row_id);
+            },
+            [](void* user, uint32_t row_id, bool active, bool restore_focus) noexcept {
+                auto& s = *static_cast<DrawerBackendState*>(user);
+                return mock_pause_set_active(&s.base, row_id, active, restore_focus);
+            },
+            nullptr,
+            [](void* user) noexcept {
+                return static_cast<DrawerBackendState*>(user)->pause_open;
+            },
+        };
+        Core core;
+        core.set_pause_menu_backend(&backend);
+        core.set_pause_mods_drawer_enabled(true);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        PauseTestContext ctx{api};
+
+        // Default (flags == 0) entries share one "VISE Plugins" native row,
+        // supporting 20+ plugins well beyond the old 4-row sidebar cap.
+        std::vector<vise_handle_t> bundled;
+        for (int i = 0; i < 20; ++i) {
+            const std::string name = "Plugin " + std::to_string(i);
+            vise_handle_t h{};
+            CHECK(api.register_pause_entry(name, pause_test_select, pause_test_command, &ctx,
+                                           &h) == VISE_OK);
+            bundled.push_back(h);
+        }
+        CHECK(drawer_state.base.add_calls == 1);
+        CHECK(drawer_state.added_labels.size() == 1u &&
+              drawer_state.added_labels[0] == "VISE Plugins");
+
+        // Explicit TOP_LEVEL flag gets its own native sidebar row.
+        vise_pause_entry_desc_v1 top_desc{};
+        top_desc.size = sizeof(top_desc);
+        top_desc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+        top_desc.label = vise::view("Quit Game");
+        top_desc.on_select = pause_test_select;
+        top_desc.on_command = pause_test_command;
+        top_desc.user = &ctx;
+        vise_handle_t top_handle{};
+        CHECK(api.register_pause_entry(&top_desc, &top_handle) == VISE_OK);
+        CHECK(drawer_state.base.add_calls == 2);
+        CHECK(drawer_state.added_labels[1] == "Quit Game");
+
+        // Selecting the shared "VISE Plugins" row opens the drawer and consumes commands.
+        CHECK(!core.pause_mods_drawer_open());
+        CHECK(core.dispatch_pause_select_row(100u));
+        CHECK(core.pause_mods_drawer_open());
+        CHECK(drawer_state.base.active_row == 100u);
+        vise_pause_command_v1 cmd{};
+        cmd.size = sizeof(cmd);
+        cmd.kind = VISE_PAUSE_CMD_UNKNOWN;
+        CHECK(core.dispatch_pause_command_row(100u, cmd));
+
+        // Backing out of a bundled plugin's page re-opens the drawer while Pause is open.
+        core.notify_pause_menu_rebuilt();
+        CHECK(!core.pause_mods_drawer_open());
+        CHECK(api.set_pause_page_active(bundled[0], true) == VISE_OK);
+        CHECK(api.set_pause_page_active(bundled[0], false) == VISE_OK);
+        CHECK(api.return_to_pause_entry(bundled[0]) == VISE_OK);
+        CHECK(core.pause_mods_drawer_open());
+        CHECK(drawer_state.base.active_row == 100u);
+
+        // Removing all but one bundled entry keeps the shared row; removing the last removes it.
+        for (std::size_t i = 0; i + 1u < bundled.size(); ++i)
+            CHECK(api.unregister_pause_entry(bundled[i]) == VISE_OK);
+        CHECK(drawer_state.base.remove_calls == 0);
+        CHECK(api.unregister_pause_entry(bundled.back()) == VISE_OK);
+        CHECK(drawer_state.base.remove_calls == 1);
+        CHECK(!core.pause_mods_drawer_open());
+
+        CHECK(api.unregister_pause_entry(top_handle) == VISE_OK);
+        CHECK(drawer_state.base.remove_calls == 2);
+        plugin.stop();
     }
 
     return true;

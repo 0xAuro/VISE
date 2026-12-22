@@ -31,7 +31,7 @@ public:
     static constexpr std::size_t script_capacity = vise::core::FiberScheduler::max_fibers;
     static constexpr std::size_t hud_capacity = 16;
     static constexpr std::size_t key_capacity = 16;
-    static constexpr std::size_t pause_capacity = 8;
+    static constexpr std::size_t pause_capacity = 64;
     static constexpr std::size_t hook_capacity = 128;
     static constexpr std::size_t max_ui_tab_name = 64;
     static constexpr std::size_t max_pause_label = VISE_PAUSE_ENTRY_MAX_LABEL_BYTES;
@@ -52,6 +52,7 @@ public:
         vise_status_t (*add_row_ex)(void* user, std::string_view label,
                                     uint32_t icon_kind, uint32_t icon_index,
                                     uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
+        bool (*is_pause_open)(void* user) noexcept = nullptr;
     };
 
     enum class StartFailure {
@@ -176,6 +177,14 @@ public:
                                     const vise_pause_command_v1& command) noexcept;
     // Clears any active custom page flags when the game rebuilds the pause list.
     void notify_pause_menu_rebuilt() noexcept;
+    // Groups default (non-TOP_LEVEL) plugin pause entries into a single "Mods" side drawer.
+    void set_pause_mods_drawer_enabled(bool enabled) noexcept;
+    bool pause_mods_drawer_enabled() const noexcept;
+    bool pause_mods_drawer_open() const noexcept;
+    bool handle_pause_mods_drawer_key(uint32_t vk_code, bool down,
+                                      uint32_t modifiers = 0u) noexcept;
+    void render_pause_mods_drawer(const vise_draw_api_v1* draw,
+                                  bool pause_menu_open) noexcept;
 
     // Game function hooks (ABI 1.6, "hooks" capability). Off until the host
     // turns them on, which only a host running inside the game should do: a
@@ -342,6 +351,7 @@ private:
         uint32_t backend_row_id = 0;
         uint32_t icon_kind = VISE_PAUSE_ICON_DEFAULT;
         uint32_t icon_index = 5u;
+        bool top_level = true;
         bool page_active = false;
         std::array<char, max_pause_label> label{};
         std::size_t label_len = 0;
@@ -376,6 +386,7 @@ private:
     void erase_key_locked(KeySlot& slot) noexcept;
     PauseSlot* find_pause_locked(vise_handle_t handle) noexcept;
     PauseSlot* find_pause_by_row_locked(uint32_t backend_row_id) noexcept;
+    void open_mods_drawer_locked(uint64_t now_ms) noexcept;
     vise_handle_t pause_handle_for_slot(const PauseSlot& slot) const noexcept;
     uint32_t erase_pause_locked(PauseSlot& slot) noexcept;
     void remove_backend_rows(const std::array<uint32_t, pause_capacity>& rows,
@@ -454,6 +465,24 @@ private:
     std::size_t pause_count_ = 0;
     uint32_t next_synthetic_pause_row_id_ = 1u;
     bool pause_menu_enabled_ = false;
+    bool pause_mods_drawer_enabled_ = false;
+    uint32_t mods_row_id_ = 0u;
+    std::atomic<bool> mods_drawer_open_{false};
+    std::size_t mods_drawer_selected_ = 0u;
+    float mods_drawer_scroll_y_ = 0.0f;
+    uint64_t mods_drawer_repeat_ms_ = 0u;
+    int32_t mods_drawer_repeat_dir_ = 0;
+    uint64_t mods_drawer_opened_ms_ = 0u;
+    uint64_t mods_drawer_closed_ms_ = 0u;
+    bool mods_drawer_closing_ = false;
+    uint64_t mods_drawer_closing_ms_ = 0u;
+    uint16_t mods_drawer_prev_pad_mask_ = 0u;
+    uint16_t mods_drawer_prev_key_mask_ = 0u;
+    bool mods_drawer_prev_mouse_down_ = true;
+    float mods_drawer_last_mouse_x_ = -1.0f;
+    float mods_drawer_last_mouse_y_ = -1.0f;
+    bool mods_drawer_has_mouse_pos_ = false;
+    int32_t mods_drawer_pending_key_action_ = 0;
     PauseMenuBackend pause_backend_{};
     mutable std::mutex hook_mutex_;
     std::array<HookSlot, hook_capacity> hook_slots_{};
