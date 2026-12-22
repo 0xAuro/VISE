@@ -8,14 +8,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-22
+
+Full release notes: [`docs/releases/v0.9.7.md`](docs/releases/v0.9.7.md).
+
+### Added
+
+- **Native GTA VI Bottom-Right Phone Notifications, `[↑]` Incoming Calls, Handset Tasks & Soundbank Cues (`core/src/game_ui.cpp`, `core/src/phone_comms.cpp`, `scripts/lib/phone_comms.luau`):** routes SMS notifications and incoming calls through GTA VI's real bottom-right `CondensedMessage` notification feed (`UiNotificationsDataProvider._simpleNotificationDataList` with contact avatar, unread dot, blue SMS / green call badge, and `ContextualPrompts` `[↑]` keycap via HUD attribute `68`), plays native `Phone_SoundSet_Default` audio (`notification`, `phone_default_ring`, `hang_up`), defers 3D handset raise (`MOBILE::_CREATE_MOBILE_PHONE_FOR_PED` state `7`) until the player presses `Up`/`D-Pad Up` to answer (suppressing stock phone open while ringing; `Backspace`/`Down`/`B` declines or hangs up), emits native 3D Phone `Response` chips (`0x5946FA20`), and stages Messenger thread rebuilds cleanly before clearing the view.
+- **Korean (`ko-KR`) Menu Translation & Hangul Font Support (`plugins/vise-menu/`, `README.ko.md`, #405):** adds 4,377+ Korean (`한국어`) VISE Menu entries, Direct3D 11 & 12 Hangul glyph support, installer/bundle packaging updates, and a Korean README.
+- **BuckMe Bank Debit Native (`VISE::_BANK_DEBIT`) & WardrobeShop Bank Charging (`core/`, `scripts/lib/wardrobe_shop.luau`, #396, #403):** exposes `VISE::_BANK_DEBIT` and wires `WardrobeShop` purchases through BuckMe with full debit checks.
+- **Batched FK Pose Overrides (`vise.anim.pose.set_many`, #401):** resolves the ped handle once and publishes one pose snapshot across an entire bone batch instead of per-bone calls.
+- **DevBridge Menu Action Queue (`POST /v1/menu/action` / `vise_menu_dev_action`, #390):** wires `MenuDevActionQueue` through the loopback DevBridge and MCP tooling.
+- **GameUI Phone & Text Hook Opt-Out Switches (`game_ui_phone`, `game_ui_text`, #410):** adds `[vise]` booleans in `vise.ini` (both default `true`) so VISE can skip its phone or text lookup hook groups when coexisting with other mods hooking the same functions.
+- **1.0.2.1 Randomizer Model Swaps RE Report (`docs/re-deep/`, #394):** documents in-game verified 1.0.2.1 model swap findings.
+
+### Changed
+
+- **Text Label Override Default & Exhaustion Logging (#412, #413):** raises default `text_label_max_overrides` from `256` to `1024`, and logs one clear warning per run when an existing label hits the override pool or word store cap.
+- **ViceHook Console Keybind (`~`) Disabled (`compat/vicehook/`):** permanently suppresses ViceHook's built-in `~` console so it never conflicts with VISE Console.
+- **GPS Route Compass Distance Documentation (#411):** documents that `VISE::_START_GPS_ROUTE` does not register a player destination for Compass HUD distance and points to `MAP::_PLAYER_ADD_ROUTE_TO_BLIP` / `GameUI.map.destination.set_blip`.
+
 ### Fixed
 
-- **GameInput fallback skips `native_input.dll` (`game_input_fallback`, #407):** `auto` (the default) does not call `GameInputCreate` or `GetCurrentReading` while JF Native Keyboard and Mouse is loaded, in both `vise_core.dll` and `vise-luau.asi`. `on` forces the fallback and `off` disables it. An invalid `vise.ini` value stays `auto`.
-- **D3D11 menu overlay stays above the game on Wine (#395):** the HWND fallback is owned by the live game window and reasserts topmost on show, focus, owner, and stale z-order. Native Windows still drops topmost when the game is not the foreground app.
-- **Menu profile keeps Criminal Profile Lock across a restart:** the lock, key, value, condition, and character are stored in `vise-menu-settings.json`. Settings next to a symlink install directory save, a cut-off file keeps the last complete section, and a case-different filename is picked up on load.
-
-- **Script watch: settled `require()` modules no longer resolved on every 250 ms poll (`plugins/luau/src/plugin.cpp`):** the module fingerprint cache keeps each module's resolved path and the size and write time one `GetFileAttributesExW` (`lstat` elsewhere) returns; a settled module whose attributes still match reuses its version, and a link, reparse point, missing file or any change takes the full resolve and read as before. A script with 64 modules spent 19-24 ms of the game thread on each poll (about 0.3 ms a module for the per-folder link checks on Windows), four times a second; measured 24.3 ms to 1.8 ms a poll in the offline host.
-- **Text label limits and exhaustion logging (#412):** raises the default `text_label_max_overrides` from `256` to `1024` (upper limit `1024`, `text_label_store_kib` stays `256`), and `VISE::_SET_TEXT_LABEL` logs one line per run when an existing label's override pool or word store is full, naming the `vise.ini` key to raise or saying the maximum is reached, so exhaustion is distinguishable from a missing label.
+- **DX12 Overlay HDR Color Conversion (`core/src/overlay_hdr.cpp`, `core/src/dx12_imgui_overlay.cpp`, #404):** detects HDR10 PQ (`R10G10B10A2` + `G2084_P2020`) and scRGB (`R16G16B16A16_FLOAT` + `G10_P709`) swapchains, renders ImGui to an SDR target, and composites in linear light with Rec.709->Rec.2020 + ST.2084 PQ or scRGB paper-white scaling (default `200` nits; `VISE_OVERLAY_HDR_NITS` / `VISE_OVERLAY_HDR=off`) while leaving SDR untouched.
+- **GameUI Settings Rows Fixed (`core/src/game_ui.cpp`, #389):** builds custom Settings sections before native sort/visibility so all rows stay reachable in both directions, applies caller-provided section/row labels after initialization, and binds each switch to isolated mod-owned storage so Select never toggles High Contrast Shaders.
+- **Runtime `prompt_stack_snapshot()` Observer Wired (`core/src/game_ui.cpp`, #397):** reads the active filtered prompt-manager list directly on the game thread with fault isolation and linked-row eviction priority so `prompt_stack_snapshot()` works live on 1.0.2.1.
+- **Windows Defender False Positive Hardening (`plugins/luau/`, `core/`, #414):** removes `ReadProcessMemory` from `vise-luau.asi` guarded reads and embeds clean `VS_VERSION_INFO` resources in all shipping Windows DLLs and ASI plugins.
+- **Custom Clothing, Wardrobe Equip & Gun Shop Catalog Fixes (`core/`, `scripts/lib/wardrobe_shop.luau`):** fixes 1.0.2.1 GUID word order and live outfit streaming in `WardrobeShop.equip_item`, preserves template kits & cloned UI identity (`+0x08`), filters store racks by category, fixes the 1.0.2.1 gun-shop collection pool RVA/ABI, and hooks shop price display (`0x01906B90`).
+- **VFS VODKA Attachment & Loose `.zdr` External Textures (`plugins/vise-vfs/`, #409):** enumerates loaded modules and verifies executable `.text` before `VirtualQuery` walks so `vise-vfs` attaches reliably under VODKA, and preserves stock RPF external texture dependencies on loose `.zdr` drawable overrides.
+- **Anim Pose 16-Byte Ped Handles & Missing Bone Diagnostics (#398, #399, #400, #402):** resolves full 16-byte script ped handles, resolves bone names properly, reports missing bones clearly, and aligns docs for text label max length and `ENTITY::DELETE_ENTITY`.
+- **Pause Entry Router Re-Arming & Save Blob New Game Reset (`core/`, #406, #408):** captures the top-level pause router from sibling rows and re-arms after submenus or mouse clicks (#408), and drops loaded save blobs cleanly when starting a New Game (`vise.gameui.save_reset()` / `vise.save.new_game`, #406).
+- **Controller & Input Fixes (`core/`, `plugins/luau/`, `plugins/vise-menu/`, #393, #407, #415):** adds `game_input_fallback` (`auto`/`on`/`off`) auto-skipping `native_input.dll` (#407), locks GameInput to the first pad with normalized stick dead zones (#393), and removes the hardcoded `LB + D-Pad Right` menu toggle override so the user's configured controller combo is strictly respected (#415).
+- **D3D11 Wine Overlay Z-Order & Criminal Profile Lock Persistence (`plugins/vise-menu/`, #395):** keeps the D3D11 menu overlay above the game on Wine/Proton via owner HWND + topmost reassertion, and persists Criminal Profile Lock and Wine/Linux settings across restarts (including symlink install dirs, truncated files, and case-insensitive filenames).
+- **Script Watch Settled Module Polling (`plugins/luau/src/plugin.cpp`):** caches resolved paths + `GetFileAttributesExW` (`lstat`) size/mtime on settled `require()` modules, cutting 64-module poll cost from 24.3 ms to 1.8 ms.
 
 ## [0.9.5] - 2026-12-21
 
