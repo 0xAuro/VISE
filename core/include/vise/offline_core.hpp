@@ -480,6 +480,7 @@ private:
     uint16_t mods_drawer_prev_pad_mask_ = 0u;
     uint16_t mods_drawer_prev_key_mask_ = 0u;
     bool mods_drawer_prev_mouse_down_ = true;
+    bool mods_drawer_dragging_scrollbar_ = false;
     float mods_drawer_last_mouse_x_ = -1.0f;
     float mods_drawer_last_mouse_y_ = -1.0f;
     bool mods_drawer_has_mouse_pos_ = false;

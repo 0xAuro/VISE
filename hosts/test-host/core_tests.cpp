@@ -2675,8 +2675,18 @@ bool abi_15_pause_menu()
         CHECK(core.pause_mods_drawer_open());
         CHECK(drawer_state.base.active_row == 100u);
 
+        // Removing an active bundled entry releases shared-page ownership on the backend.
+        core.notify_pause_menu_rebuilt();
+        CHECK(api.set_pause_page_active(bundled[0], true) == VISE_OK);
+        CHECK(drawer_state.base.active_row == 100u);
+        CHECK(api.unregister_pause_entry(bundled[0]) == VISE_OK);
+        CHECK(drawer_state.base.remove_calls == 0);
+        CHECK(drawer_state.base.active_row == 0u);
+        CHECK(drawer_state.base.restore_focus_calls == 1 &&
+              drawer_state.base.last_restored_row == 100u);
+
         // Removing all but one bundled entry keeps the shared row; removing the last removes it.
-        for (std::size_t i = 0; i + 1u < bundled.size(); ++i)
+        for (std::size_t i = 1u; i + 1u < bundled.size(); ++i)
             CHECK(api.unregister_pause_entry(bundled[i]) == VISE_OK);
         CHECK(drawer_state.base.remove_calls == 0);
         CHECK(api.unregister_pause_entry(bundled.back()) == VISE_OK);

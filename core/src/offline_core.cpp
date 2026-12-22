@@ -809,6 +809,7 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
     const uint32_t generation = slot.generation;
     const uint32_t row_id = slot.backend_row_id;
     const bool was_bundled = slot.owner != nullptr && !slot.top_level;
+    const bool was_page_active = slot.page_active;
     if (slot.owner && pause_count_ > 0u)
         --pause_count_;
     slot = PauseSlot{};
@@ -821,8 +822,12 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
                 break;
             }
         }
-        if (any_bundled)
+        if (any_bundled) {
+            if (was_page_active && pause_backend_.set_page_active)
+                (void)pause_backend_.set_page_active(pause_backend_.user, mods_row_id_, false,
+                                                     true);
             return 0u;
+        }
         mods_row_id_ = 0u;
         mods_drawer_closing_ = false;
         mods_drawer_open_.store(false, std::memory_order_release);
@@ -1107,14 +1112,14 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
         const bool pause_open =
             !pause_backend_.is_pause_open || pause_backend_.is_pause_open(pause_backend_.user);
         if (pause_open) {
-            slot->page_active = false;
-            open_mods_drawer_locked(drawer_now_ms());
             if (pause_backend_.set_page_active) {
                 const vise_status_t status = pause_backend_.set_page_active(
                     pause_backend_.user, mods_row_id_, true, false);
                 if (status != VISE_OK)
                     return status;
             }
+            slot->page_active = false;
+            open_mods_drawer_locked(drawer_now_ms());
             return VISE_OK;
         }
     }
@@ -1469,6 +1474,7 @@ void Core::open_mods_drawer_locked(uint64_t now_ms) noexcept
     mods_drawer_repeat_ms_ = 0u;
     mods_drawer_has_mouse_pos_ = false;
     mods_drawer_prev_mouse_down_ = true;
+    mods_drawer_dragging_scrollbar_ = false;
     mods_drawer_prev_pad_mask_ = static_cast<uint16_t>(
         sample_drawer_xinput_mask() | sample_drawer_sdl3_mask() | kDrawerBitConfirm |
         kDrawerBitCancel);
@@ -1534,10 +1540,13 @@ bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
                 if (s.owner && !s.top_level && s.page_active)
                     return true;
             }
+            if (pause_backend_.set_page_active) {
+                const vise_status_t status = pause_backend_.set_page_active(
+                    pause_backend_.user, mods_row_id_, true, false);
+                if (status != VISE_OK)
+                    return false;
+            }
             open_mods_drawer_locked(now);
-            if (pause_backend_.set_page_active)
-                (void)pause_backend_.set_page_active(pause_backend_.user, mods_row_id_, true,
-                                                     false);
             return true;
         }
         const auto* slot = find_pause_by_row_locked(backend_row_id);
@@ -1720,7 +1729,7 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
             cancel_held = ((pad_mask | key_mask) & (kDrawerBitCancel | kDrawerBitLeft)) != 0u;
 #endif
             const uint64_t close_elapsed = now - mods_drawer_closing_ms_;
-            if (close_elapsed >= 140u && (!cancel_held || close_elapsed >= 320u)) {
+            if (close_elapsed >= 140u && !cancel_held) {
                 mods_drawer_open_.store(false, std::memory_order_release);
                 mods_drawer_closing_ = false;
                 mods_drawer_closed_ms_ = now;
@@ -1740,6 +1749,11 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
 
             int32_t action = mods_drawer_pending_key_action_;
             mods_drawer_pending_key_action_ = 0;
+            bool scrolled_by_mouse = false;
+            const float content_h = items.empty()
+                ? 0.0f
+                : (static_cast<float>(items.size()) * row_stride - row_gap);
+            const float max_scroll = std::max(0.0f, content_h - list_viewport_h);
 
 #ifdef _WIN32
             const bool debounced = (now - opened_ms) >= 180u;
@@ -1820,7 +1834,20 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
                         mods_drawer_has_mouse_pos_ = true;
                     }
                     const bool in_drawer = mx >= sidebar_w && mx <= sidebar_w + drawer_w;
-                    if (in_drawer) {
+                    const bool in_scrollbar = max_scroll > 0.5f &&
+                        mx >= sidebar_w + drawer_w - std::round(24.0f * scale) &&
+                        mx <= sidebar_w + drawer_w && my >= list_y && my <= list_bottom;
+                    if (!down)
+                        mods_drawer_dragging_scrollbar_ = false;
+                    else if (debounced && clicked && in_scrollbar)
+                        mods_drawer_dragging_scrollbar_ = true;
+
+                    if (mods_drawer_dragging_scrollbar_ && max_scroll > 0.5f) {
+                        const float frac =
+                            std::clamp((my - list_y) / list_viewport_h, 0.0f, 1.0f);
+                        mods_drawer_scroll_y_ = frac * max_scroll;
+                        scrolled_by_mouse = true;
+                    } else if (in_drawer) {
                         if (my >= list_y && my <= list_bottom) {
                             for (std::size_t i = 0; i < items.size(); ++i) {
                                 const float ry =
@@ -1861,16 +1888,14 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
                 closing_ms = now;
             }
             selected = mods_drawer_selected_;
-            const float content_h = items.empty()
-                ? 0.0f
-                : (static_cast<float>(items.size()) * row_stride - row_gap);
-            const float max_scroll = std::max(0.0f, content_h - list_viewport_h);
-            const float sel_top = static_cast<float>(selected) * row_stride;
-            const float sel_bottom = sel_top + row_h;
-            if (sel_top < mods_drawer_scroll_y_)
-                mods_drawer_scroll_y_ = sel_top;
-            else if (sel_bottom > mods_drawer_scroll_y_ + list_viewport_h)
-                mods_drawer_scroll_y_ = sel_bottom - list_viewport_h;
+            if (!scrolled_by_mouse) {
+                const float sel_top = static_cast<float>(selected) * row_stride;
+                const float sel_bottom = sel_top + row_h;
+                if (sel_top < mods_drawer_scroll_y_)
+                    mods_drawer_scroll_y_ = sel_top;
+                else if (sel_bottom > mods_drawer_scroll_y_ + list_viewport_h)
+                    mods_drawer_scroll_y_ = sel_bottom - list_viewport_h;
+            }
             mods_drawer_scroll_y_ = std::clamp(mods_drawer_scroll_y_, 0.0f, max_scroll);
             scroll_y = mods_drawer_scroll_y_;
         }
@@ -1902,7 +1927,9 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
         const auto& chosen = items[selected];
         {
             std::scoped_lock lock(pause_mutex_);
-            if (chosen.owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
+            const auto* slot = find_pause_locked(chosen.handle);
+            if (!slot || slot->owner != chosen.owner || slot->on_select != chosen.on_select ||
+                slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
                 return;
             begin_async_callback(*chosen.owner);
         }
