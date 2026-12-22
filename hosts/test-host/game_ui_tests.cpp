@@ -11500,6 +11500,206 @@ static const void* fake_record_search_fallback(const void*, uint16_t, uint32_t) 
 static uint32_t g_fake_push_fallback = 0u;
 static void fake_push_fallback(const uint32_t* key) { g_fake_push_fallback = key ? *key : 0u; }
 
+bool test_nested_map_strip()
+{
+    reset_fake();
+    MapTitle title;
+    GameUiRuntime runtime{};
+    configure_map(runtime, title);
+    runtime.phone_item_source_symbols_ok = true;
+    runtime.phone_ready = true;
+    runtime.text_ready = true;
+    runtime.map_rows_symbols_ok = true;
+    game_ui_set_map_rows_ready(runtime, true, false);
+    const auto* api = make_game_ui_api(runtime);
+    vise_gameui_map_row_v1 row{};
+    row.size = sizeof(row);
+    row.name = "repro";
+    row.label = "Places";
+    uint32_t parent = 0u, child = 0u;
+    CHECK(api->map_row_add(api->ctx, &row, &parent) == VISE_OK);
+    row.parent = parent;
+    row.name = "repro_group";
+    row.label = "Group A";
+    CHECK(api->map_row_add(api->ctx, &row, &child) == VISE_OK);
+
+    unsigned skipped = 0u;
+    runtime.log_user = &skipped;
+    runtime.log = [](void* user, const char* message) noexcept {
+        if (std::strstr(message, "strip update skipped"))
+            ++*static_cast<unsigned*>(user);
+    };
+
+    // Model a script module with a non-zero base token and non-adjacent local types.
+    struct Program {
+        uint64_t header[0x150 / 8]{};
+        uint64_t range[3]{};
+        uint64_t types[10][0x88 / 8]{};
+
+        uint64_t type(uint32_t index) const { return reinterpret_cast<uint64_t>(types[index]); }
+
+        Program()
+        {
+            const auto owner = reinterpret_cast<uint64_t>(header);
+            header[0x30 / 8] = type(0);
+            header[0x140 / 8] = 1ull << 32;
+            header[0x148 / 8] = reinterpret_cast<uint64_t>(range);
+            range[0] = owner;
+            range[2] = (110ull << 32) | 100u;
+            const uint32_t hashes[] = {
+                kMapRowSourceType, kMapEntryType, kMapStripType, kMapStripItemsType,
+                kMapGroupType, kMapStripBoundType, kMapVmArrayType, kMapSubHeadingType,
+                kMapSubHeadingType, kMapSubHeadingType,
+            };
+            for (uint32_t i = 0; i < std::size(types); ++i) {
+                types[i][0x18 / 8] = (uint64_t{i} << 32) | hashes[i];
+                types[i][0x50 / 8] = owner;
+                types[i][0x70 / 8] = 0x40u;
+            }
+            types[7][0x50 / 8] = owner + 8u; // wrong owner
+            types[8][0x70 / 8] = kMapSubHeadingBytes - 1u;
+        }
+    } first, reloaded;
+
+    uint64_t blip[0x150 / 8]{};
+    blip[0x110 / 8] = (1ull << 32) | child;
+    blip[0x140 / 8] = 7u;
+    uint32_t flags = 7u << 24;
+    uint64_t pool[7]{reinterpret_cast<uint64_t>(blip), (1ull << 32) | 0x150u};
+    pool[0x28 / 8] = reinterpret_cast<uint64_t>(&flags);
+    const void* pool_ptr = pool;
+    runtime.game.map_blip_pool = &pool_ptr;
+    uint64_t outside = 1u;
+    runtime.game.phone_young_base = runtime.game.phone_old_base = runtime.game.phone_cards = &outside;
+    runtime.game.phone_new_array = [](uint32_t length, uint32_t, void* klass) -> void* {
+        void* result = nullptr;
+        if (length > (0x80u - kMapVmArrayElements) / 8u)
+            return nullptr;
+        fake_phone_new(&result, klass);
+        if (auto* words = static_cast<uint64_t*>(result)) {
+            words[kMapVmArrayLength / 8] = length;
+            words[kMapVmArrayRefTagOffset / 8] = kMapVmArrayRefTag;
+            words[kMapVmArrayClass / 8] = reinterpret_cast<uint64_t>(klass);
+        }
+        return result;
+    };
+    runtime.game.phone_resolve_ui_handle = [](uint32_t) -> void* { return &g_fake; };
+    runtime.game.phone_item_source_reset = [](void* fields, uint32_t count, int32_t focus) {
+        auto* items = static_cast<uint8_t*>(fields) - kMapVmFields;
+        std::memcpy(items + kMapItemsFocus, &focus, sizeof(focus));
+        std::memcpy(items + kMapItemsRowCount, &count, sizeof(count));
+        uint64_t args[]{reinterpret_cast<uint64_t>(&g_fake), 0u, count};
+        struct Invoke {
+            uint64_t* args;
+            uint64_t* results;
+            uint64_t cells;
+        } invoke{args, nullptr, 0x100000003ull};
+        game_ui_map_row_invoke(&invoke);
+    };
+    runtime.game.phone_item_source_bind = [](void* fields, uint32_t, uint32_t relative,
+                                              uint32_t, uint32_t tmpl) {
+        auto* items = static_cast<uint64_t*>(fields) - 1;
+        auto* rows = reinterpret_cast<uint8_t*>(items[kMapItemsRows / 8]);
+        auto* slot = rows + kMapItemRowBytes * relative;
+        std::memcpy(slot + kMapItemRowPath, &fields, sizeof(fields));
+        std::memcpy(slot + kMapItemRowTemplate, &tmpl, sizeof(tmpl));
+    };
+
+    const auto send = [](uint32_t event, uint32_t index, uint32_t target) {
+        const uint32_t listener[]{kMapRowEventQueue, 0u};
+        const uint32_t words[6]{event, index, target};
+        game_ui_map_row_event_deliver(listener + 1, words);
+        game_ui_map_rows_tick();
+    };
+    const auto open = [&](Program& program, bool stock_group, bool test_retry = false) {
+        uint64_t source[8]{program.type(0)}, strip[4]{program.type(2)};
+        uint64_t items[0x150 / 8]{program.type(3)}, bound[3]{program.type(5)};
+        uint64_t descriptors[2 * kMapItemRowBytes / 8]{};
+        uint64_t group[9]{program.type(4), 1u};
+        uint64_t storage[6]{program.type(6), 1u, kMapVmArrayRefTag, 0u, program.type(6),
+                            reinterpret_cast<uint64_t>(group)};
+        source[kMapSourceStrip / 8] = reinterpret_cast<uint64_t>(strip);
+        strip[kMapStripItems / 8] = reinterpret_cast<uint64_t>(items);
+        strip[kMapStripSource / 8] = reinterpret_cast<uint64_t>(bound);
+        items[kMapItemsRows / 8] = reinterpret_cast<uint64_t>(descriptors);
+        items[kMapItemsDelegate / 8] = 0x80000001u;
+        bound[kMapVmListStorage / 8] = reinterpret_cast<uint64_t>(storage);
+        bound[kMapVmListCount / 8] = stock_group ? 1u : 0u;
+
+        uint64_t args[]{kMapRowSourceName, reinterpret_cast<uint64_t>(source)};
+        uint64_t* cell = args;
+        game_ui_phone_register_object(&cell, nullptr);
+        CHECK(runtime.map_rows_source == args[1]);
+        CHECK(!runtime.map_rows_shown && runtime.map_rows_listed.empty());
+        runtime.map_rows_listed = {parent};
+        runtime.map_rows_list_state.added(std::make_pair(9u, 1u));
+        send(kMapRowItemFocused, 9u, kMapRowEventList);
+        CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == parent);
+        CHECK(read_u32_test(descriptors, kMapItemRowTemplate) == kMapGroupTemplate);
+        CHECK(runtime.map_rows_group_class == program.type(4));
+        if (stock_group)
+            CHECK(!runtime.map_rows_entry_class && !runtime.map_rows_heading_class);
+        send(kMapRowItemSelected, 1u, kMapRowEventRight);
+        send(kMapRowItemFocused, 0u, kMapRowEventMarkers);
+        if (test_retry) {
+            // Exclude the only valid heading. An out-of-range record must not
+            // open the group or disturb the parent, and a later Right can retry.
+            const uint64_t full_range = program.range[2];
+            program.range[2] -= 1ull << 32;
+            const uint32_t allocated = g_fake.phone_pool_used;
+            send(kMapRowItemSelected, 1u, kMapRowEventRight);
+            CHECK(skipped == 1u && !runtime.map_rows_heading_class);
+            CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == parent);
+            CHECK(g_fake.phone_pool_used == allocated);
+            skipped = 0u;
+            program.range[2] = full_range;
+        }
+        send(kMapRowItemSelected, 1u, kMapRowEventRight);
+        CHECK(skipped == 0u);
+        CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == child);
+        CHECK(read_u32_test(items, kMapItemsFocus) == 1u);
+        CHECK(read_u32_test(items, kMapItemsRowCount) == 2u);
+        CHECK(read_u32_test(descriptors, kMapItemRowTemplate) == kMapSubHeadingTemplate);
+        CHECK(read_u32_test(descriptors, kMapItemRowBytes + kMapItemRowTemplate) == kMapEntryTemplate);
+        const auto* array = reinterpret_cast<const uint64_t*>(bound[kMapVmListStorage / 8]);
+        const auto* heading = reinterpret_cast<const uint64_t*>(array[kMapVmArrayElements / 8]);
+        const auto* marker = reinterpret_cast<const uint64_t*>(array[kMapVmArrayElements / 8 + 1]);
+        CHECK(heading[0] == program.type(9) && marker[0] == program.type(1));
+        CHECK(read_u32_test(heading, kMapEntryText) == runtime.map_rows[1].label_hash);
+        CHECK(read_u32_test(marker, kMapEntryBlip) == 7u);
+        CHECK(read_u32_test(marker, kMapEntryBlipAgain) == 7u);
+        send(kMapRowItemSelected, 1u, kMapRowEventLeft);
+        CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == parent);
+        CHECK(read_u32_test(descriptors, kMapItemRowTemplate) == kMapGroupTemplate);
+        CHECK(read_u32_test(items, kMapItemsFocus) == 0u);
+        ++cell;
+        game_ui_phone_unregister_object(&cell, nullptr);
+        CHECK(!runtime.map_rows_source && !runtime.map_rows_shown);
+        CHECK(!runtime.map_rows_group_class && !runtime.map_rows_entry_class &&
+              !runtime.map_rows_heading_class);
+        CHECK(!runtime.map_rows_disabled && skipped == 0u);
+        return true;
+    };
+
+    CHECK(open(first, true));  // Only GROUP on the cold stock strip.
+    CHECK(open(first, false)); // No registration replay or stock rows on reopen.
+
+    // Replace a source without an unregister. The old descriptors still have
+    // matching hashes, but must never be passed to the new program's allocator.
+    uint64_t old_source[8]{first.type(0)};
+    runtime.map_rows_source = reinterpret_cast<uint64_t>(old_source);
+    runtime.map_rows_entry_class = first.type(1);
+    runtime.map_rows_group_class = first.type(4);
+    runtime.map_rows_heading_class = first.type(9);
+    CHECK(open(reloaded, true));
+    CHECK(open(reloaded, true, true));
+    CHECK(api->map_row_remove(api->ctx, child) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, parent) == VISE_OK);
+    CHECK(game_ui_map_rows_stop());
+    CHECK(game_ui_map_stop());
+    return true;
+}
+
 bool test_map_row_registry_and_styles()
 {
     reset_fake();
@@ -11740,10 +11940,12 @@ bool test_map_row_registry_and_styles()
     runtime.map_rows_source = 0u;
 
     runtime.map_rows_shown.emplace();
+    runtime.map_rows_group_class = 1u;
     CHECK(!game_ui_restore_map_strip(runtime, std::chrono::milliseconds(0)));
     game_ui_map_rows_tick();
     CHECK(game_ui_map_rows_stop());
     CHECK(runtime.map_rows_shown.has_value());
+    CHECK(!runtime.map_rows_group_class);
     CHECK(game_ui_map_stop());
 
     // Retained custom filter set token stays safe across both stops and never hits fake lookup.
@@ -11949,7 +12151,7 @@ int main()
 #endif
         !test_map_style_limits() ||
         !test_map_row_list_state() || !test_map_row_heap_ops() ||
-        !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot()) {
+        !test_nested_map_strip() || !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");

@@ -16543,6 +16543,84 @@ void map_rows_store_harvested_classes(GameUiRuntime& runtime, const MapStripClas
         runtime.map_rows_heading_class.store(classes.heading, std::memory_order_release);
 }
 
+// Registration may predate the hook. A strip containing only GROUP rows cannot
+// supply ENTRY or SUB_HEADING until a stock group has already been opened.
+// Use the module range layout from read_program_task_table and the local
+// descriptor identity checks from story_flow's type_record.
+struct MapStripClassLookup {
+    uint64_t source;
+    MapStripClasses classes;
+};
+
+void map_rows_lookup_classes(void* user)
+{
+    auto& lookup = *static_cast<MapStripClassLookup*>(user);
+    auto& classes = lookup.classes;
+    uint64_t source_class = 0u, program = 0u, ranges = 0u;
+    uint32_t count = 0u;
+    const auto valid_pointer = [](uint64_t address) {
+        return address >= 0x10000u && address < 0x0000800000000000ull && !(address & 7u);
+    };
+    if (!phone_read(lookup.source, source_class) || !valid_pointer(source_class) ||
+        !phone_read(source_class + 0x50u, program) || !valid_pointer(program) ||
+        !phone_read(program + 0x144u, count) || !count || count > 64u ||
+        !phone_read(program + 0x148u, ranges) || !valid_pointer(ranges))
+        return;
+
+    // Prefer a known strip type. On a completely empty strip the map source
+    // itself identifies the module. Never scan an unrelated imported module.
+    uint64_t anchor = classes.group;
+    if (!anchor)
+        anchor = classes.entry ? classes.entry : classes.heading;
+    if (!anchor)
+        anchor = source_class;
+    uint64_t owner = 0u, records = 0u;
+    uint32_t index = 0u;
+    constexpr uint64_t stride = 0x88u;
+    if (!valid_pointer(anchor) || !phone_read(anchor + 0x50u, owner) || !valid_pointer(owner) ||
+        !phone_read(anchor + 0x1Cu, index) || index >= 200000u ||
+        !phone_read(owner + 0x30u, records) || !valid_pointer(records) ||
+        records + stride * index != anchor)
+        return;
+
+    for (uint32_t r = 0; r < count; ++r) {
+        const uint64_t range = ranges + 24ull * r;
+        uint64_t module = 0u;
+        if (!phone_read(range, module) || module != owner)
+            continue;
+        uint32_t first = 0u, end = 0u;
+        if (!phone_read(range + 0x10u, first) || !phone_read(range + 0x14u, end) ||
+            end <= first || end - first > 200000u || index >= end - first)
+            return;
+
+#ifdef _WIN32
+        const auto bytes = stride * (end - first);
+        if (readable_allocation_span(records, bytes) != bytes)
+            return;
+#endif
+        for (uint32_t i = 0; i < end - first; ++i) {
+            const uint64_t klass = records + stride * i;
+            uint32_t hash = 0u;
+            if (!phone_read(klass + 0x18u, hash))
+                return;
+            if (hash != kMapEntryType && hash != kMapGroupType && hash != kMapSubHeadingType)
+                continue;
+            uint32_t local = 0u, flags = 0u;
+            uint64_t candidate_owner = 0u;
+            uint16_t payload = 0u;
+            if (!phone_read(klass + 0x1Cu, local) || local != i ||
+                !phone_read(klass + 0x50u, candidate_owner) || candidate_owner != owner ||
+                !phone_read(klass + 0x6Cu, flags) || (flags & 0x405Cu) ||
+                !phone_read(klass + 0x70u, payload))
+                continue;
+            classes.learn(hash, klass, payload);
+            if (classes.entry && classes.group && classes.heading)
+                return;
+        }
+        return;
+    }
+}
+
 void map_rows_process_due(GameUiRuntime& runtime, const MapRowDue& due, uint64_t session_gen,
                           std::optional<MapStripShown>& shown)
 {
@@ -16733,6 +16811,18 @@ void map_rows_process_due(GameUiRuntime& runtime, const MapRowDue& due, uint64_t
         if (const uint64_t src = get_source(); src != 0u && !check_fault() &&
             (classes.entry == 0u || classes.group == 0u || classes.heading == 0u)) {
             map_marker_strip_harvest_classes(heap, src, classes);
+            if (check_fault())
+                return;
+            if (std::any_of(strip_rows.begin(), strip_rows.end(), [&](const MapStripRow& row) {
+                    return !classes.get(row.kind);
+                })) {
+                MapStripClassLookup lookup{src, classes};
+                if (!invoke_guarded(map_rows_lookup_classes, &lookup).faulted)
+                    classes = lookup.classes;
+            }
+            std::lock_guard<std::mutex> guard(runtime.map_rows_session_mutex);
+            if (runtime.map_rows_session_gen.load(std::memory_order_acquire) != session_gen)
+                return;
             map_rows_store_harvested_classes(runtime, classes);
         }
         if (check_fault())
@@ -16878,16 +16968,20 @@ void map_rows_drain_due(GameUiRuntime& runtime) noexcept
     }
 }
 
+void map_rows_clear_classes(GameUiRuntime& runtime) noexcept
+{
+    runtime.map_rows_entry_class.store(0u, std::memory_order_release);
+    runtime.map_rows_group_class.store(0u, std::memory_order_release);
+    runtime.map_rows_heading_class.store(0u, std::memory_order_release);
+}
+
 void map_rows_reset_session_unlocked(GameUiRuntime& runtime, bool clear_classes) noexcept
 {
-    runtime.map_rows_session_gen.fetch_add(1u, std::memory_order_acq_rel);
-    if (clear_classes) {
-        runtime.map_rows_entry_class.store(0u, std::memory_order_release);
-        runtime.map_rows_group_class.store(0u, std::memory_order_release);
-        runtime.map_rows_heading_class.store(0u, std::memory_order_release);
-    }
     {
         std::lock_guard<std::mutex> guard(runtime.map_rows_session_mutex);
+        runtime.map_rows_session_gen.fetch_add(1u, std::memory_order_acq_rel);
+        if (clear_classes)
+            map_rows_clear_classes(runtime);
         runtime.map_rows_list_state.opened();
         runtime.map_rows_shown.reset();
         runtime.map_rows_listed.clear();
@@ -16943,10 +17037,11 @@ void map_rows_on_register(GameUiRuntime& runtime, void* cell) noexcept
         report(runtime, "game ui map rows: map source registered without a script thread id");
     const uint64_t prev_heap = runtime.map_rows_script_heap.load(std::memory_order_acquire);
     const bool vm_changed = prev_heap != 0u && rc.heap != 0u && prev_heap != rc.heap;
-    runtime.map_rows_source.store(rc.object, std::memory_order_release);
+    const uint64_t previous = runtime.map_rows_source.exchange(rc.object, std::memory_order_acq_rel);
     runtime.map_rows_script_thread.store(rc.thread, std::memory_order_release);
     runtime.map_rows_script_heap.store(rc.heap, std::memory_order_release);
-    map_rows_reset_session_unlocked(runtime, vm_changed);
+    // A replacement can arrive without an unregister, even on the same VM heap.
+    map_rows_reset_session_unlocked(runtime, vm_changed || (previous && previous != rc.object));
 }
 
 void map_rows_on_unregister(GameUiRuntime& runtime, void* cell) noexcept
@@ -20075,7 +20170,9 @@ bool game_ui_map_rows_stop() noexcept
         runtime->map_rows_source.store(0u, std::memory_order_release);
         runtime->map_rows_script_thread.store(0u, std::memory_order_release);
         runtime->map_rows_script_heap.store(0u, std::memory_order_release);
-        if (!runtime->map_rows_shown)
+        if (runtime->map_rows_shown)
+            map_rows_clear_classes(*runtime);
+        else
             map_rows_reset_session_unlocked(*runtime, true);
     }
     return drained;
@@ -22190,9 +22287,6 @@ bool init_game_ui(
     runtime.map_rows_source.store(0u, std::memory_order_release);
     runtime.map_rows_script_thread.store(0u, std::memory_order_release);
     runtime.map_rows_script_heap.store(0u, std::memory_order_release);
-    runtime.map_rows_entry_class.store(0u, std::memory_order_release);
-    runtime.map_rows_group_class.store(0u, std::memory_order_release);
-    runtime.map_rows_heading_class.store(0u, std::memory_order_release);
     release_map_row_opening_holds(runtime);
     {
         std::lock_guard<std::mutex> guard(runtime.map_rows_mutex);
