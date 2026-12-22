@@ -20600,6 +20600,13 @@ vise_status_t game_ui_pause_plugin_set_page_active(
     if (!active && restore_focus && runtime.pause_open && runtime.pause_router) {
         pause_clear_focus(runtime, false, row.widget);
         runtime.pause_focused = target;
+        std::array<uint32_t, 3> counts{};
+        if (pause_router_counts(runtime.pause_router, counts) &&
+            counts == runtime.pause_router_counts) {
+            runtime.pause_focus_live = true;
+        } else {
+            runtime.pause_focus_arm = target;
+        }
     }
     return VISE_OK;
 }
@@ -20806,11 +20813,11 @@ void pause_note_list_focus(GameUiRuntime& runtime, int32_t focused, bool sibling
     void* const scope = PauseRouteScope::current;
     if (scope && pause_router_counts(scope, counts)) {
         const bool same = runtime.pause_router == nullptr || runtime.pause_router == scope;
-        if (sibling || same) {
-            // A stock sibling's dispatch is the top-level pause router, including
-            // the focus the menu gives Map/Game on open and again on the way
-            // back from a submenu. Counts are mid-rebind here; the return stamps
-            // the settled ones.
+        const bool non_empty = (counts[0] | counts[1] | counts[2]) != 0u;
+        if (sibling || same || (focused >= 0 && non_empty)) {
+            // Top-level pause list focus inside a router dispatch (including
+            // after returning from a submenu or when the game recreates the
+            // router). Settled counts are stamped when the outer dispatch returns.
             runtime.pause_router = scope;
             runtime.pause_router_counts = counts;
             runtime.pause_router_stamp_pending = true;
@@ -20818,22 +20825,22 @@ void pause_note_list_focus(GameUiRuntime& runtime, int32_t focused, bool sibling
             runtime.pause_focus_arm = -1;
             return;
         }
-        // Another router's focus (the phone, a submenu back dispatch) must not
-        // take the pause list or arm Accept on it.
+        // A foreign zero-binding router (e.g. phone) must not take the pause list.
         runtime.pause_focus_live = false;
         runtime.pause_focus_arm = -1;
         return;
     }
-    if (focused < 0 || !runtime.pause_router)
+    if (focused < 0)
         return;
-    if (pause_router_counts(runtime.pause_router, counts) &&
+    if (runtime.pause_router && pause_router_counts(runtime.pause_router, counts) &&
         counts == runtime.pause_router_counts) {
         runtime.pause_focus_live = true;
         runtime.pause_focus_arm = -1;
         return;
     }
-    // Mouse / back-out focus arrived outside the dispatch, before the list's
-    // counts were the top-level ones again. Arm when they are.
+    // Mouse / back-out focus arrived outside a router dispatch (either before
+    // any keyboard/D-pad navigation captured pause_router, or before the
+    // router's counts returned to the top-level pause list). Arm the row.
     runtime.pause_focus_live = false;
     runtime.pause_focus_arm = focused;
 }
@@ -20910,31 +20917,46 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
         return 0;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const bool open = runtime && pause_is_open(*runtime);
+    const bool ready = runtime && runtime->pause_ready.load(std::memory_order_acquire) &&
+                       runtime->pause_active_rows.load(std::memory_order_acquire) != 0u;
+    const uintptr_t raw_offset = (ready && open && event)
+        ? pause_event_offset(*runtime, event) : ~uintptr_t{0};
     bool owns_router = false;
+    std::array<uint32_t, 3> route_counts{};
     if (runtime) {
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
         if (!open) {
             pause_clear_focus(*runtime, true);
         } else {
             runtime->pause_open = true;
-            std::array<uint32_t, 3> counts{};
-            owns_router = router && router == runtime->pause_router &&
-                          pause_router_counts(router, counts) &&
-                          counts == runtime->pause_router_counts;
+            const bool have_counts = router && pause_router_counts(router, route_counts);
+            const bool same_router = router && router == runtime->pause_router;
+            const bool non_empty =
+                have_counts && (route_counts[0] | route_counts[1] | route_counts[2]) != 0u;
+            owns_router = same_router && have_counts &&
+                          route_counts == runtime->pause_router_counts;
+            if (!owns_router && router && !runtime->pause_router && non_empty &&
+                runtime->pause_focus_arm >= 0 && raw_offset == pause_event_a_rva) {
+                // Mouse click on a focused custom pause row before any keyboard/D-pad
+                // navigation had captured the pause router.
+                runtime->pause_router = router;
+                runtime->pause_router_counts = route_counts;
+                owns_router = true;
+            }
             if (owns_router && runtime->pause_focus_arm >= 0) {
                 runtime->pause_focused = runtime->pause_focus_arm;
                 runtime->pause_focus_live = true;
                 runtime->pause_focus_arm = -1;
             } else if (!owns_router) {
-                const bool same = router && router == runtime->pause_router;
                 // This dispatch moved focus and has not returned: its counts are
                 // still the empty mid-rebind lists. Leave the row to that stamp.
-                const bool settling = same && runtime->pause_router_stamp_pending;
+                const bool settling = same_router && runtime->pause_router_stamp_pending;
                 if (!settling) {
                     int32_t arm = -1;
-                    if (same && runtime->pause_focus_arm >= 0)
+                    if (same_router && runtime->pause_focus_arm >= 0)
                         arm = runtime->pause_focus_arm;
-                    else if (same && runtime->pause_focus_live && runtime->pause_focused >= 0)
+                    else if (same_router && runtime->pause_focus_live &&
+                             runtime->pause_focused >= 0)
                         arm = runtime->pause_focused;
                     pause_clear_focus(*runtime, false);
                     runtime->pause_focus_arm = arm;
@@ -20942,10 +20964,7 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             }
         }
     }
-    const bool ready = runtime && runtime->pause_ready.load(std::memory_order_acquire) &&
-                       runtime->pause_active_rows.load(std::memory_order_acquire) != 0u;
-    const uintptr_t offset = ready && owns_router && event
-        ? pause_event_offset(*runtime, event) : ~uintptr_t{0};
+    const uintptr_t offset = (ready && owns_router) ? raw_offset : ~uintptr_t{0};
     if (offset != ~uintptr_t{0}) {
 
         // 1. While a native ASI plugin's pause settings page is active, route
