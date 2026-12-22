@@ -4422,6 +4422,8 @@ void pause_clear_focus(GameUiRuntime& runtime, bool closing, void* keep_widget =
         if (row.widget != keep_widget)
             pause_clear_highlight(runtime, row.widget);
         if (closing) {
+            if (row.widget)
+                row.last_widget = row.widget;
             row.widget = nullptr;
             row.custom_page_active = false;
         }
@@ -4540,6 +4542,7 @@ vise_status_t pause_row_add_impl(
     free_slot->texture_icon = 0u;
     free_slot->body = text;
     free_slot->widget = nullptr;
+    free_slot->last_widget = nullptr;
     free_slot->page = 0u;
     *out_id = free_slot->id;
     runtime.pause_active_rows.fetch_add(1u, std::memory_order_release);
@@ -4571,6 +4574,7 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
                 row.custom_page_active = false;
                 row.body.clear();
                 row.widget = nullptr;
+                row.last_widget = nullptr;
                 index = static_cast<int32_t>(i);
                 break;
             }
@@ -5220,6 +5224,8 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
             {
                 std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
                 pause_clear_focus(*walk.runtime, true);
+                for (auto& entry : walk.runtime->pause_rows)
+                    entry.last_widget = nullptr;
             }
             std::size_t assigned = 0u;
             const std::size_t capped_rows = std::min(row_count, rows.size());
@@ -5235,6 +5241,7 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
                 for (auto& entry : walk.runtime->pause_rows) {
                     if (entry.active && entry.id == walk.ids[assigned]) {
                         entry.widget = row;
+                        entry.last_widget = row;
                         break;
                     }
                 }
@@ -20543,6 +20550,7 @@ vise_status_t game_ui_pause_plugin_row_add_ex(
     free_slot->texture_icon = quit_texture ? pause_texture_icon_quit : 0u;
     free_slot->body = text;
     free_slot->widget = nullptr;
+    free_slot->last_widget = nullptr;
     free_slot->page = 0u;
     *out_id = free_slot->id;
     runtime.pause_active_rows.fetch_add(1u, std::memory_order_release);
@@ -20570,6 +20578,7 @@ vise_status_t game_ui_pause_plugin_row_remove(
             row.texture_icon = 0u;
             row.body.clear();
             row.widget = nullptr;
+            row.last_widget = nullptr;
             row.page = 0u;
             if (runtime.pause_focused == static_cast<int32_t>(i)) {
                 runtime.pause_focused = -1;
@@ -20918,7 +20927,8 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
             if (focused < 0 && offset == pause_focus_gained_rva) {
                 for (std::size_t i = 0u; i < runtime->pause_rows.size(); ++i) {
                     auto& row = runtime->pause_rows[i];
-                    if (row.active && !row.widget && row.label != 0u &&
+                    if (row.active && !row.widget && row.last_widget == widget &&
+                        row.label != 0u &&
                         pause_widget_matches_label(*runtime, widget, row.label)) {
                         row.widget = widget;
                         focused = static_cast<int32_t>(i);

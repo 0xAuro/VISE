@@ -416,8 +416,9 @@ struct GameUiRuntime {
         uint32_t icon_index = 5u; // stock source child (Settings by default)
         uint32_t texture_icon = 0u; // 0 = template icon, 7 = stock Quit icon texture
         std::string body;
-        void* widget = nullptr; // the row widget found at attach
-        uint64_t page = 0u;     // open alert page, 0 when closed
+        void* widget = nullptr;      // the row widget found at attach
+        void* last_widget = nullptr; // surviving widget pointer before temporary hide
+        uint64_t page = 0u;          // open alert page, 0 when closed
     };
     struct PauseBuild {
         struct Row {

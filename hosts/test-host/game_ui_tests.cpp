@@ -9449,6 +9449,18 @@ bool test_pause_list_reentry_and_mouse()
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
     CHECK(harness.selects == 5);
 
+    // Removing and re-adding a row with the same label must not hijack the old
+    // row's surviving clone before the next pause-list rebuild.
+    CHECK(game_ui_pause_plugin_row_remove(runtime, harness.row) == VISE_OK);
+    uint32_t replacement_row = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Plugin", &replacement_row) == VISE_OK);
+    harness.row = replacement_row;
+    focus_inside(custom.data(), router.data());
+    CHECK(runtime.pause_rows[0].widget == nullptr);
+    CHECK(runtime.pause_focused < 0 && !runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 5);
+
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
     set_fake_pause_trampolines(false);
     return true;
