@@ -571,6 +571,37 @@ bool test_game_input_fallback_config()
 
 } // namespace
 
+bool test_game_ui_hook_group_switches()
+{
+    const auto def = parse_core_config("");
+    CHECK(def.ok);
+    CHECK(def.config.game_ui_phone);
+    CHECK(def.config.game_ui_text);
+
+    const auto off = parse_core_config("[vise]\ngame_ui_phone = false\ngame_ui_text = 0\n");
+    CHECK(off.ok);
+    CHECK(!off.config.game_ui_phone);
+    CHECK(!off.config.game_ui_text);
+
+    const auto phone_only = parse_core_config("game_ui_phone = 0\n");
+    CHECK(phone_only.ok);
+    CHECK(!phone_only.config.game_ui_phone);
+    CHECK(phone_only.config.game_ui_text);
+
+    const auto text_only = parse_core_config("game_ui_text = false\n");
+    CHECK(text_only.ok);
+    CHECK(text_only.config.game_ui_phone);
+    CHECK(!text_only.config.game_ui_text);
+
+    const auto bad = parse_core_config("game_ui_phone = maybe\ngame_ui_text = nope\n");
+    CHECK(!bad.ok);
+    CHECK(bad.config.game_ui_phone);
+    CHECK(bad.config.game_ui_text);
+    CHECK(bad.error.find("game_ui_phone") != std::string::npos);
+    CHECK(bad.error.find("game_ui_text") != std::string::npos);
+    return true;
+}
+
 int main()
 {
     if (!test_missing_file_returns_defaults())
@@ -598,6 +629,8 @@ int main()
     if (!test_qol_opt_in_defaults_and_overrides())
         return 1;
     if (!test_game_input_fallback_config())
+        return 1;
+    if (!test_game_ui_hook_group_switches())
         return 1;
 
     std::puts("VISE core config tests passed");

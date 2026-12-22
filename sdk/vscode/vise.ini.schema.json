@@ -115,6 +115,16 @@
           "default": true,
           "description": "Alias of update_reminder."
         },
+        "game_ui_phone": {
+          "type": "boolean",
+          "default": true,
+          "description": "Installs the GameUI phone home/grid/item hook group. Set false to coexist with another mod that hooks the same phone functions."
+        },
+        "game_ui_text": {
+          "type": "boolean",
+          "default": true,
+          "description": "Installs the GameUI text lookup hook (title+0x37580D0). Set false to coexist with another mod that hooks text lookup."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,

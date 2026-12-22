@@ -6397,6 +6397,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " game_input_fallback=" +
            std::string(vise::core::game_input_fallback_mode_name(config.game_input_fallback)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
+           (!config.game_ui_phone ? " game_ui_phone=false" : "") +
+           (!config.game_ui_text ? " game_ui_text=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
            (config.auto_skip_intro ? " auto_skip_intro=true" : "") +
@@ -8819,24 +8821,29 @@ private:
                     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
                 };
                 std::string hook_error;
-                auto& text_trampoline = vise::core::game_ui_text_original();
-                void* const text_target = reinterpret_cast<void*>(
-                    static_cast<uintptr_t>(matched_base + 0x37580D0u));
-                const bool text_stock = text_lookup_hook.install(
-                    text_target,
-                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                    text_prologue, text_prologue.size(), &hook_error, &text_trampoline);
-                const bool text_chained = !text_stock && text_lookup_hook.install_lmb_relay(
-                    text_target,
-                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                    text_prologue, &hook_error, &text_trampoline);
-                if (text_stock || text_chained) {
-                    text_hook_ok = true;
-                    log(VISE_LOG_INFO, text_chained
-                        ? "game ui: text lookup hook chained in front of LMB relay"
-                        : "game ui: text lookup hook installed");
+                if (config.game_ui_text) {
+                    auto& text_trampoline = vise::core::game_ui_text_original();
+                    void* const text_target = reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x37580D0u));
+                    const bool text_stock = text_lookup_hook.install(
+                        text_target,
+                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                        text_prologue, text_prologue.size(), &hook_error, &text_trampoline);
+                    const bool text_chained = !text_stock && text_lookup_hook.install_lmb_relay(
+                        text_target,
+                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                        text_prologue, &hook_error, &text_trampoline);
+                    if (text_stock || text_chained) {
+                        text_hook_ok = true;
+                        log(VISE_LOG_INFO, text_chained
+                            ? "game ui: text lookup hook chained in front of LMB relay"
+                            : "game ui: text lookup hook installed");
+                    } else {
+                        log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
+                    }
                 } else {
-                    log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
+                    log(VISE_LOG_INFO,
+                        "game ui: text lookup hook skipped by vise.ini (game_ui_text = false)");
                 }
                 hook_error.clear();
                 std::atomic<void*> button_trampoline{nullptr};
@@ -9045,7 +9052,11 @@ private:
             // The hook prologues must end on whole instructions. The symbol
             // checks use shorter prefixes (they end inside the final `js`), so
             // the hook lengths below include the full `js rel8`/`js rel32`.
-            constexpr bool enable_phone_hooks = true;
+            const bool enable_phone_hooks = config.game_ui_phone;
+            if (!enable_phone_hooks) {
+                log(VISE_LOG_INFO,
+                    "game ui: phone hooks skipped by vise.ini (game_ui_phone = false)");
+            }
             if (enable_phone_hooks && g_game_ui.phone_symbols_ok) {
                 constexpr std::array<uint8_t, 18> register_prologue = {
                     0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48,

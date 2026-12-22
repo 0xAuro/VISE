@@ -366,11 +366,17 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertFalse(parsed.config["hide_cursor"])
             self.assertFalse(parsed.config["auto_skip_intro"])
+            self.assertTrue(parsed.config["game_ui_phone"])
+            self.assertTrue(parsed.config["game_ui_text"])
         for key in ("hide_cursor", "auto_skip_intro"):
             self.assertIn(f"{key} = false", mod.DEFAULT_VISE_INI)
             parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = true\n")
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertTrue(parsed.config[key])
+        for key in ("game_ui_phone", "game_ui_text"):
+            parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = false\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertFalse(parsed.config[key])
 
     def test_text_label_limits_in_vise_ini(self) -> None:
         spec = importlib.util.spec_from_file_location("vise_manage_text_labels", str(CLI_PATH))
