@@ -49,6 +49,7 @@ add_library(vise_offline_core STATIC
     src/native_tracer.cpp
     src/object_spawn.cpp
     src/offline_core.cpp
+    src/overlay_hdr.cpp
     src/offline_plugin_manager.cpp
     src/plugin_binary.cpp
     src/pattern_scanner.cpp

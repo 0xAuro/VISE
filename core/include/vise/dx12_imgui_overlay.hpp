@@ -3,6 +3,7 @@
 #include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_overlay_host.hpp>
 #include <vise/offline_core.hpp>
+#include <vise/overlay_hdr.hpp>
 #include <vise/vtable_hook.hpp>
 
 #include <array>
@@ -328,6 +329,9 @@ public:
     static constexpr std::size_t present1_vtable_slot = 22u;
     static constexpr std::size_t resize_buffers_vtable_slot = Dx12SwapChainHook::resize_buffers_vtable_slot;
     static constexpr std::size_t resize_buffers1_vtable_slot = 39u;
+    // IDXGISwapChain3::SetColorSpace1. Games call this when the chain is HDR10
+    // or scRGB. The slot is hooked when frame-gen policy allows it.
+    static constexpr std::size_t set_color_space1_vtable_slot = 38u;
     static constexpr std::size_t execute_lists_vtable_slot = Dx12VtableDiscovery::command_queue_execute_lists_slot;
 
     using RenderCallback = void (*)(void* user);
@@ -545,6 +549,8 @@ private:
                                                 UINT height,
                                                 DXGI_FORMAT new_format,
                                                 UINT swap_chain_flags);
+    static HRESULT WINAPI detour_set_color_space1(IDXGISwapChain3* swap_chain,
+                                                  DXGI_COLOR_SPACE_TYPE color_space);
     static HRESULT WINAPI detour_resize_buffers1(IDXGISwapChain3* swap_chain,
                                                  UINT buffer_count,
                                                  UINT width,
@@ -639,12 +645,21 @@ private:
     void process_pending_screenshot() noexcept;
     void abort_pending_screenshot(const char* reason) noexcept;
     void release_screenshot_gpu_resources() noexcept;
+    void note_swapchain_color_space(int32_t color_space) noexcept;
+    int32_t query_output_color_space() noexcept;
+    void read_hdr_env() noexcept;
+    void log_hdr_state(uint32_t format, int hdr_mode) noexcept;
+    HRESULT bind_imgui_dx12(DXGI_FORMAT rtv_format) noexcept;
+    HRESULT ensure_hdr_pipeline(DXGI_FORMAT rtv_format) noexcept;
+    HRESULT ensure_hdr_targets(uint32_t width, uint32_t height, DXGI_FORMAT dst_format) noexcept;
+    void release_hdr_resources() noexcept;
 
     VtableHook present_hook_{};
     VtableHook present1_hook_{};
     VtableHook resize_buffers_hook_{};
     VtableHook resize_buffers1_hook_{};
     VtableHook execute_lists_hook_{};
+    VtableHook set_color_space_hook_{};
     HMODULE pinned_swapchain_module_ = nullptr;
     HMODULE pinned_queue_module_ = nullptr;
 
@@ -669,6 +684,28 @@ private:
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};
     DXGI_FORMAT rtv_format_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT imgui_rtv_format_ = DXGI_FORMAT_UNKNOWN;
+    std::atomic<int32_t> swapchain_color_space_{kOverlayColorSpaceUnknown};
+    int32_t output_color_space_ = kOverlayColorSpaceUnknown;
+    bool output_color_space_valid_ = false;
+    bool hdr_env_read_ = false;
+    bool hdr_env_off_ = false;
+    float hdr_paper_nits_ = kOverlayHdrPaperWhiteDefaultNits;
+    std::string hdr_log_signature_{};
+    bool hdr_pipeline_failed_ = false;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> hdr_root_{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> hdr_pso_{};
+    DXGI_FORMAT hdr_pso_format_ = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D12Resource> hdr_ui_target_{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> hdr_dst_copy_{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> hdr_rtv_heap_{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> hdr_srv_heap_{};
+    D3D12_CPU_DESCRIPTOR_HANDLE hdr_ui_rtv_{};
+    D3D12_GPU_DESCRIPTOR_HANDLE hdr_ui_srv_{};
+    D3D12_GPU_DESCRIPTOR_HANDLE hdr_dst_srv_{};
+    uint32_t hdr_target_width_ = 0u;
+    uint32_t hdr_target_height_ = 0u;
+    DXGI_FORMAT hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
     std::array<FrameSlot, max_buffers> buffers_{};
     std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, frame_ring_size> frame_allocators_{};
     std::array<UINT64, frame_ring_size> imgui_frame_fences_{};

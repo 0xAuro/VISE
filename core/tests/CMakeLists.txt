@@ -224,6 +224,19 @@ endif()
 add_test(NAME vise.core.update_reminder COMMAND vise_update_reminder_tests)
 set_tests_properties(vise.core.update_reminder PROPERTIES TIMEOUT 15)
 
+add_executable(vise_overlay_hdr_tests
+    overlay_hdr_tests.cpp
+)
+target_link_libraries(vise_overlay_hdr_tests PRIVATE vise::offline_core)
+target_compile_features(vise_overlay_hdr_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_overlay_hdr_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_overlay_hdr_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.overlay_hdr COMMAND vise_overlay_hdr_tests)
+set_tests_properties(vise.core.overlay_hdr PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)
@@ -287,6 +300,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_item_catalog_tests
     vise_weapon_register_tests
     vise_vehicle_mod_shop_tests
+    vise_overlay_hdr_tests
     vise_mod_package_tests
 )
 if(TARGET vise_mapped_image_tests)
