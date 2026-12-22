@@ -11,7 +11,7 @@ was tested offline.
 
 `UIAPPS::_PUSH_UI_NAVIGATION` at `0x044CCD60` copies 20 inline bytes from
 three cells (`u64,u64,i32`) through `0x044D0F90` to `0x02318F60`.
-`0x023291F0` initializes the request. The app hash starts at byte 0.
+`0x02318F90` copies the request into the initialized buffer. The app hash starts at byte 0.
 The internal queue record adds `-1` at `+0x14` and zero at `+0x18`
 (`0x02309DD0`). These two values fall outside the input. The role of bytes
 `0x04..0x13` in selecting a phone route remains unknown.
@@ -143,29 +143,89 @@ The Home link with the same name enters `app_text_messenger` at its default
 entry. The XML gives no mapping from the HUD row's `_uId` to a conversation.
 No direct launch field for a custom conversation was verified.
 
-The 1.0.2.1 executable matches the SHA-256 below. At RVA `0x0233A7BF` the
-focus producer calls `0x01B96760` with a queue, channel and 24-byte record.
-The ring write at `0x01B96E57..0x01B96E65` copies the last eight bytes and
-the first sixteen. The script peek at `0x044D1130` gets its queue through
-`0x044D1120` and jumps to `0x04035E90`. Pop at `0x044D1100` gets the same
-queue and jumps to `0x04035F90`. See the [Home dispatch trace](phone-3d-apps-1.0.2.1.md#launch-dispatch)
-for the script's focus and selection delegates.
+### Native entry selection
 
-VISE snapshots the latest published, unexpired SMS at Home registration.
-An active matching thread gets three seconds to open. For each step VISE
-queues a type-zero record on an empty `CELLPHONE` peek and translates its
-tagged copy when the script peeks it. The script owns every pop. A stale
-record follows the default branch. The steps are tile focus with the live
-`_cellphoneAppId` (000349), `LaunchFocusedApp` (000878), then `ACCEPT`
-(000861) after inbox focus and publication of the custom `_objectId` (000451).
-As on manual open, the stock controller keeps its own selection. VISE
-replaces the header and chat list in 000124. XML 000943 nests chat under
-the inbox and maps Back to its parent.
+The 1.0.2.1 profile has 9 UIAPPS, 192 HUD and 30 MOBILE handlers. It has
+no UISTATEMACHINE, UIFLOW or UIAPPS launch-by-hash handler. The handler and
+callee RVAs below come from the image identified by SHA-256 below.
 
-The queue signatures and XML were checked offline. The stock tile lookup
-uses the icon keys for `APP_ICON_TEXT_MESSENGER`, `APP_ICON_MESSAGE` and
-`APP_ICON_TEXT_MESSENGER_SMALL`. The active Home key and controller timing
-still need a live check. An unmatched or disabled tile leaves Home alone.
+| UIAPPS operation | Handler | First implementation |
+| --- | --- | --- |
+| `_PUSH_UI_NAVIGATION` | `0x044CCD60` | `0x044D0F90` |
+| `_PUSH_UI_NAVIGATION_ASYNC` | `0x044CCCF0` | `0x044D0FC0` |
+| `_UIAPP_GET_HANDLE_BY_HASH` | `0x044CD3B0` | `0x05C1C9B0` |
+| `_CLOSE_ALL_UIAPPS` | `0x044BC860` | `0x044F8570` |
+| `_REGISTER_PAGE_CALLBACK` | `0x044CCF90` | `0x05BEFFC0` |
+| `_SET_UIAPP_EVENT_HANDLER` | `0x044CD200` | `0x044D0F10` |
+| `_UNREGISTER_PAGE_CALLBACK` | `0x044CE510` | `0x0591E9B0` |
+| `_UNREGISTER_PAGE_HANDLERS` | `0x044CE560` | `0x0591E9A0` |
+| `_UNREGISTER_UIAPP_EVENT_HANDLER` | `0x044CE5B0` | `0x044CE820` |
+
+The sync and async dispatchers at `0x02318FA0` and `0x02319060` both call
+`0x02319000`. The latter builds the internal record at `0x02309DD0` and
+calls `0x02309BA0`. The internal word at +0x18 starts at zero, beyond the
+20 script bytes. The app start paths at `0x02356470` and `0x05BB4DE0` pass
+a word from +0x18 to `0x01DBC0F0`. At `0x01DBC156` the latter calls
+`0x0402F120` with RCX from app +0x50 and the entry in EDX. The separate
+nested host at `0x0402EEC0` reads its configured entry at +0x2C, considers
+overrides, and calls `0x0402EF60` at `0x0402EF08`. The tail jump at
+`0x0402EF99` reaches the same flow start function. The default-start
+thunk at `0x0402F110` zeroes EDX and jumps there too.
+
+The `rage__fwuiFlowBlock` metadata at `0x06C70248` starts with class hash
+`0x3E22266D`, size 0x150 and field offsets +0x18 (ID), +0x38 (EntryPoints),
++0x48 (ExitPoints) and +0x58 (FlowRoot). At `0x0402F139` the code reads
+the count at +0x3C and array pointer at +0x40. The lookup at `0x0402F1C0`
+compares R8D with each record's +0xB0 and advances by 0xB8. A miss branches
+to `0x0402F210`, which can select the first entry. VISE checks the target
+exists before changing EDX. The path is passed to `0x0402D010` at
+`0x0402F15F`.
+
+A single JumpHook at `0x0402F120` verifies the prologue
+`56 57 53 48 83 EC 20 89 D6 48 89 CF E8 9F F4 42 FC 84 C0` and moves
+the first seven bytes. Additional checks pin the flow metadata, both
+callers, the lookup, the table reads and the stride. The two native starts use these XML paths.
+
+| Flow | Entry | Initial state path |
+| --- | --- | --- |
+| 000785 `phone_launcher` (`0xDAF7463E`) | `default` | phone_host / disable_back_on_exit / resource_loader / audio_feedback_context / app_homescreen_view |
+| 000785 | `to_app_text_messenger` (`0xAEBD6A85`) | phone_host / disable_back_on_exit / app_text_messenger_direct |
+| 000943 `app_text_messenger` (`0x4FC9D5C9`) | `default` or `to_text_messenger_main` (`0x696A83F2`) | audio_feedback_context / text_messenger_chat_list |
+| 000943 | `to_text_messenger_chatroom` (`0x88930F92`) | audio_feedback_context / text_messenger_chat_list / text_messenger_chat |
+
+000785 has no top-level entry to `app_text_messenger_from_notification`
+or `to_text_messenger_chatroom`. The direct host at lines 1005?1008 names
+`phone/app_text_messenger/flow/app_text_messenger` and omits EntryPoint.
+The notification-center child sets EntryPoint explicitly. VISE selects
+the direct host at launcher start and selects the chatroom at child start.
+000943 keeps the list as the Back parent, with HideSceneOnFocusLost set.
+The child maps Back to `^` and 000124 sends EXIT. No Home tile, list focus,
+ACCEPT or queue write is required.
+
+Only zero and `default` (`0xE4DF46D5`) are eligible. The newest published,
+unexpired SMS must name a live nonempty thread. Calls take priority. The
+launcher reserves the conversation, retires the visible notices and allows
+three seconds for the streamed child to start. The child consumes the route
+once. An accepted chat start clears unread and sets pending_open. Back,
+unregistration, removal and failed starts discard the route.
+
+`_REGISTER_OBJECT` at `0x044CCEE0` calls `0x059D4340` at `0x044CCF63`.
+After the native returns, VISE fills the bound Messenger model on the VM
+thread and retries on empty CELLPHONE peeks if the list was unavailable.
+An empty list can use the app module's 0x88-byte class records for bubble
+`0x01085BC9` and BodyText `0xF1D96BC4`, plus its own List and wrapper types.
+The renderer keeps the original object handles rooted during allocation.
+
+Offline tests cover both binding orders and a chat with no stock rows.
+The executable contains generic dispatch and registration code. The
+script's INPUT_PHONE branch, actual live flow IDs and entry arguments,
+the stock controller's behavior without a selected contact, and the first
+visible frame require an in-game trace. For each redirection the log
+records the flow ID, incoming and selected entry, conversation ID and
+native result under `game ui phone: flow=`. Check keyboard Up and D-pad Up,
+both warm and cold, then Back and a second launch. Check a ringing call
+and an expired SMS separately. The offline tests cannot establish frame
+timing or confirm that the script registers Messenger on this path.
 
 ## Save slots stay out of this path
 

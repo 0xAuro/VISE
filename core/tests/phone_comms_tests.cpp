@@ -444,6 +444,45 @@ int test_sms_native_select()
     return 0;
 }
 
+int test_sms_direct_open()
+{
+    PhoneCommsNative native;
+    struct Open {
+        PhoneCommsNative* owner;
+        uint32_t pending;
+        bool sent;
+    } open{&native, 22u, false};
+    PhoneCommsHooks hooks{};
+    hooks.user = &open;
+    hooks.messenger_poll_open = [](void* user, uint32_t contact) {
+        auto& state = *static_cast<Open*>(user);
+        if (contact != state.pending)
+            return false;
+        state.pending = 0;
+        // A new message arriving during the UI callback must stay unread.
+        uint32_t id = 0;
+        state.sent = phone_sms_send(*state.owner, contact, "Later", 0, 0, id) == VISE_OK;
+        return true;
+    };
+    phone_comms_set_hooks(native, hooks);
+    uint32_t id = 0;
+    CHECK(phone_sms_send(native, 11, "Older", 0, 0, id) == VISE_OK);
+    CHECK(phone_sms_send(native, 22, "First", 0, 0, id) == VISE_OK);
+    CHECK(phone_sms_send(native, 22, "Second", 0, 0, id) == VISE_OK);
+    int32_t result = -1;
+    uint32_t unread = 0;
+    CHECK(phone_sms_poll_reply(native, 11, -2, result, unread) == VISE_OK);
+    CHECK(!result && unread == 1 && open.pending == 22);
+    CHECK(phone_sms_poll_reply(native, 22, -2, result, unread) == VISE_OK);
+    CHECK(result == 1 && unread == 2 && open.sent);
+    CHECK(phone_sms_poll_reply(native, 22, -2, result, unread) == VISE_OK);
+    CHECK(!result && unread == 1);
+    CHECK(phone_comms_unread(native, 11) == 1 && phone_comms_unread(native, 22) == 1);
+    CHECK(phone_sms_poll_reply(native, 22, -3, result, unread) == VISE_OK);
+    CHECK(result == -1 && phone_comms_unread(native, 22) == 1);
+    return 0;
+}
+
 int test_stock_mirror()
 {
     Mock mock;
@@ -827,6 +866,8 @@ int main()
     if (const int rc = test_sms_thread())
         return rc;
     if (const int rc = test_sms_native_select())
+        return rc;
+    if (const int rc = test_sms_direct_open())
         return rc;
     if (const int rc = test_stock_mirror())
         return rc;

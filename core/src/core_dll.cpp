@@ -8839,6 +8839,7 @@ private:
             vise::core::NearHook phone_cleared_hook{};
             vise::core::NearHook phone_text_hook{};
             vise::core::NearHook phone_contact_peek_hook{};
+            vise::core::JumpHook phone_flow_hook{};
             vise::core::InlineHook phone_item_source_hook{};
             vise::core::InlineHook phone_focus_pick_hook{};
             vise::core::JumpHook map_search_hook{};
@@ -9205,6 +9206,21 @@ private:
             }
             vise::core::game_ui_set_phone_events_ready(g_game_ui, peek_hook_ok);
             vise::core::game_ui_set_phone_contacts_ready(g_game_ui, peek_hook_ok);
+            if (peek_hook_ok && g_game_ui.phone_contacts_ready.load() && g_game_ui.phone_flow_symbols_ok) {
+                // Keep RCX (flow) and EDX (entry). Move through sub rsp,20h,
+                // stopping before the relative call at +0x0C.
+                constexpr std::array<uint8_t, 19> prologue = {
+                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x48,
+                    0x89, 0xCF, 0xE8, 0x9F, 0xF4, 0x42, 0xFC, 0x84, 0xC0,
+                };
+                std::string hook_error;
+                if (!phone_flow_hook.install(
+                        reinterpret_cast<void*>(matched_base + vise::core::phone_flow_start_rva),
+                        reinterpret_cast<void*>(&vise::core::game_ui_phone_flow_start),
+                        prologue, 7u, std::nullopt, &hook_error,
+                        &vise::core::game_ui_phone_flow_original()))
+                    log(VISE_LOG_WARN, "game ui: phone flow hook not installed: " + hook_error);
+            }
             bool item_source_hook_ok = false;
             if (phone_ok && peek_hook_ok && g_game_ui.phone_item_source_symbols_ok) {
                 constexpr std::array<uint8_t, 18> item_source_prologue = {
@@ -10772,6 +10788,7 @@ private:
                     std::string("game ui: map ") +
                         (map_removed ? "detour call still running" : "hooks left in place") +
                         "; vise_core stays loaded until the game exits");
+            (void)phone_flow_hook.uninstall();
             // UI threads may still be in the pick: its trampoline stays.
             (void)phone_focus_pick_hook.uninstall_keep_trampoline();
             if (qol_worker)

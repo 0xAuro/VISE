@@ -610,14 +610,14 @@ constexpr DataPointerCheck phone_item_source_data_checks[] = {
 };
 
 // Optional, independently checked so a mismatch cannot disable manual navigation.
-constexpr uint32_t phone_queue_get_rva = 0x44D1120u;
-constexpr uint32_t phone_enqueue_rva = 0x1B96760u;
-constexpr SymbolSpec phone_queue_symbols[] = {
-    {"phone.queue.get", phone_queue_get_rva, "48 8B 05 81 38 95 05 C3"},
-    {"phone.queue.peek_get", 0x44D1140u, "E8 DB FF FF FF 48 89 C1 89 FA 49 89 F0"},
-    {"phone.queue.focus_push", 0x233A7BCu, "8B 56 40 E8 9C BF 85 FF"},
-    {"phone.queue.push", phone_enqueue_rva, "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 78 01 00 00"},
-    {"phone.queue.payload", 0x1B96E57u, "48 89 54 C8 10 C5 FA 6F 07 BF 01 00 00 00 C5 FA 7F 04 C8"},
+constexpr SymbolSpec phone_flow_symbols[] = {
+    {"phone.flow.layout", 0x06C70248u, "6D 26 22 3E 50 01 00 00 80 05 18 00 00 00 38 00 00 00 48 00 00 00 58 00 00 00"},
+    {"phone.flow.start", phone_flow_start_rva, "56 57 53 48 83 EC 20 89 D6 48 89 CF E8 9F F4 42 FC 84 C0"},
+    {"phone.flow.app", 0x01DBC150u, "48 8B 4E 50 89 FA E8 C5 2F 27 02 84 C0 74 5F"},
+    {"phone.flow.child", 0x0402EF99u, "E9 82 01 00 00 31 C0 48 83 C4 20 5B 5F 5E C3"},
+    {"phone.flow.entries", 0x0402F139u, "8B 4F 3C 48 8B 57 40 41 89 F0 E8 78 00 00 00"},
+    {"phone.flow.lookup", 0x0402F1D1u, "45 39 83 B0 00 00 00 B8 00 00 00 00 49 0F 44 C3"},
+    {"phone.flow.stride", 0x0402F1EAu, "49 81 C3 B8 00 00 00 4D 39 CA"},
 };
 constexpr uint32_t phone_event_peek_rva = 0x44D1130u;
 constexpr SymbolSpec phone_event_symbols[] = {
@@ -5743,45 +5743,14 @@ bool phone_call_blocks_sms(const GameUiRuntime& runtime) noexcept
            runtime.phone_call_live_state.load() == VISE_GAMEUI_PHONE_CALL_RINGING;
 }
 
-// Snapshot the visible notice on the closed -> open edge, before either VM
-// can retire it. Slots are reused, so compare posting order, not array order.
-void arm_phone_sms_open(GameUiRuntime& runtime) noexcept
-{
-    const uint64_t now = phone_now_ms();
-    const GameUiRuntime::PhoneNotification* latest = nullptr;
-    bool call = phone_call_blocks_sms(runtime);
-    for (auto& item : runtime.phone_notifications) {
-        if (!item.uid || !item.published || (!item.call_id && now >= item.expires))
-            continue;
-        if (item.kind == PhoneNotificationKind::call)
-            call = true;
-        if (item.kind == PhoneNotificationKind::sms &&
-            (!latest || runtime.next_notification - item.uid < runtime.next_notification - latest->uid))
-            latest = &item;
-        // Removal may wait for the provider's VM thread. Never reuse a
-        // dismissed bubble if Home closes and registers again before then.
-        if (!item.call_id)
-            item.expires = 0u;
-    }
-    if (call || !latest || !latest->contact_id || runtime.texture_sets_closing.load())
-        return;
-    for (const auto& entry : runtime.phone_messenger_threads) {
-        if (entry.active && entry.contact_id == latest->contact_id && entry.msg_count) {
-            runtime.phone_sms_open = {latest->uid, entry.conv_id, now + 3000u};
-            return;
-        }
-    }
-}
+void cancel_phone_sms_open(GameUiRuntime& runtime) noexcept;
+void bind_phone_messenger(GameUiRuntime& runtime, uint64_t object);
 
 uint64_t phone_lifecycle_on_home_register(GameUiRuntime& runtime, uint64_t home) noexcept
 {
-    std::lock_guard<std::mutex> phone_guard(runtime.phone_mutex);
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
     const uint64_t previous = runtime.phone_home.exchange(home, std::memory_order_acq_rel);
     if (previous != home) {
-        runtime.phone_sms_open = {};
-        if (!previous && runtime.phone_notifications_live.load())
-            arm_phone_sms_open(runtime);
         auto& lc = runtime.phone_lifecycle;
         phone_lifecycle_clear_overlay_locked(lc);
         phone_lifecycle_clear_focus_locked(lc);
@@ -5889,10 +5858,8 @@ void phone_register_checked(void* user)
     if (name == phone_messenger_name) {
         if (type != phone_messenger_class)
             return;
-        call.runtime->phone_messenger_focused_conv.store(0u, std::memory_order_release);
-        call.runtime->phone_messenger_active_conv.store(0u, std::memory_order_release);
-        call.runtime->phone_messenger_focused_reply.store(0u, std::memory_order_release);
-        const uint64_t prev = call.runtime->phone_messenger_obj.exchange(object, std::memory_order_acq_rel);
+        const uint64_t prev = call.runtime->phone_messenger_obj.load();
+        bind_phone_messenger(*call.runtime, object);
         if (prev != object) {
             char line[140] = {};
             std::snprintf(line, sizeof(line), "game ui phone: messenger registered object=%p",
@@ -5994,7 +5961,7 @@ void phone_unregister_checked(void* user)
     phone_lifecycle_on_home_unregister(*call.runtime);
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
-    call.runtime->phone_sms_open = {};
+    cancel_phone_sms_open(*call.runtime);
     call.runtime->phone_focus = {};
     call.runtime->phone_accept = {};
     {
@@ -10850,6 +10817,64 @@ bool append_messenger_chat_bubble(GameUiRuntime& runtime, uint32_t thread, Phone
     return true;
 }
 
+// Direct chatroom entry can bind a valid, empty conversation. Resolve
+// Messenger's own bubble and BodyText descriptors in the app's module.
+// The HUD notification body has a different layout.
+bool empty_messenger_template(uint64_t object, const PhoneContactList& list,
+                              MessengerBubbleTemplate& out) noexcept
+{
+    constexpr uint64_t stride = 0x88;
+    uint64_t app = 0, program = 0, records = 0, ranges = 0, list_class = 0;
+    uint32_t index = 0, count = 0;
+    if (!phone_read(object, app) || !app || !phone_read(app + 0x50, program) || !program ||
+        program + messenger_app_script_offset != app ||
+        !phone_read(app + 0x1C, index) || !phone_read(program + 0x30, records) || !records ||
+        records + stride * index != app || !phone_read(program + 0x144, count) || count > 64 ||
+        !phone_read(program + 0x148, ranges) || !ranges ||
+        !phone_read(list.list, list_class) || !notification_descriptor(list_class, 0x847B8FC4, 0x18) ||
+        !notification_descriptor(list.wrapper_class, phone_class_wrapper, 0x10))
+        return false;
+
+    for (uint32_t r = 0; r < count; ++r) {
+        const auto range = ranges + 24ull * r;
+        uint64_t owner = 0;
+        if (!phone_read(range, owner) || owner != program)
+            continue;
+        uint32_t first = 0, end = 0;
+        if (!phone_read(range + 0x10, first) || !phone_read(range + 0x14, end) ||
+            end <= first || end - first > 200000 || index >= end - first)
+            return false;
+        for (uint32_t i = 0; i < end - first; ++i) {
+            const uint64_t klass = records + stride * i;
+            uint32_t type = 0, local = 0;
+            if (!phone_read(klass + 0x18, type))
+                return false;
+            if (type != messenger_bubble_class && type != 0xF1D96BC4u)
+                continue;
+            uint16_t size = 0;
+            if (!phone_read(klass + 0x50, owner) || owner != program ||
+                !phone_read(klass + 0x1C, local) || local != i ||
+                !phone_read(klass + 0x70, size) || size > 0x100 ||
+                size < (type == messenger_bubble_class ? 0x28 : 0x18) ||
+                !notification_descriptor(klass, type, size))
+                return false;
+            if (type == messenger_bubble_class)
+                out.bubble_class = klass;
+            else
+                out.body_class = klass;
+            if (out.bubble_class && out.body_class) {
+                out.wrapper_class = out.content_elem_class = list.wrapper_class;
+                out.content_list_class = list_class;
+                out.body_wrapper_word = body_text_kind;
+                out.bubble_wrapped = out.content_wrapped = true;
+                return true;
+            }
+        }
+        break;
+    }
+    return false;
+}
+
 void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
 {
     const uint32_t active_conv =
@@ -10861,31 +10886,40 @@ void update_phone_messenger_chat(GameUiRuntime& runtime, uint32_t thread)
     const uint64_t object = phone_messenger_object(runtime, thread);
     if (!object)
         return;
-    PhoneContactList chat_list{};
-    if (!read_phone_contact_vm_list(object, messenger_chat_list_field, chat_list) ||
-        chat_list.count == 0u)
-        return;
-
     const uint32_t slot = active_conv - GameUiRuntime::first_phone_messenger_id;
     auto& entry = runtime.phone_messenger_threads[slot];
     if (!entry.active || entry.conv_id != active_conv) {
         runtime.phone_messenger_active_conv.store(0u, std::memory_order_release);
         return;
     }
-    if (entry.rendered_chat_generation == entry.chat_generation && entry.rendered_chat_generation != 0u)
-        return;
+    // Registration can precede list initialization. Publish the header
+    // immediately and retry the rows on the owning VM's next peek.
+    uint32_t header = 0;
+    const bool rendered = entry.rendered_chat_generation == entry.chat_generation &&
+                          entry.rendered_chat_generation != 0u;
+    const bool header_matches = phone_read(object + messenger_header_label_field, header) &&
+                                header == entry.header_label_hash;
+    if (!rendered || !header_matches) {
+        phone_write(object + messenger_header_label_field, entry.header_label_hash);
+        phone_write(object + messenger_group_count_field, uint32_t{0u});
+        phone_write(object + messenger_icon_field, entry.picture_key);
+        (void)phone_notify_field(runtime, object + messenger_header_label_field);
+        (void)phone_notify_field(runtime, object + messenger_group_count_field);
+        (void)phone_notify_field(runtime, object + messenger_icon_field);
+    }
 
+    PhoneContactList chat_list{};
+    if (!read_phone_contact_vm_list(object, messenger_chat_list_field, chat_list) ||
+        (rendered && header_matches && chat_list.count))
+        return;
     MessengerBubbleTemplate tpl{};
-    if (!inspect_messenger_bubble_template(chat_list, tpl))
+    if (chat_list.count) {
+        if (!inspect_messenger_bubble_template(chat_list, tpl))
+            return;
+    } else if (runtime.phone_sms_open.conv_id != active_conv ||
+               !empty_messenger_template(object, chat_list, tpl)) {
         return;
-
-    // Update chat screen top bar (_headerLabel, _groupMemberCount, _iconTiledTextureId).
-    phone_write(object + messenger_header_label_field, entry.header_label_hash);
-    phone_write(object + messenger_group_count_field, uint32_t{0u});
-    phone_write(object + messenger_icon_field, entry.picture_key);
-    (void)phone_notify_field(runtime, object + messenger_header_label_field);
-    (void)phone_notify_field(runtime, object + messenger_group_count_field);
-    (void)phone_notify_field(runtime, object + messenger_icon_field);
+    }
 
     const uint32_t prior_count = chat_list.count;
     // Stage the new rows behind the old ones. A failed allocation must not
@@ -10985,7 +11019,9 @@ void open_phone_conversation(GameUiRuntime& runtime, GameUiRuntime::PhoneMesseng
 {
     entry.unread = 0u;
     entry.pending_open = true;
-    entry.rendered_chat_generation = 0u;
+    // An early registration may have already rendered this direct entry.
+    if (runtime.phone_sms_open.conv_id != entry.conv_id)
+        entry.rendered_chat_generation = 0u;
     runtime.phone_messenger_active_conv.store(entry.conv_id, std::memory_order_release);
     runtime.phone_messenger_focused_conv.store(0u, std::memory_order_release);
     runtime.phone_messenger_focused_reply.store(0u, std::memory_order_release);
@@ -10996,111 +11032,121 @@ void open_phone_conversation(GameUiRuntime& runtime, GameUiRuntime::PhoneMesseng
     report(runtime, line);
 }
 
-bool messenger_tile_focus(GameUiRuntime& runtime, PhoneUiEvent& focus)
+// Only the VM callbacks allocate chat objects. The flow callback can run
+// outside the owning VM and only selects the native entry and thread.
+void cancel_phone_sms_open(GameUiRuntime& runtime) noexcept
 {
-    const auto home = runtime.phone_home.load();
-    const auto& pages = runtime.phone_pages;
-    uint8_t inputs = 0;
-    PhoneGrid grid{};
-    if (!home || runtime.phone_fill_active.load() || (pages.grid_filled && pages.page_index != 0u) ||
-        !phone_read(home + phone_field_enable_inputs, inputs) || inputs != 1u ||
-        !read_phone_grid_bounds(runtime, home, grid))
-        return false;
+    if (runtime.phone_sms_open.conv_id == runtime.phone_messenger_active_conv.load())
+        runtime.phone_messenger_active_conv.store(0u);
+    runtime.phone_sms_open = {};
+}
 
-    // Resolve the live stock slot and _cellphoneAppId. Never treat a custom
-    // tile or clone using the same artwork as the controller's Messenger tile.
-    const uint32_t stock = pages.grid_filled ? pages.stock_count : grid.count;
-    for (uint32_t i = 0; i < stock && i < grid.count; ++i) {
-        uint32_t id = 0, label = 0;
-        uint64_t item = 0, icon = 0;
-        uint8_t enabled = 0;
-        if (!read_phone_tile(grid, i, id, label, &enabled, &item) || enabled != 1u ||
-            !phone_read(item + phone_item_icon, icon))
-            continue;
-        if (icon == picture_key_for_name("APP_ICON_TEXT_MESSENGER") ||
-            icon == picture_key_for_name("APP_ICON_MESSAGE") ||
-            icon == picture_key_for_name("APP_ICON_TEXT_MESSENGER_SMALL")) {
-            focus = {phone_event_focus, i, id, 0, 0};
-            return true;
+void bind_phone_messenger(GameUiRuntime& runtime, uint64_t object)
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    runtime.phone_messenger_obj.store(object);
+    runtime.phone_messenger_focused_conv.store(0u);
+    runtime.phone_messenger_focused_reply.store(0u);
+    auto& request = runtime.phone_sms_open;
+    if (request.conv_id && (phone_call_blocks_sms(runtime) ||
+        (!request.entered && phone_now_ms() >= request.deadline)))
+        request = {};
+    runtime.phone_messenger_active_conv.store(request.conv_id);
+    const uint32_t slot = request.conv_id - GameUiRuntime::first_phone_messenger_id;
+    if (slot < runtime.phone_messenger_threads.size()) {
+        runtime.phone_messenger_threads[slot].rendered_chat_generation = 0u;
+        // Catch a VM fault inside the mutex scope so the guard still unlocks.
+        const auto fault = invoke_guarded([](void* user) {
+            auto& ui = *static_cast<GameUiRuntime*>(user);
+            update_phone_messenger_chat(ui, phone_contact_thread(ui));
+        }, &runtime);
+        if (fault.faulted)
+            disable_phone(runtime, "game ui phone: Messenger registration refresh faulted");
+    }
+}
+
+constexpr uint32_t phone_launcher_flow = 0xDAF7463Eu;
+constexpr uint32_t messenger_flow = 0x4FC9D5C9u;
+constexpr uint32_t default_entry = 0xE4DF46D5u;
+constexpr uint32_t direct_messenger_entry = 0xAEBD6A85u;
+constexpr uint32_t chatroom_entry = 0x88930F92u;
+
+struct PhoneFlowStart {
+    uint64_t flow;
+    uint32_t id = 0;
+    bool has_target = false;
+};
+
+void inspect_phone_flow(void* user)
+{
+    auto& call = *static_cast<PhoneFlowStart*>(user);
+    uint64_t entries = 0;
+    uint32_t count = 0;
+    if (!phone_read(call.flow + 0x18, call.id) ||
+        (call.id != phone_launcher_flow && call.id != messenger_flow) ||
+        !phone_read(call.flow + 0x3C, count) || !count || count > 256 ||
+        !phone_read(call.flow + 0x40, entries) || !entries)
+        return;
+    // 0402F1C0 silently falls back to the first entry on a miss.
+    const auto target = call.id == phone_launcher_flow ? direct_messenger_entry : chatroom_entry;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t key = 0;
+        if (phone_read(entries + i * 0xB8ull + 0xB0, key) && key == target) {
+            call.has_target = true;
+            return;
         }
     }
-    return false;
 }
 
-bool messenger_inbox_ready(GameUiRuntime& runtime, uint32_t slot)
+uint32_t select_phone_sms_entry(GameUiRuntime& runtime, const PhoneFlowStart& call, uint32_t entry)
 {
-    PhoneContactList list{};
-    if (!runtime.phone_sms_open.inbox_focused || !runtime.published_phone_messenger[slot] ||
-        !refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
-        return false;
-    for (uint32_t i = 0; i < list.count; ++i) {
-        if (phone_messenger_row(list, i).conv_id == runtime.phone_sms_open.conv_id)
-            return true;
-    }
-    return false;
-}
-
-// CELLPHONE peeks are followed by an unconditional pop. Queue a neutral
-// record for each step on an empty peek, then translate only our own copy
-// when it reaches the front. A cancelled request leaves a harmless no-op.
-void advance_phone_sms_open(PhoneContactPeek& call, const PhoneUiEvent* event)
-{
-    using Step = GameUiRuntime::PhoneSmsOpen::Step;
-    auto& runtime = *call.runtime;
     auto& request = runtime.phone_sms_open;
-    const auto& game = runtime.game;
-    const uint32_t slot = request.conv_id - GameUiRuntime::first_phone_messenger_id;
-    if (slot >= runtime.phone_messenger_threads.size() || !runtime.phone_messenger_threads[slot].active ||
-        !runtime.phone_home.load() || phone_call_blocks_sms(runtime) || runtime.phone_disabled.load() ||
-        runtime.texture_sets_closing.load() || phone_now_ms() >= request.deadline ||
-        !game.phone_event_queue || !game.phone_enqueue) {
-        request = {};
-        return;
+    if (call.id == phone_launcher_flow)
+        cancel_phone_sms_open(runtime);
+    else if (!request.conv_id || request.entered)
+        return entry;
+
+    const auto now = phone_now_ms();
+    const GameUiRuntime::PhoneNotification* latest = nullptr;
+    bool blocked = phone_call_blocks_sms(runtime);
+    for (const auto& item : runtime.phone_notifications) {
+        if (!item.uid || !item.published || (!item.call_id && now >= item.expires))
+            continue;
+        if (item.kind == PhoneNotificationKind::call)
+            blocked = true;
+        // Slots are recycled. Compare distances from the most recent UID.
+        if (item.kind == PhoneNotificationKind::sms &&
+            (!latest || runtime.next_notification - item.uid < runtime.next_notification - latest->uid))
+            latest = &item;
     }
-    const uint64_t token = 0x5649534500000000ull | request.uid;
-    if (event && (event->type != 0u || event->extra != token || !request.queued)) {
-        // Player input takes precedence, including Back during a transition.
-        if (event->type == phone_event_select || event->hash == phone_exit_hash ||
-            event->hash == phone_back_hash || event->hash == phone_accept_hash_lower ||
-            event->hash == phone_accept_hash_cs)
-            request = {};
-        else if (request.step == Step::launch && event->type == phone_event_focus) {
-            PhoneUiEvent tile{};
-            if (!messenger_tile_focus(runtime, tile) || tile.hash != event->hash || tile.index != event->index)
-                request = {};
-        } else if (request.step == Step::conversation && event->type == phone_event_focus &&
-                   runtime.phone_messenger_obj.load())
-            request.inbox_focused = true;
-        return;
+    if (!call.has_target || blocked || (entry && entry != default_entry)) {
+        cancel_phone_sms_open(runtime);
+        return entry;
     }
-    if (!event && request.queued)
-        return;
-    request.queued = false;
-    PhoneUiEvent next{};
-    if (request.step == Step::conversation) {
-        if (!messenger_inbox_ready(runtime, slot))
-            return;
-        next = {phone_event_select, 0, phone_accept_hash_lower, 0, 0};
-    } else {
-        if (!messenger_tile_focus(runtime, next))
-            return;
-        if (request.step == Step::launch)
-            next = {phone_event_select, 0, phone_event_launch, 0, 0};
+    if (call.id == messenger_flow) {
+        if (now >= request.deadline) {
+            cancel_phone_sms_open(runtime);
+            return entry;
+        }
+        request.entered = true;
+        return chatroom_entry;
     }
-    if (!event) {
-        alignas(16) const PhoneUiEvent marker{0, 0, 0, 0, token};
-        if (void* queue = game.phone_event_queue())
-            request.queued = game.phone_enqueue(queue, phone_event_channel, &marker) != 0;
-        return;
+    if (!latest || !latest->contact_id)
+        return entry;
+    for (auto& thread : runtime.phone_messenger_threads) {
+        if (!thread.active || !thread.msg_count || thread.contact_id != latest->contact_id)
+            continue;
+        // Arm before forwarding. The child can start recursively, and the
+        // script can bind Messenger on either side of the child start.
+        request = {thread.conv_id, now + 3000u, false};
+        runtime.phone_messenger_active_conv.store(thread.conv_id);
+        thread.rendered_chat_generation = 0;
+        for (auto& item : runtime.phone_notifications)
+            if (item.published && item.kind != PhoneNotificationKind::call)
+                item.expires = 0;
+        return direct_messenger_entry;
     }
-    if (!phone_write(call.record, next))
-        return;
-    if (request.step == Step::conversation) {
-        request = {};
-        open_phone_conversation(runtime, runtime.phone_messenger_threads[slot]);
-    } else {
-        request.step = request.step == Step::focus ? Step::launch : Step::conversation;
-    }
+    return entry;
 }
 
 void phone_contact_peek_checked(void* user)
@@ -11113,8 +11159,14 @@ void phone_contact_peek_checked(void* user)
     PhoneUiEvent event{};
     if (has_event && !phone_read(call.record, event))
         return;
-    if (has_event && runtime.phone_sms_open.uid)
-        advance_phone_sms_open(call, &event);
+    const bool back = has_event && (event.hash == phone_exit_hash || event.hash == phone_back_hash);
+    if (runtime.phone_sms_open.conv_id && (back || (!runtime.phone_sms_open.entered &&
+            (phone_call_blocks_sms(runtime) || phone_now_ms() >= runtime.phone_sms_open.deadline)))) {
+        if (back && runtime.phone_messenger_obj.load())
+            set_messenger_accept_visible(runtime, 0u);
+        runtime.phone_messenger_focused_reply.store(0u);
+        cancel_phone_sms_open(runtime);
+    }
 
     // Native Messages app (UiTextMessengerApp):
     // 1. Track FOCUS on custom conversation rows (0x564D0001..0x564D0010) and consume FOCUS
@@ -11152,6 +11204,10 @@ void phone_contact_peek_checked(void* user)
             phone_write(call.record + 4u, uint32_t{0});
             phone_write(call.record + 8u, uint32_t{0});
             if (event.type == phone_event_focus) {
+                // The direct path also constructs the parent list. Its initial
+                // focus must not cancel the conversation while it loads.
+                if (runtime.phone_sms_open.conv_id)
+                    return;
                 runtime.phone_messenger_focused_conv.store(event.hash, std::memory_order_release);
                 runtime.phone_messenger_active_conv.store(0u, std::memory_order_release);
                 runtime.phone_messenger_focused_reply.store(0u, std::memory_order_release);
@@ -11218,10 +11274,8 @@ void phone_contact_peek_checked(void* user)
     }
     if (!has_event && !runtime.phone_disabled.load(std::memory_order_acquire)) {
         const uint32_t m_thread = phone_contact_thread(runtime);
-        update_phone_messenger(runtime, m_thread);
         update_phone_messenger_chat(runtime, m_thread);
-        if (runtime.phone_sms_open.uid)
-            advance_phone_sms_open(call, nullptr);
+        update_phone_messenger(runtime, m_thread);
     }
 
     // Call is matched before a select, including a select whose hash is the Call
@@ -19112,6 +19166,52 @@ void phone_detour_report(GameUiRuntime& runtime, const FaultReport& fault,
     }
 }
 
+std::atomic<void*>& game_ui_phone_flow_original() noexcept
+{
+    static std::atomic<void*> original{nullptr};
+    return original;
+}
+
+extern "C" uint8_t VISE_CALL game_ui_phone_flow_start(void* flow, uint32_t entry) noexcept
+{
+    using Start = uint8_t (VISE_CALL *)(void*, uint32_t);
+    const auto original = reinterpret_cast<Start>(game_ui_phone_flow_original().load());
+    if (!original)
+        return 0;
+    auto* const runtime = g_phone_runtime.load();
+    PhoneFlowStart call{reinterpret_cast<uint64_t>(flow)};
+    if (!runtime || !runtime->phone_contacts_ready.load() || runtime->phone_disabled.load() ||
+        runtime->texture_sets_closing.load() || !flow ||
+        invoke_guarded(inspect_phone_flow, &call).faulted ||
+        (call.id != phone_launcher_flow && call.id != messenger_flow))
+        return original(flow, entry);
+
+    uint32_t selected = entry;
+    uint32_t conv = 0;
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        selected = select_phone_sms_entry(*runtime, call, entry);
+        conv = runtime->phone_sms_open.conv_id;
+    }
+    const auto result = original(flow, selected);
+    if (selected != entry) {
+        char line[144]{};
+        std::snprintf(line, sizeof(line),
+                      "game ui phone: flow=%08X entry=%08X -> %08X chat=%08X accepted=%u",
+                      call.id, entry, selected, conv, static_cast<unsigned>(result));
+        report(*runtime, line);
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        const uint32_t slot = conv - GameUiRuntime::first_phone_messenger_id;
+        if (runtime->phone_sms_open.conv_id == conv && slot < runtime->phone_messenger_threads.size()) {
+            if (!result)
+                cancel_phone_sms_open(*runtime);
+            else if (selected == chatroom_entry)
+                open_phone_conversation(*runtime, runtime->phone_messenger_threads[slot]);
+        }
+    }
+    return result;
+}
+
 extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void*) noexcept
 {
     phone_forward(g_phone_register_original, cell);
@@ -19237,7 +19337,7 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
     {
         std::lock_guard<std::mutex> guard(runtime->phone_mutex);
         if (runtime->next_phone_contact_id == GameUiRuntime::first_phone_contact_id &&
-            !runtime->phone_sms_open.uid && !runtime->phone_messenger_obj.load())
+            !runtime->phone_sms_open.conv_id && !runtime->phone_messenger_obj.load())
             return;
         phone_detour_report(*runtime, invoke_guarded(phone_contact_peek_checked, &call),
                             "game ui phone: the Contacts event bridge faulted");
@@ -22250,6 +22350,8 @@ vise_status_t game_ui_phone_messenger_remove(GameUiRuntime& runtime, uint32_t co
         if (entry.active && entry.contact_id == contact_id) {
             if (runtime.phone_sms_open.conv_id == entry.conv_id)
                 runtime.phone_sms_open = {};
+            if (runtime.phone_messenger_active_conv.load() == entry.conv_id)
+                runtime.phone_messenger_active_conv.store(0u);
             entry.active = false;
             entry.pending_open = false;
             entry.pending_reply = -1;
@@ -22453,6 +22555,7 @@ bool init_game_ui(
         runtime.phone_symbols_ok = false;
         runtime.phone_contact_symbols_ok = false;
         runtime.phone_item_source_symbols_ok = false;
+        runtime.phone_flow_symbols_ok = false;
         runtime.phone_event_symbols_ok = false;
         runtime.phone_ready.store(false, std::memory_order_release);
         runtime.phone_contacts_ready.store(false, std::memory_order_release);
@@ -22552,6 +22655,7 @@ bool init_game_ui(
     runtime.phone_symbols_ok = false;
     runtime.phone_contact_symbols_ok = false;
     runtime.phone_item_source_symbols_ok = false;
+    runtime.phone_flow_symbols_ok = false;
     runtime.phone_event_symbols_ok = false;
     runtime.phone_ready.store(false, std::memory_order_release);
     runtime.phone_contacts_ready.store(false, std::memory_order_release);
@@ -22901,15 +23005,10 @@ bool init_game_ui(
     runtime.phone_event_symbols_ok = runtime.phone_symbols_ok &&
         verify_symbols(phone_event_symbols, std::size(phone_event_symbols), image_base,
                        image_size, event_verified, event_missing);
-    uint32_t queue_verified = 0u, queue_missing = 0u;
-    if (runtime.phone_event_symbols_ok &&
-        verify_symbols(phone_queue_symbols, std::size(phone_queue_symbols), image_base,
-                       image_size, queue_verified, queue_missing)) {
-        runtime.game.phone_event_queue =
-            reinterpret_cast<decltype(runtime.game.phone_event_queue)>(image_base + phone_queue_get_rva);
-        runtime.game.phone_enqueue =
-            reinterpret_cast<decltype(runtime.game.phone_enqueue)>(image_base + phone_enqueue_rva);
-    }
+    uint32_t flow_verified = 0u, flow_missing = 0u;
+    runtime.phone_flow_symbols_ok = runtime.phone_event_symbols_ok &&
+        verify_symbols(phone_flow_symbols, std::size(phone_flow_symbols), image_base,
+                       image_size, flow_verified, flow_missing);
 
     uint32_t map_verified = 0u;
     uint32_t map_missing = 0u;
