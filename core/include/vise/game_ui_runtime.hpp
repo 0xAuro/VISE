@@ -146,8 +146,6 @@ struct GameUiGame {
     void* phone_lock_object = nullptr;
     void (*phone_lock)(void*) = nullptr;
     void (*phone_unlock)(void*) = nullptr;
-    void* (*phone_event_queue)() = nullptr;
-    uint8_t (*phone_enqueue)(void* queue, uint32_t channel, const void* record) = nullptr;
     void (*phone_notify_field)(void*) = nullptr;
     void (*phone_notify_cleared)(void*) = nullptr;
     void (*phone_notify_appended)(void*) = nullptr;
@@ -583,6 +581,7 @@ struct GameUiRuntime {
     } phone_messages{};
     bool phone_symbols_ok = false;
     bool phone_event_symbols_ok = false;
+    bool phone_flow_symbols_ok = false;
     std::atomic<bool> phone_ready{false};
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
@@ -802,15 +801,11 @@ struct GameUiRuntime {
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
-    // Only the phone controller advances this request. No VM pointers survive a peek.
+    // A launcher and its streamed Messenger child can start on different ticks.
     struct PhoneSmsOpen {
-        enum class Step { focus, launch, conversation };
-        uint32_t uid = 0u;
         uint32_t conv_id = 0u;
         uint64_t deadline = 0u;
-        Step step = Step::focus;
-        bool queued = false;
-        bool inbox_focused = false;
+        bool entered = false;
     };
     PhoneSmsOpen phone_sms_open{}; // phone_mutex
 
@@ -1281,6 +1276,9 @@ void game_ui_set_phone_contacts_ready(GameUiRuntime& runtime, bool hooks_install
 void game_ui_set_phone_item_source_ready(GameUiRuntime& runtime, bool hook_installed) noexcept;
 void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 std::atomic<void*>& game_ui_phone_event_original() noexcept;
+inline constexpr uint32_t phone_flow_start_rva = 0x0402F120u;
+std::atomic<void*>& game_ui_phone_flow_original() noexcept;
+extern "C" uint8_t VISE_CALL game_ui_phone_flow_start(void* flow, uint32_t entry) noexcept;
 std::atomic<void*>& game_ui_phone_item_source_original() noexcept;
 // The style test's call target: the call hook publishes the title's set
 // lookup here before its patch goes live.
