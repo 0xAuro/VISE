@@ -72,6 +72,8 @@ inline constexpr const char* phone_incoming_call_native_name = "VISE::_PHONE_INC
 inline constexpr const char* phone_call_state_native_name = "VISE::_PHONE_CALL_STATE";
 inline constexpr const char* phone_end_call_native_name = "VISE::_PHONE_END_CALL";
 
+// The timed form appends u64 picture and u32 duration in milliseconds.
+// Without label/silent flags it returns the display ID and retains no notice.
 inline constexpr uint32_t phone_notify_native_args = 5u;
 inline constexpr uint32_t sms_send_native_args = 4u;
 inline constexpr uint32_t sms_set_replies_native_args = 2u;
@@ -121,8 +123,10 @@ inline constexpr std::size_t phone_comms_reply_blob_cap =
 // undo without add) never calls the stock writer. Hooks must not re-enter
 // phone_comms. A fault clears that hook until the host binds it again.
 struct PhoneCommsHooks {
-    uint32_t (*post_hint)(void* user, const char* title, const char* body, uint32_t style) = nullptr;
-    uint32_t (*post_feed)(void* user, const char* title, const char* body, uint32_t style) = nullptr;
+    uint32_t (*post_hint)(void* user, const char* title, const char* body, uint32_t style,
+                          uint64_t picture, uint32_t duration_ms) = nullptr;
+    uint32_t (*post_feed)(void* user, const char* title, const char* body, uint32_t style,
+                          uint64_t picture, uint32_t duration_ms) = nullptr;
     bool (*set_label)(void* user, uint32_t hash, const char* text) = nullptr;
     bool (*clear_label)(void* user, uint32_t hash) = nullptr;
     bool (*add_stock_message)(void* user, uint32_t message_hash) = nullptr;

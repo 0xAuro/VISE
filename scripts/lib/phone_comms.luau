@@ -129,19 +129,14 @@ local list_owned = false
 local list_key = ""
 local list_fail_key = ""
 local list_mod: any = nil
-local kit_mod: any = nil
-local kit_tried = false
 local app_state = "off"
 local app_numeric: number? = nil
 local app_name = "phone_comms_messages"
 local app_label = "Messages"
 local app_icon: any = nil
 local app_icon_path: string? = nil
-local native_group_id: number? = nil
-local native_group_contact: string? = nil
 local native_sms_sync: (ContactRec, string, boolean) -> ()
 local native_sms_clear_all: () -> ()
-local close_native_group: () -> ()
 local open_native_reply_picker: (ContactRec) -> ()
 
 local Handle = {}
@@ -339,18 +334,6 @@ local function show_subtitle(text: string, duration_ms: number?)
     if type(subtitle) == "table" and type(subtitle.show) == "function" then
         pcall(subtitle.show, text, duration_ms)
     end
-end
-
-local function ui_kit(): any
-    if kit_tried then
-        return kit_mod
-    end
-    kit_tried = true
-    local ok, mod = pcall(require, "ui_kit")
-    if ok then
-        kit_mod = mod
-    end
-    return kit_mod
 end
 
 local function list_api(): any
@@ -590,7 +573,8 @@ local function phone_sound(cue: number)
     end
 end
 
-local function try_phone_notify(contact_hash: number, sender: string, title: string, body: string): boolean
+local function try_phone_notify(contact_hash: number, sender: string, title: string, body: string,
+                                picture: any, seconds: number): boolean
     local native = (vise :: any).native
     if not native_ready() or type(native.resolve) ~= "function" then
         return false
@@ -605,18 +589,10 @@ local function try_phone_notify(contact_hash: number, sender: string, title: str
     buffer.writestring(t_buf, 0, title)
     local b_buf = buffer.create(#body + 1)
     buffer.writestring(b_buf, 0, body)
-    -- The caller handles audio for both card paths, including custom sounds.
-    local ok, result = pcall(native.call, PHONE_NOTIFY, "u32,buf,buf,buf,u32->u32", contact_hash, s_buf, t_buf, b_buf, 0)
+    -- Keep the cue separate so custom sounds and silent notifications still work.
+    local ok, result = pcall(native.call, PHONE_NOTIFY, "u32,buf,buf,buf,u32,u64,u32->u32",
+        contact_hash, s_buf, t_buf, b_buf, 0, picture or 0, math.floor(seconds * 1000))
     return ok and type(result) == "number" and result > 0
-end
-
-local function try_kit_banner(title: string, body: string, seconds: number): boolean
-    local ui = ui_kit()
-    if type(ui) ~= "table" or type(ui.notify) ~= "function" then
-        return false
-    end
-    local ok, id = pcall(ui.notify, body, { title = title, kind = "toast", seconds = seconds })
-    return ok and id ~= nil and id ~= false
 end
 
 local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
@@ -631,20 +607,7 @@ local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
     end
     local seconds = finite(o.seconds, 4, 0, 60)
     local cid = rec.native_id or vise.joaat(rec.id)
-    local g = game_ui()
-    local picture = icon_key(rec.avatar)
-    local shown = false
-    if picture ~= nil and g ~= nil and type(g.notice) == "function" then
-        local ok_n, nid = pcall(g.notice, "card", title, text, picture, seconds)
-        shown = ok_n and type(nid) == "number" and nid > 0
-    end
-    if not shown then
-        shown = try_phone_notify(cid, rec.name, title, text)
-    end
-    if not shown and g ~= nil and type(g.notice) == "function" then
-        local ok_n, nid = pcall(g.notice, "card", title, text, picture or 0, seconds)
-        shown = ok_n and type(nid) == "number" and nid > 0
-    end
+    local shown = try_phone_notify(cid, rec.name, title, text, icon_key(rec.avatar), seconds)
     if type(o.sound) == "string" then
         play_sound(o.sound)
     elseif shown and o.sound ~= false then
@@ -691,18 +654,6 @@ native_sms_clear_all = function()
     pcall((vise :: any).native.call, "VISE::_SMS_CLEAR_THREAD", "u32->b", 0)
 end
 
-close_native_group = function()
-    local gid = native_group_id
-    native_group_id = nil
-    native_group_contact = nil
-    if gid ~= nil then
-        local gameui = (vise :: any).gameui
-        if type(gameui) == "table" and type(gameui.group_close) == "function" then
-            pcall(gameui.group_close, gid)
-        end
-    end
-end
-
 local function native_sms_sync_replies(rec: ContactRec)
     if rec.native_id == nil or not native_ready() then
         return
@@ -719,9 +670,6 @@ local function native_sms_sync_replies(rec: ContactRec)
 end
 
 open_native_reply_picker = function(rec: ContactRec)
-    if live_call == nil then
-        close_native_group()
-    end
     rec.unread = 0
     if rec.on_text_open ~= nil then
         pcall(rec.on_text_open, rec.handle)
@@ -729,7 +677,8 @@ open_native_reply_picker = function(rec: ContactRec)
     native_sms_sync_replies(rec)
 end
 
-local function deliver_text(rec: ContactRec, text: string, silent: boolean, replies: { ReplySpec }?)
+local function deliver_text(rec: ContactRec, text: string, silent: boolean, replies: { ReplySpec }?,
+                            notice: any?)
     local clean = sanitize(text, 240)
     if clean == "" or rec.removed then
         return
@@ -741,7 +690,7 @@ local function deliver_text(rec: ContactRec, text: string, silent: boolean, repl
     end
     note_unread(rec)
     if not silent then
-        show_notice(rec, clean, nil)
+        show_notice(rec, clean, notice)
     end
     local payload = payload_id(rec)
     payload.body = clean
@@ -890,21 +839,6 @@ local function native_call_end(call: CallState)
     call.native_call = nil
 end
 
-local function call_prompts(call: CallState)
-    close_native_group()
-    local gui = game_ui()
-    if gui == nil or type(gui.group) ~= "function" or type(gui.group_poll) ~= "function" then
-        return
-    end
-    local choices = if call.direction == "in" and call.phase == "ringing"
-        then { "Answer", "Decline" } else { "Hang up" }
-    local ok, id = pcall(gui.group, call.name, choices)
-    if ok and type(id) == "number" and id > 0 then
-        native_group_id = id
-        native_group_contact = call.contact_id
-    end
-end
-
 local function connect_call(call: CallState)
     call.phase = "connected"
     call.status = fmt_clock(0)
@@ -914,7 +848,6 @@ local function connect_call(call: CallState)
     call.line_wait = if first ~= nil then (first.delay_ms or 400) else 0
     local rec = contacts[call.contact_id]
     native_call_update(call, rec)
-    call_prompts(call)
     if call.direction == "in" and call.on_answer ~= nil and rec ~= nil then
         pcall(call.on_answer, rec.handle)
     end
@@ -926,7 +859,6 @@ local function end_call(reason: string)
         return
     end
     live_call = nil
-    close_native_group()
     native_call_end(call)
     local rec = contacts[call.contact_id]
     if reason == "timeout" and rec ~= nil and not rec.removed then
@@ -987,7 +919,7 @@ local function begin_call(rec: ContactRec, direction: string, opts: any?): (bool
         name = rec.name,
         direction = direction,
         phase = "ringing",
-        status = if incoming then "Incoming call" else "Calling...",
+        status = if incoming then "Incoming Call" else "Calling...",
         elapsed_ms = 0,
         age_ms = 0,
         timeout_ms = finite(o.timeout_ms, DEFAULT_TIMEOUT_MS, 0, 120000),
@@ -1007,8 +939,11 @@ local function begin_call(rec: ContactRec, direction: string, opts: any?): (bool
     }
     live_call = call
     set_screen("call", rec.id)
-    native_call_show(call, rec)
-    call_prompts(call)
+    -- Outgoing calls have no incoming notification. connect_call creates
+    -- their native session directly in the connected state.
+    if incoming then
+        native_call_show(call, rec)
+    end
     emit("vise.phone.call_started", {
         id = rec.id,
         name = rec.name,
@@ -1045,6 +980,11 @@ local function pump_call(ms: number)
     if call == nil then
         return
     end
+    -- Read the physical edges in poll_keys even when the in-game phone is
+    -- closed. Suppress the stock launcher before the answer edge arrives.
+    if call.direction == "in" and call.phase == "ringing" and native_ready() then
+        pcall((vise :: any).native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, 0x4CF871D0, true)
+    end
     call.age_ms += ms
     if call.phase == "connected" then
         local before = math.floor(call.elapsed_ms / 1000)
@@ -1052,29 +992,6 @@ local function pump_call(ms: number)
         if before ~= math.floor(call.elapsed_ms / 1000) then
             call.status = fmt_clock(call.elapsed_ms)
             native_call_update(call, contacts[call.contact_id])
-        end
-    end
-    if native_group_id ~= nil and native_group_contact == call.contact_id then
-        local gui = game_ui()
-        if gui ~= nil then
-            local ok, choice = pcall(gui.group_poll, native_group_id)
-            if ok and type(choice) == "number" and choice > 0 then
-                -- The native consumes the whole group when a choice is pressed.
-                native_group_id = nil
-                native_group_contact = nil
-                if call.phase == "ringing" and call.direction == "in" then
-                    if choice == 1 then
-                        connect_call(call)
-                    else
-                        end_call("decline")
-                    end
-                else
-                    end_call(if call.phase == "ringing" then "cancel" else "hangup")
-                end
-                return
-            elseif not ok or choice == false then
-                close_native_group()
-            end
         end
     end
     if call.phase == "ringing" and call.direction == "in" and call.age_ms >= call.timeout_ms then
@@ -1176,7 +1093,9 @@ function Handle:send_text(text: string, opts: any?): (boolean, string?)
         if rec.removed then
             return
         end
-        deliver_text(rec, clean, silent, replies)
+        deliver_text(rec, clean, silent, replies, {
+            seconds = o.seconds, sound = o.sound, vibrate = o.vibrate, title = o.title,
+        })
     end
     if delay > 0 then
         schedule(delay, arrive)
@@ -1482,6 +1401,22 @@ function PhoneComms.find(id: string): any
         return nil
     end
     return rec.handle
+end
+
+function PhoneComms.notify(contact: any, body: string, opts: any?): (boolean, string?)
+    local handle = if type(contact) == "string" then PhoneComms.find(contact) else contact
+    if record_of(handle) == nil then
+        return false, "unknown contact"
+    end
+    return Handle.notify(handle, body, opts)
+end
+
+function PhoneComms.send_sms(contact: any, text: string, opts: any?): (boolean, string?)
+    local handle = if type(contact) == "string" then PhoneComms.find(contact) else contact
+    if record_of(handle) == nil then
+        return false, "unknown contact"
+    end
+    return Handle.send_text(handle, text, opts)
 end
 
 function PhoneComms.incoming_call(contact: any, opts: any?): (boolean, string?)
@@ -1790,7 +1725,15 @@ local function phone_is_live_and_closed(): boolean
 end
 
 local function poll_keys()
-    if live_call ~= nil and native_group_id ~= nil then
+    local call = live_call
+    if call ~= nil then
+        local incoming = call.phase == "ringing" and call.direction == "in"
+        if incoming and (just_key("UP") or just_pad("DPAD_UP")) then
+            connect_call(call)
+        elseif just_key("BACKSPACE") or just_key("BACK") or just_key("DOWN")
+            or just_pad("B") or just_pad("DPAD_DOWN") then
+            end_call(if incoming then "decline" elseif call.phase == "ringing" then "cancel" else "hangup")
+        end
         return
     end
     if screen == "none" or phone_is_live_and_closed() then
@@ -2058,7 +2001,6 @@ local function release_native()
     end
     clear_labels()
     close_list()
-    close_native_group()
     native_sms_clear_all()
 end
 
@@ -2068,7 +2010,6 @@ function PhoneComms.clear()
     end
     live_call = nil
     jobs = {}
-    close_native_group()
     native_sms_clear_all()
     local phone = phone_api()
     if phone ~= nil and type(phone.contact_clear) == "function" then

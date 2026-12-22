@@ -19,6 +19,8 @@ using namespace vise::core;
 
 struct Mock {
     int hint_calls = 0;
+    uint64_t hint_picture = 0;
+    uint32_t hint_duration = 0;
     int feed_calls = 0;
     int label_sets = 0;
     int label_clears = 0;
@@ -60,17 +62,20 @@ void copy_cap(char* dst, std::size_t cap, const char* src)
     std::snprintf(dst, cap, "%s", src);
 }
 
-uint32_t hint_ok(void* user, const char* title, const char* body, uint32_t style)
+uint32_t hint_ok(void* user, const char* title, const char* body, uint32_t style,
+                 uint64_t picture, uint32_t duration)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->hint_calls;
+    mock->hint_picture = picture;
+    mock->hint_duration = duration;
     mock->last_style = style;
     copy_cap(mock->last_title, sizeof(mock->last_title), title);
     copy_cap(mock->last_body, sizeof(mock->last_body), body);
     return 10u;
 }
 
-uint32_t feed_ok(void* user, const char* title, const char* body, uint32_t style)
+uint32_t feed_ok(void* user, const char* title, const char* body, uint32_t style, uint64_t, uint32_t)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->feed_calls;
@@ -177,7 +182,7 @@ void trigger_fault()
 #endif
 }
 
-uint32_t hint_fault(void* user, const char*, const char*, uint32_t)
+uint32_t hint_fault(void* user, const char*, const char*, uint32_t, uint64_t, uint32_t)
 {
     auto* mock = static_cast<Mock*>(user);
     ++mock->hint_calls;
@@ -751,6 +756,20 @@ int test_register_and_utf8()
     ctx.push_u64(phone_notify_sms);
     CHECK(registry.invoke(phone_notify_native_hash, ctx) == VISE_OK);
     CHECK(ctx.return_u64() != 0u);
+    CHECK(!mock.hint_picture && mock.hint_duration == 4000);
+    for (uint32_t i = 0; i <= phone_comms_max_notifications; ++i) {
+        ctx.reset();
+        ctx.push_u64(1);
+        ctx.push_ptr("Lucia");
+        ctx.push_ptr("Hi");
+        ctx.push_ptr("Body");
+        ctx.push_u64(0);
+        ctx.push_u64(0x123456789ABCDEF0ull);
+        ctx.push_u64(2500);
+        CHECK(registry.invoke(phone_notify_native_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_u64() == 10 && mock.hint_picture == 0x123456789ABCDEF0ull);
+        CHECK(mock.hint_duration == 2500);
+    }
 
     ctx.reset();
     ctx.push_u64(0x100000000ull);

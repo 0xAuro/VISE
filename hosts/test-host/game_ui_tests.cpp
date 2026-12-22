@@ -125,7 +125,7 @@ struct Fake {
     // Fake game objects, each with its class pointer at +0. Words keep the pool
     // 8-aligned, whatever the fields above it add up to (alignas on a member
     // makes MSVC warn C4324).
-    std::array<uint64_t, 64u * 0x40u / 8u> phone_pool{};
+    std::array<uint64_t, 64u * 0x80u / 8u> phone_pool{};
     uint32_t phone_pool_used = 0u;
     uint8_t* phone_bound_object = nullptr;
     uint8_t* phone_grown_array = nullptr;
@@ -612,9 +612,9 @@ void fake_phone_new(void** out, void* klass)
         return;
     }
     uint8_t* const slot =
-        reinterpret_cast<uint8_t*>(g_fake.phone_pool.data()) + g_fake.phone_pool_used * 0x40u;
+        reinterpret_cast<uint8_t*>(g_fake.phone_pool.data()) + g_fake.phone_pool_used * 0x80u;
     ++g_fake.phone_pool_used;
-    std::memset(slot, 0, 0x40u);
+    std::memset(slot, 0, 0x80u);
     *reinterpret_cast<void**>(slot) = klass;
     *out = slot;
 }
@@ -7094,6 +7094,197 @@ struct PhoneNativeProbe {
     }
 };
 
+bool test_phone_notifications()
+{
+    reset_fake();
+    NativeRegistry natives;
+    CHECK(register_fake_prompt_natives(natives));
+    CHECK(natives.register_native(0x1D1E7FC0A9F1892Aull,
+        +[](void*, NativeCallContext& ctx) noexcept -> vise_status_t {
+            return ctx.arg_i32(1) == 68 && ctx.arg_i32(2) == 1 ? VISE_OK : VISE_ERR_INVALID_ARG;
+        }) == VISE_OK);
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, &natives);
+    runtime.phone_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    uint32_t uid = 0;
+    CHECK(game_ui_phone_notify(runtime, "A", "test", 0, 4000, false, uid) == VISE_ERR_NOT_FOUND);
+
+    auto put = [](uint8_t* p, size_t offset, auto value) {
+        std::memcpy(p + offset, &value, sizeof(value));
+    };
+    auto ptr = [](uint8_t* p, size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, p + offset, sizeof(value));
+        return value;
+    };
+    auto word = [](uint8_t* p, size_t offset) {
+        uint32_t value = 0;
+        std::memcpy(&value, p + offset, sizeof(value));
+        return value;
+    };
+    auto descriptor = [&](uint8_t* p, uint32_t id, uint16_t size) {
+        put(p, 0x18, id);
+        put(p, 0x70, size);
+    };
+    std::vector<uint8_t> program(0x3BD000);
+    auto* provider_type = program.data() + 0x3A0260;
+    descriptor(provider_type, 0x16978FA7, 0x28);
+    put(provider_type, 0x50, program.data());
+    descriptor(program.data() + 0x385498, 0x4C7E4923, 0x68);
+    descriptor(program.data() + 0x36DD88, 0xCC2E90B3, 0x58);
+    uint8_t list_type[128]{}, wrapper[128]{}, provider[48]{}, list[32]{};
+    alignas(8) uint8_t array[80]{}, child[48]{};
+    descriptor(list_type, 0x847B8FC4, 0x18);
+    descriptor(wrapper, 0x3300F2B0, 0x10);
+    put(provider, 0, provider_type);
+    put(provider, 0x28, list);
+    put(list, 0, list_type);
+    put(list, 8, array);
+    put(array, 0xC, 4u);
+    put(array, 0x20, wrapper);
+    uint8_t registry[16]{}, group[400]{}, binding[0x4D0]{};
+    put(registry, 0, 1u);
+    put(registry, 8, group);
+    group[0] = 0x3B;
+    put(group, 0x10, 0x82EA56E5u);
+    put(group, 0x18, binding);
+    put(binding, 0x4C0, 0xB00006F2u);
+    put(binding, 0x4C4, 7u);
+    put(binding, 0x4C8, 0x16978FA7u);
+    g_fake.phone_bound_object = provider;
+    g_fake.phone_grown_array = child;
+    auto& game = runtime.game;
+    game.phone_binding_registry = registry;
+    game.phone_resolve_ui_handle = [](uint32_t) -> void* { return g_fake.phone_bound_object; };
+    game.phone_vm_thread_id = []() -> uint32_t { return 8; };
+    game.phone_new_array = [](uint32_t length, uint32_t room, void* type) -> void* {
+        auto* a = g_fake.phone_grown_array;
+        std::memcpy(a + 8, &length, 4);
+        std::memcpy(a + 12, &room, 4);
+        std::memcpy(a + 32, &type, 8);
+        return a;
+    };
+    const uint64_t outside = 1;
+    game.phone_young_base = game.phone_old_base = game.phone_cards = &outside;
+    CHECK(game_ui_phone_notify(runtime, "A", "test", 123, 4000, false, uid) == VISE_OK);
+    game_ui_game_thread_tick(runtime);
+    CHECK(!word(list, 16));
+    game.phone_vm_thread_id = []() -> uint32_t { return 7; };
+    game_ui_game_thread_tick(runtime);
+    CHECK(word(list, 16) == 1 && provider[0x22] == 1 && g_fake.phone_appended_calls == 1);
+    auto* outer = ptr(array, 40);
+    CHECK(outer && word(outer, 16) == 0xE6C53148);
+    auto* msg = ptr(outer, 8);
+    CHECK(msg && word(msg, 8) == uid && word(msg, 20) && msg[32] && word(msg, 56) == 123);
+    CHECK(word(msg, 48) == 0x2E116706 && ptr(ptr(msg, 40), 8) == child);
+    CHECK(word(ptr(ptr(child, 40), 8), 20) == runtime.phone_notifications[0].body);
+    CHECK(runtime.phone_notification_prompt == 42 && g_last_action == 0x4CF871D0);
+    runtime.phone_notifications[0].expires = 1;
+    game_ui_game_thread_tick(runtime);
+    CHECK(!word(list, 16) && !provider[0x22] && !runtime.phone_notification_prompt);
+    CHECK(g_fake.phone_removed_calls == 1 && !ptr(array, 40));
+
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t call = 0;
+    CHECK(api->phone_call_show(api->ctx, "A", "Incoming Call", 0, 0,
+                               VISE_GAMEUI_PHONE_CALL_RINGING, &call) == VISE_ERR_UNAVAILABLE);
+    game_ui_game_thread_tick(runtime);
+    CHECK(word(list, 16) == 1 && word(ptr(ptr(array, 40), 8), 48) == 0x6D4456E3);
+    // A stock row arriving during the call must survive dismissal.
+    uint8_t other[32]{};
+    put(other, 0, wrapper);
+    put(array, 48, other);
+    put(array, 8, 2u);
+    put(list, 16, 2u);
+    CHECK(api->phone_call_end(api->ctx, call) == VISE_OK);
+    CHECK(word(list, 16) == 1 && provider[0x22] && ptr(array, 40) == other);
+    CHECK(!runtime.phone_notifications_live.load() && !runtime.phone_notification_prompt);
+    put(list, 16, 0u);
+    put(array, 8, 0u);
+    put(array, 40, uint64_t{0});
+    provider[0x22] = 0;
+    g_fake.phone_pool_used = 62;
+    CHECK(game_ui_phone_notify(runtime, "A", "fail", 0, 4000, false, uid) == VISE_OK);
+    game_ui_game_thread_tick(runtime);
+    CHECK(!word(array, 8) && !ptr(array, 40) && !word(list, 16));
+
+    // Exercise a real chat refresh through the event detour. Keep the old
+    // bubble available for retry if the reply allocation fails.
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_contacts_ready(runtime, true);
+    ++runtime.next_phone_contact_id;
+    game.phone_binding_registry = nullptr;
+    uint8_t app[128]{}, bubble_type[128]{}, bubble[64]{}, stock[32]{};
+    uint8_t body_type[128]{}, stock_body[32]{}, contents[32]{};
+    alignas(8) uint8_t bodies[48]{};
+    auto* app_type = program.data() + 0x3BCEF8;
+    descriptor(app_type, 0xCBA665B2, 0x70);
+    put(app_type, 0x50, program.data());
+    descriptor(program.data() + 0x2F9670, 0x5946FA20, 0x18);
+    put(app, 0, app_type);
+    put(app, 0x48, list);
+    put(list, 16, 1u);
+    put(array, 8, 1u);
+    put(array, 40, stock);
+    put(stock, 0, wrapper);
+    put(stock, 8, bubble);
+    descriptor(bubble_type, 0x01085BC9, 0x28);
+    put(bubble, 0, bubble_type);
+    put(bubble, 8, contents);
+    put(contents, 0, list_type);
+    put(contents, 8, bodies);
+    put(contents, 16, 1u);
+    put(bodies, 8, 1u);
+    put(bodies, 12, 1u);
+    put(bodies, 32, body_type);
+    put(bodies, 40, stock_body);
+    put(stock_body, 0, body_type);
+    runtime.phone_messenger_obj.store(reinterpret_cast<uint64_t>(app));
+    auto& conversation = runtime.phone_messenger_threads[0];
+    conversation.active = true;
+    conversation.conv_id = GameUiRuntime::first_phone_messenger_id;
+    conversation.msg_count = conversation.reply_count = conversation.chat_generation = 1;
+    conversation.msgs[0] = {123, false};
+    conversation.reply_label_hash[0] = 456;
+    runtime.phone_messenger_active_conv.store(conversation.conv_id);
+    std::atomic<void*> original{reinterpret_cast<void*>(&fake_phone_original)};
+    uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(stock)}, result = 0;
+    uint64_t cell[]{reinterpret_cast<uint64_t>(args), reinterpret_cast<uint64_t>(&result), 0};
+    game_ui_phone_peek_message(cell, &original);
+    CHECK(!conversation.rendered_chat_generation && ptr(array, 40) == stock && !g_fake.phone_cleared_calls);
+    g_fake.phone_pool_used = 0;
+    game_ui_phone_peek_message(cell, &original);
+    CHECK(conversation.rendered_chat_generation == 1 && word(list, 16) == 2);
+    CHECK(word(ptr(array, 40), 16) == 0x31863B16 && g_fake.phone_cleared_calls == 1);
+    conversation.reply_count = 0;
+    conversation.msgs[0] = {456, true};
+    ++conversation.chat_generation;
+    game_ui_phone_peek_message(cell, &original);
+    CHECK(conversation.rendered_chat_generation == 2 && word(list, 16) == 1);
+    CHECK(word(ptr(array, 40), 16) == 0x6851355F && g_fake.phone_cleared_calls == 2);
+    game_ui_set_phone_contacts_ready(runtime, false);
+
+    // Restore the empty provider fixture after using its backing array for chat.
+    put(list, 16, 0u);
+    put(array, 8, 0u);
+    put(array, 40, uint64_t{0});
+    // Shutdown leaves the list alone on a different VM thread.
+    game.phone_binding_registry = registry;
+    CHECK(game_ui_phone_notify(runtime, "A", "shutdown", 0, 4000, false, uid) == VISE_OK);
+    game_ui_game_thread_tick(runtime);
+    CHECK(word(list, 16) == 1 && runtime.phone_notification_prompt);
+    game.phone_vm_thread_id = []() -> uint32_t { return 8; };
+    CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+    game_ui_game_thread_tick(runtime);
+    CHECK(word(list, 16) == 1 && !runtime.phone_notification_prompt);
+    game.phone_vm_thread_id = []() -> uint32_t { return 7; };
+    game_ui_game_thread_tick(runtime);
+    CHECK(!word(list, 16) && !provider[0x22] && !runtime.phone_notifications_live.load());
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
 bool test_phone_handset_and_sounds()
 {
     reset_fake();
@@ -7121,12 +7312,7 @@ bool test_phone_handset_and_sounds()
     };
     CHECK(!game_ui_phone_sound(runtime, phone_ring_sound));
     CHECK(ring() == VISE_ERR_UNAVAILABLE && id != 0);
-    CHECK(create.calls == 1 && create.last.arg_count == 8);
-    CHECK(create.last.arg_u64(0) == 0x123456789ABCDEF0ull);
-    CHECK(create.last.arg_u64(1) == 0xFEDCBA9876543210ull);
-    CHECK(create.last.arg_i32(2) == 0 && create.last.arg_i32(3) == 4);
-    CHECK(create.last.arg_f32(4) == -1.0f && create.last.arg_i32(5) == 0);
-    CHECK(create.last.arg_u64(6) == 0x27FF07A669B198F4ull && create.last.arg_i32(7) == 0);
+    CHECK(create.calls == 0 && runtime.phone_handset.call_id == 0);
     CHECK(game_ui_phone_sound(runtime, phone_ring_sound));
     CHECK(game_ui_phone_sound(runtime, phone_ring_sound));
     CHECK(bank.calls == 1 && bank.last.arg_u64(0) == 0x028C8633u && bank.last.arg_i32(1) == 0);
@@ -7135,6 +7321,12 @@ bool test_phone_handset_and_sounds()
     CHECK(runtime.phone_ringtone.sound == 0 && runtime.phone_ringtone.ringing_call == id);
     CHECK(api->phone_call_update(api->ctx, id, nullptr, "00:00", 0, 0,
                                  VISE_GAMEUI_PHONE_CALL_CONNECTED) == VISE_ERR_UNAVAILABLE);
+    CHECK(create.calls == 1 && create.last.arg_count == 8);
+    CHECK(create.last.arg_u64(0) == 0x123456789ABCDEF0ull);
+    CHECK(create.last.arg_u64(1) == 0xFEDCBA9876543210ull);
+    CHECK(create.last.arg_i32(2) == 0 && create.last.arg_i32(3) == 4);
+    CHECK(create.last.arg_f32(4) == -1.0f && create.last.arg_i32(5) == 0);
+    CHECK(create.last.arg_u64(6) == 0x27FF07A669B198F4ull && create.last.arg_i32(7) == 0);
     CHECK(set.calls == 0 && runtime.phone_handset.call_id == id);
     state.result = 4;
     game_ui_game_thread_tick(runtime);
@@ -7173,22 +7365,24 @@ bool test_phone_handset_and_sounds()
     CHECK(ring() == VISE_ERR_UNAVAILABLE);
     state.result = 5;
     CHECK(api->phone_call_end(api->ctx, id) == VISE_OK);
-    CHECK(create.calls == 2 && destroy.calls == 2 && play.calls == 3);
+    CHECK(create.calls == 1 && destroy.calls == 1 && play.calls == 3);
     state.result = -1;
     CHECK(ring() == VISE_ERR_UNAVAILABLE);
+    CHECK(api->phone_call_update(api->ctx, id, nullptr, "00:00", 0, 0,
+                                 VISE_GAMEUI_PHONE_CALL_CONNECTED) == VISE_ERR_UNAVAILABLE);
     runtime.phone_handset.requested_ms = 0;
     game_ui_game_thread_tick(runtime);
     CHECK(!runtime.phone_handset.call_id);
     state.result = 4;
-    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK && destroy.calls == 2);
+    CHECK(api->phone_call_end(api->ctx, id) == VISE_OK && destroy.calls == 1);
     // Shutdown is requested by a worker. Only the next game tick may free live resources.
     state.result = -1;
     CHECK(ring() == VISE_ERR_UNAVAILABLE && game_ui_phone_sound(runtime, phone_ring_sound));
     state.result = 4;
     CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
-    CHECK(destroy.calls == 2 && cleanup.calls == 3 && runtime.phone_resources_live.load());
+    CHECK(destroy.calls == 1 && cleanup.calls == 3 && runtime.phone_resources_live.load());
     game_ui_game_thread_tick(runtime);
-    CHECK(destroy.calls == 3 && cleanup.calls == 4 && drop_bank.calls == 5);
+    CHECK(destroy.calls == 1 && cleanup.calls == 5 && drop_bank.calls == 6);
     CHECK(!runtime.phone_resources_live.load() && !runtime.phone_handset.call_id);
     CHECK(!game_ui_phone_sound(runtime, phone_notification_sound));
     game_ui_set_phone_ready(runtime, false);
@@ -11351,7 +11545,7 @@ int main()
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
         !test_phone_contacts_bridge() || !test_phone_contacts_callable() ||
         !test_phone_contacts_item_source_sync() ||
-        !test_phone_wallpaper() || !test_phone_handset_and_sounds() || !test_phone_call_screen() ||
+        !test_phone_wallpaper() || !test_phone_notifications() || !test_phone_handset_and_sounds() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid(0x28u) || !test_phone_app_grid(0x30u) || !test_phone_app_clone() || !test_phone_app_multipage() ||
         !test_phone_column_slot() ||

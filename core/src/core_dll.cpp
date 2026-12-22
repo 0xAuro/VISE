@@ -1049,17 +1049,23 @@ static_assert(vise::core::phone_call_ringing == VISE_GAMEUI_PHONE_CALL_RINGING);
 static_assert(vise::core::phone_call_active == VISE_GAMEUI_PHONE_CALL_CONNECTED);
 static_assert(vise::core::phone_call_ended == VISE_GAMEUI_PHONE_CALL_ENDED);
 
-uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style)
+uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style,
+                               uint64_t picture, uint32_t duration_ms)
 {
     auto* const live = static_cast<PhoneCommsLive*>(user);
-    if (!live || !live->ui || !live->ui->notice_show || !body)
+    if (!live || !live->game_ui || !body)
         return 0u;
     const char* safe_title = title ? title : "";
     if (safe_title[0] == '\0' && body[0] == '\0')
         return 0u;
     uint32_t id = 0u;
-    const vise_status_t status = live->ui->notice_show(
-        live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title, body, 0u, 4.0f, nullptr, 0u, &id);
+    auto status = vise::core::game_ui_phone_notify(*live->game_ui, safe_title, body, picture,
+        duration_ms, (style & vise::core::phone_notify_call) != 0u, id);
+    if (status == VISE_ERR_NOT_FOUND && live->ui && live->ui->notice_show) {
+        const float seconds = duration_ms ? static_cast<float>(duration_ms) / 1000.0f : 4.0f;
+        status = live->ui->notice_show(live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title,
+                                       body, picture, seconds, nullptr, 0u, &id);
+    }
     if (status != VISE_OK || id == 0u)
         return 0u;
     if ((style & vise::core::phone_notify_sms) != 0u)
@@ -1093,7 +1099,8 @@ bool phone_comms_clear_label(void* user, uint32_t hash)
     return ctx.return_u64() == 1u;
 }
 
-uint32_t phone_comms_post_feed(void* user, const char* title, const char* body, uint32_t)
+uint32_t phone_comms_post_feed(void* user, const char* title, const char* body, uint32_t,
+                               uint64_t, uint32_t)
 {
     auto* const live = static_cast<PhoneCommsLive*>(user);
     if (!live || !live->ui || !live->ui->phone_feed_post || !title || !body)

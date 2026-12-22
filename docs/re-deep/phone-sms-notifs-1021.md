@@ -32,30 +32,86 @@ The live `UiCallScreen` descriptor matches resource `0x31DD38` (payload
 MOBILE takes a two-cell ped handle. CREATE reads state at argument byte
 `0x18` and model at `0x30`. Screenshots confirmed looking at the handset
 (4, with transient 5) and holding it to the ear (7). Lowering (8) and
-destroying the task returned the ped to idle (-1). The Luau prompts use
-the native group API independently of screen registration.
+destroying the task returned the ped to idle (-1). The incoming call waits for Up or D-pad Up before creating the handset.
+The module blocks INPUT_PHONE while ringing. Backspace, Down, B and D-pad
+Down decline or hang up. Outgoing calls start the handset on connection.
 
 ### Notifications and sound
 
-The provider binding `0x82EA56E5` resolved to class `0x16978FA7`
-(resource `0x3A0260`). Its list at object `+0x28` was empty.
-XML 000136 and class metadata identify `CondensedMessage` discriminator
-`0xE6C53148`, class `0x4C7E4923`, resource `0x385498`, payload `0x68`.
-Object offsets include the header.
+Read-only inspection found binding 0x82EA56E5 on VM thread 7 with handle
+0xB00006F2. The handle and thread are looked up at runtime. Class descriptors
+hold the class hash at +0x18, local type at +0x1C, program at +0x50, flags at
++0x6C and payload bytes at +0x70. Object offsets below include the class pointer.
 
-| Field | Offset |
-| --- | --- |
-| `_uId` | `0x08` |
-| `_headerText` | `0x14` |
-| `_dynamicContentList` | `0x28` |
-| `_appTiledTextureId` | `0x30` |
-| `_contactTiledTextureId` | `0x38` |
-| `_enterAnimationType` | `0x68` |
+| Object | Class | Local type | Program offset | Payload |
+| --- | --- | --- | --- | --- |
+| UiNotificationsDataProvider | 0x16978FA7 | 0x14F6 | 0x3A0260 | 0x28 |
+| CondensedMessage | 0x4C7E4923 | 0x11CD | 0x385498 | 0x68 |
+| Notification body | 0xCC2E90B3 | 0x0F0B | 0x36DD88 | 0x58 |
+| List | 0x847B8FC4 | 0x02D3 | shared +0x13E878 | 0x18 |
+| Context wrapper | 0x3300F2B0 | 0x080D | shared +0x16AF48 | 0x10 |
 
-No live instance was observed to verify nested content construction, GC
-ownership or the animation enum. The implementation keeps the native Type 12
-card. A DevBridge screenshot confirmed the sender and message in the upper
-right. That probe omitted the avatar.
+The shared offsets are relative to the list and wrapper descriptors' own
+program. The implementation takes both classes from the live list. The array
+at list +0x08 has length +0x08, capacity +0x0C, element class +0x20 and
+references starting at +0x28. List count and change counter are +0x10/+0x14.
+Wrapper +0x08 is the context reference and +0x10 is the dictionary key.
+The outer key is 0xE6C53148. XML 000193 gives the body a default template,
+so the inner wrapper uses zero. Both lists have the same registered type.
+The observed outer list was empty, with four storage slots. The nested graph
+and animation value zero follow the registration data and XML, with no
+populated stock notification available to compare or new DLL loaded live.
+
+The following fields come from the live fwUI registration tables. Unresolved
+names and types are listed by hash.
+
+| Object | Offset and field | Type |
+| --- | --- | --- |
+| Provider | 08 4FE40A4C, 10 _captionText | u32 |
+| Provider | 0C A8580514, 0D _playerIsTyping, 0E _showCaption, 0F _showCaptionGroupIcon | bool |
+| Provider | 18 _captionSenderTiledTextureId | u64 |
+| Provider | 20 _showIncomingTypingIndicator, 21 _showOutgoingTypingIndicator, 22 _hasNotifications | bool |
+| Provider | 28 _simpleNotificationDataList | List reference |
+| Condensed | 08 _uId, 10 _headerType, 14 _headerText | u32 |
+| Condensed | 18 _headerLocalisedText | reference 1B7C6163 |
+| Condensed | 20 _hasUnreadMessages, 21 _showHeadphonesIndicator | bool |
+| Condensed | 28 _dynamicContentList | List reference |
+| Condensed | 30 _appTiledTextureId, 38 _contactTiledTextureId, 40 6B2D4AEB | u64 |
+| Condensed | 48 _expanded | bool |
+| Condensed | 50 _condensedAppIcon | u64 |
+| Condensed | 58 _fitnessStatType, 68 _enterAnimationType | u32 |
+| Condensed | 5C _fitnessStatValue, 60 _fitnessStatDeltaValue | C94FA866 |
+| Condensed | 64 _fitnessTargetPosition | E3C614F5 |
+| Body | 08 _uId, 10 644BD18E, 14 _primaryText, 20 A6B555FC, 48 90481AD2, 58 BDE8CDC8 | u32 |
+| Body | 18 _primaryLocalisedText, 28 B32AB6D0 | reference 1B7C6163 |
+| Body | 30 00DF46EB, 38 AC64B1C0, 40 C762890A, 50 67662108 | u64 |
+| Body | 5C _expanded | bool |
+
+The XML texture dictionary and texture name paths had no separate entries
+in the observed condensed table. The tiled keys for APP_ICON_TEXT_MESSENGER_SMALL
+(0x3656CF6A2E116706) and NOTIFICATION_PHONE_ACCEPT (0xA7895FE56D4456E3)
+were both present in memory. Messenger uses a different body class
+0xF1D96BC4 with its label at +0x10. The loaded DLL had the clear callback
+pointing to image +0x5A74BB0 between field and append. It is called directly
+under the phone lock. A snapshot cannot establish whether an earlier call
+succeeded. The chat rebuild stages new bubbles before clearing the view,
+then publishes them with increasing list counts.
+
+### Contextual prompt routing
+
+XML 000136 binds SP_Notification_Prompts to ContextualPrompts.dynamicHintsArray.
+This provider is C++ owned. Registration at 0x59F6109 uses 0x47511922,
+and 0x59FE690 maps the hash to provider 3. Its live path at provider +0xC8
+contained 0x47511922 and 0xE1566ECE. The dynamic array metadata hash is at
+0x6969DF3. The simple visibility slot hash 0xE7BCA34B maps to 66 at
+0x62EBE94. The notification binding paths start at 0x745AEB0.
+
+HUD attribute 68 sets bit 4 at prompt +0xC8 through 0x450C8B0 and 0x508870.
+The selector at 0x5A51C40 uses this bit for provider 3. SET_TYPE at
+0x450C1A0 writes a separate bitset at +0xC60. The prompt uses INPUT_PHONE
+(0x4CF871D0) and an empty label so 000641 can display the native input icon.
+The live selector and stored paths were inspected read-only. Keycap appearance,
+launcher suppression and visibility timing still need an in-game run.
 
 The string at RVA `0x0677A662` identifies `Phone_SoundSet_Default`
 (`0x028C8633`). Its category 1 dictionary contains 33 entries.
@@ -103,8 +159,9 @@ here:
 
 HUD hint message type 7 (`VISE::_SHOW_HINT`, `0x56495345484E5431`) posts a box
 and does not write the phone's saved message tables. Title may be empty. Body
-is required. Seconds stay in 0..60. The production phone notify hook uses a
-four-second Type 12 card and requests the notification cue for the SMS flag.
+is required. Seconds stay in 0..60. The phone notify hook queues a condensed
+row and reserves Type 12 for an unbound notification provider. The SMS
+flag requests the notification cue.
 
 Text labels (`VISE::_SET_TEXT_LABEL` / `VISE::_CLEAR_TEXT_LABEL`) swap a
 pointer on a loaded label and put the old pointer back on clear. A missing
@@ -171,7 +228,9 @@ Caps: 32 notices, 32 threads, 64 messages per thread, 8 replies.
 SMS `0x1`, call `0x2`, silent `0x4` (skip hint and feed), label `0x8`
 (publish the body on the contact hash). Any other bit is refused. Silent
 still stores the notice. Success is a nonzero id. The 33rd notice is
-out-of-memory and the earlier ones stay.
+out-of-memory and the earlier ones stay. The timed form appends a u64 picture
+key and u32 duration in milliseconds to the five arguments. Without silent or
+label flags it returns the display ID and uses only the bounded display queue.
 
 `VISE::_SMS_SEND` takes contact, body, direction (`0` incoming, `1`
 outgoing), and a stock hash. Incoming increments the unread count. Hash 0

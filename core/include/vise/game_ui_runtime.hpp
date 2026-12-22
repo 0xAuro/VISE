@@ -310,6 +310,10 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
 inline constexpr uint32_t phone_notification_sound = 0x175D347Au;
 inline constexpr uint32_t phone_ring_sound = 0xE078DA14u;
 inline constexpr uint32_t phone_hangup_sound = 0xC45824E7u;
+// Returns NOT_FOUND only when the provider is unbound (card fallback).
+vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
+                                   uint64_t picture, uint32_t duration_ms, bool call_badge,
+                                   uint32_t& id) noexcept;
 bool game_ui_phone_sound(GameUiRuntime& runtime, uint32_t cue) noexcept;
 vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept;
 
@@ -607,6 +611,23 @@ struct GameUiRuntime {
         bool at_ear = false;
     };
     PhoneHandset phone_handset{};
+
+    // The queue retains no movable VM references. The game thread owns the HUD handle.
+    struct PhoneNotification {
+        uint32_t uid = 0;
+        uint32_t header = 0;
+        uint32_t body = 0;
+        uint32_t call_id = 0;
+        uint64_t picture = 0;
+        uint64_t expires = 0;
+        bool call_badge = false;
+        bool published = false;
+    };
+    std::array<PhoneNotification, 33> phone_notifications{}; // phone_mutex, last slot for ringing
+    uint32_t next_notification = 0x56500000u; // disjoint from Messenger reply focus IDs
+    std::atomic<bool> phone_notifications_live{false};
+    uint32_t phone_notification_prompt = 0;
+
     struct PhoneSound {
         int32_t bank = -1;
         int32_t sound = -1;

@@ -311,18 +311,20 @@ void disable_hook(PhoneCommsNative& native, HookKind kind, const char* step, con
 }
 
 struct HintCall {
-    uint32_t (*fn)(void*, const char*, const char*, uint32_t) = nullptr;
+    uint32_t (*fn)(void*, const char*, const char*, uint32_t, uint64_t, uint32_t) = nullptr;
     void* user = nullptr;
     const char* title = nullptr;
     const char* body = nullptr;
     uint32_t style = 0u;
+    uint64_t picture = 0;
+    uint32_t duration_ms = 4000;
     uint32_t id = 0u;
 };
 
 void hint_thunk(void* user)
 {
     auto& call = *static_cast<HintCall*>(user);
-    call.id = call.fn(call.user, call.title, call.body, call.style);
+    call.id = call.fn(call.user, call.title, call.body, call.style, call.picture, call.duration_ms);
 }
 
 uint32_t guard_post(PhoneCommsNative& native, HookKind kind, HintCall& call,
@@ -747,12 +749,13 @@ void phone_comms_shutdown(PhoneCommsNative& native) noexcept
     native.closed = true;
 }
 
-vise_status_t phone_notify(PhoneCommsNative& native, uint32_t contact, const char* sender,
-                           const char* title, const char* body, uint32_t flags,
-                           uint32_t& out_id) noexcept
+static vise_status_t post_phone_notification(
+    PhoneCommsNative& native, uint32_t contact, const char* sender, const char* title,
+    const char* body, uint32_t flags, uint32_t& out_id, uint64_t picture,
+    uint32_t duration_ms, bool transient) noexcept
 {
     out_id = 0u;
-    if ((flags & ~phone_notify_flag_mask) != 0u)
+    if (duration_ms > 60000 || (flags & ~phone_notify_flag_mask) != 0u)
         return VISE_ERR_INVALID_ARG;
     char sender_buf[phone_comms_sender_cap + 1u] = {};
     char title_buf[phone_comms_title_cap + 1u] = {};
@@ -793,7 +796,7 @@ vise_status_t phone_notify(PhoneCommsNative& native, uint32_t contact, const cha
         std::lock_guard<std::mutex> lock(native.mutex);
         if (!ensure_open(native))
             return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
-        if (native.store->notice_count >= phone_comms_max_notifications)
+        if (!transient && native.store->notice_count >= phone_comms_max_notifications)
             return VISE_ERR_OUT_OF_MEMORY;
         hooks = native.hooks;
     }
@@ -803,10 +806,16 @@ vise_status_t phone_notify(PhoneCommsNative& native, uint32_t contact, const cha
     uint32_t label_hash = 0u;
     const bool silent = (flags & phone_notify_silent) != 0u;
     if (!silent) {
-        HintCall hint{hooks.post_hint, hooks.user, shown_title, body_buf, flags, 0u};
+        HintCall hint{hooks.post_hint, hooks.user, shown_title, body_buf, flags, picture, duration_ms, 0u};
         hint_id = guard_post(native, HookKind::hint, hint, "post_hint");
-        HintCall feed{hooks.post_feed, hooks.user, shown_title, body_buf, flags, 0u};
+        HintCall feed{hooks.post_feed, hooks.user, shown_title, body_buf, flags, picture, duration_ms, 0u};
         feed_id = guard_post(native, HookKind::feed, feed, "post_feed");
+    }
+    // The timed Luau path has no label to withdraw or record to query.
+    // Its own VM queue bounds live rows, so expired SMS do not exhaust the store.
+    if (transient) {
+        out_id = hint_id ? hint_id : feed_id;
+        return out_id ? VISE_OK : VISE_ERR_UNAVAILABLE;
     }
     if ((flags & phone_notify_label) != 0u && hooks.set_label) {
         LabelCall label{hooks.set_label, hooks.user, contact, body_buf, false};
@@ -833,6 +842,13 @@ vise_status_t phone_notify(PhoneCommsNative& native, uint32_t contact, const cha
     ++native.store->notice_count;
     out_id = notice.id;
     return VISE_OK;
+}
+
+vise_status_t phone_notify(PhoneCommsNative& native, uint32_t contact, const char* sender,
+                           const char* title, const char* body, uint32_t flags,
+                           uint32_t& out_id) noexcept
+{
+    return post_phone_notification(native, contact, sender, title, body, flags, out_id, 0, 4000, false);
 }
 
 vise_status_t phone_sms_send(PhoneCommsNative& native, uint32_t contact, const char* body,
@@ -1417,16 +1433,21 @@ vise_status_t phone_notify_native(void* user, NativeCallContext& ctx) noexcept
 {
     ctx.set_return_u64(0u);
     auto* native = static_cast<PhoneCommsNative*>(user);
-    if (!native || ctx.arg_count != phone_notify_native_args)
+    const bool extended = ctx.arg_count == phone_notify_native_args + 2u;
+    if (!native || (!extended && ctx.arg_count != phone_notify_native_args))
         return VISE_ERR_INVALID_ARG;
     uint32_t contact = 0u;
     uint32_t flags = 0u;
     if (!u32_arg(ctx.arg_u64(0), contact) || !u32_arg(ctx.arg_u64(4), flags))
         return VISE_ERR_INVALID_ARG;
     uint32_t id = 0u;
-    const vise_status_t status = phone_notify(*native, contact, static_cast<const char*>(ctx.arg_ptr(1)),
-                                              static_cast<const char*>(ctx.arg_ptr(2)),
-                                              static_cast<const char*>(ctx.arg_ptr(3)), flags, id);
+    uint32_t duration = 4000;
+    if (extended && !u32_arg(ctx.arg_u64(6), duration))
+        return VISE_ERR_INVALID_ARG;
+    const vise_status_t status = post_phone_notification(
+        *native, contact, static_cast<const char*>(ctx.arg_ptr(1)), static_cast<const char*>(ctx.arg_ptr(2)),
+        static_cast<const char*>(ctx.arg_ptr(3)), flags, id, extended ? ctx.arg_u64(5) : 0, duration,
+        extended && !(flags & (phone_notify_label | phone_notify_silent)));
     ctx.set_return_u64(id);
     return status;
 }
