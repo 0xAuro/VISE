@@ -30,8 +30,9 @@
 //   vise.native.call("VISE::_PHONE_END_CALL", "u32->b", reason)
 //
 // SMS replies are one UTF-8 line per choice, separated by '\n' (1..8 lines,
-// each 1..63 bytes). choice < 0 on SMS_POLL_REPLY consumes one queued reply
-// and reports the unread count from before that poll. choice >= 0 selects
+// each 1..63 bytes). On SMS_POLL_REPLY, -2 consumes a Messenger open and
+// clears unread on success, -3 polls a Messenger reply, and -1 consumes a
+// queued reply. All report the pre-poll unread count. choice >= 0 selects
 // that reply, appends it as an outgoing message, and leaves it queued.
 // phone_comms_select_reply does the same select from C++ (the contact-choice
 // path). direction is 0 incoming or 1 outgoing. stock_hash 0 skips the label
@@ -123,9 +124,9 @@ inline constexpr std::size_t phone_comms_reply_blob_cap =
 // undo without add) never calls the stock writer. Hooks must not re-enter
 // phone_comms. A fault clears that hook until the host binds it again.
 struct PhoneCommsHooks {
-    uint32_t (*post_hint)(void* user, const char* title, const char* body, uint32_t style,
+    uint32_t (*post_hint)(void* user, uint32_t contact, const char* title, const char* body, uint32_t style,
                           uint64_t picture, uint32_t duration_ms) = nullptr;
-    uint32_t (*post_feed)(void* user, const char* title, const char* body, uint32_t style,
+    uint32_t (*post_feed)(void* user, uint32_t contact, const char* title, const char* body, uint32_t style,
                           uint64_t picture, uint32_t duration_ms) = nullptr;
     bool (*set_label)(void* user, uint32_t hash, const char* text) = nullptr;
     bool (*clear_label)(void* user, uint32_t hash) = nullptr;

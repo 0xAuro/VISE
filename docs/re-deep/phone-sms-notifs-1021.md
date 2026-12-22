@@ -129,6 +129,44 @@ The zeroed options struct starts with an 8-byte header followed by a
 The notification also played when prepared and started in one eval.
 These checks measure engine playback only. No connect cue was verified.
 
+## Opening an SMS from the HUD
+
+XML 000136 binds the HUD feed to
+`UiNotificationsDataProvider._simpleNotificationDataList`. Its
+`Message_Incoming` template (000272) renders `_dynamicContentList` with
+`BodyText`. The prompt comes from `ContextualPrompts.dynamicHintsArray`.
+The phone notification center (000281) has a separate source,
+`UiHomeScreenApp._notificationsList`. Its row (000551) sends `_uniqueId`
+on focus. In 000785 the center's `to_app_text_messenger` link enters
+`app_text_messenger_from_notification` at `to_text_messenger_chatroom`.
+The Home link with the same name enters `app_text_messenger` at its default
+entry. The XML gives no mapping from the HUD row's `_uId` to a conversation.
+No direct launch field for a custom conversation was verified.
+
+The 1.0.2.1 executable matches the SHA-256 below. At RVA `0x0233A7BF` the
+focus producer calls `0x01B96760` with a queue, channel and 24-byte record.
+The ring write at `0x01B96E57..0x01B96E65` copies the last eight bytes and
+the first sixteen. The script peek at `0x044D1130` gets its queue through
+`0x044D1120` and jumps to `0x04035E90`. Pop at `0x044D1100` gets the same
+queue and jumps to `0x04035F90`. See the [Home dispatch trace](phone-3d-apps-1.0.2.1.md#launch-dispatch)
+for the script's focus and selection delegates.
+
+VISE snapshots the latest published, unexpired SMS at Home registration.
+An active matching thread gets three seconds to open. For each step VISE
+queues a type-zero record on an empty `CELLPHONE` peek and translates its
+tagged copy when the script peeks it. The script owns every pop. A stale
+record follows the default branch. The steps are tile focus with the live
+`_cellphoneAppId` (000349), `LaunchFocusedApp` (000878), then `ACCEPT`
+(000861) after inbox focus and publication of the custom `_objectId` (000451).
+As on manual open, the stock controller keeps its own selection. VISE
+replaces the header and chat list in 000124. XML 000943 nests chat under
+the inbox and maps Back to its parent.
+
+The queue signatures and XML were checked offline. The stock tile lookup
+uses the icon keys for `APP_ICON_TEXT_MESSENGER`, `APP_ICON_MESSAGE` and
+`APP_ICON_TEXT_MESSENGER_SMALL`. The active Home key and controller timing
+still need a live check. An unmatched or disabled tile leaves Home alone.
+
 ## Save slots stay out of this path
 
 `VISE::_ADD_TEXT_MESSAGE` (`0x5649534554584D31`, "VISETXM1") writes a message
@@ -242,7 +280,8 @@ bytes. An empty buffer clears the choices. A trailing newline, a blank line,
 or a ninth line is refused and the previous choices stay. Replacing the
 choices drops queued reply indexes. Messages already sent stay.
 
-`VISE::_SMS_POLL_REPLY` with `choice < 0` returns one queued reply index, or
+`VISE::_SMS_POLL_REPLY` with `choice = -2` consumes a Messenger open and
+clears unread on success. `-3` consumes a Messenger reply. `-1` returns one queued reply index, or
 -1, and the unread count from before the poll, then clears unread. `choice
 >= 0` selects that line, appends it as an outgoing message, queues the
 index, and does not clear unread. An unknown contact returns -1 and unread
