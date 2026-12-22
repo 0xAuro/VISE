@@ -13105,6 +13105,8 @@ bool phone_home_apps_tests()
             end
             local ok, reason = phone.open_app("missing")
             assert(ok == false and reason == "not_supported")
+            ok, reason = phone.app_dot(19, true)
+            assert(ok == false and reason == "not_supported")
             vise.log("PHONE_APP_LEGACY")
         )lua") == VISE_OK);
         CHECK(legacy_host.core.dispatch(0.016) == VISE_OK);
@@ -13286,9 +13288,18 @@ bool phone_home_apps_tests()
                 GameUI.update()
                 if tick == 1 then
                     for i = 1, 4 do register_app(i) end
+                    local dot = vise.gameui.phone.app_dot
+                    local ok, why = dot(999, true)
+                    assert(ok == false and why == "not_found")
+                    ok, why = dot(ids[3], 1)
+                    assert(ok == false and why == "invalid_arg")
+                    ok, why = dot("3", true)
+                    assert(ok == false and why == "invalid_arg")
+                    assert(dot(ids[3], true))
                     vise.log("MP_SINGLE_READY")
                 elseif tick == 2 then
                     assert(opened[3] == 1)
+                    assert(vise.gameui.phone.app_dot(ids[3], false))
                     for i = 5, 10 do register_app(i) end
                     vise.log("MP_TEN_READY")
                 elseif tick == 3 then
@@ -13297,6 +13308,8 @@ bool phone_home_apps_tests()
                     for i = 5, 10 do
                         assert(GameUI.phone.remove("app", ids[i]))
                     end
+                    local ok, why = vise.gameui.phone.app_dot(ids[5], true)
+                    assert(ok == false and why == "not_found")
                     vise.log("MP_COLLAPSED")
                 elseif tick == 4 then
                     -- Register up to 32 apps total and confirm 33rd is bounded
@@ -13376,6 +13389,9 @@ bool phone_home_apps_tests()
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
         CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
+        auto* const third_wrapper = *reinterpret_cast<uint8_t**>(array + 0x28u + 14u * 8u);
+        auto* const third_item = *reinterpret_cast<uint8_t**>(third_wrapper + 8u);
+        CHECK(third_item[0x18u] == 1u);
         // A duplicate focus before the queue drains must not deliver app #3
         // twice. The following script tick checks its callback count.
         uint32_t repeated_focus[6] = {0x984750E7u, 14u, tile_id(14u)};
@@ -13412,6 +13428,7 @@ bool phone_home_apps_tests()
         // later page parks all 12 faded wrappers: pages of 4, 4 and 2.
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_TEN_READY"));
+        CHECK(third_item[0x18u] == 0u);
         reset_grid();
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);

@@ -5602,8 +5602,14 @@ bool phone_notify_one(GameUiRuntime& runtime, void (*fn)(void*), uint64_t field)
     return call.ran && unlocked;
 }
 
-bool phone_notify_field(GameUiRuntime& runtime, uint64_t field) noexcept
+bool phone_notify_field(GameUiRuntime& runtime, uint64_t field, bool holds_ui_lock = false) noexcept
 {
+    if (holds_ui_lock) {
+        if (!runtime.game.phone_notify_field)
+            return false;
+        runtime.game.phone_notify_field(reinterpret_cast<void*>(static_cast<uintptr_t>(field)));
+        return true;
+    }
     return phone_notify_one(runtime, runtime.game.phone_notify_field, field);
 }
 
@@ -7606,16 +7612,8 @@ bool phone_write_tile_fields(
 
     constexpr uint64_t notify_offsets[] = {
         phone_item_id, phone_item_icon, phone_item_dot, phone_item_label, phone_item_enabled};
-    if (notify_direct) {
-        if (!runtime.game.phone_notify_field)
-            return false;
-        for (const uint64_t off : notify_offsets)
-            runtime.game.phone_notify_field(
-                reinterpret_cast<void*>(static_cast<uintptr_t>(field + off)));
-        return true;
-    }
     for (const uint64_t off : notify_offsets) {
-        if (!phone_notify_field(runtime, field + off))
+        if (!phone_notify_field(runtime, field + off, notify_direct))
             return false;
     }
     return true;
@@ -8150,8 +8148,8 @@ bool phone_turn_page(
     }
 
     // A stock wrapper that shows a tile of ours is still the stock app's item
-    // to the game, and no API gives an app of ours a dot: a dot that changed
-    // there since VISE wrote it is the stock app's newer value. It is kept
+    // to the game. A dot that changed there since the last page turn or
+    // app_dot write is the stock app's newer value. It is kept
     // before this turn writes anything, so a turn to another later page
     // doesn't lose it, and page 1 writes it back.
     if (order_saved) {
@@ -11635,6 +11633,108 @@ vise_status_t VISE_CALL api_phone_app_lock(void* ctx, uint32_t id, int32_t locke
         }
     }
     return VISE_ERR_NOT_FOUND;
+}
+
+struct PhoneDotCall {
+    GameUiRuntime& runtime;
+    uint32_t id;
+    uint8_t dot;
+    GameUiRuntime::PhoneApp* app = nullptr;
+    vise_status_t status = VISE_ERR_UNAVAILABLE;
+};
+
+// The UI lock covers lookup through notification. Never hold phone_mutex
+// across a VM access or callback that can fault.
+void phone_set_app_dot(void* user)
+{
+    auto& call = *static_cast<PhoneDotCall*>(user);
+    auto& runtime = call.runtime;
+    const uint64_t home = runtime.phone_home.load(std::memory_order_acquire);
+    uint32_t first = 0u;
+    uint32_t tile_id = 0u;
+    uint32_t label = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        auto& app = *call.app;
+        if (!app.active || app.id != call.id) {
+            call.status = VISE_ERR_NOT_FOUND;
+            return;
+        }
+        if (!home || !app.added) {
+            app.dot = call.dot;
+            call.status = VISE_OK;
+            return;
+        }
+        // Re-registration may have queued a different label or clone.
+        tile_id = app.landed_clone_of ? app.landed_clone_of : app.id;
+        label = app.landed_label_hash;
+        const auto& pages = runtime.phone_pages;
+        first = pages.page_index ? 0u : pages.stock_count;
+    }
+    PhoneGrid grid{};
+    if (!read_phone_grid_bounds(runtime, home, grid))
+        return;
+    for (uint32_t i = first; i < grid.count; ++i) {
+        uint32_t id = 0u;
+        uint32_t hash = 0u;
+        uint64_t field = 0u;
+        if (!read_phone_tile(grid, i, id, hash, nullptr, &field) || id != tile_id || hash != label)
+            continue;
+        uint8_t previous = 0u;
+        if (!phone_read(field + phone_item_dot, previous) || previous > 1u ||
+            !phone_write(field + phone_item_dot, call.dot))
+            return;
+        {
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            if (call.app->id == call.id)
+                call.app->dot = call.dot;
+            auto& pages = runtime.phone_pages;
+            if (pages.order_saved) {
+                const uint32_t k = pages.fill_slot_at[i];
+                if (k < pages.stock_count && pages.stock_saved[k].written) {
+                    // Keep any intervening stock update before replacing it.
+                    auto& saved = pages.stock_saved[k];
+                    if (previous != saved.written_dot)
+                        saved.dot = previous;
+                    saved.written_dot = call.dot;
+                }
+            }
+        }
+        if (phone_notify_field(runtime, field + phone_item_dot, true))
+            call.status = VISE_OK;
+        return;
+    }
+}
+
+vise_status_t VISE_CALL api_phone_app_dot(void* ctx, uint32_t id, int32_t on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || !id || (on != 0 && on != 1))
+        return VISE_ERR_INVALID_ARG;
+    PhoneDotCall call{*runtime, id, static_cast<uint8_t>(on)};
+    {
+        std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+        auto& apps = runtime->phone_apps;
+        const auto app = std::find_if(apps.begin(), apps.end(),
+            [id](const auto& entry) { return entry.active && entry.id == id; });
+        if (app == apps.end())
+            return VISE_ERR_NOT_FOUND;
+        if (!app->added || !runtime->phone_home.load(std::memory_order_acquire)) {
+            app->dot = call.dot;
+            return VISE_OK;
+        }
+        call.app = &*app;
+    }
+    if (!phone_live_writes_ok(*runtime) || !runtime->game.phone_notify_field ||
+        !phone_take_lock(*runtime, true))
+        return VISE_ERR_UNAVAILABLE;
+    const auto fault = invoke_guarded(phone_set_app_dot, &call);
+    const bool unlocked = phone_take_lock(*runtime, false);
+    if (fault.faulted) {
+        disable_phone(*runtime, "game ui phone: updating a tile dot faulted");
+        return VISE_ERR_INTERNAL;
+    }
+    return unlocked ? call.status : VISE_ERR_UNAVAILABLE;
 }
 
 vise_status_t VISE_CALL api_phone_app_remove(void* ctx, uint32_t id) noexcept
@@ -22269,6 +22369,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.mission_flag_get = &api_mission_flag_get;
     api.phone_app_add_clone = &api_phone_app_add_clone;
     api.phone_app_lock = &api_phone_app_lock;
+    api.phone_app_dot = &api_phone_app_dot;
     api.phone_label_watch = &api_phone_label_watch;
     api.phone_label_show = &api_phone_label_show;
     api.phone_label_rows = &api_phone_label_rows;

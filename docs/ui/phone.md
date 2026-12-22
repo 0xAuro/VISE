@@ -36,6 +36,7 @@ reuses its event buffer.
 | `phone.app_poll` | implemented | Consumes pending launches for a registered home tile. |
 | `phone.app_add(..., stock_id)` | implemented | Clone tile: opens a stock app, named with the mod's label. |
 | `phone.app_lock` | implemented | The game's "not available" line in the pill. |
+| `phone.app_dot` | implemented | Shows or clears the red notification dot on a registered home tile. |
 | `phone.label_watch` / `label_show` / `label_rows` | implemented | Other words in a stock screen's data-bound texts, rows a save lacks on the Settings screen. |
 | `phone.reminder_add` | NOT_SUPPORTED | reminder item `0x3233D6B0` in the home object's list `+0x30` |
 | `phone.message_send` | NOT_SUPPORTED | WhatUp `0xCBA665B2` conversation `0xE6AAEE78` and its message list |
@@ -197,7 +198,7 @@ the phone's own fill window**.
   would make the collector scan it as a wrapper. Every address is re-read from the home object after
   each `new` because the heap may move; the live wrapper and item are read back from
   `storage[count]`. The template's 0x20 field bytes are copied, then the id (`+0x0`), label hash
-  (`+0x4`), icon key (`+0x8`) and dot byte (`+0x10`, 0 for ours) are written. The wrapper's `+0x8`
+  (`+0x4`), icon key (`+0x8`) and saved dot byte (`+0x10`, initially 0) are written. The wrapper's `+0x8`
   item and `+0x10` word (0 in the grid) are set, then the item is verified in the array by id before
   the count is committed.
 - **Tell the UI.** Notifies in the script's order: item `+0x0`, `+0x8`, `+0x10`, `+0x4`, then count
@@ -214,9 +215,8 @@ the phone's own fill window**.
   page shows up to `room` (16) apps of ours from slot 0, less one for each stock app the game shows
   faded (unavailable; 14 with two of them), written over the stock tiles while it is up:
   only the six fields VISE writes (id, label, icon, dot, enabled, pulse). The stock fields are kept
-  and written back on page 1, with a dot the script changed meanwhile, on any later page: a dot
-  that changes on a stock app's item while it shows a tile of ours is the stock app's, and that
-  tile doesn't take it.
+  and written back on page 1. On a borrowed stock item, VISE tracks the last dot it wrote
+  so a game script's changes can be restored separately from the custom app's dot.
 - **Turning a page.** Down while the focus is on the grid's bottom row shows the next page, and Up on
   its top row the one before (Down from a tile with nothing below it, above a short last row, moves
   the focus to the page's last tile: the view does that itself). The keys are the arrow keys
@@ -264,6 +264,15 @@ the phone's own fill window**.
   `UNAVAILABLE` with the assigned ID if the home is closed. The Lua bridge returns
   that ID so the script can remove a queued tile. `phone.app_remove(id)` removes the
   tile, restores its focused label if needed, and clears pending launches.
+- **Unread dot.** Call `phone.app_dot(id, true)` to show the red dot and
+  `phone.app_dot(id, false)` to clear it. Use the ID returned by `app_add`, including for
+  clones. The call returns `true` on success or `false, reason` on failure. An unknown,
+  removed or unowned ID returns `not_found`. Invalid arguments return `invalid_arg`.
+  A visible tile updates immediately. A closed phone or another page keeps the value
+  for the next fill or page turn. Registering the same name again preserves the dot.
+  The home tile binds `PRE_Notification_Badge.Visible` to `_notificationVisible`.
+  A live update writes and notifies only that byte at item field offset `+0x10`
+  (object offset `+0x18`).
 - **Clone tiles.** `phone.app_add(name, label, icon, stock_id)` (C `phone_app_add_clone`) makes the
   tile carry a stock app's id, so the phone script opens that app from it: a mod borrows a stock
   screen. The clone stays queued until its stock app is in the grid during a fill. VISE uses the

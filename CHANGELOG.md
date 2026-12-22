@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `vise.gameui.phone.app_dot(id, on)` shows or clears the red dot on a registered home tile. Visible tiles update immediately. Other tiles keep the value for the next fill or page turn. The Game UI bridge adds `phone_app_dot` (#429).
+
 - **`VISE::_START_GPS_ROUTE_TO_BLIP` (a mission's route with its distance):** starts a scripted GPS route whose target is a blip. In GPS slot 1 the game then draws the distance at that blip, on the compass and under its mark in the world (the objective style needs the modifier `0x11FE3AE6` for the latter), and the player's waypoint stays untouched. [`docs/gps-route.md`](docs/gps-route.md) says when a distance shows, in place of the note of #411.
 
 ## [0.9.7] - 2026-12-22

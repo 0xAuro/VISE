@@ -5543,6 +5543,20 @@ bool test_phone_app_grid(uint64_t grid_offset)
     CHECK(g_fake.phone_fields.back() ==
           reinterpret_cast<uint64_t>(home) + 8u + grid_offset);
 
+    const auto before_dot = g_fake.phone_fields.size();
+    CHECK(api->phone_app_dot(api->ctx, 0u, 1) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_app_dot(api->ctx, id, 2) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_app_dot(api->ctx, 0x1000u, 1) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_app_dot(api->ctx, id, 1) == VISE_OK);
+    CHECK(item[0x18u] == 1u && g_fake.phone_fields.size() == before_dot + 1u);
+    CHECK(g_fake.phone_fields.back() == reinterpret_cast<uint64_t>(item + 0x18u));
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid) == VISE_OK);
+    CHECK(grid.tiles[2].notification_visible == 1u && grid.list_changes == 2u);
+    CHECK(api->phone_app_dot(api->ctx, id, 0) == VISE_OK);
+    CHECK(item[0x18u] == 0u && g_fake.phone_fields.size() == before_dot + 2u);
+    CHECK(g_fake.phone_fields.back() == reinterpret_cast<uint64_t>(item + 0x18u));
+    CHECK(g_fake.phone_appended_calls == 1 && g_fake.phone_removed_calls == 0);
+
     uint32_t opened = 17u;
     CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_ERR_NOT_SUPPORTED && opened == 0u);
     runtime.phone_event_symbols_ok = true;
@@ -5600,6 +5614,7 @@ bool test_phone_app_grid(uint64_t grid_offset)
     CHECK(g_fake.phone_removed_calls == 1);
     CHECK(g_fake.phone_removed_index == 2u);
     CHECK(api->phone_app_remove(api->ctx, id) == VISE_ERR_NOT_FOUND);
+    CHECK(api->phone_app_dot(api->ctx, id, 1) == VISE_ERR_NOT_FOUND);
 
     // A missing icon cannot silently copy a stock tile.
     uint32_t stock = 0u;
@@ -5610,6 +5625,14 @@ bool test_phone_app_grid(uint64_t grid_offset)
     uint64_t clear_stock[1] = {reinterpret_cast<uint64_t>(home) + 8u + grid_offset};
     void* clear_stock_cell[1] = {clear_stock};
     game_ui_phone_array_cleared(clear_stock_cell, nullptr);
+    // Re-registering during a fill reuses the landed slot. Its new icon
+    // and the live dot must both survive the final in-place rewrite.
+    uint32_t updated_stock = 0u;
+    CHECK(api->phone_app_add(api->ctx, "vise_stock", "Stock", 0xB0Cull, &updated_stock) == VISE_OK);
+    CHECK(updated_stock == stock);
+    CHECK(api->phone_app_dot(api->ctx, stock, 1) == VISE_OK);
+    CHECK(api->phone_app_add(api->ctx, "vise_stock", "Updated", 0xB0Dull, &updated_stock) == VISE_OK);
+    CHECK(updated_stock == stock);
     uint64_t text_stock[3] = {0u, 0xB779D600ull, 0u}; // "1 Notification"
     void* text_stock_cell[1] = {text_stock};
     game_ui_phone_text_created(text_stock_cell, nullptr);
@@ -5620,8 +5643,8 @@ bool test_phone_app_grid(uint64_t grid_offset)
     auto* const stock_item = *reinterpret_cast<uint8_t**>(stock_wrapper + 8u);
     CHECK(stock_item != nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(stock_item + 8u) == stock);
-    CHECK(*reinterpret_cast<uint64_t*>(stock_item + 0x10u) == 0xB0Cull);
-    CHECK(stock_item[0x18u] == 0u);                                     // no dot
+    CHECK(*reinterpret_cast<uint64_t*>(stock_item + 0x10u) == 0xB0Dull);
+    CHECK(stock_item[0x18u] == 1u);
     CHECK(api->phone_app_remove(api->ctx, stock) == VISE_OK);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
 
@@ -5646,6 +5669,12 @@ bool test_phone_app_grid(uint64_t grid_offset)
     CHECK(api->phone_app_add(api->ctx, "vise_later", "Later", 0xABCu, &third) ==
           VISE_ERR_UNAVAILABLE);
     CHECK(third != 0u);
+    const auto closed_fields = g_fake.phone_fields.size();
+    CHECK(api->phone_app_dot(api->ctx, third, 1) == VISE_OK);
+    uint32_t same = 0u;
+    CHECK(api->phone_app_add(api->ctx, "vise_later", "Updated", 0xDEFu, &same) ==
+          VISE_ERR_UNAVAILABLE);
+    CHECK(same == third && g_fake.phone_fields.size() == closed_fields);
 
     // A fill opened by the clear survives a new home registering afterwards;
     // the pending app from the closed phone lands in the new home's grid at
@@ -5698,6 +5727,7 @@ bool test_phone_app_grid(uint64_t grid_offset)
     CHECK(landed_third != nullptr && landed_fourth != nullptr);
     CHECK(*reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(landed_third + 8u) + 8u) ==
           third);
+    CHECK((*reinterpret_cast<uint8_t**>(landed_third + 8u))[0x18u] == 1u);
     CHECK(*reinterpret_cast<uint32_t*>(*reinterpret_cast<uint8_t**>(landed_fourth + 8u) + 8u) ==
           fourth);
     CHECK(*reinterpret_cast<uint32_t*>(list2 + 0x10u) == 2u); // old grid untouched
@@ -5882,6 +5912,8 @@ bool test_phone_app_clone()
     CHECK(api->phone_app_add_clone(api->ctx, "vise_clone", "Updated", 0xABCull, 0x1000u,
                                    &updated) == VISE_OK);
     CHECK(updated == id);
+    CHECK(api->phone_app_dot(api->ctx, id, 1) == VISE_OK);
+    CHECK(item[0x18u] == 1u && items[0][0x18u] == 0u && items[1][0x18u] == 0u);
     *reinterpret_cast<uint32_t*>(items[1] + 8u) = 0x1002u;
     CHECK(api->phone_app_remove(api->ctx, id) == VISE_OK);
     CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 2u);
@@ -6186,6 +6218,9 @@ bool test_phone_app_multipage()
     // A dot and a lock on app_1 (slot 13) survive the pages.
     tile_item(13u)[0x18u] = 1u;
     CHECK(api->phone_app_lock(api->ctx, ids[1], 1) == VISE_OK);
+    const auto off_page_fields = g_fake.phone_fields.size();
+    CHECK(api->phone_app_dot(api->ctx, ids[6], 1) == VISE_OK);
+    CHECK(g_fake.phone_fields.size() == off_page_fields);
 
     static bool keys[256] = {};
     game_ui_set_phone_key_source(+[](int vk) noexcept { return vk >= 0 && vk < 256 && keys[vk]; });
@@ -6254,6 +6289,12 @@ bool test_phone_app_multipage()
         CHECK(tile_id(i) == ids[4u + i] && tile_icon(i) == 0xA004ull + i &&
               tile_item(i)[0x19u] == 1u);
     CHECK(tile_item(2u) == app0_item && tile_item(12u) == items[2]);
+    CHECK(tile_item(2u)[0x18u] == 1u);
+    CHECK(api->phone_app_dot(api->ctx, ids[6], 0) == VISE_OK);
+    CHECK(tile_item(2u)[0x18u] == 0u);
+    // A live dot on a borrowed stock wrapper must not leak back to stock.
+    CHECK(api->phone_app_dot(api->ctx, ids[5], 1) == VISE_OK);
+    CHECK(items[1][0x18u] == 1u);
     CHECK(*reinterpret_cast<uint32_t*>(items[2] + 8u) == 0x1002u && items[2][0x19u] == 0u);
     CHECK(api->phone_home_apps(api->ctx, &snapshot) == VISE_OK && snapshot.page_index == 1u &&
           snapshot.count == 6u && snapshot.apps[0].custom && snapshot.apps[0].id == ids[4]);
@@ -6341,6 +6382,8 @@ bool test_phone_app_multipage()
     CHECK(api->phone_app_poll(api->ctx, ids[5], &opened) == VISE_OK && opened == ids[5]);
     // The script sets stock app 0's dot meanwhile (its item shows app_4 now).
     items[0][0x18u] = 1u;
+    CHECK(api->phone_app_dot(api->ctx, ids[4], 0) == VISE_OK);
+    CHECK(items[0][0x18u] == 0u); // the return to page 1 restores the stock update
     // The collector moves two wrappers meanwhile and updates the storage's
     // references to them: stock app 0's, in its own slot, and stock app 2's
     // faded one, parked in slot 12. Page 1 takes them from the storage, not
