@@ -60,6 +60,7 @@ void flush_logs(const vise_host_api_v1* host) {
 }
 
 void VISE_CALL on_tick(void* /*user*/, double /*dt_seconds*/) {
+    vise_textures::tick();
     flush_logs(g_host);
 }
 
@@ -109,9 +110,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         return;
     }
     try {
+        vise::Host(host).unregister_tick(g_tick);
         vise_textures::stop();
         flush_logs(host);
-        vise::Host(host).unregister_tick(g_tick);
         vise::Host(host).log(VISE_LOG_INFO, "[vise-textures] unloaded cleanly");
     } catch (...) {
     }

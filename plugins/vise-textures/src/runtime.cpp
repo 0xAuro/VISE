@@ -2,6 +2,7 @@
 
 #include "planner.hpp"
 #include "pool_io.hpp"
+#include "residency.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -92,6 +93,7 @@ std::wstring widen_ascii(const std::string& s) {
 // ---- pool state -----------------------------------------------------------------------------------
 struct PoolState {
     PoolPlan plan;
+    std::vector<BaseMipSet> base_sets;
     std::atomic<const void*> file_object{nullptr};
     std::atomic<bool> swapped{false};
     std::atomic<ULONGLONG> keys_served{0};
@@ -102,6 +104,10 @@ std::vector<std::unique_ptr<PoolState>> g_pools;
 std::uintptr_t g_game = 0;
 std::atomic<bool> g_stop{false};
 std::thread g_thread;
+TextureSetApi g_sets{};
+std::uint64_t g_set_owner = 0;
+ULONGLONG g_next_check = 0;
+bool g_set_fault = false;
 
 bool readable_ptr(const void* p, std::size_t n, bool exec) {
     if (p == nullptr || n == 0u) {
@@ -139,6 +145,68 @@ std::uint64_t word_at(const void* p) {
     std::uint64_t v = 0;
     safe_copy(&v, p, sizeof(v));
     return v;
+}
+
+// ---- GTA VI 1.0.2.1 texture sets -------------------------------------------------------------
+// A set holds a streaming reference independently of the shader binding.
+// Check the actual entry points in addition to the image identity gate.
+constexpr std::uintptr_t kSetPool = 0x98CC208;
+constexpr std::uintptr_t kNodePool = 0x98CC210;
+constexpr std::uintptr_t kEntryPool = 0x98D26A0;
+constexpr std::uintptr_t kSetQueue = 0x98CC258;
+constexpr std::uintptr_t kSetStorage = 0x98CC2C8;
+constexpr std::uintptr_t kNodeStorage = 0x98CC2D8;
+
+std::uint64_t game_word(std::uintptr_t rva) {
+    return word_at(reinterpret_cast<const void*>(g_game + rva));
+}
+
+bool bind_sets() {
+    const auto bind = []<typename Fn>(Fn& fn, std::uintptr_t rva, std::uint64_t first) {
+        const auto* p = reinterpret_cast<const void*>(g_game + rva);
+        if (!readable_ptr(p, 8, true) || word_at(p) != first) {
+            return false;
+        }
+        fn = reinterpret_cast<Fn>(g_game + rva);
+        return true;
+    };
+    return bind(g_sets.find, 0x4F66960, 0x8B486520EC834856ull) &&
+           bind(g_sets.request, 0x2EAEB0, 0x8348535557565641ull) &&
+           bind(g_sets.loaded, 0x4E3EE00, 0x4804A8D4C1058B48ull) &&
+           bind(g_sets.release, 0x4E3AF50, 0x4C118B20EC834856ull);
+}
+
+// The set and key-node pools are initialized separately from the texture
+// directory (0x5B13A00). The allocator traps on exhaustion. Leave room for
+// the whole batch before handing it to the game.
+bool can_request(std::size_t count) {
+    const auto available = [](std::uintptr_t rva, std::size_t needed) {
+        const auto pool = game_word(rva);
+        if (pool == 0) {
+            return false;
+        }
+        const auto capacity = word_at(reinterpret_cast<const void*>(pool + 8)) >> 32;
+        const auto used = static_cast<std::uint32_t>(word_at(reinterpret_cast<const void*>(pool + 16)));
+        return capacity >= used + needed;
+    };
+    // Bits 32..47 of the queue's free-list head hold the next slot.
+    return game_word(kSetStorage) && game_word(kNodeStorage) &&
+           game_word(kSetQueue + 8) && game_word(kSetQueue + 0x20) &&
+           ((game_word(kSetQueue) >> 32) & 0xFFFFu) != 0xFFFFu &&
+           available(kSetPool, 1) && available(kNodePool, count) && available(kEntryPool, count);
+}
+
+bool seh_update_set(BaseMipSet& set, bool release) {
+    __try {
+        if (release) {
+            set.release(g_sets);
+        } else {
+            set.update(g_sets);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // ---- DirectStorage hooks --------------------------------------------------------------------------
@@ -774,6 +842,12 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
     for (PoolPlan& plan : plans) {
         auto state = std::make_unique<PoolState>();
         state->plan = std::move(plan);
+        auto keys = state->plan.added_keys();
+        while (!keys.empty()) {
+            const auto size = std::min(keys.size(), BaseMipSet::max_keys);
+            state->base_sets.push_back(BaseMipSet{keys.first(size)});
+            keys = keys.subspan(size);
+        }
         g_pools.push_back(std::move(state));
     }
     log_line("applying " + std::to_string(g_pools.size()) + " pool(s) of texture changes");
@@ -785,6 +859,10 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
 
 void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     g_t0 = GetTickCount64();
+    g_sets = {};
+    g_set_owner = 0;
+    g_set_fault = false;
+    g_next_check = 0;
     g_pools.clear();
     {
         std::lock_guard<std::mutex> lock(g_log_mx);
@@ -819,8 +897,71 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     stage_dgtex(paths, reader);
 }
 
+void tick() {
+    if (g_stop.load(std::memory_order_acquire) || g_set_fault || g_pools.empty()) {
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (now < g_next_check) {
+        return;
+    }
+    g_next_check = now + 250;
+    // The manager destroys its pools at 0x3E43250. Handles are indices
+    // into that instance and cannot be polled or released in another one.
+    if (g_set_owner && game_word(kSetPool) != g_set_owner) {
+        for (auto& pool : g_pools) {
+            for (auto& set : pool->base_sets) {
+                set = BaseMipSet{set.keys};
+            }
+        }
+        g_set_owner = 0;
+    }
+    for (auto& pool : g_pools) {
+        if (!pool->swapped.load(std::memory_order_acquire) ||
+            !pool->keys_served.load(std::memory_order_acquire)) {
+            continue;
+        }
+        for (auto& set : pool->base_sets) {
+            if (set.resident) {
+                continue;
+            }
+            if (!g_sets.find && !bind_sets()) {
+                g_set_fault = true;
+                log_line("texture-set entry points differ; cannot request added base mips");
+                return;
+            }
+            const bool pending = set.requested();
+            if (!pending) {
+                if (!can_request(set.keys.size())) {
+                    continue;
+                }
+                g_set_owner = game_word(kSetPool);
+            }
+            if (!seh_update_set(set, false)) {
+                g_set_fault = true;
+                log_line("texture-set call faulted; stopping base mip requests for " + pool->plan.rel);
+                return;
+            }
+            if (set.resident || (!pending && set.requested())) {
+                log_line(format("base mips %s for %zu added texture(s) in %s",
+                                set.resident ? "loaded" : "requested", set.keys.size(), pool->plan.rel.c_str()));
+            }
+        }
+    }
+}
+
 void stop() {
     g_stop.store(true, std::memory_order_release);
+    if (g_set_owner && game_word(kSetPool) == g_set_owner) {
+        for (auto& pool : g_pools) {
+            for (auto& set : pool->base_sets) {
+                if (set.requested() && !seh_update_set(set, true)) {
+                    log_line("could not release base mips for " + pool->plan.rel);
+                }
+            }
+        }
+        g_set_owner = 0;
+    }
     try {
         if (g_thread.joinable()) {
             g_thread.join();

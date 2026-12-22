@@ -20,6 +20,9 @@ struct TargetImage {
 // pool changes) starts the DirectStorage helper thread. Never throws.
 void start(const std::filesystem::path& base_dir, const TargetImage& target);
 
+// Acquire base mip references on the script tick, after the pool is published.
+void tick();
+
 // Stops the helper thread and removes the DirectStorage vtable hooks. Safe to call twice.
 void stop();
 
