@@ -68,6 +68,7 @@
 #include "../../plugins/vise-vfs/src/provider_session.hpp"
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+#  include "pause_input.hpp"
 #  include <vise/dx12_hook_discovery.hpp>
 #  include <vise/dx12_imgui_overlay.hpp>
 #endif
@@ -9579,7 +9580,7 @@ private:
                 {
                     if (!g_game_ui.pause_ready.load(std::memory_order_acquire))
                         return;
-                    const vise::offline::Core::PauseMenuBackend backend{
+                    vise::offline::Core::PauseMenuBackend backend{
                         &g_game_ui,
                         [](void* user, std::string_view label, uint32_t* out_id) noexcept {
                             return vise::core::game_ui_pause_plugin_row_add(
@@ -9601,7 +9602,20 @@ private:
                                 *static_cast<vise::core::GameUiRuntime*>(user), label,
                                 icon_kind, icon_index, icon_key, out_id);
                         },
+                        [](void* user) noexcept {
+                            auto& ui = *static_cast<vise::core::GameUiRuntime*>(user);
+                            std::lock_guard lock(ui.pause_mutex);
+                            return ui.pause_open;
+                        },
                     };
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                    if (core_ref.overlay_enabled()) {
+                        backend.plugins_ready = []() noexcept {
+                            std::lock_guard lock(g_active_overlay_mutex);
+                            return g_active_dx12_overlay != nullptr;
+                        };
+                    }
+#endif
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
                         g_game_ui,
@@ -10269,6 +10283,7 @@ private:
                 overlay_cfg.use_default_window = false;
                 overlay_cfg.frame_gen_compat = config.frame_gen_compat;
                 overlay_cfg.in_process_overlay_required =
+                    core.pause_entry_count() > 0u ||
                     vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
                         core.hud_count(), vicehook_hud_callbacks, core.ui_count());
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
@@ -10355,6 +10370,11 @@ private:
                         };
                         (void)core.dispatch_hud(&draw_api, &scope);
                     }
+                    if (core.pause_plugins_open()) {
+                        const auto draw = vise::core::make_public_overlay_draw_api(&overlay);
+                        core.render_pause_plugins(draw, vise::core::sample_pause_input(draw),
+                                                  GetTickCount64());
+                    }
                 });
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
                     if (core.key_count() > 0u)
@@ -10362,6 +10382,8 @@ private:
                 }, [&vicehook_compat](uint32_t vk) {
                     const auto blocked = vicehook_compat.control().key_blocked;
                     return blocked && blocked(vk);
+                }, [&core](uint32_t vk, bool pressed, int wheel) {
+                    return core.capture_pause_input(vk, pressed, wheel);
                 });
                 if (config.overlay_defer_until_ready) {
                     log(VISE_LOG_INFO,

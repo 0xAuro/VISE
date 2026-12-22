@@ -49,6 +49,7 @@ add_library(vise_offline_core STATIC
     src/native_tracer.cpp
     src/object_spawn.cpp
     src/offline_core.cpp
+    src/pause_plugins.cpp
     src/overlay_hdr.cpp
     src/offline_plugin_manager.cpp
     src/plugin_binary.cpp
@@ -170,7 +171,8 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         winhttp
     )
     if(VISE_ENABLE_IMGUI_OVERLAY)
-        target_link_libraries(vise_core_dll PRIVATE vise::dx12_overlay)
+        target_sources(vise_core_dll PRIVATE src/pause_input.cpp)
+        target_link_libraries(vise_core_dll PRIVATE vise::dx12_overlay xinput9_1_0)
         target_compile_definitions(vise_core_dll PRIVATE VISE_CORE_HAS_DX12_OVERLAY=1)
     else()
         target_compile_definitions(vise_core_dll PRIVATE VISE_CORE_HAS_DX12_OVERLAY=0)

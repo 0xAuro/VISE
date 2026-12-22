@@ -76,7 +76,16 @@ ABI 1.5 appends native pause menu callbacks directly after `unregister_key` on `
 
 - `register_pause_entry(ctx, desc, out_handle)` / `unregister_pause_entry(ctx, handle)` — registers a custom pause menu entry (`vise_pause_entry_desc_v1`: UTF-8 `label`, required `on_select` callback, optional `on_command` callback, and `user` context). Entries are automatically unregistered on plugin shutdown or fault quarantine, and in-flight callbacks are drained before `vise_plugin_shutdown`.
 - `set_pause_page_active(ctx, handle, active)` — marks the entry's custom settings page active (`1`) or inactive (`0`). While active, pause menu router commands (`vise_pause_command_v1`) are delivered to `on_command` first; returning non-zero consumes the command, and returning `0` passes it through to VISE and the game as usual. Only one entry may hold active page ownership at a time.
-- `return_to_pause_entry(ctx, handle)` — closes the entry's active settings page and restores pause menu focus to the same entry without unpausing the game (when called from `on_command` on Back/B, return non-zero to consume the Back command).
+- `return_to_pause_entry(ctx, handle)` — closes the entry's active settings page and returns to the selected entry in **VISE Plugins** while Pause is open. Back from the list restores focus to the shared native row. Top-level entries return directly to their native row (when called from `on_command` on Back/B, return non-zero to consume the Back command).
+
+The existing `vise_pause_entry_desc_v1.flags` field controls placement without changing the descriptor layout or ABI 1.10 version.
+
+| Flag | Placement |
+| --- | --- |
+| `VISE_PAUSE_ENTRY_FLAG_NONE` (0) | The full-page **VISE Plugins** list. Existing zero-initialized descriptors, including the 48-byte ABI 1.5 prefix, work unchanged. |
+| `VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL` (bit 0) | A dedicated native row with its own icon, such as Quit Game. |
+
+The host supports 64 entries in total. The first bundled entry adds one shared native row and the last removal releases it. Dedicated rows still count against the game's native row limit. Hosts configured without the overlay retain individual rows. Other flag bits are invalid. Older hosts may reject bit 0 with `VISE_ERR_INVALID_ARG`.
 
 ABI 1.6 appends game function hooks directly after `return_to_pause_entry` on `vise_host_api_v1` (`"hooks"` capability, Windows x64 inside the game only; see [Game function hooks](hooks.md)):
 

@@ -328,6 +328,7 @@ void Core::set_pause_menu_backend(const PauseMenuBackend* backend) noexcept
         pause_backend_ = *backend;
         pause_menu_enabled_ = true;
     } else {
+        plugins_open_ = false;
         pause_backend_ = {};
         pause_menu_enabled_ = false;
     }
@@ -337,8 +338,10 @@ void Core::set_pause_menu_enabled(bool enabled) noexcept
 {
     std::scoped_lock lock(pause_mutex_);
     pause_menu_enabled_ = enabled;
-    if (!enabled)
+    if (!enabled) {
+        plugins_open_ = false;
         pause_backend_ = {};
+    }
 }
 
 bool Core::pause_menu_enabled() const noexcept
@@ -795,10 +798,22 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
 {
     const uint32_t generation = slot.generation;
     const uint32_t row_id = slot.backend_row_id;
+    const bool active = slot.page_active;
     if (slot.owner && pause_count_ > 0u)
         --pause_count_;
     slot = PauseSlot{};
     slot.generation = generation;
+    if (row_id != 0u && row_id == plugins_row_) {
+        if (find_pause_by_row_locked(row_id)) {
+            // The shared native row survives a plugin stop or callback fault.
+            if (active && pause_backend_.set_page_active)
+                (void)pause_backend_.set_page_active(pause_backend_.user, row_id, false, true);
+            return 0u;
+        }
+        plugins_open_ = false;
+        plugins_row_ = 0u;
+        plugins_ = {};
+    }
     return row_id;
 }
 
@@ -844,22 +859,31 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     const uint32_t icon_kind = has_icon ? desc.icon_kind :
         static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT);
     const uint32_t icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc.icon_index : 5u;
-    uint32_t row_id = 0u;
-    if (pause_backend_.add_row_ex || pause_backend_.add_row) {
-        if (!pause_backend_.add_row_ex && icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u)
-            return VISE_ERR_NOT_SUPPORTED;
-        const vise_status_t status = pause_backend_.add_row_ex
-            ? pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
-                                        has_icon ? desc.icon_key : 0u, &row_id)
-            : pause_backend_.add_row(pause_backend_.user, label, &row_id);
-        if (status != VISE_OK)
-            return status;
-        if (row_id == 0u)
-            return VISE_ERR_INTERNAL;
-    } else {
-        row_id = next_synthetic_pause_row_id_++;
-        if (row_id == 0u)
+    const bool bundled = pause_backend_.plugins_ready &&
+                         (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u;
+    uint32_t row_id = bundled ? plugins_row_ : 0u;
+    if (!row_id) {
+        if (pause_backend_.add_row_ex || pause_backend_.add_row) {
+            if (!bundled && !pause_backend_.add_row_ex &&
+                icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u)
+                return VISE_ERR_NOT_SUPPORTED;
+            const std::string_view title = bundled ? "VISE Plugins" : label;
+            const auto status = pause_backend_.add_row_ex
+                ? pause_backend_.add_row_ex(pause_backend_.user, title,
+                      bundled ? static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT) : icon_kind,
+                      bundled ? 5u : icon_index, !bundled && has_icon ? desc.icon_key : 0u, &row_id)
+                : pause_backend_.add_row(pause_backend_.user, title, &row_id);
+            if (status != VISE_OK)
+                return status;
+            if (!row_id)
+                return VISE_ERR_INTERNAL;
+        } else {
             row_id = next_synthetic_pause_row_id_++;
+            if (!row_id)
+                row_id = next_synthetic_pause_row_id_++;
+        }
+        if (bundled)
+            plugins_row_ = row_id;
     }
 
     const uint32_t generation = available->generation + 1u;
@@ -1038,11 +1062,27 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
     auto* slot = find_pause_locked(handle);
     if (!slot || slot->owner != &owner)
         return VISE_ERR_NOT_FOUND;
-    if (active) {
-        for (const auto& other : pause_slots_) {
-            if (other.owner && &other != slot && other.page_active)
-                return VISE_ERR_ALREADY_REGISTERED;
+    const bool bundled = slot->backend_row_id == plugins_row_;
+    if (plugins_open_) {
+        if (active)
+            return VISE_ERR_ALREADY_REGISTERED;
+        if (bundled)
+            return VISE_OK;
+    }
+    for (const auto& other : pause_slots_) {
+        if (other.owner && &other != slot && other.page_active &&
+            (active || (bundled && other.backend_row_id == plugins_row_)))
+            return VISE_ERR_ALREADY_REGISTERED;
+    }
+    if (bundled && !active && restore_focus && pause_backend_.plugins_ready &&
+        pause_backend_.plugins_ready() &&
+        (!pause_backend_.is_pause_open || pause_backend_.is_pause_open(pause_backend_.user))) {
+        const auto status = open_plugins_locked();
+        if (status == VISE_OK) {
+            slot->page_active = false;
+            plugins_.selection = handle;
         }
+        return status;
     }
     if (pause_backend_.set_page_active) {
         const vise_status_t status = pause_backend_.set_page_active(
@@ -1149,6 +1189,25 @@ bool Core::dispatch_pause_select(vise_handle_t handle) noexcept
     return invoke_pause_select(owner, handle, callback, user);
 }
 
+vise_status_t Core::open_plugins_locked() noexcept
+{
+    if (pause_backend_.set_page_active) {
+        const auto status = pause_backend_.set_page_active(
+            pause_backend_.user, plugins_row_, true, false);
+        if (status != VISE_OK)
+            return status;
+    }
+    const auto selection = plugins_.selection;
+    const auto first = plugins_.first;
+    const bool gamepad = plugins_.gamepad;
+    plugins_ = {};
+    plugins_.selection = selection;
+    plugins_.first = first;
+    plugins_.gamepad = gamepad;
+    plugins_open_ = true;
+    return VISE_OK;
+}
+
 bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
 {
     Plugin* owner = nullptr;
@@ -1157,6 +1216,17 @@ bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
     void* user = nullptr;
     {
         std::scoped_lock lock(pause_mutex_);
+        if (plugins_open_)
+            return true;
+        if (plugins_row_ && backend_row_id == plugins_row_) {
+            for (const auto& entry : pause_slots_) {
+                if (entry.page_active)
+                    return true;
+            }
+            if (pause_backend_.plugins_ready && pause_backend_.plugins_ready())
+                (void)open_plugins_locked();
+            return true;
+        }
         const auto* slot = find_pause_by_row_locked(backend_row_id);
         if (!slot || !slot->owner || !slot->on_select)
             return true;
@@ -1181,6 +1251,8 @@ bool Core::dispatch_pause_command(const vise_pause_command_v1& command) noexcept
     void* user = nullptr;
     {
         std::scoped_lock lock(pause_mutex_);
+        if (plugins_open_)
+            return true;
         for (const auto& slot : pause_slots_) {
             if (!slot.owner || !slot.page_active || !slot.on_command)
                 continue;
@@ -1208,8 +1280,13 @@ bool Core::dispatch_pause_command_row(uint32_t backend_row_id,
     void* user = nullptr;
     {
         std::scoped_lock lock(pause_mutex_);
-        const auto* slot = find_pause_by_row_locked(backend_row_id);
-        if (!slot || !slot->owner || !slot->page_active || !slot->on_command)
+        if (plugins_open_ && backend_row_id == plugins_row_)
+            return true;
+        const auto slot = std::find_if(pause_slots_.begin(), pause_slots_.end(),
+            [backend_row_id](const PauseSlot& entry) {
+                return entry.page_active && entry.backend_row_id == backend_row_id;
+            });
+        if (slot == pause_slots_.end() || !slot->owner || !slot->on_command)
             return false;
         if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
             return false;
@@ -1225,6 +1302,7 @@ bool Core::dispatch_pause_command_row(uint32_t backend_row_id,
 void Core::notify_pause_menu_rebuilt() noexcept
 {
     std::scoped_lock lock(pause_mutex_);
+    plugins_open_ = false;
     for (auto& slot : pause_slots_)
         slot.page_active = false;
 }
@@ -2572,7 +2650,8 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         *out = {};
     if (!ctx || !desc || !out)
         return VISE_ERR_INVALID_ARG;
-    if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE || desc->flags != 0u ||
+    if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE ||
+        (desc->flags & ~static_cast<uint32_t>(VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL)) != 0u ||
         !desc->on_select || !valid_pause_label(desc->label))
         return VISE_ERR_INVALID_ARG;
     if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {

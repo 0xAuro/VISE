@@ -31,7 +31,7 @@ public:
     static constexpr std::size_t script_capacity = vise::core::FiberScheduler::max_fibers;
     static constexpr std::size_t hud_capacity = 16;
     static constexpr std::size_t key_capacity = 16;
-    static constexpr std::size_t pause_capacity = 8;
+    static constexpr std::size_t pause_capacity = 64;
     static constexpr std::size_t hook_capacity = 128;
     static constexpr std::size_t max_ui_tab_name = 64;
     static constexpr std::size_t max_pause_label = VISE_PAUSE_ENTRY_MAX_LABEL_BYTES;
@@ -52,6 +52,9 @@ public:
         vise_status_t (*add_row_ex)(void* user, std::string_view label,
                                     uint32_t icon_kind, uint32_t icon_index,
                                     uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
+        bool (*is_pause_open)(void* user) noexcept = nullptr;
+        // Providing a renderer bundles default rows. Check readiness before taking input.
+        bool (*plugins_ready)() noexcept = nullptr;
     };
 
     enum class StartFailure {
@@ -176,6 +179,17 @@ public:
                                     const vise_pause_command_v1& command) noexcept;
     // Clears any active custom page flags when the game rebuilds the pause list.
     void notify_pause_menu_rebuilt() noexcept;
+
+    struct PauseInput {
+        enum Button : uint32_t { up = 1, down = 2, accept = 4, back = 8, click = 16 };
+        uint32_t held = 0;
+        uint32_t pad = 0;
+        float x = -1, y = -1;
+    };
+    bool pause_plugins_open() const noexcept { return plugins_open_.load(); }
+    bool capture_pause_input(uint32_t vk, bool pressed, int wheel_delta = 0) noexcept;
+    void render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
+                              uint64_t now_ms) noexcept;
 
     // Game function hooks (ABI 1.6, "hooks" capability). Off until the host
     // turns them on, which only a host running inside the game should do: a
@@ -375,6 +389,7 @@ private:
     KeySlot* find_key_locked(vise_handle_t handle) noexcept;
     void erase_key_locked(KeySlot& slot) noexcept;
     PauseSlot* find_pause_locked(vise_handle_t handle) noexcept;
+    vise_status_t open_plugins_locked() noexcept;
     PauseSlot* find_pause_by_row_locked(uint32_t backend_row_id) noexcept;
     vise_handle_t pause_handle_for_slot(const PauseSlot& slot) const noexcept;
     uint32_t erase_pause_locked(PauseSlot& slot) noexcept;
@@ -455,6 +470,17 @@ private:
     uint32_t next_synthetic_pause_row_id_ = 1u;
     bool pause_menu_enabled_ = false;
     PauseMenuBackend pause_backend_{};
+    uint32_t plugins_row_ = 0;
+    std::atomic<bool> plugins_open_{false};
+    struct PluginsPage {
+        vise_handle_t selection{};
+        std::size_t first = 0;
+        uint32_t previous = 0, pending = 0, repeat = 0;
+        int wheel = 0;
+        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0;
+        float x = -1, y = -1;
+        bool started = false, closing = false, gamepad = false;
+    } plugins_;
     mutable std::mutex hook_mutex_;
     std::array<HookSlot, hook_capacity> hook_slots_{};
     std::size_t hook_count_ = 0;
