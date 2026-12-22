@@ -33,6 +33,12 @@
 //     0 = file not written, -1 = not ready. At start, a non-empty list
 //     installs the lookup hook, which registers a listed item the first time
 //     the game asks for it (the save load asks for every saved item).
+// VISE::_ITEM_OWN_KIT(hash) -> i32
+//     _ITEM_INFO_ADD gives an item the template's clothing kit when no kit of
+//     the item's own hash is loaded. Kits of other characters' clothes load
+//     with their outfit, later: this says the item has its own kit all the
+//     same, now and (for a preload list item) at the next game start.
+//     1 = done, 0 = not an _ITEM_INFO_ADD item, -1 = not ready.
 // VISE::_WARDROBE_SLOT_OF(hash) -> u32
 //     Slot hash of an owned wardrobe item with that item hash, 0 when none.
 // VISE::_ITEM_SET_ADD_LIKE(item_hash, template_hash) -> i32

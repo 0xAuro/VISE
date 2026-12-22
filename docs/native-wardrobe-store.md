@@ -78,6 +78,7 @@ buffer holding NUL-terminated UTF-8 text (1 to 255 bytes, no control characters)
 |---|---|---|---|
 | `VISE::_ITEM_INFO_ADD` | `0x5649534549494144` | `u64 item, u64 template -> i32` | `1` the item has a record (cloned from the template, with its UI data and tint entries), `0` refused |
 | `VISE::_ITEM_INFO_PRELOAD` | `0x5649534549505245` | `u64 item, u64 template -> i32` | lists the item for registration before the save loads from the next game start (`template` `0` takes it off); `1` done, `0` file not written, `-1` not ready |
+| `VISE::_ITEM_OWN_KIT` | `0x56495345494B4954` | `u64 item -> i32` | the item wears its own clothing kit, not the template's, even while that kit isn't loaded yet (clothes from another character's outfit); kept for the next game start when the item is on the preload list; `1` done, `0` not an `_ITEM_INFO_ADD` item, `-1` not ready |
 | `VISE::_WARDROBE_SLOT_OF` | `0x5649534557534C54` | `u64 item -> u32` | slot hash of an owned wardrobe item with that hash, `0` when none |
 | `VISE::_WARDROBE_GRANT` | `0x5649534557475254` | `u64 item, u64 slot, u64 mode -> i32` | puts the item in the player's wardrobe (`mode`: pass `1`); `0` added, `1` already owned, negative refused |
 | `VISE::_WARDROBE_GRANT_V` | `0x5649534557475256` | `u64 item, u64 slot, u64 mode, u64 variant -> i32` | the same, with the item's saved variant |

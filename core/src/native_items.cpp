@@ -135,6 +135,7 @@ using AcquireCheckFn = bool (*)(uint32_t hash, uint8_t* mask, void* errors);
 struct PreloadEntry {
     uint32_t hash = 0u;
     uint32_t template_hash = 0u;
+    bool own_kit = false; // fixed once the worker starts
     std::atomic<bool> done{false};
     std::atomic<bool> warned{false}; // "template not loaded" logged
 };
@@ -422,7 +423,7 @@ void refresh_kit(ModItem& item) noexcept
 // otherwise keep_native_items() finds it missing and queues it.
 // 1 = ready (or the game has its own record), 0 = refused, -2 = template
 // not loaded (yet).
-int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
+int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now, bool own_kit = false)
 {
     State* s = g_state;
     if (s->disabled || s->stopping)
@@ -457,14 +458,16 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     // preserve the template's kit when `hash` is a synthetic item hash whose
     // own kit does not exist in the title's kit store (0x01A67880), while still
     // setting `hash` when a real kit exists for `hash` (e.g. streamed gloves) or
-    // when the template had no kit at +0x28.
+    // when the template had no kit at +0x28. The kit store only knows kits that
+    // are streamed in right now, so an item whose kit streams in later says so
+    // with _ITEM_OWN_KIT (own_kit here: its line in the preload list).
     std::memcpy(entry + 0x00u, &hash, 4u);
     std::memcpy(entry + 0x08u + 0x08u, &hash, 4u);
     uint32_t template_kit = 0u;
     std::memcpy(&template_kit, entry + 0x08u + 0x28u, 4u);
-    const KitState own_kit = template_kit == 0u ? KitState::present : kit_state(hash);
+    const KitState kit = own_kit || template_kit == 0u ? KitState::present : kit_state(hash);
     // A preloaded item is asked about again (refresh_kit), so a fault can wait.
-    const bool hash_has_kit = own_kit != KitState::missing && (ui_now || own_kit != KitState::faulted);
+    const bool hash_has_kit = kit != KitState::missing && (ui_now || kit != KitState::faulted);
     if (hash_has_kit)
         std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
     s->items[n].entry = entry;
@@ -495,7 +498,7 @@ vise_status_t info_add_native(void*, NativeCallContext& ctx) noexcept
         return VISE_OK;
     if (ModItem* known = find_mod_item(hash)) {
         refresh_kit(*known);
-        // keep_native_items() puts its UI data back if a table reload drops it
+        known->ui_queued = true; // the flush does nothing when its UI data is in already
         ctx.set_return_i32(1);
         return VISE_OK;
     }
@@ -1659,6 +1662,8 @@ void flush_ui() noexcept
         ++failed;
         logf(true, "VISE item UI data %08X: %d", b.items[k]->hash.load(std::memory_order_relaxed), b.result[k]);
     }
+    if (b.put == 0u && failed == 0u)
+        return; // all in already: no table was copied
     const HeapInfo h = main_heap();
     logf(failed != 0u, "VISE item UI data: %u of %u item(s) put in with one table copy (%u entries), %u failed; "
                        "game memory free: %llu of %llu MB",
@@ -1877,8 +1882,7 @@ vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
     }
     item->name_dirty = item->name_dirty || item->name_text != text;
     item->name_text = text;
-    if (item->name_dirty)
-        item->ui_queued = true;
+    item->ui_queued = true; // the flush does nothing when the name is in already
     logf(false, "VISE::_ITEM_SET_NAME %08X = \"%s\" (text %08X)", hash, w.bytes, text);
     ctx.set_return_i32(1);
     return VISE_OK;
@@ -1925,7 +1929,7 @@ bool preload_one(PreloadEntry& e) noexcept
             return true;
         if (g_state->stopping || g_state->disabled)
             return false;
-        const int32_t result = add_item_locked(e.hash, e.template_hash, false);
+        const int32_t result = add_item_locked(e.hash, e.template_hash, false, e.own_kit);
         if (result == -2) {
             if (!e.warned.exchange(true, std::memory_order_relaxed))
                 logf(true, "VISE item preload %08X: the game asked for it before template %08X was loaded", e.hash,
@@ -2027,6 +2031,34 @@ void parse_preload(const std::string& text, Fn&& fn)
     }
 }
 
+// ("KIT hash" after the items keeps _ITEM_OWN_KIT's answer; parse_preload skips it.)
+bool parse_kit_line(std::string_view line, uint32_t& hash) noexcept
+{
+    constexpr std::string_view tag = "KIT ";
+    if (line.substr(0u, tag.size()) != tag)
+        return false;
+    line.remove_prefix(tag.size());
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+        line.remove_suffix(1u);
+    const auto r = std::from_chars(line.data(), line.data() + line.size(), hash, 16);
+    return r.ec == std::errc{} && r.ptr == line.data() + line.size() && hash != 0u;
+}
+
+template <typename Fn>
+void parse_kits(const std::string& text, Fn&& fn)
+{
+    std::size_t pos = 0u;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos)
+            eol = text.size();
+        uint32_t hash = 0u;
+        if (parse_kit_line(std::string_view(text).substr(pos, eol - pos), hash))
+            fn(hash);
+        pos = eol + 1u;
+    }
+}
+
 void start_preload(State* s) noexcept
 {
     try {
@@ -2040,6 +2072,10 @@ void start_preload(State* s) noexcept
             s->preload[s->preload_count].hash = h;
             s->preload[s->preload_count].template_hash = t;
             ++s->preload_count;
+        });
+        parse_kits(text, [](uint32_t h) {
+            if (PreloadEntry* e = find_preload(h))
+                e->own_kit = true;
         });
     } catch (...) {
         return;
@@ -2067,6 +2103,63 @@ void start_preload(State* s) noexcept
 // hash), so from the next game start the item is registered before the story
 // save loads. template_hash 0 takes the hash off the list. 1 = done (or
 // nothing to change), 0 = the file could not be written, -1 not ready.
+// Rewrites the preload list with one item changed. template_hash 0 takes it
+// off; own_kit true adds its KIT line. 1 = done or nothing to change, 0 = not
+// written (or the list is full).
+int32_t write_preload(uint32_t hash, uint32_t template_hash, bool own_kit)
+{
+    State* s = g_state;
+    if (s->preload_path.empty())
+        s->preload_path = preload_file_path();
+    if (s->preload_path.empty())
+        return 0;
+    const std::string text = read_small_file(s->preload_path);
+    std::string out;
+    uint32_t lines = 0u;
+    char line[32];
+    parse_preload(text, [&](uint32_t h, uint32_t t) {
+        if (h == hash)
+            return;
+        std::snprintf(line, sizeof(line), "%08X %08X\n", h, t);
+        out += line;
+        ++lines;
+    });
+    if (template_hash != 0u) {
+        if (lines >= max_preload)
+            return 0;
+        std::snprintf(line, sizeof(line), "%08X %08X\n", hash, template_hash);
+        out += line;
+    }
+    parse_kits(text, [&](uint32_t h) {
+        if (h == hash) {
+            own_kit = true;
+            return;
+        }
+        std::snprintf(line, sizeof(line), "KIT %08X\n", h);
+        out += line;
+    });
+    if (own_kit && template_hash != 0u) {
+        std::snprintf(line, sizeof(line), "KIT %08X\n", hash);
+        out += line;
+    }
+    if (out == text)
+        return 1; // already as asked
+    if (out.size() >= preload_file_max)
+        return 0;
+    const std::wstring tmp = s->preload_path + L".tmp";
+    FILE* f = nullptr;
+    if (::_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f)
+        return 0;
+    const bool wrote = std::fwrite(out.data(), 1u, out.size(), f) == out.size();
+    const bool closed = std::fclose(f) == 0;
+    if (!wrote || !closed ||
+        !::MoveFileExW(tmp.c_str(), s->preload_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)::DeleteFileW(tmp.c_str());
+        return 0;
+    }
+    return 1;
+}
+
 vise_status_t info_preload_native(void*, NativeCallContext& ctx) noexcept
 {
     if (ctx.arg_count != 2u)
@@ -2076,59 +2169,53 @@ vise_status_t info_preload_native(void*, NativeCallContext& ctx) noexcept
     const uint32_t template_hash = static_cast<uint32_t>(ctx.arg_u64(1));
     if (hash == 0u || !ready())
         return VISE_OK;
-    State* s = g_state;
+    int32_t r = 0;
     try {
-        if (s->preload_path.empty())
-            s->preload_path = preload_file_path();
-        if (s->preload_path.empty()) {
-            ctx.set_return_i32(0);
-            return VISE_OK;
-        }
-        const std::string text = read_small_file(s->preload_path);
-        std::string out;
-        uint32_t lines = 0u;
-        parse_preload(text, [&](uint32_t h, uint32_t t) {
-            if (h == hash) {
-                return;
-            }
-            char line[32];
-            std::snprintf(line, sizeof(line), "%08X %08X\n", h, t);
-            out += line;
-            ++lines;
-        });
-        if (template_hash != 0u) {
-            if (lines >= max_preload) {
-                ctx.set_return_i32(0);
-                return VISE_OK;
-            }
-            char line[32];
-            std::snprintf(line, sizeof(line), "%08X %08X\n", hash, template_hash);
-            out += line;
-        }
-        if (out == text) {
-            ctx.set_return_i32(1); // already as asked
-            return VISE_OK;
-        }
-        const std::wstring tmp = s->preload_path + L".tmp";
-        FILE* f = nullptr;
-        if (::_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
-            ctx.set_return_i32(0);
-            return VISE_OK;
-        }
-        const bool wrote = std::fwrite(out.data(), 1u, out.size(), f) == out.size();
-        const bool closed = std::fclose(f) == 0;
-        if (!wrote || !closed ||
-            !::MoveFileExW(tmp.c_str(), s->preload_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            (void)::DeleteFileW(tmp.c_str());
-            ctx.set_return_i32(0);
-            return VISE_OK;
-        }
+        r = write_preload(hash, template_hash, false);
     } catch (...) {
+        r = 0;
+    }
+    if (r == 1)
+        logf(false, "VISE::_ITEM_INFO_PRELOAD %08X %s", hash, template_hash ? "listed" : "taken off the list");
+    ctx.set_return_i32(r);
+    return VISE_OK;
+}
+
+// VISE::_ITEM_OWN_KIT(hash) -> i32
+// The item's clothing kit is its own hash, not the template's, even while that
+// kit isn't streamed in. Kept in the preload list for an item that is on it.
+// 1 = done, 0 = not an _ITEM_INFO_ADD item, -1 not ready.
+vise_status_t item_own_kit_native(void*, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 1u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_i32(-1);
+    const uint32_t hash = static_cast<uint32_t>(ctx.arg_u64(0));
+    if (hash == 0u || !ready())
+        return VISE_OK;
+    ModItem* item = find_mod_item(hash);
+    if (!item) {
         ctx.set_return_i32(0);
         return VISE_OK;
     }
-    logf(false, "VISE::_ITEM_INFO_PRELOAD %08X %s", hash, template_hash ? "listed" : "taken off the list");
+    // info+0x28: our own copy of the record, 4-byte aligned; game threads read it
+    ::InterlockedExchange(reinterpret_cast<volatile LONG*>(item->entry + 0x08u + 0x28u), static_cast<LONG>(hash));
+    item->kit_pending.store(false, std::memory_order_release);
     ctx.set_return_i32(1);
+    try {
+        uint32_t listed = 0u;
+        if (g_state->preload_path.empty())
+            g_state->preload_path = preload_file_path();
+        if (!g_state->preload_path.empty())
+            parse_preload(read_small_file(g_state->preload_path), [&](uint32_t h, uint32_t t) {
+                if (h == hash)
+                    listed = t;
+            });
+        if (listed != 0u && write_preload(hash, listed, true) != 1)
+            logf(true, "VISE::_ITEM_OWN_KIT %08X: preload list not written", hash);
+    } catch (...) {
+        logf(true, "VISE::_ITEM_OWN_KIT %08X: preload list not written", hash);
+    }
     return VISE_OK;
 }
 
@@ -2260,6 +2347,7 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
         {0x5649534557475254ull, &grant_native, "VISE::_WARDROBE_GRANT"},     // "VISEWGRT"
         {0x5649534557475256ull, &grant_v_native, "VISE::_WARDROBE_GRANT_V"}, // "VISEWGRV"
         {0x5649534549505245ull, &info_preload_native, "VISE::_ITEM_INFO_PRELOAD"}, // "VISEIPRE"
+        {0x56495345494B4954ull, &item_own_kit_native, "VISE::_ITEM_OWN_KIT"}, // "VISEIKIT"
         {0x5649534557534C54ull, &slot_of_native, "VISE::_WARDROBE_SLOT_OF"}, // "VISEWSLT"
         {0x564953455341444Cull, &set_add_like_native, "VISE::_ITEM_SET_ADD_LIKE"},      // "VISESADL"
         {0x5649534553414453ull, &set_add_section_native, "VISE::_ITEM_SET_ADD_SECTION"}, // "VISESADS"

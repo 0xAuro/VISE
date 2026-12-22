@@ -43,8 +43,11 @@ Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).
 - **`VISE::_STORE_ITEM_SHOW`:** takes a mod's store item out of the clothing store lists and puts it back, so each store can sell its own selection.
 - **`VISE::_GAME_MEMORY`:** MB of the game's main memory still free, for logs.
 
+- **`VISE::_ITEM_OWN_KIT`:** for mod clothing taken from another character's outfit, whose kit loads later than the item: the item keeps its own kit instead of the template's.
+
 ### Fixed
 
+- **Store menu not opening at the counter (`core/src/native_counter.cpp`, `core/src/native_store.cpp`):** `_STORE_COUNTER_OPEN` skipped racks without a category, and in some stores no rack has one. They count again, and the first store list the menu asks for is taken as that rack's.
 - **Game running out of memory with many mod clothing items (`core/src/native_items.cpp`):** each new item and each item name copied the whole item UI table (about 1 MB), and the old copies are never freed. New items and names now go in together with one copy.
 - **Buying mod clothing in the game's store menu (`core/src/native_items.cpp`):** the purchase's own unlock check refused items without an unlock record (`0xB1362542`). It now answers yes for registered mod items.
 

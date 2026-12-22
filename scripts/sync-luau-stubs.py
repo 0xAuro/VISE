@@ -109,6 +109,7 @@ VISE_BUILTIN_NATIVE_NAMES: frozenset[str] = frozenset(
         "VISE::_WARDROBE_GRANT",
         "VISE::_WARDROBE_GRANT_V",
         "VISE::_ITEM_INFO_PRELOAD",
+        "VISE::_ITEM_OWN_KIT",
         "VISE::_WARDROBE_SLOT_OF",
         "VISE::_ITEM_SET_ADD_LIKE",
         "VISE::_ITEM_SET_ADD_SECTION",

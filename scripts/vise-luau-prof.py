@@ -302,6 +302,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534549505245",
         "signature": "u64,u64->i32",  # item, template -> register before the next save load
     },
+    "VISE::_ITEM_OWN_KIT": {
+        "name": "VISE::_ITEM_OWN_KIT",
+        "hash": "0x56495345494B4954",
+        "signature": "u64->i32",  # item: its own clothing kit, not the template's
+    },
     "VISE::_WARDROBE_SLOT_OF": {
         "name": "VISE::_WARDROBE_SLOT_OF",
         "hash": "0x5649534557534C54",

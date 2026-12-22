@@ -292,6 +292,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.sorted_table COMMAND vise_sorted_table_tests)
     set_tests_properties(vise.offline.core.sorted_table PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_store_redirect_tests store_redirect_tests.cpp)
+    target_link_libraries(vise_store_redirect_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_store_redirect_tests)
+    add_test(NAME vise.offline.core.store_redirect COMMAND vise_store_redirect_tests)
+    set_tests_properties(vise.offline.core.store_redirect PROPERTIES TIMEOUT 15)
+
     add_executable(vise_native_stub_tests native_stub_tests.cpp)
     target_link_libraries(vise_native_stub_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_native_stub_tests)

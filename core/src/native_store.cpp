@@ -9,6 +9,7 @@
 //   0x0ABB8E50  item set db slot (records +0x10, u16 count +0x18, stride 0x28)
 //   0x04D9C140  game allocator (align, size)
 #include <vise/native_store.hpp>
+#include <vise/store_redirect.hpp>
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
 #include <vise/fault_guard.hpp>
 #include <vise/jump_hook.hpp>
@@ -131,7 +132,7 @@ struct State {
     uint32_t open_hits = 0u;
     const uint8_t* spread_db = nullptr;
     const uint8_t* spread_records = nullptr;
-    uint32_t open_only_key = 0u;
+    StoreListGate gate; // the lists a running redirect answers for
     // Outfit fit check (see "outfit fit hook" below).
     JumpHook fit_hook;
     JumpHook fit_ov_hook;
@@ -214,7 +215,7 @@ void end_redirect(State& s) noexcept
 {
     AcquireSRWLockExclusive(&s.redirect_lock);
     s.open_until_ms.store(0u, std::memory_order_release);
-    s.open_only_key = 0u;
+    s.gate.open_all();
     for (std::size_t i = 0; i < s.list_count; ++i)
         s.lists[i].selected.reset();
     ReleaseSRWLockExclusive(&s.redirect_lock);
@@ -236,7 +237,7 @@ uint8_t source_detour(uint32_t item, uint32_t set, uint32_t rules, uint32_t node
     if (const auto* list = find_list(*s, set, node)) {
         const uint64_t until = s->open_until_ms.load(std::memory_order_relaxed);
         const uint64_t now = until != 0u ? ::GetTickCount64() : 0u;
-        if (list->selected.any() && until > now && (s->open_only_key == 0u || s->open_only_key == node)) {
+        if (list->selected.any() && until > now && s->gate.admits(node)) {
             override = true;
             show = it && list->selected.test(index);
             if (until < now + open_keep_ms)
@@ -1117,7 +1118,7 @@ void observe_set_database(const uint8_t* db, const uint8_t* records) noexcept
     AcquireSRWLockExclusive(&s.redirect_lock);
     if (s.spread_db != db || s.spread_records != records) {
         s.open_until_ms.store(0u, std::memory_order_release);
-        s.open_only_key = 0u;
+        s.gate.open_all();
         for (std::size_t i = 0; i < s.list_count; ++i)
             s.lists[i] = {};
         s.list_count = 0u;
@@ -1164,7 +1165,13 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
         return VISE_OK;
     State* s = g_state;
     if (key == 0u || seconds == 0u) {
+        AcquireSRWLockShared(&s->redirect_lock);
+        const bool was = s->open_until_ms.load(std::memory_order_relaxed) != 0u;
+        const uint32_t hits = s->open_hits;
+        ReleaseSRWLockShared(&s->redirect_lock);
         end_redirect(*s);
+        if (was)
+            logf(false, "VISE::_STORE_OPEN_SECTION: redirect off (%u answers given)", hits);
         ctx.set_return_i32(0);
         return VISE_OK;
     }
@@ -1218,14 +1225,14 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
 bool store_redirect_only(uint32_t node_key) noexcept
 {
     State* s = g_state;
-    if (!ready() || node_key == 0u)
+    if (!ready())
         return false;
     bool found = false;
     AcquireSRWLockExclusive(&s->redirect_lock);
     if (s->open_until_ms.load(std::memory_order_relaxed) > ::GetTickCount64()) {
         for (std::size_t i = 0; i < s->list_count; ++i) {
-            if (s->lists[i].key == node_key && s->lists[i].selected.any()) {
-                s->open_only_key = node_key;
+            if ((node_key == 0u || s->lists[i].key == node_key) && s->lists[i].selected.any()) {
+                s->gate.narrow(node_key);
                 found = true;
                 break;
             }
