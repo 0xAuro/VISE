@@ -303,7 +303,9 @@ void set_cursor_hidden(HWND hwnd, bool hide) noexcept
 // ---- Background-safe title screen detection & skip injection ----------------
 
 constexpr int kTitleRgb[3] = {32, 32, 44};
-constexpr int kTitleTol = 8;
+constexpr int kTitleTol = 16;
+constexpr int kTitleBlueTol = 18;
+constexpr uint32_t kTitleMinHits = 6u;
 constexpr uint64_t kTitleFlatMs = 1000;
 constexpr uint64_t kTitleRetryMs = 1500;
 constexpr uint32_t kTitleMaxTries = 12;
@@ -431,12 +433,17 @@ bool ensure_pad_hook() noexcept
 
 bool pixel_matches_title(int r, int g, int b) noexcept
 {
-    return std::abs(r - kTitleRgb[0]) <= kTitleTol && std::abs(g - kTitleRgb[1]) <= kTitleTol &&
-           std::abs(b - kTitleRgb[2]) <= kTitleTol;
+    const bool near_sdr = std::abs(r - kTitleRgb[0]) <= kTitleTol &&
+                          std::abs(g - kTitleRgb[1]) <= kTitleTol &&
+                          std::abs(b - kTitleRgb[2]) <= kTitleBlueTol;
+    const bool dark_slate = r >= 12 && r <= 72 && std::abs(r - g) <= 10 &&
+                            b >= r + 4 && b <= 96;
+    return near_sdr || dark_slate;
 }
 
-// Samples the game's client area even when occluded/unfocused via PrintWindow(PW_RENDERFULLCONTENT),
-// falling back to desktop GetDC when focused if PrintWindow returns blank.
+// Samples a 3x3 interior grid (inset away from corner overlays/perf HUDs and the
+// bottom prompt bar) via PrintWindow(PW_RENDERFULLCONTENT), falling back to desktop
+// GetDC when focused if PrintWindow returns blank.
 bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
 {
     RECT rc{};
@@ -445,6 +452,16 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
 
     const int w = rc.right - rc.left;
     const int h = rc.bottom - rc.top;
+    const int xs[3] = {
+        std::clamp(w * 12 / 100, 10, w - 1),
+        std::clamp(w / 2, 10, w - 1),
+        std::clamp(w * 88 / 100, 10, w - 1),
+    };
+    const int ys[3] = {
+        std::clamp(h * 14 / 100, 10, h - 1),
+        std::clamp(h * 46 / 100, 10, h - 1),
+        std::clamp(h * 78 / 100, 10, h - 1),
+    };
 
     HDC screen_dc = GetDC(nullptr);
     if (!screen_dc)
@@ -468,13 +485,13 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
                 const auto* px = static_cast<const uint8_t*>(bits);
                 uint32_t hits = 0;
                 for (int i = 0; i < 9; ++i) {
-                    const int x = std::clamp((i % 3) * (w - 20) / 2 + 10, 0, w - 1);
-                    const int y = std::clamp((i / 3) * (h - 140) / 2 + 10, 0, h - 1);
+                    const int x = xs[i % 3];
+                    const int y = ys[i / 3];
                     const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
                     if (pixel_matches_title(px[off + 2], px[off + 1], px[off + 0]))
                         ++hits;
                 }
-                matched = hits >= 7u;
+                matched = hits >= kTitleMinHits;
             }
             SelectObject(mem_dc, prev);
         }
@@ -488,8 +505,8 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
         if (ClientToScreen(hwnd, &origin)) {
             uint32_t hits = 0;
             for (int i = 0; i < 9; ++i) {
-                const int x = origin.x + (i % 3) * (w - 20) / 2 + 10;
-                const int y = origin.y + (i / 3) * (h - 140) / 2 + 10;
+                const int x = origin.x + xs[i % 3];
+                const int y = origin.y + ys[i / 3];
                 const COLORREF c = GetPixel(screen_dc, x, y);
                 if (c != CLR_INVALID &&
                     pixel_matches_title(static_cast<int>(c & 0xFF), static_cast<int>((c >> 8) & 0xFF),
@@ -497,7 +514,7 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
                     ++hits;
                 }
             }
-            matched = hits >= 7u;
+            matched = hits >= kTitleMinHits;
         }
     }
 
