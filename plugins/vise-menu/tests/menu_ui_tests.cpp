@@ -2797,8 +2797,45 @@ void test_1021_native_abi_fixes() {
                 CHECK(std::isfinite(dv) && dv >= 0.0f && dv <= 1.0f);
             }
         }
-        CHECK(ext_dirt_calls == 6);
-        CHECK(int_dirt_calls == 4);
+        CHECK(ext_dirt_calls == 5);
+        CHECK(int_dirt_calls == 3);
+
+        const auto check_wash = [&]() {
+            for (const auto hash : {natives::hash::RESET_ALL_VEHICLE_DIRT,
+                                    natives::hash::WASH_DECALS_FROM_VEHICLE,
+                                    natives::hash::REMOVE_DECALS_FROM_VEHICLE}) {
+                const auto* call = find_last_call(hash);
+                const bool wash = hash == natives::hash::WASH_DECALS_FROM_VEHICLE;
+                CHECK(call && call->arg_count == (wash ? 3u : 2u) &&
+                      call->args[0] == mock.veh.lo && call->args[1] == mock.veh.hi &&
+                      (!wash || unpack_f32(call->args[2]) == 1.0f));
+            }
+        };
+        check_wash();
+        const auto* auto_clean = find_row(veh_page, "Auto-Clean");
+        CHECK(auto_clean && auto_clean->on_toggle);
+        auto_clean->on_toggle(true);
+        arep_row->on_toggle(true);
+        const auto original_vehicle = mock.veh;
+        for (int frame = 0; frame < 4; ++frame) {
+            mock.calls.clear();
+            trainer.on_script_tick(0.20);
+            check_wash();
+        }
+        mock.calls.clear();
+        mock.in_vehicle = false;
+        trainer.on_script_tick(0.016);
+        CHECK(!find_last_call(natives::hash::RESET_ALL_VEHICLE_DIRT));
+        mock.in_vehicle = true;
+        mock.veh.lo += 1u;
+        trainer.on_script_tick(0.016);
+        check_wash();
+        max_dirt->on_activate();
+        mock.calls.clear();
+        trainer.on_script_tick(0.016);
+        CHECK(!find_last_call(natives::hash::REMOVE_DECALS_FROM_VEHICLE));
+        mock.veh = original_vehicle;
+        arep_row->on_toggle(false);
 
         // (c) SET_VEHICLE_LIGHTS: Off=1, On=2 (NEVER 0 or >= 3!)
         mock.calls.clear();
@@ -6020,7 +6057,9 @@ void test_round2_zones_vehicle_bodyguards_and_luau() {
 
     CHECK(find_last_call(natives::hash::SET_VEHICLE_FIXED) != nullptr);
     CHECK(find_last_call(natives::hash::RESET_VEHICLE_WHEELS) != nullptr);
-    CHECK(find_last_call(natives::hash::SET_MUD_LEVEL_FOR_VEHICLE) != nullptr);
+    CHECK(find_last_call(natives::hash::RESET_ALL_VEHICLE_DIRT) != nullptr);
+    CHECK(find_last_call(natives::hash::WASH_DECALS_FROM_VEHICLE) != nullptr);
+    CHECK(find_last_call(natives::hash::REMOVE_DECALS_FROM_VEHICLE) != nullptr);
     CHECK(find_last_call(natives::hash::SET_PETROL_LEVEL_FRACTION) != nullptr);
     CHECK(find_last_call(natives::hash::SET_VEHICLE_ON_GROUND_PROPERLY) != nullptr);
     CHECK(find_last_call(natives::hash::SET_ENTITY_ROTATION) != nullptr); // fallback triggered
@@ -7249,6 +7288,13 @@ void test_wave5_kits_atmosphere_compass_and_opacity() {
     struct Wave5Mock {
         vise::NativeHandle ped{0x11112222ULL, 0x33334444ULL};
         uint32_t current_weapon = 0x5875B5DCu; // Klose K17
+        int32_t reserve = 0;
+        bool reject_reserve = false;
+        bool reject_clip = false;
+        bool clamp_clip = false;
+        std::unordered_map<uint64_t, int32_t> loaded;
+        bool use_defaults = false;
+        std::vector<uint64_t> magazines;
         float heading_rad = 1.5707963f;        // 90 deg -> E
         std::vector<Wave5Call> calls;
         std::vector<std::string> toasts;
@@ -7304,8 +7350,60 @@ void test_wave5_kits_atmosphere_compass_and_opacity() {
                     *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(nc->args[2])) = st->current_weapon;
                 }
                 ret_u64(1u);
-            } else if (hash == natives::hash::REFILL_CURRENT_WEAPON_AMMO) {
+            } else if (hash == natives::hash::GET_CURRENT_AMMO_TYPE_FROM_GUID) {
+                CHECK(nc->arg_count == 3 && nc->args[0] == st->ped.lo && nc->args[1] == st->ped.hi);
+                const auto* guid = reinterpret_cast<const vise::NativeHandle*>(nc->args[2]);
+                CHECK(guid && guid->hi == 42);
+                ret_u64(st->use_defaults || guid->lo == 0x4969611Cu ? 0u : 123u);
+            } else if (hash == natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON) {
+                ret_u64(st->use_defaults || nc->args[2] == 0x4969611Cu ? 0u : 789u);
+            } else if (hash == natives::hash::GET_DEFAULT_AMMO_TYPE_FOR_WEAPON) {
+                ret_u64(nc->args[0] == 0x4969611Cu ? 0u : 456u);
+            } else if (hash == natives::hash::GET_MAX_AMMO_BY_TYPE || hash == natives::hash::GET_MAX_AMMO) {
+                CHECK(nc->arg_count == 4 && nc->args[2] != 0);
+                if (hash == natives::hash::GET_MAX_AMMO_BY_TYPE) {
+                    CHECK(nc->args[3] == (st->use_defaults ? 456u : 123u));
+                    if (st->use_defaults) return VISE_OK;
+                } else {
+                    CHECK(nc->args[3] == st->current_weapon);
+                }
+                *reinterpret_cast<int32_t*>(nc->args[2]) = 180;
                 ret_u64(1u);
+            } else if (hash == natives::hash::GET_PED_AMMO_BY_TYPE) {
+                ret_u64(st->reserve);
+            } else if (hash == natives::hash::SET_PED_AMMO_BY_TYPE) {
+                CHECK(nc->arg_count == 5 && nc->args[2] == (st->use_defaults ? 456u : 123u));
+                CHECK(nc->args[3] == 180 && nc->args[4] == 0xE5191663u);
+                if (!st->reject_reserve) st->reserve = static_cast<int32_t>(nc->args[3]);
+            } else if (hash == natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED) {
+                ret_u64(17);
+            } else if (hash == natives::hash::GET_CURRENT_PED_WEAPON_GUID) {
+                CHECK(nc->arg_count == 3 && nc->args[2] % 16 == 0);
+                *reinterpret_cast<vise::NativeHandle*>(nc->args[2]) = {st->current_weapon, 42};
+                ret_u64(1);
+            } else if (hash == natives::hash::INVENTORY_GUID_FROM_ITEM) {
+                CHECK(nc->arg_count == 5 && nc->args[0] == 17 && nc->args[1] == 0);
+                CHECK(nc->args[2] != 0 && nc->args[3] == 0xA1212100u && nc->args[4] != 0);
+                *reinterpret_cast<vise::NativeHandle*>(nc->args[4]) = {nc->args[2], 42};
+                ret_u64(1);
+            } else if (hash == natives::hash::GET_MAX_AMMO_IN_CLIP_BY_GUID) {
+                CHECK(nc->arg_count == 2 && nc->args[0] == 17);
+                ret_u64(st->use_defaults ? 0 : 19);
+            } else if (hash == natives::hash::GET_MAX_AMMO_IN_CLIP) {
+                ret_u64(12);
+            } else if (hash == natives::hash::GET_AMMO_IN_CLIP_BY_INVENTORY_UID) {
+                CHECK(nc->arg_count == 4 && nc->args[0] == st->ped.lo && nc->args[1] == st->ped.hi);
+                const auto* guid = reinterpret_cast<const vise::NativeHandle*>(nc->args[3]);
+                CHECK(guid && guid->hi == 42 && nc->args[2] != 0);
+                *reinterpret_cast<int32_t*>(nc->args[2]) = st->loaded[guid->lo];
+                ret_u64(1);
+            } else if (hash == natives::hash::SET_AMMO_IN_CLIP) {
+                CHECK(nc->arg_count == 4 && nc->args[3] == (st->use_defaults ? 12u : 19u));
+                const auto* guid = reinterpret_cast<const vise::NativeHandle*>(nc->args[2]);
+                CHECK(guid && guid->hi == 42 && guid->lo != 0);
+                st->magazines.push_back(guid->lo);
+                if (!st->reject_clip && !st->clamp_clip) st->loaded[guid->lo] = static_cast<int32_t>(nc->args[3]);
+                ret_u64(!st->reject_clip);
             } else if (hash == natives::hash::GET_CURR_WEATHER_STATE) {
                 if (nc->arg_count >= 3u) {
                     if (nc->args[0] != 0u) *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(nc->args[0])) = natives::joaat32("sunny");
@@ -7404,7 +7502,8 @@ void test_wave5_kits_atmosphere_compass_and_opacity() {
         CHECK(count_calls(natives::hash::IS_WEAPON_VALID) == 4);
         CHECK(count_calls(natives::hash::HAS_PED_GOT_WEAPON) == 4);
         CHECK(count_calls(natives::hash::SET_CURRENT_PED_WEAPON) == 4);
-        CHECK(count_calls(natives::hash::REFILL_CURRENT_WEAPON_AMMO) == 4);
+        CHECK(count_calls(natives::hash::SET_PED_AMMO_BY_TYPE) == 1);
+        CHECK(count_calls(natives::hash::SET_AMMO_IN_CLIP) == 3);
         CHECK(!mock.toasts.empty());
 
         // Activate Heavy Chaos Kit
@@ -7419,13 +7518,61 @@ void test_wave5_kits_atmosphere_compass_and_opacity() {
         // Activate Refill All Ammo
         mock.calls.clear();
         mock.toasts.clear();
+        mock.reserve = 0;
+        mock.magazines.clear();
+        mock.loaded.clear();
         refill_all->on_activate();
         trainer.on_script_tick(0.016);
         CHECK(find_last_call(natives::hash::GET_CURRENT_PED_WEAPON) != nullptr);
-        CHECK(count_calls(natives::hash::REFILL_CURRENT_WEAPON_AMMO) >= 16);
-        const auto* c_restore = find_last_call(natives::hash::SET_CURRENT_PED_WEAPON);
-        CHECK(c_restore != nullptr && static_cast<uint32_t>(c_restore->args[2]) == mock.current_weapon);
+        CHECK(count_calls(natives::hash::SET_CURRENT_PED_WEAPON) == 0);
+        CHECK(count_calls(natives::hash::INVENTORY_GUID_FROM_ITEM) == 14);
+        CHECK(count_calls(natives::hash::GET_CURRENT_PED_WEAPON_GUID) == 1);
+        CHECK(count_calls(natives::hash::SET_PED_AMMO_BY_TYPE) == 1);
+        CHECK(mock.reserve == 180);
+        CHECK(mock.magazines.size() == 15);
+        CHECK(std::count(mock.magazines.begin(), mock.magazines.end(), mock.current_weapon) == 1);
+        CHECK(std::count(mock.magazines.begin(), mock.magazines.end(), 0x9B877501u) == 1);
         CHECK(!mock.toasts.empty());
+
+        const auto* refill = find_row(weap_page, "Refill Current Ammo");
+        CHECK(refill && refill->on_activate);
+        mock.reserve = 0;
+        mock.loaded.clear();
+        mock.use_defaults = true;
+        mock.calls.clear();
+        refill->on_activate();
+        trainer.on_script_tick(0.016);
+        CHECK(count_calls(natives::hash::GET_MAX_AMMO) == 1);
+        CHECK(count_calls(natives::hash::GET_MAX_AMMO_IN_CLIP) == 1);
+        CHECK(mock.reserve == 180 && mock.magazines.back() == mock.current_weapon);
+        CHECK(mock.toasts.back() == "Current weapon ammo refilled");
+        mock.reserve = 0;
+        mock.reject_reserve = true;
+        mock.loaded.clear();
+        mock.calls.clear();
+        mock.toasts.clear();
+        refill->on_activate();
+        for (int frame = 0; frame < 3; ++frame) trainer.on_script_tick(0.016);
+        CHECK(count_calls(natives::hash::SET_PED_AMMO_BY_TYPE) == 1);
+        CHECK(count_calls(natives::hash::SET_AMMO_IN_CLIP) == 0);
+        CHECK(mock.toasts.empty());
+        mock.reserve = 180; // Inventory completion arrives after several frames.
+        trainer.on_script_tick(0.016);
+        CHECK(mock.loaded[mock.current_weapon] == 12);
+        CHECK(mock.toasts.back() == "Current weapon ammo refilled");
+
+        for (int failure = 0; failure < 3; ++failure) {
+            mock.calls.clear();
+            mock.toasts.clear();
+            mock.loaded.clear();
+            mock.reserve = failure == 0 ? 0 : 180;
+            mock.reject_clip = failure == 1;
+            mock.clamp_clip = failure == 2; // SET returns true but readback is still zero.
+            refill->on_activate();
+            for (int frame = 0; frame < 31; ++frame) trainer.on_script_tick(0.016);
+            CHECK(count_calls(natives::hash::SET_PED_AMMO_BY_TYPE) == (failure == 0 ? 1 : 0));
+            CHECK(mock.toasts.size() == 1 && mock.toasts.back() == "Weapon refill not confirmed");
+        }
     }
 
     // 4d. World -> Atmosphere Presets (4 presets + Reset to Live Weather & Clock)
@@ -10648,9 +10795,20 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
                     const uint32_t w = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
                     st->equipped_hashes.push_back(w);
                     st->current_weapon = w;
-                } else if (hash == natives::hash::REFILL_CURRENT_WEAPON_AMMO) {
-                    ++st->refill_calls;
+                } else if (hash == natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON) {
+                    // Equip may have moved on to the last weapon before we poll.
+                    CHECK(nc->arg_count == 3 && nc->args[0] == st->player_ped.lo && nc->args[1] == st->player_ped.hi);
+                    const auto key = static_cast<uint32_t>(nc->args[2]);
+                    CHECK(std::find(st->equipped_hashes.begin(), st->equipped_hashes.end(), key) != st->equipped_hashes.end());
+                    ret_u64(key == 0x304358EDu ? 0u : (key ^ 0x1234u));
+                } else if (hash == natives::hash::GET_MAX_AMMO_BY_TYPE) {
+                    *reinterpret_cast<int32_t*>(nc->args[2]) = 80;
                     ret_u64(1u);
+                } else if (hash == natives::hash::SET_PED_AMMO_BY_TYPE) {
+                    CHECK(nc->arg_count == 5 && nc->args[3] == 80u && nc->args[4] == 0xE5191663u);
+                    const auto key = static_cast<uint32_t>(nc->args[2]) ^ 0x1234u;
+                    CHECK(std::find(st->equipped_hashes.begin(), st->equipped_hashes.end(), key) != st->equipped_hashes.end());
+                    ++st->refill_calls;
                 } else if (hash == natives::hash::REMOVE_ALL_PED_WEAPONS_OF_CATEGORY) {
                     ++st->clear_cat_calls;
                 }
@@ -10718,7 +10876,7 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
         CHECK(mock.clear_cat_calls == 3);
         CHECK(mock.validated_hashes.size() == 5u);
         CHECK(mock.equipped_hashes.size() == 5u);
-        CHECK(mock.refill_calls == 5);
+        CHECK(mock.refill_calls == 4); // The baton has no ammo type.
         for (std::size_t i = 0u; i < kWeaponLoadoutPresets[1].items.size(); ++i) {
             CHECK(mock.equipped_hashes[i] == kWeaponLoadoutPresets[1].items[i].key);
         }

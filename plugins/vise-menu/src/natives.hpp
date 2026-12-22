@@ -418,12 +418,24 @@ inline constexpr uint64_t SET_PED_INFINITE_AMMO_ALL          = 0xB97496400434A90
 inline constexpr uint64_t SET_PED_INFINITE_AMMO_CLIP         = 0x494358BE0455E1F9ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_ALL_PED_WEAPONS_OF_CATEGORY = 0xB6BD7F776A5B4AECULL; // (Ped, i32 carryClass 1..3) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_PED_WEAPONS_OF_TYPE         = 0xEA2BB98924C11E6CULL; // (Ped, i32 carryClass 1..3, u64 unused0) -> void (4 -> 0)
+// Script GUIDs are four packed u32s (01079700 / 010FF7B0), passed by pointer.
+inline constexpr uint64_t GET_CURRENT_AMMO_TYPE_FROM_GUID      = 0xA9A929595062E985ULL; // (Ped, Guid*) -> u32 (3 -> 1)
+inline constexpr uint64_t GET_AMMO_IN_CLIP_BY_INVENTORY_UID   = 0x767F0AE99870FF7AULL; // (Ped, i32* outRounds, Guid*) -> b (4 -> 1)
 inline constexpr uint64_t GET_PED_AMMO_TYPE_FROM_WEAPON      = 0xCD94608B80152C74ULL; // (Ped, u32 weaponHash) -> u32 (3 -> 1)
+inline constexpr uint64_t GET_DEFAULT_AMMO_TYPE_FOR_WEAPON   = 0x70CEED7D1368EFE5ULL; // (u32 weaponHash) -> u32
+inline constexpr uint64_t GET_PED_AMMO_BY_TYPE               = 0xAA86B93EC62DDFCEULL; // (Ped, u32 ammoHash) -> i32
+inline constexpr uint64_t GET_MAX_AMMO_BY_TYPE               = 0x8CB2BC12796D1755ULL; // (Ped, i32* outMax, u32 ammoHash) -> b
+inline constexpr uint64_t GET_CURRENT_PED_WEAPON_GUID        = 0xC498B5E24B6DE1D7ULL; // (Ped, Guid* outGuid) -> b
+inline constexpr uint64_t GET_MAX_AMMO_IN_CLIP               = 0x15769D055C723003ULL; // (Ped, u32 weaponHash) -> i32
+inline constexpr uint64_t GET_MAX_AMMO_IN_CLIP_BY_GUID       = 0x8110F5FB7875F2D7ULL; // (i32 inventory, Guid*) -> i32
+inline constexpr uint64_t SET_AMMO_IN_CLIP                   = 0x29A34B68232D56CBULL; // (Ped, Guid*, i32 rounds) -> b
 inline constexpr uint64_t GET_MAX_AMMO                       = 0x85DF36CC23E9EDD3ULL; // (Ped, i32* outMax, u32 weaponHash) -> b (4 -> 1)
-inline constexpr uint64_t SET_PED_AMMO_BY_TYPE               = 0xEE189281A02E1E0FULL; // (Ped, u32 ammoHash, i32 amount, u32 reason0) -> void (5 -> 0)
-inline constexpr uint64_t REFILL_CURRENT_WEAPON_AMMO         = 0x543FAA0BF5D54848ULL; // (Ped) -> b (2 -> 1)
+inline constexpr uint64_t SET_PED_AMMO_BY_TYPE               = 0xEE189281A02E1E0FULL; // (Ped, u32 ammoHash, i32 amount, u32 addReason) -> void (5 -> 0)
+inline constexpr uint64_t REFILL_CURRENT_WEAPON_AMMO         = 0x543FAA0BF5D54848ULL; // (Ped) -> b (2 -> 1), reload only
 inline constexpr uint64_t ADD_EXPLOSION                      = 0x6256DACF8290A709ULL; // (Vec3, i32, f32, b, b, f32) -> void (7 -> 0)
 inline constexpr uint64_t STOP_FIRE_IN_RANGE                 = 0x42BDE8F724C70DB8ULL; // (Vec3, f32) -> void (3 -> 0)
+inline constexpr uint64_t WASH_DECALS_FROM_VEHICLE           = 0x4DBA312A4981EA48ULL; // (Vehicle, f32 amount) -> void (3 -> 0)
+inline constexpr uint64_t REMOVE_DECALS_FROM_VEHICLE         = 0x28D1EA2EEAD34512ULL; // (Vehicle) -> void (2 -> 0)
 inline constexpr uint64_t REMOVE_DECALS_IN_RANGE             = 0xFD6FD4BF7921A605ULL; // (Vec3, f32) -> void (3 -> 0)
 
 // Inventory (binary-verified 1.0.2.1 INVENTORY:: natives including Story Wardrobe tree)
