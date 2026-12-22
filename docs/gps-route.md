@@ -1,6 +1,6 @@
 # GPS route
 
-`VISE::_START_GPS_ROUTE` draws a route the way a story mission does: in one of the game's GPS slots, in its own colour, to a point or an entity, without touching the player's waypoint.
+`VISE::_START_GPS_ROUTE` draws a route the way a story mission does: in one of the game's GPS slots, in its own colour, to a point or an entity, without touching the player's waypoint. It does not register a destination on the player's waypoint/destination component, so with the game's **Compass** HUD setting on it shows no compass distance. For compass distance, attach the destination to a target blip with `MAP::_PLAYER_ADD_ROUTE_TO_BLIP(0, blip)` (or `GameUI.map.destination.set_blip(blip)`, see [game-ui-framework.md](game-ui-framework.md)); that uses the game's destination route instead of this native's scripted colour and flags.
 
 ```lua
 local COLOR_OBJECTIVE = 0x0490DEB3 -- a mission's pink

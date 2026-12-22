@@ -3,6 +3,11 @@
 // VISE::_START_GPS_ROUTE: a route in one of the game's GPS slots, drawn like a
 // mission's (own colour, not the player's waypoint), to a point or an entity.
 //
+// Does not register a destination on the player's waypoint component; with the
+// Compass HUD setting on there is no compass distance. For that, attach a
+// destination to a blip with MAP::_PLAYER_ADD_ROUTE_TO_BLIP(0, blip) (see
+// docs/gps-route.md).
+//
 // Lua:
 //   local dispatched = vise.native.call("VISE::_START_GPS_ROUTE", "i32,u32,u32,v3,h->i32",
 //                               slot, colour, flags, x, y, z, entity)
