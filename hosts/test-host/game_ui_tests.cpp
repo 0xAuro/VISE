@@ -9123,12 +9123,10 @@ bool test_pause_plugin_callbacks()
     CHECK(game_ui_pause_route(&fake_router, back_ev.data()) == 7);
     CHECK(g_ps.pause_route_calls == 2);
 
-    // A restored index alone cannot arm Accept; a fresh focus delivery is required.
-    CHECK(!runtime.pause_focus_live);
-    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
-    CHECK(harness.select_count == 1);
-    focus_on_pause();
-    // 6. Pressing Accept again re-enters the same pause menu entry cleanly.
+    // 6. Restored focus from set_page_active(..., false, true) re-arms Accept on the
+    //    same top-level router so pressing Accept again immediately re-enters the row
+    //    without requiring the game to emit a redundant FocusGained.
+    CHECK(runtime.pause_focus_live);
     CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
     CHECK(harness.select_count == 2 && runtime.pause_rows[0].custom_page_active);
 
@@ -9303,16 +9301,27 @@ bool test_pause_list_reentry_and_mouse()
         (void)game_ui_pause_route(which, navigate.data());
     };
 
-    // Highlighted clone, outside the dispatch, with no captured router.
-    // Accept must not adopt one (counts on the router are irrelevant).
+    // Mouse click immediately after opening Pause (outside any router dispatch,
+    // before D-pad navigation has captured pause_router): FocusGained arms the
+    // row, and Accept on a live non-empty router adopts it and runs on_select.
+    // A zero-binding router (e.g. uninitialized/phone) is still rejected.
     const uint32_t highlighted = 0x2000u;
     std::memcpy(custom.data() + 0x148u, &highlighted, sizeof(highlighted));
     game_ui_pause_send(custom.data(), focus.data());
     CHECK(runtime.pause_focused == 0);
     CHECK(runtime.pause_router == nullptr);
-    CHECK(!runtime.pause_focus_live && runtime.pause_focus_arm < 0);
-    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(!runtime.pause_focus_live && runtime.pause_focus_arm == 0);
+    CHECK(game_ui_pause_route(phone.data(), accept.data()) == 7);
     CHECK(harness.selects == 0 && runtime.pause_router == nullptr);
+    game_ui_pause_send(custom.data(), focus.data());
+    CHECK(runtime.pause_focus_arm == 0);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 1 && runtime.pause_router == router.data());
+    harness.selects = 0;
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = custom.data();
 
     // Open: Map/Game takes focus inside the pause router. Settled counts stick
     // even though the second binding list is empty at FocusGained.
