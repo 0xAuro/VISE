@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 namespace {
 std::array<std::atomic<SHORT>, 256> physical{};
@@ -13,12 +14,20 @@ HWND window = nullptr;
 bool searching = true;
 int letters = 0;
 int releases = 0;
+int bad_flags = 0;
 
 SHORT WINAPI physical_key(int vk)
 {
     return vk >= 0 && vk < 256 ? physical[static_cast<std::size_t>(vk)].load() : 0;
 }
 HWND WINAPI foreground() { return window; }
+
+BOOL WINAPI test_module(DWORD flags, LPCWSTR name, HMODULE* module)
+{
+    if (!flags && name && std::wcscmp(name, L"xinput1_4.dll") == 0)
+        name = L"native_keyboard_fixture.dll";
+    return GetModuleHandleExW(flags, name, module);
+}
 
 struct ImportPatch {
     void** slot = nullptr;
@@ -67,8 +76,11 @@ struct ImportPatch {
     }
 };
 
-void handler(DWORD vk, WORD, BYTE, BOOL, BOOL, BOOL, BOOL up)
+void handler(DWORD vk, WORD count, BYTE scan, BOOL extended, BOOL alt, BOOL previous, BOOL up)
 {
+    if (count != 1 || scan != (MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xffu) ||
+        extended || previous != up || (vk == VK_RIGHT && !alt))
+        ++bad_flags;
     if (up) { ++releases; return; }
     if (vk == 'A') {
         char text[16]{};
@@ -84,6 +96,8 @@ void search_script()
 {
     while (searching) {
         blockGameInput(VH_BLOCK_KEYBOARD);
+        blockGameKey(VK_ESCAPE);
+        blockGameKey(VK_BACK);
         WAIT(0);
     }
 }
@@ -108,8 +122,18 @@ int test_vicehook_keyboard_search()
     services.live_game = 1u;
     if (!attachment.attach_from_path(path, &services))
         return 1;
-    ImportPatch keys, focus;
-    if (!keys.install(dll, "GetAsyncKeyState", reinterpret_cast<void*>(&physical_key)) ||
+    struct Fixture {
+        HMODULE module = LoadLibraryW(L"native_keyboard_fixture.dll");
+        ~Fixture() { if (module) FreeLibrary(module); }
+    } fixture;
+    if (!fixture.module)
+        return 1;
+    const auto proc = GetProcAddress(fixture.module, "driver_thread_id");
+    DWORD (WINAPI* driver_thread)() = nullptr;
+    std::memcpy(&driver_thread, &proc, sizeof(proc));
+    ImportPatch keys, focus, modules;
+    if (!driver_thread || !modules.install(dll, "GetModuleHandleExW", reinterpret_cast<void*>(&test_module)) ||
+        !keys.install(dll, "GetAsyncKeyState", reinterpret_cast<void*>(&physical_key)) ||
         !focus.install(dll, "GetForegroundWindow", reinterpret_cast<void*>(&foreground)))
         return 1;
     keyboardHandlerRegister(&handler);
@@ -119,8 +143,6 @@ int test_vicehook_keyboard_search()
     const auto tick = [&] { check(core.dispatch(0.016) == VISE_OK); };
     const auto press = [&](int vk) {
         physical[static_cast<std::size_t>(vk)].store(static_cast<SHORT>(0x8000u));
-        tick();
-        Sleep(35);
         tick();
     };
     const auto release = [&](int vk) {
@@ -139,6 +161,14 @@ int test_vicehook_keyboard_search()
         scriptRegister(module, &search_script);
         tick();
         check(attachment.control().key_blocked('A') == 1);
+        // One tick, including a late repeat and release, with game input masked.
+        for (DWORD key : {static_cast<DWORD>('A'), DWORD(VK_BACK), DWORD(VK_RIGHT)}) {
+            check(core.dispatch_key(key, true, VISE_KEY_MOD_ALT) == VISE_OK);
+            check(core.dispatch_key(key, true, VISE_KEY_MOD_ALT | VISE_KEY_MOD_REPEAT) == VISE_OK);
+            check(core.dispatch_key(key, false, VISE_KEY_MOD_ALT) == VISE_OK);
+            tick();
+        }
+        check(letters == 0 && releases == 3 && bad_flags == 0);
         press('A');
         check(letters == 1);
         release('A');
@@ -147,13 +177,17 @@ int test_vicehook_keyboard_search()
         release(VK_BACK);
         check(releases >= 2);
         press(close);
-        check(!searching);
+        check(!searching && bad_flags == 0);
         check(attachment.control().key_blocked('A') == 0);
         release(close);
         scriptUnregister(module);
         tick();
     }
+    for (int i = 0; i < 500 && !driver_thread(); ++i)
+        Sleep(2);
+    check(driver_thread() && driver_thread() != GetCurrentThreadId());
     keyboardHandlerUnregister(&handler);
+    attachment.detach();
     if (failures)
         std::fprintf(stderr, "keyboard search: %d failures\n", failures);
     return failures ? 1 : 0;
@@ -211,6 +245,8 @@ int test_vicehook_keyboard_imports()
         // remain visible in native mods, while the host sees them as released.
         for (int i = 0; i < 3; ++i) {
             blockGameInput(VH_BLOCK_KEYBOARD);
+        blockGameKey(VK_ESCAPE);
+        blockGameKey(VK_BACK);
             for (int vk : {VK_INSERT, VK_F4}) {
                 check(GetAsyncKeyState(vk) == 0);
                 check(GetKeyState(vk) == 0);

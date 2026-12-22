@@ -150,8 +150,14 @@ bool test_load_set_save()
     CHECK(got.generation == 6u && !got.present && got.data.empty());
     write.clear();
     erase.clear();
-    save_blob_state::to_write(write, erase);
+    const auto batch = save_blob_state::to_write(write, erase);
     CHECK(write.empty() && erase.size() == 1u && erase[0] == "stats");
+    CHECK(save_blob_state::report_delete(batch, "stats", "SARC0015"));
+    erase.clear();
+    CHECK(save_blob_state::to_write(write, erase) == batch && erase.size() == 1u);
+    CHECK(!save_blob_state::report_delete(batch, "stats", "SARC0015"));
+    CHECK(save_blob_state::report_delete(batch, "stats", "SARC0016"));
+    CHECK(!save_blob_state::report_delete(batch - 1, "stats", "SARC0017"));
     return true;
 }
 

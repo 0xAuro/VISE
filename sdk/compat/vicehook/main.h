@@ -128,6 +128,8 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
 VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out);
 VH_API BOOL giveWeapon(Ped ped, uint32_t weaponKey);
 VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap);
+/* 0.29.2: 1 fits, 0 incompatible, -1 unknown (including unavailable catalogue). */
+VH_API int vehicleModFits(Vehicle vehicle, uint32_t part);
 VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part);
 VH_API BOOL removeVehiclePart(Vehicle vehicle, uint32_t part);
 

@@ -123,7 +123,10 @@ bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_
 
 // What to write into a story save now: a payload per name to write, and the
 // names whose blob to delete.
-void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase);
+std::uint64_t to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase);
+
+// Record a successfully staged delete once per generation, blob and slot.
+bool report_delete(std::uint64_t generation, const std::string& name, const std::string& container);
 
 // Drops every payload held for the current playthrough and the container a
 // late read would use, then advances the generation by one. Names already

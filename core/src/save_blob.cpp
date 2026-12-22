@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <mutex>
 #include <optional>
+#include <set>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -40,6 +41,7 @@ constexpr std::uint64_t same_load_ms = 60000u;
 
 struct Entry {
     std::string data;
+    std::set<std::string> reported_deletes;
     bool present = false;
     bool known = false; // read for the current generation's load, or asked for before any
 };
@@ -201,6 +203,7 @@ bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_
     s.set_since_read = false;
     for (auto& [name, entry] : s.entries) {
         const auto it = read.find(name);
+        entry.reported_deletes.clear();
         entry.known = it != read.end();
         entry.present = entry.known && it->second.has_value();
         entry.data = entry.present ? *it->second : std::string{};
@@ -208,7 +211,7 @@ bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_
     return true;
 }
 
-void to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase)
+std::uint64_t to_write(std::map<std::string, std::string>& write, std::vector<std::string>& erase)
 {
     State& s = state();
     std::lock_guard lock(s.mutex);
@@ -218,6 +221,18 @@ void to_write(std::map<std::string, std::string>& write, std::vector<std::string
         else if (entry.known)
             erase.push_back(name);
     }
+    return s.generation;
+}
+
+// A successful delete only stages a change in one asynchronous update.
+// Later saves (including retries) must still clear any old slot contents.
+bool report_delete(std::uint64_t generation, const std::string& name, const std::string& container)
+{
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    const auto it = s.entries.find(name);
+    return generation == s.generation && it != s.entries.end() && it->second.known &&
+           !it->second.present && it->second.reported_deletes.insert(container).second;
 }
 
 std::uint64_t reset_for_new_game()
@@ -232,6 +247,7 @@ std::uint64_t reset_for_new_game()
     for (auto& [name, entry] : s.entries) {
         (void)name;
         entry.data.clear();
+        entry.reported_deletes.clear();
         entry.present = false;
         entry.known = true;
     }
@@ -567,7 +583,7 @@ HR __stdcall submit_async(void* self, void* update, void* block)
     if (is_story(name)) {
         std::map<std::string, std::string> write;
         std::vector<std::string> erase;
-        save_blob_state::to_write(write, erase);
+        const auto generation = save_blob_state::to_write(write, erase);
         // A failed write or delete leaves that save's blob as it was; the
         // title's own save goes on regardless.
         for (const auto& [blob, data] : write) {
@@ -578,8 +594,9 @@ HR __stdcall submit_async(void* self, void* update, void* block)
         }
         for (const auto& blob : erase) {
             const HR hr = g_delete_blob(self, update, blob.c_str());
-            logf(hr < 0, "save blob: %s removed from %s (hr 0x%08lX)", blob.c_str(), name.c_str(),
-                 static_cast<unsigned long>(hr));
+            if (hr < 0 || save_blob_state::report_delete(generation, blob, name))
+                logf(hr < 0, "save blob: %s delete %s for %s (hr 0x%08lX)", blob.c_str(),
+                     hr < 0 ? "failed" : "queued", name.c_str(), static_cast<unsigned long>(hr));
         }
     }
     const HR hr = g_submit_async(self, update, block);
