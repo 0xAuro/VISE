@@ -1,3 +1,4 @@
+#include "attach_retry.hpp"
 #include "phase2_probe.hpp"
 #include "provider_session.hpp"
 #include "readable_regions.hpp"
@@ -3523,6 +3524,30 @@ std::size_t clamped_module_slots(std::size_t buf_slots, std::uint32_t need_bytes
     return std::min(buf_slots, static_cast<std::size_t>(need_bytes / slot_bytes));
 }
 
+void test_attach_retry() {
+    vise_vfs::AttachRetry retry;
+    constexpr uint64_t expected[] = {30, 90, 210, 450, 930, 1890, 3810};
+    unsigned attempts = 0;
+    unsigned give_ups = 0;
+    for (uint64_t tick = 0; tick <= 100000; ++tick) {
+        if (!retry.due(tick)) continue;
+        check(attempts < std::size(expected) && tick == expected[attempts],
+              "attach retry uses exponential tick intervals");
+        ++attempts;
+        if (retry.failed(tick)) {
+            ++give_ups;
+            check(tick == 3810, "last retry exhausts the budget");
+        }
+    }
+    check(attempts == std::size(expected) && give_ups == 1, "attach retry stops and reports once");
+    check(!retry.due(UINT64_MAX), "exhausted retry never becomes due again");
+
+    vise_vfs::AttachRetry delayed;
+    check(delayed.due(500), "a delayed hook has an independent budget");
+    check(!delayed.failed(500) && !delayed.due(559) && delayed.due(560),
+          "backoff starts from the actual attempt, without catch-up bursts");
+}
+
 void test_scarlett_loader_module_preference() {
     constexpr uintptr_t kDeadCopy = 0x20EDF500000ull;
     constexpr uintptr_t kLiveModule = 0x7FFC00000000ull;
@@ -3619,6 +3644,7 @@ int main() {
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();
     test_audio_bank_stream_overrides_and_addons();
+    test_attach_retry();
     test_scarlett_loader_module_preference();
 #if defined(_WIN32)
     test_current_process_module_enum();

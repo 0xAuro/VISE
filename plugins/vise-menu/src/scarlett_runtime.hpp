@@ -12,9 +12,8 @@
 
 namespace vise_menu::scarlett {
 
-// Locates the mapped GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) image
-// in the current process address space by validating its PE64 signature, image
-// size (0x0B06D000), and COFF timestamp (0x6AF783D4). Returns 0 if not loaded.
+// Prefer Core's matched 1.0.2.1 image. Without a host base, search once per
+// session for an executable PE64 mapping with the expected timestamp and RVAs.
 [[nodiscard]] uintptr_t game_image_base() noexcept;
 
 // Seeds or clears the cached 1.0.2.1 image base from the ABI 1.2 host target_image

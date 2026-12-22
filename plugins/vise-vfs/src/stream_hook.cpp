@@ -1,4 +1,5 @@
 #include "stream_hook.hpp"
+#include "../../scarlett_image.hpp"
 
 #include "readable_regions.hpp"
 #include <vector>
@@ -12,22 +13,12 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
-// K32EnumProcessModules lives in kernel32 on Win7+. psapi.h maps the
-// EnumProcessModules declaration onto it when PSAPI_VERSION is 2.
-#  if defined(PSAPI_VERSION) && PSAPI_VERSION < 2
-#    undef PSAPI_VERSION
-#  endif
-#  ifndef PSAPI_VERSION
-#    define PSAPI_VERSION 2
-#  endif
-#  include <psapi.h>
 #  include <vise/call_hook.hpp>
 #  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_STREAM_WIN64 0
 #endif
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -67,10 +58,6 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
 }
 
 #if VISE_VFS_STREAM_WIN64
-
-// Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
 
 constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
 constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
@@ -336,173 +323,6 @@ Fn vtable_slot_fn(uintptr_t vtable_addr, std::size_t byte_offset) noexcept {
 bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
     out = 0u;
     return safe_read_bytes(addr, &out, sizeof(out));
-}
-
-bool image_code_is_executable(uintptr_t base) noexcept {
-    // Header pages of a real image are read-only. Probe a known .text RVA so a
-    // read-only copy of the same PE (VODKA maps one) cannot match.
-    if (base > std::numeric_limits<uintptr_t>::max() - kRvaRegisterStreamingFile) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(base + kRvaRegisterStreamingFile), &mbi,
-                      sizeof(mbi))) {
-        return false;
-    }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    switch (mbi.Protect & 0xFFu) {
-    case PAGE_EXECUTE:
-    case PAGE_EXECUTE_READ:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool match_scarlett_image_at(uintptr_t base) noexcept {
-    IMAGE_DOS_HEADER dos{};
-    if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    if (dos.e_lfanew <= 0 || dos.e_lfanew > 0x4000) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-    if (!safe_read_bytes(base + static_cast<uintptr_t>(dos.e_lfanew), &nt, sizeof(nt))) {
-        return false;
-    }
-    if (nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
-    }
-    return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp &&
-           image_code_is_executable(base);
-}
-
-uintptr_t first_matching_module(const HMODULE* mods, size_t count) noexcept {
-    if (mods == nullptr) {
-        return 0u;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(mods[i]);
-        if (base != 0u && match_scarlett_image_at(base)) {
-            return base;
-        }
-    }
-    return 0u;
-}
-
-// Loaded modules, not a raw address walk. Returns 0 when the list is empty or
-// the call fails so the caller can fall through without treating that as a miss.
-uintptr_t find_loaded_scarlett_module() noexcept {
-    constexpr size_t kStackModules = 1024u;
-    constexpr size_t kMaxModules = 65536u;
-    HMODULE mods[kStackModules]{};
-    static_assert(sizeof(mods) == kStackModules * sizeof(HMODULE));
-    static_assert(sizeof(mods) <= static_cast<size_t>(std::numeric_limits<DWORD>::max()));
-
-    DWORD need = 0;
-    if (K32EnumProcessModules(GetCurrentProcess(), mods, static_cast<DWORD>(sizeof(mods)), &need) == FALSE ||
-        need == 0u) {
-        return 0u;
-    }
-
-    const size_t stacked = std::min(kStackModules, static_cast<size_t>(need / sizeof(HMODULE)));
-    if (need <= static_cast<DWORD>(sizeof(mods))) {
-        return first_matching_module(mods, stacked);
-    }
-
-    const uintptr_t early = first_matching_module(mods, stacked);
-    if (early != 0u) {
-        return early;
-    }
-
-    size_t slots = static_cast<size_t>(need / sizeof(HMODULE));
-    if (slots > kMaxModules) {
-        slots = kMaxModules;
-    }
-    if (slots == 0u) {
-        return 0u;
-    }
-
-    try {
-        std::vector<HMODULE> buf(slots);
-        const size_t bytes = buf.size() * sizeof(HMODULE);
-        if (bytes == 0u || bytes > static_cast<size_t>(std::numeric_limits<DWORD>::max())) {
-            return 0u;
-        }
-        DWORD need2 = 0;
-        if (K32EnumProcessModules(GetCurrentProcess(), buf.data(), static_cast<DWORD>(bytes), &need2) == FALSE ||
-            need2 == 0u) {
-            return 0u;
-        }
-        const size_t count = std::min(buf.size(), static_cast<size_t>(need2 / sizeof(HMODULE)));
-        return first_matching_module(buf.data(), count);
-    } catch (...) {
-        return 0u;
-    }
-}
-
-uintptr_t find_scarlett_game_base() noexcept {
-    static std::atomic<uintptr_t> s_cached_base{0u};
-    const uintptr_t cached = s_cached_base.load(std::memory_order_relaxed);
-    if (cached != 0u && match_scarlett_image_at(cached)) {
-        return cached;
-    }
-
-    constexpr uintptr_t kDefaultBase = 0x140000000ULL;
-    if (match_scarlett_image_at(kDefaultBase)) {
-        s_cached_base.store(kDefaultBase, std::memory_order_relaxed);
-        return kDefaultBase;
-    }
-
-    // VODKA maps a read-only copy of this PE below the running larp-image DLL.
-    // The loader list names the live module. A failed or empty enum falls
-    // through to the walk and is not itself a cached miss.
-    const uintptr_t loaded = find_loaded_scarlett_module();
-    if (loaded != 0u) {
-        s_cached_base.store(loaded, std::memory_order_relaxed);
-        return loaded;
-    }
-
-    // Non-LDR loaders never show up above. Prefer a MEM_IMAGE mapping, and
-    // keep the first other executable mapping for a manual map.
-    uintptr_t plain_match = 0u;
-    uintptr_t cursor = 0x10000u;
-    constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
-    while (cursor < kMaxUserAddr) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            break;
-        }
-        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t next = region_base + mbi.RegionSize;
-        if (next <= cursor) {
-            break;
-        }
-        if (mbi.State == MEM_COMMIT &&
-            reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-            match_scarlett_image_at(region_base)) {
-            if (mbi.Type == MEM_IMAGE) {
-                s_cached_base.store(region_base, std::memory_order_relaxed);
-                return region_base;
-            }
-            if (plain_match == 0u) {
-                plain_match = region_base;
-            }
-        }
-        cursor = next;
-    }
-    if (plain_match != 0u) {
-        s_cached_base.store(plain_match, std::memory_order_relaxed);
-    }
-    return plain_match;
 }
 
 // The trampoline pushes nonvolatile registers before resuming the original
@@ -1204,11 +1024,13 @@ StreamHook::~StreamHook() noexcept {
     (void)uninstall();
 }
 
-StreamHookInstallResult StreamHook::install(StreamIndex* index,
+StreamHookInstallResult StreamHook::install(uintptr_t base,
+                                            StreamIndex* index,
                                             StreamLogFn log_fn,
                                             void* log_user,
                                             std::string* out_detail) noexcept {
 #if !VISE_VFS_STREAM_WIN64
+    (void)base;
     (void)index;
     (void)log_fn;
     (void)log_user;
@@ -1220,7 +1042,6 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
         return StreamHookInstallResult::RawStreamerNotReady;
     }
 
-    const uintptr_t base = find_scarlett_game_base();
     if (base == 0u) {
         set_detail_msg(out_detail, "GTA VI 1.0.2.1 (game_scarlett_master.exe) image not mapped yet");
         return StreamHookInstallResult::GameImageNotFound;
@@ -1239,7 +1060,8 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
     // Verify exact 16-byte position-independent prologue at RVA 0x0258E220
     const uintptr_t target_addr = base + kRvaRegisterStreamingFile;
     std::array<uint8_t, 16u> observed_prologue{};
-    if (!safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size()) ||
+    if (!vise::scarlett::executable_code_at(target_addr) ||
+        !safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size()) ||
         observed_prologue != kExpectedRegisterPrologue) {
         set_detail_msg(out_detail, "strPackfileManager::RegisterStreamingFile prologue mismatch at RVA 0x0258E220");
         return StreamHookInstallResult::PrologueMismatch;
@@ -1550,12 +1372,12 @@ bool StreamHook::installed() const noexcept {
 #endif
 }
 
-std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021() noexcept {
+std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021(uintptr_t base) noexcept {
 #if !VISE_VFS_STREAM_WIN64
+    (void)base;
     return {};
 #else
     try {
-        const uintptr_t base = find_scarlett_game_base();
         constexpr uintptr_t kTableBytes = kStreamingModuleTableCount * sizeof(uintptr_t);
         if (base == 0u ||
             base > std::numeric_limits<uintptr_t>::max() - kRvaStreamingModuleTable1021 ||

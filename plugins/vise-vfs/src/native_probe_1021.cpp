@@ -1,4 +1,5 @@
 #include "native_probe_1021.hpp"
+#include "../../scarlett_image.hpp"
 #include <windows.h>
 #include <cstring>
 
@@ -35,12 +36,12 @@ void* NativeProbe1021::select(const char* path) const noexcept {
     IMAGE_NT_HEADERS64 nt{};
     if (!ReadProcessMemory(GetCurrentProcess(), title, &dos, sizeof dos, nullptr) ||
         dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
-        static_cast<unsigned>(dos.e_lfanew) > 0xb06d000u - sizeof nt ||
+        dos.e_lfanew > 0x4000 ||
         !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(image_ + dos.e_lfanew),
                            &nt, sizeof nt, nullptr) ||
         nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt.FileHeader.TimeDateStamp != 0x6af783d4 || nt.OptionalHeader.SizeOfImage != 0xb06d000)
+        !vise::scarlett::checked_image(image_, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp).base)
         return nullptr;
     if (!std::strcmp(path, Phase2Probe<NativeProbe1021>::control_path) &&
         (reinterpret_cast<std::uintptr_t>(device_) != image_ + 0x74533e0 ||

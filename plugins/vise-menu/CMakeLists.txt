@@ -236,6 +236,7 @@ add_library(vise_menu_asi SHARED
     src/overlay_d3d11.cpp
     src/overlay_dx12.cpp
     src/sandbox_toys.cpp
+    ../scarlett_image.cpp
     src/scarlett_runtime.cpp
     src/trainer.cpp
     src/training_levels.cpp
@@ -321,6 +322,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         src/mission_catalog.cpp
         src/save_protection.cpp
         src/sandbox_toys.cpp
+        ../scarlett_image.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
         src/training_levels.cpp

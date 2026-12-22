@@ -7,6 +7,7 @@ if(WIN32)
     add_library(vise_vfs_asi SHARED
         src/plugin_entry.cpp
         src/native_probe_1021.cpp
+        ../scarlett_image.cpp
         src/fidevice_hook.cpp
         src/stream_hook.cpp
         "${PROJECT_SOURCE_DIR}/core/src/call_hook.cpp"

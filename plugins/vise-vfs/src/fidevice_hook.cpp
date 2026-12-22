@@ -1,4 +1,5 @@
 #include "fidevice_hook.hpp"
+#include "../../scarlett_image.hpp"
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_WIN64 1
@@ -9,21 +10,11 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
-// K32EnumProcessModules lives in kernel32 on Win7+. psapi.h maps the
-// EnumProcessModules declaration onto it when PSAPI_VERSION is 2.
-#  if defined(PSAPI_VERSION) && PSAPI_VERSION < 2
-#    undef PSAPI_VERSION
-#  endif
-#  ifndef PSAPI_VERSION
-#    define PSAPI_VERSION 2
-#  endif
-#  include <psapi.h>
 #  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_WIN64 0
 #endif
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,7 +22,6 @@
 #include <limits>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 namespace vise_vfs {
 
@@ -61,10 +51,6 @@ void set_detail(std::string* out, const char* message) noexcept {
 }
 
 #if VISE_VFS_WIN64
-
-// Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
 
 constexpr uintptr_t kRvaGetDeviceThunk    = 0x00968480u; // 16-byte jmp thunk + int3 pad
 constexpr uintptr_t kRvaGetDeviceBody     = 0x00968490u; // real GetDevice body
@@ -129,177 +115,6 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
 #endif
 }
 
-bool image_code_is_executable(uintptr_t base) noexcept {
-    // Header pages of a real image are read-only. Probe a known .text RVA so a
-    // read-only copy of the same PE (VODKA maps one) cannot match.
-    if (base > std::numeric_limits<uintptr_t>::max() - kRvaGetDeviceThunk) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(base + kRvaGetDeviceThunk), &mbi, sizeof(mbi))) {
-        return false;
-    }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    switch (mbi.Protect & 0xFFu) {
-    case PAGE_EXECUTE:
-    case PAGE_EXECUTE_READ:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool match_scarlett_image_at(uintptr_t base) noexcept {
-    IMAGE_DOS_HEADER dos{};
-    if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    if (dos.e_lfanew <= 0 || dos.e_lfanew > 0x4000) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-    if (!safe_read_bytes(base + static_cast<uintptr_t>(dos.e_lfanew), &nt, sizeof(nt))) {
-        return false;
-    }
-    if (nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
-    }
-    return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp &&
-           image_code_is_executable(base);
-}
-
-uintptr_t first_matching_module(const HMODULE* mods, size_t count) noexcept {
-    if (mods == nullptr) {
-        return 0u;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(mods[i]);
-        if (base != 0u && match_scarlett_image_at(base)) {
-            return base;
-        }
-    }
-    return 0u;
-}
-
-// Loaded modules, not a raw address walk. Returns 0 when the list is empty or
-// the call fails so the caller can fall through without treating that as a miss.
-uintptr_t find_loaded_scarlett_module() noexcept {
-    constexpr size_t kStackModules = 1024u;
-    constexpr size_t kMaxModules = 65536u;
-    HMODULE mods[kStackModules]{};
-    static_assert(sizeof(mods) == kStackModules * sizeof(HMODULE));
-    static_assert(sizeof(mods) <= static_cast<size_t>(std::numeric_limits<DWORD>::max()));
-
-    DWORD need = 0;
-    if (K32EnumProcessModules(GetCurrentProcess(), mods, static_cast<DWORD>(sizeof(mods)), &need) == FALSE ||
-        need == 0u) {
-        return 0u;
-    }
-
-    const size_t stacked = std::min(kStackModules, static_cast<size_t>(need / sizeof(HMODULE)));
-    if (need <= static_cast<DWORD>(sizeof(mods))) {
-        return first_matching_module(mods, stacked);
-    }
-
-    const uintptr_t early = first_matching_module(mods, stacked);
-    if (early != 0u) {
-        return early;
-    }
-
-    size_t slots = static_cast<size_t>(need / sizeof(HMODULE));
-    if (slots > kMaxModules) {
-        slots = kMaxModules;
-    }
-    if (slots == 0u) {
-        return 0u;
-    }
-
-    try {
-        std::vector<HMODULE> buf(slots);
-        const size_t bytes = buf.size() * sizeof(HMODULE);
-        if (bytes == 0u || bytes > static_cast<size_t>(std::numeric_limits<DWORD>::max())) {
-            return 0u;
-        }
-        DWORD need2 = 0;
-        if (K32EnumProcessModules(GetCurrentProcess(), buf.data(), static_cast<DWORD>(bytes), &need2) == FALSE ||
-            need2 == 0u) {
-            return 0u;
-        }
-        const size_t count = std::min(buf.size(), static_cast<size_t>(need2 / sizeof(HMODULE)));
-        return first_matching_module(buf.data(), count);
-    } catch (...) {
-        return 0u;
-    }
-}
-
-// Last base found, so the early-attach watcher (polling every 1 ms) doesn't walk the
-// whole address space on every attempt.
-std::atomic<uintptr_t> g_cached_game_base{0u};
-
-uintptr_t find_scarlett_game_base_uncached() noexcept;
-
-uintptr_t find_scarlett_game_base() noexcept {
-    const uintptr_t cached = g_cached_game_base.load(std::memory_order_acquire);
-    if (cached != 0u && match_scarlett_image_at(cached)) {
-        return cached;
-    }
-    const uintptr_t found = find_scarlett_game_base_uncached();
-    g_cached_game_base.store(found, std::memory_order_release);
-    return found;
-}
-
-uintptr_t find_scarlett_game_base_uncached() noexcept {
-    // Fast path: check canonical Xbox/Scarlett load address first
-    constexpr uintptr_t kDefaultBase = 0x140000000ULL;
-    if (match_scarlett_image_at(kDefaultBase)) {
-        return kDefaultBase;
-    }
-
-    // VODKA maps a read-only copy of this PE below the running larp-image DLL.
-    // The loader list names the live module. A failed or empty enum falls
-    // through to the walk and is not itself a cached miss.
-    const uintptr_t loaded = find_loaded_scarlett_module();
-    if (loaded != 0u) {
-        return loaded;
-    }
-
-    // Non-LDR loaders never show up above. Prefer a MEM_IMAGE mapping, and
-    // keep the first other executable mapping for a manual map.
-    uintptr_t plain_match = 0u;
-    uintptr_t cursor = 0x10000u;
-    constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
-    while (cursor < kMaxUserAddr) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            break;
-        }
-        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t next = region_base + mbi.RegionSize;
-        if (next <= cursor) {
-            break;
-        }
-        if (mbi.State == MEM_COMMIT &&
-            reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-            match_scarlett_image_at(region_base)) {
-            if (mbi.Type == MEM_IMAGE) {
-                return region_base;
-            }
-            if (plain_match == 0u) {
-                plain_match = region_base;
-            }
-        }
-        cursor = next;
-    }
-    return plain_match;
-}
-
 FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
     GetDeviceFn original = nullptr;
     VfsIndex* index = nullptr;
@@ -333,23 +148,17 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
 
 } // namespace
 
-uintptr_t verified_title_base() noexcept {
-#if VISE_VFS_WIN64
-    return find_scarlett_game_base();
-#else
-    return 0u;
-#endif
-}
-
 FiDeviceHook::~FiDeviceHook() noexcept {
     (void)uninstall();
 }
 
-HookInstallResult FiDeviceHook::install(VfsIndex* index,
+HookInstallResult FiDeviceHook::install(uintptr_t base,
+                                        VfsIndex* index,
                                         RedirectLogFn log_fn,
                                         void* log_user,
                                         std::string* out_detail) noexcept {
 #if !VISE_VFS_WIN64
+    (void)base;
     (void)index;
     (void)log_fn;
     (void)log_user;
@@ -363,7 +172,6 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
         return HookInstallResult::LocalDeviceNotReady;
     }
 
-    const uintptr_t base = find_scarlett_game_base();
     if (base == 0u) {
         set_detail(out_detail, "GTA VI 1.0.2.1 (game_scarlett_master.exe) image not mapped yet");
         return HookInstallResult::GameImageNotFound;
@@ -389,7 +197,8 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
     // Verify exact 16-byte GetDevice thunk prologue before patching
     const uintptr_t thunk_addr = base + kRvaGetDeviceThunk;
     std::array<uint8_t, 16u> observed_thunk{};
-    if (!safe_read_bytes(thunk_addr, observed_thunk.data(), observed_thunk.size()) ||
+    if (!vise::scarlett::executable_code_at(thunk_addr) ||
+        !safe_read_bytes(thunk_addr, observed_thunk.data(), observed_thunk.size()) ||
         observed_thunk != kExpectedGetDeviceThunk) {
         set_detail(out_detail, "fiDevice::GetDevice thunk prologue mismatch at RVA 0x00968480");
         return HookInstallResult::PrologueMismatch;

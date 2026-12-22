@@ -7,7 +7,6 @@
 #include <string>
 
 namespace vise_vfs {
-uintptr_t verified_title_base() noexcept;
 
 enum class HookInstallResult : uint8_t {
     Installed = 0,
@@ -26,7 +25,7 @@ enum class HookInstallResult : uint8_t {
 // (RVA 0x00968480, 16-byte jump thunk to real body 0x00968490).
 //
 // Zero static executable patching: installs purely in memory, verifies the
-// exact 1.0.2.1 PE64 image fingerprint, thunk bytes, and fiDeviceLocal vtable,
+// thunk bytes and fiDeviceLocal vtable at the resolved 1.0.2.1 base,
 // and restores the original thunk jump on uninstall().
 class FiDeviceHook {
 public:
@@ -36,7 +35,8 @@ public:
     FiDeviceHook(const FiDeviceHook&) = delete;
     FiDeviceHook& operator=(const FiDeviceHook&) = delete;
 
-    [[nodiscard]] HookInstallResult install(VfsIndex* index,
+    [[nodiscard]] HookInstallResult install(uintptr_t base,
+                                            VfsIndex* index,
                                             RedirectLogFn log_fn,
                                             void* log_user,
                                             std::string* out_detail = nullptr) noexcept;

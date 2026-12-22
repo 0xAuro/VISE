@@ -1,3 +1,4 @@
+#include "../../scarlett_image.hpp"
 #include "addon_index.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
@@ -79,6 +80,47 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
+
+void test_scarlett_image_cache() {
+    using namespace vise::scarlett;
+    constexpr uintptr_t base = 0x140000000ull;
+    constexpr uint32_t timestamp = 0x6AF783D4u;
+    constexpr uint64_t patched = 188571648u;
+    ImageCache cache;
+    unsigned walks = 0;
+    unsigned checks = 0;
+    Image mapped{};
+    const auto lookup = [&](uint64_t ms) {
+        return cache.resolve(ms, [&] { ++walks; return mapped; },
+                             [&](Image) { ++checks; return mapped.base != 0; });
+    };
+    cache.set_host(base, 0x0B06D000u, timestamp);
+    CHECK(lookup(0).base == base);
+    cache.set_host(base, patched, timestamp);
+    const auto image = lookup(60000);
+    CHECK(image.base == base && image.size == patched);
+    CHECK(image.contains(patched - 8u, 8u));
+    CHECK(!image.contains(patched - 7u, 8u));
+    CHECK(!image.contains(patched));
+    CHECK(walks == 0 && checks == 0);
+    CHECK(checked_image(base, patched, timestamp + 1u).base == 0);
+    CHECK(checked_image(base, 4096u, timestamp).base == 0);
+    CHECK(checked_image(UINT64_MAX, patched, timestamp).base == 0);
+
+    cache.set_host(0, 0, 0);
+    CHECK(lookup(0).base == 0 && lookup(600000).base == 0);
+    CHECK(walks == 1 && checks == 0);
+    cache.set_host(base, patched, timestamp);
+    CHECK(lookup(700000).base == base && walks == 1);
+
+    cache.set_host(0, 0, 0);
+    mapped = checked_image(base, patched, timestamp);
+    CHECK(lookup(0).base == base && lookup(100).size == patched);
+    CHECK(lookup(5000).base == base && checks == 1);
+    mapped = {};
+    CHECK(lookup(10000).base == 0 && lookup(20000).base == 0);
+    CHECK(walks == 2 && checks == 2);
+}
 
 void test_core_attribute_writes_and_restore() {
     using namespace vise_menu;
@@ -6269,6 +6311,7 @@ void test_animal_controls_logic() {
 } // namespace
 
 int main() {
+    test_scarlett_image_cache();
     test_core_attribute_writes_and_restore();
     {
         ScopedTempDir fixture("addon_profiles");

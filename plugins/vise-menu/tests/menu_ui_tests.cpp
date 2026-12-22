@@ -16179,6 +16179,12 @@ void test_world_chaos_menu() {
 int run_hover_preview_tests();
 
 int main() {
+    // No PE at this address. The runtime must use Core's patched image directly.
+    constexpr uintptr_t host_base = 0x170000000ull;
+    vise_menu::scarlett::set_host_target_image(host_base, 188571648u, 0x6AF783D4u);
+    CHECK(vise_menu::scarlett::game_image_base() == host_base);
+    vise_menu::scarlett::clear_host_target_image();
+
     g_failures += run_hover_preview_tests();
     test_save_protection_warning();
     test_save_warning_settings_row();

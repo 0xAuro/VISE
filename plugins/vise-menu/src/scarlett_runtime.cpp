@@ -1,4 +1,5 @@
 #include "scarlett_runtime.hpp"
+#include "../../scarlett_image.hpp"
 #include "carry_spawner_logic.hpp"
 #include "first_person_controller.hpp"
 #include "ped_catalog_data.hpp"
@@ -34,10 +35,6 @@
 namespace vise_menu::scarlett {
 
 namespace {
-
-// GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) PE64 fingerprint.
-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
 
 // Verified 1.0.2.1 RVAs.
 constexpr uintptr_t kRvaEntityGuidLookup     = 0x004372D0u;
@@ -111,18 +108,17 @@ constexpr uintptr_t kRvaLookDestroyNop          = 0x00004380u;
 constexpr uint32_t  kPedBodyType0Key            = 0xF6A70676u;
 
 
-std::atomic<uintptr_t> g_cached_base{0};
-std::atomic<uint64_t> g_cached_base_verified_ms{0};
-std::atomic<uint64_t> g_last_base_miss_ms{0};
-std::atomic<bool> g_cached_base_from_host{false};
+vise::scarlett::ImageCache g_image;
+
+vise::scarlett::Image game_image() noexcept {
+    return vise::scarlett::resolve_image(g_image);
+}
+
 // Plate RVA exec gate, keyed by image base. 1 = the four read targets are executable,
 // -1 = checked and not. Success sticks for that base so driving does not re-query.
 std::atomic<uintptr_t> g_plate_read_exec_base{0};
 std::atomic<int> g_plate_read_exec_state{0};
 std::atomic<uint64_t> g_plate_read_exec_checked_ms{0};
-
-constexpr uint64_t kImageBaseReverifyIntervalMs = 5000u;
-constexpr uint64_t kImageBaseMissBackoffMs      = 2000u;
 
 constexpr uintptr_t kMaxUserAddress = 0x00007FFFFFFEFFFFull;
 constexpr DWORD kReadProtectMask =
@@ -330,67 +326,6 @@ bool safe_write(uintptr_t addr, const T& value) noexcept {
 template <typename T>
 bool safe_write_cached(uintptr_t addr, const T& value, WritableRegionCache& cache) noexcept {
     return safe_write_bytes_cached(addr, &value, sizeof(T), cache);
-}
-
-bool check_pe_matches_scarlett_in_region(uintptr_t base, size_t region_size) noexcept {
-    if (region_size < sizeof(IMAGE_DOS_HEADER)) {
-        return false;
-    }
-    IMAGE_DOS_HEADER dos{};
-#if defined(_MSC_VER)
-    __try {
-        const auto* probe = reinterpret_cast<const unsigned char*>(base);
-        if (probe[0] != 'M' || probe[1] != 'Z') {
-            return false;
-        }
-        std::memcpy(&dos, reinterpret_cast<const void*>(base), sizeof(dos));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-#else
-    const auto* probe = reinterpret_cast<const unsigned char*>(base);
-    if (probe[0] != 'M' || probe[1] != 'Z') {
-        return false;
-    }
-    std::memcpy(&dos, reinterpret_cast<const void*>(base), sizeof(dos));
-#endif
-    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 || dos.e_lfanew > 0x1000) {
-        return false;
-    }
-    const size_t nt_off = static_cast<size_t>(dos.e_lfanew);
-    if (nt_off + sizeof(IMAGE_NT_HEADERS64) > region_size) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-#if defined(_MSC_VER)
-    __try {
-        std::memcpy(&nt, reinterpret_cast<const void*>(base + nt_off), sizeof(nt));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-#else
-    std::memcpy(&nt, reinterpret_cast<const void*>(base + nt_off), sizeof(nt));
-#endif
-    return nt.Signature == IMAGE_NT_SIGNATURE &&
-           nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-           nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
-}
-
-bool check_pe_matches_scarlett(uintptr_t base) noexcept {
-    IMAGE_DOS_HEADER dos{};
-    if (!safe_read(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
-        dos.e_lfanew < 0 || dos.e_lfanew > 0x1000) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-    if (!safe_read(base + static_cast<uintptr_t>(dos.e_lfanew), nt)) {
-        return false;
-    }
-    return nt.Signature == IMAGE_NT_SIGNATURE &&
-           nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-           nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
 }
 
 // ---------------------------------------------------------------------------
@@ -911,6 +846,7 @@ struct PlateReadRegions {
 thread_local PlateReadRegions g_plate_regions{};
 
 bool plate_read_exec_ready(uintptr_t base) noexcept {
+    constexpr uint64_t kPlateRecheckMs = 5000u;
     if (base == 0u) {
         return false;
     }
@@ -922,7 +858,7 @@ bool plate_read_exec_ready(uintptr_t base) noexcept {
         }
         if (state < 0) {
             const uint64_t checked = g_plate_read_exec_checked_ms.load(std::memory_order_acquire);
-            if (checked != 0u && (now - checked) < kImageBaseReverifyIntervalMs) {
+            if (checked != 0u && (now - checked) < kPlateRecheckMs) {
                 return false;
             }
         }
@@ -1244,9 +1180,9 @@ uintptr_t script_program_getter(uintptr_t base, uintptr_t ctx) noexcept {
     constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
     uintptr_t vtbl = 0u;
     uintptr_t getter = 0u;
-    if (!safe_read(ctx, vtbl) || vtbl < base || vtbl - base > kScarlettImageSize - getter_end ||
+    if (!safe_read(ctx, vtbl) || vtbl < base || !game_image().contains(vtbl - base, getter_end) ||
         !safe_read(vtbl + 0x20u, getter) || getter < base ||
-        getter - base >= kScarlettImageSize || !is_exec_rva(getter - base)) {
+        !is_exec_rva(getter - base)) {
         return 0u;
     }
 
@@ -1416,77 +1352,23 @@ bool finite_vec3(vise::Vec3 v) noexcept {
 } // namespace
 
 void set_host_target_image(uintptr_t base, uint64_t image_size, uint32_t coff_timestamp) noexcept {
-    if (base != 0u &&
-        image_size == static_cast<uint64_t>(kScarlettImageSize) &&
-        coff_timestamp == static_cast<uint32_t>(kScarlettTimestamp)) {
-        g_cached_base.store(base, std::memory_order_release);
-        g_cached_base_verified_ms.store(GetTickCount64(), std::memory_order_release);
-        g_last_base_miss_ms.store(0u, std::memory_order_release);
-        g_cached_base_from_host.store(true, std::memory_order_release);
-    }
+    g_image.set_host(base, image_size, coff_timestamp);
 }
 
 void clear_host_target_image() noexcept {
-    if (g_cached_base_from_host.exchange(false, std::memory_order_acq_rel)) {
-        g_cached_base.store(0u, std::memory_order_release);
-        g_cached_base_verified_ms.store(0u, std::memory_order_release);
-    }
-    g_last_base_miss_ms.store(0u, std::memory_order_release);
+    g_image.set_host(0u, 0u, 0u);
 }
 
 uintptr_t game_image_base() noexcept {
-    const uint64_t now_ms = GetTickCount64();
-    const uintptr_t cached = g_cached_base.load(std::memory_order_acquire);
-    if (cached != 0u) {
-        const uint64_t verified_ms = g_cached_base_verified_ms.load(std::memory_order_acquire);
-        if (verified_ms != 0u && (now_ms - verified_ms) < kImageBaseReverifyIntervalMs) {
-            return cached;
-        }
-        if (g_cached_base_from_host.load(std::memory_order_acquire) || check_pe_matches_scarlett(cached)) {
-            g_cached_base_verified_ms.store(now_ms, std::memory_order_release);
-            return cached;
-        }
-        g_cached_base.store(0u, std::memory_order_release);
-        g_cached_base_verified_ms.store(0u, std::memory_order_release);
-    }
-
-    const uint64_t last_miss = g_last_base_miss_ms.load(std::memory_order_acquire);
-    if (last_miss != 0u && (now_ms - last_miss) < kImageBaseMissBackoffMs) {
-        return 0u;
-    }
-
-    uintptr_t cursor = 0x10000u;
-    MEMORY_BASIC_INFORMATION mbi{};
-    while (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) != 0u) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t next = base + mbi.RegionSize;
-        if (mbi.State == MEM_COMMIT &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-            (mbi.Protect & kReadProtectMask) != 0u &&
-            mbi.RegionSize >= 4096u) {
-            if (check_pe_matches_scarlett_in_region(base, mbi.RegionSize)) {
-                g_cached_base.store(base, std::memory_order_release);
-                g_cached_base_verified_ms.store(now_ms, std::memory_order_release);
-                g_last_base_miss_ms.store(0u, std::memory_order_release);
-                g_cached_base_from_host.store(false, std::memory_order_release);
-                return base;
-            }
-        }
-        if (next <= cursor) {
-            break;
-        }
-        cursor = next;
-    }
-
-    g_last_base_miss_ms.store(now_ms, std::memory_order_release);
-    return 0u;
+    return game_image().base;
 }
 
 bool is_exec_rva(uintptr_t rva) noexcept {
-    const uintptr_t base = game_image_base();
-    if (base == 0u || rva >= kScarlettImageSize) {
+    const auto image = game_image();
+    if (!image.contains(rva)) {
         return false;
     }
+    const uintptr_t base = image.base;
     const uintptr_t addr = base + rva;
     static std::atomic<uintptr_t> s_exec_base{0u};
     static std::atomic<uintptr_t> s_exec_end{0u};
@@ -1834,7 +1716,7 @@ static bool pool_entity_guid_ready_for_exists_cached(uintptr_t base,
     uintptr_t exists_method = 0u;
     uint32_t current_state = 0u;
     if (!safe_read_cached(entity_addr, vtable, storage_cache) || vtable < base ||
-        vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
+        !game_image().contains(vtable - base, 2u * sizeof(uintptr_t)) ||
         !safe_read_cached(vtable + sizeof(uintptr_t), exists_method, vtable_cache) || exists_method < base ||
         !is_exec_rva(exists_method - base) ||
         !safe_read_cached(slots_ptr + slot_index * sizeof(uint32_t), current_state, slots_cache) ||
@@ -1967,7 +1849,7 @@ int find_spawned_vehicle(const natives::Invoker& inv,
         uintptr_t exists_method = 0u;
         uint32_t current_state = 0u;
         if (!safe_read(entity_addr, vtable) || vtable < base ||
-            vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
+            !game_image().contains(vtable - base, 2u * sizeof(uintptr_t)) ||
             !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
             !is_exec_rva(exists_method - base) ||
             !safe_read(raw.slots + i * sizeof(uint32_t), current_state) || current_state != after[i] ||
@@ -4341,7 +4223,7 @@ struct ProgramLend {
             if (!safe_read(ctx + static_cast<uintptr_t>(off), p) || p < 0x10000u) {
                 return 0u;
             }
-            if (p == ctx || p == own || (p >= base && p < base + kScarlettImageSize) ||
+            if (p == ctx || p == own || (p >= base && game_image().contains(p - base)) ||
                 !is_readable_region(p, 0x100u) || looks_like_script_program(p)) {
                 return 0u;
             }
