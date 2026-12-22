@@ -890,6 +890,11 @@ typedef struct vise_gameui_api_v1 {
      * could not be wrapped. A pause-menu New Game does not read a save, so
      * nothing else clears that state. */
     vise_status_t (VISE_CALL* save_data_reset)(void* ctx, uint64_t* out_generation);
+
+    /* Check size before use. Set (1) or clear (0) the notification dot for
+     * a phone_app_add id. Visible tiles update immediately. Other tiles
+     * use the saved value on their next fill or page turn. */
+    vise_status_t (VISE_CALL* phone_app_dot)(void* ctx, uint32_t id, int32_t on);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

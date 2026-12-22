@@ -136,6 +136,8 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 `phone_screen_state` and `phone_overlay_set` follow `text_clear`.
 The `phone_contact_callable_*` entries follow `phone_overlay_set`;
 `text_override`, `phone_select_watch` and `phone_select_poll` follow `picture_source` (after the `prompt_show_for`, `prompt_shown` and `picture_key` entries).
+`phone_app_dot(ctx, id, on)` follows `save_data_reset`. Pass the registered tile ID
+and 1 to show its notification dot or 0 to clear it.
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns

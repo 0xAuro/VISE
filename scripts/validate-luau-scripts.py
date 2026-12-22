@@ -2975,6 +2975,7 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "app_remove",
             "app_poll",
             "app_lock",
+            "app_dot",
             "label_watch",
             "label_show",
             "label_rows",

@@ -2519,6 +2519,7 @@ private:
     static int gameui_phone_messages(lua_State*);
     static int gameui_phone_reminders(lua_State*);
     static int gameui_phone_app_lock(lua_State*);
+    static int gameui_phone_app_dot(lua_State*);
     static int gameui_phone_label_watch(lua_State*);
     static int gameui_phone_label_show(lua_State*);
     static int gameui_phone_label_rows(lua_State*);
@@ -3719,6 +3720,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "reminders");
     lua_pushcfunction(vm, gameui_phone_app_lock, "vise.gameui.phone.app_lock");
     lua_setfield(vm, -2, "app_lock");
+    lua_pushcfunction(vm, gameui_phone_app_dot, "vise.gameui.phone.app_dot");
+    lua_setfield(vm, -2, "app_dot");
     lua_pushcfunction(vm, gameui_phone_label_watch, "vise.gameui.phone.label_watch");
     lua_setfield(vm, -2, "label_watch");
     lua_pushcfunction(vm, gameui_phone_label_show, "vise.gameui.phone.label_show");
@@ -11533,6 +11536,23 @@ int Script::gameui_phone_app_lock(lua_State* vm)
     if (std::find(owned.begin(), owned.end(), id) == owned.end())
         return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
     return push_gameui_ok(vm, bridge->phone_app_lock(bridge->ctx, id, lua_toboolean(vm, 2) ? 1 : 0));
+}
+
+int Script::gameui_phone_app_dot(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_app_dot),
+                           sizeof(bridge->phone_app_dot)) || !bridge->phone_app_dot)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id) || lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_phone_apps_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    return push_gameui_ok(vm, bridge->phone_app_dot(bridge->ctx, id, lua_toboolean(vm, 2) ? 1 : 0));
 }
 
 // A label hash: a nonzero 32-bit number.

@@ -1264,6 +1264,7 @@ def build_luau_definitions(
             '    -- Unavailable on 1.0.2.1; returns (false, "not_supported").',
             "    reminders: () -> (boolean, string?),",
             "    app_lock: (id: number, locked: boolean) -> (boolean, string?),",
+            "    app_dot: (id: number, on: boolean) -> (boolean, string?),",
             "    label_watch: (hash: number, on: boolean?) -> (boolean, string?),",
             "    label_show: (hash: number, shown: number) -> (boolean, string?),",
             "    label_rows: (hash: number, on: boolean?, header: boolean?) -> (boolean, string?),",
