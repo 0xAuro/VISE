@@ -20787,6 +20787,31 @@ void pause_parent_thunk(void* user) noexcept
     call.parent = read_pointer(call.widget, pause_row_parent_offset);
 }
 
+struct PauseLabelMatchCall {
+    GameUiRuntime* runtime = nullptr;
+    void* widget = nullptr;
+    uint32_t label = 0u;
+    bool matched = false;
+};
+
+void pause_label_match_thunk(void* user) noexcept
+{
+    auto& call = *static_cast<PauseLabelMatchCall*>(user);
+    if (!call.runtime || !call.widget || call.label == 0u ||
+        !widget_class_is(*call.runtime, call.widget, pause_row_vtable_rva))
+        return;
+    void* text_widget = nullptr;
+    call.matched = find_text_with_hash(*call.runtime, call.widget, call.label, 0u, &text_widget);
+}
+
+// Re-identifies a surviving custom pause row after a native submenu (such as
+// Settings) temporarily hid the pause list without rebuilding its widgets.
+bool pause_widget_matches_label(GameUiRuntime& runtime, void* widget, uint32_t label) noexcept
+{
+    PauseLabelMatchCall call{&runtime, widget, label, false};
+    return !invoke_guarded(pause_label_match_thunk, &call).faulted && call.matched;
+}
+
 // A stock row of the pause list: the row vtable and the same non-null parent as
 // one of our clones. Game/Settings submenu rows use another parent. A null
 // parent is never the list (an unattached test widget must not capture it).
@@ -20875,6 +20900,17 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
                 if (row.active && row.widget == widget) {
                     focused = static_cast<int32_t>(i);
                     break;
+                }
+            }
+            if (focused < 0 && offset == pause_focus_gained_rva) {
+                for (std::size_t i = 0u; i < runtime->pause_rows.size(); ++i) {
+                    auto& row = runtime->pause_rows[i];
+                    if (row.active && !row.widget && row.label != 0u &&
+                        pause_widget_matches_label(*runtime, widget, row.label)) {
+                        row.widget = widget;
+                        focused = static_cast<int32_t>(i);
+                        break;
+                    }
                 }
             }
             if (offset == pause_focus_gained_rva) {
