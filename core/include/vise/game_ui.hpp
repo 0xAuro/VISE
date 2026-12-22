@@ -895,6 +895,15 @@ typedef struct vise_gameui_api_v1 {
      * a phone_app_add id. Visible tiles update immediately. Other tiles
      * use the saved value on their next fill or page turn. */
     vise_status_t (VISE_CALL* phone_app_dot)(void* ctx, uint32_t id, int32_t on);
+
+    /* Check size before use. Closes the native Pause Menu cleanly without
+     * synthesizing keyboard or gamepad input (thread-safe: enqueues the title's
+     * close-UI-apps command onto the UI thread). Safe to call from any thread
+     * while the Pause Menu is open. Returns VISE_OK when the close request was
+     * accepted, VISE_ERR_UNAVAILABLE when the Pause Menu is not open or the UI
+     * app manager is not active, or VISE_ERR_NOT_SUPPORTED when the close
+     * symbol could not be verified on this build. */
+    vise_status_t (VISE_CALL* pause_close)(void* ctx);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

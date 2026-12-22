@@ -124,6 +124,8 @@ struct GameUiGame {
     void* (*pause_is_panel)(void* node) = nullptr;
     // Portable hosts can inject visibility; production reads the verified screen table.
     bool (*pause_is_open)() = nullptr;
+    // UIAPPS::_CLOSE_ALL_UIAPPS impl (0x44F8570): thread-safe enqueue of CloseAllUiApps.
+    uint8_t (*pause_close_all)() = nullptr;
 
     // Settings rows: the native rows builder (byte-checked before use).
     int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
@@ -390,6 +392,8 @@ struct GameUiRuntime {
     std::atomic<bool> radio_disabled{false};
     bool pause_symbols_ok = false;
     std::atomic<bool> pause_ready{false};    // symbols + the four pause detours
+    std::atomic<bool> pause_close_ready{false};
+    std::atomic<bool> pause_close_disabled{false};
     bool settings_symbols_ok = false;
     std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
     std::atomic<bool> hud_disabled{false};

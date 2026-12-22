@@ -12524,6 +12524,52 @@ bool test_game_input_fallback_gate()
 
 } // namespace
 
+bool test_pause_close()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api != nullptr && api->pause_close != nullptr);
+    CHECK(api->pause_close(nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->pause_close(api->ctx) == VISE_ERR_NOT_SUPPORTED);
+
+    static bool s_open = false;
+    static uint8_t s_ret = 1u;
+    static int s_calls = 0;
+    s_open = false;
+    s_ret = 1u;
+    s_calls = 0;
+
+    runtime.game.pause_is_open = []() noexcept -> bool { return s_open; };
+    runtime.game.pause_close_all = []() noexcept -> uint8_t {
+        ++s_calls;
+        return s_ret;
+    };
+    runtime.pause_close_ready.store(true, std::memory_order_release);
+
+    // Pause menu not open: must not call close_all.
+    CHECK(api->pause_close(api->ctx) == VISE_ERR_UNAVAILABLE);
+    CHECK(s_calls == 0);
+
+    // Pause menu open, close_all succeeds.
+    s_open = true;
+    s_ret = 1u;
+    CHECK(api->pause_close(api->ctx) == VISE_OK);
+    CHECK(s_calls == 1);
+
+    // Pause menu open, UI app manager absent (close_all returns 0).
+    s_ret = 0u;
+    CHECK(api->pause_close(api->ctx) == VISE_ERR_UNAVAILABLE);
+    CHECK(s_calls == 2);
+
+    // Disabled after a fault returns NOT_SUPPORTED without invoking again.
+    runtime.pause_close_disabled.store(true, std::memory_order_release);
+    CHECK(api->pause_close(api->ctx) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(s_calls == 2);
+    return true;
+}
+
 int main()
 {
     if (!test_game_input_fallback_gate())
@@ -12611,7 +12657,8 @@ int main()
 #endif
         !test_map_style_limits() ||
         !test_map_row_list_state() || !test_map_row_heap_ops() ||
-        !test_nested_map_strip() || !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot()) {
+        !test_nested_map_strip() || !test_map_row_registry_and_styles() || !test_prompt_stack_snapshot() ||
+        !test_pause_close()) {
         return 1;
     }
     std::printf("game_ui tests passed\n");
