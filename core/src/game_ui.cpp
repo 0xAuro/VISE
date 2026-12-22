@@ -78,6 +78,8 @@ constexpr uint32_t hud_ctor_type11_rva = 0x5A7A130u;
 constexpr uint32_t hud_ctor_type12_rva = 0x237F0E0u;
 constexpr uint32_t prompt_lookup_rva = 0x29E8D30u;
 constexpr uint32_t prompt_set_text_rva = 0x508D30u;
+constexpr uint32_t prompt_manager_slot_rva = 0xA9B3E18u;
+constexpr uint32_t prompt_inputs_rva = 0x4FBD200u;
 constexpr uint32_t picture_create_texture_rva = 0x34BEB0u;
 constexpr uint32_t picture_make_dictionary_rva = 0x1D5A370u;
 constexpr uint32_t picture_add_texture_rva = 0x5C061F0u;
@@ -246,6 +248,17 @@ constexpr SymbolSpec hud_symbols[] = {
 constexpr SymbolSpec prompt_symbols[] = {
     {"prompt.lookup", prompt_lookup_rva, "56 48 83 EC 20 E8"},
     {"prompt.set_text", prompt_set_text_rva, "48 85 C9 74 12 4D 85 C0 75 05 E9"},
+};
+
+// Camera update loads the manager, its active count and pointer array, then
+// calls 0xBC3240 to look up a row by hash. Verify the RIP displacement too.
+constexpr SymbolSpec prompt_stack_symbols[] = {
+    {"prompt.active", 0x4224167u,
+     "48 8B 05 AA FC 78 06 8B 88 F4 0B 00 00 48 8B 90 F8 0B 00 00 E8 C0 F0 99 FC"},
+    {"prompt.row", 0xBC324Eu, "48 8B 3C CA 44 39 47 24 74 13"},
+    {"prompt.linked", 0x502F70u, "8A 81 DC 00 00 00 24 10 C0 E8 04 C3"},
+    {"prompt.inputs", prompt_inputs_rva,
+     "41 57 41 56 56 57 53 48 83 EC 30 83 79 40 00 40 B6 01 7E 6D"},
 };
 
 constexpr SymbolSpec picture_symbols[] = {
@@ -21323,8 +21336,117 @@ vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept
     return VISE_OK;
 }
 
+namespace {
+
+constexpr size_t active_prompt_capacity = 64; // inline array at manager + 0xC00
+
+struct PromptStackSample {
+    const void* slot;
+    std::array<const void*, active_prompt_capacity> rows{};
+    size_t count = 0;
+};
+
+void sample_prompt_stack(void* user) noexcept
+{
+    auto& sample = *static_cast<PromptStackSample*>(user);
+    const auto* manager = read_pointer(sample.slot, 0);
+    if (!manager)
+        return;
+
+    // +0xAC/+0xB0 is the registration pool, including background HUD work.
+    // Follow the camera's active list, even for rows that bypass 0x417E80.
+    const auto capacity = read_u32(manager, 0xBF0);
+    const auto count = read_u32(manager, 0xBF4);
+    const auto* rows = read_pointer(manager, 0xBF8);
+    if (!rows || count > capacity || capacity > sample.rows.size())
+        return;
+    std::memcpy(sample.rows.data(), rows, count * sizeof(void*));
+    sample.count = count;
+}
+
+struct PromptRow {
+    const void* row;
+    bool (*inputs_available)(const void*);
+    uint32_t hash = 0;
+    bool linked = false;
+};
+
+void sample_prompt_row(void* user) noexcept
+{
+    auto& sample = *static_cast<PromptRow*>(user);
+    // Mirror the camera's 0xBC326B predicate without dispatching through
+    // a game vtable. The linked prompt has up to four input records at +0x30.
+    sample.linked = (read_u8(sample.row, 0xDC) & 0x10u) != 0;
+    if (sample.linked) {
+        const auto* prompt = read_pointer(sample.row, 0x1F0);
+        if (!prompt || read_u32(prompt, 0xBD8) != 0)
+            return;
+        const auto inputs = read_u32(prompt, 0x40);
+        if (inputs > 4 || (inputs && !(read_u8(prompt, 0xC7) & 0x20u) &&
+                           !sample.inputs_available(prompt)))
+            return;
+    }
+    sample.hash = read_u32(sample.row, 0x24);
+}
+
+void clear_prompt_stack_locked(GameUiRuntime& runtime) noexcept
+{
+    runtime.prompt_stack_ready = false;
+    runtime.prompt_manager_slot = nullptr;
+    runtime.prompt_stack_entries = {};
+    runtime.prompt_stack_seq = 0u;
+    runtime.prompt_stack_overflow_ms = 0u;
+}
+
+void observe_prompt_stack(GameUiRuntime& runtime) noexcept
+{
+    PromptStackSample sample{};
+    uint64_t base = 0;
+    {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        if (!runtime.prompt_manager_slot)
+            return;
+        sample.slot = runtime.prompt_manager_slot;
+        base = runtime.image_base;
+    }
+    if (invoke_guarded(sample_prompt_stack, &sample).faulted) {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        if (runtime.prompt_manager_slot == sample.slot)
+            clear_prompt_stack_locked(runtime);
+        return;
+    }
+    // A stale row must not discard the rest of the frame.
+    const auto inputs = reinterpret_cast<bool (*)(const void*)>(base + prompt_inputs_rva);
+    std::array<PromptRow, active_prompt_capacity> visible{};
+    size_t count = 0;
+    for (size_t i = 0; i < sample.count; ++i) {
+        if (!sample.rows[i])
+            continue;
+        PromptRow row{sample.rows[i], inputs};
+        if (!invoke_guarded(sample_prompt_row, &row).faulted && row.hash)
+            visible[count++] = row;
+    }
+    // Only publish a complete sample, outside the guarded game reads.
+    std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+    if (!count || runtime.prompt_manager_slot != sample.slot)
+        return;
+    // Record linked rows last so they survive eviction. Within each
+    // group the first rows in the manager win when the API limit is hit.
+    const uint64_t now = phone_now_ms();
+    for (bool backed : {false, true}) {
+        for (size_t i = count; i > 0; --i) {
+            const auto& row = visible[i - 1];
+            if (row.linked == backed)
+                game_ui_record_observed_prompt(runtime, row.hash, now);
+        }
+    }
+}
+
+} // namespace
+
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    observe_prompt_stack(runtime);
     pump_notifications(runtime, true, runtime.texture_sets_closing.load());
     tick_phone_sound(runtime, runtime.phone_chime);
     sync_handset(runtime);
@@ -21429,13 +21551,7 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept
         std::lock_guard<std::mutex> guard(runtime.picture_write_mutex);
         runtime.picture_ready.store(false, std::memory_order_release);
     }
-    {
-        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
-        runtime.prompt_stack_ready = false;
-        runtime.prompt_stack_entries = {};
-        runtime.prompt_stack_seq = 0u;
-        runtime.prompt_stack_overflow_ms = 0u;
-    }
+    game_ui_set_prompt_stack_ready(runtime, false);
     stop_opened_poller(runtime);
     join_game_atlas(runtime.game_atlas);
     release_texture_sets(runtime);
@@ -21444,12 +21560,10 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept
 void game_ui_set_prompt_stack_ready(GameUiRuntime& runtime, bool ready) noexcept
 {
     std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
-    runtime.prompt_stack_ready = ready;
-    if (!ready) {
-        runtime.prompt_stack_entries = {};
-        runtime.prompt_stack_seq = 0u;
-        runtime.prompt_stack_overflow_ms = 0u;
-    }
+    if (ready)
+        runtime.prompt_stack_ready = true;
+    else
+        clear_prompt_stack_locked(runtime);
 }
 
 void game_ui_record_observed_prompt(
@@ -21457,8 +21571,6 @@ void game_ui_record_observed_prompt(
 {
     if (hash == 0u)
         return;
-    std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
-    runtime.prompt_stack_ready = true;
     const uint64_t next_seq = ++runtime.prompt_stack_seq;
     constexpr uint64_t kMaxKeepMs = 5000u;
     size_t free_idx = runtime.prompt_stack_entries.size();
@@ -21486,7 +21598,8 @@ void game_ui_record_observed_prompt(
     } else {
         // Evict the oldest entry (tie-broken by sequence order) so the 16 most recent stay.
         runtime.prompt_stack_entries[oldest_idx] = {hash, now_ms, next_seq};
-        runtime.prompt_stack_overflow_ms = now_ms;
+        // A shorter snapshot window may already exclude the evicted row.
+        runtime.prompt_stack_overflow_ms = oldest_ms;
     }
 }
 
@@ -21527,11 +21640,7 @@ static vise_status_t VISE_CALL api_prompt_stack_snapshot(
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
-    const uint64_t now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-    return game_ui_prompt_stack_snapshot_at(*runtime, window_ms, now_ms, out_stack);
+    return game_ui_prompt_stack_snapshot_at(*runtime, window_ms, phone_now_ms(), out_stack);
 }
 
 vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept
@@ -21742,7 +21851,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api = {};
     api.size = static_cast<uint32_t>(sizeof(vise_gameui_api_v1));
     api.version = VISE_GAMEUI_API_VERSION;
-    api.available = (runtime.hud_ready || runtime.prompt_ready ||
+    api.available = (runtime.hud_ready || runtime.prompt_ready || runtime.prompt_stack_ready.load() ||
                      runtime.picture_ready.load(std::memory_order_acquire) ||
                      runtime.text_ready.load(std::memory_order_acquire) ||
                      runtime.page_ready.load(std::memory_order_acquire) ||
@@ -21867,6 +21976,7 @@ bool init_game_ui(
     uint32_t& out_hud_missing,
     vise_log_level_t min_log_level) noexcept
 {
+    game_ui_set_prompt_stack_ready(runtime, false);
     const bool map_rows_stopped = game_ui_map_rows_stop();
     const bool map_stopped = game_ui_map_stop();
     const bool sprites_stopped = game_ui_map_sprites_stop();
@@ -22175,6 +22285,16 @@ bool init_game_ui(
         runtime.prompt_ready = true;
     }
 
+    uint32_t stack_verified = 0u;
+    uint32_t stack_missing = 0u;
+    if (prompt_manager_slot_rva + sizeof(void*) <= image_size &&
+        verify_symbols(prompt_stack_symbols, std::size(prompt_stack_symbols), image_base,
+                       image_size, stack_verified, stack_missing)) {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        runtime.prompt_manager_slot = reinterpret_cast<const void*>(image_base + prompt_manager_slot_rva);
+        runtime.prompt_stack_ready = true;
+    }
+
     uint32_t picture_verified = 0u;
     uint32_t picture_missing = 0u;
     const bool picture_verified_all =
@@ -22402,7 +22522,7 @@ bool init_game_ui(
     runtime.status_map_rows_verified = map_rows_verified;
     refresh_game_ui_status(runtime);
 
-    return runtime.hud_ready || runtime.prompt_ready ||
+    return runtime.hud_ready || runtime.prompt_ready || runtime.prompt_stack_ready.load() ||
            runtime.picture_ready.load(std::memory_order_acquire) || runtime.page_symbols_ok ||
            runtime.radio_symbols_ok || runtime.pause_symbols_ok ||
            runtime.settings_symbols_ok || runtime.phone_symbols_ok || runtime.map_symbols_ok ||

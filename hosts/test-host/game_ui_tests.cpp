@@ -2416,6 +2416,137 @@ private:
     uint8_t* base_ = nullptr;
 };
 
+bool fake_prompt_inputs(const void* prompt)
+{
+    return static_cast<const uint8_t*>(prompt)[0x30] == 1;
+}
+
+bool test_prompt_stack_observer()
+{
+    TestImage image;
+    CHECK(image.base() != 0u);
+    constexpr uint8_t camera[] = {
+        0x48, 0x8B, 0x05, 0xAA, 0xFC, 0x78, 0x06, 0x8B, 0x88, 0xF4, 0x0B, 0, 0,
+        0x48, 0x8B, 0x90, 0xF8, 0x0B, 0, 0, 0xE8, 0xC0, 0xF0, 0x99, 0xFC};
+    constexpr uint8_t lookup[] = {0x48, 0x8B, 0x3C, 0xCA, 0x44, 0x39, 0x47, 0x24, 0x74, 0x13};
+    constexpr uint8_t linked[] = {0x8A, 0x81, 0xDC, 0, 0, 0, 0x24, 0x10, 0xC0, 0xE8, 4, 0xC3};
+    constexpr uint8_t inputs[] = {
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30,
+        0x83, 0x79, 0x40, 0, 0x40, 0xB6, 1, 0x7E, 0x6D};
+    CHECK(image.write(0x4224167, camera, sizeof(camera)));
+    CHECK(image.write(0xBC324E, lookup, sizeof(lookup)));
+    CHECK(image.write(0x502F70, linked, sizeof(linked)));
+    GameUiRuntime runtime;
+    const auto initialize = [&](std::string_view build = "1.0.2.1",
+                                uint32_t size = static_cast<uint32_t>(TestImage::size)) {
+        uint32_t verified = 0, missing = 0;
+        return init_game_ui(runtime, image.base(), size, build, {}, {}, nullptr, &fake_thread_ready,
+                            &fake_script_ready, nullptr, nullptr, verified, missing);
+    };
+    CHECK(!initialize()); // missing input check
+    CHECK(!runtime.prompt_stack_ready);
+    CHECK(image.write(0x4FBD200, inputs, sizeof(inputs)));
+    CHECK(!initialize("unknown"));
+    CHECK(!initialize("1.0.2.1", 0xA9B3E1F));
+    CHECK(initialize());
+    CHECK(runtime.prompt_stack_ready && !runtime.prompt_ready);
+    CHECK(image.function(0x4FBD200, &fake_prompt_inputs));
+
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->available);
+    vise_gameui_prompt_stack_v1 stack{};
+    stack.size = sizeof(stack);
+    const auto snapshot = [&]() {
+        return api->prompt_stack_snapshot(api->ctx, 5000, &stack);
+    };
+    std::array<uint8_t, 0xC00> manager{};
+    const uint8_t* slot = nullptr;
+    CHECK(image.write(0xA9B3E18, &slot, sizeof(slot)));
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_OK && !stack.count);
+    slot = manager.data();
+    CHECK(image.write(0xA9B3E18, &slot, sizeof(slot)));
+    std::array<std::array<uint8_t, 0x1F8>, 6> rows{};
+    std::array<std::array<uint8_t, 0xBDC>, 6> prompts{};
+    std::array<const void*, 9> active{};
+    active[0] = reinterpret_cast<const void*>(image.base() + 0x1000); // inaccessible
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+        active[i + 1] = rows[i].data();
+        rows[i][0x24] = static_cast<uint8_t>(i + 1);
+        rows[i][0xDC] = 0x10;
+        auto* prompt = prompts[i].data();
+        std::memcpy(rows[i].data() + 0x1F0, &prompt, sizeof(prompt));
+        prompt[0x40] = 1;
+    }
+    prompts[1][0x30] = 1; // input available
+    prompts[2][0xC7] = 0x20; // allowed despite unavailable input
+    prompts[3][0x30] = 1;
+    prompts[3][0xBD8] = 1; // suppressed even with available input
+    prompts[4][0x30] = 1;
+    prompts[4][0x40] = 5; // malformed input count
+    prompts[5][0x40] = 0; // no input required
+    active[7] = active[2]; // duplicate followed by a null row
+    // The camera rows need not pass through registration during the sample.
+    constexpr uint32_t camera_hash = 0xBD4A4D8Du;
+    constexpr uint32_t first_person = 0x5596A781u;
+    constexpr uint32_t cinematic = 0xB36375C2u;
+    std::memcpy(rows[1].data() + 0x24, &camera_hash, sizeof(camera_hash));
+    std::memcpy(rows[2].data() + 0x24, &first_person, sizeof(first_person));
+    std::memcpy(rows[5].data() + 0x24, &cinematic, sizeof(cinematic));
+    manager[0xBF0] = 64;
+    auto* data = active.data();
+    std::memcpy(manager.data() + 0xBF8, &data, sizeof(data));
+    manager[0xBF4] = 65; // reject the entire invalid list before touching it
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_OK && stack.count == 0);
+    manager[0xBF4] = static_cast<uint8_t>(active.size());
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_OK);
+    CHECK(stack.count == 3 && !stack.truncated);
+    std::sort(stack.hashes, stack.hashes + stack.count);
+    CHECK(stack.hashes[0] == first_person && stack.hashes[1] == cinematic &&
+          stack.hashes[2] == camera_hash);
+
+    // Keep this frame's linked rows even when a full set of other active
+    // hashes follows them. Simulate an update without any registration.
+    std::array<std::array<uint8_t, 0xE0>, 24> other{};
+    std::array<const void*, 28> crowded{};
+    std::copy_n(active.begin() + 1, 4, crowded.begin());
+    for (uint32_t i = 0; i < other.size(); ++i) {
+        other[i][0x24] = static_cast<uint8_t>(0x80 + i);
+        crowded[4 + i] = other[i].data();
+    }
+    // Populate only the registration pool with background work first.
+    manager[0xAC] = static_cast<uint8_t>(other.size());
+    std::memcpy(manager.data() + 0xB0, crowded.data() + 4, other.size() * sizeof(void*));
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_OK && stack.count == 3 && !stack.truncated);
+    manager[0xBF4] = static_cast<uint8_t>(crowded.size());
+    data = crowded.data();
+    std::memcpy(manager.data() + 0xBF8, &data, sizeof(data));
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_OK);
+    CHECK(stack.count == 16 && stack.truncated);
+    std::sort(stack.hashes, stack.hashes + stack.count);
+    CHECK(stack.hashes[14] == first_person && stack.hashes[15] == camera_hash);
+    for (uint32_t i = 0; i < 14; ++i)
+        CHECK(stack.hashes[i] == 0x80u + i);
+
+    // A manager fault turns off only this observer and drops its history.
+    slot = reinterpret_cast<const uint8_t*>(image.base() + 0x1000);
+    CHECK(image.write(0xA9B3E18, &slot, sizeof(slot)));
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_ERR_NOT_SUPPORTED && !stack.count && !stack.truncated);
+    CHECK(!runtime.prompt_disabled.load() && !runtime.prompt_manager_slot);
+    CHECK(image.write(0x4FBD200, inputs, sizeof(inputs)));
+    CHECK(initialize());
+    CHECK(snapshot() == VISE_OK && !stack.count);
+    game_ui_shutdown(runtime);
+    game_ui_game_thread_tick(runtime);
+    CHECK(snapshot() == VISE_ERR_NOT_SUPPORTED);
+    return true;
+}
+
 bool test_lmb_symbol_verification()
 {
     using namespace vise::core;
@@ -11439,18 +11570,24 @@ bool test_prompt_stack_snapshot()
 
     // Controlled clock: deduplication and window filtering
     constexpr uint64_t kT0 = 10000u;
-    game_ui_record_observed_prompt(runtime, 0u, kT0);
-    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
-    game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
-    game_ui_record_observed_prompt(runtime, 0x11111111u, kT0 - 2000u);
+    {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        game_ui_record_observed_prompt(runtime, 0u, kT0);
+        game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+        game_ui_record_observed_prompt(runtime, 0x5596A781u, kT0);
+        game_ui_record_observed_prompt(runtime, 0x11111111u, kT0 - 2000u);
+    }
     CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 50u, &stack) == VISE_OK);
     CHECK(stack.count == 1u && stack.hashes[0] == 0x5596A781u && stack.truncated == 0u);
 
     // Same-millisecond 18-entry insert retains the last 16 (hashes 0x1003..0x1012)
     game_ui_set_prompt_stack_ready(runtime, false);
     game_ui_set_prompt_stack_ready(runtime, true);
-    for (uint32_t i = 1u; i <= 18u; ++i)
-        game_ui_record_observed_prompt(runtime, 0x1000u + i, kT0);
+    {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        for (uint32_t i = 1u; i <= 18u; ++i)
+            game_ui_record_observed_prompt(runtime, 0x1000u + i, kT0);
+    }
     CHECK(game_ui_prompt_stack_snapshot_at(runtime, 500u, kT0, &stack) == VISE_OK);
     CHECK(stack.count == 16u && stack.truncated == 1u);
     auto has_hash = [&](uint32_t h) {
@@ -11467,6 +11604,14 @@ bool test_prompt_stack_snapshot()
     // Overflow flag expires with the window
     CHECK(game_ui_prompt_stack_snapshot_at(runtime, 250u, kT0 + 500u, &stack) == VISE_OK);
     CHECK(stack.count == 0u && stack.truncated == 0u);
+    {
+        std::lock_guard<std::mutex> guard(runtime.prompt_stack_mutex);
+        game_ui_record_observed_prompt(runtime, 0xBD4A4D8Du, kT0 + 500u);
+    }
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 0u, kT0 + 500u, &stack) == VISE_OK);
+    CHECK(stack.count == 1u && !stack.truncated && stack.hashes[0] == 0xBD4A4D8Du);
+    CHECK(game_ui_prompt_stack_snapshot_at(runtime, 500u, kT0 + 500u, &stack) == VISE_OK);
+    CHECK(stack.count == 16u && stack.truncated);
 
     // Shutdown clears state
     game_ui_shutdown(runtime);
@@ -11532,7 +11677,7 @@ int main()
         !test_atlas_names_start_up_archives_when_the_font_is_missing() ||
 #endif
 #if (defined(_WIN32) && defined(_M_X64)) || (defined(__linux__) && defined(__x86_64__))
-        !test_lmb_symbol_verification() ||
+        !test_prompt_stack_observer() || !test_lmb_symbol_verification() ||
 #endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() || !test_ui_pictures_live() ||

@@ -380,7 +380,8 @@ struct GameUiRuntime {
     std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
     std::atomic<bool> hud_disabled{false};
     std::atomic<bool> prompt_disabled{false};
-    bool prompt_stack_ready = false;
+    std::atomic<bool> prompt_stack_ready{false};
+    const void* prompt_manager_slot = nullptr; // guarded by prompt_stack_mutex
     struct ObservedPromptEntry {
         uint32_t hash = 0u;
         uint64_t seen_ms = 0u;
@@ -1385,6 +1386,7 @@ extern "C" void VISE_CALL game_ui_map_row_event_deliver(
 extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept;
 
 void game_ui_set_prompt_stack_ready(GameUiRuntime& runtime, bool ready) noexcept;
+// Caller holds prompt_stack_mutex across a complete sample.
 void game_ui_record_observed_prompt(
     GameUiRuntime& runtime, uint32_t hash, uint64_t now_ms) noexcept;
 vise_status_t game_ui_prompt_stack_snapshot_at(
