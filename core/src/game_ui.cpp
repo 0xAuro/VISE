@@ -5746,8 +5746,42 @@ bool phone_call_blocks_sms(const GameUiRuntime& runtime) noexcept
 void cancel_phone_sms_open(GameUiRuntime& runtime) noexcept;
 void bind_phone_messenger(GameUiRuntime& runtime, uint64_t object);
 
+// Home registers before phone_launcher starts, which retires HUD notices
+// immediately. Snapshot the active SMS here so phone_launcher can still
+// redirect natively to app_text_messenger_direct on the next frame.
+void snapshot_phone_sms_for_launcher(GameUiRuntime& runtime) noexcept
+{
+    const uint64_t now = phone_now_ms();
+    const GameUiRuntime::PhoneNotification* latest = nullptr;
+    bool blocked = phone_call_blocks_sms(runtime);
+    for (auto& item : runtime.phone_notifications) {
+        if (!item.uid || !item.published || (!item.call_id && now >= item.expires))
+            continue;
+        if (item.kind == PhoneNotificationKind::call)
+            blocked = true;
+        if (item.kind == PhoneNotificationKind::sms &&
+            (!latest || runtime.next_notification - item.uid < runtime.next_notification - latest->uid))
+            latest = &item;
+        if (!item.call_id)
+            item.expires = 0u;
+    }
+    if (blocked || !latest || !latest->contact_id || runtime.texture_sets_closing.load())
+        return;
+    for (const auto& thread : runtime.phone_messenger_threads) {
+        if (thread.active && thread.msg_count && thread.contact_id == latest->contact_id) {
+            runtime.phone_sms_open = {thread.conv_id, now + 2000u, false, true};
+            return;
+        }
+    }
+}
+
 uint64_t phone_lifecycle_on_home_register(GameUiRuntime& runtime, uint64_t home) noexcept
 {
+    if (home != 0u && runtime.phone_home.load(std::memory_order_acquire) == 0u &&
+        runtime.phone_notifications_live.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> phone_guard(runtime.phone_mutex);
+        snapshot_phone_sms_for_launcher(runtime);
+    }
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
     const uint64_t previous = runtime.phone_home.exchange(home, std::memory_order_acq_rel);
     if (previous != home) {
@@ -5961,7 +5995,11 @@ void phone_unregister_checked(void* user)
     phone_lifecycle_on_home_unregister(*call.runtime);
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
-    cancel_phone_sms_open(*call.runtime);
+    // Keep an in-flight direct-Messenger transition alive if Home tears down
+    // while app_text_messenger_direct is still loading its child flow.
+    if (call.runtime->phone_sms_open.pending_launcher || call.runtime->phone_sms_open.entered ||
+        phone_now_ms() >= call.runtime->phone_sms_open.deadline)
+        cancel_phone_sms_open(*call.runtime);
     call.runtime->phone_focus = {};
     call.runtime->phone_accept = {};
     {
@@ -11173,12 +11211,16 @@ void inspect_phone_flow(void* user)
 uint32_t select_phone_sms_entry(GameUiRuntime& runtime, const PhoneFlowStart& call, uint32_t entry)
 {
     auto& request = runtime.phone_sms_open;
-    if (call.id == phone_launcher_flow)
-        cancel_phone_sms_open(runtime);
-    else if (!request.conv_id || request.entered)
-        return entry;
-
     const auto now = phone_now_ms();
+    uint32_t snapshotted_conv = 0u;
+    if (call.id == phone_launcher_flow) {
+        if (request.pending_launcher && request.conv_id && now < request.deadline)
+            snapshotted_conv = request.conv_id;
+        cancel_phone_sms_open(runtime);
+    } else if (!request.conv_id || request.entered || request.pending_launcher) {
+        return entry;
+    }
+
     const GameUiRuntime::PhoneNotification* latest = nullptr;
     bool blocked = phone_call_blocks_sms(runtime);
     for (const auto& item : runtime.phone_notifications) {
@@ -11203,20 +11245,32 @@ uint32_t select_phone_sms_entry(GameUiRuntime& runtime, const PhoneFlowStart& ca
         request.entered = true;
         return chatroom_entry;
     }
-    if (!latest || !latest->contact_id)
-        return entry;
-    for (auto& thread : runtime.phone_messenger_threads) {
-        if (!thread.active || !thread.msg_count || thread.contact_id != latest->contact_id)
-            continue;
-        // Arm before forwarding. The child can start recursively, and the
-        // script can bind Messenger on either side of the child start.
-        request = {thread.conv_id, now + 3000u, false};
-        runtime.phone_messenger_active_conv.store(thread.conv_id);
-        thread.rendered_chat_generation = 0;
-        for (auto& item : runtime.phone_notifications)
-            if (item.published && item.kind != PhoneNotificationKind::call)
-                item.expires = 0;
-        return direct_messenger_entry;
+    if (latest && latest->contact_id) {
+        for (auto& thread : runtime.phone_messenger_threads) {
+            if (!thread.active || !thread.msg_count || thread.contact_id != latest->contact_id)
+                continue;
+            // Arm before forwarding. The child can start recursively, and the
+            // script can bind Messenger on either side of the child start.
+            request = {thread.conv_id, now + 3000u, false, false};
+            runtime.phone_messenger_active_conv.store(thread.conv_id);
+            thread.rendered_chat_generation = 0;
+            for (auto& item : runtime.phone_notifications)
+                if (item.published && item.kind != PhoneNotificationKind::call)
+                    item.expires = 0;
+            return direct_messenger_entry;
+        }
+    }
+    if (snapshotted_conv) {
+        const uint32_t slot = snapshotted_conv - GameUiRuntime::first_phone_messenger_id;
+        if (slot < runtime.phone_messenger_threads.size()) {
+            auto& thread = runtime.phone_messenger_threads[slot];
+            if (thread.active && thread.msg_count && thread.conv_id == snapshotted_conv) {
+                request = {thread.conv_id, now + 3000u, false, false};
+                runtime.phone_messenger_active_conv.store(thread.conv_id);
+                thread.rendered_chat_generation = 0;
+                return direct_messenger_entry;
+            }
+        }
     }
     return entry;
 }

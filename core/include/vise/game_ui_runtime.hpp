@@ -811,11 +811,13 @@ struct GameUiRuntime {
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
-    // A launcher and its streamed Messenger child can start on different ticks.
+    // A launcher and its streamed Messenger child can start on different ticks,
+    // and Home can register (retiring HUD notices) right before launcher start.
     struct PhoneSmsOpen {
         uint32_t conv_id = 0u;
         uint64_t deadline = 0u;
         bool entered = false;
+        bool pending_launcher = false;
     };
     PhoneSmsOpen phone_sms_open{}; // phone_mutex
 

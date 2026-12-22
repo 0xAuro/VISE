@@ -7799,6 +7799,25 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     unbind(app);
     CHECK(launch(launcher, 0, 0));
 
+    // Live 1.0.2.1 order: Home registers (retiring HUD notices) BEFORE
+    // phone_launcher starts, and may unregister while Messenger loads.
+    game.phone_binding_registry = saved.phone_binding_registry;
+    g_fake.phone_pool_used = 0;
+    CHECK(notify(Kind::sms, 22));
+    uint8_t home_obj[32]{};
+    uint8_t home_type[64]{};
+    put(home_type, 0x18, 0x910D6A0Fu);
+    put(home_obj, 0, home_type);
+    bind(0x5AF9E133u, home_obj);
+    game_ui_game_thread_tick(runtime);
+    CHECK(!runtime.phone_notifications_live.load());
+    CHECK(launch(launcher, 0, direct));
+    unbind(home_obj);
+    CHECK(launch(messenger, 0, chatroom));
+    CHECK(game_ui_phone_messenger_poll_open(runtime, 22));
+    CHECK(peek(back) == back && !runtime.phone_messenger_active_conv.load());
+    CHECK(launch(launcher, 0, 0));
+
     // Registration may expose the header before the script allocates the list.
     game.phone_binding_registry = saved.phone_binding_registry;
     g_fake.phone_pool_used = 0;

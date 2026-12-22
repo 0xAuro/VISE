@@ -9328,11 +9328,13 @@ private:
                     0x89, 0xCF, 0xE8, 0x9F, 0xF4, 0x42, 0xFC, 0x84, 0xC0,
                 };
                 std::string hook_error;
-                if (!phone_flow_hook.install(
+                if (phone_flow_hook.install(
                         reinterpret_cast<void*>(matched_base + vise::core::phone_flow_start_rva),
                         reinterpret_cast<void*>(&vise::core::game_ui_phone_flow_start),
                         prologue, 7u, std::nullopt, &hook_error,
                         &vise::core::game_ui_phone_flow_original()))
+                    log(VISE_LOG_INFO, "game ui: phone flow hook installed");
+                else
                     log(VISE_LOG_WARN, "game ui: phone flow hook not installed: " + hook_error);
             }
             bool item_source_hook_ok = false;
