@@ -3805,11 +3805,18 @@ void test_sdl3_gamepad_and_playstation_logic() {
     CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::XInput).kind == GamepadKind::DualSense);
     ps5.buttons = 0u;
 
-    // 4. GamepadSnapshot -> Menu navigation actions (L1+D-Pad Right, Left Stick, Cross/Circle/L1/R1/Square/Triangle).
+    // 4. GamepadSnapshot -> Menu navigation actions (configured combo, Left Stick, Cross/Circle/L1/R1/Square/Triangle).
     GamepadNavPoller nav{};
-    // L1 + D-Pad Right opens menu even with default combo (0 = R1+Left), without leaking right or page_up.
+    // L1 + D-Pad Right must NOT open menu when a different combo is configured (#415).
     ps5.buttons = kPadBtnL1 | kPadBtnDpadRight;
-    auto act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::RbDpadLeft), 100);
+    auto act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::RbDpadLeft), 90);
+    CHECK(!act.toggle);
+
+    // L1 + D-Pad Right opens menu when LbDpadRight is configured, without leaking right or page_up.
+    ps5.buttons = 0u;
+    (void)nav.poll_snapshot(ps5, false, true, static_cast<int>(GamepadCombo::LbDpadRight), 95);
+    ps5.buttons = kPadBtnL1 | kPadBtnDpadRight;
+    act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::LbDpadRight), 100);
     CHECK(act.toggle && !act.right && !act.page_up);
 
     // Release chord cleanly.

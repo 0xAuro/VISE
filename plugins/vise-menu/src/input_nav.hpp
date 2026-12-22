@@ -209,17 +209,12 @@ public:
         const std::uint16_t mod_mask = combo_modifier_mask(gamepad_combo);
         const std::uint16_t key_mask = combo_secondary_mask(gamepad_combo);
         const bool mod_held = (buttons & mod_mask) != 0u;
-        const bool configured_combo_held = mod_held && ((buttons & key_mask) != 0u);
-        // Also accept LB/L1 + D-Pad Right universally so PlayStation & Xbox players can
-        // open or close the menu with L1 + D-Pad Right out of the box.
-        const bool l1_right_held = ((buttons & kXInputLeftShoulder) != 0u) &&
-                                   ((buttons & kXInputDpadRight) != 0u);
-        const bool combo_held = configured_combo_held || l1_right_held;
+        const bool combo_held = mod_held && ((buttons & key_mask) != 0u);
 
         if (toggle_.poll(combo_held, now_ms, false)) {
             out.toggle = true;
             suppress_until_release_ = true;
-            suppress_key_mask_ = configured_combo_held ? key_mask : kXInputDpadRight;
+            suppress_key_mask_ = key_mask;
             reset_nav();
             return out;
         }
@@ -248,7 +243,6 @@ public:
         const bool left_down   = ((buttons & kXInputDpadLeft) != 0u) &&
                                  !(mod_held && key_mask == kXInputDpadLeft);
         const bool right_down  = ((buttons & kXInputDpadRight) != 0u) &&
-                                 !lb_down &&
                                  !(mod_held && key_mask == kXInputDpadRight);
         const bool select_down = ((buttons & kXInputA) != 0u) &&
                                  !(mod_held && key_mask == kXInputA);
