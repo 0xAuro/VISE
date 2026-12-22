@@ -15644,6 +15644,7 @@ void test_pause_quit_row_registration_and_toggle() {
         int register_calls = 0;
         int unregister_calls = 0;
         int stock_icon_requests = 0;
+        std::uint32_t last_flags = 0u;
         bool supports_quit_icon = true;
         std::uint32_t last_icon_kind = VISE_PAUSE_ICON_DEFAULT;
         std::uint32_t last_icon_index = 0u;
@@ -15682,6 +15683,7 @@ void test_pause_quit_row_registration_and_toggle() {
             }
         }
         ++m->register_calls;
+        m->last_flags = desc->flags;
         m->last_icon_kind = desc->icon_kind;
         m->last_icon_index = desc->icon_index;
         m->last_label.assign(desc->label.data, desc->label.len);
@@ -15738,6 +15740,7 @@ void test_pause_quit_row_registration_and_toggle() {
     CHECK(mock.register_calls == 1);
     CHECK(mock.unregister_calls == 0);
     CHECK(mock.last_label == "Quit Game");
+    CHECK(mock.last_flags == VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL);
     CHECK(mock.stock_icon_requests == 1);
     CHECK(mock.last_icon_kind == VISE_PAUSE_ICON_STOCK);
     CHECK(mock.last_icon_index == 6u);

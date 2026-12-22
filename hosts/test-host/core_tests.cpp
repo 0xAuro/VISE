@@ -2440,7 +2440,7 @@ bool abi_15_pause_menu()
         vise_pause_entry_desc_v1 bad{};
         CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
         bad.size = sizeof(bad);
-        bad.flags = 1u;
+        bad.flags = 1u << 1u;
         bad.label = vise::view("Radio");
         bad.on_select = pause_test_select;
         CHECK(api.register_pause_entry(&bad, &h) == VISE_ERR_INVALID_ARG);
@@ -2591,6 +2591,211 @@ bool abi_15_pause_menu()
         CHECK(!state.shutdown_seen_in_callback);
         CHECK(state.shutdown_ran.load() && stopped.load());
         CHECK(core.pause_entry_count() == 0u);
+    }
+
+    // 6. VISE Plugins list bundling, top-level override, 20+ bundled entries,
+    //    return-to-list on bundled page close, and shared-row cleanup.
+    {
+        struct PageBackendState {
+            MockPauseBackendState base{};
+            bool pause_open = true;
+            std::vector<std::string> added_labels;
+        } state{};
+        const Core::PauseMenuBackend backend{
+            &state,
+            [](void* user, std::string_view label, uint32_t* out_id) noexcept {
+                auto& s = *static_cast<PageBackendState*>(user);
+                s.added_labels.emplace_back(label);
+                return mock_pause_add(&s.base, label, out_id);
+            },
+            [](void* user, uint32_t row_id) noexcept {
+                auto& s = *static_cast<PageBackendState*>(user);
+                return mock_pause_remove(&s.base, row_id);
+            },
+            [](void* user, uint32_t row_id, bool active, bool restore_focus) noexcept {
+                auto& s = *static_cast<PageBackendState*>(user);
+                return mock_pause_set_active(&s.base, row_id, active, restore_focus);
+            },
+            nullptr,
+            [](void* user) noexcept {
+                return static_cast<PageBackendState*>(user)->pause_open;
+            },
+            []() noexcept { return true; },
+        };
+        Core core;
+        core.set_pause_menu_backend(&backend);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        PauseTestContext ctx{api};
+
+        // Default (flags == 0) entries share one "VISE Plugins" native row,
+        // supporting 20+ plugins well beyond the old 4-row sidebar cap.
+        std::vector<vise_handle_t> bundled;
+        for (int i = 0; i < 20; ++i) {
+            const std::string name = "Plugin " + std::to_string(i);
+            vise_handle_t h{};
+            CHECK(api.register_pause_entry(name, pause_test_select, pause_test_command, &ctx,
+                                           &h) == VISE_OK);
+            bundled.push_back(h);
+        }
+        CHECK(state.base.add_calls == 1);
+        CHECK(state.added_labels.size() == 1u &&
+              state.added_labels[0] == "VISE Plugins");
+
+        // Explicit TOP_LEVEL flag gets its own native sidebar row.
+        vise_pause_entry_desc_v1 top_desc{};
+        top_desc.size = sizeof(top_desc);
+        top_desc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+        top_desc.label = vise::view("Quit Game");
+        top_desc.on_select = pause_test_select;
+        top_desc.on_command = pause_test_command;
+        top_desc.user = &ctx;
+        vise_handle_t top_handle{};
+        CHECK(api.register_pause_entry(&top_desc, &top_handle) == VISE_OK);
+        CHECK(state.base.add_calls == 2);
+        CHECK(state.added_labels[1] == "Quit Game");
+
+        // Selecting the shared "VISE Plugins" row opens the list and consumes commands.
+        CHECK(!core.pause_plugins_open());
+        CHECK(core.dispatch_pause_select_row(100u));
+        CHECK(core.pause_plugins_open());
+        CHECK(state.base.active_row == 100u);
+        vise_pause_command_v1 cmd{};
+        cmd.size = sizeof(cmd);
+        cmd.kind = VISE_PAUSE_CMD_UNKNOWN;
+        CHECK(core.dispatch_pause_command_row(100u, cmd));
+
+        using Input = Core::PauseInput;
+        struct Frame {
+            float width = 0, height = 0;
+            bool covered = false, inside = true;
+            int select = 0, back = 0;
+            std::string counter;
+        } frame;
+        vise_draw_api_v1 draw{};
+        draw.size = sizeof(draw);
+        draw.ctx = &frame;
+        draw.draw_rect = [](void*, float, float, float, float, float, float, float, float, float) {};
+        draw.draw_rect_gradient = [](void* user, float x, float y, float w, float h,
+                                     float, float, float, float a, float, float, float, float b,
+                                     int32_t) {
+            auto& f = *static_cast<Frame*>(user);
+            if (x == 0 && y == 0 && a == 1 && b == 1) {
+                f.covered = true;
+                f.width = w;
+                f.height = h;
+            }
+        };
+        draw.draw_text_px = [](void* user, float x, float y, vise_str_view_t label, float size,
+                               int32_t, float, float, float, float, int32_t) {
+            auto& f = *static_cast<Frame*>(user);
+            const std::string_view text(label.data, label.len);
+            f.inside &= x >= 0 && x <= f.width && y >= 0 && y + size <= f.height;
+            if (text == "SELECT") ++f.select;
+            if (text == "BACK") ++f.back;
+            if (text.ends_with(" / 20")) f.counter = text;
+        };
+        const auto render = [&](uint64_t time, Input input = {}) {
+            frame = {};
+            core.render_pause_plugins(draw, input, time);
+        };
+        draw.viewport_width = 1920;
+        draw.viewport_height = 1080;
+        render(0, {Input::accept});
+        CHECK(frame.covered && ctx.select_calls == 0);
+        for (const auto& [width, height] : {std::pair{1920, 1080}, {2560, 1440},
+                                             {3840, 2160}, {3440, 1440}}) {
+            draw.viewport_width = static_cast<float>(width);
+            draw.viewport_height = static_cast<float>(height);
+            render(200);
+            CHECK(frame.covered && frame.inside && frame.width == draw.viewport_width &&
+                  frame.height == draw.viewport_height);
+            CHECK(frame.select == 1 && frame.back == 1 && frame.counter == "1 / 20");
+        }
+        CHECK(core.capture_pause_input(0x25, true));
+        CHECK(core.capture_pause_input('A', true));
+        render(400);
+        CHECK(core.pause_plugins_open());
+        CHECK(core.capture_pause_input(0, false, -12 * 120));
+        render(450);
+        CHECK(frame.counter == "13 / 20");
+        render(500, {0, Input::down});
+        render(850, {0, Input::down});
+        CHECK(frame.counter == "15 / 20");
+        render(900, {0, Input::accept});
+        CHECK(ctx.select_calls == 1 && !core.pause_plugins_open());
+        CHECK(state.base.active_row == 100u && state.base.restore_focus_calls == 0);
+        CHECK(api.set_pause_page_active(bundled[0], true) == VISE_ERR_ALREADY_REGISTERED);
+        ctx.return_on_back_rva = true;
+        cmd.event_rva = ctx.back_rva;
+        CHECK(core.dispatch_pause_command_row(100u, cmd));
+        CHECK(ctx.command_calls == 1 && core.pause_plugins_open());
+        render(950, {0, Input::back});
+        render(1200, {0, Input::back});
+        CHECK(frame.counter == "15 / 20");
+        render(1300);
+        render(1350, {0, Input::back});
+        render(1600, {0, Input::back});
+        CHECK(core.pause_plugins_open() && core.dispatch_pause_command_row(100u, cmd));
+        render(1700);
+        CHECK(core.pause_plugins_open() && frame.covered);
+        render(1800);
+        CHECK(!core.pause_plugins_open() && state.base.restore_focus_calls == 1);
+        CHECK(state.base.last_restored_row == 100u && state.base.active_row == 0u);
+        CHECK(!core.capture_pause_input(0x1B, true));
+
+        // Hover, a short click between frames, and the clickable Back legend.
+        draw.viewport_width = 1920;
+        draw.viewport_height = 1080;
+        CHECK(core.dispatch_pause_select_row(100u));
+        render(1900);
+        render(2100, {0, 0, 180, 250});
+        CHECK(frame.counter == "5 / 20");
+        CHECK(core.capture_pause_input(1, true));
+        render(2110, {0, 0, 180, 315});
+        CHECK(ctx.select_calls == 2 && !core.pause_plugins_open());
+        CHECK(api.return_to_pause_entry(bundled[5]) == VISE_OK);
+        render(2200);
+        render(2400, {Input::click, 0, 1750, 990});
+        render(2600);
+        CHECK(!core.pause_plugins_open() && state.base.restore_focus_calls == 2);
+        for (uint32_t vk : {0x1Bu, 0x08u, 0x02u}) {
+            CHECK(core.dispatch_pause_select_row(100u));
+            render(3000);
+            CHECK(core.capture_pause_input(vk, true));
+            render(3200);
+            CHECK(core.dispatch_pause_command_row(100u, cmd));
+            render(3400);
+            CHECK(!core.pause_plugins_open());
+        }
+        CHECK(state.base.restore_focus_calls == 5);
+
+        // Returning when Pause is closed cannot resurrect the list.
+        state.pause_open = false;
+        CHECK(api.return_to_pause_entry(bundled[14]) == VISE_OK);
+        CHECK(!core.pause_plugins_open());
+        state.pause_open = true;
+        CHECK(core.dispatch_pause_select_row(100u));
+        core.notify_pause_menu_rebuilt();
+        CHECK(!core.pause_plugins_open());
+        CHECK(api.set_pause_page_active(bundled[0], true) == VISE_OK);
+        CHECK(api.set_pause_page_active(bundled[0], false) == VISE_OK);
+        CHECK(api.return_to_pause_entry(bundled[0]) == VISE_OK);
+        CHECK(core.pause_plugins_open());
+        CHECK(state.base.active_row == 100u);
+
+        // Removing all but one bundled entry keeps the shared row; removing the last removes it.
+        for (std::size_t i = 0; i + 1u < bundled.size(); ++i)
+            CHECK(api.unregister_pause_entry(bundled[i]) == VISE_OK);
+        CHECK(state.base.remove_calls == 0);
+        CHECK(api.unregister_pause_entry(bundled.back()) == VISE_OK);
+        CHECK(state.base.remove_calls == 1);
+        CHECK(!core.pause_plugins_open());
+
+        CHECK(api.unregister_pause_entry(top_handle) == VISE_OK);
+        CHECK(state.base.remove_calls == 2);
+        plugin.stop();
     }
 
     return true;

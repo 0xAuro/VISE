@@ -24257,11 +24257,22 @@ void Trainer::sync_pause_quit_entry() {
     switch (pause_quit::registration_action(enabled, registered, can_register)) {
         case pause_quit::RegistrationAction::Register: {
             vise_handle_t handle{};
-            vise_status_t st = api.register_pause_entry(
-                pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this,
-                VISE_PAUSE_ICON_STOCK, 6u, &handle);
+            vise_pause_entry_desc_v1 desc{};
+            desc.size = sizeof(desc);
+            desc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+            desc.label = vise::view(pause_quit::kEntryLabel);
+            desc.on_select = &Trainer::on_pause_quit_select;
+            desc.user = this;
+            desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+            desc.icon_index = 6u;
+            vise_status_t st = api.register_pause_entry(&desc, &handle);
             if (st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
-                // Older hosts may not support the stock Quit icon.
+                desc.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+                desc.icon_index = 0u;
+                st = api.register_pause_entry(&desc, &handle);
+            }
+            if (st == VISE_ERR_INVALID_ARG) {
+                // Hosts predating the flags already use individual rows.
                 st = api.register_pause_entry(
                     pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
             }

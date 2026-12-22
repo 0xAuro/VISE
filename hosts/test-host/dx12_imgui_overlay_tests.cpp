@@ -1045,6 +1045,20 @@ int run()
     if (g_msg_counts.keydown_a != 1u)
         return fail("WM_KEYDOWN('A') did not pass through while overlay was hidden");
 
+    // A modal HUD page must receive wheel and Back even with ImGui windows hidden.
+    int wheel_delta = 0;
+    int key_calls = 0;
+    overlay.set_key_fn([&](uint32_t, bool, uint32_t) { ++key_calls; }, {},
+        [&](uint32_t vk, bool pressed, int delta) {
+            wheel_delta += delta;
+            return delta != 0 || (pressed && vk == VK_ESCAPE);
+        });
+    const auto wheel_result = SendMessageW(window.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -120), 0);
+    const auto back_result = SendMessageW(window.hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    overlay.set_key_fn({});
+    if (wheel_result != 1 || back_result != 1 || wheel_delta != -120 || key_calls != 0)
+        return fail("HUD wheel or Escape escaped the input filter");
+
     // Press VK_INSERT to show overlay; verify it toggles visible and is consumed.
     (void)SendMessageW(window.hwnd, WM_KEYDOWN, VK_INSERT, 0);
     if (!overlay.visible() || g_msg_counts.keydown_insert != 0u)
