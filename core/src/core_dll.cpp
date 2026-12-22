@@ -7056,9 +7056,12 @@ public:
             return 0;
         }
 
-        if (!open_log(root_path / L"vise.log")) {
-            g_state.store(VISE_CORE_FAILED, std::memory_order_release);
-            return 0;
+        const std::filesystem::path primary_log = root_path / L"vise.log";
+        std::filesystem::path opened_log;
+        const bool log_opened = open_log_with_fallbacks(root_path, &opened_log);
+        {
+            std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+            active_log_path_ = opened_log;
         }
 
         std::string bundle_version = "0.7.1";
@@ -7079,6 +7082,15 @@ public:
         }
         log(VISE_LOG_INFO,
             "vise_core bootstrap started; version=" + bundle_version + "; root=" + path_to_utf8(root_path));
+        if (!log_opened) {
+            log(VISE_LOG_WARN,
+                "vise.log could not be opened at '" + path_to_utf8(primary_log) +
+                    "' or any writable fallback; continuing with in-memory log history only");
+        } else if (opened_log != primary_log) {
+            log(VISE_LOG_WARN,
+                "primary vise.log path '" + path_to_utf8(primary_log) +
+                    "' is not writable; logging to fallback '" + path_to_utf8(opened_log) + "'");
+        }
         {
             std::lock_guard<std::mutex> meta_lock(meta_mutex_);
             bundle_version_ = bundle_version;
@@ -7241,14 +7253,31 @@ public:
     }
 
 private:
-    bool open_log(const std::filesystem::path& path)
+    bool open_log_with_fallbacks(const std::filesystem::path& root_path,
+                                 std::filesystem::path* opened_path)
     {
-        return log_writer_.open(path);
+        std::vector<std::filesystem::path> candidates;
+        candidates.push_back(root_path / L"vise.log");
+
+        wchar_t env_buf[32768]{};
+        const DWORD local_len = GetEnvironmentVariableW(
+            L"LOCALAPPDATA", env_buf, static_cast<DWORD>(std::size(env_buf)));
+        if (local_len > 0u && local_len < std::size(env_buf))
+            candidates.push_back(std::filesystem::path(env_buf, env_buf + local_len) / L"VISE" / L"vise.log");
+
+        wchar_t temp_buf[MAX_PATH + 2u]{};
+        const DWORD temp_len = GetTempPathW(static_cast<DWORD>(std::size(temp_buf)), temp_buf);
+        if (temp_len > 0u && temp_len < std::size(temp_buf))
+            candidates.push_back(std::filesystem::path(temp_buf, temp_buf + temp_len) / L"VISE" / L"vise.log");
+
+        return log_writer_.open_with_fallbacks(candidates, opened_path);
     }
 
     void close_log()
     {
         log_writer_.close();
+        std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+        active_log_path_.clear();
     }
 
     void log(vise_log_level_t level, std::string_view message)
@@ -7271,7 +7300,16 @@ private:
         }
         // vise.log is written on the log writer's own thread. An error waits
         // until it is on the file, in case the game dies right after it.
-        log_writer_.write_line(log_level_label(level), message, level >= VISE_LOG_ERROR);
+        if (log_writer_.is_open()) {
+            log_writer_.write_line(log_level_label(level), message, level >= VISE_LOG_ERROR);
+        } else {
+            std::string dbg = "[VISE ";
+            dbg += log_level_label(level);
+            dbg += "] ";
+            dbg.append(message.data(), message.size());
+            dbg.push_back('\n');
+            OutputDebugStringA(dbg.c_str());
+        }
     }
 
     uint64_t lookup_log_timestamp_ms(uint64_t seq) const noexcept
@@ -9749,7 +9787,12 @@ private:
             const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
                 ? "VISE (" + path_to_utf8(std::filesystem::path(launcher_path).filename()) + ")"
                 : "VISE";
-            const std::string vicehook_log = path_to_utf8(root_path / L"vise.log");
+            std::filesystem::path resolved_log_path;
+            {
+                std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+                resolved_log_path = active_log_path_.empty() ? (root_path / L"vise.log") : active_log_path_;
+            }
+            const std::string vicehook_log = path_to_utf8(resolved_log_path);
             constexpr std::array<uint8_t, 13> autosave_job_check{
                 0x48, 0x8B, 0x0D, 0x8D, 0x71, 0xFF, 0x04, 0xB0, 0x01, 0x83, 0x79, 0x08, 0x01};
             const bool autosave_verified = matched_profile->build == "1.0.2.1" &&
@@ -10759,6 +10802,7 @@ private:
     mutable std::mutex log_ts_mutex_;
     std::array<LogTimestampSlot, VISE_LOG_HISTORY_LINES> log_timestamps_{};
     vise::core::LogWriter log_writer_;
+    std::filesystem::path active_log_path_;
     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
