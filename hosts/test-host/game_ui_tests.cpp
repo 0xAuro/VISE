@@ -12547,6 +12547,7 @@ bool test_pause_close()
         return s_ret;
     };
     runtime.pause_close_ready.store(true, std::memory_order_release);
+    CHECK(make_game_ui_api(runtime)->available == 1u);
 
     // Pause menu not open: must not call close_all.
     CHECK(api->pause_close(api->ctx) == VISE_ERR_UNAVAILABLE);

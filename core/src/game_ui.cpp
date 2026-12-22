@@ -22540,6 +22540,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
                      runtime.page_ready.load(std::memory_order_acquire) ||
                      runtime.radio_ready.load(std::memory_order_acquire) ||
                      runtime.pause_ready.load(std::memory_order_acquire) ||
+                     runtime.pause_close_ready.load(std::memory_order_acquire) ||
                      runtime.settings_ready.load(std::memory_order_acquire) ||
                      runtime.phone_ready.load(std::memory_order_acquire) ||
                      runtime.map_ready.load(std::memory_order_acquire) ||
@@ -22686,7 +22687,6 @@ bool init_game_ui(
         runtime.pause_symbols_ok = false;
         runtime.pause_ready.store(false, std::memory_order_release);
         runtime.pause_close_ready.store(false, std::memory_order_release);
-        runtime.pause_close_disabled.store(false, std::memory_order_release);
         runtime.settings_symbols_ok = false;
         runtime.settings_ready.store(false, std::memory_order_release);
         runtime.phone_messages = {};
@@ -22789,7 +22789,6 @@ bool init_game_ui(
     runtime.pause_symbols_ok = false;
     runtime.pause_ready.store(false, std::memory_order_release);
     runtime.pause_close_ready.store(false, std::memory_order_release);
-    runtime.pause_close_disabled.store(false, std::memory_order_release);
     runtime.game.pause_close_all = nullptr;
     runtime.settings_symbols_ok = false;
     runtime.settings_ready.store(false, std::memory_order_release);
@@ -23229,6 +23228,7 @@ bool init_game_ui(
     return runtime.hud_ready || runtime.prompt_ready || runtime.prompt_stack_ready.load() ||
            runtime.picture_ready.load(std::memory_order_acquire) || runtime.page_symbols_ok ||
            runtime.radio_symbols_ok || runtime.pause_symbols_ok ||
+           runtime.pause_close_ready.load(std::memory_order_acquire) ||
            runtime.settings_symbols_ok || runtime.phone_symbols_ok || runtime.map_symbols_ok ||
            runtime.map_sprites_symbols_ok;
 }
