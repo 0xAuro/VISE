@@ -16,9 +16,9 @@ concurrency:
 jobs:
   windows-x64:
     runs-on: windows-2022
-    # The Release build alone takes about 7 minutes; with the tests and installer checks a
-    # passing run needs close to 10, so a slightly slow runner was cancelled mid-test.
-    timeout-minutes: 20
+    # The Release build, full test suite, installer smoke, and SDK verification
+    # can approach 20 minutes on busy Windows runners.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

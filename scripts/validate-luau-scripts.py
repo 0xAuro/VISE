@@ -2962,6 +2962,7 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "text_override",
         "save_get",
         "save_set",
+        "save_reset",
     }
 )
 
