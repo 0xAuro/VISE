@@ -218,6 +218,24 @@ SmsThread* find_thread(PhoneCommsStore& store, uint32_t contact) noexcept
     return nullptr;
 }
 
+// Field by field. Avoids a large stack temporary and the GCC 13/14
+// gimple_add_tmp_var ICE on `thread = SmsThread{}`.
+void reset_thread(SmsThread& thread) noexcept
+{
+    thread.contact = 0u;
+    thread.unread = 0u;
+    thread.message_count = 0u;
+    thread.reply_count = 0u;
+    thread.pending_count = 0u;
+    thread.used = 0u;
+    for (auto& message : thread.messages)
+        message = SmsMessage{};
+    for (auto& reply : thread.replies)
+        reply = SmsReply{};
+    for (auto& pending : thread.pending)
+        pending = 0u;
+}
+
 SmsThread* alloc_thread(PhoneCommsStore& store, uint32_t contact) noexcept
 {
     if (store.thread_count >= phone_comms_max_threads)
@@ -225,7 +243,7 @@ SmsThread* alloc_thread(PhoneCommsStore& store, uint32_t contact) noexcept
     for (auto& thread : store.threads) {
         if (thread.used != 0u)
             continue;
-        thread = SmsThread{};
+        reset_thread(thread);
         thread.used = 1u;
         thread.contact = contact;
         ++store.thread_count;
@@ -668,7 +686,7 @@ void blank_store(PhoneCommsStore& store) noexcept
     for (auto& notice : store.notices)
         notice = Notice{};
     for (auto& thread : store.threads)
-        thread = SmsThread{};
+        reset_thread(thread);
 }
 
 } // namespace
@@ -1125,7 +1143,7 @@ vise_status_t phone_sms_clear(PhoneCommsNative& native, uint32_t contact, bool& 
         SmsThread* thread = find_thread(*native.store, contact);
         if (!thread)
             return VISE_OK;
-        *thread = SmsThread{};
+        reset_thread(*thread);
         if (native.store->thread_count != 0u)
             --native.store->thread_count;
         out_ok = true;
