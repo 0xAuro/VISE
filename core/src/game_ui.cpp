@@ -6681,6 +6681,78 @@ bool phone_grid_clear_matches(GameUiRuntime& runtime, uint64_t home, uint64_t fi
     return true;
 }
 
+// VM headers can carry collector tags in the high byte. Type indices are
+// local to a program, so both parts of the identity must match.
+bool reminder_type(uint64_t object, uint32_t program_hash, uint32_t index) noexcept
+{
+    uint64_t header{}, program{};
+    uint32_t local{}, hash{};
+    if (!phone_read(object, header))
+        return false;
+    const auto type = header & 0x00FFFFFFFFFFFFFFull;
+    return phone_read(type + 0x1Cu, local) && local == index &&
+           phone_read(type + 0x50u, program) &&
+           phone_read(program + 0x10u, hash) && hash == program_hash;
+}
+
+struct ReminderRead {
+    uint64_t address;
+    GameUiRuntime::ReminderCard card{};
+    bool complete = false;
+};
+
+void read_reminder_card(void* user)
+{
+    auto& read = *static_cast<ReminderRead*>(user);
+    uint64_t list{}, storage{}, version{}, after{};
+    uint32_t length{};
+    if (!phone_read(read.address, list) || !reminder_type(list, 0xE435BF6Cu, 723) ||
+        !phone_read(list + phone_list_storage, storage) ||
+        !phone_read(list + phone_list_count, version) ||
+        !phone_read(storage + phone_array_length, length))
+        return;
+    // Count and change counter occupy consecutive words.
+    read.card.count = static_cast<uint32_t>(version);
+    if (read.card.count > length || read.card.count > read.card.items.size())
+        return;
+    for (uint32_t i = 0; i < read.card.count; ++i) {
+        uint64_t node{}, item{}, kind{};
+        auto& row = read.card.items[i];
+        if (!phone_read(storage + phone_array_elements + 8ull * i, node) ||
+            !reminder_type(node, 0xE435BF6Cu, 2061) ||
+            !phone_read(node + 8u, item) || !reminder_type(item, 0x17CA1D94u, 4641) ||
+            !phone_read(item + 8u, row.source) || !phone_read(item + 0x10u, row.title) ||
+            !phone_read(item + 0x20u, row.action) || !phone_read(item + 0x30u, kind))
+            return;
+        switch (kind) {
+        case 0x3656CF6A2E116706ull: row.kind = 1; break;
+        case 0x7F9823C73700F193ull: row.kind = 2; break;
+        case 0: row.kind = 3; break;
+        default: row.kind = 0; break;
+        }
+    }
+    read.complete = phone_read(read.address, after) && after == list &&
+                    phone_read(list + phone_list_storage, after) && after == storage &&
+                    phone_read(list + phone_list_count, after) && after == version;
+}
+
+void snapshot_phone_reminders(GameUiRuntime& runtime) noexcept
+{
+    const auto home = runtime.phone_home.load();
+    if (!home || !runtime.phone_ready.load() || runtime.phone_disabled.load() ||
+        runtime.phone_fill_active.load() || !runtime.thread_ready || !runtime.thread_ready() ||
+        !phone_take_lock(runtime, true))
+        return;
+    ReminderRead read{phone_grid_field(runtime, home) + 8u};
+    const auto fault = invoke_guarded(read_reminder_card, &read);
+    if (!phone_take_lock(runtime, false) || fault.faulted || !read.complete)
+        return;
+    std::lock_guard lock(runtime.phone_mutex);
+    if (runtime.phone_home.load() == home && !runtime.phone_fill_active.load() &&
+        phone_grid_field(runtime, home) + 8u == read.address)
+        runtime.phone_reminders = read.card;
+}
+
 bool read_phone_grid_bounds(const GameUiRuntime& runtime, uint64_t home, PhoneGrid& grid) noexcept
 {
     if (!phone_read(phone_grid_field(runtime, home), grid.list) || grid.list == 0u)
@@ -19464,11 +19536,30 @@ void game_ui_phone_hook_install(
     g_phone_text_original.store(text_original, std::memory_order_release);
 }
 
+void game_ui_clear_phone_reminders(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard lock(runtime.phone_mutex);
+    runtime.phone_reminders = {};
+}
+
+int game_ui_phone_reminders(GameUiRuntime& runtime, GameUiRuntime::PhoneReminder* out, int cap) noexcept
+{
+    if (cap < 0 || (cap && !out) || !runtime.phone_ready.load() || runtime.phone_disabled.load())
+        return -1;
+    std::lock_guard lock(runtime.phone_mutex);
+    const auto& card = runtime.phone_reminders;
+    const int count = static_cast<int>(card.count);
+    if (cap)
+        std::copy_n(card.items.begin(), std::min(count, cap), out);
+    return count;
+}
+
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept
 {
     runtime.phone_ready.store(runtime.phone_symbols_ok && hooks_installed, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    game_ui_clear_phone_reminders(runtime);
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
@@ -21997,6 +22088,7 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
     if (runtime.phone_resources_live.load() && !runtime.phone_handset.call_id &&
         runtime.phone_chime.sound < 0 && runtime.phone_ringtone.sound < 0)
         runtime.phone_resources_live.store(false);
+    snapshot_phone_reminders(runtime);
     phone_nav_tick(runtime);
     bool pause_needs_clear = false;
     {
@@ -22089,6 +22181,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
 {
+    game_ui_clear_phone_reminders(runtime);
     if (runtime.thread_ready && runtime.thread_ready())
         release_phone_resources(runtime);
     {
@@ -22663,6 +22756,7 @@ bool init_game_ui(
     runtime.phone_events_ready.store(false, std::memory_order_release);
     runtime.phone_disabled.store(false, std::memory_order_release);
     runtime.phone_home.store(0u, std::memory_order_release);
+    game_ui_clear_phone_reminders(runtime);
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);

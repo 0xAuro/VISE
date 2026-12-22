@@ -1,6 +1,9 @@
-#include <vise/compat/vicehook_v020.h>
+#include <vise/compat/vicehook_v030.h>
 #include <stddef.h>
 
+_Static_assert(sizeof(VhPhoneReminder) == 16 && offsetof(VhPhoneReminder, kind) == 12, "Reminder layout");
+_Static_assert(VH_SCENE_BOOL == 1 && VH_SCENE_INT == 2 && VH_SCENE_FLOAT == 3 && VH_SCENE_HASH == 4, "Scene kinds");
+_Static_assert(VH_REMINDER_TEXT == 1 && VH_REMINDER_SOCIAL == 2 && VH_REMINDER_NEWS == 3, "Reminder kinds");
 _Static_assert(VH_STREAM_CLIP_DICTIONARY == 67u, "VH_STREAM_CLIP_DICTIONARY ABI value");
 _Static_assert(sizeof(VhAtlasPlace) == 28u, "VhAtlasPlace ABI layout");
 _Static_assert(offsetof(VhAtlasPlace, originX) == 16u, "VhAtlasPlace::originX offset");

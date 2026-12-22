@@ -5398,6 +5398,78 @@ bool test_mission_flag_get()
     return true;
 }
 
+bool test_phone_reminders()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    GameUiRuntime::PhoneReminder rows[32]{};
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 0) == -1);
+    runtime.phone_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 0) == 0);
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 1) == -1);
+    CHECK(game_ui_phone_reminders(runtime, rows, -1) == -1);
+
+    const auto addr = [](const auto& value) { return reinterpret_cast<uint64_t>(&value); };
+    uint64_t home[16]{}, ui_program[3]{}, story_program[3]{};
+    uint64_t types[3][12]{}, list[3]{}, storage[37]{}, nodes[32][2]{}, items[32][7]{};
+    ui_program[2] = 0xE435BF6Cu;
+    story_program[2] = 0x17CA1D94u;
+    types[0][3] = 723ull << 32;
+    types[1][3] = 2061ull << 32;
+    types[2][3] = 4641ull << 32;
+    types[0][10] = types[1][10] = addr(ui_program);
+    types[2][10] = addr(story_program);
+    list[0] = addr(types[0]) | (3ull << 56);
+    list[1] = addr(storage);
+    list[2] = 4;
+    storage[1] = 32;
+    const uint64_t kinds[]{0x3656CF6A2E116706ull, 0x7F9823C73700F193ull, 0, 42};
+    for (unsigned i = 0; i < 32; ++i) {
+        storage[5 + i] = addr(nodes[i]);
+        nodes[i][0] = addr(types[1]);
+        nodes[i][1] = addr(items[i]);
+        items[i][0] = addr(types[2]);
+        items[i][1] = 11 + i;
+        items[i][2] = 21 + i;
+        items[i][4] = 31 + i;
+        items[i][6] = kinds[i % 4];
+    }
+    runtime.phone_grid_offset.store(0x30u);
+    home[7] = addr(list);
+    runtime.phone_home.store(addr(home));
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 0) == 4);
+    CHECK(game_ui_phone_reminders(runtime, rows, 1) == 4 && rows[1].source == 0);
+    CHECK(rows[0].source == 11 && rows[0].title == 21 && rows[0].action == 31);
+    CHECK(game_ui_phone_reminders(runtime, rows, 32) == 4);
+    CHECK(rows[0].kind == 1 && rows[1].kind == 2 && rows[2].kind == 3 && rows[3].kind == 0);
+
+    items[0][1] = 99;
+    nodes[3][0] = addr(types[0]);
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_phone_reminders(runtime, rows, 1) == 4 && rows[0].source == 11);
+    nodes[3][0] = addr(types[1]);
+    list[2] = 33;
+    storage[1] = 33;
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_phone_reminders(runtime, rows, 1) == 4);
+    list[2] = 32;
+    game_ui_game_thread_tick(runtime);
+    runtime.phone_home.store(0);
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_phone_reminders(runtime, rows, 32) == 32 && rows[31].source == 42);
+    game_ui_clear_phone_reminders(runtime);
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 0) == 0);
+    runtime.phone_home.store(addr(home));
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_phone_reminders(runtime, nullptr, 0) == 32);
+    game_ui_shutdown(runtime);
+    CHECK(runtime.phone_reminders.count == 0);
+    return true;
+}
+
 bool test_phone_app_grid(uint64_t grid_offset)
 {
     reset_fake();
@@ -12492,7 +12564,7 @@ int main()
         !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() || !test_phone_notifications() || !test_phone_handset_and_sounds() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
-        !test_phone_app_grid(0x28u) || !test_phone_app_grid(0x30u) || !test_phone_app_clone() || !test_phone_app_multipage() ||
+        !test_phone_reminders() || !test_phone_app_grid(0x28u) || !test_phone_app_grid(0x30u) || !test_phone_app_clone() || !test_phone_app_multipage() ||
         !test_phone_column_slot() ||
         !test_phone_stored_messages() ||
         !test_phone_label_watch_show_rows() || !test_text_override() ||

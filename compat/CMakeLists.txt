@@ -36,6 +36,7 @@ target_link_libraries(vise_compat_vicehook_headers INTERFACE
 
 if(WIN32)
     add_library(vise_compat_vicehook SHARED
+        vicehook/src/vh_anim_scene.cpp
         vicehook/src/vh_catalog.cpp
         vicehook/src/vh_audio.cpp
         vicehook/src/vh_pixel_textures.cpp
