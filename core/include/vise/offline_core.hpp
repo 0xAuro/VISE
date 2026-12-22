@@ -470,18 +470,20 @@ private:
     std::atomic<bool> mods_drawer_open_{false};
     std::size_t mods_drawer_selected_ = 0u;
     float mods_drawer_scroll_y_ = 0.0f;
-    uint64_t mods_drawer_repeat_ms_ = 0u;
-    int32_t mods_drawer_repeat_dir_ = 0;
     uint64_t mods_drawer_opened_ms_ = 0u;
     uint64_t mods_drawer_closed_ms_ = 0u;
     bool mods_drawer_closing_ = false;
     uint64_t mods_drawer_closing_ms_ = 0u;
+#ifdef _WIN32
+    uint64_t mods_drawer_repeat_ms_ = 0u;
+    int32_t mods_drawer_repeat_dir_ = 0;
     uint16_t mods_drawer_prev_pad_mask_ = 0u;
     uint16_t mods_drawer_prev_key_mask_ = 0u;
     bool mods_drawer_prev_mouse_down_ = true;
     float mods_drawer_last_mouse_x_ = -1.0f;
     float mods_drawer_last_mouse_y_ = -1.0f;
     bool mods_drawer_has_mouse_pos_ = false;
+#endif
     int32_t mods_drawer_pending_key_action_ = 0;
     PauseMenuBackend pause_backend_{};
     mutable std::mutex hook_mutex_;

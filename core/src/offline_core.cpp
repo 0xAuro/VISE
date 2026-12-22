@@ -1464,11 +1464,11 @@ void Core::open_mods_drawer_locked(uint64_t now_ms) noexcept
     mods_drawer_closing_ms_ = 0u;
     mods_drawer_opened_ms_ = now_ms;
     mods_drawer_pending_key_action_ = 0;
+#ifdef _WIN32
     mods_drawer_repeat_dir_ = 0;
     mods_drawer_repeat_ms_ = 0u;
     mods_drawer_has_mouse_pos_ = false;
     mods_drawer_prev_mouse_down_ = true;
-#ifdef _WIN32
     mods_drawer_prev_pad_mask_ = static_cast<uint16_t>(
         sample_drawer_xinput_mask() | sample_drawer_sdl3_mask() | kDrawerBitConfirm |
         kDrawerBitCancel);
@@ -1737,12 +1737,12 @@ void Core::render_pause_mods_drawer(const vise_draw_api_v1* draw, bool pause_men
                 mods_drawer_selected_ = items.size() - 1u;
             opened_ms = mods_drawer_opened_ms_;
             const uint64_t now = drawer_now_ms();
-            const bool debounced = (now - opened_ms) >= 180u;
 
             int32_t action = mods_drawer_pending_key_action_;
             mods_drawer_pending_key_action_ = 0;
 
 #ifdef _WIN32
+            const bool debounced = (now - opened_ms) >= 180u;
             const uint16_t pad_mask =
                 static_cast<uint16_t>(sample_drawer_xinput_mask() | sample_drawer_sdl3_mask());
             const uint16_t pad_pressed = static_cast<uint16_t>(pad_mask & ~mods_drawer_prev_pad_mask_);
