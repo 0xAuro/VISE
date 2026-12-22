@@ -655,7 +655,17 @@ struct GameUiRuntime {
     PhoneSound phone_chime{};
     PhoneSound phone_ringtone{};
     std::atomic<bool> phone_resources_live{false};
+    struct PhoneReminder {
+        uint32_t source, title, action;
+        int kind;
+    };
+    struct ReminderCard {
+        std::array<PhoneReminder, 32> items{};
+        uint32_t count = 0;
+    };
+
     std::mutex phone_mutex; // guards the fields below
+    ReminderCard phone_reminders{};
     struct PhoneCallState {
         uint32_t id = 0u;
         uint32_t state = VISE_GAMEUI_PHONE_CALL_IDLE;
@@ -1232,6 +1242,8 @@ void game_ui_phone_hook_install(
     void* field_original,
     void* cleared_original,
     void* text_original) noexcept;
+void game_ui_clear_phone_reminders(GameUiRuntime& runtime) noexcept;
+int game_ui_phone_reminders(GameUiRuntime& runtime, GameUiRuntime::PhoneReminder* out, int cap) noexcept;
 void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexcept;
 // Where the phone's page keys are read (tests). With neither source set: the
 // keyboard's arrow keys (GetAsyncKeyState) and an XInput controller's D-pad

@@ -7,6 +7,7 @@
 #include <vise/qol_worker.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
+#include <vicehook/main.h>
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
 #include <vise/fault_guard.hpp>
@@ -259,6 +260,11 @@ struct LiveScriptBridge {
     // after each tick. Set and cleared with `core`, under g_core_dispatch_mutex.
     vise::core::TextLabelsNative* text_labels = nullptr;
     vise::core::PedSpawnNative* ped_spawn = nullptr;
+    // Only dispatch touches the holders. Plugin unload can request release
+    // from a worker without running title code on that worker.
+    std::array<vise::core::PedSpawnNative::Holder, 16> scene_pins{};
+    std::atomic<uint32_t> scene_releases{0};
+    std::atomic<unsigned> scene_count{0};
     vise::core::ObjectSpawnNative* object_spawn = nullptr;
     vise::core::ItemGiveNative* item_give = nullptr;
     vise::core::StoryFlow* story = nullptr;
@@ -2197,25 +2203,132 @@ uintptr_t ped_collector() noexcept
     return 0u;
 }
 
+// Both task and scene pins use the collector's strong reference table.
+// Called inside invoke_guarded with the owning collector active.
+uintptr_t strong_target(uintptr_t owner, uint32_t handle) noexcept
+{
+    const auto index = (handle >> 4u) & 0xFFFFFFu;
+    struct Table { uintptr_t records; uint32_t count; uint32_t stride; } table{};
+    uint64_t tagged = 0;
+    if ((handle & 0x8000000Fu) != 0x80000002u ||
+        !read_ped_field(owner, 0x1610u, table) || index >= table.count || table.count > 65536u ||
+        table.stride < sizeof(tagged) || table.stride > 4096u ||
+        !read_ped_field(table.records, index * table.stride, tagged) || !(tagged >> 56u))
+        return 0;
+    return tagged & 0x00FFFFFFFFFFFFFFull;
+}
+
 bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
 {
     struct Probe { uintptr_t owner; uint32_t handle; bool finished = false; } probe{owner, handle};
     const auto report = vise::core::invoke_guarded([](void* user) {
         auto& p = *static_cast<Probe*>(user);
-        const auto index = (p.handle >> 4u) & 0xFFFFFFu;
-        struct TaskTable { uintptr_t records; uint32_t count; uint32_t stride; } table{};
-        uint64_t tagged = 0u;
         uint8_t status = 0u;
-        p.finished = (p.handle & 0x8000000Fu) == 0x80000002u &&
-            read_ped_field(p.owner, 0x1610u, table) && index < table.count && table.count <= 65536u &&
-            table.stride >= sizeof(tagged) && table.stride <= 4096u &&
-            read_ped_field(table.records, index * table.stride, tagged) && (tagged >> 56u) != 0u &&
-            read_ped_field(static_cast<uintptr_t>(tagged & 0x00FFFFFFFFFFFFFFull), 0x12u, status) &&
-            status >= 5u;
+        p.finished = read_ped_field(strong_target(p.owner, p.handle), 0x12u, status) && status >= 5u;
     }, &probe);
     if (report.faulted)
         spawn_memory().regions.clear();
     return !report.faulted && probe.finished;
+}
+
+constexpr uintptr_t scene_methods_rva = 0x098C4848u;
+
+void collect_scene_pins() noexcept
+{
+    auto& bridge = g_script_bridge;
+    auto* spawn = bridge.ped_spawn;
+    if (!spawn || !bridge.scene_count.load() || !g_active_script_thread)
+        return;
+    const uint32_t pending = spawn->stopping.load() ? 0xFFFFu : bridge.scene_releases.load();
+    if (!pending)
+        return;
+    const auto owner = ped_collector();
+    if (!owner)
+        return;
+    for (size_t i = 0; i < bridge.scene_pins.size(); ++i) {
+        auto& pin = bridge.scene_pins[i];
+        const uint32_t bit = 1u << i;
+        if (!(pending & bit) || pin.collector != owner)
+            continue;
+        const auto report = vise::core::invoke_guarded([](void* holder) {
+            g_script_bridge.ped_spawn->unpin_task(holder, nullptr);
+        }, pin.words.data());
+        if (report.faulted)
+            clear_spawn_regions();
+        // A fault may have occurred after the slot was freed. Never retry it.
+        pin = {};
+        bridge.scene_releases.fetch_and(~bit);
+        --bridge.scene_count;
+    }
+}
+
+void VISE_CALL release_scene_pin(void*, uintptr_t lease) noexcept
+{
+    if (lease && lease <= g_script_bridge.scene_pins.size())
+        g_script_bridge.scene_releases.fetch_or(1u << (lease - 1));
+}
+
+uintptr_t VISE_CALL scene_pin_target(void*, uintptr_t lease) noexcept
+{
+    if (!g_active_script_thread || !lease || lease > g_script_bridge.scene_pins.size())
+        return 0;
+    const auto& pin = g_script_bridge.scene_pins[lease - 1];
+    if (!pin.collector || pin.collector != ped_collector())
+        return 0;
+    struct Lookup { uintptr_t owner; uint32_t handle; uintptr_t object; } lookup{
+        pin.collector, pin.words[0], 0};
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        auto& data = *static_cast<Lookup*>(user);
+        data.object = strong_target(data.owner, data.handle);
+    }, &lookup);
+    if (report.faulted)
+        clear_spawn_regions();
+    return report.faulted ? 0 : lookup.object;
+}
+
+int VISE_CALL pin_scene(void*, uintptr_t object, vise_vh_scene_v1* out) noexcept
+{
+    auto& bridge = g_script_bridge;
+    if (!g_active_script_thread || !object || !out || !bridge.ped_spawn || bridge.ped_spawn->stopping.load())
+        return 0;
+    collect_scene_pins();
+    const auto owner = ped_collector();
+    if (!owner)
+        return 0;
+    for (size_t i = 0; i < bridge.scene_pins.size(); ++i) {
+        auto& pin = bridge.scene_pins[i];
+        if (pin.collector)
+            continue;
+        struct PinCall {
+            void* holder;
+            uintptr_t object;
+            vise_vh_scene_v1 info;
+        } call{pin.words.data(), object, {}};
+        const auto report = vise::core::invoke_guarded([](void* user) {
+            auto& c = *static_cast<PinCall*>(user);
+            const auto base = g_script_bridge.image_base;
+            c.info.program = program_via_tls_slot(spawn_memory().collector_slot);
+            if (!c.info.program || !read_ped_field(base, scene_methods_rva, c.info.methods) ||
+                !c.info.methods || !read_ped_field(base, scene_methods_rva - 8u, c.info.method_count) ||
+                !c.info.method_count || c.info.method_count > 65536u)
+                return;
+            g_script_bridge.ped_spawn->pin_task(c.holder, reinterpret_cast<void*>(c.object));
+        }, &call);
+        if (report.faulted)
+            clear_spawn_regions();
+        if (!pin.words[0])
+            return 0;
+        pin.collector = owner;
+        ++bridge.scene_count;
+        if (report.faulted) {
+            release_scene_pin(nullptr, i + 1);
+            return 0;
+        }
+        *out = call.info;
+        out->lease = i + 1;
+        return 1;
+    }
+    return 0;
 }
 
 // Direct copy when VirtualQuery says the page is readable. ReadProcessMemory can fail on an
@@ -5277,6 +5390,7 @@ void script_tick_detour(void* script_thread)
                             try {
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+                                    collect_scene_pins();
                                     if (g_script_bridge.ped_spawn)
                                         vise::core::collect_ped_tasks(*g_script_bridge.ped_spawn);
                                     if (g_script_bridge.object_spawn)
@@ -9693,6 +9807,9 @@ private:
 
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
                 g_script_bridge.hook_entries.store(0u, std::memory_order_relaxed);
+                g_script_bridge.scene_pins = {};
+                g_script_bridge.scene_count.store(0);
+                g_script_bridge.scene_releases.store(0);
                 g_script_bridge.ped_spawn = &ped_spawn_state;
                 g_script_bridge.object_spawn = &object_spawn_state;
                 g_script_bridge.item_give = &item_give_state;
@@ -9829,10 +9946,26 @@ private:
                 code_bytes_match(reinterpret_cast<void*>(matched_base + 0x028BB4ECu), autosave_job_check);
             if (autosave_verified)
                 g_autosave_job_slot.store(matched_base + 0x078B2680u, std::memory_order_release);
-            const std::string vicehook_patterns = std::string(autosave_verified ? "1" : "0") +
-                " of 7 engine patterns resolved; not found: pin, unpin, script_call, newobj, "
-                "gc_heap_base, gc_heap_size" + (autosave_verified ? "" : ", autosave_job");
+            // The RIP-relative loads at 1.0.2.1 + 0x165D4DA reference the
+            // builtin count and table pointer at 0x98C4840 and 0x98C4848.
+            constexpr std::array<uint8_t, 26> scene_site{
+                0x8B, 0x3D, 0x64, 0x73, 0x26, 0x08, 0x48, 0x85, 0xFF, 0x74, 0x39,
+                0x48, 0x8B, 0x0D, 0x5C, 0x73, 0x26, 0x08, 0x31, 0xC0, 0x89, 0xFA, 0x4C, 0x8B, 0x04, 0xC1};
+            const bool pins_verified = ped_spawn_state.pin_task && ped_spawn_state.unpin_task;
+            const bool methods_verified = matched_profile->build == "1.0.2.1" &&
+                match->identity.image_size >= scene_methods_rva + sizeof(uintptr_t) &&
+                code_bytes_match(reinterpret_cast<void*>(matched_base + 0x0165D4DAu), scene_site);
+            const std::string vicehook_patterns = std::to_string(
+                (pins_verified ? 2 : 0) + int(methods_verified) + int(autosave_verified)) +
+                " of 8 engine patterns resolved; not found: script_call, newobj, gc_heap_base, gc_heap_size" +
+                (pins_verified ? "" : ", pin, unpin") + (methods_verified ? "" : ", scene_methods") +
+                (autosave_verified ? "" : ", autosave_job");
             vise_vh_compat_services_v1 vicehook_options{};
+            if (using_script_thread_hook && pins_verified && methods_verified) {
+                vicehook_options.scene_pin = &pin_scene;
+                vicehook_options.scene_target = &scene_pin_target;
+                vicehook_options.scene_release = &release_scene_pin;
+            }
             vicehook_options.size = sizeof(vicehook_options);
             vicehook_options.live_game = 1;
             vicehook_options.ctx = &vicehook_services;
@@ -9866,6 +9999,20 @@ private:
             vicehook_options.get_anim_pose_api = [](void* ctx) -> const vise_anim_pose_api_v1* {
                 return static_cast<ViceHookServices*>(ctx)->anim_pose;
             };
+            if (g_game_ui.phone_ready.load()) {
+                vicehook_options.phone_reminders = [](void*, VhPhoneReminder* out, int cap) {
+                    if (cap < 0 || (cap && !out))
+                        return -1;
+                    vise::core::GameUiRuntime::ReminderCard card{};
+                    const int limit = std::min(cap, static_cast<int>(card.items.size()));
+                    const int count = vise::core::game_ui_phone_reminders(g_game_ui, card.items.data(), limit);
+                    for (int i = 0; i < std::min(limit, count); ++i) {
+                        const auto& row = card.items[static_cast<size_t>(i)];
+                        out[i] = {row.source, row.title, row.action, row.kind};
+                    }
+                    return count;
+                };
+            }
             vicehook_options.set_flow_running = [](void*, int run) -> int {
                 if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
                     return 0;
@@ -10634,6 +10781,7 @@ private:
                     const auto& control = vicehook_compat.control();
                     if (control.take_reload && control.take_reload()) {
                         try {
+                            vise::core::game_ui_clear_phone_reminders(g_game_ui);
                             manager.reload_vicehook();
                         } catch (...) {
                             log(VISE_LOG_ERROR, "ViceHook plugin reload failed");
@@ -10669,11 +10817,14 @@ private:
             if (using_script_thread_hook) {
                 // Only a live script thread may drop completed task handles.
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                while ((ped_spawn_state.pending.load(std::memory_order_acquire) ||
+                while ((g_script_bridge.scene_count.load() ||
+                        ped_spawn_state.pending.load(std::memory_order_acquire) ||
                         object_spawn_state.pending.load(std::memory_order_acquire) ||
                         item_give_state.pending.load(std::memory_order_acquire)) &&
                        std::chrono::steady_clock::now() < deadline)
                     Sleep(5);
+                if (g_script_bridge.scene_count.load())
+                    log(VISE_LOG_WARN, "ViceHook: scene handles still pending at shutdown");
                 if (ped_spawn_state.pending.load(std::memory_order_acquire))
                     log(VISE_LOG_WARN, "ped spawn: still waiting for task completion at shutdown");
                 if (object_spawn_state.pending.load(std::memory_order_acquire))

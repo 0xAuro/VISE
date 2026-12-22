@@ -230,6 +230,16 @@ HISTORICAL_ORDINALS: dict[str, int] = {
     "inputConflicts": 200,
     "inputClaimsText": 201,
     "vehicleModFits": 202,
+    "animSceneMake": 203,
+    "animSceneRelease": 204,
+    "animSceneBind": 205,
+    "animSceneStart": 206,
+    "animSceneEnter": 207,
+    "animSceneState": 208,
+    "animSceneSet": 209,
+    "animSceneGet": 210,
+    "animSceneList": 211,
+    "phoneReminders": 212,
 }
 
 _EXPORT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+@(\d+)\s*$")

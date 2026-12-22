@@ -1,7 +1,8 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
 #include <vise/compat/keyboard_poll.hpp>
-#include <vise/compat/vicehook_v020.h>
+#include <vise/compat/vicehook_v030.h>
+#include "vh_anim_scene.hpp"
 #include <vise/clothing_inventory.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/timecycle_vars.hpp>
@@ -48,7 +49,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x001D02u;
+constexpr uint32_t kCompatHookVersion = 0x001E00u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -801,7 +802,7 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 #else
     const BYTE scan_code = 0u;
 #endif
-    // ViceHook 0.29.2 polls transitions and always supplies zero for extended.
+    // ViceHook 0.30.0 polls transitions and always supplies zero for extended.
     const BOOL is_extended = !live && is_extended_vk(vk_code) ? TRUE : FALSE;
     const BOOL is_with_alt = (modifiers & VISE_KEY_MOD_ALT) != 0u ? TRUE : FALSE;
     const BOOL was_down_before =
@@ -1265,6 +1266,18 @@ int probe_hook_feature(const char* name) noexcept
 {
     if (!name || name[0] == '\0')
         return -1;
+    static constexpr const char* scene_exports[] = {
+        "animSceneMake", "animSceneRelease", "animSceneBind", "animSceneStart", "animSceneEnter",
+        "animSceneState", "animSceneSet", "animSceneGet", "animSceneList",
+    };
+    if (name_is(name, scene_exports, std::size(scene_exports)) || std::strcmp(name, "phoneReminders") == 0) {
+        auto& rt = runtime();
+        std::scoped_lock lock(rt.mutex);
+        if (!rt.canonical_name)
+            return 0;
+        return name[0] == 'p' ? rt.services.phone_reminders != nullptr
+                              : rt.services.scene_pin && rt.services.scene_target && rt.services.scene_release;
+    }
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
@@ -1359,7 +1372,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.29.2-compat";
+    static constexpr char kVersion[] = "0.30.0-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1505,8 +1518,10 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     const vise_vh_compat_services_v1* services, vise_vh_compat_control_v1* control)
 {
     auto& rt = runtime();
-    if (!services)
+    if (!services) {
+        vise::compat::drop_scenes(nullptr);
         extended_cleanup(nullptr);
+    }
     rt.raster.stop(); // restarted on the next tick if the new services can show its pictures
     std::scoped_lock lock(rt.mutex);
     if (!services) {
@@ -1568,6 +1583,13 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         rt.services.set_game_image = nullptr;
     if (services->size < offsetof(vise_vh_compat_services_v1, get_anim_pose_api) + sizeof(rt.services.get_anim_pose_api))
         rt.services.get_anim_pose_api = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, phone_reminders) + sizeof(rt.services.phone_reminders))
+        rt.services.phone_reminders = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, scene_release) + sizeof(rt.services.scene_release)) {
+        rt.services.scene_pin = nullptr;
+        rt.services.scene_target = nullptr;
+        rt.services.scene_release = nullptr;
+    }
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -2565,6 +2587,31 @@ VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap)
     return count;
 }
 
+VH_API int phoneReminders(VhPhoneReminder* out, int cap)
+{
+    if (cap < 0 || (cap && !out))
+        return -1;
+    const auto services = get_services();
+    return services.phone_reminders ? services.phone_reminders(services.ctx, out, cap) : -1;
+}
+
+VH_API int animSceneMake(uint32_t scene, const float* origin)
+{
+    if (!native_on_script_fiber())
+        return 0;
+    auto& rt = runtime();
+    HMODULE owner{};
+    {
+        std::scoped_lock lock(rt.mutex);
+#if defined(_WIN32) && defined(_MSC_VER)
+        owner = current_script_module(rt, _ReturnAddress());
+#else
+        owner = current_script_module(rt, nullptr);
+#endif
+    }
+    return owner ? vise::compat::make_scene(get_services(), owner, scene, origin) : 0;
+}
+
 VH_API int vehicleModFits(Vehicle vehicle, uint32_t part)
 {
     uint64_t model = 0;
@@ -2673,7 +2720,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.29.2 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.30.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)
@@ -3416,6 +3463,7 @@ void VISE_CALL vh_native_post(void* /*post_ctx*/, uint64_t native_id, const uint
 
 void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules, bool watches_already_unbound) noexcept
 {
+    vise::compat::drop_scenes(all_modules ? nullptr : module);
     std::vector<int> marker_ids;
     std::vector<uint32_t> phone_vise_ids;
     std::vector<uint64_t> unwatched_natives;

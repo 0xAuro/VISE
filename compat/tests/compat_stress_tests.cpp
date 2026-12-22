@@ -917,7 +917,7 @@ void vh_natives_overlay_fiber()
     auto& c = g_vh_native_ctx;
 
     // 1. Metadata & nativeExists checks.
-    if (getGameVersion() != 1794606036u || getHookVersion() != 0x001D02u ||
+    if (getGameVersion() != 1794606036u || getHookVersion() != 0x001E00u ||
         getGameBase() != c.expected_base) {
         c.failure = "ViceHook metadata getters mismatch";
         WAIT(0);

@@ -49,6 +49,17 @@ typedef void (VISE_CALL *vise_vh_native_post_fn)(
     uint32_t argc,
     uint64_t ret);
 
+struct VhPhoneReminder;
+
+/* The title can relocate a pinned object. Resolve the opaque lease before
+ * each call. Only release may run outside the script thread. */
+typedef struct vise_vh_scene_v1 {
+    uintptr_t lease;
+    uintptr_t program;
+    uintptr_t methods;
+    uint32_t method_count;
+} vise_vh_scene_v1;
+
 typedef struct vise_vh_compat_services_v1 {
     uint32_t size;
     uint32_t live_game;
@@ -96,6 +107,10 @@ typedef struct vise_vh_compat_services_v1 {
     /* Optional pose FK override bridge (vise_anim_pose_api_v1 from <vise.h>).
      * Appended for binary compatibility; callers with older sizes omit it. */
     const vise_anim_pose_api_v1* (VISE_CALL *get_anim_pose_api)(void* ctx);
+    int (VISE_CALL *phone_reminders)(void* ctx, struct VhPhoneReminder* out, int cap);
+    int (VISE_CALL *scene_pin)(void* ctx, uintptr_t object, vise_vh_scene_v1* out);
+    uintptr_t (VISE_CALL *scene_target)(void* ctx, uintptr_t lease);
+    void (VISE_CALL *scene_release)(void* ctx, uintptr_t lease);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

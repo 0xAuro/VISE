@@ -6,5 +6,5 @@
   "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.14.5-alpha/Kerosene-0.14.5-alpha-larp.zip",
   "sha256": "499cdbd3e5a0d3d32eba5689a3531c4bdc996dbf641d42320f0de3c4d23463ea",
   "license": "MIT",
-  "compatible_vicehook_abi": "0.29.2"
+  "compatible_vicehook_abi": "0.30.0"
 }
