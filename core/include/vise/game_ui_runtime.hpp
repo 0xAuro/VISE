@@ -307,13 +307,27 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept;
 
 // Drain queued row pictures and answer shutdown requests on the game thread.
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept;
+enum class PhoneNotificationKind : uint8_t {
+    app = 0,
+    sms = 1,
+    call = 2,
+};
+
 inline constexpr uint32_t phone_notification_sound = 0x175D347Au;
 inline constexpr uint32_t phone_ring_sound = 0xE078DA14u;
 inline constexpr uint32_t phone_hangup_sound = 0xC45824E7u;
 // Returns NOT_FOUND only when the provider is unbound (card fallback).
 vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
-                                   uint64_t picture, uint32_t duration_ms, bool call_badge,
-                                   uint32_t& id) noexcept;
+                                   uint64_t picture, uint32_t duration_ms,
+                                   PhoneNotificationKind kind, uint32_t& id) noexcept;
+inline vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
+                                          uint64_t picture, uint32_t duration_ms, bool call_badge,
+                                          uint32_t& id) noexcept
+{
+    return game_ui_phone_notify(
+        runtime, title, body, picture, duration_ms,
+        call_badge ? PhoneNotificationKind::call : PhoneNotificationKind::app, id);
+}
 bool game_ui_phone_sound(GameUiRuntime& runtime, uint32_t cue) noexcept;
 vise_status_t phone_sound_native(void* user, NativeCallContext& ctx) noexcept;
 
@@ -621,7 +635,7 @@ struct GameUiRuntime {
         uint32_t call_id = 0;
         uint64_t picture = 0;
         uint64_t expires = 0;
-        bool call_badge = false;
+        PhoneNotificationKind kind = PhoneNotificationKind::app;
         bool published = false;
     };
     std::array<PhoneNotification, 33> phone_notifications{}; // phone_mutex, last slot for ringing

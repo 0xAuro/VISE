@@ -1059,8 +1059,13 @@ uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, 
     if (safe_title[0] == '\0' && body[0] == '\0')
         return 0u;
     uint32_t id = 0u;
+    const auto kind = (style & vise::core::phone_notify_call) != 0u
+        ? vise::core::PhoneNotificationKind::call
+        : ((style & vise::core::phone_notify_sms) != 0u
+               ? vise::core::PhoneNotificationKind::sms
+               : vise::core::PhoneNotificationKind::app);
     auto status = vise::core::game_ui_phone_notify(*live->game_ui, safe_title, body, picture,
-        duration_ms, (style & vise::core::phone_notify_call) != 0u, id);
+        duration_ms, kind, id);
     if (status == VISE_ERR_NOT_FOUND && live->ui && live->ui->notice_show) {
         const float seconds = duration_ms ? static_cast<float>(duration_ms) / 1000.0f : 4.0f;
         status = live->ui->notice_show(live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title,

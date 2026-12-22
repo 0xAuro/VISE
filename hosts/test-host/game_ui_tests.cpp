@@ -7497,6 +7497,26 @@ bool test_phone_notifications()
     CHECK(!word(list, 16) && !provider[0x22] && !runtime.phone_notification_prompt);
     CHECK(g_fake.phone_removed_calls == 1 && !ptr(array, 40));
 
+    // SMS notifications use the native Message_Incoming light speech bubble
+    // (0xA71D97B9) with BodyText inner wrapper (0xEE5CC3BD) and _expanded=1.
+    uint32_t sms_uid = 0;
+    CHECK(game_ui_phone_notify(runtime, "Leti", "Neon's on.", 456, 4000,
+                               vise::core::PhoneNotificationKind::sms, sms_uid) == VISE_OK);
+    game_ui_game_thread_tick(runtime);
+    CHECK(word(list, 16) == 1 && provider[0x22] == 1);
+    auto* sms_outer = ptr(array, 40);
+    CHECK(sms_outer && word(sms_outer, 16) == 0xA71D97B9u);
+    auto* sms_msg = ptr(sms_outer, 8);
+    CHECK(sms_msg && word(sms_msg, 8) == sms_uid && word(sms_msg, 56) == 456 && sms_msg[0x48] == 1);
+    auto* sms_child = ptr(ptr(sms_msg, 40), 8);
+    auto* sms_inner = sms_child ? ptr(sms_child, 40) : nullptr;
+    CHECK(sms_inner && word(sms_inner, 16) == 0xEE5CC3BDu);
+    auto* sms_body = ptr(sms_inner, 8);
+    CHECK(sms_body && sms_body[0x5C] == 1);
+    runtime.phone_notifications[0].expires = 1;
+    game_ui_game_thread_tick(runtime);
+    CHECK(!word(list, 16) && !provider[0x22] && !runtime.phone_notification_prompt);
+
     const auto* api = make_game_ui_api(runtime);
     uint32_t call = 0;
     CHECK(api->phone_call_show(api->ctx, "A", "Incoming Call", 0, 0,

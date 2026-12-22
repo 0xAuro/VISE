@@ -574,7 +574,7 @@ local function phone_sound(cue: number)
 end
 
 local function try_phone_notify(contact_hash: number, sender: string, title: string, body: string,
-                                picture: any, seconds: number): boolean
+                                picture: any, seconds: number, flags: number): boolean
     local native = (vise :: any).native
     if not native_ready() or type(native.resolve) ~= "function" then
         return false
@@ -589,9 +589,9 @@ local function try_phone_notify(contact_hash: number, sender: string, title: str
     buffer.writestring(t_buf, 0, title)
     local b_buf = buffer.create(#body + 1)
     buffer.writestring(b_buf, 0, body)
-    -- Keep the cue separate so custom sounds and silent notifications still work.
+    -- Pass phone_notify_sms (1) for SMS speech bubbles; 0 for app notifications.
     local ok, result = pcall(native.call, PHONE_NOTIFY, "u32,buf,buf,buf,u32,u64,u32->u32",
-        contact_hash, s_buf, t_buf, b_buf, 0, picture or 0, math.floor(seconds * 1000))
+        contact_hash, s_buf, t_buf, b_buf, flags, picture or 0, math.floor(seconds * 1000))
     return ok and type(result) == "number" and result > 0
 end
 
@@ -607,11 +607,13 @@ local function show_notice(rec: ContactRec, body: string, opts: any?): boolean
     end
     local seconds = finite(o.seconds, 4, 0, 60)
     local cid = rec.native_id or vise.joaat(rec.id)
-    local shown = try_phone_notify(cid, rec.name, title, text, icon_key(rec.avatar), seconds)
+    local is_sms = o.style == "sms"
+    local flags = if is_sms then 1 else 0
+    local shown = try_phone_notify(cid, rec.name, title, text, icon_key(rec.avatar), seconds, flags)
     if type(o.sound) == "string" then
         play_sound(o.sound)
-    elseif shown and o.sound ~= false then
-        phone_sound(0x175D347A) -- notification
+    elseif shown and o.sound ~= false and not is_sms then
+        phone_sound(0x175D347A) -- notification (flags=1 already plays it in core)
     end
     if o.vibrate ~= false then
         vibrate()
@@ -690,7 +692,11 @@ local function deliver_text(rec: ContactRec, text: string, silent: boolean, repl
     end
     note_unread(rec)
     if not silent then
-        show_notice(rec, clean, notice)
+        local n = if type(notice) == "table" then table.clone(notice) else {}
+        if type(n.style) ~= "string" then
+            n.style = "sms"
+        end
+        show_notice(rec, clean, n)
     end
     local payload = payload_id(rec)
     payload.body = clean
@@ -1095,6 +1101,7 @@ function Handle:send_text(text: string, opts: any?): (boolean, string?)
         end
         deliver_text(rec, clean, silent, replies, {
             seconds = o.seconds, sound = o.sound, vibrate = o.vibrate, title = o.title,
+            style = if type(o.style) == "string" then o.style else "sms",
         })
     end
     if delay > 0 then

@@ -9548,7 +9548,9 @@ void remove_phone_contact(GameUiRuntime& runtime, PhoneContactList& list, uint32
 
 constexpr uint32_t notification_provider = 0x82EA56E5u;
 constexpr uint32_t notification_class = 0x16978FA7u;
-constexpr uint32_t condensed_message = 0xE6C53148u;
+constexpr uint32_t condensed_message = 0xE6C53148u; // joaat("CondensedMessage")
+constexpr uint32_t incoming_message = 0xA71D97B9u;  // joaat("Message_Incoming")
+constexpr uint32_t body_text_kind = 0xEE5CC3BDu;    // joaat("BodyText")
 constexpr uint32_t phone_action = 0x4CF871D0u; // INPUT_PHONE
 
 bool notification_descriptor(uint64_t klass, uint32_t type, uint16_t size) noexcept
@@ -9603,7 +9605,8 @@ struct NotificationList {
     {
         uint64_t outer = wrapper(index), ptr = 0, klass = 0;
         uint32_t kind = 0;
-        if (!outer || !phone_read(outer + phone_wrapper_word, kind) || kind != condensed_message ||
+        if (!outer || !phone_read(outer + phone_wrapper_word, kind) ||
+            (kind != condensed_message && kind != incoming_message) ||
             !phone_read(outer + phone_wrapper_item, ptr) || !ptr ||
             !phone_read(ptr, klass) || klass != program + 0x385498)
             return 0;
@@ -9631,8 +9634,12 @@ struct NotificationList {
             !phone_write(rows.storage + phone_array_length, index + 1u) ||
             !allocate(msg))
             return false;
+        const bool sms = item.kind == PhoneNotificationKind::sms;
+        const bool call = item.kind == PhoneNotificationKind::call;
+        const uint32_t outer_kind = sms ? incoming_message : condensed_message;
+        const uint32_t inner_kind = sms ? body_text_kind : 0u;
         const uint64_t outer = wrapper(index);
-        if (!outer || !phone_write(outer + phone_wrapper_word, uint64_t{condensed_message}) ||
+        if (!outer || !phone_write(outer + phone_wrapper_word, uint64_t{outer_kind}) ||
             !store_phone_reference(runtime.game, outer + phone_wrapper_item, reinterpret_cast<uint64_t>(obj)) ||
             !allocate(list_class))
             return false;
@@ -9665,19 +9672,24 @@ struct NotificationList {
             !store_phone_reference(runtime.game, inner + phone_wrapper_item, reinterpret_cast<uint64_t>(obj)))
             return false;
 
-        // 001031 uses the default type. Its notification label is at +14,
-        // unlike the Messenger content class. Raw strings remain null.
+        // 001031 (CondensedMessage) uses inner key 0; 000272 (Message_Incoming
+        // light SMS speech bubble) uses BodyText (0xEE5CC3BD) and _expanded=1
+        // to hide the condensed corner app icon. Raw strings remain null.
         const auto text = reinterpret_cast<uint64_t>(obj);
         const uint64_t row = message(index);
-        const auto badge = picture_key_for_name(item.call_badge ? "NOTIFICATION_PHONE_ACCEPT"
-                                                                : "APP_ICON_TEXT_MESSENGER_SMALL");
-        return row && phone_write(inner + phone_wrapper_word, uint64_t{0}) &&
+        const auto badge = sms ? 0ull
+                               : picture_key_for_name(call ? "NOTIFICATION_PHONE_ACCEPT"
+                                                           : "APP_ICON_TEXT_MESSENGER_SMALL");
+        return row && phone_write(inner + phone_wrapper_word, uint64_t{inner_kind}) &&
                phone_write(text + 8, item.uid) && phone_write(text + 0x14, item.body) &&
+               phone_write(text + 0x5C, static_cast<uint8_t>(sms ? 1 : 0)) &&
                phone_write(child + phone_list_count, 1u) && phone_write(child + phone_list_changes, 1u) &&
                phone_write(row + 8, item.uid) && phone_write(row + 0x14, item.header) &&
-               phone_write(row + 0x20, static_cast<uint8_t>(!item.call_badge)) &&
+               phone_write(row + 0x20, static_cast<uint8_t>(!call)) &&
                phone_write(row + 0x30, badge) &&
                phone_write(row + 0x38, item.picture ? item.picture : 0x54632661C87478B8ull) &&
+               phone_write(row + 0x48, static_cast<uint8_t>(sms ? 1 : 0)) &&
+               phone_write(row + 0x50, uint64_t{0}) &&
                phone_write(row + 0x68, 0u);
     }
 
@@ -13233,7 +13245,8 @@ vise_status_t VISE_CALL api_phone_call_show(
             std::lock_guard<std::mutex> lock(runtime->phone_mutex);
             auto& item = runtime->phone_notifications.back();
             if (body && !item.uid) {
-                item = {++runtime->next_notification, caller_hash, body, id, icon_key, 0, true, false};
+                item = {++runtime->next_notification, caller_hash, body, id, icon_key, 0,
+                        PhoneNotificationKind::call, false};
                 runtime->phone_notifications_live.store(true);
             }
         }
@@ -21239,8 +21252,8 @@ void game_ui_set_phone_pad_source(GameUiPhonePadFn fn) noexcept
 }
 
 vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
-                                   uint64_t picture, uint32_t duration_ms, bool call_badge,
-                                   uint32_t& id) noexcept
+                                   uint64_t picture, uint32_t duration_ms,
+                                   PhoneNotificationKind kind, uint32_t& id) noexcept
 {
     id = 0;
     if (!title || !body || !*body || duration_ms > 60000)
@@ -21273,7 +21286,7 @@ vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, co
             continue;
         id = ++runtime.next_notification;
         item = {id, header, text, 0, picture, phone_now_ms() + (duration_ms ? duration_ms : 4000u),
-                call_badge, false};
+                kind, false};
         runtime.phone_notifications_live.store(true);
         return VISE_OK;
     }
