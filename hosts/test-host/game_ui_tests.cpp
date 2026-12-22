@@ -130,6 +130,7 @@ struct Fake {
     uint8_t* phone_bound_object = nullptr;
     uint8_t* phone_grown_array = nullptr;
     bool phone_peek_has_event = false;
+    std::array<uint32_t, 6> phone_queued_event{};
     void (*phone_lock_hook)() = nullptr; // runs inside the next phone_lock
 };
 
@@ -7406,6 +7407,255 @@ struct PhoneNativeProbe {
     }
 };
 
+// Use the notification provider and stock chat template from test_phone_notifications.
+bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* stock_chat,
+                                uint8_t* wrapper)
+{
+    using Kind = PhoneNotificationKind;
+    auto& game = runtime.game;
+    const auto saved = game;
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    runtime.text_ready.store(true);
+    runtime.phone_messenger_threads.fill({});
+    runtime.next_phone_contact_id = GameUiRuntime::first_phone_contact_id;
+    runtime.phone_messenger_obj.store(0);
+    runtime.phone_messenger_active_conv.store(0);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Older", true, 11) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "First", true, 22) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Second", true, 22) == VISE_OK);
+    const char* replies[]{"I'm here", "Give me a minute", "Where are you?"};
+    CHECK(game_ui_phone_messenger_set_replies(runtime, 22, replies, 3) == VISE_OK);
+    auto& target = runtime.phone_messenger_threads[1];
+    auto put = [](uint8_t* p, size_t offset, auto value) {
+        std::memcpy(p + offset, &value, sizeof(value));
+    };
+    auto ptr = [](uint8_t* p, size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, p + offset, sizeof(value));
+        return value;
+    };
+    auto word = [](uint8_t* p, size_t offset) {
+        uint32_t value = 0;
+        std::memcpy(&value, p + offset, sizeof(value));
+        return value;
+    };
+    uint8_t home[256]{}, home_type[128]{}, grid[32]{}, tiles[64]{}, tile_type[128]{};
+    uint8_t wrap[2][32]{}, tile[2][48]{};
+    put(home, 0, home_type);
+    put(home_type, 0x18, 0x910D6A0Fu);
+    put(home, 8 + 0x28, grid);
+    put(grid, 8, tiles);
+    put(grid, 16, 2u);
+    put(tiles, 8, 2u);
+    put(tiles, 12, 2u);
+    put(tile_type, 0x18, 0x5E564F80u);
+    for (uint32_t i = 0; i < 2; ++i) {
+        put(tiles, 40 + i * 8, wrap[i]);
+        put(wrap[i], 0, wrapper);
+        put(wrap[i], 8, tile[i]);
+        put(tile[i], 0, tile_type);
+        put(tile[i], 8, 42u + i);
+        tile[i][8 + 0x11] = 1;
+    }
+    put(tile[1], 16, game_ui_picture_key("APP_ICON_TEXT_MESSENGER"));
+    auto bind = [](uint32_t name, uint8_t* object) {
+        uint64_t args[]{name, reinterpret_cast<uint64_t>(object)};
+        void* cell[]{args};
+        game_ui_phone_register_object(cell, nullptr);
+    };
+    auto unbind = [](uint8_t* object) {
+        uint64_t args[]{reinterpret_cast<uint64_t>(object)};
+        void* cell[]{args};
+        game_ui_phone_unregister_object(cell, nullptr);
+    };
+    auto open = [&] {
+        bind(0x5AF9E133u, home);
+        game_ui_game_thread_tick(runtime);
+    };
+    uint32_t uid = 0;
+    auto notify = [&](Kind kind, uint32_t contact) {
+        CHECK(game_ui_phone_notify(runtime, "Contact", "Text", 0, 4000, kind, uid, contact) == VISE_OK);
+        game_ui_game_thread_tick(runtime);
+        CHECK(runtime.phone_notifications[0].published);
+        return true;
+    };
+    // Give each nested list its own storage, including simultaneous messages.
+    game.phone_new_array = [](uint32_t length, uint32_t room, void* type) -> void* {
+        void* storage = nullptr;
+        fake_phone_new(&storage, nullptr);
+        if (!storage || room > 10)
+            return nullptr;
+        auto* bytes = static_cast<uint8_t*>(storage);
+        std::memcpy(bytes + 8, &length, 4);
+        std::memcpy(bytes + 12, &room, 4);
+        std::memcpy(bytes + 32, &type, 8);
+        return storage;
+    };
+    game.phone_event_queue = []() -> void* { return &g_fake; };
+    game.phone_enqueue = [](void* queue, uint32_t channel, const void* event) -> uint8_t {
+        if (queue != &g_fake || channel != 0xC44A10D7u || g_fake.phone_peek_has_event)
+            return 0;
+        std::memcpy(g_fake.phone_queued_event.data(), event, 24);
+        g_fake.phone_peek_has_event = true;
+        return 1;
+    };
+    using Event = std::array<uint32_t, 6>;
+    auto peek = [&](Event event = {}) {
+        const bool queued = g_fake.phone_peek_has_event;
+        if (queued)
+            event = g_fake.phone_queued_event;
+        uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(event.data())};
+        uint64_t result = queued || event[0] ? 1u : 0u;
+        void* cell[]{args, &result};
+        std::atomic<void*> original{reinterpret_cast<void*>(&fake_phone_original)};
+        game_ui_phone_peek_message(cell, &original);
+        if (queued)
+            g_fake.phone_peek_has_event = false; // controller pops the record after dispatch
+        return event;
+    };
+    constexpr uint32_t focus = 0x984750E7u, select = 0xB841988Cu, accept = 0x5DAFDC72u;
+    const Event back{select, 0, 0x728E4B44u};
+    for (const auto kind : {Kind::app, Kind::call, Kind::sms}) {
+        g_fake.phone_pool_used = 0;
+        CHECK(notify(kind, kind == Kind::sms ? 99u : 22u));
+        open();
+        CHECK(!runtime.phone_sms_open.uid && !runtime.phone_notifications_live.load());
+        unbind(home);
+    }
+    CHECK(notify(Kind::sms, 0));
+    open();
+    CHECK(!runtime.phone_sms_open.uid);
+    unbind(home);
+    CHECK(game_ui_phone_notify(runtime, "B", "Pending", 0, 4000, Kind::sms, uid, 22) == VISE_OK);
+    open(); // never published
+    CHECK(!runtime.phone_sms_open.uid);
+    unbind(home);
+    CHECK(notify(Kind::sms, 22));
+    runtime.phone_notifications[0].expires = 1;
+    open();
+    CHECK(!runtime.phone_sms_open.uid);
+    unbind(home);
+    CHECK(notify(Kind::sms, 22));
+    runtime.phone_call_live_id.store(77);
+    runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_RINGING);
+    open();
+    CHECK(!runtime.phone_sms_open.uid);
+    unbind(home);
+    runtime.phone_call_live_id.store(0);
+    runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE);
+    CHECK(notify(Kind::sms, 22));
+    open();
+    CHECK(runtime.phone_sms_open.uid == uid);
+    runtime.phone_sms_open.deadline = 1;
+    peek();
+    CHECK(!runtime.phone_sms_open.uid && !g_fake.phone_peek_has_event);
+    unbind(home);
+    CHECK(notify(Kind::sms, 22));
+    open();
+    CHECK(peek(back) == back && !runtime.phone_sms_open.uid);
+    unbind(home);
+    CHECK(notify(Kind::sms, 22));
+    open();
+    home[8 + 0x40] = 1;
+    peek();
+    CHECK(g_fake.phone_peek_has_event);
+    unbind(home);
+    open();
+    CHECK(!runtime.phone_sms_open.uid && !peek()[0]); // a stale marker cannot launch
+    unbind(home);
+
+    g_fake.phone_pool_used = 0;
+    CHECK(notify(Kind::app, 11));
+    CHECK(notify(Kind::sms, 11));
+    runtime.phone_notifications[0].expires = 1;
+    game_ui_game_thread_tick(runtime);
+    CHECK(notify(Kind::sms, 22)); // newest reuses the lower slot
+    CHECK(runtime.phone_notifications[0].contact_id == 22);
+    home[8 + 0x40] = 0;
+    open();
+    CHECK(!runtime.phone_notifications_live.load() && runtime.phone_sms_open.uid == uid);
+    CHECK(runtime.phone_sms_open.conv_id == target.conv_id);
+    peek();
+    CHECK(!g_fake.phone_peek_has_event);
+    home[8 + 0x40] = 1;
+    peek();
+    CHECK(peek() == Event{focus, 1, 43});
+    CHECK(peek({focus, 1, 43}) == Event{focus, 1, 43});
+    peek();
+    CHECK(peek() == Event{select, 0, 0xE15DE0A1u});
+    peek();
+    CHECK(!g_fake.phone_peek_has_event && target.unread && !target.pending_open);
+
+    // Bind Messenger late. Keep a stock selection while the custom rows
+    // are appended, one per empty peek.
+    game.phone_binding_registry = nullptr;
+    home[8 + 0x40] = 0;
+    uint8_t inbox[32]{}, rows[80]{}, row_type[128]{}, row[80]{};
+    put(app, 0x38, inbox);
+    put(app, 0x48, nullptr);
+    put(inbox, 8, rows);
+    put(inbox, 16, 1u);
+    put(rows, 8, 1u);
+    put(rows, 12, 4u);
+    put(rows, 32, row_type);
+    put(rows, 40, row);
+    put(row_type, 0x18, 0xE6AAEE78u);
+    put(row, 0, row_type);
+    put(row, 8, 100u);
+    bind(0xFACE6FBEu, app);
+    CHECK(peek({focus, 0, 100}) == Event{focus, 0, 100});
+    peek();
+    CHECK(word(inbox, 16) == 2 && !g_fake.phone_peek_has_event);
+    CHECK(runtime.phone_messenger_threads[0].rendered_picture == 11);
+    peek();
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 56), 8) == target.conv_id);
+    CHECK(peek() == Event{select, 0, accept});
+    CHECK(!runtime.phone_sms_open.uid && runtime.phone_messenger_active_conv.load() == target.conv_id);
+    CHECK(!target.unread && runtime.phone_messenger_threads[0].unread);
+    CHECK(game_ui_phone_messenger_poll_open(runtime, 22));
+    CHECK(!game_ui_phone_messenger_poll_open(runtime, 22));
+
+    uint8_t chat[32]{}, bubbles[120]{};
+    put(app, 0x48, chat);
+    put(chat, 8, bubbles);
+    put(chat, 16, 1u);
+    put(bubbles, 8, 1u);
+    put(bubbles, 12, 10u);
+    put(bubbles, 32, wrapper);
+    put(bubbles, 40, stock_chat);
+    peek();
+    CHECK(word(app, 0x50) == target.header_label_hash && word(chat, 16) == 5);
+    CHECK(!ptr(rows, 56)[0x46]);
+    for (uint32_t i = 0; i < 3; ++i) {
+        auto* response = ptr(bubbles, 40 + i * 8);
+        CHECK(word(response, 16) == 0x31863B16u);
+        CHECK(word(ptr(response, 8), 16) == target.reply_label_hash[2 - i]);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto* bubble = ptr(ptr(bubbles, 64 + i * 8), 8);
+        auto* body = ptr(ptr(ptr(bubble, 8), 8), 40);
+        CHECK(word(body, 16) == target.msgs[1 - i].label_hash);
+    }
+    CHECK(!peek({focus, 0, GameUiRuntime::first_phone_messenger_reply_id + 1})[0]);
+    CHECK(!peek({select, 0, accept})[0]);
+    CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == 1);
+    CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == -1);
+    CHECK(peek(back) == back && !runtime.phone_messenger_active_conv.load());
+    peek();
+    CHECK(!g_fake.phone_peek_has_event && !game_ui_phone_messenger_poll_open(runtime, 22));
+    CHECK(!peek({focus, 1, GameUiRuntime::first_phone_messenger_id})[0]);
+    CHECK(peek({select, 0, accept}) == Event{select, 0, accept});
+    CHECK(game_ui_phone_messenger_poll_open(runtime, 11));
+    CHECK(!runtime.phone_messenger_threads[0].unread);
+    CHECK(peek(back) == back);
+    CHECK(peek(back) == back);
+    unbind(app);
+    unbind(home);
+    game = saved;
+    return true;
+}
+
 bool test_phone_notifications()
 {
     reset_fake();
@@ -7595,14 +7845,14 @@ bool test_phone_notifications()
     game_ui_phone_peek_message(cell, &original);
     CHECK(conversation.rendered_chat_generation == 2 && word(list, 16) == 1);
     CHECK(word(ptr(array, 40), 16) == 0x6851355F && g_fake.phone_cleared_calls == 2);
-    game_ui_set_phone_contacts_ready(runtime, false);
-
     // Restore the empty provider fixture after using its backing array for chat.
     put(list, 16, 0u);
     put(array, 8, 0u);
     put(array, 40, uint64_t{0});
     // Shutdown leaves the list alone on a different VM thread.
     game.phone_binding_registry = registry;
+    CHECK(test_sms_notification_open(runtime, app, stock, wrapper));
+    game_ui_set_phone_contacts_ready(runtime, false);
     CHECK(game_ui_phone_notify(runtime, "A", "shutdown", 0, 4000, false, uid) == VISE_OK);
     game_ui_game_thread_tick(runtime);
     CHECK(word(list, 16) == 1 && runtime.phone_notification_prompt);

@@ -329,8 +329,9 @@ void disable_hook(PhoneCommsNative& native, HookKind kind, const char* step, con
 }
 
 struct HintCall {
-    uint32_t (*fn)(void*, const char*, const char*, uint32_t, uint64_t, uint32_t) = nullptr;
+    decltype(PhoneCommsHooks::post_hint) fn = nullptr;
     void* user = nullptr;
+    uint32_t contact = 0u;
     const char* title = nullptr;
     const char* body = nullptr;
     uint32_t style = 0u;
@@ -342,7 +343,8 @@ struct HintCall {
 void hint_thunk(void* user)
 {
     auto& call = *static_cast<HintCall*>(user);
-    call.id = call.fn(call.user, call.title, call.body, call.style, call.picture, call.duration_ms);
+    call.id = call.fn(call.user, call.contact, call.title, call.body, call.style, call.picture,
+                      call.duration_ms);
 }
 
 uint32_t guard_post(PhoneCommsNative& native, HookKind kind, HintCall& call,
@@ -824,9 +826,9 @@ static vise_status_t post_phone_notification(
     uint32_t label_hash = 0u;
     const bool silent = (flags & phone_notify_silent) != 0u;
     if (!silent) {
-        HintCall hint{hooks.post_hint, hooks.user, shown_title, body_buf, flags, picture, duration_ms, 0u};
+        HintCall hint{hooks.post_hint, hooks.user, contact, shown_title, body_buf, flags, picture, duration_ms};
         hint_id = guard_post(native, HookKind::hint, hint, "post_hint");
-        HintCall feed{hooks.post_feed, hooks.user, shown_title, body_buf, flags, picture, duration_ms, 0u};
+        HintCall feed{hooks.post_feed, hooks.user, contact, shown_title, body_buf, flags, picture, duration_ms};
         feed_id = guard_post(native, HookKind::feed, feed, "post_feed");
     }
     // The timed Luau path has no label to withdraw or record to query.
@@ -1034,14 +1036,17 @@ vise_status_t phone_sms_poll_reply(PhoneCommsNative& native, uint32_t contact, i
     if (choice == -2) {
         bool (*poll_open)(void*, uint32_t) = nullptr;
         void* hook_user = nullptr;
+        uint32_t first_message = 0u;
         {
             std::lock_guard<std::mutex> lock(native.mutex);
             if (!ensure_open(native))
                 return native.store ? VISE_ERR_UNAVAILABLE : VISE_ERR_OUT_OF_MEMORY;
             poll_open = native.hooks.messenger_poll_open;
             hook_user = native.hooks.user;
-            if (SmsThread* t = find_thread(*native.store, contact))
+            if (SmsThread* t = find_thread(*native.store, contact)) {
                 out_unread = t->unread;
+                first_message = t->messages[0].id;
+            }
         }
         if (poll_open) {
             try {
@@ -1051,6 +1056,14 @@ vise_status_t phone_sms_poll_reply(PhoneCommsNative& native, uint32_t contact, i
             }
         } else {
             out_reply = 0;
+        }
+        if (out_reply == 1 && out_unread) {
+            // Keep the pre-poll count as the second result. Preserve arrivals
+            // and replacement threads created while the UI hook ran.
+            std::lock_guard<std::mutex> lock(native.mutex);
+            auto* t = native.store ? find_thread(*native.store, contact) : nullptr;
+            if (t && t->messages[0].id == first_message && t->unread >= out_unread)
+                t->unread -= out_unread;
         }
         return VISE_OK;
     }

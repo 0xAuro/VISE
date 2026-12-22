@@ -146,6 +146,8 @@ struct GameUiGame {
     void* phone_lock_object = nullptr;
     void (*phone_lock)(void*) = nullptr;
     void (*phone_unlock)(void*) = nullptr;
+    void* (*phone_event_queue)() = nullptr;
+    uint8_t (*phone_enqueue)(void* queue, uint32_t channel, const void* record) = nullptr;
     void (*phone_notify_field)(void*) = nullptr;
     void (*phone_notify_cleared)(void*) = nullptr;
     void (*phone_notify_appended)(void*) = nullptr;
@@ -319,7 +321,7 @@ inline constexpr uint32_t phone_hangup_sound = 0xC45824E7u;
 // Returns NOT_FOUND only when the provider is unbound (card fallback).
 vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
                                    uint64_t picture, uint32_t duration_ms,
-                                   PhoneNotificationKind kind, uint32_t& id) noexcept;
+                                   PhoneNotificationKind kind, uint32_t& id, uint32_t contact_id = 0u) noexcept;
 inline vise_status_t game_ui_phone_notify(GameUiRuntime& runtime, const char* title, const char* body,
                                           uint64_t picture, uint32_t duration_ms, bool call_badge,
                                           uint32_t& id) noexcept
@@ -638,6 +640,7 @@ struct GameUiRuntime {
         uint64_t expires = 0;
         PhoneNotificationKind kind = PhoneNotificationKind::app;
         bool published = false;
+        uint32_t contact_id = 0u;
     };
     std::array<PhoneNotification, 33> phone_notifications{}; // phone_mutex, last slot for ringing
     uint32_t next_notification = 0x56500000u; // disjoint from Messenger reply focus IDs
@@ -799,6 +802,17 @@ struct GameUiRuntime {
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
+    // Only the phone controller advances this request. No VM pointers survive a peek.
+    struct PhoneSmsOpen {
+        enum class Step { focus, launch, conversation };
+        uint32_t uid = 0u;
+        uint32_t conv_id = 0u;
+        uint64_t deadline = 0u;
+        Step step = Step::focus;
+        bool queued = false;
+        bool inbox_focused = false;
+    };
+    PhoneSmsOpen phone_sms_open{}; // phone_mutex
 
     // Blips keep style hashes and component addresses. Names and records
     // keep their storage for the life of the process.
