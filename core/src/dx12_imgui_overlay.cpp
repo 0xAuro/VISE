@@ -93,8 +93,6 @@ using SwapChainResizeBuffers1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
 using QueueExecuteCommandListsFn = void(WINAPI*)(ID3D12CommandQueue* queue,
                                                  UINT num_command_lists,
                                                  ID3D12CommandList* const* command_lists);
-using SwapChainSetColorSpace1Fn = HRESULT(WINAPI*)(IDXGISwapChain3* swap_chain,
-                                                   DXGI_COLOR_SPACE_TYPE color_space);
 
 // ReShade / RenoDX add-ons can upgrade or wrap swapchain backbuffers with
 // TYPELESS formats; D3D12 RTVs and ImGui's DX12 PSO require a typed format.
@@ -184,7 +182,6 @@ SwapChainPresent1Fn g_orig_present1 = nullptr;
 SwapChainResizeBuffersFn g_orig_resize_buffers = nullptr;
 SwapChainResizeBuffers1Fn g_orig_resize_buffers1 = nullptr;
 QueueExecuteCommandListsFn g_orig_execute_lists = nullptr;
-SwapChainSetColorSpace1Fn g_orig_set_color_space1 = nullptr;
 uint32_t g_overlay_active_detours = 0u;
 DWORD g_overlay_detour_tid = 0u;
 uint64_t g_overlay_generation = 0u;
