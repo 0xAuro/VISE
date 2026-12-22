@@ -15092,25 +15092,18 @@ bool phone_call_screen_tests()
         host.plugin.stop();
         CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
     }
-    // Drive PhoneComms through the native prompt bridge with no registered home or call scene.
+    // Drive PhoneComms through the native call bridge without creating legacy prompt groups.
     {
         state = {};
         state.supported = true;
-        bridge.group_show = [](void* ctx, const char* heading, const char* const* labels,
-                               uint32_t count, uint32_t* id) -> vise_status_t {
+        bridge.group_show = [](void* ctx, const char*, const char* const*,
+                               uint32_t, uint32_t* id) -> vise_status_t {
             auto& s = *static_cast<CallBridge*>(ctx);
-            const bool ringing = s.state == VISE_GAMEUI_PHONE_CALL_RINGING;
-            if (std::string_view(heading) != "Sam" || count != (ringing ? 2u : 1u) ||
-                std::string_view(labels[0]) != (ringing ? "Answer" : "Hang up") ||
-                (ringing && std::string_view(labels[1]) != "Decline"))
-                return VISE_ERR_INVALID_ARG;
             *id = ++s.groups;
             return VISE_OK;
         };
-        bridge.group_poll = [](void* ctx, uint32_t, int32_t* choice) -> vise_status_t {
-            auto& s = *static_cast<CallBridge*>(ctx);
-            *choice = s.choice;
-            s.choice = 0;
+        bridge.group_poll = [](void*, uint32_t, int32_t* choice) -> vise_status_t {
+            *choice = 0;
             return VISE_OK;
         };
         bridge.group_close = [](void*, uint32_t) -> vise_status_t { return VISE_OK; };
@@ -15124,36 +15117,54 @@ bool phone_call_screen_tests()
         CHECK(dir.write("incoming.luau", R"lua(
             local calls = require("phone_comms")
             local sam = calls.contact({ id = "sam", name = "Sam", callable = false })
-            local count = 0
+            local tick = 0
             vise.on_tick(function()
-                if sam:call_info() == nil and count < 2 then
-                    count += 1
+                tick += 1
+                if tick == 1 then
                     assert(calls.incoming_call(sam, {
                         on_answer = function() vise.log("ANSWERED") end,
                         on_decline = function() vise.log("DECLINED") end,
                         on_hangup = function(_, why) vise.log("ENDED " .. why) end,
                     }))
+                elseif tick == 2 then
+                    assert(sam:answer())
+                elseif tick == 7 then
+                    assert(sam:hangup())
+                elseif tick == 8 then
+                    assert(calls.incoming_call(sam, {
+                        on_answer = function() vise.log("ANSWERED") end,
+                        on_decline = function() vise.log("DECLINED") end,
+                        on_hangup = function(_, why) vise.log("ENDED " .. why) end,
+                    }))
+                elseif tick == 9 then
+                    assert(sam:decline())
                 end
             end)
         )lua"));
         Host host;
         CHECK(host.start() && host.set_gameui_bridge != nullptr);
         CHECK(host.set_gameui_bridge(&bridge) == VISE_OK && host.watch(dir.path) == VISE_OK);
-        for (int i = 0; i < 4 && state.groups == 0u; ++i)
+        // Wait for watcher to load incoming.luau and ring through native call bridge (no generic prompt group).
+        for (int i = 0; i < 4 && state.state != VISE_GAMEUI_PHONE_CALL_RINGING; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
-        CHECK(state.groups == 1u);
-        state.choice = 1;
+        CHECK(state.groups == 0u && state.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+        // Tick 2: answer transitions to connected with 00:00 timer.
         CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "ANSWERED"));
-        CHECK(state.groups == 2u && state.status_text == "00:00");
+        CHECK(state.groups == 0u && state.state == VISE_GAMEUI_PHONE_CALL_CONNECTED &&
+              state.status_text == "00:00");
+        // Ticks 3..6: 1.0s elapsed updates timer to 00:01.
         for (int i = 0; i < 4; ++i)
             CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(state.status_text == "00:01");
-        state.choice = 1;
+        // Tick 7: hangup ends call #1.
         CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "ENDED hangup"));
-        CHECK(host.core.dispatch(0.25) == VISE_OK && state.groups == 3u);
-        state.choice = 2;
+        // Tick 8: call #2 rings.
+        CHECK(host.core.dispatch(0.25) == VISE_OK &&
+              state.state == VISE_GAMEUI_PHONE_CALL_RINGING && state.groups == 0u);
+        // Tick 9: decline ends call #2.
         CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "DECLINED"));
         CHECK(state.end_calls == 2u && !state.active_id && has_info(host.logs, "ENDED decline"));
+        CHECK(state.groups == 0u);
         host.plugin.stop();
         CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
     }
