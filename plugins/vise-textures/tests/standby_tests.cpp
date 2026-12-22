@@ -52,6 +52,7 @@ int main(int argc, char** argv)
             fs::remove(textures);
         }
         vise_textures::start(runner, target);
+        vise_textures::tick();
         Sleep(30);
         vise_textures::stop();
         vise_textures::stop();

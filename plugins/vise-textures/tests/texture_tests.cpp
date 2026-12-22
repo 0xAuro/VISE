@@ -1,7 +1,9 @@
 #include "dgtex.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
+#include "residency.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -164,8 +166,8 @@ void test_plan_pool_add() {
     check((addr & ~0x1FFFFFu) == (0x12345678u & ~0x1FFFFFu), "high address bits kept");
     check(read_u32(std::vector<std::uint8_t>(plan.header.begin(), plan.header.end()), 8) == 3u,
           "header texture count updated");
-    check(read_u32(std::vector<std::uint8_t>(plan.header.begin(), plan.header.end()), 12) == 0x100u + 256u,
-          "header record bytes updated");
+    check(read_u32(std::vector<std::uint8_t>(plan.header.begin(), plan.header.end()), 12) == stock.record_bytes,
+          "adding a key does not invent extra metadata after the keys");
     check(plan.new_virtual_size == 0x12000u, "new virtual size");
     check(plan.region.size() == 0x2000u && plan.region[0] == 0xAB, "new data region");
     check(plan.spans.size() == 1u && plan.spans[0].at == 0u && plan.spans[0].size == 0x2000u &&
@@ -200,6 +202,131 @@ void test_plan_pool_add() {
     check(saw_skip, "unsorted add key logged");
 }
 
+void test_added_base_and_tail() {
+    // Interiors 3_3, ETPF row 732 (0x24F99B4113561B3F). The high nibble
+    // counts six base mips. The low three bits of byte 4 count one extra.
+    StockPool stock = make_stock(0xA7E0D000, 0x35B24300);
+    stock.keys = {0x24F99B4113561B3Full, 0xFFF2767B93D1E73Bull};
+    stock.record_bytes = 180800;
+    write_u32(stock.header.data() + 12, stock.record_bytes);
+    DgtexItem item = make_item(DgtexAction::Add, 0xFFF2767B93D1E73Full, 90112);
+    item.record = {0xFF, 0xC1, 0x3F, 0x60, 0x41, 0x02, 0x20, 0x02,
+                   0x8E, 0x70, 0xC1, 0x2C, 0, 0, 0, 0};
+    std::copy(item.record.begin(), item.record.end(), stock.records.begin());
+    // dgtex.write_dgtex clears the stock page before serializing.
+    write_u32(item.record.data() + 8, 0x2CC00000u);
+    item.pieces = {24576, 65536};
+    // BC1 mip 0, 1, 2 and the four packed levels in the first page.
+    constexpr std::array<std::size_t, 7> offsets{24576, 8192, 4096, 2048, 1536, 1280, 1024};
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        item.data[offsets[i]] = static_cast<std::uint8_t>(i + 1);
+    }
+    DgtexItem parsed;
+    check(parse_dgtex(make_item_bytes(item), "seven.dgtex", parsed).empty(), "seven mips parse");
+    PoolPlan plan;
+    std::vector<std::string> log;
+    check(plan_pool(stock, item.pool_rel, false, {&parsed}, plan, log).empty(), "seven mips plan");
+    if (plan.records.size() != 48 || plan.new_chunks.size() != 5 || plan.region.size() != 90112) {
+        check(false, "seven mips need one record and two chunks");
+        return;
+    }
+    check(std::equal(stock.records.begin(), stock.records.end(), plan.records.begin()), "stock records unchanged");
+    auto expected = item.record;
+    write_u32(expected.data() + 8, 0x2CC00000u | 0xA7E0Du);
+    check(std::equal(expected.begin(), expected.end(), plan.records.begin() + 32),
+          "only the low 21 base-page bits change");
+    check(plan.added_keys().size() == 1 && plan.added_keys()[0] == item.key, "new key needs a base reference");
+    check(plan.new_chunks[2] == chunk_word(stock.file_size, stock.virtual_size) &&
+          plan.new_chunks[3] == chunk_word(stock.file_size + 24576, stock.virtual_size + 24576) &&
+          plan.new_chunks[4] == chunk_word(stock.file_size + 90112, stock.virtual_size + 90112),
+          "base read starts at the tail and ends at the mip 0 boundary");
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        check(plan.region[offsets[i]] == i + 1, "all mip markers survive relocation");
+    }
+
+    // Each reference encodes a 15-bit slot. The last valid slot is 32767.
+    stock.textures = 0x7FFF;
+    stock.keys.resize(stock.textures);
+    stock.records.resize(stock.textures * 16u);
+    for (std::uint32_t i = 0; i < stock.textures; ++i) {
+        stock.keys[i] = i + 1u;
+    }
+    write_u32(stock.header.data() + 8, stock.textures);
+    check(plan_pool(stock, item.pool_rel, false, {&item}, plan, log).empty(), "last set slot fits");
+    auto extra = item;
+    extra.key += 4;
+    check(!plan_pool(stock, item.pool_rel, false, {&item, &extra}, plan, log).empty(),
+          "added set slot cannot spill into the pool id");
+}
+
+void test_added_single_mip_residency() {
+    const StockPool stock = make_stock();
+    auto replacement = make_item(DgtexAction::Replace, stock.keys[0], 4096);
+    auto tiny = make_item(DgtexAction::Add, 0x3000, 4096);
+    // Weapons row 4, 4x4 BC7. No extra tiers or explicit piece-size codes.
+    tiny.record = {3, 0xC0, 0, 0x10, 0x10, 3, 0x20, 1, 0xB9, 5, 0, 0, 0, 0, 0, 0};
+    tiny.data[0] = 0x51;
+    auto diffuse = make_item(DgtexAction::Add, 0x4000, 8192);
+    write_u32(diffuse.record.data(), 0x101FC07Fu); // 128x128, one mip
+    write_u32(diffuse.record.data() + 4, 0x01200240u);
+    write_u64(diffuse.record.data() + 8, 0);
+    diffuse.pieces = {8192};
+    diffuse.data[0] = 0x71;
+    auto skipped = make_item(DgtexAction::Add, 0x10, 4096);
+    PoolPlan plan;
+    std::vector<std::string> log;
+    check(plan_pool(stock, tiny.pool_rel, false, {&diffuse, &skipped, &tiny, &replacement}, plan, log).empty(),
+          "mixed pool plans single-mip additions");
+    auto keys = plan.added_keys();
+    if (keys.size() != 2 || plan.records.size() != 64 || plan.region.size() != 16384) {
+        check(false, "two valid single-mip additions");
+        return;
+    }
+    check(keys[0] == tiny.key && keys[1] == diffuse.key, "only accepted adds need residency, in key order");
+    check(read_u32(plan.records, 40) == 17 && read_u32(plan.records, 56) == 18 &&
+          plan.region[4096] == 0x51 && plan.region[8192] == 0x71, "single-mip pages follow replacement");
+    check(std::equal(tiny.record.begin(), tiny.record.begin() + 8, plan.records.begin() + 32) &&
+          read_u32(plan.records, 44) == 0, "4x4 implicit size and mip split preserved");
+
+    static bool published;
+    static bool loaded;
+    static int requests;
+    static int releases;
+    const TextureSetApi api{
+        [](std::uint64_t key) -> const void* { return key == 0x3000 || published ? &published : nullptr; },
+        [](std::uint32_t* handle, const TextureKeys* range, std::uint8_t tier, std::uint8_t flags, std::uint8_t mode) {
+            check(*handle == BaseMipSet::invalid && tier == 0 && flags == 0 && mode == 0, "base tier request ABI");
+            check(range->count == 2 && range->data[0] == 0x3000 && range->data[1] == 0x4000,
+                  "request includes both single-mip keys");
+            if (++requests == 2) {
+                *handle = 17;
+            }
+        },
+        [](std::uint32_t handle) { return handle == 17 && loaded; },
+        [](std::uint32_t* handle) {
+            check(*handle == 17, "release the acquired reference");
+            ++releases;
+        },
+    };
+    BaseMipSet set{keys};
+    set.update(api);
+    check(requests == 0, "wait until every key resolves");
+    published = true;
+    set.update(api);
+    set.release(api);
+    check(!set.requested() && releases == 0, "no release on allocation failure");
+    set.update(api);
+    set.update(api);
+    check(set.requested() && !set.resident && requests == 2, "retry once and keep asynchronous request alive");
+    loaded = true;
+    set.update(api);
+    set.update(api);
+    check(set.resident && requests == 2 && releases == 0, "retain base group across ticks");
+    set.release(api);
+    set.release(api);
+    check(!set.requested() && !set.resident && releases == 1, "shutdown releases exactly once");
+}
+
 void test_plan_pool_replace() {
     const StockPool stock = make_stock();
     std::vector<std::string> log;
@@ -212,6 +339,7 @@ void test_plan_pool_replace() {
     check(plan_pool(stock, item.pool_rel, false, {&item}, plan, log).empty(), "replace plan succeeds");
     check(plan.replaced == 1u && plan.added == 0u && plan.textures == 2u, "replace counts");
     check(plan.keys == stock.keys, "replace keeps keys");
+    check(plan.added_keys().empty(), "replace uses stock residency");
     check(read_u32(std::vector<std::uint8_t>(plan.header.begin(), plan.header.end()), 8) == 2u,
           "replace keeps texture count");
     const std::uint32_t addr = read_u32(plan.records, 8);
@@ -423,6 +551,8 @@ void test_pool_io_roundtrip() {
 int main() {
     test_parse_valid_and_invalid();
     test_plan_pool_add();
+    test_added_base_and_tail();
+    test_added_single_mip_residency();
     test_plan_pool_replace();
     test_plan_pool_alignment_gap();
     test_plan_all_dedupe_and_grouping();
