@@ -77,8 +77,9 @@ struct Price {
 
 struct StoreItem {
     std::atomic<uint32_t> hash{0u};
-    std::atomic<uint32_t> hits{0u};
-    std::atomic<bool> on_sale{false}; // source-list answers given for it
+    std::atomic<uint32_t> hits{0u}; // source-list answers given for it
+    std::atomic<bool> on_sale{false};
+    std::atomic<bool> hidden{false}; // _STORE_ITEM_SHOW off: in no store list for now
     Price price{};                 // script thread only
     bool own_price = false;        // the game has a record of its own
     uint8_t kit_logged = 0u;        // script thread only: 0 not yet, 1 kit loaded, 2 kit missing
@@ -246,7 +247,7 @@ uint8_t source_detour(uint32_t item, uint32_t set, uint32_t rules, uint32_t node
         }
     }
     ReleaseSRWLockExclusive(&s->redirect_lock);
-    if (override && !show)
+    if ((override && !show) || (it && it->hidden.load(std::memory_order_relaxed)))
         return 0u;
     if (it) {
         it->hits.fetch_add(1u, std::memory_order_relaxed);
@@ -380,6 +381,22 @@ vise_status_t store_kit_loaded_native(void*, NativeCallContext& ctx) noexcept
     if (!ready())
         return VISE_OK;
     ctx.set_return_i32(kit_loaded(static_cast<uint32_t>(ctx.arg_u64(0))));
+    return VISE_OK;
+}
+
+// _STORE_ITEM_SHOW(item, on): a hidden item stays registered and priced, but
+// no store list shows it, so a mod can sell a different selection per store.
+vise_status_t store_item_show_native(void*, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 2u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_i32(-1);
+    if (!ready())
+        return VISE_OK;
+    StoreItem* it = find_item(static_cast<uint32_t>(ctx.arg_u64(0)));
+    if (it)
+        it->hidden.store(static_cast<uint32_t>(ctx.arg_u64(1)) == 0u, std::memory_order_relaxed);
+    ctx.set_return_i32(it ? 1 : 0);
     return VISE_OK;
 }
 
@@ -1275,6 +1292,7 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
         {0x5649534553544946ull, &store_item_info_native, "VISE::_STORE_ITEM_INFO"},  // "VISESTIF"
         {0x564953454F50534Eull, &store_open_section_native, "VISE::_STORE_OPEN_SECTION"}, // "VISEOPSN"
         {0x56495345534B4954ull, &store_kit_loaded_native, "VISE::_STORE_KIT_LOADED"}, // "VISESKIT"
+        {0x5649534553545348ull, &store_item_show_native, "VISE::_STORE_ITEM_SHOW"},   // "VISESTSH"
     };
     try {
     for (const auto& e : entries) {
