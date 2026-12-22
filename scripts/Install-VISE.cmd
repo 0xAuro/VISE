@@ -3085,6 +3085,9 @@ function Get-KeroseneZipEntryTargetRel {
     # Never extract Kerosene's own hook/proxy/runtime DLLs; VISE provides xinput1_4.dll and ViceHook.dll.
     if ($leaf -in @('ViceHook.dll', 'xinput1_4.dll', 'SDL3.dll')) { return '' }
 
+    if ($norm -imatch '^(?:[^/]+/)?licenses/Kerosene-LICENSE\.txt$') {
+        return 'plugins/Kerosene/licenses/Kerosene-LICENSE.txt'
+    }
     if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene\.asi$' -or $norm -ieq 'Kerosene.asi') {
         return 'plugins/Kerosene.asi'
     }
@@ -3092,7 +3095,7 @@ function Get-KeroseneZipEntryTargetRel {
         $sub = $Matches[1]
         if ([string]::IsNullOrWhiteSpace($sub) -or
             $sub -match '(^|/)(\.data|updater)(/|$)' -or
-            $sub -imatch '^update\.(bat|sh)$') {
+            $sub -imatch '(^|/)update\.(bat|sh)$') {
             return ''
         }
         return "plugins/Kerosene/$sub"
@@ -3724,7 +3727,7 @@ function Invoke-InstallCore {
 
         $committed = $true
         foreach ($location in $retiredViceHooks) {
-            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.9.1 / Kerosene-compatible bridge. Uninstall restores the backup."
+            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.29.2 / Kerosene-compatible bridge. Uninstall restores the backup."
         }
 
         # 7. Summary banner.

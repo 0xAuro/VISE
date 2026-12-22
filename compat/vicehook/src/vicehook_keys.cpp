@@ -364,7 +364,9 @@ void scan_if_due() noexcept
 {
     if (g_hide.load(std::memory_order_acquire) == nullptr)
         return;
-    if (g_async_hooked && g_passes >= 2)
+    // A runner may have no async-key import. Never rescan its entire import
+    // table on every blockGameKey call in that case.
+    if (g_passes >= 2)
         return;
     scan_runners();
     if (g_passes < 2)

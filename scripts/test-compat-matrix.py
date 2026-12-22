@@ -229,6 +229,7 @@ HISTORICAL_ORDINALS: dict[str, int] = {
     "inputRelease": 199,
     "inputConflicts": 200,
     "inputClaimsText": 201,
+    "vehicleModFits": 202,
 }
 
 _EXPORT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+@(\d+)\s*$")
@@ -240,7 +241,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _KEROSENE_SCHEMA = "vise.bundled_kerosene.v1"
 _STRIPPED_LEAVES = frozenset({"ViceHook.dll", "xinput1_4.dll", "SDL3.dll"})
 _UPDATER_DIR_RE = re.compile(r"(^|/)(\.data|updater)(/|$)")
-_UPDATER_SCRIPT_RE = re.compile(r"^update\.(bat|sh)$", re.IGNORECASE)
+_UPDATER_SCRIPT_RE = re.compile(r"(^|/)update\.(bat|sh)$", re.IGNORECASE)
 
 
 def parse_def_exports(text: str) -> tuple[list[tuple[str, int]], list[str]]:
@@ -352,7 +353,7 @@ def kerosene_pack_decision(norm: str) -> str:
         tree = re.fullmatch(r"Kerosene/(.+)", norm, re.IGNORECASE)
     if tree is not None:
         sub = tree.group(1)
-        if not sub or _UPDATER_DIR_RE.search(sub) or _UPDATER_SCRIPT_RE.fullmatch(sub):
+        if not sub or _UPDATER_DIR_RE.search(sub) or _UPDATER_SCRIPT_RE.search(sub):
             return "drop"
         return "tree"
     if re.fullmatch(r"(?:[^/]+/)?licenses/Kerosene-LICENSE\.txt", norm, re.IGNORECASE):
@@ -559,13 +560,13 @@ class KerosenePackStripTests(unittest.TestCase):
         self.assertIn("'ViceHook.dll', 'xinput1_4.dll', 'SDL3.dll'", text)
         self.assertIn("optional/kerosene.zip", text)
         self.assertIn(r"(^|/)(\.data|updater)(/|$)", text)
-        self.assertIn(r"^update\.(bat|sh)$", text)
+        self.assertIn(r"(^|/)update\.(bat|sh)$", text)
 
         kept_asi = (
             "mods/Kerosene.asi",
             "Kerosene.asi",
             "Kerosene-0.12.1-alpha-larp/mods/Kerosene.asi",
-            "Kerosene-0.14.0-alpha-larp/mods/Kerosene.asi",
+            "Kerosene-0.14.5-alpha-larp/mods/Kerosene.asi",
         )
         kept_tree = (
             "mods/Kerosene/scripts/main.lua",
@@ -584,6 +585,7 @@ class KerosenePackStripTests(unittest.TestCase):
             "mods/Kerosene/.data/cache.bin",
             "mods/Kerosene/update.bat",
             "mods/Kerosene/update.sh",
+            "mods/Kerosene/themes/update.bat",
             "mods/Kerosene/UPDATE.BAT",
             "mods/Kerosene/SDL3.dll",
             "Kerosene/updater/payload.bin",

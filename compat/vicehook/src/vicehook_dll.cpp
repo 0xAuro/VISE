@@ -6,6 +6,8 @@
 #include <vise/text_labels.hpp>
 #include <vise/timecycle_vars.hpp>
 #include "vh_audio.hpp"
+#include "vh_catalog.hpp"
+#include "vh_vehicle_parts.hpp"
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/object_spawn.hpp>
@@ -46,7 +48,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x001400u;
+constexpr uint32_t kCompatHookVersion = 0x001D02u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -146,7 +148,7 @@ struct ViceHookRuntime {
     size_t key_event_count = 0;
     std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
-    std::array<vise::compat::KeyboardPollState, 256> key_poll{};
+    std::shared_future<vise::compat::PartCatalog> parts;
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
     // Release-stored after the flag / blocked-key bit, so a reader that acquires
@@ -542,8 +544,10 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     auto& rt = runtime();
     const auto started = std::chrono::steady_clock::now();
     extended_tick();
+    const auto extended_done = std::chrono::steady_clock::now();
     rt.overlay.commit_frame();
     submit_raster_frame(rt);
+    const auto raster_done = std::chrono::steady_clock::now();
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
         vise::compat::block_vicehook_pad_navigation(false);
     for (auto& key : rt.blocked_keys)
@@ -574,7 +578,6 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
             rt.pad_keys = 0;
             if (services.live_game) {
                 rt.key_down_state.fill(false);
-                rt.key_poll.fill({});
             }
         }
         rt.key_event_count = 0;
@@ -629,6 +632,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
         if (host->unregister_script && vise_handle_valid(record->fiber_handle))
             (void)host->unregister_script(host->ctx, record->fiber_handle);
     }
+    const auto scripts_done = std::chrono::steady_clock::now();
     std::array<bool, 256> seen_wndproc{};
     for (size_t i = 0; i < key_count; ++i) {
         if (keys[i].vk < seen_wndproc.size())
@@ -637,8 +641,10 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     }
     if (poll_kbd_fallback)
         poll_keyboard_fallback(rt, seen_wndproc);
+    const auto keyboard_done = std::chrono::steady_clock::now();
     if (poll_pad)
         poll_pad_keys(rt);
+    const auto pad_done = std::chrono::steady_clock::now();
     for (const auto& notification : notifications)
         rt.overlay.push_notification(notification);
 
@@ -653,6 +659,24 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     update_following_markers(rt);
     refresh_phone_apps_shown(rt);
 
+    const auto finished = std::chrono::steady_clock::now();
+    if (finished - started >= std::chrono::milliseconds(12)) {
+        static thread_local std::chrono::steady_clock::time_point last_report{};
+        if (finished - last_report >= std::chrono::seconds(5)) {
+            last_report = finished;
+            const auto us = [](auto delta) {
+                return std::chrono::duration<double, std::micro>(delta).count();
+            };
+            char detail[256]{};
+            std::snprintf(detail, sizeof(detail),
+                          "[ViceHook] slow tick (us) extended %.0f raster %.0f focus/scripts %.0f "
+                          "keyboard %.0f pad %.0f flow/HUD %.0f",
+                          us(extended_done - started), us(raster_done - extended_done),
+                          us(scripts_done - raster_done), us(keyboard_done - scripts_done),
+                          us(pad_done - keyboard_done), us(finished - pad_done));
+            log_to_host(VISE_LOG_WARN, detail);
+        }
+    }
     char report[128]{};
     {
         std::scoped_lock lock(rt.mutex);
@@ -738,14 +762,16 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
     std::scoped_lock dispatch_lock(rt.key_dispatch_mutex);
     std::vector<KeyboardHandler> handlers;
     bool was_down = false;
+    bool live = false;
     bool reload = false;
     {
         std::scoped_lock lock(rt.mutex);
+        live = rt.services.live_game != 0;
         if (vk_code < rt.key_down_state.size()) {
             was_down = rt.key_down_state[vk_code];
             if (down == 0 && !was_down)
                 return;
-            if (down != 0 && was_down && (modifiers & VISE_KEY_MOD_REPEAT) == 0u)
+            if (down != 0 && was_down && (live || (modifiers & VISE_KEY_MOD_REPEAT) == 0u))
                 return;
             rt.key_down_state[vk_code] = (down != 0);
         }
@@ -775,10 +801,11 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 #else
     const BYTE scan_code = 0u;
 #endif
-    const BOOL is_extended = is_extended_vk(vk_code) ? TRUE : FALSE;
+    // ViceHook 0.29.2 polls transitions and always supplies zero for extended.
+    const BOOL is_extended = !live && is_extended_vk(vk_code) ? TRUE : FALSE;
     const BOOL is_with_alt = (modifiers & VISE_KEY_MOD_ALT) != 0u ? TRUE : FALSE;
     const BOOL was_down_before =
-        (was_down || (modifiers & VISE_KEY_MOD_REPEAT) != 0u) ? TRUE : FALSE;
+        (was_down || (!live && (modifiers & VISE_KEY_MOD_REPEAT) != 0u)) ? TRUE : FALSE;
     const BOOL is_up_now = (down == 0) ? TRUE : FALSE;
 
     for (auto handler : handlers) {
@@ -797,8 +824,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 
 void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& seen_wndproc) noexcept
 {
-    const auto now = std::chrono::steady_clock::now();
-
     uint32_t mods = VISE_KEY_MOD_NONE;
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
         mods |= VISE_KEY_MOD_SHIFT;
@@ -808,22 +833,20 @@ void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& se
         mods |= VISE_KEY_MOD_ALT;
 
     using Action = vise::compat::KeyboardPollAction;
-    std::array<Action, 256> action{};
+    std::array<bool, 256> previous;
     {
         std::scoped_lock lock(rt.mutex);
-        for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
-            const bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-            action[vk] = rt.key_poll[vk].update(now, down, rt.key_down_state[vk], seen_wndproc[vk]);
-        }
+        previous = rt.key_down_state;
     }
-
+    // Only the runner's imports are masked. Sample our own user32 import
+    // outside the shared lock. The controller sampler owns gamepad VKs.
     for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
-        if (action[vk] == Action::press)
-            dispatch_key(vk, 1, mods);
-        else if (action[vk] == Action::repeat)
-            dispatch_key(vk, 1, mods | VISE_KEY_MOD_REPEAT);
-        else if (action[vk] == Action::release)
-            dispatch_key(vk, 0, mods);
+        if (vk >= VK_GAMEPAD_A && vk <= VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT)
+            continue;
+        const bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+        const auto edge = vise::compat::keyboard_poll(down, previous[vk], seen_wndproc[vk]);
+        if (edge != Action::none)
+            dispatch_key(vk, edge == Action::press, mods);
     }
 }
 
@@ -1245,6 +1268,7 @@ int probe_hook_feature(const char* name) noexcept
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
+        "vehicleModFits",
 #undef VH_EXPORT
     };
     if (!name_is(name, exports, std::size(exports)))
@@ -1274,7 +1298,7 @@ int probe_hook_feature(const char* name) noexcept
         "drawImageFrame", "getImageInfo", "createFont", "getTextWidthFont",
         "preloadTextures", "releaseTexture", "showNotification", "getTextWidth", "keyToText",
         "spawnObject", "spawnVehicle", "spawnPed", "giveWeapon",
-        "getVehicleParts", "addVehiclePart", "removeVehiclePart",
+        "getVehicleParts", "addVehiclePart", "removeVehiclePart", "vehicleModFits",
         "holdGameSaves", "dropHeldSaves", "autosaveRunning",
         "getGameVersion", "getGameBuildName", "gameStoryKnown", "getGameBase",
         "getHookVersion", "getHookFeature", "getHookBuild", "getHookKey", "setHookKey",
@@ -1335,7 +1359,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.20.0-compat";
+    static constexpr char kVersion[] = "0.29.2-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1411,8 +1435,16 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     vise::compat::uninstall_game_keyboard_block();
     g_logged_keyboard_block.store(false, std::memory_order_relaxed);
     stop_mouse_hook();
+    vise::compat::stop_vicehook_pad();
     reset_native_faults();
     auto& rt = runtime();
+    std::shared_future<vise::compat::PartCatalog> pending_parts;
+    {
+        std::scoped_lock lock(rt.mutex);
+        pending_parts = std::move(rt.parts);
+    }
+    if (pending_parts.valid())
+        pending_parts.wait();
     rt.raster.stop(); // before the lock: the raster thread takes it to hand over pictures
 
     std::vector<UnloadHandlerRecord> remaining_unloads;
@@ -1455,7 +1487,6 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
     rt.key_down_state.fill(false);
-    rt.key_poll.fill({});
     rt.key_event_count = 0;
     rt.pad_keys = 0;
     rt.queued_notifications.clear();
@@ -2466,7 +2497,7 @@ bool is_vehicle(Vehicle vehicle)
         result != 0;
 }
 
-int live_vehicle_parts(uintptr_t base, Vehicle vehicle, uint32_t* out) noexcept
+int live_vehicle_parts(uintptr_t base, Vehicle vehicle, uint32_t* out, int cap) noexcept
 {
 #ifdef _MSC_VER
     // Both helpers are from the verified 1.0.2.1 vehicle ECS path. The
@@ -2484,25 +2515,14 @@ int live_vehicle_parts(uintptr_t base, Vehicle vehicle, uint32_t* out) noexcept
         const uintptr_t mods = component(id);
         if (!mods)
             return -1;
-        const auto count = *reinterpret_cast<const uint32_t*>(mods + 0x304u);
-        const auto* table = *reinterpret_cast<const uintptr_t* const*>(mods + 0x308u);
-        if (count > 512 || (!table && count))
-            return -1;
-        int written = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (table[i]) {
-                const uint32_t part = *reinterpret_cast<const uint32_t*>(table[i] + 0x20u);
-                if (part)
-                    out[written++] = part;
-            }
-        }
-        return written;
+        return vise::compat::vehicle_parts_snapshot(mods, out, cap);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
 #else
     (void)base;
     (void)vehicle;
+    (void)cap;
     (void)out;
     return -1;
 #endif
@@ -2518,7 +2538,7 @@ vise_vh_compat_services_v1 get_services()
 BOOL change_vehicle_part(Vehicle vehicle, uint32_t part, bool add)
 {
     uint64_t slot = 0;
-    if (!part || !is_vehicle(vehicle) ||
+    if (!part || !native_on_script_fiber() || !is_vehicle(vehicle) ||
         !invoke_game(vehicle_native::_GET_VEHICLE_MOD_ITEM_SLOT, {part}, &slot) ||
         !slot || static_cast<uint32_t>(slot) == UINT32_MAX)
         return FALSE;
@@ -2532,20 +2552,52 @@ BOOL change_vehicle_part(Vehicle vehicle, uint32_t part, bool add)
 
 VH_API int getVehicleParts(Vehicle vehicle, uint32_t* out, int cap)
 {
-    if (cap < 0 || !is_vehicle(vehicle))
+    if (cap < 0 || (cap && !out) || !native_on_script_fiber() || !is_vehicle(vehicle))
         return -1;
     const auto services = get_services();
     if (services.vehicle_parts)
         return services.vehicle_parts(services.ctx, vehicle.a, vehicle.b, out, cap);
-    std::array<uint32_t, 512> parts{};
     const uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
     const int count = services.live_game && getGameVersion() == kStoryBuild && base
-        ? live_vehicle_parts(base, vehicle, parts.data()) : -1;
+        ? live_vehicle_parts(base, vehicle, out, cap) : -1;
     if (count < 0)
         log_to_host(VISE_LOG_WARN, "[ViceHook] installed vehicle parts unavailable");
-    else if (out && cap)
-        std::copy_n(parts.begin(), std::min(cap, count), out);
     return count;
+}
+
+VH_API int vehicleModFits(Vehicle vehicle, uint32_t part)
+{
+    uint64_t model = 0;
+    if (!native_on_script_fiber() || !is_vehicle(vehicle) ||
+        !invoke_game(vise::natives::ENTITY::GET_ENTITY_MODEL, {vehicle.a, vehicle.b}, &model) || !model)
+        return -1;
+
+    // Like ViceHook, report unknown while the versioned catalogue loads.
+    try {
+        auto& rt = runtime();
+        std::shared_future<vise::compat::PartCatalog> catalog;
+        {
+            std::unique_lock lock(rt.mutex);
+            if (!rt.parts.valid()) {
+                lock.unlock();
+                const auto build = getGameVersion();
+                lock.lock();
+                if (!rt.parts.valid() && rt.host)
+                    rt.parts = std::async(std::launch::async, vise::compat::read_part_catalog, build).share();
+            }
+            catalog = rt.parts;
+        }
+        if (catalog.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return -1;
+        const auto& parts = catalog.get();
+        const auto it = parts.find(part);
+        if (it == parts.end())
+            return -1;
+        const auto& models = it->second;
+        return models.empty() || std::ranges::find(models, model) != models.end() ? 1 : 0;
+    } catch (...) {
+        return -1;
+    }
 }
 
 VH_API BOOL addVehiclePart(Vehicle vehicle, uint32_t part)
@@ -2621,7 +2673,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.20.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.29.2 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)

@@ -118,12 +118,20 @@ foreach(scenario IN ITEMS shvi_abi_handshake shvi_lifecycle_stress)
 endforeach()
 
 if(WIN32 AND TARGET vise_compat_vicehook)
+    set(catalog_root "${CMAKE_CURRENT_BINARY_DIR}/catalog-fixture")
+    file(WRITE "${catalog_root}/ViceHook/cache/catalog/1794606036/part.json" [=[
+        [{"key":"AA","models":["Emerus"]},{"key":"0xbb","models":["thrax"]},
+         {"key":"CC","models":[]},{"key":"DD"}]
+    ]=])
     foreach(scenario IN ITEMS vicehook_fibers vicehook_keyboard_reentrant vicehook_natives_overlay vicehook_091
                               vicehook_010 vicehook_p0 vicehook_0142 vicehook_0150 vicehook_overlay_layer vicehook_keyboard_search
                               vicehook_keyboard_imports)
         add_test(NAME vise.compat.stress.${scenario}
                  COMMAND vise_compat_stress_tests ${scenario})
         set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15)
+        if(scenario STREQUAL "vicehook_091")
+            set_tests_properties(vise.compat.stress.${scenario} PROPERTIES ENVIRONMENT "LOCALAPPDATA=${catalog_root}")
+        endif()
     endforeach()
 endif()
 

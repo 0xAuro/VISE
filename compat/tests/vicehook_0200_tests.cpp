@@ -289,9 +289,9 @@ int main()
         CHECK(by_name != nullptr && by_name == by_ord);
     }
 
-    CHECK(getHookVersion() == 0x001400u);
+    CHECK(getHookVersion() == 0x001D02u);
     char buf[512]{};
-    CHECK(getHookBuild(buf, sizeof(buf)) > 0 && std::string(buf).starts_with("0.20.0 dev "));
+    CHECK(getHookBuild(buf, sizeof(buf)) > 0 && std::string(buf).starts_with("0.29.2 dev "));
 
     // Feature probes before host attach
     CHECK(getHookFeature("drawImagePart") == 1);
