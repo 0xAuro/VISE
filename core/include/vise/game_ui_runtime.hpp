@@ -132,7 +132,7 @@ struct GameUiGame {
     void* (*settings_section_find)(void* rows, uint32_t* hash) = nullptr;
     void (*settings_value_change)(void* page, void* address) = nullptr;
     void (*settings_row_refresh)(void* row) = nullptr;
-    void (*settings_row_labels)(void* row) = nullptr;
+    bool (*settings_row_visibility)(void* row) = nullptr;
 
     // Radio registry (audRadioAudioEntity, byte-checked before use). The
     // wheel reads this table; the parsed StationList is not the draw source.
@@ -423,7 +423,7 @@ struct GameUiRuntime {
         uint32_t section = 0u;
         uint32_t label = 0u; // text-hook label hash
         std::string text;
-        uint8_t value = 0u;    // the lent switch's byte
+        uint8_t value = 0u;    // last committed switch value
         bool changed = false;  // set by the value-change detour
     };
     std::mutex pause_mutex; // guards pause rows, source visits, focus and callbacks

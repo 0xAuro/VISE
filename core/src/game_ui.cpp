@@ -417,7 +417,7 @@ constexpr SymbolSpec settings_symbols[] = {
      "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 38 07 00 00"},
     {"settings.row_refresh", 0x23A39C0u,
      "41 57 41 56 56 57 55 53 48 83 EC 58 48 8B 41 40"},
-    {"settings.row_labels", 0x23A36D0u,
+    {"settings.row_visibility", 0x23A36D0u,
      "41 56 56 57 53 48 83 EC 28 48 8B 41 40"},
 };
 
@@ -437,7 +437,7 @@ constexpr DataPointerCheck pause_data_checks[] = {
 constexpr DataPointerCheck settings_data_checks[] = {
     {0x61CAE80u, 0, 0x239F170u},   // bool switch row vtable
     {0x61CAE80u, 0x38u, 0x23A39C0u}, // row refresh
-    {0x61CAE80u, 0x40u, 0x23A36D0u}, // row label/help apply
+    {0x61CAE80u, 0x40u, 0x23A36D0u}, // row visibility
     {0x61A2C90u, 0, 0x22B8540u},   // text widget vtable
     {0x61A38E0u, 0, 0x22B9440u},   // text widget vtable (derived)
 };
@@ -491,7 +491,7 @@ constexpr std::size_t widget_vtable_offset = 0x0u;
 constexpr std::size_t settings_row_reference_offset = 0x40u;
 constexpr std::size_t settings_row_label_offset = 0x1Cu;
 constexpr std::size_t settings_row_help_offset = 0x20u;
-constexpr std::size_t settings_row_checked_offset = 0x69u;
+constexpr std::size_t settings_row_priority_offset = 0x18u;
 constexpr std::size_t settings_rows_tab_offset = 0x22Cu;
 constexpr std::size_t settings_sections_count_offset = 0x21Cu;
 constexpr std::size_t settings_sections_array_offset = 0x220u;
@@ -4294,7 +4294,7 @@ vise_status_t radio_tile_set_impl(
 // ---------------------------------------------------------------------------
 
 constexpr std::size_t pause_max_rows = 4u;
-constexpr std::size_t settings_max_rows = 8u;
+constexpr auto settings_max_rows = std::tuple_size_v<decltype(GameUiRuntime::settings_rows)>;
 constexpr std::size_t source_first_child_offset = 0x48u;
 constexpr std::size_t source_next_sibling_offset = 0x30u;
 // The node's parent, as the title's insert_after (0x4FB59E0) links it.
@@ -4850,7 +4850,7 @@ vise_status_t settings_row_poll_impl(
     for (std::size_t i = 0; i < runtime.settings_rows.size(); ++i) {
         auto& row = runtime.settings_rows[i];
         if (row.active && row.id == id) {
-            *out_value = static_cast<int32_t>(runtime.settings_values[i]);
+            *out_value = static_cast<int32_t>(row.value);
             *out_changed = row.changed ? 1 : 0;
             row.changed = false;
             return VISE_OK;
@@ -5249,15 +5249,6 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
         attach_walk(walk, children[i], depth + 1u);
 }
 
-std::array<uint8_t, 0x18> settings_reference_from_row(void* row) noexcept
-{
-    std::array<uint8_t, 0x18> reference{};
-    std::memcpy(reference.data(),
-                static_cast<const uint8_t*>(row) + settings_row_reference_offset,
-                reference.size());
-    return reference;
-}
-
 void* find_settings_section(void* rows, uint32_t hash) noexcept
 {
     const uint32_t count = read_u32(rows, settings_sections_count_offset);
@@ -5404,56 +5395,87 @@ void attach_walk_thunk(void* user) noexcept
 }
 
 struct SettingsBuildCall {
+    struct Switch {
+        uint32_t label;
+        uint8_t* value;
+    };
     GameUiRuntime* runtime = nullptr;
     void* rows = nullptr;
-    std::array<uint32_t, settings_max_rows> labels{};
-    std::array<std::size_t, settings_max_rows> slots{};
-    std::array<uint8_t, settings_max_rows> values{};
+    std::array<Switch, settings_max_rows> switches{};
     std::size_t row_count = 0u;
-    int added = 0;
 };
 
 void settings_build_thunk(void* user) noexcept
 {
     auto& call = *static_cast<SettingsBuildCall*>(user);
-    if (!call.runtime || !call.runtime->game.settings_section_find ||
-        !call.runtime->game.settings_row_maker || !call.runtime->game.settings_row_refresh ||
-        !call.runtime->game.settings_row_labels)
+    auto& runtime = *call.runtime;
+    const auto& game = runtime.game;
+    if (!game.settings_section_find || !game.settings_row_maker ||
+        !game.settings_row_refresh || !game.settings_row_visibility)
         return;
+    if (find_settings_section(call.rows, settings_section_title_hash))
+        return; // already built for this list
+
     void* const visual = find_settings_section(call.rows, settings_visual_effects_section);
-    if (!visual)
-        return;
-    void* const reference = first_bool_row_reference(*call.runtime, visual);
-    if (!reference)
+    void* const donor = visual ? first_bool_row_reference(runtime, visual) : nullptr;
+    if (!donor)
         return;
 
-    // 0x0239E120 reads a two-dword key (hash + a second word the title keeps
-    // with it); passing only a hash would read uninitialized stack.
-    struct SectionKey {
-        uint32_t hash;
-        uint32_t extra;
+    // 0x239E120 may relocate the section array. Keep only the bool field
+    // metadata, never its storage address. The new section sorts last.
+    struct Reference {
+        void* field;
+        void* type;
+        uint8_t* value;
     };
-    SectionKey key{settings_section_title_hash, 0u};
-    void* const section =
-        call.runtime->game.settings_section_find(call.rows, reinterpret_cast<uint32_t*>(&key));
+    static_assert(sizeof(Reference) == 0x18u);
+    constexpr auto value_offset = settings_row_reference_offset + offsetof(Reference, value);
+    const auto* const source = static_cast<const uint8_t*>(donor) + settings_row_reference_offset;
+    const Reference metadata{read_pointer(source, 0), read_pointer(source, 8), nullptr};
+    uint32_t key[]{settings_section_title_hash, 0u};
+    void* const section = game.settings_section_find(call.rows, key);
     if (!section)
         return;
 
     for (std::size_t i = 0; i < call.row_count; ++i) {
-        auto reference_copy = settings_reference_from_row(reference);
-        void* const value = &call.runtime->settings_values[call.slots[i]];
-        std::memcpy(reference_copy.data() + 0x10u, &value, sizeof(value));
-        void* const row = call.runtime->game.settings_row_maker(reference_copy.data());
-        if (!row)
+        const auto& item = call.switches[i];
+        Reference reference = metadata;
+        reference.value = item.value;
+        void* const row = game.settings_row_maker(&reference);
+        // Switch commit (0x23A3910) writes through row+0x50 before it
+        // dispatches value_change. Never publish a stock-bound switch.
+        if (!row || row == donor || read_pointer(row, value_offset) != item.value)
             continue;
-        write_u32(row, settings_row_label_offset, call.labels[i]);
+        game.settings_row_refresh(row); // current value +0x68, default +0x69
+        game.settings_row_visibility(row);
+        // The factory seeds these from the field. Rows sort by descending priority.
+        write_u32(row, settings_row_priority_offset, static_cast<uint32_t>(call.row_count - i));
+        write_u32(row, settings_row_label_offset, item.label);
         write_u32(row, settings_row_help_offset, 0u);
-        call.runtime->game.settings_row_refresh(row);
-        call.runtime->game.settings_row_labels(row);
-        static_cast<uint8_t*>(row)[settings_row_checked_offset] = call.values[i] ? 1u : 0u;
-        if (!push_settings_row(*call.runtime, section, row))
-            continue;
-        ++call.added;
+        if (!push_settings_row(runtime, section, row))
+            break;
+    }
+}
+
+void inject_settings_rows(GameUiRuntime& runtime, void* rows) noexcept
+{
+    SettingsBuildCall build{};
+    build.runtime = &runtime;
+    build.rows = rows;
+    {
+        std::lock_guard<std::mutex> guard(runtime.settings_mutex);
+        if (!runtime.settings_section_active)
+            return;
+        for (std::size_t i = 0; i < runtime.settings_rows.size(); ++i) {
+            const auto& row = runtime.settings_rows[i];
+            if (row.active)
+                build.switches[build.row_count++] = {row.label, &runtime.settings_values[i]};
+        }
+    }
+    if (build.row_count && invoke_guarded(settings_build_thunk, &build).faulted) {
+        runtime.settings_ready.store(false, std::memory_order_release);
+        report(runtime, "game ui settings rows: builder faulted; Settings rows are off until "
+                        "the game restarts");
     }
 }
 
@@ -17778,7 +17800,7 @@ void fill_settings_symbols(uint64_t image_base, GameUiGame& game) noexcept
     game.settings_value_change =
         reinterpret_cast<void (*)(void*, void*)>(at(0x23A7A20u));
     game.settings_row_refresh = reinterpret_cast<void (*)(void*)>(at(0x23A39C0u));
-    game.settings_row_labels = reinterpret_cast<void (*)(void*)>(at(0x23A36D0u));
+    game.settings_row_visibility = reinterpret_cast<bool (*)(void*)>(at(0x23A36D0u));
 }
 
 struct DataCheckProbe {
@@ -21041,44 +21063,16 @@ extern "C" int VISE_CALL game_ui_settings_section_count(
         g_settings_count_original.load(std::memory_order_acquire));
     if (!original)
         return 0;
-    int result = original(rows, count);
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (!runtime || !runtime->settings_ready.load(std::memory_order_acquire) || !rows)
-        return result;
-    if (read_u32(rows, settings_rows_tab_offset) != settings_display_tab)
-        return result;
+    if (runtime && runtime->settings_ready.load(std::memory_order_acquire) && rows &&
+        read_u32(rows, settings_rows_tab_offset) == settings_display_tab)
+        inject_settings_rows(*runtime, rows);
 
-    SettingsBuildCall build{};
-    build.runtime = runtime;
-    build.rows = rows;
-    {
-        std::lock_guard<std::mutex> guard(runtime->settings_mutex);
-        if (!runtime->settings_section_active)
-            return result;
-        for (std::size_t i = 0; i < runtime->settings_rows.size(); ++i) {
-            if (!runtime->settings_rows[i].active)
-                continue;
-            if (build.row_count < build.labels.size()) {
-                build.labels[build.row_count] = runtime->settings_rows[i].label;
-                build.slots[build.row_count] = i;
-                build.values[build.row_count] = runtime->settings_values[i];
-                ++build.row_count;
-            }
-        }
-    }
-    if (build.row_count == 0u)
-        return result;
-
-    const auto build_report = invoke_guarded(settings_build_thunk, &build);
-    if (build_report.faulted) {
-        runtime->settings_ready.store(false, std::memory_order_release);
-        report(*runtime, "game ui settings rows: builder faulted; Settings rows are off until "
-                         "the game restarts");
-        return result;
-    }
-    if (count && build.added > 0)
-        *count += static_cast<uint32_t>(build.added);
-    return result + build.added;
+    // 0x239E0A0 sorts sections and rows, marks each nonempty section visible
+    // (+0x18, required by both focus and item binding), and adds selectable
+    // rows to *count. Its return also includes a header and separator per
+    // visible section. Let it see our rows and compute both totals once.
+    return original(rows, count);
 }
 
 extern "C" void VISE_CALL game_ui_settings_value_change(void* page, void* address) noexcept
@@ -21086,7 +21080,7 @@ extern "C" void VISE_CALL game_ui_settings_value_change(void* page, void* addres
     const auto original = reinterpret_cast<void (*)(void*, void*)>(
         g_settings_change_original.load(std::memory_order_acquire));
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (runtime && runtime->settings_ready.load(std::memory_order_acquire) && address) {
+    if (runtime && address) {
         std::lock_guard<std::mutex> guard(runtime->settings_mutex);
         for (std::size_t i = 0; i < runtime->settings_rows.size(); ++i) {
             if (address != static_cast<void*>(&runtime->settings_values[i]))
@@ -21096,8 +21090,8 @@ extern "C" void VISE_CALL game_ui_settings_value_change(void* page, void* addres
                 runtime->settings_rows[i].value =
                     *static_cast<const uint8_t*>(address);
             }
-            // Always answer our own bytes, even for a row removed before the
-            // tab was rebuilt: the title's block has no such field.
+            // A live switch can outlast removal or a disabled builder.
+            // Its byte never belongs to the title's settings block.
             return;
         }
     }

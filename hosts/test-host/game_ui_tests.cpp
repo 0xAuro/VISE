@@ -377,6 +377,50 @@ void fake_alert_update(void*, uint64_t, uint32_t heading, const char* body)
 
 void fake_button_original(void*, void*) {}
 
+// 1.0.2.1 Settings list. The count pass writes the visibility flag that
+// both the item source and the focus walk consult.
+struct FakeSettingsRow {
+    void* vtable = nullptr;
+    uint8_t pad[0x10]{};
+    uint32_t priority = 0;
+    uint32_t label = 0;
+    uint32_t help = 0;
+    uint8_t pad2[0x14]{};
+    uint8_t visibility = 0;
+    uint8_t pad3[7]{};
+    struct Reference {
+        void* field;
+        void* type;
+        uint8_t* value;
+    } reference{};
+    uint8_t pad4[0x10]{};
+    uint8_t checked = 0;
+    uint8_t default_value = 0;
+};
+static_assert(offsetof(FakeSettingsRow, label) == 0x1c);
+static_assert(offsetof(FakeSettingsRow, visibility) == 0x38);
+static_assert(offsetof(FakeSettingsRow, reference) == 0x40);
+static_assert(offsetof(FakeSettingsRow, checked) == 0x68);
+
+struct FakeSettingsSection {
+    uint32_t room = 0;
+    uint32_t count = 0;
+    void** rows = nullptr;
+    uint32_t title = 0;
+    uint32_t priority = 0;
+    uint8_t visible = 0;
+};
+static_assert(sizeof(FakeSettingsSection) == 0x20);
+
+struct FakeSettingsList {
+    uint8_t pad[0x21c]{};
+    uint32_t count = 0;
+    FakeSettingsSection* sections = nullptr;
+    uint32_t selectable = 0;
+    uint32_t tab = 0x8CB118F1u;
+};
+static_assert(offsetof(FakeSettingsList, tab) == 0x22c);
+
 struct PauseSettingsFake {
     int pause_copies = 0;
     int pause_inserts = 0;
@@ -400,15 +444,12 @@ struct PauseSettingsFake {
     void* nested_focus_message = nullptr;
     std::array<void*, 8> pause_copy_sources{};
     int settings_count_calls = 0;
-    int settings_maker_calls = 0;
-    int settings_refresh_calls = 0;
-    int settings_labels_calls = 0;
     int settings_original_changes = 0;
-    int settings_growth_calls = 0;
-    int settings_section_find_calls = 0;
-    std::array<uint8_t, 0x100> settings_row{};
-    std::array<uint8_t, 0x18> settings_reference{};
-    uint8_t* our_section = nullptr;
+    std::array<FakeSettingsRow, 8> settings_pool{};
+    std::array<void*, 8> settings_items{};
+    std::size_t settings_made = 0;
+    std::size_t settings_limit = 8;
+    bool settings_keep_stock_binding = false;
 };
 
 PauseSettingsFake g_ps;
@@ -522,42 +563,73 @@ void* fake_pause_find_attribute(void* element, const char* name)
 int fake_settings_count(void* rows, uint32_t* count)
 {
     ++g_ps.settings_count_calls;
-    (void)rows;
-    if (count)
-        *count = 10u;
-    return 10;
+    auto& list = *static_cast<FakeSettingsList*>(rows);
+    int extra = 0;
+    for (uint32_t i = 0; i < list.count; ++i) {
+        auto& section = list.sections[i];
+        std::sort(section.rows, section.rows + section.count, [](void* a, void* b) {
+            return static_cast<FakeSettingsRow*>(a)->priority >
+                   static_cast<FakeSettingsRow*>(b)->priority;
+        });
+        const uint32_t before = *count;
+        for (uint32_t j = 0; j < section.count; ++j) {
+            if (static_cast<FakeSettingsRow*>(section.rows[j])->visibility != 2u)
+                ++*count;
+        }
+        section.visible = (*count != before);
+        if (section.visible)
+            extra += 2;
+    }
+    return static_cast<int>(*count) + extra;
 }
 
 void* fake_settings_row_maker(void* reference)
 {
-    ++g_ps.settings_maker_calls;
-    std::memcpy(g_ps.settings_reference.data(), reference, g_ps.settings_reference.size());
-    g_ps.settings_row.fill(0);
-    return g_ps.settings_row.data();
+    if (g_ps.settings_made >= g_ps.settings_limit)
+        return nullptr;
+    auto& row = g_ps.settings_pool[g_ps.settings_made++];
+    std::memcpy(&row.reference, reference, sizeof(row.reference));
+    const auto& donor = *static_cast<FakeSettingsRow*>(row.reference.field);
+    if (g_ps.settings_keep_stock_binding)
+        row.reference.value = donor.reference.value;
+    row.vtable = donor.vtable;
+    row.priority = donor.priority;
+    row.label = donor.label;
+    row.help = donor.help;
+    return &row;
 }
 
 void fake_settings_growth(void* section, uint32_t capacity)
 {
-    ++g_ps.settings_growth_calls;
-    *reinterpret_cast<uint32_t*>(section) = capacity;
+    if (capacity <= g_ps.settings_items.size())
+        static_cast<FakeSettingsSection*>(section)->room = capacity;
 }
 
-void* fake_settings_section_find(void*, uint32_t* hash)
+void* fake_settings_section_find(void* rows, uint32_t* key)
 {
-    ++g_ps.settings_section_find_calls;
-    if (g_ps.our_section && hash)
-        *reinterpret_cast<uint32_t*>(g_ps.our_section + 0x10u) = *hash;
-    return g_ps.our_section;
+    auto& list = *static_cast<FakeSettingsList*>(rows);
+    for (uint32_t i = 0; i < list.count; ++i) {
+        if (list.sections[i].title == key[0])
+            return &list.sections[i];
+    }
+    if (list.count >= 2u)
+        return nullptr;
+    auto& section = list.sections[list.count++];
+    section = {0u, 0u, g_ps.settings_items.data(), key[0], key[1], 0u};
+    return &section;
 }
 
-void fake_settings_row_refresh(void*)
+void fake_settings_row_refresh(void* object)
 {
-    ++g_ps.settings_refresh_calls;
+    auto& row = *static_cast<FakeSettingsRow*>(object);
+    row.checked = *row.reference.value;
+    row.default_value = 0u;
 }
 
-void fake_settings_row_labels(void*)
+bool fake_settings_row_visibility(void* object)
 {
-    ++g_ps.settings_labels_calls;
+    static_cast<FakeSettingsRow*>(object)->visibility = 0u;
+    return true;
 }
 
 void fake_settings_value_change(void*, void*)
@@ -738,7 +810,7 @@ GameUiGame fake_game()
     game.settings_section_find = &fake_settings_section_find;
     game.settings_value_change = &fake_settings_value_change;
     game.settings_row_refresh = &fake_settings_row_refresh;
-    game.settings_row_labels = &fake_settings_row_labels;
+    game.settings_row_visibility = &fake_settings_row_visibility;
     game.phone_lock_object = &g_fake.lock_object;
     game.phone_lock = &fake_phone_lock;
     game.phone_unlock = &fake_phone_unlock;
@@ -1021,7 +1093,7 @@ bool test_prompt()
     CHECK(api->prompt_show(api->ctx, "Search the crate", &id) == VISE_OK);
     CHECK(id == 42u);
     CHECK(g_prompts.begin == 1);
-    CHECK(g_prompts.set_type == 2);
+    CHECK(g_prompts.set_type == 2 && g_last_type == 17);
     CHECK(g_prompts.control == 1);
     CHECK(g_last_action == gameui_prompt_control_action);
     CHECK(g_prompts.standard == 1);
@@ -4228,7 +4300,7 @@ bool test_pause_settings_validation()
     return true;
 }
 
-bool test_settings_value_change_and_section_count()
+bool test_settings_value_change()
 {
     reset_fake();
     GameUiRuntime runtime{};
@@ -4263,52 +4335,161 @@ bool test_settings_value_change_and_section_count()
     game_ui_settings_value_change(nullptr, &foreign);
     CHECK(g_ps.settings_original_changes == 1);
 
-    // A fake Settings rows object with one Visual Effects bool row (the
-    // reference source) and a Display tab selected.
-    alignas(8) std::array<uint8_t, 0x300> rows{};
-    alignas(8) std::array<uint8_t, 0x20> visual{};
-    alignas(8) std::array<uint8_t, 0x20> ours{};
-    alignas(8) std::array<uint8_t, 0x80> visual_row{};
-    void* visual_rows[1] = {visual_row.data()};
-    void* our_rows[8] = {};
-    g_ps.our_section = ours.data();
-    const auto put32 = [](void* base, std::size_t offset, uint32_t v) {
-        std::memcpy(static_cast<uint8_t*>(base) + offset, &v, sizeof(v));
-    };
-    const auto putptr = [](void* base, std::size_t offset, void* v) {
-        std::memcpy(static_cast<uint8_t*>(base) + offset, &v, sizeof(v));
-    };
-    put32(rows.data(), 0x22Cu, 0x8CB118F1u);
-    put32(rows.data(), 0x21Cu, 1u);
-    putptr(rows.data(), 0x220u, visual.data());
-    put32(visual.data(), 0x10u, 0x96851F91u);
-    put32(visual.data(), 0x4u, 1u);
-    putptr(visual.data(), 0x8u, &visual_rows[0]);
-    putptr(visual_row.data(), 0x0u,
-           reinterpret_cast<void*>(0x140000000ull + 0x61CAE80ull));
-    std::memcpy(visual_row.data() + 0x40u, &g_ps.settings_reference[0], 0x18u);
-    putptr(ours.data(), 0x8u, &our_rows[0]);
-    game_ui_settings_hook_install(
-        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_settings_count)),
-        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_settings_value_change)));
+    CHECK(api->settings_row_remove(api->ctx, row) == VISE_OK);
+    game_ui_settings_value_change(nullptr, &runtime.settings_values[0]);
+    game_ui_set_settings_ready(runtime, false);
+    game_ui_settings_value_change(nullptr, &runtime.settings_values[0]);
+    CHECK(g_ps.settings_original_changes == 1);
+    return true;
+}
 
-    uint32_t count = 0u;
-    const int result = game_ui_settings_section_count(rows.data(), &count);
-    CHECK(result == 11);
-    CHECK(count == 11u);
-    CHECK(g_ps.settings_count_calls == 1);
-    CHECK(g_ps.settings_maker_calls == 1);
-    CHECK(g_ps.settings_refresh_calls == 1);
-    CHECK(g_ps.settings_labels_calls == 1);
-    CHECK(g_ps.settings_section_find_calls == 1);
-    CHECK(read_u32_test(ours.data(), 0x4u) == 1u);
-    CHECK(our_rows[0] == g_ps.settings_row.data());
-    CHECK(read_u32_test(g_ps.settings_row.data(), 0x1Cu) != 0u);
-    CHECK(read_u32_test(g_ps.settings_row.data(), 0x20u) == 0u);
-    CHECK(g_ps.settings_row[0x69u] == 1u);
-    const void* bound = nullptr;
-    std::memcpy(&bound, g_ps.settings_reference.data() + 0x10u, sizeof(bound));
-    CHECK(bound == &runtime.settings_values[0]);
+std::string_view settings_text(uint32_t hash)
+{
+    void* const entry = game_ui_text_lookup_entry(hash);
+    if (!entry)
+        return {};
+    auto* const* const vtable = *static_cast<void* const* const*>(entry);
+    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
+    char record[0x30]{};
+    if (!get_text(entry, 0, record))
+        return {};
+    const char* text = nullptr;
+    std::memcpy(&text, record + 0x18u, sizeof(text));
+    return text ? text : "";
+}
+
+bool test_settings_display(std::size_t requested, std::size_t available)
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_symbols_ok = true;
+    runtime.image_base = 0x140000000ull;
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    game_ui_settings_hook_install(
+        reinterpret_cast<void*>(&fake_settings_count),
+        reinterpret_cast<void*>(&fake_settings_value_change));
+
+    constexpr std::array labels{"Show timer", "Route hints", "Hide radar", "Music",
+                                "Weather", "Clock", "Traffic", "Subtitles"};
+    uint32_t section = 0u;
+    std::array<uint32_t, 8> ids{};
+    CHECK(api->settings_section_add(api->ctx, "Mod options", &section) == VISE_OK);
+    for (std::size_t i = 0; i < requested; ++i) {
+        CHECK(api->settings_row_add_ex(api->ctx, section, labels[i], 0, i % 2u == 0u,
+                                       &ids[i]) == VISE_OK);
+    }
+
+    std::array<FakeSettingsRow, 12> stock{};
+    std::array<void*, 12> items{};
+    for (std::size_t i = 0; i < stock.size(); ++i) {
+        stock[i].priority = static_cast<uint32_t>(stock.size() - i);
+        items[i] = &stock[i];
+    }
+    uint8_t shaders = 0u;
+    auto& donor = stock.back();
+    donor.vtable = reinterpret_cast<void*>(runtime.image_base + 0x61CAE80u);
+    donor.label = game_ui_text_add("High Contrast Shaders");
+    donor.help = 0x1234u;
+    donor.reference = {&donor, nullptr, &shaders};
+    FakeSettingsSection sections[2]{};
+    sections[0] = {12u, 12u, items.data(), 0x96851F91u, 1u, 0u};
+    FakeSettingsList list{};
+    list.sections = sections;
+    list.count = 1u;
+    list.tab = 0u;
+    CHECK(game_ui_settings_section_count(&list, &list.selectable) == 14);
+    CHECK(list.count == 1u && g_ps.settings_made == 0u);
+    list.tab = 0x8CB118F1u;
+    list.selectable = 0u;
+    g_ps.settings_limit = available;
+    const auto added = std::min(requested, available);
+    const int total = game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(g_ps.settings_count_calls == 2);
+    CHECK(list.selectable == stock.size() + added);
+    CHECK(total == static_cast<int>(list.selectable) + (added ? 4 : 2));
+    CHECK(sections[1].visible == (added != 0u));
+    CHECK(sections[1].count == added);
+    CHECK(settings_text(donor.label) == "High Contrast Shaders");
+    CHECK(donor.help == 0x1234u && donor.reference.value == &shaders);
+    if (added == 0u)
+        return true;
+    CHECK(settings_text(sections[1].title) == "Mod options");
+
+    // As in the native item source, emit a header and separator around
+    // visible sections. The caller drops the final separator.
+    std::vector<FakeSettingsRow*> slots;
+    for (uint32_t i = 0; i < list.count; ++i) {
+        const auto& group = sections[i];
+        if (!group.visible)
+            continue;
+        slots.push_back(nullptr);
+        for (uint32_t j = 0; j < group.count; ++j) {
+            auto* const row = static_cast<FakeSettingsRow*>(group.rows[j]);
+            if (row->visibility != 2u)
+                slots.push_back(row);
+        }
+        slots.push_back(nullptr);
+    }
+    CHECK(slots.size() == static_cast<std::size_t>(total));
+    slots.pop_back();
+    std::size_t focus = 1u;
+    const auto move = [&](bool down) {
+        do {
+            focus = (focus + (down ? 1u : slots.size() - 1u)) % slots.size();
+        } while (!slots[focus]);
+    };
+    for (bool down : {true, false}) {
+        for (std::size_t step = 1; step <= list.selectable; ++step) {
+            move(down);
+            const auto index = down ? step % list.selectable : list.selectable - step;
+            if (index < stock.size()) {
+                CHECK(slots[focus] == &stock[index]);
+                continue;
+            }
+            const auto i = index - stock.size();
+            auto& row = *slots[focus];
+            CHECK(settings_text(row.label) == labels[i]);
+            CHECK(row.label != donor.label && row.help == 0u);
+            CHECK(row.reference.value == &runtime.settings_values[i]);
+            CHECK(row.checked == (down == (i % 2u == 0u)));
+            CHECK(row.default_value == 0u);
+
+            // Select commits the switch before delivering the change event.
+            // An intercept alone cannot undo a write through a donor pointer.
+            row.checked ^= 1u;
+            *row.reference.value = row.checked;
+            game_ui_settings_value_change(&list, row.reference.value);
+            CHECK(shaders == 0u && g_ps.settings_original_changes == 0);
+            for (std::size_t j = 0; j < requested; ++j) {
+                int32_t value = -1, changed = -1;
+                CHECK(api->settings_row_poll(api->ctx, ids[j], &value, &changed) == VISE_OK);
+                CHECK(changed == (i == j));
+                if (i == j)
+                    CHECK(value == row.checked);
+            }
+        }
+        CHECK(focus == 1u);
+    }
+    game_ui_settings_value_change(&list, &shaders);
+    CHECK(g_ps.settings_original_changes == 1);
+
+    // A second count of the same list must not append duplicate rows.
+    list.selectable = 0u;
+    CHECK(game_ui_settings_section_count(&list, &list.selectable) == total);
+    CHECK(sections[1].count == added && g_ps.settings_made == added);
+
+    // A factory returning a switch still bound to the stock field must
+    // not expose it even if it otherwise looks like a valid bool row.
+    list.count = 1u;
+    list.selectable = 0u;
+    g_ps.settings_made = 0;
+    g_ps.settings_keep_stock_binding = true;
+    CHECK(game_ui_settings_section_count(&list, &list.selectable) == 14);
+    CHECK(list.selectable == 12u && sections[1].count == 0u);
+    CHECK(!sections[1].visible && shaders == 0u);
     return true;
 }
 
@@ -11699,7 +11880,10 @@ int main()
         !test_phone_select_watch() || !test_thread_gate() ||
         !test_prompt() ||
         !test_prompt_action_and_picture_source() || !test_prompt_without_natives() || !test_notice_refusal_frees() ||
-        !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
+        !test_pause_settings_validation() || !test_settings_value_change() ||
+        !test_settings_display(1, 8) || !test_settings_display(2, 8) ||
+        !test_settings_display(3, 8) || !test_settings_display(8, 8) ||
+        !test_settings_display(3, 2) || !test_settings_display(3, 0) ||
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
         !test_pause_parser_grid_look_alike() ||
         !test_pause_visibility_predicate() || !test_pause_accept_with_screen_table() ||
