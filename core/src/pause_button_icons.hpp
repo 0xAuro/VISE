@@ -2,6 +2,7 @@
 // Embedded 48x48 alpha-RLE button prompt icons (Kenney Input Prompts, CC0 1.0).
 #include <vise.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1927,14 +1928,80 @@ inline constexpr std::array<IconRle, static_cast<std::size_t>(IconId::Count)> kI
     {kIconData_KeyArrowsLr, sizeof(kIconData_KeyArrowsLr)},
 }};
 
+inline constexpr std::size_t kMaxIconSlots = 5u;
+
+inline std::atomic<uint64_t>& overlay_generation_counter() noexcept {
+    static std::atomic<uint64_t> gen{1u};
+    return gen;
+}
+
+inline void bump_overlay_generation() noexcept {
+    overlay_generation_counter().fetch_add(1u, std::memory_order_release);
+}
+
+struct CacheSlot {
+    std::size_t icon_idx = static_cast<std::size_t>(IconId::Count);
+    uint32_t canvas_id = 0u;
+    uint64_t last_used = 0u;
+};
+
+struct CacheState {
+    uint64_t generation = 0u;
+    uint64_t use_tick = 0u;
+    std::array<CacheSlot, kMaxIconSlots> slots{};
+};
+
 inline std::mutex& cache_mutex() noexcept {
     static std::mutex mu;
     return mu;
 }
 
-inline std::array<uint32_t, static_cast<std::size_t>(IconId::Count)>& canvas_cache() noexcept {
-    static std::array<uint32_t, static_cast<std::size_t>(IconId::Count)> ids{};
-    return ids;
+inline CacheState& canvas_cache() noexcept {
+    static CacheState state{};
+    return state;
+}
+
+inline void decode_icon_rgba(const IconRle& rle, std::vector<uint8_t>& rgba) noexcept {
+    rgba.assign(static_cast<std::size_t>(kIconSize) * kIconSize * 4u, 0u);
+    std::size_t px = 0;
+    const std::size_t total_px = static_cast<std::size_t>(kIconSize) * kIconSize;
+    for (std::size_t i = 0; i + 1 < rle.len && px < total_px; i += 2) {
+        const std::size_t run = rle.data[i];
+        const uint8_t a = rle.data[i + 1];
+        for (std::size_t k = 0; k < run && px < total_px; ++k, ++px) {
+            if (a != 0u) {
+                rgba[px * 4u + 0u] = 255u;
+                rgba[px * 4u + 1u] = 255u;
+                rgba[px * 4u + 2u] = 255u;
+                rgba[px * 4u + 3u] = a;
+            }
+        }
+    }
+}
+
+inline void clear_cache_unlocked(CacheState& cache, uint64_t gen) noexcept {
+    cache.generation = gen;
+    cache.use_tick = 0u;
+    cache.slots = {};
+}
+
+inline void reset_cache() noexcept {
+    std::scoped_lock lock(cache_mutex());
+    clear_cache_unlocked(canvas_cache(),
+                         overlay_generation_counter().load(std::memory_order_acquire));
+}
+
+inline void release_canvases(const vise_draw_api_v1& d) noexcept {
+    std::scoped_lock lock(cache_mutex());
+    auto& cache = canvas_cache();
+    const uint64_t cur_gen = overlay_generation_counter().load(std::memory_order_acquire);
+    if (cache.generation == cur_gen && d.destroy_canvas) {
+        for (const auto& slot : cache.slots) {
+            if (slot.canvas_id != 0u)
+                d.destroy_canvas(d.ctx, slot.canvas_id);
+        }
+    }
+    clear_cache_unlocked(cache, cur_gen);
 }
 
 inline uint32_t ensure_canvas(const vise_draw_api_v1& d, IconId id) noexcept {
@@ -1945,23 +2012,43 @@ inline uint32_t ensure_canvas(const vise_draw_api_v1& d, IconId id) noexcept {
         return 0u;
     std::scoped_lock lock(cache_mutex());
     auto& cache = canvas_cache();
-    if (cache[idx] != 0u)
-        return cache[idx];
-    const auto& rle = kIcons[idx];
-    std::vector<uint8_t> rgba(static_cast<std::size_t>(kIconSize) * kIconSize * 4u, 0u);
-    std::size_t px = 0;
-    for (std::size_t i = 0; i + 1 < rle.len && px < static_cast<std::size_t>(kIconSize) * kIconSize; i += 2) {
-        const std::size_t run = rle.data[i];
-        const uint8_t a = rle.data[i + 1];
-        for (std::size_t k = 0; k < run && px < static_cast<std::size_t>(kIconSize) * kIconSize; ++k, ++px) {
-            if (a != 0u) {
-                rgba[px * 4u + 0u] = 255u;
-                rgba[px * 4u + 1u] = 255u;
-                rgba[px * 4u + 2u] = 255u;
-                rgba[px * 4u + 3u] = a;
-            }
+    const uint64_t cur_gen = overlay_generation_counter().load(std::memory_order_acquire);
+    if (cache.generation != cur_gen)
+        clear_cache_unlocked(cache, cur_gen);
+
+    // Hit existing slot in the bounded pool.
+    for (auto& slot : cache.slots) {
+        if (slot.canvas_id != 0u && slot.icon_idx == idx) {
+            slot.last_used = ++cache.use_tick;
+            return slot.canvas_id;
         }
     }
+
+    std::vector<uint8_t> rgba;
+    decode_icon_rgba(kIcons[idx], rgba);
+
+    // Prefer an empty slot before evicting the least-recently-used canvas.
+    CacheSlot* target = nullptr;
+    for (auto& slot : cache.slots) {
+        if (slot.canvas_id == 0u) {
+            target = &slot;
+            break;
+        }
+        if (!target || slot.last_used < target->last_used)
+            target = &slot;
+    }
+    if (!target)
+        return 0u;
+
+    if (target->canvas_id != 0u) {
+        // Reuse the live 48x48 canvas handle so we never exceed kMaxIconSlots.
+        if (d.update_canvas(d.ctx, target->canvas_id, rgba.data(), rgba.size(), kIconSize * 4u) == 0)
+            return 0u;
+        target->icon_idx = idx;
+        target->last_used = ++cache.use_tick;
+        return target->canvas_id;
+    }
+
     const uint32_t cid = d.create_canvas(d.ctx, kIconSize, kIconSize);
     if (cid == 0u)
         return 0u;
@@ -1970,30 +2057,20 @@ inline uint32_t ensure_canvas(const vise_draw_api_v1& d, IconId id) noexcept {
             d.destroy_canvas(d.ctx, cid);
         return 0u;
     }
-    cache[idx] = cid;
+    target->icon_idx = idx;
+    target->canvas_id = cid;
+    target->last_used = ++cache.use_tick;
     return cid;
-}
-
-inline void reset_cache() noexcept {
-    std::scoped_lock lock(cache_mutex());
-    canvas_cache().fill(0u);
 }
 
 inline bool draw_icon(const vise_draw_api_v1& d, IconId id, float x, float y, float size,
                       float r, float g, float b, float a) noexcept {
-    uint32_t cid = ensure_canvas(d, id);
+    const uint32_t cid = ensure_canvas(d, id);
     if (cid == 0u)
         return false;
     const float rx = std::round(x);
     const float ry = std::round(y);
     const float rs = std::round(size);
-    if (d.draw_canvas(d.ctx, cid, rx, ry, rs, rs, r, g, b, a) != 0)
-        return true;
-    // Overlay teardown/re-bootstrap invalidates old canvas IDs; reset and re-upload once.
-    reset_cache();
-    cid = ensure_canvas(d, id);
-    if (cid == 0u)
-        return false;
     return d.draw_canvas(d.ctx, cid, rx, ry, rs, rs, r, g, b, a) != 0;
 }
 } // namespace vise::offline::pause_icons

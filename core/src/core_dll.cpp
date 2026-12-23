@@ -7560,10 +7560,12 @@ private:
                     },
                     this);
             } catch (const std::exception& ex) {
+                qol_worker.reset();
                 log(VISE_LOG_WARN,
                     std::string("qol: failed to start worker thread (continuing without QoL): ") +
                         ex.what());
             } catch (...) {
+                qol_worker.reset();
                 log(VISE_LOG_WARN,
                     "qol: failed to start worker thread (continuing without QoL)");
             }
@@ -9862,7 +9864,7 @@ private:
                         const char* eol = has_cr ? "\r\n" : (has_nl ? "\n" : "");
 
                         if (!no_comment.empty() && no_comment.front() == '[' && no_comment.back() == ']') {
-                            if (in_vise && !replaced && insert_at == std::string::npos)
+                            if (in_vise && !replaced && insert_at == std::string::npos && !out.empty())
                                 insert_at = out.size();
                             const std::string_view sec = trim(no_comment.substr(1, no_comment.size() - 2u));
                             in_vise = iequals(sec, "vise");
@@ -9964,34 +9966,12 @@ private:
                         self.cached.update_reminder = vise::core::update_reminder_state().enabled();
                         *out = self.cached;
                     };
-                    b.write = [](void* user, const vise::offline::Core::ViseSettingsValues& v) noexcept {
-                        if (!user) return;
+                    b.write = [](void* user, const vise::offline::Core::ViseSettingsValues& v) noexcept -> bool {
+                        if (!user) return false;
                         auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
                         try {
                             std::scoped_lock lk(self.mu);
                             const auto prev = self.cached;
-                            self.cached = v;
-                            if (v.update_reminder != prev.update_reminder) {
-                                vise::core::update_reminder_state().set_enabled(v.update_reminder);
-                                if (v.update_reminder) {
-                                    if (UpdateCheckSession* session =
-                                            g_update_check.load(std::memory_order_acquire))
-                                        session->start_if_enabled();
-                                }
-                            }
-                            if (v.hide_cursor != prev.hide_cursor) {
-                                if (self.qol_ref.has_value()) {
-                                    self.qol_ref->set_hide_cursor(v.hide_cursor);
-                                } else if (v.hide_cursor) {
-                                    self.qol_ref.emplace().start(
-                                        true, false,
-                                        [](void* u, const char* msg) noexcept {
-                                            if (u && msg)
-                                                static_cast<CoreRuntime*>(u)->log(VISE_LOG_INFO, msg);
-                                        },
-                                        self.runtime_ptr);
-                                }
-                            }
                             std::string content;
                             std::error_code ec;
                             const bool existed = std::filesystem::exists(self.ini_path, ec);
@@ -9999,7 +9979,7 @@ private:
                                 if (self.runtime_ptr)
                                     self.runtime_ptr->log(VISE_LOG_WARN,
                                                           "vise settings: could not stat vise.ini; skipping save");
-                                return;
+                                return false;
                             }
                             if (existed) {
                                 std::ifstream in(self.ini_path, std::ios::binary);
@@ -10007,7 +9987,7 @@ private:
                                     if (self.runtime_ptr)
                                         self.runtime_ptr->log(VISE_LOG_WARN,
                                                               "vise settings: could not open vise.ini for reading; skipping save");
-                                    return;
+                                    return false;
                                 }
                                 content.assign(std::istreambuf_iterator<char>(in),
                                                std::istreambuf_iterator<char>());
@@ -10015,7 +9995,7 @@ private:
                                     if (self.runtime_ptr)
                                         self.runtime_ptr->log(VISE_LOG_WARN,
                                                               "vise settings: read error on vise.ini; skipping save");
-                                    return;
+                                    return false;
                                 }
                             }
                             const auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
@@ -10068,8 +10048,40 @@ private:
                                 if (self.runtime_ptr)
                                     self.runtime_ptr->log(VISE_LOG_WARN,
                                                           "vise settings: failed to save vise.ini atomically");
+                                return false;
                             }
+                            self.cached = v;
+                            if (v.update_reminder != prev.update_reminder) {
+                                vise::core::update_reminder_state().set_enabled(v.update_reminder);
+                                if (v.update_reminder) {
+                                    if (UpdateCheckSession* session =
+                                            g_update_check.load(std::memory_order_acquire))
+                                        session->start_if_enabled();
+                                }
+                            }
+                            if (v.hide_cursor != prev.hide_cursor) {
+                                if (self.qol_ref.has_value()) {
+                                    self.qol_ref->set_hide_cursor(v.hide_cursor);
+                                } else if (v.hide_cursor) {
+                                    try {
+                                        self.qol_ref.emplace().start(
+                                            true, false,
+                                            [](void* u, const char* msg) noexcept {
+                                                if (u && msg)
+                                                    static_cast<CoreRuntime*>(u)->log(VISE_LOG_INFO, msg);
+                                            },
+                                            self.runtime_ptr);
+                                    } catch (...) {
+                                        self.qol_ref.reset();
+                                        if (self.runtime_ptr)
+                                            self.runtime_ptr->log(VISE_LOG_WARN,
+                                                                  "qol: failed to lazy-start worker thread");
+                                    }
+                                }
+                            }
+                            return true;
                         } catch (...) {
+                            return false;
                         }
                     };
                     core_ref.set_vise_settings_backend(&b);

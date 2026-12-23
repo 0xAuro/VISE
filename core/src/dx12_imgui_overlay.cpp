@@ -2,6 +2,7 @@
 #include <vise/dev_bridge.hpp>
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/overlay_hdr.hpp>
+#include "pause_button_icons.hpp"
 
 #ifdef _WIN32
 
@@ -1577,6 +1578,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     }
 
     ++g_overlay_generation;
+    vise::offline::pause_icons::bump_overlay_generation();
     g_overlay_resizing = false;
     g_active_overlay = this;
     installed_.store(true, std::memory_order_release);

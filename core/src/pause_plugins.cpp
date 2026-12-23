@@ -559,8 +559,41 @@ struct SettingsPaintView {
     bool gamepad = false;
     GamepadKind pad_kind = GamepadKind::xbox;
     bool dirty_restart = false;
+    bool save_failed = false;
     SettingsValues values{};
 };
+
+void format_cycle_value(char* buf, std::size_t buf_len, const char* vlabel) noexcept
+{
+    std::snprintf(buf, buf_len, "<  %s  >", vlabel ? vlabel : "");
+}
+
+float cycle_decrement_boundary(const vise_draw_api_v1& d, float val_right, float s,
+                               const char* vlabel) noexcept
+{
+    char full_buf[48]{};
+    format_cycle_value(full_buf, sizeof(full_buf), vlabel);
+    const float font_px = 18.f * s;
+    if (d.measure_text_px) {
+        float full_w = 0.f;
+        float full_h = 0.f;
+        const std::string_view full_sv(full_buf);
+        d.measure_text_px(d.ctx, {full_sv.data(), full_sv.size()}, font_px,
+                          VISE_TEXT_WEIGHT_SEMIBOLD, &full_w, &full_h);
+        if (full_w > 0.f) {
+            float chevron_w = 0.f;
+            float chevron_h = 0.f;
+            constexpr std::string_view chev("<  ");
+            d.measure_text_px(d.ctx, {chev.data(), chev.size()}, font_px,
+                              VISE_TEXT_WEIGHT_SEMIBOLD, &chevron_w, &chevron_h);
+            const float left_edge = val_right - full_w;
+            const float hit_w = (chevron_w > 0.f) ? std::max(chevron_w + 8.f * s, full_w * 0.30f)
+                                                  : (full_w * 0.35f);
+            return left_edge + hit_w;
+        }
+    }
+    return val_right - 72.f * s;
+}
 
 void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& view,
                          float alpha) noexcept
@@ -662,7 +695,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
         } else {
             const char* vlabel = get_cycle_label(view.values, def.key);
             char buf[48]{};
-            std::snprintf(buf, sizeof(buf), "<  %s  >", vlabel);
+            format_cycle_value(buf, sizeof(buf), vlabel);
             text(val_right, cur_y + (L.row_h - 18.f * s) * 0.46f, buf, 18.f * s,
                  VISE_TEXT_WEIGHT_SEMIBOLD, fg_r, fg_g, fg_b, alpha, VISE_TEXT_ALIGN_RIGHT);
         }
@@ -712,7 +745,10 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
         }
     }
 
-    if (view.dirty_restart) {
+    if (view.save_failed) {
+        text(L.left_x, L.h - 46.f * s, "Failed to save vise.ini - changes are still pending.",
+             16.f * s, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.56f, 0.56f, alpha);
+    } else if (view.dirty_restart) {
         text(L.left_x, L.h - 46.f * s, "Saved to vise.ini - restart the game for next-launch options to take effect.",
              16.f * s, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 0.82f, 0.88f, alpha);
     } else {
@@ -800,6 +836,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             return false;
         plugins_open_ = false;
         plugins_.settings_open = false;
+        pause_icons::release_canvases(draw);
         return true;
     };
     if (backend.is_pause_open && !backend.is_pause_open(backend.user)) {
@@ -934,6 +971,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             // Consume Back (and any other presses from this frame) so falling
             // through to paint the sidebar never closes VISE Plugins on the same press.
             pressed = 0;
+            pause_icons::release_canvases(draw);
         } else {
             const auto [cur_rows, cur_count] = tab_rows(state.settings_tab);
             if (state.settings_row < cur_count) {
@@ -945,8 +983,9 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
                     delta = 1;
                 } else if (clicked_row) {
                     if (sel.is_cycle) {
+                        const char* vlabel = get_cycle_label(state.settings_values, sel.key);
                         const float val_right = L.left_x + L.col_w - 16.f * L.s;
-                        const float val_mid = val_right - 72.f * L.s;
+                        const float val_mid = cycle_decrement_boundary(draw, val_right, L.s, vlabel);
                         const float val_left = val_right - 150.f * L.s;
                         delta = (input.x >= val_left && input.x < val_mid) ? -1 : 1;
                     } else {
@@ -965,13 +1004,19 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             settings_view.gamepad = state.gamepad;
             settings_view.pad_kind = state.pad_kind;
             settings_view.dirty_restart = state.settings_dirty_restart;
+            settings_view.save_failed = state.settings_save_failed;
             settings_view.values = state.settings_values;
             draw_settings = true;
         }
         if (draw_settings) {
             lock.unlock();
-            if (do_write)
-                settings_backend.write(settings_backend.user, pending_write);
+            if (do_write) {
+                const bool saved = settings_backend.write(settings_backend.user, pending_write);
+                lock.lock();
+                state.settings_save_failed = !saved;
+                settings_view.save_failed = state.settings_save_failed;
+                lock.unlock();
+            }
             paint_settings_page(draw, settings_view, ease);
             return;
         }
@@ -1077,17 +1122,20 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             state.settings_tab = 0;
             state.settings_row = 0;
             state.repeat = 0;
-            SettingsValues loaded{};
-            lock.unlock();
-            settings_backend.read(settings_backend.user, &loaded);
-            lock.lock();
-            state.settings_values = loaded;
+            if (!state.settings_save_failed) {
+                SettingsValues loaded{};
+                lock.unlock();
+                settings_backend.read(settings_backend.user, &loaded);
+                lock.lock();
+                state.settings_values = loaded;
+            }
             state.settings_loaded = true;
             settings_view.tab = state.settings_tab;
             settings_view.row = state.settings_row;
             settings_view.gamepad = state.gamepad;
             settings_view.pad_kind = state.pad_kind;
             settings_view.dirty_restart = state.settings_dirty_restart;
+            settings_view.save_failed = state.settings_save_failed;
             settings_view.values = state.settings_values;
             lock.unlock();
             paint_settings_page(draw, settings_view, 0.25f);

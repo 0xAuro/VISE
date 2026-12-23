@@ -213,7 +213,7 @@ public:
     struct ViseSettingsBackend {
         void* user = nullptr;
         void (*read)(void* user, ViseSettingsValues* out) noexcept = nullptr;
-        void (*write)(void* user, const ViseSettingsValues& values) noexcept = nullptr;
+        bool (*write)(void* user, const ViseSettingsValues& values) noexcept = nullptr;
     };
     void set_vise_settings_backend(const ViseSettingsBackend* backend) noexcept;
     bool pause_plugins_open() const noexcept { return plugins_open_.load(); }
@@ -519,7 +519,7 @@ private:
         float x = -1, y = -1;
         bool started = false, closing = false, gamepad = false, from_child = false;
         bool settings_selected = false, settings_open = false, settings_loaded = false;
-        bool settings_dirty_restart = false;
+        bool settings_dirty_restart = false, settings_save_failed = false;
         uint8_t settings_tab = 0;
         std::size_t settings_row = 0;
         PauseInput::GamepadKind pad_kind = PauseInput::GamepadKind::xbox;
