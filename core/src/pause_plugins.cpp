@@ -195,6 +195,21 @@ bool Core::capture_pause_input(uint32_t vk, bool pressed, int wheel_delta) noexc
     return true;
 }
 
+void Core::render_pause_plugins_backdrop(const vise_draw_api_v1& draw) noexcept
+{
+    {
+        std::scoped_lock lock(pause_mutex_);
+        if (!plugins_child_active_.load(std::memory_order_relaxed))
+            return;
+        if (pause_backend_.is_pause_open && !pause_backend_.is_pause_open(pause_backend_.user))
+            return;
+    }
+    if (!draw.draw_rect_gradient || draw.viewport_width <= 0 || draw.viewport_height <= 0)
+        return;
+    const Layout layout(draw.viewport_width, draw.viewport_height);
+    backdrop(draw, layout);
+}
+
 void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
                                 uint64_t now) noexcept
 {
@@ -251,7 +266,8 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     const bool moved = input.x != state.x || input.y != state.y;
     state.x = input.x;
     state.y = input.y;
-    const float enter = std::clamp(static_cast<float>(now - state.opened_at) / 140.f, 0.f, 1.f);
+    const float enter_ms = state.from_child ? 90.f : 140.f;
+    const float enter = std::clamp(static_cast<float>(now - state.opened_at) / enter_ms, 0.f, 1.f);
     float ease = 1.f - (1.f - enter) * (1.f - enter) * (1.f - enter);
     if (state.closing) {
         // Keep consuming the original press until release, even during a long hold.
