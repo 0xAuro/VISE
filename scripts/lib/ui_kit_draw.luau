@@ -949,28 +949,11 @@ function Draw.font_source(): string
     return if Text == Kit then "kit" else "game"
 end
 
--- UTF-8 by hand: the game's Luau has no utf8 library.
+-- UTF-8 by hand: the game's Luau has no utf8 library. A short or illegal
+-- sequence stays its lead byte, so ASCII and Latin-1 still round-trip and a
+-- cut CJK or Cyrillic tail cannot walk off the end of the string.
 local function codes(text: string): { number }
-    local out = {}
-    local i, n = 1, #text
-    while i <= n do
-        local b = string.byte(text, i)
-        local code, extra = b, 0
-        if b >= 0xF0 then
-            code, extra = b - 0xF0, 3
-        elseif b >= 0xE0 then
-            code, extra = b - 0xE0, 2
-        elseif b >= 0xC0 then
-            code, extra = b - 0xC0, 1
-        end
-        for k = 1, extra do
-            local c = string.byte(text, i + k) or 0x80
-            code = code * 64 + (c - 0x80)
-        end
-        table.insert(out, code)
-        i += 1 + extra
-    end
-    return out
+    return Kit.decode_utf8(text)
 end
 
 local function utf8_char(code: number): string
