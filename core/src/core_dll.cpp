@@ -9785,6 +9785,221 @@ private:
                     core_ref.set_pause_menu_backend(nullptr);
                 }
             } pause_menu_bridge_guard(core);
+
+            struct ViseSettingsBridgeGuard {
+                vise::offline::Core& core_ref;
+                CoreRuntime* runtime_ptr;
+                std::filesystem::path ini_path;
+                std::optional<vise::core::QolWorker>& qol_ref;
+                std::mutex mu;
+                vise::offline::Core::ViseSettingsValues cached{};
+
+                static uint8_t encode_fg(vise::core::FrameGenCompatMode m) noexcept
+                {
+                    if (m == vise::core::FrameGenCompatMode::safe) return 1u;
+                    if (m == vise::core::FrameGenCompatMode::off) return 2u;
+                    return 0u;
+                }
+
+                static uint8_t encode_log(vise_log_level_t lvl) noexcept
+                {
+                    if (lvl == VISE_LOG_ERROR) return 0u;
+                    if (lvl == VISE_LOG_WARN) return 1u;
+                    if (lvl == VISE_LOG_DEBUG || lvl == VISE_LOG_TRACE) return 3u;
+                    return 2u;
+                }
+
+                static std::string rewrite_ini_key(std::string_view text,
+                                                   std::string_view key,
+                                                   std::string_view value)
+                {
+                    std::string out;
+                    out.reserve(text.size() + key.size() + value.size() + 32u);
+                    bool in_vise = true;
+                    bool replaced = false;
+                    std::size_t insert_at = std::string::npos;
+                    std::size_t pos = 0;
+                    const auto trim = [](std::string_view s) {
+                        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+                            s.remove_prefix(1);
+                        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+                            s.remove_suffix(1);
+                        return s;
+                    };
+                    while (pos < text.size()) {
+                        const std::size_t nl = text.find('\n', pos);
+                        const std::size_t line_end = (nl == std::string_view::npos) ? text.size() : nl;
+                        const bool has_nl = (nl != std::string_view::npos);
+                        const std::string_view raw = text.substr(pos, line_end - pos);
+                        const bool has_cr = (!raw.empty() && raw.back() == '\r');
+                        const std::string_view body = has_cr ? raw.substr(0, raw.size() - 1u) : raw;
+                        const std::string_view stripped = trim(body);
+                        const char* eol = has_cr ? "\r\n" : (has_nl ? "\n" : "");
+
+                        if (!stripped.empty() && stripped.front() == '[' && stripped.back() == ']') {
+                            if (in_vise && !replaced && insert_at == std::string::npos)
+                                insert_at = out.size();
+                            const std::string_view sec = trim(stripped.substr(1, stripped.size() - 2u));
+                            in_vise = (sec.size() == 4u &&
+                                       (sec[0] == 'v' || sec[0] == 'V') &&
+                                       (sec[1] == 'i' || sec[1] == 'I') &&
+                                       (sec[2] == 's' || sec[2] == 'S') &&
+                                       (sec[3] == 'e' || sec[3] == 'E'));
+                            out.append(raw);
+                            if (has_nl) out.push_back('\n');
+                            pos = has_nl ? (nl + 1u) : text.size();
+                            continue;
+                        }
+                        if (in_vise && !stripped.empty() && stripped.front() != '#' && stripped.front() != ';') {
+                            const std::size_t eq = stripped.find('=');
+                            if (eq != std::string_view::npos) {
+                                const std::string_view k = trim(stripped.substr(0, eq));
+                                if (k.size() == key.size()) {
+                                    bool eq_ci = true;
+                                    for (std::size_t i = 0; i < k.size(); ++i) {
+                                        const char a = (k[i] >= 'A' && k[i] <= 'Z') ? static_cast<char>(k[i] + 32) : k[i];
+                                        const char b = (key[i] >= 'A' && key[i] <= 'Z') ? static_cast<char>(key[i] + 32) : key[i];
+                                        if (a != b) { eq_ci = false; break; }
+                                    }
+                                    if (eq_ci) {
+                                        if (!replaced) {
+                                            out.append(key);
+                                            out.append(" = ");
+                                            out.append(value);
+                                            out.append(eol);
+                                            replaced = true;
+                                        }
+                                        pos = has_nl ? (nl + 1u) : text.size();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        out.append(raw);
+                        if (has_nl) out.push_back('\n');
+                        pos = has_nl ? (nl + 1u) : text.size();
+                    }
+                    if (!replaced) {
+                        std::string line;
+                        line.append(key);
+                        line.append(" = ");
+                        line.append(value);
+                        line.push_back('\n');
+                        if (insert_at != std::string::npos) {
+                            out.insert(insert_at, line);
+                        } else {
+                            if (!out.empty() && out.back() != '\n')
+                                out.push_back('\n');
+                            if (out.empty())
+                                out.append("[vise]\n");
+                            out.append(line);
+                        }
+                    }
+                    return out;
+                }
+
+                ViseSettingsBridgeGuard(vise::offline::Core& core_in,
+                                        CoreRuntime* runtime_in,
+                                        std::filesystem::path ini_in,
+                                        const vise::core::CoreConfig& cfg,
+                                        std::optional<vise::core::QolWorker>& qol_in)
+                    : core_ref(core_in)
+                    , runtime_ptr(runtime_in)
+                    , ini_path(std::move(ini_in))
+                    , qol_ref(qol_in)
+                {
+                    cached.hide_cursor = cfg.hide_cursor;
+                    cached.auto_skip_intro = cfg.auto_skip_intro;
+                    cached.update_reminder = cfg.update_reminder;
+                    cached.frame_gen_compat = encode_fg(cfg.frame_gen_compat);
+                    cached.enable_luau_watch = cfg.enable_luau_watch;
+                    cached.enable_save_blob = cfg.enable_save_blob;
+                    cached.log_level = encode_log(cfg.min_log_level);
+                    cached.game_ui_phone = cfg.game_ui_phone;
+                    cached.game_ui_text = cfg.game_ui_text;
+
+                    vise::offline::Core::ViseSettingsBackend b{};
+                    b.user = this;
+                    b.read = [](void* user, vise::offline::Core::ViseSettingsValues* out) noexcept {
+                        if (!user || !out) return;
+                        auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
+                        std::scoped_lock lk(self.mu);
+                        *out = self.cached;
+                    };
+                    b.write = [](void* user, const vise::offline::Core::ViseSettingsValues& v) noexcept {
+                        if (!user) return;
+                        auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
+                        try {
+                            std::scoped_lock lk(self.mu);
+                            const auto prev = self.cached;
+                            self.cached = v;
+                            if (v.update_reminder != prev.update_reminder)
+                                vise::core::update_reminder_state().set_enabled(v.update_reminder);
+                            if (v.hide_cursor != prev.hide_cursor) {
+                                if (self.qol_ref.has_value()) {
+                                    self.qol_ref->set_hide_cursor(v.hide_cursor);
+                                } else if (v.hide_cursor) {
+                                    self.qol_ref.emplace().start(
+                                        true, false,
+                                        [](void* u, const char* msg) noexcept {
+                                            if (u && msg)
+                                                static_cast<CoreRuntime*>(u)->log(VISE_LOG_INFO, msg);
+                                        },
+                                        self.runtime_ptr);
+                                }
+                            }
+                            std::string content;
+                            {
+                                std::ifstream in(self.ini_path, std::ios::binary);
+                                if (in.is_open()) {
+                                    content.assign(std::istreambuf_iterator<char>(in),
+                                                   std::istreambuf_iterator<char>());
+                                }
+                            }
+                            const auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
+                            const auto fgstr = [](uint8_t m) -> std::string_view {
+                                if (m == 1u) return "safe";
+                                if (m == 2u) return "off";
+                                return "auto";
+                            };
+                            const auto logstr = [](uint8_t l) -> std::string_view {
+                                if (l == 0u) return "error";
+                                if (l == 1u) return "warn";
+                                if (l == 3u) return "debug";
+                                return "info";
+                            };
+                            if (v.hide_cursor != prev.hide_cursor)
+                                content = rewrite_ini_key(content, "hide_cursor", bstr(v.hide_cursor));
+                            if (v.auto_skip_intro != prev.auto_skip_intro)
+                                content = rewrite_ini_key(content, "auto_skip_intro", bstr(v.auto_skip_intro));
+                            if (v.update_reminder != prev.update_reminder)
+                                content = rewrite_ini_key(content, "update_reminder", bstr(v.update_reminder));
+                            if (v.frame_gen_compat != prev.frame_gen_compat)
+                                content = rewrite_ini_key(content, "frame_gen_compat", fgstr(v.frame_gen_compat));
+                            if (v.enable_luau_watch != prev.enable_luau_watch)
+                                content = rewrite_ini_key(content, "enable_luau_watch", bstr(v.enable_luau_watch));
+                            if (v.enable_save_blob != prev.enable_save_blob)
+                                content = rewrite_ini_key(content, "enable_save_blob", bstr(v.enable_save_blob));
+                            if (v.log_level != prev.log_level)
+                                content = rewrite_ini_key(content, "log_level", logstr(v.log_level));
+                            if (v.game_ui_phone != prev.game_ui_phone)
+                                content = rewrite_ini_key(content, "game_ui_phone", bstr(v.game_ui_phone));
+                            if (v.game_ui_text != prev.game_ui_text)
+                                content = rewrite_ini_key(content, "game_ui_text", bstr(v.game_ui_text));
+                            std::ofstream out(self.ini_path, std::ios::binary | std::ios::trunc);
+                            if (out.is_open())
+                                out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                        } catch (...) {
+                        }
+                    };
+                    core_ref.set_vise_settings_backend(&b);
+                }
+
+                ~ViseSettingsBridgeGuard()
+                {
+                    core_ref.set_vise_settings_backend(nullptr);
+                }
+            } vise_settings_bridge_guard(core, this, root_path / L"vise.ini", config, qol_worker);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,

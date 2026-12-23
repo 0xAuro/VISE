@@ -6,16 +6,35 @@
 #include <windows.h>
 #include <Xinput.h>
 
+#include <array>
+
 namespace vise::core {
 namespace {
 using Input = offline::Core::PauseInput;
 
-// Use the game's SDL3 instance. Never close a controller borrowed from the game.
-uint32_t sdl_buttons() noexcept
+Input::GamepadKind classify_sdl_gamepad_type(int sdl_type) noexcept
 {
+    // SDL_GamepadType: 4=PS3, 5=PS4, 6=PS5; 7=Switch Pro, 8/9/10=Joy-Con.
+    if (sdl_type == 4 || sdl_type == 5 || sdl_type == 6)
+        return Input::GamepadKind::playstation;
+    if (sdl_type == 7 || sdl_type == 8 || sdl_type == 9 || sdl_type == 10)
+        return Input::GamepadKind::nintendo;
+    return Input::GamepadKind::xbox;
+}
+
+struct SdlSample {
+    uint32_t buttons = 0;
+    Input::GamepadKind kind = Input::GamepadKind::xbox;
+    bool connected = false;
+};
+
+// Use the game's SDL3 instance. Never close a controller borrowed from the game.
+SdlSample sdl_sample() noexcept
+{
+    SdlSample out{};
     const HMODULE module = GetModuleHandleW(L"SDL3.dll");
     if (!module)
-        return 0;
+        return out;
     static const auto list = reinterpret_cast<uint32_t* (*)(int*)>(
         GetProcAddress(module, "SDL_GetGamepads"));
     static const auto lookup = reinterpret_cast<void* (*)(uint32_t)>(
@@ -28,16 +47,17 @@ uint32_t sdl_buttons() noexcept
         GetProcAddress(module, "SDL_GetGamepadButton"));
     static const auto axis = reinterpret_cast<int16_t (*)(void*, int)>(
         GetProcAddress(module, "SDL_GetGamepadAxis"));
+    static const auto get_type = reinterpret_cast<int (*)(void*)>(
+        GetProcAddress(module, "SDL_GetGamepadType"));
     static const auto release = reinterpret_cast<void (*)(void*)>(
         GetProcAddress(module, "SDL_free"));
     if (!list || !lookup || !button || !axis || !release)
-        return 0;
+        return out;
 
-    uint32_t result = 0;
     int count = 0;
     auto* ids = list(&count);
     if (!ids)
-        return 0;
+        return out;
     for (int i = 0; i < count; ++i) {
         void* pad = lookup(ids[i]);
         const bool borrowed = pad != nullptr;
@@ -45,17 +65,27 @@ uint32_t sdl_buttons() noexcept
             pad = open(ids[i]);
         if (!pad)
             continue;
-        // SDL_GAMEPAD_BUTTON_DPAD_UP/DOWN, SOUTH/EAST and left stick Y.
-        const auto y = axis(pad, 1);
-        if (button(pad, 11) || y < -14000) result |= Input::up;
-        if (button(pad, 12) || y > 14000) result |= Input::down;
-        if (button(pad, 0)) result |= Input::accept;
-        if (button(pad, 1)) result |= Input::back;
+        out.connected = true;
+        uint32_t pad_bits = 0;
+        // SDL_GamepadButton: 0=SOUTH, 1=EAST, 9=LB, 10=RB, 11=UP, 12=DOWN, 13=LEFT, 14=RIGHT.
+        const auto lx = axis(pad, 0);
+        const auto ly = axis(pad, 1);
+        if (button(pad, 11) || ly < -14000) pad_bits |= Input::up;
+        if (button(pad, 12) || ly > 14000) pad_bits |= Input::down;
+        if (button(pad, 13) || lx < -14000) pad_bits |= Input::left;
+        if (button(pad, 14) || lx > 14000) pad_bits |= Input::right;
+        if (button(pad, 9)) pad_bits |= Input::lb;
+        if (button(pad, 10)) pad_bits |= Input::rb;
+        if (button(pad, 0)) pad_bits |= Input::accept;
+        if (button(pad, 1)) pad_bits |= Input::back;
+        if (get_type && (pad_bits != 0 || i == 0))
+            out.kind = classify_sdl_gamepad_type(get_type(pad));
+        out.buttons |= pad_bits;
         if (!borrowed)
             close(pad);
     }
     release(ids);
-    return result;
+    return out;
 }
 } // namespace
 
@@ -67,22 +97,49 @@ offline::Core::PauseInput sample_pause_input(const vise_draw_api_v1& draw) noexc
     if (!window || !GetWindowThreadProcessId(window, &pid) || pid != GetCurrentProcessId())
         return input;
 
-    input.pad = sdl_buttons();
-    for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
-        XINPUT_STATE state{};
-        if (XInputGetState(index, &state) != ERROR_SUCCESS)
-            continue;
-        const auto& pad = state.Gamepad;
-        if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_UP) || pad.sThumbLY > 14000)
-            input.pad |= Input::up;
-        if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) || pad.sThumbLY < -14000)
-            input.pad |= Input::down;
-        if (pad.wButtons & XINPUT_GAMEPAD_A) input.pad |= Input::accept;
-        if (pad.wButtons & XINPUT_GAMEPAD_B) input.pad |= Input::back;
+    const SdlSample sdl = sdl_sample();
+    input.pad = sdl.buttons;
+    input.pad_kind = sdl.kind;
+    input.pad_connected = sdl.connected;
+
+    // Skip XInput probing when SDL3 already sees a controller; otherwise gate disconnected
+    // slots with a 2-second cooldown to avoid synchronous empty-slot stalls on Windows.
+    if (!sdl.connected) {
+        static std::array<uint64_t, XUSER_MAX_COUNT> next_probe_ms{};
+        const uint64_t now_ms = GetTickCount64();
+        for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
+            if (next_probe_ms[index] != 0 && now_ms < next_probe_ms[index])
+                continue;
+            XINPUT_STATE state{};
+            if (XInputGetState(index, &state) != ERROR_SUCCESS) {
+                next_probe_ms[index] = now_ms + 2000u;
+                continue;
+            }
+            next_probe_ms[index] = 0;
+            input.pad_connected = true;
+            input.pad_kind = Input::GamepadKind::xbox;
+            const auto& pad = state.Gamepad;
+            if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_UP) || pad.sThumbLY > 14000)
+                input.pad |= Input::up;
+            if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) || pad.sThumbLY < -14000)
+                input.pad |= Input::down;
+            if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) || pad.sThumbLX < -14000)
+                input.pad |= Input::left;
+            if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) || pad.sThumbLX > 14000)
+                input.pad |= Input::right;
+            if (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) input.pad |= Input::lb;
+            if (pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) input.pad |= Input::rb;
+            if (pad.wButtons & XINPUT_GAMEPAD_A) input.pad |= Input::accept;
+            if (pad.wButtons & XINPUT_GAMEPAD_B) input.pad |= Input::back;
+        }
     }
     const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     if (down(VK_UP) || down('W')) input.held |= Input::up;
     if (down(VK_DOWN) || down('S')) input.held |= Input::down;
+    if (down(VK_LEFT) || down('A')) input.held |= Input::left;
+    if (down(VK_RIGHT) || down('D')) input.held |= Input::right;
+    if (down('Q')) input.held |= Input::lb;
+    if (down('E')) input.held |= Input::rb;
     if (down(VK_RETURN) || down(VK_SPACE)) input.held |= Input::accept;
     if (down(VK_ESCAPE) || down(VK_BACK) || down(VK_RBUTTON)) input.held |= Input::back;
     if (down(VK_LBUTTON)) input.held |= Input::click;

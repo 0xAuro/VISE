@@ -181,11 +181,41 @@ public:
     void notify_pause_menu_rebuilt() noexcept;
 
     struct PauseInput {
-        enum Button : uint32_t { up = 1, down = 2, accept = 4, back = 8, click = 16 };
+        enum Button : uint32_t {
+            up = 1,
+            down = 2,
+            accept = 4,
+            back = 8,
+            click = 16,
+            left = 32,
+            right = 64,
+            lb = 128,
+            rb = 256,
+        };
+        enum class GamepadKind : uint8_t { xbox = 0, playstation = 1, nintendo = 2 };
         uint32_t held = 0;
         uint32_t pad = 0;
         float x = -1, y = -1;
+        GamepadKind pad_kind = GamepadKind::xbox;
+        bool pad_connected = false;
     };
+    struct ViseSettingsValues {
+        bool hide_cursor = false;
+        bool auto_skip_intro = false;
+        bool update_reminder = true;
+        uint8_t frame_gen_compat = 0; // 0 = auto, 1 = safe, 2 = off
+        bool enable_luau_watch = true;
+        bool enable_save_blob = true;
+        uint8_t log_level = 2; // 0 = error, 1 = warn, 2 = info, 3 = debug
+        bool game_ui_phone = true;
+        bool game_ui_text = true;
+    };
+    struct ViseSettingsBackend {
+        void* user = nullptr;
+        void (*read)(void* user, ViseSettingsValues* out) noexcept = nullptr;
+        void (*write)(void* user, const ViseSettingsValues& values) noexcept = nullptr;
+    };
+    void set_vise_settings_backend(const ViseSettingsBackend* backend) noexcept;
     bool pause_plugins_open() const noexcept { return plugins_open_.load(); }
     bool capture_pause_input(uint32_t vk, bool pressed, int wheel_delta = 0) noexcept;
     void render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
@@ -470,6 +500,7 @@ private:
     uint32_t next_synthetic_pause_row_id_ = 1u;
     bool pause_menu_enabled_ = false;
     PauseMenuBackend pause_backend_{};
+    ViseSettingsBackend vise_settings_backend_{};
     uint32_t plugins_row_ = 0;
     std::atomic<bool> plugins_open_{false};
     struct PluginsPage {
@@ -477,9 +508,15 @@ private:
         std::size_t first = 0;
         uint32_t previous = 0, pending = 0, repeat = 0;
         int wheel = 0;
-        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0;
+        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0;
         float x = -1, y = -1;
         bool started = false, closing = false, gamepad = false;
+        bool settings_selected = false, settings_open = false, settings_loaded = false;
+        bool settings_dirty_restart = false;
+        uint8_t settings_tab = 0;
+        std::size_t settings_row = 0;
+        PauseInput::GamepadKind pad_kind = PauseInput::GamepadKind::xbox;
+        ViseSettingsValues settings_values{};
     } plugins_;
     mutable std::mutex hook_mutex_;
     std::array<HookSlot, hook_capacity> hook_slots_{};

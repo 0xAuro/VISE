@@ -542,7 +542,7 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         return;
     if (thread_.joinable())
         return;
-    hide_cursor_ = hide_cursor;
+    hide_cursor_.store(hide_cursor, std::memory_order_release);
     auto_skip_intro_ = auto_skip_intro;
     log_fn_ = log_fn;
     log_user_ = log_user;
@@ -557,8 +557,13 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         log_msg("qol: worker started");
 
         PadReader pad;
-        if (hide_cursor_)
+        bool pad_loaded = false;
+        bool cursor_was_enabled = false;
+        if (hide_cursor_.load(std::memory_order_acquire)) {
             pad.load();
+            pad_loaded = true;
+            cursor_was_enabled = true;
+        }
 
         bool init_input = false;
         DWORD last_kbm_time = 0;
@@ -586,7 +591,13 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                 if (window_since == 0)
                     window_since = now;
 
-                if (hide_cursor_) {
+                const bool want_hide = hide_cursor_.load(std::memory_order_acquire);
+                if (want_hide) {
+                    if (!pad_loaded) {
+                        pad.load();
+                        pad_loaded = true;
+                    }
+                    cursor_was_enabled = true;
                     ensure_cursor_hook(hwnd);
                     LASTINPUTINFO li{};
                     li.cbSize = sizeof(li);
@@ -650,8 +661,12 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     }
                 }
 
-                if (hide_cursor_)
+                if (want_hide) {
                     set_cursor_hidden(hwnd, pad_active);
+                } else if (cursor_was_enabled) {
+                    set_cursor_hidden(hwnd, false);
+                    cursor_was_enabled = false;
+                }
             }
 
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
@@ -660,6 +675,11 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         g_inject_pad_buttons.store(0u, std::memory_order_release);
         uninstall_cursor_hook();
     });
+}
+
+void QolWorker::set_hide_cursor(bool enabled) noexcept
+{
+    hide_cursor_.store(enabled, std::memory_order_release);
 }
 
 void QolWorker::notify_gameplay_started() noexcept
@@ -682,6 +702,7 @@ void QolWorker::stop() noexcept
 
 namespace vise::core {
 void QolWorker::start(bool, bool, LogFn, void*) {}
+void QolWorker::set_hide_cursor(bool) noexcept {}
 void QolWorker::notify_gameplay_started() noexcept {}
 void QolWorker::stop() noexcept {}
 } // namespace vise::core
