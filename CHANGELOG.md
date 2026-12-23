@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Mod clothing lost in the startup auto-load (`core/src/native_items.cpp`):** items listed with `VISE::_ITEM_INFO_PRELOAD` were registered from a hook on the item loader, but the game skips a saved item before the loader when the item info lookup doesn't know it. The lookup hook now registers a listed item when the game asks for it, and gives it its own clothing kit once the kit store has loaded.
 - **Quoted `vise.ini` values keep `#` and `;`:** a value such as `token = "ab#cd"` in `[dev_bridge]` was cut at the `#` and loaded as `"ab` without an error. Comment characters are now only honoured outside the quotes, also for `[tracer]` `log_file`.
 - **A refused `[dev_bridge]` `token` no longer opens the bridge without authentication:** the bridge now stays off unless a valid token is supplied.
+- **`vise-manage doctor` accepts `[dev_bridge]` and `[tracer]` in `vise.ini`:** both are read by the runtime, but doctor reported them as unsupported sections and said to remove them. `[dev_bridge]` entries are now checked the same way the core checks them. The core parser now skips `[tracer]` too, so the Linux preload and the DX12 overlay reader no longer fall back to defaults over it. A very long number is reported instead of crashing doctor, and a fresh install no longer splits values at Unicode line separators.
 
 ## [0.9.8] - 2026-12-23
 

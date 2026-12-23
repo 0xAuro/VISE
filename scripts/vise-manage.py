@@ -18,6 +18,7 @@ import re
 import shutil
 import signal
 import stat
+import string
 import struct
 import subprocess
 import sys
@@ -495,6 +496,41 @@ def _suggest_vise_ini_key(raw_key: str) -> Optional[str]:
     return matches[0] if matches else None
 
 
+def _ascii_lower(text: str) -> str:
+    """Fold A-Z only, as core_config.cpp does. str.lower() also folds e.g. U+212A to 'k'."""
+    return text.translate(str.maketrans(string.ascii_uppercase, string.ascii_lowercase))
+
+
+def _int_in_range(digits: str, min_v: int, max_v: int) -> bool:
+    """Range check that never hands int() an unbounded string (it raises past 4300 digits)."""
+    significant = digits.lstrip("0") or "0"
+    return len(significant) <= len(str(max_v)) and min_v <= int(significant) <= max_v
+
+
+def _dev_bridge_line_problem(key: str, value: str) -> Optional[str]:
+    """Return what core_config.cpp would reject in one [dev_bridge] entry, if anything."""
+    unquoted = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+    if key == "token":
+        too_long = len(unquoted.encode("utf-8")) > 512
+        if too_long or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unquoted):
+            return "dev_bridge token contains control characters or exceeds 512 bytes"
+        return None
+    if not value:
+        return f"empty value for key '{key}'"
+    if key == "enabled":
+        if value.lower() not in ("true", "false", "1", "0"):
+            return "dev_bridge enabled must be true, false, 1, or 0"
+    elif key == "port":
+        if not re.fullmatch(r"[0-9]+", value) or not _int_in_range(value, 1, 65535):
+            return "dev_bridge port must be an integer in [1, 65535]"
+    elif key in ("bind", "host"):
+        if unquoted != "127.0.0.1":
+            return "dev_bridge only allows loopback bind address 127.0.0.1"
+    else:
+        return f"unknown key '{key}' in [dev_bridge]"
+    return None
+
+
 def parse_vise_ini_text(text: str) -> ConfigParseResult:
     result = ConfigParseResult(ok=True, file_found=True, config=dict(DEFAULT_CONFIG))
 
@@ -542,16 +578,23 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
                 continue
             section = line[1:-1].strip(" \t\r")
-            if section.lower() in ("vise", "luau"):
-                active_section = section.lower()
+            if line == "[tracer]":
+                # core_dll.cpp reads this section itself (exact spelling only).
+                active_section = "tracer"
+            elif _ascii_lower(section) in ("vise", "luau", "dev_bridge"):
+                active_section = _ascii_lower(section)
             else:
                 _add_error(
                     "unknown_section",
                     line_no,
                     f"unsupported section '[{section}]'",
                     f"Remove unsupported section '[{section}]'. vise.ini accepts [vise] for core "
-                    "settings and [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS) + ".",
+                    "settings, [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS)
+                    + ", [dev_bridge] and [tracer].",
                 )
+            continue
+
+        if active_section == "tracer":
             continue
 
         if "=" not in line:
@@ -574,6 +617,17 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 "Provide a valid vise.ini key name before '=' or remove the line.",
             )
             continue
+        if active_section == "dev_bridge":
+            problem = _dev_bridge_line_problem(_ascii_lower(raw_key), value)
+            if problem:
+                _add_error(
+                    "dev_bridge",
+                    line_no,
+                    problem,
+                    "Fix or remove this [dev_bridge] line in vise.ini.",
+                    key=_ascii_lower(raw_key),
+                )
+            continue
         if not value:
             _add_error(
                 "empty_value",
@@ -584,7 +638,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             )
             continue
 
-        key = raw_key.lower()
+        key = _ascii_lower(raw_key)
         # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
         if key == "overlay_enabled":
             key = "enable_overlay"
@@ -619,8 +673,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         if key in CORE_INT_BOUNDS:
             min_v, max_v = CORE_INT_BOUNDS[key]
             if re.fullmatch(r"[+-]?\d+", value):
-                parsed_int = int(value)
-                if not value.isdigit() or not (min_v <= parsed_int <= max_v):
+                if not value.isdigit() or not _int_in_range(value, min_v, max_v):
                     _add_error(
                         "out_of_range",
                         line_no,
@@ -629,7 +682,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                         key=key,
                     )
                 else:
-                    result.config[key] = parsed_int
+                    result.config[key] = int(value.lstrip("0") or "0")
             else:
                 _add_error(
                     "invalid_type",
@@ -867,7 +920,12 @@ def apply_install_ini_defaults(raw_bytes: Optional[bytes]) -> bytes:
     defaults = {"[vise]": "enable_overlay = true", "[luau]": "max_scripts = 64"}
     written = set()
     lines = []
-    for line in text.splitlines():
+    # Split on newlines only, as the validator and Core do. splitlines() would also
+    # break a value at U+2028 and friends and rewrite it (e.g. empty a token).
+    source = [line.rstrip("\r") for line in text.split("\n")]
+    if source and not source[-1]:
+        source.pop()
+    for line in source:
         content = _strip_inline_comment(line)
         key = content.partition("=")[0].strip().lower()
         if "=" in content and key in ("enable_overlay", "max_scripts"):

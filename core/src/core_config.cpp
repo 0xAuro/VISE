@@ -292,6 +292,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
         vise,
         luau,
         dev_bridge,
+        tracer,
     };
 
     CoreConfig parsed{};
@@ -337,10 +338,17 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 active_section = Section::luau;
             else if (section_name == "dev_bridge")
                 active_section = Section::dev_bridge;
+            // core_dll reads `[tracer]` itself (exact spelling). Other readers of the
+            // same file (Linux preload, DX12 overlay) must not reject it.
+            else if (line == "[tracer]")
+                active_section = Section::tracer;
             else
                 return make_error(line_number, "unsupported section '[" + std::string(section) + "]'");
             continue;
         }
+
+        if (active_section == Section::tracer)
+            continue;
 
         const std::size_t eq_pos = line.find('=');
         if (eq_pos == std::string_view::npos) {

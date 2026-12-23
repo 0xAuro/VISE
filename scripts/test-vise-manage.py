@@ -2831,6 +2831,57 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(faulted["status"], "warnings")
 
 
+    def test_doctor_accepts_dev_bridge_and_tracer_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            def doctor(ini: str):
+                (target / "vise.ini").write_text(ini, encoding="utf-8")
+                res = run_cli("doctor", "--target", str(target), "--json")
+                return res.returncode, json.loads(res.stdout)["config"]
+
+            code, cfg = doctor(
+                "[vise]\ntick_hz = 60\n"
+                "[DEV_BRIDGE]\nenabled = true\nport = 8765\ntoken = \"\"\nbind = \"127.0.0.1\"\n"
+                "[tracer]\nenabled = true\nlog_file = trace.log\nport = anything\n"
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(cfg["ok"])
+            self.assertEqual(cfg["duplicate_keys"], [])
+
+            for line in ("enabled = yes", "port = 0", "bind = 0.0.0.0", "prot = 1", "port ="):
+                code, cfg = doctor(f"[dev_bridge]\n{line}\n")
+                self.assertEqual(code, 1, line)
+                self.assertFalse(cfg["ok"], line)
+
+            # Huge numbers are reported, not a traceback; leading zeros stay valid.
+            for section, key in (("dev_bridge", "port"), ("vise", "tick_hz")):
+                code, cfg = doctor(f"[{section}]\n{key} = {'9' * 5000}\n")
+                self.assertEqual(code, 1, key)
+                self.assertFalse(cfg["ok"], key)
+                code, cfg = doctor(f"[{section}]\n{key} = {'0' * 5000}60\n")
+                self.assertEqual(code, 0, key)
+
+            # Core folds ASCII only, so a Kelvin sign is not the 'k' in 'token'.
+            code, cfg = doctor("[dev_bridge]\nto\u212Aen = secret\n")
+            self.assertEqual(code, 1)
+
+            # A fresh install must not split a value at a Unicode line separator.
+            bundled = "[dev_bridge]\ntoken = \u2028secret\n"
+            spec = importlib.util.spec_from_file_location("vise_manage_ini_split", str(CLI_PATH))
+            vise_manage = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = vise_manage
+            spec.loader.exec_module(vise_manage)
+            written = vise_manage.apply_install_ini_defaults(bundled.encode("utf-8")).decode("utf-8")
+            self.assertIn("token = \u2028secret", written)
+
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
