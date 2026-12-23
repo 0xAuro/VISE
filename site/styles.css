@@ -3411,6 +3411,7 @@ body:has(#assets:not([hidden]) #asset-panel-map.active)::before,
 }
 
 .tm-badge-enum { --chip: var(--c-violet); }
+.tm-badge-archive { --chip: var(--c-sand); }
 
 /* ---------- Responsive ---------- */
 

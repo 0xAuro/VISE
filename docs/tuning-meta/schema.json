@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/letilav0/VISE/blob/main/docs/tuning-meta/schema.json",
   "title": "vise.tuning_meta.v1",
-  "description": "GTA VI 1.0.2.1 tuning catalog. entry_kind file is a real VFS path. entry_kind enum is a shared parEnum table (JOAAT32 + value), not a .meta file.",
+  "description": "GTA VI 1.0.2.1 tuning catalog. entry_kind file is a real VFS path. entry_kind decoded_schema is a common.rpf XML or data.rpf PSIN schema with no confirmed vfs_path. entry_kind enum is a shared parEnum table (JOAAT32 + value), not a .meta file.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "domain", "title", "description", "files"],
@@ -31,7 +31,7 @@
       "required": ["id", "entry_kind", "vfs_path", "format", "status", "summary", "source_notes", "structs"],
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
-        "entry_kind": { "enum": ["file", "enum"] },
+        "entry_kind": { "enum": ["file", "decoded_schema", "enum"] },
         "vfs_path": { "type": "string" },
         "format": { "enum": ["xml", "meta", "par_enum"] },
         "status": { "enum": ["verified", "partial", "needs_decode"] },
@@ -68,6 +68,19 @@
             "properties": {
               "vfs_path": { "const": "" },
               "format": { "const": "par_enum" },
+              "structs": { "minItems": 1 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "entry_kind": { "const": "decoded_schema" } },
+            "required": ["entry_kind"]
+          },
+          "then": {
+            "properties": {
+              "vfs_path": { "const": "" },
+              "format": { "enum": ["xml", "meta"] },
               "structs": { "minItems": 1 }
             }
           }

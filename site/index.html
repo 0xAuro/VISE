@@ -1283,7 +1283,7 @@
         <div class="section-header">
           <div>
             <h2>Tuning &amp; meta</h2>
-            <p class="section-desc">Verified GTA VI <code>1.0.2.1</code> patch targets and shared parEnum tables. <strong id="tm-stat-files">0</strong> verified file targets, <strong id="tm-stat-enums">0</strong> verified enum tables. Decoded XML fields from RPF9 extraction are added through pull requests. <a href="https://github.com/letilav0/VISE/blob/main/docs/xml-patching-guide.md" target="_blank" rel="noopener noreferrer">XML patching guide</a> · <a href="https://github.com/letilav0/VISE/tree/main/docs/tuning-meta" target="_blank" rel="noopener noreferrer">docs/tuning-meta</a></p>
+            <p class="section-desc">Verified GTA VI <code>1.0.2.1</code> VFS patch targets, decoded XML/PSIN schemas, and shared parEnum tables. <strong id="tm-stat-files">0</strong> VFS patch targets, <strong id="tm-stat-schemas">0</strong> decoded <code>1.0.2.1</code> XML/PSIN schemas, <strong id="tm-stat-enums">0</strong> shared enums, <strong id="tm-stat-fields">0</strong> verified fields. <a href="https://github.com/letilav0/VISE/blob/main/docs/xml-patching-guide.md" target="_blank" rel="noopener noreferrer">XML patching guide</a> · <a href="https://github.com/letilav0/VISE/tree/main/docs/tuning-meta" target="_blank" rel="noopener noreferrer">docs/tuning-meta</a></p>
           </div>
           <div class="section-header-actions fw-header-links">
             <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/docs/xml-patching-guide.md" target="_blank" rel="noopener noreferrer">XML patching guide</a>
@@ -1307,7 +1307,10 @@
               All <span class="pill-count" data-tm-kind-count="all">0</span>
             </button>
             <button class="filter-pill" data-tm-kind="file" type="button" aria-pressed="false">
-              Meta / XML Files <span class="pill-count" data-tm-kind-count="file">0</span>
+              VFS Patch Targets <span class="pill-count" data-tm-kind-count="file">0</span>
+            </button>
+            <button class="filter-pill" data-tm-kind="decoded_schema" type="button" aria-pressed="false">
+              Decoded 1.0.2.1 Schemas <span class="pill-count" data-tm-kind-count="decoded_schema">0</span>
             </button>
             <button class="filter-pill" data-tm-kind="enum" type="button" aria-pressed="false">
               Shared Enums <span class="pill-count" data-tm-kind-count="enum">0</span>

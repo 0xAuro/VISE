@@ -2,11 +2,12 @@
 
 Catalog of GTA VI `1.0.2.1` patch targets and shared parEnum tables. `scripts/build-docs-site.py` reads these files and the portal shows them on the Tuning & Meta tab.
 
-Two kinds of row, and nothing else:
+Three kinds of row:
 
 | `entry_kind` | What it is |
 | --- | --- |
-| `file` | A real VFS path (`common:/...`) from [rpf-tuning-catalog-1.0.2.1.json](../re-deep/rpf-tuning-catalog-1.0.2.1.json), [parmanager-pso-xml-1.0.2.1.json](../re-deep/parmanager-pso-xml-1.0.2.1.json), or the Layer 1 mount table in [vfs-modding-guide.md](../vfs-modding-guide.md). `vfs_path` is required and must contain `:/`. |
+| `file` | A real VFS path (`common:/...`) from [rpf-tuning-catalog-1.0.2.1.json](../re-deep/rpf-tuning-catalog-1.0.2.1.json), [parmanager-pso-xml-1.0.2.1.json](../re-deep/parmanager-pso-xml-1.0.2.1.json), or the Layer 1 mount table in [vfs-modding-guide.md](../vfs-modding-guide.md). `vfs_path` is required and must contain `:/`. The portal can copy a VISE patch. |
+| `decoded_schema` | A decoded `1.0.2.1` schema with no confirmed `vfs_path`. `format` `xml` is `common.rpf` plaintext XML ([common-xml-schemas-1.0.2.1.json](../re-deep/common-xml-schemas-1.0.2.1.json)). `format` `meta` is `data.rpf` PSIN ([wanted-witness-psin-1.0.2.1.json](../re-deep/wanted-witness-psin-1.0.2.1.json) and the data.rpf schema dump). `vfs_path` stays `""`. The portal copies an XPath or a member hash. It does not offer a VISE patch. |
 | `enum` | A shared parEnum table proven in the executable: name, integer value, and JOAAT32. Not a `.meta` or `.xml` file. `vfs_path` stays `""`. The portal copies the hash. It does not offer a VISE patch. |
 
 Runtime C++ structs (`CPedECS_C4A`, `CIncident`, `CWeaponInventory`, currency pathsets) stay on the ECS and world-systems pages. Do not add them here. Do not add placeholder files, `SLOT_` bits, or classic GTA V element names that `1.0.2.1` has not proven.
@@ -41,9 +42,9 @@ Each entry:
 | Key | Meaning |
 | --- | --- |
 | `id` | Stable slug, unique inside the domain. |
-| `entry_kind` | `file` or `enum`. |
-| `vfs_path` | RAGE path such as `common:/data/handling.meta` for a file. `""` for an enum. |
-| `format` | `meta` or `xml` for a file. `par_enum` for an enum table. |
+| `entry_kind` | `file`, `decoded_schema`, or `enum`. |
+| `vfs_path` | RAGE path such as `common:/data/handling.meta` for a file. `""` for a decoded schema or an enum. |
+| `format` | `meta` or `xml` for a file. `xml` or `meta` for a decoded schema (`xml` = common.rpf XML, `meta` = data.rpf PSIN). `par_enum` for an enum table. |
 | `status` | `verified`, `partial`, or `needs_decode`. |
 | `summary` | One short paragraph. |
 | `source_notes` | Which audit or dump the row came from. |
@@ -65,7 +66,7 @@ A verified field cannot use a `SLOT_` or `UNRESOLVED_` name. An enum field canno
 
 ## Patch snippets
 
-`patch_example` is one declarative op on a verified file field. The portal wraps it as `vise.xml_patch.v1` when someone presses Copy VISE Patch. The button is shown only when `entry_kind` is `file`, `vfs_path` contains `:/`, and the field is verified. Enum tables get Copy Hash instead.
+`patch_example` is one declarative op on a verified file field. The portal wraps it as `vise.xml_patch.v1` when someone presses Copy VISE Patch. The button is shown only when `entry_kind` is `file`, `vfs_path` contains `:/`, and the field is verified. Decoded schemas get Copy XPath (common.rpf XML) or Copy Hash (data.rpf PSIN). Enum tables get Copy Hash. A decoded schema must not carry `patch_example`.
 
 VISE VFS still installs a whole loose file (`mods/common/data/handling.meta` overrides `common:/data/handling.meta`). The snippet is the exchange format for pull requests. It does not rewrite XML by itself.
 

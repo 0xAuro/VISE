@@ -1454,14 +1454,12 @@ def _group_format(group: FileGroup) -> str:
         return "xml"
     if path.endswith(".meta") or path.endswith(".dat"):
         return "meta"
-    if path.endswith(".ymt") or path.endswith(".pso"):
-        return "ymt_pso"
-    for candidate in ("meta", "xml", "ymt_pso"):
+    for candidate in ("meta", "xml"):
         if candidate in hinted:
             return candidate
     if any("xml" in record.origins and "psin" not in record.origins for record in group.structs):
         return "xml"
-    return "ymt_pso"
+    return "meta"
 
 
 def _file_status(kind: str, structs: list[dict[str, Any]]) -> str:
@@ -1482,6 +1480,7 @@ def _render_group(group: FileGroup, file_id: str) -> dict[str, Any]:
         structs.append(_render_struct(record, kind))
     return {
         "id": file_id,
+        "entry_kind": "file" if kind == ENTRY_KIND_FILE else "decoded_schema",
         "vfs_path": group.vfs_path if kind == ENTRY_KIND_FILE else "",
         "format": _group_format(group),
         "status": _file_status(kind, structs),

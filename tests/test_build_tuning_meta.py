@@ -237,7 +237,8 @@ class BuildTests(unittest.TestCase):
 
         wanted_file = _file_with_struct(self.docs, "CWantedTuning")
         self.assertEqual(wanted_file["vfs_path"], "")
-        self.assertEqual(wanted_file["format"], "ymt_pso")
+        self.assertEqual(wanted_file["entry_kind"], "decoded_schema")
+        self.assertEqual(wanted_file["format"], "meta")
         self.assertEqual(wanted_file["status"], "partial")
         self.assertIn("entry_kind=psin_schema", wanted_file["source_notes"])
         self.assertIn("rpf_source=data.rpf", wanted_file["source_notes"])

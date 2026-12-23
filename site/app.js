@@ -436,7 +436,9 @@
     tmSummary: document.getElementById("tm-summary"),
     tmList: document.getElementById("tm-list"),
     tmStatFiles: document.getElementById("tm-stat-files"),
+    tmStatSchemas: document.getElementById("tm-stat-schemas"),
     tmStatEnums: document.getElementById("tm-stat-enums"),
+    tmStatFields: document.getElementById("tm-stat-fields"),
 
     lightbox: document.getElementById("lightbox"),
     lightboxImg: document.getElementById("lightbox-img"),
@@ -6364,12 +6366,18 @@
     return highlightMatch(value == null ? "" : String(value), rawQuery);
   }
 
-  function applyTuningHeaderStats(fileTargets, enumTables) {
+  function applyTuningHeaderStats(fileTargets, enumTables, decodedSchemas, verifiedFields) {
     if (typeof fileTargets === "number" && els.tmStatFiles) {
       els.tmStatFiles.textContent = formatNumber(fileTargets);
     }
+    if (typeof decodedSchemas === "number" && els.tmStatSchemas) {
+      els.tmStatSchemas.textContent = formatNumber(decodedSchemas);
+    }
     if (typeof enumTables === "number" && els.tmStatEnums) {
       els.tmStatEnums.textContent = formatNumber(enumTables);
+    }
+    if (typeof verifiedFields === "number" && els.tmStatFields) {
+      els.tmStatFields.textContent = formatNumber(verifiedFields);
     }
   }
 
@@ -6481,13 +6489,37 @@
     return '<button class="tm-copy-btn" type="button" data-tm-hash="' + tmEsc(hash) + '">Copy Hash</button>';
   }
 
-  function tmNeedsPathButton() {
-    return '<button class="tm-copy-btn" type="button" disabled>Needs VFS path</button>';
+  function tmCopyXPathButton(xpath) {
+    if (!xpath) return "";
+    return '<button class="tm-copy-btn" type="button" data-tm-xpath="' + tmEsc(xpath) + '">Copy XPath</button>';
+  }
+
+  function tmFieldHash(field) {
+    const text = field && field.description ? String(field.description) : "";
+    const labeled = text.match(/Hash (0x[0-9A-Fa-f]+)/);
+    return labeled ? labeled[1] : "";
+  }
+
+  function tmFieldXPath(file, field) {
+    if (!field || !field.name) return "";
+    const name = String(field.name);
+    if (name.charAt(0) === "/") return name;
+    const root = file && file.xpath_root ? String(file.xpath_root) : "";
+    if (!root) return "";
+    return root.replace(/\/$/, "") + "/" + name;
+  }
+
+  function tmSchemaAction(file, field) {
+    if (!file || file.entry_kind !== "decoded_schema" || !field) return "";
+    if (file.format === "meta") return tmCopyHashButton(tmFieldHash(field));
+    return tmCopyXPathButton(tmFieldXPath(file, field));
   }
 
   function tmPatchCell(file, field) {
-    if (!file || file.entry_kind !== "file" || !field || field.verified !== true) return "";
-    if (!tmFilePatchReady(file)) return tmNeedsPathButton();
+    if (!file || !field || field.verified !== true) return "";
+    if (file.entry_kind === "decoded_schema") return tmSchemaAction(file, field);
+    if (file.entry_kind !== "file") return "";
+    if (!tmFilePatchReady(file)) return "";
     const op = tmVerifiedPatchOp(field);
     if (!op) return "";
     return tmCopyButton(tmStorePatch(tmPatchDoc(file, [op])));
@@ -6495,10 +6527,12 @@
 
   function tmStructAction(file, structObj) {
     if (file.entry_kind === "enum") return tmCopyHashButton(structObj.vi_hash || "");
-    const fields = structObj.fields || [];
-    if (!tmFilePatchReady(file)) {
-      return fields.some(function (field) { return field.verified === true; }) ? tmNeedsPathButton() : "";
+    if (file.entry_kind === "decoded_schema") {
+      if (file.format === "meta") return tmCopyHashButton(structObj.vi_hash || "");
+      return tmCopyXPathButton(structObj.xpath_root || "");
     }
+    const fields = structObj.fields || [];
+    if (!tmFilePatchReady(file)) return "";
     const ops = [];
     fields.forEach(function (field) {
       const op = tmVerifiedPatchOp(field);
@@ -6545,7 +6579,7 @@
         '<td><span class="status-chip tm-badge-type">' + tmEsc(field.type) + "</span></td>" +
         '<td class="mono-cell">' + tmEsc(tmTargetCell(field)) + "</td>" +
         '<td class="tm-field-desc">' + (hint ? tmEsc(hint) : "—") + "</td>" +
-        "<td>" + tmFieldBadge(field, "file") + "</td>" +
+        "<td>" + tmFieldBadge(field, file.entry_kind) + "</td>" +
         "<td>" + tmPatchCell(file, field) + "</td>" +
       "</tr>"
     );
@@ -6578,6 +6612,7 @@
       : structObj.fields.filter(function (field) { return field.searchBlob.indexOf(rawQuery) !== -1; });
     const fields = visibleFields.length ? visibleFields : structObj.fields;
     const isEnum = file.entry_kind === "enum";
+    const isSchema = file.entry_kind === "decoded_schema";
     const meta = [];
     if (isEnum) meta.push(TM_ENUM_LABEL);
     if (structObj.vi_type) meta.push(structObj.vi_type);
@@ -6588,12 +6623,13 @@
           return "<code>" + tmHi(part, file.queryShown) + "</code>";
         }).join("") + "</div>"
       : "";
+    const fileForFields = Object.assign({}, file, { xpath_root: structObj.xpath_root || "" });
     const rows = fields.map(function (field) {
-      return isEnum ? tmEnumRow(field, file.queryShown) : tmFieldRow(file, field, file.queryShown);
+      return isEnum ? tmEnumRow(field, file.queryShown) : tmFieldRow(fileForFields, field, file.queryShown);
     }).join("");
     const head = isEnum
       ? "<thead><tr><th>Name</th><th>Value</th><th>JOAAT32</th><th>Status</th><th>Hash</th></tr></thead>"
-      : "<thead><tr><th>Field</th><th>Type</th><th>Target</th><th>Range / default</th><th>Status</th><th>Patch</th></tr></thead>";
+      : "<thead><tr><th>Field</th><th>Type</th><th>Target</th><th>Range / default</th><th>Status</th><th>" + (isSchema ? "Copy" : "Patch") + "</th></tr></thead>";
     return (
       '<section class="tm-struct">' +
         '<header class="tm-struct-head">' +
@@ -6623,9 +6659,11 @@
       id: file.id,
       entry_kind: file.entry_kind,
       vfs_path: file.vfs_path,
+      format: file.format,
       queryShown: shownQuery,
     };
     const isEnum = file.entry_kind === "enum";
+    const isSchema = file.entry_kind === "decoded_schema";
     let body = "";
     if (expanded) {
       const structs = file.structs.filter(function (structObj) {
@@ -6641,9 +6679,14 @@
           return tmStructBlock(fileForRender, structObj, rawQuery, structLevel);
         }).join("");
       }
+      const archiveLabel = isSchema
+        ? (file.format === "meta" ? "data.rpf (PSIN/LSCH)" : "common.rpf (plaintext XML)")
+        : "";
       const pathLine = isEnum
         ? "<span>" + tmHi(TM_ENUM_LABEL, shownQuery) + "</span>"
-        : '<code>' + tmHi(file.vfs_path, shownQuery) + "</code>";
+        : isSchema
+          ? "<span>" + tmHi(archiveLabel, shownQuery) + "</span>"
+          : '<code>' + tmHi(file.vfs_path, shownQuery) + "</code>";
       body = (
         '<div class="tm-card-body">' +
           '<p class="tm-card-summary">' + tmHi(file.summary, shownQuery) + "</p>" +
@@ -6655,10 +6698,22 @@
     const countLabel = isEnum
       ? (file.fieldCount + (file.fieldCount === 1 ? " value" : " values"))
       : (file.fieldCount ? (file.structCount + " structs · " + file.fieldCount + " fields") : "path only");
+    const archiveChip = isSchema
+      ? (file.format === "meta"
+        ? '<span class="status-chip tm-badge-archive">data.rpf PSIN</span>'
+        : '<span class="status-chip tm-badge-archive">common.rpf XML</span>')
+      : "";
     const kindChip = isEnum
       ? '<span class="status-chip tm-badge-enum">Shared enum</span>'
-      : '<span class="status-chip tm-badge-type">' + tmEsc(file.format) + "</span>";
-    const pathCell = isEnum ? tmHi(TM_ENUM_LABEL, shownQuery) : tmHi(file.vfs_path, shownQuery);
+      : isSchema
+        ? archiveChip
+        : '<span class="status-chip tm-badge-type">' + tmEsc(file.format) + "</span>";
+    const rootTag = isSchema && file.structs[0] ? file.structs[0].name : "";
+    const pathCell = isEnum
+      ? tmHi(TM_ENUM_LABEL, shownQuery)
+      : isSchema
+        ? tmHi(rootTag, shownQuery)
+        : tmHi(file.vfs_path, shownQuery);
     return (
       '<article class="tm-card' + (expanded ? " expanded" : "") + '">' +
         '<button class="tm-card-toggle" type="button" aria-expanded="' + (expanded ? "true" : "false") + '" data-tm-toggle="' + tmEsc(file.key) + '">' +
@@ -6693,10 +6748,11 @@
   }
 
   function syncTuningKindPills(domainFiles) {
-    const counts = { all: domainFiles.length, file: 0, enum: 0 };
+    const counts = { all: domainFiles.length, file: 0, decoded_schema: 0, enum: 0 };
     domainFiles.forEach(function (file) {
       if (file.entry_kind === "enum") counts.enum += 1;
-      else counts.file += 1;
+      else if (file.entry_kind === "decoded_schema") counts.decoded_schema += 1;
+      else if (file.entry_kind === "file") counts.file += 1;
     });
     document.querySelectorAll("[data-tm-kind-count]").forEach(function (el) {
       const key = el.getAttribute("data-tm-kind-count");
@@ -6725,12 +6781,14 @@
     if (els.tmClearSearch) els.tmClearSearch.classList.toggle("hidden", tmState.query.trim().length === 0);
     if (els.tmSummary) {
       let fileTargets = 0;
+      let decodedSchemas = 0;
       let enumTables = 0;
       let fields = 0;
       let verified = 0;
       matched.forEach(function (file) {
         if (file.entry_kind === "enum") enumTables += 1;
-        else fileTargets += 1;
+        else if (file.entry_kind === "decoded_schema") decodedSchemas += 1;
+        else if (file.entry_kind === "file") fileTargets += 1;
         file.structs.forEach(function (structObj) {
           structObj.fields.forEach(function (field) {
             fields += 1;
@@ -6743,13 +6801,14 @@
         const dom = tmState.domains.find(function (item) { return item.domain === tmState.domain; });
         extra += " in " + tmEsc(dom ? dom.title : tmState.domain);
       }
-      if (tmState.kind === "file") extra += " · Meta / XML Files";
+      if (tmState.kind === "file") extra += " · VFS Patch Targets";
+      if (tmState.kind === "decoded_schema") extra += " · Decoded 1.0.2.1 Schemas";
       if (tmState.kind === "enum") extra += " · Shared Enums";
       if (tmState.query.trim()) extra += ' matching <code>' + tmEsc(tmState.query.trim()) + "</code>";
       els.tmSummary.innerHTML =
-        "<strong>" + fileTargets + "</strong> file targets · <strong>" + enumTables +
-        "</strong> enum tables · <strong>" + fields + "</strong> fields · <strong>" +
-        verified + "</strong> verified" + extra;
+        "<strong>" + fileTargets + "</strong> VFS patch targets · <strong>" + decodedSchemas +
+        "</strong> decoded 1.0.2.1 schemas · <strong>" + enumTables +
+        "</strong> shared enums · <strong>" + verified + "</strong> verified fields" + extra;
     }
     if (!matched.length) {
       els.tmList.innerHTML =
@@ -6792,11 +6851,13 @@
             searchBlob: tmLowerBlob([structBlob, fields.map(function (field) { return field.searchBlob; }).join(" ")]),
           });
         });
-        const entryKind = file.entry_kind === "enum" ? "enum" : "file";
+        const entryKind = file.entry_kind === "enum" || file.entry_kind === "decoded_schema"
+          ? file.entry_kind
+          : "file";
         const fileBlob = tmLowerBlob([
           dom.domain, dom.title, dom.description, file.id, file.vfs_path, file.format,
           file.status, file.summary, file.source_notes,
-          entryKind === "enum" ? "shared enum table joaat32" : "meta xml file",
+          entryKind === "enum" ? "shared enum table joaat32" : (entryKind === "decoded_schema" ? "decoded schema common.rpf xml data.rpf psin xpath hash" : "vfs patch meta xml file"),
         ]);
         let fieldCount = 0;
         structs.forEach(function (structObj) { fieldCount += structObj.fields.length; });
@@ -6824,7 +6885,7 @@
     tmState.files = files;
     const stats = data.stats || {};
     const fileTargets = typeof stats.file_targets === "number" ? stats.file_targets : stats.files;
-    applyTuningHeaderStats(fileTargets, stats.enum_tables);
+    applyTuningHeaderStats(fileTargets, stats.enum_tables, stats.decoded_schemas, stats.verified_fields);
     renderTuningDomainPills();
     renderTuningList();
   }
@@ -6894,7 +6955,15 @@
           ev.preventDefault();
           ev.stopPropagation();
           const hash = hashBtn.getAttribute("data-tm-hash");
-          if (hash) copyText(hash, "JOAAT32", hashBtn);
+          if (hash) copyText(hash, "Hash", hashBtn);
+          return;
+        }
+        const xpathBtn = ev.target.closest("[data-tm-xpath]");
+        if (xpathBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const xpath = xpathBtn.getAttribute("data-tm-xpath");
+          if (xpath) copyText(xpath, "XPath", xpathBtn);
           return;
         }
         const copyBtn = ev.target.closest("[data-tm-patch]");
@@ -6933,7 +7002,7 @@
       if (meta && meta.tuning_meta && !tmState.data) {
         const tuning = meta.tuning_meta;
         const fileTargets = typeof tuning.file_targets === "number" ? tuning.file_targets : tuning.files;
-        applyTuningHeaderStats(fileTargets, tuning.enum_tables);
+        applyTuningHeaderStats(fileTargets, tuning.enum_tables, tuning.decoded_schemas, tuning.verified_fields);
       }
     } catch (_err) {
       // Static fallback labels remain intact when offline/local file://.
