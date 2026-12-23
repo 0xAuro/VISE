@@ -1879,7 +1879,13 @@ VISE_ROOT_DIR="$PWD/vise-runtime" \
     </div>
   </footer>
 
+  <audio id="menu-music" loop preload="none" crossorigin="anonymous">
+    <source src="https://media.vise.website/pause-theme.ogg" type="audio/ogg; codecs=opus">
+    <source src="https://media.vise.website/pause-theme.m4a" type="audio/mp4">
+  </audio>
+
   <nav class="hud-prompts" aria-label="Shortcuts">
+    <button id="music-toggle" type="button" aria-keyshortcuts="m" aria-pressed="false" title="Toggle pause menu music (M)"><span class="music-bars" aria-hidden="true"><i></i><i></i><i></i></span><span id="music-label">Music</span><kbd>M</kbd></button>
     <button id="theme-toggle" type="button" aria-keyshortcuts="t" title="Switch between Vice Dusk and Midnight">Theme <span class="sr-only" id="theme-label">Vice Dusk</span><kbd>T</kbd></button>
     <button id="hud-search" type="button" aria-keyshortcuts="/" title="Search the native database">Search <kbd>/</kbd></button>
     <span class="move-hint">Navigate <kbd>↑</kbd><kbd>↓</kbd></span>

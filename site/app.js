@@ -173,6 +173,9 @@
   const els = {
     themeToggle: document.getElementById("theme-toggle"),
     themeLabel: document.getElementById("theme-label"),
+    musicToggle: document.getElementById("music-toggle"),
+    musicLabel: document.getElementById("music-label"),
+    menuMusic: document.getElementById("menu-music"),
     statTotal: document.getElementById("stat-total"),
     statNamespaces: document.getElementById("stat-namespaces"),
     statVehicles: document.getElementById("stat-vehicles"),
@@ -7136,6 +7139,9 @@
         searchNatives();
       } else if (key === "t" && !ev.repeat) {
         els.themeToggle.click();
+      } else if (key === "m" && !ev.repeat && els.musicToggle) {
+        ev.preventDefault();
+        els.musicToggle.click();
       } else if (!menu.hidden) {
         const selected = menu.querySelector(".selected");
         if (key === "arrowleft" || key === "arrowright") {
@@ -7192,7 +7198,126 @@
     update();
   }
 
+  function initMenuMusic() {
+    const audio = els.menuMusic;
+    const btn = els.musicToggle;
+    const label = els.musicLabel;
+    if (!audio || !btn) return;
+
+    const STORAGE_KEY = "vise-menu-music";
+    const TARGET_VOL = 0.26;
+    let fadeFrame = 0;
+    let armed = false;
+
+    function getPref() {
+      try { return window.localStorage.getItem(STORAGE_KEY); } catch (_) { return null; }
+    }
+    function setPref(val) {
+      try { window.localStorage.setItem(STORAGE_KEY, val); } catch (_) {}
+    }
+
+    function cancelFade() {
+      if (fadeFrame) {
+        window.cancelAnimationFrame(fadeFrame);
+        fadeFrame = 0;
+      }
+    }
+
+    function rampVolume(to, durationMs, onDone) {
+      cancelFade();
+      const from = audio.volume;
+      const start = performance.now();
+      function step(now) {
+        const t = Math.min(1, (now - start) / durationMs);
+        audio.volume = Math.max(0, Math.min(1, from + (to - from) * t));
+        if (t < 1) {
+          fadeFrame = window.requestAnimationFrame(step);
+        } else {
+          fadeFrame = 0;
+          if (onDone) onDone();
+        }
+      }
+      fadeFrame = window.requestAnimationFrame(step);
+    }
+
+    function syncUi(playing) {
+      btn.classList.toggle("is-playing", playing);
+      btn.setAttribute("aria-pressed", playing ? "true" : "false");
+      if (label) label.textContent = playing ? "Music On" : "Music";
+    }
+
+    function startMusic(persist) {
+      if (persist) setPref("on");
+      disarmAutoStart();
+      if (audio.paused) audio.volume = 0;
+      const p = audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(function () {
+          syncUi(true);
+          rampVolume(TARGET_VOL, 550);
+        }).catch(function () {
+          syncUi(false);
+          if (!persist) armAutoStart();
+        });
+      } else {
+        syncUi(true);
+        rampVolume(TARGET_VOL, 550);
+      }
+    }
+
+    function stopMusic(persist) {
+      if (persist) setPref("off");
+      disarmAutoStart();
+      syncUi(false);
+      if (audio.paused) return;
+      rampVolume(0, 220, function () {
+        audio.pause();
+      });
+    }
+
+    function onFirstGesture(ev) {
+      if (ev.type === "keydown" && ev.key && ev.key.toLowerCase() === "m") return;
+      if (ev.target && btn.contains(ev.target)) return;
+      disarmAutoStart();
+      if (getPref() !== "off" && audio.paused) {
+        startMusic(false);
+      }
+    }
+
+    function armAutoStart() {
+      if (armed) return;
+      armed = true;
+      document.addEventListener("pointerdown", onFirstGesture, { passive: true });
+      document.addEventListener("keydown", onFirstGesture);
+    }
+
+    function disarmAutoStart() {
+      if (!armed) return;
+      armed = false;
+      document.removeEventListener("pointerdown", onFirstGesture);
+      document.removeEventListener("keydown", onFirstGesture);
+    }
+
+    btn.addEventListener("click", function () {
+      if (audio.paused) {
+        startMusic(true);
+      } else {
+        stopMusic(true);
+      }
+    });
+
+    audio.addEventListener("pause", function () { syncUi(false); });
+    audio.addEventListener("play", function () { syncUi(true); });
+
+    if (getPref() !== "off") {
+      startMusic(false);
+    } else {
+      syncUi(false);
+    }
+  }
+
   initTheme();
+  initMenuMusic();
   initPageNav();
   initTabs();
   document.querySelectorAll(".qs-grid").forEach(initTopics);
