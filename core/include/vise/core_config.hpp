@@ -104,6 +104,9 @@ struct CoreConfigResult {
     std::string error;
 };
 
+// Trims one vise.ini line and drops its `#` or `;` comment, keeping either
+// character when it is part of a "quoted value".
+std::string_view strip_config_comment(std::string_view line) noexcept;
 CoreConfigResult parse_core_config(std::string_view ini_text);
 CoreConfigResult load_core_config_file(const std::filesystem::path& path);
 void apply_dev_bridge_env_overrides(CoreConfig& config);

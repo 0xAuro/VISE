@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Quoted `vise.ini` values keep `#` and `;`:** a value such as `token = "ab#cd"` in `[dev_bridge]` was cut at the `#` and loaded as `"ab` without an error. Comment characters are now only honoured outside the quotes, also for `[tracer]` `log_file`.
+
 ## [0.9.8] - 2026-12-23
 
 Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).

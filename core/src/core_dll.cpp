@@ -6703,7 +6703,7 @@ vise::core::CoreConfigResult load_runtime_config(const std::filesystem::path& pa
     for (size_t pos = text.starts_with("\xef\xbb\xbf") ? 3u : 0u; pos < text.size();) {
         const auto end = std::min(text.find('\n', pos), text.size());
         std::string_view line(text.data() + pos, end - pos);
-        line = trim(line.substr(0, line.find_first_of("#;")));
+        line = vise::core::strip_config_comment(line);
         if (line.starts_with('['))
             section = line == "[tracer]";
         if (section) {
