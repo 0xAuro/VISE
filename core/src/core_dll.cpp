@@ -9811,10 +9811,13 @@ private:
 
                 static std::string rewrite_ini_key(std::string_view text,
                                                    std::string_view key,
-                                                   std::string_view value)
+                                                   std::string_view value,
+                                                   std::string_view alias = {})
                 {
                     std::string out;
                     out.reserve(text.size() + key.size() + value.size() + 32u);
+                    const char* default_eol =
+                        (text.find("\r\n") != std::string_view::npos) ? "\r\n" : "\n";
                     bool in_vise = true;
                     bool replaced = false;
                     std::size_t insert_at = std::string::npos;
@@ -9826,6 +9829,21 @@ private:
                             s.remove_suffix(1);
                         return s;
                     };
+                    const auto strip_inline_comment = [](std::string_view s) {
+                        const std::size_t c1 = s.find(';');
+                        const std::size_t c2 = s.find('#');
+                        const std::size_t c = std::min(c1, c2);
+                        return (c == std::string_view::npos) ? s : s.substr(0, c);
+                    };
+                    const auto iequals = [](std::string_view a, std::string_view b) {
+                        if (a.size() != b.size()) return false;
+                        for (std::size_t i = 0; i < a.size(); ++i) {
+                            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+                            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+                            if (ca != cb) return false;
+                        }
+                        return true;
+                    };
                     while (pos < text.size()) {
                         const std::size_t nl = text.find('\n', pos);
                         const std::size_t line_end = (nl == std::string_view::npos) ? text.size() : nl;
@@ -9833,45 +9851,62 @@ private:
                         const std::string_view raw = text.substr(pos, line_end - pos);
                         const bool has_cr = (!raw.empty() && raw.back() == '\r');
                         const std::string_view body = has_cr ? raw.substr(0, raw.size() - 1u) : raw;
-                        const std::string_view stripped = trim(body);
+                        std::string_view parse_body = body;
+                        if (pos == 0u && parse_body.size() >= 3u &&
+                            static_cast<unsigned char>(parse_body[0]) == 0xEFu &&
+                            static_cast<unsigned char>(parse_body[1]) == 0xBBu &&
+                            static_cast<unsigned char>(parse_body[2]) == 0xBFu) {
+                            parse_body.remove_prefix(3u);
+                        }
+                        const std::string_view no_comment = trim(strip_inline_comment(parse_body));
                         const char* eol = has_cr ? "\r\n" : (has_nl ? "\n" : "");
 
-                        if (!stripped.empty() && stripped.front() == '[' && stripped.back() == ']') {
+                        if (!no_comment.empty() && no_comment.front() == '[' && no_comment.back() == ']') {
                             if (in_vise && !replaced && insert_at == std::string::npos)
                                 insert_at = out.size();
-                            const std::string_view sec = trim(stripped.substr(1, stripped.size() - 2u));
-                            in_vise = (sec.size() == 4u &&
-                                       (sec[0] == 'v' || sec[0] == 'V') &&
-                                       (sec[1] == 'i' || sec[1] == 'I') &&
-                                       (sec[2] == 's' || sec[2] == 'S') &&
-                                       (sec[3] == 'e' || sec[3] == 'E'));
+                            const std::string_view sec = trim(no_comment.substr(1, no_comment.size() - 2u));
+                            in_vise = iequals(sec, "vise");
                             out.append(raw);
                             if (has_nl) out.push_back('\n');
                             pos = has_nl ? (nl + 1u) : text.size();
                             continue;
                         }
-                        if (in_vise && !stripped.empty() && stripped.front() != '#' && stripped.front() != ';') {
-                            const std::size_t eq = stripped.find('=');
-                            if (eq != std::string_view::npos) {
-                                const std::string_view k = trim(stripped.substr(0, eq));
-                                if (k.size() == key.size()) {
-                                    bool eq_ci = true;
-                                    for (std::size_t i = 0; i < k.size(); ++i) {
-                                        const char a = (k[i] >= 'A' && k[i] <= 'Z') ? static_cast<char>(k[i] + 32) : k[i];
-                                        const char b = (key[i] >= 'A' && key[i] <= 'Z') ? static_cast<char>(key[i] + 32) : key[i];
-                                        if (a != b) { eq_ci = false; break; }
-                                    }
-                                    if (eq_ci) {
-                                        if (!replaced) {
+                        if (in_vise && !no_comment.empty()) {
+                            const std::size_t eq_in_nc = no_comment.find('=');
+                            if (eq_in_nc != std::string_view::npos) {
+                                const std::string_view k = trim(no_comment.substr(0, eq_in_nc));
+                                const bool match = iequals(k, key) || (!alias.empty() && iequals(k, alias));
+                                if (match) {
+                                    if (!replaced) {
+                                        // Preserve original indentation, key spelling, spacing around '=', and inline comment.
+                                        const std::size_t eq_raw = body.find('=');
+                                        if (eq_raw != std::string_view::npos) {
+                                            std::size_t val_start = eq_raw + 1u;
+                                            while (val_start < body.size() &&
+                                                   (body[val_start] == ' ' || body[val_start] == '\t'))
+                                                ++val_start;
+                                            const std::size_t c1 = body.find(';', val_start);
+                                            const std::size_t c2 = body.find('#', val_start);
+                                            const std::size_t comment_pos = std::min(c1, c2);
+                                            std::size_t val_end =
+                                                (comment_pos == std::string_view::npos) ? body.size() : comment_pos;
+                                            while (val_end > val_start &&
+                                                   (body[val_end - 1u] == ' ' || body[val_end - 1u] == '\t'))
+                                                --val_end;
+                                            out.append(body.substr(0, val_start));
+                                            out.append(value);
+                                            out.append(body.substr(val_end));
+                                            out.append(eol);
+                                        } else {
                                             out.append(key);
                                             out.append(" = ");
                                             out.append(value);
                                             out.append(eol);
-                                            replaced = true;
                                         }
-                                        pos = has_nl ? (nl + 1u) : text.size();
-                                        continue;
+                                        replaced = true;
                                     }
+                                    pos = has_nl ? (nl + 1u) : text.size();
+                                    continue;
                                 }
                             }
                         }
@@ -9884,14 +9919,16 @@ private:
                         line.append(key);
                         line.append(" = ");
                         line.append(value);
-                        line.push_back('\n');
+                        line.append(default_eol);
                         if (insert_at != std::string::npos) {
                             out.insert(insert_at, line);
                         } else {
                             if (!out.empty() && out.back() != '\n')
-                                out.push_back('\n');
-                            if (out.empty())
-                                out.append("[vise]\n");
+                                out.append(default_eol);
+                            if (out.empty()) {
+                                out.append("[vise]");
+                                out.append(default_eol);
+                            }
                             out.append(line);
                         }
                     }
@@ -9924,6 +9961,7 @@ private:
                         if (!user || !out) return;
                         auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
                         std::scoped_lock lk(self.mu);
+                        self.cached.update_reminder = vise::core::update_reminder_state().enabled();
                         *out = self.cached;
                     };
                     b.write = [](void* user, const vise::offline::Core::ViseSettingsValues& v) noexcept {
@@ -9933,8 +9971,14 @@ private:
                             std::scoped_lock lk(self.mu);
                             const auto prev = self.cached;
                             self.cached = v;
-                            if (v.update_reminder != prev.update_reminder)
+                            if (v.update_reminder != prev.update_reminder) {
                                 vise::core::update_reminder_state().set_enabled(v.update_reminder);
+                                if (v.update_reminder) {
+                                    if (UpdateCheckSession* session =
+                                            g_update_check.load(std::memory_order_acquire))
+                                        session->start_if_enabled();
+                                }
+                            }
                             if (v.hide_cursor != prev.hide_cursor) {
                                 if (self.qol_ref.has_value()) {
                                     self.qol_ref->set_hide_cursor(v.hide_cursor);
@@ -9949,11 +9993,29 @@ private:
                                 }
                             }
                             std::string content;
-                            {
+                            std::error_code ec;
+                            const bool existed = std::filesystem::exists(self.ini_path, ec);
+                            if (ec) {
+                                if (self.runtime_ptr)
+                                    self.runtime_ptr->log(VISE_LOG_WARN,
+                                                          "vise settings: could not stat vise.ini; skipping save");
+                                return;
+                            }
+                            if (existed) {
                                 std::ifstream in(self.ini_path, std::ios::binary);
-                                if (in.is_open()) {
-                                    content.assign(std::istreambuf_iterator<char>(in),
-                                                   std::istreambuf_iterator<char>());
+                                if (!in.is_open()) {
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN,
+                                                              "vise settings: could not open vise.ini for reading; skipping save");
+                                    return;
+                                }
+                                content.assign(std::istreambuf_iterator<char>(in),
+                                               std::istreambuf_iterator<char>());
+                                if (in.bad()) {
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN,
+                                                              "vise settings: read error on vise.ini; skipping save");
+                                    return;
                                 }
                             }
                             const auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
@@ -9973,7 +10035,7 @@ private:
                             if (v.auto_skip_intro != prev.auto_skip_intro)
                                 content = rewrite_ini_key(content, "auto_skip_intro", bstr(v.auto_skip_intro));
                             if (v.update_reminder != prev.update_reminder)
-                                content = rewrite_ini_key(content, "update_reminder", bstr(v.update_reminder));
+                                content = rewrite_ini_key(content, "update_reminder", bstr(v.update_reminder), "check_updates");
                             if (v.frame_gen_compat != prev.frame_gen_compat)
                                 content = rewrite_ini_key(content, "frame_gen_compat", fgstr(v.frame_gen_compat));
                             if (v.enable_luau_watch != prev.enable_luau_watch)
@@ -9986,9 +10048,27 @@ private:
                                 content = rewrite_ini_key(content, "game_ui_phone", bstr(v.game_ui_phone));
                             if (v.game_ui_text != prev.game_ui_text)
                                 content = rewrite_ini_key(content, "game_ui_text", bstr(v.game_ui_text));
-                            std::ofstream out(self.ini_path, std::ios::binary | std::ios::trunc);
-                            if (out.is_open())
-                                out.write(content.data(), static_cast<std::streamsize>(content.size()));
+
+                            std::filesystem::path tmp_path = self.ini_path;
+                            tmp_path += L".tmp";
+                            bool write_ok = false;
+                            {
+                                std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+                                if (out.is_open()) {
+                                    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                                    out.flush();
+                                    write_ok = out.good();
+                                }
+                            }
+                            if (!write_ok ||
+                                !MoveFileExW(tmp_path.c_str(), self.ini_path.c_str(),
+                                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                                std::error_code rm_ec;
+                                std::filesystem::remove(tmp_path, rm_ec);
+                                if (self.runtime_ptr)
+                                    self.runtime_ptr->log(VISE_LOG_WARN,
+                                                          "vise settings: failed to save vise.ini atomically");
+                            }
                         } catch (...) {
                         }
                     };

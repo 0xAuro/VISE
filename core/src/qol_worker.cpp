@@ -665,7 +665,8 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     set_cursor_hidden(hwnd, pad_active);
                 } else if (cursor_was_enabled) {
                     set_cursor_hidden(hwnd, false);
-                    cursor_was_enabled = false;
+                    if (!g_cursor_refresh_pending.load(std::memory_order_acquire))
+                        cursor_was_enabled = false;
                 }
             }
 

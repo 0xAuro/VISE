@@ -58,6 +58,12 @@ SdlSample sdl_sample() noexcept
     auto* ids = list(&count);
     if (!ids)
         return out;
+    static uint32_t last_active_id = 0;
+    static Input::GamepadKind last_active_kind = Input::GamepadKind::xbox;
+    bool last_active_connected = false;
+    bool have_fallback_kind = false;
+    Input::GamepadKind fallback_kind = Input::GamepadKind::xbox;
+
     for (int i = 0; i < count; ++i) {
         void* pad = lookup(ids[i]);
         const bool borrowed = pad != nullptr;
@@ -78,11 +84,32 @@ SdlSample sdl_sample() noexcept
         if (button(pad, 10)) pad_bits |= Input::rb;
         if (button(pad, 0)) pad_bits |= Input::accept;
         if (button(pad, 1)) pad_bits |= Input::back;
-        if (get_type && (pad_bits != 0 || i == 0))
-            out.kind = classify_sdl_gamepad_type(get_type(pad));
+        if (get_type) {
+            const auto kind = classify_sdl_gamepad_type(get_type(pad));
+            if (!have_fallback_kind) {
+                fallback_kind = kind;
+                have_fallback_kind = true;
+            }
+            if (ids[i] == last_active_id && last_active_id != 0) {
+                last_active_connected = true;
+                last_active_kind = kind;
+            }
+            if (pad_bits != 0) {
+                last_active_id = ids[i];
+                last_active_kind = kind;
+                last_active_connected = true;
+            }
+        }
         out.buttons |= pad_bits;
         if (!borrowed)
             close(pad);
+    }
+    if (last_active_connected) {
+        out.kind = last_active_kind;
+    } else {
+        last_active_id = 0;
+        if (have_fallback_kind)
+            out.kind = fallback_kind;
     }
     release(ids);
     return out;

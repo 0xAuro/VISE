@@ -1974,11 +1974,26 @@ inline uint32_t ensure_canvas(const vise_draw_api_v1& d, IconId id) noexcept {
     return cid;
 }
 
+inline void reset_cache() noexcept {
+    std::scoped_lock lock(cache_mutex());
+    canvas_cache().fill(0u);
+}
+
 inline bool draw_icon(const vise_draw_api_v1& d, IconId id, float x, float y, float size,
                       float r, float g, float b, float a) noexcept {
-    const uint32_t cid = ensure_canvas(d, id);
+    uint32_t cid = ensure_canvas(d, id);
     if (cid == 0u)
         return false;
-    return d.draw_canvas(d.ctx, cid, std::round(x), std::round(y), std::round(size), std::round(size), r, g, b, a) != 0;
+    const float rx = std::round(x);
+    const float ry = std::round(y);
+    const float rs = std::round(size);
+    if (d.draw_canvas(d.ctx, cid, rx, ry, rs, rs, r, g, b, a) != 0)
+        return true;
+    // Overlay teardown/re-bootstrap invalidates old canvas IDs; reset and re-upload once.
+    reset_cache();
+    cid = ensure_canvas(d, id);
+    if (cid == 0u)
+        return false;
+    return d.draw_canvas(d.ctx, cid, rx, ry, rs, rs, r, g, b, a) != 0;
 }
 } // namespace vise::offline::pause_icons

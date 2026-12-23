@@ -482,7 +482,7 @@ IconId icon_accept(bool gamepad, GamepadKind kind) noexcept
     if (!gamepad) return IconId::KeyEnter;
     switch (kind) {
     case GamepadKind::playstation: return IconId::PsCross;
-    case GamepadKind::nintendo: return IconId::SwitchA;
+    case GamepadKind::nintendo: return IconId::SwitchB;
     default: return IconId::XboxA;
     }
 }
@@ -492,7 +492,7 @@ IconId icon_back(bool gamepad, GamepadKind kind) noexcept
     if (!gamepad) return IconId::KeyEsc;
     switch (kind) {
     case GamepadKind::playstation: return IconId::PsCircle;
-    case GamepadKind::nintendo: return IconId::SwitchB;
+    case GamepadKind::nintendo: return IconId::SwitchA;
     default: return IconId::XboxB;
     }
 }
@@ -831,6 +831,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     const bool moved = input.x != state.x || input.y != state.y;
     state.x = input.x;
     state.y = input.y;
+    const bool prev_gamepad = state.gamepad;
     if (input.pad != 0) {
         state.gamepad = true;
         state.pad_kind = input.pad_kind;
@@ -862,9 +863,9 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         const bool click = (pressed & Input::click) != 0;
         const SettingsLayout L(draw.viewport_width, draw.viewport_height);
 
-        // Mouse tab hit-testing.
+        // Mouse tab hit-testing (use the layout from the previous painted frame).
         if (click) {
-            float tx = L.left_x + (state.gamepad ? (L.bumper_sz + 10.f * L.s) : 0.f);
+            float tx = L.left_x + (prev_gamepad ? (L.bumper_sz + 10.f * L.s) : 0.f);
             for (uint8_t t = 0; t < 2; ++t) {
                 const Rect tr{tx, L.tab_y, L.tab_w, L.tab_h};
                 if (tr.contains(input)) {
@@ -922,10 +923,20 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             if (state.settings_row < cur_count) {
                 const auto& sel = cur_rows[state.settings_row];
                 int delta = 0;
-                if (pressed & Input::left)
+                if (pressed & Input::left) {
                     delta = -1;
-                else if ((pressed & Input::right) || (pressed & Input::accept) || clicked_row)
+                } else if ((pressed & Input::right) || (pressed & Input::accept)) {
                     delta = 1;
+                } else if (clicked_row) {
+                    if (sel.is_cycle) {
+                        const float val_right = L.left_x + L.col_w - 16.f * L.s;
+                        const float val_mid = val_right - 72.f * L.s;
+                        const float val_left = val_right - 150.f * L.s;
+                        delta = (input.x >= val_left && input.x < val_mid) ? -1 : 1;
+                    } else {
+                        delta = 1;
+                    }
+                }
                 if (delta != 0 && apply_setting_delta(state.settings_values, sel.key, delta)) {
                     if (!sel.live)
                         state.settings_dirty_restart = true;
