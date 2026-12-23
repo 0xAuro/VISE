@@ -2,6 +2,7 @@
 // Embedded 48x48 alpha-RLE button prompt icons (Kenney Input Prompts, CC0 1.0).
 #include <vise.h>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>

@@ -19,7 +19,8 @@ using Input = Core::PauseInput;
 using GamepadKind = Input::GamepadKind;
 using SettingsValues = Core::ViseSettingsValues;
 using pause_icons::IconId;
-constexpr std::size_t visible_rows = 10;
+constexpr std::size_t visible_rows = 11;
+constexpr std::size_t visible_rows_with_settings = 10;
 
 struct Rect {
     float x, y, w, h;
@@ -153,7 +154,8 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
     const float font_px = std::max(1.f, std::round(24.f * s));
     const float text_offset_y = (layout.pill_h - font_px) * 0.44f;
     const float text_offset_x = 17.f * s;
-    const auto shown = std::min(visible_rows, page.count - page.first);
+    const std::size_t max_rows = page.has_settings ? visible_rows_with_settings : visible_rows;
+    const auto shown = page.count > page.first ? std::min(max_rows, page.count - page.first) : 0u;
     for (std::size_t i = 0; i < shown; ++i) {
         const bool selected = !page.settings_selected && (page.first + i == page.selected);
         const float y = list.y + static_cast<float>(i) * layout.row_h;
@@ -179,13 +181,14 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
     draw_divider(d, list.x, list.y + static_cast<float>(shown) * layout.row_h + 1.f * s,
                  list.w, s, alpha);
 
-    if (page.count > visible_rows) {
-        const float step = list.h / static_cast<float>(page.count);
+    if (page.count > max_rows) {
+        const float list_h = layout.row_h * static_cast<float>(max_rows);
+        const float step = list_h / static_cast<float>(page.count);
         const float bar_x = list.x + list.w + 8.f * s;
         const float bar_w = std::max(2.f, 3.f * s);
-        d.draw_rect(d.ctx, bar_x, list.y, bar_w, list.h, 1.f, 1.f, 1.f, 0.14f * alpha, 0.f);
+        d.draw_rect(d.ctx, bar_x, list.y, bar_w, list_h, 1.f, 1.f, 1.f, 0.14f * alpha, 0.f);
         d.draw_rect(d.ctx, bar_x, list.y + static_cast<float>(page.first) * step, bar_w,
-                    static_cast<float>(visible_rows) * step, 0.92f, 0.92f, 0.95f, 0.78f * alpha,
+                    static_cast<float>(max_rows) * step, 0.92f, 0.92f, 0.95f, 0.78f * alpha,
                     0.f);
     }
 
@@ -964,15 +967,16 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         }
     }
     const Layout layout(draw.viewport_width, draw.viewport_height);
+    const std::size_t max_rows = has_settings ? visible_rows_with_settings : visible_rows;
     const auto keep_visible = [&] {
         if (page.count == 0) {
             state.first = 0;
             return;
         }
-        const auto end = std::max(page.count, visible_rows) - visible_rows;
+        const auto end = std::max(page.count, max_rows) - max_rows;
         state.first = std::min({state.first, page.selected, end});
-        if (page.selected >= state.first + visible_rows)
-            state.first = page.selected + 1 - visible_rows;
+        if (page.selected >= state.first + max_rows)
+            state.first = page.selected + 1 - max_rows;
     };
     if (page.count == 0 && has_settings)
         state.settings_selected = true;
@@ -991,7 +995,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         state.wheel %= 120;
         bool accept = (pressed & Input::accept) != 0;
         const bool click = (pressed & Input::click) != 0;
-        const auto shown = page.count > state.first ? std::min(visible_rows, page.count - state.first) : 0u;
+        const auto shown = page.count > state.first ? std::min(max_rows, page.count - state.first) : 0u;
         const Rect active_list{layout.list.x, layout.list.y, layout.list.w,
                                static_cast<float>(shown) * layout.row_h};
         if (wheel && page.count > 0) {
@@ -1077,7 +1081,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     page.gamepad = state.gamepad;
     page.settings_selected = state.settings_selected && has_settings;
     page.has_settings = has_settings;
-    for (std::size_t i = 0; i < visible_rows && page.first + i < page.count; ++i) {
+    for (std::size_t i = 0; i < max_rows && page.first + i < page.count; ++i) {
         const auto& slot = *items[page.first + i];
         page.labels[i] = {slot.label, slot.label_len};
     }
