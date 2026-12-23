@@ -7141,7 +7141,11 @@
         els.themeToggle.click();
       } else if (key === "m" && !ev.repeat && els.musicToggle) {
         ev.preventDefault();
-        els.musicToggle.click();
+        if (ev.shiftKey && window.viseSfx) {
+          window.viseSfx.toggleMute();
+        } else {
+          els.musicToggle.click();
+        }
       } else if (!menu.hidden) {
         const selected = menu.querySelector(".selected");
         if (key === "arrowleft" || key === "arrowright") {
@@ -7160,6 +7164,7 @@
         if (!ev.repeat) cycleSection(key === "q" ? -1 : 1);
       } else if (key === "escape" && !ev.repeat) {
         if (isNativeBrowserInView() && (state.activeHash || state.expandedHash)) return;
+        if (window.viseSfx) window.viseSfx.play("back");
         window.location.hash = "overview";
       }
     });
@@ -7316,8 +7321,168 @@
     }
   }
 
+  function initUiSfx() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const STORAGE_KEY = "vise-ui-sfx";
+    let ctx = null;
+    let noiseBuf = null;
+    let lastTickAt = 0;
+    let lastHoverTarget = null;
+    let muted = false;
+    try { muted = window.localStorage.getItem(STORAGE_KEY) === "off"; } catch (_) {}
+
+    function ensureContext(resume) {
+      if (!ctx) {
+        try {
+          ctx = new AudioCtx();
+          const len = Math.floor(ctx.sampleRate * 0.028);
+          noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+          const data = noiseBuf.getChannelData(0);
+          for (let i = 0; i < len; i++) {
+            const env = Math.pow(1 - i / len, 2.8);
+            data[i] = (Math.random() * 2 - 1) * env;
+          }
+        } catch (_) {
+          ctx = null;
+          return null;
+        }
+      }
+      if (resume && ctx.state === "suspended") {
+        ctx.resume().catch(function () {});
+      }
+      return ctx;
+    }
+
+    function playNoiseBurst(ac, now, freq, q, gainVal, dur) {
+      if (!noiseBuf) return;
+      const src = ac.createBufferSource();
+      src.buffer = noiseBuf;
+      const filter = ac.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(freq, now);
+      filter.Q.setValueAtTime(q, now);
+      const gain = ac.createGain();
+      gain.gain.setValueAtTime(gainVal, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(ac.destination);
+      src.start(now);
+      src.stop(now + dur + 0.004);
+    }
+
+    function playTone(ac, now, type, f0, f1, gainVal, dur) {
+      const osc = ac.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f0, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), now + dur);
+      const gain = ac.createGain();
+      gain.gain.setValueAtTime(gainVal, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.006);
+    }
+
+    function play(kind, allowResume) {
+      if (muted) return;
+      const ac = ensureContext(Boolean(allowResume));
+      if (!ac || ac.state !== "running") return;
+      const now = ac.currentTime;
+      const jitter = 0.96 + Math.random() * 0.08;
+
+      if (kind === "tick") {
+        const ms = performance.now();
+        if (ms - lastTickAt < 30) return;
+        lastTickAt = ms;
+        playNoiseBurst(ac, now, 2550 * jitter, 2.2, 0.075, 0.016);
+        playTone(ac, now, "triangle", 195 * jitter, 88 * jitter, 0.048, 0.022);
+      } else if (kind === "click") {
+        playNoiseBurst(ac, now, 3450 * jitter, 1.9, 0.125, 0.022);
+        playTone(ac, now, "triangle", 170 * jitter, 68 * jitter, 0.085, 0.036);
+        playTone(ac, now + 0.006, "sine", 1180 * jitter, 860 * jitter, 0.024, 0.026);
+      } else if (kind === "back") {
+        playNoiseBurst(ac, now, 1750 * jitter, 1.8, 0.075, 0.02);
+        playTone(ac, now, "triangle", 265 * jitter, 118 * jitter, 0.078, 0.055);
+      } else if (kind === "toggle-on" || kind === "toggle-off") {
+        const up = kind === "toggle-on";
+        playNoiseBurst(ac, now, (up ? 3600 : 2400) * jitter, 2.0, 0.095, 0.018);
+        playTone(ac, now, "triangle", up ? 520 : 540, up ? 780 : 340, 0.052, 0.045);
+      }
+    }
+
+    const INTERACTIVE =
+      ".pause-menu a, .topbar a, .topbar button, .reference-nav a, .reference-nav button, " +
+      ".hud-prompts button, .hud-prompts a, .btn, .tab, .filter-pill, .ns-item, " +
+      ".qs-topic-btn, .fw-card, .ws-tab, .tm-domain-btn, .copy-link, .copy-btn";
+
+    function unlock() { ensureContext(true); }
+    document.addEventListener("pointerdown", unlock, { passive: true, capture: true });
+    document.addEventListener("keydown", unlock, { capture: true });
+
+    document.addEventListener("pointerover", function (ev) {
+      if (ev.pointerType !== "mouse") return;
+      const el = ev.target && ev.target.closest ? ev.target.closest(INTERACTIVE) : null;
+      if (!el || el === lastHoverTarget) return;
+      lastHoverTarget = el;
+      play("tick", false);
+    }, { passive: true });
+
+    document.addEventListener("pointerout", function (ev) {
+      if (lastHoverTarget && ev.target === lastHoverTarget) {
+        lastHoverTarget = null;
+      }
+    }, { passive: true });
+
+    document.addEventListener("focusin", function (ev) {
+      const el = ev.target && ev.target.closest ? ev.target.closest(".pause-menu a") : null;
+      if (el) play("tick", true);
+    });
+
+    document.addEventListener("click", function (ev) {
+      const el = ev.target && ev.target.closest ? ev.target.closest(INTERACTIVE + ", summary, button, a") : null;
+      if (!el) return;
+      if (el.id === "hud-back" || el.classList.contains("menu-return") || el.id === "lightbox-close") {
+        play("back", true);
+      } else if (el.id === "theme-toggle") {
+        play(document.documentElement.dataset.theme === "midnight" ? "toggle-off" : "toggle-on", true);
+      } else if (el.id === "music-toggle") {
+        play(el.classList.contains("is-playing") ? "toggle-off" : "toggle-on", true);
+      } else {
+        play("click", true);
+      }
+    }, { capture: true });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+      if (ev.target && ev.target.matches && ev.target.matches("input, textarea, select, [contenteditable]")) return;
+      const k = ev.key.toLowerCase();
+      if (k === "q" || k === "e") {
+        if (!ev.repeat) play("click", true);
+      } else if (k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright") {
+        play("tick", true);
+      }
+    });
+
+    window.viseSfx = {
+      play: play,
+      toggleMute: function () {
+        muted = !muted;
+        try { window.localStorage.setItem(STORAGE_KEY, muted ? "off" : "on"); } catch (_) {}
+        if (!muted) play("toggle-on", true);
+        if (typeof showToast === "function") {
+          showToast(muted ? "UI SFX muted (Shift+M)" : "UI SFX enabled (Shift+M)");
+        }
+      },
+    };
+  }
+
   initTheme();
   initMenuMusic();
+  initUiSfx();
   initPageNav();
   initTabs();
   document.querySelectorAll(".qs-grid").forEach(initTopics);
