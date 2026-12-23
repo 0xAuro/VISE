@@ -2670,7 +2670,7 @@ bool abi_15_pause_menu()
         struct Frame {
             float width = 0, height = 0;
             bool covered = false, inside = true;
-            int select = 0, back = 0;
+            int header = 0;
             std::string counter;
         } frame;
         vise_draw_api_v1 draw{};
@@ -2692,8 +2692,7 @@ bool abi_15_pause_menu()
             auto& f = *static_cast<Frame*>(user);
             const std::string_view text(label.data, label.len);
             f.inside &= x >= 0 && x <= f.width && y >= 0 && y + size <= f.height;
-            if (text == "SELECT") ++f.select;
-            if (text == "BACK") ++f.back;
+            if (text == "VISE PLUGINS") ++f.header;
             if (text.ends_with(" / 20")) f.counter = text;
         };
         const auto render = [&](uint64_t time, Input input = {}) {
@@ -2709,9 +2708,12 @@ bool abi_15_pause_menu()
             draw.viewport_width = static_cast<float>(width);
             draw.viewport_height = static_cast<float>(height);
             render(200);
-            CHECK(frame.covered && frame.inside && frame.width == draw.viewport_width &&
+            const float expected_sidebar = static_cast<float>(height) * (516.f / 1024.f);
+            CHECK(frame.covered && frame.inside &&
+                  frame.width > expected_sidebar - 1.f && frame.width < expected_sidebar + 1.f &&
+                  frame.width < draw.viewport_width &&
                   frame.height == draw.viewport_height);
-            CHECK(frame.select == 1 && frame.back == 1 && frame.counter == "1 / 20");
+            CHECK(frame.header == 1 && frame.counter == "1 / 20");
         }
         CHECK(core.capture_pause_input(0x25, true));
         CHECK(core.capture_pause_input('A', true));
@@ -2745,7 +2747,9 @@ bool abi_15_pause_menu()
         CHECK(state.base.last_restored_row == 100u && state.base.active_row == 0u);
         CHECK(!core.capture_pause_input(0x1B, true));
 
-        // Hover, a short click between frames, and the clickable Back legend.
+        // Hover, a short click between frames, and clicking outside the left sidebar to close.
+        // At 1920x1080, list.y = 217.27, row_h = 63.81; with state.first = 4 (visible_rows = 11),
+        // visible row 0 (y=250) selects index 4 (5 / 20) and row 1 (y=315) clicks bundled[5].
         draw.viewport_width = 1920;
         draw.viewport_height = 1080;
         CHECK(core.dispatch_pause_select_row(100u));
@@ -2757,7 +2761,7 @@ bool abi_15_pause_menu()
         CHECK(ctx.select_calls == 2 && !core.pause_plugins_open());
         CHECK(api.return_to_pause_entry(bundled[5]) == VISE_OK);
         render(2200);
-        render(2400, {Input::click, 0, 1750, 990});
+        render(2400, {Input::click, 0, 900, 500});
         render(2600);
         CHECK(!core.pause_plugins_open() && state.base.restore_focus_calls == 2);
         for (uint32_t vk : {0x1Bu, 0x08u, 0x02u}) {
@@ -2795,6 +2799,27 @@ bool abi_15_pause_menu()
 
         CHECK(api.unregister_pause_entry(top_handle) == VISE_OK);
         CHECK(state.base.remove_calls == 2);
+
+        // Legacy NativeQuit plugin stays top-level even without VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL.
+        static const vise_host_api_v1* quit_api = nullptr;
+        Core::Plugin quit_plugin(core);
+        CHECK(quit_plugin.start([](const vise_host_api_v1* h, vise_plugin_info_v1* info) noexcept {
+            quit_api = h;
+            info->size = sizeof(*info);
+            info->abi_major = VISE_ABI_MAJOR;
+            info->abi_minor = VISE_ABI_MINOR;
+            info->name = vise::view("NativeQuit");
+            info->version = vise::view("0.4.0");
+            return VISE_OK;
+        }) == VISE_OK);
+        const vise::Host qapi(quit_api);
+        vise_handle_t quit_handle{};
+        CHECK(qapi.register_pause_entry("Quitter le jeu", pause_test_select, nullptr, &ctx,
+                                        &quit_handle) == VISE_OK);
+        CHECK(state.added_labels.back() == "Quitter le jeu");
+        CHECK(qapi.unregister_pause_entry(quit_handle) == VISE_OK);
+        quit_plugin.stop();
+
         plugin.stop();
     }
 

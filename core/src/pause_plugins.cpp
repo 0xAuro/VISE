@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <utility>
 
+#ifndef VISE_RELEASE_VERSION_STR
+#define VISE_RELEASE_VERSION_STR "0.9.8"
+#endif
+
 namespace vise::offline {
 namespace {
 using Input = Core::PauseInput;
@@ -18,23 +22,31 @@ struct Rect {
     }
 };
 
-// Save/load's safe-zone grid uses a 1920-wide column and a 200 + 92 header
-// on a 3840 x 2160 canvas. Keep the background independent of that grid.
+// Matches GTA VI's native GAME left sidebar (Save Game / Load Game / New Game):
+// left-anchored #20202C column (516 / 1024 * h wide), leaving the blurred live
+// game visible across the entire right portion of the viewport.
 struct Layout {
     float scale;
-    float left, top;
-    Rect list, select, back;
+    float sidebar_w;
+    float header_x, header_y;
+    float top_div_y, footer_div_y, footer_y;
+    float row_h, pill_h;
+    Rect list;
 
-    Layout(float w, float h, float ease) noexcept
+    Layout(float w, float h) noexcept
     {
-        const float unit = std::min(w / 3840.f, h / 2160.f);
-        scale = unit * (0.985f + 0.015f * ease);
-        left = w * .05f + 64 * unit;
-        top = h * .05f + (56 + 32 * (1 - ease)) * unit;
-        list = {left, top + 292 * scale, 1920 * scale, 128 * visible_rows * scale};
-        const float right = w * .95f - 64 * unit;
-        back = {right - 280 * unit, h * .95f - 84 * unit, 280 * unit, 84 * unit};
-        select = {back.x - 396 * unit, back.y, 348 * unit, back.h};
+        scale = h / 1024.f;
+        sidebar_w = std::min(w, 516.f * scale);
+        const float margin_x = std::min(31.f * scale, sidebar_w * 0.1f);
+        const float content_w = std::max(0.f, sidebar_w - 2.f * margin_x);
+        header_x = margin_x + 2.f * scale;
+        header_y = 41.f * scale;
+        top_div_y = 205.f * scale;
+        row_h = 60.5f * scale;
+        pill_h = 59.f * scale;
+        list = {margin_x, 206.f * scale, content_w, row_h * static_cast<float>(visible_rows)};
+        footer_div_y = 941.f * scale;
+        footer_y = 958.f * scale;
     }
 };
 
@@ -48,83 +60,114 @@ struct PageView {
     bool gamepad = false;
 };
 
-void backdrop(const vise_draw_api_v1& d, float alpha) noexcept
+void backdrop(const vise_draw_api_v1& d, const Layout& layout) noexcept
 {
-    // Opaque even during transitions: the native sidebar and Photo Studio
-    // legend still exist beneath the foreground draw list.
-    d.draw_rect_gradient(d.ctx, 0, 0, d.viewport_width, d.viewport_height,
-                         24/255.f, 24/255.f, 34/255.f, 1, 20/255.f, 20/255.f, 28/255.f, 1,
+    // Opaque only across the left sidebar column so the underlying native main
+    // pause sidebar cannot bleed through, while keeping the right blurred game
+    // completely unobstructed (just like the native GAME sub-sidebar).
+    d.draw_rect_gradient(d.ctx, 0.f, 0.f, layout.sidebar_w, d.viewport_height,
+                         32.f / 255.f, 32.f / 255.f, 44.f / 255.f, 1.f,
+                         32.f / 255.f, 32.f / 255.f, 44.f / 255.f, 1.f,
                          VISE_GRADIENT_VERTICAL);
-    d.draw_rect_gradient(d.ctx, 0, 0, d.viewport_width, d.viewport_height,
-                         .28f, .16f, .25f, 0, .28f, .16f, .25f, .20f * alpha,
+}
+
+void draw_divider(const vise_draw_api_v1& d, float x, float y, float w, float s,
+                  float alpha) noexcept
+{
+    d.draw_rect_gradient(d.ctx, x, y, w, std::max(1.f, 1.5f * s),
+                         1.f, 1.f, 1.f, 0.28f * alpha,
+                         1.f, 1.f, 1.f, 0.08f * alpha,
                          VISE_GRADIENT_HORIZONTAL);
 }
 
 void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page,
            float alpha) noexcept
 {
-    backdrop(d, alpha);
+    backdrop(d, layout);
     const float s = layout.scale;
     const auto& list = layout.list;
-    const auto text = [&](float x, float y, std::string_view str, float size, int weight,
-                          float shade, int align = VISE_TEXT_ALIGN_LEFT) {
+    const auto text = [&](float x, float y, std::string_view str, float size_px, int weight,
+                          float r, float g, float b, float a, int align = VISE_TEXT_ALIGN_LEFT) {
         const vise_str_view_t label{str.data(), str.size()};
-        d.draw_text_px(d.ctx, x, y, label, std::round(size * s), weight, shade, shade,
-                       shade + .025f, alpha, align);
+        d.draw_text_px(d.ctx, x, y, label, std::max(1.f, std::round(size_px)), weight,
+                       r, g, b, a, align);
     };
 
-    text(layout.left, layout.top, "PAUSE MENU  /", 34, VISE_TEXT_WEIGHT_SEMIBOLD, .64f);
-    text(layout.left, layout.top + 56 * s, "VISE PLUGINS", 112, VISE_TEXT_WEIGHT_BOLD, .97f);
-    d.draw_rect_gradient(d.ctx, list.x, layout.top + 200 * s, list.w, std::max(1.f, 4 * s),
-                         .94f, .43f, .63f, alpha, .94f, .43f, .63f, 0, VISE_GRADIENT_HORIZONTAL);
+    // Bold uppercase condensed header matching "GAME".
+    text(layout.header_x, layout.header_y, "VISE PLUGINS", 42.f * s, VISE_TEXT_WEIGHT_BOLD,
+         0.95f, 0.95f, 0.97f, alpha);
+    draw_divider(d, list.x, layout.top_div_y, list.w, s, alpha);
 
-    const float row = 128 * s;
+    const float font_px = std::max(1.f, std::round(24.f * s));
+    const float text_offset_y = (layout.pill_h - font_px) * 0.44f;
+    const float text_offset_x = 17.f * s;
     const auto shown = std::min(visible_rows, page.count - page.first);
     for (std::size_t i = 0; i < shown; ++i) {
         const bool selected = page.first + i == page.selected;
-        const float y = list.y + static_cast<float>(i) * row;
-        const float shade = selected ? .97f : .18f;
-        d.draw_rect_gradient(d.ctx, list.x, y, list.w, row, shade, shade, shade + .025f,
-                             alpha, shade, shade, shade + .025f, (selected ? .82f : .3f) * alpha,
-                             VISE_GRADIENT_HORIZONTAL);
-        if (!selected)
-            d.draw_rect_gradient(d.ctx, list.x, y, list.w, std::max(1.f, 3 * s),
-                                 1, 1, 1, .18f * alpha, 1, 1, 1, 0, VISE_GRADIENT_HORIZONTAL);
+        const float y = list.y + static_cast<float>(i) * layout.row_h;
+        if (selected) {
+            // GTA VI horizontal white-to-grey gradient highlight pill:
+            // solid bright white on the left 45%, fading cleanly to cool grey on the right.
+            const float split = list.w * 0.45f;
+            const float pill_w = list.w;
+            const float ph = layout.pill_h;
+            const float hi = 249.f / 255.f;
+            d.draw_rect(d.ctx, list.x, y, split, ph, hi, hi, hi, alpha, 0.f);
+            d.draw_rect_gradient(d.ctx, list.x + split, y, pill_w - split, ph,
+                                 hi, hi, hi, alpha,
+                                 99.f / 255.f, 99.f / 255.f, 107.f / 255.f, alpha,
+                                 VISE_GRADIENT_HORIZONTAL);
+            // Crisp 1px right-side edge sheen matching native Load Game highlight.
+            const float border = std::max(1.f, 1.f * s);
+            d.draw_rect(d.ctx, list.x + pill_w - border, y, border, ph,
+                        1.f, 1.f, 1.f, 0.28f * alpha, 0.f);
+            d.draw_rect_gradient(d.ctx, list.x + split, y, pill_w - split, border,
+                                 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 1.f, 0.22f * alpha,
+                                 VISE_GRADIENT_HORIZONTAL);
+            d.draw_rect_gradient(d.ctx, list.x + split, y + ph - border, pill_w - split, border,
+                                 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 1.f, 0.22f * alpha,
+                                 VISE_GRADIENT_HORIZONTAL);
+        }
 
         const auto& label = page.labels[i];
         if (d.push_clip_rect && d.pop_clip_rect)
-            d.push_clip_rect(d.ctx, list.x, y, list.w - 44 * s, row);
-        text(list.x + 44 * s, y + 38 * s, {label.bytes.data(), label.size}, 52,
-             selected ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR,
-             selected ? .08f : .94f);
+            d.push_clip_rect(d.ctx, list.x, y, std::max(0.f, list.w - 20.f * s), layout.pill_h);
+        if (selected) {
+            text(list.x + text_offset_x, y + text_offset_y, {label.bytes.data(), label.size},
+                 font_px, VISE_TEXT_WEIGHT_SEMIBOLD,
+                 20.f / 255.f, 20.f / 255.f, 24.f / 255.f, alpha);
+        } else {
+            text(list.x + text_offset_x, y + text_offset_y, {label.bytes.data(), label.size},
+                 font_px, VISE_TEXT_WEIGHT_REGULAR,
+                 236.f / 255.f, 236.f / 255.f, 242.f / 255.f, alpha);
+        }
         if (d.push_clip_rect && d.pop_clip_rect)
             d.pop_clip_rect(d.ctx);
     }
+
+    draw_divider(d, list.x, list.y + static_cast<float>(shown) * layout.row_h + 1.f * s,
+                 list.w, s, alpha);
+
     if (page.count > visible_rows) {
         const float step = list.h / static_cast<float>(page.count);
-        const float x = list.x + list.w + 20 * s;
-        d.draw_rect(d.ctx, x, list.y, 7 * s, list.h, 1, 1, 1, .16f * alpha, 0);
-        d.draw_rect(d.ctx, x, list.y + static_cast<float>(page.first) * step, 7 * s,
-                    visible_rows * step, .94f, .43f, .63f, alpha, 0);
+        const float bar_x = list.x + list.w + 8.f * s;
+        const float bar_w = std::max(2.f, 3.f * s);
+        d.draw_rect(d.ctx, bar_x, list.y, bar_w, list.h, 1.f, 1.f, 1.f, 0.14f * alpha, 0.f);
+        d.draw_rect(d.ctx, bar_x, list.y + static_cast<float>(page.first) * step, bar_w,
+                    static_cast<float>(visible_rows) * step, 0.92f, 0.92f, 0.95f, 0.78f * alpha,
+                    0.f);
     }
+
+    // Bottom footer matching "Build 930.048.020" in the native GAME sidebar.
+    draw_divider(d, list.x, layout.footer_div_y, list.w, s, alpha);
+    const float footer_px = std::max(1.f, std::round(22.f * s));
+    text(layout.header_x, layout.footer_y, "VISE " VISE_RELEASE_VERSION_STR, footer_px,
+         VISE_TEXT_WEIGHT_REGULAR, 210.f / 255.f, 210.f / 255.f, 218.f / 255.f, alpha);
+
     char count[32]{};
     std::snprintf(count, sizeof(count), "%zu / %zu", page.selected + 1, page.count);
-    text(list.x + list.w, list.y + static_cast<float>(shown) * row + 24 * s,
-         count, 36, VISE_TEXT_WEIGHT_REGULAR, .69f, VISE_TEXT_ALIGN_RIGHT);
-
-    const auto prompt = [&](Rect box, std::string_view action, std::string_view key) {
-        const float width = (page.gamepad ? 64.f : key.size() == 3 ? 104.f : 144.f) * s;
-        const float x = box.x + box.w - width;
-        const float cy = box.y + box.h * .5f;
-        text(x - 22 * s, cy - 20 * s, action, 40, VISE_TEXT_WEIGHT_SEMIBOLD,
-             .96f, VISE_TEXT_ALIGN_RIGHT);
-        d.draw_rect(d.ctx, x, cy - 32 * s, width, 64 * s, .95f, .95f, .98f, alpha,
-                    (page.gamepad ? 32 : 8) * s);
-        text(x + width * .5f, cy - 17 * s, key, 34, VISE_TEXT_WEIGHT_BOLD, .08f,
-             VISE_TEXT_ALIGN_CENTER);
-    };
-    prompt(layout.select, "SELECT", page.gamepad ? "A" : "ENTER");
-    prompt(layout.back, "BACK", page.gamepad ? "B" : "ESC");
+    text(list.x + list.w, layout.footer_y, count, footer_px, VISE_TEXT_WEIGHT_REGULAR,
+         170.f / 255.f, 170.f / 255.f, 182.f / 255.f, alpha, VISE_TEXT_ALIGN_RIGHT);
 }
 } // namespace
 
@@ -208,22 +251,22 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     const bool moved = input.x != state.x || input.y != state.y;
     state.x = input.x;
     state.y = input.y;
-    const float enter = std::clamp(static_cast<float>(now - state.opened_at) / 180.f, 0.f, 1.f);
-    float ease = 1 - (1 - enter) * (1 - enter) * (1 - enter);
+    const float enter = std::clamp(static_cast<float>(now - state.opened_at) / 140.f, 0.f, 1.f);
+    float ease = 1.f - (1.f - enter) * (1.f - enter) * (1.f - enter);
     if (state.closing) {
         // Keep consuming the original press until release, even during a long hold.
         if (held & (Input::back | Input::click))
             state.closing_at = now;
-        const float t = std::min(1.f, static_cast<float>(now - state.closing_at) / 140.f);
-        if (t >= 1) {
+        const float t = std::min(1.f, static_cast<float>(now - state.closing_at) / 120.f);
+        if (t >= 1.f) {
             if (close(true))
                 return;
             state.closing = false;
         } else {
-            ease *= 1 - t * t * (3 - 2 * t);
+            ease *= 1.f - t * t * (3.f - 2.f * t);
         }
     }
-    const Layout layout(draw.viewport_width, draw.viewport_height, ease);
+    const Layout layout(draw.viewport_width, draw.viewport_height);
     const auto keep_visible = [&] {
         const auto end = std::max(page.count, visible_rows) - visible_rows;
         state.first = std::min({state.first, page.selected, end});
@@ -247,6 +290,9 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         state.wheel %= 120;
         bool accept = (pressed & Input::accept) != 0;
         const bool click = (pressed & Input::click) != 0;
+        const auto shown = std::min(visible_rows, page.count - state.first);
+        const Rect active_list{layout.list.x, layout.list.y, layout.list.w,
+                               static_cast<float>(shown) * layout.row_h};
         if (wheel) {
             const int index = std::clamp(static_cast<int>(page.selected) - wheel,
                                          0, static_cast<int>(page.count) - 1);
@@ -255,9 +301,9 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             page.selected = (page.selected + page.count - 1) % page.count;
         } else if (move == Input::down) {
             page.selected = (page.selected + 1) % page.count;
-        } else if ((moved || click) && layout.list.contains(input)) {
+        } else if ((moved || click) && active_list.contains(input)) {
             const auto index = state.first + static_cast<std::size_t>(
-                (input.y - layout.list.y) / (128 * layout.scale));
+                (input.y - layout.list.y) / layout.row_h);
             if (index < page.count) {
                 page.selected = index;
                 accept = click;
@@ -266,18 +312,19 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         keep_visible();
         const auto& chosen = *items[page.selected];
         state.selection = pause_handle_for_slot(chosen);
-        if ((pressed & Input::back) || (click && layout.back.contains(input))) {
+        const bool click_outside = click && input.x > layout.sidebar_w;
+        if ((pressed & Input::back) || click_outside) {
             state.closing = true;
             state.closing_at = now;
-        } else if (accept || (click && layout.select.contains(input))) {
+        } else if (accept) {
             // Release native ownership before the plugin activates its own page.
             const auto handle = state.selection;
             if (!close(false))
                 return;
             lock.unlock();
-            // Plugin HUD callbacks have already run for this frame. Mask the
-            // sidebar until the selected page gets its first HUD draw.
-            backdrop(draw, ease);
+            // Plugin HUD callbacks have already run for this frame. Mask only
+            // the left sidebar until the selected page gets its first HUD draw.
+            backdrop(draw, layout);
             (void)dispatch_pause_select(handle);
             return;
         }

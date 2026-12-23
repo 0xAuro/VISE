@@ -859,8 +859,25 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     const uint32_t icon_kind = has_icon ? desc.icon_kind :
         static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT);
     const uint32_t icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc.icon_index : 5u;
+    const auto is_legacy_top_level_plugin = [](const Plugin& plugin) noexcept {
+        const auto& info = plugin.info_;
+        if (!info.name.data || info.name.len == 0u)
+            return false;
+        constexpr std::string_view native_quit = "nativequit";
+        if (info.name.len != native_quit.size())
+            return false;
+        for (std::size_t i = 0; i < native_quit.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(info.name.data[i]);
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<unsigned char>(c - 'A' + 'a');
+            if (static_cast<char>(c) != native_quit[i])
+                return false;
+        }
+        return true;
+    };
     const bool bundled = pause_backend_.plugins_ready &&
-                         (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u;
+                         (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u &&
+                         !is_legacy_top_level_plugin(owner);
     uint32_t row_id = bundled ? plugins_row_ : 0u;
     if (!row_id) {
         if (pause_backend_.add_row_ex || pause_backend_.add_row) {

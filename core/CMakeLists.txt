@@ -69,6 +69,7 @@ add_library(vise_offline_core STATIC
 add_library(vise::offline_core ALIAS vise_offline_core)
 set_target_properties(vise_offline_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(vise_offline_core PRIVATE VISE_RELEASE_VERSION_STR="${VISE_RELEASE_VERSION}")
 target_link_libraries(vise_offline_core PUBLIC vise::sdk vise::compat_shvi_headers)
 if(WIN32)
     # WIC decodes picture_load's PNG/JPEG/BMP/GIF; ws2_32 powers DevBridge loopback HTTP.
