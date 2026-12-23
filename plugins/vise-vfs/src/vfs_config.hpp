@@ -16,6 +16,8 @@ struct VfsConfig {
     bool log_redirects = false;
     bool log_first_hits = true;
     bool allow_rpf_overrides = true;
+    bool enable_xml_patches = true;
+    bool log_patch_conflicts = true;
     std::string mods_dir = "mods";
     std::string stream_dir = "mods/stream";
     std::size_t max_files = 65536u;
@@ -185,6 +187,10 @@ inline VfsConfig parse_config_text(std::string_view text) {
             cfg.log_first_hits = detail::parse_bool(val, cfg.log_first_hits);
         } else if (key == "allow_rpf_overrides") {
             cfg.allow_rpf_overrides = detail::parse_bool(val, cfg.allow_rpf_overrides);
+        } else if (key == "enable_xml_patches") {
+            cfg.enable_xml_patches = detail::parse_bool(val, cfg.enable_xml_patches);
+        } else if (key == "log_patch_conflicts") {
+            cfg.log_patch_conflicts = detail::parse_bool(val, cfg.log_patch_conflicts);
         } else if (key == "mods_dir") {
             const std::string_view cleaned = detail::unquote_path(val);
             if (!cleaned.empty()) {

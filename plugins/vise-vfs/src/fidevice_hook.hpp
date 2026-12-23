@@ -8,6 +8,8 @@
 
 namespace vise_vfs {
 
+class XmlPatchStore;
+
 enum class HookInstallResult : uint8_t {
     Installed = 0,
     AlreadyInstalled = 1,
@@ -44,6 +46,9 @@ public:
     // Returns false if a detour or wrapper call was still in flight after the bounded
     // drain; the caller must then keep alive whatever it passed to install().
     [[nodiscard]] bool uninstall() noexcept;
+
+    // Published under the admission lock. Cleared on uninstall before the in-flight drain.
+    void set_patch_store(XmlPatchStore* store) noexcept;
 
     [[nodiscard]] bool installed() const noexcept;
 };

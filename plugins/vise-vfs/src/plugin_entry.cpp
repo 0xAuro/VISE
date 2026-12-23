@@ -6,6 +6,7 @@
 #include "stream_index.hpp"
 #include "vfs_config.hpp"
 #include "vfs_index.hpp"
+#include "xml_patch_store.hpp"
 
 #include <vise.hpp>
 #include <vise_startup_vfs.h>
@@ -134,6 +135,7 @@ struct VfsRuntime {
     std::filesystem::path stream_dir;
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
+    vise_vfs::XmlPatchStore patch_store{};
     vise_vfs::FiDeviceHook hook{};
     vise_vfs::StreamIndex stream_index{};
     vise_vfs::StreamHook stream_hook{};
@@ -173,8 +175,10 @@ struct VfsRuntime {
     vise_menu_ext_handle_t status_action_handle = 0u;
     vise_menu_ext_handle_t l1_stats_handle = 0u;
     vise_menu_ext_handle_t l2_stats_handle = 0u;
+    vise_menu_ext_handle_t xml_stats_handle = 0u;
     std::string last_l1_stats_label{};
     std::string last_l2_stats_label{};
+    std::string last_xml_stats_label{};
     std::atomic<bool> menu_stats_dirty{false};
     uint64_t last_anim_catalog_gen = 0u;
     // Title thread only. One headroom line after the stream hook is live.
@@ -216,6 +220,14 @@ void log_hook_event(VfsRuntime& rt, vise_log_level_t level, std::string_view mes
     if (rt.hook_log_enabled) {
         log_msg(rt.host, level, message);
     }
+}
+
+void on_patch_log(void* user, bool warning, const char* line) {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr || line == nullptr) {
+        return;
+    }
+    log_hook_event(*rt, warning ? VISE_LOG_WARN : VISE_LOG_INFO, line);
 }
 
 void on_redirect_hit(const char* vfs_path, const char* local_path, void* user) {
@@ -568,6 +580,38 @@ void log_status_snapshot(VfsRuntime& rt) {
     log_msg(rt.host, VISE_LOG_INFO, buf);
 }
 
+void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "[vise-vfs] patch scan: %zu file(s), %zu target(s), 0 conflict(s), 0 binary-skip(s)",
+                  st.files_ok, st.targets);
+    log_msg(rt.host, st.errors > 0u || st.warnings > 0u ? VISE_LOG_WARN : VISE_LOG_INFO, buf);
+    if (st.warnings > 0u || st.errors > 0u) {
+        char extra[160];
+        std::snprintf(extra, sizeof(extra),
+                      "[vise-vfs] patch scan warnings=%zu errors=%zu skipped=%zu",
+                      st.warnings, st.errors, st.skipped);
+        log_msg(rt.host, VISE_LOG_WARN, extra);
+    }
+    for (const std::string& message : st.messages) {
+        log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] patch warning: ") + message);
+    }
+}
+
+void scan_xml_patches(VfsRuntime& rt) {
+    rt.patch_store.set_log(&on_patch_log, &rt);
+    rt.patch_store.set_log_conflicts(rt.config.log_patch_conflicts);
+    if (!rt.config.enable_xml_patches) {
+        rt.patch_store.clear();
+        rt.hook.set_patch_store(nullptr);
+        log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] xml patches disabled");
+        return;
+    }
+    const auto st = rt.patch_store.scan(rt.mods_dir);
+    rt.hook.set_patch_store(&rt.patch_store);
+    log_patch_scan(rt, st);
+}
+
 #ifdef _WIN32
 std::filesystem::path current_module_dir() {
     HMODULE mod = nullptr;
@@ -678,9 +722,14 @@ void refresh_vise_menu_stats(VfsRuntime& rt, bool force = false) {
         anim_counts.clip_dicts,
         anim_counts.network_defs);
 
+    const auto patch_stats = rt.patch_store.stats();
+    const std::string xml_label = vise_vfs::format_xml_patch_menu_status(
+        rt.config.enable_xml_patches, patch_stats.files_ok, patch_stats.targets, patch_stats.warnings);
+
     if (!force &&
         l1_label == rt.last_l1_stats_label &&
-        l2_label == rt.last_l2_stats_label) {
+        l2_label == rt.last_l2_stats_label &&
+        xml_label == rt.last_xml_stats_label) {
         return;
     }
 
@@ -691,6 +740,10 @@ void refresh_vise_menu_stats(VfsRuntime& rt, bool force = false) {
     if (rt.l2_stats_handle != 0u) {
         (void)rt.menu_ext->unregister_item(rt.l2_stats_handle);
         rt.l2_stats_handle = 0u;
+    }
+    if (rt.xml_stats_handle != 0u) {
+        (void)rt.menu_ext->unregister_item(rt.xml_stats_handle);
+        rt.xml_stats_handle = 0u;
     }
 
     char l1_desc[240]{};
@@ -728,8 +781,22 @@ void refresh_vise_menu_stats(VfsRuntime& rt, bool force = false) {
         &rt,
         &rt.l2_stats_handle);
 
+    char xml_desc[240]{};
+    std::snprintf(xml_desc, sizeof(xml_desc),
+                  "Declarative XML patches (.vpatch.json). %zu loaded, %zu target(s), %zu warning(s), %zu error(s). "
+                  "Merged files land in mods/.vise_cache/.",
+                  patch_stats.files_ok, patch_stats.targets, patch_stats.warnings, patch_stats.errors);
+    (void)rt.menu_ext->register_action(
+        kMenuPageId,
+        xml_label.c_str(),
+        xml_desc,
+        &menu_on_dump_status,
+        &rt,
+        &rt.xml_stats_handle);
+
     rt.last_l1_stats_label = l1_label;
     rt.last_l2_stats_label = l2_label;
+    rt.last_xml_stats_label = xml_label;
 }
 
 void try_attach_vise_menu(VfsRuntime& rt) {
@@ -821,6 +888,9 @@ void detach_vise_menu(VfsRuntime& rt) noexcept {
         if (rt.l2_stats_handle != 0u) {
             (void)rt.menu_ext->unregister_item(rt.l2_stats_handle);
         }
+        if (rt.xml_stats_handle != 0u) {
+            (void)rt.menu_ext->unregister_item(rt.xml_stats_handle);
+        }
         if (rt.enable_toggle_handle != 0u) {
             (void)rt.menu_ext->unregister_item(rt.enable_toggle_handle);
         }
@@ -843,8 +913,10 @@ void detach_vise_menu(VfsRuntime& rt) noexcept {
     }
     rt.l1_stats_handle = 0u;
     rt.l2_stats_handle = 0u;
+    rt.xml_stats_handle = 0u;
     rt.last_l1_stats_label.clear();
     rt.last_l2_stats_label.clear();
+    rt.last_xml_stats_label.clear();
     rt.enable_toggle_handle = 0u;
     rt.stream_enable_toggle_handle = 0u;
     rt.rescan_action_handle = 0u;
@@ -1143,7 +1215,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
 
     if (!rt->attach_watcher_active.load(std::memory_order_acquire)) {
         const bool device = !rt->hook.installed() && !rt->hook_permanently_failed &&
-                            rt->device_retry.due(tick) && rt->index.size() > 0u;
+                            rt->device_retry.due(tick) &&
+                            (rt->index.size() > 0u || rt->patch_store.has_patches());
         const bool stream = !rt->stream_hook.installed() && !rt->stream_hook_permanently_failed &&
                             rt->stream_retry.due(tick) && rt->stream_index.size() > 0u;
         if ((device || stream) && !title_base(*rt)) {
@@ -1173,7 +1246,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
         format_scan_summary(*rt, st, "hot-rescan");
-        if (st.file_count > 0u && !rt->hook.installed() &&
+        scan_xml_patches(*rt);
+        if ((st.file_count > 0u || rt->patch_store.has_patches()) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
             !rt->attach_watcher_active.load(std::memory_order_acquire)) {
             try_install_hook(*rt, false);
@@ -1300,13 +1374,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         const auto scan_stats = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
         format_scan_summary(*rt, scan_stats, "initial scan");
+        scan_xml_patches(*rt);
 
         const auto stream_stats = rt->stream_index.scan(rt->stream_dir, rt->config.max_files);
         format_stream_scan_summary(*rt, stream_stats, "initial stream scan");
 
         bool wait_device = false;
         bool wait_stream = false;
-        if (scan_stats.file_count > 0u) {
+        if (scan_stats.file_count > 0u || rt->patch_store.has_patches()) {
             wait_device = try_install_hook(*rt, true);
         } else {
             log_msg(rt->host, VISE_LOG_INFO,
