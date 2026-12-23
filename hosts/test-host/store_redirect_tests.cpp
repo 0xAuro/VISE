@@ -47,6 +47,13 @@ int main()
     gate.open_all();
     check(gate.admits(hats) && gate.admits(shirts), "a new redirect drops a pending first list");
 
+    // the heading asks without choosing the list
+    gate.open_all();
+    gate.narrow(0u);
+    check(gate.covers(hats) && gate.covers(shirts), "unknown rack: any redirected list may be the heading");
+    check(gate.admits(shirts), "asking for the heading does not pick the list");
+    check(gate.covers(shirts) && !gate.covers(hats), "then only the open list is");
+
     if (failures == 0)
         std::puts("store redirect: ok");
     return failures == 0 ? 0 : 1;

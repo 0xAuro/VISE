@@ -129,6 +129,7 @@ struct State {
     std::array<List, max_spread_keys> lists{};
     std::size_t list_count = 0u;
     std::atomic<uint64_t> open_until_ms{0u};
+    std::atomic<uint32_t> open_section{0u}; // section key of the running redirect
     uint32_t open_hits = 0u;
     const uint8_t* spread_db = nullptr;
     const uint8_t* spread_records = nullptr;
@@ -1207,6 +1208,7 @@ vise_status_t store_open_section_native(void*, NativeCallContext& ctx) noexcept
     }
     AcquireSRWLockExclusive(&s->redirect_lock);
     s->open_hits = 0u;
+    s->open_section.store(key, std::memory_order_relaxed);
     s->open_until_ms.store(::GetTickCount64() + seconds * 1000u, std::memory_order_release);
     ReleaseSRWLockExclusive(&s->redirect_lock);
     logf(c.failed != 0u,
@@ -1240,6 +1242,29 @@ bool store_redirect_only(uint32_t node_key) noexcept
     }
     ReleaseSRWLockExclusive(&s->redirect_lock);
     return found;
+}
+
+uint32_t store_redirect_heading(uint32_t text_hash) noexcept
+{
+    State* s = g_state;
+    if (!s || text_hash == 0u || s->stopping || s->disabled)
+        return 0u;
+    // every text lookup comes through here: one load while no redirect runs
+    const uint64_t until = s->open_until_ms.load(std::memory_order_acquire);
+    if (until == 0u || until <= ::GetTickCount64())
+        return 0u;
+    uint32_t section = 0u;
+    AcquireSRWLockShared(&s->redirect_lock);
+    if (s->gate.covers(text_hash)) {
+        for (std::size_t i = 0; i < s->list_count; ++i) {
+            if (s->lists[i].key == text_hash && s->lists[i].selected.any()) {
+                section = s->open_section.load(std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&s->redirect_lock);
+    return section;
 }
 
 vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_base, uint32_t image_size,
@@ -1401,5 +1426,6 @@ vise_status_t register_native_store(NativeRegistry&, uintptr_t, uint32_t, Native
 void keep_native_store() noexcept {}
 void shutdown_native_store() noexcept {}
 bool store_redirect_only(uint32_t) noexcept { return false; }
+uint32_t store_redirect_heading(uint32_t) noexcept { return 0u; }
 } // namespace vise::core
 #endif

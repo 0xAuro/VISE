@@ -155,7 +155,8 @@ the section's entries into every item list under the store root (tag 0xD3B360C4 
 arrays replaced via the game allocator, like _ITEM_SET_ADD_TO_NODE) and, while it runs, the
 source-list hook answers yes for mod store items and no for every other item in those lists. Any
 rack then opens a list of the section's items in the game's own menu (header = the rack's own
-category name). Outside the redirect the copies answer no. The time is stretched by 20 s on every
+category name, a text lookup of the list's key; while the redirect runs that lookup answers with
+the section's `_TEXT_SET` name). Outside the redirect the copies answer no. The time is stretched by 20 s on every
 answer given while it runs (a menu being built), capped by the caller's seconds (max 900).
 Untested in game.
 

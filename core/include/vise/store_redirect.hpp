@@ -39,6 +39,12 @@ public:
         return only_ == 0u || only_ == node_key;
     }
 
+    // True for a list the running redirect answers for, without choosing it.
+    bool covers(uint32_t node_key) const noexcept
+    {
+        return first_ || only_ == 0u || only_ == node_key;
+    }
+
 private:
     uint32_t only_ = 0u;
     bool first_ = false;

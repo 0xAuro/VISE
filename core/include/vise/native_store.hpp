@@ -82,4 +82,9 @@ void shutdown_native_store() noexcept;
 // _STORE_OPEN_SECTION. Used by VISE::_STORE_COUNTER_OPEN (native_counter.hpp).
 bool store_redirect_only(uint32_t node_key) noexcept;
 
+// The store menu's heading is the text entry with the open list's key. While a
+// _STORE_OPEN_SECTION redirect shows the section in that list, returns the
+// section's key, else 0. Any thread; takes no game lock.
+uint32_t store_redirect_heading(uint32_t text_hash) noexcept;
+
 } // namespace vise::core

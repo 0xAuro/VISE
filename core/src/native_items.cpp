@@ -8,6 +8,7 @@
 // Wardrobe container = *(inv + 0x90): children at +0x08, u16 count at +0x10.
 // Item: +0x20 GUID (16 bytes), +0x38 info, +0x40 slot hash.
 #include <vise/native_items.hpp>
+#include <vise/native_store.hpp>
 #include <vise/sorted_table.hpp>
 #include <vise/weapon_register.hpp>
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
@@ -1712,12 +1713,22 @@ const char* text_detour(void* ctx, uint32_t hash, uint8_t raw)
 {
     State* s = g_state;
     const uint32_t n = s->stopping ? 0u : s->text_count.load(std::memory_order_acquire);
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (s->texts[i].hash.load(std::memory_order_relaxed) == hash) {
-            if (const char* w = s->texts[i].words.load(std::memory_order_acquire))
-                return w;
+    const auto find = [s, n](uint32_t wanted) noexcept -> const char* {
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (s->texts[i].hash.load(std::memory_order_relaxed) == wanted) {
+                if (const char* w = s->texts[i].words.load(std::memory_order_acquire))
+                    return w;
+            }
         }
+        return nullptr;
+    };
+    // a rack's list showing a mod section is headed with the section's name
+    if (const uint32_t section = n != 0u ? store_redirect_heading(hash) : 0u) {
+        if (const char* w = find(section))
+            return w;
     }
+    if (const char* w = find(hash))
+        return w;
     auto original = reinterpret_cast<TextLookupFn>(s->text_original.load(std::memory_order_acquire));
     return original ? original(ctx, hash, raw) : nullptr;
 }
