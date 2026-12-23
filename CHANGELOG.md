@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **`vise-manage doctor` accepts `[dev_bridge]` and `[tracer]` in `vise.ini`:** both are read by the runtime, but doctor reported them as unsupported sections and said to remove them. `[dev_bridge]` entries are now checked the same way the core checks them.
+
 ## [0.9.8] - 2026-12-23
 
 Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).

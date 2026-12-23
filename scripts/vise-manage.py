@@ -495,6 +495,30 @@ def _suggest_vise_ini_key(raw_key: str) -> Optional[str]:
     return matches[0] if matches else None
 
 
+def _dev_bridge_line_problem(key: str, value: str) -> Optional[str]:
+    """Return what core_config.cpp would reject in one [dev_bridge] entry, if anything."""
+    unquoted = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+    if key == "token":
+        too_long = len(unquoted.encode("utf-8")) > 512
+        if too_long or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unquoted):
+            return "dev_bridge token contains control characters or exceeds 512 bytes"
+        return None
+    if not value:
+        return f"empty value for key '{key}'"
+    if key == "enabled":
+        if value.lower() not in ("true", "false", "1", "0"):
+            return "dev_bridge enabled must be true, false, 1, or 0"
+    elif key == "port":
+        if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= 65535:
+            return "dev_bridge port must be an integer in [1, 65535]"
+    elif key in ("bind", "host"):
+        if unquoted != "127.0.0.1":
+            return "dev_bridge only allows loopback bind address 127.0.0.1"
+    else:
+        return f"unknown key '{key}' in [dev_bridge]"
+    return None
+
+
 def parse_vise_ini_text(text: str) -> ConfigParseResult:
     result = ConfigParseResult(ok=True, file_found=True, config=dict(DEFAULT_CONFIG))
 
@@ -542,7 +566,10 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
                 continue
             section = line[1:-1].strip(" \t\r")
-            if section.lower() in ("vise", "luau"):
+            if line == "[tracer]":
+                # core_dll.cpp reads this section itself (exact spelling only).
+                active_section = "tracer"
+            elif section.lower() in ("vise", "luau", "dev_bridge"):
                 active_section = section.lower()
             else:
                 _add_error(
@@ -550,8 +577,12 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                     line_no,
                     f"unsupported section '[{section}]'",
                     f"Remove unsupported section '[{section}]'. vise.ini accepts [vise] for core "
-                    "settings and [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS) + ".",
+                    "settings, [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS)
+                    + ", [dev_bridge] and [tracer].",
                 )
+            continue
+
+        if active_section == "tracer":
             continue
 
         if "=" not in line:
@@ -573,6 +604,17 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 "empty key name",
                 "Provide a valid vise.ini key name before '=' or remove the line.",
             )
+            continue
+        if active_section == "dev_bridge":
+            problem = _dev_bridge_line_problem(raw_key.lower(), value)
+            if problem:
+                _add_error(
+                    "dev_bridge",
+                    line_no,
+                    problem,
+                    "Fix or remove this [dev_bridge] line in vise.ini.",
+                    key=raw_key.lower(),
+                )
             continue
         if not value:
             _add_error(

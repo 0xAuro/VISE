@@ -2831,6 +2831,36 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(faulted["status"], "warnings")
 
 
+    def test_doctor_accepts_dev_bridge_and_tracer_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            def doctor(ini: str):
+                (target / "vise.ini").write_text(ini, encoding="utf-8")
+                res = run_cli("doctor", "--target", str(target), "--json")
+                return res.returncode, json.loads(res.stdout)["config"]
+
+            code, cfg = doctor(
+                "[vise]\ntick_hz = 60\n"
+                "[DEV_BRIDGE]\nenabled = true\nport = 8765\ntoken = \"\"\nbind = \"127.0.0.1\"\n"
+                "[tracer]\nenabled = true\nlog_file = trace.log\nport = anything\n"
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(cfg["ok"])
+            self.assertEqual(cfg["duplicate_keys"], [])
+
+            for line in ("enabled = yes", "port = 0", "bind = 0.0.0.0", "prot = 1", "port ="):
+                code, cfg = doctor(f"[dev_bridge]\n{line}\n")
+                self.assertEqual(code, 1, line)
+                self.assertFalse(cfg["ok"], line)
+
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
