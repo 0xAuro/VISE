@@ -393,6 +393,15 @@ bool test_reject_path_traversal_and_absolute_paths()
     return true;
 }
 
+bool test_tracer_section_is_left_to_core_dll()
+{
+    const auto result = parse_core_config("[vise]\ntick_hz = 120\n[tracer]\nenabled = true\ntick_hz = 1\n");
+    CHECK(result.ok);
+    CHECK(result.config.tick_hz == 120u);
+    CHECK(!parse_core_config("[Tracer]\n").ok);
+    return true;
+}
+
 bool test_bad_lines_keep_the_other_settings()
 {
     const auto result = parse_core_config(
@@ -617,6 +626,8 @@ int main()
     if (!test_plugin_watch_config())
         return 1;
     if (!test_reject_path_traversal_and_absolute_paths())
+        return 1;
+    if (!test_tracer_section_is_left_to_core_dll())
         return 1;
     if (!test_bad_lines_keep_the_other_settings())
         return 1;

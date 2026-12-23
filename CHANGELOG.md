@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **`vise-manage doctor` accepts `[dev_bridge]` and `[tracer]` in `vise.ini`:** both are read by the runtime, but doctor reported them as unsupported sections and said to remove them. `[dev_bridge]` entries are now checked the same way the core checks them.
+- **`vise-manage doctor` accepts `[dev_bridge]` and `[tracer]` in `vise.ini`:** both are read by the runtime, but doctor reported them as unsupported sections and said to remove them. `[dev_bridge]` entries are now checked the same way the core checks them. The core parser now skips `[tracer]` too, so the Linux preload and the DX12 overlay reader no longer fall back to defaults over it. A very long number is reported instead of crashing doctor, and a fresh install no longer splits values at Unicode line separators.
 
 ## [0.9.8] - 2026-12-23
 

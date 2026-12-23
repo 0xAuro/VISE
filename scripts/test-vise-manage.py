@@ -2861,6 +2861,27 @@ class ViseManageTests(unittest.TestCase):
                 self.assertEqual(code, 1, line)
                 self.assertFalse(cfg["ok"], line)
 
+            # Huge numbers are reported, not a traceback; leading zeros stay valid.
+            for section, key in (("dev_bridge", "port"), ("vise", "tick_hz")):
+                code, cfg = doctor(f"[{section}]\n{key} = {'9' * 5000}\n")
+                self.assertEqual(code, 1, key)
+                self.assertFalse(cfg["ok"], key)
+                code, cfg = doctor(f"[{section}]\n{key} = {'0' * 5000}60\n")
+                self.assertEqual(code, 0, key)
+
+            # Core folds ASCII only, so a Kelvin sign is not the 'k' in 'token'.
+            code, cfg = doctor("[dev_bridge]\nto\u212Aen = secret\n")
+            self.assertEqual(code, 1)
+
+            # A fresh install must not split a value at a Unicode line separator.
+            bundled = "[dev_bridge]\ntoken = \u2028secret\n"
+            spec = importlib.util.spec_from_file_location("vise_manage_ini_split", str(CLI_PATH))
+            vise_manage = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = vise_manage
+            spec.loader.exec_module(vise_manage)
+            written = vise_manage.apply_install_ini_defaults(bundled.encode("utf-8")).decode("utf-8")
+            self.assertIn("token = \u2028secret", written)
+
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
