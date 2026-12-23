@@ -190,6 +190,75 @@ constexpr bool should_retarget_output_window(bool have_current,
     return !same_hwnd;
 }
 
+// Copy and compute queues, and a frame-gen proxy that is not the swapchain's
+// present queue, must not receive the overlay's backbuffer barriers.
+enum class OverlayQueueSighting : std::uint8_t {
+    ignore = 0,
+    provisional_direct,
+    authoritative_present,
+};
+
+// `list_type` is D3D12_COMMAND_LIST_TYPE. DIRECT is 0. A queue passed to
+// ResizeBuffers1's present-queue array is the swapchain's real present queue.
+constexpr OverlayQueueSighting classify_overlay_queue_sighting(int list_type,
+                                                              bool from_resize_present_queue) noexcept
+{
+    if (list_type != 0)
+        return OverlayQueueSighting::ignore;
+    if (from_resize_present_queue)
+        return OverlayQueueSighting::authoritative_present;
+    return OverlayQueueSighting::provisional_direct;
+}
+
+// Once the present queue is known, later ExecuteCommandLists calls must not
+// replace it. A different ResizeBuffers1 present queue still replaces it.
+enum class OverlayQueueUpdate : std::uint8_t {
+    keep = 0,
+    remember_provisional,
+    adopt_authoritative,
+};
+
+constexpr OverlayQueueUpdate classify_overlay_queue_update(OverlayQueueSighting sighting,
+                                                          bool have_authoritative,
+                                                          bool same_as_latched) noexcept
+{
+    if (sighting == OverlayQueueSighting::ignore)
+        return OverlayQueueUpdate::keep;
+    if (sighting == OverlayQueueSighting::authoritative_present) {
+        if (have_authoritative && same_as_latched)
+            return OverlayQueueUpdate::keep;
+        return OverlayQueueUpdate::adopt_authoritative;
+    }
+    if (have_authoritative || same_as_latched)
+        return OverlayQueueUpdate::keep;
+    return OverlayQueueUpdate::remember_provisional;
+}
+
+// One graphics command list cannot be Reset while a previous Execute is in
+// flight. Present then Present1, or a frame-gen extra present during a loading
+// hitch, hits that window. Skipping the draw keeps the backbuffer in PRESENT.
+constexpr bool overlay_command_list_is_reusable(std::uint64_t completed_fence,
+                                               std::uint64_t list_fence) noexcept
+{
+    return completed_fence >= list_fence;
+}
+
+// Kerosene and Streamline wrap IDXGISwapChain. The wrapper pointer and a
+// QueryInterface pointer can differ while IUnknown identity matches.
+constexpr bool same_swap_chain_identity(const void* bound,
+                                       const void* incoming,
+                                       const void* bound_unknown,
+                                       const void* incoming_unknown) noexcept
+{
+    if (bound == nullptr || incoming == nullptr)
+        return false;
+    if (bound == incoming)
+        return true;
+    if (bound_unknown == nullptr || incoming_unknown == nullptr)
+        return false;
+    return bound_unknown == incoming_unknown;
+}
+
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
 // windows, widgets, and screen-space HUD elements without linking ImGui.
@@ -577,6 +646,7 @@ private:
                                     D3D12_GPU_DESCRIPTOR_HANDLE gpu);
 
     void on_execute_command_lists(ID3D12CommandQueue* queue) noexcept;
+    void note_resize_present_queue(IUnknown* const* present_queue) noexcept;
     void on_present(IDXGISwapChain* swap_chain) noexcept;
     void on_before_resize() noexcept;
     void on_after_resize_succeeded() noexcept;
@@ -671,6 +741,9 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain3> hook_chain_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> hook_queue_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> observed_queue_;
+    std::atomic<bool> queue_latched_{false};
+    std::atomic<bool> queue_rebind_pending_{false};
+    bool present_queue_authoritative_ = false;
     std::atomic<bool> wrapped_{false};
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain_;
@@ -682,6 +755,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
     std::atomic<UINT64> next_fence_value_{0u};
+    UINT64 command_list_fence_ = 0u;
     UINT rtv_descriptor_size_ = 0u;
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};
@@ -783,6 +857,8 @@ private:
     std::atomic<bool> device_lost_noted_{false};
     Microsoft::WRL::ComPtr<ID3D12Device> lost_device_{};
     std::atomic<bool> extent_rejected_noted_{false};
+    std::atomic<bool> queue_adopt_noted_{false};
+    std::atomic<bool> list_busy_noted_{false};
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};

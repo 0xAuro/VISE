@@ -196,6 +196,7 @@ thread_local uint32_t g_wndproc_depth = 0u;
 
 std::atomic<uint64_t> g_temp_class_seq{0u};
 thread_local bool g_in_overlay_internal = false;
+thread_local ID3D12CommandQueue* g_tls_direct_queue = nullptr;
 thread_local uint32_t g_present_depth = 0u;
 thread_local uint32_t g_execute_lists_depth = 0u;
 thread_local uint32_t g_resize_depth = 0u;
@@ -1636,6 +1637,9 @@ void Dx12ImGuiOverlay::uninstall() noexcept
     target_swap_chain_ = nullptr;
     target_command_queue_ = nullptr;
     observed_queue_.Reset();
+    queue_latched_.store(false, std::memory_order_release);
+    queue_rebind_pending_.store(false, std::memory_order_release);
+    present_queue_authoritative_ = false;
     hook_chain_.Reset();
     hook_queue_.Reset();
 
@@ -3530,11 +3534,22 @@ bool Dx12ImGuiOverlay::matches_swap_chain(IDXGISwapChain* swap_chain) const noex
 {
     if (swap_chain == nullptr)
         return false;
+    IDXGISwapChain* bound = nullptr;
     if (swap_chain_ != nullptr)
-        return static_cast<IDXGISwapChain*>(swap_chain_.Get()) == swap_chain;
-    if (target_swap_chain_ != nullptr)
-        return static_cast<IDXGISwapChain*>(target_swap_chain_) == swap_chain;
-    return true;
+        bound = swap_chain_.Get();
+    else if (target_swap_chain_ != nullptr)
+        bound = target_swap_chain_;
+    else
+        return true;
+    if (bound == swap_chain)
+        return true;
+
+    ComPtr<IUnknown> bound_unknown;
+    ComPtr<IUnknown> incoming_unknown;
+    if (FAILED(bound->QueryInterface(IID_PPV_ARGS(&bound_unknown))) ||
+        FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&incoming_unknown))))
+        return false;
+    return same_swap_chain_identity(bound, swap_chain, bound_unknown.Get(), incoming_unknown.Get());
 }
 
 void Dx12ImGuiOverlay::alloc_srv_descriptor(ImGui_ImplDX12_InitInfo* info,
@@ -3956,6 +3971,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
     next_fence_value_.store(0u, std::memory_order_release);
+    command_list_fence_ = 0u;
     buffers_need_recreate_ = false;
 
     width_.store(desc1.Width, std::memory_order_relaxed);
@@ -4246,6 +4262,17 @@ void append_vise_log_line(std::string_view line) noexcept
         (void)std::fclose(file);
     } catch (...) {
     }
+}
+
+void note_overlay_log_once(std::atomic<bool>& flag, const char* message) noexcept
+{
+    bool expected = false;
+    if (message == nullptr ||
+        !flag.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+        return;
+    OutputDebugStringA(message);
+    OutputDebugStringA("\n");
+    append_vise_log_line(message);
 }
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
@@ -4748,6 +4775,13 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     const auto completed = fence_->GetCompletedValue();
     if (completed == (std::numeric_limits<UINT64>::max)())
         return DXGI_ERROR_DEVICE_REMOVED;
+    if (!overlay_command_list_is_reusable(completed, command_list_fence_)) {
+        note_overlay_log_once(
+            list_busy_noted_,
+            "VISE: skipped an overlay draw because the previous command list is still "
+            "on the GPU (Present/Present1 or a frame-gen present overlapped)");
+        return S_FALSE;
+    }
     if (completed < imgui_frame_fences_[imgui_slot])
         return S_FALSE;
 
@@ -5006,6 +5040,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         return hr;
 
     imgui_frame_fences_[imgui_slot] = signal_value;
+    command_list_fence_ = signal_value;
     ++imgui_render_index_;
     frames_rendered_.fetch_add(1u, std::memory_order_relaxed);
     return S_OK;
@@ -5079,6 +5114,7 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     swap_chain_.Reset();
 
     next_fence_value_.store(0u, std::memory_order_release);
+    command_list_fence_ = 0u;
     rtv_descriptor_size_ = 0u;
     srv_descriptor_size_ = 0u;
     srv_used_mask_.reset();
@@ -5091,17 +5127,55 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
 
 void Dx12ImGuiOverlay::on_execute_command_lists(ID3D12CommandQueue* queue) noexcept
 {
-    if (queue == nullptr)
+    if (queue_latched_.load(std::memory_order_acquire) || queue == nullptr)
         return;
 
     if (target_command_queue_ != nullptr && target_command_queue_ != queue)
         return;
 
     const D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-    if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    const OverlayQueueSighting sighting = classify_overlay_queue_sighting(
+        static_cast<int>(desc.Type), false);
+    if (sighting == OverlayQueueSighting::ignore)
         return;
 
+    g_tls_direct_queue = queue;
+
+    const bool authoritative = present_queue_authoritative_;
+    const OverlayQueueUpdate update = classify_overlay_queue_update(
+        sighting, authoritative, observed_queue_.Get() == queue);
+    if (update == OverlayQueueUpdate::remember_provisional)
+        observed_queue_ = queue;
+}
+
+void Dx12ImGuiOverlay::note_resize_present_queue(IUnknown* const* present_queue) noexcept
+{
+    if (present_queue == nullptr || present_queue[0] == nullptr)
+        return;
+
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(present_queue[0]->QueryInterface(IID_PPV_ARGS(&queue))) || !queue)
+        return;
+
+    const OverlayQueueSighting sighting = classify_overlay_queue_sighting(
+        static_cast<int>(queue->GetDesc().Type), true);
+    const bool same = observed_queue_.Get() == queue.Get();
+    const OverlayQueueUpdate update = classify_overlay_queue_update(
+        sighting, present_queue_authoritative_, same);
+    if (update != OverlayQueueUpdate::adopt_authoritative)
+        return;
+
+    present_queue_authoritative_ = true;
     observed_queue_ = queue;
+    g_tls_direct_queue = queue.Get();
+    queue_latched_.store(true, std::memory_order_release);
+    if (renderer_ready_.load(std::memory_order_acquire) && command_queue_.Get() != queue.Get())
+        queue_rebind_pending_.store(true, std::memory_order_release);
+
+    note_overlay_log_once(
+        queue_adopt_noted_,
+        "VISE: adopted the swapchain present queue from ResizeBuffers1 "
+        "(ignored a provisional direct queue)");
 }
 
 void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
@@ -5165,6 +5239,25 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         device_lost_noted_.store(false, std::memory_order_release);
     }
 
+    if (!queue_latched_.load(std::memory_order_acquire) && !present_queue_authoritative_) {
+        ID3D12CommandQueue* prefer = g_tls_direct_queue;
+        if (prefer != nullptr && observed_queue_.Get() != prefer)
+            observed_queue_ = prefer;
+        if (prefer != nullptr && renderer_ready_.load(std::memory_order_acquire) &&
+            command_queue_.Get() != prefer)
+            queue_rebind_pending_.store(true, std::memory_order_release);
+    }
+
+    if (queue_rebind_pending_.load(std::memory_order_acquire) &&
+        renderer_ready_.load(std::memory_order_acquire)) {
+        note_overlay_log_once(
+            queue_adopt_noted_,
+            "VISE: overlay command queue did not match the swapchain present queue; "
+            "recreating the renderer so backbuffer barriers stay on the present queue");
+        shutdown_renderer();
+        queue_rebind_pending_.store(false, std::memory_order_release);
+    }
+
     if (!renderer_ready_.load(std::memory_order_acquire)) {
         ID3D12CommandQueue* queue = observed_queue_.Get();
         if (queue == nullptr)
@@ -5183,6 +5276,10 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
             handle_device_lost(init_hr);
         if (FAILED(init_hr))
             return;
+        if (!present_queue_authoritative_ && g_tls_direct_queue == command_queue_.Get())
+            queue_latched_.store(true, std::memory_order_release);
+        else if (present_queue_authoritative_)
+            queue_latched_.store(true, std::memory_order_release);
     }
 
     if (device_) {
@@ -5217,7 +5314,11 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     if (buffers_need_recreate_)
         return;
 
-    if (visible_.load(std::memory_order_acquire) || has_hud_fn_.load(std::memory_order_acquire)) {
+    if (command_queue_ && observed_queue_ && command_queue_.Get() != observed_queue_.Get()) {
+        note_overlay_log_once(
+            queue_adopt_noted_,
+            "VISE: skipped overlay draw; command queue is not the swapchain present queue");
+    } else if (visible_.load(std::memory_order_acquire) || has_hud_fn_.load(std::memory_order_acquire)) {
         const HRESULT render_hr = render_imgui_frame();
         last_hr_.store(render_hr, std::memory_order_relaxed);
         if (is_dxgi_device_lost(render_hr))
@@ -5237,11 +5338,16 @@ void Dx12ImGuiOverlay::on_before_resize() noexcept
     if (!renderer_ready_.load(std::memory_order_acquire))
         return;
 
-    // DXGI requires all back-buffer references released before ResizeBuffers.
-    // The game synchronizes its queue for resize. Keep allocator fences intact.
+    // Drop our back-buffer references only after the overlay queue is idle.
+    // A frame-gen proxy queue is not the queue the game waits on, so a resize
+    // during the loading-menu transition would otherwise destroy resources
+    // still referenced by our command list and leave the swapchain black.
+    (void)wait_for_gpu();
     for (auto& slot : buffers_)
         slot.render_target.Reset();
     buffers_need_recreate_ = true;
+    command_list_fence_ = 0u;
+    imgui_frame_fences_.fill(0u);
 }
 
 void Dx12ImGuiOverlay::on_after_resize_succeeded() noexcept
@@ -5472,7 +5578,7 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
             g_active_overlay->execute_lists_calls_.fetch_add(1u, std::memory_order_relaxed);
         if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay &&
             !g_overlay_active_detours && !g_overlay_resizing &&
-            !g_active_overlay->renderer_ready_.load(std::memory_order_acquire)) {
+            !g_active_overlay->queue_latched_.load(std::memory_order_acquire)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -5636,6 +5742,7 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_ch
     if (!original)
         return E_UNEXPECTED;
     if (active) {
+        active->note_resize_present_queue(present_queue);
         active->on_before_resize();
         SrwExclusiveLock lock(g_overlay_hook_lock);
         --g_overlay_active_detours;

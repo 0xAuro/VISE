@@ -683,8 +683,54 @@ int test_swapchain_edge_policy()
         !near_eq(nan_disp.font_scale, 1.0f) || !near_eq(inf_disp.font_scale, 1.0f))
         return fail("degenerate or non-finite overlay transform inputs must stay identity");
 
+    using vise::core::OverlayQueueSighting;
+    using vise::core::OverlayQueueUpdate;
+    using vise::core::classify_overlay_queue_sighting;
+    using vise::core::classify_overlay_queue_update;
+    using vise::core::overlay_command_list_is_reusable;
+    using vise::core::same_swap_chain_identity;
+
+    const int direct = 0;
+    const int compute = 2;
+    if (classify_overlay_queue_sighting(compute, false) != OverlayQueueSighting::ignore ||
+        classify_overlay_queue_sighting(compute, true) != OverlayQueueSighting::ignore)
+        return fail("copy and compute queues must not be treated as the present queue");
+    if (classify_overlay_queue_sighting(direct, false) != OverlayQueueSighting::provisional_direct)
+        return fail("a direct ExecuteCommandLists queue is only provisional");
+    if (classify_overlay_queue_sighting(direct, true) != OverlayQueueSighting::authoritative_present)
+        return fail("ResizeBuffers1's present queue is authoritative");
+
+    if (classify_overlay_queue_update(OverlayQueueSighting::provisional_direct, false, false) !=
+        OverlayQueueUpdate::remember_provisional)
+        return fail("the first direct queue is remembered until the present queue is known");
+    if (classify_overlay_queue_update(OverlayQueueSighting::provisional_direct, true, false) !=
+            OverlayQueueUpdate::keep ||
+        classify_overlay_queue_update(OverlayQueueSighting::provisional_direct, false, true) !=
+            OverlayQueueUpdate::keep)
+        return fail("a later direct queue must not replace the latched present queue");
+    if (classify_overlay_queue_update(OverlayQueueSighting::authoritative_present, false, false) !=
+            OverlayQueueUpdate::adopt_authoritative ||
+        classify_overlay_queue_update(OverlayQueueSighting::authoritative_present, true, false) !=
+            OverlayQueueUpdate::adopt_authoritative)
+        return fail("a new ResizeBuffers1 present queue must replace the provisional queue");
+    if (classify_overlay_queue_update(OverlayQueueSighting::authoritative_present, true, true) !=
+        OverlayQueueUpdate::keep)
+        return fail("the same present queue is kept");
+
+    if (!overlay_command_list_is_reusable(0u, 0u) || !overlay_command_list_is_reusable(4u, 4u) ||
+        overlay_command_list_is_reusable(3u, 4u))
+        return fail("the overlay command list must stay untouched while its fence is in flight");
+
+    int bound_marker = 0;
+    int incoming_marker = 0;
+    if (!same_swap_chain_identity(&bound_marker, &bound_marker, nullptr, nullptr) ||
+        same_swap_chain_identity(nullptr, &incoming_marker, nullptr, nullptr) ||
+        same_swap_chain_identity(&bound_marker, &incoming_marker, nullptr, nullptr) ||
+        !same_swap_chain_identity(&bound_marker, &incoming_marker, &bound_marker, &bound_marker))
+        return fail("swapchain identity must follow the pointer or the IUnknown identity");
+
     std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
-                "client clamp, aspect-ratio scale, and output-window retarget passed\n");
+                "client clamp, aspect-ratio scale, present-queue, and output-window retarget passed\n");
     return 0;
 }
 
