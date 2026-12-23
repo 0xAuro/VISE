@@ -110,6 +110,23 @@ if(BUILD_TESTING)
         COMMAND vise_vfs_psin_transcoder_tests
     )
 
+    add_executable(vise_vfs_xml_preset_tests
+        tests/xml_preset_tests.cpp
+    )
+    target_include_directories(vise_vfs_xml_preset_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_features(vise_vfs_xml_preset_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_vfs_xml_preset_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_vfs_xml_preset_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(
+        NAME vise.offline.vfs_xml_preset
+        COMMAND vise_vfs_xml_preset_tests
+    )
+
     if(WIN32 AND VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         add_executable(vise_vfs_offline_smoke
             tests/offline_smoke.cpp
