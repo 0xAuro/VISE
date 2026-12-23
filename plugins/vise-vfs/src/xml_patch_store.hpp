@@ -3,6 +3,7 @@
 // Portable discovery, cache naming, and atomic materialization for vise.xml_patch.v1.
 // No Win32 headers. Safe to include from Linux CI tests and the Win64 hook.
 
+#include "psin_transcoder.hpp"
 #include "xml_patch_engine.hpp"
 
 #include <algorithm>
@@ -298,6 +299,16 @@ enum class BinaryKind : std::uint8_t { Text = 0, Rsc8, Rbf0, Psin, PsinSwapped, 
         static_cast<unsigned char>(view[1]) == 0xBBu && static_cast<unsigned char>(view[2]) == 0xBFu) {
         view.remove_prefix(3u);
     }
+    // Stock PSIN payloads carry interior NUL bytes inside the first 64 bytes
+    // (chunk lengths, hashes, padding). Those still have to reach the transcoder.
+    if (view.size() >= 4u && view[0] == 'P' && view[1] == 'S' && view[2] == 'I' && view[3] == 'N') {
+        return BinaryKind::Psin;
+    }
+    if (view.size() >= 4u && static_cast<unsigned char>(view[0]) == 0x4Eu &&
+        static_cast<unsigned char>(view[1]) == 0x49u && static_cast<unsigned char>(view[2]) == 0x53u &&
+        static_cast<unsigned char>(view[3]) == 0x50u) {
+        return BinaryKind::PsinSwapped;
+    }
     const std::size_t probe = std::min<std::size_t>(bytes.size(), 64u);
     for (std::size_t i = 0u; i < probe; ++i) {
         if (bytes[i] == '\0') {
@@ -321,14 +332,6 @@ enum class BinaryKind : std::uint8_t { Text = 0, Rsc8, Rbf0, Psin, PsinSwapped, 
     }
     if (starts("RBF0")) {
         return BinaryKind::Rbf0;
-    }
-    if (starts("PSIN")) {
-        return BinaryKind::Psin;
-    }
-    if (view.size() >= 4u && static_cast<unsigned char>(view[0]) == 0x4Eu &&
-        static_cast<unsigned char>(view[1]) == 0x49u && static_cast<unsigned char>(view[2]) == 0x53u &&
-        static_cast<unsigned char>(view[3]) == 0x50u) {
-        return BinaryKind::PsinSwapped;
     }
     if (starts("<?xml") || starts("<")) {
         return BinaryKind::Text;
@@ -616,7 +619,7 @@ public:
         }
 
         const patch_store_detail::BinaryKind kind = patch_store_detail::classify_base(base_bytes);
-        if (kind != patch_store_detail::BinaryKind::Text) {
+        auto skip_binary = [&]() {
             result.status = PatchPublishStatus::BinarySkip;
             result.diagnostic = "[vise-vfs] xml patch skipped " + key +
                                 ": target is binary PSO/RBF/RSC8; skipping text XML patch until binary PSO "
@@ -624,19 +627,36 @@ public:
                                 patch_store_detail::binary_name(kind) + ")";
             remember(key, gen, true);
             log_line(true, result.diagnostic);
+        };
+
+        std::string transcoded_xml;
+        std::string effective_label(base_label);
+        std::string_view xml_bytes = base_bytes;
+        if (kind == patch_store_detail::BinaryKind::Psin) {
+            vise_vfs::psin::TranscodeResult transcoded;
+            const bool decoded = vise_vfs::psin::transcode_psin_to_xml(base_bytes, nullptr, transcoded);
+            if (!decoded || !transcoded.ok || transcoded.xml.empty()) {
+                skip_binary();
+                return result;
+            }
+            transcoded_xml = std::move(transcoded.xml);
+            xml_bytes = transcoded_xml;
+            effective_label += "+psin";
+        } else if (kind != patch_store_detail::BinaryKind::Text) {
+            skip_binary();
             return result;
         }
-        if (base_bytes.size() > kMaxXmlBytes) {
+        if (xml_bytes.size() > kMaxXmlBytes) {
             result.diagnostic = "[vise-vfs] xml patch skipped " + key + ": base exceeds 16 MiB";
             remember(key, gen, true);
             log_line(true, result.diagnostic);
             return result;
         }
 
-        const xml_patch::ApplyResult applied = xml_patch::apply_patches(base_bytes, docs);
+        const xml_patch::ApplyResult applied = xml_patch::apply_patches(xml_bytes, docs);
         result.report = applied.report;
         if (!applied.ok) {
-            result.diagnostic = "[vise-vfs] xml patch failed " + key + " base=" + std::string(base_label) + " " +
+            result.diagnostic = "[vise-vfs] xml patch failed " + key + " base=" + effective_label + " " +
                                 format_patch_conflict_summary(applied.report);
             remember(key, gen, true);
             log_line(true, result.diagnostic);
@@ -726,7 +746,7 @@ public:
 
         result.status = PatchPublishStatus::Published;
         result.cache_utf8 = final_utf8;
-        result.diagnostic = "[vise-vfs] xml patch " + key + " base=" + std::string(base_label) + " " +
+        result.diagnostic = "[vise-vfs] xml patch " + key + " base=" + effective_label + " " +
                             format_patch_conflict_summary(applied.report);
         log_line(false, result.diagnostic);
         if (log_conflicts() && !applied.report.conflicts.empty()) {

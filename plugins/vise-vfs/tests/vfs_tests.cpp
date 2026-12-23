@@ -3791,6 +3791,178 @@ void test_xml_patch_store_and_layer1_skips() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+void test_psin_publish_merged() {
+    class Blob {
+    public:
+        void u8(unsigned value) { buf.push_back(static_cast<unsigned char>(value)); }
+        void u16(unsigned value) {
+            buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
+        }
+        void u32(std::uint32_t value) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                buf.push_back(static_cast<unsigned char>((value >> shift) & 0xFFu));
+            }
+        }
+        void u64(std::uint64_t value) {
+            for (int shift = 0; shift < 64; shift += 8) {
+                buf.push_back(static_cast<unsigned char>((value >> shift) & 0xFFu));
+            }
+        }
+        void f32(float value) {
+            std::uint32_t bits = 0u;
+            std::memcpy(&bits, &value, sizeof(bits));
+            u32(bits);
+        }
+        void be32(std::uint32_t value) {
+            buf.push_back(static_cast<unsigned char>((value >> 24) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 16) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+        }
+        void pad(std::size_t count) { buf.insert(buf.end(), count, static_cast<unsigned char>(0)); }
+        std::size_t begin_chunk(char a, char b, char c, char d) {
+            buf.push_back(static_cast<unsigned char>(a));
+            buf.push_back(static_cast<unsigned char>(b));
+            buf.push_back(static_cast<unsigned char>(c));
+            buf.push_back(static_cast<unsigned char>(d));
+            const std::size_t at = buf.size();
+            be32(0u);
+            return at;
+        }
+        void end_chunk(std::size_t size_at) {
+            const auto length = static_cast<std::uint32_t>(buf.size() - (size_at - 4u));
+            buf[size_at + 0u] = static_cast<unsigned char>((length >> 24) & 0xFFu);
+            buf[size_at + 1u] = static_cast<unsigned char>((length >> 16) & 0xFFu);
+            buf[size_at + 2u] = static_cast<unsigned char>((length >> 8) & 0xFFu);
+            buf[size_at + 3u] = static_cast<unsigned char>(length & 0xFFu);
+        }
+        void seal() {
+            const std::size_t size_at = begin_chunk('C', 'H', 'K', 'S');
+            be32(0u);
+            be32(0u);
+            be32(0x7A707070u);
+            const auto total = static_cast<std::uint32_t>(buf.size());
+            const std::size_t length_at = size_at + 4u;
+            buf[length_at + 0u] = static_cast<unsigned char>((total >> 24) & 0xFFu);
+            buf[length_at + 1u] = static_cast<unsigned char>((total >> 16) & 0xFFu);
+            buf[length_at + 2u] = static_cast<unsigned char>((total >> 8) & 0xFFu);
+            buf[length_at + 3u] = static_cast<unsigned char>(total & 0xFFu);
+            end_chunk(size_at);
+            const std::string_view view(reinterpret_cast<const char*>(buf.data()), buf.size());
+            const std::uint32_t sum = vise_vfs::psin::jenkins_checksum(view, size_at - 4u);
+            const std::size_t sum_at = size_at + 8u;
+            buf[sum_at + 0u] = static_cast<unsigned char>((sum >> 24) & 0xFFu);
+            buf[sum_at + 1u] = static_cast<unsigned char>((sum >> 16) & 0xFFu);
+            buf[sum_at + 2u] = static_cast<unsigned char>((sum >> 8) & 0xFFu);
+            buf[sum_at + 3u] = static_cast<unsigned char>(sum & 0xFFu);
+        }
+        std::string str() const {
+            return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
+        }
+        std::vector<unsigned char> buf;
+    };
+
+    constexpr std::uint32_t kRoot = 0xA0000001u;
+    constexpr std::uint32_t kScale = 0xA0000010u;
+    constexpr std::uint32_t kFlags = 0xA0000012u;
+
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.u32(kRoot);
+    blob.u32(16u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.f32(2.5f);
+    blob.pad(4u);
+    blob.u64(1u);
+    blob.end_chunk(psin);
+
+    const std::size_t lsch = blob.begin_chunk('L', 'S', 'C', 'H');
+    blob.u32(kRoot);
+    blob.u32(0u);
+    blob.u8(0u);
+    blob.u8(0u);
+    blob.u16(0u);
+    blob.pad(4u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.u32(16u);
+    blob.u16(0u);
+    blob.u16(2u);
+    auto member = [&](std::uint32_t name, std::uint32_t offset, unsigned type) {
+        blob.u32(name);
+        blob.u32(offset);
+        blob.u8(type);
+        blob.u8(0u);
+        blob.u16(0u);
+        blob.u32(0u);
+    };
+    member(kScale, 0u, 0x21u);
+    member(kFlags, 8u, 0x65u);
+    blob.end_chunk(lsch);
+
+    const std::size_t lenm = blob.begin_chunk('L', 'E', 'N', 'M');
+    blob.end_chunk(lenm);
+    const std::size_t lsns = blob.begin_chunk('L', 'S', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.end_chunk(lsns);
+    const std::size_t lgid = blob.begin_chunk('L', 'G', 'I', 'D');
+    blob.end_chunk(lgid);
+    const std::size_t lrsc = blob.begin_chunk('L', 'R', 'S', 'C');
+    blob.pad(0x38u);
+    blob.u16(1u);
+    blob.u16(0u);
+    blob.u16(1u);
+    blob.pad(0x50u - 0x3Eu);
+    blob.end_chunk(lrsc);
+    blob.seal();
+    const std::string psin_bytes = blob.str();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_psin_publish_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "patches", ec);
+
+    const char* scale_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"scale-mod","priority":1,
+        "target":"common:/data/tuning.ymt",
+        "ops":[{"op":"scale_attr","path":"Psin/_0xA0000001/_0xA0000010","attr":"value","factor":2}]
+    })";
+    const char* bit_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"bit-mod","priority":2,
+        "target":"common:/data/tuning.ymt",
+        "ops":[{"op":"bitset_set","path":"Psin/_0xA0000001/_0xA0000012","mask":"0x10"}]
+    })";
+    {
+        std::ofstream(tmp / "patches" / "a_scale.vpatch.json") << scale_patch;
+        std::ofstream(tmp / "patches" / "b_bits.vpatch.json") << bit_patch;
+    }
+
+    vise_vfs::VfsIndex index;
+    vise_vfs::XmlPatchStore store;
+    const auto stats = store.scan(tmp);
+    check(stats.files_ok == 2u, "psin publish sees both layered patches");
+    check(stats.targets == 1u, "psin patches share one target");
+    const auto published = store.publish_merged(tmp, index, "common:/data/tuning.ymt", psin_bytes, "stock");
+    check(published.status == vise_vfs::PatchPublishStatus::Published, "valid PSIN publishes patched XML");
+    check(published.diagnostic.find("base=stock+psin") != std::string::npos, "psin base label is logged");
+    check(published.cache_utf8.find(".vise_cache") != std::string::npos, "psin cache is under .vise_cache");
+    check(index.has_override("common:/data/tuning.ymt"), "psin cache is published into the index");
+
+    const auto cache_path = std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(published.cache_utf8.data()), published.cache_utf8.size()));
+    check(cache_path.extension() == ".meta", "psin cache leaf is .meta");
+    std::ifstream merged(cache_path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(merged)), std::istreambuf_iterator<char>());
+    check(text.find("<?xml") == 0u, "cached psin meta is plain XML");
+    check(text.find("value=\"5\"") != std::string::npos, "scale_attr doubled the float field");
+    check(text.find(">00000011<") != std::string::npos, "bitset_set updated the RAGE hex field");
+    check(text.find("value=\"2.5\"") == std::string::npos, "original float did not survive the patch");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
 #if defined(_WIN32)
 void test_current_process_module_enum() {
     constexpr std::size_t kStackModules = 1024u;
@@ -3824,6 +3996,7 @@ int main() {
     test_path_normalization();
     test_config_parser();
     test_xml_patch_store_and_layer1_skips();
+    test_psin_publish_merged();
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();
     test_loose_device_concurrent_bind_unbind();
