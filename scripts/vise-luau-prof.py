@@ -327,6 +327,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345494E414D",
         "signature": "u64,buf->i32",  # item, words
     },
+    "VISE::_ITEM_COST_SET": {
+        "name": "VISE::_ITEM_COST_SET",
+        "hash": "0x5649534549435354",
+        "signature": "u64,u64,u64->i32",
+    },
+    "VISE::_ITEM_COST_CLEAR": {
+        "name": "VISE::_ITEM_COST_CLEAR",
+        "hash": "0x564953454943434C",
+        "signature": "u64->i32",
+    },
     "VISE::_STORE_ITEM_ADD": {
         "name": "VISE::_STORE_ITEM_ADD",
         "hash": "0x5649534553544941",

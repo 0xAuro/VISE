@@ -1,7 +1,15 @@
 #pragma once
-// Mod items sold through the game's own clothing store menu.
-// Works with the item natives of native_items.hpp: the item must first be
-// known to the game through VISE::_ITEM_INFO_ADD.
+// Acquire costs and clothing store sales on the game script thread.
+//
+// VISE::_ITEM_COST_SET(item_hash, cash_price, template_hash) -> i32
+//     Sets a cash price (0..10000000 dollars) for any nonzero item hash,
+//     without adding it to clothing lists or requiring _ITEM_INFO_ADD.
+//     1 priced, 2 queued until the table loads, 4 prices unavailable,
+//     negative refused or faulted. Uses the same templates as _STORE_ITEM_ADD.
+// VISE::_ITEM_COST_CLEAR(item_hash) -> i32
+//     Cancels a pending price or restores the stock record, falling back to
+//     the latest _STORE_ITEM_ADD price or removing a price-only entry.
+//     1 cleared, 0 no custom price, negative refused or faulted.
 //
 // VISE::_STORE_ITEM_ADD(item_hash, cash_price, template_hash) -> i32
 //     Puts the item on sale in every store list that holds it (see
@@ -60,7 +68,7 @@ vise_status_t register_native_store(NativeRegistry& registry, uintptr_t image_ba
 
 // Call on the game script thread each tick; at most once a second it puts
 // price records back if the game reloaded its cost table, and prices items
-// whose table was not loaded when _STORE_ITEM_ADD ran.
+// whose table was not loaded when _ITEM_COST_SET or _STORE_ITEM_ADD ran.
 void keep_native_store() noexcept;
 void shutdown_native_store() noexcept;
 

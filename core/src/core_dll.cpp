@@ -8901,7 +8901,7 @@ private:
                             [](bool warn, const char* line) {
                                 log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
                             }) == VISE_OK) {
-                        log(VISE_LOG_INFO, "VISE::_STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready");
+                        log(VISE_LOG_INFO, "VISE::_ITEM_COST_SET / _ITEM_COST_CLEAR / _STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready");
                     }
                     if (vise::core::register_native_counter(
                             native_registry, static_cast<uintptr_t>(matched_base),

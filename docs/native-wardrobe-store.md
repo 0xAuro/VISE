@@ -7,6 +7,8 @@ game's own clothing store menu (opened at a rack or from the store counter). The
 uses them is Purchasable & Wearable Gloves, which puts gloves in **Wardrobe > Accessories > Gloves**
 and sells them in clothing stores.
 
+For a custom shop selling vehicles, homes or other items, see [Item prices](#item-prices).
+
 Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native_counter.cpp`
 (headers in `core/include/vise/` describe every native in detail). Reverse-engineering notes:
 [re-notes-wardrobe-sections.md](re-notes-wardrobe-sections.md),
@@ -30,15 +32,15 @@ Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native
 - **Faults turn the natives off.** Every call that touches game memory runs under VISE's fault
   guard. A fault is logged with the step and address, and that group of natives answers "not
   ready" until the game restarts. The game keeps running.
-- **Tables are copied, never edited in place.** Sorted game tables and item set arrays get a new
-  array with the added entry; the pointer is published before the count and the old array is
-  left alone, since the game may still hold it. New memory is never freed.
+- **Table edits use a copy.** VISE publishes the new pointer before increasing a count and
+  lowers the count before publishing a shorter array. Readers can still hold the old array.
+  Updating a custom price changes only the amount in the cash pair allocated by VISE.
 
 When the natives are there, `vise.log` says at start-up:
 
 ```text
 VISE::_ITEM_INFO_ADD / _WARDROBE_GRANT / _WARDROBE_SLOT_OF / _ITEM_SET_ADD_LIKE / _ITEM_SET_ADD_SECTION / _TEXT_SET / _ITEM_SET_NAME ready
-VISE::_STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready
+VISE::_ITEM_COST_SET / _ITEM_COST_CLEAR / _STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready
 VISE::_STORE_RACKS_WATCH / _STORE_COUNTER_OPEN ready
 ```
 
@@ -95,6 +97,34 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 |---|---|---|---|
 | `VISE::_TEXT_SET` | `0x5649534554585354` | `u64 text_hash, buf words -> i32` | every plain text lookup of `text_hash` answers the words (new or existing hashes); `1` set |
 | `VISE::_ITEM_SET_NAME` | `0x56495345494E414D` | `u64 item, buf words -> i32` | names an `_ITEM_INFO_ADD` item (its UI name labels point at `joaat("vise_item_<8 hex>")`); `1` done, `-3` item not added, `-4` text hook refused |
+
+### Item prices
+
+| Native | Hash | Signature | Returns |
+|---|---|---|---|
+| `VISE::_ITEM_COST_SET` | `0x5649534549435354` | `u64 item_hash, u64 cash_price, u64 template_hash -> i32` | `1` priced now, `2` queued until the table loads, `4` cost reader or allocator unavailable, negative refused or faulted |
+| `VISE::_ITEM_COST_CLEAR` | `0x564953454943434C` | `u64 item_hash -> i32` | `1` restored, removed or cancelled, `0` no custom cost, negative invalid, not ready or faulted |
+
+A vehicle or property shop can supply the acquire cost used by the game's purchase checks.
+Neither call requires `_ITEM_INFO_ADD` or adds a clothing store listing. The shop still
+needs to issue the purchase request. Wait for a result of `1` before buying.
+
+```luau
+local result = vise.native.call("VISE::_ITEM_COST_SET", "u64,u64,u64->i32", vehicleHash, 25000, 0)
+-- Later, when the shop withdraws its price
+local cleared = vise.native.call("VISE::_ITEM_COST_CLEAR", "u64->i32", vehicleHash)
+```
+
+Use a nonzero item hash and a price from 0 through 10,000,000 dollars. The game uses
+the low 32 bits of each hash. A new price copies the first variant of the template
+when it charges only cash and has no unlock requirements. Pass zero or an unsuitable
+template to use the first eligible record. Repeated calls update the amount in place.
+VISE retries queued prices and reapplies them after a table reload, at most once a second.
+
+An explicit price takes precedence over `_STORE_ITEM_ADD` for the same hash in either
+call order. Clearing it restores the current table's original 0x28-byte record. If
+there was no stock record, the latest clothing store price resumes or the added
+record is removed. Clearing a queued price cancels the retry.
 
 ### Clothing store
 

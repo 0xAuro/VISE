@@ -7178,6 +7178,8 @@ type ViseBuiltinNativeName =
     | "VISE::_ITEM_SET_ADD_SECTION"
     | "VISE::_TEXT_SET"
     | "VISE::_ITEM_SET_NAME"
+    | "VISE::_ITEM_COST_SET"
+    | "VISE::_ITEM_COST_CLEAR"
     | "VISE::_STORE_ITEM_ADD"
     | "VISE::_ITEM_SET_ADD_TO_NODE"
     | "VISE::_STORE_ITEM_INFO"

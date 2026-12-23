@@ -86,6 +86,20 @@ void publish(uint8_t* p, T value)
     std::atomic_ref<T>(*reinterpret_cast<T*>(p)).store(value, std::memory_order_release);
 }
 
+// Count first when shrinking, pointer first when growing. Restoring a header
+// can grow it if another catalog copied one of our rows before we removed it.
+inline void publish_header(uint8_t* header, uint8_t* data, uint16_t count, uint16_t cap,
+                           uint16_t old_count, bool update_capacity)
+{
+    if (count < old_count)
+        publish<uint16_t>(header + 8u, count);
+    if (update_capacity)
+        publish<uint16_t>(header + 10u, cap);
+    publish<uint8_t*>(header, data);
+    if (count >= old_count)
+        publish<uint16_t>(header + 8u, count);
+}
+
 // Called only on the serialized script dispatch, inside a fault guard.
 inline bool publish_array(uintptr_t owner_slot, uint8_t* owner, uint8_t* header,
                           uint8_t* replacement, uint16_t count, const uint8_t* expected,
@@ -99,7 +113,7 @@ inline bool publish_array(uintptr_t owner_slot, uint8_t* owner, uint8_t* header,
     const auto old = read<uint8_t*>(header);
     const auto old_count = read<uint16_t>(header + 8u);
     const auto old_cap = read<uint16_t>(header + 10u);
-    if (old != expected || old_count != expected_count || count < old_count)
+    if (old != expected || old_count != expected_count)
         return false;
     const auto cap = update_capacity ? count : old_cap;
     ArrayEdit* edit = nullptr;
@@ -121,10 +135,7 @@ inline bool publish_array(uintptr_t owner_slot, uint8_t* owner, uint8_t* header,
         edit->count = count;
         edit->cap = cap;
     }
-    if (update_capacity)
-        publish<uint16_t>(header + 10u, cap);
-    publish<uint8_t*>(header, replacement);
-    publish<uint16_t>(header + 8u, count);
+    publish_header(header, replacement, count, cap, old_count, update_capacity);
     return true;
 }
 
@@ -141,9 +152,7 @@ inline void restore_arrays(bool discard = true) noexcept
             if (*a.owner_slot != a.owner || read<uint8_t*>(a.header) != a.replacement ||
                 read<uint16_t>(a.header + 8u) != a.count || read<uint16_t>(a.header + 10u) != a.cap)
                 return;
-            publish<uint16_t>(a.header + 8u, a.original_count);
-            publish<uint8_t*>(a.header, a.original);
-            publish<uint16_t>(a.header + 10u, a.original_cap);
+            publish_header(a.header, a.original, a.original_count, a.original_cap, a.count, true);
             a = {};
         }, &e);
         if (discard)
