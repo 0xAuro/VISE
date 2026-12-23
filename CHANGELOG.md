@@ -8,11 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-23
+
+Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).
+
 ### Added
 
-- `vise.gameui.phone.app_dot(id, on)` shows or clears the red dot on a registered home tile. Visible tiles update immediately. Other tiles keep the value for the next fill or page turn. The Game UI bridge adds `phone_app_dot` (#429).
+- **Native Left-Sidebar `VISE Plugins` Pause Submenu (`core/src/pause_plugins.cpp`, `core/src/offline_core.cpp`, `core/src/game_ui.cpp`):** bundles mod Pause Menu entries cleanly inside a single `VISE Plugins` entry matching GTA VI's native `GAME` left sidebar (`#20202C` column leaving the blurred game unobstructed, metallic white-to-grey highlight pill, `VISE <ver>` + `1 / N` footer, keyboard/gamepad/mouse navigation, and clean `Back` focus return) while keeping top-level entries such as `NativeQuit` (`Quit Game`) directly in the main Pause Menu.
+- **ViceHook `0.30.0` Compatibility & Bundled Kerosene `v0.14.5-alpha` (`compat/vicehook/`, `packaging/kerosene.json`):** adds full ViceHook `0.30.0` ABI support (including `animScene*` and `phoneReminders` exports), updates the offline bundled optional Kerosene payload to `v0.14.5-alpha`, and eliminates Kerosene input and frame-hitch conflicts.
+- **Live Phone Home Tile Badge API (`vise.gameui.phone.app_dot`, #429):** shows or clears the red notification dot on registered custom phone home tiles immediately when visible or on the next fill/page turn.
+- **Scripted GPS Route to Blip (`VISE::_START_GPS_ROUTE_TO_BLIP`, #424):** starts a scripted GPS route targeting a blip so GTA VI draws compass and world distance markers without disturbing the player's own waypoint ([`docs/gps-route.md`](docs/gps-route.md)).
+- **Thread-Safe `pause_close` GameUI API (`core/include/vise/game_ui.hpp`, `core/src/game_ui.cpp`, #440):** exposes `pause_close` via `UIAPPS::_CLOSE_ALL_UIAPPS` (`0x44F8570`) with fault isolation and availability tracking.
 
-- **`VISE::_START_GPS_ROUTE_TO_BLIP` (a mission's route with its distance):** starts a scripted GPS route whose target is a blip. In GPS slot 1 the game then draws the distance at that blip, on the compass and under its mark in the world (the objective style needs the modifier `0x11FE3AE6` for the latter), and the player's waypoint stays untouched. [`docs/gps-route.md`](docs/gps-route.md) says when a distance shows, in place of the note of #411.
+### Fixed
+
+- **Native `Message_Incoming` SMS Bubbles & Direct Chatroom Open on Up Arrow (`core/src/game_ui.cpp`):** renders incoming SMS HUD notifications in GTA VI's native light `Message_Incoming` speech bubble, snapshots active SMS notifications on Home registration before launcher start, and opens the sender's native 3D Phone chatroom directly on `Up Arrow` with working reply pills and clean `Back` navigation to the Inbox.
+- **Added TTPF Texture Base-Mip Residency (`plugins/vise-textures/`, #392):** requests base-mip residency for newly registered TTPF textures so modded props keep sharp textures at distance instead of falling back to blank/black placeholders under VODKA and LarpMoreBetter.
+- **Pause Menu Focus Re-Arming & Surviving Row Re-Bind (`core/src/game_ui.cpp`, #422, #430):** re-arms live Pause focus on `restore_focus` / mouse clicks and re-binds surviving custom row widgets after submenu hide.
+- **VISE Menu Vehicle Auto-Clean & Async 1.0.2.1 Weapon Ammo Refills (`plugins/vise-menu/`):** fixes Vehicle Auto-Clean decal removal and async 1.0.2.1 weapon ammo refills (Give Ammo / Refill Ammo).
+- **Hook Thread Suspension, AppContainer Log Fallback & Attached Image Consistency (`core/`, `plugins/vise-vfs/`, `plugins/vise-menu/`, #433):** skips `ERROR_ACCESS_DENIED` threads during hook suspension (#433), falls back to a writable `vise.log` path under AppContainer sandboxes, and shares Core's matched game image handle across VFS and VISE Menu with bounded attach retries.
+- **Pause-Map Strip Classes, QoL Intro-Skip Sampling, GCC 13/14 Build & Tooling (`core/`, `tools/`, #419, #425, #428, #441):** resolves missing pause-map strip classes on first group open, insets title-screen sampling and requires blue bias in `qol_worker.cpp` (#441), avoids a GCC 13/14 ICE when resetting `SmsThread` (#419), fixes Clang `-Werror` unused declaration warnings, reports unquoted native hashes in tooling (#425), and documents NPC outfit readback (#428).
 
 ## [0.9.7] - 2026-12-22
 
