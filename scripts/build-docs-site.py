@@ -85,6 +85,7 @@ PEDS_WORLD_SHOPS_PSIN_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "peds-world-sho
 SNAPMATIC_UI_VM_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "snapmatic-ui-vm-1.0.2.1.json"
 VEHICLE_PART_PARAMS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-part-params-1.0.2.1.json"
 VEHICLE_MOD_SHOP_UI_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-mod-shop-ui-1.0.2.1.json"
+RBF0_UI_AUX_RPF_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "rbf0-ui-and-aux-rpf-schemas-1.0.2.1.json"
 RE_DEEP_DIR = REPO_ROOT / "docs" / "re-deep"
 RELEASES_DIR = REPO_ROOT / "docs" / "releases"
 GAME_UI_FRAMEWORK_DOC = REPO_ROOT / "docs" / "game-ui-framework.md"
@@ -142,6 +143,7 @@ INDEXED_RE_DEEP_JSON_PATHS = (
     SNAPMATIC_UI_VM_RE_PATH,
     VEHICLE_PART_PARAMS_RE_PATH,
     VEHICLE_MOD_SHOP_UI_RE_PATH,
+    RBF0_UI_AUX_RPF_RE_PATH,
 )
 LANDMARKS_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "leonida_landmarks.hpp"
 
