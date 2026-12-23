@@ -610,6 +610,15 @@ constexpr DataPointerCheck phone_item_source_data_checks[] = {
 };
 
 // Optional, independently checked so a mismatch cannot disable manual navigation.
+constexpr uint32_t phone_queue_get_rva = 0x44D1120u;
+constexpr uint32_t phone_enqueue_rva = 0x1B96760u;
+constexpr SymbolSpec phone_queue_symbols[] = {
+    {"phone.queue.get", phone_queue_get_rva, "48 8B 05 81 38 95 05 C3"},
+    {"phone.queue.peek_get", 0x44D1140u, "E8 DB FF FF FF 48 89 C1 89 FA 49 89 F0"},
+    {"phone.queue.focus_push", 0x233A7BCu, "8B 56 40 E8 9C BF 85 FF"},
+    {"phone.queue.push", phone_enqueue_rva, "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 78 01 00 00"},
+    {"phone.queue.payload", 0x1B96E57u, "48 89 54 C8 10 C5 FA 6F 07 BF 01 00 00 00 C5 FA 7F 04 C8"},
+};
 constexpr SymbolSpec phone_flow_symbols[] = {
     {"phone.flow.layout", 0x06C70248u, "6D 26 22 3E 50 01 00 00 80 05 18 00 00 00 38 00 00 00 48 00 00 00 58 00 00 00"},
     {"phone.flow.start", phone_flow_start_rva, "56 57 53 48 83 EC 20 89 D6 48 89 CF E8 9F F4 42 FC 84 C0"},
@@ -5767,9 +5776,13 @@ void snapshot_phone_sms_for_launcher(GameUiRuntime& runtime) noexcept
     }
     if (blocked || !latest || !latest->contact_id || runtime.texture_sets_closing.load())
         return;
-    for (const auto& thread : runtime.phone_messenger_threads) {
+    for (auto& thread : runtime.phone_messenger_threads) {
         if (thread.active && thread.msg_count && thread.contact_id == latest->contact_id) {
-            runtime.phone_sms_open = {thread.conv_id, now + 2000u, false, true};
+            runtime.phone_sms_open = {thread.conv_id, now + 3000u, false, false,
+                                      GameUiRuntime::PhoneSmsOpen::Kick::focus, false, false,
+                                      latest->uid ? latest->uid : thread.conv_id};
+            runtime.phone_messenger_active_conv.store(thread.conv_id, std::memory_order_release);
+            thread.rendered_chat_generation = 0u;
             return;
         }
     }
@@ -5996,9 +6009,10 @@ void phone_unregister_checked(void* user)
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     // Keep an in-flight direct-Messenger transition alive if Home tears down
-    // while app_text_messenger_direct is still loading its child flow.
-    if (call.runtime->phone_sms_open.pending_launcher || call.runtime->phone_sms_open.entered ||
-        phone_now_ms() >= call.runtime->phone_sms_open.deadline)
+    // while app_text_messenger is still loading or handing off to UiTextMessengerApp.
+    if (!call.runtime->phone_sms_open.entered &&
+        (call.runtime->phone_sms_open.pending_launcher ||
+         phone_now_ms() >= call.runtime->phone_sms_open.deadline))
         cancel_phone_sms_open(*call.runtime);
     call.runtime->phone_focus = {};
     call.runtime->phone_accept = {};
@@ -11212,10 +11226,10 @@ uint32_t select_phone_sms_entry(GameUiRuntime& runtime, const PhoneFlowStart& ca
 {
     auto& request = runtime.phone_sms_open;
     const auto now = phone_now_ms();
-    uint32_t snapshotted_conv = 0u;
     if (call.id == phone_launcher_flow) {
-        if (request.pending_launcher && request.conv_id && now < request.deadline)
-            snapshotted_conv = request.conv_id;
+        if (request.conv_id && !request.entered && now < request.deadline &&
+            !phone_call_blocks_sms(runtime))
+            return entry;
         cancel_phone_sms_open(runtime);
     } else if (!request.conv_id || request.entered || request.pending_launcher) {
         return entry;
@@ -11243,36 +11257,165 @@ uint32_t select_phone_sms_entry(GameUiRuntime& runtime, const PhoneFlowStart& ca
             return entry;
         }
         request.entered = true;
+        request.kick = GameUiRuntime::PhoneSmsOpen::Kick::accept;
+        request.queued = false;
         return chatroom_entry;
     }
     if (latest && latest->contact_id) {
         for (auto& thread : runtime.phone_messenger_threads) {
             if (!thread.active || !thread.msg_count || thread.contact_id != latest->contact_id)
                 continue;
-            // Arm before forwarding. The child can start recursively, and the
-            // script can bind Messenger on either side of the child start.
-            request = {thread.conv_id, now + 3000u, false, false};
+            // Keep phone_launcher on its default entry so gamemodes.#script stays in
+            // lockstep while kick_phone_sms_messenger launches Messenger the moment
+            // enable_inputs goes high; app_text_messenger then enters directly at
+            // to_text_messenger_chatroom with zero Inbox flash and full VM binding.
+            request = {thread.conv_id, now + 3000u, false, false,
+                       GameUiRuntime::PhoneSmsOpen::Kick::focus, false, false,
+                       latest->uid ? latest->uid : thread.conv_id};
             runtime.phone_messenger_active_conv.store(thread.conv_id);
             thread.rendered_chat_generation = 0;
             for (auto& item : runtime.phone_notifications)
                 if (item.published && item.kind != PhoneNotificationKind::call)
                     item.expires = 0;
-            return direct_messenger_entry;
-        }
-    }
-    if (snapshotted_conv) {
-        const uint32_t slot = snapshotted_conv - GameUiRuntime::first_phone_messenger_id;
-        if (slot < runtime.phone_messenger_threads.size()) {
-            auto& thread = runtime.phone_messenger_threads[slot];
-            if (thread.active && thread.msg_count && thread.conv_id == snapshotted_conv) {
-                request = {thread.conv_id, now + 3000u, false, false};
-                runtime.phone_messenger_active_conv.store(thread.conv_id);
-                thread.rendered_chat_generation = 0;
-                return direct_messenger_entry;
-            }
+            return entry;
         }
     }
     return entry;
+}
+
+bool messenger_tile_focus(GameUiRuntime& runtime, PhoneUiEvent& focus)
+{
+    const auto home = runtime.phone_home.load(std::memory_order_acquire);
+    const auto& pages = runtime.phone_pages;
+    uint8_t inputs = 0u;
+    PhoneGrid grid{};
+    if (!home || runtime.phone_fill_active.load(std::memory_order_acquire) ||
+        (pages.grid_filled && pages.page_index != 0u) ||
+        !phone_read(home + phone_field_enable_inputs, inputs) || inputs != 1u ||
+        !read_phone_grid_bounds(runtime, home, grid))
+        return false;
+    const uint32_t stock = pages.grid_filled ? pages.stock_count : grid.count;
+    for (uint32_t i = 0; i < stock && i < grid.count; ++i) {
+        uint32_t id = 0, label = 0;
+        uint64_t item = 0, icon = 0;
+        uint8_t enabled = 0;
+        if (!read_phone_tile(grid, i, id, label, &enabled, &item) || enabled != 1u ||
+            !phone_read(item + phone_item_icon, icon))
+            continue;
+        if (icon == picture_key_for_name("APP_ICON_TEXT_MESSENGER") ||
+            icon == picture_key_for_name("APP_ICON_MESSAGE") ||
+            icon == picture_key_for_name("APP_ICON_TEXT_MESSENGER_SMALL")) {
+            focus = {phone_event_focus, i, id, 0, 0};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool messenger_inbox_ready(const GameUiRuntime& runtime)
+{
+    const uint64_t object = runtime.phone_messenger_obj.load(std::memory_order_acquire);
+    PhoneContactList conv_list{};
+    return object != 0u &&
+           read_phone_contact_vm_list(object, messenger_conv_list_field, conv_list) &&
+           conv_list.count != 0u;
+}
+
+// Drive the Cellphone script into Messenger (focus + launch) as soon as Home
+// accepts input, and then send one ACCEPT as soon as UiTextMessengerApp's
+// inbox list is populated so the script enters the chatroom view directly
+// while the phone is still rising into frame (no Home or Inbox flash).
+bool kick_phone_sms_messenger(PhoneContactPeek& call, const PhoneUiEvent* event)
+{
+    using Kick = GameUiRuntime::PhoneSmsOpen::Kick;
+    auto& runtime = *call.runtime;
+    auto& request = runtime.phone_sms_open;
+    if (!request.conv_id || request.pending_launcher ||
+        request.kick == Kick::none || request.kick == Kick::done)
+        return false;
+    const bool want_accept = request.kick == Kick::accept;
+    if (!want_accept) {
+        if (request.entered)
+            return false;
+        if (runtime.phone_messenger_obj.load(std::memory_order_acquire) != 0u) {
+            request.kick = Kick::accept;
+            request.queued = false;
+            return false;
+        }
+    }
+    const auto& game = runtime.game;
+    if (!game.phone_event_queue || !game.phone_enqueue || phone_call_blocks_sms(runtime) ||
+        runtime.phone_disabled.load(std::memory_order_acquire) ||
+        runtime.texture_sets_closing.load(std::memory_order_acquire) ||
+        phone_now_ms() >= request.deadline) {
+        request.kick = Kick::done;
+        request.queued = false;
+        return false;
+    }
+    const uint64_t token = 0x5649534500000000ull | request.token_id;
+    if (event) {
+        if (event->type != 0u || event->extra != token || !request.queued) {
+            // Wait for the stock Inbox list to focus its first stock row so
+            // app_text_messenger's script controller holds a valid selection
+            // before we dispatch ACCEPT.
+            if (want_accept && event->type == phone_event_focus &&
+                runtime.phone_messenger_obj.load(std::memory_order_acquire) != 0u &&
+                (event->hash < GameUiRuntime::first_phone_messenger_id ||
+                 event->hash >= GameUiRuntime::first_phone_messenger_id +
+                                    GameUiRuntime::phone_messenger_max_threads)) {
+                request.inbox_focused = true;
+            }
+            return false;
+        }
+        request.queued = false;
+        if (want_accept) {
+            if (!request.entered || !request.inbox_focused || !messenger_inbox_ready(runtime))
+                return true;
+            const PhoneUiEvent accept{phone_event_select, 0, phone_accept_hash_lower, 0, 0};
+            if (!phone_write(call.record, accept))
+                return true;
+            const uint32_t slot = request.conv_id - GameUiRuntime::first_phone_messenger_id;
+            if (slot < runtime.phone_messenger_threads.size() &&
+                runtime.phone_messenger_threads[slot].conv_id == request.conv_id)
+                runtime.phone_messenger_threads[slot].rendered_chat_generation = 0u;
+            request.kick = Kick::done;
+            report(runtime, "game ui phone: sms direct kick accept");
+            return true;
+        }
+        PhoneUiEvent next{};
+        if (!messenger_tile_focus(runtime, next))
+            return true;
+        if (request.kick == Kick::launch)
+            next = {phone_event_select, 0, phone_event_launch, 0, 0};
+        if (!phone_write(call.record, next))
+            return true;
+        char line[160]{};
+        if (request.kick == Kick::focus) {
+            request.kick = Kick::launch;
+            std::snprintf(line, sizeof(line),
+                          "game ui phone: sms direct kick focus slot=%u id=0x%08X",
+                          next.index, next.hash);
+        } else {
+            request.kick = Kick::accept;
+            std::snprintf(line, sizeof(line), "game ui phone: sms direct kick launch");
+        }
+        report(runtime, line);
+        return true;
+    }
+    if (request.queued)
+        return false;
+    if (want_accept) {
+        if (!request.entered || !request.inbox_focused || !messenger_inbox_ready(runtime))
+            return false;
+    } else {
+        PhoneUiEvent probe{};
+        if (!messenger_tile_focus(runtime, probe))
+            return false;
+    }
+    alignas(16) const PhoneUiEvent marker{0, 0, 0, 0, token};
+    if (void* queue = game.phone_event_queue())
+        request.queued = game.phone_enqueue(queue, phone_event_channel, &marker) != 0;
+    return false;
 }
 
 void phone_contact_peek_checked(void* user)
@@ -11284,6 +11427,8 @@ void phone_contact_peek_checked(void* user)
         return;
     PhoneUiEvent event{};
     if (has_event && !phone_read(call.record, event))
+        return;
+    if (has_event && kick_phone_sms_messenger(call, &event))
         return;
     const bool back = has_event && (event.hash == phone_exit_hash || event.hash == phone_back_hash);
     if (runtime.phone_sms_open.conv_id && (back || (!runtime.phone_sms_open.entered &&
@@ -11402,6 +11547,7 @@ void phone_contact_peek_checked(void* user)
         const uint32_t m_thread = phone_contact_thread(runtime);
         update_phone_messenger_chat(runtime, m_thread);
         update_phone_messenger(runtime, m_thread);
+        (void)kick_phone_sms_messenger(call, nullptr);
     }
 
     // Call is matched before a select, including a select whose hash is the Call
@@ -23157,6 +23303,15 @@ bool init_game_ui(
     runtime.phone_flow_symbols_ok = runtime.phone_event_symbols_ok &&
         verify_symbols(phone_flow_symbols, std::size(phone_flow_symbols), image_base,
                        image_size, flow_verified, flow_missing);
+    uint32_t queue_verified = 0u, queue_missing = 0u;
+    if (runtime.phone_event_symbols_ok &&
+        verify_symbols(phone_queue_symbols, std::size(phone_queue_symbols), image_base,
+                       image_size, queue_verified, queue_missing)) {
+        runtime.game.phone_event_queue =
+            reinterpret_cast<decltype(runtime.game.phone_event_queue)>(image_base + phone_queue_get_rva);
+        runtime.game.phone_enqueue =
+            reinterpret_cast<decltype(runtime.game.phone_enqueue)>(image_base + phone_enqueue_rva);
+    }
 
     uint32_t map_verified = 0u;
     uint32_t map_missing = 0u;

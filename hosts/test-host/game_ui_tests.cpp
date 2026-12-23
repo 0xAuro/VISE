@@ -7660,28 +7660,24 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     put(launcher, 0x3C, 1u);
     CHECK(launch(launcher, normal, normal));
     put(launcher, 0x3C, 2u);
-    g_fake.flow_result = 0;
-    CHECK(launch(launcher, normal, direct));
-    g_fake.flow_result = 1;
-    CHECK(launch(messenger, 0, 0) && dismiss());
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     runtime.phone_sms_open.deadline = 1;
     CHECK(launch(messenger, normal, normal) && dismiss());
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     CHECK(peek(back) == back && !runtime.phone_messenger_active_conv.load());
     CHECK(launch(messenger, normal, normal) && dismiss());
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_RINGING);
     CHECK(launch(messenger, 0, 0) && dismiss());
     runtime.phone_call_live_state.store(VISE_GAMEUI_PHONE_CALL_IDLE);
-    CHECK(notify(Kind::sms, 22) && launch(launcher, normal, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, normal, normal));
     CHECK(launch(messenger, 0x696A83F2u, 0x696A83F2u) && dismiss());
     CHECK(!runtime.phone_messenger_active_conv.load() && target.unread && !target.pending_open);
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     put(messenger, 0x3C, 1u);
     CHECK(launch(messenger, normal, normal) && dismiss());
     put(messenger, 0x3C, 2u);
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     g_fake.flow_result = 0;
     CHECK(launch(messenger, 0, chatroom));
     g_fake.flow_result = 1;
@@ -7694,7 +7690,7 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     game_ui_game_thread_tick(runtime);
     CHECK(notify(Kind::sms, 22)); // newest reuses the lower slot
     CHECK(runtime.phone_notifications[0].contact_id == 22);
-    CHECK(launch(launcher, normal, direct));
+    CHECK(launch(launcher, normal, normal));
     CHECK(runtime.phone_messenger_active_conv.load() == target.conv_id);
     CHECK(launch(other, 0, 0));
     game_ui_game_thread_tick(runtime);
@@ -7764,7 +7760,7 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     // Empty stock chat, with the app registering before the nested flow.
     game.phone_binding_registry = saved.phone_binding_registry;
     g_fake.phone_pool_used = 0;
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     game_ui_game_thread_tick(runtime);
     game.phone_binding_registry = nullptr;
     auto* app_class = ptr(app, 0);
@@ -7804,14 +7800,14 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     game.phone_binding_registry = saved.phone_binding_registry;
     g_fake.phone_pool_used = 0;
     CHECK(notify(Kind::sms, 22));
-    uint8_t home_obj[32]{};
+    uint8_t home_obj[160]{};
     uint8_t home_type[64]{};
     put(home_type, 0x18, 0x910D6A0Fu);
     put(home_obj, 0, home_type);
     bind(0x5AF9E133u, home_obj);
     game_ui_game_thread_tick(runtime);
     CHECK(!runtime.phone_notifications_live.load());
-    CHECK(launch(launcher, 0, direct));
+    CHECK(launch(launcher, 0, 0));
     unbind(home_obj);
     CHECK(launch(messenger, 0, chatroom));
     CHECK(game_ui_phone_messenger_poll_open(runtime, 22));
@@ -7821,7 +7817,7 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     // Registration may expose the header before the script allocates the list.
     game.phone_binding_registry = saved.phone_binding_registry;
     g_fake.phone_pool_used = 0;
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     CHECK(launch(messenger, 0, chatroom));
     game_ui_game_thread_tick(runtime);
     game.phone_binding_registry = nullptr;
@@ -7840,7 +7836,7 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     unbind(app);
     CHECK(!runtime.phone_messenger_active_conv.load() && launch(messenger, 0, 0));
     game.phone_binding_registry = saved.phone_binding_registry;
-    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, direct));
+    CHECK(notify(Kind::sms, 22) && launch(launcher, 0, 0));
     CHECK(game_ui_phone_messenger_remove(runtime, 22) == VISE_OK);
     CHECK(launch(messenger, normal, normal) && dismiss());
     CHECK(!game_ui_phone_messenger_poll_open(runtime, 22));

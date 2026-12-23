@@ -170,6 +170,8 @@ struct GameUiGame {
         void* src_plus_8,
         uint32_t new_count,
         int32_t scroll_mode) = nullptr;
+    void* (*phone_event_queue)() = nullptr;
+    uint8_t (*phone_enqueue)(void* queue, uint32_t channel, const void* event) = nullptr;
 
     // Game texture sets (see GameTextureSetCalls).
     GameTextureSetCalls texture_sets{};
@@ -814,10 +816,15 @@ struct GameUiRuntime {
     // A launcher and its streamed Messenger child can start on different ticks,
     // and Home can register (retiring HUD notices) right before launcher start.
     struct PhoneSmsOpen {
+        enum class Kick : uint8_t { none, focus, launch, accept, done };
         uint32_t conv_id = 0u;
         uint64_t deadline = 0u;
         bool entered = false;
         bool pending_launcher = false;
+        Kick kick = Kick::none;
+        bool queued = false;
+        bool inbox_focused = false;
+        uint32_t token_id = 0u;
     };
     PhoneSmsOpen phone_sms_open{}; // phone_mutex
 
