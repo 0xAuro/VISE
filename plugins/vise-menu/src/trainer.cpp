@@ -1138,6 +1138,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
 
 void Trainer::detach_host() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
     release_pause_quit_entry();
     unsubscribe_custom_anim_events();
     {
@@ -8801,8 +8802,24 @@ void Trainer::poll_quick_hotkeys() {
 }
 
 void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept {
-    menu_open_.store(menu_open, std::memory_order_release);
+    const bool was_open = menu_open_.exchange(menu_open, std::memory_order_acq_rel);
     menu_search_active_.store(search_active, std::memory_order_release);
+    // A bound row can pause with the menu already closed. Only an actual
+    // close releases it. Retry a transient write failure on overlay frames.
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if ((was_open && !menu_open) || game_pause_.resume_pending()) {
+        (void)game_pause_.set(false);
+    }
+}
+
+bool Trainer::game_paused() const noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return game_pause_.active();
+}
+
+void Trainer::resume_game() noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    (void)game_pause_.set(false);
 }
 
 void Trainer::set_open_menu_page(std::string_view page_id) {
@@ -9127,6 +9144,7 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
     unsubscribe_custom_anim_events();
     park_live_async_tasks();
     if (inv_.ready()) {
@@ -9228,7 +9246,6 @@ void Trainer::shutdown_restore() {
             vehicle_.god_mode = false;
             carry_.active = false;
             carry_.is_vehicle = false;
-            misc_.game_paused = false;
             fx_.night_vision = false;
             fx_.thermal_vision = false;
             fx_.suspend_postfx = false;
@@ -9750,7 +9767,6 @@ void Trainer::shutdown_restore() {
     if (was_reveal_map) {
         inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, false);
     }
-    inv_.call<void>(natives::hash::SET_GAME_PAUSED, false);
     inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
     inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, true);
     {
@@ -9763,7 +9779,6 @@ void Trainer::shutdown_restore() {
         camera_.first_person = false;
         misc_.hide_hud = false;
         misc_.hide_minimap = false;
-        misc_.game_paused = false;
         world_.wetness_override = 0.0f;
         world_.wind_speed = 0.0f;
         world_.freeze_time = false;
@@ -10069,6 +10084,7 @@ bool Trainer::save_settings(const MenuSettings& settings) {
 }
 
 void Trainer::reset_settings_to_defaults() {
+    resume_game();
     const MenuSettings defaults{};
     const TrainerPreferences default_prefs{};
     {
@@ -17995,10 +18011,13 @@ MenuPage Trainer::build_misc_page() {
             });
         }));
 
-    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", mst.game_paused,
+    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", game_paused(),
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); misc_.game_paused = v; }
-            enqueue([this, v]() { inv_.call<void>(natives::hash::SET_GAME_PAUSED, v); });
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                if (shutting_down_.load(std::memory_order_acquire) || game_pause_.set(v)) return;
+            }
+            notify(v ? "Game pause unavailable" : "Could not resume game yet. Retrying.");
         }));
 
     return p;

@@ -4442,6 +4442,18 @@ void test_row_key_bindings_portable() {
         live.natives_ready = true;
         RowBindingPoller poller{};
 
+        {
+            auto paused = live;
+            paused.natives_ready = false;
+            paused.allow_resume = true;
+            auto bindings = b;
+            bindings[0].row_id = make_row_id("misc", "Pause Game");
+            keys[0x78] = keys[0x7A] = true; // Resume and an unrelated on-foot action.
+            const auto result = poller.poll(bindings, paused, down);
+            CHECK(result.fired.size() == 1u && result.fired[0] == 0u);
+            keys[0x78] = keys[0x7A] = false;
+        }
+
         CHECK(poller.poll(b, live, down).fired.empty());
         keys[0x78] = true;                                   // F9 down
         auto r = poller.poll(b, live, down);

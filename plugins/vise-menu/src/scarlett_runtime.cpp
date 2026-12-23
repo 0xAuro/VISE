@@ -2362,10 +2362,55 @@ bool unlock_protagonist_relationship_level() noexcept {
     return safe_write_bytes(mgr + lock_offset, &zero, sizeof(zero));
 }
 
-// ---------------------------------------------------------------------------
-// Clock Pause Safety Wrapper (CLOCK::PAUSE_CLOCK null-handler crash guard)
-// ---------------------------------------------------------------------------
+// SET_GAME_PAUSED (1.0.2.1, inner 0x03E96360) also walks the live script
+// table at 0x029D5E60/0x029D5EB0. Never do that from the overlay, or suspend
+// the very scripts needed to drain the menu queue. The frame timer consumes
+// these two one-shot requests at 0x022265D7 before checking user pause.
+static bool request_timer_pause(uintptr_t base, bool paused) noexcept {
+    constexpr uintptr_t kRequests = 0x0744627Au;
+    constexpr uintptr_t kUserPause = 0x0ABBE2E0u;
+    // Verify both MOV byte pairs including their RIP-relative destinations.
+    constexpr uint8_t writers[] = {
+        0xC6,0x05,0x23,0xF8,0x21,0x05,0x01, 0xC6,0x05,0x1D,0xF8,0x21,0x05,0x00, 0xC3,0xCC,
+        0xC6,0x05,0x13,0xF8,0x21,0x05,0x00, 0xC6,0x05,0x0D,0xF8,0x21,0x05,0x01, 0xC3
+    };
+    WritableRegionCache region{};
+    if ((base & 1u) || !matches_code_prologue(base, 0x02226A50u, writers, sizeof(writers)) ||
+        !is_writable_region_cached(base + kRequests, sizeof(short), region)) {
+        return false;
+    }
+    uint8_t applied = 0;
+    if (paused && (!safe_read(base + kUserPause, applied) || applied != 0)) return false;
+    auto* requests = reinterpret_cast<volatile short*>(base + kRequests);
+#if defined(_MSC_VER)
+    __try {
+#endif
+        // Publish both bytes together. OFF also cancels an unconsumed ON.
+        if (paused) return InterlockedCompareExchange16(requests, 0x0001, 0) == 0;
+        InterlockedExchange16(requests, 0x0100);
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
 
+bool GamePause::set(bool paused) noexcept {
+    if (paused == active()) return true;
+    // Retain the validated image for release, even during implicit DLL detach
+    // when the global image cache may already have been destroyed.
+    const uintptr_t base = paused ? game_image_base() : base_;
+    if (!request_timer_pause(base, paused)) {
+        resume_pending_ = !paused;
+        return false;
+    }
+    base_ = paused ? base : 0;
+    resume_pending_ = false;
+    return true;
+}
+
+// Clock Pause Safety Wrapper (CLOCK::PAUSE_CLOCK null-handler crash guard)
 bool set_clock_paused_safe(const natives::Invoker& inv, bool paused) noexcept {
     const uintptr_t base = game_image_base();
     if (base == 0u) {

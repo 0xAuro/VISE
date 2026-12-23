@@ -20,6 +20,7 @@
 #include <vise_story.hpp>
 
 #include <imgui.h>
+#include <Windows.h>
 
 #include <array>
 #include <atomic>
@@ -15797,6 +15798,93 @@ void test_banner_render_vertices() {
     ImGui::DestroyContext(ctx);
 }
 
+void test_pause_without_script_ticks() {
+    // Reserve the title's address range, committing only the two writer stubs,
+    // the timer requests and the applied user pause byte.
+    constexpr size_t size = 0xB06D000u;
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(base != nullptr);
+    if (!base) return;
+    constexpr uint8_t writers[] = {
+        0xc6,0x05,0x23,0xf8,0x21,0x05,0x01,0xc6,0x05,0x1d,0xf8,0x21,0x05,0x00,0xc3,0xcc,
+        0xc6,0x05,0x13,0xf8,0x21,0x05,0x00,0xc6,0x05,0x0d,0xf8,0x21,0x05,0x01,0xc3
+    };
+    auto* code = base + 0x2226A50;
+    auto* requests = base + 0x744627A;
+    auto* paused = base + 0xABBE2E0;
+    if (!VirtualAlloc(code, sizeof(writers), MEM_COMMIT, PAGE_READWRITE) ||
+        !VirtualAlloc(requests, 2, MEM_COMMIT, PAGE_READWRITE) ||
+        !VirtualAlloc(paused, 2, MEM_COMMIT, PAGE_READWRITE)) {
+        CHECK(false);
+        VirtualFree(base, 0, MEM_RELEASE);
+        return;
+    }
+    vise_menu::scarlett::set_host_target_image(reinterpret_cast<uintptr_t>(base), size, 0x6AF783D4u);
+    {
+        vise_menu::Trainer trainer;
+        trainer.set_menu_input_state(true, false);
+        trainer.on_script_tick(0.016);
+        // No further script dispatch. Model the two one-shot requests consumed
+        // by the frame timer independently of the script scheduler.
+        const auto consume = [&](bool value) {
+            CHECK(requests[0] == (value ? 1 : 0));
+            CHECK(requests[1] == (value ? 0 : 1));
+            if (requests[0]) *paused = 1;
+            if (requests[1]) *paused = 0;
+            requests[0] = requests[1] = 0;
+        };
+        const auto row = [&]() {
+            auto page = trainer.build_page("misc");
+            for (auto& r : page.rows) {
+                if (r.label == "Pause Game") return r;
+            }
+            CHECK(false);
+            return vise_menu::MenuRow{};
+        };
+        auto toggle = row().on_toggle;
+        CHECK(toggle);
+        if (toggle) {
+            toggle(true); // Unknown code must fail closed.
+            CHECK(!row().bool_val && !requests[0]);
+            std::memcpy(code, writers, sizeof(writers));
+            *paused = 1;
+            toggle(true); // Never take ownership of another pause.
+            toggle(false);
+            CHECK(!row().bool_val && !requests[0] && !requests[1]);
+            *paused = 0;
+            toggle(true);
+            consume(true);
+            CHECK(row().bool_val);
+            toggle(false);
+            consume(false);
+            CHECK(!row().bool_val);
+            toggle(true);
+            toggle(false); // Cancel before the timer consumes ON.
+            consume(false);
+            toggle(true);
+            consume(true);
+            DWORD old = 0;
+            CHECK(VirtualProtect(requests, 2, PAGE_READONLY, &old));
+            trainer.set_menu_input_state(false, false);
+            CHECK(row().bool_val);
+            CHECK(VirtualProtect(requests, 2, PAGE_READWRITE, &old));
+            trainer.set_menu_input_state(false, false);
+            consume(false);
+            CHECK(!row().bool_val);
+            toggle(true);
+            consume(true);
+            trainer.reset_settings_to_defaults();
+            consume(false);
+            toggle(true);
+            consume(true);
+            trainer.shutdown_restore();
+            consume(false);
+        }
+    }
+    vise_menu::scarlett::clear_host_target_image();
+    VirtualFree(base, 0, MEM_RELEASE);
+}
+
 void test_pause_quit_row_registration_and_toggle() {
     struct MockPauseHost {
         int register_calls = 0;
@@ -16408,6 +16496,7 @@ int main() {
     test_story_flow_page_gate_and_pass();
     test_playstation_hints_and_controller_diagnostics();
     test_row_key_bindings_menu_ui();
+    test_pause_without_script_ticks();
     test_pause_quit_row_registration_and_toggle();
     test_world_chaos_menu();
 

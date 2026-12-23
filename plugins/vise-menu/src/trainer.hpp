@@ -586,6 +586,8 @@ public:
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
+    [[nodiscard]] bool game_paused() const noexcept;
+    void resume_game() noexcept;
     // Overlay thread publishes the page currently on screen. The script thread
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
@@ -1054,7 +1056,6 @@ private:
     struct MiscState {
         bool hide_hud = false;
         bool hide_minimap = false;
-        bool game_paused = false;
     };
 
     enum class SpawnPhase {
@@ -1650,6 +1651,7 @@ private:
     chaos_logic::Config chaos_{};
     BodyguardState bodyguard_cfg_{};
     MiscState misc_{};
+    scarlett::GamePause game_pause_;
     MenuSettings settings_{};
     // -1 until Settings reads vise.ini. 0 off, 1 on.
     mutable std::atomic<int> update_reminder_cache_{-1};

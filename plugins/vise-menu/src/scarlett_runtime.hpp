@@ -269,6 +269,24 @@ inline constexpr uint32_t kPersCharLucia = 0xD058819Fu; // joaat32("player_lucia
 // current byte is a boolean (0 or 1), and writes 0 under SEH.
 [[nodiscard]] bool unlock_protagonist_relationship_level() noexcept;
 
+// Own only the world timer pause requested by this menu. Trainer serializes
+// changes with its state mutex. No script dispatch is needed for either edge.
+class GamePause {
+public:
+    GamePause() = default;
+    GamePause(const GamePause&) = delete;
+    GamePause& operator=(const GamePause&) = delete;
+    ~GamePause() { (void)set(false); }
+
+    [[nodiscard]] bool active() const noexcept { return base_ != 0; }
+    [[nodiscard]] bool resume_pending() const noexcept { return resume_pending_; }
+    [[nodiscard]] bool set(bool paused) noexcept;
+
+private:
+    uintptr_t base_ = 0;
+    bool resume_pending_ = false;
+};
+
 // ---------------------------------------------------------------------------
 // Clock Pause Safety Wrapper (GTA VI 1.0.2.1 CLOCK::PAUSE_CLOCK guard)
 // CLOCK::PAUSE_CLOCK (0x03CD53C0 -> 0x03CE0480 -> 0x029974E0) acquires the
