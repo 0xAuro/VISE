@@ -333,16 +333,21 @@ bool ensure_hook()
     return true;
 }
 
-// False only when the title's kit store (0x01A67880) answers that it has no
-// such kit, which it also does while it is still loading. Takes no game lock.
-bool kit_may_exist(uint32_t kit) noexcept
+enum class KitState : uint8_t {
+    missing, // the store has no such kit, or is still loading
+    present,
+    unknown, // the check is not offered on this build, or it faulted
+};
+
+// Asks the title's kit store (0x01A67880). Takes no game lock.
+KitState kit_state(uint32_t kit) noexcept
 {
     State* s = g_state;
     constexpr uintptr_t kit_exists_rva = 0x01A67880u;
     constexpr std::array<uint8_t, 5> kit_exists_bytes{0x48, 0x83, 0xEC, 0x28, 0xE8};
     if (!native_clothing::bytes_match(s->base, s->image_size, kit_exists_rva, kit_exists_bytes.data(),
                                       kit_exists_bytes.size()))
-        return true;
+        return KitState::unknown;
     struct KitProbe {
         uintptr_t base;
         uint32_t kit;
@@ -355,7 +360,9 @@ bool kit_may_exist(uint32_t kit) noexcept
             p.exists = reinterpret_cast<KitFn>(p.base + kit_exists_rva)(0u, p.kit);
         },
         &kp);
-    return kr.faulted || kp.exists != 0u;
+    if (kr.faulted)
+        return KitState::unknown;
+    return kp.exists != 0u ? KitState::present : KitState::missing;
 }
 
 // Script thread: gives a preloaded item its own kit once the store has it.
@@ -364,8 +371,8 @@ void refresh_kit(ModItem& item) noexcept
     if (!item.kit_pending.load(std::memory_order_acquire))
         return;
     const uint32_t hash = item.hash.load(std::memory_order_relaxed);
-    if (!kit_may_exist(hash))
-        return;
+    if (kit_state(hash) != KitState::present)
+        return; // still pending: the next call asks again
     // Loaded items point at this record: one aligned store.
     std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(item.entry + 0x08u + 0x28u))
         .store(hash, std::memory_order_release);
@@ -418,7 +425,7 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     std::memcpy(entry + 0x08u + 0x08u, &hash, 4u);
     uint32_t template_kit = 0u;
     std::memcpy(&template_kit, entry + 0x08u + 0x28u, 4u);
-    const bool hash_has_kit = template_kit == 0u || kit_may_exist(hash);
+    const bool hash_has_kit = template_kit == 0u || kit_state(hash) != KitState::missing;
     if (hash_has_kit)
         std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
     s->items[n].entry = entry;
@@ -2163,7 +2170,7 @@ void shutdown_native_items() noexcept
 void keep_native_items() noexcept
 {
     State* s = g_state;
-    if (!s || !s->ui_ok || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
+    if (!s || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
         return;
     const uint64_t now = ::GetTickCount64();
     if (now - s->last_keep_ms < 1000u)
@@ -2180,6 +2187,8 @@ void keep_native_items() noexcept
                  it.hash.load(std::memory_order_relaxed));
         }
     }
+    if (!s->ui_ok)
+        return; // the rest keeps the UI data clones
     static KeepCall c; // script thread only
     c.base = s->base;
     c.count = 0u;

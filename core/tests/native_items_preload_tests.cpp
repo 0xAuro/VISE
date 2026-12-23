@@ -47,6 +47,7 @@ constexpr uint32_t item_a = 0x40A95A00u;
 constexpr uint32_t item_late = 0x40A95A01u;
 constexpr uint32_t item_shared = 0x40A95A02u;
 constexpr uint32_t item_restart = 0x40A95A03u;
+constexpr uint32_t item_script = 0x40A95A04u;
 constexpr uint32_t item_unlisted = 0x40A95AA4u;
 constexpr uint32_t template_kit = 0x11111111u;
 
@@ -56,6 +57,8 @@ struct Entry {
 
 std::atomic<bool> g_late_loaded{false};
 std::atomic<bool> g_kits_loaded{false};
+std::atomic<bool> g_kit_faults{false};
+std::atomic<int> g_kit_fault_count{0};
 Entry g_template;
 Entry g_late;
 
@@ -77,6 +80,10 @@ void* fake_lookup(void*, uint32_t hash)
 
 void* fake_kit(uint8_t, uint32_t kit)
 {
+    if (g_kit_faults.load()) {
+        ++g_kit_fault_count;
+        ::RaiseException(static_cast<DWORD>(EXCEPTION_ACCESS_VIOLATION), 0u, 0u, nullptr);
+    }
     return g_kits_loaded.load() && kit != item_late ? &g_template : nullptr;
 }
 
@@ -146,6 +153,14 @@ void run()
     put(base, kit_rva, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x0B, 0, 0, 0, 0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0,
                         0x48, 0x83, 0xC4, 0x28, 0xC3, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0});
     put_ptr(base + kit_rva + 22u, reinterpret_cast<const void*>(&fake_kit));
+    // Unwind info for its sub rsp,28h, so a fault in fake_kit can be caught.
+    constexpr uintptr_t kit_unwind_rva = kit_rva + 0x40u;
+    put(base, kit_unwind_rva, {0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00});
+    static RUNTIME_FUNCTION kit_function{};
+    kit_function.BeginAddress = static_cast<DWORD>(kit_rva);
+    kit_function.EndAddress = static_cast<DWORD>(kit_rva + 0x14u);
+    kit_function.UnwindData = static_cast<DWORD>(kit_unwind_rva);
+    CHECK(::RtlAddFunctionTable(&kit_function, 1u, reinterpret_cast<DWORD64>(base)) != FALSE);
     // The other functions register_native_items checks; never called here.
     put(base, 0x02EBAE30u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x79, 0x60});
     put(base, 0x05416470u, {0x48, 0x83, 0x3A, 0x00, 0x74, 0x18, 0x48, 0x83, 0x7A, 0x08, 0x00, 0x49, 0x89, 0xD0,
@@ -164,8 +179,8 @@ void run()
     CHECK(::_wfopen_s(&f, path.c_str(), L"wb") == 0 && f);
     if (!f)
         return;
-    std::fprintf(f, "%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n", item_a, template_hash, item_late, late_template,
-                 item_shared, template_hash, item_restart, template_hash);
+    std::fprintf(f, "%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n", item_a, template_hash, item_late,
+                 late_template, item_shared, template_hash, item_restart, template_hash, item_script, template_hash);
     std::fclose(f);
 
     vise::core::NativeRegistry registry;
@@ -197,12 +212,37 @@ void run()
         CHECK(lookup(base, item_a) == a);     // the same record every time
     }
 
-    // The script adds the item later: same record, now with its own kit.
+    void* scripted = lookup(base, item_script);
+    CHECK(scripted != nullptr);
+    if (scripted)
+        CHECK(u32(scripted, 0x28u) == template_kit);
+
+    // A kit check that faults says nothing about the kit: the template's stays
+    // and the item is asked about again. Maintenance runs although this image
+    // has no game allocator, so no UI data cloning.
     g_kits_loaded.store(true);
+    g_kit_faults.store(true);
+    vise::core::keep_native_items();
+    CHECK(g_kit_fault_count.load() == 2); // item_a and item_script
     CHECK(item_info_add(registry, item_a, template_hash) == 1);
+    CHECK(g_kit_fault_count.load() == 3);
+    if (a)
+        CHECK(u32(a, 0x28u) == template_kit);
+    g_kit_faults.store(false);
+
+    // The script adds the item later: same record, now with its own kit.
+    CHECK(item_info_add(registry, item_script, template_hash) == 1);
+    if (scripted)
+        CHECK(u32(scripted, 0x28u) == item_script);
+    CHECK(lookup(base, item_script) == scripted);
+
+    // Without a script, maintenance (at most once a second) does it.
+    ::Sleep(1100u);
+    vise::core::keep_native_items();
     if (a)
         CHECK(u32(a, 0x28u) == item_a);
     CHECK(lookup(base, item_a) == a);
+    CHECK(logged("40A95A00: own clothing kit loaded") == 1);
 
     // Template not loaded yet: no item, one warning, and it works later.
     CHECK(lookup(base, item_late) == nullptr);
