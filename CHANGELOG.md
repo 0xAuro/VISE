@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Mod clothing lost in the startup auto-load (`core/src/native_items.cpp`):** items listed with `VISE::_ITEM_INFO_PRELOAD` were registered from a hook on the item loader, but the game skips a saved item before the loader when the item info lookup doesn't know it. The lookup hook now registers a listed item when the game asks for it, and gives it its own clothing kit once the kit store has loaded.
+- **Quoted `vise.ini` values keep `#` and `;`:** a value such as `token = "ab#cd"` in `[dev_bridge]` was cut at the `#` and loaded as `"ab` without an error. Comment characters are now only honoured outside the quotes, also for `[tracer]` `log_file`.
+- **A refused `[dev_bridge]` `token` no longer opens the bridge without authentication:** the bridge now stays off unless a valid token is supplied.
 
 ## [0.9.8] - 2026-12-23
 

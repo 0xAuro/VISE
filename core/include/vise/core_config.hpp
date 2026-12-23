@@ -95,6 +95,8 @@ struct CoreConfig {
     bool dev_bridge_enabled = false;
     uint16_t dev_bridge_port = dev_bridge_default_port;
     std::string dev_bridge_token;
+    // A token was configured but refused. The bridge must not start without one.
+    bool dev_bridge_token_rejected = false;
 };
 
 struct CoreConfigResult {
@@ -104,6 +106,9 @@ struct CoreConfigResult {
     std::string error;
 };
 
+// Trims one vise.ini line and drops its `#` or `;` comment, keeping either
+// character when it is part of a "quoted value".
+std::string_view strip_config_comment(std::string_view line) noexcept;
 CoreConfigResult parse_core_config(std::string_view ini_text);
 CoreConfigResult load_core_config_file(const std::filesystem::path& path);
 void apply_dev_bridge_env_overrides(CoreConfig& config);

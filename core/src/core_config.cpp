@@ -90,14 +90,6 @@ std::string_view trim_ascii(std::string_view text) noexcept
     return text;
 }
 
-std::string_view strip_inline_comment(std::string_view line) noexcept
-{
-    const std::size_t pos = line.find_first_of("#;");
-    if (pos != std::string_view::npos)
-        line = line.substr(0u, pos);
-    return trim_ascii(line);
-}
-
 std::string to_ascii_lower(std::string_view text)
 {
     std::string out;
@@ -255,6 +247,26 @@ CoreConfigResult make_error(std::size_t line_number, std::string_view message)
 
 } // namespace
 
+std::string_view strip_config_comment(std::string_view line) noexcept
+{
+    const std::size_t comment = line.find_first_of("#;");
+    const std::size_t eq = line.find('=');
+    // `#` and `;` are ordinary characters inside a "quoted value". The closing
+    // quote is the first one followed only by blanks, a comment, or nothing.
+    if (comment != std::string_view::npos && eq < comment) {
+        const std::size_t open = line.find_first_not_of(" \t\r", eq + 1u);
+        if (open != std::string_view::npos && line[open] == '"') {
+            for (std::size_t close = line.find('"', open + 1u); close != std::string_view::npos;
+                 close = line.find('"', close + 1u)) {
+                const std::size_t next = line.find_first_not_of(" \t\r", close + 1u);
+                if (next == std::string_view::npos || line[next] == '#' || line[next] == ';')
+                    return trim_ascii(line.substr(0u, close + 1u));
+            }
+        }
+    }
+    return trim_ascii(line.substr(0u, comment));
+}
+
 CoreConfigResult parse_core_config(std::string_view ini_text)
 {
     if (ini_text.size() > max_config_file_bytes) {
@@ -307,7 +319,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
             offset = newline + 1u;
         }
 
-        const std::string_view line = strip_inline_comment(raw_line);
+        const std::string_view line = strip_config_comment(raw_line);
         if (line.empty())
             continue;
 
@@ -354,7 +366,9 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
             if (key == "token") {
                 const std::string_view unquoted = unquote_ascii(value);
                 if (!is_valid_dev_bridge_token(unquoted)) {
-                    note(line_number, "dev_bridge token contains control characters or exceeds 512 bytes");
+                    note(line_number, "dev_bridge token contains control characters or exceeds 512 bytes"
+                                      "; the bridge stays off without a valid token");
+                    parsed.dev_bridge_token_rejected = true;
                     continue;
                 }
                 parsed.dev_bridge_token.assign(unquoted.data(), unquoted.size());
@@ -649,6 +663,9 @@ void apply_dev_bridge_env_overrides(CoreConfig& config)
         if (is_valid_dev_bridge_token(trimmed))
             config.dev_bridge_token.assign(trimmed.data(), trimmed.size());
     }
+    // An empty token means "no authentication", so a refused one must not become that.
+    if (config.dev_bridge_token_rejected && config.dev_bridge_token.empty())
+        config.dev_bridge_enabled = false;
 }
 
 } // namespace vise::core

@@ -393,6 +393,37 @@ bool test_reject_path_traversal_and_absolute_paths()
     return true;
 }
 
+bool test_quoted_values_keep_comment_characters()
+{
+    const auto token = [](std::string_view line) {
+        const auto result = parse_core_config("[dev_bridge]\n" + std::string(line) + "\n");
+        return result.ok ? result.config.dev_bridge_token : std::string("<error>");
+    };
+    CHECK(token("token = \"ab#cd;ef\"") == "ab#cd;ef");
+    CHECK(token("token = \"ab#cd\"  # trailing \"comment\"") == "ab#cd");
+    CHECK(token("token=\"#\";comment") == "#");
+    CHECK(token("token = \"\" # empty") == "");
+    CHECK(token("token = \"a \"b\" #c\"") == "a \"b");
+    CHECK(token("token = plain # comment") == "plain");
+    CHECK(token("token = \"open # comment") == "\"open");
+    CHECK(token("# token = \"commented#out\"") == "");
+    return true;
+}
+
+bool test_refused_token_keeps_the_bridge_off()
+{
+    for (const std::string& token : {std::string("\"a#\x01\""), "\"#" + std::string(600, 'a') + "\""}) {
+        auto result = parse_core_config("[dev_bridge]\nenabled = true\ntoken = " + token + "\n");
+        CHECK(!result.ok);
+        vise::core::apply_dev_bridge_env_overrides(result.config);
+        CHECK(!result.config.dev_bridge_enabled);
+    }
+    auto open = parse_core_config("[dev_bridge]\nenabled = true\ntoken = \"\"\n");
+    vise::core::apply_dev_bridge_env_overrides(open.config);
+    CHECK(open.config.dev_bridge_enabled);
+    return true;
+}
+
 bool test_bad_lines_keep_the_other_settings()
 {
     const auto result = parse_core_config(
@@ -617,6 +648,10 @@ int main()
     if (!test_plugin_watch_config())
         return 1;
     if (!test_reject_path_traversal_and_absolute_paths())
+        return 1;
+    if (!test_quoted_values_keep_comment_characters())
+        return 1;
+    if (!test_refused_token_keeps_the_bridge_off())
         return 1;
     if (!test_bad_lines_keep_the_other_settings())
         return 1;
