@@ -9,7 +9,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
-#include <sstream>
 #include <system_error>
 #include <utility>
 
@@ -68,11 +67,7 @@ bool is_safe_locale_file(const std::filesystem::path& p) noexcept {
     }
     std::error_code ec;
     const auto st = std::filesystem::symlink_status(p, ec);
-    if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
-        return false;
-    }
-    const auto sz = std::filesystem::file_size(p, ec);
-    return !ec && sz > 0u && sz <= kMaxLocaleFileBytes;
+    return !ec && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st);
 }
 
 bool ensure_locales_dir(const std::filesystem::path& dir) {
@@ -2441,8 +2436,14 @@ void MenuI18n::refresh_locales() {
     refresh_locales_locked();
 }
 
+std::vector<std::string> MenuI18n::take_load_warnings() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return std::exchange(load_warnings_, {});
+}
+
 void MenuI18n::refresh_locales_locked() {
     overrides_.clear();
+    load_warnings_.clear();
     if (ensure_locales_dir(locales_dir_)) {
         std::error_code ec;
         for (auto entry = std::filesystem::directory_iterator(locales_dir_, ec);
@@ -2456,20 +2457,36 @@ void MenuI18n::refresh_locales_locked() {
             if (ext != ".json" || !is_safe_locale_file(p)) {
                 continue;
             }
+            const auto warn = [&](const std::string& reason) {
+                load_warnings_.push_back("vise-menu: skipping locale " + p.filename().string() + " (" + reason + ")");
+            };
+            std::error_code size_error;
+            const auto bytes = std::filesystem::file_size(p, size_error);
+            if (size_error) {
+                warn("cannot determine file size");
+                continue;
+            }
+            if (bytes > kMaxLocaleFileBytes) {
+                warn(std::to_string(bytes) + " bytes exceeds limit of " +
+                     std::to_string(kMaxLocaleFileBytes) + " bytes");
+                continue;
+            }
             const std::string raw_stem = p.stem().string();
             const std::string code = sanitize_language_code(raw_stem);
             if (code.empty()) {
                 continue;
             }
             std::ifstream ifs(p, std::ios::binary);
-            if (!ifs) {
+            std::string raw(static_cast<std::size_t>(bytes), '\0');
+            if (!ifs.read(raw.data(), static_cast<std::streamsize>(bytes)) ||
+                ifs.peek() != std::char_traits<char>::eof()) {
+                warn("read failed or file size changed");
                 continue;
             }
-            std::ostringstream ss;
-            ss << ifs.rdbuf();
             std::unordered_map<std::string, std::string> strings;
             std::string display_name;
-            if (!parse_locale_json(ss.str(), strings, display_name)) {
+            if (!parse_locale_json(raw, strings, display_name)) {
+                warn("invalid locale JSON");
                 continue;
             }
             if (display_name.empty()) {
