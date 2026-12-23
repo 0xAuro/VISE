@@ -5,7 +5,9 @@
 // can edit them. Header-only, C++20, no third-party dependencies.
 //
 // Chunk framing and the 0x3FAC7125 signed-byte Jenkins checksum match the
-// 1.0.2.1 on-disk layout (LSCH / LENM / LRSC and the PMAP chain).
+// 1.0.2.1 on-disk layout. Local blobs use LSCH / LENM / LRSC. Portable blobs
+// use PMAP / PSCH / PSIG / optional STDN / STNS. PSCH definitions are
+// byte-swapped with the 0x002948A0 remap before the same emitter runs.
 
 #include <cctype>
 #include <charconv>
@@ -52,6 +54,27 @@ struct TranscodeResult {
 };
 
 namespace detail {
+
+inline bool read_be16(std::string_view bytes, std::size_t offset, std::uint16_t& out) noexcept {
+    if (offset > bytes.size() || bytes.size() - offset < 2u) {
+        return false;
+    }
+    const auto* p = reinterpret_cast<const unsigned char*>(bytes.data() + offset);
+    out = static_cast<std::uint16_t>((static_cast<unsigned>(p[0]) << 8) | static_cast<unsigned>(p[1]));
+    return true;
+}
+
+inline bool read_be64(std::string_view bytes, std::size_t offset, std::uint64_t& out) noexcept {
+    if (offset > bytes.size() || bytes.size() - offset < 8u) {
+        return false;
+    }
+    const auto* p = reinterpret_cast<const unsigned char*>(bytes.data() + offset);
+    out = 0u;
+    for (int i = 0; i < 8; ++i) {
+        out = (out << 8) | static_cast<std::uint64_t>(p[i]);
+    }
+    return true;
+}
 
 inline bool read_be32(std::string_view bytes, std::size_t offset, std::uint32_t& out) noexcept {
     if (offset > bytes.size() || bytes.size() - offset < 4u) {
@@ -224,6 +247,7 @@ struct MemberRec {
 
 struct StructRec {
     std::uint32_t name_hash = 0u;
+    std::uint32_t aux_hash = 0u;
     std::uint32_t size = 0u;
     std::uint16_t member_count = 0u;
     std::size_t member_begin = 0u;
@@ -236,6 +260,7 @@ struct EnumValue {
 
 struct EnumRec {
     std::uint32_t name_hash = 0u;
+    std::uint32_t aux_hash = 0u;
     std::vector<EnumValue> values;
 };
 
@@ -276,6 +301,84 @@ inline int field_width(std::uint8_t type) noexcept {
         return 16;
     default:
         return 0;
+    }
+}
+
+inline std::uint8_t remap_disk_type(std::uint8_t disk, std::uint8_t selector) noexcept {
+    const unsigned sel = static_cast<unsigned>(selector) & 0x3Fu;
+    switch (disk) {
+    case 0x0B: {
+        static constexpr std::uint8_t kTable[] = {0x40, 0x42, 0x42, 0x44, 0x45, 0x47, 0x49, 0x4A,
+                                                  0x4A, 0x4A, 0x4B, 0x4D, 0x4D, 0x4E, 0x4F, 0x4F};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x0C: {
+        static constexpr std::uint8_t kTable[] = {0x05, 0x07, 0x07, 0x07, 0x07, 0x0C, 0x0A};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x0D: {
+        static constexpr std::uint8_t kTable[] = {0x52, 0x53, 0x50, 0x58, 0x50, 0x56, 0x5A,
+                                                  0x5A, 0x5A, 0x00, 0x5C, 0x54, 0x5E};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x0E: {
+        static constexpr std::uint8_t kTable[] = {0x69, 0x62, 0x61, 0x60};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x0F: {
+        static constexpr std::uint8_t kTable[] = {0x65, 0x64, 0x63, 0x67, 0x68};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x10: {
+        static constexpr std::uint8_t kTable[] = {0x00, 0x71, 0x73, 0x75};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x26: {
+        static constexpr std::uint8_t kTable[] = {0x76, 0x77};
+        return sel < sizeof(kTable) ? kTable[sel] : static_cast<std::uint8_t>(0);
+    }
+    case 0x00: return 0x01;
+    case 0x01: return 0x10;
+    case 0x02: return 0x11;
+    case 0x03: return 0x12;
+    case 0x04: return 0x13;
+    case 0x05: return 0x14;
+    case 0x06: return 0x15;
+    case 0x07: return 0x21;
+    case 0x08:
+    case 0x09:
+    case 0x0A: return 0x00;
+    case 0x11: return 0x36;
+    case 0x12: return 0x38;
+    case 0x13: return 0x31;
+    case 0x14: return 0x33;
+    case 0x15: return 0x34;
+    case 0x16: return 0x35;
+    case 0x17: return 0x36;
+    case 0x18: return 0x38;
+    case 0x19: return 0x22;
+    case 0x1A: return 0x02;
+    case 0x1B: return 0x03;
+    case 0x1C: return 0x16;
+    case 0x1D: return 0x17;
+    case 0x1E: return 0x20;
+    case 0x1F: return 0x16;
+    case 0x20: return 0x17;
+    case 0x21: return 0x23;
+    case 0x22: return 0x08;
+    case 0x23: return 0x30;
+    case 0x24: return 0x34;
+    case 0x25: return 0x39;
+    case 0x27: return 0x0D;
+    case 0x28: return 0x32;
+    case 0xC8: return 0x44;
+    case 0xC9: return 0x49;
+    case 0xCA: return 0x5C;
+    case 0xCB: return 0x52;
+    case 0xCC: return 0x73;
+    case 0xCD: return 0x75;
+    case 0xCE: return 0x71;
+    default: return 0x00;
     }
 }
 
@@ -691,6 +794,9 @@ inline void emit_instance(EmitState& state, std::size_t schema_index, std::size_
     }
 }
 
+inline bool take_string_pool(std::string_view blob, const PsinSection& section, std::string_view& pool, std::string& error,
+                             const char* label);
+
 inline bool parse_lsch_payload(std::string_view blob, const PsinInfo& info, Parsed& parsed, std::string& error) {
     const PsinSection* psin = nullptr;
     const PsinSection* lsch = nullptr;
@@ -870,23 +976,377 @@ inline bool parse_lsch_payload(std::string_view blob, const PsinInfo& info, Pars
         parsed.enums.push_back(std::move(rec));
     }
 
-    if (lsns->length < 8u) {
-        error = "LSNS chunk is short";
+    return take_string_pool(blob, *lsns, parsed.string_pool, error, "LSNS");
+}
+
+inline bool take_string_pool(std::string_view blob, const PsinSection& section, std::string_view& pool, std::string& error,
+                             const char* label) {
+    if (section.length < 8u) {
+        error = std::string(label) + " chunk is short";
         return false;
     }
-    const std::size_t lsns_payload = static_cast<std::size_t>(lsns->offset) + 8u;
-    const std::size_t lsns_end = static_cast<std::size_t>(lsns->offset) + lsns->length;
-    if (lsns_end - lsns_payload >= 12u) {
-        std::uint32_t byte_len = 0u;
-        if (!load_le(blob, lsns_payload + 8u, byte_len)) {
-            error = "LSNS header out of bounds";
+    const std::size_t payload = static_cast<std::size_t>(section.offset) + 8u;
+    const std::size_t end = static_cast<std::size_t>(section.offset) + section.length;
+    if (payload > end) {
+        error = std::string(label) + " payload out of bounds";
+        return false;
+    }
+    if (end - payload < 12u) {
+        pool = {};
+        return true;
+    }
+    std::uint32_t byte_len = 0u;
+    if (!load_le(blob, payload + 8u, byte_len)) {
+        error = std::string(label) + " header out of bounds";
+        return false;
+    }
+    if (static_cast<std::size_t>(byte_len) > end - (payload + 12u)) {
+        error = std::string(label) + " length exceeds chunk";
+        return false;
+    }
+    pool = blob.substr(payload + 12u, byte_len);
+    return true;
+}
+
+inline bool infer_schema_count(std::string_view payload, std::uint32_t& out, std::string& error) {
+    out = 0u;
+    if (payload.empty()) {
+        return true;
+    }
+    const std::size_t limit = payload.size() / 16u > 4096u ? 4096u : payload.size() / 16u;
+    for (std::size_t count = limit; count > 0u; --count) {
+        std::uint32_t start = 0u;
+        const auto table_bytes = static_cast<std::uint32_t>(count * 16u);
+        if (!align16_u32(table_bytes, start) || static_cast<std::size_t>(start) > payload.size()) {
+            continue;
+        }
+        std::size_t cursor = start;
+        bool ok = true;
+        for (std::size_t i = 0u; i < count; ++i) {
+            const std::size_t rec = i * 16u;
+            std::uint64_t fill = 0u;
+            std::uint32_t size = 0u;
+            if (!load_le(payload, rec + 4u, size) || !load_le(payload, rec + 8u, fill) ||
+                fill != 0xAAAAAAAAAAAAAAAAull || size > (1u << 20)) {
+                ok = false;
+                break;
+            }
+            std::uint32_t aligned = 0u;
+            if (!align16_u32(size, aligned) || cursor > payload.size() ||
+                static_cast<std::size_t>(aligned) > payload.size() - cursor) {
+                ok = false;
+                break;
+            }
+            cursor += aligned;
+        }
+        if (ok && cursor == payload.size()) {
+            out = static_cast<std::uint32_t>(count);
+            return true;
+        }
+    }
+    error = "PSIN schema does not fill the chunk";
+    return false;
+}
+
+inline bool load_schema_rows(std::string_view blob, const PsinSection& psin, std::uint32_t schema_count, Parsed& parsed,
+                             std::string& error) {
+    const std::size_t psin_payload = static_cast<std::size_t>(psin.offset) + 8u;
+    const std::size_t psin_end = static_cast<std::size_t>(psin.offset) + psin.length;
+    if (psin_payload > psin_end) {
+        error = "PSIN payload out of bounds";
+        return false;
+    }
+    const std::size_t table_bytes_narrow = static_cast<std::size_t>(schema_count) * 16u;
+    if (schema_count != 0u && table_bytes_narrow / 16u != schema_count) {
+        error = "schema table overflow";
+        return false;
+    }
+    std::uint32_t table_aligned = 0u;
+    if (!align16_u32(static_cast<std::uint32_t>(table_bytes_narrow), table_aligned)) {
+        error = "schema table overflow";
+        return false;
+    }
+    if (static_cast<std::size_t>(table_aligned) > psin_end - psin_payload) {
+        error = "schema table exceeds PSIN";
+        return false;
+    }
+    parsed.schema.reserve(schema_count);
+    std::size_t cursor = psin_payload + table_aligned;
+    for (std::uint32_t i = 0u; i < schema_count; ++i) {
+        SchemaRec rec;
+        const std::size_t at = psin_payload + static_cast<std::size_t>(i) * 16u;
+        if (!load_le(blob, at, rec.name_hash) || !load_le(blob, at + 4u, rec.size)) {
+            error = "schema record out of bounds";
             return false;
         }
-        if (static_cast<std::size_t>(byte_len) > lsns_end - (lsns_payload + 12u)) {
-            error = "LSNS length exceeds chunk";
+        std::uint32_t aligned = 0u;
+        if (!align16_u32(rec.size, aligned)) {
+            error = "instance size overflow";
             return false;
         }
-        parsed.string_pool = blob.substr(lsns_payload + 12u, byte_len);
+        if (cursor > psin_end || static_cast<std::size_t>(aligned) > psin_end - cursor) {
+            error = "instance exceeds PSIN";
+            return false;
+        }
+        rec.instance_off = cursor;
+        parsed.schema.push_back(rec);
+        cursor += aligned;
+    }
+    return true;
+}
+
+inline bool parse_disk_member(std::string_view blob, std::size_t at, MemberRec& member, std::string& error) {
+    std::uint32_t name = 0u;
+    std::uint16_t offset_low = 0u;
+    const unsigned char* raw = nullptr;
+    if (!load_le(blob, at, name) || !read_bytes(blob, at, 12u, raw) || !read_be32(blob, at, name) ||
+        !read_be16(blob, at + 6u, offset_low)) {
+        error = "PSCH member out of bounds";
+        return false;
+    }
+    const auto disk = raw[4];
+    const auto sel = raw[5];
+    member.name_hash = name;
+    member.offset = (static_cast<std::uint32_t>(sel >> 6) << 16) | static_cast<std::uint32_t>(offset_low);
+    member.type = remap_disk_type(disk, sel);
+    member.subtype = 0u;
+    member.marker = member.name_hash < kSchemaMarkerHashLimit;
+    const bool wide = (static_cast<unsigned>(disk) | 2u) == 0x0Eu;
+    std::uint32_t extra = 0u;
+    std::uint16_t extra_lo = 0u;
+    std::uint16_t extra_hi = 0u;
+    if (wide) {
+        if (!read_be32(blob, at + 8u, extra)) {
+            error = "PSCH member out of bounds";
+            return false;
+        }
+        extra_lo = static_cast<std::uint16_t>(extra & 0xFFFFu);
+        extra_hi = static_cast<std::uint16_t>((extra >> 16) & 0xFFFFu);
+    } else if (!read_be16(blob, at + 8u, extra_lo) || !read_be16(blob, at + 10u, extra_hi)) {
+        error = "PSCH member out of bounds";
+        return false;
+    } else {
+        extra = static_cast<std::uint32_t>(extra_lo) | (static_cast<std::uint32_t>(extra_hi) << 16);
+    }
+    const unsigned nibble = static_cast<unsigned>(member.type) >> 4;
+    if (nibble == 4u || nibble == 8u) {
+        member.subtype = wide ? static_cast<std::uint8_t>(extra & 0xFFu) : raw[10];
+    } else if (nibble == 5u) {
+        const unsigned word = wide ? static_cast<unsigned>(extra >> 16) : extra_hi;
+        member.subtype = static_cast<std::uint8_t>((word >> 12) & 0xFu);
+    }
+    member.extra = extra;
+    if (!member.marker && member.type == 0u) {
+        error = "unmapped disk type";
+        return false;
+    }
+    return true;
+}
+
+inline bool parse_pmap_payload(std::string_view blob, const PsinInfo& info, Parsed& parsed, std::string& error) {
+    const PsinSection* psin = nullptr;
+    const PsinSection* pmap = nullptr;
+    const PsinSection* psch = nullptr;
+    const PsinSection* psig = nullptr;
+    const PsinSection* stns = nullptr;
+    const PsinSection* stdn = nullptr;
+    for (const PsinSection& section : info.sections) {
+        if (section.tag == "PSIN") {
+            psin = &section;
+        } else if (section.tag == "PMAP") {
+            pmap = &section;
+        } else if (section.tag == "PSCH") {
+            psch = &section;
+        } else if (section.tag == "PSIG") {
+            psig = &section;
+        } else if (section.tag == "STNS") {
+            stns = &section;
+        } else if (section.tag == "STDN") {
+            stdn = &section;
+        }
+    }
+    if (psin == nullptr || pmap == nullptr || psch == nullptr || psig == nullptr || stns == nullptr) {
+        error = "portable schema chunks missing";
+        return false;
+    }
+    if (pmap->length < 12u) {
+        error = "PMAP count out of bounds";
+        return false;
+    }
+    std::uint32_t pmap_count = 0u;
+    if (!read_be32(blob, static_cast<std::size_t>(pmap->offset) + 8u, pmap_count)) {
+        error = "PMAP count out of bounds";
+        return false;
+    }
+    if (pmap_count > 1000000u) {
+        error = "PMAP count rejected";
+        return false;
+    }
+    const std::size_t pmap_body = static_cast<std::size_t>(pmap->length) - 12u;
+    if (pmap_count != 0u && pmap_body / 8u < pmap_count) {
+        error = "PMAP records exceed chunk";
+        return false;
+    }
+
+    if (psch->length < 12u) {
+        error = "PSCH chunk is short";
+        return false;
+    }
+    std::uint32_t def_count = 0u;
+    if (!read_be32(blob, static_cast<std::size_t>(psch->offset) + 8u, def_count)) {
+        error = "PSCH count out of bounds";
+        return false;
+    }
+    if (def_count > 100000u) {
+        error = "PSCH count rejected";
+        return false;
+    }
+    const std::size_t psch_end = static_cast<std::size_t>(psch->offset) + psch->length;
+    const std::size_t dir_bytes = static_cast<std::size_t>(def_count) * 8u;
+    if (def_count != 0u && dir_bytes / 8u != def_count) {
+        error = "PSCH directory overflow";
+        return false;
+    }
+    const std::size_t dir_at = static_cast<std::size_t>(psch->offset) + 0x0Cu;
+    if (dir_at > psch_end || dir_bytes > psch_end - dir_at) {
+        error = "PSCH directory exceeds chunk";
+        return false;
+    }
+
+    std::vector<std::uint32_t> aux(def_count, 0u);
+    const std::size_t psig_payload = static_cast<std::size_t>(psig->offset) + 8u;
+    const std::size_t psig_end = static_cast<std::size_t>(psig->offset) + psig->length;
+    if (psig_payload > psig_end) {
+        error = "PSIG payload out of bounds";
+        return false;
+    }
+    const std::size_t aux_have = (psig_end - psig_payload) / 4u;
+    for (std::size_t i = 0u; i < def_count && i < aux_have; ++i) {
+        if (!load_le(blob, psig_payload + i * 4u, aux[i])) {
+            error = "PSIG hash out of bounds";
+            return false;
+        }
+    }
+
+    for (std::uint32_t i = 0u; i < def_count; ++i) {
+        std::uint32_t key = 0u;
+        std::uint32_t def_off = 0u;
+        const std::size_t ent = dir_at + static_cast<std::size_t>(i) * 8u;
+        if (!read_be32(blob, ent, key) || !read_be32(blob, ent + 4u, def_off)) {
+            error = "PSCH directory out of bounds";
+            return false;
+        }
+        if (static_cast<std::size_t>(def_off) >= psch->length) {
+            error = "PSCH definition out of bounds";
+            return false;
+        }
+        const std::size_t at = static_cast<std::size_t>(psch->offset) + def_off;
+        const unsigned char* kindp = nullptr;
+        if (!read_bytes(blob, at, 1u, kindp)) {
+            error = "PSCH definition out of bounds";
+            return false;
+        }
+        const unsigned kind = kindp[0];
+        const std::uint32_t aux_hash = aux[i];
+        if (kind == 0u) {
+            if (at > psch_end || psch_end - at < 0x0Cu) {
+                error = "PSCH structure out of bounds";
+                return false;
+            }
+            std::uint16_t member_n = 0u;
+            std::uint32_t size = 0u;
+            if (!read_be16(blob, at + 2u, member_n) || !read_be32(blob, at + 4u, size)) {
+                error = "PSCH structure out of bounds";
+                return false;
+            }
+            const std::size_t run = static_cast<std::size_t>(member_n) * 12u;
+            if (member_n != 0u && run / 12u != member_n) {
+                error = "PSCH member overflow";
+                return false;
+            }
+            const std::size_t members_at = at + 0x0Cu;
+            if (members_at > psch_end || run > psch_end - members_at) {
+                error = "PSCH members exceed chunk";
+                return false;
+            }
+            StructRec rec;
+            rec.name_hash = key;
+            rec.aux_hash = aux_hash;
+            rec.size = size;
+            rec.member_count = member_n;
+            rec.member_begin = parsed.members.size();
+            for (std::uint16_t m = 0u; m < member_n; ++m) {
+                MemberRec member;
+                if (!parse_disk_member(blob, members_at + static_cast<std::size_t>(m) * 12u, member, error)) {
+                    return false;
+                }
+                parsed.members.push_back(member);
+            }
+            parsed.structs.push_back(rec);
+        } else if (kind == 1u) {
+            if (at > psch_end || psch_end - at < 4u) {
+                error = "PSCH enum out of bounds";
+                return false;
+            }
+            std::uint16_t value_n = 0u;
+            if (!read_be16(blob, at + 2u, value_n)) {
+                error = "PSCH enum out of bounds";
+                return false;
+            }
+            const std::size_t run = static_cast<std::size_t>(value_n) * 16u;
+            if (value_n != 0u && run / 16u != value_n) {
+                error = "PSCH enum value overflow";
+                return false;
+            }
+            const std::size_t values_at = at + 4u;
+            if (values_at > psch_end || run > psch_end - values_at) {
+                error = "PSCH enum values exceed chunk";
+                return false;
+            }
+            EnumRec rec;
+            rec.name_hash = key;
+            rec.aux_hash = aux_hash;
+            rec.values.reserve(value_n);
+            for (std::uint16_t v = 0u; v < value_n; ++v) {
+                EnumValue item;
+                std::uint32_t name = 0u;
+                std::uint64_t raw_value = 0u;
+                const std::size_t vat = values_at + static_cast<std::size_t>(v) * 16u;
+                if (!read_be32(blob, vat, name) || !read_be64(blob, vat + 8u, raw_value)) {
+                    error = "PSCH enum value out of bounds";
+                    return false;
+                }
+                item.name_hash = name;
+                item.value = static_cast<std::int64_t>(raw_value);
+                rec.values.push_back(item);
+            }
+            parsed.enums.push_back(std::move(rec));
+        } else {
+            error = "PSCH kind rejected";
+            return false;
+        }
+    }
+
+    const std::size_t psin_payload = static_cast<std::size_t>(psin->offset) + 8u;
+    const std::size_t psin_end = static_cast<std::size_t>(psin->offset) + psin->length;
+    if (psin_payload > psin_end) {
+        error = "PSIN payload out of bounds";
+        return false;
+    }
+    std::uint32_t schema_count = 0u;
+    if (!infer_schema_count(blob.substr(psin_payload, psin_end - psin_payload), schema_count, error)) {
+        return false;
+    }
+    if (!load_schema_rows(blob, *psin, schema_count, parsed, error)) {
+        return false;
+    }
+    if (!take_string_pool(blob, *stns, parsed.string_pool, error, "STNS")) {
+        return false;
+    }
+    if (parsed.string_pool.empty() && stdn != nullptr) {
+        if (!take_string_pool(blob, *stdn, parsed.string_pool, error, "STDN")) {
+            return false;
+        }
     }
     return true;
 }
@@ -1041,6 +1501,80 @@ inline bool parse_lsch_payload(std::string_view blob, const PsinInfo& info, Pars
     return true;
 }
 
+// Lightweight JOAAT map. Each line is `0xXXXXXXXX=Name`. Blank lines, `#` comments,
+// and `//` comments are skipped. A malformed line is ignored. The first name for
+// a hash is kept.
+[[nodiscard]] inline bool load_name_table_text(std::string_view text, NameTable& out) {
+    std::size_t cursor = 0u;
+    while (cursor < text.size()) {
+        std::size_t end = text.find('\n', cursor);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        std::string_view line = text.substr(cursor, end - cursor);
+        cursor = end < text.size() ? end + 1u : text.size();
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1u);
+        }
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            line.remove_prefix(1u);
+        }
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+            line.remove_suffix(1u);
+        }
+        if (line.empty() || line.front() == '#' || line.starts_with("//")) {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        std::string_view key = line.substr(0u, eq);
+        std::string_view name = line.substr(eq + 1u);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+            key.remove_suffix(1u);
+        }
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) {
+            name.remove_prefix(1u);
+        }
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+            name.remove_suffix(1u);
+        }
+        if (key.size() < 3u || key[0] != '0' || (key[1] != 'x' && key[1] != 'X')) {
+            continue;
+        }
+        std::uint32_t hash = 0u;
+        bool digits = false;
+        for (std::size_t i = 2u; i < key.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(key[i]);
+            unsigned nibble = 0u;
+            if (ch >= '0' && ch <= '9') {
+                nibble = static_cast<unsigned>(ch - '0');
+            } else if (ch >= 'a' && ch <= 'f') {
+                nibble = static_cast<unsigned>(ch - 'a' + 10);
+            } else if (ch >= 'A' && ch <= 'F') {
+                nibble = static_cast<unsigned>(ch - 'A' + 10);
+            } else {
+                digits = false;
+                hash = 0u;
+                break;
+            }
+            if (i - 2u >= 8u) {
+                digits = false;
+                hash = 0u;
+                break;
+            }
+            digits = true;
+            hash = (hash << 4) | nibble;
+        }
+        if (!digits || !detail::valid_xml_name(name) || out.find(hash) != out.end()) {
+            continue;
+        }
+        out.emplace(hash, std::string(name));
+    }
+    return true;
+}
+
 [[nodiscard]] inline bool transcode_psin_to_xml(std::string_view psin_bytes, const NameTable* names,
                                                  TranscodeResult& out) {
     out = TranscodeResult{};
@@ -1048,12 +1582,10 @@ inline bool parse_lsch_payload(std::string_view blob, const PsinInfo& info, Pars
     if (!inspect_psin(psin_bytes, info, out.error)) {
         return false;
     }
-    if (info.pmap_layout) {
-        out.error = "PMAP layout is inspected only";
-        return false;
-    }
     detail::Parsed parsed;
-    if (!detail::parse_lsch_payload(psin_bytes, info, parsed, out.error)) {
+    const bool parsed_ok = info.pmap_layout ? detail::parse_pmap_payload(psin_bytes, info, parsed, out.error)
+                                            : detail::parse_lsch_payload(psin_bytes, info, parsed, out.error);
+    if (!parsed_ok) {
         return false;
     }
     detail::EmitState state;

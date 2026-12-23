@@ -56,11 +56,22 @@ public:
         u32(bits);
     }
 
+    void be16(unsigned value) {
+        buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
+        buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+    }
+
     void be32(std::uint32_t value) {
         buf.push_back(static_cast<unsigned char>((value >> 24) & 0xFFu));
         buf.push_back(static_cast<unsigned char>((value >> 16) & 0xFFu));
         buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
         buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+    }
+
+    void be64(std::uint64_t value) {
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            buf.push_back(static_cast<unsigned char>((value >> shift) & 0xFFu));
+        }
     }
 
     void pad(std::size_t count, unsigned char fill = 0) { buf.insert(buf.end(), count, fill); }
@@ -108,6 +119,19 @@ public:
 
     std::vector<unsigned char> buf;
 };
+
+void disk_member(Blob& blob, std::uint32_t name, unsigned disk, unsigned selector, std::uint32_t offset, std::uint32_t extra) {
+    blob.be32(name);
+    blob.u8(disk);
+    blob.u8(static_cast<unsigned>(((offset >> 16) & 0x3u) << 6) | (selector & 0x3Fu));
+    blob.be16(offset & 0xFFFFu);
+    if ((disk | 2u) == 0x0Eu) {
+        blob.be32(extra);
+    } else {
+        blob.be16(extra & 0xFFFFu);
+        blob.be16((extra >> 16) & 0xFFFFu);
+    }
+}
 
 void member(Blob& blob, std::uint32_t name, std::uint32_t offset, unsigned type, unsigned subtype, std::uint32_t extra) {
     blob.u32(name);
@@ -464,7 +488,345 @@ void test_rejects() {
     check(vise_vfs::psin::inspect_psin(pmap, info, error), "pmap inspect");
     check(info.pmap_layout, "pmap flag");
     check(info.checksum_ok, "pmap checksum");
-    check(!vise_vfs::psin::transcode_psin_to_xml(pmap, nullptr, decoded), "pmap transcode");
+    check(!vise_vfs::psin::transcode_psin_to_xml(pmap, nullptr, decoded), "pmap short psch");
+    check(decoded.error.find("PSCH") != std::string::npos, "pmap short error");
+}
+
+void write_instances(Blob& blob) {
+    blob.u32(kRoot);
+    blob.u32(64u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.u32(kChild);
+    blob.u32(16u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.f32(2.5f);
+    blob.i32(7);
+    blob.u64(1u);
+    blob.f32(1.f);
+    blob.f32(2.f);
+    blob.f32(3.f);
+    blob.f32(4.f);
+    blob.u64(1u);
+    blob.i32(0);
+    blob.pad(20u);
+    blob.u64((4ull << 32) | 0u);
+    blob.u16(0xFFFEu);
+    blob.u16(12u);
+    blob.pad(4u);
+}
+
+void write_psch_defs(Blob& blob, std::uint32_t root_off, std::uint32_t child_off, std::uint32_t enum_off) {
+    blob.be32(3u);
+    blob.be32(kRoot);
+    blob.be32(root_off);
+    blob.be32(kChild);
+    blob.be32(child_off);
+    blob.be32(kEnum);
+    blob.be32(enum_off);
+}
+
+std::string make_portable() {
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    write_instances(blob);
+    blob.end_chunk(psin);
+
+    const std::size_t pmap = blob.begin_chunk('P', 'M', 'A', 'P');
+    blob.be32(2u);
+    blob.be32(kRoot);
+    blob.be32(0u);
+    blob.be32(kChild);
+    blob.be32(0u);
+    blob.end_chunk(pmap);
+
+    const std::size_t psch = blob.begin_chunk('P', 'S', 'C', 'H');
+    constexpr std::uint32_t kRootDef = 0x0Cu + 24u;
+    constexpr std::uint32_t kChildDef = kRootDef + 0x0Cu + 7u * 12u;
+    constexpr std::uint32_t kEnumDef = kChildDef + 0x0Cu + 3u * 12u;
+    write_psch_defs(blob, kRootDef, kChildDef, kEnumDef);
+    blob.u8(0u);
+    blob.u8(0u);
+    blob.be16(7u);
+    blob.be32(64u);
+    blob.be16(0u);
+    blob.pad(2u);
+    disk_member(blob, 0x00000010u, 0x00u, 0u, 0u, kRoot);
+    disk_member(blob, kScale, 0x07u, 0u, 0u, 0u);
+    disk_member(blob, kCount, 0x05u, 0u, 4u, 0u);
+    disk_member(blob, kFlags, 0x0Fu, 0u, 8u, 0u);
+    disk_member(blob, kVec, 0x13u, 0u, 16u, 0u);
+    disk_member(blob, kNest, 0x0Cu, 0u, 32u, kChild);
+    disk_member(blob, kMode, 0x0Eu, 1u, 40u, kEnum);
+    blob.u8(0u);
+    blob.u8(0u);
+    blob.be16(3u);
+    blob.be32(16u);
+    blob.be16(0u);
+    blob.pad(2u);
+    disk_member(blob, kLabel, 0x0Bu, 1u, 0u, 0u);
+    disk_member(blob, kN16, 0x03u, 0u, 8u, 0u);
+    disk_member(blob, kU16, 0x04u, 0u, 10u, 0u);
+    blob.u8(1u);
+    blob.u8(0u);
+    blob.be16(1u);
+    blob.be32(kAlpha);
+    blob.pad(4u);
+    blob.be64(0u);
+    blob.end_chunk(psch);
+
+    const std::size_t psig = blob.begin_chunk('P', 'S', 'I', 'G');
+    blob.u32(0x11111111u);
+    blob.u32(0x22222222u);
+    blob.u32(0x33333333u);
+    blob.end_chunk(psig);
+
+    const std::size_t stdn = blob.begin_chunk('S', 'T', 'D', 'N');
+    blob.u32(0u);
+    blob.u32(0x00010101u);
+    blob.u32(0u);
+    blob.end_chunk(stdn);
+
+    const std::size_t stns = blob.begin_chunk('S', 'T', 'N', 'S');
+    blob.u32(1u);
+    blob.u32(0x00010101u);
+    blob.u32(4u);
+    blob.bytes("beta", 4u);
+    blob.end_chunk(stns);
+    blob.seal();
+    return blob.str();
+}
+
+std::string make_portable_broken_def() {
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.end_chunk(psin);
+    const std::size_t pmap = blob.begin_chunk('P', 'M', 'A', 'P');
+    blob.be32(0u);
+    blob.end_chunk(pmap);
+    const std::size_t psch = blob.begin_chunk('P', 'S', 'C', 'H');
+    blob.be32(1u);
+    blob.be32(kRoot);
+    blob.be32(0x00F00000u);
+    blob.end_chunk(psch);
+    const std::size_t psig = blob.begin_chunk('P', 'S', 'I', 'G');
+    blob.end_chunk(psig);
+    const std::size_t stns = blob.begin_chunk('S', 'T', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.end_chunk(stns);
+    blob.seal();
+    return blob.str();
+}
+
+std::string make_portable_member_overrun() {
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.end_chunk(psin);
+    const std::size_t pmap = blob.begin_chunk('P', 'M', 'A', 'P');
+    blob.be32(0u);
+    blob.end_chunk(pmap);
+    const std::size_t psch = blob.begin_chunk('P', 'S', 'C', 'H');
+    blob.be32(1u);
+    blob.be32(kRoot);
+    blob.be32(0x14u);
+    blob.u8(0u);
+    blob.u8(0u);
+    blob.be16(40u);
+    blob.be32(16u);
+    blob.be16(0u);
+    blob.pad(2u);
+    blob.end_chunk(psch);
+    const std::size_t psig = blob.begin_chunk('P', 'S', 'I', 'G');
+    blob.end_chunk(psig);
+    const std::size_t stns = blob.begin_chunk('S', 'T', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.end_chunk(stns);
+    blob.seal();
+    return blob.str();
+}
+
+std::string make_portable_bad_schema() {
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.u32(kRoot);
+    blob.u32(16u);
+    blob.u64(0u);
+    blob.pad(16u);
+    blob.end_chunk(psin);
+    const std::size_t pmap = blob.begin_chunk('P', 'M', 'A', 'P');
+    blob.be32(0u);
+    blob.end_chunk(pmap);
+    const std::size_t psch = blob.begin_chunk('P', 'S', 'C', 'H');
+    blob.be32(0u);
+    blob.end_chunk(psch);
+    const std::size_t psig = blob.begin_chunk('P', 'S', 'I', 'G');
+    blob.end_chunk(psig);
+    const std::size_t stns = blob.begin_chunk('S', 'T', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0x00FFFFFFu);
+    blob.end_chunk(stns);
+    blob.seal();
+    return blob.str();
+}
+
+std::string make_portable_enum_overrun() {
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.end_chunk(psin);
+    const std::size_t pmap = blob.begin_chunk('P', 'M', 'A', 'P');
+    blob.be32(0u);
+    blob.end_chunk(pmap);
+    const std::size_t psch = blob.begin_chunk('P', 'S', 'C', 'H');
+    blob.be32(1u);
+    blob.be32(kEnum);
+    blob.be32(0x14u);
+    blob.u8(1u);
+    blob.u8(0u);
+    blob.be16(8u);
+    blob.end_chunk(psch);
+    const std::size_t psig = blob.begin_chunk('P', 'S', 'I', 'G');
+    blob.end_chunk(psig);
+    const std::size_t stns = blob.begin_chunk('S', 'T', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.end_chunk(stns);
+    blob.seal();
+    return blob.str();
+}
+
+void test_name_table() {
+    const char* text =
+        "# comment\n"
+        "\n"
+        "// also a comment\r\n"
+        "0xA0000001=WitnessInformation\n"
+        "0xA0000001=Duplicate\n"
+        "0xA0000012 = Flags\n"
+        "0xA0000014=CarHandlingData\n"
+        "not a mapping\n"
+        "0xZZZZ=Nope\n"
+        "0xA0000099=\n"
+        "0xA0000098=1bad\n"
+        "0xA0000010=scale\n";
+    vise_vfs::psin::NameTable table;
+    check(vise_vfs::psin::load_name_table_text(text, table), "load names");
+    check(table.size() == 4u, "four names");
+    check(table[kRoot] == "WitnessInformation", "root name");
+    check(table[kFlags] == "Flags", "flags name");
+    check(table[kNest] == "CarHandlingData", "handling name");
+    check(table[kScale] == "scale", "scale name");
+    check(table[kRoot] != "Duplicate", "first hash wins");
+}
+
+void test_portable() {
+    const std::string blob = make_portable();
+    vise_vfs::psin::PsinInfo info;
+    std::string error;
+    check(vise_vfs::psin::inspect_psin(blob, info, error), "inspect portable");
+    check(info.pmap_layout, "portable flag");
+    check(info.sections.size() == 7u, "portable chunks");
+    check(info.sections[4].tag == "STDN", "stdn present");
+    check(info.sections[5].tag == "STNS", "stns present");
+
+    vise_vfs::psin::NameTable table;
+    const char* text =
+        "0xA0000001=WitnessInformation\n"
+        "0xA0000010=scale\n"
+        "0xA0000011=count\n"
+        "0xA0000012=Flags\n"
+        "0xA0000013=vec\n"
+        "0xA0000014=CarHandlingData\n"
+        "0xA0000015=mode\n"
+        "0xA0000016=label\n"
+        "0xA0000017=n16\n"
+        "0xA0000018=u16\n"
+        "0xA0000031=Alpha\n";
+    check(vise_vfs::psin::load_name_table_text(text, table), "portable names");
+    vise_vfs::psin::TranscodeResult decoded;
+    check(vise_vfs::psin::transcode_psin_to_xml(blob, &table, decoded), "transcode portable");
+    const std::string expect =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<Psin><WitnessInformation><scale value=\"2.5\"/><count value=\"7\"/><Flags hex=\"1\">00000001</Flags>"
+        "<vec x=\"1\" y=\"2\" z=\"3\" w=\"4\"/>"
+        "<CarHandlingData><label>beta</label><n16 value=\"-2\"/><u16 value=\"12\"/></CarHandlingData>"
+        "<mode>Alpha</mode></WitnessInformation></Psin>";
+    if (decoded.xml != expect) {
+        std::cerr << "PMAP [" << decoded.xml << "] err " << decoded.error << '\n';
+    }
+    check(decoded.xml == expect, "portable xml");
+
+    const char* json =
+        R"({"schema":"vise.xml_patch.v1","mod":"demo","priority":1,"target":"common:/data/handling.ymt","ops":[)"
+        R"({"op":"scale_attr","path":"Psin/WitnessInformation/scale","attr":"value","factor":2},)"
+        R"({"op":"set_text","path":"Psin/WitnessInformation/CarHandlingData/label","value":"zeta"}]})";
+    vise_vfs::xml_patch::PatchDocument doc;
+    check(vise_vfs::xml_patch::parse_patch_document(json, "handling.vpatch.json", doc, error), "portable patch parse");
+    const vise_vfs::xml_patch::ApplyResult applied =
+        vise_vfs::xml_patch::apply_patches(decoded.xml, std::vector<vise_vfs::xml_patch::PatchDocument>{doc});
+    if (!applied.ok) {
+        for (const std::string& err : applied.report.errors) {
+            std::cerr << err << '\n';
+        }
+    }
+    check(applied.ok, "portable patch ok");
+    check(applied.xml.find("<scale value=\"5\"/>") != std::string::npos, "scaled");
+    check(applied.xml.find("<label>zeta</label>") != std::string::npos, "renamed label");
+
+    vise_vfs::psin::TranscodeResult broken;
+    check(!vise_vfs::psin::transcode_psin_to_xml(make_portable_broken_def(), nullptr, broken), "bad def");
+    check(broken.error.find("definition") != std::string::npos, "bad def error");
+    check(!vise_vfs::psin::transcode_psin_to_xml(make_portable_member_overrun(), nullptr, broken), "member overrun");
+    check(broken.error.find("members") != std::string::npos, "member overrun error");
+    check(!vise_vfs::psin::transcode_psin_to_xml(make_portable_bad_schema(), nullptr, broken), "bad schema");
+    check(broken.error.find("schema") != std::string::npos, "bad schema error");
+    check(!vise_vfs::psin::transcode_psin_to_xml(make_portable_enum_overrun(), nullptr, broken), "enum overrun");
+    check(broken.error.find("enum") != std::string::npos, "enum overrun error");
+
+    Blob short_map;
+    const std::size_t sp = short_map.begin_chunk('P', 'S', 'I', 'N');
+    short_map.end_chunk(sp);
+    const std::size_t mp = short_map.begin_chunk('P', 'M', 'A', 'P');
+    short_map.be32(4u);
+    short_map.end_chunk(mp);
+    const std::size_t sc = short_map.begin_chunk('P', 'S', 'C', 'H');
+    short_map.be32(0u);
+    short_map.end_chunk(sc);
+    const std::size_t ig = short_map.begin_chunk('P', 'S', 'I', 'G');
+    short_map.end_chunk(ig);
+    const std::size_t ns = short_map.begin_chunk('S', 'T', 'N', 'S');
+    short_map.u32(0u);
+    short_map.u32(0u);
+    short_map.u32(0u);
+    short_map.end_chunk(ns);
+    short_map.seal();
+    check(!vise_vfs::psin::transcode_psin_to_xml(short_map.str(), nullptr, broken), "pmap records");
+    check(broken.error.find("PMAP") != std::string::npos, "pmap records error");
+
+    Blob bad_pool = short_map;
+    bad_pool.buf.clear();
+    const std::size_t sp2 = bad_pool.begin_chunk('P', 'S', 'I', 'N');
+    bad_pool.end_chunk(sp2);
+    const std::size_t mp2 = bad_pool.begin_chunk('P', 'M', 'A', 'P');
+    bad_pool.be32(0u);
+    bad_pool.end_chunk(mp2);
+    const std::size_t sc2 = bad_pool.begin_chunk('P', 'S', 'C', 'H');
+    bad_pool.be32(0u);
+    bad_pool.end_chunk(sc2);
+    const std::size_t ig2 = bad_pool.begin_chunk('P', 'S', 'I', 'G');
+    bad_pool.end_chunk(ig2);
+    const std::size_t ns2 = bad_pool.begin_chunk('S', 'T', 'N', 'S');
+    bad_pool.u32(0u);
+    bad_pool.u32(0u);
+    bad_pool.u32(0x00FFFFFFu);
+    bad_pool.end_chunk(ns2);
+    bad_pool.seal();
+    check(!vise_vfs::psin::transcode_psin_to_xml(bad_pool.str(), nullptr, broken), "stns overrun");
+    check(broken.error.find("STNS") != std::string::npos, "stns overrun error");
 }
 
 }  // namespace
@@ -473,6 +835,8 @@ int main() {
     test_round_trip();
     test_array_and_hash_fallback();
     test_rejects();
+    test_name_table();
+    test_portable();
     if (g_failed != 0) {
         std::cerr << g_failed << " failed\n";
         return 1;
