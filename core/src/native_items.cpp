@@ -87,6 +87,10 @@ struct ModItem {
     // the script thread).
     bool ui_seen = false;
     bool name_dirty = false;
+    // Registered from the preload list while the kit store did not know the
+    // item's own kit (the store may still have been loading): the record keeps
+    // the template's kit until refresh_kit() finds the item's own.
+    std::atomic<bool> kit_pending{false};
     // UNLOCK_IS_UNLOCK_FLAG_SET (flag hook): 1 = the game said no and we
     // said yes; logged once on the script thread.
     std::atomic<uint8_t> flag_seen{0u};
@@ -117,6 +121,7 @@ struct PreloadEntry {
     uint32_t hash = 0u;
     uint32_t template_hash = 0u;
     std::atomic<bool> done{false};
+    std::atomic<bool> warned{false}; // "template not loaded" logged
 };
 constexpr std::size_t max_preload = 64u;
 
@@ -147,18 +152,15 @@ struct State {
     JumpHook flag_hook;
     std::atomic<void*> flag_original{nullptr};
     bool unlock_hooks_tried = false;
-    // Serializes hook installs and item appends: the preload worker and the
-    // item load hook add items off the script thread.
+    // Serializes hook installs and item appends: the lookup hook adds listed
+    // items off the script thread.
     std::mutex add_mu;
     // Preload list (vise_item_preload.txt next to vise_core.dll): items to
     // register before the story save loads, so loaded items aren't dropped.
     std::wstring preload_path;
     std::array<PreloadEntry, max_preload> preload{};
-    uint32_t preload_count = 0u;              // fixed once the worker starts
+    uint32_t preload_count = 0u;              // fixed before the lookup hook goes in
     std::atomic<uint32_t> preload_pending{0u}; // entries not registered yet
-    bool load_ok = false;                      // the item load prologue matched
-    JumpHook load_hook;
-    std::atomic<void*> load_original{nullptr};
 };
 
 State* g_state = nullptr; // never freed: the hook may run on any thread
@@ -200,6 +202,8 @@ ModItem* find_mod_item(uint32_t hash) noexcept
 // UI data clone (defined below, with the item set helpers).
 int32_t ui_apply(ModItem& item, bool force_name) noexcept;
 void set_fault(const char* name, uint32_t a, const FaultReport& r);
+// Registers a hash of the preload list (defined below, with the list).
+uint8_t* preload_on_lookup(uint32_t hash) noexcept;
 
 void* lookup_detour(void* mgr, uint32_t hash)
 {
@@ -210,6 +214,8 @@ void* lookup_detour(void* mgr, uint32_t hash)
     if (found || g_state->stopping)
         return found;
     uint8_t* e = find_mod_entry(hash);
+    if (!e && g_state->preload_pending.load(std::memory_order_acquire) != 0u)
+        e = preload_on_lookup(hash);
     return e ? e + 8u : nullptr;
 }
 
@@ -327,6 +333,54 @@ bool ensure_hook()
     return true;
 }
 
+enum class KitState : uint8_t {
+    missing,     // the store has no such kit, or is still loading
+    present,
+    faulted,     // no answer this time
+    unavailable, // the check does not match this build: never an answer
+};
+
+// Asks the title's kit store (0x01A67880). Takes no game lock.
+KitState kit_state(uint32_t kit) noexcept
+{
+    State* s = g_state;
+    constexpr uintptr_t kit_exists_rva = 0x01A67880u;
+    constexpr std::array<uint8_t, 5> kit_exists_bytes{0x48, 0x83, 0xEC, 0x28, 0xE8};
+    if (!native_clothing::bytes_match(s->base, s->image_size, kit_exists_rva, kit_exists_bytes.data(),
+                                      kit_exists_bytes.size()))
+        return KitState::unavailable;
+    struct KitProbe {
+        uintptr_t base;
+        uint32_t kit;
+        uint8_t exists;
+    } kp{s->base, kit, 0u};
+    const auto kr = invoke_guarded(
+        [](void* u) {
+            auto& p = *static_cast<KitProbe*>(u);
+            using KitFn = uint8_t (*)(uint8_t, uint32_t);
+            p.exists = reinterpret_cast<KitFn>(p.base + kit_exists_rva)(0u, p.kit);
+        },
+        &kp);
+    if (kr.faulted)
+        return KitState::faulted;
+    return kp.exists != 0u ? KitState::present : KitState::missing;
+}
+
+// Script thread: gives a preloaded item its own kit once the store has it.
+void refresh_kit(ModItem& item) noexcept
+{
+    if (!item.kit_pending.load(std::memory_order_acquire))
+        return;
+    const uint32_t hash = item.hash.load(std::memory_order_relaxed);
+    if (kit_state(hash) != KitState::present)
+        return; // still pending: the next call asks again
+    // Loaded items point at this record: one aligned store.
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(item.entry + 0x08u + 0x28u))
+        .store(hash, std::memory_order_release);
+    item.kit_pending.store(false, std::memory_order_release);
+    logf(false, "VISE item preload %08X: own clothing kit loaded, template kit replaced", hash);
+}
+
 // Registers `hash` as a copy of `template_hash`'s record. Caller holds
 // add_mu. ui_now: clone the UI data now (script thread only); otherwise
 // keep_native_items() does it on the script thread.
@@ -372,33 +426,16 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     std::memcpy(entry + 0x08u + 0x08u, &hash, 4u);
     uint32_t template_kit = 0u;
     std::memcpy(&template_kit, entry + 0x08u + 0x28u, 4u);
-    bool hash_has_kit = true;
-    constexpr uintptr_t kit_exists_rva = 0x01A67880u;
-    constexpr std::array<uint8_t, 5> kit_exists_bytes{0x48, 0x83, 0xEC, 0x28, 0xE8};
-    if (template_kit != 0u &&
-        native_clothing::bytes_match(s->base, s->image_size, kit_exists_rva,
-                                     kit_exists_bytes.data(), kit_exists_bytes.size())) {
-        struct KitProbe {
-            uintptr_t base;
-            uint32_t kit;
-            uint8_t exists;
-        } kp{s->base, hash, 0u};
-        const auto kr = invoke_guarded(
-            [](void* u) {
-                auto& p = *static_cast<KitProbe*>(u);
-                using KitFn = uint8_t (*)(uint8_t, uint32_t);
-                p.exists = reinterpret_cast<KitFn>(p.base + kit_exists_rva)(0u, p.kit);
-            },
-            &kp);
-        if (!kr.faulted && kp.exists == 0u)
-            hash_has_kit = false;
-    }
+    const KitState own_kit = template_kit == 0u ? KitState::present : kit_state(hash);
+    // A preloaded item is asked about again (refresh_kit), so a fault can wait.
+    const bool hash_has_kit = own_kit != KitState::missing && (ui_now || own_kit != KitState::faulted);
     if (hash_has_kit)
         std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
     s->items[n].entry = entry;
     s->items[n].ui_source = template_hash;
     s->items[n].template_hash = template_hash;
     s->items[n].ui_seen = false;
+    s->items[n].kit_pending.store(!ui_now && !hash_has_kit, std::memory_order_relaxed);
     s->items[n].hash.store(hash, std::memory_order_relaxed);
     s->item_count.store(n + 1u, std::memory_order_release);
     if (ui_now) {
@@ -421,6 +458,7 @@ vise_status_t info_add_native(void*, NativeCallContext& ctx) noexcept
     if (hash == 0u || template_hash == 0u || !ready())
         return VISE_OK;
     if (ModItem* known = find_mod_item(hash)) {
+        refresh_kit(*known);
         (void)ui_apply(*known, false); // the UI table may have been reloaded
         ctx.set_return_i32(1);
         return VISE_OK;
@@ -1709,29 +1747,21 @@ vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
 
 // ---- preload (save-load survival) ---------------------------------------------
 //
-// An item loaded from the story save whose hash the item info lookup doesn't
-// know is dropped by the game's loader (0x00CEE290: lookup null -> error 8,
-// no item). Scripts register their items only once they run, which can be
-// after the save has loaded, so the save's copy of a granted item was lost
-// and the script granted it again. _ITEM_INFO_PRELOAD keeps a small list
+// The game asks the item info lookup about every item of a story save before
+// it creates it (0x0288B410 and 0x0288CE20, then the loader 0x00CEE290), and
+// skips an item the lookup doesn't know. Scripts register their items only
+// once they run, which is after the save auto-loaded at startup, so the save's
+// copy of a granted item was lost. _ITEM_INFO_PRELOAD keeps a small list
 // (vise_item_preload.txt next to vise_core.dll, lines "HASH TEMPLATE" in hex);
-// when the DLL starts with a non-empty list it:
-//   1. installs the item lookup hook (and the unlock hooks) right away;
-//   2. installs a hook on the item loader 0x00CEE290: when the save brings an
-//      item whose hash is on the list and not registered yet, it is registered
-//      there (the loader's own thread, before the loader looks it up);
-//   3. starts a worker that registers every listed item as soon as the item
-//      info manager knows its template (and the template record has stayed
-//      the same for a moment: the manager may still be loading).
-// Registration copies the template's info record only; the UI data is cloned
-// by keep_native_items() on the script thread.
+// when the DLL starts with a non-empty list it installs the item lookup hook
+// (and the unlock hooks) right away, and the hook registers a listed item the
+// first time the game asks for it. That runs on the thread that asks, when the
+// game itself relies on the item table being loaded; a thread of our own could
+// read the table while it loads.
+// Registration copies the template's info record only; the UI data is cloned,
+// and a kit that wasn't loaded yet filled in, by keep_native_items() on the
+// script thread.
 
-constexpr uintptr_t item_load_rva = 0x00CEE290u;
-// push r15 / push r14 / push r13 / push r12 / push rsi / push rdi / push rbp /
-// push rbx / sub rsp,0x68: no RIP-relative operand; 6 bytes (three pushes) move.
-constexpr std::array<uint8_t, 16> item_load_bytes{0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
-                                                  0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68};
-using ItemLoadFn = uint64_t (*)(void* inv, void* a2, void* a3, void* desc);
 constexpr std::size_t preload_file_max = 16384u;
 
 PreloadEntry* find_preload(uint32_t hash) noexcept
@@ -1757,8 +1787,12 @@ bool preload_one(PreloadEntry& e) noexcept
         if (g_state->stopping || g_state->disabled)
             return false;
         const int32_t result = add_item_locked(e.hash, e.template_hash, false);
-        if (result == -2)
+        if (result == -2) {
+            if (!e.warned.exchange(true, std::memory_order_relaxed))
+                logf(true, "VISE item preload %08X: the game asked for it before template %08X was loaded", e.hash,
+                     e.template_hash);
             return false;
+        }
         if (result != 1)
             logf(true, "VISE item preload %08X from %08X refused", e.hash, e.template_hash);
         e.done.store(true, std::memory_order_release);
@@ -1769,18 +1803,13 @@ bool preload_one(PreloadEntry& e) noexcept
     }
 }
 
-uint64_t item_load_detour(void* inv, void* a2, void* a3, void* desc)
+// From the lookup hook, for a hash neither the game nor find_mod_entry knows.
+// add_item_locked() asks the original lookup, not the hook, so this does not
+// come back here.
+uint8_t* preload_on_lookup(uint32_t hash) noexcept
 {
-    State* s = g_state;
-    if (desc && !s->stopping && !s->disabled && s->preload_pending.load(std::memory_order_acquire) != 0u) {
-        uint32_t hash = 0u;
-        if (native_clothing::read_bytes(static_cast<const uint8_t*>(desc) + 0x38u, &hash, sizeof(hash))) {
-            if (PreloadEntry* e = find_preload(hash))
-                (void)preload_one(*e);
-        }
-    }
-    auto original = reinterpret_cast<ItemLoadFn>(s->load_original.load(std::memory_order_acquire));
-    return original ? original(inv, a2, a3, desc) : 0u;
+    PreloadEntry* e = find_preload(hash);
+    return e && preload_one(*e) ? find_mod_entry(hash) : nullptr;
 }
 
 std::wstring preload_file_path()
@@ -1883,15 +1912,6 @@ void start_preload(State* s) noexcept
     try {
         std::lock_guard<std::mutex> lock(s->add_mu);
         lookup_ok = ensure_hook();
-        if (lookup_ok && s->load_ok) {
-            std::string err;
-            const bool ok = native_clothing::install_hook(s->load_hook, s->load_original, s->base, s->image_size,
-                item_load_rva, reinterpret_cast<void*>(&item_load_detour), item_load_bytes, 6u, err);
-            logf(!ok, "VISE item preload: item load hook %s%s", ok ? "installed" : "refused: ",
-                 ok ? "" : err.c_str());
-        } else if (!s->load_ok) {
-            logf(true, "VISE item preload: item load hook not offered (code does not match 1.0.2.1)");
-        }
     } catch (...) {
         lookup_ok = false;
     }
@@ -1900,12 +1920,7 @@ void start_preload(State* s) noexcept
         s->preload_pending.store(0u, std::memory_order_release);
         return;
     }
-    if (!s->load_hook.installed()) {
-        s->preload_pending.store(0u, std::memory_order_release);
-        logf(true, "VISE item preload off: save-load hook unavailable");
-        return;
-    }
-    logf(false, "VISE item preload: %u item(s) listed (save-load hook)", s->preload_count);
+    logf(false, "VISE item preload: %u item(s) listed, registered when the game asks for them", s->preload_count);
 }
 
 // VISE::_ITEM_INFO_PRELOAD(hash, template_hash) -> i32
@@ -2080,7 +2095,6 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
     s->ui_ok = bytes_match(image_base, image_size, game_alloc_rva, game_alloc_bytes.data(), game_alloc_bytes.size());
     s->text_ok =
         bytes_match(image_base, image_size, text_lookup_rva, text_lookup_bytes.data(), text_lookup_bytes.size());
-    s->load_ok = bytes_match(image_base, image_size, item_load_rva, item_load_bytes.data(), item_load_bytes.size());
     if (log && !s->ui_ok)
         log(true, "VISE item UI data cloning off: game allocator does not match 1.0.2.1");
     g_state = s;
@@ -2092,11 +2106,6 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
             try {
                 std::lock_guard<std::mutex> lock(s->add_mu);
                 (void)ensure_hook();
-                if (s->preload_pending.load() != 0u && s->load_ok) {
-                    std::string error;
-                    (void)native_clothing::install_hook(s->load_hook, s->load_original, s->base, s->image_size,
-                        item_load_rva, reinterpret_cast<void*>(&item_load_detour), item_load_bytes, 6u, error);
-                }
                 if (s->text_count.load() != 0u)
                     (void)ensure_text_hook();
             } catch (...) { s->disabled = true; }
@@ -2152,7 +2161,7 @@ void shutdown_native_items() noexcept
         return;
     std::lock_guard<std::mutex> lock(s->add_mu);
     bool ok = true;
-    for (JumpHook* hook : {&s->load_hook, &s->flag_hook, &s->unlocked_hook, &s->visible_hook, &s->text_hook, &s->hook})
+    for (JumpHook* hook : {&s->flag_hook, &s->unlocked_hook, &s->visible_hook, &s->text_hook, &s->hook})
         ok = native_clothing::remove_hook(*hook) && ok;
     s->hook_tried = s->text_hook_tried = s->unlock_hooks_tried = false;
     for (uint32_t i = 0u; i < s->item_count.load(); ++i)
@@ -2164,7 +2173,7 @@ void shutdown_native_items() noexcept
 void keep_native_items() noexcept
 {
     State* s = g_state;
-    if (!s || !s->ui_ok || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
+    if (!s || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
         return;
     const uint64_t now = ::GetTickCount64();
     if (now - s->last_keep_ms < 1000u)
@@ -2172,6 +2181,7 @@ void keep_native_items() noexcept
     s->last_keep_ms = now;
     for (uint32_t i = 0u, n = s->item_count.load(std::memory_order_acquire); i < n; ++i) {
         ModItem& it = s->items[i];
+        refresh_kit(it);
         const uint8_t seen = it.flag_seen.load(std::memory_order_relaxed);
         if (seen != 0u && seen != it.flag_logged) {
             it.flag_logged = seen;
@@ -2180,6 +2190,8 @@ void keep_native_items() noexcept
                  it.hash.load(std::memory_order_relaxed));
         }
     }
+    if (!s->ui_ok)
+        return; // the rest keeps the UI data clones
     static KeepCall c; // script thread only
     c.base = s->base;
     c.count = 0u;
