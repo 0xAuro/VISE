@@ -432,6 +432,113 @@ void test_classifies_a_redirect_behind_the_image()
     CHECK(classify_title_tls_load(behind, base, slot14) == kTitleTlsNotRedirect);
 }
 
+void test_request_ready_poll_lifecycle()
+{
+    reset_fakes();
+    vise::core::NativeRegistry registry;
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.pin_task = &fake_pin_task;
+    native.thread_ready = &thread_ready;
+    native.natives = &registry;
+
+    auto ctx = valid_call(0x11u, 1.0f, 2.0f, 3.0f, 0.25f);
+    CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 1);
+    const uint64_t id = ctx.return_u64(1);
+    CHECK(id != 0u);
+    CHECK(id == native.last_request_id);
+    CHECK(vise::core::ped_spawn_ticket_state(native, id) == vise::core::PedSpawnTicketState::pending);
+    CHECK(vise::core::ped_spawn_poll_handle(native, id) == 0u);
+
+    CHECK(vise::core::ped_spawn_resolve_ticket(native, id, 0x55AAu));
+    CHECK(vise::core::ped_spawn_ticket_state(native, id) == vise::core::PedSpawnTicketState::ready);
+    CHECK(vise::core::ped_spawn_poll_handle(native, id) == 0x55AAu);
+
+    CHECK(registry.contains(vise::core::ped_spawn_poll_native_hash));
+    vise::core::NativeCallContext poll{};
+    poll.push_u64(id);
+    CHECK(registry.invoke(vise::core::ped_spawn_poll_native_hash, poll) == VISE_OK);
+    CHECK(poll.return_u64() == 0x55AAu);
+}
+
+void test_ticket_ring_wraps_and_drops_the_oldest()
+{
+    reset_fakes();
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.thread_ready = &thread_ready;
+
+    uint64_t first = 0u;
+    for (std::size_t i = 0u; i < vise::core::ped_spawn_ticket_capacity; ++i) {
+        auto ctx = valid_call(0x1000u + i, 1.0f, 2.0f, 3.0f, 0.0f);
+        CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+        const uint64_t id = ctx.return_u64(1);
+        if (i == 0u)
+            first = id;
+        CHECK(vise::core::ped_spawn_resolve_ticket(native, id, static_cast<uint32_t>(1000u + i)));
+        CHECK(vise::core::ped_spawn_poll_handle(native, id) == static_cast<uint32_t>(1000u + i));
+    }
+    CHECK(first != 0u);
+    auto overflow = valid_call(0x2000u, 1.0f, 2.0f, 3.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, overflow) == VISE_OK);
+    const uint64_t newest = overflow.return_u64(1);
+    CHECK(vise::core::ped_spawn_poll_handle(native, first) == 0u);
+    CHECK(vise::core::ped_spawn_ticket_state(native, first) == vise::core::PedSpawnTicketState::empty);
+    CHECK(vise::core::ped_spawn_resolve_ticket(native, newest, 42u));
+    CHECK(vise::core::ped_spawn_poll_handle(native, newest) == 42u);
+}
+
+void test_failed_spawn_and_unknown_id_poll_as_zero()
+{
+    reset_fakes();
+    g_create_result = 0u;
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.pin_task = &fake_pin_task;
+    native.thread_ready = &thread_ready;
+
+    auto ctx = valid_call(7u, 1.0f, 2.0f, 3.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 0);
+    const uint64_t id = ctx.return_u64(1);
+    CHECK(vise::core::ped_spawn_ticket_state(native, id) == vise::core::PedSpawnTicketState::failed);
+    CHECK(vise::core::ped_spawn_poll_handle(native, id) == 0u);
+    CHECK(!vise::core::ped_spawn_resolve_ticket(native, 0u, 1u));
+    CHECK(vise::core::ped_spawn_poll_handle(native, 0xFFFFFFFFu) == 0u);
+    CHECK(vise::core::ped_spawn_ticket_state(native, 0xFFFFFFFFu) == vise::core::PedSpawnTicketState::empty);
+    CHECK(vise::core::ped_spawn_fail_ticket(native, id));
+    CHECK(vise::core::ped_spawn_poll_handle(native, id) == 0u);
+
+    vise::core::NativeCallContext poll{};
+    CHECK(vise::core::ped_spawn_poll_native(&native, poll) == VISE_ERR_INVALID_ARG);
+    CHECK(vise::core::ped_spawn_poll_native(nullptr, poll) == VISE_ERR_INTERNAL);
+}
+
+void test_repeat_model_skips_request_model()
+{
+    reset_fakes();
+    vise::core::PedSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.create_ped = reinterpret_cast<void*>(&fake_create_ped);
+    native.thread_ready = &thread_ready;
+
+    auto first = valid_call(0xABCDu, 1.0f, 2.0f, 3.0f, 0.0f);
+    auto second = valid_call(0xABCDu, 4.0f, 5.0f, 6.0f, 0.5f);
+    CHECK(vise::core::ped_spawn_native(&native, first) == VISE_OK);
+    CHECK(vise::core::ped_spawn_native(&native, second) == VISE_OK);
+    CHECK(g_request_calls == 1);
+    CHECK(g_create_calls == 2);
+
+    auto other = valid_call(0x9999u, 1.0f, 2.0f, 3.0f, 0.0f);
+    CHECK(vise::core::ped_spawn_native(&native, other) == VISE_OK);
+    CHECK(g_request_calls == 2);
+    CHECK(g_create_calls == 3);
+}
+
 } // namespace
 
 int main()
@@ -448,6 +555,10 @@ int main()
     test_waits_for_collector_discovery();
     test_rejects_null_user_and_missing_handlers_without_side_effects();
     test_classifies_a_redirect_behind_the_image();
+    test_request_ready_poll_lifecycle();
+    test_ticket_ring_wraps_and_drops_the_oldest();
+    test_failed_spawn_and_unknown_id_poll_as_zero();
+    test_repeat_model_skips_request_model();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

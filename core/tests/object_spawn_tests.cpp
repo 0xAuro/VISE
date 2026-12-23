@@ -399,7 +399,7 @@ void test_refuses_coordinate_bounds_without_calling_game()
     CHECK(vise::core::object_spawn_native(&native, inside_lo) == VISE_OK);
     CHECK(inside_lo.return_i32() == 1);
 
-    CHECK(g_request_calls == 2);
+    CHECK(g_request_calls == 1);
     CHECK(g_create_calls == 2);
 }
 
@@ -620,6 +620,32 @@ void test_refuses_off_thread_and_null_or_missing_handlers()
     CHECK(g_create_calls == 0);
 }
 
+void test_object_request_poll_and_unknown_id()
+{
+    reset_fakes();
+    vise::core::NativeRegistry registry;
+    vise::core::ObjectSpawnNative native{};
+    native.game.request_model = reinterpret_cast<void*>(&fake_request_model);
+    native.game.create_object = reinterpret_cast<void*>(&fake_create_object);
+    native.thread_ready = &thread_ready;
+    native.natives = &registry;
+
+    auto ctx = make_call_4(0x44u, 1.0f, 2.0f, 3.0f, true);
+    CHECK(vise::core::object_spawn_native(&native, ctx) == VISE_OK);
+    CHECK(ctx.return_i32() == 1);
+    const uint64_t id = ctx.return_u64(1);
+    CHECK(vise::core::object_spawn_poll_handle(native, id) == 0u);
+    CHECK(vise::core::object_spawn_resolve_ticket(native, id, 77u));
+    CHECK(vise::core::object_spawn_poll_handle(native, id) == 77u);
+    CHECK(vise::core::object_spawn_poll_handle(native, 123456u) == 0u);
+    CHECK(registry.contains(vise::core::object_spawn_poll_native_hash));
+
+    auto again = make_call_4(0x44u, 8.0f, 9.0f, 1.0f, false);
+    const int requests_before = g_request_calls;
+    CHECK(vise::core::object_spawn_native(&native, again) == VISE_OK);
+    CHECK(g_request_calls == requests_before);
+}
+
 } // namespace
 
 int main()
@@ -634,6 +660,7 @@ int main()
     test_holder_exhaustion_collection_recycle_and_shutdown();
     test_faults_disable_native();
     test_refuses_off_thread_and_null_or_missing_handlers();
+    test_object_request_poll_and_unknown_id();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
