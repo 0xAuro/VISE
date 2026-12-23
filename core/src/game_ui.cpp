@@ -403,6 +403,14 @@ constexpr SymbolSpec pause_symbols[] = {
      "56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9"},
 };
 
+// UIAPPS::_CLOSE_ALL_UIAPPS implementation (0x44F8570): enqueues a thread-safe
+// CloseAllUiApps command onto the UI thread when the UI app manager is active.
+constexpr uint32_t pause_close_all_rva = 0x44F8570u;
+constexpr SymbolSpec pause_close_symbol = {
+    "pause.close_all", pause_close_all_rva,
+    "56 48 83 EC 20 48 8B 35 1C C4 92 05 48 85 F6 74 07 31 C9 E8",
+};
+
 // Settings: the native rows builder.
 constexpr SymbolSpec settings_symbols[] = {
     {"settings.section_count", 0x239E0A0u,
@@ -22480,6 +22488,40 @@ static vise_status_t VISE_CALL api_prompt_stack_snapshot(
     return game_ui_prompt_stack_snapshot_at(*runtime, window_ms, phone_now_ms(), out_stack);
 }
 
+struct PauseCloseCall {
+    uint8_t (*fn)() = nullptr;
+    uint8_t ok = 0u;
+};
+
+void pause_close_thunk(void* user)
+{
+    auto& call = *static_cast<PauseCloseCall*>(user);
+    if (call.fn)
+        call.ok = call.fn();
+}
+
+static vise_status_t VISE_CALL api_pause_close(void* ctx) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime->pause_close_ready.load(std::memory_order_acquire) ||
+        runtime->pause_close_disabled.load(std::memory_order_acquire) ||
+        !runtime->game.pause_close_all) {
+        return VISE_ERR_NOT_SUPPORTED;
+    }
+    if (!pause_is_open(*runtime))
+        return VISE_ERR_UNAVAILABLE;
+    PauseCloseCall call{runtime->game.pause_close_all, 0u};
+    const auto fault = invoke_guarded(pause_close_thunk, &call);
+    if (fault.faulted) {
+        runtime->pause_close_disabled.store(true, std::memory_order_release);
+        report(*runtime, "game ui: pause_close faulted; disabling until game restart");
+        return VISE_ERR_INTERNAL;
+    }
+    return call.ok != 0u ? VISE_OK : VISE_ERR_UNAVAILABLE;
+}
+
 vise_status_t game_ui_text_override(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept
 {
     return text_set_impl(runtime, hash, text, true);
@@ -22698,6 +22740,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
                      runtime.page_ready.load(std::memory_order_acquire) ||
                      runtime.radio_ready.load(std::memory_order_acquire) ||
                      runtime.pause_ready.load(std::memory_order_acquire) ||
+                     runtime.pause_close_ready.load(std::memory_order_acquire) ||
                      runtime.settings_ready.load(std::memory_order_acquire) ||
                      runtime.phone_ready.load(std::memory_order_acquire) ||
                      runtime.map_ready.load(std::memory_order_acquire) ||
@@ -22734,6 +22777,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_picture_set = &api_phone_picture_set;
     api.pause_row_add = &api_pause_row_add;
     api.pause_row_remove = &api_pause_row_remove;
+    api.pause_close = &api_pause_close;
     api.settings_section_add = &api_settings_section_add;
     api.settings_section_remove = &api_settings_section_remove;
     api.settings_row_add = &api_settings_row_add;
@@ -22842,6 +22886,7 @@ bool init_game_ui(
         runtime.radio_ready.store(false, std::memory_order_release);
         runtime.pause_symbols_ok = false;
         runtime.pause_ready.store(false, std::memory_order_release);
+        runtime.pause_close_ready.store(false, std::memory_order_release);
         runtime.settings_symbols_ok = false;
         runtime.settings_ready.store(false, std::memory_order_release);
         runtime.phone_messages = {};
@@ -22943,6 +22988,8 @@ bool init_game_ui(
     }
     runtime.pause_symbols_ok = false;
     runtime.pause_ready.store(false, std::memory_order_release);
+    runtime.pause_close_ready.store(false, std::memory_order_release);
+    runtime.game.pause_close_all = nullptr;
     runtime.settings_symbols_ok = false;
     runtime.settings_ready.store(false, std::memory_order_release);
     runtime.phone_symbols_ok = false;
@@ -23244,6 +23291,15 @@ bool init_game_ui(
         runtime.pause_symbols_ok = true;
     }
 
+    uint32_t pause_close_verified = 0u;
+    uint32_t pause_close_missing = 0u;
+    if (verify_symbols(&pause_close_symbol, 1u, image_base, image_size,
+                       pause_close_verified, pause_close_missing)) {
+        runtime.game.pause_close_all = reinterpret_cast<uint8_t (*)()>(
+            static_cast<uintptr_t>(image_base + pause_close_all_rva));
+        runtime.pause_close_ready.store(true, std::memory_order_release);
+    }
+
     uint32_t settings_verified = 0u;
     uint32_t settings_missing = 0u;
     const bool settings_verified_all =
@@ -23381,6 +23437,7 @@ bool init_game_ui(
     return runtime.hud_ready || runtime.prompt_ready || runtime.prompt_stack_ready.load() ||
            runtime.picture_ready.load(std::memory_order_acquire) || runtime.page_symbols_ok ||
            runtime.radio_symbols_ok || runtime.pause_symbols_ok ||
+           runtime.pause_close_ready.load(std::memory_order_acquire) ||
            runtime.settings_symbols_ok || runtime.phone_symbols_ok || runtime.map_symbols_ok ||
            runtime.map_sprites_symbols_ok;
 }
