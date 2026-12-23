@@ -12,6 +12,7 @@
 #include <vise/fault_guard.hpp>
 #include <vise/jump_hook.hpp>
 #include <vise/native_store.hpp>
+#include <vise/store_redirect.hpp>
 #include "native_clothing_memory.hpp"
 
 #define WIN32_LEAN_AND_MEAN
@@ -381,7 +382,7 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
     std::size_t nc = 0u;
     AcquireSRWLockShared(&s->lock);
     for (const auto& e : s->racks) {
-        if (!e.live || e.category == 0u || (wanted_category != 0u && e.category != wanted_category))
+        if (!e.live || !store_rack_usable(e.category, wanted_category))
             continue;
         const double dx = static_cast<double>(e.x) - px;
         const double dy = static_cast<double>(e.y) - py;
@@ -450,8 +451,9 @@ vise_status_t counter_open_native(void*, NativeCallContext& ctx) noexcept
         ctx.set_return_i32(-2);
         return VISE_OK;
     }
-    logf(false, "VISE::_STORE_COUNTER_OPEN: rack %08X at %.2f %.2f %.2f (%.1f m) used",
-         pick->category, pick->x, pick->y, pick->z, pick_d);
+    logf(false, "VISE::_STORE_COUNTER_OPEN: rack %08X at %.2f %.2f %.2f (%.1f m) used; %s",
+         pick->category, pick->x, pick->y, pick->z, pick_d,
+         pick->category ? "redirect on that list only" : "redirect narrows to the list the menu opens");
     ctx.set_return_i32(1);
     return VISE_OK;
 }

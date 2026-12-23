@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Item prices for custom shops (#436)** ? [`VISE::_ITEM_COST_SET` and `VISE::_ITEM_COST_CLEAR`](docs/native-wardrobe-store.md#item-prices) set and restore purchase costs for any item without listing it on clothing racks. Prices survive cost table reloads.
+- **`VISE::_STORE_ITEM_SHOW`:** takes a mod's store item out of the clothing store lists and puts it back, so each store can sell its own selection.
+- **`VISE::_GAME_MEMORY`:** MB of the game's main memory still free, for logs.
+- **`VISE::_ITEM_OWN_KIT`:** for mod clothing taken from another character's outfit, whose kit loads later than the item: the item keeps its own kit instead of the template's.
 
 ### Fixed
 
@@ -18,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Quoted `vise.ini` values keep `#` and `;`:** a value such as `token = "ab#cd"` in `[dev_bridge]` was cut at the `#` and loaded as `"ab` without an error. Comment characters are now only honoured outside the quotes, also for `[tracer]` `log_file`.
 - **A refused `[dev_bridge]` `token` no longer opens the bridge without authentication:** the bridge now stays off unless a valid token is supplied.
 - **`vise-manage doctor` accepts `[dev_bridge]` and `[tracer]` in `vise.ini`:** both are read by the runtime, but doctor reported them as unsupported sections and said to remove them. `[dev_bridge]` entries are now checked the same way the core checks them. The core parser now skips `[tracer]` too, so the Linux preload and the DX12 overlay reader no longer fall back to defaults over it. A very long number is reported instead of crashing doctor, and a fresh install no longer splits values at Unicode line separators.
+- **Store menu not opening at the counter (`core/src/native_counter.cpp`, `core/src/native_store.cpp`):** `_STORE_COUNTER_OPEN` skipped racks without a category, and in some stores no rack has one. They count again, and the first store list the menu asks for is taken as that rack's.
+- **Game running out of memory with many mod clothing items (`core/src/native_items.cpp`):** each new item and each item name copied the whole item UI table (about 1 MB), and the old copies are never freed. New items and names now go in together with one copy.
+- **Buying mod clothing in the game's store menu (`core/src/native_items.cpp`):** the purchase's own unlock check refused items without an unlock record (`0xB1362542`). It now answers yes for registered mod items.
+- **Mod section names in store menu titles (`core/src/game_ui.cpp`, `core/src/native_items.cpp`):** `_TEXT_SET` words now reach menu titles too, and a rack's list showing a mod section is headed with that section's name.
 
 ## [0.9.8] - 2026-12-23
 

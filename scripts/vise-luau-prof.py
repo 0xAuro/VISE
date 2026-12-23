@@ -302,6 +302,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534549505245",
         "signature": "u64,u64->i32",  # item, template -> register before the next save load
     },
+    "VISE::_ITEM_OWN_KIT": {
+        "name": "VISE::_ITEM_OWN_KIT",
+        "hash": "0x56495345494B4954",
+        "signature": "u64->i32",  # item: its own clothing kit, not the template's
+    },
     "VISE::_WARDROBE_SLOT_OF": {
         "name": "VISE::_WARDROBE_SLOT_OF",
         "hash": "0x5649534557534C54",
@@ -361,6 +366,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "name": "VISE::_STORE_KIT_LOADED",
         "hash": "0x56495345534B4954",
         "signature": "u64->i32",  # 1 when the item's clothing kit is loaded
+    },
+    "VISE::_STORE_ITEM_SHOW": {
+        "name": "VISE::_STORE_ITEM_SHOW",
+        "hash": "0x5649534553545348",
+        "signature": "u64,u64->i32",  # item, 1 show / 0 hide in the store lists
+    },
+    "VISE::_GAME_MEMORY": {
+        "name": "VISE::_GAME_MEMORY",
+        "hash": "0x564953454D454D47",
+        "signature": "->i32",  # MB of the game's main memory still free
     },
     "VISE::_STORE_RACKS_WATCH": {
         "name": "VISE::_STORE_RACKS_WATCH",

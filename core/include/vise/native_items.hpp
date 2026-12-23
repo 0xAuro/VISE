@@ -33,6 +33,12 @@
 //     0 = file not written, -1 = not ready. At start, a non-empty list
 //     installs the lookup hook, which registers a listed item the first time
 //     the game asks for it (the save load asks for every saved item).
+// VISE::_ITEM_OWN_KIT(hash) -> i32
+//     _ITEM_INFO_ADD gives an item the template's clothing kit when no kit of
+//     the item's own hash is loaded. Kits of other characters' clothes load
+//     with their outfit, later: this says the item has its own kit all the
+//     same, now and (for a preload list item) at the next game start.
+//     1 = done, 0 = not an _ITEM_INFO_ADD item, -1 = not ready.
 // VISE::_WARDROBE_SLOT_OF(hash) -> u32
 //     Slot hash of an owned wardrobe item with that item hash, 0 when none.
 // VISE::_ITEM_SET_ADD_LIKE(item_hash, template_hash) -> i32
@@ -55,11 +61,15 @@
 //     For an item added with _ITEM_INFO_ADD: maps the name labels of its UI
 //     data to the text hash joaat("vise_item_<8 hex digits>") and sets that
 //     text to `words`. 1 = done, -3 = item not added, -4 = text hook refused.
+// VISE::_GAME_MEMORY() -> i32
+//     MB of the game's main memory still free, -1 when unknown. For logs.
 //
 // _ITEM_INFO_ADD also clones the template's UI data entry (name labels, icon
 // records) and tint entry into the game's own sorted tables, so
 // FILLOUT_UI_DATA, the LOCALIZATION natives and engine name lookups find the
-// item; keep_native_items() puts the clones back after a table reload.
+// item; keep_native_items() puts the clones back after a table reload. New
+// items and names are gathered and go in together about four times a second:
+// every change copies the whole UI table and the old copy is never freed.
 //
 // Set arrays are replaced using the game allocator and retained while the
 // game may hold the pointers. Current owned headers are restored at shutdown.
@@ -78,6 +88,12 @@ using NativeItemsThreadReady = bool (*)() noexcept;
 vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_base,
                                     uint32_t image_size, NativeItemsThreadReady thread_ready,
                                     NativeItemsLog log) noexcept;
+
+// Also hands every _TEXT_SET text to the LocalizedText lookup, which menu
+// titles are built through and the plain lookup hook does not see. Set once,
+// before scripts run; called on the script thread. False = not taken.
+using NativeTextPublish = bool (*)(uint32_t text_hash, const char* words) noexcept;
+void set_native_text_publish(NativeTextPublish publish) noexcept;
 
 // Call on the game script thread each tick; at most once a second it puts
 // cloned UI data back if the game reloaded its item UI table.

@@ -51,6 +51,10 @@
 //     Diagnostics: logs whether the item is on sale, its price record and how
 //     often the source-list hook said yes for it; returns that count (-1 when
 //     the item is not on sale).
+// VISE::_STORE_ITEM_SHOW(item_hash, on) -> i32
+//     on 0 takes an item added with _STORE_ITEM_ADD out of every store list, on
+//     1 puts it back; it stays registered and priced. For a different selection
+//     per store. 1 = done, 0 = not added, -1 = not ready.
 //
 // Build 1.0.2.1 only: selected entry bytes are checked before hooks and calls.
 #include <vise.h>
@@ -77,5 +81,10 @@ void shutdown_native_store() noexcept;
 // redirect runs or node_key holds no copies. Reset by the next
 // _STORE_OPEN_SECTION. Used by VISE::_STORE_COUNTER_OPEN (native_counter.hpp).
 bool store_redirect_only(uint32_t node_key) noexcept;
+
+// The store menu's heading is the text entry with the open list's key. While a
+// _STORE_OPEN_SECTION redirect shows the section in that list, returns the
+// section's key, else 0. Any thread; takes no game lock.
+uint32_t store_redirect_heading(uint32_t text_hash) noexcept;
 
 } // namespace vise::core
