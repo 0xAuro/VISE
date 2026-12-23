@@ -1,0 +1,724 @@
+{
+  "schema": "vise.tuning_meta.v1",
+  "domain": "wanted-law",
+  "title": "Wanted and law",
+  "description": "Six-star wanted cap, eWantedLevel, DispatchType 0..13, CPedECS_C4A law flags, and CIncident dispatch bits from the 1.0.2.1 law audit. WitnessInformation and CDispatchOrder are community slots.",
+  "files": [
+    {
+      "id": "wanted-level",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "eWantedLevel has 7 entries. Star range is 0..6. The clamp compares against 6 and saturates. The PSO file that serializes the table is not named.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json wanted_and_law_system.max_wanted_level_proof and par_enum_data.eWantedLevel.",
+      "structs": [
+        {
+          "name": "eWantedLevel",
+          "vi_hash": "0xA39BE1FE",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "parEnum name hash is vi_hash. Values WANTED_CLEAN through WANTED_LEVEL6.",
+          "fields": [
+            {
+              "name": "WANTED_CLEAN",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0xF9A85C87.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL1",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0xFDD3F37C.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL2",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0x8E8194D9.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL3",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0xA0CAB96B.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL4",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0xB30C5DEE.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL5",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x9CCF3178.",
+              "verified": true
+            },
+            {
+              "name": "WANTED_LEVEL6",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0xAE91D4FD.",
+              "verified": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dispatch-type",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "DispatchType has 14 entries, values 0..13. Value 12 has a hash and a null name. DT_OnFoot, DT_PoliceDogs, and DT_PolicePlane are in the table. The owning .ymt path is not in the audit.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json par_enum_data.DispatchType.",
+      "structs": [
+        {
+          "name": "DispatchType",
+          "vi_hash": "0xC1FB74DB",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "14-entry dispatch parEnum. Unresolved value stays verified false.",
+          "fields": [
+            {
+              "name": "DT_Invalid",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0x01FB4DED.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceAutomobile",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0x93DB01C6.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceHelicopter",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0x65501A0A.",
+              "verified": true
+            },
+            {
+              "name": "DT_FireDepartment",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0x62E5CC7D.",
+              "verified": true
+            },
+            {
+              "name": "DT_SwatAutomobile",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0x69356A01.",
+              "verified": true
+            },
+            {
+              "name": "DT_AmbulanceDepartment",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x5A4E7016.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceRiders",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0xDCE96974.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceRoadBlock",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "7",
+              "description": "Value 7. JOAAT32 0x2A767B8B.",
+              "verified": true
+            },
+            {
+              "name": "DT_SwatHelicopter",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "8",
+              "description": "Value 8. JOAAT32 0x95F3252A.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceBoat",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "9",
+              "description": "Value 9. JOAAT32 0x3A1591F6.",
+              "verified": true
+            },
+            {
+              "name": "DT_OnFoot",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "10",
+              "description": "Value 10. JOAAT32 0x2D5733F9.",
+              "verified": true
+            },
+            {
+              "name": "DT_PoliceDogs",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "11",
+              "description": "Value 11. JOAAT32 0x771B7149.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_12",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "12",
+              "description": "Value 12. JOAAT32 0x9B56F32E. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "DT_PolicePlane",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "13",
+              "description": "Value 13. JOAAT32 0xB479043D.",
+              "verified": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "evasion-state",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "eEvasionState has 7 hash-only values. Names are null in the stripped parEnum table.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json par_enum_data.eEvasionState.",
+      "structs": [
+        {
+          "name": "eEvasionState",
+          "vi_hash": "0x0B54BFFD",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "Name hash is known. Per-value names are not.",
+          "fields": [
+            {
+              "name": "UNRESOLVED_0",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0xAB5F8D86. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_1",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0xA83EB6CE. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_2",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0x04A1BA29. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_3",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0x4536CAD1. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_4",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0x3395FF15. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_5",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x93A91410. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_6",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0xBF1C2BE4. Name string is absent in the source table.",
+              "verified": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "incident-lifecycle",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "Nameless parEnum. The audit role string is Wanted / Incident Lifecycle State. Value 6 has a hash and a null name.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json par_enum_data entry with role Wanted / Incident Lifecycle State.",
+      "structs": [
+        {
+          "name": "IncidentLifecycleState",
+          "vi_hash": "0x6C452BD1",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "Dataset label only. The parEnum name string is null. vi_hash is the name hash from the audit.",
+          "fields": [
+            {
+              "name": "INACTIVE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0x181AE0C8.",
+              "verified": true
+            },
+            {
+              "name": "ACTIVE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0xA7336F9A.",
+              "verified": true
+            },
+            {
+              "name": "REPORTED",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0x04F06EB3.",
+              "verified": true
+            },
+            {
+              "name": "WANTED",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0x67FE2B02.",
+              "verified": true
+            },
+            {
+              "name": "ESCAPING",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0xA65DE537.",
+              "verified": true
+            },
+            {
+              "name": "ESCAPED",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x8C10F99F.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_6",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0xB61A9737. Name string is absent in the source table.",
+              "verified": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cped-ecs-c4a",
+      "vfs_path": "",
+      "format": "meta",
+      "status": "partial",
+      "summary": "CPedECS_C4A law component. m_lawFlags is a 12-bit set at +0x10. m_wantedLevel is the star count. m_wantedScore sits beside it. No loose .ymt path is identified for this struct.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json cped_ecs_c4a_layout.",
+      "structs": [
+        {
+          "name": "CPedECS_C4A",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "",
+          "summary": "Runtime component fields cited by the law audit. Offsets are in the field text. This is not a decoded XML element.",
+          "fields": [
+            {
+              "name": "m_lawFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint32 at CPedECS_C4A+0x10. Twelve setter bits are listed.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 4,
+                  "mask": "0x00000010",
+                  "name": "AmbientLawIgnorePed",
+                  "description": "Setter LAW::_SET_AMBIENT_LAW_IGNORE_PED. Proof 0x03E96E15."
+                },
+                {
+                  "bit": 5,
+                  "mask": "0x00000020",
+                  "name": "CannotBeArrestedByLaw (inverted)",
+                  "description": "Setter LAW::_SET_CAN_LAW_ARREST_PED. Proof 0x03E968F4."
+                },
+                {
+                  "bit": 6,
+                  "mask": "0x00000040",
+                  "name": "EveryoneIgnorePed (NPC fallback)",
+                  "description": "Setter PLAYER::SET_EVERYONE_IGNORE_PLAYER. Proof 0x03E9669A."
+                },
+                {
+                  "bit": 11,
+                  "mask": "0x00000800",
+                  "name": "PoliceIgnorePed (NPC fallback)",
+                  "description": "Setter PLAYER::SET_POLICE_IGNORE_PLAYER. Proof 0x03E95CFF."
+                },
+                {
+                  "bit": 18,
+                  "mask": "0x00040000",
+                  "name": "AllLawIgnorePed",
+                  "description": "Setter LAW::_SET_ALL_LAW_IGNORE_PED. Proof 0x03E96F4C."
+                },
+                {
+                  "bit": 20,
+                  "mask": "0x00100000",
+                  "name": "AllPoliceIgnorePed",
+                  "description": "Setter LAW::_SET_ALL_POLICE_IGNORE_PED. Proof 0x03E96EBC."
+                },
+                {
+                  "bit": 22,
+                  "mask": "0x00400000",
+                  "name": "SuppressLawReactions",
+                  "description": "Setter LAW::_SUPPRESS_LAW_REACTIONS_TO_PED. Proof 0x03E94EC3."
+                },
+                {
+                  "bit": 23,
+                  "mask": "0x00800000",
+                  "name": "SuppressLawDetection",
+                  "description": "Setter LAW::_SUPPRESS_LAW_DETECTION_FOR_PED. Proof 0x03E94F23."
+                },
+                {
+                  "bit": 24,
+                  "mask": "0x01000000",
+                  "name": "SuppressWitnessReports",
+                  "description": "Setter LAW::_SUPPRESS_WITNESS_REPORTS_FOR_PED. Proof 0x03E94E63."
+                },
+                {
+                  "bit": 25,
+                  "mask": "0x02000000",
+                  "name": "SuppressWitnesses",
+                  "description": "Setter LAW::_SUPPRESS_WITNESSES_FOR_PED. Proof 0x03E94E03."
+                },
+                {
+                  "bit": 26,
+                  "mask": "0x04000000",
+                  "name": "LawIgnorePed",
+                  "description": "Setter LAW::_SET_LAW_IGNORE_PED. Proof 0x03E960FC."
+                },
+                {
+                  "bit": 27,
+                  "mask": "0x08000000",
+                  "name": "AllPedsIgnorePedCrimes",
+                  "description": "Setter LAW::_SET_ALL_PEDS_IGNORE_PED_CRIMES. Proof 0x03E96EFC."
+                }
+              ]
+            },
+            {
+              "name": "m_lawStateFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint32 at CPedECS_C4A+0x14. Bit 5 disables the wanted level.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 5,
+                  "mask": "0x00000020",
+                  "name": "WantedLevelDisabled",
+                  "description": "Proof 0x000EA544."
+                }
+              ]
+            },
+            {
+              "name": "m_wantedScore",
+              "type": "int",
+              "attr": "",
+              "description": "int32 at CPedECS_C4A+0x5F28. Read by LAW::GET_WANTED_SCORE.",
+              "verified": true,
+              "range_hint": "score, not stars"
+            },
+            {
+              "name": "m_wantedLevel",
+              "type": "int",
+              "attr": "",
+              "description": "int32 at CPedECS_C4A+0x5F2C. Read by PLAYER::GET_PLAYER_WANTED_LEVEL.",
+              "verified": true,
+              "range_hint": "0..6"
+            },
+            {
+              "name": "m_wantedDifficulty",
+              "type": "float",
+              "attr": "",
+              "description": "float at CPedECS_C4A+0x56E4. Setter clamps to [0, 1]. Reset writes -1.",
+              "verified": true,
+              "default_hint": "-1",
+              "range_hint": "[0, 1] or -1 when reset"
+            },
+            {
+              "name": "m_wantedMiscFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint8 at CPedECS_C4A+0xCC64.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 1,
+                  "mask": "0x02",
+                  "name": "ReportCrime",
+                  "description": "Set by LAW::REPORT_CRIME. Proof 0x03E99CA2."
+                },
+                {
+                  "bit": 2,
+                  "mask": "0x04",
+                  "name": "WantedLevelDisabledCheck",
+                  "description": "Checked by LAW::_IS_WANTED_LEVEL_DISABLED. Proof 0x020A0A40."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cincident",
+      "vfs_path": "",
+      "format": "meta",
+      "status": "partial",
+      "summary": "CIncident fields used by wanted and dispatch natives. Pool global is separate from these offsets. No XML path is known.",
+      "source_notes": "docs/re-deep/law-peds-world-1.0.2.1.json cincident_layout.",
+      "structs": [
+        {
+          "name": "CIncident",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "",
+          "summary": "Runtime incident object. Bit 43 is on the uint64 at +0xB240. The +0xB244 and +0xB245 flags are bits inside those bytes, not the same mask.",
+          "fields": [
+            {
+              "name": "m_incidentType",
+              "type": "int",
+              "attr": "",
+              "description": "int32 at CIncident+0x2B58. Value 1 is the wanted/law incident. Proof 0x03E966E1 and 0x03E953D1.",
+              "verified": true,
+              "default_hint": "1"
+            },
+            {
+              "name": "m_incidentId",
+              "type": "int",
+              "attr": "",
+              "description": "int32 at CIncident+0x2C2C. Accepted by SET_DISPATCH_COPS_FOR_PLAYER. Proof 0x013973CB.",
+              "verified": true
+            },
+            {
+              "name": "m_dispatchFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint8 at CIncident+0x2C20. Bit 1 is inverted by _SET_INCIDENT_DISPATCH_ENABLED.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 1,
+                  "mask": "0x02",
+                  "name": "DispatchEnabledInverted",
+                  "description": "Proof 0x03E962D1."
+                }
+              ]
+            },
+            {
+              "name": "m_dispatchCopFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint8 at CIncident+0xB271. Bit 7 is toggled by SET_DISPATCH_COPS_FOR_PLAYER.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 7,
+                  "mask": "0x80",
+                  "name": "DispatchCops",
+                  "description": "Proof 0x02F52325."
+                }
+              ]
+            },
+            {
+              "name": "m_wantedIncidentFlags",
+              "type": "bitset",
+              "attr": "",
+              "description": "uint64 at CIncident+0xB240. Only bit 43 is documented on this qword.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 43,
+                  "mask": "0x80000000000",
+                  "name": "bMissionDispatchEnabled",
+                  "description": "Proof 0x03E9601E. Mask is 1<<43 from that bit index."
+                }
+              ]
+            },
+            {
+              "name": "byte_0xB244",
+              "type": "bitset",
+              "attr": "",
+              "description": "Byte at CIncident+0xB244, not bit 1 of the qword at +0xB240.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 1,
+                  "mask": "0x02",
+                  "name": "inactive",
+                  "description": "Proof 0x052FB904."
+                }
+              ]
+            },
+            {
+              "name": "byte_0xB245",
+              "type": "bitset",
+              "attr": "",
+              "description": "Byte at CIncident+0xB245.",
+              "verified": true,
+              "bits": [
+                {
+                  "bit": 5,
+                  "mask": "0x20",
+                  "name": "bForceMaxResponse",
+                  "description": "Proof 0x03E95358."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "witness-information",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "community_slot",
+      "summary": "Open decode slot for a WitnessInformation struct. No field in law-peds-world-1.0.2.1.json names this element. Replace the placeholders from a dump.",
+      "source_notes": "Template only. Do not treat SLOT_BIT_* as 1.0.2.1 flags.",
+      "structs": [
+        {
+          "name": "WitnessInformation",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "WitnessInformation",
+          "summary": "Fill vi_hash, vi_type, and the bitset from a decoded <WitnessInformation> element. The angle brackets in this sentence are documentation, not a confirmed tag.",
+          "fields": [
+            {
+              "name": "flags",
+              "type": "bitset",
+              "attr": "value",
+              "description": "Placeholder bitset on the open <WitnessInformation> slot. Set verified to true only after each mask is proven.",
+              "verified": false,
+              "bits": [
+                {
+                  "bit": 0,
+                  "mask": "0x00000001",
+                  "name": "SLOT_BIT_0",
+                  "description": "Placeholder. Replace the name, mask, and proof."
+                },
+                {
+                  "bit": 1,
+                  "mask": "0x00000002",
+                  "name": "SLOT_BIT_1",
+                  "description": "Placeholder. Replace the name, mask, and proof."
+                }
+              ],
+              "patch_example": {
+                "op": "set_bitset",
+                "xpath": "WitnessInformation/flags",
+                "attr": "value",
+                "bits": [
+                  {
+                    "name": "SLOT_BIT_0",
+                    "mask": "0x00000001",
+                    "enabled": false
+                  },
+                  {
+                    "name": "SLOT_BIT_1",
+                    "mask": "0x00000002",
+                    "enabled": false
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dispatch-order",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "community_slot",
+      "summary": "Open slot labeled CDispatchOrder so a decoded dispatch-order struct has a place to land. That type name is not in the law audit. Use DispatchType for the verified enum.",
+      "source_notes": "Template only. Verified dispatch values live on the dispatch-type file.",
+      "structs": [
+        {
+          "name": "CDispatchOrder",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "CDispatchOrder",
+          "summary": "Community label. Attach a dump here, then set vi_hash and vi_type. Do not mark the sample field verified until the element name is real.",
+          "fields": [
+            {
+              "name": "dispatchType",
+              "type": "enum",
+              "attr": "value",
+              "description": "Open element for a serialized DispatchType. The 0..13 enum is verified on DispatchType. This element name is not.",
+              "verified": false,
+              "range_hint": "0..13",
+              "patch_example": {
+                "op": "set_attr",
+                "xpath": "CDispatchOrder/dispatchType",
+                "attr": "value",
+                "value": "{{0..13}}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

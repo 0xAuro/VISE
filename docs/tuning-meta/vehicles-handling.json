@@ -1,0 +1,634 @@
+{
+  "schema": "vise.tuning_meta.v1",
+  "domain": "vehicles-handling",
+  "title": "Vehicles and handling",
+  "description": "handling.meta mount, dlclist.xml mount, CHandlingData fInitialDriveMaxFlatVel, eVehicleClass 0..29, and VehicleType -1..14. Model rows stay in the asset catalog rather than being copied in as fake handling numbers.",
+  "files": [
+    {
+      "id": "handling-meta",
+      "vfs_path": "common:/data/handling.meta",
+      "format": "meta",
+      "status": "partial",
+      "summary": "Layer-1 override mods/common/data/handling.meta. Only fInitialDriveMaxFlatVel is binary-verified on CHandlingData. The other rows are classic RAGE element names waiting on a dump. Asset catalog context: 329 models, 86 binary-verified, 25 portal categories. Per-model numbers are not copied from that catalog.",
+      "source_notes": "docs/vfs-modding-guide.md mount table; docs/re-deep/vehicle-physics-controls-1.0.2.1.json CVehicleECS_C10 and CHandlingData+0x9C; docs/re-deep/scarlett-1.0.2.1-assets.json vehicles.total_catalog_count.",
+      "structs": [
+        {
+          "name": "CHandlingData",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "Item",
+          "summary": "CHandlingData* lives at CVehicleECS_C10+0x18. xpath_root Item is the usual RAGE handling row and is not dump-confirmed for 1.0.2.1.",
+          "fields": [
+            {
+              "name": "fInitialDriveMaxFlatVel",
+              "type": "float",
+              "attr": "value",
+              "description": "f32 at CHandlingData+0x9C, reached from CVehicleECS_C10+0x18. Speed curve tops out at 134.112 m/s. Top-speed delta percent clamps to [-99, +100]. Loose file path common:/data/handling.meta is a verified VFS mount. The Item/ xpath in the patch example follows the usual RAGE row shape. Confirm it against a dump before shipping a patch.",
+              "verified": true,
+              "range_hint": "curve max 134.112 m/s; delta clamp [-99, +100] percent",
+              "patch_example": {
+                "op": "set_attr",
+                "xpath": "Item/fInitialDriveMaxFlatVel",
+                "attr": "value",
+                "value": "{{m/s}}"
+              }
+            },
+            {
+              "name": "handlingName",
+              "type": "string",
+              "attr": "",
+              "description": "Classic RAGE item name. Presence in the 1.0.2.1 handling.meta is not proven.",
+              "verified": false
+            },
+            {
+              "name": "fMass",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE mass element. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fInitialDragCoeff",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE drag element. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fPercentSubmerged",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE buoyancy element. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fDriveBiasFront",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE drive bias. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "nInitialDriveGears",
+              "type": "int",
+              "attr": "value",
+              "description": "Classic RAGE gear count. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fInitialDriveForce",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE drive force. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fDriveInertia",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE drive inertia. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fBrakeForce",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE brake force. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fBrakeBiasFront",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE brake bias. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fHandBrakeForce",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE handbrake force. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fSteeringLock",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE steer lock. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fTractionCurveMax",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE traction max. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fTractionCurveMin",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE traction min. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fTractionLossMult",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE traction loss. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fSuspensionForce",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE suspension force. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fSuspensionCompDamp",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE compression damp. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "fSuspensionReboundDamp",
+              "type": "float",
+              "attr": "value",
+              "description": "Classic RAGE rebound damp. No 1.0.2.1 default is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "strModelFlags",
+              "type": "bitset",
+              "attr": "value",
+              "description": "Open bitset. Add masks from a dumped handling.meta. Do not paste GTA V flag indices as verified.",
+              "verified": false,
+              "bits": []
+            },
+            {
+              "name": "strHandlingFlags",
+              "type": "bitset",
+              "attr": "value",
+              "description": "Open bitset. Add masks from a dumped handling.meta.",
+              "verified": false,
+              "bits": []
+            },
+            {
+              "name": "AIHandling",
+              "type": "string",
+              "attr": "",
+              "description": "Classic RAGE handling class text. No 1.0.2.1 token is recorded here.",
+              "verified": false
+            },
+            {
+              "name": "SubHandlingData",
+              "type": "struct",
+              "attr": "",
+              "description": "Classic RAGE nested handling block. Layout in 1.0.2.1 is not decoded here.",
+              "verified": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dlclist",
+      "vfs_path": "common:/data/levels/americas/dlclist.xml",
+      "format": "xml",
+      "status": "partial",
+      "summary": "Verified VFS path. mods/common/data/levels/americas/dlclist.xml overrides this file. The element schema is open. Do not invent pack paths.",
+      "source_notes": "docs/vfs-modding-guide.md Layer 1 mount table.",
+      "structs": [
+        {
+          "name": "DlcListFile",
+          "vi_hash": null,
+          "vi_type": null,
+          "xpath_root": "",
+          "summary": "Path only. A dumped file may repeat an <Item> element or use another tag.",
+          "fields": [
+            {
+              "name": "Item",
+              "type": "string",
+              "attr": "",
+              "description": "Open text slot for one mount entry. The tag <Item> is a placeholder until a dump names the real element.",
+              "verified": false,
+              "patch_example": {
+                "op": "set_text",
+                "xpath": "Item",
+                "text": "{{dlc-mount}}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vehicle-class",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "eVehicleClass has 30 values (0..29), expanded from the 23 GTA V classes. Stored in CBaseModelInfo+0x3DA bits 0..4. Values 24..28 have hashes and null names. Returned by GET_VEHICLE_CLASS and GET_VEHICLE_CLASS_FROM_NAME.",
+      "source_notes": "docs/re-deep/vehicle-physics-controls-1.0.2.1.json eVehicleClass.",
+      "structs": [
+        {
+          "name": "eVehicleClass",
+          "vi_hash": "0x320E22C4",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "30-entry class parEnum. Unresolved names stay verified false.",
+          "fields": [
+            {
+              "name": "VC_COMPACT",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0xCC62076E.",
+              "verified": true
+            },
+            {
+              "name": "VC_SEDAN",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0x61D88A7A.",
+              "verified": true
+            },
+            {
+              "name": "VC_SUV",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0x8B005219.",
+              "verified": true
+            },
+            {
+              "name": "VC_COUPE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0x3BB999B8.",
+              "verified": true
+            },
+            {
+              "name": "VC_MUSCLE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0xBF84838A.",
+              "verified": true
+            },
+            {
+              "name": "VC_SPORT_CLASSIC",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x466A15EE.",
+              "verified": true
+            },
+            {
+              "name": "VC_SPORT",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0x668550C5.",
+              "verified": true
+            },
+            {
+              "name": "VC_SUPER",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "7",
+              "description": "Value 7. JOAAT32 0x6CCE8989.",
+              "verified": true
+            },
+            {
+              "name": "VC_MOTORCYCLE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "8",
+              "description": "Value 8. JOAAT32 0x192EAD8E.",
+              "verified": true
+            },
+            {
+              "name": "VC_OFF_ROAD",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "9",
+              "description": "Value 9. JOAAT32 0x10260399.",
+              "verified": true
+            },
+            {
+              "name": "VC_INDUSTRIAL",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "10",
+              "description": "Value 10. JOAAT32 0xDE345BB1.",
+              "verified": true
+            },
+            {
+              "name": "VC_UTILITY",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "11",
+              "description": "Value 11. JOAAT32 0xB058210A.",
+              "verified": true
+            },
+            {
+              "name": "VC_VAN",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "12",
+              "description": "Value 12. JOAAT32 0xE129CF6E.",
+              "verified": true
+            },
+            {
+              "name": "VC_CYCLE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "13",
+              "description": "Value 13. JOAAT32 0xCA6E3DDA.",
+              "verified": true
+            },
+            {
+              "name": "VC_BOAT",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "14",
+              "description": "Value 14. JOAAT32 0xD65C5DB9.",
+              "verified": true
+            },
+            {
+              "name": "VC_HELICOPTER",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "15",
+              "description": "Value 15. JOAAT32 0x5C5AB04E.",
+              "verified": true
+            },
+            {
+              "name": "VC_PLANE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "16",
+              "description": "Value 16. JOAAT32 0xFC3D23F7.",
+              "verified": true
+            },
+            {
+              "name": "VC_SERVICE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "17",
+              "description": "Value 17. JOAAT32 0x7FBDB26C.",
+              "verified": true
+            },
+            {
+              "name": "VC_EMERGENCY",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "18",
+              "description": "Value 18. JOAAT32 0x1624E771.",
+              "verified": true
+            },
+            {
+              "name": "VC_MILITARY",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "19",
+              "description": "Value 19. JOAAT32 0xAE8E0738.",
+              "verified": true
+            },
+            {
+              "name": "VC_COMMERCIAL",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "20",
+              "description": "Value 20. JOAAT32 0x8E9724BC.",
+              "verified": true
+            },
+            {
+              "name": "VC_RAIL",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "21",
+              "description": "Value 21. JOAAT32 0x77CE24AB.",
+              "verified": true
+            },
+            {
+              "name": "VC_BUGGY",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "22",
+              "description": "Value 22. JOAAT32 0x6EB53CDE.",
+              "verified": true
+            },
+            {
+              "name": "VC_CART",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "23",
+              "description": "Value 23. JOAAT32 0xAECD52F6.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_24",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "24",
+              "description": "Value 24. JOAAT32 0xBC6B6985. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_25",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "25",
+              "description": "Value 25. JOAAT32 0xE859C5EA. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_26",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "26",
+              "description": "Value 26. JOAAT32 0x7A82E7BF. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_27",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "27",
+              "description": "Value 27. JOAAT32 0xA5312107. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_28",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "28",
+              "description": "Value 28. JOAAT32 0xC3E4F1AC. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "VC_PICKUP",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "29",
+              "description": "Value 29. JOAAT32 0x0AFA3D72.",
+              "verified": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vehicle-type",
+      "vfs_path": "",
+      "format": "ymt_pso",
+      "status": "partial",
+      "summary": "VehicleType is the runtime byte at CVehicle+0xFA. Sixteen entries, values -1..14. Four names are null.",
+      "source_notes": "docs/re-deep/vehicle-physics-controls-1.0.2.1.json VehicleType.",
+      "structs": [
+        {
+          "name": "VehicleType",
+          "vi_hash": "0x4858D8D5",
+          "vi_type": "parEnum",
+          "xpath_root": "",
+          "summary": "Runtime type byte, not a handling.meta element.",
+          "fields": [
+            {
+              "name": "VEHICLE_TYPE_NONE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "-1",
+              "description": "Value -1. JOAAT32 0x02F2B9BC.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_CAR",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "0",
+              "description": "Value 0. JOAAT32 0xE4EFAA3D.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_PLANE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "1",
+              "description": "Value 1. JOAAT32 0x2ECBF689.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_QUADBIKE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "2",
+              "description": "Value 2. JOAAT32 0xE4A1698D.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_DRAFT",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "3",
+              "description": "Value 3. JOAAT32 0x56CC31C5.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_4",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "4",
+              "description": "Value 4. JOAAT32 0x338F4A42. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "VEHICLE_TYPE_HELI",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "5",
+              "description": "Value 5. JOAAT32 0x3DEA4DC1.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_BLIMP",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "6",
+              "description": "Value 6. JOAAT32 0x60171A7D.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_BIKE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "7",
+              "description": "Value 7. JOAAT32 0x7870AD72.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_BICYCLE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "8",
+              "description": "Value 8. JOAAT32 0x8358C789.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_BOAT",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "9",
+              "description": "Value 9. JOAAT32 0xB2BA952B.",
+              "verified": true
+            },
+            {
+              "name": "VEHICLE_TYPE_CANOE",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "10",
+              "description": "Value 10. JOAAT32 0xE5DFCBCA.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_11",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "11",
+              "description": "Value 11. JOAAT32 0x5D4092D1. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "VEHICLE_TYPE_TRAIN",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "12",
+              "description": "Value 12. JOAAT32 0x557C4D67.",
+              "verified": true
+            },
+            {
+              "name": "UNRESOLVED_13",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "13",
+              "description": "Value 13. JOAAT32 0xB1ECF129. Name string is absent in the source table.",
+              "verified": false
+            },
+            {
+              "name": "UNRESOLVED_14",
+              "type": "enum",
+              "attr": "",
+              "default_hint": "14",
+              "description": "Value 14. JOAAT32 0xD5B10876. Name string is absent in the source table.",
+              "verified": false
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
