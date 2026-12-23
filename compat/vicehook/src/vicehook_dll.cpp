@@ -173,6 +173,7 @@ struct ViceHookRuntime {
     vise::compat::CompatOverlayState overlay{};
     // ViceHook's own way of painting the overlay, used when the host can show a full-viewport picture.
     vise::compat::ViceHookRaster raster{};
+    HWND reported_window_owner = nullptr;
     std::filesystem::path self_dir;
     bool canonical_name = false;
     std::atomic<float> viewport_w{0.0f};
@@ -497,18 +498,29 @@ void append_raster_toasts(const vise::compat::CompatOverlayState& overlay,
 void submit_raster_frame(ViceHookRuntime& rt) noexcept
 {
     bool layer = false;
+    bool live = false;
     {
         std::scoped_lock lock(rt.mutex);
         layer = rt.host && has_layer_services(rt.services);
+        live = rt.services.live_game != 0;
     }
     if (!layer) {
         if (rt.raster.running())
             rt.raster.stop();
         return;
     }
-    if (!rt.raster.running() && !rt.raster.start(&raster_sink, nullptr))
+    if (!rt.raster.running() && !rt.raster.start(&raster_sink, nullptr, live ? &GetForegroundWindow : nullptr))
         return; // no Direct2D: the bridge keeps drawing through the host's draw API
     try {
+        const HWND owner = rt.raster.window_owner();
+        if (owner && owner != rt.reported_window_owner) {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                          "[ViceHook] overlay: ready on ViceHookOverlay over %p (no recent DX12 HUD callback)",
+                          static_cast<void*>(owner));
+            log_to_host(VISE_LOG_INFO, message);
+            rt.reported_window_owner = owner;
+        }
         auto frame = rt.overlay.snapshot_resolved();
         append_raster_toasts(rt.overlay, frame);
         rt.raster.submit(std::move(frame));
@@ -1478,6 +1490,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     rt.tick_handle = {};
     rt.hud_handle = {};
     rt.key_handle = {};
+    rt.reported_window_owner = nullptr;
     rt.viewport_w.store(0.0f, std::memory_order_release);
     rt.viewport_h.store(0.0f, std::memory_order_release);
     rt.unload_handlers.clear();
