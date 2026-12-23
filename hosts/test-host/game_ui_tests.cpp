@@ -3092,6 +3092,39 @@ bool test_text_hook()
     return true;
 }
 
+uint32_t g_redirected_text = 0u;
+
+// A store list's title shows the mod section's words while redirected, and
+// the title's own words otherwise.
+bool test_text_redirect()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.game.text_exists = &fake_text_exists;
+    game_ui_set_text_ready(runtime, true);
+    game_ui_text_hook_install(reinterpret_cast<void*>(&fake_title_text_lookup));
+    constexpr uint32_t section = 0x474C5354u;
+    CHECK(game_ui_text_override(runtime, section, "Gloves") == VISE_OK);
+    void* const gloves = game_ui_text_lookup_entry(section);
+    CHECK(gloves != nullptr);
+    game_ui_text_set_redirect([](uint32_t hash) noexcept -> uint32_t {
+        return hash == fake_title_label_hash ? g_redirected_text : 0u;
+    });
+    uint64_t table = 0u;
+    g_redirected_text = section;
+    CHECK(game_ui_text_lookup(&table, fake_title_label_hash, 0u, nullptr) == gloves);
+    CHECK(game_ui_text_lookup(&table, section, 0u, nullptr) == gloves);
+    g_redirected_text = 0x12345678u; // no words set: the title's own
+    CHECK(game_ui_text_lookup(&table, fake_title_label_hash, 0u, nullptr) == &g_fake_title_text);
+    g_redirected_text = 0u;
+    CHECK(game_ui_text_lookup(&table, fake_title_label_hash, 0u, nullptr) == &g_fake_title_text);
+    game_ui_text_set_redirect(nullptr);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_text_hook_bounds()
 {
     game_ui_text_reset();
@@ -12649,7 +12682,7 @@ int main()
 #endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() || !test_ui_pictures_live() ||
-        !test_text_hook() || !test_text_hook_bounds() || !test_text_key_lifecycle() || !test_text_set_lifecycle() ||
+        !test_text_hook() || !test_text_redirect() || !test_text_hook_bounds() || !test_text_key_lifecycle() || !test_text_set_lifecycle() ||
         !test_label_pool_full() || !test_bridge_pool_full() || !test_label_skips_title_text() ||
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
         !test_text_key_title_fault() ||

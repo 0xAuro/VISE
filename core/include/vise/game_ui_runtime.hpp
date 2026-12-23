@@ -1189,6 +1189,10 @@ void* game_ui_text_lookup_entry(uint32_t hash) noexcept;
 bool game_ui_text_is_ours(uint32_t hash) noexcept;
 void game_ui_text_reset() noexcept;
 std::atomic<void*>& game_ui_text_original() noexcept;
+// Asked on every LocalizedText lookup: the hash whose set text stands in for
+// `hash` right now, or 0 for none. Any thread. Null turns it off.
+using GameUiTextRedirect = uint32_t (*)(uint32_t hash) noexcept;
+void game_ui_text_set_redirect(GameUiTextRedirect redirect) noexcept;
 void game_ui_text_hook_install(void* original) noexcept;
 void game_ui_button_hook_install(void* original) noexcept;
 void game_ui_set_override_ready(GameUiRuntime& runtime, bool ready) noexcept;

@@ -89,6 +89,12 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
                                     uint32_t image_size, NativeItemsThreadReady thread_ready,
                                     NativeItemsLog log) noexcept;
 
+// Also hands every _TEXT_SET text to the LocalizedText lookup, which menu
+// titles are built through and the plain lookup hook does not see. Set once,
+// before scripts run; called on the script thread. False = not taken.
+using NativeTextPublish = bool (*)(uint32_t text_hash, const char* words) noexcept;
+void set_native_text_publish(NativeTextPublish publish) noexcept;
+
 // Call on the game script thread each tick; at most once a second it puts
 // cloned UI data back if the game reloaded its item UI table.
 void keep_native_items() noexcept;

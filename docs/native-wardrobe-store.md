@@ -107,7 +107,7 @@ with `0xB1362542`. `_ITEM_INFO_ADD` hooks the check and answers yes for register
 
 | Native | Hash | Signature | Returns |
 |---|---|---|---|
-| `VISE::_TEXT_SET` | `0x5649534554585354` | `u64 text_hash, buf words -> i32` | every plain text lookup of `text_hash` answers the words (new or existing hashes); `1` set |
+| `VISE::_TEXT_SET` | `0x5649534554585354` | `u64 text_hash, buf words -> i32` | every text lookup of `text_hash`, plain and LocalizedText (menu titles), answers the words (new or existing hashes); `1` set |
 | `VISE::_ITEM_SET_NAME` | `0x56495345494E414D` | `u64 item, buf words -> i32` | names an `_ITEM_INFO_ADD` item (its UI name labels point at `joaat("vise_item_<8 hex>")`); `1` done, `-3` item not added, `-4` text hook refused |
 
 ### Item prices

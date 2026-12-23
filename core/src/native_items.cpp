@@ -1831,8 +1831,11 @@ uint32_t joaat(const char* str)
     return h;
 }
 
+std::atomic<NativeTextPublish> g_text_publish{nullptr};
+
 // VISE::_TEXT_SET(text_hash, words buf) -> i32: 1 = every lookup of the hash
-// through 0x0375D280 now answers words, 0 = refused.
+// through 0x0375D280 now answers words, 0 = refused. The LocalizedText lookup
+// (menu titles) gets them too, through g_text_publish.
 vise_status_t text_set_native(void*, NativeCallContext& ctx) noexcept
 {
     if (ctx.arg_count != 2u)
@@ -1852,7 +1855,9 @@ vise_status_t text_set_native(void*, NativeCallContext& ctx) noexcept
     }
     if (!text_put(hash, w))
         return VISE_OK;
-    logf(false, "VISE::_TEXT_SET %08X = \"%s\"", hash, w.bytes);
+    const NativeTextPublish publish = g_text_publish.load(std::memory_order_acquire);
+    const bool titled = publish && publish(hash, w.bytes);
+    logf(false, "VISE::_TEXT_SET %08X = \"%s\"%s", hash, w.bytes, titled ? "" : " (not in menu titles)");
     ctx.set_return_i32(1);
     return VISE_OK;
 }
@@ -2393,6 +2398,11 @@ void restore_native_clothing_arrays(bool discard) noexcept
     native_clothing::restore_arrays(discard);
 }
 
+void set_native_text_publish(NativeTextPublish publish) noexcept
+{
+    g_text_publish.store(publish, std::memory_order_release);
+}
+
 void shutdown_native_items() noexcept
 {
     State* s = g_state;
@@ -2455,6 +2465,7 @@ vise_status_t register_native_items(NativeRegistry&, uintptr_t, uint32_t, Native
                                     NativeItemsLog) noexcept { return VISE_ERR_UNAVAILABLE; }
 void keep_native_items() noexcept {}
 void shutdown_native_items() noexcept {}
+void set_native_text_publish(NativeTextPublish) noexcept {}
 bool native_mod_item_known(uint32_t) noexcept { return false; }
 int32_t native_item_register_labeled(uint32_t, uint32_t, const char*, uint64_t, uint64_t, uint32_t*, uint32_t*) noexcept { return 0; }
 void restore_native_clothing_arrays(bool) noexcept {}

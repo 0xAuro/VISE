@@ -8887,6 +8887,10 @@ private:
                         log(VISE_LOG_INFO,
                             "VISE::_WARDROBE_ITEM_COUNT / _GET_ITEM / _HAS_ITEM / _ADD_ITEM ready");
                     }
+                    vise::core::set_native_text_publish([](uint32_t hash, const char* words) noexcept {
+                        return vise::core::game_ui_text_override(g_game_ui, hash, words) == VISE_OK;
+                    });
+                    vise::core::game_ui_text_set_redirect(&vise::core::store_redirect_heading);
                     if (vise::core::register_native_items(
                             native_registry, static_cast<uintptr_t>(matched_base),
                             match->identity.image_size, &has_valid_title_thread_tls,

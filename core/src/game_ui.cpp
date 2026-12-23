@@ -21134,6 +21134,15 @@ void game_ui_text_reset() noexcept
     TextHook::instance().reset();
 }
 
+namespace {
+std::atomic<GameUiTextRedirect> g_text_redirect{nullptr};
+} // namespace
+
+void game_ui_text_set_redirect(GameUiTextRedirect redirect) noexcept
+{
+    g_text_redirect.store(redirect, std::memory_order_release);
+}
+
 std::atomic<void*>& game_ui_text_original() noexcept
 {
     return g_text_original;
@@ -21974,7 +21983,14 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
     uint8_t exact,
     void* table_found) noexcept
 {
-    if (void* const entry = TextHook::instance().lookup(hash)) {
+    void* entry = nullptr;
+    if (const GameUiTextRedirect redirect = g_text_redirect.load(std::memory_order_acquire)) {
+        if (const uint32_t other = redirect(hash))
+            entry = TextHook::instance().lookup(other);
+    }
+    if (!entry)
+        entry = TextHook::instance().lookup(hash);
+    if (entry) {
         struct TextTableWrite {
             void* table = nullptr;
             void* table_found = nullptr;
