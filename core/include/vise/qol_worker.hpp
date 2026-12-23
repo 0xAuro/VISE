@@ -21,6 +21,7 @@ public:
     QolWorker& operator=(const QolWorker&) = delete;
 
     void start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn = nullptr, void* log_user = nullptr);
+    void set_hide_cursor(bool enabled) noexcept;
     void notify_gameplay_started() noexcept;
     void stop() noexcept;
 
@@ -28,7 +29,7 @@ private:
 #ifdef _WIN32
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> gameplay_started_{false};
-    bool hide_cursor_ = false;
+    std::atomic<bool> hide_cursor_{false};
     bool auto_skip_intro_ = false;
     LogFn log_fn_ = nullptr;
     void* log_user_ = nullptr;

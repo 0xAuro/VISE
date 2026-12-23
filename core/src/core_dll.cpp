@@ -7560,10 +7560,12 @@ private:
                     },
                     this);
             } catch (const std::exception& ex) {
+                qol_worker.reset();
                 log(VISE_LOG_WARN,
                     std::string("qol: failed to start worker thread (continuing without QoL): ") +
                         ex.what());
             } catch (...) {
+                qol_worker.reset();
                 log(VISE_LOG_WARN,
                     "qol: failed to start worker thread (continuing without QoL)");
             }
@@ -9789,6 +9791,311 @@ private:
                     core_ref.set_pause_menu_backend(nullptr);
                 }
             } pause_menu_bridge_guard(core);
+
+            struct ViseSettingsBridgeGuard {
+                vise::offline::Core& core_ref;
+                CoreRuntime* runtime_ptr;
+                std::filesystem::path ini_path;
+                std::optional<vise::core::QolWorker>& qol_ref;
+                std::mutex mu;
+                vise::offline::Core::ViseSettingsValues cached{};
+
+                static uint8_t encode_fg(vise::core::FrameGenCompatMode m) noexcept
+                {
+                    if (m == vise::core::FrameGenCompatMode::safe) return 1u;
+                    if (m == vise::core::FrameGenCompatMode::off) return 2u;
+                    return 0u;
+                }
+
+                static uint8_t encode_log(vise_log_level_t lvl) noexcept
+                {
+                    if (lvl == VISE_LOG_ERROR) return 0u;
+                    if (lvl == VISE_LOG_WARN) return 1u;
+                    if (lvl == VISE_LOG_DEBUG || lvl == VISE_LOG_TRACE) return 3u;
+                    return 2u;
+                }
+
+                static std::string rewrite_ini_key(std::string_view text,
+                                                   std::string_view key,
+                                                   std::string_view value,
+                                                   std::string_view alias = {})
+                {
+                    std::string out;
+                    out.reserve(text.size() + key.size() + value.size() + 32u);
+                    const char* default_eol =
+                        (text.find("\r\n") != std::string_view::npos) ? "\r\n" : "\n";
+                    bool in_vise = true;
+                    bool replaced = false;
+                    std::size_t insert_at = std::string::npos;
+                    std::size_t pos = 0;
+                    const auto trim = [](std::string_view s) {
+                        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
+                            s.remove_prefix(1);
+                        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+                            s.remove_suffix(1);
+                        return s;
+                    };
+                    const auto strip_inline_comment = [](std::string_view s) {
+                        const std::size_t c1 = s.find(';');
+                        const std::size_t c2 = s.find('#');
+                        const std::size_t c = std::min(c1, c2);
+                        return (c == std::string_view::npos) ? s : s.substr(0, c);
+                    };
+                    const auto iequals = [](std::string_view a, std::string_view b) {
+                        if (a.size() != b.size()) return false;
+                        for (std::size_t i = 0; i < a.size(); ++i) {
+                            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+                            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+                            if (ca != cb) return false;
+                        }
+                        return true;
+                    };
+                    while (pos < text.size()) {
+                        const std::size_t nl = text.find('\n', pos);
+                        const std::size_t line_end = (nl == std::string_view::npos) ? text.size() : nl;
+                        const bool has_nl = (nl != std::string_view::npos);
+                        const std::string_view raw = text.substr(pos, line_end - pos);
+                        const bool has_cr = (!raw.empty() && raw.back() == '\r');
+                        const std::string_view body = has_cr ? raw.substr(0, raw.size() - 1u) : raw;
+                        std::string_view parse_body = body;
+                        if (pos == 0u && parse_body.size() >= 3u &&
+                            static_cast<unsigned char>(parse_body[0]) == 0xEFu &&
+                            static_cast<unsigned char>(parse_body[1]) == 0xBBu &&
+                            static_cast<unsigned char>(parse_body[2]) == 0xBFu) {
+                            parse_body.remove_prefix(3u);
+                        }
+                        const std::string_view no_comment = trim(strip_inline_comment(parse_body));
+                        const char* eol = has_cr ? "\r\n" : (has_nl ? "\n" : "");
+
+                        if (!no_comment.empty() && no_comment.front() == '[' && no_comment.back() == ']') {
+                            if (in_vise && !replaced && insert_at == std::string::npos && !out.empty())
+                                insert_at = out.size();
+                            const std::string_view sec = trim(no_comment.substr(1, no_comment.size() - 2u));
+                            in_vise = iequals(sec, "vise");
+                            out.append(raw);
+                            if (has_nl) out.push_back('\n');
+                            pos = has_nl ? (nl + 1u) : text.size();
+                            continue;
+                        }
+                        if (in_vise && !no_comment.empty()) {
+                            const std::size_t eq_in_nc = no_comment.find('=');
+                            if (eq_in_nc != std::string_view::npos) {
+                                const std::string_view k = trim(no_comment.substr(0, eq_in_nc));
+                                const bool match = iequals(k, key) || (!alias.empty() && iequals(k, alias));
+                                if (match) {
+                                    if (!replaced) {
+                                        // Preserve original indentation, key spelling, spacing around '=', and inline comment.
+                                        const std::size_t eq_raw = body.find('=');
+                                        if (eq_raw != std::string_view::npos) {
+                                            std::size_t val_start = eq_raw + 1u;
+                                            while (val_start < body.size() &&
+                                                   (body[val_start] == ' ' || body[val_start] == '\t'))
+                                                ++val_start;
+                                            const std::size_t c1 = body.find(';', val_start);
+                                            const std::size_t c2 = body.find('#', val_start);
+                                            const std::size_t comment_pos = std::min(c1, c2);
+                                            std::size_t val_end =
+                                                (comment_pos == std::string_view::npos) ? body.size() : comment_pos;
+                                            while (val_end > val_start &&
+                                                   (body[val_end - 1u] == ' ' || body[val_end - 1u] == '\t'))
+                                                --val_end;
+                                            out.append(body.substr(0, val_start));
+                                            out.append(value);
+                                            out.append(body.substr(val_end));
+                                            out.append(eol);
+                                        } else {
+                                            out.append(key);
+                                            out.append(" = ");
+                                            out.append(value);
+                                            out.append(eol);
+                                        }
+                                        replaced = true;
+                                    }
+                                    pos = has_nl ? (nl + 1u) : text.size();
+                                    continue;
+                                }
+                            }
+                        }
+                        out.append(raw);
+                        if (has_nl) out.push_back('\n');
+                        pos = has_nl ? (nl + 1u) : text.size();
+                    }
+                    if (!replaced) {
+                        std::string line;
+                        line.append(key);
+                        line.append(" = ");
+                        line.append(value);
+                        line.append(default_eol);
+                        if (insert_at != std::string::npos) {
+                            out.insert(insert_at, line);
+                        } else {
+                            if (!out.empty() && out.back() != '\n')
+                                out.append(default_eol);
+                            if (out.empty()) {
+                                out.append("[vise]");
+                                out.append(default_eol);
+                            }
+                            out.append(line);
+                        }
+                    }
+                    return out;
+                }
+
+                ViseSettingsBridgeGuard(vise::offline::Core& core_in,
+                                        CoreRuntime* runtime_in,
+                                        std::filesystem::path ini_in,
+                                        const vise::core::CoreConfig& cfg,
+                                        std::optional<vise::core::QolWorker>& qol_in)
+                    : core_ref(core_in)
+                    , runtime_ptr(runtime_in)
+                    , ini_path(std::move(ini_in))
+                    , qol_ref(qol_in)
+                {
+                    cached.hide_cursor = cfg.hide_cursor;
+                    cached.auto_skip_intro = cfg.auto_skip_intro;
+                    cached.update_reminder = cfg.update_reminder;
+                    cached.frame_gen_compat = encode_fg(cfg.frame_gen_compat);
+                    cached.enable_luau_watch = cfg.enable_luau_watch;
+                    cached.enable_save_blob = cfg.enable_save_blob;
+                    cached.log_level = encode_log(cfg.min_log_level);
+                    cached.game_ui_phone = cfg.game_ui_phone;
+                    cached.game_ui_text = cfg.game_ui_text;
+
+                    vise::offline::Core::ViseSettingsBackend b{};
+                    b.user = this;
+                    b.read = [](void* user, vise::offline::Core::ViseSettingsValues* out) noexcept {
+                        if (!user || !out) return;
+                        auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
+                        std::scoped_lock lk(self.mu);
+                        self.cached.update_reminder = vise::core::update_reminder_state().enabled();
+                        *out = self.cached;
+                    };
+                    b.write = [](void* user, const vise::offline::Core::ViseSettingsValues& v) noexcept -> bool {
+                        if (!user) return false;
+                        auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
+                        try {
+                            std::scoped_lock lk(self.mu);
+                            const auto prev = self.cached;
+                            std::string content;
+                            std::error_code ec;
+                            const bool existed = std::filesystem::exists(self.ini_path, ec);
+                            if (ec) {
+                                if (self.runtime_ptr)
+                                    self.runtime_ptr->log(VISE_LOG_WARN,
+                                                          "vise settings: could not stat vise.ini; skipping save");
+                                return false;
+                            }
+                            if (existed) {
+                                std::ifstream in(self.ini_path, std::ios::binary);
+                                if (!in.is_open()) {
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN,
+                                                              "vise settings: could not open vise.ini for reading; skipping save");
+                                    return false;
+                                }
+                                content.assign(std::istreambuf_iterator<char>(in),
+                                               std::istreambuf_iterator<char>());
+                                if (in.bad()) {
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN,
+                                                              "vise settings: read error on vise.ini; skipping save");
+                                    return false;
+                                }
+                            }
+                            const auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
+                            const auto fgstr = [](uint8_t m) -> std::string_view {
+                                if (m == 1u) return "safe";
+                                if (m == 2u) return "off";
+                                return "auto";
+                            };
+                            const auto logstr = [](uint8_t l) -> std::string_view {
+                                if (l == 0u) return "error";
+                                if (l == 1u) return "warn";
+                                if (l == 3u) return "debug";
+                                return "info";
+                            };
+                            if (v.hide_cursor != prev.hide_cursor)
+                                content = rewrite_ini_key(content, "hide_cursor", bstr(v.hide_cursor));
+                            if (v.auto_skip_intro != prev.auto_skip_intro)
+                                content = rewrite_ini_key(content, "auto_skip_intro", bstr(v.auto_skip_intro));
+                            if (v.update_reminder != prev.update_reminder)
+                                content = rewrite_ini_key(content, "update_reminder", bstr(v.update_reminder), "check_updates");
+                            if (v.frame_gen_compat != prev.frame_gen_compat)
+                                content = rewrite_ini_key(content, "frame_gen_compat", fgstr(v.frame_gen_compat));
+                            if (v.enable_luau_watch != prev.enable_luau_watch)
+                                content = rewrite_ini_key(content, "enable_luau_watch", bstr(v.enable_luau_watch));
+                            if (v.enable_save_blob != prev.enable_save_blob)
+                                content = rewrite_ini_key(content, "enable_save_blob", bstr(v.enable_save_blob));
+                            if (v.log_level != prev.log_level)
+                                content = rewrite_ini_key(content, "log_level", logstr(v.log_level));
+                            if (v.game_ui_phone != prev.game_ui_phone)
+                                content = rewrite_ini_key(content, "game_ui_phone", bstr(v.game_ui_phone));
+                            if (v.game_ui_text != prev.game_ui_text)
+                                content = rewrite_ini_key(content, "game_ui_text", bstr(v.game_ui_text));
+
+                            std::filesystem::path tmp_path = self.ini_path;
+                            tmp_path += L".tmp";
+                            bool write_ok = false;
+                            {
+                                std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+                                if (out.is_open()) {
+                                    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                                    out.flush();
+                                    write_ok = out.good();
+                                }
+                            }
+                            if (!write_ok ||
+                                !MoveFileExW(tmp_path.c_str(), self.ini_path.c_str(),
+                                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                                std::error_code rm_ec;
+                                std::filesystem::remove(tmp_path, rm_ec);
+                                if (self.runtime_ptr)
+                                    self.runtime_ptr->log(VISE_LOG_WARN,
+                                                          "vise settings: failed to save vise.ini atomically");
+                                return false;
+                            }
+                            self.cached = v;
+                            if (v.update_reminder != prev.update_reminder) {
+                                vise::core::update_reminder_state().set_enabled(v.update_reminder);
+                                if (v.update_reminder) {
+                                    if (UpdateCheckSession* session =
+                                            g_update_check.load(std::memory_order_acquire))
+                                        session->start_if_enabled();
+                                }
+                            }
+                            if (v.hide_cursor != prev.hide_cursor) {
+                                if (self.qol_ref.has_value()) {
+                                    self.qol_ref->set_hide_cursor(v.hide_cursor);
+                                } else if (v.hide_cursor) {
+                                    try {
+                                        self.qol_ref.emplace().start(
+                                            true, false,
+                                            [](void* u, const char* msg) noexcept {
+                                                if (u && msg)
+                                                    static_cast<CoreRuntime*>(u)->log(VISE_LOG_INFO, msg);
+                                            },
+                                            self.runtime_ptr);
+                                    } catch (...) {
+                                        self.qol_ref.reset();
+                                        if (self.runtime_ptr)
+                                            self.runtime_ptr->log(VISE_LOG_WARN,
+                                                                  "qol: failed to lazy-start worker thread");
+                                    }
+                                }
+                            }
+                            return true;
+                        } catch (...) {
+                            return false;
+                        }
+                    };
+                    core_ref.set_vise_settings_backend(&b);
+                }
+
+                ~ViseSettingsBridgeGuard()
+                {
+                    core_ref.set_vise_settings_backend(nullptr);
+                }
+            } vise_settings_bridge_guard(core, this, root_path / L"vise.ini", config, qol_worker);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,

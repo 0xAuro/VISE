@@ -321,6 +321,15 @@ bool Core::hooks_enabled() const noexcept
            vise::core::EntryHook::supported();
 }
 
+void Core::set_vise_settings_backend(const ViseSettingsBackend* backend) noexcept
+{
+    std::scoped_lock lock(pause_mutex_);
+    if (backend)
+        vise_settings_backend_ = *backend;
+    else
+        vise_settings_backend_ = {};
+}
+
 void Core::set_pause_menu_backend(const PauseMenuBackend* backend) noexcept
 {
     std::scoped_lock lock(pause_mutex_);
