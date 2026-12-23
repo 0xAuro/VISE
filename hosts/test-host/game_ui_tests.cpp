@@ -3741,6 +3741,55 @@ bool test_phone_contacts_bridge()
     return true;
 }
 
+// Live fault: a Contacts peek carried record 0x99900. That value is above the
+// old 64KiB floor, so the bridge copied from it and the fault guard disabled
+// the phone. It has to be ignored, once, with the phone left enabled.
+bool test_phone_contacts_bridge_rejects_unmapped_pointer()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+    runtime.next_phone_contact_id = GameUiRuntime::first_phone_contact_id + 1u;
+
+    char seen[192]{};
+    runtime.log_user = seen;
+    runtime.log = [](void* user, const char* text) noexcept {
+        if (!user || !text)
+            return;
+        std::snprintf(static_cast<char*>(user), 192, "%s", text);
+    };
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = 1u;
+    })};
+    uint64_t args[]{0xC44A10D7u, 0x99900ull};
+    PeekCell cell{args, args};
+    game_ui_phone_peek_message(&cell, &original);
+    CHECK(!runtime.phone_disabled.load());
+    CHECK(std::string_view(seen).find("ignored unmapped pointer") != std::string_view::npos);
+    CHECK(std::string_view(seen).find("0x99900") != std::string_view::npos ||
+          std::string_view(seen).find("0000000000099900") != std::string_view::npos);
+
+    seen[0] = '\0';
+    game_ui_phone_peek_message(&cell, &original);
+    CHECK(!runtime.phone_disabled.load());
+    CHECK(seen[0] == '\0');
+
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
 struct FakeItemSourceState {
     uint8_t* base = nullptr;
     uint8_t* slots = nullptr;
@@ -12656,7 +12705,9 @@ int main()
 #endif
         !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
-        !test_phone_contacts_bridge() || !test_phone_contacts_callable() ||
+        !test_phone_contacts_bridge() ||
+        !test_phone_contacts_bridge_rejects_unmapped_pointer() ||
+        !test_phone_contacts_callable() ||
         !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() || !test_phone_notifications() || !test_phone_handset_and_sounds() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||

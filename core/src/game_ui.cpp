@@ -6277,10 +6277,14 @@ struct PhoneGrid {
     uint64_t word = 0u;
 };
 
+// Defined with the Contacts guest-pointer check. The 64KiB floor alone let a
+// small non-null tag (live fault: 0x99900) through into memcpy.
+bool phone_bytes_readable(uint64_t address, std::size_t size) noexcept;
+
 template <typename T>
 bool phone_read(uint64_t address, T& value) noexcept
 {
-    if (address < 0x10000ull || address >= 0x0000800000000000ull)
+    if (!phone_bytes_readable(address, sizeof(value)))
         return false;
     std::memcpy(&value, reinterpret_cast<void*>(static_cast<uintptr_t>(address)),
                 sizeof(value));
@@ -6290,7 +6294,7 @@ bool phone_read(uint64_t address, T& value) noexcept
 template <typename T>
 bool phone_write(uint64_t address, T value) noexcept
 {
-    if (address < 0x10000ull || address >= 0x0000800000000000ull)
+    if (!phone_bytes_readable(address, sizeof(value)))
         return false;
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), &value,
                 sizeof(value));
@@ -11426,13 +11430,36 @@ bool kick_phone_sms_messenger(PhoneContactPeek& call, const PhoneUiEvent* event)
     return false;
 }
 
+void note_contacts_bridge_pointer(GameUiRuntime& runtime, uint64_t record,
+                                  uint64_t result) noexcept
+{
+    static std::atomic<uint64_t> last{~0ull};
+    const uint64_t key = record ^ (result << 1u);
+    if (last.exchange(key, std::memory_order_acq_rel) == key)
+        return;
+    char line[192] = {};
+    std::snprintf(line, sizeof(line),
+                  "game ui phone: Contacts event bridge ignored unmapped pointer record=%p result=%p",
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(record)),
+                  reinterpret_cast<void*>(static_cast<uintptr_t>(result)));
+    report(runtime, line);
+}
+
 void phone_contact_peek_checked(void* user)
 {
     auto& call = *static_cast<PhoneContactPeek*>(user);
     auto& runtime = *call.runtime;
+    if (!phone_bytes_readable(call.result, sizeof(uint64_t))) {
+        note_contacts_bridge_pointer(runtime, call.record, call.result);
+        return;
+    }
     uint64_t has_event = 0u;
     if (!phone_read(call.result, has_event) || has_event > 1u)
         return;
+    if (has_event && !phone_bytes_readable(call.record, sizeof(PhoneUiEvent))) {
+        note_contacts_bridge_pointer(runtime, call.record, call.result);
+        return;
+    }
     PhoneUiEvent event{};
     if (has_event && !phone_read(call.record, event))
         return;
@@ -12165,6 +12192,24 @@ std::size_t readable_allocation_span(uint64_t base, std::size_t limit) noexcept
     (void)base;
     (void)limit;
     return 0u;
+#endif
+}
+
+// Contacts (and the rest of the phone guest reads) copy through phone_read.
+// A pointer above the null page can still be a tag, an RVA, or an unmapped
+// integer — 0x99900 faulted the Contacts event bridge (read, access 0).
+// Windows asks the existing allocation-span cache; other hosts have no
+// VirtualQuery, so they keep the low megabyte closed and leave real stacks
+// and heaps alone.
+bool phone_bytes_readable(uint64_t address, std::size_t size) noexcept
+{
+    constexpr uint64_t kMax = 0x00007FFFFFFEFFFFull;
+    if (size == 0u || address < 0x10000ull || address > kMax || size > kMax + 1u - address)
+        return false;
+#if defined(_WIN32)
+    return readable_allocation_span(address, size) >= size;
+#else
+    return address >= 0x100000ull;
 #endif
 }
 
