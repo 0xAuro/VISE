@@ -50,12 +50,14 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #  include <fstream>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -63,6 +65,7 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #include <utility>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -122,6 +125,108 @@ bool menu_ext_compatible(const vise_menu_ext_v1* ext) noexcept {
 
 constexpr const char* kMenuPageId = "vise_vfs";
 
+// Dedupes tuning virtual paths and rewrites `<base_dir>/vise-vfs-paths.txt`.
+// The mutex guards the set only. File I/O happens after the lock is released.
+struct MetaPathTracer {
+    static constexpr std::size_t kCap = 16384u;
+    static constexpr auto kFlushInterval = std::chrono::seconds(5);
+
+    std::mutex mu{};
+    std::unordered_set<std::string> paths{};
+    std::uint64_t generation = 0u;
+    std::atomic<bool> dirty{false};
+    std::filesystem::path output{};
+    std::chrono::steady_clock::time_point last_flush{};
+
+    void set_output(std::filesystem::path path) {
+        std::lock_guard lock(mu);
+        output = std::move(path);
+    }
+
+    void observe(const char* filename) {
+        if (filename == nullptr || filename[0] == '\0') {
+            return;
+        }
+        std::string key;
+        if (!vise_vfs::normalize_vfs_path(filename, key) || !vise_vfs::is_meta_trace_path(key)) {
+            return;
+        }
+        std::lock_guard lock(mu);
+        if (paths.size() >= kCap && paths.find(key) == paths.end()) {
+            return;
+        }
+        if (paths.insert(std::move(key)).second) {
+            ++generation;
+            dirty.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void flush_if_due(bool force) {
+        if (!dirty.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && last_flush.time_since_epoch().count() != 0 &&
+            (now - last_flush) < kFlushInterval) {
+            return;
+        }
+        if (flush_snapshot()) {
+            last_flush = now;
+        }
+    }
+
+private:
+    bool flush_snapshot() {
+        std::vector<std::string> lines;
+        std::filesystem::path dest;
+        std::uint64_t gen = 0u;
+        {
+            std::lock_guard lock(mu);
+            if (!dirty.load(std::memory_order_relaxed) || output.empty()) {
+                return false;
+            }
+            lines.assign(paths.begin(), paths.end());
+            dest = output;
+            gen = generation;
+        }
+        std::sort(lines.begin(), lines.end());
+        std::filesystem::path tmp = dest;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                return false;
+            }
+            for (const std::string& line : lines) {
+                out.write(line.data(), static_cast<std::streamsize>(line.size()));
+                out.put('\n');
+            }
+            out.flush();
+            if (!out.good()) {
+                return false;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, dest, ec);
+        if (ec) {
+            std::filesystem::remove(dest, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, dest, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+        std::lock_guard lock(mu);
+        if (generation == gen) {
+            dirty.store(false, std::memory_order_relaxed);
+        }
+        return true;
+    }
+};
+
+void on_meta_path(const char* filename, void* user) noexcept;
+
 struct VfsRuntime {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
@@ -137,6 +242,7 @@ struct VfsRuntime {
     vise_vfs::VfsIndex index{};
     vise_vfs::XmlPatchStore patch_store{};
     vise_vfs::FiDeviceHook hook{};
+    MetaPathTracer meta_tracer{};
     vise_vfs::StreamIndex stream_index{};
     vise_vfs::StreamHook stream_hook{};
 
@@ -926,6 +1032,21 @@ void detach_vise_menu(VfsRuntime& rt) noexcept {
     rt.menu_ext = nullptr;
 }
 
+void on_meta_path(const char* filename, void* user) noexcept {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr) {
+        return;
+    }
+    try {
+        rt->meta_tracer.observe(filename);
+    } catch (...) {
+    }
+}
+
+bool device_hook_wanted(const VfsRuntime& rt) {
+    return rt.config.log_meta_paths || rt.index.size() > 0u || rt.patch_store.has_patches();
+}
+
 void give_up(VfsRuntime& rt, std::atomic<bool>& failed, const char* hook, const char* reason) {
     failed.store(true, std::memory_order_release);
     rt.menu_stats_dirty.store(true, std::memory_order_release);
@@ -1215,8 +1336,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
 
     if (!rt->attach_watcher_active.load(std::memory_order_acquire)) {
         const bool device = !rt->hook.installed() && !rt->hook_permanently_failed &&
-                            rt->device_retry.due(tick) &&
-                            (rt->index.size() > 0u || rt->patch_store.has_patches());
+                            rt->device_retry.due(tick) && device_hook_wanted(*rt);
         const bool stream = !rt->stream_hook.installed() && !rt->stream_hook_permanently_failed &&
                             rt->stream_retry.due(tick) && rt->stream_index.size() > 0u;
         if ((device || stream) && !title_base(*rt)) {
@@ -1247,7 +1367,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
         format_scan_summary(*rt, st, "hot-rescan");
         scan_xml_patches(*rt);
-        if ((st.file_count > 0u || rt->patch_store.has_patches()) && !rt->hook.installed() &&
+        if (device_hook_wanted(*rt) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
             !rt->attach_watcher_active.load(std::memory_order_acquire)) {
             try_install_hook(*rt, false);
@@ -1298,6 +1418,12 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
         log_status_snapshot(*rt);
     }
+    if (rt->config.log_meta_paths) {
+        try {
+            rt->meta_tracer.flush_if_due(false);
+        } catch (...) {
+        }
+    }
     log_streaming_pool_headroom_once(*rt);
     publish_anim_catalog(*rt);
 }
@@ -1306,6 +1432,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
                   bool log_status = false) noexcept {
     return vise_vfs::shutdown_runtime(std::move(rt), [host, log_status](VfsRuntime& runtime) {
         stop_attach_watcher(runtime);
+        runtime.hook.set_meta_path_observer(false, nullptr, nullptr);
         g_anim_catalog.reset();
         {
             std::lock_guard lock(runtime.hook_log_mutex);
@@ -1324,6 +1451,12 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
         }
         const bool stream_drained = runtime.stream_hook.uninstall();
         const bool device_drained = runtime.hook.uninstall();
+        if (runtime.config.log_meta_paths) {
+            try {
+                runtime.meta_tracer.flush_if_due(true);
+            } catch (...) {
+            }
+        }
         return stream_drained && device_drained;
     });
 }
@@ -1370,6 +1503,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         rt->stream_index.set_enabled(rt->config.enable_stream_overrides);
         rt->verbose_log.store(rt->config.log_redirects, std::memory_order_relaxed);
         rt->log_first_hits.store(rt->config.log_first_hits, std::memory_order_relaxed);
+        if (rt->config.log_meta_paths) {
+            rt->meta_tracer.set_output(rt->base_dir / "vise-vfs-paths.txt");
+            rt->hook.set_meta_path_observer(true, &on_meta_path, rt.get());
+            log_msg(rt->host, VISE_LOG_INFO,
+                    "[vise-vfs] tuning-path tracer on; unique virtual paths -> vise-vfs-paths.txt");
+        }
 
         const auto scan_stats = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
@@ -1381,7 +1520,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         bool wait_device = false;
         bool wait_stream = false;
-        if (scan_stats.file_count > 0u || rt->patch_store.has_patches()) {
+        if (device_hook_wanted(*rt)) {
             wait_device = try_install_hook(*rt, true);
         } else {
             log_msg(rt->host, VISE_LOG_INFO,

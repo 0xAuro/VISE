@@ -88,6 +88,29 @@ struct HookState {
 
 thread_local bool g_in_stock_read = false;
 
+// Separate from HookState::admission. The detour loads `enabled` once and, only
+// when it is true, invokes the observer outside the admission lock.
+std::atomic<bool> g_meta_log_enabled{false};
+std::atomic<FiDeviceHook::MetaPathObserveFn> g_meta_observe{nullptr};
+std::atomic<void*> g_meta_observe_user{nullptr};
+
+void note_meta_path(const char* filename) noexcept {
+    if (filename == nullptr ||
+        !g_meta_log_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const FiDeviceHook::MetaPathObserveFn fn =
+        g_meta_observe.load(std::memory_order_acquire);
+    void* const user = g_meta_observe_user.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        return;
+    }
+    try {
+        fn(filename, user);
+    } catch (...) {
+    }
+}
+
 struct StockReadGuard {
     explicit StockReadGuard() noexcept { g_in_stock_read = true; }
     ~StockReadGuard() noexcept { g_in_stock_read = false; }
@@ -277,6 +300,7 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
                 g_hook.in_flight.fetch_sub(1u, std::memory_order_acq_rel);
             }
         } guard;
+        note_meta_path(filename);
         try {
             if (index->enabled()) {
                 const PatchTargetAction action =
@@ -444,6 +468,24 @@ bool FiDeviceHook::uninstall() noexcept {
     return restored && wrapper_drained && g_hook.in_flight.load(std::memory_order_acquire) == 0u;
 #else
     return true;
+#endif
+}
+
+void FiDeviceHook::set_meta_path_observer(bool enabled, MetaPathObserveFn fn, void* user) noexcept {
+#if VISE_VFS_WIN64
+    if (!enabled || fn == nullptr) {
+        g_meta_log_enabled.store(false, std::memory_order_release);
+        g_meta_observe.store(nullptr, std::memory_order_release);
+        g_meta_observe_user.store(nullptr, std::memory_order_release);
+        return;
+    }
+    g_meta_observe_user.store(user, std::memory_order_release);
+    g_meta_observe.store(fn, std::memory_order_release);
+    g_meta_log_enabled.store(true, std::memory_order_release);
+#else
+    (void)enabled;
+    (void)fn;
+    (void)user;
 #endif
 }
 

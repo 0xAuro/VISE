@@ -171,11 +171,36 @@ max_files = 1024
     check(cfg.max_files == 1024u, "cfg.max_files == 1024");
     check(cfg.enable_xml_patches, "xml patches default on when omitted");
     check(cfg.log_patch_conflicts, "patch conflict log default on when omitted");
+    check(!defaults.log_meta_paths, "default cfg.log_meta_paths == false");
+    check(!cfg.log_meta_paths, "log_meta_paths stays off when omitted");
 
     const auto toggled = vise_vfs::parse_config_text(
-        "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\n");
+        "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\nlog_meta_paths = true\n");
     check(!toggled.enable_xml_patches, "enable_xml_patches parses off");
     check(!toggled.log_patch_conflicts, "log_patch_conflicts parses 0");
+    check(toggled.log_meta_paths, "log_meta_paths parses true");
+
+    const auto meta_off = vise_vfs::parse_config_text("[other]\nlog_meta_paths = true\n[vfs]\nlog_meta_paths = false\n");
+    check(!meta_off.log_meta_paths, "log_meta_paths parses false and ignores other sections");
+}
+
+void test_meta_trace_path_filter() {
+    check(vise_vfs::is_meta_trace_path("common:/data/handling.meta"), "keep .meta");
+    check(vise_vfs::is_meta_trace_path("COMMON:\\DATA\\Levels\\dlclist.xml"), "keep .xml");
+    check(vise_vfs::is_meta_trace_path("platform:/data/events.ymt"), "keep .ymt");
+    check(vise_vfs::is_meta_trace_path("update:/content/clip.zmt"), "keep .zmt");
+    check(vise_vfs::is_meta_trace_path("common:/x64/vehicles.pso"), "keep .pso");
+    check(vise_vfs::is_meta_trace_path("common:/data/gameconfig.dat"), "keep .dat");
+    check(vise_vfs::is_meta_trace_path("common:/tune/handling.json"), "keep .json under tune");
+    check(vise_vfs::is_meta_trace_path("common:/shaders/postfx.rbf"), "keep .rbf");
+    check(vise_vfs::is_meta_trace_path("common:/pack/table.bin"), "keep .bin");
+    check(vise_vfs::is_meta_trace_path("common:/x64/data/textures/veh.ytd"), "keep texture under /data/");
+    check(vise_vfs::is_meta_trace_path("update:\\TUNE\\car\\audio.awc"), "keep audio under /tune/");
+    check(!vise_vfs::is_meta_trace_path("common:/textures/veh_mesh.ytd"), "skip loose texture");
+    check(!vise_vfs::is_meta_trace_path("common:/audio/sfx/engine.awc"), "skip loose audio");
+    check(!vise_vfs::is_meta_trace_path("common:/textures/veh.dds"), "skip dds");
+    check(!vise_vfs::is_meta_trace_path("common:/database/not_a_segment.ytd"), "skip database prefix");
+    check(!vise_vfs::is_meta_trace_path(""), "skip empty");
 }
 
 void test_directory_scan_and_hot_rescan() {
@@ -3995,6 +4020,7 @@ int main() {
     test_provider_session();
     test_path_normalization();
     test_config_parser();
+    test_meta_trace_path_filter();
     test_xml_patch_store_and_layer1_skips();
     test_psin_publish_merged();
     test_directory_scan_and_hot_rescan();

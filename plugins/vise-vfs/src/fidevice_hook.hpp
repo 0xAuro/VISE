@@ -50,6 +50,13 @@ public:
     // Published under the admission lock. Cleared on uninstall before the in-flight drain.
     void set_patch_store(XmlPatchStore* store) noexcept;
 
+    // Opt-in GetDevice tracer. The callback runs on the game thread inside the
+    // detour, after admission is released and while the in-flight count is held.
+    // It must not take the hook admission lock and must not do VFS I/O.
+    // When `enabled` is false the detour performs one relaxed atomic load.
+    using MetaPathObserveFn = void (*)(const char* filename, void* user) noexcept;
+    void set_meta_path_observer(bool enabled, MetaPathObserveFn fn, void* user) noexcept;
+
     [[nodiscard]] bool installed() const noexcept;
 };
 

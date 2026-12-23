@@ -18,6 +18,8 @@ struct VfsConfig {
     bool allow_rpf_overrides = true;
     bool enable_xml_patches = true;
     bool log_patch_conflicts = true;
+    // Opt-in. When false the fiDevice detour does a single relaxed atomic load.
+    bool log_meta_paths = false;
     std::string mods_dir = "mods";
     std::string stream_dir = "mods/stream";
     std::size_t max_files = 65536u;
@@ -133,6 +135,69 @@ inline std::size_t parse_size(std::string_view raw, std::size_t fallback,
 
 } // namespace detail
 
+// True for normalized or raw RAGE virtual paths the tuning tracer should keep:
+// suffixes .meta .xml .ymt .zmt .pso .dat .json .rbf .bin, or a /data/ or /tune/ segment.
+// Texture and audio paths (.ytd, .awc, ...) do not match unless they sit under those segments.
+inline bool is_meta_trace_path(std::string_view raw) noexcept {
+    if (raw.empty() || raw.size() > 1024u) {
+        return false;
+    }
+    auto lower_at = [](std::string_view sv, std::size_t i) noexcept {
+        return detail::to_lower_ascii_char(sv[i]);
+    };
+    auto is_slash = [](char ch) noexcept { return ch == '/' || ch == '\\'; };
+
+    constexpr std::string_view kExts[] = {
+        ".meta", ".xml", ".ymt", ".zmt", ".pso", ".dat", ".json", ".rbf", ".bin"
+    };
+    std::size_t name_begin = 0u;
+    for (std::size_t i = 0u; i < raw.size(); ++i) {
+        if (is_slash(raw[i])) {
+            name_begin = i + 1u;
+        }
+    }
+    const std::string_view name = raw.substr(name_begin);
+    const std::size_t dot = name.rfind('.');
+    if (dot != std::string_view::npos) {
+        const std::string_view ext = name.substr(dot);
+        for (const std::string_view want : kExts) {
+            if (ext.size() != want.size()) {
+                continue;
+            }
+            bool match = true;
+            for (std::size_t i = 0u; i < ext.size(); ++i) {
+                if (lower_at(ext, i) != want[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+    }
+
+    constexpr std::string_view kSegs[] = {"data", "tune"};
+    for (const std::string_view seg : kSegs) {
+        for (std::size_t i = 0u; i + seg.size() + 2u <= raw.size(); ++i) {
+            if (!is_slash(raw[i]) || !is_slash(raw[i + seg.size() + 1u])) {
+                continue;
+            }
+            bool match = true;
+            for (std::size_t j = 0u; j < seg.size(); ++j) {
+                if (lower_at(raw, i + 1u + j) != seg[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline VfsConfig parse_config_text(std::string_view text) {
     VfsConfig cfg{};
     // Strip optional UTF-8 BOM
@@ -191,6 +256,8 @@ inline VfsConfig parse_config_text(std::string_view text) {
             cfg.enable_xml_patches = detail::parse_bool(val, cfg.enable_xml_patches);
         } else if (key == "log_patch_conflicts") {
             cfg.log_patch_conflicts = detail::parse_bool(val, cfg.log_patch_conflicts);
+        } else if (key == "log_meta_paths") {
+            cfg.log_meta_paths = detail::parse_bool(val, cfg.log_meta_paths);
         } else if (key == "mods_dir") {
             const std::string_view cleaned = detail::unquote_path(val);
             if (!cleaned.empty()) {
