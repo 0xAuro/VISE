@@ -334,9 +334,10 @@ bool ensure_hook()
 }
 
 enum class KitState : uint8_t {
-    missing, // the store has no such kit, or is still loading
+    missing,     // the store has no such kit, or is still loading
     present,
-    unknown, // the check is not offered on this build, or it faulted
+    faulted,     // no answer this time
+    unavailable, // the check does not match this build: never an answer
 };
 
 // Asks the title's kit store (0x01A67880). Takes no game lock.
@@ -347,7 +348,7 @@ KitState kit_state(uint32_t kit) noexcept
     constexpr std::array<uint8_t, 5> kit_exists_bytes{0x48, 0x83, 0xEC, 0x28, 0xE8};
     if (!native_clothing::bytes_match(s->base, s->image_size, kit_exists_rva, kit_exists_bytes.data(),
                                       kit_exists_bytes.size()))
-        return KitState::unknown;
+        return KitState::unavailable;
     struct KitProbe {
         uintptr_t base;
         uint32_t kit;
@@ -361,7 +362,7 @@ KitState kit_state(uint32_t kit) noexcept
         },
         &kp);
     if (kr.faulted)
-        return KitState::unknown;
+        return KitState::faulted;
     return kp.exists != 0u ? KitState::present : KitState::missing;
 }
 
@@ -425,7 +426,9 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     std::memcpy(entry + 0x08u + 0x08u, &hash, 4u);
     uint32_t template_kit = 0u;
     std::memcpy(&template_kit, entry + 0x08u + 0x28u, 4u);
-    const bool hash_has_kit = template_kit == 0u || kit_state(hash) != KitState::missing;
+    const KitState own_kit = template_kit == 0u ? KitState::present : kit_state(hash);
+    // A preloaded item is asked about again (refresh_kit), so a fault can wait.
+    const bool hash_has_kit = own_kit != KitState::missing && (ui_now || own_kit != KitState::faulted);
     if (hash_has_kit)
         std::memcpy(entry + 0x08u + 0x28u, &hash, 4u);
     s->items[n].entry = entry;

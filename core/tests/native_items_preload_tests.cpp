@@ -48,6 +48,8 @@ constexpr uint32_t item_late = 0x40A95A01u;
 constexpr uint32_t item_shared = 0x40A95A02u;
 constexpr uint32_t item_restart = 0x40A95A03u;
 constexpr uint32_t item_script = 0x40A95A04u;
+constexpr uint32_t item_fault = 0x40A95B00u;
+constexpr uint32_t item_no_check = 0x40A95B01u;
 constexpr uint32_t item_unlisted = 0x40A95AA4u;
 constexpr uint32_t template_kit = 0x11111111u;
 
@@ -181,6 +183,7 @@ void run()
         return;
     std::fprintf(f, "%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n%08X %08X\n", item_a, template_hash, item_late,
                  late_template, item_shared, template_hash, item_restart, template_hash, item_script, template_hash);
+    std::fprintf(f, "%08X %08X\n%08X %08X\n", item_fault, template_hash, item_no_check, template_hash);
     std::fclose(f);
 
     vise::core::NativeRegistry registry;
@@ -217,15 +220,29 @@ void run()
     if (scripted)
         CHECK(u32(scripted, 0x28u) == template_kit);
 
+    // No kit check on this build: there is never an answer, so the item gets
+    // its own kit right away.
+    base[kit_rva] = 0x90u;
+    void* no_check = lookup(base, item_no_check);
+    base[kit_rva] = 0x48u;
+    CHECK(no_check != nullptr);
+    if (no_check)
+        CHECK(u32(no_check, 0x28u) == item_no_check);
+
     // A kit check that faults says nothing about the kit: the template's stays
     // and the item is asked about again. Maintenance runs although this image
     // has no game allocator, so no UI data cloning.
     g_kits_loaded.store(true);
     g_kit_faults.store(true);
+    void* faulted = lookup(base, item_fault);
+    CHECK(faulted != nullptr);
+    CHECK(g_kit_fault_count.load() == 1);
+    if (faulted)
+        CHECK(u32(faulted, 0x28u) == template_kit);
     vise::core::keep_native_items();
-    CHECK(g_kit_fault_count.load() == 2); // item_a and item_script
+    CHECK(g_kit_fault_count.load() == 4); // item_a, item_script and item_fault
     CHECK(item_info_add(registry, item_a, template_hash) == 1);
-    CHECK(g_kit_fault_count.load() == 3);
+    CHECK(g_kit_fault_count.load() == 5);
     if (a)
         CHECK(u32(a, 0x28u) == template_kit);
     g_kit_faults.store(false);
@@ -243,6 +260,8 @@ void run()
         CHECK(u32(a, 0x28u) == item_a);
     CHECK(lookup(base, item_a) == a);
     CHECK(logged("40A95A00: own clothing kit loaded") == 1);
+    if (faulted)
+        CHECK(u32(faulted, 0x28u) == item_fault);
 
     // Template not loaded yet: no item, one warning, and it works later.
     CHECK(lookup(base, item_late) == nullptr);
