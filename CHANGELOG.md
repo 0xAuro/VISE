@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Quoted `vise.ini` values keep `#` and `;`:** a value such as `token = "ab#cd"` in `[dev_bridge]` was cut at the `#` and loaded as `"ab` without an error. Comment characters are now only honoured outside the quotes, also for `[tracer]` `log_file`.
+- **A refused `[dev_bridge]` `token` no longer opens the bridge without authentication:** the bridge now stays off unless a valid token is supplied.
 
 ## [0.9.8] - 2026-12-23
 

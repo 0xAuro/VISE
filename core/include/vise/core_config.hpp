@@ -95,6 +95,8 @@ struct CoreConfig {
     bool dev_bridge_enabled = false;
     uint16_t dev_bridge_port = dev_bridge_default_port;
     std::string dev_bridge_token;
+    // A token was configured but refused. The bridge must not start without one.
+    bool dev_bridge_token_rejected = false;
 };
 
 struct CoreConfigResult {

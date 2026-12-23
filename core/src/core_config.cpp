@@ -366,7 +366,9 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
             if (key == "token") {
                 const std::string_view unquoted = unquote_ascii(value);
                 if (!is_valid_dev_bridge_token(unquoted)) {
-                    note(line_number, "dev_bridge token contains control characters or exceeds 512 bytes");
+                    note(line_number, "dev_bridge token contains control characters or exceeds 512 bytes"
+                                      "; the bridge stays off without a valid token");
+                    parsed.dev_bridge_token_rejected = true;
                     continue;
                 }
                 parsed.dev_bridge_token.assign(unquoted.data(), unquoted.size());
@@ -661,6 +663,9 @@ void apply_dev_bridge_env_overrides(CoreConfig& config)
         if (is_valid_dev_bridge_token(trimmed))
             config.dev_bridge_token.assign(trimmed.data(), trimmed.size());
     }
+    // An empty token means "no authentication", so a refused one must not become that.
+    if (config.dev_bridge_token_rejected && config.dev_bridge_token.empty())
+        config.dev_bridge_enabled = false;
 }
 
 } // namespace vise::core
