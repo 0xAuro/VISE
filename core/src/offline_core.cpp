@@ -817,12 +817,14 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
             // The shared native row survives a plugin stop or callback fault.
             if (active && pause_backend_.set_page_active)
                 (void)pause_backend_.set_page_active(pause_backend_.user, row_id, false, true);
+            sync_plugins_child_active_locked();
             return 0u;
         }
         plugins_open_ = false;
         plugins_row_ = 0u;
         plugins_ = {};
     }
+    sync_plugins_child_active_locked();
     return row_id;
 }
 
@@ -1103,10 +1105,11 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
     if (bundled && !active && restore_focus && pause_backend_.plugins_ready &&
         pause_backend_.plugins_ready() &&
         (!pause_backend_.is_pause_open || pause_backend_.is_pause_open(pause_backend_.user))) {
-        const auto status = open_plugins_locked();
+        const auto status = open_plugins_locked(true);
         if (status == VISE_OK) {
             slot->page_active = false;
             plugins_.selection = handle;
+            sync_plugins_child_active_locked();
         }
         return status;
     }
@@ -1117,6 +1120,7 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
             return status;
     }
     slot->page_active = active;
+    sync_plugins_child_active_locked();
     return VISE_OK;
 }
 
@@ -1215,7 +1219,21 @@ bool Core::dispatch_pause_select(vise_handle_t handle) noexcept
     return invoke_pause_select(owner, handle, callback, user);
 }
 
-vise_status_t Core::open_plugins_locked() noexcept
+void Core::sync_plugins_child_active_locked() noexcept
+{
+    bool any = false;
+    if (plugins_row_ != 0u) {
+        for (const auto& entry : pause_slots_) {
+            if (entry.owner && entry.page_active && entry.backend_row_id == plugins_row_) {
+                any = true;
+                break;
+            }
+        }
+    }
+    plugins_child_active_.store(any, std::memory_order_release);
+}
+
+vise_status_t Core::open_plugins_locked(bool from_child) noexcept
 {
     if (pause_backend_.set_page_active) {
         const auto status = pause_backend_.set_page_active(
@@ -1230,6 +1248,7 @@ vise_status_t Core::open_plugins_locked() noexcept
     plugins_.selection = selection;
     plugins_.first = first;
     plugins_.gamepad = gamepad;
+    plugins_.from_child = from_child;
     plugins_open_ = true;
     return VISE_OK;
 }
@@ -1329,6 +1348,7 @@ void Core::notify_pause_menu_rebuilt() noexcept
 {
     std::scoped_lock lock(pause_mutex_);
     plugins_open_ = false;
+    plugins_child_active_.store(false, std::memory_order_release);
     for (auto& slot : pause_slots_)
         slot.page_active = false;
 }

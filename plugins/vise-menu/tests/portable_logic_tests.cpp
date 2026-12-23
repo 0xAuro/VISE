@@ -3355,6 +3355,46 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.data().ui.show_perf_hud);
 }
 
+void test_menu_i18n_file_size_limit() {
+    ScopedTempDir tmp("i18n_size");
+    const auto file = tmp.path / "ru.json";
+    std::string json = "{\n";
+    for (unsigned i = 0; i < 6000u; ++i) {
+        json += "  \"Label " + std::to_string(i) + "\": \"Настройки пользовательского интерфейса игры\",\n";
+    }
+    json += "  \"Settings\": \"Настройки\"\n}\n";
+    CHECK(json.size() > 512u * 1024u);
+    CHECK(std::ofstream(file, std::ios::binary) << json);
+    vise_menu::MenuI18n i18n(tmp.path);
+    CHECK(i18n.take_load_warnings().empty());
+    CHECK(i18n.set_language("ru"));
+    CHECK(i18n.translate("Settings") == "Настройки");
+
+    constexpr std::size_t limit = 4u * 1024u * 1024u;
+    json.resize(limit, ' ');
+    CHECK(std::ofstream(file, std::ios::binary) << json);
+    i18n.refresh_locales();
+    CHECK(i18n.take_load_warnings().empty());
+    CHECK(i18n.translate("Settings") == "Настройки");
+
+    CHECK(std::ofstream(file, std::ios::binary | std::ios::app) << ' ');
+    i18n.refresh_locales();
+    CHECK(i18n.language() == "en");
+    CHECK(!i18n.set_language("ru"));
+    CHECK(i18n.translate("Settings") == "Settings");
+    const auto oversized = i18n.take_load_warnings();
+    CHECK(oversized.size() == 1u && oversized.front().find("ru.json") != std::string::npos &&
+          oversized.front().find("4194304") != std::string::npos);
+
+    CHECK(std::ofstream(file, std::ios::binary) << "{");
+    vise_menu::MenuI18n malformed(tmp.path);
+    CHECK(!malformed.set_language("ru"));
+    const auto invalid = malformed.take_load_warnings();
+    CHECK(invalid.size() == 1u && invalid.front().find("ru.json") != std::string::npos &&
+          invalid.front().find("JSON") != std::string::npos);
+    CHECK(malformed.take_load_warnings().empty());
+}
+
 void test_menu_i18n_review_regressions() {
     using vise_menu::MenuI18n;
 
@@ -6364,6 +6404,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_file_size_limit();
     test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
     test_community_locale_packs();

@@ -17011,15 +17011,15 @@ std::vector<uint32_t> map_blip_handles_in_category(
     if (!runtime.game.map_blip_pool)
         return handles;
     struct ScanCall {
-        const void* const* pool_global = nullptr;
+        const GameUiRuntime& runtime;
         uint32_t category = 0u;
         uint32_t out_handles[256]{};
         uint32_t out_count = 0u;
-    } sc{runtime.game.map_blip_pool, category_hash, {}, 0u};
+    } sc{runtime, category_hash};
     if (invoke_guarded(
             [](void* u) {
                 auto& r = *static_cast<ScanCall*>(u);
-                const auto* pool = static_cast<const uint8_t*>(*r.pool_global);
+                const auto* pool = static_cast<const uint8_t*>(*r.runtime.game.map_blip_pool);
                 if (!pool)
                     return;
                 uint64_t entries = 0u;
@@ -17044,16 +17044,17 @@ std::vector<uint32_t> map_blip_handles_in_category(
                     const uint32_t expected_handle = (i << 8u) | (slot_flags >> 24u);
                     const auto* blip = reinterpret_cast<const uint8_t*>(
                         static_cast<uintptr_t>(entries + static_cast<uint64_t>(i) * stride));
-                    uint32_t handle = 0u;
-                    uint32_t cat = 0u;
-                    uint8_t removed = 0u;
-                    uint8_t published = 0u;
-                    std::memcpy(&handle, blip + map_blip_handle_off, sizeof(handle));
-                    std::memcpy(&cat, blip + map_blip_category_off, sizeof(cat));
-                    std::memcpy(&removed, blip + map_blip_removed_off, sizeof(removed));
-                    std::memcpy(&published, blip + map_blip_published_off, sizeof(published));
-                    if (handle == expected_handle && removed == 0u && (published & 1u) != 0u &&
-                        cat == r.category)
+                    const uint32_t handle = read_u32(blip, map_blip_handle_off);
+                    if (handle != expected_handle || read_u8(blip, map_blip_removed_off) != 0u ||
+                        (read_u8(blip, map_blip_published_off) & 1u) == 0u)
+                        continue;
+                    // A destination can temporarily have a different live category.
+                    // Keep the exact row assigned by its style, even for nested groups.
+                    const uint32_t style_key = read_u32(blip, map_blip_style_offset);
+                    const auto* style = map_style_record(r.runtime, style_key);
+                    const uint32_t category = style && style->category_key != 0u
+                        ? style->category_key : read_u32(blip, map_blip_category_off);
+                    if (category == r.category)
                         r.out_handles[r.out_count++] = handle;
                 }
             },

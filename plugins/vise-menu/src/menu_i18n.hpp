@@ -13,7 +13,7 @@
 
 namespace vise_menu {
 
-inline constexpr std::uintmax_t kMaxLocaleFileBytes = 512u * 1024u;
+inline constexpr std::uintmax_t kMaxLocaleFileBytes = 4u * 1024u * 1024u;
 inline constexpr std::size_t    kMaxLocaleEntries   = 8192u;
 inline constexpr std::string_view kDefaultLanguageCode = "en";
 inline constexpr std::string_view kZhCnLanguageCode    = "zh-CN";
@@ -106,6 +106,8 @@ public:
 
     // Creates `locales_dir` if missing, then scans it for safe `.json` overrides.
     void refresh_locales();
+    // Includes the initial scan, which can run before the host logger is attached.
+    [[nodiscard]] std::vector<std::string> take_load_warnings();
 
     // Sets active language code (normalized via sanitize_language_code).
     // Returns true if the language is built-in or discovered in `locales_dir`;
@@ -160,6 +162,7 @@ private:
     std::filesystem::path locales_dir_;
     std::string active_language_{"en"};
     std::unordered_map<std::string, LoadedOverride> overrides_;
+    std::vector<std::string> load_warnings_;
     std::uint64_t revision_ = 1u;
 };
 

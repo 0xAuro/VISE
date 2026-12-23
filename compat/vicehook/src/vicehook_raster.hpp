@@ -12,7 +12,13 @@
 
 #include "compat_overlay.hpp"
 
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -44,18 +50,21 @@ public:
     ViceHookRaster& operator=(const ViceHookRaster&) = delete;
     ~ViceHookRaster();
 
+    // Only live hosts with a foreground window provider allow desktop fallback.
+    using ForegroundFn = HWND (WINAPI*)();
     // Starts the raster thread. False if Direct2D, DirectWrite or the thread are unavailable.
-    bool start(SinkFn sink, void* sink_ctx);
+    bool start(SinkFn sink, void* sink_ctx, ForegroundFn foreground = nullptr);
     // Stops and joins the raster thread. Never call it while holding a lock the sink takes.
     void stop() noexcept;
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     // Viewport size in pixels, from the HUD render thread.
     void set_viewport(uint32_t width, uint32_t height) noexcept;
-    // The frame to show (image commands carry their texture path in text).
+    // Image commands carry a file path or an immutable pixel snapshot.
     void submit(std::vector<Command> commands) noexcept;
     // True while the last submitted frame draws something and its picture has been delivered.
     bool showing() const noexcept;
+    HWND window_owner() const noexcept { return window_owner_.load(std::memory_order_acquire); }
     // True when the sink refused the last picture (the host could not show it).
     bool refused() const noexcept { return refused_.load(std::memory_order_acquire); }
 
@@ -75,7 +84,7 @@ public:
     struct Impl;
 
 private:
-    void thread_main() noexcept;
+    void thread_main(ForegroundFn foreground) noexcept;
 
     std::shared_ptr<Impl> impl_;
     std::atomic_int ready_{0};
@@ -84,6 +93,8 @@ private:
     std::atomic_bool has_content_{false};
     std::atomic_bool delivered_{false};
     std::atomic_bool refused_{false};
+    std::atomic<HWND> window_owner_{nullptr};
+    std::chrono::steady_clock::time_point last_hud_{};
 
     std::mutex mutex_;
     std::condition_variable wake_;

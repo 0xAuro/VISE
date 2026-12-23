@@ -1,9 +1,6 @@
 #include "vicehook_raster.hpp"
 
-#ifndef NOMINMAX
-#  define NOMINMAX
-#endif
-#include <windows.h>
+#include "vicehook_window.hpp"
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwrite_3.h>
@@ -68,16 +65,7 @@ D2D1_COLOR_F colour(uint32_t rgba)
                         static_cast<float>(rgba & 0xFFu) / 255.0f);
 }
 
-// Decoded texture, premultiplied BGRA, with the box around its non-black pixels.
-struct Pixels {
-    std::vector<uint32_t> px;
-    int w = 0;
-    int h = 0;
-    int x0 = 0;
-    int y0 = 0;
-    int x1 = -1;
-    int y1 = -1;
-};
+using Pixels = CompatOverlayState::Pixels;
 
 void fill_bbox(Pixels& p)
 {
@@ -152,10 +140,15 @@ void add_image(uint8_t* dst_bytes, uint32_t stride, int W, int H, const Pixels& 
         return;
     const float pw = static_cast<float>(p.w);
     const float ph = static_cast<float>(p.h);
-    const int dx0 = std::max(0, static_cast<int>(std::floor(X0 + (static_cast<float>(p.x0) - 1.0f) * DW / pw)));
-    const int dx1 = std::min(W, static_cast<int>(std::ceil(X0 + (static_cast<float>(p.x1) + 2.0f) * DW / pw)));
-    const int dy0 = std::max(0, static_cast<int>(std::floor(Y0 + (static_cast<float>(p.y0) - 1.0f) * DH / ph)));
-    const int dy1 = std::min(H, static_cast<int>(std::ceil(Y0 + (static_cast<float>(p.y1) + 2.0f) * DH / ph)));
+    // The bilinear sampling margin must stay inside the destination rectangle.
+    const float left = static_cast<float>(std::max(0, p.x0 - 1));
+    const float right_edge = static_cast<float>(std::min(p.w, p.x1 + 2));
+    const float top_edge = static_cast<float>(std::max(0, p.y0 - 1));
+    const float bottom = static_cast<float>(std::min(p.h, p.y1 + 2));
+    const int dx0 = std::max(0, static_cast<int>(std::floor(X0 + left * DW / pw)));
+    const int dx1 = std::min(W, static_cast<int>(std::ceil(X0 + right_edge * DW / pw)));
+    const int dy0 = std::max(0, static_cast<int>(std::floor(Y0 + top_edge * DH / ph)));
+    const int dy1 = std::min(H, static_cast<int>(std::ceil(Y0 + bottom * DH / ph)));
     if (dx0 >= dx1 || dy0 >= dy1)
         return;
     std::vector<int> ci(static_cast<std::size_t>(dx1 - dx0));
@@ -1053,6 +1046,7 @@ struct ViceHookRaster::Impl {
     uint32_t width = 0u;
     uint32_t height = 0u;
     std::map<std::string, Texture> textures;
+    std::map<std::weak_ptr<const Pixels>, ComPtr<ID2D1Bitmap>, std::owner_less<>> memory_bitmaps;
     std::map<std::string, GifPlay> plays;
     std::map<SdfKey, ComPtr<ID2D1Bitmap>> sdf_cache;
     std::map<std::pair<int32_t, float>, ComPtr<IDWriteTextFormat>> formats;
@@ -1085,6 +1079,7 @@ struct ViceHookRaster::Impl {
             tex.bitmap.Reset();
             tex.bitmap_frame = -2;
         }
+        memory_bitmaps.clear();
         sdf_cache.clear();
         width = height = 0u;
         if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &picture)))
@@ -1170,8 +1165,22 @@ struct ViceHookRaster::Impl {
         return moved;
     }
 
-    ID2D1Bitmap* bitmap(const std::string& path, int frame_index)
+    ID2D1Bitmap* bitmap(const Command& cmd, int frame_index)
     {
+        if (cmd.pixels) {
+            auto& bmp = memory_bitmaps[cmd.pixels];
+            if (!bmp) {
+                const auto& source = *cmd.pixels;
+                const auto size = D2D1::SizeU(static_cast<UINT32>(source.w), static_cast<UINT32>(source.h));
+                const auto props = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                rt->CreateBitmap(size, source.px.data(), size.width * 4u, props, &bmp);
+            }
+            return bmp.Get();
+        }
+        const auto& path = cmd.text;
+        if (path.empty())
+            return nullptr;
         Texture& t = texture_entry(path);
         if (frame_index >= 0) {
             const GifHit hit = gif_find(path);
@@ -1215,8 +1224,13 @@ struct ViceHookRaster::Impl {
         return t.bitmap.Get();
     }
 
-    const Pixels* pixels(const std::string& path, int frame_index)
+    const Pixels* pixels(const Command& cmd, int frame_index)
     {
+        if (cmd.pixels)
+            return cmd.pixels.get();
+        const auto& path = cmd.text;
+        if (path.empty())
+            return nullptr;
         if (frame_index >= 0) {
             const GifHit hit = gif_find(path);
             if (hit.anim && hit.anim->animated && !hit.anim->canvases.empty()) {
@@ -1259,17 +1273,19 @@ struct ViceHookRaster::Impl {
         }
     }
 
-    ID2D1Bitmap* sdf_bitmap(const Command& cmd, uint32_t out_w, uint32_t out_h)
+    ComPtr<ID2D1Bitmap> sdf_bitmap(const Command& cmd, uint32_t out_w, uint32_t out_h)
     {
-        if (cmd.text.empty() || out_w == 0u || out_h == 0u || out_w > 4096u || out_h > 4096u)
+        if ((!cmd.pixels && cmd.text.empty()) || out_w == 0u || out_h == 0u || out_w > 4096u || out_h > 4096u)
             return nullptr;
         const SdfKey key{cmd.text,
                          float_bits(cmd.src_x), float_bits(cmd.src_y),
                          float_bits(cmd.src_w), float_bits(cmd.src_h),
                          out_w, out_h, cmd.rgba, float_bits(cmd.sdf_spread)};
-        if (const auto it = sdf_cache.find(key); it != sdf_cache.end())
-            return it->second.Get();
-        const Pixels* p = pixels(cmd.text, -1);
+        if (!cmd.pixels) {
+            if (const auto it = sdf_cache.find(key); it != sdf_cache.end())
+                return it->second;
+        }
+        const Pixels* p = pixels(cmd, -1);
         if (!p || p->w <= 0 || p->h <= 0 || p->px.empty())
             return nullptr;
         const float r_ch = static_cast<float>((cmd.rgba >> 24u) & 0xFFu);
@@ -1318,11 +1334,12 @@ struct ViceHookRaster::Impl {
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         if (FAILED(rt->CreateBitmap(D2D1::SizeU(out_w, out_h), out.data(), out_w * 4u, bp, &bmp)) || !bmp)
             return nullptr;
-        if (sdf_cache.size() >= 256u)
-            sdf_cache.clear();
-        auto& slot = sdf_cache[key];
-        slot = std::move(bmp);
-        return slot.Get();
+        if (!cmd.pixels) {
+            if (sdf_cache.size() >= 256u)
+                sdf_cache.clear();
+            sdf_cache.emplace(key, bmp);
+        }
+        return bmp;
     }
 
     IDWriteTextFormat* format(int32_t font, float px)
@@ -1349,7 +1366,7 @@ struct ViceHookRaster::Impl {
 
     bool add_light(const Command& cmd, std::chrono::steady_clock::time_point now)
     {
-        const Pixels* p = pixels(cmd.text, take_frame(cmd, now));
+        const Pixels* p = pixels(cmd, take_frame(cmd, now));
         if (!p)
             return true;
         // What is drawn so far lands in the picture, the light goes on top, then drawing goes on.
@@ -1373,6 +1390,7 @@ struct ViceHookRaster::Impl {
 
     void paint(const std::vector<Command>& commands, std::chrono::steady_clock::time_point now)
     {
+        std::erase_if(memory_bitmaps, [](const auto& entry) { return entry.first.expired(); });
         anim_wait_ = -1;
         const float w = static_cast<float>(width);
         const float h = static_cast<float>(height);
@@ -1425,7 +1443,7 @@ struct ViceHookRaster::Impl {
                 break;
             case Kind::image: {
                 const int index = take_frame(cmd, now);
-                ID2D1Bitmap* bmp = cmd.text.empty() ? nullptr : bitmap(cmd.text, index);
+                ID2D1Bitmap* bmp = bitmap(cmd, index);
                 if (!bmp)
                     break;
                 const D2D1_SIZE_F sz = bmp->GetSize();
@@ -1438,7 +1456,7 @@ struct ViceHookRaster::Impl {
                 break;
             }
             case Kind::image_part: {
-                ID2D1Bitmap* bmp = cmd.text.empty() ? nullptr : bitmap(cmd.text, -1);
+                ID2D1Bitmap* bmp = bitmap(cmd, -1);
                 if (!bmp)
                     break;
                 const D2D1_SIZE_F sz = bmp->GetSize();
@@ -1467,10 +1485,10 @@ struct ViceHookRaster::Impl {
                 const int dh_i = static_cast<int>(std::lround(bh));
                 if (dw_i <= 0 || dh_i <= 0 || dw_i > 4096 || dh_i > 4096)
                     break;
-                ID2D1Bitmap* bmp = sdf_bitmap(cmd, static_cast<uint32_t>(dw_i), static_cast<uint32_t>(dh_i));
+                const auto bmp = sdf_bitmap(cmd, static_cast<uint32_t>(dw_i), static_cast<uint32_t>(dh_i));
                 if (!bmp)
                     break;
-                rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + bw, y + bh), 1.0f,
+                rt->DrawBitmap(bmp.Get(), D2D1::RectF(x, y, x + bw, y + bh), 1.0f,
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 break;
             }
@@ -1587,7 +1605,7 @@ ViceHookRaster::~ViceHookRaster()
         thread_.detach();
 }
 
-bool ViceHookRaster::start(SinkFn sink, void* sink_ctx)
+bool ViceHookRaster::start(SinkFn sink, void* sink_ctx, ForegroundFn foreground)
 {
     if (running())
         return true;
@@ -1596,6 +1614,8 @@ bool ViceHookRaster::start(SinkFn sink, void* sink_ctx)
     {
         std::lock_guard lock(mutex_);
         quit_ = false;
+        last_hud_ = std::chrono::steady_clock::now();
+        width_ = height_ = 0u;
         frame_ready_ = false;
         sink_ = sink;
         sink_ctx_ = sink_ctx;
@@ -1606,7 +1626,7 @@ bool ViceHookRaster::start(SinkFn sink, void* sink_ctx)
     ready_.store(0);
     try {
         impl_ = std::make_shared<Impl>();
-        thread_ = std::thread([this] {
+        thread_ = std::thread([this, foreground] {
             const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (!impl_->init()) {
                 impl_.reset();
@@ -1619,7 +1639,7 @@ bool ViceHookRaster::start(SinkFn sink, void* sink_ctx)
             running_.store(true, std::memory_order_release);
             ready_.store(1);
             ready_.notify_one();
-            thread_main();
+            thread_main(foreground);
             impl_.reset();
             if (SUCCEEDED(co))
                 CoUninitialize();
@@ -1644,6 +1664,7 @@ void ViceHookRaster::stop() noexcept
     wake_.notify_all();
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
         thread_.join();
+    window_owner_.store(nullptr, std::memory_order_release);
     running_.store(false, std::memory_order_release);
     has_content_.store(false, std::memory_order_release);
     delivered_.store(false, std::memory_order_release);
@@ -1659,7 +1680,8 @@ void ViceHookRaster::set_viewport(uint32_t width, uint32_t height) noexcept
         return;
     {
         std::lock_guard lock(mutex_);
-        if (width == width_ && height == height_)
+        last_hud_ = std::chrono::steady_clock::now();
+        if (width == width_ && height == height_ && !window_owner())
             return;
         width_ = width;
         height_ = height;
@@ -1719,8 +1741,15 @@ void ViceHookRaster::release(std::string utf8_path) noexcept
     wake_.notify_one();
 }
 
-void ViceHookRaster::thread_main() noexcept
+void ViceHookRaster::thread_main(ForegroundFn foreground) noexcept
 {
+    ViceHookWindow window;
+    const auto close_window = [&] {
+        window.close();
+        window_owner_.store(nullptr, std::memory_order_release);
+    };
+    // Keep the owned window responsive even when a static frame is cached.
+    const auto window_wait = [](int ms) { return ms < 0 || ms > 50 ? 50 : ms; };
     Impl& impl = *impl_;
     std::vector<Command> painted;
     bool painted_valid = false;
@@ -1755,6 +1784,7 @@ void ViceHookRaster::thread_main() noexcept
             }
             w = width_;
             h = height_;
+            const auto last_hud = last_hud_;
             sink = sink_;
             sink_ctx = sink_ctx_;
             lock.unlock();
@@ -1770,26 +1800,48 @@ void ViceHookRaster::thread_main() noexcept
             }
             if (!have_frame)
                 continue;
+            // Only use a desktop surface when the host stops delivering HUD
+            // callbacks. A loaded Streamline module alone says nothing about that.
+            const auto now = std::chrono::steady_clock::now();
+            const bool fallback = foreground && !frame.empty() &&
+                                  now - last_hud >= std::chrono::seconds(1);
+            const auto target = fallback ? ViceHookWindow::game_client(foreground())
+                                         : ViceHookWindow::Target{};
+            if (!target.owner && window_owner()) {
+                close_window();
+                painted_valid = false;
+            }
             if (frame.empty()) {
+                painted.clear();
+                impl.memory_bitmaps.clear();
                 painted_valid = false; // nothing to show; the next frame is painted afresh
                 wait_ms = -1;
                 continue;
             }
-            if (w == 0u || h == 0u) {
-                wait_ms = -1;
+            if (fallback) {
+                delivered_.store(false, std::memory_order_release);
+                if (!target.owner) {
+                    wait_ms = 250;
+                    continue;
+                }
+                w = static_cast<uint32_t>(target.size.cx);
+                h = static_cast<uint32_t>(target.size.cy);
+            } else if (w == 0u || h == 0u) {
+                wait_ms = foreground ? 1000 : -1;
                 continue;
             }
-            const auto now = std::chrono::steady_clock::now();
             const bool resized = w != impl.width || h != impl.height || !impl.rt;
             int peek_wait = -1;
             const bool moved = impl.animation_moved(frame, now, peek_wait);
-            if (!resized && painted_valid && showing() && !refused() && frame == painted && !moved) {
-                wait_ms = peek_wait;
+            const bool current = fallback ? window.matches(target) : showing() && !refused();
+            if (!resized && painted_valid && current && frame == painted && !moved) {
+                wait_ms = fallback ? window_wait(peek_wait) : peek_wait;
                 continue;
             }
             if (impl.resize(w, h))
                 impl.paint(frame, now);
-            if (!impl.rt || !impl.read_back()) {
+            if (!impl.rt || (!fallback && !impl.read_back())) {
+                close_window();
                 refused_.store(true, std::memory_order_release);
                 wait_ms = -1;
                 continue;
@@ -1798,7 +1850,18 @@ void ViceHookRaster::thread_main() noexcept
                 wait_ms = -1;
                 continue; // closed while painting
             }
-            if (sink(sink_ctx, impl.rgba.data(), impl.width, impl.height) != 0) {
+            if (fallback) {
+                if (foreground() != target.owner) {
+                    close_window();
+                    wait_ms = 250;
+                    continue;
+                }
+                painted_valid = window.present(target, impl.picture.Get());
+                window_owner_.store(painted_valid ? target.owner : nullptr, std::memory_order_release);
+                if (painted_valid)
+                    painted = std::move(frame);
+                wait_ms = window_wait(impl.anim_wait_);
+            } else if (sink(sink_ctx, impl.rgba.data(), impl.width, impl.height) != 0) {
                 refused_.store(false, std::memory_order_release);
                 delivered_.store(true, std::memory_order_release);
                 painted = frame;
@@ -1809,6 +1872,7 @@ void ViceHookRaster::thread_main() noexcept
                 wait_ms = -1;
             }
         } catch (...) {
+            close_window();
             impl.rt.Reset();
             refused_.store(true, std::memory_order_release);
             painted_valid = false;

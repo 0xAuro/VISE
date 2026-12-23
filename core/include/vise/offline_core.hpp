@@ -217,7 +217,12 @@ public:
     };
     void set_vise_settings_backend(const ViseSettingsBackend* backend) noexcept;
     bool pause_plugins_open() const noexcept { return plugins_open_.load(); }
+    bool pause_plugins_child_active() const noexcept
+    {
+        return plugins_child_active_.load(std::memory_order_acquire);
+    }
     bool capture_pause_input(uint32_t vk, bool pressed, int wheel_delta = 0) noexcept;
+    void render_pause_plugins_backdrop(const vise_draw_api_v1& draw) noexcept;
     void render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
                               uint64_t now_ms) noexcept;
 
@@ -419,7 +424,8 @@ private:
     KeySlot* find_key_locked(vise_handle_t handle) noexcept;
     void erase_key_locked(KeySlot& slot) noexcept;
     PauseSlot* find_pause_locked(vise_handle_t handle) noexcept;
-    vise_status_t open_plugins_locked() noexcept;
+    vise_status_t open_plugins_locked(bool from_child = false) noexcept;
+    void sync_plugins_child_active_locked() noexcept;
     PauseSlot* find_pause_by_row_locked(uint32_t backend_row_id) noexcept;
     vise_handle_t pause_handle_for_slot(const PauseSlot& slot) const noexcept;
     uint32_t erase_pause_locked(PauseSlot& slot) noexcept;
@@ -503,6 +509,7 @@ private:
     ViseSettingsBackend vise_settings_backend_{};
     uint32_t plugins_row_ = 0;
     std::atomic<bool> plugins_open_{false};
+    std::atomic<bool> plugins_child_active_{false};
     struct PluginsPage {
         vise_handle_t selection{};
         std::size_t first = 0;
@@ -510,7 +517,7 @@ private:
         int wheel = 0;
         uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0;
         float x = -1, y = -1;
-        bool started = false, closing = false, gamepad = false;
+        bool started = false, closing = false, gamepad = false, from_child = false;
         bool settings_selected = false, settings_open = false, settings_loaded = false;
         bool settings_dirty_restart = false;
         uint8_t settings_tab = 0;

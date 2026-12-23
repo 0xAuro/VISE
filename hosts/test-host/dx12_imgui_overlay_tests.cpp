@@ -330,6 +330,7 @@ struct PluginTestState {
     bool font_drew = false;
     uint32_t canvas_id = 0u;
     bool canvas_updated = false;
+    bool compat_layer_drew = false;
     bool canvas_drew_frame1 = false;
     bool canvas_drew_frame2 = false;
     bool canvas_destroyed = false;
@@ -881,6 +882,13 @@ int run()
         float vh = 0.0f;
         overlay.get_viewport_size(&vw, &vh);
         if (state.cpp_render_callbacks == 1u) {
+            // ViceHook's full RGBA picture exceeds the live canvas cap and
+            // its unaligned row width requires a padded DX12 upload pitch.
+            const std::vector<uint8_t> layer(1707u * 1067u * 4u, 0x80u);
+            state.compat_layer_drew =
+                !overlay.set_compat_layer(layer.data(), 1707u, 1067u, 1707u * 4u - 1u) &&
+                overlay.set_compat_layer(layer.data(), 1707u, 1067u, 1707u * 4u) &&
+                overlay.draw_compat_layer(0, 0, vw, vh);
             state.viewport_w_frame1 = vw;
             state.viewport_h_frame1 = vh;
             state.canvas_bounds_rejected =
@@ -1101,6 +1109,8 @@ int run()
                          state.font_push_frame1);
             return fail("custom font load, dedupe, or rejection failed on frame 1");
         }
+        if (!state.compat_layer_drew)
+            return fail("ViceHook full viewport layer upload or draw failed");
         if (!state.canvas_bounds_rejected || state.canvas_id == 0u || !state.canvas_updated ||
             !state.canvas_drew_frame1 ||
             state.viewport_w_frame1 != static_cast<float>(kInitialWidth) ||

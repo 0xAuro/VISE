@@ -10056,7 +10056,11 @@ MenuSettings Trainer::load_settings() {
             std::to_string(profile.bookmarks.size()) + " bookmark(s)");
     }
 
-    (void)global_menu_i18n().set_language(clean_ui.language);
+    auto& i18n = global_menu_i18n();
+    for (const auto& warning : i18n.take_load_warnings()) {
+        log(VISE_LOG_WARN, warning);
+    }
+    (void)i18n.set_language(clean_ui.language);
 
     std::function<void(const MenuSettings&)> sink;
     {
@@ -18697,6 +18701,9 @@ MenuPage Trainer::build_settings_page() {
             "Rescans plugins/locales/*.json for community translation packs and overrides.",
             [this]() {
                 global_menu_i18n().refresh_locales();
+                for (const auto& warning : global_menu_i18n().take_load_warnings()) {
+                    log(VISE_LOG_WARN, warning);
+                }
                 notify("Locale files reloaded");
             }));
     }

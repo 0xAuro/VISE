@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -51,6 +52,18 @@ public:
     static constexpr int max_polygon_points = 64;
     static constexpr int max_mask_dim = 512;
 
+    // Premultiplied BGRA, shared by the producer and the raster worker.
+    // The bounds limit additive blending to the potentially lit region.
+    struct Pixels {
+        std::vector<uint32_t> px;
+        int w = 0;
+        int h = 0;
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = -1;
+        int y1 = -1;
+    };
+
     struct DrawCommand {
         CommandKind kind = CommandKind::rect;
         float x = 0.0f;
@@ -75,6 +88,10 @@ public:
         std::vector<float> points;
         std::vector<uint8_t> mask;
 
+        // Each setTexturePixels publishes a new immutable snapshot. Its identity
+        // participates in frame comparison even when the draw calls stay identical.
+        std::shared_ptr<const Pixels> pixels;
+
         bool operator==(const DrawCommand&) const = default;
     };
 
@@ -93,12 +110,7 @@ public:
         void* owner_module = nullptr;
         std::filesystem::path resolved_path;
         std::string resolved_utf8;
-        uint32_t width = 0u;
-        uint32_t height = 0u;
-        // True when the id was created from a pixel buffer, not a file path.
-        bool memory = false;
-        // Straight RGBA8, row-major, width * height * 4. Empty for file textures.
-        std::vector<uint8_t> pixels;
+        std::shared_ptr<const Pixels> pixels;
         uint64_t last_used = 0u;
     };
 
@@ -166,17 +178,16 @@ public:
 
     Stats stats() const noexcept;
     std::vector<DrawCommand> snapshot_commands() const;
-    // The commands render() replays, each image command's text set to its
-    // texture's resolved UTF-8 path.
+    // Published images carry either a resolved path or an immutable pixel snapshot.
     std::vector<DrawCommand> snapshot_resolved() const;
     std::vector<ActiveNotification> active_notifications(
         std::chrono::steady_clock::time_point now) const;
 
 private:
     bool push(DrawCommand&& cmd) noexcept;
+    void resolve_images_locked(std::vector<DrawCommand>& commands) const;
     static void unpack_rgba(uint32_t rgba, float& r, float& g, float& b, float& a) noexcept;
-    static bool decode_bgra_premul(const uint32_t* bgra, int width, int height,
-                                   std::vector<uint8_t>& rgba, uint32_t& out_w, uint32_t& out_h);
+    static std::shared_ptr<const Pixels> copy_bgra(const uint32_t* bgra, int width, int height);
     void evict_memory_textures_locked();
     void touch_memory_locked(std::vector<TextureRecord>::iterator it) noexcept;
 

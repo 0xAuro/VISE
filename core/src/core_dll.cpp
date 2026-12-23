@@ -10224,6 +10224,7 @@ private:
                 std::mutex& wait_mutex;
                 std::condition_variable& wait_cv;
                 std::atomic_bool reload_requested{false};
+                HWND reported_layer_window = nullptr;
             } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? anim_pose_bridge.api() : nullptr,
                                 wait_mutex_, wait_cv_};
             wchar_t launcher_path[MAX_PATH]{};
@@ -10361,7 +10362,7 @@ private:
                 return g_active_dx12_overlay &&
                        g_active_dx12_overlay->set_compat_layer(rgba, width, height, stride) ? 1 : 0;
             };
-            vicehook_options.layer_draw = [](void*, float x, float y, float w, float h) -> int {
+            vicehook_options.layer_draw = [](void* ctx, float x, float y, float w, float h) -> int {
                 if (g_vicehook_overlay_blocked.load(std::memory_order_relaxed)) {
                     note_vicehook_overlay_draw_skipped();
                     return 0;
@@ -10371,8 +10372,25 @@ private:
                     std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
                     active_overlay = g_active_dx12_overlay;
                 }
-                return active_overlay && active_overlay->draw_compat_layer(x, y, w, h) ? 1 : 0;
+                if (!active_overlay || !active_overlay->draw_compat_layer(x, y, w, h))
+                    return 0;
+                auto& reported = static_cast<ViceHookServices*>(ctx)->reported_layer_window;
+                const HWND target = active_overlay->window();
+                if (target && target != reported) {
+                    reported = target;
+                    char message[160]{};
+                    std::snprintf(message, sizeof(message),
+                                  "[ViceHook] overlay: ready on DX12 HUD for %p (no separate ViceHookOverlay window)",
+                                  static_cast<void*>(target));
+                    log_runtime_message(VISE_LOG_INFO, message);
+                }
+                return 1;
             };
+            // Disabling overlays also opts out of the bridge's window fallback.
+            if (!config.enable_overlay) {
+                vicehook_options.layer_update = nullptr;
+                vicehook_options.layer_draw = nullptr;
+            }
 #endif
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
             std::size_t vicehook_hud_callbacks = 0u;
@@ -10828,6 +10846,8 @@ private:
                             saved.stack_depth = static_cast<std::size_t>(packed);
                             static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
                         };
+                        if (core.pause_plugins_child_active())
+                            core.render_pause_plugins_backdrop(draw_api);
                         (void)core.dispatch_hud(&draw_api, &scope);
                     }
                     if (core.pause_plugins_open()) {

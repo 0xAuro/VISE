@@ -20,6 +20,16 @@ reload.
 
 Overlay drawing supports sub-rectangle blitting (`drawImagePart`) and cached
 CPU signed-distance-field rendering (`drawImagePartSdf`) in Direct2D.
+
+The bridge normally submits a single RGBA picture to the DX12 HUD. Kerosene
+v0.14.5-alpha checks for a separate `ViceHookOverlay` window and can report
+`overlay not created` on this path. Check the bridge's `overlay: ready` line
+for the backend and target window. If the HUD stops calling the bridge for
+one second, the bridge can show the same picture in a click-through window
+owned by the foreground game window (`sgaWindowClass`). This works without
+shared DX12 hooks. The window closes when the HUD resumes, the game loses
+focus or there is nothing to draw. `enable_overlay=false` disables both paths.
+
 Timecycle variable overrides (`timecycleVarGet`/`Set`/`Clear`) bind to VISE's
 `VISE::_GET_TIMECYCLE_VAR`, `VISE::_SET_TIMECYCLE_VAR_OVERRIDE`, and
 `VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE` natives. `pedBoneRotationSet`/`Clear`

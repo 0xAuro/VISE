@@ -11979,6 +11979,8 @@ bool test_nested_map_strip()
 {
     reset_fake();
     MapTitle title;
+    constexpr uint32_t store = 0xFF09764Cu;
+    std::memcpy(title.table.data() + 3u * 0x28u, &store, sizeof(store));
     GameUiRuntime runtime{};
     configure_map(runtime, title);
     runtime.phone_item_source_symbols_ok = true;
@@ -11997,6 +11999,17 @@ bool test_nested_map_strip()
     row.name = "repro_group";
     row.label = "Group A";
     CHECK(api->map_row_add(api->ctx, &row, &child) == VISE_OK);
+
+    row.parent = 0u;
+    row.name = "banks";
+    row.label = "Banks";
+    uint32_t banks = 0u, bank_style = 0u;
+    CHECK(api->map_row_add(api->ctx, &row, &banks) == VISE_OK);
+    auto style = map_style("bank");
+    style.flags = VISE_GAMEUI_MAP_STYLE_CATEGORY;
+    style.category = banks;
+    style.parent_style = store;
+    CHECK(api->map_style_add(api->ctx, &style, &bank_style) == VISE_OK);
 
     unsigned skipped = 0u;
     runtime.log_user = &skipped;
@@ -12036,12 +12049,19 @@ bool test_nested_map_strip()
         }
     } first, reloaded;
 
-    uint64_t blip[0x150 / 8]{};
-    blip[0x110 / 8] = (1ull << 32) | child;
-    blip[0x140 / 8] = 7u;
-    uint32_t flags = 7u << 24;
-    uint64_t pool[7]{reinterpret_cast<uint64_t>(blip), (1ull << 32) | 0x150u};
-    pool[0x28 / 8] = reinterpret_cast<uint64_t>(&flags);
+    uint64_t blips[6][0x150 / 8]{};
+    uint32_t flags[std::size(blips)]{};
+    for (uint32_t i = 0u; i < std::size(blips); ++i) {
+        flags[i] = 7u << 24;
+        blips[i][0x88 / 8] = i == 0u ? 0u : bank_style;
+        blips[i][0x110 / 8] = (1ull << 32) | (i == 0u ? child : banks);
+        blips[i][0x140 / 8] = (i << 8) | 7u;
+    }
+    blips[3][0x148 / 8] = 1u << 16; // removed
+    blips[4][0x110 / 8] = banks;    // unpublished
+    flags[5] = 8u << 24;            // stale handle
+    uint64_t pool[7]{reinterpret_cast<uint64_t>(blips), (std::size(blips) << 32) | 0x150u};
+    pool[0x28 / 8] = reinterpret_cast<uint64_t>(flags);
     const void* pool_ptr = pool;
     runtime.game.map_blip_pool = &pool_ptr;
     uint64_t outside = 1u;
@@ -12089,7 +12109,7 @@ bool test_nested_map_strip()
     const auto open = [&](Program& program, bool stock_group, bool test_retry = false) {
         uint64_t source[8]{program.type(0)}, strip[4]{program.type(2)};
         uint64_t items[0x150 / 8]{program.type(3)}, bound[3]{program.type(5)};
-        uint64_t descriptors[2 * kMapItemRowBytes / 8]{};
+        uint64_t descriptors[std::size(blips) * kMapItemRowBytes / 8]{};
         uint64_t group[9]{program.type(4), 1u};
         uint64_t storage[6]{program.type(6), 1u, kMapVmArrayRefTag, 0u, program.type(6),
                             reinterpret_cast<uint64_t>(group)};
@@ -12106,10 +12126,11 @@ bool test_nested_map_strip()
         game_ui_phone_register_object(&cell, nullptr);
         CHECK(runtime.map_rows_source == args[1]);
         CHECK(!runtime.map_rows_shown && runtime.map_rows_listed.empty());
-        runtime.map_rows_listed = {parent};
-        runtime.map_rows_list_state.added(std::make_pair(9u, 1u));
+        runtime.map_rows_listed = {parent, banks};
+        runtime.map_rows_list_state.added(std::make_pair(9u, 2u));
         send(kMapRowItemFocused, 9u, kMapRowEventList);
         CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == parent);
+        CHECK(read_u32_test(items, kMapItemsRowCount) == 1u);
         CHECK(read_u32_test(descriptors, kMapItemRowTemplate) == kMapGroupTemplate);
         CHECK(runtime.map_rows_group_class == program.type(4));
         if (stock_group)
@@ -12147,6 +12168,12 @@ bool test_nested_map_strip()
         CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == parent);
         CHECK(read_u32_test(descriptors, kMapItemRowTemplate) == kMapGroupTemplate);
         CHECK(read_u32_test(items, kMapItemsFocus) == 0u);
+        send(kMapRowItemFocused, 10u, kMapRowEventList);
+        CHECK(runtime.map_rows_shown && runtime.map_rows_shown->category == banks);
+        CHECK(read_u32_test(items, kMapItemsRowCount) == 2u);
+        const auto& markers = runtime.map_rows_shown->rows;
+        CHECK(markers.size() == 2u);
+        CHECK(markers[0].value == 0x107u && markers[1].value == 0x207u);
         ++cell;
         game_ui_phone_unregister_object(&cell, nullptr);
         CHECK(!runtime.map_rows_source && !runtime.map_rows_shown);
@@ -12157,6 +12184,8 @@ bool test_nested_map_strip()
     };
 
     CHECK(open(first, true));  // Only GROUP on the cold stock strip.
+    // Model Set Destination replacing the live category but keeping the bank style.
+    blips[1][0x110 / 8] = (1ull << 32) | 0x12345678u;
     CHECK(open(first, false)); // No registration replay or stock rows on reopen.
 
     // Replace a source without an unregister. The old descriptors still have
@@ -12166,8 +12195,13 @@ bool test_nested_map_strip()
     runtime.map_rows_entry_class = first.type(1);
     runtime.map_rows_group_class = first.type(4);
     runtime.map_rows_heading_class = first.type(9);
+    // Even a conflicting live category must not leak the bank into another row.
+    blips[1][0x110 / 8] = (1ull << 32) | parent;
     CHECK(open(reloaded, true));
+    blips[1][0x110 / 8] = (1ull << 32) | banks;
     CHECK(open(reloaded, true, true));
+    CHECK(api->map_style_remove(api->ctx, bank_style) == VISE_OK);
+    CHECK(api->map_row_remove(api->ctx, banks) == VISE_OK);
     CHECK(api->map_row_remove(api->ctx, child) == VISE_OK);
     CHECK(api->map_row_remove(api->ctx, parent) == VISE_OK);
     CHECK(game_ui_map_rows_stop());
