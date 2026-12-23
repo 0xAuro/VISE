@@ -9825,6 +9825,8 @@ private:
                     const char* default_eol =
                         (text.find("\r\n") != std::string_view::npos) ? "\r\n" : "\n";
                     bool in_vise = true;
+                    bool saw_vise_section = false;
+                    bool saw_any_section = false;
                     bool replaced = false;
                     std::size_t insert_at = std::string::npos;
                     std::size_t pos = 0;
@@ -9868,10 +9870,12 @@ private:
                         const char* eol = has_cr ? "\r\n" : (has_nl ? "\n" : "");
 
                         if (!no_comment.empty() && no_comment.front() == '[' && no_comment.back() == ']') {
-                            if (in_vise && !replaced && insert_at == std::string::npos && !out.empty())
+                            if (in_vise && saw_vise_section && !replaced && insert_at == std::string::npos)
                                 insert_at = out.size();
                             const std::string_view sec = trim(no_comment.substr(1, no_comment.size() - 2u));
+                            saw_any_section = true;
                             in_vise = iequals(sec, "vise");
+                            if (in_vise) saw_vise_section = true;
                             out.append(raw);
                             if (has_nl) out.push_back('\n');
                             pos = has_nl ? (nl + 1u) : text.size();
@@ -9931,7 +9935,9 @@ private:
                         } else {
                             if (!out.empty() && out.back() != '\n')
                                 out.append(default_eol);
-                            if (out.empty()) {
+                            if (out.empty() || (!saw_vise_section && saw_any_section)) {
+                                if (!out.empty())
+                                    out.append(default_eol);
                                 out.append("[vise]");
                                 out.append(default_eol);
                             }
