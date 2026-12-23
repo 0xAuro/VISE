@@ -3988,6 +3988,68 @@ void test_psin_publish_merged() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+void test_xml_patch_store_skips_disabled_presets() {
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_preset_scan_gate";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "patches" / "on-preset", ec);
+    std::filesystem::create_directories(tmp / "patches" / "off-preset", ec);
+    std::filesystem::create_directories(tmp / "patches" / "loose", ec);
+
+    const char* on_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"on-preset","priority":1,
+        "target":"common:/data/on.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"on"}]
+    })";
+    const char* off_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"off-preset","priority":1,
+        "target":"common:/data/off.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"off"}]
+    })";
+    const char* loose_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"loose","priority":1,
+        "target":"common:/data/loose.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"loose"}]
+    })";
+    {
+        std::ofstream(tmp / "patches" / "on-preset" / "preset.json") << R"({
+            "schema":"vise.xml_preset.v1",
+            "id":"on-preset",
+            "title":"On Preset",
+            "patches":["on.vpatch.json"]
+        })";
+        std::ofstream(tmp / "patches" / "on-preset" / "on.vpatch.json") << on_patch;
+        std::ofstream(tmp / "patches" / "off-preset" / "preset.json") << R"({
+            "schema":"vise.xml_preset.v1",
+            "id":"off-preset",
+            "title":"Off Preset",
+            "default_enabled":false,
+            "patches":["off.vpatch.json"]
+        })";
+        std::ofstream(tmp / "patches" / "off-preset" / "off.vpatch.json") << off_patch;
+        std::ofstream(tmp / "patches" / "loose" / "handling.vpatch.json") << loose_patch;
+    }
+
+    vise_vfs::XmlPatchStore store;
+    const auto stats = store.scan(tmp);
+    check(stats.files_ok == 2u, "enabled preset and standalone patch load");
+    check(stats.skipped >= 1u, "disabled preset patch is skipped");
+    check(store.has_pending_target("common:/data/on.meta"), "enabled preset target stays pending");
+    check(store.has_pending_target("common:/data/loose.meta"), "standalone vpatch stays pending");
+    check(!store.has_pending_target("common:/data/off.meta"), "disabled preset target is not loaded");
+    std::vector<vise_vfs::xml_patch::PatchDocument> docs;
+    std::vector<std::string> raws;
+    std::uint64_t generation = 0u;
+    check(!store.copy_patches("common:/data/off.meta", docs, raws, generation),
+          "disabled preset contributes no patch documents");
+    check(store.copy_patches("common:/data/on.meta", docs, raws, generation) && docs.size() == 1u,
+          "enabled preset contributes its patch");
+    check(store.copy_patches("common:/data/loose.meta", docs, raws, generation) && docs.size() == 1u,
+          "standalone patch contributes its document");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
 #if defined(_WIN32)
 void test_current_process_module_enum() {
     constexpr std::size_t kStackModules = 1024u;
@@ -4022,6 +4084,7 @@ int main() {
     test_config_parser();
     test_meta_trace_path_filter();
     test_xml_patch_store_and_layer1_skips();
+    test_xml_patch_store_skips_disabled_presets();
     test_psin_publish_merged();
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();

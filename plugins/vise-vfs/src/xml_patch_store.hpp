@@ -5,6 +5,7 @@
 
 #include "psin_transcoder.hpp"
 #include "xml_patch_engine.hpp"
+#include "xml_preset_registry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -398,6 +399,9 @@ public:
         const std::filesystem::path scan_root = ec ? mods_root : root;
         ec.clear();
 
+        xml_presets::PresetRegistry presets;
+        const bool presets_ready = presets.scan(scan_root);
+
         if (std::filesystem::is_directory(scan_root, ec) && !ec) {
             std::vector<std::pair<std::string, std::filesystem::path>> found;
             collect_tree(scan_root, scan_root / "patches", found, stats);
@@ -425,6 +429,10 @@ public:
 
             for (const auto& item : found) {
                 ++stats.files_seen;
+                if (presets_ready && !presets.is_patch_file_enabled(item.first)) {
+                    ++stats.skipped;
+                    continue;
+                }
                 std::string error;
                 std::string raw;
                 xml_patch::PatchDocument doc;

@@ -7,6 +7,7 @@
 #include "vfs_config.hpp"
 #include "vfs_index.hpp"
 #include "xml_patch_store.hpp"
+#include "xml_preset_registry.hpp"
 
 #include <vise.hpp>
 #include <vise_startup_vfs.h>
@@ -124,6 +125,18 @@ bool menu_ext_compatible(const vise_menu_ext_v1* ext) noexcept {
 }
 
 constexpr const char* kMenuPageId = "vise_vfs";
+
+struct VfsRuntime;
+
+// One vise-menu toggle. The binding outlives the callback because the menu
+// holds the raw pointer until unregister_item.
+struct PresetToggleBinding {
+    VfsRuntime* rt = nullptr;
+    std::string id;
+    std::string label;
+    std::string description;
+    vise_menu_ext_handle_t handle = 0u;
+};
 
 // Dedupes tuning virtual paths and rewrites `<base_dir>/vise-vfs-paths.txt`.
 // The mutex guards the set only. File I/O happens after the lock is released.
@@ -282,6 +295,8 @@ struct VfsRuntime {
     vise_menu_ext_handle_t l1_stats_handle = 0u;
     vise_menu_ext_handle_t l2_stats_handle = 0u;
     vise_menu_ext_handle_t xml_stats_handle = 0u;
+    vise_vfs::xml_presets::PresetRegistry preset_registry{};
+    std::vector<std::unique_ptr<PresetToggleBinding>> preset_toggles{};
     std::string last_l1_stats_label{};
     std::string last_l2_stats_label{};
     std::string last_xml_stats_label{};
@@ -808,6 +823,94 @@ void VISE_CALL menu_on_dump_status(void* user) {
     }
 }
 
+void clear_preset_menu_toggles(VfsRuntime& rt) noexcept {
+    if (rt.menu_ext != nullptr) {
+        for (const auto& slot : rt.preset_toggles) {
+            if (slot && slot->handle != 0u && rt.menu_ext->unregister_item != nullptr) {
+                try {
+                    (void)rt.menu_ext->unregister_item(slot->handle);
+                } catch (...) {
+                }
+            }
+        }
+    }
+    rt.preset_toggles.clear();
+}
+
+void VISE_CALL menu_on_toggle_preset(void* user, int32_t enabled) {
+    auto* slot = static_cast<PresetToggleBinding*>(user);
+    if (slot == nullptr || slot->rt == nullptr) {
+        return;
+    }
+    VfsRuntime* rt = slot->rt;
+    const bool on = enabled != 0;
+    if (!rt->preset_registry.toggle_preset(slot->id, on)) {
+        log_msg(rt->host, VISE_LOG_WARN,
+                std::string("[vise-vfs] preset toggle failed: ") + rt->preset_registry.last_error());
+        return;
+    }
+    if (!rt->preset_registry.save_state(rt->mods_dir)) {
+        log_msg(rt->host, VISE_LOG_WARN, "[vise-vfs] failed to write mods/.vise_presets.json");
+        return;
+    }
+    if (rt->menu_ext != nullptr && rt->menu_ext->set_toggle_state != nullptr) {
+        for (const auto& other : rt->preset_toggles) {
+            if (!other || other.get() == slot || other->handle == 0u) {
+                continue;
+            }
+            bool other_on = false;
+            for (const auto& preset : rt->preset_registry.presets()) {
+                if (preset.id == other->id) {
+                    other_on = preset.enabled;
+                    break;
+                }
+            }
+            (void)rt->menu_ext->set_toggle_state(other->handle, other_on ? 1 : 0);
+        }
+    }
+    rt->rescan_requested.store(true, std::memory_order_release);
+    log_msg(rt->host, VISE_LOG_INFO,
+            std::string("[vise-vfs] preset ") + slot->id + (on ? " ENABLED" : "DISABLED"));
+}
+
+void register_preset_menu_toggles(VfsRuntime& rt) {
+    if (rt.menu_ext == nullptr || rt.menu_ext->register_toggle == nullptr) {
+        return;
+    }
+    clear_preset_menu_toggles(rt);
+    if (!rt.preset_registry.scan(rt.mods_dir)) {
+        const std::string& error = rt.preset_registry.last_error();
+        log_msg(rt.host, VISE_LOG_WARN,
+                std::string("[vise-vfs] preset discovery skipped") +
+                    (error.empty() ? std::string() : (": " + error)));
+        return;
+    }
+    if (!rt.preset_registry.last_error().empty()) {
+        log_msg(rt.host, VISE_LOG_WARN,
+                std::string("[vise-vfs] preset discovery: ") + rt.preset_registry.last_error());
+    }
+    for (const auto& preset : rt.preset_registry.presets()) {
+        auto slot = std::make_unique<PresetToggleBinding>();
+        slot->rt = &rt;
+        slot->id = preset.id;
+        slot->label = preset.title;
+        slot->description = preset.description.empty() ? std::string("XML tuning preset.") : preset.description;
+        PresetToggleBinding* raw = slot.get();
+        const vise_status_t status = rt.menu_ext->register_toggle(
+            kMenuPageId,
+            raw->label.c_str(),
+            raw->description.c_str(),
+            preset.enabled ? 1 : 0,
+            &menu_on_toggle_preset,
+            raw,
+            &raw->handle);
+        if (status != VISE_OK || raw->handle == 0u) {
+            continue;
+        }
+        rt.preset_toggles.push_back(std::move(slot));
+    }
+}
+
 void refresh_vise_menu_stats(VfsRuntime& rt, bool force = false) {
     if (rt.menu_ext == nullptr) {
         return;
@@ -976,6 +1079,7 @@ void try_attach_vise_menu(VfsRuntime& rt) {
         &rt.status_action_handle);
 
     rt.menu_ext = ext;
+    register_preset_menu_toggles(rt);
     refresh_vise_menu_stats(rt, true);
     log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] registered submenu inside vise-menu Extensions");
 #else
@@ -1012,6 +1116,11 @@ void detach_vise_menu(VfsRuntime& rt) noexcept {
         if (rt.status_action_handle != 0u) {
             (void)rt.menu_ext->unregister_item(rt.status_action_handle);
         }
+        for (const auto& slot : rt.preset_toggles) {
+            if (slot && slot->handle != 0u) {
+                (void)rt.menu_ext->unregister_item(slot->handle);
+            }
+        }
         if (rt.submenu_handle != 0u) {
             (void)rt.menu_ext->unregister_submenu(rt.submenu_handle);
         }
@@ -1029,6 +1138,7 @@ void detach_vise_menu(VfsRuntime& rt) noexcept {
     rt.verbose_toggle_handle = 0u;
     rt.status_action_handle = 0u;
     rt.submenu_handle = 0u;
+    rt.preset_toggles.clear();
     rt.menu_ext = nullptr;
 }
 
@@ -1367,6 +1477,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
         format_scan_summary(*rt, st, "hot-rescan");
         scan_xml_patches(*rt);
+        register_preset_menu_toggles(*rt);
         if (device_hook_wanted(*rt) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
             !rt->attach_watcher_active.load(std::memory_order_acquire)) {
