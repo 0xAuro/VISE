@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Mod clothing lost in the startup auto-load (`core/src/native_items.cpp`):** items listed with `VISE::_ITEM_INFO_PRELOAD` were registered from a hook on the item loader, but the game skips a saved item before the loader when the item info lookup doesn't know it. The lookup hook now registers a listed item when the game asks for it, and gives it its own clothing kit once the kit store has loaded.
+
 ## [0.9.8] - 2026-12-23
 
 Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).

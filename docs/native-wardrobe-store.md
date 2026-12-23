@@ -21,7 +21,9 @@ Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native
 - **The game may save what mods add.** An item given with `_WARDROBE_GRANT` is a real wardrobe
   item, so the game writes it into the save. `_ITEM_INFO_PRELOAD` lists such items in
   `vise_item_preload.txt` (next to `vise_core.dll`) so they are known again before the next
-  save loads; without that, the game's loader drops saved items it has no record for.
+  save loads; without that, the game drops saved items it has no record for. A listed item is
+  registered the first time the game asks for it, and `vise.log` then says
+  `VISE item preload <item> from <template> registered`.
 - **Game build 1.0.2.1 only.** Every function these natives call or hook is checked byte for byte
   at start-up. On any other build, or if a byte differs, the natives are not offered and
   `vise.log` says which group was left out. Mods then see the natives as missing and can fall back.

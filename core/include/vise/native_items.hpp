@@ -28,11 +28,11 @@
 //     Lists the item in vise_item_preload.txt (next to vise_core.dll), so from
 //     the next game start it is registered (as _ITEM_INFO_ADD would, without
 //     UI data, which follows on the script thread) before the story save
-//     loads: the game's loader drops saved items whose hash the item info
-//     lookup doesn't know. template_hash 0 takes it off the list. 1 = done,
+//     loads: the game drops saved items whose hash the item info lookup
+//     doesn't know. template_hash 0 takes it off the list. 1 = done,
 //     0 = file not written, -1 = not ready. At start, a non-empty list
-//     installs the lookup hook, a hook on the item loader 0x00CEE290
-//     (registers a listed item the moment the save brings one).
+//     installs the lookup hook, which registers a listed item the first time
+//     the game asks for it (the save load asks for every saved item).
 // VISE::_WARDROBE_SLOT_OF(hash) -> u32
 //     Slot hash of an owned wardrobe item with that item hash, 0 when none.
 // VISE::_ITEM_SET_ADD_LIKE(item_hash, template_hash) -> i32
