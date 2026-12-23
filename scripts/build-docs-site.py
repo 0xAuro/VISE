@@ -72,6 +72,9 @@ VEHICLE_PAINTS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-paints-cosmet
 PED_SPAWNING_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "ped-spawning-population-1.0.2.1.json"
 ZONES_PATHFIND_SCRIPTS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "zones-pathfind-scripts-1.0.2.1.json"
 SOCIAL_APP_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "social-app-1021.json"
+PARMANAGER_PSO_XML_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "parmanager-pso-xml-1.0.2.1.json"
+RPF_TUNING_CATALOG_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "rpf-tuning-catalog-1.0.2.1.json"
+PSO_SCHEMA_FORMAT_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "pso-schema-format-1.0.2.1.json"
 PROMOTION_CANDIDATES_PATH = REPO_ROOT / "docs" / "re-deep" / "promotion-candidates-v0.3.json"
 RE_DEEP_DIR = REPO_ROOT / "docs" / "re-deep"
 RELEASES_DIR = REPO_ROOT / "docs" / "releases"
@@ -117,6 +120,9 @@ DEEP_RE_DATASET_PATHS = (
 INDEXED_RE_DEEP_JSON_PATHS = (
     *DEEP_RE_DATASET_PATHS,
     SOCIAL_APP_RE_PATH,
+    PARMANAGER_PSO_XML_RE_PATH,
+    RPF_TUNING_CATALOG_RE_PATH,
+    PSO_SCHEMA_FORMAT_RE_PATH,
     PROMOTION_CANDIDATES_PATH,
 )
 LANDMARKS_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "leonida_landmarks.hpp"
