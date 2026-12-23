@@ -28,6 +28,19 @@ constexpr auto mock_shvi_fixture_path = u8R"vise($<TARGET_FILE:vise_mock_shvi_fi
 ]=])
 
 if(WIN32 AND TARGET vise_compat_vicehook)
+    add_library(vise_mock_upstream SHARED mock_upstream.cpp)
+    # Link the importer by name, as with the upstream SDK. Keep its provider
+    # separate from the VISE DLL staged beside other test executables.
+    set_target_properties(vise_mock_upstream PROPERTIES
+        OUTPUT_NAME ViceHook
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/upstream"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/upstream")
+    vise_compat_warnings(vise_mock_upstream)
+
+    add_library(vise_mock_importer SHARED mock_importer.cpp)
+    target_link_libraries(vise_mock_importer PRIVATE vise::compat_vicehook_headers vise_mock_upstream)
+    vise_compat_warnings(vise_mock_importer)
+
     add_library(vise_mock_vicehook_fixture SHARED mock_vicehook_plugin.cpp)
     target_link_libraries(vise_mock_vicehook_fixture PRIVATE vise::compat_vicehook)
     set_target_properties(vise_mock_vicehook_fixture PROPERTIES
@@ -37,6 +50,8 @@ if(WIN32 AND TARGET vise_compat_vicehook)
     vise_compat_warnings(vise_mock_vicehook_fixture)
 
     string(APPEND _compat_cfg_content [=[
+constexpr auto mock_upstream_path = u8R"vise($<TARGET_FILE:vise_mock_upstream>)vise";
+constexpr auto mock_importer_path = u8R"vise($<TARGET_FILE:vise_mock_importer>)vise";
 constexpr auto vicehook_dll_path = u8R"vise($<TARGET_FILE:vise_compat_vicehook>)vise";
 constexpr auto mock_vicehook_fixture_path = u8R"vise($<TARGET_FILE:vise_mock_vicehook_fixture>)vise";
 ]=])
@@ -64,6 +79,8 @@ if(WIN32 AND TARGET vise_mock_vicehook_fixture)
     add_dependencies(vise_compat_layer_tests
         vise_compat_vicehook
         vise_mock_vicehook_fixture
+        vise_mock_upstream
+        vise_mock_importer
     )
 endif()
 vise_compat_warnings(vise_compat_layer_tests)
@@ -75,6 +92,9 @@ foreach(scenario IN ITEMS overlay joaat_registry sdk_headers shvi_asi)
 endforeach()
 
 if(WIN32 AND TARGET vise_mock_vicehook_fixture)
+    add_test(NAME vise.compat.vicehook_coexistence
+             COMMAND vise_compat_layer_tests vicehook_coexistence)
+    set_tests_properties(vise.compat.vicehook_coexistence PROPERTIES TIMEOUT 15)
     add_test(NAME vise.compat.vicehook_asi
              COMMAND vise_compat_layer_tests vicehook_asi)
     set_tests_properties(vise.compat.vicehook_asi PROPERTIES TIMEOUT 15)

@@ -600,6 +600,83 @@ struct MockViceHookStateMirror {
     uint64_t on_load_native;
 };
 
+int test_vicehook_coexistence()
+{
+    ScopedTempDir tmp;
+    if (!tmp.create("vise-compat-coexistence"))
+        return fail("could not create ViceHook coexistence test directory");
+    const auto plugins = tmp.path() / "plugins";
+    const auto mods = tmp.path() / "mods";
+    const auto external = mods / "ViceHook.dll";
+    std::filesystem::create_directory(plugins);
+    std::filesystem::create_directory(mods);
+    std::filesystem::copy_file(vicehook_dll_path, tmp.path() / "ViceHook.dll");
+    std::filesystem::copy_file(mock_importer_path, plugins / "first.asi");
+    std::filesystem::copy_file(mock_importer_path, plugins / "second.dll");
+    std::filesystem::copy_file(mock_importer_path, plugins / "resident.asi");
+    std::filesystem::copy_file(mock_importer_path, mods / "resident.asi");
+    std::filesystem::copy_file(mock_shvi_fixture_path, plugins / "helper.dll");
+
+    int messages = 0;
+    Core core([](void* ctx, vise_log_level_t level, vise_str_view_t text) noexcept {
+        if (level == VISE_LOG_INFO && std::string_view(text.data, text.len).find(
+                "delegating ViceHook mod imports") != std::string_view::npos)
+            ++*static_cast<int*>(ctx);
+    }, &messages);
+    vise::compat::ViceHookHostAttachment host(core);
+    vise::compat::LoadedViceHook loaded;
+    const auto prepare = [&] {
+        return loaded.prepare(core, [&] { return host.attach_from_path(tmp.path() / "ViceHook.dll"); });
+    };
+
+    std::filesystem::copy_file(mock_shvi_fixture_path, external);
+    {
+        OfflineModule stub(external);
+        PluginManager manager(core, {.prepare_vicehook = prepare});
+        const auto result = manager.load_plugin(plugins / "first.asi");
+        if (!stub.loaded() || result.status != VISE_ERR_UNAVAILABLE ||
+            result.message.find("no compatible ViceHook.dll") == std::string::npos ||
+            host.attached() || GetModuleHandleW(L"first.asi"))
+            return fail("broken ViceHook provider was not rejected before loading the plugin");
+    }
+    std::filesystem::copy_file(mock_upstream_path, external,
+                               std::filesystem::copy_options::overwrite_existing);
+    OfflineModule upstream(external);
+    const auto version = upstream.symbol<void (*)(uint32_t)>("setVersion");
+    const auto registered = upstream.symbol<int (*)()>("registrations");
+    const auto notifications = upstream.symbol<int (*)()>("onLoads");
+    if (!version || !registered || !notifications)
+        return fail("upstream test provider unavailable");
+    version(0);
+    if (prepare() != PluginManager::ViceHookProvider::unavailable)
+        return fail("invalid ViceHook version accepted");
+    version(0x001e00u);
+    OfflineModule resident(mods / "resident.asi");
+    if (!resident.loaded() || registered() != 1)
+        return fail("could not stage resident ViceHook importer");
+
+    PluginManager manager(core, {.watch = true, .prepare_vicehook = prepare});
+    const auto report = manager.load_directory(plugins);
+    if (report.plain.size() != 2 || !report.failures.empty() || report.excluded.size() != 1 ||
+        report.excluded.front().filename != "resident.asi" || manager.has_vicehook_plugins() ||
+        messages != 1 || host.attached() || GetModuleHandleW(L"helper.dll") ||
+        registered() != 3 || notifications() != 2)
+        return fail("upstream ViceHook imports, notifications or duplicate exclusion failed");
+    const auto incompatible = plugins / "incompatible.asi";
+    std::filesystem::copy_file(mock_vicehook_fixture_path, incompatible);
+    const auto rejected = manager.load_plugin(incompatible);
+    if (rejected.status != VISE_ERR_UNAVAILABLE ||
+        (rejected.message.find("ordinal") == std::string::npos &&
+         rejected.message.find("lacks required export") == std::string::npos) ||
+        GetModuleHandleW(L"incompatible.asi"))
+        return fail("unsafe ViceHook imports were not rejected before LoadLibrary");
+    manager.reload_vicehook();
+    manager.unload_all();
+    if (registered() != 1 || notifications() != 2 || !GetModuleHandleW(L"resident.asi"))
+        return fail("VISE reload or shutdown interfered with an upstream plugin");
+    return 0;
+}
+
 int test_vicehook_asi_integration()
 {
     ScopedTempDir tmp;
@@ -667,7 +744,10 @@ int test_vicehook_asi_integration()
             return fail("ViceHook host did not defer to a foreign module with the same basename");
         }
     }
-    if (!vh_host.attach_from_search_dirs({root_dir, plugins_dir}))
+    vise::compat::LoadedViceHook loaded;
+    if (loaded.prepare(core, [&] { return vh_host.attach_from_search_dirs({root_dir, plugins_dir}); })
+            != PluginManager::ViceHookProvider::bridge ||
+        loaded.probe() != vise::compat::LoadedViceHook::Kind::bridge)
         return fail("ViceHookHostAttachment failed to attach ViceHook.dll");
     {
         const OfflineModule external(external_path);
@@ -678,6 +758,7 @@ int test_vicehook_asi_integration()
     {
         const auto& control = vh_host.control();
         PluginManager manager(core, {
+            .prepare_vicehook = [] { return PluginManager::ViceHookProvider::bridge; },
             .record_load = [&](const auto& result) {
                 control.record_plugin({result.plugin_name.data(), result.plugin_name.size()},
                                       static_cast<uint32_t>(result.os_error));
@@ -816,6 +897,10 @@ int main(int argc, char** argv)
             return rc;
     }
 #if defined(_WIN32)
+    if (scenario == "all" || scenario == "vicehook_coexistence") {
+        if (int rc = test_vicehook_coexistence(); rc != 0)
+            return rc;
+    }
     if (scenario == "all" || scenario == "vicehook_asi") {
         if (int rc = test_vicehook_asi_integration(); rc != 0)
             return rc;

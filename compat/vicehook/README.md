@@ -1,10 +1,52 @@
 # ViceHook compatibility ABI
 
-`vicehook_v020.h` extends the older versioned headers through ViceHook 0.20.0.
-The DLL advertises `0x001400` / `0.20.0-compat`. `exports0200.inc` records all
-196 upstream export names and their introduction versions. Existing ordinals
-1–157 are preserved; 0.18.0–0.20.0 exports are appended at 158–201. C11
-fixtures lock all public numeric constants and structure layouts.
+The bridge reports `getHookVersion() == 0x001E00` (`0.30.0-compat`) and exports
+212 names. Five are VISE host bindings. The remaining 207 cover all 196 SDK
+functions through 0.20.0, `vehicleModFits` from 0.21.0, and the nine
+`animScene*` functions and `phoneReminders` from 0.30.0. The version alone
+cannot tell a plugin whether every function it imports is available.
+
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 212. The
+[0.17.0 list](exports0170.inc) contains 152 names and the
+[0.20.0 list](exports0200.inc) adds 44. The later declarations live in
+[`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
+C11 fixtures check public constants and structure layouts.
+
+## Loading with upstream ViceHook
+
+If a single upstream `ViceHook.dll` is already active, VISE leaves its host
+state alone. It checks the script and native entry points and, when present,
+the packed version returned by `getHookVersion` (at least 0.1.0). It checks
+each mod's named imports, including delay imports and local dependencies,
+before Windows loads the mod. VISE skips resident filenames. Only mods loaded
+by VISE receive a load notification from VISE.
+
+Use named imports for portability. For example, ordinal 20 is `scriptRegister`
+in this bridge and `audioPlayAt` in upstream 0.30.0. VISE rejects ordinal
+imports when delegating because the intended function cannot be verified.
+
+## Missing SDK functions through 0.30.0
+
+The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/abi/exports.txt)
+lists 316 functions, of which **109** are absent from this bridge. The
+[release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.30.0)
+also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
+ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.30.0/sdk/inc/main.h)
+for signatures, data layouts and thread requirements.
+
+| First release | Missing | Functions |
+| --- | ---: | --- |
+| 0.21.0 | 30 | `textStyleCreate`, `drawTextStyled`, `drawGameText`, `layerBegin`, `layerEnd`, `layerDraw`, `layerFree`, `drawBlur`, `catalogGet`, `catalogGetError`, `vehiclePartValue`, `poolCapacity`, `vehiclePlateGet`, `vehiclePlateSet`, `updatesState`, `updatesAnswer`, `updatesCheck`, `updatesStatus`, `updatesList`, `captureScreen`, `captureScreenState`, `inputOwnerPush`, `inputOwnerPop`, `inputOwnerIsTop`, `inputOwnerTop`, `entityOwnerSet`, `entityOwnerGet`, `entitiesOwnedBy`, `getPluginNeeds`, `supportBundle` |
+| 0.22.0 | 7 | `thumbGet`, `thumbGetError`, `vehicleHandlingSet`, `vehicleHandlingGet`, `vehicleHandlingReset`, `scriptSpawnCount`, `scriptSpawnCounts` |
+| 0.23.0 | 1 | `pedsDressed` |
+| 0.24.0 | 10 | `drawGradient`, `clipBegin`, `clipEnd`, `radioStationAdd`, `radioStationRemove`, `radioStationIcon`, `radioStationTune`, `radioStationNow`, `phoneScreenShow`, `phoneScreenOpen` |
+| 0.25.0 | 4 | `textureSwapAdd`, `textureSwapRemove`, `textureReplace`, `textureSwapReads` |
+| 0.26.0 | 2 | `phoneHomeApps`, `phoneFocusedApp` |
+| 0.27.0 | 3 | `paintNearest`, `vehiclePaintNearest`, `phoneHomeStatus` |
+| 0.28.1 | 11 | `pedBoneTransformSet`, `pedBoneTransformClear`, `pauseRowAdd`, `pauseRowRemove`, `pauseRowInfo`, `pedWorn`, `pedWornRemove`, `pedWornRemoveCategories`, `pedBody`, `pedBodySet`, `phoneHomeGeneration` |
+| 0.29.2 | 41 | `vehicleSirenTraffic`, `cameraViewMode`, `cameraViewModeSet`, `weaponStatGet`, `weaponStatSet`, `weaponStatClear`, `pedAmmo`, `pedAmmoSet`, `vehiclePedal`, `itemInfoAdd`, `itemInfoRemove`, `itemInfoHas`, `awardAdd`, `awardRemove`, `awardHas`, `itemPriceAdd`, `itemPriceRemove`, `itemPriceHas`, `vehicleWheels`, `wardrobeItems`, `wheelItemAdd`, `wheelItemRemove`, `wheelItemHas`, `pauseRowPass`, `alertOpen`, `alertUpdate`, `alertPoll`, `alertState`, `alertClose`, `settingsSectionAdd`, `settingsSectionRemove`, `settingsRowAdd`, `settingsRowRemove`, `pedWornKeys`, `pedWornEquip`, `phoneThreads`, `phoneMessages`, `phoneMessageState`, `phoneContacts`, `phoneSims`, `phoneSimThreads` |
+
+## Bridge behavior
 
 The 0.16.0 text-label overrides keep a synchronized local cache and queue changes
 for VISE's text-label natives on the game thread. The cache also retains original

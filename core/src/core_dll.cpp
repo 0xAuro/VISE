@@ -10115,33 +10115,22 @@ private:
                 }
                 return false;
             };
-            const bool external_loaded = vise::compat::is_external_vicehook_loaded_in_process();
-            const bool external_on_disk =
-                inspect_vicehook_binary(root_path / "mods" / "ViceHook.dll") == ViceHookBinary::external;
-            const bool defer_vicehook = external_loaded || external_on_disk;
-            if (external_loaded) {
-                log(VISE_LOG_INFO, "external ViceHook.dll already loaded; skipping VISE bridge preload");
-            } else if (external_on_disk) {
+            vise::compat::LoadedViceHook loaded_vicehook;
+            if (!GetModuleHandleW(L"ViceHook.dll") &&
+                inspect_vicehook_binary(root_path / "mods" / "ViceHook.dll") == ViceHookBinary::external) {
                 log(VISE_LOG_INFO, "external mods/ViceHook.dll detected; deferring VISE bridge preload");
             } else {
-                (void)attach_vicehook();
+                (void)loaded_vicehook.prepare(core, attach_vicehook);
             }
             vise::offline::PluginManager manager(core, {
                 .watch = config.enable_plugin_watch,
                 .extension = u8".asi",
                 .dispatch_mutex = &g_core_dispatch_mutex,
-                .prepare_load = [&](const auto& target, const auto& source) {
-                    if (!defer_vicehook || vicehook_compat.attached() ||
-                        !vise::offline::detail::imports_vicehook(target, source)) {
-                        return true;
-                    }
+                .prepare_vicehook = [&] {
                     std::lock_guard<std::mutex> lock(g_core_dispatch_mutex);
-                    if (vise::compat::is_external_vicehook_loaded_in_process()) {
-                        log(VISE_LOG_WARN, "external ViceHook.dll already owns the DLL basename; "
-                                           "VISE bridge unavailable for '" + path_to_utf8(source) + "'");
-                        return false;
-                    }
-                    return attach_vicehook();
+                    if (vicehook_compat.attached())
+                        return vise::offline::PluginManager::ViceHookProvider::bridge;
+                    return loaded_vicehook.prepare(core, attach_vicehook);
                 },
                 .record_load = [&](const auto& result) {
                     if (const auto record = vicehook_compat.control().record_plugin) {

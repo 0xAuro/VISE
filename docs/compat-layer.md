@@ -18,8 +18,8 @@ VISE includes an official, clean-room MIT compatibility layer so existing **Vice
    - the VISE root folder (next to `vise_core.dll`),
    - `<vise_root>/compat/ViceHook.dll`, or
    - `<vise_root>/plugins/ViceHook.dll`.
-2. Drop your ViceHook `.asi` plugin into VISE's `plugins/` folder.
-3. On startup, `vise_core.dll` preloads and binds `ViceHook.dll` to VISE Core ABI 1.6 before scanning `plugins/`, so Windows resolves every `.asi`'s `ViceHook.dll` import table directly to VISE's bridge.
+2. Put ViceHook `.asi` mods in `plugins/`. The startup scan also accepts `.dll` mods that import `ViceHook.dll` directly.
+3. VISE normally binds its bridge before loading mods. If upstream `ViceHook.dll` loaded first, VISE delegates compatible named imports to it and skips mods already resident under the same filename. Check `vise.log` for the provider and any rejected imports. See [provider checks and ordinal compatibility](../compat/vicehook/README.md#loading-with-upstream-vicehook).
 
 ---
 
@@ -68,7 +68,7 @@ Both bridges are implemented from scratch in MIT-licensed C++20. The ViceHook br
 
 ### 1. ViceHook (`ViceHook.dll` + `ViceHook.lib`)
 
-The Windows x64 DLL exports 77 symbols: all 63 names declared in the ViceHook 0.10.1 SDK, `scriptRegisterAdditionalThread`, eight overlay extensions (see [Overlay rendering](#overlay-rendering)), and five VISE host binding functions. All prior ordinals (1–62) retain their signatures and ordinals; the 15 v0.10.0/v0.10.1 exports occupy ordinals 63–77. `getHookVersion` reports `0x000A01`. ViceHook tags 0.6.0 and 0.6.1 each declared 26 functions, 0.9.0 declared 37, 0.9.1 declared 48, and 0.10.1 declared 63.
+The Windows x64 bridge reports `0x001E00` and exports 207 of the 316 ViceHook 0.30.0 SDK functions plus five VISE host bindings. See the [full list of missing functions](../compat/vicehook/README.md#missing-sdk-functions-through-0300) before relying on a newer import.
 
 | Exports | First documented release | Behavior in VISE |
 | :--- | :--- | :--- |
