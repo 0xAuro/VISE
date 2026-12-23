@@ -80,6 +80,11 @@ PSIN_LSCH_LENM_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "psin-lsch-lenm-1.0.2.
 COMMON_XML_SCHEMAS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "common-xml-schemas-1.0.2.1.json"
 PSIN_VFS_PATH_MAPPING_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "psin-vfs-path-mapping-1.0.2.1.json"
 WANTED_WITNESS_PSIN_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "wanted-witness-psin-1.0.2.1.json"
+HANDLING_WEAPONS_PSIN_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "handling-weapons-psin-1.0.2.1.json"
+PEDS_WORLD_SHOPS_PSIN_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "peds-world-shops-psin-1.0.2.1.json"
+SNAPMATIC_UI_VM_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "snapmatic-ui-vm-1.0.2.1.json"
+VEHICLE_PART_PARAMS_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-part-params-1.0.2.1.json"
+VEHICLE_MOD_SHOP_UI_RE_PATH = REPO_ROOT / "docs" / "re-deep" / "vehicle-mod-shop-ui-1.0.2.1.json"
 RE_DEEP_DIR = REPO_ROOT / "docs" / "re-deep"
 RELEASES_DIR = REPO_ROOT / "docs" / "releases"
 GAME_UI_FRAMEWORK_DOC = REPO_ROOT / "docs" / "game-ui-framework.md"
@@ -132,6 +137,11 @@ INDEXED_RE_DEEP_JSON_PATHS = (
     COMMON_XML_SCHEMAS_RE_PATH,
     PSIN_VFS_PATH_MAPPING_RE_PATH,
     WANTED_WITNESS_PSIN_RE_PATH,
+    HANDLING_WEAPONS_PSIN_RE_PATH,
+    PEDS_WORLD_SHOPS_PSIN_RE_PATH,
+    SNAPMATIC_UI_VM_RE_PATH,
+    VEHICLE_PART_PARAMS_RE_PATH,
+    VEHICLE_MOD_SHOP_UI_RE_PATH,
 )
 LANDMARKS_HPP_PATH = REPO_ROOT / "plugins" / "vise-menu" / "src" / "leonida_landmarks.hpp"
 
