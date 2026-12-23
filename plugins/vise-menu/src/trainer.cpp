@@ -648,6 +648,8 @@ struct AmmoRefills {
     }
 };
 
+} // namespace
+
 struct TrainerRuntimeExt {
     AmmoRefills ammo;
 
@@ -765,30 +767,7 @@ struct TrainerRuntimeExt {
     }
 };
 
-std::mutex g_trainer_ext_mutex;
-std::unordered_map<const Trainer*, std::unique_ptr<TrainerRuntimeExt>> g_trainer_exts;
-
-TrainerRuntimeExt& runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto& slot = g_trainer_exts[self];
-    if (!slot) {
-        slot = std::make_unique<TrainerRuntimeExt>();
-    }
-    return *slot;
-}
-
-void reset_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto it = g_trainer_exts.find(self);
-    if (it != g_trainer_exts.end() && it->second) {
-        it->second->clear_all();
-    }
-}
-
-void erase_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    g_trainer_exts.erase(self);
-}
+namespace {
 
 // Binary-verified 1.0.2.1 ENTITY::IS_ENTITY_DEAD (2 -> 1: Entity -> bool).
 constexpr uint64_t kHashIsEntityDead = 0x18AFB44582A4E077ULL;
@@ -1103,14 +1082,13 @@ bool parse_menu_suffix_index(std::string_view menu_id, std::string_view prefix, 
 
 } // namespace
 
-Trainer::Trainer() {
+Trainer::Trainer() : runtime_ext_(std::make_unique<TrainerRuntimeExt>()) {
     probe_menu_toggle_kerosene_asi();
 }
 
 Trainer::~Trainer() {
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
-    erase_runtime_ext(this);
 }
 
 void Trainer::attach_host(const vise_host_api_v1* host) {
@@ -1150,7 +1128,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     paint_catalog_vehicle_ = {};
     next_paint_catalog_scan_ = 0.0;
     next_vehicle_paint_scan_ = 0.0;
-    reset_runtime_ext(this);
+    runtime_ext_->clear_all();
     load_favorites();
     load_saved_locations();
     load_loadouts();
@@ -1240,7 +1218,7 @@ void Trainer::detach_host() {
     prev_hk_waypoint_down_ = false;
     prev_hk_heal_down_ = false;
     prev_hk_firstperson_down_ = false;
-    reset_runtime_ext(this);
+    runtime_ext_->clear_all();
     scarlett::clear_host_target_image();
     inv_.bind(nullptr);
     host_ = nullptr;
@@ -1705,7 +1683,7 @@ void Trainer::on_script_tick(double dt_seconds) {
 }
 
 void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     if (!inv_.ready()) {
         ext.noclip_entity = {};
         noclip_target_ = {};
@@ -1785,7 +1763,7 @@ void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::Nativ
 }
 
 void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     bool noclip_enabled = false;
     float noclip_speed = 35.0f;
     bool freecam_enabled = false;
@@ -2997,7 +2975,7 @@ void Trainer::apply_population_tick(double dt) {
 }
 
 void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     SelfState st{};
     bool freecam = false;
     {
@@ -3712,7 +3690,7 @@ void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle
 }
 
 void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WantedState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -4626,7 +4604,7 @@ bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::Veh
 void Trainer::set_hazard_lights(bool on) {
     { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = on; }
     enqueue([this, on]() {
-        auto& ext = runtime_ext(this);
+        auto& ext = *runtime_ext_;
         const auto veh = get_player_vehicle(get_player_ped());
         // Switching on in another vehicle, or switching off, hands the old vehicle's indicators back.
         const vise::NativeHandle old_veh = ext.hazards_veh;
@@ -4649,7 +4627,7 @@ void Trainer::set_hazard_lights(bool on) {
 }
 
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     const auto veh = get_player_vehicle(ped);
     select_garage_handling(veh);
     VehicleState vst{};
@@ -5222,7 +5200,7 @@ bool Trainer::raycast_from_camera_ex(vise::NativeHandle ignore_ent, float max_di
 }
 
 void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WeaponState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -5959,7 +5937,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     if (pending_spawn_.phase == SpawnPhase::Idle) {
         return;
     }
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     if (std::isfinite(dt) && dt > 0.0) pending_spawn_.elapsed_sec += dt;
     const double elapsed = pending_spawn_.elapsed_sec;
     auto& timing = pending_spawn_.timing;
@@ -6288,7 +6266,7 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
     if (owned) {
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, weapon_key, true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        runtime_ext(this).ammo.request(ped, weapon_key);
+        runtime_ext_->ammo.request(ped, weapon_key);
         notify((weapon_key == kCoilShocker ? "Equip requested for " : "Equipped ") + display_name);
         return;
     }
@@ -6454,7 +6432,7 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, pending_weapon_.weapon_key, true,
                         static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        runtime_ext(this).ammo.request(ped, pending_weapon_.weapon_key);
+        runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
         if (!release_pending_weapon()) {
@@ -6685,7 +6663,7 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
             inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                             ped, item.weapon_key, true,
                             static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-            runtime_ext(this).ammo.request(ped, item.weapon_key);
+            runtime_ext_->ammo.request(ped, item.weapon_key);
             ++pending_kit_granted_;
             continue;
         }
@@ -6755,7 +6733,7 @@ void Trainer::refill_all_weapon_ammo(vise::NativeHandle ped) {
     }
 
     const auto current = current_weapon_key(inv_, ped);
-    auto& ammo = runtime_ext(this).ammo;
+    auto& ammo = runtime_ext_->ammo;
     ammo.request(ped, current);
     ammo.report_all = true;
     ammo.confirmed = 0;
@@ -8196,7 +8174,7 @@ void Trainer::trigger_quick_heal_and_repair() {
         const auto veh = get_player_vehicle(ped);
         if (veh.valid()) {
             repair_vehicle_full(inv_, veh);
-            runtime_ext(this).handling_tracker.clear_vehicle(veh);
+            runtime_ext_->handling_tracker.clear_vehicle(veh);
             notify("Healed, Armor refilled & Vehicle repaired");
         } else {
             notify("Health & 6-Zone Armor refilled");
@@ -9177,7 +9155,7 @@ void Trainer::shutdown_restore() {
     shutdown_training_levels();
     shutdown_sandbox_toys();
 
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
 
     if (!inv_.ready()) {
         restore_world_chaos();
@@ -11365,7 +11343,7 @@ MenuPage Trainer::build_self_page() {
                 vehicle_.no_gravity = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = ped.valid() ? get_player_vehicle(ped) : vise::NativeHandle{};
                 const auto target = veh.valid() ? veh : ped;
@@ -12469,7 +12447,7 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
-                runtime_ext(this).handling_tracker.clear_vehicle(veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(6));
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(7));
                 inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, veh, true);
@@ -12752,7 +12730,7 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
-                runtime_ext(this).handling_tracker.clear_vehicle(veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
                 clean_vehicle(inv_, veh);
                 notify("Vehicle repaired & washed");
             });
@@ -12842,7 +12820,7 @@ MenuPage Trainer::build_vehicle_page() {
         [this](float v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.top_speed_mult = v; }
             enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) {
                     return;
@@ -12984,7 +12962,7 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_action("Delete Current Vehicle", "Removes your current vehicle from the world.",
         [this]() {
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = get_player_vehicle(ped);
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
@@ -13415,7 +13393,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, v);
-                    runtime_ext(this).note_turn_signal(veh, true, v);
+                    runtime_ext_->note_turn_signal(veh, true, v);
                 }
             });
         }));
@@ -13429,7 +13407,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, v);
-                    runtime_ext(this).note_turn_signal(veh, false, v);
+                    runtime_ext_->note_turn_signal(veh, false, v);
                 }
             });
         }));
@@ -13476,7 +13454,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                     vehicle_.light_group_overrides[i] = v;
                 }
                 enqueue([this, i, ghash, v]() {
-                    auto& ext = runtime_ext(this);
+                    auto& ext = *runtime_ext_;
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) { notify("Not in a vehicle"); return; }
                     inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
@@ -13513,7 +13491,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 vehicle_.hazards = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const bool hazards_were_on = ext.hazards_veh.valid();
                 if (hazards_were_on) {
                     // Groups are released just below; only the signals are handed back here.
@@ -14505,7 +14483,7 @@ MenuPage Trainer::build_weapon_page() {
             }
             maybe_auto_save_profile();
             enqueue([this, next]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 int32_t inv_id = -1;
                 if (apply_longarm_carry_limit_for_ped(inv_, ped, next, inv_id)) {
@@ -14722,7 +14700,7 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (ped.valid()) {
-                    runtime_ext(this).ammo.request(ped, current_weapon_key(inv_, ped), true);
+                    runtime_ext_->ammo.request(ped, current_weapon_key(inv_, ped), true);
                 }
             });
         }));
@@ -26049,7 +26027,7 @@ void Trainer::reset_vehicle_handling_to_stock() {
         vehicle_.last_stance_result = StanceApplyResult::NoChange;
     }
     enqueue([this]() {
-        auto& ext = runtime_ext(this);
+        auto& ext = *runtime_ext_;
         const auto veh = get_player_vehicle(get_player_ped());
         const auto target = veh.valid() ? veh : ext.handling_veh;
         if (target.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
@@ -26095,7 +26073,7 @@ MenuPage Trainer::build_vehicle_handling_page() {
 
     auto request_apply = [this]() {
         enqueue([this]() {
-            auto& ext = runtime_ext(this);
+            auto& ext = *runtime_ext_;
             const auto veh = get_player_vehicle(get_player_ped());
             if (!veh.valid()) {
                 ext.stance_apply_requested = true;

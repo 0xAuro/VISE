@@ -18,6 +18,15 @@
 
 namespace {
 
+// Windows can swallow a first-chance fault in a DLL detach callback.
+PVOID volatile detach_fault = nullptr;
+LONG CALLBACK observe_detach(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        InterlockedCompareExchangePointer(&detach_fault, info->ExceptionRecord->ExceptionAddress, nullptr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 struct SmokeLogState {
     int loaded_offline = 0;
     int unloaded_cleanly = 0;
@@ -324,6 +333,30 @@ int main(int argc, char** argv) {
     }
 
     SmokeLogState logs{};
+    if (argc == 3 && std::string_view(argv[2]) == "--implicit-detach") {
+        // Reproduce #455. Retire host callbacks but leave the plugin runtime
+        // alive for the DLL's CRT exit handlers, without opening the overlay.
+        vise::offline::Core core(&smoke_log, &logs, false);
+        vise::offline::Core::Plugin session(core);
+        if (session.start(entry, nullptr) != VISE_OK || core.dispatch(1.0 / 60.0) != VISE_OK ||
+            session.faulted()) {
+            return fail("implicit detach setup failed");
+        }
+        session.stop();
+        if (logs.loaded_offline != 1 || logs.unloaded_cleanly != 0) {
+            return fail("expected a live runtime at DLL detach");
+        }
+        auto* observer = AddVectoredExceptionHandler(1, observe_detach);
+        if (!observer) return fail("could not observe detach");
+        const BOOL unloaded = FreeLibrary(mod);
+        RemoveVectoredExceptionHandler(observer);
+        if (detach_fault) {
+            std::fprintf(stderr, "Access violation during detach at module offset 0x%zx\n",
+                         reinterpret_cast<uintptr_t>(detach_fault) - reinterpret_cast<uintptr_t>(mod));
+            return 1;
+        }
+        return unloaded ? 0 : fail("implicit detach failed");
+    }
     {
         vise::offline::Core core(&smoke_log, &logs, false);
         vise::offline::Core::Plugin session(core);

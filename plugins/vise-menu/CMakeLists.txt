@@ -309,6 +309,10 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         NAME vise.offline.menu_plugin_smoke
         COMMAND vise_menu_offline_smoke $<TARGET_FILE:vise_menu_asi>
     )
+    add_test(
+        NAME vise.offline.menu_implicit_detach
+        COMMAND vise_menu_offline_smoke $<TARGET_FILE:vise_menu_asi> --implicit-detach
+    )
 
     add_executable(vise_menu_ui_tests
         ${vise_menu_saved_entities_sources}

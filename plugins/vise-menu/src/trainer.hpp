@@ -50,6 +50,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -521,6 +522,8 @@ struct LiveDiagnosticsSnapshot {
     int64_t stash_cash = -1;        // Live VISE::_ADD_CASH(stash, 0) balance (< 0 unavailable)
 };
 
+struct TrainerRuntimeExt;
+
 // Clean-room GTA VI 1.0.2.1 trainer engine.
 // All native invocations happen strictly inside on_script_tick() / shutdown_restore()
 // on the game script thread. UI callbacks enqueue actions onto a thread-safe deque.
@@ -788,6 +791,9 @@ public:
     [[nodiscard]] VehicleHandlingTuning vehicle_handling_tuning() const;
 
 private:
+    // Owned here so implicit DLL detach never depends on global destruction order.
+    std::unique_ptr<TrainerRuntimeExt> runtime_ext_;
+
     struct SelfState {
         bool god_mode = false;
         bool infinite_health = false;
