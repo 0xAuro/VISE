@@ -1,5 +1,6 @@
 {
   "schema": "vise.rpf_tuning_catalog.v1",
+  "binary": "game_scarlett_master.exe",
   "build": "1.0.2.1",
   "image": {
     "file": "game_scarlett_master.exe",

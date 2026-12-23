@@ -1,4 +1,6 @@
 {
+  "schema": "vise.re_pso_schema_format.v1",
+  "binary": "game_scarlett_master.exe",
   "build": "1.0.2.1",
   "image": "game_scarlett_master.exe",
   "image_base": "0x140000000",
