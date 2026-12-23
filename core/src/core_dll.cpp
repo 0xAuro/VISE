@@ -10533,6 +10533,8 @@ private:
                             saved.stack_depth = static_cast<std::size_t>(packed);
                             static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
                         };
+                        if (core.pause_plugins_child_active())
+                            core.render_pause_plugins_backdrop(draw_api);
                         (void)core.dispatch_hud(&draw_api, &scope);
                     }
                     if (core.pause_plugins_open()) {
