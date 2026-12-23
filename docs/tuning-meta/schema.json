@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/letilav0/VISE/blob/main/docs/tuning-meta/schema.json",
   "title": "vise.tuning_meta.v1",
-  "description": "Human-editable dataset of GTA VI 1.0.2.1 tuning files (.meta, .xml, .ymt). Verified rows cite docs/re-deep. Undecoded XML stays verified false.",
+  "description": "GTA VI 1.0.2.1 tuning catalog. entry_kind file is a real VFS path. entry_kind enum is a shared parEnum table (JOAAT32 + value), not a .meta file.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "domain", "title", "description", "files"],
@@ -28,20 +28,51 @@
     "file": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "vfs_path", "format", "status", "summary", "source_notes", "structs"],
+      "required": ["id", "entry_kind", "vfs_path", "format", "status", "summary", "source_notes", "structs"],
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "entry_kind": { "enum": ["file", "enum"] },
         "vfs_path": { "type": "string" },
-        "format": { "enum": ["xml", "ymt_pso", "meta"] },
-        "status": { "enum": ["verified", "partial", "needs_decode", "community_slot"] },
+        "format": { "enum": ["xml", "meta", "par_enum"] },
+        "status": { "enum": ["verified", "partial", "needs_decode"] },
         "summary": { "type": "string", "minLength": 1 },
         "source_notes": { "type": "string", "minLength": 1 },
         "structs": {
           "type": "array",
-          "minItems": 1,
           "items": { "$ref": "#/$defs/struct" }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "entry_kind": { "const": "file" } },
+            "required": ["entry_kind"]
+          },
+          "then": {
+            "properties": {
+              "vfs_path": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z][A-Za-z0-9_]*:/[A-Za-z0-9_./-]+$"
+              },
+              "format": { "enum": ["xml", "meta"] }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "entry_kind": { "const": "enum" } },
+            "required": ["entry_kind"]
+          },
+          "then": {
+            "properties": {
+              "vfs_path": { "const": "" },
+              "format": { "const": "par_enum" },
+              "structs": { "minItems": 1 }
+            }
+          }
+        }
+      ]
     },
     "struct": {
       "type": "object",

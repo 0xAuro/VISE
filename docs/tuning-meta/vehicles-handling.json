@@ -1,16 +1,17 @@
 {
   "schema": "vise.tuning_meta.v1",
   "domain": "vehicles-handling",
-  "title": "Vehicles and handling",
-  "description": "handling.meta mount, dlclist.xml mount, CHandlingData fInitialDriveMaxFlatVel, eVehicleClass 0..29, and VehicleType -1..14. Model rows stay in the asset catalog rather than being copied in as fake handling numbers.",
+  "title": "Verified files and vehicles",
+  "description": "Binary-verified common:/ file targets, handling.meta's one proven field, plus eVehicleClass and VehicleType. prompts.meta, speechevents.meta, ModelTagMappings.meta, ModelTags.meta, and dlclist.xml have no decoded XML body yet.",
   "files": [
     {
       "id": "handling-meta",
+      "entry_kind": "file",
       "vfs_path": "common:/data/handling.meta",
       "format": "meta",
       "status": "partial",
-      "summary": "Layer-1 override mods/common/data/handling.meta. Only fInitialDriveMaxFlatVel is binary-verified on CHandlingData. The other rows are classic RAGE element names waiting on a dump. Asset catalog context: 329 models, 86 binary-verified, 25 portal categories. Per-model numbers are not copied from that catalog.",
-      "source_notes": "docs/vfs-modding-guide.md mount table; docs/re-deep/vehicle-physics-controls-1.0.2.1.json CVehicleECS_C10 and CHandlingData+0x9C; docs/re-deep/scarlett-1.0.2.1-assets.json vehicles.total_catalog_count.",
+      "summary": "Layer 1 override path common:/data/handling.meta (mods/common/data/handling.meta). The 1.0.2.1 image has no literal handling.meta string. The only binary-verified value is fInitialDriveMaxFlatVel at CHandlingData+0x9C. Decoded XML fields from RPF9 extraction are added through pull requests.",
+      "source_notes": "docs/vfs-modding-guide.md Layer 1 mount table; docs/re-deep/vehicle-physics-controls-1.0.2.1.json CHandlingData+0x9C; docs/re-deep/rpf-tuning-catalog-1.0.2.1.md (no literal handling.meta string).",
       "structs": [
         {
           "name": "CHandlingData",
@@ -23,7 +24,7 @@
               "name": "fInitialDriveMaxFlatVel",
               "type": "float",
               "attr": "value",
-              "description": "f32 at CHandlingData+0x9C, reached from CVehicleECS_C10+0x18. Speed curve tops out at 134.112 m/s. Top-speed delta percent clamps to [-99, +100]. Loose file path common:/data/handling.meta is a verified VFS mount. The Item/ xpath in the patch example follows the usual RAGE row shape. Confirm it against a dump before shipping a patch.",
+              "description": "f32 at CHandlingData+0x9C, reached from CVehicleECS_C10+0x18. Speed curve tops out at 134.112 m/s. Top-speed delta percent clamps to [-99, +100]. The loose path is the VFS guide mount, not a literal string in the 1.0.2.1 image. The Item/ xpath in the patch example follows the usual RAGE row shape. Confirm it against a dump before shipping a patch.",
               "verified": true,
               "range_hint": "curve max 134.112 m/s; delta clamp [-99, +100] percent",
               "patch_example": {
@@ -32,162 +33,6 @@
                 "attr": "value",
                 "value": "{{m/s}}"
               }
-            },
-            {
-              "name": "handlingName",
-              "type": "string",
-              "attr": "",
-              "description": "Classic RAGE item name. Presence in the 1.0.2.1 handling.meta is not proven.",
-              "verified": false
-            },
-            {
-              "name": "fMass",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE mass element. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fInitialDragCoeff",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE drag element. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fPercentSubmerged",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE buoyancy element. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fDriveBiasFront",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE drive bias. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "nInitialDriveGears",
-              "type": "int",
-              "attr": "value",
-              "description": "Classic RAGE gear count. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fInitialDriveForce",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE drive force. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fDriveInertia",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE drive inertia. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fBrakeForce",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE brake force. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fBrakeBiasFront",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE brake bias. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fHandBrakeForce",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE handbrake force. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fSteeringLock",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE steer lock. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fTractionCurveMax",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE traction max. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fTractionCurveMin",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE traction min. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fTractionLossMult",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE traction loss. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fSuspensionForce",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE suspension force. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fSuspensionCompDamp",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE compression damp. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "fSuspensionReboundDamp",
-              "type": "float",
-              "attr": "value",
-              "description": "Classic RAGE rebound damp. No 1.0.2.1 default is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "strModelFlags",
-              "type": "bitset",
-              "attr": "value",
-              "description": "Open bitset. Add masks from a dumped handling.meta. Do not paste GTA V flag indices as verified.",
-              "verified": false,
-              "bits": []
-            },
-            {
-              "name": "strHandlingFlags",
-              "type": "bitset",
-              "attr": "value",
-              "description": "Open bitset. Add masks from a dumped handling.meta.",
-              "verified": false,
-              "bits": []
-            },
-            {
-              "name": "AIHandling",
-              "type": "string",
-              "attr": "",
-              "description": "Classic RAGE handling class text. No 1.0.2.1 token is recorded here.",
-              "verified": false
-            },
-            {
-              "name": "SubHandlingData",
-              "type": "struct",
-              "attr": "",
-              "description": "Classic RAGE nested handling block. Layout in 1.0.2.1 is not decoded here.",
-              "verified": false
             }
           ]
         }
@@ -195,39 +40,59 @@
     },
     {
       "id": "dlclist",
+      "entry_kind": "file",
       "vfs_path": "common:/data/levels/americas/dlclist.xml",
       "format": "xml",
-      "status": "partial",
-      "summary": "Verified VFS path. mods/common/data/levels/americas/dlclist.xml overrides this file. The element schema is open. Do not invent pack paths.",
-      "source_notes": "docs/vfs-modding-guide.md Layer 1 mount table.",
-      "structs": [
-        {
-          "name": "DlcListFile",
-          "vi_hash": null,
-          "vi_type": null,
-          "xpath_root": "",
-          "summary": "Path only. A dumped file may repeat an <Item> element or use another tag.",
-          "fields": [
-            {
-              "name": "Item",
-              "type": "string",
-              "attr": "",
-              "description": "Open text slot for one mount entry. The tag <Item> is a placeholder until a dump names the real element.",
-              "verified": false,
-              "patch_example": {
-                "op": "set_text",
-                "xpath": "Item",
-                "text": "{{dlc-mount}}"
-              }
-            }
-          ]
-        }
-      ]
+      "status": "needs_decode",
+      "summary": "Concrete path for the binary format string common:/data/levels/%s/dlclist.xml. The region americas is the literal in common:/data/levels/americas/fallback_heightmap.dat, and the VFS guide uses this same path for a Layer 1 mount. No element schema is decoded.",
+      "source_notes": "docs/re-deep/rpf-tuning-catalog-1.0.2.1.json format_strings_observed; docs/re-deep/parmanager-pso-xml-1.0.2.1.json strings; docs/vfs-modding-guide.md Layer 1 mount table.",
+      "structs": []
+    },
+    {
+      "id": "prompts-meta",
+      "entry_kind": "file",
+      "vfs_path": "common:/data/control/prompts.meta",
+      "format": "meta",
+      "status": "needs_decode",
+      "summary": "Literal common:/ path stored in the 1.0.2.1 image for control prompts. The XML body is not decoded. Decoded fields from RPF9 extraction are added through pull requests.",
+      "source_notes": "docs/re-deep/rpf-tuning-catalog-1.0.2.1.json literal path common:/data/control/prompts.meta; docs/re-deep/parmanager-pso-xml-1.0.2.1.json strings.",
+      "structs": []
+    },
+    {
+      "id": "speech-events",
+      "entry_kind": "file",
+      "vfs_path": "common:/data/audio/speechevents.meta",
+      "format": "meta",
+      "status": "needs_decode",
+      "summary": "Literal common:/ path stored in the 1.0.2.1 image for speech events. The XML body is not decoded. Decoded fields from RPF9 extraction are added through pull requests.",
+      "source_notes": "docs/re-deep/rpf-tuning-catalog-1.0.2.1.json literal path common:/data/audio/speechevents.meta; docs/re-deep/parmanager-pso-xml-1.0.2.1.json strings.",
+      "structs": []
+    },
+    {
+      "id": "model-tag-mappings",
+      "entry_kind": "file",
+      "vfs_path": "common:/data/ModelTagMappings.meta",
+      "format": "meta",
+      "status": "needs_decode",
+      "summary": "Literal common:/ path stored in the 1.0.2.1 image for model tag mappings. The XML body is not decoded. Decoded fields from RPF9 extraction are added through pull requests.",
+      "source_notes": "docs/re-deep/rpf-tuning-catalog-1.0.2.1.json literal path common:/data/ModelTagMappings.meta; docs/re-deep/parmanager-pso-xml-1.0.2.1.json strings.",
+      "structs": []
+    },
+    {
+      "id": "model-tags",
+      "entry_kind": "file",
+      "vfs_path": "common:/data/ModelTags.meta",
+      "format": "meta",
+      "status": "needs_decode",
+      "summary": "Literal common:/ path stored in the 1.0.2.1 image for model tags. The XML body is not decoded. Decoded fields from RPF9 extraction are added through pull requests.",
+      "source_notes": "docs/re-deep/rpf-tuning-catalog-1.0.2.1.json literal path common:/data/ModelTags.meta; docs/re-deep/parmanager-pso-xml-1.0.2.1.json strings.",
+      "structs": []
     },
     {
       "id": "vehicle-class",
+      "entry_kind": "enum",
       "vfs_path": "",
-      "format": "ymt_pso",
+      "format": "par_enum",
       "status": "partial",
       "summary": "eVehicleClass has 30 values (0..29), expanded from the 23 GTA V classes. Stored in CBaseModelInfo+0x3DA bits 0..4. Values 24..28 have hashes and null names. Returned by GET_VEHICLE_CLASS and GET_VEHICLE_CLASS_FROM_NAME.",
       "source_notes": "docs/re-deep/vehicle-physics-controls-1.0.2.1.json eVehicleClass.",
@@ -485,8 +350,9 @@
     },
     {
       "id": "vehicle-type",
+      "entry_kind": "enum",
       "vfs_path": "",
-      "format": "ymt_pso",
+      "format": "par_enum",
       "status": "partial",
       "summary": "VehicleType is the runtime byte at CVehicle+0xFA. Sixteen entries, values -1..14. Four names are null.",
       "source_notes": "docs/re-deep/vehicle-physics-controls-1.0.2.1.json VehicleType.",

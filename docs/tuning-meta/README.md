@@ -1,17 +1,28 @@
-# Tuning & meta datasets
+# Tuning and meta
 
-Community catalog of GTA VI `1.0.2.1` tuning files: `.meta`, `.xml`, and `.ymt` / PSO structs, fields, enums, and bitsets. The portal reads these files through `scripts/build-docs-site.py` and shows them on the Tuning & Meta tab.
+Catalog of GTA VI `1.0.2.1` patch targets and shared parEnum tables. `scripts/build-docs-site.py` reads these files and the portal shows them on the Tuning & Meta tab.
 
-Seed rows come from the binary audits in `docs/re-deep/` and from the loose-file mounts in `docs/vfs-modding-guide.md`. A row with `"verified": false` or `"status": "community_slot"` is an open slot. It is not a live game value.
+Two kinds of row, and nothing else:
+
+| `entry_kind` | What it is |
+| --- | --- |
+| `file` | A real VFS path (`common:/...`) from [rpf-tuning-catalog-1.0.2.1.json](../re-deep/rpf-tuning-catalog-1.0.2.1.json), [parmanager-pso-xml-1.0.2.1.json](../re-deep/parmanager-pso-xml-1.0.2.1.json), or the Layer 1 mount table in [vfs-modding-guide.md](../vfs-modding-guide.md). `vfs_path` is required and must contain `:/`. |
+| `enum` | A shared parEnum table proven in the executable: name, integer value, and JOAAT32. Not a `.meta` or `.xml` file. `vfs_path` stays `""`. The portal copies the hash. It does not offer a VISE patch. |
+
+Runtime C++ structs (`CPedECS_C4A`, `CIncident`, `CWeaponInventory`, currency pathsets) stay on the ECS and world-systems pages. Do not add them here. Do not add placeholder files, `SLOT_` bits, or classic GTA V element names that `1.0.2.1` has not proven.
+
+`common:/data/handling.meta` is the VFS mount. The image has no literal `handling.meta` string. The only binary-verified field on that row is `fInitialDriveMaxFlatVel` (`CHandlingData+0x9C`). Other XML fields land here after an RPF9 extract, through a pull request.
 
 ## Add a decoded file
 
 1. Edit the domain file that matches the system, or add `docs/tuning-meta/<domain>.json`.
-2. Keep `"schema": "vise.tuning_meta.v1"`.
-3. Copy a real struct out of a dump you can point at. Fill `vi_hash`, `vi_type`, `xpath_root`, and each field.
-4. Set `"verified": true` only when the name, type, and value or mask are in a cited source. Leave everything else `false`.
+2. Keep `"schema": "vise.tuning_meta.v1"`. `domain` must match the filename.
+3. For a file, set `"entry_kind": "file"` and a real `vfs_path`. Copy fields from a dump you can cite. Set `"verified": true` only when the name, type, and value or mask are in that source.
+4. For an enum, set `"entry_kind": "enum"`, `"format": "par_enum"`, and `"vfs_path": ""`. One struct, one field per value. A null name stays `UNRESOLVED_<value>` and `"verified": false`.
 5. Run `python scripts/build-docs-site.py` and `python scripts/build-docs-site.py --check`.
-6. Open a pull request. The Pages workflow rebuilds when `docs/tuning-meta/*.json` changes on `main`.
+6. Open a pull request. Guides: [xml-patching-guide.md](../xml-patching-guide.md) and this directory.
+
+`--check` rejects an `entry_kind` of `file` whose `vfs_path` is empty or has no `:/`. That is what keeps `"target": ""` patches out of the portal.
 
 Domain file shape:
 
@@ -25,62 +36,38 @@ Domain file shape:
 }
 ```
 
-Each file entry:
+Each entry:
 
 | Key | Meaning |
 | --- | --- |
 | `id` | Stable slug, unique inside the domain. |
-| `vfs_path` | RAGE path such as `common:/data/handling.meta`. Use `""` when the path is unknown. |
-| `format` | `xml`, `meta`, or `ymt_pso`. |
-| `status` | `verified`, `partial`, `needs_decode`, or `community_slot`. |
+| `entry_kind` | `file` or `enum`. |
+| `vfs_path` | RAGE path such as `common:/data/handling.meta` for a file. `""` for an enum. |
+| `format` | `meta` or `xml` for a file. `par_enum` for an enum table. |
+| `status` | `verified`, `partial`, or `needs_decode`. |
 | `summary` | One short paragraph. |
 | `source_notes` | Which audit or dump the row came from. |
-| `structs` | One or more struct objects. |
+| `structs` | Decoded structs. An empty array is allowed on a file whose XML body is not decoded yet. An enum needs one struct. |
 
-`verified` on a file means the path and the decoded body are both proven. Use `partial` when the enum or struct is proven in the executable but the loose file is not. Use `community_slot` for a template that has no proven fields yet.
+`verified` on a file means the path and the decoded fields you marked are both proven. Use `partial` when the path is real and only some fields are proven, or when an enum table still has null names. Use `needs_decode` for a proven path with no fields yet.
 
 ## Structs, fields, bitsets
 
-```json
-{
-  "name": "WitnessInformation",
-  "vi_hash": null,
-  "vi_type": null,
-  "xpath_root": "WitnessInformation",
-  "summary": "Open slot. Replace vi_hash and vi_type from the decoded PSO.",
-  "fields": [
-    {
-      "name": "flags",
-      "type": "bitset",
-      "attr": "value",
-      "description": "Placeholder bitset. Replace every bit from the dump before setting verified to true.",
-      "verified": false,
-      "bits": [
-        {
-          "bit": 0,
-          "mask": "0x00000001",
-          "name": "SLOT_BIT_0",
-          "description": "Placeholder. Replace the name and the proof."
-        }
-      ]
-    }
-  ]
-}
-```
-
 Field `type` is one of `float`, `int`, `bool`, `string`, `bitset`, `enum`, `struct`, `array`.
 
-`attr` is the XML attribute that holds the value, usually `"value"`. Use `""` when the value is the element's inner text.
+`attr` is the XML attribute that holds the value, usually `"value"`. Use `""` when the value is the element's inner text, or when the row is an enum value rather than an element.
 
-`vi_hash` is a `0x` hex string when the PSO or parEnum name hash is known, otherwise `null`. `vi_type` is the PSO or par type name when it is known (`parEnum` for tables taken from the executable), otherwise `null`.
+`vi_hash` is a `0x` hex string when the parEnum name hash is known, otherwise `null`. `vi_type` is `parEnum` for tables taken from the executable, otherwise `null`.
 
-Hashes and masks use uppercase or lowercase hex with an `0x` prefix. Do not invent RVAs, JOAAT hashes, enum names, or numeric defaults. If the source table has a null name, keep the field unverified and name it `UNRESOLVED_<value>`.
+Hashes and masks use hex with an `0x` prefix. Do not invent RVAs, JOAAT hashes, enum names, or numeric defaults. If the source table has a null name, keep the field unverified and name it `UNRESOLVED_<value>`.
 
-A `community_slot` file cannot contain `"verified": true`. A verified field cannot use a `SLOT_` or `UNRESOLVED_` name.
+A verified field cannot use a `SLOT_` or `UNRESOLVED_` name. An enum field cannot carry `patch_example`.
 
 ## Patch snippets
 
-`patch_example` is one declarative op. The portal wraps it as `vise.xml_patch.v1` when someone presses Copy VISE Patch. VISE VFS still installs a whole loose file (`mods/common/data/handling.meta` overrides `common:/data/handling.meta`). The snippet is the exchange format for a future patch tool and for pull requests. It does not rewrite XML by itself.
+`patch_example` is one declarative op on a verified file field. The portal wraps it as `vise.xml_patch.v1` when someone presses Copy VISE Patch. The button is shown only when `entry_kind` is `file`, `vfs_path` contains `:/`, and the field is verified. Enum tables get Copy Hash instead.
+
+VISE VFS still installs a whole loose file (`mods/common/data/handling.meta` overrides `common:/data/handling.meta`). The snippet is the exchange format for pull requests. It does not rewrite XML by itself.
 
 ```json
 {
@@ -97,6 +84,8 @@ A `community_slot` file cannot contain `"verified": true`. A verified field cann
 }
 ```
 
+The `Item/` xpath on that example follows the usual RAGE row shape. It is not dump-confirmed for `1.0.2.1`. Confirm it against an extract before shipping a patch.
+
 Ops:
 
 | `op` | Required keys |
@@ -110,9 +99,9 @@ Ops:
 
 ## Rules
 
-- Cite `docs/re-deep/*.json`, `docs/vfs-modding-guide.md`, or the dump you decoded.
+- Cite `docs/re-deep/*.json`, [vfs-modding-guide.md](../vfs-modding-guide.md), or the dump you decoded.
 - Do not copy GTA V flag indices or handling defaults in as if `1.0.2.1` proved them.
 - Do not put binary RVAs in this dataset unless that exact address is already in the cited audit. Prefer the field name, hash, and range.
-- Keep JSON valid. `python scripts/build-docs-site.py --check` rejects a stale `site/data/tuning-meta-index.json` and a document that breaks this schema.
+- Keep JSON valid. `python scripts/build-docs-site.py --check` rejects a stale `site/data/tuning-meta-index.json` and a file entry with no real `vfs_path`.
 
-Schema document: `docs/tuning-meta/schema.json`. Portal index: `site/data/tuning-meta-index.json`.
+Schema document: [schema.json](schema.json). Portal index: `site/data/tuning-meta-index.json`.

@@ -2,81 +2,13 @@
   "schema": "vise.tuning_meta.v1",
   "domain": "weapons-combat",
   "title": "Weapons and combat",
-  "description": "Carry limits (2 longarm, 2 shortarm, 1 class1, clamp 50), eDamageType, eFireType, eExplosionTag, and wallet/bank/stash pathsets. The weapon info XML body is a community slot.",
+  "description": "Shared parEnum tables from the 1.0.2.1 combat audit: eDamageType, eFireType, and eExplosionTag. Carry limits and currency pathsets are runtime structs on the world-systems page, not tuning files.",
   "files": [
     {
-      "id": "weapon-carry-limits",
-      "vfs_path": "",
-      "format": "meta",
-      "status": "partial",
-      "summary": "Protagonist carry defaults are longarm 2, shortarm 2, class1 1. Longarm and shortarm setters clamp at 50. Class ids: 1 class1, 2 shortarm, 3 longarm. The .meta path that authors these defaults is not named.",
-      "source_notes": "docs/re-deep/inventory-weapons-combat-1.0.2.1.json weapon_carry_limits.",
-      "structs": [
-        {
-          "name": "CWeaponInventory",
-          "vi_hash": null,
-          "vi_type": null,
-          "xpath_root": "",
-          "summary": "Runtime carry limits. Offsets are CWeaponInventory relative.",
-          "fields": [
-            {
-              "name": "active_longarm_limit",
-              "type": "int",
-              "attr": "",
-              "description": "CWeaponInventory+0x234 (CInventory+0x3C4). Default 2. Setter INVENTORY::_SET_LONGARM_CARRY_LIMIT.",
-              "verified": true,
-              "default_hint": "2",
-              "range_hint": "hard clamp 50"
-            },
-            {
-              "name": "active_shortarm_limit",
-              "type": "int",
-              "attr": "",
-              "description": "CWeaponInventory+0x238 (CInventory+0x3C8). Default 2.",
-              "verified": true,
-              "default_hint": "2",
-              "range_hint": "hard clamp 50"
-            },
-            {
-              "name": "active_class1_limit",
-              "type": "int",
-              "attr": "",
-              "description": "CWeaponInventory+0x244 (CInventory+0x3D4). Default 1.",
-              "verified": true,
-              "default_hint": "1"
-            },
-            {
-              "name": "hard_max_longarm_clamp",
-              "type": "int",
-              "attr": "",
-              "description": "CWeaponInventory+0x24C (CInventory+0x3DC). Default 50. Loaded from .rdata:0x0616ED20; enforced by SetLongarmCarryLimit (0x01AAC8D0)",
-              "verified": true,
-              "default_hint": "50"
-            },
-            {
-              "name": "hard_max_shortarm_clamp",
-              "type": "int",
-              "attr": "",
-              "description": "CWeaponInventory+0x250 (CInventory+0x3E0). Default 50. Immediate mov dword ptr [rcx+0x20], 0x32 at 0x00CDFDBF; enforced by SetShortarmCarryLimit (0x01AACA00)",
-              "verified": true,
-              "default_hint": "50"
-            },
-            {
-              "name": "carryClass",
-              "type": "int",
-              "attr": "",
-              "description": "Read at CWeaponInfo->+0x10 + 0x30. 1=CLASS_1_CARRY_LIMITED. 2=SHORTARM_SIDEARM. 3=LONGARM.",
-              "verified": true,
-              "range_hint": "1 class1, 2 shortarm, 3 longarm"
-            }
-          ]
-        }
-      ]
-    },
-    {
       "id": "damage-type",
+      "entry_kind": "enum",
       "vfs_path": "",
-      "format": "ymt_pso",
+      "format": "par_enum",
       "status": "partial",
       "summary": "eDamageType has 19 values (0..18). Two entries are hash-only. Outgoing modifiers index this enum.",
       "source_notes": "docs/re-deep/explosions-radio-weapons-1.0.2.1.json weapons_and_ammo.enums.eDamageType.",
@@ -246,9 +178,10 @@
     },
     {
       "id": "fire-type",
+      "entry_kind": "enum",
       "vfs_path": "",
-      "format": "ymt_pso",
-      "status": "partial",
+      "format": "par_enum",
+      "status": "verified",
       "summary": "eFireType has 5 values: NONE, MELEE, BULLET, PROJECTILE, VOLUMETRIC_PARTICLE.",
       "source_notes": "docs/re-deep/explosions-radio-weapons-1.0.2.1.json weapons_and_ammo.enums.eFireType.",
       "structs": [
@@ -305,8 +238,9 @@
     },
     {
       "id": "explosion-tag",
+      "entry_kind": "enum",
       "vfs_path": "",
-      "format": "ymt_pso",
+      "format": "par_enum",
       "status": "partial",
       "summary": "eExplosionTag has 69 entries. Valid ids -1..67. 59 dual-hash verified, 10 hash-only. GTA VI 1.0.2.1 forked eExplosionTag from RDR2 and renumbered nearly every tag after EXP_TAG_GRENADE (0). EXP_TAG_STICKYBOMB=1, EXP_TAG_MOLOTOV=2, EXP_TAG_ROCKET=38 (NOT 4!), EXP_TAG_SMOKEGRENADE=13 (NOT 20!). FIRE::ADD_EXPLOSION takes a packed 16-byte Vector3 (7 cells = 0x38B), NOT 3 separate float cells.",
       "source_notes": "docs/re-deep/explosions-radio-weapons-1.0.2.1.json explosions.",
@@ -938,120 +872,6 @@
               "verified": false,
               "default_hint": "67",
               "range_hint": "-1..67"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "currency-pathsets",
-      "vfs_path": "",
-      "format": "meta",
-      "status": "partial",
-      "summary": "Wallet, bank, and stash are inventory quantities of CURRENCY_CASH split by PATHSET hash. MONEY:: has no natives on this build.",
-      "source_notes": "docs/re-deep/inventory-weapons-combat-1.0.2.1.json money_wallet_bank_system.",
-      "structs": [
-        {
-          "name": "CurrencyPathset",
-          "vi_hash": "0x7C407083",
-          "vi_type": null,
-          "xpath_root": "",
-          "summary": "vi_hash is the CURRENCY_CASH item hash. Pathset names that are null stay unverified.",
-          "fields": [
-            {
-              "name": "CURRENCY_CASH",
-              "type": "int",
-              "attr": "",
-              "description": "Item hash 0x7C407083. Quantity is int64 at InventoryItem+0x18.",
-              "verified": true,
-              "default_hint": "0x7C407083"
-            },
-            {
-              "name": "PATHSET_PLAYER_CURRENCY",
-              "type": "enum",
-              "attr": "",
-              "description": "Pathset hash 0x96F2DE61. Wallet / On-Hand Cash (sole bucket queried for mission inventories 0xD0xxxxxx; matches scarlett_runtime.cpp direct wallet path)",
-              "verified": true,
-              "default_hint": "0x96F2DE61"
-            },
-            {
-              "name": "PATHSET_PLAYER_CURRENCY_BANK",
-              "type": "enum",
-              "attr": "",
-              "description": "Pathset hash 0x545AA73A. Bank Account Cash",
-              "verified": true,
-              "default_hint": "0x545AA73A"
-            },
-            {
-              "name": "PATHSET_PLAYER_CURRENCY_STASH",
-              "type": "enum",
-              "attr": "",
-              "description": "Pathset hash 0xA1768710. Stash / Safehouse Cash",
-              "verified": true,
-              "default_hint": "0xA1768710"
-            },
-            {
-              "name": "UNRESOLVED_3CC9BCDC",
-              "type": "enum",
-              "attr": "",
-              "description": "Pathset hash 0x3CC9BCDC. Secondary bank sub-bucket summed with PATHSET_PLAYER_CURRENCY_BANK in 0x00B7C940 Name string is absent.",
-              "verified": false,
-              "default_hint": "0x3CC9BCDC"
-            },
-            {
-              "name": "UNRESOLVED_060676CB",
-              "type": "enum",
-              "attr": "",
-              "description": "Pathset hash 0x060676CB. Secondary balance bucket summed with PATHSET_PLAYER_CURRENCY_BANK in 0x02ECAE9D and total cash in 0x00B7CAA0 Name string is absent.",
-              "verified": false,
-              "default_hint": "0x060676CB"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "weapon-info-xml",
-      "vfs_path": "",
-      "format": "meta",
-      "status": "community_slot",
-      "summary": "Open slot for a decoded weapon info .meta. CWeaponInfo binary offsets are on weapon-carry-limits. This file does not invent a VFS path.",
-      "source_notes": "Template only. Damage and fire enums are on damage-type and fire-type.",
-      "structs": [
-        {
-          "name": "CWeaponInfoXml",
-          "vi_hash": null,
-          "vi_type": null,
-          "xpath_root": "CWeaponInfo",
-          "summary": "Community label for a dumped <CWeaponInfo> element. The tag is not confirmed. Point DamageType and FireType at the verified parEnums after the dump names the attributes.",
-          "fields": [
-            {
-              "name": "DamageType",
-              "type": "enum",
-              "attr": "value",
-              "description": "Open attribute. Wire it to eDamageType 0..18 once a dump shows the element. Do not invent a default.",
-              "verified": false,
-              "range_hint": "0..18",
-              "patch_example": {
-                "op": "set_attr",
-                "xpath": "CWeaponInfo/DamageType",
-                "attr": "value",
-                "value": "{{eDamageType}}"
-              }
-            },
-            {
-              "name": "FireType",
-              "type": "enum",
-              "attr": "value",
-              "description": "Open attribute. Wire it to eFireType 0..4 once a dump shows the element.",
-              "verified": false,
-              "range_hint": "0..4",
-              "patch_example": {
-                "op": "set_attr",
-                "xpath": "CWeaponInfo/FireType",
-                "attr": "value",
-                "value": "{{eFireType}}"
-              }
             }
           ]
         }

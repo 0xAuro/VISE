@@ -1283,10 +1283,11 @@
         <div class="section-header">
           <div>
             <h2>Tuning &amp; meta</h2>
-            <p class="section-desc">Structs, fields, and bitsets for GTA VI <code>1.0.2.1</code> tuning files. <strong id="tm-stat-files">0</strong> files, <strong id="tm-stat-verified">0</strong> verified fields. A community slot is an open row, not a live value.</p>
+            <p class="section-desc">Verified GTA VI <code>1.0.2.1</code> patch targets and shared parEnum tables. <strong id="tm-stat-files">0</strong> verified file targets, <strong id="tm-stat-enums">0</strong> verified enum tables. Decoded XML fields from RPF9 extraction are added through pull requests. <a href="https://github.com/letilav0/VISE/blob/main/docs/xml-patching-guide.md" target="_blank" rel="noopener noreferrer">XML patching guide</a> · <a href="https://github.com/letilav0/VISE/tree/main/docs/tuning-meta" target="_blank" rel="noopener noreferrer">docs/tuning-meta</a></p>
           </div>
           <div class="section-header-actions fw-header-links">
-            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/tree/main/docs/tuning-meta" target="_blank" rel="noopener noreferrer">Contribute Schema PR</a>
+            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/docs/xml-patching-guide.md" target="_blank" rel="noopener noreferrer">XML patching guide</a>
+            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/tree/main/docs/tuning-meta" target="_blank" rel="noopener noreferrer">Contribute a decoded XML</a>
           </div>
         </div>
 
@@ -1294,30 +1295,27 @@
           <div class="sub-toolbar">
             <div class="search-wrap sub-search">
               <span class="search-icon" aria-hidden="true">&#8981;</span>
-              <label class="sr-only" for="tm-search">Search tuning domains, files, structs, fields, and bitsets</label>
-              <input id="tm-search" class="search-input" type="search" placeholder="Search file, struct, field, bit, or hash" autocomplete="off" spellcheck="false">
+              <label class="sr-only" for="tm-search">Search tuning paths, enums, fields, and hashes</label>
+              <input id="tm-search" class="search-input" type="search" placeholder="Search path, enum, field, or hash" autocomplete="off" spellcheck="false">
               <button id="tm-clear-search" class="clear-btn hidden" type="button" aria-label="Clear tuning search">&times;</button>
             </div>
           </div>
 
           <div class="filter-pills tm-pills" id="tm-domain-pills" role="group" aria-label="Filter by tuning domain"></div>
-          <div class="filter-pills tm-pills" id="tm-format-pills" role="group" aria-label="Filter by tuning file format">
-            <button class="filter-pill active" data-tm-format="all" type="button" aria-pressed="true">
-              All formats <span class="pill-count" data-tm-format-count="all">0</span>
+          <div class="filter-pills tm-pills" id="tm-kind-pills" role="group" aria-label="Filter by tuning entry kind">
+            <button class="filter-pill active" data-tm-kind="all" type="button" aria-pressed="true">
+              All <span class="pill-count" data-tm-kind-count="all">0</span>
             </button>
-            <button class="filter-pill" data-tm-format="xml" type="button" aria-pressed="false">
-              xml <span class="pill-count" data-tm-format-count="xml">0</span>
+            <button class="filter-pill" data-tm-kind="file" type="button" aria-pressed="false">
+              Meta / XML Files <span class="pill-count" data-tm-kind-count="file">0</span>
             </button>
-            <button class="filter-pill" data-tm-format="meta" type="button" aria-pressed="false">
-              meta <span class="pill-count" data-tm-format-count="meta">0</span>
-            </button>
-            <button class="filter-pill" data-tm-format="ymt_pso" type="button" aria-pressed="false">
-              ymt / pso <span class="pill-count" data-tm-format-count="ymt_pso">0</span>
+            <button class="filter-pill" data-tm-kind="enum" type="button" aria-pressed="false">
+              Shared Enums <span class="pill-count" data-tm-kind-count="enum">0</span>
             </button>
           </div>
 
           <div class="sub-meta-row">
-            <div class="results-summary" id="tm-summary" aria-live="polite">Loading tuning files</div>
+            <div class="results-summary" id="tm-summary" aria-live="polite">Loading tuning catalog</div>
           </div>
 
           <div class="tm-list" id="tm-list">
