@@ -316,3 +316,23 @@ def test_install_mod_file_routes_single_files_and_zips(tmp_path: Path) -> None:
         zf.writestr("../pwn.dll", b"bad")
     with pytest.raises(ModToggleError):
         install_mod_file(runner, bad_zip)
+
+    # One-folder VISE mod package zip -> packages/<id>/ + projected stream/ & textures/
+    pkg_zip = staging / "roblox_jason-v1.0.0.zip"
+    with zipfile.ZipFile(pkg_zip, "w") as zf:
+        zf.writestr(
+            "roblox_jason/vise.mod.json",
+            '{"schema":"vise.mod.v1","id":"roblox_jason","name":"Roblox Jason","entry":"scripts/main.luau"}',
+        )
+        zf.writestr("roblox_jason/scripts/main.luau", "return true\n")
+        zf.writestr("roblox_jason/stream/addon/roblox_jason_head.zdr", b"RSC8HEAD")
+        zf.writestr("roblox_jason/stream/addon/roblox_jason_head.ztyp", b"RSC8TYP")
+        zf.writestr("roblox_jason/textures/roblox_jason_diff.dgtex", b"DGTXDIFF")
+    installed_pkg = install_mod_file(runner, pkg_zip)
+    assert "packages/roblox_jason/vise.mod.json" in installed_pkg
+    assert "packages/roblox_jason/scripts/main.luau" in installed_pkg
+    assert "mods/stream/roblox_jason/addon/roblox_jason_head.zdr" in installed_pkg
+    assert "mods/stream/roblox_jason/addon/roblox_jason_head.ztyp" in installed_pkg
+    assert "mods/textures/roblox_jason_diff.dgtex" in installed_pkg
+    assert (runner / "mods" / "stream" / "roblox_jason" / "addon" / "roblox_jason_head.zdr").read_bytes() == b"RSC8HEAD"
+    assert (runner / "mods" / "textures" / "roblox_jason_diff.dgtex").read_bytes() == b"DGTXDIFF"

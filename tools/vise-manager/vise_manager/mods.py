@@ -441,8 +441,37 @@ def install_mod_file(
             slug = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in src.stem).strip("-.") or "mod"
 
             if "vise-package.json" in top_files or "vise.mod.json" in top_files:
+                import json as _json
+
+                pkg_slug = slug
                 for info, parts in logical_entries:
-                    planned.append((Path("packages") / slug / Path(*parts), archive.read(info)))
+                    if len(parts) == 1 and parts[0].lower() in ("vise.mod.json", "vise-package.json"):
+                        try:
+                            meta = _json.loads(archive.read(info).decode("utf-8"))
+                            raw_id = meta.get("id") if isinstance(meta, dict) else None
+                            if isinstance(raw_id, str):
+                                cleaned = "".join(
+                                    ch if ch.isalnum() or ch in "-_" else "" for ch in raw_id.strip()
+                                )
+                                if cleaned and cleaned.lower() not in _WINDOWS_RESERVED_NAMES:
+                                    pkg_slug = cleaned
+                        except (OSError, ValueError, UnicodeDecodeError):
+                            pass
+                        break
+                for info, parts in logical_entries:
+                    if parts[-1].lower() in _PROTECTED_CORE_NAMES:
+                        raise ModToggleError(f"Refusing to overwrite protected file: {parts[-1]}")
+                    payload = archive.read(info)
+                    planned.append((Path("packages") / pkg_slug / Path(*parts), payload))
+                    # Project package stream/ add-ons and textures/*.dgtex into VISE's
+                    # runtime folders so ped rigs and asset packs work on 1-click install.
+                    if len(parts) >= 2 and parts[0].lower() == "stream":
+                        ext = Path(parts[-1].lower()).suffix
+                        if ext in STREAM_EXTENSIONS:
+                            planned.append((Path("mods") / "stream" / pkg_slug / Path(*parts[1:]), payload))
+                    elif len(parts) >= 2 and parts[0].lower() == "textures":
+                        if parts[-1].lower().endswith(TEXTURE_EXTENSIONS):
+                            planned.append((Path("mods") / "textures" / parts[-1], payload))
             elif "preset.json" in top_files:
                 for info, parts in logical_entries:
                     planned.append((Path("mods") / "patches" / slug / Path(*parts), archive.read(info)))
