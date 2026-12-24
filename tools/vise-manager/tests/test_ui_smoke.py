@@ -1,263 +1,179 @@
-"""Offline construction, navigation, controls, persistence and CLI checks."""
-import os
-from pathlib import Path
+"""Smoke tests for the WebView2 UI assets, CLI entrypoint, and ManagerBridge."""
+
+from __future__ import annotations
+
+import base64
+import json
 import subprocess
 import sys
-import threading
+from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-import pytest
-from PyQt5.QtCore import QCoreApplication, QEvent, QThread, QTimer, Qt
-from PyQt5.QtGui import QFontDatabase
-from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
-
-from vise_manager import runners, self_update, updater
-from vise_manager.models import APP_VERSION, ReleaseInfo
-from vise_manager.settings import ManagerSettings, default_settings_path, load_settings
-from vise_manager.ui import theme
-from vise_manager.ui.components import ToggleSwitch
-from vise_manager.ui.icons import icon
-from vise_manager.ui.main_window import MainWindow
-from vise_manager.ui.overview_page import ReleaseNotesDialog, release_highlights, release_notes_html
+from vise_manager import app as app_mod
+from vise_manager.bridge import (
+    ManagerBridge,
+    extract_release_highlights,
+    render_release_notes_html,
+)
+from vise_manager.models import APP_NAME, APP_VERSION, ReleaseInfo, RunnerInstall
+from vise_manager.self_update import ManagerReleaseInfo
+from vise_manager.settings import ManagerSettings
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    from vise_manager.app import _create_application
-    app = _create_application()
-    app.setStyle("Fusion")
-    theme.apply_theme(app, "vice-dusk")
-    yield app
+def test_web_assets_exist_and_are_nonempty() -> None:
+    root = app_mod.web_root()
+    for rel in ("index.html", "styles.css", "app.js", "fonts/outfit.woff2", "fonts/oswald.woff2"):
+        target = root / rel
+        assert target.is_file(), f"Missing bundled web asset: {rel}"
+        assert target.stat().st_size > 0
+    html = (root / "index.html").read_text(encoding="utf-8")
+    assert "view-home" in html
+    assert "view-mods" in html
+    assert "view-presets" in html
+    assert "view-config" in html
+    assert "view-logs" in html
+    assert "pywebview-drag-region" in html
 
 
-@pytest.fixture
-def window(qapp, monkeypatch, make_runner, tmp_path):
-    path = make_runner()
-    install = runners.add_custom_runner(path)
-    install.label = "Bogdy v3.0.0"
-    install.launcher = "Bogdy"
-    install.is_custom = False
-    monkeypatch.setattr(runners, "detect_runners", lambda: [install])
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+def test_cli_version_and_self_test_subprocess(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "LOCALAPPDATA": str(tmp_path / "local")}
 
-    def offline(*args, **kwargs):
-        raise AssertionError("Unexpected network request")
+    proc_ver = subprocess.run(
+        [sys.executable, "-m", "vise_manager", "--version"],
+        cwd=str(root),
+        env={**subprocess.os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_ver.returncode == 0, proc_ver.stderr
+    assert f"{APP_NAME} {APP_VERSION}" in proc_ver.stdout
 
-    monkeypatch.setattr(updater, "fetch_latest_release", offline)
-    monkeypatch.setattr(self_update, "fetch_latest_manager_release", offline)
-    monkeypatch.setattr(updater, "find_running_runner_processes", lambda path: [])
-    w = MainWindow(ManagerSettings(auto_check_updates=False), persist_settings=False)
-    w.resize(1200, 760)
-    w.show()
-    settle(w)
-    yield w
-    w.settings_page.drafts.clear()
-    w.settings_page.original = w.settings_page.document.text
-    w.logs_page.timer.stop()
-    assert w.tasks.wait_for_idle()
-    w.close()
-    qapp.processEvents()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    theme.apply_theme(qapp, "vice-dusk")
+    proc_self = subprocess.run(
+        [sys.executable, "-m", "vise_manager", "--self-test"],
+        cwd=str(root),
+        env={**subprocess.os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc_self.returncode == 0, proc_self.stdout + proc_self.stderr
+    assert "self-test OK" in proc_self.stdout
 
 
-def settle(window):
-    assert window.tasks.wait_for_idle(5000)
-    QApplication.processEvents()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+def test_release_notes_highlights_and_html_skip_raw_tables() -> None:
+    raw_md = (
+        "# VISE v0.9.10 Release Notes\n\n"
+        "| Download | File | Who It's For |\n"
+        "|---|---|---|\n"
+        "| Windows | `VISE-Runner-Bundle-0.9.10-windows-x64.zip` | Players |\n\n"
+        "## Highlights\n"
+        "- **HUSTLER2 native mode** auto-detected in Darner and LarpSandwich.\n"
+        "- Fixed `ViceHook.dll` reload cleanup on the script thread.\n"
+        "- Added [VISE Manager](https://github.com/letilav0/VISE) desktop app.\n"
+    )
+    highlights = extract_release_highlights(raw_md)
+    assert len(highlights) == 3
+    assert "HUSTLER2 native mode" in highlights[0]
+    assert not any("|" in item for item in highlights)
+
+    rendered = render_release_notes_html(raw_md)
+    assert "<h2>VISE v0.9.10 Release Notes</h2>" in rendered
+    assert "<strong>HUSTLER2 native mode</strong>" in rendered
+    assert "| Download |" not in rendered
+    assert 'data-external="https://github.com/letilav0/VISE"' in rendered
 
 
-def release():
-    return ReleaseInfo("v0.9.10", "0.9.10", notes="## Improvements\n- Faster reloads\n- Better compatibility",
-                       asset_name="VISE-Runner-Bundle-0.9.10-windows-x64.zip",
-                       asset_url="https://example.invalid/bundle.zip")
+def test_bridge_state_selection_and_preferences(tmp_path: Path, make_runner) -> None:
+    r1 = make_runner("bogdy_v3", version="0.9.8")
+    r2 = make_runner("vodka", version="0.9.10")
+    installs = [
+        RunnerInstall(id="bogdy-v3", launcher="Bogdy", label="VIctory/Bogdy v3.0.0 (selected)", runner_dir=r1, runner_exe=r1 / "larp.exe"),
+        RunnerInstall(id="vodka", launcher="VODKA", label="VODKA", runner_dir=r2, runner_exe=r2 / "larp.exe"),
+    ]
+    release = ReleaseInfo(
+        tag="v0.9.10",
+        version="0.9.10",
+        html_url="https://github.com/letilav0/VISE/releases/tag/v0.9.10",
+        notes="- Faster startup\n- Cleaner UI",
+        asset_name="VISE-Runner-Bundle-0.9.10-windows-x64.zip",
+        asset_size=17_800_000,
+    )
+    mrel = ManagerReleaseInfo(
+        tag="v1.0.1",
+        version="1.0.1",
+        asset_name="VISE-Manager-1.0.1-windows-x64.zip",
+        asset_url="https://example.invalid/manager.zip",
+        html_url="https://github.com/letilav0/VISE/releases/tag/v1.0.1",
+    )
+    settings_path = tmp_path / "settings.json"
+    bridge = ManagerBridge(
+        settings=ManagerSettings(),
+        persist_settings=True,
+        settings_path=settings_path,
+        work_dir=tmp_path / "work",
+        detect_fn=lambda _env=None: list(installs),
+        fetch_release_fn=lambda: release,
+        fetch_manager_release_fn=lambda: mrel,
+        running_processes_fn=lambda _dir: [],
+    )
+
+    state = bridge.get_state()
+    assert state["active_id"] == "bogdy-v3"
+    assert state["installs"][0]["title"] == "VIctory/Bogdy v3.0.0"
+    assert state["installs"][0]["is_default"] is True
+
+    # Check updates synchronously
+    res = bridge.check_updates(synchronous=True)
+    assert res["ok"] is True
+    assert res["state"]["release"]["version"] == "0.9.10"
+    assert res["state"]["manager_release"]["version"] == "1.0.1"
+    assert res["state"]["installs"][0]["needs_update"] is True
+    assert res["state"]["installs"][1]["needs_update"] is False
+
+    # Dismiss manager banner
+    res_dismiss = bridge.dismiss_manager_update()
+    assert res_dismiss["state"]["manager_release"] is None
+
+    # Switch runner & theme persistence
+    sel = bridge.select_runner("vodka")
+    assert sel["ok"] is True
+    assert sel["state"]["active_id"] == "vodka"
+
+    pref = bridge.update_preferences({"theme": "midnight", "auto_check_updates": False})
+    assert pref["ok"] is True
+    assert pref["state"]["settings"]["theme"] == "midnight"
+    assert pref["state"]["settings"]["auto_check_updates"] is False
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert saved["theme"] == "midnight"
+    assert saved["auto_check_updates"] is False
 
 
-@pytest.mark.parametrize("index", range(5))
-def test_construct_and_navigate_all_views(window, index):
-    window.nav_buttons[index].click()
-    settle(window)
-    assert window.stack.currentIndex() == index
-    assert window.nav_buttons[index].isChecked()
-    assert sum(b.isChecked() for b in window.nav_buttons) == 1
-    assert window.pages[index].width() > 900
-    assert window.pages[index].height() > 600
-    assert window.pages[index].isVisible()
-    assert not window.grab().isNull()
-    assert not window.activity_dialog.isVisible()
+def test_bridge_mod_upload_install_and_toggle(tmp_path: Path, make_runner) -> None:
+    runner_dir = make_runner("runner_mods", version="0.9.10")
+    install = RunnerInstall(id="r1", launcher="Custom", label="Test Runner", runner_dir=runner_dir, is_custom=True)
+    bridge = ManagerBridge(
+        settings=ManagerSettings(),
+        persist_settings=False,
+        work_dir=tmp_path / "work",
+        detect_fn=lambda _env=None: [install],
+    )
 
+    payload = base64.b64encode(b"-- test luau script\nprint('hi')\n").decode("ascii")
+    res = bridge.install_mod_upload("hello_world.luau", payload)
+    assert res["ok"] is True
+    assert any("hello_world.luau" in p for p in res["installed"])
 
-def test_empty_installation_state(qapp, monkeypatch):
-    monkeypatch.setattr(runners, "detect_runners", lambda: [])
-    w = MainWindow(ManagerSettings(), persist_settings=False)
-    assert w.active_runner is None
-    assert not w.mods_page.dropzone.isEnabled()
-    assert not w.settings_page.stack.widget(0).isEnabled()
-    for index in range(5):
-        w.navigate(index)
-    w.close()
+    mods = bridge.get_mods()
+    names = [s["name"] for s in mods["scripts"]]
+    assert "hello_world.luau" in names
 
+    toggled = bridge.toggle_script("hello_world.luau", False)
+    assert toggled["ok"] is True
+    assert toggled["enabled"] is False
+    assert (runner_dir / "scripts" / ".disabled" / "hello_world.luau").is_file()
 
-def test_add_switch_remove_custom_runner(window, make_runner):
-    first = window.active_runner
-    second = make_runner("second")
-    window.add_runner(second)
-    settle(window)
-    assert len(window.installs) == 2
-    assert window.active_runner.runner_dir == second
-    assert window.settings_page.path == second / "vise.ini"
-    assert window.logs_page.runner.runner_dir == second
-    assert str(second) in window.settings.custom_runners
-    window.runner_combo.setCurrentIndex(0)
-    settle(window)
-    assert window.active_runner.id == first.id
-    window.runner_combo.setCurrentIndex(1)
-    settle(window)
-    window.remove_custom_runner()
-    settle(window)
-    assert window.active_runner.id == first.id
-    assert not window.settings.custom_runners
-    assert second.is_dir()
-
-
-def test_duplicate_runner_not_added(window):
-    window.add_runner(window.active_runner.runner_dir)
-    assert len(window.installs) == 1
-    assert not window.settings.custom_runners
-
-
-def test_invalid_runner_nonmodal_error(window, tmp_path):
-    window.add_runner(tmp_path / "absent")
-    assert "does not exist" in window.last_error
-    assert window.error_banner.isVisible()
-    assert len(window.installs) == 1
-
-
-def test_refresh_preserves_selection(window, make_runner):
-    second = make_runner("second")
-    window.add_runner(second)
-    window.refresh_runners()
-    settle(window)
-    assert window.active_runner.runner_dir == second
-
-
-def test_preselect_cli_runner(qapp, monkeypatch, make_runner):
-    path = make_runner("preselected")
-    monkeypatch.setattr(runners, "detect_runners", lambda: [])
-    w = MainWindow(ManagerSettings(), persist_settings=False, preselect_runner=str(path))
-    settle(w)
-    assert w.active_runner.runner_dir == path
-    w.close()
-
-
-@pytest.mark.parametrize("name,index", [("midnight", 1), ("vice-dusk", 0)])
-def test_live_theme_and_settings_persistence(window, qapp, name, index):
-    window.persist_settings = True
-    window.settings_page.theme_combo.setCurrentIndex(index)
-    window.set_theme(name)
-    window.settings_page.auto_check.setChecked(True)
-    assert qapp.property("theme") == name
-    saved = load_settings(default_settings_path())
-    assert saved.theme == name
-    assert saved.auto_check_updates
-    assert theme.app_icon_path().is_file()
-
-
-def test_toggle_keyboard_focus_and_icons(qapp):
-    switch = ToggleSwitch(False, "Enable feature")
-    assert switch.focusPolicy() == Qt.StrongFocus
-    assert switch.accessibleName() == "Enable feature"
-    switch.click()
-    assert switch.isChecked()
-    switch.setEnabled(False)
-    switch.click()
-    assert switch.isChecked()
-    for name in ("overview", "mods", "presets", "settings", "logs", "play", "download", "upload", "folder", "copy", "refresh", "plus", "more", "chevron", "check", "close", "search", "script", "external", "activity", "warning", "trash", "vise"):
-        assert not icon(name).pixmap(20, 20).isNull()
-    assert QFontDatabase().families()
-
-
-def test_release_notes_remove_tables_and_escape_html(window, monkeypatch):
-    notes = "## Highlights\n- **Faster** reloads\n| Download | File |\n|---|---|\n| Windows | archive.zip |\n<script>unsafe()</script>\n[Details](https://example.invalid)\n```\nboilerplate\n```"
-    formatted = release_notes_html(notes)
-    assert "<script>" not in formatted
-    assert "&lt;script&gt;" in formatted
-    assert "|" not in formatted
-    assert "archive.zip" not in formatted
-    assert "boilerplate" not in formatted
-    assert "Faster reloads" in release_highlights(notes)
-    info = release()
-    info.notes = notes
-    window.release = info
-    called = []
-    monkeypatch.setattr(ReleaseNotesDialog, "exec_", lambda self: called.append(self.windowTitle()))
-    window.show_release_notes()
-    assert called == ["Release notes"]
-
-
-def test_activity_drawer_is_on_demand(window):
-    window.activity("Installed a mod")
-    assert not window.activity_dialog.isVisible()
-    window.show_activity()
-    assert window.activity_dialog.isVisible()
-    assert "Installed a mod" in window.activity_log.toPlainText()
-
-
-def test_task_callbacks_on_ui_thread_and_close_waits(window, monkeypatch):
-    gate = threading.Event()
-    seen = []
-
-    def work(progress):
-        seen.append(QThread.currentThread() != QApplication.instance().thread())
-        gate.wait(2)
-        return 7
-
-    window.run_task("Test operation", work, lambda value: seen.append(QThread.currentThread() == QApplication.instance().thread()))
-    assert not window.run_task("Duplicate", lambda p: None)
-    window.close()
-    assert window.isVisible()
-    assert window.closing
-    gate.set()
-    settle(window)
-    window.close()
-    assert seen == [True, True]
-    assert not window.isVisible()
-
-
-@pytest.mark.parametrize("flag,expected", [("--version", f"VISE Manager {APP_VERSION}"), ("--self-test", "self-test OK")])
-def test_cli_subprocess(tmp_path, flag, expected):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", QT_QPA_PLATFORM="offscreen", LOCALAPPDATA=str(tmp_path / "appdata"))
-    result = subprocess.run([sys.executable, "-m", "vise_manager", flag], cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr
-    assert expected in result.stdout
-    assert not (tmp_path / "appdata" / "VISE" / "manager.json").exists()
-
-
-def test_self_test_never_calls_network_or_modals(qapp, monkeypatch):
-    from vise_manager import app
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Self-test attempted an external interaction")
-
-    monkeypatch.setattr(updater, "fetch_latest_release", forbidden)
-    monkeypatch.setattr(self_update, "fetch_latest_manager_release", forbidden)
-    monkeypatch.setattr(QMessageBox, "question", forbidden)
-    monkeypatch.setattr(QDialog, "exec_", forbidden)
-    monkeypatch.setattr(runners, "detect_runners", lambda: [])
-    assert app.main(["--self-test"]) == 0
-
-
-def test_launch_uses_runner_working_directory(window, monkeypatch):
-    calls = []
-    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: calls.append((args, kw)))
-    window.launch_active()
-    assert calls[0][0] == [str(window.active_runner.runner_exe)]
-    assert calls[0][1]["cwd"] == str(window.active_runner.runner_dir)
-
-
-def test_copy_path_and_shortcuts(window, qapp):
-    path = window.active_runner.runner_dir
-    window.copy_path(path)
-    assert qapp.clipboard().text() == str(path)
-    assert {s.key().toString() for s in window.shortcuts} == {"Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "F5", "Ctrl+S", "Ctrl+Q"}
+    proxy = bridge.set_proxy_enabled(False)
+    assert proxy["ok"] is True
+    assert proxy["enabled"] is False
+    assert (runner_dir / "xinput1_4.dll.off").is_file()

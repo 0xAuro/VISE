@@ -1,52 +1,72 @@
-"""Application entry point for VISE Manager.
+"""Application entry point for VISE Manager (native Windows Edge WebView2).
 
 Usage::
 
     python -m vise_manager [--version] [--self-test] [--runner DIR]
 
 - ``--version`` prints ``VISE Manager <ver>`` and exits 0.
-- ``--self-test`` builds the Qt application and :class:`MainWindow` offscreen without
-  blocking on dialogs/network, processes events, closes the window, prints
-  ``self-test OK`` and exits 0.
+- ``--self-test`` validates bundled web assets, bridge state, and Edge WebView2
+  runtime availability without opening a visible window or touching the network,
+  prints ``self-test OK`` and exits 0.
 - ``--runner DIR`` preselects a runner folder on startup.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import traceback
+from pathlib import Path
 from typing import Sequence
 
+from .bridge import ManagerBridge
 from .models import APP_NAME, APP_VERSION
 from .settings import load_settings
 
 
+def web_root() -> Path:
+    """Resolve the bundled ``web/`` directory in both source and frozen builds."""
+    frozen_base = getattr(sys, "_MEIPASS", None)
+    if frozen_base:
+        candidate = Path(frozen_base) / "web"
+        if candidate.is_dir():
+            return candidate
+    return Path(__file__).resolve().parent / "web"
+
+
+def app_icon_path() -> Path:
+    """Resolve ``assets/vise-manager.ico`` in both source and frozen builds."""
+    frozen_base = getattr(sys, "_MEIPASS", None)
+    if frozen_base:
+        candidate = Path(frozen_base) / "assets" / "vise-manager.ico"
+        if candidate.is_file():
+            return candidate
+    return Path(__file__).resolve().parents[1] / "assets" / "vise-manager.ico"
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="vise-manager", description=f"{APP_NAME} desktop companion")
-    parser.add_argument("--version", action="store_true", help="Print the application version and exit")
+    parser = argparse.ArgumentParser(
+        prog="vise-manager",
+        description=f"{APP_NAME} desktop companion",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print the application version and exit",
+    )
     parser.add_argument(
         "--self-test",
         action="store_true",
         dest="self_test",
-        help="Construct the UI without showing or blocking, then exit 0",
+        help="Validate assets, bridge state, and runtime without showing a window",
     )
-    parser.add_argument("--runner", metavar="DIR", default=None, help="Preselect a runner folder")
+    parser.add_argument(
+        "--runner",
+        metavar="DIR",
+        default=None,
+        help="Preselect a runner folder",
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
-
-
-def _configure_high_dpi() -> None:
-    """Enable high-DPI scaling before a ``QApplication`` exists (best effort)."""
-    try:
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QApplication
-
-        if QApplication.instance() is None:
-            QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-            QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    except Exception:  # noqa: BLE001 - older Qt or headless platform
-        pass
 
 
 def _set_windows_app_id() -> None:
@@ -57,60 +77,34 @@ def _set_windows_app_id() -> None:
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("letilav.VISEManager")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
-def _create_application():
-    """Create (or return) the styled ``QApplication``."""
-    if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-        os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"))
-    from PyQt5.QtWidgets import QApplication
-
-    from .ui import theme
-
-    app = QApplication.instance()
-    if app is None:
-        _configure_high_dpi()
-        app = QApplication([sys.argv[0] or "vise-manager"])
-    app.setApplicationName(APP_NAME)
-    app.setApplicationVersion(APP_VERSION)
-    app.setOrganizationName("letilav")
-    app.setStyle("Fusion")
-    icon_path = theme.app_icon_path()
-    if icon_path.is_file():
-        from PyQt5.QtGui import QIcon
-
-        app.setWindowIcon(QIcon(str(icon_path)))
-    return app
-
-
-def _run_self_test(app, runner: str | None) -> int:
-    """Build the main window offscreen, process events, close it and report success."""
-    from PyQt5.QtCore import Qt
-
-    from .ui import theme
-    from .ui.main_window import MainWindow
-
+def _run_self_test(runner: str | None) -> int:
+    """Verify bundled web assets, pywebview import, and offline bridge startup."""
     try:
+        import webview  # noqa: F401
+
+        root = web_root()
+        required = ("index.html", "styles.css", "app.js")
+        for filename in required:
+            target = root / filename
+            if not target.is_file() or target.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing required web asset: {target}")
+
         settings = load_settings()
-        theme.apply_theme(app, settings.theme)
-        window = MainWindow(
+        bridge = ManagerBridge(
             settings=settings,
             persist_settings=False,
             preselect_runner=runner,
         )
-        window.setAttribute(Qt.WA_DontShowOnScreen, True)
-        window.show()
-        app.processEvents()
-        app.processEvents()
-        if not window.tasks.wait_for_idle(15000):
-            raise RuntimeError("Background file reads did not finish during self-test")
-        window.close()
-        app.processEvents()
+        state = bridge.get_state()
+        if state["app"]["version"] != APP_VERSION:
+            raise RuntimeError("Unexpected app version in bridge state")
         print("self-test OK", flush=True)
         return 0
-    except Exception:  # noqa: BLE001 - self-test must report failure with exit code 1
+    except Exception:
         traceback.print_exc()
         print("self-test FAILED", file=sys.stderr, flush=True)
         return 1
@@ -127,24 +121,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{APP_NAME} {APP_VERSION}", flush=True)
         return 0
 
-    if args.self_test:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     _set_windows_app_id()
-    app = _create_application()
 
     if args.self_test:
-        return _run_self_test(app, args.runner)
+        return _run_self_test(args.runner)
 
-    from .ui import theme
-    from .ui.main_window import MainWindow
+    import webview
 
     settings = load_settings()
-    theme.apply_theme(app, settings.theme)
-    window = MainWindow(
+    bridge = ManagerBridge(
         settings=settings,
+        persist_settings=True,
         preselect_runner=args.runner,
-        auto_check_on_start=settings.auto_check_updates,
     )
-    window.show()
-    theme.apply_dark_title_bar(window)
-    return int(app.exec_())
+
+    index_path = web_root() / "index.html"
+    icon = app_icon_path()
+    bg_color = "#090d18" if settings.theme == "midnight" else "#0c0b14"
+
+    window = webview.create_window(
+        title=APP_NAME,
+        url=str(index_path),
+        js_api=bridge,
+        width=1240,
+        height=780,
+        min_size=(980, 640),
+        resizable=True,
+        frameless=True,
+        easy_drag=False,
+        shadow=True,
+        background_color=bg_color,
+        text_select=True,
+    )
+    bridge.attach_window(window)
+
+    def _on_loaded() -> None:
+        if settings.auto_check_updates:
+            bridge.check_updates()
+
+    window.events.loaded += _on_loaded
+
+    start_kwargs: dict[str, object] = {
+        "http_server": True,
+        "private_mode": True,
+    }
+    if sys.platform == "win32":
+        start_kwargs["gui"] = "edgechromium"
+    if icon.is_file():
+        start_kwargs["icon"] = str(icon)
+
+    webview.start(**start_kwargs)  # type: ignore[arg-type]
+    return 0

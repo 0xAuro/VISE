@@ -280,7 +280,7 @@ jobs:
           python-version: '3.13'
       - name: Install VISE Manager build dependencies
         shell: pwsh
-        run: python -m pip install --upgrade pip PyQt5 pyinstaller pytest
+        run: python -m pip install --upgrade pip pywebview pyinstaller pytest
       - name: Test, build, self-test, and zip VISE Manager
         shell: pwsh
         run: |
