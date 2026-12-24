@@ -43,7 +43,7 @@ int main(int argc, char** argv)
     const vise_textures::TargetImage target{true, reinterpret_cast<std::uintptr_t>(image),
                                           image_size, 0x6AF783D4u, "1.0.2.1"};
     int failures = 0;
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int scenario = 0; scenario < 4; ++scenario) {
         if (scenario == 1) {
             std::ofstream invalid(textures / "broken.dgtex", std::ios::binary);
             invalid << "invalid texture";
@@ -51,7 +51,20 @@ int main(int argc, char** argv)
             fs::remove(textures / "broken.dgtex");
             fs::remove(textures);
         }
-        vise_textures::start(runner, target);
+        fs::path active_runner = runner;
+        if (scenario == 3) {
+            // VODKA lives in LocalAppData with stock data on a separate path.
+            active_runner = root / "Local" / "VODKA";
+            fs::create_directories(active_runner / "mods" / "textures");
+            std::ofstream(active_runner / "mods" / "textures" / "broken.dgtex") << "invalid";
+            fs::create_directories(root / "app.skuza.vodka");
+            std::ofstream config(root / "app.skuza.vodka" / "launcher-config.json");
+            config << R"({"paths":{"gameDir":")" << (root / "game").generic_string() << R"("}})";
+            config.close();
+            if (!config || !SetEnvironmentVariableW(L"APPDATA", root.c_str())) return 1;
+            SetEnvironmentVariableW(L"VISE_GAME_DIR", nullptr);
+        }
+        vise_textures::start(active_runner, target);
         vise_textures::tick();
         Sleep(30);
         vise_textures::stop();
@@ -61,10 +74,10 @@ int main(int argc, char** argv)
         bool standby = false;
         bool game_data = false;
         for (const auto& line : logs) {
-            standby = standby || line.find(scenario == 1 ? "no texture files" : "standby: no .dgtex") != std::string::npos;
+            standby = standby || line.find((scenario == 1 || scenario == 3) ? "no texture files" : "standby: no .dgtex") != std::string::npos;
             game_data = game_data || line.find("game folder:") != std::string::npos;
         }
-        if (!standby || (scenario != 1 && game_data) || factory_calls != 0 ||
+        if (!standby || (game_data != (scenario == 1 || scenario == 3)) || factory_calls != 0 ||
             *slot != reinterpret_cast<void*>(&factory))
             ++failures;
     }

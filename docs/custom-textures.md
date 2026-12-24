@@ -5,6 +5,8 @@ VISE's built-in runtime texture-add plugin (`plugins/vise-textures.asi`) gives a
 - **`plugins/vise-textures.asi`** reads every `.dgtex` file under `<runner>/mods/textures/` at start-up and serves the added or replaced textures to the game through its DirectStorage texture-pool reads. When there are no `.dgtex` files it stays in standby and hooks nothing.
 - **`scripts/stream-texture/stream_texture.py`** turns a PNG into a `.dgtex` file using a stock texture as the format/size template, and points a cloned `.zdr` model's shader 0 texture slots at the new texture names. It is the texture companion to [`scripts/stream-prop`](custom-props.md).
 
+For a separate game installation, set `VISE_GAME_DIR` to the absolute folder containing `data/ttdb` before starting the launcher. Otherwise the plugin checks the executable folder, the runner’s sibling `game` folder, VODKA’s `gameDir` for VODKA installs, then the working directory. Check the `game folder` line in `vise.log` to confirm which location was selected.
+
 The same `.dgtex` (DGTX v2) files work with the standalone `texswap.asi` plugin, but run only one of the two plugins at a time: both hook the same DirectStorage file/queue slots on `1.0.2.1`.
 
 ## 1. Build a donor model and look at its texture slots

@@ -94,7 +94,8 @@ int test_semver_order_and_prerelease()
     CHECK(order("0.9.5", "v0.9.6") < 0);
     CHECK(order("0.9.6", "v0.9.5") > 0);
     CHECK(order("1.0.0", "v1.0.1-alpha") < 0);
-    CHECK(order("v0.10.0", "v0.9.9") > 0);
+    CHECK(order("v0.10.0", "v0.9.10") > 0);
+    CHECK(order("v0.9.10", "v0.9.9") > 0);
 
     CHECK(!is_newer_release("0.9.5", "v0.9.5"));
     CHECK(!is_newer_release("v0.9.5", "0.9.5"));

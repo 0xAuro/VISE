@@ -688,6 +688,7 @@ int test_swapchain_edge_policy()
     using vise::core::classify_overlay_queue_sighting;
     using vise::core::classify_overlay_queue_update;
     using vise::core::overlay_command_list_is_reusable;
+    using vise::core::overlay_required_fence_for_frame;
     using vise::core::same_swap_chain_identity;
 
     const int direct = 0;
@@ -720,6 +721,19 @@ int test_swapchain_edge_policy()
     if (!overlay_command_list_is_reusable(0u, 0u) || !overlay_command_list_is_reusable(4u, 4u) ||
         overlay_command_list_is_reusable(3u, 4u))
         return fail("the overlay command list must stay untouched while its fence is in flight");
+
+    // Ordinary frames only gate on the selected ring slot's fence (even when a
+    // newer submission on another slot is still in flight); backend-wide
+    // transitions (RTV format rebind / font rebuild) must drain the latest
+    // submitted fence first.
+    if (overlay_required_fence_for_frame(0u, 5u, false) != 0u ||
+        !overlay_command_list_is_reusable(4u, overlay_required_fence_for_frame(0u, 5u, false)) ||
+        overlay_required_fence_for_frame(0u, 5u, true) != 5u ||
+        overlay_command_list_is_reusable(4u, overlay_required_fence_for_frame(0u, 5u, true)) ||
+        !overlay_command_list_is_reusable(5u, overlay_required_fence_for_frame(0u, 5u, true))) {
+        return fail("overlay frame fence gating must keep per-slot reuse on normal frames "
+                    "and require full GPU drain on backend transitions");
+    }
 
     int bound_marker = 0;
     int incoming_marker = 0;
@@ -1287,6 +1301,122 @@ int run()
         }
     }
 
+    // Outside an active ImGui frame, image draws must be rejected cleanly
+    // rather than recording texture uploads onto a closed command list.
+    if (overlay.draw_image_texture("vise-menu-preview.png", 0.0f, 0.0f, 32.0f, 32.0f,
+                                   1.0f, 1.0f, 1.0f, 1.0f))
+        return fail("draw_image_texture succeeded outside an active ImGui frame");
+
+    // Regression test for frame-gen / overlapping-Present UI flicker:
+    // Stall the WARP direct queue behind an unsignaled fence so submitted
+    // overlay command lists remain in flight on the GPU, then issue back-to-back
+    // Presents. Per-slot command lists across the 8-slot ring must keep
+    // rendering without skipping frames while earlier slots are in flight.
+    {
+        ComPtr<ID3D12Fence> blocker_fence;
+        hr = dx12.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&blocker_fence));
+        if (FAILED(hr))
+            return fail_hr("CreateFence (overlap blocker)", hr);
+        struct BlockerReleaseGuard {
+            ID3D12Fence* fence = nullptr;
+            UINT64 release_value = 0u;
+            ~BlockerReleaseGuard()
+            {
+                if (fence != nullptr)
+                    (void)fence->Signal(release_value);
+            }
+        } release_blocker{blocker_fence.Get(), 2u};
+
+        hr = dx12.wait_for_gpu();
+        if (FAILED(hr))
+            return fail_hr("wait_for_gpu before overlapping-present regression test", hr);
+
+        hr = dx12.command_queue->Wait(blocker_fence.Get(), 1u);
+        if (FAILED(hr))
+            return fail_hr("ID3D12CommandQueue::Wait (overlap blocker)", hr);
+
+        const uint64_t frames_before_overlap = overlay.stats().frames_rendered;
+        // Issue kBufferCount back-to-back Presents while the queue is stalled
+        // behind blocker_fence=1. A single shared command list gated by one
+        // global fence would skip the second Present and cause HUD flicker.
+        for (UINT i = 0u; i < kBufferCount; ++i) {
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (overlapping in-flight frame)", hr);
+        }
+        const Dx12ImGuiStats overlap_stats = overlay.stats();
+        if (overlap_stats.frames_rendered != frames_before_overlap + kBufferCount ||
+            FAILED(overlap_stats.last_hr)) {
+            return fail("overlapping Presents while a prior overlay draw is in flight "
+                        "skipped frames (UI flicker regression)");
+        }
+
+        hr = blocker_fence->Signal(1u);
+        if (FAILED(hr))
+            return fail_hr("ID3D12Fence::Signal (overlap blocker release)", hr);
+        hr = dx12.wait_for_gpu();
+        if (FAILED(hr))
+            return fail_hr("wait_for_gpu after overlapping-present regression test", hr);
+        if (const int rc = verify_device_healthy(dx12.device.Get(), "overlapping presents"); rc != 0)
+            return rc;
+
+        // Pending custom font rebuilds must still drain all in-flight overlay
+        // submissions instead of letting per-slot draws starve rebuild_custom_fonts().
+        if (state.font_available) {
+            hr = dx12.command_queue->Wait(blocker_fence.Get(), 2u);
+            if (FAILED(hr))
+                return fail_hr("ID3D12CommandQueue::Wait (font drain blocker)", hr);
+
+            const uint64_t frames_before_font = overlay.stats().frames_rendered;
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (in-flight before pending font rebuild)", hr);
+            if (overlay.stats().frames_rendered != frames_before_font + 1u)
+                return fail("expected in-flight frame before font rebuild to render");
+
+            const uint32_t drain_font_id = overlay.load_font("fonts/custom.ttf", 22.0f);
+            if (drain_font_id == 0u)
+                return fail("load_font failed during font-drain regression test");
+
+            // While the prior submission is still blocked on the GPU, the next
+            // Present must skip submitting new work so the GPU can drain.
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (skipped while draining for font rebuild)", hr);
+            if (overlay.stats().frames_rendered != frames_before_font + 1u) {
+                return fail("overlay submitted a new frame while draining GPU for a pending "
+                            "font rebuild");
+            }
+
+            hr = blocker_fence->Signal(2u);
+            release_blocker.fence = nullptr;
+            if (FAILED(hr))
+                return fail_hr("ID3D12Fence::Signal (font drain release)", hr);
+            hr = dx12.wait_for_gpu();
+            if (FAILED(hr))
+                return fail_hr("wait_for_gpu after font drain release", hr);
+
+            // Once drained, the next Present must rebuild the font atlas and resume rendering.
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (resumed after font rebuild drain)", hr);
+            if (overlay.stats().frames_rendered != frames_before_font + 2u ||
+                overlay.custom_font(drain_font_id) == nullptr) {
+                return fail("font rebuild did not complete once in-flight overlay frames drained");
+            }
+            if (const int rc = verify_device_healthy(dx12.device.Get(), "font rebuild drain"); rc != 0)
+                return rc;
+        } else {
+            hr = blocker_fence->Signal(2u);
+            release_blocker.fence = nullptr;
+            if (FAILED(hr))
+                return fail_hr("ID3D12Fence::Signal (blocker cleanup)", hr);
+        }
+    }
+
+    const uint32_t c_callbacks_before_uninstall = state.c_render_callbacks;
+    const uint32_t cpp_callbacks_before_uninstall = state.cpp_render_callbacks;
+
     // A key callback still running on another thread when the overlay tears
     // down: uninstall must wait for it before the renderer goes. A WM_NCDESTROY
     // unhook from inside the detour must not wait for its own call.
@@ -1336,7 +1466,8 @@ int run()
         return fail_hr("Present (post-uninstall)", hr);
     if (const int rc = verify_device_healthy(dx12.device.Get(), "post-uninstall"); rc != 0)
         return rc;
-    if (state.c_render_callbacks != 3u || state.cpp_render_callbacks != 3u)
+    if (state.c_render_callbacks != c_callbacks_before_uninstall ||
+        state.cpp_render_callbacks != cpp_callbacks_before_uninstall)
         return fail("overlay callbacks ran after uninstall()");
 
     session.stop();

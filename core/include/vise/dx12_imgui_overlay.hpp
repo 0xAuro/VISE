@@ -243,6 +243,21 @@ constexpr bool overlay_command_list_is_reusable(std::uint64_t completed_fence,
     return completed_fence >= list_fence;
 }
 
+// Normal frames only need the selected ring slot's own fence to complete so
+// back-to-back presents (e.g. under frame generation) can record into free
+// slots without flickering. Backend-wide transitions (RTV format rebind or
+// custom font atlas rebuild) tear down shared ImGui DX12 resources and must
+// wait for the latest submitted overlay fence to drain.
+constexpr std::uint64_t overlay_required_fence_for_frame(
+    std::uint64_t slot_fence,
+    std::uint64_t latest_submitted_fence,
+    bool requires_gpu_drain) noexcept
+{
+    if (!requires_gpu_drain)
+        return slot_fence;
+    return latest_submitted_fence >= slot_fence ? latest_submitted_fence : slot_fence;
+}
+
 // Kerosene and Streamline wrap IDXGISwapChain. The wrapper pointer and a
 // QueryInterface pointer can differ while IUnknown identity matches.
 constexpr bool same_swap_chain_identity(const void* bound,
@@ -755,7 +770,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
     std::atomic<UINT64> next_fence_value_{0u};
-    UINT64 command_list_fence_ = 0u;
     UINT rtv_descriptor_size_ = 0u;
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};
@@ -784,6 +798,7 @@ private:
     DXGI_FORMAT hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
     std::array<FrameSlot, max_buffers> buffers_{};
     std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, frame_ring_size> frame_allocators_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>, frame_ring_size> frame_command_lists_{};
     std::array<UINT64, frame_ring_size> imgui_frame_fences_{};
     uint32_t buffer_count_ = 0u;
     uint32_t imgui_frames_in_flight_ = 0u;

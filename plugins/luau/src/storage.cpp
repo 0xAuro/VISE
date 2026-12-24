@@ -790,11 +790,13 @@ bool atomic_replace_file(const std::filesystem::path& tmp_path,
     // indexer opening the new save holds it for a few milliseconds. Wait for
     // that, but only up to max_wait on the script tick, and never delete the
     // old save to make room.
+    // Keep the same-directory replacement atomic without forcing a disk flush
+    // on the script tick. A power loss can discard the most recent write.
     constexpr auto max_wait = std::chrono::milliseconds(50);
     const auto start = std::chrono::steady_clock::now();
     for (unsigned attempt = 0;; ++attempt) {
         if (::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                          MOVEFILE_REPLACE_EXISTING))
             return true;
         const DWORD error = ::GetLastError();
         if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)

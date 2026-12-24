@@ -12,6 +12,9 @@
 #endif
 #include <Windows.h>
 
+#include "../../vodka_paths.hpp"
+#include "game_root.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -720,35 +723,39 @@ void worker() {
  }
 }
 
-std::filesystem::path exe_dir() {
+std::filesystem::path exe_path() {
     wchar_t path[MAX_PATH * 4u]{};
     const DWORD len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
     if (len == 0u || len >= std::size(path)) {
         return {};
     }
-    return std::filesystem::path(path).parent_path();
-}
-
-bool has_game_data(const std::filesystem::path& folder) {
-    if (folder.empty()) {
-        return false;
-    }
-    std::error_code ec;
-    return std::filesystem::is_directory(folder / L"data" / L"ttdb", ec);
+    return std::filesystem::path(path);
 }
 
 std::filesystem::path find_game_root(const std::filesystem::path& base_dir) {
-    const std::filesystem::path from_exe = exe_dir();
-    if (has_game_data(from_exe)) {
-        return from_exe;
-    }
+    namespace fs = std::filesystem;
+    const fs::path override_dir = vise::launcher::env(L"VISE_GAME_DIR");
+    if (has_game_data(override_dir)) return override_dir;
+    const auto executable = exe_path();
+    const auto exe = executable.parent_path();
+    if (has_game_data(exe)) return exe;
     if (base_dir.has_parent_path()) {
-        const std::filesystem::path sibling = base_dir.parent_path() / L"game";
-        if (has_game_data(sibling)) {
-            return sibling;
-        }
+        const auto sibling = base_dir.parent_path() / L"game";
+        if (has_game_data(sibling)) return sibling;
     }
-    return {};
+    // A separate VODKA installation may keep both the executable and mods
+    // under LocalAppData. Avoid using stale launcher settings for other runners.
+    const auto is_vodka = [](const fs::path& dir) {
+        return _wcsicmp(dir.filename().c_str(), L"VODKA") == 0;
+    };
+    if (is_vodka(base_dir) || is_vodka(exe) ||
+        _wcsicmp(executable.filename().c_str(), L"vodka.exe") == 0) {
+        const fs::path configured = vise::launcher::vodkaFolder();
+        if (has_game_data(configured)) return configured;
+    }
+    std::error_code ec;
+    const auto cwd = fs::current_path(ec);
+    return !ec && has_game_data(cwd) ? cwd : fs::path{};
 }
 
 bool read_small_file(const std::filesystem::path& path, std::vector<std::uint8_t>& out) {
@@ -887,7 +894,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     g_game = target.base;
     const std::filesystem::path game_root = find_game_root(base_dir);
     if (!has_game_data(game_root)) {
-        log_line("game folder was not found beside the executable or the runner; standby (nothing hooked)");
+        log_line("game folder not found; set VISE_GAME_DIR to the folder containing data/ttdb; standby (nothing hooked)");
         return;
     }
     log_line("game folder: " + narrow(game_root.wstring()));

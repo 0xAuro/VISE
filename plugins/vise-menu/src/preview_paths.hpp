@@ -1,46 +1,10 @@
 #pragma once
 #include <windows.h>
 #include <string>
-#include <cstdio>
+#include "../../vodka_paths.hpp"
 namespace vise_menu::art {
-inline std::wstring env(const wchar_t* name) {
-    const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
-    if (!n || n > 32768) return {};
-    std::wstring s(n, 0);
-    const DWORD len = GetEnvironmentVariableW(name, s.data(), n);
-    if (len >= n) return {};
-    s.resize(len);
-    return s;
-}
-
-// Vodka keeps the game in a separate directory. Read just the gameDir
-// string from its local launcher settings. Never modify launcher settings.
-inline std::wstring vodkaFolder() {
-    const auto app = env(L"APPDATA");
-    if (app.empty()) return {};
-    FILE* f = nullptr;
-    _wfopen_s(&f, (app + L"\\app.skuza.vodka\\launcher-config.json").c_str(), L"rb");
-    if (!f) return {};
-    std::string s(65536, 0);
-    const size_t read = fread(s.data(), 1, s.size(), f);
-    s.resize(read);
-    fclose(f);
-    auto pos = s.find("\"gameDir\"");
-    if (pos == s.npos || (pos = s.find(':', pos + 9)) == s.npos) return {};
-    pos = s.find_first_not_of(" \t\r\n",pos + 1);
-    if (pos == s.npos || s[pos] != '"') return {};
-    std::string path;
-    for (++pos; pos < s.size() && s[pos] != '"'; ++pos) {
-        if (s[pos] == '\\' && (++pos == s.size() || (s[pos] != '\\' && s[pos] != '/'))) return {};
-        path += s[pos];
-    }
-    if (pos == s.size() || path.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0);
-    if (!n) return {};
-    std::wstring dir(n, 0);
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), dir.data(), n);
-    return dir;
-}
+using vise::launcher::env;
+using vise::launcher::vodkaFolder;
 
 inline std::wstring under(std::wstring dir) {
     for (int i = 0; i < 5 && !dir.empty(); ++i) {

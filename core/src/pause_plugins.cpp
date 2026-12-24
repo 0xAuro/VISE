@@ -10,7 +10,8 @@
 #include <utility>
 
 #ifndef VISE_RELEASE_VERSION_STR
-#define VISE_RELEASE_VERSION_STR "0.9.8"
+#include <vise/update_reminder.hpp>
+#define VISE_RELEASE_VERSION_STR VISE_RELEASE_VERSION
 #endif
 
 namespace vise::offline {
@@ -507,8 +508,9 @@ IconId icon_lr(bool gamepad, GamepadKind kind) noexcept
     }
 }
 
-IconId icon_lb(GamepadKind kind) noexcept
+IconId icon_lb(bool gamepad, GamepadKind kind) noexcept
 {
+    if (!gamepad) return IconId::KeyQ;
     switch (kind) {
     case GamepadKind::playstation: return IconId::PsL1;
     case GamepadKind::nintendo: return IconId::SwitchL;
@@ -516,8 +518,9 @@ IconId icon_lb(GamepadKind kind) noexcept
     }
 }
 
-IconId icon_rb(GamepadKind kind) noexcept
+IconId icon_rb(bool gamepad, GamepadKind kind) noexcept
 {
+    if (!gamepad) return IconId::KeyE;
     switch (kind) {
     case GamepadKind::playstation: return IconId::PsR1;
     case GamepadKind::nintendo: return IconId::SwitchR;
@@ -620,14 +623,13 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
     text(L.right_margin, L.title_y + 8.f * s, "VISE " VISE_RELEASE_VERSION_STR, 16.f * s,
          VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.78f, 0.89f, 0.78f * alpha, VISE_TEXT_ALIGN_RIGHT);
 
-    // 3. Native compact tab bar directly beneath title with LB/RB bumper icons.
+    // 3. Native compact tab bar directly beneath title with LB/RB (or Q/E) icons.
     float tx = L.left_x;
-    if (view.gamepad) {
-        if (pause_icons::draw_icon(d, icon_lb(view.pad_kind), tx,
-                                   L.tab_y + (L.tab_h - L.bumper_sz) * 0.5f,
-                                   L.bumper_sz, 0.96f, 0.95f, 0.98f, alpha))
-            tx += L.bumper_sz + 10.f * s;
-    }
+    (void)pause_icons::draw_icon(d, icon_lb(view.gamepad, view.pad_kind), tx,
+                                 L.tab_y + (L.tab_h - L.bumper_sz) * 0.5f,
+                                 L.bumper_sz, 0.96f, 0.95f, 0.98f, alpha);
+    // Keep the tab positions aligned with mouse hit-testing even if the icon fails.
+    tx += L.bumper_sz + 10.f * s;
     const char* tab_names[2] = {"GENERAL", "ADVANCED"};
     for (uint8_t t = 0; t < 2; ++t) {
         const bool active = (view.tab == t);
@@ -646,11 +648,9 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
         }
         tx += L.tab_w + L.tab_gap;
     }
-    if (view.gamepad) {
-        (void)pause_icons::draw_icon(d, icon_rb(view.pad_kind), tx + 4.f * s,
-                                     L.tab_y + (L.tab_h - L.bumper_sz) * 0.5f,
-                                     L.bumper_sz, 0.96f, 0.95f, 0.98f, alpha);
-    }
+    (void)pause_icons::draw_icon(d, icon_rb(view.gamepad, view.pad_kind), tx + 4.f * s,
+                                 L.tab_y + (L.tab_h - L.bumper_sz) * 0.5f,
+                                 L.bumper_sz, 0.96f, 0.95f, 0.98f, alpha);
 
     // 4. Left column: pure-white bold section headers + native hairline rows.
     const auto [rows, row_count] = tab_rows(view.tab);
@@ -883,7 +883,6 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     const bool moved = input.x != state.x || input.y != state.y;
     state.x = input.x;
     state.y = input.y;
-    const bool prev_gamepad = state.gamepad;
     if (input.pad != 0) {
         state.gamepad = true;
         state.pad_kind = input.pad_kind;
@@ -917,7 +916,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
 
         // Mouse tab hit-testing (use the layout from the previous painted frame).
         if (click) {
-            float tx = L.left_x + (prev_gamepad ? (L.bumper_sz + 10.f * L.s) : 0.f);
+            float tx = L.left_x + L.bumper_sz + 10.f * L.s;
             for (uint8_t t = 0; t < 2; ++t) {
                 const Rect tr{tx, L.tab_y, L.tab_w, L.tab_h};
                 if (tr.contains(input)) {
@@ -929,12 +928,16 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             }
         }
 
-        if (pressed & Input::lb) {
-            state.settings_tab = (state.settings_tab == 0) ? 1 : 0;
-            state.settings_row = 0;
-        } else if (pressed & Input::rb) {
-            state.settings_tab = (state.settings_tab == 1) ? 0 : 1;
-            state.settings_row = 0;
+        const auto tab_press = pressed & (Input::lb | Input::rb);
+        if (tab_press) {
+            // SDL and XInput can report the same bumper on successive frames.
+            // Q/E share the action bits but are independent keyboard presses.
+            const bool bumper = (tab_press & input.pad) != 0 && !(tab_press & input.held);
+            if (!bumper || now >= state.settings_tab_at) {
+                state.settings_tab = (state.settings_tab == 0) ? 1 : 0;
+                state.settings_row = 0;
+                if (bumper) state.settings_tab_at = now + 180;
+            }
         } else if (move == Input::up) {
             state.settings_row = (state.settings_row + row_count - 1) % row_count;
         } else if (move == Input::down) {
@@ -1119,6 +1122,7 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
         } else if (accept && state.settings_selected && has_settings) {
             state.settings_open = true;
             state.settings_opened_at = now;
+            state.settings_tab_at = 0;
             state.settings_tab = 0;
             state.settings_row = 0;
             state.repeat = 0;

@@ -124,14 +124,12 @@ offline::Core::PauseInput sample_pause_input(const vise_draw_api_v1& draw) noexc
     if (!window || !GetWindowThreadProcessId(window, &pid) || pid != GetCurrentProcessId())
         return input;
 
-    const SdlSample sdl = sdl_sample();
-    input.pad = sdl.buttons;
-    input.pad_kind = sdl.kind;
-    input.pad_connected = sdl.connected;
-
-    // Skip XInput probing when SDL3 already sees a controller; otherwise gate disconnected
-    // slots with a 2-second cooldown to avoid synchronous empty-slot stalls on Windows.
-    if (!sdl.connected) {
+    // Poll XInput directly for Xbox controllers with a 2-second empty-slot cooldown so
+    // connected Xbox pads read live hardware state (especially quick LB/RB bumper taps)
+    // without SDL3 event-pump lag, while disconnected slots never stall the Present thread.
+    uint32_t xi_buttons = 0;
+    bool xi_connected = false;
+    {
         static std::array<uint64_t, XUSER_MAX_COUNT> next_probe_ms{};
         const uint64_t now_ms = GetTickCount64();
         for (DWORD index = 0; index < XUSER_MAX_COUNT; ++index) {
@@ -143,22 +141,39 @@ offline::Core::PauseInput sample_pause_input(const vise_draw_api_v1& draw) noexc
                 continue;
             }
             next_probe_ms[index] = 0;
-            input.pad_connected = true;
-            input.pad_kind = Input::GamepadKind::xbox;
+            xi_connected = true;
             const auto& pad = state.Gamepad;
             if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_UP) || pad.sThumbLY > 14000)
-                input.pad |= Input::up;
+                xi_buttons |= Input::up;
             if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) || pad.sThumbLY < -14000)
-                input.pad |= Input::down;
+                xi_buttons |= Input::down;
             if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) || pad.sThumbLX < -14000)
-                input.pad |= Input::left;
+                xi_buttons |= Input::left;
             if ((pad.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) || pad.sThumbLX > 14000)
-                input.pad |= Input::right;
-            if (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) input.pad |= Input::lb;
-            if (pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) input.pad |= Input::rb;
-            if (pad.wButtons & XINPUT_GAMEPAD_A) input.pad |= Input::accept;
-            if (pad.wButtons & XINPUT_GAMEPAD_B) input.pad |= Input::back;
+                xi_buttons |= Input::right;
+            if (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) xi_buttons |= Input::lb;
+            if (pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) xi_buttons |= Input::rb;
+            if (pad.wButtons & XINPUT_GAMEPAD_A) xi_buttons |= Input::accept;
+            if (pad.wButtons & XINPUT_GAMEPAD_B) xi_buttons |= Input::back;
         }
+    }
+
+    const SdlSample sdl = sdl_sample();
+    if (xi_connected && sdl.connected) {
+        input.pad_connected = true;
+        input.pad = xi_buttons | sdl.buttons;
+        if (sdl.kind != Input::GamepadKind::xbox && (sdl.buttons != 0 || xi_buttons == 0))
+            input.pad_kind = sdl.kind;
+        else
+            input.pad_kind = Input::GamepadKind::xbox;
+    } else if (xi_connected) {
+        input.pad_connected = true;
+        input.pad = xi_buttons;
+        input.pad_kind = Input::GamepadKind::xbox;
+    } else {
+        input.pad = sdl.buttons;
+        input.pad_kind = sdl.kind;
+        input.pad_connected = sdl.connected;
     }
     const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     if (down(VK_UP) || down('W')) input.held |= Input::up;

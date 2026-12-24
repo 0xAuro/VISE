@@ -1,4 +1,6 @@
 #include "dgtex.hpp"
+#include "game_root.hpp"
+#include "../../vodka_paths.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
 #include "residency.hpp"
@@ -515,6 +517,16 @@ void test_pool_io_roundtrip() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "data" / "ttdb" / "props", ec);
+    using vise::launcher::game_dir_utf8;
+    check(game_dir_utf8(R"({"paths":{"gameDir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "VODKA path with escaped backslashes");
+    check(game_dir_utf8(R"({"gameDir": "D:\/games"})") == "D:/games", "escaped slash");
+    check(game_dir_utf8(R"({"gameDir":null})").empty(), "null gameDir ignored");
+    check(game_dir_utf8(R"({"gameDir":"bad\)").empty(), "truncated launcher path ignored");
+    check(has_game_data(dir), "absolute game directory with texture pools");
+    check(!has_game_data(dir / "data") && !has_game_data({}), "missing texture pools rejected");
+    check(!has_game_data("."), "relative launcher path ignored");
+
     const fs::path pool_path = dir / "data" / "ttdb" / "props" / "test.ttpf";
     {
         std::ofstream out(pool_path, std::ios::binary);

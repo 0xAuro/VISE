@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-24
+
+[Full release notes](docs/releases/v0.9.10.md)
+
+### Fixed
+
+- Reduce DX12 overlay flicker with overlapping presents (#458, #463).
+- Find texture pools in separate VODKA game directories (#462).
+- Improve Settings tab switching and restore the cursor after controller use (#459, #460).
+- Avoid forcing Windows write-through during Luau storage updates (#457). The most recent write may be lost on power failure.
+
 ## [0.9.9] - 2026-12-24
 
 Full release notes: [`docs/releases/v0.9.9.md`](docs/releases/v0.9.9.md).

@@ -17,7 +17,7 @@
 #include <vector>
 
 #ifndef VISE_RELEASE_VERSION
-#define VISE_RELEASE_VERSION "0.9.9"
+#define VISE_RELEASE_VERSION "0.9.10"
 #endif
 
 namespace vise::core {

@@ -233,17 +233,29 @@ private:
 // ---- Cursor hide hook (WH_CALLWNDPROCRET) -----------------------------------
 
 std::atomic<bool> g_hide_cursor{false};
+std::atomic<bool> g_restore_cursor{false};
+std::atomic<HCURSOR> g_saved_cursor{nullptr};
 std::atomic<bool> g_cursor_refresh_pending{false};
 std::atomic<HHOOK> g_cursor_hook{nullptr};
 std::atomic<HWND> g_cursor_hwnd{nullptr};
 
 LRESULT CALLBACK after_window_message(int code, WPARAM wparam, LPARAM lparam)
 {
-    if (code >= 0 && g_hide_cursor.load(std::memory_order_relaxed) && lparam != 0) {
+    if (code >= 0 && lparam != 0) {
         const auto* m = reinterpret_cast<const CWPRETSTRUCT*>(lparam);
         const uint32_t hit = static_cast<uint32_t>(m->lParam & 0xFFFF);
         if (m->message == WM_SETCURSOR && hit == HTCLIENT) {
-            SetCursor(nullptr);
+            if (g_hide_cursor.load(std::memory_order_relaxed)) {
+                if (HCURSOR cur = GetCursor()) {
+                    g_saved_cursor.store(cur, std::memory_order_relaxed);
+                }
+                SetCursor(nullptr);
+            } else if (g_restore_cursor.exchange(false, std::memory_order_acq_rel)) {
+                if (GetCursor() == nullptr) {
+                    const HCURSOR saved = g_saved_cursor.load(std::memory_order_relaxed);
+                    SetCursor(saved != nullptr ? saved : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+                }
+            }
         }
     }
     return CallNextHookEx(g_cursor_hook.load(std::memory_order_relaxed), code, wparam, lparam);
@@ -283,8 +295,11 @@ void uninstall_cursor_hook() noexcept
     g_cursor_refresh_pending.store(false, std::memory_order_release);
     const HWND hwnd = g_cursor_hwnd.exchange(nullptr, std::memory_order_acq_rel);
     if (was_hidden && hwnd != nullptr) {
+        g_restore_cursor.store(true, std::memory_order_release);
         (void)send_cursor_refresh(hwnd);
     }
+    g_restore_cursor.store(false, std::memory_order_release);
+    g_saved_cursor.store(nullptr, std::memory_order_release);
     if (HHOOK h = g_cursor_hook.exchange(nullptr, std::memory_order_acq_rel)) {
         UnhookWindowsHookEx(h);
     }
@@ -296,6 +311,7 @@ void set_cursor_hidden(HWND hwnd, bool hide) noexcept
     const bool prev = g_hide_cursor.exchange(hide, std::memory_order_acq_rel);
     if (prev == hide && !g_cursor_refresh_pending.load(std::memory_order_acquire))
         return;
+    g_restore_cursor.store(!hide, std::memory_order_release);
     const bool delivered = send_cursor_refresh(hwnd);
     g_cursor_refresh_pending.store(!delivered, std::memory_order_release);
 }
@@ -568,6 +584,8 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         bool init_input = false;
         DWORD last_kbm_time = 0;
         uint64_t last_pad_sig = 0;
+        POINT last_cursor_pos{};
+        bool have_cursor_pos = false;
         bool pad_active = false;
 
         uint64_t window_since = 0;
@@ -603,20 +621,36 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     li.cbSize = sizeof(li);
                     GetLastInputInfo(&li);
                     const uint64_t sig = pad.signature();
+                    POINT cur_pos{};
+                    const bool got_cursor_pos = GetCursorPos(&cur_pos) != 0;
+                    bool mouse_moved = false;
+                    if (got_cursor_pos) {
+                        if (have_cursor_pos) {
+                            const int64_t dx = static_cast<int64_t>(cur_pos.x) - static_cast<int64_t>(last_cursor_pos.x);
+                            const int64_t dy = static_cast<int64_t>(cur_pos.y) - static_cast<int64_t>(last_cursor_pos.y);
+                            mouse_moved = (dx * dx + dy * dy) > 4;
+                        }
+                        last_cursor_pos = cur_pos;
+                        have_cursor_pos = true;
+                    }
                     if (!init_input) {
                         init_input = true;
                         last_kbm_time = li.dwTime;
                         last_pad_sig = sig;
                     } else {
-                        const bool kbm_moved = li.dwTime != last_kbm_time;
+                        const bool kbm_moved = (li.dwTime != last_kbm_time) || mouse_moved;
                         const bool pad_moved = sig != last_pad_sig;
                         last_kbm_time = li.dwTime;
                         last_pad_sig = sig;
-                        if (pad_moved)
+                        // A separate WinMM pad may be present alongside XInput.
+                        // Give direct mouse motion priority over simultaneous HID noise.
+                        if (pad_moved && !mouse_moved)
                             pad_active = true;
                         else if (kbm_moved)
                             pad_active = false;
                     }
+                } else {
+                    have_cursor_pos = false;
                 }
 
                 if (!title_done) {

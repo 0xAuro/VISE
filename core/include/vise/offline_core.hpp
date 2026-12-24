@@ -515,7 +515,8 @@ private:
         std::size_t first = 0;
         uint32_t previous = 0, pending = 0, repeat = 0;
         int wheel = 0;
-        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0;
+        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0,
+                 settings_tab_at = 0;
         float x = -1, y = -1;
         bool started = false, closing = false, gamepad = false, from_child = false;
         bool settings_selected = false, settings_open = false, settings_loaded = false;

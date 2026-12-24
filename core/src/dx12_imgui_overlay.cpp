@@ -2221,7 +2221,8 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
     (void)r; (void)g; (void)b; (void)a;
     return false;
 #else
-    if (!srv_heap_ || !device_ || !command_list_ || ImGui::GetCurrentContext() == nullptr)
+    if (!imgui_in_frame_ || !srv_heap_ || !device_ || !command_list_ ||
+        ImGui::GetCurrentContext() == nullptr)
         return false;
     if (!are_finite_floats({x, y, w, h, r, g, b, a}) || w <= 0.0f)
         return false;
@@ -3892,22 +3893,24 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
         return hr;
     }
 
-    hr = device_->CreateCommandList(
-        0u,
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        frame_allocators_[0].Get(),
-        nullptr,
-        IID_PPV_ARGS(&command_list_));
-    if (FAILED(hr)) {
-        shutdown_renderer();
-        return hr;
+    for (uint32_t i = 0u; i < frame_ring_size; ++i) {
+        hr = device_->CreateCommandList(
+            0u,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            frame_allocators_[i].Get(),
+            nullptr,
+            IID_PPV_ARGS(&frame_command_lists_[i]));
+        if (FAILED(hr)) {
+            shutdown_renderer();
+            return hr;
+        }
+        hr = frame_command_lists_[i]->Close();
+        if (FAILED(hr)) {
+            shutdown_renderer();
+            return hr;
+        }
     }
-
-    hr = command_list_->Close();
-    if (FAILED(hr)) {
-        shutdown_renderer();
-        return hr;
-    }
+    command_list_ = frame_command_lists_[0];
 
     hr = device_->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     if (FAILED(hr)) {
@@ -3973,7 +3976,6 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
     next_fence_value_.store(0u, std::memory_order_release);
-    command_list_fence_ = 0u;
     buffers_need_recreate_ = false;
 
     width_.store(desc1.Width, std::memory_order_relaxed);
@@ -4768,37 +4770,24 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             ? static_cast<uint32_t>(imgui_render_index_ % imgui_frames_in_flight_)
             : 0u;
     ID3D12CommandAllocator* allocator = frame_allocators_[imgui_slot].Get();
-    if (allocator == nullptr)
+    ID3D12GraphicsCommandList* slot_cmd = frame_command_lists_[imgui_slot].Get();
+    if (allocator == nullptr || slot_cmd == nullptr)
         return E_UNEXPECTED;
 
     // Never make Present wait for work queued behind a game's loading fence.
-    // Decoupled 8-slot allocator/ImGui ring prevents frame-drop flickering when
-    // frame generation (e.g. AMD FSR FG) queues deeper than swapchain BufferCount.
+    // Decoupled 8-slot allocator/command-list/ImGui ring prevents frame-drop
+    // flickering when frame generation (e.g. AMD FSR FG / MFG) queues deeper
+    // than swapchain BufferCount.
     const auto completed = fence_->GetCompletedValue();
     if (completed == (std::numeric_limits<UINT64>::max)())
         return DXGI_ERROR_DEVICE_REMOVED;
-    if (!overlay_command_list_is_reusable(completed, command_list_fence_)) {
+    if (!overlay_command_list_is_reusable(completed, imgui_frame_fences_[imgui_slot])) {
         note_overlay_log_once(
             list_busy_noted_,
             "VISE: skipped an overlay draw because the previous command list is still "
             "on the GPU (Present/Present1 or a frame-gen present overlapped)");
         return S_FALSE;
     }
-    if (completed < imgui_frame_fences_[imgui_slot])
-        return S_FALSE;
-
-    for (auto& item : images_) {
-        if (item.second.upload && completed >= item.second.upload_fence)
-            item.second.upload.Reset();
-    }
-
-    HRESULT hr = allocator->Reset();
-    if (FAILED(hr))
-        return hr;
-
-    hr = command_list_->Reset(allocator, nullptr);
-    if (FAILED(hr))
-        return hr;
 
     ID3D12Resource* back_buffer = slot.render_target.Get();
 
@@ -4815,6 +4804,39 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     const bool hdr = hdr_mode != OverlayHdrMode::sdr;
     const DXGI_FORMAT imgui_format =
         hdr ? DXGI_FORMAT_R8G8B8A8_UNORM : rtv_format_;
+
+    // Backend rebinding (RTV format change) tears down shared ImGui DX12
+    // resources, and custom font rebuilds require all prior overlay draws to
+    // have drained before recreating the font atlas. Skip submitting new work
+    // until the latest submitted fence completes so both transitions are safe
+    // and cannot be starved by back-to-back per-slot submissions.
+    bool fonts_pending = false;
+    {
+        std::lock_guard<std::mutex> lock(font_mutex_);
+        fonts_pending = fonts_dirty_;
+    }
+    const bool requires_gpu_drain = (imgui_format != imgui_rtv_format_) || fonts_pending;
+    const UINT64 latest_submitted = next_fence_value_.load(std::memory_order_acquire);
+    const UINT64 required_fence = overlay_required_fence_for_frame(
+        imgui_frame_fences_[imgui_slot],
+        latest_submitted,
+        requires_gpu_drain);
+    if (!overlay_command_list_is_reusable(completed, required_fence))
+        return S_FALSE;
+
+    for (auto& item : images_) {
+        if (item.second.upload && completed >= item.second.upload_fence)
+            item.second.upload.Reset();
+    }
+
+    HRESULT hr = allocator->Reset();
+    if (FAILED(hr))
+        return hr;
+
+    command_list_ = frame_command_lists_[imgui_slot];
+    hr = command_list_->Reset(allocator, nullptr);
+    if (FAILED(hr))
+        return hr;
 
     {
         CriticalSectionGuard imgui_guard(imgui_lock_);
@@ -5042,7 +5064,6 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         return hr;
 
     imgui_frame_fences_[imgui_slot] = signal_value;
-    command_list_fence_ = signal_value;
     ++imgui_render_index_;
     frames_rendered_.fetch_add(1u, std::memory_order_relaxed);
     return S_OK;
@@ -5096,6 +5117,8 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
 
     fence_.Reset();
     command_list_.Reset();
+    for (auto& list : frame_command_lists_)
+        list.Reset();
 
     for (auto& slot : buffers_) {
         slot.render_target.Reset();
@@ -5116,7 +5139,6 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     swap_chain_.Reset();
 
     next_fence_value_.store(0u, std::memory_order_release);
-    command_list_fence_ = 0u;
     rtv_descriptor_size_ = 0u;
     srv_descriptor_size_ = 0u;
     srv_used_mask_.reset();
@@ -5348,7 +5370,6 @@ void Dx12ImGuiOverlay::on_before_resize() noexcept
     for (auto& slot : buffers_)
         slot.render_target.Reset();
     buffers_need_recreate_ = true;
-    command_list_fence_ = 0u;
     imgui_frame_fences_.fill(0u);
 }
 
