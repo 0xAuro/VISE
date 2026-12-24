@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -161,6 +162,34 @@ def _check_write_target(out_dir: Path) -> str | None:
     return f"refusing to write build artifacts inside the source tree ({resolved})"
 
 
+def _check_source_tree_target(out_dir: Path) -> str | None:
+    resolved = out_dir.resolve()
+    root = PROJECT_ROOT.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return None
+    return f"refusing to write build artifacts inside the source tree ({resolved})"
+
+
+def package_dist_zip(app_dir: Path, zip_path: Path) -> int:
+    """Pack ``app_dir`` (``VISE-Manager/``) into a deterministic release ZIP."""
+    src = Path(app_dir).resolve()
+    if not src.is_dir():
+        raise FileNotFoundError(f"App bundle folder not found: {src}")
+    out = Path(zip_path).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(src.rglob("*"), key=lambda p: p.as_posix().lower()):
+            if not file_path.is_file():
+                continue
+            arcname = f"{APP_DIR_NAME}/{file_path.relative_to(src).as_posix()}"
+            zf.write(file_path, arcname)
+            count += 1
+    return count
+
+
 def _print_plan(paths: BuildPaths, env: Mapping[str, str], args: argparse.Namespace) -> None:
     print("[dry-run] VISE Manager build plan")
     print(f"  project root : {PROJECT_ROOT}")
@@ -253,6 +282,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=True,
         help="clean dist/work/pyinstaller output before building (default: on)",
     )
+    parser.add_argument(
+        "--zip",
+        dest="zip_path",
+        default=None,
+        help="optional destination path for VISE-Manager-<ver>-windows-x64.zip",
+    )
+    parser.add_argument(
+        "--allow-c-drive",
+        action="store_true",
+        help="allow building under C: (for hosted CI runners only)",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     paths = resolve_paths(args.out_dir)
@@ -262,7 +302,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_plan(paths, env, args)
         return 0
 
-    error = _check_write_target(paths.out_dir)
+    error = (
+        _check_source_tree_target(paths.out_dir)
+        if args.allow_c_drive
+        else _check_write_target(paths.out_dir)
+    )
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -383,6 +427,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"exit {proc.returncode}",
             )
         )
+        if proc.returncode != 0:
+            return 0 if _print_summary(results, paths) else 1
+
+    if args.zip_path:
+        try:
+            packed = package_dist_zip(paths.dist_dir / APP_DIR_NAME, Path(args.zip_path))
+            results.append(StepResult("zip", "passed", f"{packed} file(s) -> {args.zip_path}"))
+        except Exception as exc:
+            results.append(StepResult("zip", "failed", str(exc)))
 
     return 0 if _print_summary(results, paths) else 1
 

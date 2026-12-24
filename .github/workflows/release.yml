@@ -268,8 +268,43 @@ jobs:
           path: build/release-assets/*.tar.gz
           if-no-files-found: error
 
+  vise-manager-win:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - name: Install VISE Manager build dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade pip PyQt5 pyinstaller pytest
+      - name: Test, build, self-test, and zip VISE Manager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = if ($tag -match '^v(.+)$') { $Matches[1] } else { $tag }
+          $outDir = Join-Path $env:RUNNER_TEMP 'vise-manager-build'
+          $assetsDir = Join-Path (Get-Location).Path 'build/release-assets'
+          New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
+          $zipPath = Join-Path $assetsDir "VISE-Manager-$version-windows-x64.zip"
+          python tools/vise-manager/build.py --out-dir $outDir --zip $zipPath --allow-c-drive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            throw "Missing packaged VISE Manager archive at '$zipPath'"
+          }
+      - name: Upload VISE Manager release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: vise-manager-windows-x64-release-assets
+          path: build/release-assets/VISE-Manager-*-windows-x64.zip
+          if-no-files-found: error
+
   publish:
-    needs: [windows-x64, linux-x64]
+    needs: [windows-x64, linux-x64, vise-manager-win]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -287,6 +322,11 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-x64-release-assets
+          path: dist
+      - name: Download VISE Manager release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: vise-manager-windows-x64-release-assets
           path: dist
       - name: Generate combined SHA256SUMS.txt
         shell: bash
@@ -312,14 +352,17 @@ jobs:
           set -euo pipefail
           version="${TAG#v}"
           win_bundle="dist/VISE-Runner-Bundle-${version}-windows-x64.zip"
+          manager_bundle="dist/VISE-Manager-${version}-windows-x64.zip"
           kelvaroq_bundle="dist/VISE-Kelvaroq-${version}-windows-x64.zip"
           linux_bundle="dist/VISE-Linux-Runner-Bundle-${version}-linux-x64.tar.gz"
           dev_sdk="dist/VISE-Developer-SDK-${version}-windows-x64.zip"
           test -f "$win_bundle"
+          test -f "$manager_bundle"
           test -f "$kelvaroq_bundle"
           test -f "$linux_bundle"
           test -f "$dev_sdk"
           assets=(
+            "${manager_bundle}#VISE Manager ${TAG} App & Auto-Updater (Windows)"
             "${win_bundle}#VISE ${TAG} for Windows"
             "${kelvaroq_bundle}#VISE ${TAG} for Kelvaroq"
             "${linux_bundle}#VISE ${TAG} for Linux / SteamOS"
