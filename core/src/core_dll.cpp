@@ -297,6 +297,15 @@ struct LiveScriptBridge {
     bool waiting = false;
     bool warned_waiting = false;
     std::chrono::steady_clock::time_point waiting_since{};
+
+    // Script-thread handoff for ViceHook plugin reload (#466): runs unload
+    // handlers and DLL teardown inside the game's script frame so natives work
+    // and inline hooks are not torn down concurrently with game threads.
+    std::atomic<bool> vh_reload_pending{false};
+    std::mutex vh_reload_mutex{};
+    std::condition_variable vh_reload_cv{};
+    std::function<void()> vh_reload_work{};
+    bool vh_reload_done = false;
 };
 
 LiveScriptBridge g_script_bridge{};
@@ -5387,6 +5396,32 @@ void script_tick_detour(void* script_thread)
 
                             in_vise_tick = true;
                             g_active_script_thread = reinterpret_cast<uintptr_t>(script_thread);
+                            if (g_script_bridge.vh_reload_pending.load(std::memory_order_acquire)) {
+                                std::function<void()> reload_work;
+                                {
+                                    std::lock_guard<std::mutex> rlock(g_script_bridge.vh_reload_mutex);
+                                    if (g_script_bridge.vh_reload_pending.load(std::memory_order_relaxed)) {
+                                        reload_work = std::move(g_script_bridge.vh_reload_work);
+                                        g_script_bridge.vh_reload_pending.store(false, std::memory_order_release);
+                                    }
+                                }
+                                if (reload_work) {
+                                    try {
+                                        if (g_script_bridge.active.load(std::memory_order_acquire) &&
+                                            g_script_bridge.core) {
+                                            g_script_bridge.core->run_in_script_tick(reload_work);
+                                        } else {
+                                            reload_work();
+                                        }
+                                    } catch (...) {
+                                    }
+                                    {
+                                        std::lock_guard<std::mutex> rlock(g_script_bridge.vh_reload_mutex);
+                                        g_script_bridge.vh_reload_done = true;
+                                    }
+                                    g_script_bridge.vh_reload_cv.notify_all();
+                                }
+                            }
                             try {
                                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                                 if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
@@ -11109,11 +11144,46 @@ private:
                 publish_plugin_counts, [&] {
                     const auto& control = vicehook_compat.control();
                     if (control.take_reload && control.take_reload()) {
-                        try {
-                            vise::core::game_ui_clear_phone_reminders(g_game_ui);
-                            manager.reload_vicehook();
-                        } catch (...) {
-                            log(VISE_LOG_ERROR, "ViceHook plugin reload failed");
+                        const auto run_reload = [&] {
+                            try {
+                                vise::core::game_ui_clear_phone_reminders(g_game_ui);
+                                manager.reload_vicehook();
+                            } catch (...) {
+                                log(VISE_LOG_ERROR, "ViceHook plugin reload failed");
+                            }
+                        };
+                        if (using_script_thread_hook &&
+                            g_script_bridge.active.load(std::memory_order_acquire) &&
+                            g_script_bridge.total_ticks.load(std::memory_order_acquire) > 0u) {
+                            bool ran_on_script_thread = false;
+                            {
+                                std::unique_lock<std::mutex> rlock(g_script_bridge.vh_reload_mutex);
+                                g_script_bridge.vh_reload_done = false;
+                                g_script_bridge.vh_reload_work = run_reload;
+                                g_script_bridge.vh_reload_pending.store(true, std::memory_order_release);
+                                ran_on_script_thread = g_script_bridge.vh_reload_cv.wait_for(
+                                    rlock, std::chrono::seconds(5), [&] {
+                                        return g_script_bridge.vh_reload_done;
+                                    });
+                                if (!ran_on_script_thread) {
+                                    if (!g_script_bridge.vh_reload_pending.exchange(
+                                            false, std::memory_order_acq_rel)) {
+                                        g_script_bridge.vh_reload_cv.wait(rlock, [&] {
+                                            return g_script_bridge.vh_reload_done;
+                                        });
+                                        ran_on_script_thread = true;
+                                    } else {
+                                        g_script_bridge.vh_reload_work = nullptr;
+                                    }
+                                }
+                            }
+                            if (!ran_on_script_thread) {
+                                log(VISE_LOG_WARN,
+                                    "ViceHook reload timed out waiting for script thread; falling back to worker thread");
+                                run_reload();
+                            }
+                        } else {
+                            run_reload();
                         }
                         control.finish_reload();
                     }

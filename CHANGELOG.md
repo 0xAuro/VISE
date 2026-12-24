@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Weapon wheel restore (`core/src/item_catalog.cpp`):** after VISE has put the wheel's tables back once, weapons added later are taken out to the tables the game has then, not to the first ones.
 - **Item table copies are freed (`core/src/native_items.cpp`):** VISE frees its old copies of the game's item UI, tint and cost tables about ten seconds after a newer copy replaces them.
+- **ViceHook reload unload handlers on the script thread (`core/src/core_dll.cpp`, `core/include/vise/offline_core.hpp`, `compat/vicehook/src/vicehook_dll.cpp`, #466):** runs ViceHook plugin reloads inside the game's script-thread tick when the script hook is active and allows `nativeInit`/`nativePush64`/`nativeCall` inside `unloadHandlerRegister` callbacks executing on the script thread (while continuing to refuse off-thread natives on fallback/shutdown).
 
 ## [0.9.10] - 2026-12-24
 

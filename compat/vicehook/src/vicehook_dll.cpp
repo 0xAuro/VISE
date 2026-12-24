@@ -178,6 +178,7 @@ struct ViceHookRuntime {
     bool canonical_name = false;
     std::atomic<float> viewport_w{0.0f};
     std::atomic<float> viewport_h{0.0f};
+    std::atomic<DWORD> script_thread_id{0u};
     std::vector<UnloadHandlerRecord> unload_handlers;
     std::vector<NativeWatchEntry> native_watchers;
     std::vector<PhoneAppRecord> phone_apps;
@@ -555,6 +556,7 @@ void format_module_basename(HMODULE module, char* out, int cap) noexcept
 void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 {
     auto& rt = runtime();
+    rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
     extended_tick();
     const auto extended_done = std::chrono::steady_clock::now();
@@ -1198,9 +1200,13 @@ void stop_mouse_hook()
 
 bool native_on_script_fiber() noexcept
 {
-    if (g_in_on_load || g_in_native_watcher || g_in_unload_handler)
+    if (g_in_on_load || g_in_native_watcher)
         return false;
     auto& rt = runtime();
+    if (g_in_unload_handler) {
+        const DWORD script_tid = rt.script_thread_id.load(std::memory_order_acquire);
+        return script_tid != 0u && script_tid == GetCurrentThreadId();
+    }
     std::scoped_lock lock(rt.mutex);
     return on_script_fiber(rt) || g_in_plugin_callback;
 }
@@ -1493,6 +1499,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     rt.reported_window_owner = nullptr;
     rt.viewport_w.store(0.0f, std::memory_order_release);
     rt.viewport_h.store(0.0f, std::memory_order_release);
+    rt.script_thread_id.store(0u, std::memory_order_release);
     rt.unload_handlers.clear();
     rt.native_watchers.clear();
     rt.phone_apps.clear();
