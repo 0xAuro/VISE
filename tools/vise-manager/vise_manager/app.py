@@ -133,7 +133,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     settings = load_settings()
     theme.apply_theme(app, settings.theme)
-    window = MainWindow(settings=settings, preselect_runner=args.runner)
+    window = MainWindow(
+        settings=settings,
+        preselect_runner=args.runner,
+        auto_check_on_start=settings.auto_check_updates,
+    )
     window.show()
     theme.apply_dark_title_bar(window)
     return int(app.exec_())

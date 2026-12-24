@@ -19,6 +19,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLineEdit,
@@ -495,9 +496,30 @@ class ModsTab(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._runner: RunnerInstall | None = None
+        self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
+
+        install_bar = QHBoxLayout()
+        install_bar.setSpacing(8)
+        self.install_mod_btn = make_button(
+            "Install Mod…",
+            variant="primary",
+            tooltip="Install .asi, .luau, .dgtex, .vpatch.json, streaming assets, or .zip mod archives",
+        )
+        self.install_mod_btn.clicked.connect(self._on_install_mod_clicked)
+        install_bar.addWidget(self.install_mod_btn)
+        install_bar.addWidget(
+            make_label(
+                "Or drag & drop .asi, .luau, .dgtex, .vpatch.json, streaming files, or .zip packs here",
+                "caption",
+                wrap=True,
+            ),
+            1,
+        )
+        layout.addLayout(install_bar)
+
         self.error_banner = ErrorBanner()
         layout.addWidget(self.error_banner)
         self.plugins_card = ToggleListCard(
@@ -540,10 +562,58 @@ class ModsTab(QWidget):
         self.scripts_card.set_items(
             scripts or [], empty_text="No .luau scripts found in scripts/."
         )
+        self.install_mod_btn.setEnabled(True)
         if errors:
             message = " · ".join(errors)
             self.error_banner.show_error(message)
             self.notify.emit(message, "error")
+
+    def _on_install_mod_clicked(self) -> None:
+        if self._runner is None:
+            self.notify.emit("Select a runner before installing a mod.", "error")
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Install VISE Mod(s)",
+            str(Path.home()),
+            "VISE Mods (*.asi *.luau *.dgtex *.json *.zip *.zft *.zdr *.ztd *.zdd *.zmt);;All files (*.*)",
+        )
+        if files:
+            self.install_mod_paths([Path(f) for f in files])
+
+    def install_mod_paths(self, paths: Sequence[Path], *, overwrite: bool = False) -> list[str]:
+        """Install one or more mod files/archives into the selected runner (dialog-free, testable)."""
+        if self._runner is None:
+            self.notify.emit("Select a runner before installing a mod.", "error")
+            return []
+        installed: list[str] = []
+        errors: list[str] = []
+        for path in paths:
+            try:
+                installed.extend(mods.install_mod_file(Path(self._runner.runner_dir), path, overwrite=overwrite))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{Path(path).name}: {friendly_error(exc)}")
+        self.load(self._runner)
+        if errors:
+            msg = " · ".join(errors)
+            self.error_banner.show_error(msg)
+            self.notify.emit(msg, "error")
+        if installed:
+            self.notify.emit(f"Installed {len(installed)} mod file(s).", "success")
+        return installed
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override
+        urls = event.mimeData().urls()
+        paths = [Path(url.toLocalFile()) for url in urls if url.isLocalFile()]
+        if paths:
+            self.install_mod_paths(paths)
+            event.acceptProposedAction()
 
     def toggle_plugin(self, name: str, enabled: bool) -> bool:
         """Enable/disable ``name`` via ``mods.toggle_plugin`` and refresh the list."""

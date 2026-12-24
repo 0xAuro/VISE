@@ -8,15 +8,19 @@ GitHub release and performs atomic updates on a background thread.
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
@@ -24,8 +28,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .. import mods, runners, updater
-from ..models import InstalledBundle, ReleaseInfo, RunnerInstall, UpdatePlan, UpdateResult
+from .. import mods, runners, self_update, updater
+from ..models import APP_VERSION, InstalledBundle, ReleaseInfo, RunnerInstall, UpdatePlan, UpdateResult
 from ..settings import ManagerSettings, save_settings, updates_work_dir
 from .file_utils import same_path
 from .widgets import (
@@ -48,6 +52,8 @@ class RunnerCard(SelectableCard):
 
     proxy_toggled = pyqtSignal(object, bool)
     selected_requested = pyqtSignal(object)
+    launch_requested = pyqtSignal(object)
+    open_folder_requested = pyqtSignal(object)
 
     def __init__(
         self,
@@ -125,6 +131,21 @@ class RunnerCard(SelectableCard):
         self.proxy_note = make_label("", "caption")
         proxy_row.addWidget(self.proxy_note)
         proxy_row.addStretch(1)
+        self.open_folder_btn = make_button(
+            "Open Folder",
+            variant="ghost",
+            tooltip="Open this runner directory in File Explorer",
+        )
+        self.open_folder_btn.clicked.connect(lambda _c=False: self.open_folder_requested.emit(self.install))
+        proxy_row.addWidget(self.open_folder_btn)
+        self.launch_btn = make_button(
+            "Launch",
+            variant="ghost",
+            tooltip="Launch this runner executable",
+        )
+        self.launch_btn.setEnabled(self.install.runner_exe is not None)
+        self.launch_btn.clicked.connect(lambda _c=False: self.launch_requested.emit(self.install))
+        proxy_row.addWidget(self.launch_btn)
         root.addLayout(proxy_row)
 
         self.bundle_error = make_label("", "warning", wrap=True)
@@ -169,6 +190,8 @@ class RunnerCard(SelectableCard):
         exe = self.install.runner_exe
         self._meta_labels["exe"].setText(exe.name if exe else "not found")
         self._meta_labels["exe"].setToolTip(str(exe) if exe else "No runner executable detected")
+        if hasattr(self, "launch_btn"):
+            self.launch_btn.setEnabled(exe is not None)
 
         self.proxy_switch.blockSignals(True)
         self.proxy_switch.setChecked(bool(bundle.enabled))
@@ -243,10 +266,12 @@ class RunnersPage(QWidget):
         self._cards: dict[str, RunnerCard] = {}
         self._plans: dict[str, UpdatePlan] = {}
         self._release: ReleaseInfo | None = None
+        self._manager_release: self_update.ManagerReleaseInfo | None = None
         self._selected_id: str | None = None
         self._pending_selected_path: str | None = None
         self._pending_update_after_check: str | None = None
         self._active_update_plan: UpdatePlan | None = None
+        self._update_queue: list[UpdatePlan] = []
         self._busy = False
         self._build_ui()
 
@@ -279,16 +304,55 @@ class RunnersPage(QWidget):
         self.add_btn.clicked.connect(self._on_add_custom)
         self.check_btn = make_button("Check for updates", tooltip="Query the latest VISE release on GitHub")
         self.check_btn.clicked.connect(self._on_check_updates)
+        self.update_all_btn = make_button(
+            "Update All",
+            variant="ghost",
+            tooltip="Update every outdated runner to the latest release",
+        )
+        self.update_all_btn.clicked.connect(self._on_update_all)
+        self.update_all_btn.setVisible(False)
+        self.uninstall_btn = make_button(
+            "Uninstall",
+            variant="ghost",
+            tooltip="Remove VISE runtime files from the selected runner (keeps configs & mods)",
+        )
+        self.uninstall_btn.clicked.connect(self._on_uninstall)
         self.update_btn = make_button(
             "Update", variant="primary", tooltip="Update the selected runner to the latest release"
         )
         self.update_btn.clicked.connect(self._on_update)
-        for button in (self.refresh_btn, self.add_btn, self.check_btn, self.update_btn):
+        for button in (
+            self.refresh_btn,
+            self.add_btn,
+            self.check_btn,
+            self.update_all_btn,
+            self.uninstall_btn,
+            self.update_btn,
+        ):
             header.addWidget(button)
         layout.addLayout(header)
 
         self.error_banner = ErrorBanner()
         layout.addWidget(self.error_banner)
+
+        # Self-update banner for VISE Manager itself (hidden until a newer app release is found)
+        self.manager_update_card = Card()
+        mgr_layout = QHBoxLayout(self.manager_update_card)
+        mgr_layout.setContentsMargins(14, 10, 14, 10)
+        mgr_layout.setSpacing(10)
+        self.manager_update_pill = StatusPill("APP UPDATE", "warn")
+        mgr_layout.addWidget(self.manager_update_pill)
+        self.manager_update_label = make_label("", "h3")
+        mgr_layout.addWidget(self.manager_update_label, 1)
+        self.manager_update_btn = make_button(
+            "Update App & Restart",
+            variant="primary",
+            tooltip="Download, verify SHA-256, and update VISE Manager",
+        )
+        self.manager_update_btn.clicked.connect(self._on_self_update)
+        mgr_layout.addWidget(self.manager_update_btn)
+        self.manager_update_card.setVisible(False)
+        layout.addWidget(self.manager_update_card)
 
         # Latest release panel (hidden until the user checks for updates)
         self.release_card = Card()
@@ -505,6 +569,8 @@ class RunnersPage(QWidget):
             )
             card.selected_requested.connect(self._on_card_selected)
             card.proxy_toggled.connect(self._on_proxy_toggled)
+            card.launch_requested.connect(self._on_launch_runner)
+            card.open_folder_requested.connect(self._on_open_folder)
             card.proxy_switch.setEnabled(not self._busy)
             self.cards_layout.addWidget(card)
             self._cards[install.id] = card
@@ -586,6 +652,101 @@ class RunnersPage(QWidget):
             "success",
         )
 
+    def schedule_startup_update_check(self) -> None:
+        """Schedule a non-blocking update check shortly after the window opens."""
+        QTimer.singleShot(600, self._on_check_updates)
+
+    def _on_open_folder(self, install: RunnerInstall) -> None:
+        folder = Path(install.runner_dir)
+        if not folder.is_dir():
+            self.notify.emit(f"Folder not found: {folder}", "error")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as exc:  # noqa: BLE001
+            self.notify.emit(f"Could not open folder: {friendly_error(exc)}", "error")
+
+    def _on_launch_runner(self, install: RunnerInstall) -> None:
+        runner_dir = Path(install.runner_dir)
+        start_cmd = runner_dir.parent / "START.cmd"
+        if (runner_dir / "hustler_game.dll").is_file() and start_cmd.is_file():
+            target = start_cmd
+            cwd = start_cmd.parent
+            cmd = ["cmd.exe", "/c", str(start_cmd)]
+        elif install.runner_exe is not None and Path(install.runner_exe).is_file():
+            target = Path(install.runner_exe)
+            cwd = runner_dir
+            cmd = [str(target)]
+        else:
+            self.notify.emit(f"No runner executable found in {runner_dir}.", "error")
+            return
+        try:
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            subprocess.Popen(cmd, cwd=str(cwd), close_fds=True, creationflags=flags)
+            self._append_log(f"Launched {target.name} in {cwd}")
+            self.notify.emit(f"Launched {target.name}.", "success")
+        except Exception as exc:  # noqa: BLE001
+            self.notify.emit(f"Could not launch {target.name}: {friendly_error(exc)}", "error")
+
+    def _on_uninstall(self) -> None:
+        if self._busy:
+            return
+        install = self.selected_install()
+        if install is None:
+            self.notify.emit("Select a runner before uninstalling.", "error")
+            return
+        reply = QMessageBox.question(
+            self,
+            "Uninstall VISE",
+            f"Remove VISE runtime files from:\n{install.runner_dir}\n\n"
+            "Your vise.ini, mods, scripts, and third-party plugins will be preserved.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.uninstall_runner(install)
+
+    def uninstall_runner(self, install: RunnerInstall) -> None:
+        """Uninstall VISE from ``install`` in the background (dialog-free, testable)."""
+        if self._busy:
+            return
+        self.error_banner.clear_error()
+        self._set_busy(True)
+        self._append_log(f"Uninstalling VISE from {install.runner_dir}…")
+
+        def job(progress):
+            return updater.uninstall_vise(install.runner_dir, progress=progress)
+
+        self._tasks.start(
+            job,
+            on_success=self._on_uninstall_ok,
+            on_error=self._on_update_failed,
+            on_progress=self._append_log,
+            label="uninstall",
+        )
+
+    def _on_uninstall_ok(self, result: Any) -> None:
+        self._set_busy(False)
+        if result is not None and getattr(result, "ok", False):
+            removed = len(getattr(result, "removed", []) or [])
+            msg = f"Uninstalled VISE ({removed} file(s) removed; configs & mods preserved)."
+            self._append_log(msg)
+            self.error_banner.clear_error()
+            self.notify.emit(msg, "success")
+            self.refresh()
+        else:
+            err = getattr(result, "error", "unknown error") if result is not None else "no result"
+            msg = f"Uninstall failed: {err}"
+            self.error_banner.show_error(msg)
+            self._append_log(msg)
+            self.notify.emit(msg, "error")
+
     def _on_check_updates(self) -> None:
         if self._busy:
             return
@@ -609,7 +770,12 @@ class RunnersPage(QWidget):
                     plans[install.id] = updater.plan_update(install, bundles.get(install.id), release)
                 except Exception as exc:  # noqa: BLE001 - backend boundary
                     progress(f"Could not plan update for {install.label}: {friendly_error(exc)}")
-            return release, plans
+            mgr_release = None
+            try:
+                mgr_release = self_update.fetch_latest_manager_release()
+            except Exception:  # noqa: BLE001 - non-fatal if manager asset is absent
+                mgr_release = None
+            return release, plans, mgr_release
 
         self._tasks.start(
             job,
@@ -636,14 +802,21 @@ class RunnersPage(QWidget):
         self.release_card.setVisible(True)
 
     def _on_check_updates_ok(self, result: Any) -> None:
-        if not isinstance(result, tuple) or len(result) != 2 or result[0] is None:
+        if not isinstance(result, tuple) or len(result) < 2 or result[0] is None:
             self._on_check_updates_failed("release lookup returned no data")
             return
-        release, plans = result
+        release = result[0]
+        plans = result[1]
+        mgr_release = result[2] if len(result) >= 3 else None
         self._release = release
         self._plans = dict(plans)
+        self._manager_release = mgr_release
         self._set_busy(False)
         self._update_release_panel()
+        self._update_manager_banner()
+        outdated_count = sum(1 for p in self._plans.values() if p.needs_update)
+        self.update_all_btn.setVisible(outdated_count >= 2)
+        self.update_all_btn.setText(f"Update All ({outdated_count})")
         for runner_id, card in self._cards.items():
             card.set_plan(self._plans.get(runner_id))
         self._append_log(f"Latest VISE release: {release.tag or release.version}")
@@ -662,6 +835,78 @@ class RunnersPage(QWidget):
                 message = f"Already up to date ({plan.latest_version})."
                 self._append_log(message)
                 self.notify.emit(message, "info")
+
+    def _update_manager_banner(self) -> None:
+        rel = self._manager_release
+        if rel is not None and self_update.is_manager_update_available(APP_VERSION, rel):
+            self.manager_update_label.setText(
+                f"VISE Manager {rel.version} is available (installed: {APP_VERSION})."
+            )
+            self.manager_update_card.setVisible(True)
+        else:
+            self.manager_update_card.setVisible(False)
+
+    def _on_self_update(self) -> None:
+        if self._busy or self._manager_release is None:
+            return
+        release = self._manager_release
+        self.error_banner.clear_error()
+        self._set_busy(True)
+        work_dir = updates_work_dir()
+        install_dir = self_update.current_app_dir()
+        self._append_log(f"Staging VISE Manager self-update: {APP_VERSION} → {release.version}")
+
+        def job(progress):
+            return self_update.stage_manager_update(
+                release,
+                install_dir=install_dir,
+                work_dir=work_dir,
+                progress=progress,
+            )
+
+        self._tasks.start(
+            job,
+            on_success=self._on_self_update_ok,
+            on_error=self._on_update_failed,
+            on_progress=self._append_log,
+            label="self-update",
+        )
+
+    def _on_self_update_ok(self, result: Any) -> None:
+        self._set_busy(False)
+        if result is None or not getattr(result, "ok", False):
+            err = getattr(result, "error", "unknown error") if result is not None else "no result"
+            msg = f"Self-update failed: {err}"
+            self.error_banner.show_error(msg)
+            self._append_log(msg)
+            self.notify.emit(msg, "error")
+            return
+        if self_update.is_frozen_app() and result.helper_script is not None:
+            try:
+                self_update.launch_self_update_helper(result.helper_script)
+                self.notify.emit(f"Restarting to finish VISE Manager {result.to_version} update…", "success")
+                app = QApplication.instance()
+                if app is not None:
+                    QTimer.singleShot(250, app.quit)
+                return
+            except Exception as exc:  # noqa: BLE001
+                msg = f"Staged update but failed to launch updater: {friendly_error(exc)}"
+                self.error_banner.show_error(msg)
+                self.notify.emit(msg, "error")
+                return
+        msg = f"VISE Manager {result.to_version} staged at {result.staged_dir} (running from source; relaunch skipped)."
+        self._append_log(msg)
+        self.notify.emit(msg, "success")
+
+    def _on_update_all(self) -> None:
+        if self._busy:
+            return
+        queue = [plan for plan in self._plans.values() if plan.needs_update]
+        if not queue:
+            self.notify.emit("All detected runners are already up to date.", "info")
+            return
+        self._update_queue = queue[1:]
+        self._start_update(queue[0])
 
     def _on_check_updates_failed(self, message: str) -> None:
         self._set_busy(False)
@@ -735,7 +980,14 @@ class RunnersPage(QWidget):
             if plan is not None:
                 self._plans.pop(plan.install_id, None)
             self.refresh()
+            if self._update_queue:
+                next_plan = self._update_queue.pop(0)
+                self._start_update(next_plan)
+                return
+            outdated_count = sum(1 for p in self._plans.values() if p.needs_update)
+            self.update_all_btn.setVisible(outdated_count >= 2)
         else:
+            self._update_queue.clear()
             message = f"Update failed: {result.error or 'unknown error'}"
             self.error_banner.show_error(message)
             self._append_log(message)
@@ -751,7 +1003,15 @@ class RunnersPage(QWidget):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        for button in (self.refresh_btn, self.add_btn, self.check_btn, self.update_btn):
+        for button in (
+            self.refresh_btn,
+            self.add_btn,
+            self.check_btn,
+            self.update_all_btn,
+            self.uninstall_btn,
+            self.update_btn,
+            self.manager_update_btn,
+        ):
             button.setEnabled(not busy)
         for card in self._cards.values():
             card.proxy_switch.setEnabled(not busy)

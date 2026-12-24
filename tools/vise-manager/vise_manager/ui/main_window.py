@@ -47,6 +47,7 @@ class MainWindow(QMainWindow):
         settings: ManagerSettings | None = None,
         persist_settings: bool = True,
         preselect_runner: str | None = None,
+        auto_check_on_start: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -83,6 +84,8 @@ class MainWindow(QMainWindow):
 
         self.show_page(0)
         self.runners_page.refresh()
+        if auto_check_on_start and self.settings.auto_check_updates:
+            self.runners_page.schedule_startup_update_check()
 
     # ------------------------------------------------------------------ build
 
@@ -160,6 +163,15 @@ class MainWindow(QMainWindow):
         divider.setFixedHeight(1)
         layout.addWidget(divider)
         layout.addSpacing(6)
+
+        self.auto_update_btn = make_button(
+            f"Auto-check updates · {'ON' if self.settings.auto_check_updates else 'OFF'}",
+            variant="ghost",
+            tooltip="Automatically check GitHub for VISE and VISE Manager updates on startup",
+            object_name="AutoUpdateButton",
+        )
+        self.auto_update_btn.clicked.connect(self._on_auto_update_toggled)
+        layout.addWidget(self.auto_update_btn)
 
         self.theme_btn = make_button(
             f"Theme · {theme.theme_label(self.settings.theme)}",
@@ -269,6 +281,17 @@ class MainWindow(QMainWindow):
         self.status_bar.set_message(str(message), tone)
 
     # ------------------------------------------------------------------ theme
+
+    def _on_auto_update_toggled(self) -> None:
+        self.settings.auto_check_updates = not bool(self.settings.auto_check_updates)
+        state = "ON" if self.settings.auto_check_updates else "OFF"
+        self.auto_update_btn.setText(f"Auto-check updates · {state}")
+        if self._persist_settings:
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
+        self.show_status(f"Startup auto-update check turned {state}.", "info")
 
     def _on_theme_toggled(self) -> None:
         new_theme = "midnight" if theme.current_theme() == "vice-dusk" else "vice-dusk"
