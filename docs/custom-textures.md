@@ -87,6 +87,7 @@ Put the `.dgtex` files in `<runner>\mods\textures\` (subfolders are scanned recu
 ```text
 [vise-textures] vise-textures 0.1.0 loaded (GTA VI 1.0.2.1 / VISE)
 [vise-textures] textures folder: ...\mods\textures (1 .dgtex file(s))
+[vise-textures] read 1 file(s), 0 MiB, in ... s
 [vise-textures] data\ttdb\props\ttdb_props_1_3.ttpf:
 [vise-textures]   adding FFFAAF03D8994415 (texture 10843) from my_basecolor.dgtex: 45056 bytes at address ...
 [vise-textures]   pool ready: 0 replaced, 1 added, 45056 bytes of new data, chunk table ... -> ... words

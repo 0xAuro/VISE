@@ -29,11 +29,12 @@ Lines are prefixed with `[vise-textures]`:
 vise-textures 0.1.0 loaded (GTA VI 1.0.2.1 / VISE)
 game folder: C:\Vidya\game
 textures folder: C:\Vidya\vodka\mods\textures (1 .dgtex file(s))
+read 1 file(s), 0 MiB, in 0.0 s
 data\ttdb\props\ttdb_props_1_3.ttpf:
   adding FFFAAF03D8994415 (texture 10843) from my_basecolor.dgtex: 45056 bytes at address 0x...
   pool ready: 0 replaced, 1 added, 45056 bytes of new data, chunk table 12 -> 15 words
 applying 1 pool(s) of texture changes
-watching DirectStorage from 14.2 s
+watching DirectStorage from 1.4 s
 swapped the chunk table of data\ttdb\props\ttdb_props_1_3.ttpf
 served the keys of data\ttdb\props\ttdb_props_1_3.ttpf
 base mips requested for 1 added texture(s) in data\ttdb\props\ttdb_props_1_3.ttpf
@@ -42,12 +43,16 @@ base mips loaded for 1 added texture(s) in data\ttdb\props\ttdb_props_1_3.ttpf
 unloaded cleanly
 ```
 
+The hooks go in while the files are read, so `watching DirectStorage` can come before `applying`. `held ...ttpf for 1.8 s until the texture files were read` means that the game opened a pool early and had to wait.
+
 Common standby messages: `no matched game image from VISE; standby`, `standby: no .dgtex texture files in mods/textures`, `doing nothing: ...` (every file was skipped), `DirectStorage hook not active: ...` (the DirectStorage file/queue lookup failed; nothing was applied).
 
 ## How it works (zero static patching)
 
 - **Build gate:** uses the VISE host `target_image` (ABI 1.2) for the image base, and checks build `1.0.2.1`, `SizeOfImage` `0x0B06D000` and COFF timestamp `0x6AF783D4`.
 - **DirectStorage hooks:** resolves the game's DirectStorage factory from its import slot (`RVA 0x6793FB8`), creates a private queue through the factory, and replaces the factory's `OpenFile` vtable slot (4) and the queue `Enqueue` vtable slot (3) with the plugin's wrappers, restoring the originals on shutdown. The wrappers answer only reads belonging to planned pools and forward everything else to the originals.
+- **Early start:** VISE calls `vise_plugin_start_early` to arm the import hook so the first `DStorageGetFactory` call installs the file and queue hooks. With `enable_plugin_watch` enabled, VISE skips early start. Only the 30-second hold can protect pools opened after normal hook installation, and earlier opens can be missed.
+- **Start order:** the files are read on up to 8 threads, with the sizes from the folder listing, and the hooks go in before the reading is done. When the game opens a `.ttpf` pool before the plan is ready, its `OpenFile` call returns only once it is, after 30 s at the latest. Without this a pool index the game has already read stays the stock one for the whole session.
 - **Pool record swap:** when the game first reads a pool's `ETPF` header, the plugin finds the game's per-pool record (the `[file object][address-space size][...][chunk table pointer][u32 count]` block in private memory), confirms it by sampling the table words it already knows, and points it at an allocated extended table. Allocated tables are kept for the process lifetime because game threads may still read the previous/new table during a swap.
 - **Serving:** for matching requests the plugin rewrites the DirectStorage request into an in-memory source (`MEMORY` option, zlib flag cleared, offset 0, source size = offered bytes) and enqueues it on the game's own queue.
 

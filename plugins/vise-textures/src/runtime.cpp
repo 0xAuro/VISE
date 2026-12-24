@@ -4,6 +4,7 @@
 #include "planner.hpp"
 #include "pool_io.hpp"
 #include "residency.hpp"
+#include "start_gate.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -108,6 +109,13 @@ std::vector<std::unique_ptr<PoolState>> g_pools;
 std::uintptr_t g_game = 0;
 std::atomic<bool> g_stop{false};
 std::thread g_thread;
+
+// Open once g_pools is final. The hooks go in before the texture files are read, so
+// the game cannot open a pool unseen; a game thread that is early waits here. Nothing
+// but stage_dgtex may touch g_pools while the gate is closed.
+StartGate g_ready;
+constexpr std::chrono::milliseconds kMaxHold{30000};
+constexpr std::size_t kMaxReaders = 8;
 TextureSetApi g_sets{};
 std::uint64_t g_set_owner = 0;
 ULONGLONG g_next_check = 0;
@@ -174,8 +182,13 @@ bool bind_sets() {
         fn = reinterpret_cast<Fn>(g_game + rva);
         return true;
     };
-    return bind(g_sets.find, 0x4F66960, 0x8B486520EC834856ull) &&
-           bind(g_sets.request, 0x2EAEB0, 0x8348535557565641ull) &&
+    const std::uintptr_t find = g_game + 0x4F66960;
+    const auto* code = reinterpret_cast<const std::uint8_t*>(find);
+    if (!readable_ptr(code, kFindEntryBytes, true) || !is_find_entry(code)) {
+        return false;
+    }
+    g_sets.find = reinterpret_cast<decltype(g_sets.find)>(find);
+    return bind(g_sets.request, 0x2EAEB0, 0x8348535557565641ull) &&
            bind(g_sets.loaded, 0x4E3EE00, 0x4804A8D4C1058B48ull) &&
            bind(g_sets.release, 0x4E3AF50, 0x4C118B20EC834856ull);
 }
@@ -263,22 +276,10 @@ bool ends_with(const wchar_t* path, const std::string& tail_ascii) {
     return _wcsicmp(path + n - m, tail.c_str()) == 0;
 }
 
-bool seh_copy_wpath(wchar_t* dst, std::size_t cap, const wchar_t* src) {
-    __try {
-        if (dst == nullptr || cap < 2u || src == nullptr) {
-            return false;
-        }
-        for (std::size_t i = 0; i + 1u < cap; ++i) {
-            const wchar_t c = src[i];
-            dst[i] = c;
-            if (c == L'\0') {
-                return true;
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+bool is_pool_file(const wchar_t* path) {
+    constexpr std::size_t m = 5;  // ".ttpf"
+    const std::size_t n = std::wcslen(path);
+    return n > m && _wcsicmp(path + n - m, L".ttpf") == 0;
 }
 
 bool seh_read_obj(void** dst, void** src) {
@@ -361,10 +362,22 @@ HRESULT ds_open_file(void* factory, const wchar_t* path, const GUID* iid, void**
     const HRESULT hr = seh_call_open_file(g_open_file.load(std::memory_order_acquire), factory, path, iid, obj);
     void* opened = nullptr;
     wchar_t copied[kMaxPathChars]{};
-    if (FAILED(hr) || !seh_read_obj(&opened, obj) || !seh_copy_wpath(copied, kMaxPathChars, path)) {
+    if (FAILED(hr) || !seh_read_obj(&opened, obj) || !copy_pool_path(copied, kMaxPathChars, path)) {
         return hr;
     }
     try {
+        if (!g_ready.is_open()) {
+            if (!is_pool_file(copied)) {
+                return hr;
+            }
+            const ULONGLONG since = GetTickCount64();
+            const bool ready = g_ready.wait(kMaxHold);
+            log_line(format("held %s for %.1f s until the texture files were read%s", narrow(copied).c_str(),
+                            static_cast<double>(GetTickCount64() - since) / 1000.0, ready ? "" : "; gave up waiting"));
+            if (!ready || g_stop.load(std::memory_order_acquire)) {
+                return hr;
+            }
+        }
         for (auto& pool : g_pools) {
             const PoolPlan& plan = pool->plan;
             if (ends_with(copied, plan.rel) && (plan.in_pack || std::wcsstr(copied, L"\\pack\\") == nullptr)) {
@@ -397,7 +410,8 @@ void ds_enqueue(void* queue, const DsRequest* r) noexcept {
     }
     bool served = false;
     try {
-        if (req.source != nullptr && (req.options & kMemorySourceFlag) == 0u) {
+        if (g_ready.is_open() && !g_stop.load(std::memory_order_acquire) &&
+            req.source != nullptr && (req.options & kMemorySourceFlag) == 0u) {
             for (auto& pool : g_pools) {
                 PoolState& p = *pool;
                 if (req.source != p.file_object.load(std::memory_order_acquire)) {
@@ -514,8 +528,10 @@ bool patch_slot(void** slot, void* fn) {
     return true;
 }
 
+void** factory_slot() { return reinterpret_cast<void**>(g_game + kGetFactoryIatRva); }
+
 std::string install_ds_hooks() {
-    auto* const iat = reinterpret_cast<void**>(g_game + kGetFactoryIatRva);
+    void** const iat = factory_slot();
     if (!readable_ptr(iat, sizeof(void*), false)) {
         return "the game's DirectStorage import is not readable";
     }
@@ -558,6 +574,70 @@ std::string install_ds_hooks() {
     }
     g_enqueue_slot = &qm[kEnqueueSlot];
     return {};
+}
+
+// ---- start before the game ----------------------------------------------------------------------
+using GetFactoryRaw = HRESULT (*)(const GUID*, void**);
+std::atomic<GetFactoryRaw> g_real_factory{nullptr};
+std::atomic<bool> g_early_done{false};
+std::once_flag g_early_once;
+std::string g_early_error;
+bool g_before_game = false;
+
+void hook_early(const char* when) {
+    std::call_once(g_early_once, [when] {
+        // install_ds_hooks calls through the import slot, so the original goes back first.
+        g_early_error = patch_slot(factory_slot(), reinterpret_cast<void*>(g_real_factory.load()))
+                            ? install_ds_hooks()
+                            : "cannot restore the game's DirectStorage import";
+        log_line(format("DirectStorage hooks set %s, at %.2f s", when, secs()));
+        g_early_done.store(true, std::memory_order_release);
+    });
+}
+
+HRESULT first_get_factory(const GUID* iid, void** out) noexcept {
+    try {
+        if (!g_stop.load(std::memory_order_acquire)) {
+            hook_early("on the game's first DirectStorage call");
+        }
+    } catch (...) {
+    }
+    return g_real_factory.load()(iid, out);
+}
+
+std::string install_before_game() {
+    const auto wait = [](int ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        return !g_stop.load(std::memory_order_acquire);
+    };
+    // The runner may still be binding the imports.
+    void** const slot = factory_slot();
+    const ULONGLONG begin = GetTickCount64();
+    while (!readable_ptr(slot, sizeof(void*), false) ||
+           !readable_ptr(reinterpret_cast<const void*>(word_at(slot)), 1, true)) {
+        if (GetTickCount64() - begin > 60000u) {
+            return "the game's DirectStorage import was never bound";
+        }
+        if (!wait(1)) {
+            return "stopped";
+        }
+    }
+    g_real_factory.store(reinterpret_cast<GetFactoryRaw>(word_at(slot)));
+    if (!patch_slot(slot, reinterpret_cast<void*>(&first_get_factory))) {
+        return "cannot change the game's DirectStorage import";
+    }
+    log_line(format("ready before the game's first DirectStorage call, at %.2f s", secs()));
+    for (int i = 0; i < 6000 && !g_early_done.load(std::memory_order_acquire); ++i) {
+        if (!wait(5)) {
+            // Only if it is still ours: hook_early may be putting it back too, with the same value.
+            if (word_at(slot) == reinterpret_cast<std::uint64_t>(&first_get_factory)) {
+                patch_slot(slot, reinterpret_cast<void*>(g_real_factory.load()));
+            }
+            return "stopped";
+        }
+    }
+    hook_early("late: the game made no call for 30 s");
+    return g_early_error;
 }
 
 void remove_ds_hooks() {
@@ -671,13 +751,17 @@ void worker() {
  try {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     std::string error = "not tried";
-    for (int tries = 0; !g_stop.load(std::memory_order_relaxed) && tries < 120; ++tries) {
-        error = install_ds_hooks();
-        if (error.empty()) {
-            break;
-        }
-        for (int i = 0; i < 10 && !g_stop.load(std::memory_order_relaxed); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (g_before_game) {
+        error = install_before_game();
+    } else {
+        for (int tries = 0; !g_stop.load(std::memory_order_relaxed) && tries < 120; ++tries) {
+            error = install_ds_hooks();
+            if (error.empty()) {
+                break;
+            }
+            for (int i = 0; i < 10 && !g_stop.load(std::memory_order_relaxed); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
         }
     }
     if (!error.empty()) {
@@ -685,6 +769,14 @@ void worker() {
         return;
     }
     log_line(format("watching DirectStorage from %.1f s", secs()));
+    while (!g_ready.wait(std::chrono::milliseconds(250))) {
+        if (g_stop.load(std::memory_order_relaxed)) {
+            return;
+        }
+    }
+    if (g_stop.load(std::memory_order_acquire) || g_pools.empty()) {
+        return;
+    }
     int retries = 0;
     ULONGLONG last_report = GetTickCount64();
     while (!g_stop.load(std::memory_order_relaxed)) {
@@ -771,10 +863,15 @@ std::filesystem::path find_game_root(const std::filesystem::path& base_dir) {
     return !ec && has_game_data(cwd) ? cwd : fs::path{};
 }
 
-bool read_small_file(const std::filesystem::path& path, std::vector<std::uint8_t>& out) {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec || size == 0 || static_cast<std::uint64_t>(size) > kMaxDgtexBytes) {
+// A texture file and its size as the folder listing gave it. Asking for the size by
+// path opens the file each time, which costs milliseconds behind a virus scanner.
+struct FoundFile {
+    std::filesystem::path path;
+    std::uint64_t size{};
+};
+
+bool read_small_file(const std::filesystem::path& path, std::uint64_t size, std::vector<std::uint8_t>& out) {
+    if (size == 0 || size > kMaxDgtexBytes) {
         return false;
     }
     out.resize(static_cast<std::size_t>(size));
@@ -783,13 +880,15 @@ bool read_small_file(const std::filesystem::path& path, std::vector<std::uint8_t
         return false;
     }
     in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
-    return in && static_cast<std::size_t>(in.gcount()) == out.size();
+    // More bytes than the listing said: the file is being written. Do not take the first part of it.
+    return in && static_cast<std::size_t>(in.gcount()) == out.size() &&
+           in.peek() == std::ifstream::traits_type::eof();
 }
 
-std::vector<std::filesystem::path> find_dgtex(const std::filesystem::path& base_dir) {
+std::vector<FoundFile> find_dgtex(const std::filesystem::path& base_dir) {
     namespace fs = std::filesystem;
     const fs::path textures_dir = base_dir / L"mods" / L"textures";
-    std::vector<fs::path> paths;
+    std::vector<FoundFile> paths;
     std::error_code ec;
     if (fs::is_directory(textures_dir, ec)) {
         fs::recursive_directory_iterator it(textures_dir, fs::directory_options::skip_permission_denied, ec);
@@ -806,11 +905,13 @@ std::vector<std::filesystem::path> find_dgtex(const std::filesystem::path& base_
                 }
             }
             if (ext == L".dgtex") {
-                paths.push_back(it->path());
+                // The entry holds the size from the listing. 0 when it is not known.
+                const auto size = it->file_size(fec);
+                paths.push_back({it->path(), fec ? 0u : static_cast<std::uint64_t>(size)});
             }
         }
     }
-    std::sort(paths.begin(), paths.end());
+    std::sort(paths.begin(), paths.end(), [](const FoundFile& a, const FoundFile& b) { return a.path < b.path; });
     log_line("textures folder: " + narrow(textures_dir.wstring()) + " (" + std::to_string(paths.size()) + " .dgtex file(s))");
     if (paths.empty()) {
         log_line("standby: no .dgtex texture files in mods/textures (nothing hooked)");
@@ -818,41 +919,59 @@ std::vector<std::filesystem::path> find_dgtex(const std::filesystem::path& base_
     return paths;
 }
 
-void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReader& reader) {
-    namespace fs = std::filesystem;
-    std::vector<NamedDgtex> valid;
-    valid.reserve(paths.size());
+void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
+    struct Loaded {
+        NamedDgtex entry;
+        std::string why;
+    };
+    std::vector<const FoundFile*> take;
+    take.reserve(paths.size());
     std::uint64_t total_bytes = 0;
     std::uint64_t over_budget_bytes = 0;
     std::vector<std::string> over_budget;
     std::vector<std::string> skipped;
-    for (const fs::path& path : paths) {
-        std::error_code sec;
-        const auto sz = fs::file_size(path, sec);
-        if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes) {
-            skipped.push_back(narrow(path.filename().wstring()) + ": empty, unreadable or too large; skipped");
+    for (const FoundFile& file : paths) {
+        if (file.size == 0 || file.size > kMaxDgtexBytes) {
+            skipped.push_back(narrow(file.path.filename().wstring()) + ": empty, unreadable or too large; skipped");
             continue;
         }
-        if (!fits_dgtex_budget(total_bytes, static_cast<std::uint64_t>(sz))) {
-            over_budget_bytes += static_cast<std::uint64_t>(sz);
-            over_budget.push_back(narrow(path.filename().wstring()));
+        if (!fits_dgtex_budget(total_bytes, file.size)) {
+            over_budget_bytes += file.size;
+            over_budget.push_back(narrow(file.path.filename().wstring()));
             continue;
         }
-        std::vector<std::uint8_t> bytes;
-        if (!read_small_file(path, bytes)) {
-            skipped.push_back(narrow(path.filename().wstring()) + ": cannot read it; skipped");
-            continue;
-        }
-        total_bytes += static_cast<std::uint64_t>(sz);
-        NamedDgtex entry;
-        entry.file = narrow(path.filename().wstring());
-        const std::string why = parse_dgtex(bytes, entry.file, entry.item);
-        if (!why.empty()) {
-            skipped.push_back(entry.file + ": " + why + "; skipped");
-            continue;
-        }
-        valid.push_back(std::move(entry));
+        total_bytes += file.size;
+        take.push_back(&file);
     }
+
+    // One file after the other takes 10 ms and more each while a virus scanner looks at
+    // them, half a minute for a few thousand. The results keep the path order.
+    std::vector<Loaded> loaded(take.size());
+    const std::size_t readers = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2u, kMaxReaders);
+    const ULONGLONG read_start = GetTickCount64();
+    for_each_index(take.size(), readers, [&](std::size_t i) {
+        Loaded& one = loaded[i];
+        try {
+            one.entry.file = narrow(take[i]->path.filename().wstring());
+            std::vector<std::uint8_t> bytes;
+            one.why = read_small_file(take[i]->path, take[i]->size, bytes) ? parse_dgtex(bytes, one.entry.file, one.entry.item)
+                                                                           : std::string("cannot read it");
+        } catch (...) {
+            one.why = "cannot read it";
+        }
+    });
+    log_line(format("read %zu file(s), %llu MiB, in %.1f s", take.size(), static_cast<unsigned long long>(total_bytes >> 20),
+                    static_cast<double>(GetTickCount64() - read_start) / 1000.0));
+    std::vector<NamedDgtex> valid;
+    valid.reserve(loaded.size());
+    for (Loaded& one : loaded) {
+        if (one.why.empty()) {
+            valid.push_back(std::move(one.entry));
+        } else {
+            skipped.push_back(one.entry.file + ": " + one.why + "; skipped");
+        }
+    }
+    loaded.clear();
     // The log queue drops lines once it is full: put the budget lines before the
     // other skipped files, and list only some names to leave room for the plan.
     if (!over_budget.empty()) {
@@ -896,13 +1015,50 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
         g_pools.push_back(std::move(state));
     }
     log_line("applying " + std::to_string(g_pools.size()) + " pool(s) of texture changes");
-    g_stop.store(false, std::memory_order_release);
-    g_thread = std::thread(worker);
+}
+
+// Whether at least one file starts like a texture file. Folders with nothing usable
+// never touch DirectStorage.
+bool any_dgtex_header(const std::vector<FoundFile>& paths) {
+    for (const FoundFile& file : paths) {
+        char magic[4]{};
+        std::ifstream in(file.path, std::ios::binary);
+        if (in.read(magic, sizeof(magic)) && std::memcmp(magic, "DGTX", sizeof(magic)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
 
-void start(const std::filesystem::path& base_dir, const TargetImage& target) {
+bool copy_pool_path(wchar_t* dst, std::size_t cap, const wchar_t* src) {
+    __try {
+        if (dst == nullptr || cap < 2u || src == nullptr) {
+            return false;
+        }
+        for (std::size_t i = 0; i + 1u < cap; ++i) {
+            const wchar_t c = src[i];
+            dst[i] = c == L'/' ? L'\\' : c;
+            if (c == L'\0') {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void start(const std::filesystem::path& base_dir, const TargetImage& target, bool before_game) {
+    const bool stopped = g_stop.load(std::memory_order_acquire);
+    if (before_game && stopped) {
+        return;  // VISE restarted, the game is running already: the plain start() does it
+    }
+    if (g_before_game && !stopped) {
+        return;  // running since before the game
+    }
+    g_before_game = before_game;
     g_t0 = GetTickCount64();
     g_sets = {};
     g_set_owner = 0;
@@ -939,11 +1095,26 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     StockPoolReader reader = [game_root](const std::string& rel, StockPool& out) {
         return read_stock_pool_file(game_root, rel, out);
     };
+    g_ready.close();
+    struct OpenOnExit {
+        ~OpenOnExit() { g_ready.open(); }
+    } open_on_exit;
+    const auto start_worker = [] {
+        g_stop.store(false, std::memory_order_release);
+        g_thread = std::thread(worker);
+    };
+    const bool started = any_dgtex_header(paths);
+    if (started) {
+        start_worker();
+    }
     stage_dgtex(paths, reader);
+    if (!started && !g_pools.empty()) {
+        start_worker();  // The files could not be opened for the first look, but could be read now
+    }
 }
 
 void tick() {
-    if (g_stop.load(std::memory_order_acquire) || g_set_fault || g_pools.empty()) {
+    if (g_stop.load(std::memory_order_acquire) || !g_ready.is_open() || g_set_fault || g_pools.empty()) {
         return;
     }
     const auto now = GetTickCount64();
@@ -997,6 +1168,7 @@ void tick() {
 
 void stop() {
     g_stop.store(true, std::memory_order_release);
+    g_ready.open();
     if (g_set_owner && game_word(kSetPool) == g_set_owner) {
         for (auto& pool : g_pools) {
             for (auto& set : pool->base_sets) {
@@ -1011,6 +1183,8 @@ void stop() {
         if (g_thread.joinable()) {
             g_thread.join();
         }
+        // Waits for a game thread that is still in hook_early, and lets none begin after this.
+        std::call_once(g_early_once, [] {});
     } catch (...) {
     }
     remove_ds_hooks();

@@ -43,6 +43,12 @@ int main(int argc, char** argv)
     const vise_textures::TargetImage target{true, reinterpret_cast<std::uintptr_t>(image),
                                           image_size, 0x6AF783D4u, "1.0.2.1"};
     int failures = 0;
+    wchar_t copied[128]{};
+    for (const auto* path : {LR"(D:/pack/data\ttdb/props.ttpf)", LR"(D:\pack\data\ttdb\props.ttpf)"}) {
+        if (!vise_textures::copy_pool_path(copied, 128, path) ||
+            std::wstring(copied) != LR"(D:\pack\data\ttdb\props.ttpf)")
+            ++failures;
+    }
     for (int scenario = 0; scenario < 4; ++scenario) {
         if (scenario == 1) {
             std::ofstream invalid(textures / "broken.dgtex", std::ios::binary);
@@ -81,6 +87,12 @@ int main(int argc, char** argv)
             *slot != reinterpret_cast<void*>(&factory))
             ++failures;
     }
+    // An early start after a stop() is a VISE restart in the running game: it does nothing.
+    vise_textures::start(runner, target, true);
+    std::vector<std::string> restart_logs;
+    vise_textures::drain_logs(restart_logs);
+    if (!restart_logs.empty() || *slot != reinterpret_cast<void*>(&factory))
+        ++failures;
     VirtualFree(image, 0, MEM_RELEASE);
     fs::remove_all(root);
     if (failures != 0)
