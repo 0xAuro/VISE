@@ -15,7 +15,13 @@ import re
 from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping
 
-from .models import BUNDLE_MANIFEST_SCHEMA, InstalledBundle, RunnerError, RunnerInstall
+from .models import (
+    ACCEPTED_BUNDLE_MANIFEST_SCHEMAS,
+    BUNDLE_MANIFEST_SCHEMA,
+    InstalledBundle,
+    RunnerError,
+    RunnerInstall,
+)
 
 MANIFEST_FILE_NAME = "vise-bundle.json"
 VISE_INI_NAME = "vise.ini"
@@ -343,7 +349,7 @@ def inspect_install(runner_dir: Path) -> InstalledBundle:
         bundle.error = f"invalid {MANIFEST_FILE_NAME}: expected a JSON object"
         return bundle
     schema = data.get("schema")
-    if schema != BUNDLE_MANIFEST_SCHEMA:
+    if schema not in ACCEPTED_BUNDLE_MANIFEST_SCHEMAS:
         bundle.error = f"unsupported {MANIFEST_FILE_NAME} schema: {schema!r}"
         return bundle
 

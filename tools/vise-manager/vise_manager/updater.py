@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .models import (
+    ACCEPTED_BUNDLE_MANIFEST_SCHEMAS,
     APP_VERSION,
     BUNDLE_MANIFEST_SCHEMA,
     InstalledBundle,
@@ -452,7 +453,7 @@ def _parse_bundle_manifest(raw: bytes) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise UpdateError("invalid vise-bundle.json: expected a JSON object")
     schema = data.get("schema")
-    if schema != BUNDLE_MANIFEST_SCHEMA:
+    if schema not in ACCEPTED_BUNDLE_MANIFEST_SCHEMAS:
         raise UpdateError(f"unsupported vise-bundle.json schema: {schema!r}")
     return dict(data)
 

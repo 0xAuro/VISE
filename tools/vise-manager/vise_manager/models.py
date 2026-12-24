@@ -15,6 +15,10 @@ APP_NAME = "VISE Manager"
 APP_VERSION = "1.0.0"
 
 BUNDLE_MANIFEST_SCHEMA = "vise.bundle_manifest.v1"
+LEGACY_BUNDLE_MANIFEST_SCHEMAS: frozenset[str] = frozenset({"vise.runner_bundle.v1"})
+ACCEPTED_BUNDLE_MANIFEST_SCHEMAS: frozenset[str] = frozenset(
+    {BUNDLE_MANIFEST_SCHEMA, *LEGACY_BUNDLE_MANIFEST_SCHEMAS}
+)
 PRESET_MANIFEST_SCHEMA = "vise.xml_preset.v1"
 PRESET_STATE_SCHEMA = "vise.xml_preset_state.v1"
 XML_PATCH_SCHEMA = "vise.xml_patch.v1"

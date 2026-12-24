@@ -474,3 +474,17 @@ def test_detect_native_mode_runners_and_vodka_snake_case(tmp_path: Path) -> None
     custom = add_custom_runner(custom_root)
     assert custom.runner_dir == (custom_root / "native").resolve()
     assert "Native mode" in custom.label
+
+
+def test_inspect_install_accepts_legacy_runner_bundle_schema(tmp_path: Path) -> None:
+    runner = tmp_path / "bogdy-legacy"
+    runner.mkdir()
+    (runner / "xinput1_4.dll").write_bytes(b"MZ")
+    (runner / "vise-bundle.json").write_text(
+        json.dumps({"schema": "vise.runner_bundle.v1", "version": "0.9.8"}),
+        encoding="utf-8",
+    )
+    bundle = inspect_install(runner)
+    assert bundle.error is None
+    assert bundle.version == "0.9.8"
+    assert bundle.enabled is True
