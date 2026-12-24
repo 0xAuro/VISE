@@ -48,6 +48,7 @@ constexpr std::size_t kMaxPathChars = 1024;
 std::mutex g_log_mx;
 std::deque<std::string> g_log_lines;
 constexpr std::size_t kMaxQueuedLogs = 4096;
+constexpr std::size_t kMaxListedOverBudget = 32;
 
 ULONGLONG g_t0 = 0;
 
@@ -805,11 +806,12 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
     std::uint64_t total_bytes = 0;
     std::uint64_t over_budget_bytes = 0;
     std::vector<std::string> over_budget;
+    std::vector<std::string> skipped;
     for (const fs::path& path : paths) {
         std::error_code sec;
         const auto sz = fs::file_size(path, sec);
         if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes) {
-            log_line(narrow(path.filename().wstring()) + ": empty, unreadable or too large; skipped");
+            skipped.push_back(narrow(path.filename().wstring()) + ": empty, unreadable or too large; skipped");
             continue;
         }
         if (!fits_dgtex_budget(total_bytes, static_cast<std::uint64_t>(sz))) {
@@ -819,7 +821,7 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
         }
         std::vector<std::uint8_t> bytes;
         if (!read_small_file(path, bytes)) {
-            log_line(narrow(path.filename().wstring()) + ": cannot read it; skipped");
+            skipped.push_back(narrow(path.filename().wstring()) + ": cannot read it; skipped");
             continue;
         }
         total_bytes += static_cast<std::uint64_t>(sz);
@@ -827,20 +829,28 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
         entry.file = narrow(path.filename().wstring());
         const std::string why = parse_dgtex(bytes, entry.file, entry.item);
         if (!why.empty()) {
-            log_line(entry.file + ": " + why + "; skipped");
+            skipped.push_back(entry.file + ": " + why + "; skipped");
             continue;
         }
         valid.push_back(std::move(entry));
     }
+    // The log queue drops lines once it is full: put the budget lines before the
+    // other skipped files, and list only some names to leave room for the plan.
     if (!over_budget.empty()) {
-        // Summary first: the log queue drops lines once it is full.
         log_line(format("texture budget full: skipped %zu of %zu file(s) (%llu MiB); using %llu of %llu MiB",
                         over_budget.size(), paths.size(), static_cast<unsigned long long>(over_budget_bytes >> 20),
                         static_cast<unsigned long long>(total_bytes >> 20),
                         static_cast<unsigned long long>(kMaxDgtexTotalBytes >> 20)));
-        for (const std::string& file : over_budget) {
-            log_line(file + ": the texture budget is full; skipped");
+        const std::size_t listed = std::min(over_budget.size(), kMaxListedOverBudget);
+        for (std::size_t i = 0; i < listed; ++i) {
+            log_line(over_budget[i] + ": the texture budget is full; skipped");
         }
+        if (listed < over_budget.size()) {
+            log_line(format("... and %zu more file(s) over the texture budget", over_budget.size() - listed));
+        }
+    }
+    for (std::string& line : skipped) {
+        log_line(std::move(line));
     }
 
     std::vector<PoolPlan> plans;
