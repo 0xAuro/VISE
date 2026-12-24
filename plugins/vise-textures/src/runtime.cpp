@@ -804,7 +804,7 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
     valid.reserve(paths.size());
     std::uint64_t total_bytes = 0;
     std::uint64_t over_budget_bytes = 0;
-    std::size_t over_budget = 0;
+    std::vector<std::string> over_budget;
     for (const fs::path& path : paths) {
         std::error_code sec;
         const auto sz = fs::file_size(path, sec);
@@ -813,9 +813,8 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
             continue;
         }
         if (!fits_dgtex_budget(total_bytes, static_cast<std::uint64_t>(sz))) {
-            log_line(narrow(path.filename().wstring()) + ": the texture budget is full; skipped");
             over_budget_bytes += static_cast<std::uint64_t>(sz);
-            ++over_budget;
+            over_budget.push_back(narrow(path.filename().wstring()));
             continue;
         }
         std::vector<std::uint8_t> bytes;
@@ -833,11 +832,15 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
         }
         valid.push_back(std::move(entry));
     }
-    if (over_budget != 0) {
+    if (!over_budget.empty()) {
+        // Summary first: the log queue drops lines once it is full.
         log_line(format("texture budget full: skipped %zu of %zu file(s) (%llu MiB); using %llu of %llu MiB",
-                        over_budget, paths.size(), static_cast<unsigned long long>(over_budget_bytes >> 20),
+                        over_budget.size(), paths.size(), static_cast<unsigned long long>(over_budget_bytes >> 20),
                         static_cast<unsigned long long>(total_bytes >> 20),
                         static_cast<unsigned long long>(kMaxDgtexTotalBytes >> 20)));
+        for (const std::string& file : over_budget) {
+            log_line(file + ": the texture budget is full; skipped");
+        }
     }
 
     std::vector<PoolPlan> plans;
