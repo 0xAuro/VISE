@@ -259,3 +259,60 @@ def test_proxy_toggle_missing_files_and_runner(tmp_path):
         set_proxy_enabled(tmp_path / "does-not-exist", False)
     with pytest.raises(ModToggleError):
         set_proxy_enabled(tmp_path / "does-not-exist", True)
+
+
+def test_install_mod_file_routes_single_files_and_zips(tmp_path: Path) -> None:
+    import zipfile
+    from vise_manager.mods import install_mod_file
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    staging = tmp_path / "drops"
+    staging.mkdir()
+
+    # Single files by extension
+    asi = staging / "cool.asi"
+    asi.write_bytes(b"MZ")
+    luau = staging / "radar.luau"
+    luau.write_text("print(1)\n", encoding="utf-8")
+    dgtex = staging / "road.dgtex"
+    dgtex.write_bytes(b"DGTX")
+    vpatch = staging / "handling.vpatch.json"
+    vpatch.write_text("{}", encoding="utf-8")
+    zdr = staging / "adder.zdr"
+    zdr.write_bytes(b"RSC8")
+
+    assert install_mod_file(runner, asi) == ["plugins/cool.asi"]
+    assert install_mod_file(runner, luau) == ["scripts/radar.luau"]
+    assert install_mod_file(runner, dgtex) == ["mods/textures/road.dgtex"]
+    assert install_mod_file(runner, vpatch) == ["mods/patches/handling.vpatch.json"]
+    assert install_mod_file(runner, zdr) == ["mods/stream/adder.zdr"]
+
+    # Duplicate without overwrite raises ModToggleError
+    with pytest.raises(ModToggleError):
+        install_mod_file(runner, asi, overwrite=False)
+    assert install_mod_file(runner, asi, overwrite=True) == ["plugins/cool.asi"]
+
+    # Preset pack zip -> mods/patches/<slug>/
+    preset_zip = staging / "fast-cars.zip"
+    with zipfile.ZipFile(preset_zip, "w") as zf:
+        zf.writestr("fast-cars/preset.json", '{"schema":"vise.xml_preset.v1"}')
+        zf.writestr("fast-cars/speed.vpatch.json", "{}")
+    installed_preset = install_mod_file(runner, preset_zip)
+    assert "mods/patches/fast-cars/preset.json" in installed_preset
+    assert (runner / "mods" / "patches" / "fast-cars" / "speed.vpatch.json").is_file()
+
+    # Structured zip -> plugins/ and scripts/
+    struct_zip = staging / "pack.zip"
+    with zipfile.ZipFile(struct_zip, "w") as zf:
+        zf.writestr("plugins/extra.asi", b"MZ")
+        zf.writestr("scripts/helper.luau", b"return 1")
+    installed_struct = install_mod_file(runner, struct_zip)
+    assert set(installed_struct) == {"plugins/extra.asi", "scripts/helper.luau"}
+
+    # Traversal zip rejected
+    bad_zip = staging / "evil.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../pwn.dll", b"bad")
+    with pytest.raises(ModToggleError):
+        install_mod_file(runner, bad_zip)

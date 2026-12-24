@@ -26,10 +26,26 @@ __all__ = [
     "toggle_script",
     "is_proxy_enabled",
     "set_proxy_enabled",
+    "install_mod_file",
 ]
 
 PLUGIN_EXTENSIONS: tuple[str, ...] = (".asi",)
 SCRIPT_EXTENSIONS: tuple[str, ...] = (".luau",)
+TEXTURE_EXTENSIONS: tuple[str, ...] = (".dgtex",)
+STREAM_EXTENSIONS: tuple[str, ...] = (
+    ".zft",
+    ".zdr",
+    ".ztd",
+    ".zcd",
+    ".zdd",
+    ".zbn",
+    ".zmap",
+    ".ztyp",
+    ".zmt",
+)
+_PROTECTED_CORE_NAMES: frozenset[str] = frozenset(
+    {"xinput1_4.dll", "xinput1_4.dll.off", "vise_core.dll", "vicehook.dll", "vise.ini", "vise-bundle.json"}
+)
 DISABLED_DIR_NAME = ".disabled"
 PROXY_NAME = "xinput1_4.dll"
 PROXY_DISABLED_NAME = "xinput1_4.dll.off"
@@ -325,3 +341,155 @@ def set_proxy_enabled(runner_dir: Path, enabled: bool) -> bool:
     except OSError as exc:
         raise ModToggleError(f"Failed to disable VISE proxy: {exc}") from exc
     return is_proxy_enabled(runner_dir)
+
+
+def _validate_zip_rel(name: str) -> tuple[str, ...]:
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        raise ModToggleError(f"Unsafe archive entry: {name!r}")
+    if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+        raise ModToggleError(f"Unsafe archive entry (drive letter): {name!r}")
+    parts: list[str] = []
+    for part in name.split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." or ":" in part:
+            raise ModToggleError(f"Unsafe archive entry (traversal): {name!r}")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            raise ModToggleError(f"Unsafe archive entry (control char): {name!r}")
+        parts.append(part)
+    if not parts:
+        raise ModToggleError(f"Unsafe archive entry: {name!r}")
+    return tuple(parts)
+
+
+def _route_single_mod_name(filename: str) -> Path | None:
+    low = filename.lower()
+    if low in _PROTECTED_CORE_NAMES:
+        raise ModToggleError(f"Refusing to overwrite protected VISE runtime file: {filename}")
+    if low.endswith(".asi"):
+        return Path("plugins") / filename
+    if low.endswith(".luau"):
+        return Path("scripts") / filename
+    if low.endswith(".dgtex"):
+        return Path("mods") / "textures" / filename
+    if low.endswith(".vpatch.json"):
+        return Path("mods") / "patches" / filename
+    ext = Path(low).suffix
+    if ext in STREAM_EXTENSIONS:
+        return Path("mods") / "stream" / filename
+    return None
+
+
+def install_mod_file(
+    runner_dir: Path,
+    source: str | Path,
+    *,
+    overwrite: bool = False,
+) -> list[str]:
+    """Install a single mod file or ``.zip`` archive into ``runner_dir``.
+
+    Routes ``.asi`` -> ``plugins/``, ``.luau`` -> ``scripts/``, ``.dgtex`` ->
+    ``mods/textures/``, ``.vpatch.json`` -> ``mods/patches/``, RAGE streaming
+    assets -> ``mods/stream/``, and ``.zip`` archives by inspecting their layout
+    (VISE mod package, XML preset pack, structured ``plugins/``/``scripts/``/``mods/``,
+    or flat mod files). Refuses path traversal, symlinks, and core runtime overwrites.
+    """
+    import stat
+    import zipfile
+
+    root = Path(runner_dir)
+    if not root.is_dir():
+        raise ModToggleError(f"Runner directory does not exist: {root}")
+    src = Path(source)
+    if src.is_symlink() or not src.is_file():
+        raise ModToggleError(f"Mod file does not exist: {src}")
+
+    low_name = src.name.lower()
+    if low_name.endswith(".zip"):
+        try:
+            archive = zipfile.ZipFile(src, "r")
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
+            raise ModToggleError(f"Invalid mod archive '{src.name}': {exc}") from exc
+
+        planned: list[tuple[Path, bytes]] = []
+        with archive:
+            entries: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+            for info in archive.infolist():
+                parts = _validate_zip_rel(info.filename)
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise ModToggleError(f"Unsafe symlink in mod archive: {info.filename!r}")
+                if info.is_dir() or info.filename.endswith("/"):
+                    continue
+                entries.append((info, parts))
+
+            if not entries:
+                raise ModToggleError(f"Mod archive '{src.name}' contains no files.")
+
+            tops = {parts[0] for _info, parts in entries}
+            known_roots = {"plugins", "scripts", "mods", "packages"}
+            strip = (
+                1
+                if len(tops) == 1
+                and next(iter(tops)).lower() not in known_roots
+                and all(len(parts) > 1 for _info, parts in entries)
+                else 0
+            )
+            logical_entries = [(info, parts[strip:]) for info, parts in entries]
+            top_files = {parts[0].lower() for _info, parts in logical_entries if len(parts) == 1}
+            top_dirs = {parts[0].lower() for _info, parts in logical_entries if len(parts) > 1}
+            slug = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in src.stem).strip("-.") or "mod"
+
+            if "vise-package.json" in top_files or "vise.mod.json" in top_files:
+                for info, parts in logical_entries:
+                    planned.append((Path("packages") / slug / Path(*parts), archive.read(info)))
+            elif "preset.json" in top_files:
+                for info, parts in logical_entries:
+                    planned.append((Path("mods") / "patches" / slug / Path(*parts), archive.read(info)))
+            elif top_dirs & known_roots:
+                for info, parts in logical_entries:
+                    first = parts[0].lower()
+                    if first not in known_roots:
+                        continue
+                    if len(parts) == 1 and parts[0].lower() in _PROTECTED_CORE_NAMES:
+                        raise ModToggleError(f"Refusing to overwrite protected file: {parts[0]}")
+                    planned.append((Path(*parts), archive.read(info)))
+            else:
+                for info, parts in logical_entries:
+                    if len(parts) == 1:
+                        rel_dest = _route_single_mod_name(parts[0])
+                        if rel_dest is not None:
+                            planned.append((rel_dest, archive.read(info)))
+
+        if not planned:
+            raise ModToggleError(
+                f"No supported mod files found in '{src.name}' "
+                "(expected .asi, .luau, .dgtex, .vpatch.json, preset.json, or plugins/scripts/mods/packages)."
+            )
+
+        written: list[str] = []
+        for rel_dest, data in planned:
+            dest = root / rel_dest
+            if dest.exists() and not overwrite:
+                raise ModToggleError(
+                    f"Destination already exists: {rel_dest.as_posix()} (enable overwrite to replace)."
+                )
+        for rel_dest, data in planned:
+            dest = root / rel_dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            written.append(rel_dest.as_posix())
+        return written
+
+    rel_dest = _route_single_mod_name(src.name)
+    if rel_dest is None:
+        raise ModToggleError(
+            f"Unsupported mod file '{src.name}' "
+            "(supported: .asi, .luau, .dgtex, .vpatch.json, streaming assets, or .zip)."
+        )
+    dest = root / rel_dest
+    if dest.exists() and not overwrite:
+        raise ModToggleError(f"Destination already exists: {rel_dest.as_posix()}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    return [rel_dest.as_posix()]

@@ -30,6 +30,7 @@ class ManagerSettings:
     theme: str = DEFAULT_THEME
     window_geometry: str = ""
     export_dir: str = ""
+    auto_check_updates: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation with stable key order."""
@@ -39,6 +40,7 @@ class ManagerSettings:
             "theme": self.theme,
             "window_geometry": self.window_geometry,
             "export_dir": self.export_dir,
+            "auto_check_updates": bool(self.auto_check_updates),
         }
 
     @classmethod
@@ -58,12 +60,14 @@ class ManagerSettings:
         theme = data.get("theme")
         geometry = data.get("window_geometry")
         export_dir = data.get("export_dir")
+        auto_check = data.get("auto_check_updates")
         return cls(
             last_runner=last_runner if isinstance(last_runner, str) else "",
             custom_runners=custom,
             theme=_normalize_theme(theme if isinstance(theme, str) else DEFAULT_THEME),
             window_geometry=geometry if isinstance(geometry, str) else "",
             export_dir=export_dir if isinstance(export_dir, str) else "",
+            auto_check_updates=auto_check if isinstance(auto_check, bool) else True,
         )
 
 
