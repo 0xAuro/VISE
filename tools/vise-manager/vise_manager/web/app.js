@@ -1,10 +1,37 @@
-/* VISE Manager — Clean Native Split-Pane Controller */
+/* VISE Manager — GTA VI / vise.website Companion Controller */
 (() => {
   "use strict";
 
+  const PAGES = ["play", "mods", "presets", "config", "logs"];
+
+  const ONBOARDING_STEPS = [
+    {
+      kicker: "STEP 1 OF 3",
+      title: "Connect your GTA VI runner",
+      desc: "Select your VIctory/Bogdy, VODKA, Darner, ReVictory, or custom GTA VI runner folder. Existing mods, scripts, and vise.ini stay intact.",
+      cta: "Select Runner Folder",
+      action: "add",
+    },
+    {
+      kicker: "STEP 2 OF 3",
+      title: "One-click verified VISE updates",
+      desc: "VISE Manager checks GitHub releases, verifies SHA-256 checksums, backs up existing files, and updates core DLLs safely without touching your mods.",
+      cta: "Check Latest Release",
+      action: "check",
+    },
+    {
+      kicker: "STEP 3 OF 3",
+      title: "Drop mods anywhere & play",
+      desc: "Drag any .asi plugin, .luau script, .dgtex texture, XML preset, or .zip archive right onto this window to install it into your active runner.",
+      cta: "Select Runner Folder",
+      action: "add",
+    },
+  ];
+
   const state = {
     data: null,
-    tab: "mods",
+    page: "play",
+    onboardingStep: 0,
     mods: { plugins: [], scripts: [] },
     modsFilter: "all",
     modsQuery: "",
@@ -21,7 +48,31 @@
     logsLive: false,
     logsTimer: null,
     dragDepth: 0,
+    uiSounds: localStorage.getItem("vise_ui_sounds") !== "0",
   };
+
+  let audioCtx = null;
+
+  function tickSound(pitch = 500) {
+    if (!state.uiSounds) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(pitch, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(pitch * 0.55, audioCtx.currentTime + 0.022);
+      gain.gain.setValueAtTime(0.026, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.022);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.022);
+    } catch (_) {}
+  }
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -54,10 +105,13 @@
     const stack = $("#toast-stack");
     const el = document.createElement("div");
     el.className = `toast ${tone}`;
-    const dotCls = tone === "success" ? "dot-ok" : tone === "error" ? "dot-accent" : tone === "warn" ? "dot-warn" : "dot-dim";
-    el.innerHTML = `<span class="dot ${dotCls}"></span><span>${esc(message)}</span>`;
+    el.textContent = message;
     stack.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 180ms ease";
+      setTimeout(() => el.remove(), 200);
+    }, 3200);
   }
 
   function activeRunner() {
@@ -65,10 +119,30 @@
     return state.data.installs.find((i) => i.id === state.data.active_id) || state.data.installs[0];
   }
 
-  function dotClass(status) {
-    if (status === "up_to_date" || status === "installed") return "dot-ok";
-    if (status === "update_available") return "dot-warn";
-    return "dot-dim";
+  function splitHeroTitle(install) {
+    const title = (install.title || "").trim();
+    const verMatch = title.match(/^(.+?)\s+(v\d[\w.-]*)$/i);
+    if (verMatch) return { line1: verMatch[1], line2: verMatch[2] };
+    const parenMatch = title.match(/^(.+?)\s*\(([^)]+)\)$/);
+    if (parenMatch) return { line1: parenMatch[1], line2: parenMatch[2] };
+    if (title.toLowerCase() === (install.launcher || "").toLowerCase()) {
+      return { line1: title, line2: `GTA VI ${install.target_build || "1.0.2.1"}` };
+    }
+    return { line1: title, line2: `${install.launcher} Runner` };
+  }
+
+  function dotTone(status) {
+    if (status === "up_to_date" || status === "installed") return "ok";
+    if (status === "update_available") return "warn";
+    return "dim";
+  }
+
+  function updateNavUnderline() {
+    const activeTab = document.querySelector(`.nav-tab[data-page="${state.page}"]`);
+    const bar = $("#nav-underline");
+    if (!activeTab || !bar) return;
+    bar.style.width = `${activeTab.offsetWidth + 12}px`;
+    bar.style.transform = `translateX(${activeTab.offsetLeft - 6}px)`;
   }
 
   function applyTheme(theme) {
@@ -76,10 +150,10 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Global Rendering (Sidebar + Header + Statusbar)
+  // Global State Rendering
   // ---------------------------------------------------------------------------
 
-  function renderAll() {
+  function renderGlobal() {
     const data = state.data;
     if (!data) return;
 
@@ -94,229 +168,245 @@
       $("#btn-apply-self-update").textContent = mrel.is_frozen ? "Update & Restart" : "View Release";
     }
 
-    // Busy & status bar
-    $("#status-spinner").hidden = !data.busy;
-    $("#activity-pulse").hidden = !data.busy;
-    $("#btn-check-updates").classList.toggle("spinning", data.busy && /check|update/i.test(data.busy_label || ""));
-    $("#drawer-status").textContent = data.busy ? data.busy_label || "Working..." : "Idle";
-    $("#status-text").textContent = data.busy
-      ? data.busy_label || "Working..."
-      : `${data.installs.length} installation${data.installs.length === 1 ? "" : "s"} detected`;
-
-    // Release link in statusbar
-    const relBtn = $("#btn-status-release");
-    const relSep = $("#status-sep");
-    if (data.release) {
-      relBtn.textContent = `Release ${data.release.tag}`;
-      relBtn.hidden = false;
-      relSep.hidden = false;
-    } else {
-      relBtn.hidden = true;
-      relSep.hidden = true;
-    }
-
-    renderSidebar();
-    renderRunnerHeader();
-    renderActivity();
-
-    // Conflicts badge on Presets tab
-    const cBadge = $("#tab-count-conflicts");
-    if (data.conflict_count > 0) {
-      cBadge.textContent = `${data.conflict_count}`;
-      cBadge.hidden = false;
-    } else {
-      cBadge.hidden = true;
-    }
-  }
-
-  function renderSidebar() {
-    const data = state.data;
-    const list = $("#runner-list");
-    const installs = data.installs || [];
-    const rel = data.release;
-
-    if (!installs.length) {
-      list.innerHTML = `<div class="empty-block" style="padding:20px 10px;font-size:12px">No runners detected</div>`;
-    } else {
-      list.innerHTML = installs
-        .map((inst) => {
-          const isAct = inst.id === data.active_id;
-          let verText = inst.version ? inst.version : "Not installed";
-          let verCls = "ver-mono";
-          if (inst.needs_update && rel) {
-            if (!inst.version) verText = `Install ${rel.version}`;
-            else if (inst.version === rel.version) verText = `Repair ${rel.version}`;
-            else verText = `${inst.version} → ${rel.version}`;
-            verCls = "ver-mono ver-warn";
-          }
-          return `
-            <button type="button" class="runner-item ${isAct ? "active" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isAct}">
-              <span class="dot ${dotClass(inst.status)}"></span>
-              <div class="runner-item-body">
-                <div class="runner-item-name">${esc(inst.title)}</div>
-                <div class="runner-item-meta">
-                  <span>${esc(inst.launcher)}</span>
-                  <span>·</span>
-                  <span class="${verCls}">${esc(verText)}</span>
-                </div>
-              </div>
-            </button>`;
-        })
-        .join("");
-    }
-
-    const updWrap = $("#update-all-wrap");
-    updWrap.hidden = data.update_count < 2;
-    $("#btn-update-all").disabled = data.busy;
-    $("#btn-update-all-label").textContent = `Update all (${data.update_count})`;
-  }
-
-  function renderRunnerHeader() {
-    const data = state.data;
+    // Topbar badges
     const active = activeRunner();
-    const rel = data.release;
-
-    $("#empty-workspace").hidden = Boolean(active);
-    $("#runner-workspace").hidden = !active;
-    if (!active) return;
-
-    $("#tab-count-mods").textContent = String(
-      active.plugin_count + active.disabled_plugin_count + active.script_count + active.disabled_script_count
-    );
-
-    const needsUpdate = !active.installed || active.needs_update;
-    const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);
-    const verLabel = !active.installed
-      ? rel
-        ? `VISE not installed (${rel.version} available)`
-        : "VISE not installed"
-      : isRepair && rel
-      ? `VISE ${active.version} (reinstall recommended)`
-      : active.needs_update && rel
-      ? `VISE ${active.version || "?"} → ${rel.version}`
-      : `VISE ${active.version || "installed"}`;
-
-    const metaParts = [active.launcher];
-    if (active.is_default) metaParts.push("Default");
-    if (active.is_custom) metaParts.push("Custom");
-
-    const updateBtn = needsUpdate
-      ? `<button type="button" class="btn btn-accent" id="hdr-update-btn" ${data.busy ? "disabled" : ""}>
-           ${esc(
-             !active.installed
-               ? rel
-                 ? `Install ${rel.version}`
-                 : "Install VISE"
-               : isRepair && rel
-               ? `Repair ${rel.version}`
-               : rel
-               ? `Update to ${rel.version}`
-               : "Update"
-           )}
-         </button>`
-      : "";
-
-    const launchBtnCls = needsUpdate ? "btn-subtle" : "btn-solid";
-
-    $("#runner-header").innerHTML = `
-      <div class="rh-left">
-        <div class="rh-title-row">
-          <h1 class="rh-title">${esc(active.title)}</h1>
-          <span class="rh-launcher">${esc(metaParts.join(" · "))}</span>
-        </div>
-        <div class="rh-meta-row">
-          <button type="button" class="path-btn" id="hdr-copy-path" title="Copy runner path">
-            <span>${esc(active.runner_dir)}</span>
-          </button>
-          <span class="meta-sep">·</span>
-          <button type="button" class="version-link ${active.needs_update ? "has-update" : ""}" id="hdr-version-btn" title="View release notes">
-            <span class="dot ${dotClass(active.status)}"></span>
-            <span>${esc(verLabel)}</span>
-          </button>
-        </div>
-        ${active.manifest_error && active.installed ? `<div class="rh-error">${esc(active.manifest_error)}</div>` : ""}
-      </div>
-
-      <div class="rh-right">
-        <label class="proxy-inline" title="Enable or disable xinput1_4.dll">
-          <span>Proxy</span>
-          <span class="switch switch-sm">
-            <input type="checkbox" id="hdr-proxy-toggle" ${active.proxy_enabled ? "checked" : ""} ${!active.has_proxy_files ? "disabled" : ""}>
-            <span class="switch-track"></span>
-          </span>
-        </label>
-        ${updateBtn}
-        <button type="button" class="btn ${launchBtnCls}" id="hdr-launch-btn" ${!active.has_exe ? "disabled" : ""}>
-          <svg class="ic ic-13" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
-          Launch
-        </button>
-        <div class="menu-wrap">
-          <button type="button" class="icon-btn" id="hdr-more-btn" title="More actions">
-            <svg class="ic ic-15" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>
-          </button>
-          <div class="dropdown-menu" id="hdr-menu" hidden>
-            <button type="button" class="menu-item" id="act-open-folder">Open folder in Explorer</button>
-            <button type="button" class="menu-item" id="act-release-notes" ${!rel ? "disabled" : ""}>Release notes</button>
-            <button type="button" class="menu-item" id="act-reinstall" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall VISE</button>
-            <div class="menu-sep"></div>
-            <button type="button" class="menu-item danger" id="act-uninstall" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall VISE...</button>
-            ${active.is_custom ? `<button type="button" class="menu-item danger" id="act-remove-custom">Remove custom folder</button>` : ""}
-          </div>
-        </div>
-      </div>
-    `;
-
-    $("#hdr-copy-path").onclick = () => copyPath(active.runner_dir);
-    $("#hdr-version-btn").onclick = () => showReleaseNotes();
-    const uBtn = $("#hdr-update-btn");
-    if (uBtn) uBtn.onclick = () => runUpdate(active.id, false);
-    $("#hdr-launch-btn").onclick = () => runLaunch(active.id);
-    $("#hdr-proxy-toggle").onchange = async (e) => {
-      const res = await callApi("set_proxy_enabled", e.target.checked, active.id);
-      if (!res.ok) {
-        e.target.checked = !e.target.checked;
-        showToast(res.error || "Failed to toggle proxy", "error");
-      } else {
-        state.data = res.state;
-        renderAll();
-      }
-    };
-    $("#hdr-more-btn").onclick = (e) => {
-      e.stopPropagation();
-      $("#hdr-menu").hidden = !$("#hdr-menu").hidden;
-    };
-    $("#act-open-folder").onclick = () => {
-      $("#hdr-menu").hidden = true;
-      callApi("open_path", active.runner_dir);
-    };
-    $("#act-release-notes").onclick = () => {
-      $("#hdr-menu").hidden = true;
-      showReleaseNotes();
-    };
-    $("#act-reinstall").onclick = () => {
-      $("#hdr-menu").hidden = true;
-      runUpdate(active.id, true);
-    };
-    $("#act-uninstall").onclick = () => {
-      $("#hdr-menu").hidden = true;
-      confirmUninstall(active);
-    };
-    const rm = $("#act-remove-custom");
-    if (rm) {
-      rm.onclick = async () => {
-        $("#hdr-menu").hidden = true;
-        const res = await callApi("remove_custom_runner", active.id);
-        if (res.ok) {
-          state.data = res.state;
-          renderAll();
-          await refreshActiveTab();
-        }
-      };
+    const supMods = $("#sup-mods");
+    if (active) {
+      const userTotal = (active.user_plugin_count || 0) + (active.script_count || 0);
+      supMods.textContent = String(userTotal);
+      supMods.hidden = userTotal === 0;
+    } else {
+      supMods.hidden = true;
     }
+    $("#dot-conflicts").hidden = !(data.conflict_count > 0);
+    $("#dot-dirty").hidden = !state.configDirty;
+
+    // Activity & HUD status
+    $("#activity-pulse").hidden = !data.busy;
+    $("#status-spinner").hidden = !data.busy;
+    $("#drawer-status").textContent = data.busy ? data.busy_label || "Working..." : "Idle";
+    if (data.busy) {
+      $("#status-text").textContent = data.busy_label || "Working...";
+    } else if (data.release) {
+      $("#status-text").textContent = `Latest VISE ${data.release.version}`;
+    } else {
+      $("#status-text").textContent = `${data.installs.length} installation${data.installs.length === 1 ? "" : "s"}`;
+    }
+
+    // HUD context prompt
+    const primaryHint = $("#hud-primary-hint");
+    if (state.page === "play" && active) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = "Play";
+    } else if (state.page === "config" && state.configDirty) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = "Save";
+    } else {
+      primaryHint.hidden = true;
+    }
+
+    renderPlay();
+    renderActivity();
   }
 
   // ---------------------------------------------------------------------------
-  // Tab: Mods
+  // Page 1: PLAY
+  // ---------------------------------------------------------------------------
+
+  function renderOnboarding() {
+    const step = ONBOARDING_STEPS[state.onboardingStep] || ONBOARDING_STEPS[0];
+    $("#ob-kicker").textContent = step.kicker;
+    $("#ob-title").textContent = step.title;
+    $("#ob-desc").textContent = step.desc;
+    const btn = $("#btn-ob-add");
+    btn.textContent = step.cta;
+    btn.onclick = () => (step.action === "check" ? callApi("check_updates") : addCustomRunner());
+    $("#ob-prev").disabled = state.onboardingStep === 0;
+    $("#ob-next").textContent = state.onboardingStep === ONBOARDING_STEPS.length - 1 ? "Select Folder" : "Next";
+    $$("#ob-dots .ob-dot").forEach((d, idx) => d.classList.toggle("active", idx === state.onboardingStep));
+  }
+
+  function renderPlay() {
+    const data = state.data;
+    if (!data) return;
+    const active = activeRunner();
+    const rel = data.release;
+
+    $("#onboarding-wrap").hidden = Boolean(active);
+    $("#play-grid").hidden = !active;
+
+    if (!active) {
+      renderOnboarding();
+      return;
+    }
+
+    const { line1, line2 } = splitHeroTitle(active);
+    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${active.launcher} Launcher`];
+    if (active.is_default) kickerParts.push("Default");
+    if (active.is_custom) kickerParts.push("Custom");
+
+    const needsUpdate = !active.installed || active.needs_update;
+    const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);
+
+    let statusHtml = "";
+    if (!active.installed) {
+      statusHtml = `<span class="status-dot dim"></span><span>VISE not installed</span>${
+        rel ? `<button type="button" class="ver-action-link" id="hero-rel-link">v${esc(rel.version)} available</button>` : ""
+      }`;
+    } else if (isRepair && rel) {
+      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)}</span><button type="button" class="ver-action-link" id="hero-rel-link">Reinstall ${esc(rel.version)} recommended</button>`;
+    } else if (active.needs_update && rel) {
+      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)} installed</span><button type="button" class="ver-action-link" id="hero-rel-link">→ ${esc(rel.version)} available</button>`;
+    } else {
+      statusHtml = `<span class="status-dot ok"></span><span>VISE ${esc(active.version || "installed")} · Up to date</span>`;
+    }
+
+    const ctaButtons = needsUpdate
+      ? `<button type="button" class="cta-primary is-update" id="hero-update-cta" ${data.busy ? "disabled" : ""}>
+           <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
+           ${esc(
+             !active.installed
+               ? rel
+                 ? `Install VISE ${rel.version}`
+                 : "Install VISE"
+               : isRepair && rel
+               ? `Repair VISE ${rel.version}`
+               : rel
+               ? `Update to ${rel.version}`
+               : "Update VISE"
+           )}
+         </button>
+         <button type="button" class="cta-secondary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
+           <svg class="ic ic-15" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
+           Play
+         </button>`
+      : `<button type="button" class="cta-primary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
+           <svg class="ic ic-16" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
+           Play
+         </button>`;
+
+    $("#play-hero").innerHTML = `
+      <div class="hero-kicker">${esc(kickerParts.join("  ·  "))}</div>
+      <div class="hero-title-group">
+        <h1 class="hero-line-1">${esc(line1)}</h1>
+        <div class="hero-line-2">${esc(line2)}</div>
+      </div>
+
+      <div class="hero-status-line">${statusHtml}</div>
+
+      <div class="hero-path-row">
+        <button type="button" class="path-copy-btn" id="hero-copy-path" title="Copy installation path">
+          <svg class="ic ic-13" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>${esc(active.runner_dir)}</span>
+        </button>
+        <button type="button" class="icon-btn" id="hero-open-folder" title="Open runner folder">
+          <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        </button>
+      </div>
+
+      ${active.manifest_error && active.installed ? `<div class="hero-warning">${esc(active.manifest_error)}</div>` : ""}
+
+      <div class="hero-cta-row">${ctaButtons}</div>
+
+      <div class="hero-utils">
+        <label class="proxy-strip" title="Toggle xinput1_4.dll proxy">
+          <span>VISE Proxy</span>
+          <span class="geo-switch">
+            <input type="checkbox" id="hero-proxy-toggle" ${active.proxy_enabled ? "checked" : ""} ${!active.has_proxy_files ? "disabled" : ""}>
+            <span class="geo-track"></span>
+          </span>
+        </label>
+        <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>Release Notes</button>
+        <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall</button>
+        <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall</button>
+        ${active.is_custom ? `<button type="button" class="hero-util-link danger" id="hero-remove-btn">Remove Folder</button>` : ""}
+      </div>
+    `;
+
+    const relLink = $("#hero-rel-link");
+    if (relLink) relLink.onclick = showReleaseNotes;
+    $("#hero-copy-path").onclick = () => copyPath(active.runner_dir);
+    $("#hero-open-folder").onclick = () => callApi("open_path", active.runner_dir);
+    const uBtn = $("#hero-update-cta");
+    if (uBtn) uBtn.onclick = () => runUpdate(active.id, false);
+    const pBtn = $("#hero-play-cta");
+    if (pBtn) pBtn.onclick = () => runLaunch(active.id);
+    $("#hero-proxy-toggle").onchange = async (e) => {
+      tickSound(e.target.checked ? 620 : 420);
+      const res = await callApi("set_proxy_enabled", e.target.checked, active.id);
+      if (!res.ok) {
+        e.target.checked = !e.target.checked;
+        showToast(res.error || "Could not toggle proxy", "error");
+      } else {
+        state.data = res.state;
+        renderGlobal();
+        showToast(`VISE proxy ${res.enabled ? "enabled" : "disabled"}`, "success");
+      }
+    };
+    $("#hero-notes-btn").onclick = showReleaseNotes;
+    $("#hero-reinstall-btn").onclick = () => runUpdate(active.id, true);
+    $("#hero-uninstall-btn").onclick = () => confirmUninstall(active);
+    const rmBtn = $("#hero-remove-btn");
+    if (rmBtn) {
+      rmBtn.onclick = async () => {
+        const res = await callApi("remove_custom_runner", active.id);
+        if (res.ok) {
+          state.data = res.state;
+          renderGlobal();
+          showToast("Removed custom folder", "info");
+        }
+      };
+    }
+
+    // Right Panel: Installations list (GTA VI stark white active bar)
+    $("#install-menu").innerHTML = data.installs
+      .map((inst) => {
+        const isSel = inst.id === data.active_id;
+        let verLabel = inst.version ? `v${inst.version}` : "Not installed";
+        let verCls = "";
+        if (inst.needs_update && rel) {
+          if (!inst.version) verLabel = `Install ${rel.version}`;
+          else if (inst.version === rel.version) verLabel = `Repair ${rel.version}`;
+          else verLabel = `${inst.version} → ${rel.version}`;
+          verCls = "warn";
+        }
+        return `
+          <button type="button" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
+            <div class="inst-left">
+              <div class="inst-name">${esc(inst.title)}</div>
+              <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? " · Default" : ""}</div>
+            </div>
+            <div class="inst-right">
+              <span class="inst-ver ${verCls}">${esc(verLabel)}</span>
+              <span class="status-dot ${dotTone(inst.status)}"></span>
+            </div>
+          </button>`;
+      })
+      .join("");
+
+    const updAll = $("#btn-update-all");
+    updAll.hidden = data.update_count < 2;
+    updAll.disabled = data.busy;
+    $("#btn-update-all-label").textContent = `Update All Installations (${data.update_count})`;
+
+    const userMods = active.user_plugin_count || 0;
+    const scripts = active.script_count || 0;
+    const conflicts = data.conflict_count || 0;
+    $("#quick-stats").innerHTML = `
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="user">
+        <strong>${userMods}</strong><span>User Mods</span>
+      </button>
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="script">
+        <strong>${scripts}</strong><span>Scripts</span>
+      </button>
+      <button type="button" class="qstat" data-jump="presets">
+        <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>Conflicts</span>
+      </button>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 2: MODS (User Mods & Scripts separated cleanly from Core VISE Modules)
   // ---------------------------------------------------------------------------
 
   async function loadMods() {
@@ -327,56 +417,85 @@
     }
   }
 
+  function renderModRow(item) {
+    const ext = item.kind === "plugin" ? "ASI" : "LUAU";
+    return `
+      <div class="mod-row ${item.enabled ? "" : "disabled"}">
+        <div class="mod-name-wrap">
+          <span class="mod-name">${esc(item.name)}</span>
+          ${item.is_core ? `<span class="mod-core-mark">Core</span>` : ""}
+        </div>
+        <span class="mod-ext">${ext}</span>
+        <span class="mod-size">${esc(item.size_label)}</span>
+        <div class="mod-ctrl">
+          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <label class="geo-switch">
+            <input type="checkbox" data-toggle-kind="${item.kind}" data-toggle-name="${esc(item.name)}" ${item.enabled ? "checked" : ""}>
+            <span class="geo-track"></span>
+          </label>
+        </div>
+      </div>`;
+  }
+
   function renderMods() {
-    const all = [...state.mods.plugins, ...state.mods.scripts];
+    const active = activeRunner();
+    const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
+    const corePlugins = state.mods.plugins.filter((p) => p.is_core);
+    const scripts = state.mods.scripts;
+
+    $("#mods-sub").textContent = active
+      ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${corePlugins.length} core VISE modules`
+      : "Select an installation on Play to manage mods.";
+
     const q = state.modsQuery.trim().toLowerCase();
-    const filtered = all.filter((item) => {
-      if (state.modsFilter !== "all" && item.kind !== state.modsFilter) return false;
-      if (q && !item.name.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const matches = (item) => !q || item.name.toLowerCase().includes(q);
 
     const listEl = $("#mod-list");
-    if (!filtered.length) {
-      listEl.innerHTML = all.length
-        ? `<div class="empty-block"><strong>No matching mods</strong>Try a different search or filter.</div>`
-        : `<div class="empty-block"><strong>No mods installed</strong>Drag &amp; drop any .asi, .luau, .dgtex, .vpatch.json, or .zip onto this window, or click Install mod.</div>`;
-    } else {
-      listEl.innerHTML = filtered
-        .map((item) => {
-          const icon =
-            item.kind === "plugin"
-              ? `<svg class="ic ic-14" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7z"/><path d="m3 7 9 5 9-5M12 12v10"/></svg>`
-              : `<svg class="ic ic-14" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>`;
-          const typeLabel = item.kind === "plugin" ? "Plugin (.asi)" : "Script (.luau)";
-          return `
-            <div class="mod-row ${item.enabled ? "" : "disabled"}">
-              <div class="mod-name-cell">
-                ${icon}
-                <span class="mod-name">${esc(item.name)}</span>
-              </div>
-              <span class="mod-type">${typeLabel}</span>
-              <span class="mod-size">${esc(item.size_label)}</span>
-              <div class="mod-ctrl">
-                <button type="button" class="icon-btn icon-btn-xs reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
-                  <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                </button>
-                <label class="switch">
-                  <input type="checkbox" data-toggle-kind="${item.kind}" data-toggle-name="${esc(item.name)}" ${item.enabled ? "checked" : ""}>
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-            </div>`;
-        })
-        .join("");
+    if (!active) {
+      listEl.innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Choose a runner folder on the Play page first.</div>`;
+      $("#mods-foot").textContent = "";
+      return;
     }
 
+    let html = "";
+    if (state.modsFilter === "all") {
+      const userGroup = [...userPlugins, ...scripts].filter(matches);
+      const coreGroup = corePlugins.filter(matches);
+      if (userGroup.length) {
+        html += `<div class="mod-group-head"><span>User Mods &amp; Scripts</span><span>${userGroup.length}</span></div>`;
+        html += userGroup.map(renderModRow).join("");
+      }
+      if (coreGroup.length) {
+        html += `<div class="mod-group-head"><span>Core VISE Modules</span><span>${coreGroup.length}</span></div>`;
+        html += coreGroup.map(renderModRow).join("");
+      }
+    } else if (state.modsFilter === "user") {
+      const rows = userPlugins.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    } else if (state.modsFilter === "script") {
+      const rows = scripts.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    } else if (state.modsFilter === "core") {
+      const rows = corePlugins.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    }
+
+    if (!html) {
+      html = q
+        ? `<div class="empty-block"><strong>No matching items</strong>Try clearing your search or switching filters.</div>`
+        : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .dgtex, .vpatch.json, or .zip onto this window to install.</div>`;
+    }
+    listEl.innerHTML = html;
+
+    const all = [...state.mods.plugins, ...scripts];
     const enabledCount = all.filter((x) => x.enabled).length;
-    $("#mods-foot").innerHTML = `<span>${all.length} items · ${enabledCount} enabled (${state.mods.plugins.length} plugins, ${state.mods.scripts.length} scripts)</span><span>Drag &amp; drop files anywhere to install</span>`;
+    $("#mods-foot").innerHTML = `<span>${enabledCount} of ${all.length} enabled</span><span>Drag &amp; drop mod files anywhere to install</span>`;
   }
 
   // ---------------------------------------------------------------------------
-  // Tab: Presets
+  // Page 3: PRESETS
   // ---------------------------------------------------------------------------
 
   async function loadPresets() {
@@ -394,17 +513,17 @@
     if (conflicts.length > 0) {
       $("#conflict-summary").textContent = `${conflicts.length} overlapping patch conflict${conflicts.length === 1 ? "" : "s"}`;
       $("#conflict-list").hidden = !state.conflictsExpanded;
-      $("#btn-toggle-conflicts").textContent = state.conflictsExpanded ? "Hide details" : "Show details";
+      $("#btn-toggle-conflicts").textContent = state.conflictsExpanded ? "Hide" : "Inspect";
       $("#conflict-list").innerHTML = conflicts
         .map(
-          (c) => `<div class="conflict-row"><strong>${esc(c.target)}</strong> · <code>${esc(c.path)}</code> (${esc(c.field)}) — ${esc(c.mod_a)} vs ${esc(c.mod_b)}</div>`
+          (c) => `<div class="conflict-item"><strong>${esc(c.target)}</strong> · <code>${esc(c.path)}</code> (${esc(c.field)}) — ${esc(c.mod_a)} vs ${esc(c.mod_b)}</div>`
         )
         .join("");
     }
 
     const wrap = $("#preset-groups");
     if (!presets.length) {
-      wrap.innerHTML = `<div class="empty-block"><strong>No XML tuning presets</strong>Place preset packs in <code>mods/patches/</code> or drop a preset archive onto the window.</div>`;
+      wrap.innerHTML = `<div class="empty-block"><strong>No XML tuning presets found</strong>Place preset packs in <code>mods/patches/</code> or drop a preset archive onto this window.</div>`;
       return;
     }
 
@@ -418,39 +537,41 @@
     wrap.innerHTML = Array.from(groups.entries())
       .map(([group, items]) => {
         const isRadio = group !== "__independent__";
-        const rows = items
+        const tiles = items
           .map(
             (p) => `
-            <div class="preset-row">
-              <div>
-                <h4>${esc(p.title)}</h4>
-                <p>${esc(p.description || p.relative_dir)}</p>
+            <div class="preset-tile ${p.enabled ? "enabled" : ""}">
+              <div class="preset-tile-top">
+                <div>
+                  <h4>${esc(p.title)}</h4>
+                  <p>${esc(p.description || p.relative_dir)}</p>
+                </div>
+                <label class="geo-switch">
+                  <input type="checkbox" data-preset-id="${esc(p.id)}" ${p.enabled ? "checked" : ""}>
+                  <span class="geo-track"></span>
+                </label>
               </div>
-              <div class="preset-row-meta">
+              <div class="preset-meta">
                 <span>${p.patch_count} patch${p.patch_count === 1 ? "" : "es"}</span>
                 ${p.missing_patches && p.missing_patches.length ? `<span class="warn-text">${p.missing_patches.length} missing</span>` : ""}
-                <label class="switch">
-                  <input type="checkbox" data-preset-id="${esc(p.id)}" ${p.enabled ? "checked" : ""}>
-                  <span class="switch-track"></span>
-                </label>
               </div>
             </div>`
           )
           .join("");
         return `
-          <div class="preset-section">
-            <div class="preset-section-head">
+          <div class="preset-group">
+            <div class="preset-group-head">
               <h3>${esc(isRadio ? group : "Independent Presets")}</h3>
-              <span>${isRadio ? "Mutually exclusive" : "Mix & match"}</span>
+              <span>${isRadio ? "Choose one" : "Mix & match"}</span>
             </div>
-            ${rows}
+            <div class="preset-grid">${tiles}</div>
           </div>`;
       })
       .join("");
   }
 
   // ---------------------------------------------------------------------------
-  // Tab: Config (vise.ini)
+  // Page 4: CONFIG (vise.ini)
   // ---------------------------------------------------------------------------
 
   async function loadConfig() {
@@ -467,13 +588,22 @@
   function updateDirtyUI() {
     $("#btn-config-save").hidden = !state.configDirty;
     $("#btn-config-revert").hidden = !state.configDirty;
-    $("#tab-dirty-dot").hidden = !state.configDirty;
+    $("#dot-dirty").hidden = !state.configDirty;
+    renderGlobal();
   }
 
   function renderConfig() {
     const cfg = state.config;
-    updateDirtyUI();
-    if (!cfg || !cfg.has_runner) return;
+    $("#btn-config-save").hidden = !state.configDirty;
+    $("#btn-config-revert").hidden = !state.configDirty;
+    $("#dot-dirty").hidden = !state.configDirty;
+
+    if (!cfg || !cfg.has_runner) {
+      $("#config-guided-groups").innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Select a runner folder on Play first.</div>`;
+      $("#raw-ini-path").textContent = "vise.ini";
+      $("#raw-ini-editor").value = "";
+      return;
+    }
 
     $("#raw-ini-path").textContent = cfg.path;
     if ($("#raw-ini-editor").value !== state.rawDraft) {
@@ -495,7 +625,7 @@
             let ctrl = "";
             if (f.kind === "bool") {
               const checked = ["true", "1", "yes", "on"].includes(String(cur).toLowerCase());
-              ctrl = `<label class="switch"><input type="checkbox" data-ini-key="${esc(k)}" ${checked ? "checked" : ""}><span class="switch-track"></span></label>`;
+              ctrl = `<label class="geo-switch"><input type="checkbox" data-ini-key="${esc(k)}" ${checked ? "checked" : ""}><span class="geo-track"></span></label>`;
             } else if (f.kind === "select") {
               const opts = f.options.includes(cur) ? f.options : [...f.options, cur];
               ctrl = `<select class="ctrl-input" data-ini-key="${esc(k)}">${opts
@@ -514,7 +644,7 @@
               </div>`;
           })
           .join("");
-        return `<div class="cfg-section"><h3>${esc(group)}</h3>${rows}</div>`;
+        return `<div class="cfg-group"><h3>${esc(group)}</h3>${rows}</div>`;
       })
       .join("");
   }
@@ -531,6 +661,7 @@
       state.rawDraft = res.config.raw || "";
       state.configDirty = false;
       renderConfig();
+      renderGlobal();
       showToast("Saved vise.ini", "success");
     } else {
       showToast(res.error || "Could not save vise.ini", "error");
@@ -538,7 +669,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Tab: Logs
+  // Page 5: LOGS
   // ---------------------------------------------------------------------------
 
   async function loadLogs() {
@@ -553,7 +684,7 @@
     const term = $("#log-terminal");
     const foot = $("#log-footer");
     if (!state.logs.exists) {
-      term.innerHTML = `<div class="empty-block"><strong>No vise.log found</strong>Run the game once with VISE enabled to generate diagnostic logs.</div>`;
+      term.innerHTML = `<div class="empty-block"><strong>No vise.log found</strong>Launch the game once with VISE enabled to generate diagnostic logs.</div>`;
       foot.textContent = state.logs.path || "";
       return;
     }
@@ -566,7 +697,7 @@
     });
 
     if (!lines.length) {
-      term.innerHTML = `<div class="empty-block"><strong>No matching lines</strong>Clear the search or level filter.</div>`;
+      term.innerHTML = `<div class="empty-block"><strong>No matching log entries</strong>Clear your search or filter.</div>`;
     } else {
       term.innerHTML = lines
         .map(
@@ -582,7 +713,7 @@
     }
 
     const s = state.logs.summary || {};
-    foot.innerHTML = `<span>${lines.length} shown · ${s.ERROR || 0} errors · ${s.WARN || 0} warnings</span><span class="mono-muted">${esc(state.logs.path)}</span>`;
+    foot.innerHTML = `<span>${lines.length} shown · ${s.ERROR || 0} errors · ${s.WARN || 0} warnings</span><span class="mono-path">${esc(state.logs.path)}</span>`;
   }
 
   function setLiveTail(enabled) {
@@ -591,20 +722,20 @@
       clearInterval(state.logsTimer);
       state.logsTimer = null;
     }
-    if (state.logsLive && state.tab === "logs") {
+    if (state.logsLive && state.page === "logs") {
       state.logsTimer = setInterval(loadLogs, 1500);
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Activity, Modals, Preferences
+  // Activity Drawer & Modals
   // ---------------------------------------------------------------------------
 
   function renderActivity() {
     const list = $("#activity-list");
     const items = (state.data && state.data.activity) || [];
     if (!items.length) {
-      list.innerHTML = `<div class="empty-block" style="padding:24px 12px">No activity yet.</div>`;
+      list.innerHTML = `<div class="empty-block" style="padding:28px 12px">No activity logged yet.</div>`;
       return;
     }
     list.innerHTML = items
@@ -632,7 +763,7 @@
     buttons.forEach((b) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `btn btn-sm ${b.cls || "btn-subtle"}`;
+      btn.className = b.cls || "btn-outline";
       btn.textContent = b.label;
       btn.onclick = b.onClick;
       footer.appendChild(btn);
@@ -648,12 +779,11 @@
     const rel = state.data && state.data.release;
     if (!rel) {
       callApi("check_updates");
-      showToast("Checking GitHub for release notes...", "info");
       return;
     }
     openModal(`VISE ${rel.tag} Release Notes`, rel.notes_html, [
-      { label: "Open on GitHub", cls: "btn-subtle", onClick: () => callApi("open_external_url", rel.html_url) },
-      { label: "Close", cls: "btn-solid", onClick: closeModal },
+      { label: "Open on GitHub", cls: "btn-outline", onClick: () => callApi("open_external_url", rel.html_url) },
+      { label: "Close", cls: "btn-white", onClick: closeModal },
     ]);
   }
 
@@ -665,22 +795,32 @@
       `
       <div class="cfg-row" style="padding-top:2px">
         <div>
-          <div class="cfg-title">Appearance</div>
-          <div class="cfg-desc">Choose the application color palette.</div>
+          <div class="cfg-title">Theme</div>
+          <div class="cfg-desc">Matches vise.website Vice Dusk and Midnight palettes.</div>
         </div>
-        <select class="ctrl-input" id="pref-modal-theme">
-          <option value="vice-dusk" ${curTheme === "vice-dusk" ? "selected" : ""}>Graphite</option>
-          <option value="midnight" ${curTheme === "midnight" ? "selected" : ""}>Midnight Slate</option>
+        <select class="ctrl-input" id="pref-theme">
+          <option value="vice-dusk" ${curTheme === "vice-dusk" ? "selected" : ""}>Vice Dusk</option>
+          <option value="midnight" ${curTheme === "midnight" ? "selected" : ""}>Midnight</option>
         </select>
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Check for updates on launch</div>
-          <div class="cfg-desc">Checks GitHub for new VISE and VISE Manager builds.</div>
+          <div class="cfg-title">Check for updates on startup</div>
+          <div class="cfg-desc">Checks GitHub for new VISE and VISE Manager releases automatically.</div>
         </div>
-        <label class="switch">
-          <input type="checkbox" id="pref-modal-auto" ${autoCheck ? "checked" : ""}>
-          <span class="switch-track"></span>
+        <label class="geo-switch">
+          <input type="checkbox" id="pref-auto" ${autoCheck ? "checked" : ""}>
+          <span class="geo-track"></span>
+        </label>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Subtle UI click sounds</div>
+          <div class="cfg-desc">Soft mechanical click audio on navigation and toggles.</div>
+        </div>
+        <label class="geo-switch">
+          <input type="checkbox" id="pref-sounds" ${state.uiSounds ? "checked" : ""}>
+          <span class="geo-track"></span>
         </label>
       </div>
       <div class="cfg-row" style="border-bottom:none">
@@ -688,33 +828,38 @@
           <div class="cfg-title">Settings folder</div>
           <div class="cfg-desc">Open the folder storing manager-settings.json.</div>
         </div>
-        <button type="button" class="btn btn-sm btn-subtle" id="pref-modal-folder">Open folder</button>
+        <button type="button" class="btn-outline btn-xs" id="pref-open-dir">Open Folder</button>
       </div>
       `,
-      [{ label: "Done", cls: "btn-solid", onClick: closeModal }]
+      [{ label: "Done", cls: "btn-white", onClick: closeModal }]
     );
 
-    $("#pref-modal-theme").onchange = async (e) => {
+    $("#pref-theme").onchange = async (e) => {
       const res = await callApi("update_preferences", { theme: e.target.value });
       if (res.ok) {
         state.data = res.state;
-        renderAll();
+        renderGlobal();
       }
     };
-    $("#pref-modal-auto").onchange = async (e) => {
+    $("#pref-auto").onchange = async (e) => {
       const res = await callApi("update_preferences", { auto_check_updates: e.target.checked });
       if (res.ok) state.data = res.state;
     };
-    $("#pref-modal-folder").onclick = () => callApi("open_settings_folder");
+    $("#pref-sounds").onchange = (e) => {
+      state.uiSounds = e.target.checked;
+      localStorage.setItem("vise_ui_sounds", state.uiSounds ? "1" : "0");
+      if (state.uiSounds) tickSound(600);
+    };
+    $("#pref-open-dir").onclick = () => callApi("open_settings_folder");
   }
 
   function confirmUninstall(install) {
     openModal(
       "Uninstall VISE",
       `<p style="margin-top:0">Remove VISE runtime DLLs from <strong>${esc(install.title)}</strong>?</p>
-       <p>Your <code>vise.ini</code>, plugins, Luau scripts, and <code>mods/</code> folder will stay untouched, and any backed-up original <code>xinput1_4.dll</code> will be restored.</p>`,
+       <p>Your <code>vise.ini</code>, user plugins, Luau scripts, and <code>mods/</code> folder remain preserved, and any backed-up <code>xinput1_4.dll</code> will be restored.</p>`,
       [
-        { label: "Cancel", cls: "btn-subtle", onClick: closeModal },
+        { label: "Cancel", cls: "btn-outline", onClick: closeModal },
         {
           label: "Uninstall",
           cls: "btn-danger",
@@ -729,30 +874,54 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Actions
+  // Navigation & Actions
   // ---------------------------------------------------------------------------
 
-  async function refreshActiveTab() {
-    if (state.tab === "mods") await loadMods();
-    else if (state.tab === "presets") await loadPresets();
-    else if (state.tab === "config") await loadConfig();
-    else if (state.tab === "logs") await loadLogs();
+  async function refreshActivePage() {
+    if (state.page === "mods") await loadMods();
+    else if (state.page === "presets") await loadPresets();
+    else if (state.page === "config") await loadConfig();
+    else if (state.page === "logs") await loadLogs();
   }
 
-  async function switchTab(tab) {
-    state.tab = tab;
-    $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
-    await refreshActiveTab();
-    setLiveTail(tab === "logs" && state.logsLive);
+  async function switchPage(targetPage, { silent = false } = {}) {
+    if (!PAGES.includes(targetPage)) return;
+    const prevIdx = PAGES.indexOf(state.page);
+    const nextIdx = PAGES.indexOf(targetPage);
+    const goingLeft = nextIdx < prevIdx;
+
+    if (!silent && prevIdx !== nextIdx) tickSound(goingLeft ? 460 : 540);
+    state.page = targetPage;
+
+    $("#app-shell").classList.toggle("inner-mode", targetPage !== "play");
+    $$(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.page === targetPage));
+    $$(".page").forEach((sec) => {
+      sec.classList.remove("active", "from-left", "initial-boot");
+      if (sec.id === `page-${targetPage}`) {
+        if (goingLeft) sec.classList.add("from-left");
+        sec.classList.add("active");
+      }
+    });
+
+    updateNavUnderline();
+    renderGlobal();
+    await refreshActivePage();
+    setLiveTail(targetPage === "logs" && state.logsLive);
+  }
+
+  function cyclePage(delta) {
+    const idx = PAGES.indexOf(state.page);
+    const next = (idx + delta + PAGES.length) % PAGES.length;
+    switchPage(PAGES[next]);
   }
 
   async function selectRunner(id) {
+    tickSound(560);
     const res = await callApi("select_runner", id);
     if (res.ok) {
       state.data = res.state;
-      renderAll();
-      await refreshActiveTab();
+      renderGlobal();
+      await refreshActivePage();
     }
   }
 
@@ -761,8 +930,8 @@
     if (res.cancelled) return;
     if (res.ok) {
       state.data = res.state;
-      renderAll();
-      await refreshActiveTab();
+      renderGlobal();
+      await refreshActivePage();
       showToast("Added runner folder", "success");
     } else if (res.error) {
       showToast(res.error, "error");
@@ -770,26 +939,28 @@
   }
 
   async function runUpdate(runnerId, force = false) {
+    tickSound(600);
     const res = await callApi("update_runner", runnerId, force);
     if (!res.ok && res.error) showToast(res.error, "error");
   }
 
   async function runLaunch(runnerId) {
+    tickSound(660);
     const res = await callApi("launch_runner", runnerId);
     if (res.ok) showToast(`Launched ${res.exe}`, "success");
     else showToast(res.error || "Could not launch runner", "error");
   }
 
   async function copyPath(text) {
+    tickSound(580);
     try {
       await navigator.clipboard.writeText(text);
-      showToast("Copied folder path", "info");
+      showToast("Path copied", "info");
     } catch (_) {}
   }
 
   async function handleDroppedFiles(fileList) {
-    const active = activeRunner();
-    if (!active) return;
+    if (!activeRunner()) return;
     const files = Array.from(fileList || []);
     if (!files.length) return;
     let total = 0;
@@ -813,7 +984,7 @@
       }
     }
     if (total > 0) {
-      renderAll();
+      renderGlobal();
       renderMods();
       showToast(`Installed ${total} file${total === 1 ? "" : "s"}`, "success");
     }
@@ -822,16 +993,15 @@
   window.__viseEvent = (event, payload) => {
     if (event === "state" && payload) {
       state.data = payload;
-      renderAll();
-      refreshActiveTab();
+      renderGlobal();
+      refreshActivePage();
     } else if (event === "busy" && payload && state.data) {
       state.data.busy = payload.busy;
       state.data.busy_label = payload.label;
-      renderAll();
+      renderGlobal();
     } else if (event === "activity" && payload && state.data) {
       state.data.activity = [...(state.data.activity || []), payload].slice(-250);
       renderActivity();
-      $("#status-text").textContent = payload.message;
     } else if (event === "toast" && payload) {
       showToast(payload.message, payload.tone || "info");
     }
@@ -842,25 +1012,20 @@
     $("#win-max").onclick = () => callApi("window_toggle_maximize");
     $("#win-close").onclick = () => callApi("window_close");
 
-    // Sidebar
-    $("#btn-refresh-runners").onclick = async () => {
-      const res = await callApi("refresh_runners");
-      if (res.ok) {
-        state.data = res.state;
-        renderAll();
-        await refreshActiveTab();
-      }
+    // Topbar Nav
+    $("#nav-prev").onclick = () => cyclePage(-1);
+    $("#nav-next").onclick = () => cyclePage(1);
+    $$(".nav-tab").forEach((btn) => {
+      btn.onclick = () => switchPage(btn.dataset.page);
+    });
+    $("#btn-activity").onclick = () => {
+      tickSound(480);
+      toggleDrawer();
     };
-    $("#btn-add-folder").onclick = addCustomRunner;
-    $("#btn-empty-add").onclick = addCustomRunner;
-    $("#runner-list").onclick = (e) => {
-      const item = e.target.closest("[data-select-runner]");
-      if (item) selectRunner(item.dataset.selectRunner);
+    $("#btn-open-prefs").onclick = () => {
+      tickSound(500);
+      openPreferencesModal();
     };
-    $("#btn-update-all").onclick = () => callApi("update_all_runners");
-    $("#btn-check-updates").onclick = () => callApi("check_updates");
-    $("#btn-activity").onclick = () => toggleDrawer();
-    $("#btn-open-prefs").onclick = openPreferencesModal;
 
     // Self-update strip
     $("#btn-apply-self-update").onclick = () => callApi("apply_manager_update");
@@ -868,27 +1033,61 @@
       const res = await callApi("dismiss_manager_update");
       if (res.ok) {
         state.data = res.state;
-        renderAll();
+        renderGlobal();
       }
     };
 
-    // Tabs
-    $$(".tab-btn").forEach((btn) => {
-      btn.onclick = () => switchTab(btn.dataset.tab);
-    });
-
-    // Mods
-    $("#mods-filter").onclick = (e) => {
-      const btn = e.target.closest("[data-filter]");
+    // Play page controls
+    $("#btn-rescan").onclick = async () => {
+      tickSound(500);
+      const res = await callApi("refresh_runners");
+      if (res.ok) {
+        state.data = res.state;
+        renderGlobal();
+      }
+    };
+    $("#btn-add-folder").onclick = addCustomRunner;
+    $("#btn-update-all").onclick = () => callApi("update_all_runners");
+    $("#install-menu").onclick = (e) => {
+      const item = e.target.closest("[data-select-runner]");
+      if (item) selectRunner(item.dataset.selectRunner);
+    };
+    $("#quick-stats").onclick = async (e) => {
+      const btn = e.target.closest("[data-jump]");
       if (!btn) return;
-      state.modsFilter = btn.dataset.filter;
-      $$("#mods-filter .filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      renderMods();
+      if (btn.dataset.modFilter) {
+        state.modsFilter = btn.dataset.modFilter;
+        $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b.dataset.filter === state.modsFilter));
+      }
+      await switchPage(btn.dataset.jump);
     };
-    $("#mods-search").oninput = (e) => {
-      state.modsQuery = e.target.value;
-      renderMods();
+
+    // Onboarding stepper
+    $("#ob-prev").onclick = () => {
+      if (state.onboardingStep > 0) {
+        state.onboardingStep -= 1;
+        tickSound(460);
+        renderOnboarding();
+      }
     };
+    $("#ob-next").onclick = () => {
+      if (state.onboardingStep < ONBOARDING_STEPS.length - 1) {
+        state.onboardingStep += 1;
+        tickSound(540);
+        renderOnboarding();
+      } else {
+        addCustomRunner();
+      }
+    };
+    $("#ob-dots").onclick = (e) => {
+      const dot = e.target.closest("[data-step]");
+      if (!dot) return;
+      state.onboardingStep = Number(dot.dataset.step);
+      tickSound(520);
+      renderOnboarding();
+    };
+
+    // Mods page
     $("#btn-open-mods-folder").onclick = () => {
       const act = activeRunner();
       if (act) callApi("open_path", act.runner_dir);
@@ -898,20 +1097,33 @@
       if (res.cancelled) return;
       if (res.mods) state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
       if (res.state) state.data = res.state;
-      renderAll();
+      renderGlobal();
       renderMods();
       if (res.installed && res.installed.length) showToast(`Installed ${res.installed.length} file(s)`, "success");
       if (res.errors && res.errors.length) showToast(res.errors[0], "error");
     };
+    $("#mods-filter").onclick = (e) => {
+      const btn = e.target.closest("[data-filter]");
+      if (!btn) return;
+      tickSound(500);
+      state.modsFilter = btn.dataset.filter;
+      $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      renderMods();
+    };
+    $("#mods-search").oninput = (e) => {
+      state.modsQuery = e.target.value;
+      renderMods();
+    };
     $("#mod-list").addEventListener("change", async (e) => {
       const input = e.target.closest("[data-toggle-kind]");
       if (!input) return;
+      tickSound(input.checked ? 600 : 420);
       const method = input.dataset.toggleKind === "plugin" ? "toggle_plugin" : "toggle_script";
       const res = await callApi(method, input.dataset.toggleName, input.checked);
       if (res.ok) {
         state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
         state.data = res.state;
-        renderAll();
+        renderGlobal();
         renderMods();
       } else {
         input.checked = !input.checked;
@@ -923,30 +1135,7 @@
       if (btn) callApi("reveal_file", btn.dataset.revealFile);
     });
 
-    // Whole-pane drag & drop
-    const mainPane = $("#main-pane");
-    mainPane.addEventListener("dragenter", (e) => {
-      e.preventDefault();
-      state.dragDepth += 1;
-      const act = activeRunner();
-      if (act) {
-        $("#drop-overlay-title").textContent = `Drop to install into ${act.title}`;
-        $("#drop-overlay").hidden = false;
-      }
-    });
-    mainPane.addEventListener("dragover", (e) => e.preventDefault());
-    mainPane.addEventListener("dragleave", () => {
-      state.dragDepth = Math.max(0, state.dragDepth - 1);
-      if (state.dragDepth === 0) $("#drop-overlay").hidden = true;
-    });
-    mainPane.addEventListener("drop", (e) => {
-      e.preventDefault();
-      state.dragDepth = 0;
-      $("#drop-overlay").hidden = true;
-      handleDroppedFiles(e.dataTransfer && e.dataTransfer.files);
-    });
-
-    // Presets
+    // Presets page
     $("#btn-open-presets-folder").onclick = () => {
       const act = activeRunner();
       if (act) callApi("open_path", `${act.runner_dir}\\mods`);
@@ -958,11 +1147,12 @@
     $("#preset-groups").addEventListener("change", async (e) => {
       const input = e.target.closest("[data-preset-id]");
       if (!input) return;
+      tickSound(input.checked ? 600 : 420);
       const res = await callApi("toggle_preset", input.dataset.presetId, input.checked);
       if (res.ok) {
         state.presets = { presets: res.data.presets || [], conflicts: res.data.conflicts || [] };
         state.data = res.state;
-        renderAll();
+        renderGlobal();
         renderPresets();
       } else {
         input.checked = !input.checked;
@@ -970,12 +1160,13 @@
       }
     });
 
-    // Config
+    // Config page
     $("#config-mode-tabs").onclick = (e) => {
       const btn = e.target.closest("[data-subtab]");
       if (!btn) return;
+      tickSound(500);
       state.configSubtab = btn.dataset.subtab;
-      $$("#config-mode-tabs .filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      $$("#config-mode-tabs .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
       $$(".subview").forEach((v) => v.classList.toggle("active", v.id === `subview-${state.configSubtab}`));
     };
     $("#config-guided-groups").addEventListener("change", (e) => {
@@ -1000,14 +1191,16 @@
       state.rawDraft = state.config.raw || "";
       state.configDirty = false;
       renderConfig();
+      renderGlobal();
     };
 
-    // Logs
+    // Logs page
     $("#logs-level-filter").onclick = (e) => {
       const btn = e.target.closest("[data-level]");
       if (!btn) return;
+      tickSound(500);
       state.logsLevel = btn.dataset.level;
-      $$("#logs-level-filter .filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      $$("#logs-level-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
       renderLogs();
     };
     $("#logs-search").oninput = (e) => {
@@ -1023,8 +1216,39 @@
       else showToast(res.error || "Export failed", "error");
     };
 
-    // Statusbar / Drawer / Modal / Global clicks
-    $("#btn-status-release").onclick = showReleaseNotes;
+    // Full-window drag & drop
+    const stage = $("#main-stage");
+    stage.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      state.dragDepth += 1;
+      const act = activeRunner();
+      if (act) {
+        $("#drop-overlay-title").textContent = act.title;
+        $("#drop-overlay").hidden = false;
+      }
+    });
+    stage.addEventListener("dragover", (e) => e.preventDefault());
+    stage.addEventListener("dragleave", () => {
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) $("#drop-overlay").hidden = true;
+    });
+    stage.addEventListener("drop", (e) => {
+      e.preventDefault();
+      state.dragDepth = 0;
+      $("#drop-overlay").hidden = true;
+      handleDroppedFiles(e.dataTransfer && e.dataTransfer.files);
+    });
+
+    // HUD prompts, Drawer, Modal, External links
+    $("#hud-check-updates").onclick = () => callApi("check_updates");
+    $("#hud-primary-hint").onclick = () => {
+      if (state.page === "play") {
+        const act = activeRunner();
+        if (act) runLaunch(act.id);
+      } else if (state.page === "config" && state.configDirty) {
+        saveConfig();
+      }
+    };
     $("#btn-close-drawer").onclick = () => toggleDrawer(false);
     $("#drawer-backdrop").onclick = () => toggleDrawer(false);
     $("#btn-clear-activity").onclick = async () => {
@@ -1043,34 +1267,53 @@
         e.preventDefault();
         callApi("open_external_url", ext.dataset.external);
       }
-      const menu = $("#hdr-menu");
-      if (menu && !menu.hidden && !e.target.closest(".menu-wrap")) menu.hidden = true;
     });
 
+    // Keyboard navigation (authentic Q/E cycling like vise.website, ignored inside text inputs)
     document.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName) || "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
       if (e.key === "Escape") {
         closeModal();
         toggleDrawer(false);
-      } else if (e.ctrlKey && e.key.toLowerCase() === "s" && state.tab === "config" && state.configDirty) {
-        e.preventDefault();
-        saveConfig();
-      } else if (e.key === "F5") {
+        return;
+      }
+      if (e.key === "F5") {
         e.preventDefault();
         callApi("check_updates");
-      } else if (e.ctrlKey && ["1", "2", "3", "4"].includes(e.key)) {
-        switchTab(["mods", "presets", "config", "logs"][Number(e.key) - 1]);
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "s" && state.page === "config" && state.configDirty) {
+        e.preventDefault();
+        saveConfig();
+        return;
+      }
+      if (typing || e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const low = e.key.toLowerCase();
+      if (low === "q") {
+        e.preventDefault();
+        cyclePage(-1);
+      } else if (low === "e") {
+        e.preventDefault();
+        cyclePage(1);
       }
     });
+
+    window.addEventListener("resize", updateNavUnderline);
   }
 
   async function boot() {
     bindEvents();
+    $("#page-play").classList.add("initial-boot");
     const initial = await callApi("get_state");
     if (initial && initial.app) {
       state.data = initial;
-      renderAll();
-      await refreshActiveTab();
+      renderGlobal();
     }
+    requestAnimationFrame(updateNavUnderline);
+    setTimeout(updateNavUnderline, 120);
   }
 
   if (window.pywebview && window.pywebview.api) {

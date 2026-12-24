@@ -137,15 +137,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     index_path = web_root() / "index.html"
     icon = app_icon_path()
-    bg_color = "#0d1017" if settings.theme == "midnight" else "#101114"
+    bg_color = "#0f1426" if settings.theme == "midnight" else "#191826"
 
     window = webview.create_window(
         title=APP_NAME,
         url=str(index_path),
         js_api=bridge,
         width=1240,
-        height=780,
-        min_size=(980, 640),
+        height=760,
+        min_size=(1024, 660),
         resizable=True,
         frameless=True,
         easy_drag=False,

@@ -310,6 +310,18 @@ def render_release_notes_html(notes: str) -> str:
     return "\n".join(parts) or "<p class='rn-empty'>No release notes published.</p>"
 
 
+_CORE_PLUGIN_NAMES: frozenset[str] = frozenset(
+    {
+        "vise-menu.asi",
+        "vise-luau.asi",
+        "vise-vfs.asi",
+        "vise-textures.asi",
+        "vise-mnk.asi",
+        "vise-console.asi",
+    }
+)
+
+
 def _clean_runner_title(label: str) -> tuple[str, bool]:
     is_default = bool(_SELECTED_SUFFIX_RE.search(label))
     clean = _SELECTED_SUFFIX_RE.sub("", label).strip() or label
@@ -572,6 +584,9 @@ class ManagerBridge:
             or (install.runner_dir / "xinput1_4.dll.off").is_file()
         )
         installed = bool(bundle.version or has_proxy_files)
+        plugins_all = mods_mod.list_plugins(install.runner_dir)
+        user_plugin_count = sum(1 for p in plugins_all if p.name.lower() not in _CORE_PLUGIN_NAMES)
+        core_plugin_count = len(plugins_all) - user_plugin_count
 
         if not installed:
             status = "not_installed"
@@ -606,6 +621,8 @@ class ManagerBridge:
             "has_log": bundle.has_log,
             "plugin_count": bundle.plugin_count,
             "disabled_plugin_count": bundle.disabled_plugin_count,
+            "user_plugin_count": user_plugin_count,
+            "core_plugin_count": core_plugin_count,
             "script_count": bundle.script_count,
             "disabled_script_count": bundle.disabled_script_count,
             "manifest_error": bundle.error or "",
@@ -1090,6 +1107,7 @@ class ManagerBridge:
             {
                 "name": item.name,
                 "kind": "plugin",
+                "is_core": item.name.lower() in _CORE_PLUGIN_NAMES,
                 "enabled": item.enabled,
                 "size": item.size,
                 "size_label": _format_size(item.size),

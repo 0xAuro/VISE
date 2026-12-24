@@ -21,17 +21,23 @@ from vise_manager.settings import ManagerSettings
 
 def test_web_assets_exist_and_are_nonempty() -> None:
     root = app_mod.web_root()
-    for rel in ("index.html", "styles.css", "app.js", "fonts/outfit.woff2", "fonts/oswald.woff2"):
+    for rel in (
+        "index.html",
+        "styles.css",
+        "app.js",
+        "fonts/outfit.woff2",
+        "fonts/oswald.woff2",
+        "assets/banner.jpg",
+    ):
         target = root / rel
         assert target.is_file(), f"Missing bundled web asset: {rel}"
         assert target.stat().st_size > 0
     html = (root / "index.html").read_text(encoding="utf-8")
-    assert "runner-list" in html
-    assert "runner-header" in html
-    assert "tab-mods" in html
-    assert "tab-presets" in html
-    assert "tab-config" in html
-    assert "tab-logs" in html
+    assert "page-play" in html
+    assert "page-mods" in html
+    assert "page-presets" in html
+    assert "page-config" in html
+    assert "page-logs" in html
     assert "pywebview-drag-region" in html
 
 
