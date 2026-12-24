@@ -75,11 +75,12 @@ _RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "xcl.exe",
     "whiskey.exe",
     "vice-tay.exe",
-    "vesper.exe",
+    "vesper*.exe",
     "foxhound.exe",
     "ditto.exe",
     "xmem.exe",
     "xmem-win.exe",
+    "hustler*.exe",
     "vice.exe",
 )
 
@@ -109,11 +110,14 @@ _NON_RUNNER_EXE_PATTERNS: tuple[str, ...] = (
 # Subfolders an external runner folder may use for the actual runner directory.
 _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("bin",),
+    ("native",),
     ("target", "release"),
     ("target", "diag"),
     ("engine",),
     ("runtime",),
 )
+
+_NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll")
 
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -233,6 +237,17 @@ def find_runner_exe(runner_dir: Path) -> Path | None:
     return None
 
 
+def is_native_mode_dir(directory: Path) -> bool:
+    """Return True when ``directory`` contains a HUSTLER2 native-mode runtime DLL."""
+    for name in _NATIVE_MODE_DLLS:
+        try:
+            if (directory / name).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _has_vise_markers(directory: Path) -> bool:
     """Return True when ``directory`` contains any core VISE installation file."""
     for name in _VISE_MARKER_FILES:
@@ -248,7 +263,11 @@ def _looks_like_runner_dir(directory: Path) -> bool:
     """Return True when ``directory`` looks like a VISE-capable runner folder."""
     if not _safe_dir(directory):
         return False
-    return find_runner_exe(directory) is not None or _has_vise_markers(directory)
+    return (
+        find_runner_exe(directory) is not None
+        or _has_vise_markers(directory)
+        or is_native_mode_dir(directory)
+    )
 
 
 def _has_victory_exe(directory: Path) -> bool:
@@ -465,6 +484,8 @@ def _read_vodka_exe(config_path: Path) -> Path | None:
     if not isinstance(paths, dict):
         return None
     raw = paths.get("larpExe")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = paths.get("larp_exe")
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
@@ -695,17 +716,91 @@ def _add_install(installs: list[RunnerInstall], seen: set[str], install: RunnerI
     installs.append(install)
 
 
+def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
+    """Detect Darner (including native/), LarpSandwich_Native, Fidelity, and launcher folders."""
+    known_launchers = {
+        "americaslauncher": "AmericasLauncher",
+        "ignition": "Ignition",
+        "xsemu": "XSEmu",
+        "vilauncher": "VILauncher",
+        "vicelauncher": "ViceLauncher",
+        "larplauncher": "LarpLauncher",
+        "larp-launcher": "LarpLauncher",
+        "darner": "Darner",
+        "larpsandwich": "LarpSandwich",
+        "fidelity": "Fidelity",
+        "hustler": "Hustler",
+    }
+    roots: list[tuple[Path, str]] = []
+    seen_roots: set[str] = set()
+    for key in ("LOCALAPPDATA", "APPDATA"):
+        base = _env_value(env, key)
+        if not base:
+            continue
+        base_path = Path(base)
+        for container in (base_path, base_path / "Programs"):
+            for child in _appdata_children(container):
+                low = child.name.lower()
+                if "vodka" in low or "bogdy" in low or low.startswith(("revictory", "victory")):
+                    continue
+                matched_label: str | None = None
+                for prefix, label in known_launchers.items():
+                    if low == prefix or low.startswith(prefix):
+                        matched_label = label
+                        break
+                if matched_label is None:
+                    continue
+                resolved_key = os.path.normcase(str(child.resolve()))
+                if resolved_key in seen_roots:
+                    continue
+                seen_roots.add(resolved_key)
+                roots.append((child, matched_label))
+
+    installs: list[RunnerInstall] = []
+    seen_ids: set[str] = set()
+    for root, launcher_name in roots:
+        for directory in _iter_scan_dirs(root, max_depth=3, max_dirs=120):
+            exe = find_runner_exe(directory)
+            native_mode = is_native_mode_dir(directory)
+            if exe is None and not native_mode:
+                continue
+            resolved = directory.resolve()
+            digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:8]
+            slug = _slug_token(launcher_name)
+            install_id = f"{slug}-native-{digest}" if native_mode else f"{slug}-{digest}"
+            if install_id in seen_ids:
+                continue
+            seen_ids.add(install_id)
+            suffix = " (Native mode)" if native_mode else ""
+            folder_note = f" · {resolved.name}" if resolved != root.resolve() else ""
+            installs.append(
+                RunnerInstall(
+                    id=install_id,
+                    launcher=f"{launcher_name} Native" if native_mode else launcher_name,
+                    label=f"{launcher_name}{folder_note}{suffix}",
+                    runner_dir=resolved,
+                    launcher_dir=root.resolve(),
+                    runner_exe=exe,
+                    detected_by="native-runner" if native_mode else "launcher-scan",
+                    source_path=root.resolve(),
+                    is_custom=False,
+                )
+            )
+    return installs
+
+
 def detect_runners(env: Mapping[str, str] | None = None) -> list[RunnerInstall]:
     """Auto-detect VISE runner installs using ``env`` (defaults to ``os.environ``).
 
     Order is deterministic: Bogdy versions (selected version first), then VODKA,
-    then ReVictory. Installs are deduplicated by resolved ``runner_dir``. Missing
-    folders and malformed launcher configs are skipped silently.
+    then ReVictory, then Darner/Hustler/launcher folders. Installs are deduplicated
+    by resolved ``runner_dir``. Missing folders and malformed launcher configs are
+    skipped silently.
     """
     environment: Mapping[str, str] = os.environ if env is None else env
     installs: list[RunnerInstall] = []
     seen: set[str] = set()
-    for detector in (_detect_bogdy, _detect_vodka, _detect_revictory):
+    for detector in (_detect_bogdy, _detect_vodka, _detect_revictory, _detect_other_runners):
         try:
             found = detector(environment)
         except Exception:
@@ -776,10 +871,13 @@ def add_custom_runner(path: str | Path) -> RunnerInstall:
         source_path = raw.resolve()
     except OSError:
         source_path = raw
+    native_mode = is_native_mode_dir(runner_dir)
+    base_name = runner_dir.name or str(runner_dir)
+    label = f"Custom Runner ({base_name}) (Native mode)" if native_mode else f"Custom Runner ({base_name})"
     return RunnerInstall(
         id=f"custom-{digest}",
-        launcher="Custom",
-        label=f"Custom Runner ({runner_dir.name or str(runner_dir)})",
+        launcher="Custom Native" if native_mode else "Custom",
+        label=label,
         runner_dir=runner_dir,
         launcher_dir=launcher_dir,
         runner_exe=find_runner_exe(runner_dir),

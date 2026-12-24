@@ -436,3 +436,41 @@ def test_add_custom_runner_validation_errors(tmp_path: Path) -> None:
 
     with pytest.raises(RunnerError):
         add_custom_runner("")
+
+
+def test_detect_native_mode_runners_and_vodka_snake_case(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    darner_native = local / "Darner" / "native"
+    darner_native.mkdir(parents=True)
+    (darner_native / "darner.exe").write_bytes(b"MZ")
+    (darner_native / "darner_native.dll").write_bytes(b"MZ")
+
+    lsn_bin = local / "LarpSandwich_Native" / "bin"
+    lsn_bin.mkdir(parents=True)
+    (lsn_bin / "hustler.exe").write_bytes(b"MZ")
+    (lsn_bin / "hustler_game.dll").write_bytes(b"MZ")
+
+    vodka_dir = tmp_path / "vodka_bin"
+    vodka_dir.mkdir()
+    (vodka_dir / "vodka.exe").write_bytes(b"MZ")
+    cfg = roaming / "app.skuza.vodka" / "launcher-config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"paths": {"larp_exe": str(vodka_dir / "vodka.exe")}}), encoding="utf-8")
+
+    found = detect_runners({"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    by_dir = {item.runner_dir: item for item in found}
+    assert vodka_dir.resolve() in by_dir
+    assert darner_native.resolve() in by_dir
+    assert "Native mode" in by_dir[darner_native.resolve()].label
+    assert lsn_bin.resolve() in by_dir
+    assert "Native mode" in by_dir[lsn_bin.resolve()].label
+
+    # Custom runner resolution also descends into native/ subfolder.
+    custom_root = tmp_path / "MyDarner"
+    (custom_root / "native").mkdir(parents=True)
+    (custom_root / "native" / "darner.exe").write_bytes(b"MZ")
+    (custom_root / "native" / "darner_native.dll").write_bytes(b"MZ")
+    custom = add_custom_runner(custom_root)
+    assert custom.runner_dir == (custom_root / "native").resolve()
+    assert "Native mode" in custom.label

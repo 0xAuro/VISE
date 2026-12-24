@@ -58,10 +58,88 @@ _ALLOWED_ROOT_FILES = frozenset(
         "xinput1_4.dll",
         "xinput1_4.dll.off",
         "vise_core.dll",
+        "vicehook.dll",
         "vise-bundle.json",
         "sha256sums.txt",
     }
 )
+
+PRE_VISE_PROXY_BACKUP_NAME = "xinput1_4.dll.pre-vise.bak"
+_DEFAULT_VICEHOOK_INI = "[keys]\r\nreload_key=145\r\n"
+
+
+def find_running_runner_processes(runner_dir: Path) -> list[str]:
+    """Return executable names of running processes launched from ``runner_dir``.
+
+    Uses Win32 Toolhelp + QueryFullProcessImageNameW on Windows (no subprocesses,
+    zero external dependencies). Returns an empty list on non-Windows or on any
+    system inspection error.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        target = os.path.normcase(str(Path(runner_dir).resolve())).rstrip("\\/")
+        if not target:
+            return []
+        target_prefix = target + os.sep
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return []
+        found: list[str] = []
+        seen: set[str] = set()
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+                return []
+            while True:
+                pid = int(entry.th32ProcessID)
+                if pid > 4 and pid != os.getpid():
+                    proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if proc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            size = wintypes.DWORD(len(buf))
+                            if k32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+                                proc_path = os.path.normcase(buf.value)
+                                if proc_path.startswith(target_prefix):
+                                    exe_name = Path(buf.value).name
+                                    low = exe_name.lower()
+                                    if low not in seen:
+                                        seen.add(low)
+                                        found.append(exe_name)
+                        finally:
+                            k32.CloseHandle(proc)
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+        finally:
+            k32.CloseHandle(snap)
+        return sorted(found, key=str.lower)
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -530,19 +608,34 @@ def _preserved_paths(old_manifest: Mapping[str, Any], new_manifest: Mapping[str,
     return sorted(result)
 
 
+def _compat_library_set(old_manifest: Mapping[str, Any], new_manifest: Mapping[str, Any]) -> set[str]:
+    result: set[str] = {"vicehook.dll"}
+    for manifest in (old_manifest, new_manifest):
+        for item in _string_list(manifest, "compat_libraries"):
+            rel = _normalize_rel(item)
+            if rel and "/" not in rel:
+                result.add(rel.lower())
+    return result
+
+
 def _classify_archive_path(
     rel: str,
     *,
     bundled_plugins: set[str],
     preserved_paths: Sequence[str],
+    compat_libraries: set[str] | None = None,
 ) -> str:
-    """Classify an archive path as ``preserve``, ``script``, ``allow`` or ``skip``."""
+    """Classify an archive path as ``preserve``, ``seed_if_missing``, ``script``, ``allow`` or ``skip``."""
     low = rel.lower()
     parts = low.split("/")
     name = parts[-1]
 
-    if low == "vise.ini":
-        return "preserve"
+    if low in ("vise.ini", "vicehook.ini"):
+        return "seed_if_missing"
+    # Official bundle translation packs in plugins/locales/*.json update in place
+    # while custom user locale files (not in the bundle) are never touched.
+    if len(parts) == 3 and parts[0] == "plugins" and parts[1] == "locales" and name.endswith(".json"):
+        return "allow"
     for entry in preserved_paths:
         if low == entry or low.startswith(entry + "/"):
             return "preserve"
@@ -559,10 +652,14 @@ def _classify_archive_path(
     if parts[0] == "plugins":
         return "allow" if low in bundled_plugins else "preserve"
     if parts[0] == "scripts":
+        # Official VISE stdlib modules (scripts/lib/**) must stay in sync with core;
+        # user scripts and examples are preserved if already present.
+        if len(parts) >= 2 and parts[1] == "lib":
+            return "allow"
         return "script"
-    if parts[0] in ("profiles", "tools"):
+    if parts[0] in ("profiles", "tools", "docs", "licenses"):
         return "allow"
-    if low in _ALLOWED_ROOT_FILES:
+    if low in _ALLOWED_ROOT_FILES or (compat_libraries and low in compat_libraries):
         return "allow"
     if len(parts) == 1 and parts[0].startswith("readme"):
         return "allow"
@@ -753,6 +850,7 @@ def perform_update(
     work_dir: Path,
     fetch_bytes: Callable[[ReleaseInfo], bytes] | None = None,
     progress: Callable[[str], None] | None = None,
+    running_processes_fn: Callable[[Path], list[str]] | None = None,
 ) -> UpdateResult:
     """Download, verify, back up and atomically apply a VISE release bundle.
 
@@ -774,6 +872,12 @@ def perform_update(
         work = Path(work_dir)
         if not runner_dir.is_dir():
             raise UpdateError(f"Runner directory does not exist: {runner_dir}")
+
+        check_running = running_processes_fn if running_processes_fn is not None else find_running_runner_processes
+        running = check_running(runner_dir)
+        if running:
+            joined = ", ".join(running)
+            raise UpdateError(f"Close running runner process ({joined}) before updating VISE.")
 
         log(f"Preparing update to VISE {plan.latest_version} in {runner_dir}")
 
@@ -806,7 +910,12 @@ def perform_update(
             old_bundle.manifest if isinstance(old_bundle.manifest, dict) else {}
         )
         bundled_plugins = _bundled_plugin_set(old_manifest, archive.manifest)
+        compat_libraries = _compat_library_set(old_manifest, archive.manifest)
         preserved_paths = _preserved_paths(old_manifest, archive.manifest)
+        is_fresh_install = (
+            not (runner_dir / MANIFEST_FILE_NAME).is_file()
+            and not (runner_dir / "vise_core.dll").is_file()
+        )
 
         proxy_disabled = (runner_dir / PROXY_DISABLED_NAME).is_file() and not (
             runner_dir / PROXY_ENABLED_NAME
@@ -825,6 +934,17 @@ def perform_update(
         )
         targets_seen: dict[str, bytes] = {}
 
+        # Preserve a runner's original non-VISE xinput1_4.dll on fresh install.
+        if (
+            is_fresh_install
+            and (runner_dir / PROXY_ENABLED_NAME).is_file()
+            and not (runner_dir / PRE_VISE_PROXY_BACKUP_NAME).exists()
+        ):
+            orig_proxy_bytes = (runner_dir / PROXY_ENABLED_NAME).read_bytes()
+            pending.append((PRE_VISE_PROXY_BACKUP_NAME, orig_proxy_bytes))
+            targets_seen[PRE_VISE_PROXY_BACKUP_NAME] = orig_proxy_bytes
+            log(f"Saving pre-existing {PROXY_ENABLED_NAME} to {PRE_VISE_PROXY_BACKUP_NAME}")
+
         for rel in sorted(archive.files, key=str.lower):
             content = archive.contents[rel]
             low = rel.lower()
@@ -832,11 +952,18 @@ def perform_update(
                 rel,
                 bundled_plugins=bundled_plugins,
                 preserved_paths=preserved_paths,
+                compat_libraries=compat_libraries,
             )
             if classification == "preserve":
                 preserved.add(rel)
                 log(f"Preserved {rel}")
                 continue
+            if classification == "seed_if_missing":
+                if (runner_dir / rel).exists():
+                    preserved.add(rel)
+                    log(f"Preserved {rel}")
+                    continue
+                log(f"Seeding default {rel} on fresh install")
             if classification == "script":
                 rest = rel[len("scripts/"):] if low.startswith("scripts/") else rel
                 disabled_rel = f"scripts/.disabled/{rest}"
@@ -879,6 +1006,17 @@ def perform_update(
             except OSError as exc:
                 raise UpdateError(f"cannot inspect destination '{target}': {exc}") from exc
             pending.append((target, content))
+
+        # Ensure fresh installs with ViceHook.dll get a default ViceHook.ini so
+        # Insert stays free for VISE Menu (Scroll Lock = 145).
+        if (
+            any(target.lower() == "vicehook.dll" for target, _ in pending)
+            and not (runner_dir / "ViceHook.ini").exists()
+            and "ViceHook.ini" not in targets_seen
+        ):
+            vh_bytes = _DEFAULT_VICEHOOK_INI.encode("utf-8")
+            pending.append(("ViceHook.ini", vh_bytes))
+            targets_seen["ViceHook.ini"] = vh_bytes
 
         result.files_preserved = sorted(preserved)
 
@@ -939,4 +1077,119 @@ def perform_update(
                 progress(f"Update failed: {message}")
             except Exception:
                 pass
+        return result
+
+
+@dataclass(slots=True)
+class UninstallResult:
+    """Outcome of uninstalling VISE runtime files from a runner directory."""
+
+    ok: bool = False
+    removed: list[str] = None  # type: ignore[assignment]
+    restored_proxy: bool = False
+    error: str | None = None
+    log: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.removed is None:
+            self.removed = []
+        if self.log is None:
+            self.log = []
+
+
+def uninstall_vise(
+    runner_dir: Path,
+    *,
+    progress: Callable[[str], None] | None = None,
+    running_processes_fn: Callable[[Path], list[str]] | None = None,
+) -> UninstallResult:
+    """Remove VISE runtime files from ``runner_dir`` while preserving user configs and mods.
+
+    Restores ``xinput1_4.dll.pre-vise.bak`` to ``xinput1_4.dll`` when present.
+    Never deletes ``vise.ini``, ``mods/``, ``packages/``, user scripts, or
+    third-party plugins.
+    """
+    result = UninstallResult()
+
+    def log(message: str) -> None:
+        result.log.append(message)
+        if progress is not None:
+            try:
+                progress(message)
+            except Exception:
+                pass
+
+    try:
+        directory = Path(runner_dir)
+        if not directory.is_dir():
+            raise UpdateError(f"Runner directory does not exist: {directory}")
+
+        check_running = running_processes_fn if running_processes_fn is not None else find_running_runner_processes
+        running = check_running(directory)
+        if running:
+            joined = ", ".join(running)
+            raise UpdateError(f"Close running runner process ({joined}) before uninstalling VISE.")
+
+        bundle = inspect_install(directory)
+        manifest: Mapping[str, Any] = bundle.manifest if isinstance(bundle.manifest, dict) else {}
+        bundled_plugins = _bundled_plugin_set(manifest, {})
+        compat_libs = _compat_library_set(manifest, {})
+
+        targets: list[str] = [
+            PROXY_ENABLED_NAME,
+            PROXY_DISABLED_NAME,
+            "vise_core.dll",
+            MANIFEST_FILE_NAME,
+            SHA256SUMS_NAME,
+            "profiles/1.0.2.1.json",
+            "profiles/natives.1.0.2.1.json",
+        ]
+        for lib in sorted(compat_libs):
+            targets.append("ViceHook.dll" if lib == "vicehook.dll" else lib)
+        for plugin in sorted(bundled_plugins):
+            targets.append(plugin)
+            if plugin.startswith("plugins/"):
+                targets.append(f"plugins/.disabled/{plugin[len('plugins/'):]}")
+
+        # Also catch default VISE built-in plugins even if vise-bundle.json was missing.
+        for default_plugin in (
+            "plugins/vise-menu.asi",
+            "plugins/vise-luau.asi",
+            "plugins/vise-vfs.asi",
+            "plugins/vise-mnk.asi",
+            "plugins/vise-textures.asi",
+            "plugins/.disabled/vise-menu.asi",
+            "plugins/.disabled/vise-luau.asi",
+            "plugins/.disabled/vise-vfs.asi",
+            "plugins/.disabled/vise-mnk.asi",
+            "plugins/.disabled/vise-textures.asi",
+        ):
+            if default_plugin not in targets:
+                targets.append(default_plugin)
+
+        seen: set[str] = set()
+        for rel in targets:
+            low = rel.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            path = directory / rel
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+                result.removed.append(rel)
+                log(f"Removed {rel}")
+
+        backup_proxy = directory / PRE_VISE_PROXY_BACKUP_NAME
+        if backup_proxy.is_file() and not backup_proxy.is_symlink():
+            os.replace(backup_proxy, directory / PROXY_ENABLED_NAME)
+            result.restored_proxy = True
+            log(f"Restored {PRE_VISE_PROXY_BACKUP_NAME} -> {PROXY_ENABLED_NAME}")
+
+        result.ok = True
+        log("VISE uninstalled cleanly (user configs, mods, and scripts preserved).")
+        return result
+    except Exception as exc:
+        result.ok = False
+        result.error = str(exc) or exc.__class__.__name__
+        log(f"Uninstall failed: {result.error}")
         return result

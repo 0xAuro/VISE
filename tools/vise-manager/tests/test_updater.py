@@ -957,3 +957,90 @@ def test_perform_update_reports_progress_on_validation_failure(
     assert messages
     assert any("failed" in message.lower() for message in messages)
     assert any("SHA-256 mismatch" in message for message in result.log)
+
+
+def test_perform_update_updates_vicehook_locales_stdlib_and_fresh_install_uninstall(
+    tmp_path: Path,
+) -> None:
+    from vise_manager.updater import PRE_VISE_PROXY_BACKUP_NAME, uninstall_vise
+
+    runner = tmp_path / "darner-native"
+    runner.mkdir()
+    (runner / "darner.exe").write_bytes(b"MZ runner")
+    (runner / "darner_native.dll").write_bytes(b"MZ native")
+    (runner / "xinput1_4.dll").write_bytes(b"MZ orig-xinput")
+    (runner / "plugins").mkdir()
+    (runner / "plugins" / "my_third_party.asi").write_bytes(b"custom")
+    (runner / "scripts" / "lib").mkdir(parents=True)
+    (runner / "scripts" / "lib" / "game_ui.luau").write_text("-- old stdlib\n", encoding="utf-8")
+    (runner / "scripts" / "my_mod.luau").write_text("-- user script\n", encoding="utf-8")
+
+    install = make_install(runner)
+    release = make_release("1.0.0")
+    plan = plan_update(install, inspect_install(runner), release)
+    assert plan.needs_update is True
+
+    archive = build_bundle_zip(
+        "1.0.0",
+        files={
+            "ViceHook.dll": b"MZ new-vicehook",
+            "vise.ini": "[vise]\ntick_hz = 60\n",
+            "plugins/locales/zh-CN.json": '{"hello":"你好"}',
+            "scripts/lib/game_ui.luau": "-- new stdlib 1.0.0\n",
+            "scripts/my_mod.luau": "-- bundle should not overwrite user script\n",
+            "docs/compat-layer.md": "# Compat\n",
+            "licenses/VISE.txt": "MIT\n",
+        },
+        manifest_override={
+            "schema": "vise.bundle_manifest.v1",
+            "version": "1.0.0",
+            "abi": "1.1",
+            "target_build": "1.0.2.1",
+            "platform": "windows-x64",
+            "compat_libraries": ["ViceHook.dll"],
+            "bundled_plugins": ["plugins/vise-menu.asi", "plugins/vise-luau.asi"],
+            "preserved_user_files": ["vise.ini", "plugins/vise-menu-settings.json", "plugins/vise-mnk.ini"],
+        },
+    )
+
+    # Running-process guard refuses update while runner is active.
+    blocked = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: ["darner.exe"],
+    )
+    assert blocked.ok is False
+    assert blocked.error is not None and "darner.exe" in blocked.error
+    assert (runner / "xinput1_4.dll").read_bytes() == b"MZ orig-xinput"
+
+    # Fresh install seeds vise.ini + ViceHook.ini, backs up original xinput1_4.dll,
+    # and updates ViceHook.dll, locales, and scripts/lib/** while preserving user scripts.
+    result = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _rel: archive,
+        running_processes_fn=lambda _dir: [],
+    )
+    assert result.ok is True, result.error
+    assert (runner / PRE_VISE_PROXY_BACKUP_NAME).read_bytes() == b"MZ orig-xinput"
+    assert (runner / "ViceHook.dll").read_bytes() == b"MZ new-vicehook"
+    assert (runner / "ViceHook.ini").is_file()
+    assert (runner / "vise.ini").read_text(encoding="utf-8") == "[vise]\ntick_hz = 60\n"
+    assert (runner / "plugins" / "locales" / "zh-CN.json").is_file()
+    assert (runner / "scripts" / "lib" / "game_ui.luau").read_text(encoding="utf-8") == "-- new stdlib 1.0.0\n"
+    assert (runner / "scripts" / "my_mod.luau").read_text(encoding="utf-8") == "-- user script\n"
+
+    # Uninstall refuses while running, then cleanly restores original xinput1_4.dll and keeps user files.
+    un_blocked = uninstall_vise(runner, running_processes_fn=lambda _dir: ["darner.exe"])
+    assert un_blocked.ok is False
+
+    un = uninstall_vise(runner, running_processes_fn=lambda _dir: [])
+    assert un.ok is True, un.error
+    assert un.restored_proxy is True
+    assert (runner / "xinput1_4.dll").read_bytes() == b"MZ orig-xinput"
+    assert not (runner / "vise_core.dll").exists()
+    assert not (runner / "ViceHook.dll").exists()
+    assert (runner / "vise.ini").is_file()
+    assert (runner / "plugins" / "my_third_party.asi").read_bytes() == b"custom"
+    assert (runner / "scripts" / "my_mod.luau").is_file()
