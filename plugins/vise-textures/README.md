@@ -73,7 +73,7 @@ cmake --build build --config Release --target vise_textures_asi
 ctest --test-dir build -C Release -R textures --output-on-failure
 ```
 
-- `vise.offline.textures_unit` (`tests/texture_tests.cpp`): `.dgtex` validation, pool planning for add/replace, key ordering, alignment gaps, duplicate-key resolution, case-insensitive pool grouping, and stock pool directory reading.
+- `vise.offline.textures_unit` (`tests/texture_tests.cpp`): `.dgtex` validation, pool planning for add/replace, key ordering, alignment gaps, duplicate-key resolution, case-insensitive pool grouping, the size budget, and stock pool directory reading.
 - `vise.offline.textures_plugin_smoke` (`tests/offline_smoke.cpp`): loads `vise-textures.asi` in the offline host and checks the standby, tick and clean-shutdown logs.
 - `py -I scripts/test-stream-texture.py`: the Python tool (`scripts/stream-texture`).
 
@@ -83,3 +83,4 @@ ctest --test-dir build -C Release -R textures --output-on-failure
 - The in-game rendering pass is not covered by the offline tests; check `vise.log` for the lines above after installing texture files.
 - Adding a texture changes a pool's index; replaced textures keep their index position. Only `.ttpf` pools opened through DirectStorage on the game's pool path are served.
 - At most 32 data pieces per file (matching the DGTX header); each piece must be a multiple of 4 KiB.
+- At most 4096 `.dgtex` files, 1 GiB per file and 2 GiB in total. Files are read in path order; those that no longer fit are skipped, and `vise.log` shows `texture budget full: skipped ...` with the count and sizes. All loaded texture data stays in RAM while the game runs, and large sets take longer to read at start-up.

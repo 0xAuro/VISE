@@ -10,8 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **VISE Manager Desktop App & Auto-Updater (`tools/vise-manager/`, `.github/workflows/release.yml`):** standalone Windows desktop companion app (`VISE-Manager.exe`, Vice Dusk & Midnight themes) with automatic runner detection (Bogdy, VODKA, ReVictory, Darner/Darner Native, LarpSandwich_Native, Fidelity-Hustler, AmericasLauncher, Ignition, custom), startup GitHub auto-update checks for both VISE bundles and VISE Manager itself with SHA-256 verification, atomic backup/rollback, running-runner process guard, clean Uninstall with pre-VISE `xinput1_4.dll` restore, 1-click Launch & Update All, lossless `vise.ini` editor, `.asi`/`.luau` toggles, drag-and-drop mod installer (`.asi`, `.luau`, `.dgtex`, `.vpatch.json`, streaming assets, `.zip` packs), `vise.xml_preset.v1` preset/conflict manager, live `vise.log` viewer, and sanitized bug report export.
+- **VISE Manager Desktop App & Auto-Updater (`tools/vise-manager/`, `.github/workflows/release.yml`):** standalone Windows desktop companion app (`VISE-Manager.exe`, Vice Dusk & Midnight themes, full Xbox & PlayStation controller navigation) with automatic runner detection (Bogdy, VODKA, ReVictory, Darner/Darner Native, LarpSandwich_Native, Fidelity-Hustler, AmericasLauncher, Ignition, custom), startup GitHub auto-update checks for both VISE bundles and VISE Manager itself with SHA-256 verification, atomic backup/rollback, running-runner process guard, clean Uninstall with pre-VISE `xinput1_4.dll` restore, 1-click Launch & Update All, lossless `vise.ini` editor, `.asi`/`.luau` toggles, `vise.website` Browse Hub & SHA-256 verified 1-click installer, drag-and-drop mod installer, `vise.xml_preset.v1` preset/conflict manager, live `vise.log` viewer, and sanitized bug report export.
 - **Native-mode runner support (HUSTLER2: Darner Native, LarpSandwich_Native, Fidelity-Hustler) (`core/src/process_scanner.cpp`, `plugins/vise-textures/`, `scripts/Install-VISE.cmd`):** accepts extended-section native PE wrappers that preserve the original title RVAs and COFF timestamp (verifying `.pcdata` `HUSTLER2` metadata or live `script_tick` prologue), resolves `LARP_GAME_DIR`, `game-dir.txt`, parent game roots, and snake_case VODKA `game_dir` in `vise-textures` (#462), and detects `hustler*.exe` / `darner_native.dll` / Darner's `native\` subfolder in `Install-VISE.cmd`.
+
+### Changed
+
+- **Texture Budget Raised to 2 GiB (`plugins/vise-textures/`, #461, #475):** raises the total size of all `.dgtex` files from 1 GiB to 2 GiB (a single file stays at 1 GiB) and logs one summary line with the number of skipped files and the sizes when the budget is full.
 
 ### Fixed
 
