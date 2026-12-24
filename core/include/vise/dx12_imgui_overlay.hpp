@@ -755,7 +755,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
     std::atomic<UINT64> next_fence_value_{0u};
-    UINT64 command_list_fence_ = 0u;
     UINT rtv_descriptor_size_ = 0u;
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};
@@ -784,6 +783,7 @@ private:
     DXGI_FORMAT hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
     std::array<FrameSlot, max_buffers> buffers_{};
     std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, frame_ring_size> frame_allocators_{};
+    std::array<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>, frame_ring_size> frame_command_lists_{};
     std::array<UINT64, frame_ring_size> imgui_frame_fences_{};
     uint32_t buffer_count_ = 0u;
     uint32_t imgui_frames_in_flight_ = 0u;
