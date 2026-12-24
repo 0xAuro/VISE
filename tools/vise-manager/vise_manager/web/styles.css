@@ -308,6 +308,56 @@ code {
 .keycap:hover { background: var(--accent); }
 .keycap:active { transform: scale(0.93); }
 
+/* Controller glyph styling (auto-switched on Xbox / DualSense input) */
+[data-input="xbox"] .keycap,
+[data-input="ps"] .keycap {
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 4px 4px 2px 2px;
+  background: rgba(250, 248, 252, 0.14);
+  color: var(--fg);
+  border: 1px solid rgba(250, 248, 252, 0.45);
+  box-shadow: none;
+  font-family: var(--font-display);
+  font-size: 11px;
+  letter-spacing: 0.05em;
+}
+[data-input="xbox"] .hud-prompt kbd,
+[data-input="ps"] .hud-prompt kbd {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+}
+[data-input="ps"] .hud-prompt kbd {
+  background: #232136;
+  color: #faf8fc;
+  border: 1.5px solid rgba(250, 248, 252, 0.72);
+  box-shadow: none;
+}
+
+/* Crisp GTA VI controller focus ring */
+.gp-focus {
+  outline: 2px solid #faf8fc !important;
+  outline-offset: 2px;
+  position: relative;
+  z-index: 3;
+}
+.mod-row.gp-focus,
+.cfg-row.gp-focus,
+.preset-tile.gp-focus {
+  outline: none !important;
+  background: rgba(250, 248, 252, 0.09) !important;
+  box-shadow: inset 3px 0 0 #faf8fc;
+}
+.install-item.gp-focus:not(.selected) {
+  outline: none !important;
+  background: rgba(250, 248, 252, 0.14) !important;
+  box-shadow: inset 3px 0 0 #faf8fc;
+}
+
 /* Right Topbar Utilities & Window Controls */
 .tb-right {
   display: flex;

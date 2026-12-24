@@ -39,6 +39,9 @@ def test_web_assets_exist_and_are_nonempty() -> None:
     assert "page-config" in html
     assert "page-logs" in html
     assert "pywebview-drag-region" in html
+    js = (root / "app.js").read_text(encoding="utf-8")
+    assert "getGamepads" in js
+    assert "gamepadconnected" in js
 
 
 def test_cli_version_and_self_test_subprocess(tmp_path: Path) -> None:

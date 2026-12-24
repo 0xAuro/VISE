@@ -31,6 +31,8 @@
   const state = {
     data: null,
     page: "play",
+    inputMode: "keyboard", // "keyboard" | "xbox" | "ps"
+    gpFocused: null,
     onboardingStep: 0,
     mods: { plugins: [], scripts: [] },
     modsFilter: "all",
@@ -193,20 +195,402 @@
       $("#status-text").textContent = `${data.installs.length} installation${data.installs.length === 1 ? "" : "s"}`;
     }
 
-    // HUD context prompt
-    const primaryHint = $("#hud-primary-hint");
-    if (state.page === "play" && active) {
-      primaryHint.hidden = false;
-      $("#hud-primary-label").textContent = "Play";
-    } else if (state.page === "config" && state.configDirty) {
-      primaryHint.hidden = false;
-      $("#hud-primary-label").textContent = "Save";
-    } else {
-      primaryHint.hidden = true;
-    }
+    // HUD context prompts & auto-switched keyboard / Xbox / PlayStation glyphs
+    syncInputGlyphs();
 
     renderPlay();
     renderActivity();
+  }
+
+  function glyphsFor(mode) {
+    if (mode === "ps") {
+      return { prev: "L1", next: "R1", primary: "✕", back: "○", check: "△", secondary: "□" };
+    }
+    if (mode === "xbox") {
+      return { prev: "LB", next: "RB", primary: "A", back: "B", check: "Y", secondary: "X" };
+    }
+    return { prev: "Q", next: "E", primary: "Enter", back: "Esc", check: "F5", secondary: "X" };
+  }
+
+  function syncInputGlyphs() {
+    const mode = state.inputMode;
+    document.documentElement.setAttribute("data-input", mode);
+    const g = glyphsFor(mode);
+    $("#nav-prev").textContent = g.prev;
+    $("#nav-next").textContent = g.next;
+    $("#hud-check-key").textContent = g.check;
+    $("#hud-primary-key").textContent = g.primary;
+    $("#hud-back-key").textContent = g.back;
+    $("#hud-secondary-key").textContent = g.secondary;
+
+    const modalOpen = !$("#modal-backdrop").hidden;
+    const drawerOpen = $("#activity-drawer").classList.contains("open");
+    const active = activeRunner();
+
+    const primaryHint = $("#hud-primary-hint");
+    const secondaryHint = $("#hud-secondary-hint");
+    const backHint = $("#hud-back-hint");
+
+    backHint.hidden = !(modalOpen || drawerOpen || (mode !== "keyboard" && state.page !== "play"));
+
+    if (modalOpen) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = "Select";
+      secondaryHint.hidden = true;
+      return;
+    }
+
+    if (state.page === "play" && active) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = mode === "keyboard" ? "Play" : "Select";
+      const needsUpdate = !active.installed || active.needs_update;
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = needsUpdate ? "Update" : "Release Notes";
+    } else if (state.page === "mods") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = "Toggle";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = "Filter";
+    } else if (state.page === "presets") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = "Toggle";
+      secondaryHint.hidden = true;
+    } else if (state.page === "config") {
+      primaryHint.hidden = !state.configDirty && mode === "keyboard";
+      $("#hud-primary-label").textContent = state.configDirty ? "Save" : "Toggle";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = state.configSubtab === "guided" ? "Raw INI" : "Guided";
+    } else if (state.page === "logs") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = "Export";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = "Level";
+    } else {
+      primaryHint.hidden = true;
+      secondaryHint.hidden = true;
+    }
+  }
+
+  function setInputMode(mode) {
+    if (state.inputMode === mode) return;
+    state.inputMode = mode;
+    if (mode === "keyboard") clearGamepadFocus();
+    syncInputGlyphs();
+  }
+
+  function clearGamepadFocus() {
+    if (state.gpFocused) {
+      state.gpFocused.classList.remove("gp-focus");
+      state.gpFocused = null;
+    }
+    $$(".gp-focus").forEach((el) => el.classList.remove("gp-focus"));
+  }
+
+  function isVisibleFocusable(el) {
+    if (!el || el.disabled || el.hidden || el.closest("[hidden]")) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function getFocusableList() {
+    if (!$("#modal-backdrop").hidden) {
+      return $$(
+        "#modal-backdrop .cfg-row, #modal-backdrop .modal-footer button, #modal-backdrop #modal-close"
+      ).filter(isVisibleFocusable);
+    }
+    if ($("#activity-drawer").classList.contains("open")) {
+      return $$("#activity-drawer button").filter(isVisibleFocusable);
+    }
+    if (state.page === "play") {
+      if (!$("#onboarding-wrap").hidden) {
+        return $$("#onboarding-wrap button").filter(isVisibleFocusable);
+      }
+      return $$(
+        "#play-hero .cta-primary, #play-hero .cta-secondary, #play-hero .proxy-strip, #play-hero .hero-util-link, #install-menu .install-item, #btn-update-all, #quick-stats .qstat"
+      ).filter(isVisibleFocusable);
+    }
+    if (state.page === "mods") {
+      return $$("#page-mods .mod-row, #btn-browse-mod, #btn-open-mods-folder").filter(isVisibleFocusable);
+    }
+    if (state.page === "presets") {
+      return $$("#page-presets .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
+    }
+    if (state.page === "config") {
+      if (state.configSubtab === "guided") {
+        return $$("#config-guided-groups .cfg-row, #btn-config-save, #btn-config-revert").filter(isVisibleFocusable);
+      }
+      return $$("#btn-config-save, #btn-config-revert, #btn-open-ini-ext").filter(isVisibleFocusable);
+    }
+    if (state.page === "logs") {
+      return $$("#btn-export-bundle, #btn-reload-logs, #page-logs .inline-switch").filter(isVisibleFocusable);
+    }
+    return [];
+  }
+
+  function focusElement(el) {
+    clearGamepadFocus();
+    if (!el) return;
+    state.gpFocused = el;
+    el.classList.add("gp-focus");
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  function moveGamepadFocus(dx, dy) {
+    const list = getFocusableList();
+    if (!list.length) return;
+
+    if (!state.gpFocused || !list.includes(state.gpFocused)) {
+      focusElement(list[0]);
+      tickSound(480);
+      return;
+    }
+
+    // Special intuitive horizontal jump on Play page: Hero <-> Installations
+    if (state.page === "play" && dx !== 0 && $("#modal-backdrop").hidden && !$("#activity-drawer").classList.contains("open")) {
+      const inPanel = Boolean(state.gpFocused.closest(".play-panel"));
+      if (dx > 0 && !inPanel) {
+        const sel = $("#install-menu .install-item.selected") || $("#install-menu .install-item");
+        if (sel) {
+          focusElement(sel);
+          tickSound(520);
+          return;
+        }
+      } else if (dx < 0 && inPanel) {
+        const heroPrimary = $("#play-hero .cta-primary");
+        if (heroPrimary) {
+          focusElement(heroPrimary);
+          tickSound(460);
+          return;
+        }
+      }
+    }
+
+    const idx = list.indexOf(state.gpFocused);
+    const step = dy !== 0 ? dy : dx;
+    const next = list[(idx + step + list.length) % list.length];
+    focusElement(next);
+    tickSound(step > 0 ? 510 : 460);
+  }
+
+  function activateGamepadFocused() {
+    const list = getFocusableList();
+    let target = state.gpFocused && list.includes(state.gpFocused) ? state.gpFocused : list[0];
+    if (!target) return;
+    focusElement(target);
+
+    if (target.matches(".mod-row, .preset-tile, .cfg-row, .proxy-strip, .inline-switch")) {
+      const cb = target.querySelector('input[type="checkbox"]');
+      if (cb && !cb.disabled) {
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event("change", { bubbles: true }));
+        return;
+      }
+      const sel = target.querySelector("select");
+      if (sel && sel.options.length) {
+        sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        tickSound(560);
+        return;
+      }
+      const num = target.querySelector('input[type="number"]');
+      if (num) {
+        const min = Number(num.min || 1);
+        const max = Number(num.max || 240);
+        const step = max > 100 ? 15 : 8;
+        const nextVal = Number(num.value || min) + step;
+        num.value = String(nextVal > max ? min : nextVal);
+        num.dispatchEvent(new Event("change", { bubbles: true }));
+        tickSound(560);
+        return;
+      }
+      const btn = target.querySelector("button");
+      if (btn) {
+        btn.click();
+        return;
+      }
+    }
+    target.click();
+  }
+
+  function triggerSecondaryShortcut() {
+    if (!$("#modal-backdrop").hidden || $("#activity-drawer").classList.contains("open")) return;
+    const active = activeRunner();
+    if (state.page === "play" && active) {
+      const needsUpdate = !active.installed || active.needs_update;
+      if (needsUpdate) runUpdate(active.id, false);
+      else showReleaseNotes();
+    } else if (state.page === "mods") {
+      const order = ["all", "user", "script", "core"];
+      const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
+      const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
+      if (btn) btn.click();
+    } else if (state.page === "config") {
+      const next = state.configSubtab === "guided" ? "raw" : "guided";
+      const btn = document.querySelector(`#config-mode-tabs .sub-tab[data-subtab="${next}"]`);
+      if (btn) btn.click();
+    } else if (state.page === "logs") {
+      const order = ["ALL", "ERROR", "WARN", "INFO"];
+      const next = order[(order.indexOf(state.logsLevel) + 1) % order.length];
+      const btn = document.querySelector(`#logs-level-filter .sub-tab[data-level="${next}"]`);
+      if (btn) btn.click();
+    }
+  }
+
+  function triggerGamepadBack() {
+    tickSound(410);
+    if (!$("#modal-backdrop").hidden) {
+      closeModal();
+      clearGamepadFocus();
+      syncInputGlyphs();
+      return;
+    }
+    if ($("#activity-drawer").classList.contains("open")) {
+      toggleDrawer(false);
+      clearGamepadFocus();
+      syncInputGlyphs();
+      return;
+    }
+    if (state.page !== "play") {
+      switchPage("play");
+    }
+  }
+
+  function scrollActiveRegion(dy) {
+    const el =
+      (!$("#modal-backdrop").hidden && $("#modal-body")) ||
+      ($("#activity-drawer").classList.contains("open") && $("#activity-list")) ||
+      (state.page === "logs" && $("#log-terminal")) ||
+      document.querySelector(`#page-${state.page} .scroll-region`) ||
+      (state.page === "play" && $("#install-menu"));
+    if (el) el.scrollTop += dy;
+  }
+
+  // Native Gamepad API polling loop (zero cost when no controller is connected)
+  const gpState = {
+    rafId: 0,
+    prevButtons: {},
+    navDir: null,
+    navNextAt: 0,
+  };
+
+  function detectControllerKind(gp) {
+    const id = String((gp && gp.id) || "").toLowerCase();
+    if (/dualsense|dualshock|playstation|sony|054c|wireless controller/.test(id)) return "ps";
+    return "xbox";
+  }
+
+  function activeGamepads() {
+    if (!navigator.getGamepads) return [];
+    return Array.from(navigator.getGamepads()).filter((g) => g && g.connected);
+  }
+
+  function pollGamepads(now) {
+    const pads = activeGamepads();
+    if (!pads.length) {
+      gpState.rafId = 0;
+      return;
+    }
+
+    const gp = pads[0];
+    const kind = detectControllerKind(gp);
+    const pressed = (idx) => Boolean(gp.buttons[idx] && gp.buttons[idx].pressed);
+    const justPressed = (idx) => {
+      const cur = pressed(idx);
+      const was = Boolean(gpState.prevButtons[idx]);
+      gpState.prevButtons[idx] = cur;
+      return cur && !was;
+    };
+
+    const modalOpen = !$("#modal-backdrop").hidden;
+    const drawerOpen = $("#activity-drawer").classList.contains("open");
+
+    // Shoulder bumpers: cycle pages (LB / RB or L1 / R1)
+    if (justPressed(4)) {
+      setInputMode(kind);
+      if (!modalOpen && !drawerOpen) cyclePage(-1);
+    }
+    if (justPressed(5)) {
+      setInputMode(kind);
+      if (!modalOpen && !drawerOpen) cyclePage(1);
+    }
+
+    // Face buttons: A/Cross (0), B/Circle (1), X/Square (2), Y/Triangle (3)
+    if (justPressed(0)) {
+      setInputMode(kind);
+      if (state.page === "config" && state.configDirty && !modalOpen && !state.gpFocused) {
+        saveConfig();
+      } else {
+        activateGamepadFocused();
+      }
+    }
+    if (justPressed(1)) {
+      setInputMode(kind);
+      triggerGamepadBack();
+    }
+    if (justPressed(2)) {
+      setInputMode(kind);
+      triggerSecondaryShortcut();
+    }
+    if (justPressed(3)) {
+      setInputMode(kind);
+      tickSound(560);
+      callApi("check_updates");
+    }
+
+    // Select (8) -> Activity drawer, Start (9) -> Preferences modal
+    if (justPressed(8)) {
+      setInputMode(kind);
+      tickSound(480);
+      toggleDrawer();
+      syncInputGlyphs();
+    }
+    if (justPressed(9)) {
+      setInputMode(kind);
+      tickSound(500);
+      if (modalOpen) closeModal();
+      else openPreferencesModal();
+      syncInputGlyphs();
+    }
+
+    // D-pad (12 up, 13 down, 14 left, 15 right) + Left Stick (axes 0, 1)
+    const lx = gp.axes[0] || 0;
+    const ly = gp.axes[1] || 0;
+    let dx = 0;
+    let dy = 0;
+    if (pressed(12) || ly < -0.5) dy = -1;
+    else if (pressed(13) || ly > 0.5) dy = 1;
+    else if (pressed(14) || lx < -0.5) dx = -1;
+    else if (pressed(15) || lx > 0.5) dx = 1;
+
+    const dirKey = dx || dy ? `${dx},${dy}` : null;
+    if (dirKey) {
+      setInputMode(kind);
+      if (gpState.navDir !== dirKey) {
+        gpState.navDir = dirKey;
+        gpState.navNextAt = now + 320;
+        moveGamepadFocus(dx, dy);
+      } else if (now >= gpState.navNextAt) {
+        gpState.navNextAt = now + 110;
+        moveGamepadFocus(dx, dy);
+      }
+    } else {
+      gpState.navDir = null;
+    }
+
+    // Right Stick Y (axis 3) smooth scroll
+    const ry = gp.axes[3] || 0;
+    if (Math.abs(ry) > 0.25) {
+      setInputMode(kind);
+      scrollActiveRegion(ry * 14);
+    }
+
+    gpState.rafId = requestAnimationFrame(pollGamepads);
+  }
+
+  function startGamepadPolling() {
+    if (!gpState.rafId && activeGamepads().length) {
+      gpState.rafId = requestAnimationFrame(pollGamepads);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -753,6 +1137,8 @@
     const next = typeof forceOpen === "boolean" ? forceOpen : !drawer.classList.contains("open");
     drawer.classList.toggle("open", next);
     backdrop.hidden = !next;
+    clearGamepadFocus();
+    syncInputGlyphs();
   }
 
   function openModal(title, bodyHtml, buttons = []) {
@@ -769,10 +1155,14 @@
       footer.appendChild(btn);
     });
     $("#modal-backdrop").hidden = false;
+    clearGamepadFocus();
+    syncInputGlyphs();
   }
 
   function closeModal() {
     $("#modal-backdrop").hidden = true;
+    clearGamepadFocus();
+    syncInputGlyphs();
   }
 
   function showReleaseNotes() {
@@ -892,6 +1282,7 @@
 
     if (!silent && prevIdx !== nextIdx) tickSound(goingLeft ? 460 : 540);
     state.page = targetPage;
+    clearGamepadFocus();
 
     $("#app-shell").classList.toggle("inner-mode", targetPage !== "play");
     $$(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.page === targetPage));
@@ -917,11 +1308,16 @@
 
   async function selectRunner(id) {
     tickSound(560);
+    const keepFocus = state.inputMode !== "keyboard";
     const res = await callApi("select_runner", id);
     if (res.ok) {
       state.data = res.state;
       renderGlobal();
       await refreshActivePage();
+      if (keepFocus && state.page === "play") {
+        const el = document.querySelector(`#install-menu .install-item[data-select-runner="${CSS.escape(id)}"]`);
+        if (el) focusElement(el);
+      }
     }
   }
 
@@ -1269,8 +1665,32 @@
       }
     });
 
-    // Keyboard navigation (authentic Q/E cycling like vise.website, ignored inside text inputs)
+    // Keyboard navigation (authentic Q/E cycling, Enter to launch, Arrow keys on Play)
+    let lastMouseX = -1;
+    let lastMouseY = -1;
+    document.addEventListener("mousemove", (e) => {
+      if (state.inputMode !== "keyboard") {
+        if (lastMouseX >= 0 && Math.hypot(e.clientX - lastMouseX, e.clientY - lastMouseY) > 6) {
+          setInputMode("keyboard");
+        }
+      }
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+    });
+
+    window.addEventListener("gamepadconnected", (e) => {
+      const kind = detectControllerKind(e.gamepad);
+      showToast(`${kind === "ps" ? "PlayStation" : "Controller"} connected — LB/RB or D-pad to navigate`, "info");
+      startGamepadPolling();
+    });
+    window.addEventListener("gamepaddisconnected", () => {
+      if (!activeGamepads().length) setInputMode("keyboard");
+    });
+    // Also detect already-connected controllers on startup
+    setInterval(startGamepadPolling, 1500);
+
     document.addEventListener("keydown", (e) => {
+      setInputMode("keyboard");
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
@@ -1298,8 +1718,32 @@
       } else if (low === "e") {
         e.preventDefault();
         cyclePage(1);
+      } else if (e.key === "Enter" && state.page === "play" && $("#modal-backdrop").hidden && document.activeElement === document.body) {
+        const act = activeRunner();
+        if (act) runLaunch(act.id);
+      } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && state.page === "play" && $("#modal-backdrop").hidden) {
+        const installs = (state.data && state.data.installs) || [];
+        if (installs.length > 1) {
+          e.preventDefault();
+          const idx = installs.findIndex((i) => i.id === state.data.active_id);
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          const next = installs[(idx + delta + installs.length) % installs.length];
+          if (next) selectRunner(next.id);
+        }
       }
     });
+
+    $("#hud-secondary-hint").onclick = triggerSecondaryShortcut;
+    $("#hud-back-hint").onclick = triggerGamepadBack;
+
+    // Expose hook for preview/testing input mode glyphs
+    window.__viseSetInputMode = (mode) => {
+      setInputMode(mode);
+      if (mode !== "keyboard") {
+        const list = getFocusableList();
+        if (list.length) focusElement(list[0]);
+      }
+    };
 
     window.addEventListener("resize", updateNavUnderline);
   }

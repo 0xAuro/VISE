@@ -290,11 +290,17 @@
         <button type="button" class="hud-link" data-external="https://fluxer.gg/qVj9nZUv">Fluxer</button>
       </div>
       <div class="hud-prompts">
+        <button type="button" class="hud-prompt" id="hud-secondary-hint" hidden>
+          <kbd id="hud-secondary-key">X</kbd><span id="hud-secondary-label">Action</span>
+        </button>
         <button type="button" class="hud-prompt" id="hud-check-updates">
-          <kbd>F5</kbd><span>Check Updates</span>
+          <kbd id="hud-check-key">F5</kbd><span>Check Updates</span>
         </button>
         <button type="button" class="hud-prompt" id="hud-primary-hint">
-          <kbd>Enter</kbd><span id="hud-primary-label">Launch</span>
+          <kbd id="hud-primary-key">Enter</kbd><span id="hud-primary-label">Play</span>
+        </button>
+        <button type="button" class="hud-prompt" id="hud-back-hint" hidden>
+          <kbd id="hud-back-key">Esc</kbd><span>Back</span>
         </button>
       </div>
     </footer>
