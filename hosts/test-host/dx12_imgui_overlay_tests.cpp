@@ -688,6 +688,7 @@ int test_swapchain_edge_policy()
     using vise::core::classify_overlay_queue_sighting;
     using vise::core::classify_overlay_queue_update;
     using vise::core::overlay_command_list_is_reusable;
+    using vise::core::overlay_required_fence_for_frame;
     using vise::core::same_swap_chain_identity;
 
     const int direct = 0;
@@ -720,6 +721,19 @@ int test_swapchain_edge_policy()
     if (!overlay_command_list_is_reusable(0u, 0u) || !overlay_command_list_is_reusable(4u, 4u) ||
         overlay_command_list_is_reusable(3u, 4u))
         return fail("the overlay command list must stay untouched while its fence is in flight");
+
+    // Ordinary frames only gate on the selected ring slot's fence (even when a
+    // newer submission on another slot is still in flight); backend-wide
+    // transitions (RTV format rebind / font rebuild) must drain the latest
+    // submitted fence first.
+    if (overlay_required_fence_for_frame(0u, 5u, false) != 0u ||
+        !overlay_command_list_is_reusable(4u, overlay_required_fence_for_frame(0u, 5u, false)) ||
+        overlay_required_fence_for_frame(0u, 5u, true) != 5u ||
+        overlay_command_list_is_reusable(4u, overlay_required_fence_for_frame(0u, 5u, true)) ||
+        !overlay_command_list_is_reusable(5u, overlay_required_fence_for_frame(0u, 5u, true))) {
+        return fail("overlay frame fence gating must keep per-slot reuse on normal frames "
+                    "and require full GPU drain on backend transitions");
+    }
 
     int bound_marker = 0;
     int incoming_marker = 0;

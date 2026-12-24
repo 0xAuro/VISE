@@ -2221,7 +2221,8 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
     (void)r; (void)g; (void)b; (void)a;
     return false;
 #else
-    if (!srv_heap_ || !device_ || !command_list_ || ImGui::GetCurrentContext() == nullptr)
+    if (!imgui_in_frame_ || !srv_heap_ || !device_ || !command_list_ ||
+        ImGui::GetCurrentContext() == nullptr)
         return false;
     if (!are_finite_floats({x, y, w, h, r, g, b, a}) || w <= 0.0f)
         return false;
@@ -4788,20 +4789,6 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         return S_FALSE;
     }
 
-    for (auto& item : images_) {
-        if (item.second.upload && completed >= item.second.upload_fence)
-            item.second.upload.Reset();
-    }
-
-    HRESULT hr = allocator->Reset();
-    if (FAILED(hr))
-        return hr;
-
-    command_list_ = frame_command_lists_[imgui_slot];
-    hr = command_list_->Reset(allocator, nullptr);
-    if (FAILED(hr))
-        return hr;
-
     ID3D12Resource* back_buffer = slot.render_target.Get();
 
     read_hdr_env();
@@ -4817,6 +4804,39 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     const bool hdr = hdr_mode != OverlayHdrMode::sdr;
     const DXGI_FORMAT imgui_format =
         hdr ? DXGI_FORMAT_R8G8B8A8_UNORM : rtv_format_;
+
+    // Backend rebinding (RTV format change) tears down shared ImGui DX12
+    // resources, and custom font rebuilds require all prior overlay draws to
+    // have drained before recreating the font atlas. Skip submitting new work
+    // until the latest submitted fence completes so both transitions are safe
+    // and cannot be starved by back-to-back per-slot submissions.
+    bool fonts_pending = false;
+    {
+        std::lock_guard<std::mutex> lock(font_mutex_);
+        fonts_pending = fonts_dirty_;
+    }
+    const bool requires_gpu_drain = (imgui_format != imgui_rtv_format_) || fonts_pending;
+    const UINT64 latest_submitted = next_fence_value_.load(std::memory_order_acquire);
+    const UINT64 required_fence = overlay_required_fence_for_frame(
+        imgui_frame_fences_[imgui_slot],
+        latest_submitted,
+        requires_gpu_drain);
+    if (!overlay_command_list_is_reusable(completed, required_fence))
+        return S_FALSE;
+
+    for (auto& item : images_) {
+        if (item.second.upload && completed >= item.second.upload_fence)
+            item.second.upload.Reset();
+    }
+
+    HRESULT hr = allocator->Reset();
+    if (FAILED(hr))
+        return hr;
+
+    command_list_ = frame_command_lists_[imgui_slot];
+    hr = command_list_->Reset(allocator, nullptr);
+    if (FAILED(hr))
+        return hr;
 
     {
         CriticalSectionGuard imgui_guard(imgui_lock_);
