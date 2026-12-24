@@ -216,7 +216,6 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
 // overrides (1.0.2.1): RawStreamer returns -1 for collection virtual +0x1D8 (type 9),
 // so RegisterStreamingFile skips marking dependency bits and later dependency lookup
 // at 0x0528F310 reads the RawStreamer handle instead of the stock RPF handle.
-constexpr uint32_t kDrawableType = 2u;
 constexpr uintptr_t kRvaDependencyReadCall = 0x0528F310u;
 constexpr uintptr_t kRvaRegisterDependencies = 0x0518C3E0u;
 
@@ -769,6 +768,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
+            apply_entry_number(entry.stem, meta);
             if (index->bind_entry_if_generation(
                     gen, i, raw_idx, meta.file_type_id, meta.hash32, meta.hash64, meta.is_resource)) {
                 ++bound_count;
@@ -842,6 +842,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     uint32_t matched_type_id = kInvalidFileTypeId;
     void* stock_collection = nullptr;
     std::string matched_path;
+    uint64_t entry_number = 0u;
 
     if (index->enabled() && index->has_bound_entries()) {
         index->record_register_call();
@@ -858,14 +859,15 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_raw_idx,
                             &matched_entry_idx,
                             &matched_path,
-                            &matched_gen) &&
+                            &matched_gen,
+                            &entry_number) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
                         if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true,
                                                         &stock_collection) &&
                              seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
-                             matches_map_override(stock, loose))) {
+                             matches_map_override(stock, loose, entry_number))) {
                             effective_handle = matched_raw_idx;
                             matched_type_id = meta.file_type_id;
                             intercepted = true;
@@ -1212,6 +1214,18 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
             const StreamSyncPlan plan = plan_stream_sync(local_idx, str_index, loaded);
             if (early_addons_only && plan.action != StreamSyncAction::RegisterAddon) {
                 return false; // An addon/ file matching a stock slot is left to tick sync
+            }
+
+            if (uint64_t number = 0u; plan.action == StreamSyncAction::RegisterAddon &&
+                                      parse_entry_number_stem(entry.stem, number)) {
+                if (early_addons_only) {
+                    return false; // The archive with the asset may not be mounted yet
+                }
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                ++summary.failures;
+                emit_stream_log(active_log_fn, active_log_user, StreamEventKind::SyncError,
+                                entry.local_utf8_path.c_str(), "no stock asset of this type has this number");
+                return true;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {

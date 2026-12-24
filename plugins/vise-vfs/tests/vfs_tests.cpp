@@ -456,6 +456,16 @@ void test_stream_index_scan_and_lookup() {
     check(vise_vfs::parse_stream_relative_path(std::filesystem::path("props.hi.ZDR"), stem, ext) &&
               stem == "props.hi" && ext == "zdr",
           "parse_stream_relative_path handles multi-dot stems");
+    uint64_t number = 0u;
+    check(vise_vfs::parse_entry_number_stem("0xeee9f6b752ffb582", number) && number == 0xeee9f6b752ffb582ull,
+          "parse_entry_number_stem reads 0x and 16 hex digits");
+    check(!vise_vfs::parse_entry_number_stem("eee9f6b752ffb582", number) &&
+              !vise_vfs::parse_entry_number_stem("0xeee9f6b752ffb58", number) &&
+              !vise_vfs::parse_entry_number_stem("0xeee9f6b752ffb5829", number) &&
+              !vise_vfs::parse_entry_number_stem("0xeee9f6b752ffb58g", number) &&
+              !vise_vfs::parse_entry_number_stem("0x0000000000000000", number) &&
+              !vise_vfs::parse_entry_number_stem("banshee", number) && number == 0u,
+          "parse_entry_number_stem leaves other names alone");
     check(!vise_vfs::parse_stream_relative_path(std::filesystem::path("..") / "escape.zft", stem, ext),
           "parse_stream_relative_path rejects .. traversal");
     check(!vise_vfs::parse_stream_relative_path(std::filesystem::path("vehicles") / ".." / "bad.zft", stem, ext),
@@ -854,6 +864,68 @@ void test_stream_router_scenarios() {
     check(events.size() >= 8u, "StreamLogFn received lifecycle events");
 }
 
+void test_numbered_stream_overrides() {
+    using namespace vise_vfs;
+    constexpr uint64_t number = 0xeee9f6b752ffb582ULL;
+    constexpr uint32_t stock_handle = 0x00030010u;
+    constexpr uint16_t raw = 42u;
+    for (const auto type : {kDrawableType, kMapDataFileTypeId, kStaticBoundsFileTypeId}) {
+        StreamAssetMeta stock{type, 123u, number, true, 0x2Fu};
+        StreamAssetMeta loose{type, 456u, 789u, true, 0x2Fu};
+        check(!matches_map_override(stock, loose), "ordinary names require matching live hashes");
+        check(matches_map_override(stock, loose, number), "archive number supersedes the loose name hash");
+        check(!matches_map_override(stock, loose, number + 1u), "wrong archive number rejected");
+        ++loose.resource_version;
+        check(!matches_map_override(stock, loose, number), "number cannot bypass resource version");
+        stock.resource_version = loose.resource_version = 0x100u;
+        check(!matches_map_override(stock, loose, number), "unknown versions rejected even when equal");
+    }
+
+    for (const bool drawable : {true, false}) {
+        const auto type = drawable ? kDrawableType : 0x50u;
+        const auto ext = drawable ? "zdr" : "zmt";
+        const auto path = std::string("F:/mods/stream/0xeee9f6b752ffb582.") + ext;
+        StreamIndex index;
+        check(index.add_entry(path, "0xeee9f6b752ffb582", ext), "index numbered stream");
+        index.set_enabled(true);
+        MockStreamBackend backend;
+        const StreamAssetMeta loose{type, 456u, 789u, true, 0x2Fu};
+        backend.raw_files[path] = {raw, loose};
+        backend.rpf_assets[raw] = loose;
+        backend.rpf_assets[stock_handle] = {type, 123u, number, true, 0x2Fu};
+        StreamRouter router(&index, &backend);
+        check(router.sync_pending(true).addons_registered == 0u && backend.registered_handles.empty(),
+              "number waits for stock mount");
+        check(!index.lookup_override(type, loose.hash32, loose.hash64), "literal name is not indexed");
+        uint32_t slot = kInvalidStrIndex;
+        if (drawable) {
+            ++backend.rpf_assets[raw].resource_version;
+            check(router.on_register_streaming_file(stock_handle, slot) && backend.registered_handles.back() == stock_handle,
+                  "numbered drawable with wrong version keeps stock");
+            backend.rpf_assets[raw] = loose;
+        }
+        check(router.on_register_streaming_file(stock_handle, slot) && backend.registered_handles.back() == raw,
+              "numbered drawable or layout redirects at mount");
+    }
+}
+
+void test_missing_entry_number() {
+    using namespace vise_vfs;
+    StreamIndex index;
+    MockStreamBackend backend;
+    StreamRouter router(&index, &backend);
+    constexpr auto path = "F:/mods/stream/addon/0x0000000000000001.zmt";
+    check(index.add_entry(path, "0x0000000000000001", "zmt"), "index missing number");
+    index.set_enabled(true);
+    backend.raw_files[path] = {42u, {0x50u, 456u, 789u, true, 0x2Fu}};
+    check(router.sync_pending(true).failures == 0u &&
+              index.snapshot_entries().front().state == StreamEntryState::BoundToRaw,
+          "early miss leaves numbered file bound for mount");
+    check(router.sync_pending().failures == 1u && backend.registered_handles.empty() &&
+              index.snapshot_entries().front().state == StreamEntryState::Failed,
+          "missing archive number never registers an addon");
+}
+
 void test_map_and_static_bounds_overrides() {
     using namespace vise_vfs;
     for (const uint32_t type_id : {kMapDataFileTypeId, kStaticBoundsFileTypeId}) {
@@ -940,6 +1012,29 @@ void test_map_and_static_bounds_overrides() {
                   index.snapshot_entries().front().state == StreamEntryState::Failed &&
                   index.counters().mount_intercepts == 1u,
               "failed registration does not report a successful map override");
+        const auto numbered = file.parent_path() / ("0xf7fe3c8f0050d615" + file.extension().string());
+        std::filesystem::rename(file, numbered, ec);
+        StreamIndex numbered_index;
+        numbered_index.scan(tmp);
+        numbered_index.set_enabled(true);
+        const auto scanned = numbered_index.snapshot_entries();
+        check(!ec && scanned.size() == 1u, "numbered map or bounds file discovered");
+        if (!ec && scanned.size() == 1u) {
+            StreamRouter numbered_router(&numbered_index, &backend);
+            loose = stock;
+            loose.hash64 ^= 1u;
+            backend.raw_files[scanned.front().local_utf8_path] = {loose_handle, loose};
+            backend.rpf_assets[loose_handle] = loose;
+            check(numbered_router.bind_pending() == 1u, "numbered map or bounds passes preflight");
+            ++backend.rpf_assets[loose_handle].resource_version;
+            check(numbered_router.on_register_streaming_file(stock_handle, str_index) &&
+                      backend.registered_handles.back() == stock_handle,
+                  "numbered map or bounds rejects a mismatched resource version");
+            backend.rpf_assets[loose_handle] = loose;
+            check(numbered_router.on_register_streaming_file(stock_handle, str_index) &&
+                      backend.registered_handles.back() == loose_handle,
+                  "numbered map or bounds redirects despite the literal filename hash");
+        }
         std::filesystem::remove_all(tmp, ec);
     }
 }
@@ -4093,6 +4188,8 @@ int main() {
     test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
     test_stream_router_scenarios();
+    test_numbered_stream_overrides();
+    test_missing_entry_number();
     test_map_and_static_bounds_overrides();
     test_addon_map_types_requests();
     test_rescan_keeps_pending_map_types_request();

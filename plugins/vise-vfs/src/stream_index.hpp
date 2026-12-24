@@ -34,6 +34,7 @@ inline constexpr uint32_t kInvalidFileTypeId    = 0xFFu;
 inline constexpr uint32_t kInvalidLocalSlot     = 0x3FFFFFu;
 inline constexpr uint32_t kInvalidStrIndex      = 0xFFFFFFFFu;
 inline constexpr uint32_t kGameInvalidStrIndex  = 0x0FFFFFFFu;
+inline constexpr uint32_t kDrawableType           = 0x02u;
 inline constexpr uint32_t kStaticBoundsFileTypeId = 0x06u;
 inline constexpr uint32_t kMapDataFileTypeId    = 0x49u;
 inline constexpr uint32_t kMapTypesFileTypeId   = 0x4Au;
@@ -507,6 +508,30 @@ inline void add_bytes_saturating(std::uintmax_t& total, std::uintmax_t delta) no
            });
 }
 
+// `0x` and 16 hex digits as a file name (`0xeee9f6b752ffb582.zmt`) is the number an
+// archive lists an asset under. It stands for assets no file can be named after, such
+// as the phone's layouts, whose names contain slashes. `stem` is lowercase.
+[[nodiscard]] inline bool parse_entry_number_stem(std::string_view stem, uint64_t& out_number) noexcept {
+    out_number = 0u;
+    if (stem.size() != 18u || stem.substr(0u, 2u) != "0x") {
+        return false;
+    }
+    uint64_t number = 0u;
+    for (const char c : stem.substr(2u)) {
+        uint64_t digit = 0u;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<uint64_t>(c - 'a') + 10u;
+        } else {
+            return false;
+        }
+        number = (number << 4u) | digit;
+    }
+    out_number = number;
+    return number != 0u;
+}
+
 // Validates a relative filesystem path inside `mods/stream/` and extracts
 // lowercase ASCII `out_stem` and `out_ext` (without leading dot).
 // Rejects `..` traversal, control characters, empty stems, and extensionless files.
@@ -961,7 +986,8 @@ public:
                                        uint16_t* out_raw_entry_idx = nullptr,
                                        std::size_t* out_entry_idx = nullptr,
                                        std::string* out_local_path = nullptr,
-                                       uint64_t* out_generation = nullptr) const {
+                                       uint64_t* out_generation = nullptr,
+                                       uint64_t* out_number = nullptr) const {
         if (!enabled_.load(std::memory_order_acquire) ||
             file_type_id >= kInvalidFileTypeId ||
             bound_count_.load(std::memory_order_acquire) == 0u) {
@@ -1003,6 +1029,10 @@ public:
         }
         if (out_generation != nullptr) {
             *out_generation = generation_.load(std::memory_order_acquire);
+        }
+        if (out_number != nullptr) {
+            // Read the stem under the same lock as the handle and generation.
+            (void)parse_entry_number_stem(entry.stem, *out_number);
         }
         return true;
     }
@@ -1224,11 +1254,21 @@ struct StreamAssetMeta {
     uint32_t resource_version = 0x100u; // Outside the two-nibble RSC8 version.
 };
 
+inline void apply_entry_number(std::string_view stem, StreamAssetMeta& meta) noexcept {
+    uint64_t number = 0u;
+    if (parse_entry_number_stem(stem, number)) {
+        meta.hash32 = 0u;
+        meta.hash64 = number;
+    }
+}
+
 [[nodiscard]] inline bool matches_map_override(const StreamAssetMeta& stock,
-                                               const StreamAssetMeta& loose) noexcept {
-    // Both stores return true from the streaming module's UsesHash64 slot.
+                                               const StreamAssetMeta& loose,
+                                               uint64_t entry_number = 0u) noexcept {
+    // RawStreamer hashes the literal numbered filename even after binding.
+    const uint64_t expected = entry_number != 0u ? entry_number : loose.hash64;
     return stock.file_type_id == loose.file_type_id &&
-           stock.hash64 != 0u && stock.hash64 == loose.hash64 &&
+           stock.hash64 != 0u && stock.hash64 == expected &&
            stock.is_resource && loose.is_resource &&
            stock.resource_version < 0x100u && stock.resource_version == loose.resource_version;
 }
@@ -1409,6 +1449,7 @@ public:
                 continue;
             }
 
+            apply_entry_number(entry.stem, meta);
             if (index_->bind_entry_if_generation(
                     gen, i, raw_idx, meta.file_type_id, meta.hash32, meta.hash64, meta.is_resource)) {
                 ++bound;
@@ -1455,6 +1496,7 @@ public:
         std::size_t matched_entry_idx = 0u;
         uint64_t matched_gen = 0u;
         std::string matched_path;
+        uint64_t entry_number = 0u;
 
         if (index_ != nullptr && index_->enabled()) {
             index_->record_register_call();
@@ -1464,12 +1506,13 @@ public:
                     meta.file_type_id < kInvalidFileTypeId) {
                     uint16_t raw_idx = kInvalidRawEntryIndex;
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
-                                                &raw_idx, &matched_entry_idx, &matched_path, &matched_gen) &&
+                                                &raw_idx, &matched_entry_idx, &matched_path,
+                                                &matched_gen, &entry_number) &&
                         raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta loose{};
-                        if (!is_mount_only_stream_type(meta.file_type_id) ||
+                        if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (backend_->query_collection_asset(raw_idx, loose) &&
-                             matches_map_override(meta, loose))) {
+                             matches_map_override(meta, loose, entry_number))) {
                             effective_handle = raw_idx;
                             intercepted = true;
                         } else {
@@ -1543,6 +1586,18 @@ public:
             const StreamSyncPlan plan = plan_stream_sync(local_idx, str_index, loaded);
             if (early_addons_only && plan.action != StreamSyncAction::RegisterAddon) {
                 return false;
+            }
+
+            if (uint64_t number = 0u; plan.action == StreamSyncAction::RegisterAddon &&
+                                      parse_entry_number_stem(entry.stem, number)) {
+                if (early_addons_only) {
+                    return false;
+                }
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                ++summary.failures;
+                emit_log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
+                         "no stock asset of this type has this number");
+                return true;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {

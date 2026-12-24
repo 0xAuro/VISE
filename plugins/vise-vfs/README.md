@@ -25,6 +25,7 @@ Drop individual RAGE9 streaming files (`.zft`, `.zdr`, `.ztd`, `.zcd`, `.zdd`, `
 | Loose Stream File | Behavior |
 | :--- | :--- |
 | `mods/stream/<existing_asset>.zdr` / `.ztd` / `.zft` | Replaces the stock streaming asset directly via `RawStreamer` (collection `0`) at mount time or safely before load. |
+| `mods/stream/0x<16 hex digits>.zmt` | Replaces the stock asset with this number, as archive tools list it (`eee9f6b752ffb582.zmt`). For assets whose names contain a slash, such as the phone's layouts (`phone/app_homescreen/controls/app_tile`). Works for every streamed type that is looked up by its 64-bit number. |
 | `mods/stream/<existing_map>.zmap` / `.zbn` | Replaces a stock map or static bounds resource at archive mount. Install the matching RSC8 resource before starting the runner. |
 | `mods/stream/<modpack>/<new_asset>.zdr` | Registers a brand-new add-on streaming asset into its matching RAGE9 streaming module. |
 | `mods/stream/<dict>.zcd` | Clip dictionary (ClipStore `0x43`, RSC8 version 65). Header nibbles are checked before RawStreamer bind. |
