@@ -1,0 +1,438 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from vise_manager.models import RunnerError
+from vise_manager.runners import (
+    add_custom_runner,
+    detect_runners,
+    find_runner_exe,
+    inspect_install,
+)
+
+
+# ---------------------------------------------------------------------------
+# detect_runners
+# ---------------------------------------------------------------------------
+
+
+def test_detect_bogdy_versions_prefers_selected(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    runner_a = make_runner("local/VIctoryBogdy/launcher/versions/1.0.1.0", version="0.9.8")
+    runner_b = make_runner("local/VIctoryBogdy/launcher/versions/1.0.2.1", version="0.9.9")
+    launcher = local / "VIctoryBogdy" / "launcher"
+    config = launcher / "config.json"
+    config.write_text(json.dumps({"selected": "1.0.1.0"}), encoding="utf-8")
+
+    # Version folder with only a runner executable (VISE not yet installed).
+    version_c = launcher / "versions" / "1.0.0.9"
+    version_c.mkdir(parents=True)
+    (version_c / "victory-amd.exe").write_bytes(b"MZ")
+
+    # Unrelated folder is ignored.
+    notes = launcher / "versions" / "notes"
+    notes.mkdir()
+    (notes / "readme.txt").write_text("not a runner", encoding="utf-8")
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [install.id for install in installs] == [
+        "bogdy-1.0.1.0",
+        "bogdy-1.0.0.9",
+        "bogdy-1.0.2.1",
+    ]
+    selected = installs[0]
+    assert selected.launcher == "Bogdy"
+    assert selected.label == "VIctory/Bogdy 1.0.1.0 (selected)"
+    assert selected.runner_dir == runner_a.resolve()
+    assert selected.runner_exe == (runner_a / "larp.exe").resolve()
+    assert selected.launcher_dir == launcher.resolve()
+    assert selected.detected_by == "bogdy-versions"
+    assert selected.source_path == config
+    assert selected.is_custom is False
+
+    exe_only = installs[1]
+    assert exe_only.launcher == "Bogdy"
+    assert exe_only.label == "VIctory/Bogdy 1.0.0.9"
+    assert exe_only.runner_exe == (version_c / "victory-amd.exe").resolve()
+    assert exe_only.runner_dir == version_c.resolve()
+
+    assert installs[2].runner_dir == runner_b.resolve()
+    assert installs[2].label == "VIctory/Bogdy 1.0.2.1"
+
+
+def test_detect_runners_missing_paths_and_malformed_bogdy_config(tmp_path: Path, make_runner) -> None:
+    assert detect_runners(env={}) == []
+
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    make_runner("local/VIctoryBogdy/launcher/versions/1.0.2.1")
+    launcher = local / "VIctoryBogdy" / "launcher"
+    config = launcher / "config.json"
+
+    for text in (
+        "{",
+        "[]",
+        json.dumps({"selected": "../escape"}),
+        json.dumps({"selected": "1.0.2.1/../x"}),
+        json.dumps({"selected": 42}),
+        json.dumps({"selected": "missing-version"}),
+    ):
+        config.write_text(text, encoding="utf-8")
+        installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+        assert [install.id for install in installs] == ["bogdy-1.0.2.1"]
+        assert "selected" not in installs[0].label
+
+    assert detect_runners(env={"LOCALAPPDATA": "", "APPDATA": str(roaming)}) == []
+    assert detect_runners(env={"LOCALAPPDATA": str(tmp_path / "nope"), "APPDATA": str(roaming)}) == []
+
+
+def test_detect_vodka_from_config(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    runtime = make_runner("vodka_runtime", version="0.9.8")
+    config = roaming / "app.skuza.vodka" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({"paths": {"larpExe": str(runtime / "larp.exe")}}),
+        encoding="utf-8-sig",
+    )
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert len(installs) == 1
+    install = installs[0]
+    assert install.id == "vodka"
+    assert install.launcher == "VODKA"
+    assert install.label == "VODKA"
+    assert install.runner_dir == runtime.resolve()
+    assert install.runner_exe == (runtime / "larp.exe").resolve()
+    assert install.launcher_dir == runtime.resolve()
+    assert install.detected_by == "vodka-config"
+    assert install.source_path == config
+    assert install.is_custom is False
+
+
+def test_detect_vodka_rejects_bad_config_and_scans_vodka_layout(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    config = roaming / "app.skuza.vodka" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    runtime = make_runner("unused_runtime")
+
+    bad_configs = [
+        "{",
+        "[]",
+        json.dumps({"paths": {}}),
+        json.dumps({"paths": {"larpExe": "vodka.exe"}}),
+        json.dumps({"paths": {"larpExe": 42}}),
+        json.dumps({"paths": {"larpExe": str(tmp_path / "missing" / "vodka.exe")}}),
+        json.dumps({"paths": {"larpExe": str(runtime / "vodka-launcher.exe")}}),
+    ]
+    for text in bad_configs:
+        config.write_text(text, encoding="utf-8")
+        assert detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)}) == []
+
+    # Sibling vodka*.exe-style layout under %LOCALAPPDATA%\Programs without config.
+    launcher_dir = local / "Programs" / "VODKA Launcher"
+    launcher_dir.mkdir(parents=True)
+    (launcher_dir / "vodka.exe").write_bytes(b"MZ")
+    (launcher_dir / "xinput1_4.dll").write_bytes(b"MZ")
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [install.id for install in installs] == ["vodka"]
+    assert installs[0].runner_dir == launcher_dir.resolve()
+    assert installs[0].runner_exe == (launcher_dir / "vodka.exe").resolve()
+    assert installs[0].detected_by == "vodka-config"
+
+
+def test_detect_vodka_config_with_sibling_vodka_exe(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    runtime = make_runner("runtime", version="0.9.8")
+    (runtime / "larp.exe").unlink()
+    (runtime / "vodka-custom.exe").write_bytes(b"MZ")
+    config = roaming / "app.skuza.vodka" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    # The configured executable is stale/missing, but the folder has a sibling vodka*.exe.
+    config.write_text(
+        json.dumps({"paths": {"larpExe": str(runtime / "vodka.exe")}}),
+        encoding="utf-8",
+    )
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [install.id for install in installs] == ["vodka"]
+    assert installs[0].runner_dir == runtime.resolve()
+    assert installs[0].runner_exe == (runtime / "vodka-custom.exe").resolve()
+
+
+def test_detect_revictory_scans_plausible_roots(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    runner = make_runner("local/ReVictory/bin", version="0.9.8")
+    other = make_runner("roaming/victory", version="0.9.8")
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [install.launcher for install in installs] == ["ReVictory", "ReVictory"]
+    assert installs[0].id == "revictory"
+    assert installs[0].detected_by == "revictory"
+    assert installs[0].runner_dir == runner.resolve()
+    assert installs[0].source_path == (local / "ReVictory").resolve()
+    assert installs[0].label.startswith("ReVictory")
+    assert installs[1].id.startswith("revictory-")
+    assert installs[1].runner_dir == other.resolve()
+
+
+def test_detect_revictory_finds_victory_executable_only(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    root = local / "VIctory"
+    root.mkdir(parents=True)
+    (root / "ReVIctory.exe").write_bytes(b"MZ")
+    (root / "VIctory-Bogdy-Launcher.exe").write_bytes(b"MZ")
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(tmp_path / "roaming")})
+    assert len(installs) == 1
+    assert installs[0].launcher == "ReVictory"
+    assert installs[0].runner_dir == root.resolve()
+    assert installs[0].runner_exe == (root / "ReVIctory.exe").resolve()
+
+
+def test_detect_runners_order_and_dedupe(tmp_path: Path, make_runner) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    make_runner("local/VIctoryBogdy/launcher/versions/1.0.2.1", version="0.9.8")
+    runner = make_runner("local/Victory/bin", version="0.9.8")
+    config = roaming / "app.skuza.vodka" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({"paths": {"larpExe": str(runner / "larp.exe")}}),
+        encoding="utf-8",
+    )
+
+    installs = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(roaming)})
+    assert [install.id for install in installs] == ["bogdy-1.0.2.1", "vodka"]
+    assert [install.launcher for install in installs] == ["Bogdy", "VODKA"]
+    # ReVictory scan found the same directory but it was deduplicated.
+    assert len({install.runner_dir for install in installs}) == 2
+
+
+def test_detect_runners_defaults_to_os_environ(tmp_path: Path, make_runner, monkeypatch) -> None:
+    local = tmp_path / "local"
+    roaming = tmp_path / "roaming"
+    make_runner("local/VIctoryBogdy/launcher/versions/1.0.2.1")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+
+    installs = detect_runners()
+    assert [install.id for install in installs] == ["bogdy-1.0.2.1"]
+
+
+# ---------------------------------------------------------------------------
+# find_runner_exe
+# ---------------------------------------------------------------------------
+
+
+def test_find_runner_exe_patterns_and_fallbacks(tmp_path: Path) -> None:
+    assert find_runner_exe(tmp_path / "missing") is None
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert find_runner_exe(empty) is None
+
+    folder = tmp_path / "runner"
+    folder.mkdir()
+    (folder / "VODKA-Setup.exe").write_bytes(b"MZ")
+    (folder / "vodka-launcher.exe").write_bytes(b"MZ")
+    assert find_runner_exe(folder) is None
+    (folder / "vodka.exe").write_bytes(b"MZ")
+    found = find_runner_exe(folder)
+    assert found is not None and found.name == "vodka.exe"
+
+    known_wins = tmp_path / "known"
+    known_wins.mkdir()
+    (known_wins / "aaa.exe").write_bytes(b"MZ")
+    (known_wins / "larp.exe").write_bytes(b"MZ")
+    found = find_runner_exe(known_wins)
+    assert found is not None and found.name == "larp.exe"
+
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "mystery-runner.exe").write_bytes(b"MZ")
+    found = find_runner_exe(single)
+    assert found is not None and found.name == "mystery-runner.exe"
+
+    ambiguous = tmp_path / "ambiguous"
+    ambiguous.mkdir()
+    (ambiguous / "one.exe").write_bytes(b"MZ")
+    (ambiguous / "two.exe").write_bytes(b"MZ")
+    assert find_runner_exe(ambiguous) is None
+
+
+# ---------------------------------------------------------------------------
+# inspect_install
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_install_counts_and_manifest(tmp_path: Path, make_runner) -> None:
+    runner = make_runner(
+        "runner",
+        version="0.9.8",
+        abi="1.7",
+        target_build="1.0.2.1",
+        platform="windows-x64",
+        extra_files={
+            "plugins/custom.asi": b"x",
+            "plugins/.disabled/off.asi": b"x",
+            "scripts/.disabled/off.luau": "print('off')\n",
+            "scripts/lib/mod.luau": "return {}\n",
+            "scripts/notes.txt": "x",
+        },
+    )
+
+    bundle = inspect_install(runner)
+    assert bundle.version == "0.9.8"
+    assert bundle.abi == "1.7"
+    assert bundle.target_build == "1.0.2.1"
+    assert bundle.platform == "windows-x64"
+    assert bundle.manifest["schema"] == "vise.bundle_manifest.v1"
+    assert bundle.enabled is True
+    assert bundle.has_ini is True
+    assert bundle.has_log is True
+    assert bundle.plugin_count == 4  # 3 fixture plugins + custom.asi
+    assert bundle.disabled_plugin_count == 1
+    assert bundle.script_count == 1  # scripts/lib is not top-level
+    assert bundle.disabled_script_count == 1
+    assert bundle.error is None
+
+
+def test_inspect_install_disabled_and_missing_manifest(tmp_path: Path, make_runner) -> None:
+    runner = make_runner("runner", enabled=False, with_ini=False, with_log=False)
+    (runner / "vise-bundle.json").unlink()
+
+    bundle = inspect_install(runner)
+    assert bundle.enabled is False
+    assert bundle.has_ini is False
+    assert bundle.has_log is False
+    assert bundle.version is None
+    assert bundle.abi is None
+    assert bundle.target_build is None
+    assert bundle.platform is None
+    assert bundle.manifest == {}
+    assert bundle.plugin_count == 3
+    assert bundle.error is not None
+    assert "vise-bundle.json" in bundle.error
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{",
+        "[]",
+        json.dumps({"schema": "wrong.schema", "version": "1.0.0"}),
+        json.dumps({"version": "1.0.0"}),
+    ],
+)
+def test_inspect_install_invalid_manifest_never_raises(tmp_path: Path, content: str) -> None:
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    (runner / "vise-bundle.json").write_text(content, encoding="utf-8")
+
+    bundle = inspect_install(runner)
+    assert bundle.error
+    assert bundle.version is None
+    assert bundle.abi is None
+    assert bundle.target_build is None
+    assert bundle.platform is None
+    assert bundle.manifest == {}
+
+
+def test_inspect_install_missing_dir(tmp_path: Path) -> None:
+    bundle = inspect_install(tmp_path / "does-not-exist")
+    assert bundle.enabled is False
+    assert bundle.plugin_count == 0
+    assert bundle.script_count == 0
+    assert bundle.error is not None
+
+
+# ---------------------------------------------------------------------------
+# add_custom_runner
+# ---------------------------------------------------------------------------
+
+
+def test_add_custom_runner_folder_exe_and_stable_id(tmp_path: Path, make_runner) -> None:
+    runner = make_runner("my-runner", version="0.9.8")
+    expected_id = "custom-" + hashlib.sha1(str(runner.resolve()).encode("utf-8")).hexdigest()[:8]
+
+    install = add_custom_runner(runner)
+    assert install.is_custom is True
+    assert install.launcher == "Custom"
+    assert install.detected_by == "custom"
+    assert install.id == expected_id
+    assert install.runner_dir == runner.resolve()
+    assert install.launcher_dir == runner.resolve()
+    assert install.runner_exe == (runner / "larp.exe").resolve()
+    assert install.source_path == runner.resolve()
+
+    again = add_custom_runner(str(runner))
+    assert again.id == expected_id
+
+    via_exe = add_custom_runner(runner / "larp.exe")
+    assert via_exe.id == expected_id
+    assert via_exe.runner_dir == runner.resolve()
+    assert via_exe.source_path == (runner / "larp.exe").resolve()
+
+
+@pytest.mark.parametrize("subdir", [("bin",), ("target", "release"), ("target", "diag"), ("engine",)])
+def test_add_custom_runner_resolves_obvious_subfolders(tmp_path: Path, make_runner, subdir) -> None:
+    root = tmp_path / "external"
+    runner = make_runner("/".join(("external", *subdir)), version="0.9.8")
+    (root / "README.txt").write_text("wrapper folder", encoding="utf-8")
+
+    install = add_custom_runner(root)
+    assert install.runner_dir == runner.resolve()
+    assert install.launcher_dir == root.resolve()
+    assert install.is_custom is True
+    assert install.id.startswith("custom-")
+    assert len(install.id) == len("custom-") + 8
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"xinput1_4.dll": b"MZ"},
+        {"xinput1_4.dll.off": b"MZ"},
+        {"vise_core.dll": b"MZ"},
+        {"vise-bundle.json": b"{}"},
+        {"larp.exe": b"MZ"},
+    ],
+)
+def test_add_custom_runner_accepts_runner_markers(tmp_path: Path, files) -> None:
+    runner = tmp_path / "marker-runner"
+    runner.mkdir()
+    for name, content in files.items():
+        (runner / name).write_bytes(content)
+
+    install = add_custom_runner(runner)
+    assert install.runner_dir == runner.resolve()
+    assert install.launcher == "Custom"
+
+
+def test_add_custom_runner_validation_errors(tmp_path: Path) -> None:
+    with pytest.raises(RunnerError):
+        add_custom_runner(tmp_path / "missing")
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(RunnerError):
+        add_custom_runner(empty)
+
+    text_file = tmp_path / "notes.txt"
+    text_file.write_text("hello", encoding="utf-8")
+    with pytest.raises(RunnerError):
+        add_custom_runner(text_file)
+
+    with pytest.raises(RunnerError):
+        add_custom_runner("")

@@ -1,0 +1,261 @@
+"""Tests for vise_manager.mods (plugin/script toggles and proxy switch)."""
+
+from __future__ import annotations
+
+import pytest
+
+from vise_manager.mods import (
+    is_proxy_enabled,
+    list_plugins,
+    list_scripts,
+    set_proxy_enabled,
+    toggle_plugin,
+    toggle_script,
+)
+from vise_manager.models import ModToggleError, PluginItem, ScriptItem
+
+
+def test_list_plugins_enabled_and_disabled(make_runner):
+    runner = make_runner()
+    (runner / "plugins" / ".disabled").mkdir()
+    (runner / "plugins" / ".disabled" / "old.asi").write_bytes(b"asi:old")
+    (runner / "plugins" / ".disabled" / "readme.txt").write_text("x", encoding="utf-8")
+    (runner / "plugins" / "notes.json").write_text("{}", encoding="utf-8")
+    (runner / "plugins" / "sub").mkdir()
+    (runner / "plugins" / "sub" / "nested.asi").write_bytes(b"nested")
+
+    items = list_plugins(runner)
+    assert all(isinstance(item, PluginItem) for item in items)
+    assert [(i.name, i.enabled) for i in items] == [
+        ("hello.asi", True),
+        ("vise-luau.asi", True),
+        ("vise-menu.asi", True),
+        ("old.asi", False),
+    ]
+    assert items[0].path == runner / "plugins" / "hello.asi"
+    assert items[0].size == len(b"asi:hello.asi")
+    assert items[-1].path == runner / "plugins" / ".disabled" / "old.asi"
+
+
+def test_list_scripts_ignores_lib_and_other_folders(make_runner):
+    runner = make_runner()
+    (runner / "scripts" / "lib").mkdir()
+    (runner / "scripts" / "lib" / "helper.luau").write_text("return 1\n", encoding="utf-8")
+    (runner / "scripts" / "examples").mkdir()
+    (runner / "scripts" / "examples" / "demo.luau").write_text("print('demo')\n", encoding="utf-8")
+    (runner / "scripts" / ".disabled").mkdir()
+    (runner / "scripts" / ".disabled" / "off.luau").write_text("print('off')\n", encoding="utf-8")
+    (runner / "scripts" / "readme.txt").write_text("x", encoding="utf-8")
+
+    items = list_scripts(runner)
+    assert all(isinstance(item, ScriptItem) for item in items)
+    assert [(i.name, i.enabled, i.relative) for i in items] == [
+        ("example.luau", True, "example.luau"),
+        ("off.luau", False, "off.luau"),
+    ]
+    assert items[0].is_module is False
+    assert items[0].path == runner / "scripts" / "example.luau"
+    assert items[0].size == (runner / "scripts" / "example.luau").stat().st_size
+    assert items[1].path == runner / "scripts" / ".disabled" / "off.luau"
+
+
+def test_list_missing_dirs_returns_empty(tmp_path):
+    assert list_plugins(tmp_path / "nope") == []
+    assert list_scripts(tmp_path / "nope") == []
+    empty = tmp_path / "runner"
+    empty.mkdir()
+    assert list_plugins(empty) == []
+    assert list_scripts(empty) == []
+
+
+def test_toggle_plugin_disable_and_enable(make_runner):
+    runner = make_runner()
+    original = (runner / "plugins" / "hello.asi").read_bytes()
+
+    disabled = toggle_plugin(runner, "hello.asi", False)
+    assert disabled.enabled is False
+    assert disabled.name == "hello.asi"
+    assert disabled.path == runner / "plugins" / ".disabled" / "hello.asi"
+    assert not (runner / "plugins" / "hello.asi").exists()
+    assert (runner / "plugins" / ".disabled" / "hello.asi").read_bytes() == original
+    assert disabled.size == len(original)
+
+    enabled = toggle_plugin(runner, "hello.asi", True)
+    assert enabled.enabled is True
+    assert enabled.path == runner / "plugins" / "hello.asi"
+    assert (runner / "plugins" / "hello.asi").read_bytes() == original
+    assert not (runner / "plugins" / ".disabled" / "hello.asi").exists()
+
+
+def test_toggle_plugin_creates_disabled_dir_and_completes_extension(make_runner):
+    runner = make_runner()
+    assert not (runner / "plugins" / ".disabled").exists()
+    item = toggle_plugin(runner, "hello", False)
+    assert item.name == "hello.asi"
+    assert item.enabled is False
+    assert (runner / "plugins" / ".disabled" / "hello.asi").is_file()
+
+    item = toggle_plugin(runner, "hello", True)
+    assert item.enabled is True
+    assert (runner / "plugins" / "hello.asi").is_file()
+
+
+def test_toggle_plugin_refuses_bad_names(make_runner):
+    runner = make_runner()
+    before = sorted(p.name for p in (runner / "plugins").iterdir())
+    for bad in (
+        "",
+        "   ",
+        "../evil.asi",
+        "..\\evil.asi",
+        "sub/evil.asi",
+        "sub\\evil.asi",
+        "C:evil.asi",
+        "evil.txt",
+        ".hidden.asi",
+        "CON.asi",
+        "nul.asi",
+        "a..b.asi",
+        "evil.asi.",
+        "bad\x00.asi",
+        "bad\n.asi",
+    ):
+        with pytest.raises(ModToggleError):
+            toggle_plugin(runner, bad, False)
+    assert sorted(p.name for p in (runner / "plugins").iterdir()) == before
+
+
+def test_toggle_plugin_missing_source_raises(make_runner):
+    runner = make_runner()
+    with pytest.raises(ModToggleError):
+        toggle_plugin(runner, "missing.asi", False)
+    with pytest.raises(ModToggleError):
+        toggle_plugin(runner, "missing.asi", True)
+    # Enabling an already-enabled plugin has no disabled source.
+    with pytest.raises(ModToggleError):
+        toggle_plugin(runner, "hello.asi", True)
+
+
+def test_toggle_plugin_refuses_to_clobber(make_runner):
+    runner = make_runner()
+    (runner / "plugins" / ".disabled").mkdir()
+    active = runner / "plugins" / "hello.asi"
+    disabled = runner / "plugins" / ".disabled" / "hello.asi"
+    disabled.write_bytes(b"disabled copy")
+    active_bytes = active.read_bytes()
+
+    with pytest.raises(ModToggleError):
+        toggle_plugin(runner, "hello.asi", False)
+    with pytest.raises(ModToggleError):
+        toggle_plugin(runner, "hello.asi", True)
+
+    assert active.read_bytes() == active_bytes
+    assert disabled.read_bytes() == b"disabled copy"
+
+
+def test_toggle_script_disable_enable_and_refusals(make_runner):
+    runner = make_runner()
+    original = (runner / "scripts" / "example.luau").read_bytes()
+    (runner / "scripts" / "lib").mkdir()
+    (runner / "scripts" / "lib" / "helper.luau").write_text("return 1\n", encoding="utf-8")
+
+    item = toggle_script(runner, "example.luau", False)
+    assert isinstance(item, ScriptItem)
+    assert item.enabled is False
+    assert item.name == "example.luau"
+    assert item.relative == "example.luau"
+    assert item.path == runner / "scripts" / ".disabled" / "example.luau"
+    assert not (runner / "scripts" / "example.luau").exists()
+    assert (runner / "scripts" / ".disabled" / "example.luau").read_bytes() == original
+    assert (runner / "scripts" / "lib" / "helper.luau").is_file()
+
+    item = toggle_script(runner, "example.luau", True)
+    assert item.enabled is True
+    assert item.path == runner / "scripts" / "example.luau"
+    assert (runner / "scripts" / "example.luau").read_bytes() == original
+
+    for bad in ("../example.luau", "sub/example.luau", "example.txt", ".hidden.luau", ""):
+        with pytest.raises(ModToggleError):
+            toggle_script(runner, bad, False)
+    with pytest.raises(ModToggleError):
+        toggle_script(runner, "missing.luau", False)
+    with pytest.raises(ModToggleError):
+        toggle_script(runner, "helper.luau", False)  # scripts/lib is not top-level
+
+
+def test_toggle_script_refuses_to_clobber(make_runner):
+    runner = make_runner()
+    (runner / "scripts" / ".disabled").mkdir()
+    active = runner / "scripts" / "example.luau"
+    disabled = runner / "scripts" / ".disabled" / "example.luau"
+    disabled.write_bytes(b"disabled script")
+    active_bytes = active.read_bytes()
+
+    with pytest.raises(ModToggleError):
+        toggle_script(runner, "example.luau", False)
+    with pytest.raises(ModToggleError):
+        toggle_script(runner, "example.luau", True)
+    assert active.read_bytes() == active_bytes
+    assert disabled.read_bytes() == b"disabled script"
+
+
+def test_proxy_toggle_roundtrip(make_runner):
+    runner = make_runner(enabled=True)
+    original = (runner / "xinput1_4.dll").read_bytes()
+    assert is_proxy_enabled(runner) is True
+
+    assert set_proxy_enabled(runner, False) is False
+    assert is_proxy_enabled(runner) is False
+    assert not (runner / "xinput1_4.dll").exists()
+    assert (runner / "xinput1_4.dll.off").read_bytes() == original
+
+    # Idempotent disable when already disabled.
+    assert set_proxy_enabled(runner, False) is False
+
+    assert set_proxy_enabled(runner, True) is True
+    assert is_proxy_enabled(runner) is True
+    assert (runner / "xinput1_4.dll").read_bytes() == original
+    assert not (runner / "xinput1_4.dll.off").exists()
+
+    # Idempotent enable when already enabled.
+    assert set_proxy_enabled(runner, True) is True
+
+
+def test_proxy_toggle_from_disabled_runner(make_runner):
+    runner = make_runner(enabled=False)
+    assert is_proxy_enabled(runner) is False
+    assert set_proxy_enabled(runner, True) is True
+    assert (runner / "xinput1_4.dll").is_file()
+    assert not (runner / "xinput1_4.dll.off").exists()
+
+
+def test_proxy_toggle_refuses_to_clobber(make_runner):
+    runner = make_runner(enabled=True)
+    active = runner / "xinput1_4.dll"
+    off = runner / "xinput1_4.dll.off"
+    off.write_bytes(b"off copy")
+    active_bytes = active.read_bytes()
+
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(runner, True)
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(runner, False)
+
+    assert active.read_bytes() == active_bytes
+    assert off.read_bytes() == b"off copy"
+    # With both files present, the proxy is not considered cleanly enabled.
+    assert is_proxy_enabled(runner) is False
+
+
+def test_proxy_toggle_missing_files_and_runner(tmp_path):
+    runner = tmp_path / "empty"
+    runner.mkdir()
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(runner, False)
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(runner, True)
+
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(tmp_path / "does-not-exist", False)
+    with pytest.raises(ModToggleError):
+        set_proxy_enabled(tmp_path / "does-not-exist", True)
