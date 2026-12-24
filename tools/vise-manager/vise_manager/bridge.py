@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping
 
 from . import (
     bundle as bundle_mod,
+    hub as hub_mod,
     ini_edit,
     log_tail,
     mods as mods_mod,
@@ -356,6 +357,8 @@ class ManagerBridge:
         stage_manager_update_fn: Callable[..., Any] | None = None,
         launch_helper_fn: Callable[[Path], None] | None = None,
         running_processes_fn: Callable[[Path], list[str]] | None = None,
+        fetch_hub_fn: Callable[..., dict[str, Any]] | None = None,
+        download_hub_fn: Callable[..., Path] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._window: Any = None
@@ -381,6 +384,8 @@ class ManagerBridge:
         self._running_processes_fn = (
             running_processes_fn or updater_mod.find_running_runner_processes
         )
+        self._fetch_hub_fn = fetch_hub_fn or hub_mod.fetch_hub_catalog
+        self._download_hub_fn = download_hub_fn or hub_mod.download_and_verify_mod
 
         self._installs: list[RunnerInstall] = []
         self._active_id: str | None = None
@@ -1251,6 +1256,145 @@ class ManagerBridge:
         }
 
     # ------------------------------------------------------------------
+    # VISE Mod Hub (vise.website) Browse & 1-Click Verified Install
+    # ------------------------------------------------------------------
+
+    def _installed_mod_filenames(self, runner_dir: Path) -> set[str]:
+        names: set[str] = set()
+        for item in mods_mod.list_plugins(runner_dir):
+            names.add(item.name.lower())
+        for item in mods_mod.list_scripts(runner_dir):
+            names.add(item.name.lower())
+        for sub in (
+            runner_dir / "mods" / "textures",
+            runner_dir / "mods" / "patches",
+            runner_dir / "mods" / "stream",
+        ):
+            if sub.is_dir():
+                try:
+                    for entry in sub.iterdir():
+                        if entry.is_file():
+                            names.add(entry.name.lower())
+                except OSError:
+                    pass
+        return names
+
+    def browse_hub_mods(
+        self,
+        query: str = "",
+        category: str = "",
+        mod_type: str = "",
+        sort: str = "trending",
+        page: int = 1,
+        limit: int = 24,
+        runner_id: str | None = None,
+    ) -> dict[str, Any]:
+        hub_url = self._settings.hub_url or settings_mod.DEFAULT_HUB_URL
+        try:
+            catalog = self._fetch_hub_fn(
+                hub_url,
+                query=query,
+                category=category,
+                mod_type=mod_type,
+                sort=sort,
+                page=page,
+                limit=limit,
+            )
+        except Exception as exc:
+            err = _friendly_error(exc)
+            return {
+                "ok": False,
+                "hub_url": hub_url,
+                "error": err,
+                "items": [],
+                "page": 1,
+                "pages": 1,
+                "total": 0,
+            }
+
+        install = self._get_install(runner_id)
+        installed_names = self._installed_mod_filenames(install.runner_dir) if install else set()
+        items: list[dict[str, Any]] = []
+        for raw in catalog.get("items", []):
+            item = dict(raw)
+            fname = str(item.get("file_name") or "").lower()
+            item["installed"] = bool(fname and fname in installed_names)
+            item["size_label"] = _format_size(int(item.get("file_size") or 0))
+            items.append(item)
+
+        return {
+            "ok": True,
+            "hub_url": catalog.get("hub_url") or hub_url,
+            "page": int(catalog.get("page") or 1),
+            "pages": int(catalog.get("pages") or 1),
+            "total": int(catalog.get("total") or len(items)),
+            "items": items,
+        }
+
+    def install_hub_mod(
+        self,
+        slug: str,
+        download_url: str,
+        expected_sha256: str,
+        file_name: str,
+        runner_id: str | None = None,
+        *,
+        synchronous: bool = False,
+    ) -> dict[str, Any]:
+        install = self._get_install(runner_id)
+        if install is None:
+            return {"ok": False, "error": "Select a GTA VI runner installation first."}
+
+        safe_name = Path(file_name or "").name
+        if not safe_name or safe_name in (".", ".."):
+            return {"ok": False, "error": "Invalid mod filename from catalog."}
+
+        result_holder: dict[str, Any] = {"ok": False}
+
+        def work() -> None:
+            hub_tmp_root = self._work_dir / "hub"
+            hub_tmp_root.mkdir(parents=True, exist_ok=True)
+            self._log(f"Downloading {safe_name} from Mod Hub...")
+            try:
+                with tempfile.TemporaryDirectory(dir=str(hub_tmp_root)) as tmpdir:
+                    staged = Path(tmpdir) / safe_name
+                    self._download_hub_fn(
+                        download_url,
+                        expected_sha256=expected_sha256,
+                        dest_path=staged,
+                    )
+                    installed = mods_mod.install_mod_file(
+                        install.runner_dir,
+                        staged,
+                        overwrite=True,
+                    )
+                msg = f"Installed {safe_name} (SHA-256 verified) into {_clean_runner_title(install.label)[0]}."
+                self._log(msg, "success")
+                result_holder["ok"] = True
+                result_holder["installed"] = installed
+                result_holder["slug"] = slug
+                result_holder["message"] = msg
+                self._emit("toast", {"tone": "success", "message": msg})
+                self._emit("hub_installed", {"slug": slug, "file_name": safe_name, "installed": installed})
+            except Exception as exc:
+                err = _friendly_error(exc)
+                result_holder["error"] = err
+                self._log(f"Mod Hub install failed ({safe_name}): {err}", "error")
+                self._emit("toast", {"tone": "error", "message": err})
+                self._emit("hub_install_failed", {"slug": slug, "error": err})
+
+        if synchronous:
+            work()
+            state = self.get_state()
+            self._emit("state", state)
+            result_holder["mods"] = self.get_mods(install.id)
+            result_holder["state"] = state
+            return result_holder
+
+        self._run_bg(f"Installing {safe_name}", work)
+        return {"ok": True, "started": True, "slug": slug}
+
+    # ------------------------------------------------------------------
     # XML Presets
     # ------------------------------------------------------------------
 
@@ -1414,6 +1558,11 @@ class ManagerBridge:
                     self._settings.theme = theme
             if "auto_check_updates" in prefs:
                 self._settings.auto_check_updates = bool(prefs["auto_check_updates"])
+            if "hub_url" in prefs and isinstance(prefs["hub_url"], str):
+                try:
+                    self._settings.hub_url = hub_mod.normalize_hub_url(prefs["hub_url"])
+                except ViseManagerError as exc:
+                    return {"ok": False, "error": _friendly_error(exc)}
         self._save_settings()
         state = self.get_state()
         self._emit("state", state)

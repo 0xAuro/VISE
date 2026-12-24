@@ -19,6 +19,7 @@ FALLBACK_DIR_NAME = ".vise-manager"
 FALLBACK_FILE_NAME = "settings.json"
 DEFAULT_THEME = "vice-dusk"
 THEME_NAMES = ("vice-dusk", "midnight")
+DEFAULT_HUB_URL = "https://vise.website"
 
 
 @dataclass
@@ -31,6 +32,7 @@ class ManagerSettings:
     window_geometry: str = ""
     export_dir: str = ""
     auto_check_updates: bool = True
+    hub_url: str = DEFAULT_HUB_URL
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation with stable key order."""
@@ -41,6 +43,7 @@ class ManagerSettings:
             "window_geometry": self.window_geometry,
             "export_dir": self.export_dir,
             "auto_check_updates": bool(self.auto_check_updates),
+            "hub_url": self.hub_url or DEFAULT_HUB_URL,
         }
 
     @classmethod
@@ -61,6 +64,7 @@ class ManagerSettings:
         geometry = data.get("window_geometry")
         export_dir = data.get("export_dir")
         auto_check = data.get("auto_check_updates")
+        hub_url = data.get("hub_url")
         return cls(
             last_runner=last_runner if isinstance(last_runner, str) else "",
             custom_runners=custom,
@@ -68,12 +72,20 @@ class ManagerSettings:
             window_geometry=geometry if isinstance(geometry, str) else "",
             export_dir=export_dir if isinstance(export_dir, str) else "",
             auto_check_updates=auto_check if isinstance(auto_check, bool) else True,
+            hub_url=_normalize_hub_url(hub_url if isinstance(hub_url, str) else DEFAULT_HUB_URL),
         )
 
 
 def _normalize_theme(theme: str) -> str:
     value = (theme or "").strip().lower()
     return value if value in THEME_NAMES else DEFAULT_THEME
+
+
+def _normalize_hub_url(url: str) -> str:
+    value = (url or "").strip().rstrip("/")
+    if value.startswith(("https://", "http://")):
+        return value
+    return DEFAULT_HUB_URL
 
 
 def default_settings_path(env: Mapping[str, str] | None = None) -> Path:

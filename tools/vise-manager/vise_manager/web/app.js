@@ -37,6 +37,20 @@
     mods: { plugins: [], scripts: [] },
     modsFilter: "all",
     modsQuery: "",
+    hub: {
+      loading: false,
+      loaded: false,
+      error: "",
+      hubUrl: "https://vise.website",
+      items: [],
+      page: 1,
+      pages: 1,
+      total: 0,
+      category: "",
+      sort: "trending",
+      installingSlug: "",
+    },
+    hubSearchTimer: null,
     presets: { presets: [], conflicts: [] },
     conflictsExpanded: false,
     config: null,
@@ -248,7 +262,7 @@
       $("#hud-secondary-label").textContent = needsUpdate ? "Update" : "Release Notes";
     } else if (state.page === "mods") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = "Toggle";
+      $("#hud-primary-label").textContent = state.modsFilter === "browse" ? "Install" : "Toggle";
       secondaryHint.hidden = mode === "keyboard";
       $("#hud-secondary-label").textContent = "Filter";
     } else if (state.page === "presets") {
@@ -310,7 +324,18 @@
       ).filter(isVisibleFocusable);
     }
     if (state.page === "mods") {
-      return $$("#page-mods .mod-row, #btn-browse-mod, #btn-open-mods-folder").filter(isVisibleFocusable);
+      if (state.modsFilter === "browse") {
+        return [
+          ...$$("#page-mods .hub-card"),
+          $("#btn-hub-refresh"),
+          $("#btn-browse-mod"),
+        ].filter(isVisibleFocusable);
+      }
+      return [
+        ...$$("#page-mods .mod-row"),
+        $("#btn-browse-mod"),
+        $("#btn-open-mods-folder"),
+      ].filter(isVisibleFocusable);
     }
     if (state.page === "presets") {
       return $$("#page-presets .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
@@ -378,6 +403,13 @@
     if (!target) return;
     focusElement(target);
 
+    if (target.matches(".hub-card")) {
+      const btn = target.querySelector(".hub-install-btn");
+      if (btn && !btn.disabled) {
+        btn.click();
+        return;
+      }
+    }
     if (target.matches(".mod-row, .preset-tile, .cfg-row, .proxy-strip, .inline-switch")) {
       const cb = target.querySelector('input[type="checkbox"]');
       if (cb && !cb.disabled) {
@@ -420,7 +452,7 @@
       if (needsUpdate) runUpdate(active.id, false);
       else showReleaseNotes();
     } else if (state.page === "mods") {
-      const order = ["all", "user", "script", "core"];
+      const order = ["all", "user", "script", "core", "browse"];
       const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
       const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
       if (btn) btn.click();
@@ -823,15 +855,182 @@
       </div>`;
   }
 
+  function fmtCompact(n) {
+    const v = Number(n || 0);
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+    return v.toLocaleString("en-US");
+  }
+
+  async function loadHubCatalog(page = 1) {
+    state.hub.loading = true;
+    state.hub.error = "";
+    state.hub.page = page;
+    renderMods();
+    const res = await callApi(
+      "browse_hub_mods",
+      state.modsQuery.trim(),
+      state.hub.category,
+      "",
+      state.hub.sort,
+      page,
+      24
+    );
+    state.hub.loading = false;
+    state.hub.loaded = true;
+    state.hub.hubUrl = res.hub_url || (state.data && state.data.settings && state.data.settings.hub_url) || "https://vise.website";
+    if (res.ok) {
+      state.hub.items = res.items || [];
+      state.hub.page = res.page || 1;
+      state.hub.pages = res.pages || 1;
+      state.hub.total = res.total || 0;
+      state.hub.error = "";
+    } else {
+      state.hub.items = [];
+      state.hub.error = res.error || "Could not reach Mod Hub.";
+    }
+    if (state.modsFilter === "browse") renderMods();
+  }
+
+  async function installFromHub(slug) {
+    const item = state.hub.items.find((m) => m.slug === slug);
+    if (!item) return;
+    if (!activeRunner()) {
+      showToast("Select a GTA VI runner installation on Play first.", "warn");
+      return;
+    }
+    tickSound(620);
+    state.hub.installingSlug = slug;
+    renderMods();
+    const res = await callApi("install_hub_mod", item.slug, item.download_url, item.sha256, item.file_name);
+    if (!res.ok) {
+      state.hub.installingSlug = "";
+      showToast(res.error || "Install failed", "error");
+      renderMods();
+    }
+  }
+
+  function renderHubCatalog() {
+    const listEl = $("#mod-list");
+    const footEl = $("#mods-foot");
+    const h = state.hub;
+    const typeLabels = { script: "LUAU", plugin: "ASI", preset: "VPATCH", texture: "TEXTURE", pack: "PACK" };
+
+    if (h.loading && !h.items.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>Loading vise.website catalog...</strong>Fetching SHA-256 verified mod listings.</div>`;
+      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>SHA-256 verified downloads</span>`;
+      return;
+    }
+
+    if (h.error) {
+      listEl.innerHTML = `
+        <div class="empty-block">
+          <strong>Could not reach ${esc(h.hubUrl)}</strong>
+          <div>${esc(h.error)}</div>
+          <div class="hub-empty-actions">
+            <button type="button" class="btn-white btn-xs" id="btn-hub-retry">Retry</button>
+            <button type="button" class="btn-outline btn-xs" id="btn-hub-prefs">Hub URL Settings</button>
+            <button type="button" class="btn-outline btn-xs" data-external="${esc(h.hubUrl)}">Open in Browser</button>
+          </div>
+        </div>`;
+      const retry = $("#btn-hub-retry");
+      if (retry) retry.onclick = () => loadHubCatalog(1);
+      const prefsBtn = $("#btn-hub-prefs");
+      if (prefsBtn) prefsBtn.onclick = openPreferencesModal;
+      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>Offline / unreachable</span>`;
+      return;
+    }
+
+    if (!h.items.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>No mods matched</strong>Try clearing your search or choosing another category.</div>`;
+      footEl.innerHTML = `<span>0 mods matched</span><span>Source: ${esc(h.hubUrl)}</span>`;
+      return;
+    }
+
+    const cards = h.items
+      .map((m) => {
+        const tLbl = typeLabels[m.mod_type] || "MOD";
+        const isInstalling = h.installingSlug === m.slug;
+        const hasNative = Array.isArray(m.risk_flags) && m.risk_flags.includes("native_binary");
+        const thumb = m.cover_url
+          ? `<img src="${esc(m.cover_url)}" alt="${esc(m.title)}" loading="lazy">`
+          : `<div class="hub-thumb-fallback">${esc(tLbl)}</div>`;
+        const btnText = isInstalling ? "Installing..." : m.installed ? "Reinstall" : "Install";
+        const btnCls = m.installed ? "btn-outline btn-xs hub-install-btn" : "btn-white btn-xs hub-install-btn";
+        return `
+          <div class="hub-card" data-hub-slug="${esc(m.slug)}">
+            <div class="hub-thumb">
+              ${thumb}
+              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${hasNative ? "Native C++ ASI plugin" : tLbl}">${esc(tLbl)}</span>
+            </div>
+            <div class="hub-info">
+              <div class="hub-top">
+                <h4 class="hub-title" title="${esc(m.title)}">${esc(m.title)}</h4>
+                <span class="hub-ver">v${esc(m.latest_version || "1.0")}</span>
+              </div>
+              <p class="hub-summary">${esc(m.summary)}</p>
+              <div class="hub-bottom">
+                <div class="hub-meta">
+                  <span>${esc(m.author_display || m.author)}${m.verified_author ? ' <span class="hub-verified" title="Verified creator">✓</span>' : ""}</span>
+                  <span>↓ ${fmtCompact(m.downloads)}</span>
+                  <span>${esc(m.size_label || "")}</span>
+                </div>
+                <div class="hub-actions">
+                  ${m.installed ? '<span class="hub-installed-tag">Installed</span>' : ""}
+                  <button type="button" class="${btnCls}" data-hub-install="${esc(m.slug)}" ${isInstalling ? "disabled" : ""}>${btnText}</button>
+                  <button type="button" class="icon-btn" data-external="${esc(m.page_url)}" title="View on vise.website">
+                    <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    const pager =
+      h.pages > 1
+        ? `<div class="hub-pager">
+             <button type="button" class="btn-outline btn-xs" id="hub-prev" ${h.page <= 1 ? "disabled" : ""}>Prev</button>
+             <span class="mono-path">Page ${h.page} / ${h.pages}</span>
+             <button type="button" class="btn-outline btn-xs" id="hub-next" ${h.page >= h.pages ? "disabled" : ""}>Next</button>
+           </div>`
+        : "";
+
+    listEl.innerHTML = `<div class="hub-grid">${cards}</div>${pager}`;
+    const prev = $("#hub-prev");
+    if (prev) prev.onclick = () => loadHubCatalog(h.page - 1);
+    const next = $("#hub-next");
+    if (next) next.onclick = () => loadHubCatalog(h.page + 1);
+
+    footEl.innerHTML = `<span>${fmtCompact(h.total)} mod${h.total === 1 ? "" : "s"} on ${esc(h.hubUrl)}</span><span>1-click installs verify SHA-256 automatically</span>`;
+  }
+
   function renderMods() {
     const active = activeRunner();
+    const isBrowse = state.modsFilter === "browse";
+    const hubCtrls = $("#hub-controls");
+    if (hubCtrls) hubCtrls.hidden = !isBrowse;
+    const searchEl = $("#mods-search");
+    if (searchEl) {
+      searchEl.placeholder = isBrowse ? "Search vise.website..." : "Search mods and scripts...";
+    }
+
     const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
     const corePlugins = state.mods.plugins.filter((p) => p.is_core);
     const scripts = state.mods.scripts;
 
-    $("#mods-sub").textContent = active
+    $("#mods-sub").textContent = isBrowse
+      ? `Browse & install SHA-256 verified mods directly into ${active ? active.title : "your active runner"}`
+      : active
       ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${corePlugins.length} core VISE modules`
       : "Select an installation on Play to manage mods.";
+
+    if (isBrowse) {
+      renderHubCatalog();
+      syncInputGlyphs();
+      return;
+    }
 
     const q = state.modsQuery.trim().toLowerCase();
     const matches = (item) => !q || item.name.toLowerCase().includes(q);
@@ -1180,6 +1379,7 @@
   function openPreferencesModal() {
     const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
     const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
+    const hubUrl = (state.data && state.data.settings.hub_url) || "https://vise.website";
     openModal(
       "Preferences",
       `
@@ -1213,6 +1413,13 @@
           <span class="geo-track"></span>
         </label>
       </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Mod Hub URL</div>
+          <div class="cfg-desc">Catalog server used by Mods → Browse Hub.</div>
+        </div>
+        <input type="url" class="ctrl-input" id="pref-hub-url" value="${esc(hubUrl)}" placeholder="https://vise.website" style="min-width:210px">
+      </div>
       <div class="cfg-row" style="border-bottom:none">
         <div>
           <div class="cfg-title">Settings folder</div>
@@ -1239,6 +1446,17 @@
       state.uiSounds = e.target.checked;
       localStorage.setItem("vise_ui_sounds", state.uiSounds ? "1" : "0");
       if (state.uiSounds) tickSound(600);
+    };
+    $("#pref-hub-url").onchange = async (e) => {
+      const res = await callApi("update_preferences", { hub_url: e.target.value });
+      if (res.ok) {
+        state.data = res.state;
+        state.hub.loaded = false;
+        showToast(`Mod Hub set to ${res.state.settings.hub_url}`, "info");
+        if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
+      } else {
+        showToast(res.error || "Invalid Hub URL", "error");
+      }
     };
     $("#pref-open-dir").onclick = () => callApi("open_settings_folder");
   }
@@ -1312,8 +1530,10 @@
     const res = await callApi("select_runner", id);
     if (res.ok) {
       state.data = res.state;
+      state.hub.loaded = false;
       renderGlobal();
       await refreshActivePage();
+      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
       if (keepFocus && state.page === "play") {
         const el = document.querySelector(`#install-menu .install-item[data-select-runner="${CSS.escape(id)}"]`);
         if (el) focusElement(el);
@@ -1326,8 +1546,10 @@
     if (res.cancelled) return;
     if (res.ok) {
       state.data = res.state;
+      state.hub.loaded = false;
       renderGlobal();
       await refreshActivePage();
+      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
       showToast("Added runner folder", "success");
     } else if (res.error) {
       showToast(res.error, "error");
@@ -1400,6 +1622,15 @@
       renderActivity();
     } else if (event === "toast" && payload) {
       showToast(payload.message, payload.tone || "info");
+    } else if (event === "hub_installed" && payload) {
+      state.hub.installingSlug = "";
+      state.hub.items = state.hub.items.map((m) =>
+        m.slug === payload.slug ? { ...m, installed: true } : m
+      );
+      if (state.page === "mods") loadMods();
+    } else if (event === "hub_install_failed" && payload) {
+      state.hub.installingSlug = "";
+      if (state.page === "mods" && state.modsFilter === "browse") renderMods();
     }
   };
 
@@ -1504,11 +1735,33 @@
       tickSound(500);
       state.modsFilter = btn.dataset.filter;
       $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
-      renderMods();
+      clearGamepadFocus();
+      if (state.modsFilter === "browse" && !state.hub.loaded && !state.hub.loading) {
+        loadHubCatalog(1);
+      } else {
+        renderMods();
+      }
+    };
+    $("#hub-category").onchange = (e) => {
+      state.hub.category = e.target.value;
+      loadHubCatalog(1);
+    };
+    $("#hub-sort").onchange = (e) => {
+      state.hub.sort = e.target.value;
+      loadHubCatalog(1);
+    };
+    $("#btn-hub-refresh").onclick = () => {
+      tickSound(500);
+      loadHubCatalog(state.hub.page || 1);
     };
     $("#mods-search").oninput = (e) => {
       state.modsQuery = e.target.value;
-      renderMods();
+      if (state.modsFilter === "browse") {
+        clearTimeout(state.hubSearchTimer);
+        state.hubSearchTimer = setTimeout(() => loadHubCatalog(1), 240);
+      } else {
+        renderMods();
+      }
     };
     $("#mod-list").addEventListener("change", async (e) => {
       const input = e.target.closest("[data-toggle-kind]");
@@ -1529,6 +1782,8 @@
     $("#mod-list").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-reveal-file]");
       if (btn) callApi("reveal_file", btn.dataset.revealFile);
+      const instBtn = e.target.closest("[data-hub-install]");
+      if (instBtn) installFromHub(instBtn.dataset.hubInstall);
     });
 
     // Presets page

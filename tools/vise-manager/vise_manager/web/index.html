@@ -150,10 +150,37 @@
               <button type="button" class="sub-tab" data-filter="user">User Mods</button>
               <button type="button" class="sub-tab" data-filter="script">Scripts</button>
               <button type="button" class="sub-tab" data-filter="core">Core VISE</button>
+              <span class="sub-tab-sep" aria-hidden="true"></span>
+              <button type="button" class="sub-tab sub-tab-hub" data-filter="browse">Browse Hub</button>
             </div>
-            <div class="search-wrap">
-              <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-              <input type="text" id="mods-search" placeholder="Search mods and scripts..." autocomplete="off">
+            <div class="mods-right-tools">
+              <div class="hub-controls" id="hub-controls" hidden>
+                <select class="ctrl-input ctrl-xs" id="hub-category" aria-label="Category">
+                  <option value="">All Categories</option>
+                  <option value="scripts">Scripts</option>
+                  <option value="plugins">Plugins</option>
+                  <option value="tuning">Tuning</option>
+                  <option value="vehicles">Vehicles</option>
+                  <option value="presets">Presets</option>
+                  <option value="textures">Textures</option>
+                  <option value="ui">UI</option>
+                  <option value="gameplay">Gameplay</option>
+                  <option value="tools">Tools</option>
+                </select>
+                <select class="ctrl-input ctrl-xs" id="hub-sort" aria-label="Sort">
+                  <option value="trending">Trending</option>
+                  <option value="popular">Popular</option>
+                  <option value="newest">Newest</option>
+                  <option value="updated">Updated</option>
+                </select>
+                <button type="button" class="icon-btn" id="btn-hub-refresh" title="Refresh catalog">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+              </div>
+              <div class="search-wrap">
+                <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                <input type="text" id="mods-search" placeholder="Search mods and scripts..." autocomplete="off">
+              </div>
             </div>
           </div>
 
