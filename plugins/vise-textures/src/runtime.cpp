@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include "budget.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
 #include "residency.hpp"
@@ -41,7 +42,6 @@ constexpr int kCreateQueueSlot = 10;
 constexpr int kEnqueueSlot = 3;
 constexpr std::uint64_t kZlibFlag = 1;
 constexpr std::uint64_t kMemorySourceFlag = 1ull << 22;
-constexpr std::uint64_t kMaxDgtexBytes = 1ull << 30;
 constexpr std::size_t kMaxPathChars = 1024;
 
 // ---- log queue (drained on the VISE tick thread) -----------------------------------------------
@@ -803,12 +803,19 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
     std::vector<NamedDgtex> valid;
     valid.reserve(paths.size());
     std::uint64_t total_bytes = 0;
+    std::uint64_t over_budget_bytes = 0;
+    std::size_t over_budget = 0;
     for (const fs::path& path : paths) {
         std::error_code sec;
         const auto sz = fs::file_size(path, sec);
-        if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes ||
-            total_bytes > kMaxDgtexBytes - static_cast<std::uint64_t>(sz)) {
-            log_line(narrow(path.filename().wstring()) + ": too large or the texture budget is full; skipped");
+        if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes) {
+            log_line(narrow(path.filename().wstring()) + ": empty, unreadable or too large; skipped");
+            continue;
+        }
+        if (!fits_dgtex_budget(total_bytes, static_cast<std::uint64_t>(sz))) {
+            log_line(narrow(path.filename().wstring()) + ": the texture budget is full; skipped");
+            over_budget_bytes += static_cast<std::uint64_t>(sz);
+            ++over_budget;
             continue;
         }
         std::vector<std::uint8_t> bytes;
@@ -825,6 +832,12 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
             continue;
         }
         valid.push_back(std::move(entry));
+    }
+    if (over_budget != 0) {
+        log_line(format("texture budget full: skipped %zu of %zu file(s) (%llu MiB); using %llu of %llu MiB",
+                        over_budget, paths.size(), static_cast<unsigned long long>(over_budget_bytes >> 20),
+                        static_cast<unsigned long long>(total_bytes >> 20),
+                        static_cast<unsigned long long>(kMaxDgtexTotalBytes >> 20)));
     }
 
     std::vector<PoolPlan> plans;

@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Texture Budget Raised to 2 GiB (`plugins/vise-textures/`):** raises the total size of all `.dgtex` files from 1 GiB to 2 GiB (a single file stays at 1 GiB) and logs one summary line with the number of skipped files and the sizes when the budget is full.
+
 ## [0.9.9] - 2026-12-24
 
 Full release notes: [`docs/releases/v0.9.9.md`](docs/releases/v0.9.9.md).
