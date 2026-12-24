@@ -592,6 +592,11 @@ struct GameUiRuntime {
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
+    // Monotonic session counter bumped on real home register/unregister (not on
+    // GC relocations of an already-open UiHomeScreen), plus whether the live
+    // home has been observed in the game's UI binding registry.
+    std::atomic<uint64_t> phone_home_session{0u};
+    std::atomic<bool> phone_home_bound_seen{false};
     // Offset from the registered object's fields (+8), selected by a validated clear.
     // The script class layout survives home recreation; reset when hooks/runtime reset.
     std::atomic<uint64_t> phone_grid_offset{0x28u};
@@ -709,6 +714,7 @@ struct GameUiRuntime {
         uint8_t pad_source = 0u;   // 0 keyboard/none, 1 XInput, 2 GameInput (changes cancel a turn)
         uint64_t quiet_until = 0u; // steady clock ms: no turn before this
         uint64_t home = 0u;
+        uint64_t home_session = 0u;
         int8_t armed = 0;          // +1 Down, -1 Up: pressed where the page turns
         int32_t armed_slot = -1;   // the focus at that press; the turn comes after the key up
         uint32_t release_ticks = 0u; // ticks since the armed key came up

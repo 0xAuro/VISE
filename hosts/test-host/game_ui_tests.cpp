@@ -12702,6 +12702,194 @@ bool test_pause_close()
     return true;
 }
 
+// Issue #467 regression: VM GC moving UiHomeScreen and/or tagging object class
+// headers in byte 7 must not leave phone focus tracking, selected_app, open_app,
+// or custom tile launches stuck unavailable across opens.
+bool test_phone_home_gc_relocation_and_tagged_headers()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    runtime.phone_event_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    constexpr uint32_t kHomeName = 0x5AF9E133u;
+    constexpr uint32_t kHomeClass = 0x910D6A0Fu;
+    constexpr uint32_t kEventChannel = 0xC44A10D7u;
+    constexpr uint32_t kFocusEvent = 0x984750E7u;
+    constexpr uint32_t kSelectEvent = 0xB841988Cu;
+    constexpr uint32_t kLaunchParam = 0xE15DE0A1u;
+    constexpr uint64_t kGcTag = 0x0200000000000000ull;
+
+    alignas(8) uint8_t home_old[0x100]{};
+    alignas(8) uint8_t home_new[0x100]{};
+    alignas(8) uint8_t home_final[0x100]{};
+    alignas(8) uint8_t home_class[0x80]{};
+    alignas(8) uint8_t list[0x20]{};
+    alignas(8) uint8_t array[0x100]{};
+    alignas(8) uint8_t wrappers[2][0x20]{};
+    alignas(8) uint8_t items[2][0x30]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t item_class[0x80]{};
+    alignas(8) uint8_t registry[0x10]{};
+    alignas(8) uint8_t group[0x190]{};
+    alignas(8) uint8_t binding[0x500]{};
+
+    auto store = [](uint8_t* base, std::size_t off, auto value) {
+        std::memcpy(base + off, &value, sizeof(value));
+    };
+
+    store(home_class, 0x18u, kHomeClass);
+    store(wrapper_class, 0x18u, 0x3300F2B0u);
+    store(item_class, 0x18u, 0x5E564F80u);
+
+    auto init_home = [&](uint8_t* h, uint64_t tag) {
+        std::memset(h, 0, 0x100u);
+        store(h, 0u, reinterpret_cast<uint64_t>(home_class) | tag);
+        store(h, 8u + 0x28u, &list[0]);
+        h[8u + 0x40u] = 1u; // enable_inputs = true
+    };
+    init_home(home_old, 0u);
+    store(list, 8u, &array[0]);
+    store(list, 0x10u, 2u);
+    store(list, 0x14u, 1u);
+    store(array, 8u, 2u);
+    store(array, 0xCu, 16u);
+    store(array, 0x10u, 8u);
+    store(array, 0x14u, 1u);
+    store(array, 0x20u, &wrapper_class[0]);
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        store(wrappers[i], 0u, reinterpret_cast<uint64_t>(wrapper_class));
+        store(wrappers[i], 8u, &items[i][0]);
+        store(items[i], 0u, reinterpret_cast<uint64_t>(item_class));
+        store(items[i], 8u, 0x1000u + i);
+        store(items[i], 0xCu, 0x2000u + i);
+        store(items[i], 0x10u, uint64_t{0x3000u + i});
+        items[i][8u + 0x11u] = 1u;
+        store(array, 0x28u + i * 8u, &wrappers[i][0]);
+    }
+
+    // Wire a single-group Swiss-table binding registry for UiHomeScreen.
+    uint32_t hash = kHomeName;
+    hash = (hash ^ (hash >> 16u)) * 0x85EBCA6Bu;
+    hash = (hash ^ (hash >> 13u)) * 0xC2B2AE35u;
+    hash ^= hash >> 16u;
+    store(registry, 0u, 1u);
+    store(registry, 8u, &group[0]);
+    std::memset(group, 0x80, 16u);
+    group[0] = static_cast<uint8_t>(hash & 0x7Fu);
+    store(group, 0x10u, kHomeName);
+    store(group, 0x18u, &binding[0]);
+    store(binding, 0x4C0u, 0x80000002u);
+    store(binding, 0x4C4u, 10u);
+    store(binding, 0x4C8u, kHomeClass);
+    g_fake.phone_bound_object = home_old;
+    runtime.game.phone_binding_registry = registry;
+    runtime.game.phone_resolve_ui_handle = [](uint32_t handle) -> void* {
+        return handle == 0x80000002u ? g_fake.phone_bound_object : nullptr;
+    };
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> peek_original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = 1u;
+    })};
+    auto deliver_event = [&](uint32_t type, uint32_t index, uint32_t param) {
+        uint32_t record[4] = {type, index, param, 0u};
+        uint64_t args[2] = {kEventChannel, reinterpret_cast<uint64_t>(record)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &peek_original);
+        return record[0];
+    };
+
+    uint64_t reg_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_old)};
+    void* reg_cell[1] = {reg_args};
+    game_ui_phone_register_object(reg_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_old) + 8u);
+
+    uint32_t app_id = 0u;
+    CHECK(api->phone_app_add(api->ctx, "gc_test_app", "GC Test", 0xABCull, &app_id) == VISE_OK);
+    CHECK(app_id != 0u);
+    uint64_t clear_args[1] = {reinterpret_cast<uint64_t>(home_old) + 8u + 0x28u};
+    void* clear_cell[1] = {clear_args};
+    game_ui_phone_array_cleared(clear_cell, nullptr);
+    uint64_t text_args[3] = {0u, 0xA7853678ull, 0u};
+    void* text_cell[1] = {text_args};
+    game_ui_phone_text_created(text_cell, nullptr);
+    CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 3u);
+
+    // 1) Simulate GC moving UiHomeScreen from home_old -> home_new AND tagging
+    //    object class headers in byte 7 on home_new and the tile wrappers/items.
+    init_home(home_new, kGcTag);
+    std::memset(home_old, 0, sizeof(home_old)); // stale nursery bytes wiped (inputs = 0!)
+    g_fake.phone_bound_object = home_new;
+    store(wrappers[0], 0u, reinterpret_cast<uint64_t>(wrapper_class) | kGcTag);
+    store(items[0], 0u, reinterpret_cast<uint64_t>(item_class) | kGcTag);
+    auto* const custom_wrapper = *reinterpret_cast<uint8_t**>(array + 0x28u + 2u * 8u);
+    auto* const custom_item = *reinterpret_cast<uint8_t**>(custom_wrapper + 8u);
+    store(custom_wrapper, 0u, reinterpret_cast<uint64_t>(wrapper_class) | kGcTag);
+    store(custom_item, 0u, reinterpret_cast<uint64_t>(item_class) | kGcTag);
+
+    // Home snapshot & grid snapshot must resolve home_new and tolerate GC header tags.
+    vise_gameui_phone_home_v1 home_snap{};
+    CHECK(api->phone_home_apps(api->ctx, &home_snap) == VISE_OK);
+    CHECK(home_snap.count == 3u && home_snap.apps[2].id == app_id && home_snap.apps[2].custom == 1u);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_new) + 8u);
+
+    vise_gameui_phone_grid_v1 grid_snap{};
+    grid_snap.size = sizeof(grid_snap);
+    CHECK(api->phone_grid_snapshot(api->ctx, &grid_snap) == VISE_OK && grid_snap.count == 3u);
+
+    // Stock focus & custom focus + Accept launch must work on home_new.
+    CHECK(deliver_event(kFocusEvent, 0u, 0x1000u) == kFocusEvent);
+    vise_gameui_phone_app_v1 picked{};
+    CHECK(api->phone_selected_app(api->ctx, &picked) == VISE_OK && picked.id == 0x1000u);
+
+    CHECK(deliver_event(kFocusEvent, 2u, app_id) == 0u); // consumed for custom tile
+    CHECK(api->phone_selected_app(api->ctx, &picked) == VISE_OK && picked.id == app_id &&
+          picked.slot == 2u);
+    vise_gameui_phone_state_v1 screen_state{};
+    screen_state.size = sizeof(screen_state);
+    CHECK(api->phone_screen_state(api->ctx, &screen_state) == VISE_OK &&
+          screen_state.focused_app_kind == VISE_GAMEUI_PHONE_FOCUS_VISE_APP &&
+          screen_state.focused_app_id == app_id);
+    CHECK(deliver_event(kSelectEvent, 2u, kLaunchParam) == 0u);
+    uint32_t opened_id = 0u;
+    CHECK(api->phone_app_poll(api->ctx, app_id, &opened_id) == VISE_OK && opened_id == app_id);
+
+    // 2) Simulate another GC move right before UnregisterObject (without any
+    //    intervening refresh): UnregisterObject(home_final) must still clear phone_home!
+    init_home(home_final, kGcTag);
+    uint64_t unreg_args[1] = {reinterpret_cast<uint64_t>(home_final)};
+    void* unreg_cell[1] = {unreg_args};
+    game_ui_phone_unregister_object(unreg_cell, nullptr);
+    CHECK(runtime.phone_home.load() == 0u);
+    int32_t open_now = 1;
+    CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 0);
+
+    // 3) Re-registering a tagged UiHomeScreen on the next open must register cleanly.
+    g_fake.phone_bound_object = home_final;
+    uint64_t reg2_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_final)};
+    void* reg2_cell[1] = {reg2_args};
+    game_ui_phone_register_object(reg2_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_final) + 8u);
+
+    game_ui_set_phone_ready(runtime, false);
+    return true;
+}
+
 int main()
 {
     if (!test_game_input_fallback_gate())
@@ -12773,6 +12961,7 @@ int main()
         !test_phone_screen_rect_and_open_state() ||
         !test_phone_lifecycle_and_overlay_interop() ||
         !test_phone_grid_fill_close_publishes_overlay_clear() ||
+        !test_phone_home_gc_relocation_and_tagged_headers() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
         !test_pause_plugin_callbacks() ||
         !test_pause_list_reentry_and_mouse() ||

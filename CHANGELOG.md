@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Weapon wheel restore (`core/src/item_catalog.cpp`):** after VISE has put the wheel's tables back once, weapons added later are taken out to the tables the game has then, not to the first ones.
 - **Item table copies are freed (`core/src/native_items.cpp`):** VISE frees its old copies of the game's item UI, tint and cost tables about ten seconds after a newer copy replaces them.
 - **ViceHook reload unload handlers on the script thread (`core/src/core_dll.cpp`, `core/include/vise/offline_core.hpp`, `compat/vicehook/src/vicehook_dll.cpp`, #466):** runs ViceHook plugin reloads inside the game's script-thread tick when the script hook is active and allows `nativeInit`/`nativePush64`/`nativeCall` inside `unloadHandlerRegister` callbacks executing on the script thread (while continuing to refuse off-thread natives on fallback/shutdown).
+- **Phone home focus & custom tile launches across GC relocations (`core/src/game_ui.cpp`, `core/include/vise/game_ui_runtime.hpp`, #467):** resolves `UiHomeScreen` live from the game's UI binding registry across VM GC relocations, recognizes GC-relocated objects in `UnregisterObject`, masks high-byte collector tags (`0x00FFFFFFFFFFFFFF`) before reading VM object class headers across phone grid/home/contacts/call/messenger paths, and clarifies multipage custom-vs-total tile counts in `vise.log` (#465).
 
 ## [0.9.10] - 2026-12-24
 
