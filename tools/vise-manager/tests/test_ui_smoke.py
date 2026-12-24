@@ -26,11 +26,12 @@ def test_web_assets_exist_and_are_nonempty() -> None:
         assert target.is_file(), f"Missing bundled web asset: {rel}"
         assert target.stat().st_size > 0
     html = (root / "index.html").read_text(encoding="utf-8")
-    assert "view-home" in html
-    assert "view-mods" in html
-    assert "view-presets" in html
-    assert "view-config" in html
-    assert "view-logs" in html
+    assert "runner-list" in html
+    assert "runner-header" in html
+    assert "tab-mods" in html
+    assert "tab-presets" in html
+    assert "tab-config" in html
+    assert "tab-logs" in html
     assert "pywebview-drag-region" in html
 
 

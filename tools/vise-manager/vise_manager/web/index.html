@@ -7,415 +7,293 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="ambient-bg" aria-hidden="true">
-    <div class="ambient-orb orb-1"></div>
-    <div class="ambient-orb orb-2"></div>
-  </div>
-
   <div class="app-shell">
-    <!-- Custom Frameless Titlebar -->
+    <!-- Minimal Native-Style Titlebar -->
     <header class="titlebar">
       <div class="tb-left pywebview-drag-region">
         <svg class="brand-wordmark" viewBox="0 0 260 84" aria-label="VISE">
           <path d="M3 3h26l13 31L55 3h26L42 80zM87 3h21v77H87zM185 3h70v19h-46v10h37v18h-37v11h46v19h-70z"/>
           <path d="M175 9C164 2 154 1 144 2 127 3 117 13 117 27c0 15 11 20 24 24 8 2 12 4 12 7 0 4-4 5-9 5-7 0-15-3-21-8l-9 16c10 7 20 11 31 11 18 0 31-9 31-26 0-14-10-19-24-24-9-3-12-4-12-7s3-5 8-5c6 0 12 2 18 6z"/>
         </svg>
-        <span class="brand-tag">MANAGER</span>
-        <span class="version-chip" id="app-version">v1.0.0</span>
+        <span class="tb-sep"></span>
+        <span class="tb-title">Manager</span>
+        <span class="tb-ver" id="app-version">1.0.0</span>
       </div>
 
-      <div class="tb-center">
-        <div class="runner-switcher-wrap">
-          <button type="button" class="runner-pill" id="runner-switcher-btn" aria-haspopup="listbox" aria-expanded="false">
-            <span class="runner-pill-dot" id="switcher-dot"></span>
-            <span class="runner-pill-name" id="switcher-name">No runner selected</span>
-            <span class="runner-pill-ver" id="switcher-ver"></span>
-            <svg class="ic ic-14 chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <div class="popover runner-popover" id="runner-popover" hidden>
-            <div class="popover-header">Switch Installation</div>
-            <div class="runner-popover-list" id="runner-popover-list"></div>
-            <div class="popover-footer">
-              <button type="button" class="popover-action" id="popover-add-runner">
-                <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-                Add custom runner folder
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
+      <div class="tb-drag pywebview-drag-region"></div>
 
-      <div class="tb-right">
-        <div class="tb-drag-fill pywebview-drag-region"></div>
-        <button type="button" class="tb-icon-btn" id="btn-check-updates" title="Check for updates (F5)">
-          <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-        </button>
-        <button type="button" class="tb-icon-btn" id="btn-activity" title="Activity log">
-          <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-          <span class="pulse-dot" id="activity-pulse" hidden></span>
-        </button>
-        <div class="tb-divider"></div>
+      <div class="tb-controls">
         <button type="button" class="win-btn" id="win-min" title="Minimize" aria-label="Minimize">
-          <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+          <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
         </button>
         <button type="button" class="win-btn" id="win-max" title="Maximize" aria-label="Maximize">
-          <svg class="ic ic-13" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          <svg class="ic ic-12" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
         </button>
         <button type="button" class="win-btn win-close" id="win-close" title="Close" aria-label="Close">
-          <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
     </header>
 
-    <!-- Main Workspace -->
-    <div class="workspace">
-      <!-- Slim Navigation Rail -->
-      <aside class="rail">
-        <nav class="nav-list" aria-label="Primary navigation">
-          <button type="button" class="nav-item active" data-view="home">
-            <svg class="ic ic-18" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-            <span>Home</span>
-          </button>
-          <button type="button" class="nav-item" data-view="mods">
-            <svg class="ic ic-18" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7z"/><path d="m3 7 9 5 9-5M12 12v10"/></svg>
-            <span>Mods</span>
-            <span class="nav-badge" id="badge-mods" hidden>0</span>
-          </button>
-          <button type="button" class="nav-item" data-view="presets">
-            <svg class="ic ic-18" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></svg>
-            <span>Presets</span>
-            <span class="nav-dot warn" id="badge-conflicts" hidden title="Overlapping patch conflict"></span>
-          </button>
-          <button type="button" class="nav-item" data-view="config">
-            <svg class="ic ic-18" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-            <span>Config</span>
-          </button>
-          <button type="button" class="nav-item" data-view="logs">
-            <svg class="ic ic-18" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
-            <span>Logs</span>
-          </button>
-        </nav>
+    <!-- Manager Self-Update Strip (shown only when a new app release exists) -->
+    <div class="update-strip" id="self-update-banner" hidden>
+      <div class="update-strip-left">
+        <span class="dot dot-accent"></span>
+        <span id="self-update-text">VISE Manager update available</span>
+      </div>
+      <div class="update-strip-actions">
+        <button type="button" class="btn btn-xs btn-solid" id="btn-apply-self-update">Update &amp; Restart</button>
+        <button type="button" class="icon-btn icon-btn-xs" id="btn-dismiss-self-update" title="Dismiss">
+          <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
 
-        <div class="rail-footer">
-          <div class="busy-pill" id="rail-busy" hidden>
-            <span class="spinner"></span>
-            <span class="busy-text" id="rail-busy-text">Working...</span>
-          </div>
-          <div class="rail-links">
-            <button type="button" class="rail-chip" id="btn-theme-quick" title="Switch theme">
-              <span class="theme-swatch-dot"></span>
-              <span id="theme-quick-label">Vice Dusk</span>
+    <!-- Main Split-Pane Workspace -->
+    <div class="split">
+      <!-- Left Sidebar: Installations List + App Footer -->
+      <aside class="sidebar">
+        <div class="sidebar-section-head">
+          <span class="section-label">Installations</span>
+          <div class="section-actions">
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-refresh-runners" title="Rescan folders">
+              <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
             </button>
-            <button type="button" class="rail-icon-link" data-external="https://github.com/letilav0/VISE" title="GitHub">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-            </button>
-            <button type="button" class="rail-icon-link" data-external="https://vise.website" title="vise.website">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-add-folder" title="Add custom runner folder">
+              <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
             </button>
           </div>
+        </div>
+
+        <div class="runner-list" id="runner-list" role="listbox" aria-label="Runner installations"></div>
+
+        <div class="sidebar-update-all" id="update-all-wrap" hidden>
+          <button type="button" class="btn btn-sm btn-subtle btn-block" id="btn-update-all">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
+            <span id="btn-update-all-label">Update all</span>
+          </button>
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" class="sidebar-util" id="btn-check-updates">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            <span id="check-updates-label">Check for updates</span>
+          </button>
+          <button type="button" class="sidebar-util" id="btn-activity">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+            <span id="activity-btn-label">Activity</span>
+            <span class="dot dot-accent" id="activity-pulse" hidden></span>
+          </button>
+          <button type="button" class="sidebar-util" id="btn-open-prefs">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+            <span>Preferences</span>
+          </button>
         </div>
       </aside>
 
-      <!-- Scrollable Stage -->
-      <main class="stage">
-        <!-- Manager Self-Update Banner -->
-        <div class="self-update-banner" id="self-update-banner" hidden>
-          <div class="sub-left">
-            <span class="sub-dot"></span>
-            <span id="self-update-text">VISE Manager update available</span>
-          </div>
-          <div class="sub-actions">
-            <button type="button" class="btn btn-accent-soft btn-sm" id="btn-apply-self-update">Update Manager</button>
-            <button type="button" class="icon-btn" id="btn-dismiss-self-update" title="Dismiss">
-              <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
-            </button>
+      <!-- Right Detail Pane -->
+      <main class="main-pane" id="main-pane">
+        <!-- Empty state when no runners exist -->
+        <div class="empty-workspace" id="empty-workspace" hidden>
+          <div class="empty-inner">
+            <h2>No GTA VI installations found</h2>
+            <p>Select a VIctory/Bogdy, VODKA, Darner, ReVictory, or custom runner folder to install VISE and manage mods.</p>
+            <button type="button" class="btn btn-solid" id="btn-empty-add">Add runner folder</button>
           </div>
         </div>
 
-        <!-- VIEW: HOME -->
-        <section class="view active" id="view-home">
-          <div class="hero-card" id="hero-card">
-            <!-- Populated dynamically -->
-          </div>
+        <!-- Active Runner Workspace -->
+        <div class="runner-workspace" id="runner-workspace">
+          <!-- Runner Header Band -->
+          <section class="runner-header" id="runner-header"></section>
 
-          <div class="bento-grid">
-            <div class="glass-card bento-installs">
-              <div class="card-head">
-                <div class="card-title-group">
-                  <h2>Installations</h2>
-                  <span class="count-pill" id="installs-count">0</span>
-                </div>
-                <div class="card-actions">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-update-all" hidden>
-                    <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
-                    <span id="btn-update-all-label">Update All</span>
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-sm" id="btn-add-folder">
-                    <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-                    Add folder
-                  </button>
-                </div>
-              </div>
-              <div class="install-list" id="install-list"></div>
-            </div>
-
-            <div class="glass-card bento-release">
-              <div class="card-head">
-                <div class="card-title-group">
-                  <h2>Latest Release</h2>
-                  <span class="tag-pill accent" id="release-tag" hidden>—</span>
-                </div>
-                <span class="meta-subtle" id="release-meta"></span>
-              </div>
-              <div class="release-body" id="release-body">
-                <div class="empty-inline">Click check updates to fetch the latest VISE release.</div>
-              </div>
-              <div class="release-footer" id="release-footer" hidden>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-release-notes">
-                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
-                  Full release notes
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-release-github">
-                  GitHub
-                  <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14 21 3"/></svg>
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- VIEW: MODS -->
-        <section class="view" id="view-mods">
-          <div class="view-head">
-            <div>
-              <h1>Mods &amp; Scripts</h1>
-              <p class="view-sub" id="mods-sub">Manage plugins and Luau scripts for the active installation.</p>
-            </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-open-mods-folder">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              Open folder
+          <!-- Underline Tab Bar -->
+          <nav class="tab-bar" aria-label="Installation sections">
+            <button type="button" class="tab-btn active" data-tab="mods">
+              <span>Mods</span>
+              <span class="tab-count" id="tab-count-mods">0</span>
             </button>
-          </div>
-
-          <div class="dropzone" id="mod-dropzone">
-            <div class="dz-icon">
-              <svg class="ic ic-20" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/></svg>
-            </div>
-            <div class="dz-copy">
-              <strong>Drop mods here to install</strong>
-              <span>Supports <code>.asi</code>, <code>.luau</code>, <code>.dgtex</code>, <code>.vpatch.json</code>, streaming files &amp; <code>.zip</code> packs</span>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-browse-mod">
-              <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-              Browse files
+            <button type="button" class="tab-btn" data-tab="presets">
+              <span>Presets</span>
+              <span class="tab-count warn" id="tab-count-conflicts" hidden></span>
             </button>
-          </div>
-
-          <div class="toolbar">
-            <div class="segmented" id="mods-filter">
-              <button type="button" class="seg-btn active" data-filter="all">All</button>
-              <button type="button" class="seg-btn" data-filter="plugin">Plugins</button>
-              <button type="button" class="seg-btn" data-filter="script">Scripts</button>
-            </div>
-            <div class="search-box">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-              <input type="text" id="mods-search" placeholder="Filter plugins and scripts..." autocomplete="off">
-            </div>
-            <span class="toolbar-meta" id="mods-summary"></span>
-          </div>
-
-          <div class="mod-list" id="mod-list"></div>
-        </section>
-
-        <!-- VIEW: PRESETS -->
-        <section class="view" id="view-presets">
-          <div class="view-head">
-            <div>
-              <h1>Tuning Presets</h1>
-              <p class="view-sub">Toggle XML tuning presets and inspect overlapping patch edits.</p>
-            </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-open-presets-folder">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              Open mods folder
+            <button type="button" class="tab-btn" data-tab="config">
+              <span>Config</span>
+              <span class="dot dot-accent" id="tab-dirty-dot" hidden></span>
             </button>
-          </div>
+            <button type="button" class="tab-btn" data-tab="logs">
+              <span>Logs</span>
+            </button>
+          </nav>
 
-          <div class="conflict-card" id="conflict-card" hidden>
-            <div class="conflict-head" id="conflict-toggle">
-              <div class="conflict-title">
-                <svg class="ic ic-16" viewBox="0 0 24 24"><path d="m10.29 3.86-8.48 14.7A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.72-2.44l-8.48-14.7a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
-                <span id="conflict-summary">Overlapping patches detected</span>
+          <!-- TAB: MODS (default landing view) -->
+          <section class="tab-panel active" id="tab-mods">
+            <div class="panel-toolbar">
+              <div class="filter-group" id="mods-filter">
+                <button type="button" class="filter-btn active" data-filter="all">All</button>
+                <button type="button" class="filter-btn" data-filter="plugin">Plugins</button>
+                <button type="button" class="filter-btn" data-filter="script">Scripts</button>
               </div>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-conflicts">Inspect</button>
-            </div>
-            <div class="conflict-list" id="conflict-list" hidden></div>
-          </div>
-
-          <div class="preset-groups" id="preset-groups"></div>
-        </section>
-
-        <!-- VIEW: CONFIG -->
-        <section class="view" id="view-config">
-          <div class="view-head">
-            <div>
-              <h1>Configuration</h1>
-              <p class="view-sub">Tune <code>vise.ini</code> without losing comments or customize VISE Manager.</p>
-            </div>
-            <div class="segmented" id="config-tabs">
-              <button type="button" class="seg-btn active" data-subtab="guided">VISE Config</button>
-              <button type="button" class="seg-btn" data-subtab="raw">Raw vise.ini</button>
-              <button type="button" class="seg-btn" data-subtab="prefs">Preferences</button>
-            </div>
-          </div>
-
-          <div class="subview active" id="subview-guided">
-            <div class="config-groups" id="config-guided-groups"></div>
-          </div>
-
-          <div class="subview" id="subview-raw">
-            <div class="raw-head">
-              <span class="mono-path" id="raw-ini-path">vise.ini</span>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-open-ini-ext">
-                <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14 21 3"/></svg>
-                Open externally
-              </button>
-            </div>
-            <textarea class="raw-editor" id="raw-ini-editor" spellcheck="false" placeholder="Select an installation to edit vise.ini"></textarea>
-          </div>
-
-          <div class="subview" id="subview-prefs">
-            <div class="glass-card pref-card">
-              <h3>Appearance</h3>
-              <div class="theme-picker">
-                <button type="button" class="theme-option" data-theme-pick="vice-dusk">
-                  <div class="theme-preview tp-dusk">
-                    <span class="tp-bar"></span>
-                    <span class="tp-cta"></span>
-                  </div>
-                  <div class="theme-meta">
-                    <strong>Vice Dusk</strong>
-                    <span>Warm obsidian &amp; coral rose</span>
-                  </div>
+              <div class="search-field">
+                <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                <input type="text" id="mods-search" placeholder="Search plugins and scripts..." autocomplete="off">
+              </div>
+              <div class="toolbar-right">
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-open-mods-folder" title="Open runner folder">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  Folder
                 </button>
-                <button type="button" class="theme-option" data-theme-pick="midnight">
-                  <div class="theme-preview tp-midnight">
-                    <span class="tp-bar"></span>
-                    <span class="tp-cta"></span>
-                  </div>
-                  <div class="theme-meta">
-                    <strong>Midnight</strong>
-                    <span>Deep sapphire &amp; cool cyan</span>
-                  </div>
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-browse-mod">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                  Install mod
                 </button>
               </div>
             </div>
 
-            <div class="glass-card pref-card">
-              <h3>Updates &amp; Feedback</h3>
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">Check for updates on startup</div>
-                  <div class="setting-desc">Automatically checks GitHub for new VISE and VISE Manager releases.</div>
+            <div class="table-head">
+              <span>Name</span>
+              <span>Type</span>
+              <span>Size</span>
+              <span class="col-right">Enabled</span>
+            </div>
+            <div class="list-scroll" id="mod-list"></div>
+            <div class="panel-foot" id="mods-foot"></div>
+          </section>
+
+          <!-- TAB: PRESETS -->
+          <section class="tab-panel" id="tab-presets">
+            <div class="panel-toolbar">
+              <span class="toolbar-hint">XML tuning presets under <code>mods/patches/</code></span>
+              <div class="toolbar-right">
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-open-presets-folder">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  Open mods folder
+                </button>
+              </div>
+            </div>
+
+            <div class="conflict-bar" id="conflict-card" hidden>
+              <div class="conflict-bar-head" id="conflict-toggle">
+                <div class="conflict-bar-title">
+                  <svg class="ic ic-15" viewBox="0 0 24 24"><path d="m10.29 3.86-8.48 14.7A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.72-2.44l-8.48-14.7a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+                  <span id="conflict-summary">Overlapping patches</span>
                 </div>
-                <label class="switch">
-                  <input type="checkbox" id="pref-auto-check">
-                  <span class="switch-track"></span>
+                <button type="button" class="btn btn-xs btn-subtle" id="btn-toggle-conflicts">Show details</button>
+              </div>
+              <div class="conflict-rows" id="conflict-list" hidden></div>
+            </div>
+
+            <div class="list-scroll padded-scroll" id="preset-groups"></div>
+          </section>
+
+          <!-- TAB: CONFIG (vise.ini) -->
+          <section class="tab-panel" id="tab-config">
+            <div class="panel-toolbar">
+              <div class="filter-group" id="config-mode-tabs">
+                <button type="button" class="filter-btn active" data-subtab="guided">Guided</button>
+                <button type="button" class="filter-btn" data-subtab="raw">Raw vise.ini</button>
+              </div>
+              <span class="mono-muted" id="raw-ini-path">vise.ini</span>
+              <div class="toolbar-right">
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-open-ini-ext">Open externally</button>
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-config-revert" hidden>Revert</button>
+                <button type="button" class="btn btn-sm btn-solid" id="btn-config-save" hidden>Save</button>
+              </div>
+            </div>
+
+            <div class="list-scroll padded-scroll subview active" id="subview-guided">
+              <div id="config-guided-groups"></div>
+            </div>
+            <div class="raw-wrap subview" id="subview-raw">
+              <textarea class="code-editor" id="raw-ini-editor" spellcheck="false" placeholder="vise.ini"></textarea>
+            </div>
+          </section>
+
+          <!-- TAB: LOGS -->
+          <section class="tab-panel" id="tab-logs">
+            <div class="panel-toolbar">
+              <div class="filter-group" id="logs-level-filter">
+                <button type="button" class="filter-btn active" data-level="ALL">All</button>
+                <button type="button" class="filter-btn" data-level="ERROR">Errors</button>
+                <button type="button" class="filter-btn" data-level="WARN">Warnings</button>
+                <button type="button" class="filter-btn" data-level="INFO">Info</button>
+              </div>
+              <div class="search-field">
+                <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                <input type="text" id="logs-search" placeholder="Filter log lines..." autocomplete="off">
+              </div>
+              <div class="toolbar-right">
+                <label class="inline-switch">
+                  <span>Live</span>
+                  <span class="switch switch-sm">
+                    <input type="checkbox" id="logs-live-toggle">
+                    <span class="switch-track"></span>
+                  </span>
                 </label>
-              </div>
-              <div class="setting-row">
-                <div>
-                  <div class="setting-title">Subtle UI click sounds</div>
-                  <div class="setting-desc">Soft tactile audio feedback on navigation and switches.</div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="pref-ui-sounds" checked>
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-              <div class="pref-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-pref-check-now">Check for updates now</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="btn-pref-settings-dir">Open settings folder</button>
+                <button type="button" class="icon-btn" id="btn-reload-logs" title="Reload log">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+                <button type="button" class="btn btn-sm btn-subtle" id="btn-export-bundle">Export report</button>
               </div>
             </div>
-          </div>
 
-          <div class="save-bar" id="config-save-bar" hidden>
-            <span class="save-bar-text">You have unsaved changes to <code>vise.ini</code></span>
-            <div class="save-bar-actions">
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-config-revert">Revert</button>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-config-save">Save changes</button>
-            </div>
-          </div>
-        </section>
+            <div class="log-view" id="log-terminal"></div>
+            <div class="panel-foot" id="log-footer"></div>
+          </section>
+        </div>
 
-        <!-- VIEW: LOGS -->
-        <section class="view" id="view-logs">
-          <div class="view-head">
-            <div>
-              <h1>Logs &amp; Diagnostics</h1>
-              <p class="view-sub" id="logs-sub">Inspect <code>vise.log</code> or export a sanitized bug report bundle.</p>
-            </div>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-export-bundle">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
-              Export support bundle
-            </button>
+        <!-- Full-pane Drop Overlay (only visible while dragging a file over window) -->
+        <div class="drop-overlay" id="drop-overlay" hidden>
+          <div class="drop-overlay-box">
+            <svg class="ic ic-24" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/></svg>
+            <strong id="drop-overlay-title">Drop files to install</strong>
+            <span>Supports .asi, .luau, .dgtex, .vpatch.json, streaming assets &amp; .zip archives</span>
           </div>
-
-          <div class="toolbar">
-            <div class="segmented" id="logs-level-filter">
-              <button type="button" class="seg-btn active" data-level="ALL">All</button>
-              <button type="button" class="seg-btn" data-level="ERROR">Errors</button>
-              <button type="button" class="seg-btn" data-level="WARN">Warnings</button>
-              <button type="button" class="seg-btn" data-level="INFO">Info</button>
-            </div>
-            <div class="search-box">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-              <input type="text" id="logs-search" placeholder="Search log entries or plugin tags..." autocomplete="off">
-            </div>
-            <label class="inline-toggle" title="Auto-refresh vise.log every 1.5s">
-              <span>Live</span>
-              <span class="switch switch-sm">
-                <input type="checkbox" id="logs-live-toggle">
-                <span class="switch-track"></span>
-              </span>
-            </label>
-            <button type="button" class="icon-btn" id="btn-reload-logs" title="Reload log">
-              <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-            </button>
-          </div>
-
-          <div class="log-terminal" id="log-terminal"></div>
-          <div class="log-footer" id="log-footer"></div>
-        </section>
+        </div>
       </main>
     </div>
+
+    <!-- Compact Status Bar (only lights up cleanly when busy or showing last action) -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="spinner" id="status-spinner" hidden></span>
+        <span id="status-text">Ready</span>
+      </div>
+      <div class="status-right">
+        <button type="button" class="status-link" id="btn-status-release" hidden></button>
+        <span class="status-sep" id="status-sep" hidden>·</span>
+        <button type="button" class="status-link" data-external="https://github.com/letilav0/VISE">GitHub</button>
+        <span class="status-sep">·</span>
+        <button type="button" class="status-link" data-external="https://vise.website">vise.website</button>
+      </div>
+    </footer>
   </div>
 
   <!-- Slide-over Activity Drawer -->
-  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-  <aside class="drawer" id="activity-drawer" aria-label="Activity log">
+  <div class="backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="drawer" id="activity-drawer" aria-label="Activity">
     <div class="drawer-head">
       <div>
         <h3>Activity</h3>
-        <span class="drawer-sub" id="drawer-status">Idle</span>
+        <span class="muted-xs" id="drawer-status">Idle</span>
       </div>
-      <div class="drawer-head-actions">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-activity">Clear</button>
-        <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="Close">
-          <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      <div class="drawer-actions">
+        <button type="button" class="btn btn-xs btn-subtle" id="btn-clear-activity">Clear</button>
+        <button type="button" class="icon-btn icon-btn-xs" id="btn-close-drawer" aria-label="Close">
+          <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
     </div>
     <div class="drawer-body" id="activity-list"></div>
   </aside>
 
-  <!-- Modal (Release Notes / Confirmations) -->
+  <!-- Modal (Release Notes / Preferences / Confirmations) -->
   <div class="modal-backdrop" id="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true">
       <div class="modal-head">
-        <h3 id="modal-title">Release Notes</h3>
-        <button type="button" class="icon-btn" id="modal-close" aria-label="Close">
-          <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        <h3 id="modal-title">Dialog</h3>
+        <button type="button" class="icon-btn icon-btn-xs" id="modal-close" aria-label="Close">
+          <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
       <div class="modal-body" id="modal-body"></div>
@@ -423,7 +301,7 @@
     </div>
   </div>
 
-  <!-- Floating Toasts -->
+  <!-- Toasts -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
   <script src="app.js"></script>

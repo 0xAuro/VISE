@@ -291,7 +291,7 @@ def render_release_notes_html(notes: str) -> str:
             if not in_list:
                 parts.append("<ul>")
                 in_list = True
-            parts.append(f"<li>{inline_fmt(re.sub(r'^[-*]\\s+', '', line))}</li>")
+            parts.append(f"<li>{inline_fmt(re.sub(r'^[-*]\s+', '', line))}</li>")
         elif line.startswith("---"):
             if in_list:
                 parts.append("</ul>")

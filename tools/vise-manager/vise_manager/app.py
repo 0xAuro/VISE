@@ -137,7 +137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     index_path = web_root() / "index.html"
     icon = app_icon_path()
-    bg_color = "#090d18" if settings.theme == "midnight" else "#0c0b14"
+    bg_color = "#0d1017" if settings.theme == "midnight" else "#101114"
 
     window = webview.create_window(
         title=APP_NAME,
