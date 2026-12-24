@@ -94,6 +94,7 @@ $RUNNER_PATTERNS = @(
     'ditto.exe',
     'xmem.exe',
     'xmem-win.exe',
+    'hustler*.exe',
     'vice.exe'
 )
 $RUNNER_FOLDER_PATTERNS = @('cnf*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
@@ -508,7 +509,7 @@ function Get-RunnerExesInDir {
 
 function Test-HasRunnerMarkers {
     param([string]$Dir)
-    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root')) {
+    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root', 'game-dir.txt')) {
         if ([System.IO.File]::Exists((Join-Path $Dir $name))) { return $true }
     }
     $assetCount = 0
@@ -516,7 +517,7 @@ function Test-HasRunnerMarkers {
         if ([System.IO.Directory]::Exists((Join-Path $Dir $name))) { $assetCount++ }
     }
     return ($assetCount -ge 2 -or @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^(xinput|d3d12|xenon|scarlett|xmem).*\.dll$' } |
+        Where-Object { $_.Name -match '^(xinput|d3d12|xenon|scarlett|xmem|hustler_game|darner_native).*\.dll$' } |
         Select-Object -First 1).Count -gt 0)
 }
 
@@ -1531,7 +1532,7 @@ function Get-RunnerLocations {
         }
         foreach ($nested in $packages) {
             $folders = @($nested)
-            foreach ($sub in @('bin', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
+            foreach ($sub in @('bin', 'native', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
                 $folders += [System.IO.Path]::Combine($nested, $sub)
             }
             foreach ($target in @('target', 'target\x86_64-pc-windows-msvc', 'runtime\target')) {
@@ -1561,7 +1562,16 @@ function Resolve-SubfolderRedirect {
         Get-RunnerLocations $Dir | Select-Object -First 1
     })
     $here = @($matches | Where-Object DirPath -IEQ $Dir)
-    if ($here.Count -gt 0) { return $here[0] }
+    if ($here.Count -gt 0) {
+        $nativeSub = Join-Path $Dir 'native'
+        if ($Mode -eq 'install' -and
+            ([System.IO.File]::Exists((Join-Path $nativeSub 'darner_native.dll')) -or
+             [System.IO.File]::Exists((Join-Path $nativeSub 'hustler_game.dll'))) -and
+            @(Get-RunnerExesInDir $nativeSub).Count -gt 0) {
+            Write-Info "Native-mode runtime also found in '$nativeSub'. If you launch in Native mode, install VISE into '$nativeSub' as well."
+        }
+        return $here[0]
+    }
     if ($matches.Count -gt 1) {
         $bogdyRoot = Resolve-BogdyLauncherRoot -Dir $Dir
         if (-not $bogdyRoot) { $bogdyRoot = Get-EnvBogdyLauncherRoot }
@@ -1606,13 +1616,19 @@ function Find-CandidateRunnerFolders {
         if ([string]::IsNullOrWhiteSpace($norm)) { return }
         if (-not [System.IO.Directory]::Exists($norm)) { return }
         if ($seen.Add($norm)) {
+            $label = Get-BogdyLauncherLabel -Dir $norm
+            if ([string]::IsNullOrWhiteSpace($label) -and
+                ([System.IO.File]::Exists((Join-Path $norm 'hustler_game.dll')) -or
+                 [System.IO.File]::Exists((Join-Path $norm 'darner_native.dll')))) {
+                $label = 'Native mode'
+            }
             $candidates.Add([PSCustomObject]@{
                 DirPath       = $norm
                 ExeName       = $ExeName
                 IsRunning     = $IsRunning
                 ViseInstalled = (Test-HasViseInstalled -Dir $norm)
                 Source        = $Source
-                Label         = (Get-BogdyLauncherLabel -Dir $norm)
+                Label         = $label
             })
         }
     }

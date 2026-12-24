@@ -21,6 +21,9 @@ namespace vise::core {
 namespace {
 
 constexpr std::size_t pe_header_scan_bytes = 4096u;
+constexpr uint32_t max_native_wrapper_growth = 64u * 1024u * 1024u;
+constexpr std::size_t hustler2_kept_min_bytes = 52u;
+constexpr std::size_t hustler2_kept_size_of_image_offset = 48u;
 
 bool is_readable_protection(DWORD protect) noexcept
 {
@@ -78,6 +81,21 @@ bool try_copy_pe_header_bytes(const void* base_address,
     }
 }
 
+bool try_copy_bytes_guarded(const void* address,
+                            std::size_t length,
+                            void* out_buffer) noexcept
+{
+    if (!address || !out_buffer || length == 0u)
+        return false;
+
+    __try {
+        std::memcpy(out_buffer, address, length);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool try_match_bytes_guarded(const void* address,
                              const uint8_t* expected,
                              std::size_t length) noexcept
@@ -90,6 +108,120 @@ bool try_match_bytes_guarded(const void* address,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Native-mode wrappers (HUSTLER2: Darner Native, LarpSandwich_Native, Fidelity-Hustler)
+// append `.pcdata` and `.pctext` sections to the unmodified title PE. `.pcdata` begins
+// with the `Kept` header ("HUSTLER2", 32-byte hash, u64 image_base, u32 size_of_image).
+bool try_read_hustler2_original_image_size(std::uintptr_t image_base,
+                                           std::span<const std::byte> header,
+                                           uint32_t mapped_image_size,
+                                           uint32_t& out_original_size) noexcept
+{
+    out_original_size = 0u;
+    if (header.size() < sizeof(IMAGE_DOS_HEADER))
+        return false;
+
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, header.data(), sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0)
+        return false;
+
+    const auto nt_off = static_cast<std::size_t>(dos.e_lfanew);
+    if (nt_off > header.size() || header.size() - nt_off < sizeof(IMAGE_NT_HEADERS64))
+        return false;
+
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, header.data() + nt_off, sizeof(nt));
+    if (nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+
+    const std::size_t section_table_off =
+        nt_off + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+        static_cast<std::size_t>(nt.FileHeader.SizeOfOptionalHeader);
+    if (section_table_off > header.size())
+        return false;
+
+    const std::size_t max_sections = (header.size() - section_table_off) / sizeof(IMAGE_SECTION_HEADER);
+    const std::size_t section_count =
+        std::min<std::size_t>(nt.FileHeader.NumberOfSections, max_sections);
+
+    for (std::size_t i = 0; i < section_count; ++i) {
+        IMAGE_SECTION_HEADER sec{};
+        std::memcpy(&sec,
+                    header.data() + section_table_off + i * sizeof(IMAGE_SECTION_HEADER),
+                    sizeof(sec));
+        if (std::memcmp(sec.Name, ".pcdata\0", 8) != 0)
+            continue;
+        if (sec.VirtualAddress == 0u || sec.VirtualAddress >= mapped_image_size ||
+            mapped_image_size - sec.VirtualAddress < hustler2_kept_min_bytes) {
+            return false;
+        }
+        if (image_base > std::numeric_limits<std::uintptr_t>::max() - sec.VirtualAddress)
+            return false;
+
+        const std::uintptr_t kept_uptr = image_base + sec.VirtualAddress;
+        if (hustler2_kept_min_bytes > std::numeric_limits<std::uintptr_t>::max() - kept_uptr)
+            return false;
+
+        const auto kept_addr = reinterpret_cast<LPCVOID>(kept_uptr);
+        MEMORY_BASIC_INFORMATION sec_mbi{};
+        if (VirtualQuery(kept_addr, &sec_mbi, sizeof(sec_mbi)) != sizeof(sec_mbi) ||
+            sec_mbi.State != MEM_COMMIT || !is_readable_protection(sec_mbi.Protect)) {
+            return false;
+        }
+        const auto sec_region_base = reinterpret_cast<std::uintptr_t>(sec_mbi.BaseAddress);
+        if (kept_uptr < sec_region_base ||
+            kept_uptr - sec_region_base > sec_mbi.RegionSize ||
+            sec_mbi.RegionSize - (kept_uptr - sec_region_base) < hustler2_kept_min_bytes) {
+            return false;
+        }
+
+        std::array<unsigned char, hustler2_kept_min_bytes> kept{};
+        if (!try_copy_bytes_guarded(kept_addr, kept.size(), kept.data()))
+            return false;
+        if (std::memcmp(kept.data(), "HUSTLER2", 8) != 0)
+            return false;
+
+        uint32_t original_size = 0u;
+        std::memcpy(&original_size,
+                    kept.data() + hustler2_kept_size_of_image_offset,
+                    sizeof(original_size));
+        if (original_size == 0u)
+            return false;
+        out_original_size = original_size;
+        return true;
+    }
+
+    return false;
+}
+
+bool image_size_matches_profile(std::uintptr_t image_base,
+                                std::span<const std::byte> header,
+                                const PeIdentity& pe,
+                                const Profile& profile) noexcept
+{
+    if (pe.image_size == profile.pe_image_size)
+        return true;
+    if (pe.image_size < profile.pe_image_size ||
+        (pe.image_size - profile.pe_image_size) > max_native_wrapper_growth) {
+        return false;
+    }
+
+    uint32_t original_size = 0u;
+    if (try_read_hustler2_original_image_size(image_base, header, pe.image_size, original_size) &&
+        original_size == profile.pe_image_size) {
+        return true;
+    }
+
+    // Allow future extended-section native wrappers only when the profile also has
+    // a concrete script_tick prologue that verify_mapped_code_region will authenticate.
+    return profile.script_tick.has_value() &&
+           profile.script_tick->rva != 0u &&
+           !profile.script_tick->prologue.empty();
 }
 
 bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile) noexcept
@@ -127,7 +259,8 @@ std::optional<MappedImageMatch> match_mapped_pe_for_profile(
     const void* base, uint64_t size, const Profile& profile) noexcept
 {
     const auto address = reinterpret_cast<std::uintptr_t>(base);
-    if (!base || size < pe_header_scan_bytes || size != profile.pe_image_size ||
+    if (!base || size < pe_header_scan_bytes || size < profile.pe_image_size ||
+        (size - profile.pe_image_size) > max_native_wrapper_growth ||
         size > std::numeric_limits<std::uintptr_t>::max() - address)
         return std::nullopt;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -143,7 +276,9 @@ std::optional<MappedImageMatch> match_mapped_pe_for_profile(
         return std::nullopt;
     const auto pe = inspect_pe_header(header);
     if (!pe || pe->machine != IMAGE_FILE_MACHINE_AMD64 || pe->image_size != size ||
-        pe->coff_timestamp != profile.coff_timestamp || !verify_mapped_code_region(address, profile))
+        pe->coff_timestamp != profile.coff_timestamp ||
+        !image_size_matches_profile(address, header, *pe, profile) ||
+        !verify_mapped_code_region(address, profile))
         return std::nullopt;
     return MappedImageMatch{address, *pe};
 }
@@ -168,11 +303,12 @@ std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profil
             is_readable_protection(mbi.Protect)) {
             const std::size_t copy_size = std::min<std::size_t>(region_size, pe_header_scan_bytes);
             if (try_copy_pe_header_bytes(mbi.BaseAddress, copy_size, header_buffer.data())) {
-                const auto pe = inspect_pe_header(
-                    std::span<const std::byte>(header_buffer.data(), copy_size));
+                const auto header_span = std::span<const std::byte>(header_buffer.data(), copy_size);
+                const auto pe = inspect_pe_header(header_span);
                 if (pe.has_value() &&
-                    pe->image_size == profile.pe_image_size &&
+                    pe->machine == IMAGE_FILE_MACHINE_AMD64 &&
                     pe->coff_timestamp == profile.coff_timestamp &&
+                    image_size_matches_profile(region_base, header_span, *pe, profile) &&
                     verify_mapped_code_region(region_base, profile)) {
                     return MappedImageMatch{region_base, *pe};
                 }

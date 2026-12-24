@@ -8,20 +8,48 @@
 
 namespace vise::launcher {
 
-// Extract the UTF-8 path, accepting the escaped separators used by VODKA.
-inline std::string game_dir_utf8(const std::string& s) {
-    auto pos = s.find("\"gameDir\"");
-    if (pos == s.npos || (pos = s.find(':', pos + 9)) == s.npos) return {};
-    pos = s.find_first_not_of(" \t\r\n",pos + 1);
-    if (pos == s.npos || s[pos] != '"') return {};
-    std::string path;
-    for (++pos; pos < s.size() && s[pos] != '"'; ++pos) {
-        if (s[pos] == '\\' && (++pos == s.size() || (s[pos] != '\\' && s[pos] != '/'))) return {};
-        if (static_cast<unsigned char>(s[pos]) < 0x20) return {};
-        path += s[pos];
+namespace detail {
+inline std::string extract_json_path_key(const std::string& s, const char* key, size_t key_len) {
+    size_t search_from = 0;
+    while (search_from < s.size()) {
+        auto pos = s.find(key, search_from);
+        if (pos == s.npos) return {};
+        auto colon = s.find(':', pos + key_len);
+        if (colon == s.npos) return {};
+        auto val = s.find_first_not_of(" \t\r\n", colon + 1);
+        if (val == s.npos) return {};
+        if (s[val] != '"') {
+            search_from = val + 1;
+            continue;
+        }
+        std::string path;
+        size_t i = val + 1;
+        bool valid = true;
+        for (; i < s.size() && s[i] != '"'; ++i) {
+            if (s[i] == '\\' && (++i == s.size() || (s[i] != '\\' && s[i] != '/'))) {
+                valid = false;
+                break;
+            }
+            if (static_cast<unsigned char>(s[i]) < 0x20) {
+                valid = false;
+                break;
+            }
+            path += s[i];
+        }
+        if (valid && i < s.size() && !path.empty()) return path;
+        search_from = (i < s.size()) ? i + 1 : s.size();
     }
-    if (pos == s.size() || path.empty()) return {};
-    return path;
+    return {};
+}
+} // namespace detail
+
+// Extract the UTF-8 path, accepting both camelCase ("gameDir") and snake_case
+// ("game_dir") keys and escaped separators used by VODKA launcher configs.
+inline std::string game_dir_utf8(const std::string& s) {
+    if (auto path = detail::extract_json_path_key(s, "\"gameDir\"", 9); !path.empty()) {
+        return path;
+    }
+    return detail::extract_json_path_key(s, "\"game_dir\"", 10);
 }
 
 #ifdef _WIN32

@@ -179,6 +179,68 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue((local / "Aura" / "engine" / "xinput1_4.dll").is_file())
         self.assertFalse((local / "Aura" / "xinput1_4.dll").exists())
 
+    def test_native_mode_runners_detected_and_installed(self) -> None:
+        self.make_bundle("1")
+        local = self.root / "local"
+        roaming = self.root / "roaming"
+        darner_root = self.root / "Darner"
+        darner_native = darner_root / "native"
+        darner_native.mkdir(parents=True)
+        (darner_root / "darner.exe").touch()
+        (darner_native / "darner.exe").touch()
+        (darner_native / "darner_native.dll").touch()
+
+        lsn_root = self.root / "LarpSandwich_Native"
+        lsn_bin = lsn_root / "bin"
+        lsn_bin.mkdir(parents=True)
+        (lsn_root / "game-dir.txt").write_text(r"D:\Games\GTA VI", encoding="utf-8")
+        (lsn_bin / "hustler.exe").touch()
+        (lsn_bin / "hustler_game.dll").touch()
+
+        def run_for(target: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), "/install", str(target)],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=120,
+            )
+
+        # Explicit install into pure native-mode package redirects into bin\ (hustler.exe)
+        r_lsn = run_for(lsn_root)
+        self.assertEqual(r_lsn.returncode, 0, r_lsn.stdout + r_lsn.stderr)
+        self.assertTrue((lsn_bin / "xinput1_4.dll").is_file())
+
+        # Explicit install into Darner root keeps standard install AND prints native-mode hint
+        r_darner = run_for(darner_root)
+        out_darner = r_darner.stdout + r_darner.stderr
+        self.assertEqual(r_darner.returncode, 0, out_darner)
+        self.assertTrue((darner_root / "xinput1_4.dll").is_file())
+        self.assertIn("Native-mode runtime also found", out_darner)
+
+        # Explicit install into Darner\native succeeds cleanly
+        r_native = run_for(darner_native)
+        self.assertEqual(r_native.returncode, 0, r_native.stdout + r_native.stderr)
+        self.assertTrue((darner_native / "xinput1_4.dll").is_file())
+
+        # Auto-detection labels Darner\native as Native mode
+        darner_app = local / "Darner"
+        (darner_app / "native").mkdir(parents=True)
+        (darner_app / "darner.exe").touch()
+        (darner_app / "native" / "darner.exe").touch()
+        (darner_app / "native" / "darner_native.dll").touch()
+        res = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(local), APPDATA=str(roaming)),
+            input="1\n0\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        out = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 0, out)
+        self.assertIn(f"] {darner_app / 'native'}  [darner.exe | Native mode]", out)
+
     def test_unknown_fork_discovery_requires_a_runner_layout(self) -> None:
         self.make_bundle("1")
         (self.runner / "larp.exe").unlink()

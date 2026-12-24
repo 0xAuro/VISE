@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Native-mode runner support (HUSTLER2: Darner Native, LarpSandwich_Native, Fidelity-Hustler) (`core/src/process_scanner.cpp`, `plugins/vise-textures/`, `scripts/Install-VISE.cmd`):** accepts extended-section native PE wrappers that preserve the original title RVAs and COFF timestamp (verifying `.pcdata` `HUSTLER2` metadata or live `script_tick` prologue), resolves `LARP_GAME_DIR`, `game-dir.txt`, parent game roots, and snake_case VODKA `game_dir` in `vise-textures` (#462), and detects `hustler*.exe` / `darner_native.dll` / Darner's `native\` subfolder in `Install-VISE.cmd`.
+
 ### Fixed
 
 - **Weapon wheel restore (`core/src/item_catalog.cpp`):** after VISE has put the wheel's tables back once, weapons added later are taken out to the tables the game has then, not to the first ones.

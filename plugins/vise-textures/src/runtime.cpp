@@ -734,14 +734,26 @@ std::filesystem::path exe_path() {
 
 std::filesystem::path find_game_root(const std::filesystem::path& base_dir) {
     namespace fs = std::filesystem;
-    const fs::path override_dir = vise::launcher::env(L"VISE_GAME_DIR");
-    if (has_game_data(override_dir)) return override_dir;
+    for (const wchar_t* var : {L"VISE_GAME_DIR", L"LARP_GAME_DIR"}) {
+        const fs::path env_dir = vise::launcher::env(var);
+        if (has_game_data(env_dir)) return env_dir;
+    }
     const auto executable = exe_path();
     const auto exe = executable.parent_path();
     if (has_game_data(exe)) return exe;
+    // Darner Native runs native\darner.exe one level below the folder holding data\ttdb.
+    if (exe.has_parent_path() && has_game_data(exe.parent_path())) return exe.parent_path();
+    if (has_game_data(base_dir)) return base_dir;
     if (base_dir.has_parent_path()) {
+        if (has_game_data(base_dir.parent_path())) return base_dir.parent_path();
         const auto sibling = base_dir.parent_path() / L"game";
         if (has_game_data(sibling)) return sibling;
+    }
+    // LarpSandwich_Native / Hustler runners write game-dir.txt beside bin\.
+    for (const fs::path& dir : {base_dir, base_dir.parent_path(), exe, exe.parent_path()}) {
+        if (dir.empty()) continue;
+        const fs::path from_txt = read_game_dir_txt(dir / L"game-dir.txt");
+        if (has_game_data(from_txt)) return from_txt;
     }
     // A separate VODKA installation may keep both the executable and mods
     // under LocalAppData. Avoid using stale launcher settings for other runners.

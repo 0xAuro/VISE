@@ -520,12 +520,25 @@ void test_pool_io_roundtrip() {
     using vise::launcher::game_dir_utf8;
     check(game_dir_utf8(R"({"paths":{"gameDir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
           "VODKA path with escaped backslashes");
+    check(game_dir_utf8(R"({"paths":{"game_dir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "VODKA snake_case game_dir key");
+    check(game_dir_utf8(R"({"gameDir":null,"paths":{"game_dir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "fallback to game_dir when gameDir is null");
     check(game_dir_utf8(R"({"gameDir": "D:\/games"})") == "D:/games", "escaped slash");
     check(game_dir_utf8(R"({"gameDir":null})").empty(), "null gameDir ignored");
     check(game_dir_utf8(R"({"gameDir":"bad\)").empty(), "truncated launcher path ignored");
     check(has_game_data(dir), "absolute game directory with texture pools");
     check(!has_game_data(dir / "data") && !has_game_data({}), "missing texture pools rejected");
     check(!has_game_data("."), "relative launcher path ignored");
+
+    const fs::path game_dir_txt = dir / "game-dir.txt";
+    {
+        std::ofstream out(game_dir_txt, std::ios::binary);
+        const auto utf8 = dir.u8string();
+        out << "\xEF\xBB\xBF\"" << std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) << "\"\r\n";
+    }
+    check(read_game_dir_txt(game_dir_txt) == dir, "game-dir.txt reads quoted UTF-8 path with BOM");
+    check(read_game_dir_txt(dir / "missing-game-dir.txt").empty(), "missing game-dir.txt ignored");
 
     const fs::path pool_path = dir / "data" / "ttdb" / "props" / "test.ttpf";
     {
