@@ -1,3 +1,4 @@
+#include "../src/script_reload.hpp"
 #include "../src/phone_page_layout.hpp"
 
 #include <vise/offline_core.hpp>
@@ -1351,6 +1352,44 @@ bool test_script_hook_watchdog_handoff_in_flight()
     return true;
 }
 
+bool test_script_reload()
+{
+    using namespace std::chrono_literals;
+    vise::core::ScriptReload reload;
+    const auto script = std::this_thread::get_id();
+    bool on_script = false;
+    const auto handler = [&] { on_script = std::this_thread::get_id() == script; };
+    const auto dispatch = [](auto& work) {
+        work();
+        return true;
+    };
+    if (reload.submit(handler, 0ms))
+        return false;
+    reload.dispatch(dispatch);
+    if (on_script)
+        return false;
+
+    bool completed = false;
+    std::thread worker([&] { completed = reload.submit(handler, 5s); });
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!reload.pending() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    reload.dispatch(dispatch);
+    worker.join();
+    if (!completed || !on_script)
+        return false;
+
+    on_script = false;
+    std::thread waiting([&] { completed = reload.submit(handler, 5s); });
+    const auto limit = std::chrono::steady_clock::now() + 2s;
+    while (!reload.pending() && std::chrono::steady_clock::now() < limit)
+        std::this_thread::yield();
+    reload.stop();
+    waiting.join();
+    reload.dispatch(dispatch);
+    return !completed && !on_script && !reload.submit(handler, 0ms);
+}
+
 bool test_plugin_worker_watchdog_wakes_and_retires()
 {
     using Watchdog = vise::core::ScriptHookWatchdog;
@@ -1532,6 +1571,7 @@ int main()
         {"script_hook_watchdog_entered_during_boot", test_script_hook_watchdog_entered_during_boot},
         {"script_hook_watchdog_starts_once", test_script_hook_watchdog_starts_once},
         {"script_hook_watchdog_handoff_in_flight", test_script_hook_watchdog_handoff_in_flight},
+        {"script_reload", test_script_reload},
         {"plugin_worker_watchdog_wakes_and_retires", test_plugin_worker_watchdog_wakes_and_retires},
         {"plugin_worker_watchdog_stops_without_fallback", test_plugin_worker_watchdog_stops_without_fallback},
         {"profile_schema_filename_helpers", test_profile_schema_filename_helpers},
