@@ -102,13 +102,16 @@ class TaskManager(QObject):
         return not self._workers
 
     def shutdown(self, wait_ms: int = 1500) -> None:
-        """Ask workers to stop and wait; as a last resort terminate a stuck network thread."""
+        """Request interruption without terminating a filesystem transaction.
+
+        The window defers closing until workers finish. Other callers may wait
+        briefly here, but a live worker always stays owned by this manager.
+        """
         workers = list(self._workers)
         for worker in workers:
             worker.requestInterruption()
         for worker in workers:
-            if worker.isRunning() and not worker.wait(wait_ms):
-                worker.terminate()
-                worker.wait(500)
-            if worker in self._workers:
+            if worker.isRunning():
+                worker.wait(wait_ms)
+            if not worker.isRunning() and worker in self._workers:
                 self._workers.remove(worker)

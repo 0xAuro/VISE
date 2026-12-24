@@ -1,667 +1,460 @@
-"""End-to-end integration flow across the real VISE Manager backend modules.
-
-Uses only the public APIs documented in ARCHITECTURE.md and a fake runner built
-under pytest's ``tmp_path`` by the ``make_runner`` fixture. Fully offline.
-"""
-
-from __future__ import annotations
-
+"""UI-to-backend workflows against real files and offline release payloads."""
 import json
-import os
-import re
-import subprocess
-import sys
-import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
+import zipfile
 
 import pytest
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, QThread, Qt, QUrl
+from PyQt5.QtGui import QDragEnterEvent, QDropEvent
+from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
 
-from vise_manager import APP_VERSION
-from vise_manager.bundle import (
-    DEFAULT_REPORT_SCHEMA,
-    default_report_name,
-    export_bug_report,
-    sanitize_text,
-)
-from vise_manager.ini_edit import parse_ini, set_ini_value
-from vise_manager.log_tail import LogTailer, filter_lines, log_summary, parse_log_line
-from vise_manager.models import ModToggleError, RunnerError
-from vise_manager.mods import (
-    is_proxy_enabled,
-    list_plugins,
-    list_scripts,
-    set_proxy_enabled,
-    toggle_plugin,
-    toggle_script,
-)
-from vise_manager.presets import (
-    detect_patch_conflicts,
-    patch_conflicts,
-    scan_presets,
-    set_preset_enabled,
-)
-from vise_manager.runners import (
-    add_custom_runner,
-    detect_runners,
-    find_runner_exe,
-    inspect_install,
-)
-
-ROOT = Path(__file__).resolve().parents[1]
-
-E2E_INI = """\
-# VISE configuration - user comment, keep me!
-; another comment style
-[vise]
-tick_hz = 60
-game_tick = frame
-log_level = info
-enable_overlay = true   # overlay on by default
-hide_cursor = false
-
-[luau]
-max_scripts = 64
-
-[dev_bridge]
-enabled = false
-port = 19660
-token = "ab#cd;ef"
-"""
-
-QUIET_PRESET = {
-    "schema": "vise.xml_preset.v1",
-    "id": "quiet-wanted",
-    "title": "Quiet Wanted",
-    "description": "Keeps the wanted level at zero.",
-    "group": "wanted-witness",
-    "conflicts_with": ["loud-wanted"],
-    "default_enabled": True,
-    "patches": ["quiet.vpatch.json"],
-}
-
-QUIET_PATCH = {
-    "schema": "vise.xml_patch.v1",
-    "mod": "quiet-wanted",
-    "priority": 100,
-    "target": "common:/data/tune/wanted.meta",
-    "ops": [
-        {"op": "set_text", "path": "WitnessInformation/NumWitnesses", "value": "0"},
-    ],
-}
-
-LOUD_PRESET = {
-    "schema": "vise.xml_preset.v1",
-    "id": "loud-wanted",
-    "title": "Loud Wanted",
-    "description": "Maxes out the wanted level.",
-    "group": "wanted-witness",
-    "conflicts_with": ["quiet-wanted"],
-    "default_enabled": False,
-    "patches": ["loud.vpatch.json"],
-}
-
-LOUD_PATCH = {
-    "schema": "vise.xml_patch.v1",
-    "mod": "loud-wanted",
-    "priority": 110,
-    "target": "common:/data/tune/wanted.meta",
-    "ops": [
-        {"op": "set_text", "path": "WitnessInformation/NumWitnesses", "value": "4"},
-    ],
-}
-
-DRIFT_PRESET = {
-    "schema": "vise.xml_preset.v1",
-    "id": "drift",
-    "title": "Arcade Drift",
-    "description": "Scales handling values.",
-    "default_enabled": False,
-    "patches": ["handling.vpatch.json"],
-}
-
-DRIFT_PATCH = {
-    "schema": "vise.xml_patch.v1",
-    "mod": "drift",
-    "priority": 200,
-    "target": "common:/data/handling.meta",
-    "ops": [
-        {
-            "op": "scale_attr",
-            "path": "CHandlingData/fInitialDriveMaxFlatVel",
-            "attr": "value",
-            "factor": 1.15,
-        },
-    ],
-}
-
-# A standalone .vpatch.json that is not declared by any preset; always active.
-STANDALONE_PATCH = {
-    "schema": "vise.xml_patch.v1",
-    "mod": "standalone-tune",
-    "priority": 50,
-    "target": "common:/data/tune/wanted.meta",
-    "ops": [
-        {"op": "set_text", "path": "WitnessInformation/NumWitnesses", "value": "2"},
-    ],
-}
+from test_ui_smoke import qapp, window, release, settle
+from test_updater import build_bundle_zip
+from vise_manager import mods, presets, runners, self_update, updater
+from vise_manager.ini_edit import IniDocument
+from vise_manager.models import UpdateResult
+from vise_manager.ui.file_utils import read_text_preserving
+from vise_manager.ui.settings_page import merge_editor_text
 
 
-def _log_text() -> str:
-    home = Path.home()
-    lines = [
-        "[INFO] VISE 0.9.8 starting",
-        "[INFO] matched target image: build='1.0.2.1'",
-        (
-            "[DEBUG] config loaded from "
-            + str(
-                home
-                / "AppData"
-                / "Local"
-                / "VIctoryBogdy"
-                / "launcher"
-                / "versions"
-                / "1.0.2.1"
-                / "vise.ini"
-            )
-        ),
-        "[INFO] [vise-vfs] rescan complete: 3 patches",
-        "[WARN] [vise-vfs] patch 'wanted.vpatch.json' target not found yet",
-        "[ERROR] [vise-menu] sample failure near " + str(home / "Games" / "runner"),
-        "[INFO] loaded plugin 'vise-menu.asi'",
-        "[INFO] [dev_bridge] token = super-secret-token",
-        "[WARN] [updater] Authorization: Bearer sk-live-secret",
-    ]
-    return "\n".join(lines) + "\n"
+def manager_release():
+    return self_update.ManagerReleaseInfo("v1.0.1", "1.0.1", "VISE-Manager-1.0.1-windows-x64.zip", "https://example.invalid/manager.zip")
 
 
-def _basenames(values: object) -> list[str]:
-    if not isinstance(values, (list, tuple)):
-        return []
-    names: list[str] = []
-    for value in values:
-        if isinstance(value, str):
-            raw = value
-        elif isinstance(value, dict):
-            raw = str(value.get("name") or value.get("path") or "")
-        else:
-            raw = str(value)
-        if raw:
-            names.append(raw.replace("\\", "/").rsplit("/", 1)[-1])
-    return names
+def write_presets(root):
+    for ident, group, enabled, target in (("drift", "handling", True, "handling"), ("grip", "handling", False, "handling"), ("sunset", "", True, "weather"), ("night", "", True, "weather")):
+        directory = root / "mods" / "patches" / ident
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "preset.json").write_text(json.dumps({"schema": "vise.xml_preset.v1", "id": ident, "title": ident.title(), "description": f"Tune {target}", "group": group, "default_enabled": enabled, "patches": ["tune.vpatch.json"]}), encoding="utf-8")
+        (directory / "tune.vpatch.json").write_text(json.dumps({"schema": "vise.xml_patch.v1", "mod": ident, "target": f"common:/data/{target}.meta", "ops": [{"op": "set_text", "path": "Settings/Intensity", "value": "2" if ident == "night" else "1"}]}), encoding="utf-8")
 
 
-@pytest.fixture()
-def runner(make_runner):
-    """A realistic fake runner with ini, plugins/scripts (incl. disabled), presets and log."""
-    extra = {
-        "plugins/extra.asi": b"asi:extra",
-        "plugins/.disabled/old.asi": b"asi:old",
-        "scripts/second.luau": "print('second')\n",
-        "scripts/.disabled/off.luau": "print('off')\n",
-        "scripts/lib/helper.luau": "return {}\n",
-        "mods/patches/quiet-wanted/preset.json": json.dumps(QUIET_PRESET, indent=2) + "\n",
-        "mods/patches/quiet-wanted/quiet.vpatch.json": json.dumps(QUIET_PATCH, indent=2) + "\n",
-        "mods/patches/loud-wanted/preset.json": json.dumps(LOUD_PRESET, indent=2) + "\n",
-        "mods/patches/loud-wanted/loud.vpatch.json": json.dumps(LOUD_PATCH, indent=2) + "\n",
-        "mods/patches/drift/preset.json": json.dumps(DRIFT_PRESET, indent=2) + "\n",
-        "mods/patches/drift/handling.vpatch.json": json.dumps(DRIFT_PATCH, indent=2) + "\n",
-        "mods/patches/standalone.vpatch.json": json.dumps(STANDALONE_PATCH, indent=2) + "\n",
-    }
-    return make_runner(
-        "runner",
-        ini_text=E2E_INI,
-        log_text=_log_text(),
-        extra_files=extra,
-    )
+def offline_update(window, monkeypatch):
+    window.release = release()
+    payload = build_bundle_zip("0.9.10")
+    threads = []
+
+    def download(info, **kwargs):
+        threads.append(QThread.currentThread() != QApplication.instance().thread())
+        return payload
+
+    monkeypatch.setattr(updater, "_download_asset", download)
+    return threads
 
 
-def test_full_end_to_end_flow(runner: Path, tmp_path: Path) -> None:
-    mods_root = runner / "mods"
+def test_update_real_bundle_preserves_configuration(window, monkeypatch):
+    threads = offline_update(window, monkeypatch)
+    runner = window.active_runner.runner_dir
+    before = (runner / "vise.ini").read_bytes()
+    window.update_active()
+    settle(window)
+    assert threads == [True]
+    assert runners.inspect_install(runner).version == "0.9.10"
+    assert (runner / "vise.ini").read_bytes() == before
+    assert not window.needs_update(window.active_runner)
+    assert "ready" in window.activity_text.full_text
 
-    # 1. Inspect the runner install -------------------------------------------------
-    install = inspect_install(runner)
-    assert install.error is None
-    assert install.version == "0.9.8"
-    assert install.abi == "1.7"
-    assert install.target_build == "1.0.2.1"
-    assert install.platform == "windows-x64"
-    assert install.enabled is True
-    assert install.has_ini is True
-    assert install.has_log is True
-    assert install.plugin_count == 4
-    assert install.disabled_plugin_count == 1
-    assert install.script_count == 2
-    assert install.disabled_script_count == 1
 
-    exe = find_runner_exe(runner)
-    assert exe is not None and Path(exe).name == "larp.exe"
+def test_install_without_cached_release_runs_fetch_in_worker(window, monkeypatch):
+    runner = window.active_runner.runner_dir
+    (runner / "vise-bundle.json").unlink()
+    offline_update(window, monkeypatch)
+    window.release = None
+    threads = []
 
-    # 2. Edit vise.ini while preserving comments/formatting ------------------------
-    ini_path = runner / "vise.ini"
-    original = ini_path.read_text(encoding="utf-8")
-    doc = parse_ini(original)
-    assert doc.value("vise", "tick_hz") == "60"
-    assert doc.value("vise", "log_level") == "info"
-    assert doc.value("dev_bridge", "token") == "ab#cd;ef"
-    assert {"vise", "luau", "dev_bridge"} <= set(doc.sections())
+    def fetch():
+        threads.append(QThread.currentThread() != QApplication.instance().thread())
+        return release()
 
-    edited = doc.set_value("vise", "tick_hz", "120")
-    assert set_ini_value(original, "vise", "tick_hz", "120") == edited
-    old_lines = original.splitlines(keepends=True)
-    new_lines = edited.splitlines(keepends=True)
-    assert len(old_lines) == len(new_lines)
-    changed = [i for i, (a, b) in enumerate(zip(old_lines, new_lines)) if a != b]
-    assert len(changed) == 1
-    assert new_lines[changed[0]].strip() == "tick_hz = 120"
-    assert "# VISE configuration - user comment, keep me!" in edited
-    assert "enable_overlay = true   # overlay on by default" in edited
-    assert 'token = "ab#cd;ef"' in edited
+    monkeypatch.setattr(updater, "fetch_latest_release", fetch)
+    window.update_active()
+    settle(window)
+    assert threads == [True]
+    assert runners.inspect_install(runner).version == "0.9.10"
 
-    quoted = parse_ini(edited).set_value("dev_bridge", "token", "new#secret;value")
-    reparsed = parse_ini(quoted)
-    assert reparsed.value("dev_bridge", "token") == "new#secret;value"
-    assert reparsed.value("vise", "tick_hz") == "120"
-    assert "# VISE configuration - user comment, keep me!" in quoted
 
-    # Atomic save (temp + replace) as the UI does.
-    tmp_ini = ini_path.with_name("vise.ini.tmp")
-    tmp_ini.write_text(quoted, encoding="utf-8", newline="")
-    os.replace(tmp_ini, ini_path)
-    saved = ini_path.read_text(encoding="utf-8")
-    assert parse_ini(saved).value("vise", "tick_hz") == "120"
-    assert "# VISE configuration - user comment, keep me!" in saved
+def test_update_all_only_outdated_and_legacy_manifest(window, make_runner, monkeypatch):
+    first = window.active_runner
+    data = json.loads((first.runner_dir / "vise-bundle.json").read_text())
+    data["schema"] = "vise.runner_bundle.v1"
+    (first.runner_dir / "vise-bundle.json").write_text(json.dumps(data))
+    second = make_runner("second", version="0.9.7")
+    current = make_runner("current", version="0.9.10")
+    window.add_runner(second)
+    window.add_runner(current)
+    offline_update(window, monkeypatch)
+    window.refresh_views()
+    assert window.overview.update_all_button.isVisible()
+    assert "(2)" in window.overview.update_all_button.text()
+    current_bytes = (current / "vise-bundle.json").read_bytes()
+    window.update_all()
+    settle(window)
+    assert all(runners.inspect_install(i.runner_dir).version == "0.9.10" for i in window.installs)
+    assert (current / "vise-bundle.json").read_bytes() == current_bytes
+    assert not window.overview.update_all_button.isVisible()
 
-    # 3. Toggle plugins, scripts and the proxy -------------------------------------
-    plugins = {item.name: item for item in list_plugins(runner)}
-    assert set(plugins) == {
-        "hello.asi",
-        "vise-menu.asi",
-        "vise-luau.asi",
-        "extra.asi",
-        "old.asi",
-    }
-    assert plugins["extra.asi"].enabled is True
-    assert plugins["old.asi"].enabled is False
 
-    toggled = toggle_plugin(runner, "extra.asi", False)
-    assert toggled.name == "extra.asi"
-    assert toggled.enabled is False
-    assert (runner / "plugins" / ".disabled" / "extra.asi").is_file()
-    assert not (runner / "plugins" / "extra.asi").exists()
-    assert {p.name: p.enabled for p in list_plugins(runner)}["extra.asi"] is False
+def test_update_all_continues_after_one_running_runner(window, make_runner, monkeypatch):
+    blocked = window.active_runner.runner_dir
+    second = make_runner("second")
+    window.add_runner(second)
+    offline_update(window, monkeypatch)
+    monkeypatch.setattr(updater, "find_running_runner_processes", lambda path: ["larp.exe"] if path == blocked else [])
+    window.update_all()
+    settle(window)
+    assert runners.inspect_install(blocked).version == "0.9.8"
+    assert runners.inspect_install(second).version == "0.9.10"
+    assert "Close the game" in window.last_error
 
-    toggled = toggle_plugin(runner, "extra.asi", True)
-    assert toggled.enabled is True
-    assert (runner / "plugins" / "extra.asi").is_file()
-    assert not (runner / "plugins" / ".disabled" / "extra.asi").exists()
 
-    with pytest.raises(ModToggleError):
-        toggle_plugin(runner, "../vise_core.dll", True)
-    assert (runner / "vise_core.dll").is_file()
+def test_force_reinstall_even_when_current(window, monkeypatch):
+    offline_update(window, monkeypatch)
+    window.update_active()
+    settle(window)
+    calls = []
+    monkeypatch.setattr(updater, "perform_update", lambda plan, **kwargs: calls.append(plan.needs_update) or UpdateResult(ok=True))
+    window.update_active(force=True)
+    settle(window)
+    assert calls == [True]
 
-    scripts = {item.name: item for item in list_scripts(runner)}
-    # scripts/lib/** modules must not be listed.
-    assert set(scripts) == {"example.luau", "second.luau", "off.luau"}
-    assert scripts["second.luau"].enabled is True
-    assert scripts["off.luau"].enabled is False
 
-    toggled_script = toggle_script(runner, "second.luau", False)
-    assert toggled_script.name == "second.luau"
-    assert toggled_script.enabled is False
-    assert (runner / "scripts" / ".disabled" / "second.luau").is_file()
-    assert toggle_script(runner, "second.luau", True).enabled is True
-    assert (runner / "scripts" / "second.luau").is_file()
+@pytest.mark.parametrize("operation", ["update", "uninstall"])
+def test_running_process_guard_prevents_mutation(window, monkeypatch, operation):
+    calls = []
+    window.release = release()
+    monkeypatch.setattr(updater, "find_running_runner_processes", lambda path: ["larp.exe (42)"])
+    monkeypatch.setattr(updater, "perform_update", lambda *a, **kw: calls.append("update"))
+    monkeypatch.setattr(updater, "uninstall_vise", lambda *a, **kw: calls.append("uninstall"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.Yes)
+    (window.update_active if operation == "update" else window.uninstall_active)()
+    settle(window)
+    assert calls == []
+    assert "Close the game" in window.last_error
+    assert "larp.exe" in window.last_error
 
-    assert is_proxy_enabled(runner) is True
-    assert set_proxy_enabled(runner, False) is False
-    assert (runner / "xinput1_4.dll.off").is_file()
+
+def test_real_uninstall_keeps_user_files(window, monkeypatch):
+    runner = window.active_runner.runner_dir
+    user_mod = runner / "plugins" / "user-mod.asi"
+    user_mod.write_bytes(b"user")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.Yes)
+    window.uninstall_active()
+    settle(window)
+    assert not (runner / "vise_core.dll").exists()
     assert not (runner / "xinput1_4.dll").exists()
-    assert set_proxy_enabled(runner, True) is True
-    assert (runner / "xinput1_4.dll").is_file()
-    assert not (runner / "xinput1_4.dll.off").exists()
-
-    # 4. Presets, radio group and conflict detection --------------------------------
-    presets = {preset.id: preset for preset in scan_presets(mods_root)}
-    assert set(presets) == {"quiet-wanted", "loud-wanted", "drift"}
-    assert presets["quiet-wanted"].enabled is True
-    assert presets["loud-wanted"].enabled is False
-    assert presets["drift"].enabled is False
-    assert presets["quiet-wanted"].group == "wanted-witness"
-    assert presets["loud-wanted"].group == "wanted-witness"
-    assert presets["drift"].group == ""
-    assert presets["quiet-wanted"].relative_dir == "patches/quiet-wanted"
-    assert presets["quiet-wanted"].missing_patches == []
-    assert presets["loud-wanted"].conflicts_with == ["quiet-wanted"]
-
-    conflicts_all = detect_patch_conflicts(mods_root)
-    # tools/vpatch_check.py semantics: each writer is compared with the
-    # immediately preceding writer for the same (path, field), so in sorted
-    # load order (standalone-tune 50, quiet-wanted 100, loud-wanted 110) the
-    # pairs are standalone/quiet and quiet/loud.
-    assert [(c.mod_a, c.mod_b) for c in conflicts_all] == [
-        ("standalone-tune", "quiet-wanted"),
-        ("quiet-wanted", "loud-wanted"),
-    ]
-    for conflict in conflicts_all:
-        assert conflict.target == "common:/data/tune/wanted.meta"
-        assert conflict.path == "WitnessInformation/NumWitnesses"
-        assert conflict.field == "#text"
-        assert conflict.detail == "set_text"
-
-    conflicts_enabled = detect_patch_conflicts(mods_root, enabled_only=True)
-    assert [(c.mod_a, c.mod_b) for c in conflicts_enabled] == [
-        ("standalone-tune", "quiet-wanted")
-    ]
-
-    docs = [
-        (
-            "mods/patches/quiet-wanted/quiet.vpatch.json",
-            json.loads((mods_root / "patches" / "quiet-wanted" / "quiet.vpatch.json").read_text(encoding="utf-8")),
-        ),
-        (
-            "mods/patches/loud-wanted/loud.vpatch.json",
-            json.loads((mods_root / "patches" / "loud-wanted" / "loud.vpatch.json").read_text(encoding="utf-8")),
-        ),
-        (
-            "mods/patches/standalone.vpatch.json",
-            json.loads((mods_root / "patches" / "standalone.vpatch.json").read_text(encoding="utf-8")),
-        ),
-    ]
-    direct_conflicts = patch_conflicts(docs)
-    assert [(c.mod_a, c.mod_b) for c in direct_conflicts] == [
-        ("standalone-tune", "quiet-wanted"),
-        ("quiet-wanted", "loud-wanted"),
-    ]
-
-    refreshed = {preset.id: preset for preset in set_preset_enabled(mods_root, "loud-wanted", True)}
-    assert refreshed["loud-wanted"].enabled is True
-    assert refreshed["quiet-wanted"].enabled is False
-    assert refreshed["drift"].enabled is False
-
-    state_path = mods_root / ".vise_presets.json"
-    assert state_path.is_file()
-    raw_state = state_path.read_text(encoding="utf-8")
-    state = json.loads(raw_state)
-    assert state["schema"] == "vise.xml_preset_state.v1"
-    assert state["enabled"]["loud-wanted"] is True
-    assert state["enabled"]["quiet-wanted"] is False
-    assert list(state["enabled"]) == sorted(state["enabled"])
-    assert ", " not in raw_state
-    assert '": ' not in raw_state
-
-    rescanned = {preset.id: preset for preset in scan_presets(mods_root)}
-    assert rescanned["loud-wanted"].enabled is True
-    assert rescanned["quiet-wanted"].enabled is False
-
-    # 5. Tail and filter the log ---------------------------------------------------
-    log_path = runner / "vise.log"
-    tailer = LogTailer(log_path)
-    initial = tailer.poll()
-    assert len(initial) == 9
-    assert [line.number for line in initial] == list(range(1, 10))
-    assert [line.level for line in initial] == [
-        "INFO",
-        "INFO",
-        "DEBUG",
-        "INFO",
-        "WARN",
-        "ERROR",
-        "INFO",
-        "INFO",
-        "WARN",
-    ]
-    assert initial[3].plugin == "vise-vfs"
-    assert initial[4].plugin == "vise-vfs"
-    assert initial[5].plugin == "vise-menu"
-    assert "rescan complete" in initial[3].message
-
-    parsed = parse_log_line("[ERROR] [vise-menu] boom", 42)
-    assert parsed.number == 42
-    assert parsed.level == "ERROR"
-    assert parsed.plugin == "vise-menu"
-    assert "boom" in parsed.message
-
-    with log_path.open("a", encoding="utf-8", newline="") as handle:
-        handle.write("[WARN] [vise-vfs] hot reload detected\n")
-    appended = tailer.poll()
-    assert len(appended) == 1
-    assert appended[0].number == 10
-    assert appended[0].level == "WARN"
-    assert appended[0].plugin == "vise-vfs"
-    assert "hot reload detected" in appended[0].raw
-
-    # Partial last line is buffered until the newline arrives.
-    with log_path.open("a", encoding="utf-8", newline="") as handle:
-        handle.write("[ERROR] [vise-luau] partial line")
-    assert tailer.poll() == []
-    with log_path.open("a", encoding="utf-8", newline="") as handle:
-        handle.write(" complete\n")
-    completed = tailer.poll()
-    assert len(completed) == 1
-    assert completed[0].raw == "[ERROR] [vise-luau] partial line complete"
-    assert completed[0].level == "ERROR"
-    assert completed[0].plugin == "vise-luau"
-
-    tail = tailer.read_tail(max_lines=3)
-    assert len(tail) == 3
-    assert tail[-1].number == 11
-    assert tail[-1].raw == "[ERROR] [vise-luau] partial line complete"
-
-    all_lines = LogTailer(log_path).read_tail(1000)
-    assert len(all_lines) == 11
-    assert [line.number for line in filter_lines(all_lines, levels={"warn"})] == [5, 9, 10]
-    assert [line.number for line in filter_lines(all_lines, plugins={"vise-vfs"})] == [4, 5, 10]
-    assert [line.number for line in filter_lines(all_lines, search="wanted.vpatch.json")] == [5]
-    assert [line.number for line in filter_lines(all_lines, search=r"patch '.*' target", regex=True)] == [5]
-
-    try:
-        bad_regex = filter_lines(all_lines, search="(", regex=True)
-    except Exception as exc:  # invalid regex: either empty result or LogTailError
-        assert exc.__class__.__name__ == "LogTailError"
-    else:
-        assert bad_regex == []
-
-    assert log_summary(all_lines) == {
-        "total": 11,
-        "ERROR": 2,
-        "WARN": 3,
-        "INFO": 5,
-        "DEBUG": 1,
-        "TRACE": 0,
-        "OTHER": 0,
-    }
-
-    # 6. Export and verify the sanitized bug report bundle -------------------------
-    now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
-    report_name = default_report_name(runner, now=now)
-    assert report_name == "vise-report-runner-20261224-120000.zip"
-
-    dest = tmp_path / "reports" / report_name
-    exported = export_bug_report(runner, dest, now=now, extra_notes="e2e note")
-    assert Path(exported) == dest
-    assert dest.is_file()
-
-    with zipfile.ZipFile(dest) as archive:
-        names = set(archive.namelist())
-        assert {"vise.log", "vise-bundle.json", "report.json"} <= names
-        assert "vise.ini" not in names
-
-        log_text = archive.read("vise.log").decode("utf-8")
-        manifest = json.loads(archive.read("vise-bundle.json").decode("utf-8"))
-        report = json.loads(archive.read("report.json").decode("utf-8"))
-
-    home = Path.home()
-    assert str(home) not in log_text
-    assert "%USERPROFILE%" in log_text
-    assert "super-secret-token" not in log_text
-    assert "sk-live-secret" not in log_text
-    assert "REDACTED" in log_text
-
-    assert manifest["schema"] == "vise.bundle_manifest.v1"
-    assert manifest["version"] == "0.9.8"
-
-    assert report["schema"] == DEFAULT_REPORT_SCHEMA == "vise.report_bundle.v1"
-    assert report["app_version"] == APP_VERSION == "1.0.0"
-    assert report["notes"] == "e2e note"
-    for key in (
-        "generated_at",
-        "runner_dir",
-        "log_summary",
-        "bundled_manifest",
-        "active_plugins",
-        "disabled_plugins",
-        "active_scripts",
-        "disabled_scripts",
-        "presets",
-        "preset_conflicts",
-        "files",
-    ):
-        assert key in report, f"missing report key {key}"
-
-    generated = datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00"))
-    assert generated == now
-    assert generated.tzinfo is not None
-
-    if str(home) in str(runner):
-        assert str(home) not in report["runner_dir"]
-        assert "%USERPROFILE%" in report["runner_dir"]
-
-    assert report["bundled_manifest"]["version"] == "0.9.8"
-    assert report["log_summary"]["total"] == 11
-    assert report["log_summary"]["ERROR"] == 2
-
-    assert "extra.asi" in _basenames(report["active_plugins"])
-    assert "old.asi" in _basenames(report["disabled_plugins"])
-    assert "second.luau" in _basenames(report["active_scripts"])
-    assert "off.luau" in _basenames(report["disabled_scripts"])
-
-    report_presets = {item["id"]: item for item in report["presets"]}
-    assert {"quiet-wanted", "loud-wanted", "drift"} <= set(report_presets)
-    assert report_presets["loud-wanted"]["enabled"] is True
-    assert report_presets["quiet-wanted"]["enabled"] is False
-    assert report_presets["loud-wanted"]["group"] == "wanted-witness"
-    assert report_presets["loud-wanted"]["title"] == "Loud Wanted"
-
-    preset_conflicts = report["preset_conflicts"]
-    if isinstance(preset_conflicts, int):
-        assert preset_conflicts >= 0
-    else:
-        assert preset_conflicts is not None
-
-    assert isinstance(report["files"], list)
-    assert any("vise.log" in str(item) for item in report["files"])
+    assert (runner / "vise.ini").exists()
+    assert (runner / "scripts" / "example.luau").exists()
+    assert user_mod.read_bytes() == b"user"
 
 
-def test_detect_runners_and_custom_runner(make_runner, tmp_path: Path) -> None:
-    local = tmp_path / "local"
-    appdata = tmp_path / "appdata"
-    runner_dir = make_runner("local/VIctoryBogdy/launcher/versions/1.0.2.1")
-
-    found = detect_runners(env={"LOCALAPPDATA": str(local), "APPDATA": str(appdata)})
-    matches = [item for item in found if Path(item.runner_dir).resolve() == runner_dir.resolve()]
-    assert len(matches) == 1
-    detected = matches[0]
-    assert detected.launcher == "Bogdy"
-    assert detected.detected_by == "bogdy-versions"
-    assert detected.id
-
-    custom = add_custom_runner(runner_dir)
-    assert custom.is_custom is True
-    assert custom.launcher == "Custom"
-    assert custom.detected_by == "custom"
-    assert re.fullmatch(r"custom-[0-9a-f]{8}", custom.id)
-    assert Path(custom.runner_dir).resolve() == runner_dir.resolve()
-
-    custom_from_exe = add_custom_runner(runner_dir / "larp.exe")
-    assert custom_from_exe.is_custom is True
-    assert Path(custom_from_exe.runner_dir).resolve() == runner_dir.resolve()
-
-    with pytest.raises(RunnerError):
-        add_custom_runner(tmp_path / "not-a-runner")
+def test_cancel_uninstall_does_nothing(window, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.Cancel)
+    window.uninstall_active()
+    assert not window.operation_active
+    assert (window.active_runner.runner_dir / "vise_core.dll").is_file()
 
 
-def test_ini_insert_and_remove_preserve_format(tmp_path: Path) -> None:
-    text = "# head\n[vise]\ntick_hz = 60\n\n[other]\nk = v\n"
-    ini_file = tmp_path / "vise.ini"
-    ini_file.write_text(text, encoding="utf-8", newline="")
-
-    added = parse_ini(text).set_value("vise", "new_key", "yes")
-    assert parse_ini(added).value("vise", "new_key") == "yes"
-    assert "# head" in added
-    assert "tick_hz = 60" in added
-    assert "[other]\nk = v" in added
-
-    removed = parse_ini(added).remove("vise", "new_key")
-    assert parse_ini(removed).value("vise", "new_key") is None
-    assert removed == text
+def test_failed_update_reported_and_controls_restored(window, monkeypatch):
+    window.release = release()
+    monkeypatch.setattr(updater, "perform_update", lambda *a, **kw: UpdateResult(ok=False, error="Download unavailable"))
+    window.update_active()
+    settle(window)
+    assert "Download unavailable" in window.last_error
+    assert window.stack.isEnabled()
+    assert not window.operation_active
 
 
-def test_proxy_toggle_refuses_to_clobber_existing_proxy(make_runner) -> None:
-    runner = make_runner("proxy-runner")
-    assert set_proxy_enabled(runner, False) is False
-    assert (runner / "xinput1_4.dll.off").is_file()
+def test_release_checks_in_worker_and_manager_banner(window, monkeypatch):
+    threads = []
 
-    third_party = runner / "xinput1_4.dll"
-    third_party.write_bytes(b"MZ third-party proxy")
-    before = third_party.read_bytes()
+    def checked(value):
+        threads.append(QThread.currentThread() != QApplication.instance().thread())
+        return value
 
-    with pytest.raises(ModToggleError):
-        set_proxy_enabled(runner, True)
-
-    assert third_party.read_bytes() == before
-    assert (runner / "xinput1_4.dll.off").is_file()
-
-
-def test_sanitize_text_redacts_home_and_secrets(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    text = (
-        f"config at {home}\\vise.ini\n"
-        "other user at C:\\Users\\OtherUser\\AppData\\VISE\n"
-        "posix /home/alice/vise.ini and /Users/bob/vise.ini\n"
-        "token = abc123\n"
-        "Authorization: Bearer xyz789\n"
-    )
-    sanitized = sanitize_text(text, home=home)
-
-    assert str(home) not in sanitized
-    assert "OtherUser" not in sanitized
-    assert "alice" not in sanitized
-    assert "bob" not in sanitized
-    assert "%USERPROFILE%" in sanitized
-    assert "abc123" not in sanitized
-    assert "xyz789" not in sanitized
-    assert "REDACTED" in sanitized
-    assert sanitize_text(sanitized, home=home) == sanitized
+    monkeypatch.setattr(updater, "fetch_latest_release", lambda: checked(release()))
+    monkeypatch.setattr(self_update, "fetch_latest_manager_release", lambda: checked(manager_release()))
+    window.check_updates()
+    settle(window)
+    assert threads == [True, True]
+    assert window.overview.manager_banner.isVisible()
+    assert window.manager_indicator.isVisible()
+    window.dismiss_manager_update()
+    assert not window.overview.manager_banner.isVisible()
+    assert window.manager_indicator.isVisible()
+    window.show_manager_update()
+    assert window.overview.manager_banner.isVisible()
 
 
-def test_ui_self_test_offscreen_when_available(make_runner) -> None:
-    main_file = ROOT / "vise_manager" / "__main__.py"
-    if not main_file.is_file():
-        pytest.skip("vise_manager/__main__.py is not available yet")
-    runner = make_runner("ui-runner")
-    env = dict(os.environ)
-    env["QT_QPA_PLATFORM"] = "offscreen"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+def test_manager_check_independent_of_bundle_failure(window, monkeypatch):
+    monkeypatch.setattr(updater, "fetch_latest_release", lambda: (_ for _ in ()).throw(OSError("Offline")))
+    monkeypatch.setattr(self_update, "fetch_latest_manager_release", manager_release)
+    window.check_updates()
+    settle(window)
+    assert window.manager_release.version == "1.0.1"
+    assert "Offline" in window.last_error
 
-    probe = subprocess.run(
-        [sys.executable, "-c", "import vise_manager.ui, vise_manager.app"],
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if probe.returncode != 0:
-        pytest.skip("vise_manager.ui is not importable yet: " + probe.stderr.strip()[-300:])
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "vise_manager", "--self-test", "--runner", str(runner)],
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "self-test OK" in proc.stdout
+def test_manager_self_update_stages_on_worker_and_launches_helper(window, monkeypatch, tmp_path):
+    window.set_manager_release(manager_release())
+    threads = []
+    helper = tmp_path / "apply.cmd"
+    monkeypatch.setattr(self_update, "is_frozen_app", lambda: True)
+
+    def stage(info, **kw):
+        threads.append(QThread.currentThread() != QApplication.instance().thread())
+        kw["progress"]("Verified update")
+        return self_update.SelfUpdateResult(ok=True, helper_script=helper)
+
+    launches = []
+    closes = []
+    monkeypatch.setattr(self_update, "stage_manager_update", stage)
+    monkeypatch.setattr(self_update, "launch_self_update_helper", lambda path: launches.append(path))
+    original_close = window.close
+    monkeypatch.setattr(window, "close", lambda: closes.append(True))
+    window.update_manager()
+    settle(window)
+    assert threads == [True]
+    assert launches == [helper]
+    assert closes
+    monkeypatch.setattr(window, "close", original_close)
+
+
+def test_manager_failed_staging_does_not_launch(window, monkeypatch):
+    window.set_manager_release(manager_release())
+    monkeypatch.setattr(self_update, "is_frozen_app", lambda: True)
+    monkeypatch.setattr(self_update, "stage_manager_update", lambda *a, **kw: self_update.SelfUpdateResult(error="Download failed"))
+    calls = []
+    monkeypatch.setattr(self_update, "launch_self_update_helper", lambda path: calls.append(path))
+    window.update_manager()
+    settle(window)
+    assert not calls
+    assert "Download failed" in window.last_error
+
+
+def test_plugin_script_proxy_toggles_and_filters(window):
+    page = window.mods_page
+    original_switch = page.switches["hello.asi"]
+    page.switches["hello.asi"].click()
+    assert page.switches["hello.asi"] is original_switch
+    assert not next(p for p in mods.list_plugins(window.active_runner.runner_dir) if p.name == "hello.asi").enabled
+    page.switches["example.luau"].click()
+    assert not mods.list_scripts(window.active_runner.runner_dir)[0].enabled
+    window.overview.proxy_switch.click()
+    assert not runners.inspect_install(window.active_runner.runner_dir).enabled
+    window.overview.proxy_switch.click()
+    assert runners.inspect_install(window.active_runner.runner_dir).enabled
+    page.filters.setCurrentIndex(2)
+    assert set(page.switches) == {"example.luau"}
+    page.search.setText("missing")
+    assert not page.switches
+    page.search.clear()
+    assert len(page.switches) == 1
+
+
+@pytest.mark.parametrize("suffix,destination", [(".asi", "plugins"), (".luau", "scripts"), (".dgtex", "mods/textures"), (".vpatch.json", "mods/patches"), (".ztd", "mods/stream")])
+def test_drop_install_routes_supported_files(window, tmp_path, suffix, destination):
+    source = tmp_path / ("new-mod" + suffix)
+    source.write_bytes(b"mod data")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(source))])
+    enter = QDragEnterEvent(QPoint(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+    window.mods_page.dropzone.dragEnterEvent(enter)
+    assert enter.isAccepted()
+    drop = QDropEvent(QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+    window.mods_page.dropzone.dropEvent(drop)
+    settle(window)
+    assert drop.isAccepted()
+    assert (window.active_runner.runner_dir / destination / source.name).read_bytes() == b"mod data"
+
+
+def test_zip_mod_pack_install_and_existing_file_protection(window, tmp_path):
+    source = tmp_path / "mod-pack.zip"
+    with zipfile.ZipFile(source, "w") as zf:
+        zf.writestr("plugins/custom.asi", b"mod")
+        zf.writestr("scripts/custom.luau", "print('hello')")
+    window.mods_page.install_files([str(source)])
+    settle(window)
+    assert "custom.asi" in window.mods_page.switches
+    assert "custom.luau" in window.mods_page.switches
+    window.mods_page.install_files([str(source)])
+    settle(window)
+    assert "already exists" in window.last_error
+
+
+def test_presets_mutual_exclusion_conflict_details_and_toggle(window, monkeypatch):
+    root = window.active_runner.runner_dir
+    write_presets(root)
+    page = window.presets_page
+    page.refresh()
+    assert len(page.presets) == 4
+    assert len(page.conflicts) == 1
+    window.navigate(2)
+    assert page.warning.isVisible()
+    assert page.conflicts[0].target == "common:/data/weather.meta"
+    page.switches["grip"].click()
+    enabled = {p.id for p in presets.scan_presets(root / "mods") if p.enabled}
+    assert "grip" in enabled and "drift" not in enabled
+    page.switches["night"].click()
+    assert not page.conflicts
+    assert not page.warning.isVisible()
+    page.switches["night"].click()
+    inspected = []
+    monkeypatch.setattr(QDialog, "exec_", lambda dialog: inspected.append(dialog.windowTitle()))
+    page.show_conflicts()
+    assert inspected == ["Patch conflicts"]
+
+
+def test_missing_patch_information(window):
+    root = window.active_runner.runner_dir
+    write_presets(root)
+    (root / "mods/patches/drift/tune.vpatch.json").unlink()
+    window.presets_page.refresh()
+    assert next(p for p in window.presets_page.presets if p.id == "drift").missing_patches == ["tune.vpatch.json"]
+
+
+def test_guided_and_raw_lossless_round_trip(window):
+    page = window.settings_page
+    path = page.path
+    original = '\ufeff; preserved\r\n[vise]\r\ntick_hz = 60 ; keep\r\nlog_level = info\nunknown = "a#b;c"\r\n[overlay]\r\ncustom = unchanged\r\n'
+    path.write_bytes(original.encode("utf-8"))
+    page.revert()
+    page.controls[("vise", "tick_hz")].setValue(90)
+    assert page.dirty
+    assert "tick_hz = 90 ; keep\r\n" in page.document.text
+    page.tabs.setCurrentIndex(1)
+    assert "tick_hz = 90" in page.raw_editor.toPlainText()
+    page.raw_editor.setPlainText(page.raw_editor.toPlainText().replace("log_level = info", "log_level = debug"))
+    assert page.save()
+    saved = read_text_preserving(path)
+    assert saved == original.replace("tick_hz = 60", "tick_hz = 90").replace("log_level = info", "log_level = debug")
+    page.tabs.setCurrentIndex(0)
+    assert page.controls[("vise", "log_level")].currentText() == "debug"
+    assert not page.dirty
+    page.controls[("vise", "tick_hz")].setValue(120)
+    page.revert()
+    assert page.controls[("vise", "tick_hz")].value() == 90
+
+
+@pytest.mark.parametrize("text", ["[vise]\r\nx = 1\r\n", "\ufeff[custom]\nx=1\r\ny=2", "# first\n\n[vise]\r\n", "", "[vise]\nx=1"])
+def test_raw_noop_preserves_bytes(text):
+    visible = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    assert merge_editor_text(text, visible) == text
+
+
+def test_raw_append_to_unterminated_file_keeps_line_boundary():
+    assert merge_editor_text("[vise]\r\nx=1", "[vise]\nx=1\ny=2\n") == "[vise]\r\nx=1\r\ny=2\r\n"
+
+
+def test_unsaved_drafts_survive_runner_switch(window, make_runner):
+    first = window.active_runner
+    page = window.settings_page
+    page.set_value("vise", "tick_hz", "90")
+    second = make_runner("second")
+    window.add_runner(second)
+    page.set_value("vise", "tick_hz", "120")
+    window.select_runner(first.id)
+    settle(window)
+    assert page.document.value("vise", "tick_hz") == "90"
+    assert page.has_unsaved()
+    assert page.save_all()
+    assert IniDocument(read_text_preserving(first.runner_dir / "vise.ini")).value("vise", "tick_hz") == "90"
+    assert IniDocument(read_text_preserving(second / "vise.ini")).value("vise", "tick_hz") == "120"
+    assert not page.has_unsaved()
+
+
+def test_external_ini_change_never_silently_overwritten(window):
+    page = window.settings_page
+    page.set_value("vise", "tick_hz", "90")
+    page.path.write_text("[vise]\ntick_hz = 120\n")
+    assert not page.save()
+    assert "outside Manager" in window.last_error
+    assert "120" in page.path.read_text()
+    page.revert()
+    assert page.document.value("vise", "tick_hz") == "120"
+
+
+def test_logs_filter_search_tail_pause_and_rotation(window):
+    page = window.logs_page
+    window.navigate(4)
+    settle(window)
+    assert page.lines
+    page.filters.setCurrentIndex(1)
+    assert all(line.level == "ERROR" for line in page.filtered_lines)
+    page.filters.setCurrentIndex(2)
+    assert all(line.level == "WARN" for line in page.filtered_lines)
+    page.filters.setCurrentIndex(3)
+    assert all(line.level == "INFO" for line in page.filtered_lines)
+    page.filters.setCurrentIndex(0)
+    page.search.setText("vise-vfs")
+    assert all("vise-vfs" in line.raw for line in page.filtered_lines)
+    page.search.clear()
+    count = len(page.lines)
+    path = window.active_runner.runner_dir / "vise.log"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("[INFO] Live appended line\n")
+    page.live.setChecked(False)
+    page.poll()
+    settle(window)
+    assert len(page.lines) == count
+    page.live.setChecked(True)
+    page.poll()
+    settle(window)
+    assert len(page.lines) == count + 1
+    assert "Live appended line" in page.viewer.toPlainText()
+    path.write_text("[WARN] Rotated log\n")
+    page.poll()
+    settle(window)
+    assert len(page.lines) == 1
+    assert "Rotated log" in page.viewer.toPlainText()
+
+
+def test_support_export_real_archive(window, tmp_path):
+    destination = tmp_path / "support.zip"
+    window.logs_page.export_bundle(destination)
+    settle(window)
+    with zipfile.ZipFile(destination) as archive:
+        assert {"report.json", "vise.log", "vise-bundle.json"} <= set(archive.namelist())
+        assert "vise.ini" not in archive.namelist()
+        report = json.loads(archive.read("report.json"))
+        assert report["schema"] == "vise.report_bundle.v1"
+        assert "hello.asi" in report["active_plugins"]
+    assert str(destination) in window.activity_text.full_text
+
+
+def test_real_detection_populates_shell(qapp, monkeypatch, make_runner, tmp_path):
+    from vise_manager.settings import ManagerSettings
+    from vise_manager.ui.main_window import MainWindow
+    path = make_runner("local/VIctoryBogdy/launcher/versions/3.0.0")
+    detect = runners.detect_runners
+    monkeypatch.setattr(runners, "detect_runners", lambda: detect({"LOCALAPPDATA": str(tmp_path / "local")}))
+    w = MainWindow(ManagerSettings(), persist_settings=False)
+    settle(w)
+    assert w.active_runner.launcher == "Bogdy"
+    assert w.active_runner.runner_dir == path
+    assert "3.0.0" in w.runner_combo.currentText()
+    w.close()
+
+
+def test_task_exception_recovers_window(window):
+    def fail(progress):
+        raise OSError("The destination is read only")
+
+    window.run_task("Install", fail, mutate=True)
+    settle(window)
+    assert not window.operation_active
+    assert window.stack.isEnabled()
+    assert "read only" in window.last_error
+
+
+def test_config_close_cancel_and_save(window, monkeypatch):
+    page = window.settings_page
+    page.set_value("vise", "tick_hz", "100")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.Cancel)
+    window.close()
+    assert window.isVisible()
+    assert page.dirty
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.Save)
+    window.close()
+    settle(window)
+    assert IniDocument(read_text_preserving(page.path)).value("vise", "tick_hz") == "100"
+    assert not page.has_unsaved()

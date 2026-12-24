@@ -14,6 +14,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import traceback
 from typing import Sequence
@@ -62,6 +63,8 @@ def _set_windows_app_id() -> None:
 
 def _create_application():
     """Create (or return) the styled ``QApplication``."""
+    if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"))
     from PyQt5.QtWidgets import QApplication
 
     from .ui import theme
@@ -101,6 +104,8 @@ def _run_self_test(app, runner: str | None) -> int:
         window.show()
         app.processEvents()
         app.processEvents()
+        if not window.tasks.wait_for_idle(15000):
+            raise RuntimeError("Background file reads did not finish during self-test")
         window.close()
         app.processEvents()
         print("self-test OK", flush=True)
@@ -122,6 +127,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{APP_NAME} {APP_VERSION}", flush=True)
         return 0
 
+    if args.self_test:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     _set_windows_app_id()
     app = _create_application()
 
