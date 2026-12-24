@@ -1,3 +1,5 @@
+#include "../src/phone_page_layout.hpp"
+
 #include <vise/offline_core.hpp>
 #include <vise/plugin_worker.hpp>
 #include <vise/profile.hpp>
@@ -24,6 +26,17 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+namespace {
+using vise::core::phone_page_layout;
+constexpr auto exact_fit = phone_page_layout(10, 16, 6, 2, 0);
+static_assert(exact_fit.page_count == 1 && exact_fit.total() == 16 && exact_fit.stock == 10);
+constexpr auto phone_overflow = phone_page_layout(10, 16, 7, 0, 1);
+static_assert(phone_overflow.offset == 6 && phone_overflow.total() == 1 && phone_overflow.stock == 0);
+constexpr auto phone_restored = phone_page_layout(10, 16, 7, 0, 0);
+static_assert(phone_restored.total() == 16 && phone_restored.stock == 10 && phone_restored.custom == 6);
+static_assert(phone_page_layout(10, 16, 0, 0, 1).total() == 10);
+} // namespace
 
 extern "C" int vise_core_runtime_c11_header_check(void);
 

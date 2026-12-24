@@ -1,4 +1,5 @@
 #include <vise/game_ui_runtime.hpp>
+#include "phone_page_layout.hpp"
 
 #include <vise/fault_guard.hpp>
 #include <vise/game_input_pad.hpp>
@@ -7566,18 +7567,10 @@ struct PhoneTileSpec {
 };
 
 struct PhonePagePlan {
+    PhonePageLayout layout{};
     bool paged = false;
     bool cycling = false;
-    uint32_t page_size = 0u;
-    uint32_t page_count = 1u;
-    uint32_t page_index = 0u;
-    uint32_t visible_slots = 0u;
     uint32_t alloc_slots = 0u;
-    uint32_t pager_label_hash = 0u;
-    // Full pages: the grid slot of tiles[0] (after the stock tiles on the
-    // first page, 0 on later ones) and how many of ours the first page has.
-    uint32_t first_slot = 0u;
-    uint32_t first_page_apps = 0u;
     std::array<PhoneTileSpec, phone_grid_max_items> tiles{};
 };
 
@@ -7680,13 +7673,6 @@ void phone_build_page_plan(
     const uint32_t free_slots = clamped_room > stock_count ? clamped_room - stock_count : 0u;
     if (clamped_room == 0u)
         return;
-    if (eligible_count == 0u) {
-        // None of ours to show (a removal while paged): page 1 with the stock
-        // tiles alone. A refill counts from first_slot, so 0 would empty it.
-        plan.first_slot = stock_count;
-        return;
-    }
-
     auto make_app_spec = [](const GameUiRuntime::PhoneApp& app) noexcept -> PhoneTileSpec {
         PhoneTileSpec spec{};
         spec.app_id = app.id;
@@ -7706,35 +7692,12 @@ void phone_build_page_plan(
     // page holds one tile fewer for each and parks those wrappers out of sight
     // (phone_turn_page). Down on the bottom row and Up on the top row turn the
     // pages (phone_nav_tick).
-    const std::size_t first = std::min<std::size_t>(eligible_count, free_slots);
-    const std::size_t rest = eligible_count - first;
-    const uint32_t full = clamped_room - std::min(faded_stock, clamped_room - 1u);
-    const uint32_t page_count =
-        1u + static_cast<uint32_t>((rest + static_cast<std::size_t>(full) - 1u) /
-                                   static_cast<std::size_t>(full));
-    const uint32_t page_index = std::min(requested_page, page_count - 1u);
-    plan.paged = page_count > 1u;
-    plan.cycling = false;
-    plan.page_size = full;
-    plan.page_count = page_count;
-    plan.page_index = page_index;
-    plan.first_page_apps = static_cast<uint32_t>(first);
-    // With more than one page every free slot gets a parked wrapper inside
-    // the fill window, so page turns never allocate.
-    plan.alloc_slots = plan.paged ? free_slots : static_cast<uint32_t>(first);
-    if (page_index == 0u) {
-        plan.first_slot = stock_count;
-        plan.visible_slots = static_cast<uint32_t>(first);
-        for (std::size_t i = 0u; i < first; ++i)
-            plan.tiles[i] = make_app_spec(eligible[i]);
-        return;
-    }
-    const std::size_t from = first + static_cast<std::size_t>(page_index - 1u) * full;
-    const std::size_t shown = std::min<std::size_t>(full, eligible_count - from);
-    plan.first_slot = 0u;
-    plan.visible_slots = static_cast<uint32_t>(shown);
-    for (std::size_t i = 0u; i < shown; ++i)
-        plan.tiles[i] = make_app_spec(eligible[from + i]);
+    plan.layout = phone_page_layout(
+        stock_count, clamped_room, static_cast<uint32_t>(eligible_count), faded_stock, requested_page);
+    plan.paged = plan.layout.page_count > 1u;
+    plan.alloc_slots = plan.paged ? free_slots : plan.layout.first_custom;
+    for (uint32_t i = 0u; i < plan.layout.custom; ++i)
+        plan.tiles[i] = make_app_spec(eligible[plan.layout.offset + i]);
 }
 
 bool phone_write_tile_fields(
@@ -7859,7 +7822,7 @@ void phone_commit_page_state(
     const bool was_cycling = runtime.phone_pages.cycling;
     for (auto& app : runtime.phone_apps)
         app.added = false;
-    const uint32_t shown = std::min(landed_visible, plan.visible_slots);
+    const uint32_t shown = std::min(landed_visible, plan.layout.custom);
     for (uint32_t i = 0u; i < shown; ++i) {
         const auto& tile = plan.tiles[i];
         if (tile.is_pager)
@@ -7877,14 +7840,14 @@ void phone_commit_page_state(
     runtime.phone_pages.grid_room = grid_room;
     runtime.phone_pages.allocated_slots = allocated_slots;
     runtime.phone_pages.visible_slots = shown;
-    runtime.phone_pages.page_index = plan.page_index;
-    runtime.phone_pages.page_count = plan.page_count;
-    runtime.phone_pages.page_size = plan.page_size;
+    runtime.phone_pages.page_index = plan.layout.index;
+    runtime.phone_pages.page_count = plan.layout.page_count;
+    runtime.phone_pages.page_size = plan.layout.capacity;
     runtime.phone_pages.pager_label_hash = 0u;
     runtime.phone_pages.pager_icon_key = pager_icon_key;
     runtime.phone_pages.paged = plan.paged;
     runtime.phone_pages.cycling = false;
-    runtime.phone_pages.first_page_apps = plan.first_page_apps;
+    runtime.phone_pages.first_page_apps = plan.layout.first_custom;
     runtime.phone_pages.grid_filled = true;
     if (!was_cycling && runtime.phone_pages.cycling) {
         guard.unlock();
@@ -8252,8 +8215,7 @@ bool phone_turn_page(
     PhonePagePlan plan{};
     phone_build_page_plan(runtime, grid, stock, grid.room, requested_page, pages.pager_icon_key,
                           exclude_id, phone_faded_stock(pages, grid, stock), plan);
-    if (plan.page_index == 0u ? plan.visible_slots > pages.allocated_slots
-                              : plan.visible_slots > wrappers)
+    if (plan.layout.total() > wrappers)
         return false;
 
     bool locked_here = false;
@@ -8279,7 +8241,8 @@ bool phone_turn_page(
     auto saved = pages.stock_saved;
     auto at = pages.fill_slot_at;
     bool order_saved = pages.order_saved;
-    const uint32_t target_count = plan.first_slot + plan.visible_slots;
+    // The VM list includes stock wrappers even when no custom tiles remain.
+    const uint32_t target_count = plan.layout.total();
     std::array<uint64_t, VISE_GAMEUI_PHONE_HOME_MAX> current{};
     for (uint32_t i = 0u; i < wrappers; ++i) {
         if (!phone_read(grid.storage + phone_array_elements + static_cast<uint64_t>(i) * 8u,
@@ -8290,7 +8253,7 @@ bool phone_turn_page(
 
     // Leaving the first page: keep the stock tiles for the way back. The
     // storage is in the fill's order.
-    if (plan.page_index > 0u && !order_saved) {
+    if (plan.layout.index > 0u && !order_saved) {
         for (uint32_t i = 0u; i < stock; ++i) {
             if (!phone_read_tile_fields(grid, i, saved[i]))
                 return false;
@@ -8337,7 +8300,7 @@ bool phone_turn_page(
     for (uint32_t i = 0u; i < wrappers; ++i)
         from[i] = i;
     uint32_t swapped = 0u;
-    if (plan.page_index > 0u) {
+    if (plan.layout.index > 0u) {
         const auto faded = [&](uint32_t k) { return k < stock && saved[k].enabled == 0u; };
         for (uint32_t i = 0u; i < target_count; ++i) {
             if (!faded(from[i]))
@@ -8421,7 +8384,7 @@ bool phone_turn_page(
 
     // Back on the first page: the stock tiles ours covered, each with the dot
     // kept above.
-    if (plan.page_index == 0u && order_saved) {
+    if (plan.layout.index == 0u && order_saved) {
         for (uint32_t k = 0u; k < stock; ++k) {
             if (!saved[k].written)
                 continue;
@@ -8433,8 +8396,8 @@ bool phone_turn_page(
         }
         order_saved = false;
     }
-    for (uint32_t i = 0u; i < plan.visible_slots; ++i) {
-        const uint32_t index = plan.first_slot + i;
+    for (uint32_t i = 0u; i < plan.layout.custom; ++i) {
+        const uint32_t index = plan.layout.stock + i;
         if (!phone_write_slot_in_place(runtime, grid, index, plan.tiles[i], true))
             return false;
         const uint32_t k = from[index];
@@ -8446,7 +8409,7 @@ bool phone_turn_page(
     // A key turn's column waits for the view's focus reset from here on.
     if (column_from >= 0)
         phone_column_publish(runtime, static_cast<uint32_t>(column_from),
-                             plan.page_index > pages.page_index, target_count);
+                             plan.layout.index > pages.page_index, target_count);
 
     // Empty the grid and fill it again; the parked wrappers past the page
     // stay in the storage.
@@ -8464,7 +8427,7 @@ bool phone_turn_page(
         runtime.game.phone_notify_appended(reinterpret_cast<void*>(static_cast<uintptr_t>(grid_field)));
     }
 
-    phone_commit_page_state(runtime, plan, plan.visible_slots, stock, grid.room,
+    phone_commit_page_state(runtime, plan, plan.layout.custom, stock, grid.room,
                             pages.allocated_slots, pages.pager_icon_key);
     const uint32_t covered = keep.now();
 
@@ -8476,7 +8439,7 @@ bool phone_turn_page(
     std::snprintf(line, sizeof(line),
                   "game ui phone: page %u/%u shown (%u custom tiles from slot %u, %u total, "
                   "%u stock covered, %u faded swapped out)",
-                  plan.page_index + 1u, plan.page_count, plan.visible_slots, plan.first_slot,
+                  plan.layout.index + 1u, plan.layout.page_count, plan.layout.custom, plan.layout.stock,
                   target_count, covered, swapped);
     report(runtime, line);
     return true;
@@ -8919,7 +8882,7 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
     // A fill brings fresh stock tiles: it always shows the first page.
     phone_build_page_plan(runtime, grid, stock_count, grid.room, 0u, pager_icon_key, 0u,
                           phone_faded_stock(pages, grid, stock_count), plan);
-    if (plan.visible_slots == 0u) {
+    if (plan.layout.custom == 0u) {
         phone_commit_page_state(runtime, plan, 0u, stock_count, grid.room, allocated_slots,
                                 pager_icon_key);
         return false;
@@ -8927,7 +8890,7 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
 
     bool any = false;
     uint32_t landed_visible = 0u;
-    const uint32_t reuse_count = std::min(allocated_slots, plan.visible_slots);
+    const uint32_t reuse_count = std::min(allocated_slots, plan.layout.custom);
     for (uint32_t i = 0u; i < reuse_count; ++i) {
         PhoneGrid cur{};
         if (!read_phone_grid_bounds(runtime, home, cur))
@@ -8947,7 +8910,7 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
     }
 
     if (landed_visible == reuse_count) {
-        for (uint32_t i = reuse_count; i < plan.visible_slots; ++i) {
+        for (uint32_t i = reuse_count; i < plan.layout.custom; ++i) {
             const char* const failed =
                 append_phone_tile(runtime, home, plan.tiles[i], true, stock_count + i);
             if (failed) {
@@ -8970,7 +8933,7 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
 
     // Pre-allocate any remaining multipage slots as parked GC-tracked wrappers
     // inside the fill window so live page turns never allocate VM objects.
-    if (landed_visible == plan.visible_slots && plan.alloc_slots > allocated_slots) {
+    if (landed_visible == plan.layout.custom && plan.alloc_slots > allocated_slots) {
         for (uint32_t i = allocated_slots; i < plan.alloc_slots; ++i) {
             const char* const failed =
                 append_phone_tile(runtime, home, PhoneTileSpec{}, false, stock_count + i);
@@ -8990,12 +8953,13 @@ bool flush_phone_apps(GameUiRuntime& runtime, uint64_t home) noexcept
         read_phone_grid_bounds(runtime, home, final_grid) ? final_grid.room : grid.room;
     phone_commit_page_state(runtime, plan, landed_visible, stock_count, final_room, allocated_slots,
                             pager_icon_key);
-    if (plan.paged && !plan.cycling && landed_visible == plan.visible_slots) {
+    if (plan.paged && !plan.cycling && landed_visible == plan.layout.custom &&
+        final_grid.count == plan.layout.total()) {
         char line[200] = {};
         std::snprintf(line, sizeof(line),
                       "game ui phone: multipage active page=%u/%u page_size=%u custom_visible=%u total=%u",
-                      plan.page_index + 1u, plan.page_count, plan.page_size, landed_visible,
-                      plan.first_slot + landed_visible);
+                      plan.layout.index + 1u, plan.layout.page_count, plan.layout.capacity, landed_visible,
+                      final_grid.count);
         report(runtime, line);
     }
     return any;
