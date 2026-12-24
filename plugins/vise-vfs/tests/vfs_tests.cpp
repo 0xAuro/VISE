@@ -3342,6 +3342,7 @@ void test_streaming_pool_headroom() {
     push("mrf", 800u, 443u);
     push("zcd", 85000u, 62385u);
     push("ztd", 9000u, 2481u);
+    push("zdd", 24000u, 19500u);
     push("zdr", 172000u, 167897u);
     push("zft", 64600u, 55488u);
     push("ztyp", 7500u, 6308u);
@@ -3351,10 +3352,10 @@ void test_streaming_pool_headroom() {
     const std::string summary = format_addon_pool_headroom_summary(live);
     check(summary ==
               "ztyp=1192/7500 free, zft=9112/64600 free, zdr=4103/172000 free, "
-              "ztd=6519/9000 free, zcd=22615/85000 free, mrf=357/800 free, "
+              "zdd=4500/24000 free, ztd=6519/9000 free, zcd=22615/85000 free, mrf=357/800 free, "
               "zmap=20930/187000 free, zmt=9373/57000 free, "
               "awc=548/2048 free, dat151=52/512 free [LOW]",
-          "addon headroom summary uses the fixed extension order, includes awc/dat151, and skips zfd");
+          "addon headroom summary uses the fixed extension order, includes zdd/awc/dat151, and skips zfd");
 
     std::vector<StreamingPoolEntry> low;
     const auto push_low = [&](const char* ext, uint32_t capacity, uint32_t free_slots) {
