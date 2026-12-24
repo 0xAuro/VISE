@@ -12,11 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Anachronic support (`core/`, `scripts/`, `tools/vise-manager/`):** script blobs in story saves (`vise.save`) now work on runners that have no console runtime and replace the title's own save functions with their code: when the runtime is not found and `hustler_game.dll` is loaded, `install_save_blob_over_title_functions` waits for the runner's nine jumps and leads them through the existing detours. The installers and VISE Manager recognize `Anachronic*` folders, install into `bin\`, and the Manager launches `Anachronic.exe`.
 - **Tequila Runner Support (`core/`, `plugins/`, `scripts/`, `tools/vise-manager/`):** recognizes Tequila, a VODKA fork, as a runner of its own. `Install-VISE.cmd`, `vise-manage` and VISE Manager accept `tequila*.exe`, read the runner folder from `paths.larpExe` in `%APPDATA%\app.tequila.launcher\launcher-config.json`, install beside `tequila.exe` instead of into `native\`, refuse a folder that holds only `tequila-launcher.exe`, and warn when Tequila Launcher is set to another folder. VISE Manager lists it as **Tequila** and starts `tequila-launcher.exe` from the Play button. VISE Textures and the VISE Menu preview art find the game folder from Tequila's launcher settings (the running host's own launcher is read first when VODKA is installed too), and `frame_gen_compat = auto` treats `tequila.exe` like `vodka.exe`.
+- **Custom vehicle kits (`VISE::_VEHICLE_KIT_ADD`):** adds a new Full Kit to the game's vehicle mod shops, with its own name, description and parts ([`docs/vehicle-kits.md`](docs/vehicle-kits.md)).
 
 ### Fixed
 
 - **Hang after `GET_CLOSEST_VEHICLE` met a half-made vehicle (`core/src/vehicle_fit_guard.cpp`):** the title's vehicle search faults on a vehicle that is just being made or removed. The fault was caught, but the title's vehicle lock stayed taken and the game stopped for good. On Hustler-family runners the fault is now caught inside the search, and the vehicle counts as one that does not fit.
 - **Slow `VISE::_POOL_*` walks and ViceHook `worldGetAll` (`core/src/entity_pools.cpp`):** each walk asked `VirtualQuery` about the title's memory, which takes long when a runner keeps that memory in one block of several gigabytes. In MSVC Windows builds the guarded copy is now the only check, and a walk reuses the last accepted entity method check.
+- **Prices go back in together (`core/src/native_store.cpp`):** after the game reloads its tables, VISE puts all missing prices back with one copy of the cost table instead of one for each.
 
 ## [1.0.1] - 2026-12-26
 

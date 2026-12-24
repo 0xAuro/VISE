@@ -7272,6 +7272,7 @@ type ViseBuiltinNativeName =
     | "VISE::_GAME_MEMORY"
     | "VISE::_STORE_RACKS_WATCH"
     | "VISE::_STORE_COUNTER_OPEN"
+    | "VISE::_VEHICLE_KIT_ADD"
     | "VISE::_PHONE_NOTIFY"
     | "VISE::_PHONE_PLAY_SOUND"
     | "VISE::_SMS_SEND"
