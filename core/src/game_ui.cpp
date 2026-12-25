@@ -14746,6 +14746,287 @@ vise_status_t VISE_CALL api_game_atlas(
 
 namespace {
 
+void draw_glyph_atlas(GameUiRuntime::GlyphAtlas& state,
+                      const UnicodeGlyphRasterizer* custom_rasterizer) noexcept
+{
+    try {
+        state.draw_ok = build_unicode_glyph_atlas(state.build_codes, state.atlas, state.draw_reason,
+                                                  custom_rasterizer);
+    } catch (...) {
+        state.draw_ok = false;
+        try {
+            state.draw_reason = "no memory to draw the Unicode glyph atlas";
+        } catch (...) {
+        }
+    }
+    state.drawn.store(true, std::memory_order_release);
+}
+
+void join_glyph_atlas(GameUiRuntime::GlyphAtlas& state) noexcept
+{
+    try {
+        if (state.worker.joinable())
+            state.worker.join();
+    } catch (...) {
+    }
+}
+
+void build_glyph_atlas_view(GameUiRuntime::GlyphAtlas& state, uint64_t key,
+                            const std::string& name)
+{
+    std::size_t glyphs = 0u;
+    for (const auto& font : state.atlas.fonts)
+        glyphs += font.glyphs.size();
+    state.view_glyphs.clear();
+    state.view_glyphs.reserve(glyphs);
+    state.view_fonts.clear();
+    state.view_fonts.reserve(state.atlas.fonts.size());
+    for (const auto& font : state.atlas.fonts) {
+        const std::size_t first = state.view_glyphs.size();
+        for (const auto& g : font.glyphs)
+            state.view_glyphs.push_back(vise_gameui_glyph{g.code, g.x, g.y, g.w, g.h, g.xoff, g.advance});
+        vise_gameui_atlas_font out{};
+        out.face = font.face.c_str();
+        out.size = font.size;
+        out.line = font.line;
+        out.ascent = font.ascent;
+        out.descent = font.descent;
+        out.pad = font.pad;
+        out.cap_top = font.cap_top;
+        out.cap = font.cap;
+        out.glyph_count = static_cast<uint32_t>(font.glyphs.size());
+        out.glyphs = state.view_glyphs.data() + first;
+        state.view_fonts.push_back(out);
+    }
+    state.view_shapes.clear();
+    state.view_icons.clear();
+    state.view = vise_gameui_atlas{};
+    state.view.key = key;
+    state.view.texture_hash = joaat(name);
+    state.view.width = state.atlas.width;
+    state.view.height = state.atlas.height;
+    state.view.font_count = static_cast<uint32_t>(state.view_fonts.size());
+    state.view.fonts = state.view_fonts.data();
+    state.view.shape_count = 0u;
+    state.view.shapes = nullptr;
+    state.view.icon_count = 0u;
+    state.view.icons = nullptr;
+}
+
+vise_status_t need_text_impl(GameUiRuntime& runtime, const char* utf8, std::size_t len) noexcept
+{
+    if (!utf8 && len != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (len == 0u)
+        return VISE_OK;
+    if (len > 1024u * 1024u)
+        return VISE_ERR_INVALID_ARG;
+    auto& state = runtime.glyph_atlas;
+    try {
+        std::lock_guard<std::mutex> guard(state.mutex);
+        if (collect_extra_unicode_codes(std::string_view(utf8, len), state.requested_codes)) {
+            ++state.wanted_revision;
+            if (state.stage == GameUiRuntime::GlyphAtlas::Stage::failed)
+                state.stage = GameUiRuntime::GlyphAtlas::Stage::idle;
+        }
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
+vise_status_t glyph_atlas_impl(GameUiRuntime& runtime,
+                               const vise_gameui_atlas** out_atlas,
+                               const char** out_reason) noexcept
+{
+    if (!out_atlas)
+        return VISE_ERR_INVALID_ARG;
+    *out_atlas = nullptr;
+    if (out_reason)
+        *out_reason = nullptr;
+
+    auto& state = runtime.glyph_atlas;
+    std::lock_guard<std::mutex> guard(state.mutex);
+
+    if (state.requested_codes.empty()) {
+        if (out_reason)
+            *out_reason = "empty";
+        return VISE_OK;
+    }
+    if (state.stage == GameUiRuntime::GlyphAtlas::Stage::ready &&
+        state.built_revision == state.wanted_revision) {
+        *out_atlas = &state.view;
+        return VISE_OK;
+    }
+    if (state.stage == GameUiRuntime::GlyphAtlas::Stage::failed &&
+        state.building_revision == state.wanted_revision) {
+        if (out_reason)
+            *out_reason = state.reason.c_str();
+        return state.status;
+    }
+
+    const auto fail = [&](vise_status_t status, const char* what, const std::string& detail) noexcept {
+        state.stage = GameUiRuntime::GlyphAtlas::Stage::failed;
+        state.status = status;
+        try {
+            state.reason = std::string(what) + detail;
+            state.atlas = {};
+            state.view = {};
+            report(runtime, ("game ui glyph atlas: not built: " + state.reason).c_str());
+        } catch (...) {
+            state.reason.clear();
+        }
+        if (out_reason)
+            *out_reason = state.reason.c_str();
+        return status;
+    };
+    const auto building = [&]() noexcept {
+        if (out_reason)
+            *out_reason = "building";
+        return VISE_OK;
+    };
+
+    if (!runtime.thread_ready || !runtime.thread_ready()) {
+        if (out_reason)
+            *out_reason = "not on the game thread";
+        return VISE_ERR_UNAVAILABLE;
+    }
+
+    try {
+        if (state.stage != GameUiRuntime::GlyphAtlas::Stage::drawing) {
+            if (!runtime.picture_ready.load(std::memory_order_acquire))
+                return fail(VISE_ERR_NOT_SUPPORTED, "the game's picture store is not available", {});
+            state.build_codes = state.requested_codes;
+            state.building_revision = state.wanted_revision;
+            state.drawn.store(false, std::memory_order_relaxed);
+            state.stage = GameUiRuntime::GlyphAtlas::Stage::drawing;
+            if (runtime.atlas_draw_inline) {
+                draw_glyph_atlas(state, runtime.glyph_rasterizer_override);
+            } else {
+                try {
+                    state.worker = std::thread(&draw_glyph_atlas, std::ref(state),
+                                               runtime.glyph_rasterizer_override);
+                } catch (...) {
+                    return fail(VISE_ERR_INTERNAL, "no thread to draw the Unicode glyph atlas on", {});
+                }
+            }
+            if (!runtime.atlas_draw_inline)
+                return building();
+        }
+
+        if (!state.drawn.load(std::memory_order_acquire))
+            return building();
+        join_glyph_atlas(state);
+        if (!state.draw_ok)
+            return fail(VISE_ERR_NOT_SUPPORTED, "", state.draw_reason);
+
+        const std::string name =
+            "vise_ui_kit_glyph_atlas_" + std::to_string(state.building_revision);
+        const uint64_t key = picture_key_for_name(name);
+        const std::string path = "<system fonts>";
+        if (!runtime.picture_ready.load(std::memory_order_acquire))
+            return fail(VISE_ERR_NOT_SUPPORTED, "the game's picture store is not available", {});
+
+        // Ensure room in runtime.pictures (accounting for releasing the prior revision).
+        {
+            std::lock_guard<std::mutex> pictures(runtime.picture_mutex);
+            bool has_room = false;
+            for (const auto& entry : runtime.pictures) {
+                if (entry.key == 0u || entry.key == state.published_key)
+                    has_room = true;
+            }
+            if (!has_room) {
+                if (out_reason)
+                    *out_reason = "no free picture slot for the glyph atlas yet";
+                return VISE_ERR_UNAVAILABLE;
+            }
+        }
+
+        const uint64_t prev_key = state.published_key;
+        // Release prior revision first when no empty slot is free, or after insert if room exists.
+        bool free_slot_exists = false;
+        {
+            std::lock_guard<std::mutex> pictures(runtime.picture_mutex);
+            for (const auto& entry : runtime.pictures) {
+                if (entry.key == 0u) {
+                    free_slot_exists = true;
+                    break;
+                }
+            }
+        }
+        if (!free_slot_exists && prev_key != 0u) {
+            (void)picture_release_entry_impl(runtime, prev_key, true);
+            state.published_key = 0u;
+        }
+
+        vise_status_t inserted = picture_insert_pixels(
+            runtime, key, name, path, state.atlas.width, state.atlas.height, state.atlas.rgba, true);
+        if (inserted == VISE_ERR_INVALID_ARG) {
+            inserted = picture_track_existing(runtime, key, name, path, state.atlas.width,
+                                              state.atlas.height);
+        }
+        if (inserted == VISE_ERR_UNAVAILABLE) {
+            if (out_reason)
+                *out_reason = "the game's picture store is not ready yet";
+            return VISE_ERR_UNAVAILABLE;
+        }
+        if (inserted != VISE_OK) {
+            return fail(inserted, "the Unicode glyph atlas could not be added as a picture: ",
+                        vise_status_name(inserted));
+        }
+        if (free_slot_exists && prev_key != 0u && prev_key != key)
+            (void)picture_release_entry_impl(runtime, prev_key, true);
+
+        state.published_key = key;
+        state.published_name = name;
+        build_glyph_atlas_view(state, key, state.published_name);
+        std::vector<uint8_t>().swap(state.atlas.rgba);
+        state.built_revision = state.building_revision;
+        state.stage = GameUiRuntime::GlyphAtlas::Stage::ready;
+
+        std::array<char, 224> line{};
+        const std::size_t count =
+            state.atlas.fonts.empty() ? 0u : state.atlas.fonts[0].glyphs.size();
+        std::snprintf(line.data(), line.size(),
+                      "game ui glyph atlas: built %ux%u (%zu Unicode glyphs, rev %u)",
+                      state.atlas.width, state.atlas.height, count, state.built_revision);
+        report(runtime, line.data());
+
+        // If new characters arrived while building, schedule a rebuild on the next poll
+        // while handing back this ready atlas immediately so already-built glyphs draw now.
+        *out_atlas = &state.view;
+        return VISE_OK;
+    } catch (...) {
+        return fail(VISE_ERR_OUT_OF_MEMORY, "no memory for the Unicode glyph atlas", {});
+    }
+}
+
+} // namespace
+
+vise_status_t VISE_CALL api_need_text(void* ctx, const char* utf8, size_t len) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    return need_text_impl(*runtime, utf8, len);
+}
+
+vise_status_t VISE_CALL api_glyph_atlas(
+    void* ctx,
+    const vise_gameui_atlas** out_atlas,
+    const char** out_reason) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime) {
+        if (out_atlas)
+            *out_atlas = nullptr;
+        return VISE_ERR_INVALID_ARG;
+    }
+    return glyph_atlas_impl(*runtime, out_atlas, out_reason);
+}
+
+namespace {
+
 bool texture_set_calls_ready(const GameUiRuntime& runtime) noexcept
 {
     const auto& calls = runtime.game.texture_sets;
@@ -22565,6 +22846,7 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept
     game_ui_set_prompt_stack_ready(runtime, false);
     stop_opened_poller(runtime);
     join_game_atlas(runtime.game_atlas);
+    join_glyph_atlas(runtime.glyph_atlas);
     release_texture_sets(runtime);
 }
 
@@ -22957,6 +23239,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.picture_release = &api_picture_release;
     api.picture_bind = &api_picture_bind;
     api.game_atlas = &api_game_atlas;
+    api.need_text = &api_need_text;
+    api.glyph_atlas = &api_glyph_atlas;
     api.texture_set_request = &api_texture_set_request;
     api.texture_set_release = &api_texture_set_release;
     api.phone_is_open = &api_phone_is_open;
@@ -23135,6 +23419,30 @@ bool init_game_ui(
         atlas.view_glyphs.clear();
         atlas.view_shapes.clear();
         atlas.view_icons.clear();
+    }
+    {
+        auto& g = runtime.glyph_atlas;
+        join_glyph_atlas(g);
+        std::lock_guard<std::mutex> guard(g.mutex);
+        g.stage = GameUiRuntime::GlyphAtlas::Stage::idle;
+        g.status = VISE_OK;
+        g.reason.clear();
+        g.drawn.store(false);
+        g.draw_ok = false;
+        g.draw_reason.clear();
+        g.requested_codes.clear();
+        g.build_codes.clear();
+        g.wanted_revision = 0u;
+        g.building_revision = 0u;
+        g.built_revision = 0u;
+        g.published_key = 0u;
+        g.published_name.clear();
+        g.atlas = {};
+        g.view = {};
+        g.view_fonts.clear();
+        g.view_glyphs.clear();
+        g.view_shapes.clear();
+        g.view_icons.clear();
     }
     runtime.picture_override.store(false, std::memory_order_release);
     runtime.text_ready.store(false, std::memory_order_release);

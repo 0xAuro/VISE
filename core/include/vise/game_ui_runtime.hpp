@@ -7,6 +7,7 @@
 #include <vise/game_files.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/kit_atlas.hpp>
+#include <vise/unicode_glyph_atlas.hpp>
 #include <vise/map_rows.hpp>
 #include <vise/native_registry.hpp>
 
@@ -1051,6 +1052,45 @@ struct GameUiRuntime {
         }
     };
     GameAtlas game_atlas;
+
+    // On-demand supplemental Unicode glyph atlas for ui_kit (#439): collects
+    // non-Latin characters requested via need_text() across scripts and packs
+    // them into a versioned internal picture.
+    struct GlyphAtlas {
+        enum class Stage : uint8_t { idle, drawing, ready, failed };
+        std::mutex mutex;
+        Stage stage = Stage::idle;
+        vise_status_t status = VISE_OK;
+        std::string reason;
+        std::thread worker;
+        std::atomic<bool> drawn{false};
+        bool draw_ok = false;
+        std::string draw_reason;
+        std::vector<uint32_t> requested_codes;
+        std::vector<uint32_t> build_codes;
+        uint32_t wanted_revision = 0u;
+        uint32_t building_revision = 0u;
+        uint32_t built_revision = 0u;
+        uint64_t published_key = 0u;
+        std::string published_name;
+        KitAtlas atlas;
+        vise_gameui_atlas view{};
+        std::vector<vise_gameui_atlas_font> view_fonts;
+        std::vector<vise_gameui_glyph> view_glyphs;
+        std::vector<vise_gameui_atlas_rect> view_shapes;
+        std::vector<vise_gameui_atlas_rect> view_icons;
+
+        GlyphAtlas() = default;
+        GlyphAtlas(const GlyphAtlas&) = delete;
+        GlyphAtlas& operator=(const GlyphAtlas&) = delete;
+        ~GlyphAtlas()
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+    };
+    GlyphAtlas glyph_atlas;
+    const UnicodeGlyphRasterizer* glyph_rasterizer_override = nullptr; // optional test hook
     bool atlas_draw_inline = false; // tests: draw on the calling thread
 
     // Optional one-shot copy for the overlay. Null means there is no overlay,

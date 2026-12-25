@@ -904,6 +904,17 @@ typedef struct vise_gameui_api_v1 {
      * app manager is not active, or VISE_ERR_NOT_SUPPORTED when the close
      * symbol could not be verified on this build. */
     vise_status_t (VISE_CALL* pause_close)(void* ctx);
+
+    /* Check size before use. Supplemental Unicode/CJK glyph atlas for ui_kit
+     * (#439). need_text() collects non-Latin UTF-8 characters across scripts;
+     * glyph_atlas() builds and publishes them on demand into a 2048x<=1024
+     * picture (returning VISE_OK + *out_atlas NULL + reason "empty" when no
+     * extra characters were requested, or "building" while rasterizing). */
+    vise_status_t (VISE_CALL* need_text)(void* ctx, const char* utf8, size_t len);
+    vise_status_t (VISE_CALL* glyph_atlas)(
+        void* ctx,
+        const vise_gameui_atlas** out_atlas,
+        const char** out_reason);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

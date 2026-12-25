@@ -10,6 +10,7 @@ add_library(vise_offline_core STATIC
     src/fiber_scheduler.cpp
     src/game_files.cpp
     src/kit_atlas.cpp
+    src/unicode_glyph_atlas.cpp
     src/log_history.cpp
     src/log_writer.cpp
     src/map_shapes.cpp
@@ -73,8 +74,9 @@ target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_definitions(vise_offline_core PRIVATE VISE_RELEASE_VERSION_STR="${VISE_RELEASE_VERSION}")
 target_link_libraries(vise_offline_core PUBLIC vise::sdk vise::compat_shvi_headers)
 if(WIN32)
-    # WIC decodes picture_load's PNG/JPEG/BMP/GIF; ws2_32 powers DevBridge loopback HTTP.
-    target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32 ws2_32)
+    # WIC decodes picture_load's PNG/JPEG/BMP/GIF; ws2_32 powers DevBridge loopback HTTP;
+    # gdi32 rasterizes on-demand Unicode/CJK glyphs for ui_kit.
+    target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32 ws2_32 gdi32)
 endif()
 if(NOT WIN32)
     find_package(Threads REQUIRED)

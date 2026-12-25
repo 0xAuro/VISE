@@ -2976,6 +2976,8 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "picture_bind",
         "mission_flag",
         "game_atlas",
+        "need_text",
+        "glyph_atlas",
         "texture_set",
         "texture_set_release",
         "phone_contact_add",

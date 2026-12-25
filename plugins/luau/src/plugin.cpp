@@ -2560,6 +2560,8 @@ private:
     static int gameui_picture_release(lua_State*);
     static int gameui_picture_bind(lua_State*);
     static int gameui_game_atlas(lua_State*);
+    static int gameui_need_text(lua_State*);
+    static int gameui_glyph_atlas(lua_State*);
     static int gameui_texture_set(lua_State*);
     static int gameui_texture_set_release(lua_State*);
     static int gameui_text_key(lua_State*);
@@ -3814,6 +3816,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "picture_bind");
     lua_pushcfunction(vm, gameui_game_atlas, "vise.gameui.game_atlas");
     lua_setfield(vm, -2, "game_atlas");
+    lua_pushcfunction(vm, gameui_need_text, "vise.gameui.need_text");
+    lua_setfield(vm, -2, "need_text");
+    lua_pushcfunction(vm, gameui_glyph_atlas, "vise.gameui.glyph_atlas");
+    lua_setfield(vm, -2, "glyph_atlas");
     lua_pushcfunction(vm, gameui_texture_set, "vise.gameui.texture_set");
     lua_setfield(vm, -2, "texture_set");
     lua_pushcfunction(vm, gameui_texture_set_release, "vise.gameui.texture_set_release");
@@ -13418,38 +13424,16 @@ int Script::gameui_texture_set_release(lua_State* vm)
     return push_gameui_ok(vm, script(vm).release_texture_set(key, false));
 }
 
-// vise.gameui.game_atlas() -> atlas table, or nil and why ("building" while
-// VISE draws it). The table: key, name, hash, width, height; fonts = { {face,
-// size, line, ascent, descent, pad, cap_top, cap, glyphs = { code, x, y, w,
-// h, xoff, advance, ... } } }; shapes and icons = { [name] = { x, y, w, h } }.
-int Script::gameui_game_atlas(lua_State* vm)
+namespace {
+
+int push_gameui_atlas_table(lua_State* vm, const vise_gameui_atlas* atlas, const char* atlas_name)
 {
-    const auto* bridge = gameui_bridge(vm);
-    if (!bridge ||
-        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, game_atlas),
-                           sizeof(bridge->game_atlas)) ||
-        !bridge->game_atlas) {
-        lua_pushnil(vm);
-        lua_pushliteral(vm, "game ui bridge unavailable");
-        return 2;
-    }
-    const vise_gameui_atlas* atlas = nullptr;
-    const char* reason = nullptr;
-    const vise_status_t status = bridge->game_atlas(bridge->ctx, &atlas, &reason);
-    if (status != VISE_OK || !atlas) {
-        lua_pushnil(vm);
-        if (reason && reason[0])
-            lua_pushstring(vm, reason);
-        else
-            lua_pushstring(vm, status == VISE_OK ? "building" : vise_status_name(status));
-        return 2;
-    }
     lua_createtable(vm, 0, 8);
     std::array<char, 19> key{};
     std::snprintf(key.data(), key.size(), "0x%016llX", static_cast<unsigned long long>(atlas->key));
     lua_pushstring(vm, key.data());
     lua_setfield(vm, -2, "key");
-    lua_pushliteral(vm, "vise_ui_kit_game_atlas");
+    lua_pushstring(vm, atlas_name);
     lua_setfield(vm, -2, "name");
     lua_pushnumber(vm, static_cast<double>(atlas->texture_hash));
     lua_setfield(vm, -2, "hash");
@@ -13512,6 +13496,87 @@ int Script::gameui_game_atlas(lua_State* vm)
     rects(atlas->shapes, atlas->shape_count, "shapes");
     rects(atlas->icons, atlas->icon_count, "icons");
     return 1;
+}
+
+} // namespace
+
+// vise.gameui.game_atlas() -> atlas table, or nil and why ("building" while
+// VISE draws it). The table: key, name, hash, width, height; fonts = { {face,
+// size, line, ascent, descent, pad, cap_top, cap, glyphs = { code, x, y, w,
+// h, xoff, advance, ... } } }; shapes and icons = { [name] = { x, y, w, h } }.
+int Script::gameui_game_atlas(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, game_atlas),
+                           sizeof(bridge->game_atlas)) ||
+        !bridge->game_atlas) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "game ui bridge unavailable");
+        return 2;
+    }
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* reason = nullptr;
+    const vise_status_t status = bridge->game_atlas(bridge->ctx, &atlas, &reason);
+    if (status != VISE_OK || !atlas) {
+        lua_pushnil(vm);
+        if (reason && reason[0])
+            lua_pushstring(vm, reason);
+        else
+            lua_pushstring(vm, status == VISE_OK ? "building" : vise_status_name(status));
+        return 2;
+    }
+    return push_gameui_atlas_table(vm, atlas, "vise_ui_kit_game_atlas");
+}
+
+// vise.gameui.need_text(utf8) -> true, or false and reason.
+int Script::gameui_need_text(lua_State* vm)
+{
+    std::size_t len = 0u;
+    const char* text = luaL_checklstring(vm, 1, &len);
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, need_text),
+                           sizeof(bridge->need_text)) ||
+        !bridge->need_text) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "game ui bridge unavailable");
+        return 2;
+    }
+    const vise_status_t status = bridge->need_text(bridge->ctx, text, len);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+// vise.gameui.glyph_atlas() -> supplemental Unicode atlas table, or nil and why.
+int Script::gameui_glyph_atlas(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge ||
+        !gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, glyph_atlas),
+                           sizeof(bridge->glyph_atlas)) ||
+        !bridge->glyph_atlas) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "game ui bridge unavailable");
+        return 2;
+    }
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* reason = nullptr;
+    const vise_status_t status = bridge->glyph_atlas(bridge->ctx, &atlas, &reason);
+    if (status != VISE_OK || !atlas) {
+        lua_pushnil(vm);
+        if (reason && reason[0])
+            lua_pushstring(vm, reason);
+        else
+            lua_pushstring(vm, status == VISE_OK ? "building" : vise_status_name(status));
+        return 2;
+    }
+    return push_gameui_atlas_table(vm, atlas, "vise_ui_kit_glyph_atlas");
 }
 
 // UTF-8, 1..255 bytes, no controls and no DEL. Ill-formed sequences are

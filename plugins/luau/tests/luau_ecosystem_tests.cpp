@@ -11181,6 +11181,43 @@ R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
             assert(attempts == 2, "retry the failed release")
             Draw.icon("lock", 0, 0, 32, 32)
 
+            -- Supplemental Unicode / CJK / Korean glyph atlas (#439)
+            local EXTRA = "0x000000000000C1C2"
+            local need_batches, extra_polls = {}, 0
+            Draw.hooks.need_text = function(text)
+                table.insert(need_batches, text)
+                return true
+            end
+            Draw.hooks.glyph_atlas = function()
+                extra_polls += 1
+                if extra_polls == 1 then
+                    return nil, "building"
+                end
+                return { key = EXTRA, name = "vise_ui_kit_glyph_atlas", hash = 7777, width = 2048, height = 128,
+                    fonts = { { face = "plain", size = 36, line = 44, ascent = 35, descent = 9, pad = 2,
+                        cap_top = 8, cap = 26, glyphs = {
+                            0x4F60, 0, 0, 40, 48, 0, 36,
+                            0x597D, 41, 0, 40, 48, 0, 36,
+                            0xC548, 82, 0, 40, 48, 0, 36,
+                        } } },
+                    shapes = {}, icons = {} }
+            end
+            assert(UI.text_ready("A") and not UI.text_ready("你好안"))
+            UI.need_text("你好안")
+            assert(#need_batches == 1)
+            Draw.begin_frame(0.1)
+            assert(extra_polls == 1 and not UI.text_ready("你好안"))
+            Draw.begin_frame(0.1)
+            assert(extra_polls == 2 and UI.text_ready("你好안") and UI.text_ready())
+            Draw.text("A你好안", 0, 0, { size = 36 })
+            assert(#Draw.state.record == 4)
+            assert(Draw.state.record[1][10] == GAME, "Latin still uses game atlas")
+            assert(Draw.state.record[2][10] == EXTRA and Draw.state.record[2][11] == 7777, "Chinese uses extra atlas")
+            assert(Draw.state.record[4][10] == EXTRA and Draw.state.record[4][11] == 7777, "Korean uses extra atlas")
+            local _, wrap_h = Draw.text("你好你好你好", 0, 0, { size = 36, wrap = 80, measure = true })
+            assert(wrap_h > Draw.line_height(36) * 2, "CJK wraps without spaces")
+            Draw.hooks.need_text, Draw.hooks.glyph_atlas = nil, nil
+
             -- No keys or delayed releases from the old host survive a rebind.
             Draw.hooks.generation = function() return 100 end
             Draw.hooks.game_atlas = function() return nil, "building" end
@@ -11281,12 +11318,48 @@ R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
 struct FakeAtlasBridge {
     vise_gameui_api_v1 api{};
     vise_gameui_glyph glyphs[2] = {{72u, 1u, 2u, 3u, 4u, -1, 5}, {73u, 6u, 7u, 8u, 9u, 0, 10}};
+    vise_gameui_glyph extra_glyphs[2] = {{0x4F60u, 0u, 0u, 40u, 48u, 0, 36},
+                                         {0xC548u, 41u, 0u, 40u, 48u, 0, 36}};
     vise_gameui_atlas_font font{};
+    vise_gameui_atlas_font extra_font{};
     vise_gameui_atlas_rect shape{"white", 0u, 0u, 8u, 8u};
     vise_gameui_atlas_rect icon{"btn_a", 10u, 11u, 12u, 13u};
     vise_gameui_atlas atlas{};
+    vise_gameui_atlas extra_atlas{};
     int calls = 0;
+    int need_calls = 0;
+    int extra_calls = 0;
+    std::string needed;
 };
+
+vise_status_t VISE_CALL fake_need_text(void* ctx, const char* utf8, size_t len)
+{
+    auto& fake = *static_cast<FakeAtlasBridge*>(ctx);
+    if (!utf8 && len != 0u)
+        return VISE_ERR_INVALID_ARG;
+    ++fake.need_calls;
+    if (utf8 && len != 0u)
+        fake.needed.append(utf8, len);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL fake_glyph_atlas(void* ctx, const vise_gameui_atlas** out, const char** reason)
+{
+    auto& fake = *static_cast<FakeAtlasBridge*>(ctx);
+    ++fake.extra_calls;
+    *out = nullptr;
+    *reason = nullptr;
+    if (fake.needed.empty()) {
+        *reason = "empty";
+        return VISE_OK;
+    }
+    if (fake.extra_calls == 1) {
+        *reason = "building";
+        return VISE_OK;
+    }
+    *out = &fake.extra_atlas;
+    return VISE_OK;
+}
 
 vise_status_t VISE_CALL fake_game_atlas(void* ctx, const vise_gameui_atlas** out, const char** reason)
 {
@@ -11372,10 +11445,28 @@ bool gameui_atlas_tests()
     fake.atlas.shapes = &fake.shape;
     fake.atlas.icon_count = 1u;
     fake.atlas.icons = &fake.icon;
+    fake.extra_font.face = "plain";
+    fake.extra_font.size = 36u;
+    fake.extra_font.line = 44;
+    fake.extra_font.ascent = 35;
+    fake.extra_font.descent = 9;
+    fake.extra_font.pad = 2;
+    fake.extra_font.cap_top = 8;
+    fake.extra_font.cap = 26;
+    fake.extra_font.glyph_count = 2u;
+    fake.extra_font.glyphs = fake.extra_glyphs;
+    fake.extra_atlas.key = 0xCAFEBABE0001ull;
+    fake.extra_atlas.texture_hash = 0x778899AAu;
+    fake.extra_atlas.width = 2048u;
+    fake.extra_atlas.height = 128u;
+    fake.extra_atlas.font_count = 1u;
+    fake.extra_atlas.fonts = &fake.extra_font;
     fake.api.size = sizeof(vise_gameui_api_v1);
     fake.api.version = VISE_GAMEUI_API_VERSION;
     fake.api.ctx = &fake;
     fake.api.game_atlas = &fake_game_atlas;
+    fake.api.need_text = &fake_need_text;
+    fake.api.glyph_atlas = &fake_glyph_atlas;
     fake.api.texture_set_request = &fake_texture_set_request;
     fake.api.texture_set_release = &fake_texture_set_release;
     g_fake_sets = {};
@@ -11407,6 +11498,28 @@ bool gameui_atlas_tests()
             elseif step == 3 then
                 assert(a == nil and why ~= nil and string.find(why, "scaleform_fontlib.rpf", 1, true), tostring(why))
                 vise.log("ATLAS_FAILURE_OK")
+            end
+        end)
+    )"));
+
+    CHECK(dir.write("check_glyph_atlas.luau", R"(
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                local ok, why = vise.gameui.need_text("你好안")
+                assert(ok == true and why == nil, tostring(why))
+                local a, reason = vise.gameui.glyph_atlas()
+                assert(a == nil and reason == "building", tostring(reason))
+            elseif step == 2 then
+                local a, reason = vise.gameui.glyph_atlas()
+                assert(a ~= nil and reason == nil, tostring(reason))
+                assert(a.key == "0x0000CAFEBABE0001", tostring(a.key))
+                assert(a.name == "vise_ui_kit_glyph_atlas", tostring(a.name))
+                assert(a.hash == 0x778899AA and a.width == 2048 and a.height == 128)
+                assert(#a.fonts == 1 and #a.fonts[1].glyphs == 14)
+                assert(a.fonts[1].glyphs[1] == 0x4F60 and a.fonts[1].glyphs[8] == 0xC548)
+                vise.log("GLYPH_ATLAS_OK")
             end
         end)
     )"));
@@ -11480,6 +11593,8 @@ bool gameui_atlas_tests()
     CHECK(host.logs.tick_failures == 0u);
     CHECK(has_info(host.logs, "ATLAS_OK"));
     CHECK(has_info(host.logs, "ATLAS_FAILURE_OK"));
+    CHECK(has_info(host.logs, "GLYPH_ATLAS_OK"));
+    CHECK(fake.need_calls == 1 && !fake.needed.empty());
     CHECK(has_info(host.logs, "SETS_OK"));
     CHECK(g_fake_sets.asks == 2 && g_fake_sets.releases == 1);
     CHECK(has_info(host.logs, "SHARE_A_RELEASED") && has_info(host.logs, "SHARE_B_RELEASED"));
