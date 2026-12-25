@@ -111,4 +111,20 @@ function(vise_attach_win32_version TARGET)
     add_library("${_rc_target}" OBJECT "${_rc_out}")
     set_target_properties("${_rc_target}" PROPERTIES LINKER_LANGUAGE CXX)
     target_link_libraries("${TARGET}" PRIVATE "${_rc_target}")
+
+    # Shipping PE hygiene for all Windows DLLs / .asi plugins (#480, #426):
+    # - /RELEASE computes a valid non-zero PE OptionalHeader CheckSum
+    # - /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT make ASLR + DEP flags explicit
+    # - /PDBALTPATH:%_PDB% strips local build host paths from CodeView debug info
+    # Intentionally omit /guard:cf and /CETCOMPAT because plugins invoke
+    # dynamically resolved game RVAs and runtime hook trampolines.
+    if(MSVC)
+        target_link_options("${TARGET}" PRIVATE
+            /DYNAMICBASE
+            /HIGHENTROPYVA
+            /NXCOMPAT
+            /RELEASE
+            /PDBALTPATH:%_PDB%
+        )
+    endif()
 endfunction()

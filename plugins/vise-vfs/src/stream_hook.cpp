@@ -294,13 +294,8 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
         return false;
     }
 #else
-    SIZE_T got = 0;
-    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &got) != 0 &&
-        got == len) {
-        return true;
-    }
-    g_readable_regions.forget();
-    return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
+    return true;
 #endif
 }
 

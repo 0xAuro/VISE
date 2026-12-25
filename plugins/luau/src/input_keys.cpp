@@ -150,9 +150,9 @@ User32Api g_user32_api{};
 
 BOOL CALLBACK init_user32_api(PINIT_ONCE, PVOID, PVOID*) noexcept
 {
-    HMODULE user32 = ::GetModuleHandleA("user32.dll");
+    HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
     if (!user32)
-        user32 = ::LoadLibraryA("user32.dll");
+        user32 = ::LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!user32)
         return TRUE;
 

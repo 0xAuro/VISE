@@ -143,7 +143,7 @@ PlaySoundWFn play_sound_fn = nullptr;
 
 BOOL WINAPI load_play_sound_once(PINIT_ONCE, PVOID, PVOID*) noexcept
 {
-    const HMODULE mod = ::LoadLibraryW(L"winmm.dll");
+    const HMODULE mod = ::LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (mod != nullptr)
         play_sound_fn = reinterpret_cast<PlaySoundWFn>(::GetProcAddress(mod, "PlaySoundW"));
     return TRUE;

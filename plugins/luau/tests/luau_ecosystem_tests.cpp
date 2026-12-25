@@ -3800,6 +3800,98 @@ bool runtime_diagnostics_and_telemetry()
             CHECK(!got.ok && got.length == 0u);
             VirtualFree(denied, 0, MEM_RELEASE);
         }
+
+        // PE hygiene regression check for vise-luau.asi (#426): valid non-zero
+        // /RELEASE CheckSum, ASLR+DEP DllCharacteristics, VS_VERSION_INFO resource,
+        // no RWX sections, KERNEL32.dll-only static imports, no ReadProcessMemory,
+        // no LoadLibraryA/LoadLibraryW (uses LoadLibraryExW with System32 search).
+        {
+            const std::filesystem::path pe_path = std::filesystem::path(luau_plugin_path);
+            std::ifstream pe_in(pe_path, std::ios::binary | std::ios::ate);
+            CHECK(pe_in.is_open());
+            const auto pe_sz = pe_in.tellg();
+            CHECK(pe_sz >= static_cast<std::streamoff>(sizeof(IMAGE_DOS_HEADER)));
+            std::vector<unsigned char> pe(static_cast<std::size_t>(pe_sz));
+            pe_in.seekg(0);
+            CHECK(static_cast<bool>(pe_in.read(reinterpret_cast<char*>(pe.data()), pe_sz)));
+
+            IMAGE_DOS_HEADER dos{};
+            std::memcpy(&dos, pe.data(), sizeof(dos));
+            CHECK(dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0);
+            CHECK(static_cast<std::size_t>(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= pe.size());
+            IMAGE_NT_HEADERS64 nt{};
+            std::memcpy(&nt, pe.data() + dos.e_lfanew, sizeof(nt));
+            CHECK(nt.Signature == IMAGE_NT_SIGNATURE &&
+                  nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+            CHECK(nt.OptionalHeader.CheckSum != 0u);
+            constexpr WORD kExpectedDllChars = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE |
+                                               IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA |
+                                               IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+            CHECK((nt.OptionalHeader.DllCharacteristics & kExpectedDllChars) == kExpectedDllChars);
+            CHECK(nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size > 0u);
+
+            const std::size_t sec_off =
+                static_cast<std::size_t>(dos.e_lfanew) +
+                offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                nt.FileHeader.SizeOfOptionalHeader;
+            const std::size_t sec_count = nt.FileHeader.NumberOfSections;
+            CHECK(sec_off + sec_count * sizeof(IMAGE_SECTION_HEADER) <= pe.size());
+            std::vector<IMAGE_SECTION_HEADER> secs(sec_count);
+            std::memcpy(secs.data(), pe.data() + sec_off, sec_count * sizeof(IMAGE_SECTION_HEADER));
+            for (const auto& sec : secs) {
+                constexpr DWORD kRwx = IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
+                CHECK((sec.Characteristics & kRwx) != kRwx);
+            }
+            auto rva_to_off = [&](DWORD rva, std::size_t& out_off) -> bool {
+                for (const auto& sec : secs) {
+                    const DWORD span = sec.Misc.VirtualSize > sec.SizeOfRawData ? sec.Misc.VirtualSize
+                                                                                 : sec.SizeOfRawData;
+                    if (rva >= sec.VirtualAddress && rva < sec.VirtualAddress + span) {
+                        const std::size_t off =
+                            static_cast<std::size_t>(sec.PointerToRawData) + (rva - sec.VirtualAddress);
+                        if (off < pe.size()) {
+                            out_off = off;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            const auto& imp = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+            std::size_t imp_off = 0u;
+            CHECK(imp.VirtualAddress != 0u && rva_to_off(imp.VirtualAddress, imp_off));
+            for (; imp_off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= pe.size();
+                 imp_off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                IMAGE_IMPORT_DESCRIPTOR desc{};
+                std::memcpy(&desc, pe.data() + imp_off, sizeof(desc));
+                if (desc.Name == 0u && desc.OriginalFirstThunk == 0u && desc.FirstThunk == 0u)
+                    break;
+                std::size_t dll_off = 0u;
+                CHECK(rva_to_off(desc.Name, dll_off));
+                const char* dll = reinterpret_cast<const char*>(pe.data() + dll_off);
+                CHECK(_stricmp(dll, "KERNEL32.dll") == 0);
+                std::size_t thunk_off = 0u;
+                const DWORD thunk_rva = desc.OriginalFirstThunk ? desc.OriginalFirstThunk : desc.FirstThunk;
+                CHECK(rva_to_off(thunk_rva, thunk_off));
+                for (; thunk_off + sizeof(std::uint64_t) <= pe.size(); thunk_off += sizeof(std::uint64_t)) {
+                    std::uint64_t ent = 0u;
+                    std::memcpy(&ent, pe.data() + thunk_off, sizeof(ent));
+                    if (ent == 0u)
+                        break;
+                    if ((ent & IMAGE_ORDINAL_FLAG64) != 0u)
+                        continue;
+                    std::size_t fn_off = 0u;
+                    if (rva_to_off(static_cast<DWORD>(ent & 0x7FFFFFFFull), fn_off) &&
+                        fn_off + 2u < pe.size()) {
+                        const std::string_view fn(reinterpret_cast<const char*>(pe.data() + fn_off + 2u));
+                        CHECK(fn != "ReadProcessMemory");
+                        CHECK(fn != "LoadLibraryA");
+                        CHECK(fn != "LoadLibraryW");
+                    }
+                }
+            }
+        }
 #endif
 
         struct StrNatives {
