@@ -103,7 +103,8 @@ local BONES: { [string]: BoneSpec } = {
 BodyRig.BONES = BONES
 
 local BONE_SCAN_MAX = 400
-local BONE_VERIFY_RADIUS = 0.45
+local BONE_VERIFY_RADIUS = 0.55
+local BONE_SPATIAL_RADIUS = 0.45
 
 local function ncall(name: string, sig: string, ...: any): (boolean, ...any)
     return pcall(vise.native.call, name, sig, ...)
@@ -169,9 +170,9 @@ end
 -- Resolves a bone index for `spec` on `ped`:
 --   1. Explicit `part.bone_index` if provided.
 --   2. Cached index in `vise.storage` for `(ped_model, bone_name)`.
---   3. `PED::GET_PED_BONE_INDEX(ped, tag)` verified against the ped frame.
---   4. `ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(ped, vise.joaat(name))`.
---   5. Spatial nearest-bone fallback across `0..BONE_SCAN_MAX - 1`.
+--   3. `ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(ped, vise.joaat(name))` (`h,u32->i32` on 1.0.2.1).
+--   4. `PED::GET_PED_BONE_INDEX(ped, tag)` verified against the ped frame.
+--   5. Spatial nearest-bone fallback across `0..BONE_SCAN_MAX - 1` with hemisphere guard.
 local function resolve_bone_index(
     ped: any,
     ped_model: any,
@@ -200,7 +201,14 @@ local function resolve_bone_index(
         end
     end
 
-    local function verify_and_store(idx: number): number?
+    local function store_idx(idx: number): number
+        if storage_key ~= nil and vise.storage ~= nil then
+            pcall(vise.storage.set, storage_key, idx)
+        end
+        return idx
+    end
+
+    local function verify_and_store(idx: number, radius: number, enforce_side: boolean): number?
         if idx < 0 then
             return nil
         end
@@ -209,30 +217,37 @@ local function resolve_bone_index(
             if lx == nil or ly == nil or lz == nil then
                 return nil
             end
-            if dist3(lx, ly, lz, want_s, want_f, want_h) > BONE_VERIFY_RADIUS then
+            if enforce_side and math.abs(want_s) >= 0.07 then
+                if (want_s < 0 and lx > -0.02) or (want_s > 0 and lx < 0.02) then
+                    return nil
+                end
+            end
+            if dist3(lx, ly, lz, want_s, want_f, want_h) > radius then
                 return nil
             end
         end
-        if storage_key ~= nil and vise.storage ~= nil then
-            pcall(vise.storage.set, storage_key, idx)
+        return store_idx(idx)
+    end
+
+    -- 1.0.2.1 exact bone lookup by unsigned 32-bit joaat hash (works in any pose: standing, seated, driving).
+    if bname ~= nil and type(vise.joaat) == "function" then
+        local ok_u, idx_u = ncall("ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME", "h,u32->i32", ped, vise.joaat(bname))
+        if ok_u and type(idx_u) == "number" and idx_u >= 0 then
+            return store_idx(idx_u)
         end
-        return idx
+    end
+
+    if bname ~= nil then
+        local ok_s, idx_s = ncall("ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME", "h,str->i32", ped, bname)
+        if ok_s and type(idx_s) == "number" and idx_s >= 0 then
+            return store_idx(idx_s)
+        end
     end
 
     if tag ~= nil then
         local ok_t, idx_t = ncall("PED::GET_PED_BONE_INDEX", "h,i32->i32", ped, tag)
-        if ok_t and type(idx_t) == "number" then
-            local hit = verify_and_store(idx_t)
-            if hit ~= nil then
-                return hit
-            end
-        end
-    end
-
-    if bname ~= nil and type(vise.joaat) == "function" then
-        local ok_n, idx_n = ncall("ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME", "h,i32->i32", ped, vise.joaat(bname))
-        if ok_n and type(idx_n) == "number" then
-            local hit = verify_and_store(idx_n)
+        if ok_t and type(idx_t) == "number" and idx_t >= 0 then
+            local hit = verify_and_store(idx_t, BONE_VERIFY_RADIUS, false)
             if hit ~= nil then
                 return hit
             end
@@ -244,21 +259,30 @@ local function resolve_bone_index(
     end
 
     local best_idx: number? = nil
-    local best_dist = BONE_VERIFY_RADIUS
+    local best_dist = BONE_SPATIAL_RADIUS
+    local need_side = math.abs(want_s) >= 0.07
     for i = 0, BONE_SCAN_MAX - 1 do
         local lx, ly, lz = bone_local_pos(ped, origin, basis, i)
         if lx ~= nil and ly ~= nil and lz ~= nil then
-            local d = dist3(lx, ly, lz, want_s, want_f, want_h)
-            if d < best_dist then
-                best_dist = d
-                best_idx = i
+            local side_ok = true
+            if need_side then
+                if (want_s < 0 and lx > -0.02) or (want_s > 0 and lx < 0.02) then
+                    side_ok = false
+                end
+            end
+            if side_ok then
+                local d = dist3(lx, ly, lz, want_s, want_f, want_h)
+                if d < best_dist then
+                    best_dist = d
+                    best_idx = i
+                end
             end
         end
     end
-    if best_idx ~= nil and storage_key ~= nil and vise.storage ~= nil then
-        pcall(vise.storage.set, storage_key, best_idx)
+    if best_idx ~= nil then
+        return store_idx(best_idx)
     end
-    return best_idx
+    return nil
 end
 
 local function normalize_target_hashes(list: { string | number }?): { [string]: boolean }?
@@ -405,6 +429,98 @@ function RigMT:_teardown_parts(reason: string?)
     end
 end
 
+-- Limb bone-chain alignment: orient arm & leg segments directly along the live
+-- parent->child bone vector so arms/hands/legs stay locked to their real joints
+-- even if the ped is idling, leaning, aiming, or seated when calibrating.
+local LIMB_ALIGN: { [string]: { child: string?, parent: string?, side_push: number } } = {
+    SKEL_L_UpperArm = { child = "SKEL_L_Forearm", side_push = -0.065 },
+    SKEL_L_Forearm  = { child = "SKEL_L_Hand",    side_push = -0.045 },
+    SKEL_L_Hand     = { parent = "SKEL_L_Forearm", side_push = -0.035 },
+    SKEL_R_UpperArm = { child = "SKEL_R_Forearm", side_push =  0.065 },
+    SKEL_R_Forearm  = { child = "SKEL_R_Hand",    side_push =  0.045 },
+    SKEL_R_Hand     = { parent = "SKEL_R_Forearm", side_push =  0.035 },
+    SKEL_L_Thigh    = { child = "SKEL_L_Calf",    side_push = -0.015 },
+    SKEL_L_Calf     = { child = "SKEL_L_Foot",    side_push = -0.015 },
+    SKEL_R_Thigh    = { child = "SKEL_R_Calf",    side_push =  0.015 },
+    SKEL_R_Calf     = { child = "SKEL_R_Foot",    side_push =  0.015 },
+}
+
+local function v_sub(a: { number }, b: { number }): { number }
+    return { a[1] - b[1], a[2] - b[2], a[3] - b[3] }
+end
+local function v_add(a: { number }, b: { number }, k: number): { number }
+    return { a[1] + b[1] * k, a[2] + b[2] * k, a[3] + b[3] * k }
+end
+local function v_dot(a: { number }, b: { number }): number
+    return a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+end
+local function v_cross(a: { number }, b: { number }): { number }
+    return { a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1] }
+end
+local function v_norm(a: { number }): { number }?
+    local l = math.sqrt(v_dot(a, a))
+    if l < 1e-4 then
+        return nil
+    end
+    return { a[1] / l, a[2] / l, a[3] / l }
+end
+
+local function bone_world_pos(ped: any, idx: number): { number }?
+    local ok, bx, by, bz = ncall("ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE", "h,i32->v3", ped, idx)
+    if not ok or type(bx) ~= "number" or type(by) ~= "number" or type(bz) ~= "number" then
+        return nil
+    end
+    if bx == 0 and by == 0 and bz == 0 then
+        return nil
+    end
+    return { bx, by, bz }
+end
+
+local function make_limb_target_fn(
+    bone_idx: number,
+    other_idx: number,
+    is_child: boolean,
+    side_push: number
+): ((body: any, who: string) -> ({ number }?, { { number } }?))
+    return function(body: any, who: string): ({ number }?, { { number } }?)
+        local p_self = bone_world_pos(who, bone_idx)
+        local p_other = bone_world_pos(who, other_idx)
+        if p_self == nil or p_other == nil then
+            return nil, nil
+        end
+        -- Limb meshes extend from origin (0,0,0) DOWN along -Z toward their child joint.
+        -- So +Z (`up`) points from child -> self (or from self -> parent for hands).
+        local raw_up = if is_child then v_sub(p_self, p_other) else v_sub(p_other, p_self)
+        local up = v_norm(raw_up)
+        if up == nil then
+            return nil, nil
+        end
+        local bm = body.m
+        local body_right = { bm[1][1], bm[2][1], bm[3][1] }
+        local body_fwd = { bm[1][2], bm[2][2], bm[3][2] }
+        -- Project body_fwd perpendicular to `up`; fall back to body_right if parallel.
+        local fwd = v_norm(v_add(body_fwd, up, -v_dot(body_fwd, up)))
+        if fwd == nil then
+            fwd = v_norm(v_cross(up, body_right))
+        end
+        if fwd == nil then
+            return nil, nil
+        end
+        local right = v_norm(v_cross(fwd, up))
+        if right == nil then
+            return nil, nil
+        end
+        fwd = v_cross(up, right)
+        local origin = v_add(p_self, body_right, side_push)
+        local mat = {
+            { right[1], fwd[1], up[1] },
+            { right[2], fwd[2], up[2] },
+            { right[3], fwd[3], up[3] },
+        }
+        return origin, mat
+    end
+end
+
 function RigMT:_ensure_parts_for_ped(ped: any, ped_model: any)
     local need_resolve = false
     for _, entry in ipairs(self.parts) do
@@ -418,13 +534,42 @@ function RigMT:_ensure_parts_for_ped(ped: any, ped_model: any)
     end
 
     local origin, basis = ped_frame_basis(ped)
+    local bone_by_name: { [string]: number } = {}
+    for _, entry in ipairs(self.parts) do
+        local p = entry.spec
+        if entry.bone_resolved == nil then
+            entry.bone_resolved = resolve_bone_index(ped, ped_model, p, origin, basis, self.storage_prefix)
+        end
+        if p.bone_name ~= nil and entry.bone_resolved ~= nil then
+            bone_by_name[p.bone_name] = entry.bone_resolved
+        end
+    end
+
     for _, entry in ipairs(self.parts) do
         if entry.prop == nil then
             local p = entry.spec
             local canon = if p.bone_name ~= nil then BONES[p.bone_name] else nil
-            local bone_idx = resolve_bone_index(ped, ped_model, p, origin, basis, self.storage_prefix)
+            local bone_idx = entry.bone_resolved
             if bone_idx ~= nil or p.bone_name == nil then
-                entry.bone_resolved = bone_idx
+                local target_fn = nil
+                if p.bone_name ~= nil and bone_idx ~= nil then
+                    local chain = LIMB_ALIGN[p.bone_name]
+                    if chain ~= nil then
+                        local other_name = chain.child or chain.parent
+                        local other_idx = if other_name ~= nil then bone_by_name[other_name] else nil
+                        if other_idx == nil and other_name ~= nil then
+                            other_idx = resolve_bone_index(ped, ped_model, { id = other_name, bone_name = other_name, models = {} }, origin, basis, self.storage_prefix)
+                            if other_idx ~= nil then
+                                bone_by_name[other_name] = other_idx
+                            end
+                        end
+                        if other_idx ~= nil and other_idx ~= bone_idx then
+                            target_fn = make_limb_target_fn(bone_idx, other_idx, chain.child ~= nil, chain.side_push)
+                        end
+                    end
+                end
+                self:_say(string.format("part '%s' -> bone %s (model=%s%s)", p.id, tostring(bone_idx), p.models[1] or "?",
+                    if target_fn ~= nil then ", chain-aligned" else ""))
                 entry.prop = BodyProp.new({
                     models = p.models,
                     side = if p.side ~= nil then p.side elseif canon ~= nil then canon.side else 0,
@@ -435,10 +580,11 @@ function RigMT:_ensure_parts_for_ped(ped: any, ped_model: any)
                     yaw = p.yaw or 0,
                     lift = p.lift or 0,
                     bone = bone_idx,
-                    looks = p.looks or 3,
+                    looks = p.looks or 1,
                     start_wait = self.start_wait,
                     storage_key = self.storage_prefix .. ":fit",
                     place_key = self.storage_prefix .. ":place:" .. p.id,
+                    target_fn = target_fn,
                     log = self.log_fn,
                 })
             end
@@ -514,6 +660,7 @@ function RigMT:update(dt: number, explicit_ped: any?)
         end
         self.ped = ped
         self.ped_model = ped_model
+        self:_say(string.format("tracking ped=%s model=%s", tostring(ped), tostring(ped_model)))
     end
 
     if not self.enabled then
@@ -667,7 +814,7 @@ function BodyRig.roblox_r15(opts: RobloxR15Options?): any
             optional = true,
         })
     end
-    if cfg.include_goatee ~= false then
+    if cfg.include_goatee == true then
         local hb = BONES.SKEL_Head
         table.insert(parts, {
             id = "goatee",

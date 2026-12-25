@@ -284,9 +284,10 @@ def write_obj(
     uv: Sequence[Tuple[float, float]],
     tris: Sequence[Tuple[int, int, int]],
     material: str,
+    tri_materials: Optional[Sequence[str]] = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"# VISE stream-ped bone part ({out_path.stem})", f"usemtl {material}"]
+    lines = [f"# VISE stream-ped bone part ({out_path.stem})"]
     for x, y, z in pos:
         lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
     for u, v in uv:
@@ -294,7 +295,12 @@ def write_obj(
     for nx, ny, nz in nrm:
         L = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
         lines.append(f"vn {nx / L:.6f} {ny / L:.6f} {nz / L:.6f}")
-    for a, b, c in tris:
+    cur_mat: Optional[str] = None
+    for idx_t, (a, b, c) in enumerate(tris):
+        mat = tri_materials[idx_t] if tri_materials is not None else material
+        if mat != cur_mat:
+            lines.append(f"usemtl {mat}")
+            cur_mat = mat
         ia, ib, ic = a + 1, b + 1, c + 1
         lines.append(f"f {ia}/{ia}/{ia} {ib}/{ib}/{ib} {ic}/{ic}/{ic}")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -334,6 +340,7 @@ def split_glb_to_parts(
                     "nrm": [],
                     "uv": [],
                     "tris": [],
+                    "tri_mats": [],
                 },
             )
             px, py, pz = b["pivot"]
@@ -344,6 +351,8 @@ def split_glb_to_parts(
                 b["nrm"].append(prim.nrm[vi])
                 b["uv"].append(prim.uv[vi])
             b["tris"].append((base, base + 1, base + 2))
+            explicit_mat = prim.material if prim.material not in ("default", "roblox_plastic", "") else _material_tag_for(part_id)
+            b["tri_mats"].append(explicit_mat)
 
     # Ped root Z-center sits roughly at pelvis height (~0.90m above soles).
     pelvis = parsed.joint_pivots_rage.get("SKEL_Pelvis", (0.0, 0.0, 0.90))
@@ -354,7 +363,7 @@ def split_glb_to_parts(
         model_name = f"{model_prefix}_{part_id}"
         obj_file = out_dir / f"{model_name}.obj"
         mat_tag = _material_tag_for(part_id)
-        write_obj(obj_file, b["pos"], b["nrm"], b["uv"], b["tris"], mat_tag)
+        write_obj(obj_file, b["pos"], b["nrm"], b["uv"], b["tris"], mat_tag, b["tri_mats"])
         xs = [p[0] for p in b["pos"]]
         ys = [p[1] for p in b["pos"]]
         zs = [p[2] for p in b["pos"]]
@@ -369,7 +378,7 @@ def split_glb_to_parts(
                 "obj": obj_file.name,
                 "vertices": len(b["pos"]),
                 "triangles": len(b["tris"]),
-                "side": round(-px, 4),
+                "side": round(px, 4),
                 "forward": round(py, 4),
                 "height": round(pz - root_z, 4),
                 "bounds_min": [round(min(xs), 4), round(min(ys), 4), round(min(zs), 4)],

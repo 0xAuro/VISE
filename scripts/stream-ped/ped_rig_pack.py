@@ -52,14 +52,19 @@ DEFAULT_TYP_FLAGS = (0x000B0000, 0x00000003)
 PALETTE_SHADER = 3
 PALETTE_SIDE = 5
 
-# Default palette swatches on the action-camera 5x5 color chart for flat-shaded builds.
+# Default palette swatches on the action-camera 5x5 color chart (column, row from docs/custom-props.md).
+BUMP_TEX = 0x1E77BF4C
+TINT_PALETTE_TEX = 0x2C8D7182
+
 DEFAULT_PALETTE: Dict[str, Tuple[int, int]] = {
-    "yellow_skin": (3, 1),
-    "blue_torso": (1, 3),
-    "green_legs": (2, 2),
-    "red_bandana": (4, 0),
-    "dark_goatee": (0, 0),
-    "body": (2, 1),
+    "yellow_skin": (0, 4),   # bright yellow
+    "blue_torso": (3, 2),    # vibrant blue
+    "green_legs": (2, 2),    # bright green
+    "red_bandana": (4, 4),   # vibrant red
+    "face_black": (4, 1),    # near black (eyes & smile)
+    "dark_goatee": (0, 3),   # dark charcoal
+    "white_accent": (2, 4),  # crisp white (eye sparkle)
+    "body": (0, 4),
 }
 
 ID_RE = re.compile(r"^[a-z0-9_]{1,48}$")
@@ -70,22 +75,27 @@ def _parse_flags(text: str) -> Tuple[int, int]:
     return a, b
 
 
-def _generate_main_luau(pkg_id: str, manifest: dict, target_models: List[str], toggle_key: str) -> str:
-    targets_lua = ", ".join(f'"{t}"' for t in target_models)
+def _generate_main_luau(pkg_id: str, manifest: dict, target_models: Optional[List[str]], toggle_key: str) -> str:
     lines = [
         f"-- Auto-generated VISE modular ped rig package: {pkg_id}",
         'local BodyRig = require("body_rig")',
         "",
         "local rig = BodyRig.new({",
         f'    id = "{pkg_id}",',
-        f"    target_models = {{ {targets_lua} }},",
+    ]
+    if target_models:
+        targets_lua = ", ".join(f'"{t}"' for t in target_models)
+        lines.append(f"    target_models = {{ {targets_lua} }},")
+    lines += [
         '    hide_mode = "alpha",',
         "    min_worn_to_hide = 4,",
         "    suspend_in_cutscene = true,",
-        "    start_wait = 3,",
+        "    start_wait = 2,",
         "    parts = {",
     ]
     for p in manifest["parts"]:
+        if p["id"] == "goatee":
+            continue
         opt_str = "true" if p["optional"] else "false"
         lines.append(
             f'        {{ id = "{p["id"]}", bone_name = "{p["bone_name"]}", '
@@ -184,14 +194,15 @@ def pack_ped_rig(
                         target_shader = sh
                         break
 
+        palette_uvs: Dict[str, Tuple[float, float]] = {
+            name: ((col + 0.5) / PALETTE_SIDE, (row + 0.5) / PALETTE_SIDE)
+            for name, (col, row) in DEFAULT_PALETTE.items()
+        }
         for part in manifest["parts"]:
             obj_path = work_parts_dir / part["obj"]
             model_name = part["model"]
-            mat_tag = part["material"]
-            if use_palette and mat_tag in DEFAULT_PALETTE:
-                col, row = DEFAULT_PALETTE[mat_tag]
-                uv_spot = ((col + 0.5) / PALETTE_SIDE, (row + 0.5) / PALETTE_SIDE)
-                mesh = read_obj(str(obj_path), uv_spot)
+            if use_palette:
+                mesh = read_obj(str(obj_path), palette_uvs)
             else:
                 mesh = read_obj(str(obj_path))
             out_zdr = drawable_write.transplant(
@@ -207,7 +218,7 @@ def pack_ped_rig(
                     out_zdr,
                     PALETTE_SHADER,
                     target_shader,
-                    (drawable_write.DIFFUSE_TEX, drawable_write.SPECULAR_TEX),
+                    (drawable_write.DIFFUSE_TEX, drawable_write.SPECULAR_TEX, BUMP_TEX, TINT_PALETTE_TEX),
                 )
             out_ztyp = map_types.resource(
                 map_types.make(donor_typ, donor_model, model_name),
@@ -221,9 +232,8 @@ def pack_ped_rig(
     manifest["built_models"] = built_models
     (pkg_dir / "ped_rig.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    targets = target_models or ["player_jason"]
     (scripts_dir / "main.luau").write_text(
-        _generate_main_luau(pkg_id, manifest, targets, toggle_key),
+        _generate_main_luau(pkg_id, manifest, target_models, toggle_key),
         encoding="utf-8",
     )
 

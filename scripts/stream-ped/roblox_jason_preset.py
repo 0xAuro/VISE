@@ -64,18 +64,18 @@ WORLD = {
     "SKEL_Pelvis": (0.00, 0.90, 0.00),
     "SKEL_Spine3": (0.00, 1.16, 0.00),
     "SKEL_Head": (0.00, 1.48, 0.00),
-    "SKEL_L_UpperArm": (0.20, 1.42, 0.00),
-    "SKEL_L_Forearm": (0.42, 1.16, -0.02),
-    "SKEL_L_Hand": (0.58, 0.96, -0.03),
-    "SKEL_R_UpperArm": (-0.20, 1.42, 0.00),
-    "SKEL_R_Forearm": (-0.42, 1.16, -0.02),
-    "SKEL_R_Hand": (-0.58, 0.96, -0.03),
-    "SKEL_L_Thigh": (0.11, 0.88, 0.00),
-    "SKEL_L_Calf": (0.12, 0.46, 0.01),
-    "SKEL_L_Foot": (0.12, 0.08, -0.02),
-    "SKEL_R_Thigh": (-0.11, 0.88, 0.00),
-    "SKEL_R_Calf": (-0.12, 0.46, 0.01),
-    "SKEL_R_Foot": (-0.12, 0.08, -0.02),
+    "SKEL_L_UpperArm": (-0.285, 1.44, 0.00),
+    "SKEL_L_Forearm": (-0.290, 1.17, -0.01),
+    "SKEL_L_Hand": (-0.290, 0.92, -0.02),
+    "SKEL_R_UpperArm": (0.285, 1.44, 0.00),
+    "SKEL_R_Forearm": (0.290, 1.17, -0.01),
+    "SKEL_R_Hand": (0.290, 0.92, -0.02),
+    "SKEL_L_Thigh": (-0.105, 0.89, 0.00),
+    "SKEL_L_Calf": (-0.105, 0.47, 0.01),
+    "SKEL_L_Foot": (-0.105, 0.09, -0.02),
+    "SKEL_R_Thigh": (0.105, 0.89, 0.00),
+    "SKEL_R_Calf": (0.105, 0.47, 0.01),
+    "SKEL_R_Foot": (0.105, 0.09, -0.02),
 }
 JID = {n: i for i, n in enumerate(JOINTS)}
 
@@ -173,66 +173,75 @@ def weight_for(p, bone, parent_end, child_end, blend):
     return (j, 0, 0, 0), (1.0, 0.0, 0.0, 0.0)
 
 
-def add_chamfer_box(mesh, center, half, bevel, uv, interior, bone, seg=None, blend=None):
+def _emit_oriented_brick(mesh, center, x_ax, y_ax, z_ax, half, bevel, uv, bone, seg=None, blend=None):
+    """Watertight, convex 6-face chamfered box (44 tris, closed manifold V-E+F=2)."""
     hx, hy, hz = half
-    b = min(bevel, hx * 0.45, hy * 0.45, hz * 0.45)
-    faces = {"x": [], "y": [], "z": []}
-    corners = []
-    for sx in (-1.0, 1.0):
-        for sy in (-1.0, 1.0):
-            for sz in (-1.0, 1.0):
-                cpts = [
-                    (sx * (hx - b), sy * hy, sz * hz),
-                    (sx * hx, sy * (hy - b), sz * hz),
-                    (sx * hx, sy * hy, sz * (hz - b)),
-                ]
-                world = [vadd(center, p) for p in cpts]
-                corners.append(world)
-                # p0 lies on Y and Z extremes, p1 on X and Z, p2 on X and Y.
-                faces["y"].append(world[0])
-                faces["z"].append(world[0])
-                faces["x"].append(world[1])
-                faces["z"].append(world[1])
-                faces["x"].append(world[2])
-                faces["y"].append(world[2])
-
-    def sort_face(pts, axis):
-        axes = {"x": (1, 2), "y": (0, 2), "z": (0, 1)}[axis]
-        i0, i1 = axes
-        mid = (
-            sum(p[0] for p in pts) / len(pts),
-            sum(p[1] for p in pts) / len(pts),
-            sum(p[2] for p in pts) / len(pts),
-        )
-        pts = sorted(pts, key=lambda p: math.atan2(p[i1] - mid[i1], p[i0] - mid[i0]))
-        return pts, mid
-
+    b = min(bevel, hx * 0.35, hy * 0.35, hz * 0.35)
     pe = ce = None
     if seg:
         pe, ce = seg
-    for axis, pts in faces.items():
-        ordered, mid = sort_face(pts, axis)
-        # Drop duplicate positions from the shared-edge inserts.
-        clean = []
-        for p in ordered:
-            if not clean or vlen(vsub(p, clean[-1])) > 1e-6:
-                clean.append(p)
-        if len(clean) >= 2 and vlen(vsub(clean[0], clean[-1])) < 1e-6:
-            clean = clean[:-1]
-        uvs = []
-        span = {"x": (hy * 2, hz * 2), "y": (hx * 2, hz * 2), "z": (hx * 2, hy * 2)}[axis]
-        ax = {"x": (1, 2), "y": (0, 2), "z": (0, 1)}[axis]
-        for p in clean:
-            s = (p[ax[0]] - (mid[ax[0]] - span[0] * 0.5)) / span[0]
-            t = (p[ax[1]] - (mid[ax[1]] - span[1] * 0.5)) / span[1]
-            uvs.append(lerp_uv(uv, min(1, max(0, s)), min(1, max(0, t))))
+
+    def xform(p):
+        return vadd(center, vadd(vadd(vmul(x_ax, p[0]), vmul(y_ax, p[1])), vmul(z_ax, p[2])))
+
+    vx = {}
+    vy = {}
+    vz = {}
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                key = (sx, sy, sz)
+                vx[key] = xform((sx * hx, sy * (hy - b), sz * (hz - b)))
+                vy[key] = xform((sx * (hx - b), sy * hy, sz * (hz - b)))
+                vz[key] = xform((sx * (hx - b), sy * (hy - b), sz * hz))
+
+    uv_q = (
+        lerp_uv(uv, 0.1, 0.1),
+        lerp_uv(uv, 0.9, 0.1),
+        lerp_uv(uv, 0.9, 0.9),
+        lerp_uv(uv, 0.1, 0.9),
+    )
+    uv_t = (lerp_uv(uv, 0.5, 0.5), lerp_uv(uv, 0.5, 0.5), lerp_uv(uv, 0.5, 0.5))
+
+    def emit_quad(p0, p1, p2, p3):
+        mid = vmul(vadd(vadd(p0, p1), vadd(p2, p3)), 0.25)
         j, w = weight_for(mid, bone, pe, ce, blend)
-        if len(clean) >= 3:
-            mesh.fan(clean, uvs, j, w, interior)
-    for world in corners:
-        uvs = [lerp_uv(uv, 0.5, 0.5) for _ in world]
-        j, w = weight_for(world[0], bone, pe, ce, blend)
-        mesh.tri(tuple(world), tuple(uvs), j, w, interior)
+        mesh.tri((p0, p1, p2), (uv_q[0], uv_q[1], uv_q[2]), j, w, center)
+        mesh.tri((p0, p2, p3), (uv_q[0], uv_q[2], uv_q[3]), j, w, center)
+
+    # 6 distinct flat faces (+x, -x, +y, -y, +z, -z)
+    for sx in (-1.0, 1.0):
+        emit_quad(vx[(sx, -1.0, -1.0)], vx[(sx, 1.0, -1.0)], vx[(sx, 1.0, 1.0)], vx[(sx, -1.0, 1.0)])
+    for sy in (-1.0, 1.0):
+        emit_quad(vy[(-1.0, sy, -1.0)], vy[(1.0, sy, -1.0)], vy[(1.0, sy, 1.0)], vy[(-1.0, sy, 1.0)])
+    for sz in (-1.0, 1.0):
+        emit_quad(vz[(-1.0, -1.0, sz)], vz[(1.0, -1.0, sz)], vz[(1.0, 1.0, sz)], vz[(-1.0, 1.0, sz)])
+
+    # 12 chamfered bevel strips + 8 chamfered corner triangles
+    if b > 1e-6:
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                emit_quad(vy[(-1.0, sy, sz)], vy[(1.0, sy, sz)], vz[(1.0, sy, sz)], vz[(-1.0, sy, sz)])
+        for sx in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                emit_quad(vx[(sx, -1.0, sz)], vx[(sx, 1.0, sz)], vz[(sx, 1.0, sz)], vz[(sx, -1.0, sz)])
+        for sx in (-1.0, 1.0):
+            for sy in (-1.0, 1.0):
+                emit_quad(vx[(sx, sy, -1.0)], vx[(sx, sy, 1.0)], vy[(sx, sy, 1.0)], vy[(sx, sy, -1.0)])
+        for sx in (-1.0, 1.0):
+            for sy in (-1.0, 1.0):
+                for sz in (-1.0, 1.0):
+                    p0, p1, p2 = vx[(sx, sy, sz)], vy[(sx, sy, sz)], vz[(sx, sy, sz)]
+                    mid = vmul(vadd(vadd(p0, p1), p2), 1.0 / 3.0)
+                    j, w = weight_for(mid, bone, pe, ce, blend)
+                    mesh.tri((p0, p1, p2), uv_t, j, w, center)
+
+
+def add_chamfer_box(mesh, center, half, bevel, uv, interior, bone, seg=None, blend=None):
+    _emit_oriented_brick(
+        mesh, center, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+        half, bevel, uv, bone, seg=seg, blend=blend,
+    )
 
 
 def add_segment(mesh, a, b, width, depth, bevel, uv, bone, blend=None, extra=0.012):
@@ -244,77 +253,7 @@ def add_segment(mesh, a, b, width, depth, bevel, uv, bone, blend=None, extra=0.0
     z = vnorm(vcross(x, y))
     center = vmul(vadd(a, b), 0.5)
     half = (width * 0.5, length * 0.5 + extra, depth * 0.5)
-
-    def xform(p):
-        return vadd(center, vadd(vadd(vmul(x, p[0]), vmul(y, p[1])), vmul(z, p[2])))
-
-    # Build in local space then the chamfer helper expects world center + axis-aligned
-    # half extents. Limbs are rotated, so emit the chamfer topology here with xform.
-    hx, hy, hz = half
-    bv = min(bevel, hx * 0.45, hy * 0.45, hz * 0.45)
-    faces = {"x": [], "y": [], "z": []}
-    corners = []
-    for sx in (-1.0, 1.0):
-        for sy in (-1.0, 1.0):
-            for sz in (-1.0, 1.0):
-                local = [
-                    (sx * (hx - bv), sy * hy, sz * hz),
-                    (sx * hx, sy * (hy - bv), sz * hz),
-                    (sx * hx, sy * hy, sz * (hz - bv)),
-                ]
-                world = [xform(p) for p in local]
-                corners.append(world)
-                faces["y"].append(world[0])
-                faces["z"].append(world[0])
-                faces["x"].append(world[1])
-                faces["z"].append(world[1])
-                faces["x"].append(world[2])
-                faces["y"].append(world[2])
-
-    def sort_face(pts, axis_vec_u, axis_vec_v):
-        mid = (
-            sum(p[0] for p in pts) / len(pts),
-            sum(p[1] for p in pts) / len(pts),
-            sum(p[2] for p in pts) / len(pts),
-        )
-        def ang(p):
-            d = vsub(p, mid)
-            return math.atan2(vdot(d, axis_vec_v), vdot(d, axis_vec_u))
-        pts = sorted(pts, key=ang)
-        clean = []
-        for p in pts:
-            if not clean or vlen(vsub(p, clean[-1])) > 1e-6:
-                clean.append(p)
-        if len(clean) >= 2 and vlen(vsub(clean[0], clean[-1])) < 1e-6:
-            clean = clean[:-1]
-        return clean, mid
-
-    face_axes = {
-        "x": (y, z),
-        "y": (x, z),
-        "z": (x, y),
-    }
-    for axis, pts in faces.items():
-        u_ax, v_ax = face_axes[axis]
-        clean, mid = sort_face(pts, u_ax, v_ax)
-        span_u = width if axis != "x" else length
-        span_v = depth if axis != "z" else (length if axis == "x" else width)
-        # Stable UV: project onto the face axes, normalize by half extents.
-        half_u = {"x": hy, "y": hx, "z": hx}[axis]
-        half_v = {"x": hz, "y": hz, "z": hy}[axis]
-        uvs = []
-        for p in clean:
-            dpt = vsub(p, mid)
-            s = 0.5 + vdot(dpt, u_ax) / (2 * half_u)
-            t = 0.5 + vdot(dpt, v_ax) / (2 * half_v)
-            uvs.append(lerp_uv(uv, min(1, max(0, s)), min(1, max(0, t))))
-        jts, wts = weight_for(mid, bone, a, b, blend)
-        if len(clean) >= 3:
-            mesh.fan(clean, uvs, jts, wts, center)
-    for world in corners:
-        uvs = tuple(lerp_uv(uv, 0.5, 0.5) for _ in world)
-        jts, wts = weight_for(world[0], bone, a, b, blend)
-        mesh.tri(tuple(world), uvs, jts, wts, center)
+    _emit_oriented_brick(mesh, center, x, y, z, half, bevel, uv, bone, seg=(a, b), blend=blend)
     return center
 
 
@@ -408,77 +347,87 @@ def add_cylinder(mesh, base, radius, height, bevel, segs, side_uv, face_uv, cap_
 
 
 def add_bandana(mesh):
-    """Partial torus of boxes around the forehead, open at the back (+Z)."""
-    jts = (JID["SKEL_Head"], 0, 0, 0)
-    wts = (1.0, 0.0, 0.0, 0.0)
-    cy = 1.70
-    radius = 0.185
-    segs = 10
-    # Angles around Y. -Z is -pi/2. Cover the front 200 degrees.
-    a0 = -math.pi / 2 - math.radians(100)
-    a1 = -math.pi / 2 + math.radians(100)
+    """Sleek curved forehead headband hugging the cylinder head."""
+    cy = 1.735
+    radius = 0.165
+    segs = 14
+    a0 = -math.pi / 2 - math.radians(115)
+    a1 = -math.pi / 2 + math.radians(115)
     for i in range(segs):
         t0 = a0 + (a1 - a0) * i / segs
         t1 = a0 + (a1 - a0) * (i + 1) / segs
         tm = (t0 + t1) * 0.5
         p0 = (math.cos(t0) * radius, cy, math.sin(t0) * radius)
         p1 = (math.cos(t1) * radius, cy, math.sin(t1) * radius)
-        inward = vnorm((math.cos(tm), 0.0, math.sin(tm)))
-        center = (math.cos(tm) * radius, cy, math.sin(tm) * radius)
-        # Box along the arc, thin radially, short vertically.
+        radial = vnorm((math.cos(tm), 0.0, math.sin(tm)))
         tangent = vnorm(vsub(p1, p0))
         up = (0.0, 1.0, 0.0)
-        radial = inward
-        hx, hy, hz = 0.012, 0.028, vlen(vsub(p1, p0)) * 0.55
-        # local: x radial, y up, z tangent
-        def xf(p):
-            return vadd(
-                center,
-                vadd(vadd(vmul(radial, p[0]), vmul(up, p[1])), vmul(tangent, p[2])),
-            )
-        # 6 quads of a thin box, flat, no chamfer (the band is already thin).
-        faces = []
-        # Build 8 corners.
-        corners = []
-        for sx in (-1.0, 1.0):
-            for sy in (-1.0, 1.0):
-                for sz in (-1.0, 1.0):
-                    corners.append(xf((sx * hx, sy * hy, sz * hz)))
-        # corner index bit: sx=bit0, sy=bit1, sz=bit2 but we nested sx,sy,sz with sz fastest? 
-        # loop order sx, sy, sz -> index = ((sx+1)/2)*4 + ((sy+1)/2)*2 + (sz+1)/2
-        def cid(sx, sy, sz):
-            return (0 if sx < 0 else 4) + (0 if sy < 0 else 2) + (0 if sz < 0 else 1)
-        quads = [
-            (cid(1, -1, -1), cid(1, -1, 1), cid(1, 1, 1), cid(1, 1, -1)),
-            (cid(-1, -1, 1), cid(-1, -1, -1), cid(-1, 1, -1), cid(-1, 1, 1)),
-            (cid(-1, 1, -1), cid(1, 1, -1), cid(1, 1, 1), cid(-1, 1, 1)),
-            (cid(-1, -1, 1), cid(1, -1, 1), cid(1, -1, -1), cid(-1, -1, -1)),
-            (cid(-1, -1, 1), cid(-1, 1, 1), cid(1, 1, 1), cid(1, -1, 1)),
-            (cid(1, -1, -1), cid(1, 1, -1), cid(-1, 1, -1), cid(-1, -1, -1)),
-        ]
-        s0 = i / segs
-        s1 = (i + 1) / segs
-        for q in quads:
-            pts = [corners[k] for k in q]
-            uvs = [
-                lerp_uv(UV_BAND, s0, 0.15),
-                lerp_uv(UV_BAND, s1, 0.15),
-                lerp_uv(UV_BAND, s1, 0.85),
-                lerp_uv(UV_BAND, s0, 0.85),
-            ]
-            mesh.tri((pts[0], pts[1], pts[2]), (uvs[0], uvs[1], uvs[2]), jts, wts, (0, cy, 0))
-            mesh.tri((pts[0], pts[2], pts[3]), (uvs[0], uvs[2], uvs[3]), jts, wts, (0, cy, 0))
+        center = (math.cos(tm) * radius, cy, math.sin(tm) * radius)
+        seg_half = vlen(vsub(p1, p0)) * 0.58
+        _emit_oriented_brick(
+            mesh, center, radial, up, tangent,
+            (0.008, 0.022, seg_half), 0.002, UV_BAND, "SKEL_Head",
+        )
+
+
+def add_roblox_face(face_black, face_white):
+    """3D classic Roblox eyes (with tiny white glints) and curved smile flush on head front (-Z)."""
+    def cyl_frame(ang_deg, y, r):
+        rad = math.radians(ang_deg)
+        out = (math.sin(rad), 0.0, -math.cos(rad))
+        right = (math.cos(rad), 0.0, math.sin(rad))
+        up = (0.0, 1.0, 0.0)
+        center = (out[0] * r, y, out[2] * r)
+        return center, right, up, out
+
+    # Two classic vertical oval eyes
+    for side in (-1.0, 1.0):
+        c, right, up, out = cyl_frame(side * 17.5, 1.668, 0.160)
+        _emit_oriented_brick(
+            face_black, c, right, up, out,
+            (0.014, 0.024, 0.006), 0.004, UV_GOAT, "SKEL_Head",
+        )
+        # Tiny crisp white highlight dot on upper-right of each eye
+        cg, rg, ug, og = cyl_frame(side * 17.5 + 2.0, 1.678, 0.165)
+        _emit_oriented_brick(
+            face_white, cg, rg, ug, og,
+            (0.0045, 0.0055, 0.003), 0.001, UV_FACE, "SKEL_Head",
+        )
+
+    # Classic cheerful curved Roblox smile across -25 deg .. +25 deg
+    steps = 9
+    for i in range(steps):
+        t0 = -1.0 + 2.0 * i / steps
+        t1 = -1.0 + 2.0 * (i + 1) / steps
+        tm = 0.5 * (t0 + t1)
+        a0, a1, am = 25.0 * t0, 25.0 * t1, 25.0 * tm
+        y0 = 1.585 + 0.024 * (t0 * t0)
+        y1 = 1.585 + 0.024 * (t1 * t1)
+        ym = 1.585 + 0.024 * (tm * tm)
+        r_mid = 0.160
+        p0 = (r_mid * math.sin(math.radians(a0)), y0, -r_mid * math.cos(math.radians(a0)))
+        p1 = (r_mid * math.sin(math.radians(a1)), y1, -r_mid * math.cos(math.radians(a1)))
+        tang = vnorm(vsub(p1, p0))
+        out = (math.sin(math.radians(am)), 0.0, -math.cos(math.radians(am)))
+        up = vnorm(vcross(out, tang))
+        out = vnorm(vcross(tang, up))
+        center = (out[0] * r_mid, ym, out[2] * r_mid)
+        seg_half = vlen(vsub(p1, p0)) * 0.58
+        _emit_oriented_brick(
+            face_black, center, tang, up, out,
+            (seg_half, 0.0065, 0.0055), 0.002, UV_GOAT, "SKEL_Head",
+        )
 
 
 def build_meshes():
     body = Mesh()
-    # Torso blocks, axis aligned.
+    # Torso blocks, axis aligned (classic Roblox proportions, crisp seam to arms).
     add_chamfer_box(
-        body, (0, 1.00, 0), (0.22, 0.13, 0.11), 0.008, UV_TORSO,
-        (0, 1.00, 0), "SKEL_Pelvis",
+        body, (0, 0.99, 0), (0.20, 0.105, 0.11), 0.008, UV_TORSO,
+        (0, 0.99, 0), "SKEL_Pelvis",
     )
     add_chamfer_box(
-        body, (0, 1.29, 0), (0.25, 0.19, 0.13), 0.009, UV_TORSO,
+        body, (0, 1.29, 0), (0.205, 0.195, 0.115), 0.009, UV_TORSO,
         (0, 1.29, 0), "SKEL_Spine3",
     )
     # Legs.
@@ -487,43 +436,47 @@ def build_meshes():
         ("R", "SKEL_R_Thigh", "SKEL_R_Calf", "SKEL_R_Foot"),
     ):
         add_segment(
-            body, WORLD[thigh], WORLD[calf], 0.17, 0.17, 0.008, UV_LEG, thigh,
+            body, WORLD[thigh], WORLD[calf], 0.18, 0.18, 0.008, UV_LEG, thigh,
             blend=("SKEL_Pelvis", 0.16, 0.78),
         )
-        add_segment(body, WORLD[calf], WORLD[foot], 0.15, 0.15, 0.007, UV_LEG, calf)
+        add_segment(body, WORLD[calf], WORLD[foot], 0.17, 0.17, 0.007, UV_LEG, calf)
         # Foot: ankle to a sole point on the ground, toes toward -Z.
         ankle = WORLD[foot]
         toe = (ankle[0], 0.045, ankle[2] - 0.10)
-        add_segment(body, (ankle[0], 0.045, ankle[2] + 0.04), toe, 0.15, 0.09, 0.006, UV_LEG, foot, extra=0.0)
+        add_segment(body, (ankle[0], 0.045, ankle[2] + 0.05), toe, 0.17, 0.09, 0.006, UV_LEG, foot, extra=0.0)
     # Arms.
     for upper, fore, hand, spine_blend in (
         ("SKEL_L_UpperArm", "SKEL_L_Forearm", "SKEL_L_Hand", "SKEL_Spine3"),
         ("SKEL_R_UpperArm", "SKEL_R_Forearm", "SKEL_R_Hand", "SKEL_Spine3"),
     ):
         add_segment(
-            body, WORLD[upper], WORLD[fore], 0.15, 0.15, 0.008, UV_ARM, upper,
+            body, WORLD[upper], WORLD[fore], 0.145, 0.145, 0.008, UV_ARM, upper,
             blend=(spine_blend, 0.18, 0.72),
         )
-        add_segment(body, WORLD[fore], WORLD[hand], 0.13, 0.13, 0.007, UV_ARM, fore)
+        add_segment(body, WORLD[fore], WORLD[hand], 0.14, 0.14, 0.007, UV_ARM, fore)
         # Hand brick continues past the wrist along the same direction.
         d = vnorm(vsub(WORLD[hand], WORLD[fore]))
-        tip = vadd(WORLD[hand], vmul(d, 0.10))
-        add_segment(body, WORLD[hand], tip, 0.12, 0.10, 0.005, UV_ARM, hand, extra=0.0)
+        tip = vadd(WORLD[hand], vmul(d, 0.11))
+        add_segment(body, WORLD[hand], tip, 0.135, 0.13, 0.005, UV_ARM, hand, extra=0.0)
 
     head_base = (0.0, 1.48, 0.0)
-    add_cylinder(body, head_base, 0.16, 0.32, 0.012, 20, UV_HEAD, UV_FACE, UV_STUD, "SKEL_Head")
+    add_cylinder(body, head_base, 0.16, 0.32, 0.012, 24, UV_HEAD, UV_FACE, UV_STUD, "SKEL_Head")
     add_cylinder(body, (0.0, 1.785, 0.0), 0.045, 0.05, 0.008, 12, UV_STUD, UV_STUD, UV_STUD, "SKEL_Head")
+
+    face_black = Mesh()
+    face_white = Mesh()
+    add_roblox_face(face_black, face_white)
 
     band = Mesh()
     add_bandana(band)
 
     goat = Mesh()
-    # Chin brick just in front of the cylinder, under the smile.
+    # Sleek chin goatee centered below the smile.
     add_chamfer_box(
-        goat, (0.0, 1.56, -0.165), (0.035, 0.04, 0.012), 0.004, UV_GOAT,
-        (0.0, 1.56, -0.1), "SKEL_Head",
+        goat, (0.0, 1.535, -0.158), (0.028, 0.024, 0.009), 0.003, UV_GOAT,
+        (0.0, 1.535, -0.10), "SKEL_Head",
     )
-    return body, band, goat
+    return body, face_black, face_white, band, goat
 
 
 # --- atlas -----------------------------------------------------------------
@@ -677,8 +630,9 @@ def build_glb(meshes, png):
         return len(views) - 1
 
     accessors = []
+    mat_for_prim = [0, 1, 2, 3, 4]
     prims_per_mesh = []
-    for pack in packed:
+    for idx_p, pack in enumerate(packed):
         v_pos = push(pack["pos"], 34962)
         v_nrm = push(pack["nrm"], 34962)
         v_uv = push(pack["uv"], 34962)
@@ -701,7 +655,7 @@ def build_glb(meshes, png):
                 "JOINTS_0": base + 3, "WEIGHTS_0": base + 4,
             },
             "indices": base + 5,
-            "material": 0,
+            "material": mat_for_prim[idx_p],
         })
     v_ibm = push(ibm)
     accessors.append({
@@ -751,18 +705,41 @@ def build_glb(meshes, png):
             "inverseBindMatrices": ibm_acc,
         }],
         "meshes": [
-            {"name": mesh_names[i], "primitives": [prims_per_mesh[i]]}
-            for i in range(3)
+            {"name": "MESH_RobloxBody", "primitives": [prims_per_mesh[0], prims_per_mesh[1], prims_per_mesh[2]]},
+            {"name": "OPTIONAL_Bandana", "primitives": [prims_per_mesh[3]]},
+            {"name": "OPTIONAL_Goatee", "primitives": [prims_per_mesh[4]]},
         ],
-        "materials": [{
-            "name": "roblox_plastic",
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": 0},
-                "metallicFactor": 0.0,
-                "roughnessFactor": 0.82,
+        "materials": [
+            {
+                "name": "roblox_plastic",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.82,
+                },
+                "doubleSided": False,
             },
-            "doubleSided": False,
-        }],
+            {
+                "name": "face_black",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.05, 0.05, 0.05, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.6},
+                "doubleSided": False,
+            },
+            {
+                "name": "white_accent",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.98, 0.98, 0.98, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.4},
+                "doubleSided": False,
+            },
+            {
+                "name": "red_bandana",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.12, 0.14, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.78},
+                "doubleSided": False,
+            },
+            {
+                "name": "dark_goatee",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.15, 0.12, 0.10, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.85},
+                "doubleSided": False,
+            },
+        ],
         "textures": [{"sampler": 0, "source": 0}],
         "samplers": [{"magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071}],
         "images": [{"bufferView": v_png, "mimeType": "image/png"}],
@@ -804,12 +781,12 @@ def validate(glb, png, packed):
 def generate(out_dir: Path) -> tuple[Path, Path]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    body, band, goat = build_meshes()
+    meshes = build_meshes()
     png = make_atlas()
     png_path = out / "roblox_jason_atlas.png"
     glb_path = out / "roblox_jason.glb"
     write_png(png_path, png)
-    glb, packed = build_glb((body, band, goat), png_path.read_bytes())
+    glb, packed = build_glb(meshes, png_path.read_bytes())
     glb_path.write_bytes(glb)
     validate(glb, png_path.read_bytes(), packed)
     return glb_path, png_path
@@ -820,8 +797,8 @@ def main():
     ap.add_argument("--out", default=".", help="Output directory for roblox_jason.glb and roblox_jason_atlas.png")
     args = ap.parse_args()
     glb_path, png_path = generate(Path(args.out))
-    body, band, goat = build_meshes()
-    _, packed = build_glb((body, band, goat), png_path.read_bytes())
+    meshes = build_meshes()
+    _, packed = build_glb(meshes, png_path.read_bytes())
     verts, tris = validate(glb_path.read_bytes(), png_path.read_bytes(), packed)
     print(f"glb {glb_path} ({glb_path.stat().st_size} bytes)")
     print(f"png {png_path} ({png_path.stat().st_size} bytes)")
