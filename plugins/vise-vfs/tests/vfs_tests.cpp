@@ -22,6 +22,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -605,6 +607,7 @@ public:
     std::unordered_map<std::string, RawBindSpec> raw_files{};
     std::unordered_map<uint32_t, vise_vfs::StreamAssetMeta> rpf_assets{};
     std::unordered_map<uint64_t, ExistingSlotSpec> existing_slots{};
+    std::map<std::pair<uint32_t, uint64_t>, ExistingSlotSpec> existing_slots_64{};
 
     std::vector<uint32_t> registered_handles{};
     std::vector<uint32_t> map_types_requests{};
@@ -655,9 +658,23 @@ public:
 
     bool find_existing_slot(uint32_t file_type_id,
                             uint32_t hash32,
-                            uint64_t /*hash64*/,
+                            uint64_t hash64,
                             uint32_t& out_local_idx,
                             uint32_t& out_str_index) override {
+        if (hash32 == 0u && hash64 != 0u) {
+            const auto it64 = existing_slots_64.find({file_type_id, hash64});
+            if (it64 == existing_slots_64.end()) {
+                out_local_idx = vise_vfs::kInvalidLocalSlot;
+                out_str_index = vise_vfs::kInvalidStrIndex;
+                return true;
+            }
+            if (!it64->second.module_ready) {
+                return false;
+            }
+            out_local_idx = it64->second.local_idx;
+            out_str_index = it64->second.str_index;
+            return true;
+        }
         const auto key = slot_key(file_type_id, hash32);
         slot_lookups.push_back(key);
         const auto it = existing_slots.find(key);
@@ -682,6 +699,12 @@ public:
 
     bool is_loaded(uint32_t str_index) override {
         for (const auto& [k, spec] : existing_slots) {
+            (void)k;
+            if (spec.str_index == str_index) {
+                return spec.loaded;
+            }
+        }
+        for (const auto& [k, spec] : existing_slots_64) {
             (void)k;
             if (spec.str_index == str_index) {
                 return spec.loaded;
@@ -873,12 +896,34 @@ void test_numbered_stream_overrides() {
         StreamAssetMeta stock{type, 123u, number, true, 0x2Fu};
         StreamAssetMeta loose{type, 456u, 789u, true, 0x2Fu};
         check(!matches_map_override(stock, loose), "ordinary names require matching live hashes");
-        check(matches_map_override(stock, loose, number), "archive number supersedes the loose name hash");
-        check(!matches_map_override(stock, loose, number + 1u), "wrong archive number rejected");
+        loose.hash64 = number;
+        check(matches_map_override(stock, loose), "matching hash64 and RSC8 version accepted");
         ++loose.resource_version;
-        check(!matches_map_override(stock, loose, number), "number cannot bypass resource version");
+        check(!matches_map_override(stock, loose), "mismatched resource version rejected");
         stock.resource_version = loose.resource_version = 0x100u;
-        check(!matches_map_override(stock, loose, number), "unknown versions rejected even when equal");
+        check(!matches_map_override(stock, loose), "unknown versions rejected even when equal");
+    }
+
+    // A file named after an asset's number keeps the number for post-mount sync, is
+    // never picked while an archive mounts, and never displaces a named override at mount.
+    {
+        StreamIndex numbered;
+        std::size_t by_number = 0u;
+        std::size_t by_name = 0u;
+        check(numbered.add_entry("F:/mods/stream/0xeee9f6b752ffb582.zmt", "0xeee9f6b752ffb582", "zmt", 512u, &by_number) &&
+                  numbered.bind_entry(by_number, 3u, 7u, 0u, number, true),
+              "bind a file named after an asset's number");
+        check(!numbered.lookup_override(7u, 0u, number) && !numbered.lookup_by_hash64(7u, number),
+              "numbered file is not picked at mount");
+        check(numbered.snapshot_entries()[by_number].hash64 == number &&
+                  numbered.snapshot_entries()[by_number].state == StreamEntryState::BoundToRaw,
+              "numbered file waits for the sync with its number");
+        uint16_t raw_out = kInvalidRawEntryIndex;
+        check(numbered.add_entry("F:/mods/stream/tile.zmt", "tile", "zmt", 512u, &by_name) &&
+                  numbered.bind_entry(by_name, 4u, 7u, 0u, number, true) &&
+                  numbered.bind_entry(by_number, 3u, 7u, 0u, number, true) &&
+                  numbered.lookup_override(7u, 0u, number, &raw_out) && raw_out == 4u,
+              "numbered file does not displace a named one at mount");
     }
 
     for (const bool drawable : {true, false}) {
@@ -896,16 +941,21 @@ void test_numbered_stream_overrides() {
         StreamRouter router(&index, &backend);
         check(router.sync_pending(true).addons_registered == 0u && backend.registered_handles.empty(),
               "number waits for stock mount");
-        check(!index.lookup_override(type, loose.hash32, loose.hash64), "literal name is not indexed");
+        check(!index.lookup_override(type, loose.hash32, loose.hash64) &&
+                  !index.lookup_override(type, 0u, number),
+              "numbered file stays out of mount lookup");
         uint32_t slot = kInvalidStrIndex;
-        if (drawable) {
-            ++backend.rpf_assets[raw].resource_version;
-            check(router.on_register_streaming_file(stock_handle, slot) && backend.registered_handles.back() == stock_handle,
-                  "numbered drawable with wrong version keeps stock");
-            backend.rpf_assets[raw] = loose;
-        }
-        check(router.on_register_streaming_file(stock_handle, slot) && backend.registered_handles.back() == raw,
-              "numbered drawable or layout redirects at mount");
+        check(router.on_register_streaming_file(stock_handle, slot) &&
+                  backend.registered_handles.back() == stock_handle,
+              "stock asset mounts under its real key before numbered replacement");
+        backend.existing_slots_64[{type, number}] = {true, 17u, slot, false};
+        const auto sync = router.sync_pending();
+        check(sync.late_replacements == 1u &&
+                  backend.replace_calls.size() == 1u &&
+                  backend.replace_calls.front().str_index == slot &&
+                  backend.replace_calls.front().raw_handle == raw &&
+                  index.snapshot_entries().front().state == StreamEntryState::ReplacedLate,
+              "numbered drawable or layout replaces mounted stock slot during sync");
     }
 }
 
@@ -1025,15 +1075,14 @@ void test_map_and_static_bounds_overrides() {
             loose.hash64 ^= 1u;
             backend.raw_files[scanned.front().local_utf8_path] = {loose_handle, loose};
             backend.rpf_assets[loose_handle] = loose;
-            check(numbered_router.bind_pending() == 1u, "numbered map or bounds passes preflight");
-            ++backend.rpf_assets[loose_handle].resource_version;
+            std::size_t bind_failures = 0u;
+            check(numbered_router.bind_pending(&bind_failures) == 0u &&
+                      bind_failures == 1u &&
+                      numbered_index.snapshot_entries().front().state == StreamEntryState::Failed,
+                  "numbered map or bounds fails bind because maps and bounds are replaced by name only");
             check(numbered_router.on_register_streaming_file(stock_handle, str_index) &&
                       backend.registered_handles.back() == stock_handle,
-                  "numbered map or bounds rejects a mismatched resource version");
-            backend.rpf_assets[loose_handle] = loose;
-            check(numbered_router.on_register_streaming_file(stock_handle, str_index) &&
-                      backend.registered_handles.back() == loose_handle,
-                  "numbered map or bounds redirects despite the literal filename hash");
+                  "rejected numbered map or bounds leaves stock mount untouched");
         }
         std::filesystem::remove_all(tmp, ec);
     }

@@ -768,6 +768,16 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
+            if (uint64_t number = 0u;
+                parse_entry_number_stem(entry.stem, number) && is_mount_only_stream_type(meta.file_type_id)) {
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index->record_bind_failure();
+                ++fail_count;
+                emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
+                                entry.local_utf8_path.c_str(),
+                                "maps and bounds are replaced by name only, not by number");
+                continue;
+            }
             apply_entry_number(entry.stem, meta);
             if (index->bind_entry_if_generation(
                     gen, i, raw_idx, meta.file_type_id, meta.hash32, meta.hash64, meta.is_resource)) {
@@ -842,7 +852,6 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     uint32_t matched_type_id = kInvalidFileTypeId;
     void* stock_collection = nullptr;
     std::string matched_path;
-    uint64_t entry_number = 0u;
 
     if (index->enabled() && index->has_bound_entries()) {
         index->record_register_call();
@@ -859,15 +868,14 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_raw_idx,
                             &matched_entry_idx,
                             &matched_path,
-                            &matched_gen,
-                            &entry_number) &&
+                            &matched_gen) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
                         if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true,
                                                         &stock_collection) &&
                              seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
-                             matches_map_override(stock, loose, entry_number))) {
+                             matches_map_override(stock, loose))) {
                             effective_handle = matched_raw_idx;
                             matched_type_id = meta.file_type_id;
                             intercepted = true;

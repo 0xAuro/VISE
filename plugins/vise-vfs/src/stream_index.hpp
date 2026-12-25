@@ -986,8 +986,7 @@ public:
                                        uint16_t* out_raw_entry_idx = nullptr,
                                        std::size_t* out_entry_idx = nullptr,
                                        std::string* out_local_path = nullptr,
-                                       uint64_t* out_generation = nullptr,
-                                       uint64_t* out_number = nullptr) const {
+                                       uint64_t* out_generation = nullptr) const {
         if (!enabled_.load(std::memory_order_acquire) ||
             file_type_id >= kInvalidFileTypeId ||
             bound_count_.load(std::memory_order_acquire) == 0u) {
@@ -1029,10 +1028,6 @@ public:
         }
         if (out_generation != nullptr) {
             *out_generation = generation_.load(std::memory_order_acquire);
-        }
-        if (out_number != nullptr) {
-            // Read the stem under the same lock as the handle and generation.
-            (void)parse_entry_number_stem(entry.stem, *out_number);
         }
         return true;
     }
@@ -1176,11 +1171,16 @@ private:
             entry.state = StreamEntryState::BoundToRaw;
         }
 
-        if (hash32 != 0u) {
-            hash32_map_[StreamHash32Key{file_type_id, hash32}] = entry_idx;
-        }
-        if (hash64 != 0u) {
-            hash64_map_[StreamHash64Key{file_type_id, hash64}] = entry_idx;
+        // Mounting registers a file under its own name, so one named after an asset's
+        // number would become a new asset there and the stock one would be missing.
+        // Those files stay out of the mount lookup and wait for the later sync.
+        if (uint64_t number = 0u; !parse_entry_number_stem(entry.stem, number)) {
+            if (hash32 != 0u) {
+                hash32_map_[StreamHash32Key{file_type_id, hash32}] = entry_idx;
+            }
+            if (hash64 != 0u) {
+                hash64_map_[StreamHash64Key{file_type_id, hash64}] = entry_idx;
+            }
         }
         if (!was_bound) {
             bound_count_.fetch_add(1u, std::memory_order_release);
@@ -1263,12 +1263,10 @@ inline void apply_entry_number(std::string_view stem, StreamAssetMeta& meta) noe
 }
 
 [[nodiscard]] inline bool matches_map_override(const StreamAssetMeta& stock,
-                                               const StreamAssetMeta& loose,
-                                               uint64_t entry_number = 0u) noexcept {
-    // RawStreamer hashes the literal numbered filename even after binding.
-    const uint64_t expected = entry_number != 0u ? entry_number : loose.hash64;
+                                               const StreamAssetMeta& loose) noexcept {
+    // Both stores return true from the streaming module's UsesHash64 slot.
     return stock.file_type_id == loose.file_type_id &&
-           stock.hash64 != 0u && stock.hash64 == expected &&
+           stock.hash64 != 0u && stock.hash64 == loose.hash64 &&
            stock.is_resource && loose.is_resource &&
            stock.resource_version < 0x100u && stock.resource_version == loose.resource_version;
 }
@@ -1449,6 +1447,16 @@ public:
                 continue;
             }
 
+            if (uint64_t number = 0u;
+                parse_entry_number_stem(entry.stem, number) && is_mount_only_stream_type(meta.file_type_id)) {
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index_->record_bind_failure();
+                ++failed;
+                emit_log(StreamEventKind::BindFailed,
+                         entry.local_utf8_path.c_str(),
+                         "maps and bounds are replaced by name only, not by number");
+                continue;
+            }
             apply_entry_number(entry.stem, meta);
             if (index_->bind_entry_if_generation(
                     gen, i, raw_idx, meta.file_type_id, meta.hash32, meta.hash64, meta.is_resource)) {
@@ -1496,7 +1504,6 @@ public:
         std::size_t matched_entry_idx = 0u;
         uint64_t matched_gen = 0u;
         std::string matched_path;
-        uint64_t entry_number = 0u;
 
         if (index_ != nullptr && index_->enabled()) {
             index_->record_register_call();
@@ -1507,12 +1514,12 @@ public:
                     uint16_t raw_idx = kInvalidRawEntryIndex;
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
                                                 &raw_idx, &matched_entry_idx, &matched_path,
-                                                &matched_gen, &entry_number) &&
+                                                &matched_gen) &&
                         raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta loose{};
                         if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (backend_->query_collection_asset(raw_idx, loose) &&
-                             matches_map_override(meta, loose, entry_number))) {
+                             matches_map_override(meta, loose))) {
                             effective_handle = raw_idx;
                             intercepted = true;
                         } else {
