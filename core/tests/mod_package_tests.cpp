@@ -665,17 +665,27 @@ void test_manager_flat_exclusion_and_package_load()
         if (flat_report.excluded.size() == 1u)
             CHECK(flat_report.excluded[0].filename == "dup.asi");
 
+        const auto mods = runner / "mods";
+        CHECK(write_file(mods / "01-flat.asi", "duplicate"));
+        CHECK(write_file(mods / "dup.asi", "package-owned"));
+        CHECK(write_file(mods / "shvi_core.dll", "foreign"));
+        CHECK(std::filesystem::copy_file(std::filesystem::path(module_fixture), mods / "secondary.asi", ec));
+        const auto extra = manager.load_runner_mods(mods, exclusions);
+        CHECK(extra.loaded == 1u);
+        CHECK(extra.failures.empty());
+        CHECK(extra.excluded.size() == 1u);
+
         const auto package_report = manager.load_package_plugins(scan, runner);
         CHECK(package_report.loaded == 2u);
         CHECK(package_report.failures.empty());
         CHECK(package_report.plain.empty());
         CHECK(package_report.rejected.empty());
 
-        const std::vector<std::string> expected{"01-flat.asi", "10-package.asi", "dup.asi"};
+        const std::vector<std::string> expected{"01-flat.asi", "secondary.asi", "10-package.asi", "dup.asi"};
         CHECK(manager.loaded_names() == expected);
-        CHECK(manager.counts().loaded == 3u);
-        // Only the flat plugin is reloadable; package natives are restart-scoped.
-        CHECK(manager.counts().reloadable == 1u);
+        CHECK(manager.counts().loaded == 4u);
+        // Only the flat plugins are reloadable; package natives are restart-scoped.
+        CHECK(manager.counts().reloadable == 2u);
         const auto refused = manager.reload_plugin(package_root / "plugins" / "10-package.asi");
         CHECK(refused.status == VISE_ERR_NOT_SUPPORTED);
         CHECK(refused.message.find("restart-scoped") != std::string::npos);

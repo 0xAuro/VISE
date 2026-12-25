@@ -72,6 +72,9 @@ public:
         const std::filesystem::path& path,
         const std::vector<std::filesystem::path>& dependency_dirs = {},
         bool use_shadow = true);
+    // Secondary native-runner ASIs never replace the main watch directory.
+    DirectoryLoadReport load_runner_mods(const std::filesystem::path& directory,
+                                         const std::vector<ExcludedPlugin>& exclusions);
     DirectoryLoadReport load_directory(
         const std::filesystem::path& directory,
         const std::vector<ExcludedPlugin>& exclusions = {});
@@ -163,6 +166,9 @@ private:
     std::unique_lock<std::mutex> lock_dispatch() const;
     void warn_symlink(const std::filesystem::path& path) const;
     std::vector<std::filesystem::path> scan(const std::filesystem::path& directory, bool include_dlls);
+    DirectoryLoadReport load_flat_files(const std::filesystem::path& directory,
+                                        const std::vector<ExcludedPlugin>& exclusions,
+                                        bool secondary);
     std::vector<std::filesystem::path> skipped_links_;
     LoadedPlugin* find_path(const std::filesystem::path& path);
     PluginLoadDiagnostic load(LoadedPlugin& plugin, bool reload, bool allow_plain,

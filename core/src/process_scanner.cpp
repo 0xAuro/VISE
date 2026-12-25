@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -199,31 +200,6 @@ bool try_read_hustler2_original_image_size(std::uintptr_t image_base,
     return false;
 }
 
-bool image_size_matches_profile(std::uintptr_t image_base,
-                                std::span<const std::byte> header,
-                                const PeIdentity& pe,
-                                const Profile& profile) noexcept
-{
-    if (pe.image_size == profile.pe_image_size)
-        return true;
-    if (pe.image_size < profile.pe_image_size ||
-        (pe.image_size - profile.pe_image_size) > max_native_wrapper_growth) {
-        return false;
-    }
-
-    uint32_t original_size = 0u;
-    if (try_read_hustler2_original_image_size(image_base, header, pe.image_size, original_size) &&
-        original_size == profile.pe_image_size) {
-        return true;
-    }
-
-    // Allow future extended-section native wrappers only when the profile also has
-    // a concrete script_tick prologue that verify_mapped_code_region will authenticate.
-    return profile.script_tick.has_value() &&
-           profile.script_tick->rva != 0u &&
-           !profile.script_tick->prologue.empty();
-}
-
 bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile) noexcept
 {
     if (!profile.script_tick.has_value())
@@ -253,6 +229,31 @@ bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile
     return try_match_bytes_guarded(target_addr, hook.prologue.data(), hook.prologue.size());
 }
 
+bool matches_profile(std::uintptr_t image_base, std::span<const std::byte> header,
+                     const PeIdentity& pe, const Profile& profile) noexcept
+{
+    if (pe.machine != IMAGE_FILE_MACHINE_AMD64 || pe.coff_timestamp != profile.coff_timestamp ||
+        pe.image_size < profile.pe_image_size ||
+        pe.image_size > std::numeric_limits<std::uintptr_t>::max() - image_base)
+        return false;
+
+    const bool code_matches = verify_mapped_code_region(image_base, profile);
+    const auto growth = pe.image_size - profile.pe_image_size;
+    if (growth == 0u)
+        return code_matches;
+    if (code_matches && profile.script_tick && profile.script_tick->rva != 0u &&
+        !profile.script_tick->prologue.empty())
+        return true;
+    if (!code_matches && growth <= max_native_wrapper_growth)
+        return false;
+
+    // A very large HUSTLER2 wrapper can retain its original identity even if
+    // the interpreter bytes changed. Hook installation verifies them separately.
+    uint32_t original_size = 0u;
+    return try_read_hustler2_original_image_size(image_base, header, pe.image_size, original_size) &&
+           original_size == profile.pe_image_size;
+}
+
 } // namespace
 
 std::optional<MappedImageMatch> match_mapped_pe_for_profile(
@@ -260,7 +261,6 @@ std::optional<MappedImageMatch> match_mapped_pe_for_profile(
 {
     const auto address = reinterpret_cast<std::uintptr_t>(base);
     if (!base || size < pe_header_scan_bytes || size < profile.pe_image_size ||
-        (size - profile.pe_image_size) > max_native_wrapper_growth ||
         size > std::numeric_limits<std::uintptr_t>::max() - address)
         return std::nullopt;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -275,21 +275,19 @@ std::optional<MappedImageMatch> match_mapped_pe_for_profile(
     if (!try_copy_pe_header_bytes(base, header.size(), header.data()))
         return std::nullopt;
     const auto pe = inspect_pe_header(header);
-    if (!pe || pe->machine != IMAGE_FILE_MACHINE_AMD64 || pe->image_size != size ||
-        pe->coff_timestamp != profile.coff_timestamp ||
-        !image_size_matches_profile(address, header, *pe, profile) ||
-        !verify_mapped_code_region(address, profile))
+    if (!pe || pe->image_size != size || !matches_profile(address, header, *pe, profile))
         return std::nullopt;
     return MappedImageMatch{address, *pe};
 }
 
-std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profile) noexcept
+static std::optional<MappedImageMatch> scan_candidates(const Profile& profile, std::string* diagnostics)
 {
     if (profile.pe_image_size == 0u)
         return std::nullopt;
 
     std::array<std::byte, pe_header_scan_bytes> header_buffer{};
 
+    unsigned count = 0;
     std::uintptr_t address = 0;
     MEMORY_BASIC_INFORMATION mbi{};
     while (VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)) == sizeof(mbi)) {
@@ -301,16 +299,31 @@ std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profil
         if (mbi.State == MEM_COMMIT &&
             region_size >= pe_header_scan_bytes &&
             is_readable_protection(mbi.Protect)) {
-            const std::size_t copy_size = std::min<std::size_t>(region_size, pe_header_scan_bytes);
-            if (try_copy_pe_header_bytes(mbi.BaseAddress, copy_size, header_buffer.data())) {
-                const auto header_span = std::span<const std::byte>(header_buffer.data(), copy_size);
-                const auto pe = inspect_pe_header(header_span);
-                if (pe.has_value() &&
-                    pe->machine == IMAGE_FILE_MACHINE_AMD64 &&
-                    pe->coff_timestamp == profile.coff_timestamp &&
-                    image_size_matches_profile(region_base, header_span, *pe, profile) &&
-                    verify_mapped_code_region(region_base, profile)) {
-                    return MappedImageMatch{region_base, *pe};
+            // Native runners can prepend a small host stub to an anonymous mapping.
+            const auto limit = is_executable_protection(mbi.Protect) && region_size >= profile.pe_image_size
+                ? std::min<std::size_t>(65536u, region_size - pe_header_scan_bytes + 1u) : 1u;
+            for (std::size_t offset = 0; offset < limit; offset += 16u) {
+                const auto candidate = region_base + offset;
+                const auto* ptr = reinterpret_cast<const void*>(candidate);
+                if (!try_copy_pe_header_bytes(ptr, header_buffer.size(), header_buffer.data()))
+                    continue;
+                const auto pe = inspect_pe_header(header_buffer);
+                if (!pe || pe->machine != IMAGE_FILE_MACHINE_AMD64)
+                    continue;
+                if (diagnostics) {
+                    const bool verified = profile.script_tick && profile.script_tick->rva != 0u &&
+                                          !profile.script_tick->prologue.empty() &&
+                                          verify_mapped_code_region(candidate, profile);
+                    char line[96]{};
+                    std::snprintf(line, sizeof(line), " TimeDateStamp=0x%08lX SizeOfImage=%lu prologue=%s;",
+                                  static_cast<unsigned long>(pe->coff_timestamp),
+                                  static_cast<unsigned long>(pe->image_size), verified ? "yes" : "no");
+                    *diagnostics += line;
+                    if (++count == 8u) return std::nullopt;
+                    break;
+                }
+                if (matches_profile(candidate, header_buffer, *pe, profile)) {
+                    return MappedImageMatch{candidate, *pe};
                 }
             }
         }
@@ -324,6 +337,18 @@ std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profil
     }
 
     return std::nullopt;
+}
+
+std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profile) noexcept
+{
+    return scan_candidates(profile, nullptr);
+}
+
+std::string describe_pe_candidates(const Profile& profile)
+{
+    std::string result;
+    (void)scan_candidates(profile, &result);
+    return result.empty() ? " none" : result;
 }
 
 } // namespace vise::core
@@ -343,6 +368,8 @@ std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profil
     (void)profile;
     return std::nullopt;
 }
+
+std::string describe_pe_candidates(const Profile&) { return "none"; }
 
 } // namespace vise::core
 

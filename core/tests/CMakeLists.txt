@@ -275,6 +275,7 @@ set_tests_properties(vise.core.overlay_hdr PROPERTIES TIMEOUT 15)
 
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
+    target_include_directories(vise_mapped_image_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)
     if(MSVC)
         target_compile_options(vise_mapped_image_tests PRIVATE /W4 /permissive- /utf-8)

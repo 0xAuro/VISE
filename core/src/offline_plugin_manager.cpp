@@ -474,9 +474,28 @@ DirectoryLoadReport PluginManager::load_directory(
         watch_exclusions_ = exclusions;
     }
 
+    return load_flat_files(root, exclusions, false);
+}
+
+DirectoryLoadReport PluginManager::load_runner_mods(
+    const std::filesystem::path& directory,
+    const std::vector<ExcludedPlugin>& exclusions)
+{
+    return load_flat_files(normalized_path(directory), exclusions, true);
+}
+
+DirectoryLoadReport PluginManager::load_flat_files(
+    const std::filesystem::path& root,
+    const std::vector<ExcludedPlugin>& exclusions,
+    bool secondary)
+{
     DirectoryLoadReport report{};
-    for (const auto& path : scan(root, static_cast<bool>(prepare_vicehook_))) {
+    for (const auto& path : scan(root, !secondary && static_cast<bool>(prepare_vicehook_))) {
         const auto filename = plugin_display_name(path);
+        if (secondary && std::any_of(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
+                return mod_package::same_plugin_filename(plugin_display_name(plugin.path), filename);
+            }))
+            continue;
         const auto excluded = std::find_if(
             exclusions.begin(), exclusions.end(), [&filename](const ExcludedPlugin& item) {
                 return mod_package::same_plugin_filename(filename, item.filename);
@@ -488,7 +507,7 @@ DirectoryLoadReport PluginManager::load_directory(
         auto result = load_plugin(path);
         if (result.error == PluginLoadError::already_resident) {
             report.excluded.push_back({filename, "already resident while upstream ViceHook.dll is active"});
-            if (watch_)
+            if (watch_ && !secondary)
                 watch_exclusions_.push_back(report.excluded.back());
             continue;
         }

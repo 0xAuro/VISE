@@ -7893,6 +7893,8 @@ private:
 
                 if (!warned_unmatched && std::chrono::steady_clock::now() >= warn_at) {
                     warned_unmatched = true;
+                    if (!profiles.empty())
+                        log(VISE_LOG_INFO, "PE candidates:" + vise::core::describe_pe_candidates(profiles.front()));
                     std::string known;
                     for (const auto& profile : profiles) {
                         known += (known.empty() ? "" : ", ") + profile.build +
@@ -10625,6 +10627,15 @@ private:
             }
 
             const auto report = manager.load_directory(plugins_dir, package_exclusions);
+            if (GetModuleHandleW(L"hustler_game.dll") || GetModuleHandleW(L"darner_native.dll") ||
+                host_prefix(launcher_stem, L"hustler") || host_prefix(launcher_stem, L"cointosser") ||
+                host_prefix(launcher_stem, L"larpsandwich")) {
+                const auto mods = manager.load_runner_mods(root_path / L"mods", package_exclusions);
+                for (const auto& failure : mods.failures)
+                    log(VISE_LOG_ERROR, failure.message);
+                log(VISE_LOG_INFO, "also loaded " + std::to_string(mods.loaded + mods.plain.size()) +
+                                   " plugin(s) from mods");
+            }
             StartupRetirement startup_retirement;
             const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
                                           match->identity.image_size == 184995840u &&

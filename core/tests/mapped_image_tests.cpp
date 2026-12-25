@@ -1,3 +1,4 @@
+#include "core_test_paths.hpp"
 #include <vise/process_scanner.hpp>
 #include <array>
 #include <cstdio>
@@ -30,6 +31,9 @@ int main()
     nt->FileHeader.TimeDateStamp = 4321;
     ok = ok && !matches(base, size);
     nt->FileHeader.TimeDateStamp = 1234;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    ok = ok && !matches(base, size);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
     dos->e_lfanew = 0x7fffffff;
     ok = ok && !matches(base, size);
     dos->e_lfanew = 128;
@@ -106,6 +110,44 @@ int main()
     wrapped[0x2000] = 0xCC;
     ok = ok && !vise::core::match_mapped_pe_for_profile(wrapped, wrapped_size, native_profile).has_value();
 
+    const auto parsed = vise::core::load_profile_file(std::filesystem::path(repo_profiles_dir) / "1.0.2.1.json");
+    if (parsed.error != vise::core::ProfileError::none || !parsed.profile.script_tick) return 1;
+    auto title = parsed.profile;
+    const auto& hook = *title.script_tick;
+    if (hook.prologue.empty()) return 1;
+    const DWORD large = title.pe_image_size + 64u * 1024u * 1024u + 0x1000u;
+    auto* storage = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, large, MEM_RESERVE, PAGE_NOACCESS));
+    if (!storage || !VirtualAlloc(storage, wrapped_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return 1;
+    std::memcpy(storage, wrapped, wrapped_size);
+    auto* large_nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(storage + 128);
+    large_nt->OptionalHeader.SizeOfImage = large;
+    large_nt->FileHeader.TimeDateStamp = title.coff_timestamp;
+    auto* entry = storage + hook.rva;
+    if (!VirtualAlloc(entry, hook.prologue.size(), MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return 1;
+    ok = ok && !vise::core::match_mapped_pe_for_profile(storage, large, title);
+    ok = ok && !vise::core::find_mapped_pe_for_profile(title);
+    std::memcpy(entry, hook.prologue.data(), hook.prologue.size());
+    ok = ok && vise::core::match_mapped_pe_for_profile(storage, large, title).has_value();
+    std::memcpy(storage + orig_size, "HUSTLER2", 8);
+    std::memcpy(storage + orig_size + 48, &title.pe_image_size, sizeof(title.pe_image_size));
+    *entry ^= 1u;
+    ok = ok && vise::core::match_mapped_pe_for_profile(storage, large, title).has_value();
+    const auto found_large = vise::core::find_mapped_pe_for_profile(title);
+    ok = ok && found_large && found_large->base_address == reinterpret_cast<std::uintptr_t>(storage);
+    ++large_nt->FileHeader.TimeDateStamp;
+    ok = ok && !vise::core::match_mapped_pe_for_profile(storage, large, title);
+    ok = ok && !vise::core::find_mapped_pe_for_profile(title);
+    native_profile.script_tick.reset();
+    VirtualFree(storage, 0, MEM_RELEASE);
+
+    wnt->OptionalHeader.SizeOfImage = orig_size;
+    std::memmove(wrapped + 0x200, wrapped, 0x1000);
+    std::memset(wrapped, 0, 0x200);
+    const auto prefixed = vise::core::find_mapped_pe_for_profile(native_profile);
+    ok = ok && prefixed && prefixed->base_address == reinterpret_cast<std::uintptr_t>(wrapped + 0x200);
+    ++reinterpret_cast<IMAGE_NT_HEADERS64*>(wrapped + 0x280)->FileHeader.TimeDateStamp;
+    ok = ok && !vise::core::find_mapped_pe_for_profile(native_profile);
     VirtualFree(wrapped, 0, MEM_RELEASE);
     std::printf("mapped image hint validation: %s\n", ok ? "ok" : "failed");
     return ok ? 0 : 1;
