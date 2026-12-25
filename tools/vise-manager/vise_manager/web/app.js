@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const PAGES = ["play", "mods", "presets", "config", "logs"];
+  const PAGES = ["play", "mods", "hub", "config", "logs"];
 
   const ONBOARDING_STEPS = [
     {
@@ -39,8 +39,9 @@
     modsQuery: "",
     hub: {
       loading: false,
-      loaded: false,
       error: "",
+      updates: {},
+      installed: [],
       hubUrl: "https://vise.website",
       items: [],
       page: 1,
@@ -262,12 +263,12 @@
       $("#hud-secondary-label").textContent = needsUpdate ? "Update" : "Release Notes";
     } else if (state.page === "mods") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = state.modsFilter === "browse" ? "Install" : "Toggle";
+      $("#hud-primary-label").textContent = "Toggle";
       secondaryHint.hidden = mode === "keyboard";
       $("#hud-secondary-label").textContent = "Filter";
-    } else if (state.page === "presets") {
+    } else if (state.page === "hub") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = "Toggle";
+      $("#hud-primary-label").textContent = "Details";
       secondaryHint.hidden = true;
     } else if (state.page === "config") {
       primaryHint.hidden = !state.configDirty && mode === "keyboard";
@@ -324,12 +325,8 @@
       ).filter(isVisibleFocusable);
     }
     if (state.page === "mods") {
-      if (state.modsFilter === "browse") {
-        return [
-          ...$$("#page-mods .hub-card"),
-          $("#btn-hub-refresh"),
-          $("#btn-browse-mod"),
-        ].filter(isVisibleFocusable);
+      if (state.modsFilter === "patches") {
+        return $$("#patch-panel .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
       }
       return [
         ...$$("#page-mods .mod-row"),
@@ -337,8 +334,8 @@
         $("#btn-open-mods-folder"),
       ].filter(isVisibleFocusable);
     }
-    if (state.page === "presets") {
-      return $$("#page-presets .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
+    if (state.page === "hub") {
+      return $$("#page-hub .hub-card, #btn-hub-refresh, #hub-installed").filter(isVisibleFocusable);
     }
     if (state.page === "config") {
       if (state.configSubtab === "guided") {
@@ -404,7 +401,7 @@
     focusElement(target);
 
     if (target.matches(".hub-card")) {
-      const btn = target.querySelector(".hub-install-btn");
+      const btn = target.querySelector(".hub-title");
       if (btn && !btn.disabled) {
         btn.click();
         return;
@@ -452,7 +449,7 @@
       if (needsUpdate) runUpdate(active.id, false);
       else showReleaseNotes();
     } else if (state.page === "mods") {
-      const order = ["all", "user", "script", "core", "browse"];
+      const order = ["all", "user", "script", "core", "patches"];
       const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
       const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
       if (btn) btn.click();
@@ -815,7 +812,7 @@
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="script">
         <strong>${scripts}</strong><span>Scripts</span>
       </button>
-      <button type="button" class="qstat" data-jump="presets">
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="patches">
         <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>Conflicts</span>
       </button>
     `;
@@ -826,6 +823,8 @@
   // ---------------------------------------------------------------------------
 
   async function loadMods() {
+    renderMods();
+    if (state.modsFilter === "patches") return loadPresets();
     const res = await callApi("get_mods");
     if (res.ok) {
       state.mods = { plugins: res.plugins || [], scripts: res.scripts || [] };
@@ -862,62 +861,111 @@
     return v.toLocaleString("en-US");
   }
 
-  async function loadHubCatalog(page = 1) {
-    state.hub.loading = true;
-    state.hub.error = "";
-    state.hub.page = page;
-    renderMods();
-    const res = await callApi(
-      "browse_hub_mods",
-      state.modsQuery.trim(),
-      state.hub.category,
-      "",
-      state.hub.sort,
-      page,
-      24
-    );
-    state.hub.loading = false;
-    state.hub.loaded = true;
-    state.hub.hubUrl = res.hub_url || (state.data && state.data.settings && state.data.settings.hub_url) || "https://vise.website";
-    if (res.ok) {
-      state.hub.items = res.items || [];
-      state.hub.page = res.page || 1;
-      state.hub.pages = res.pages || 1;
-      state.hub.total = res.total || 0;
-      state.hub.error = "";
-    } else {
-      state.hub.items = [];
-      state.hub.error = res.error || "Could not reach Mod Hub.";
+  async function loadHubCatalog(page = 1, refreshUpdates = false) {
+    const h = state.hub;
+    h.hubUrl = state.data.settings.hub_url;
+    const request = h.request = (h.request || 0) + 1;
+    h.loading = true;
+    h.error = "";
+    h.items = [];
+    const runnerId = activeRunner()?.id;
+    const key = JSON.stringify([h.hubUrl, runnerId]);
+    if (refreshUpdates || h.updateKey !== key) {
+      h.updateKey = key;
+      h.updates = {};
+      h.installed = [];
+      const check = h.check = callApi("check_hub_updates");
+      check.then(status => {
+        if (h.check !== check) return;
+        h.updates = status.updates || {};
+        h.installed = status.installed || [];
+        if (!status.ok) showToast(status.error, "warn");
+        if (!h.loading) renderHubCatalog();
+      });
     }
-    if (state.modsFilter === "browse") renderMods();
+    renderHubCatalog();
+    const res = await callApi("browse_hub_mods", $("#hub-search").value, h.category,
+      $("#hub-type").value, h.sort, page, 24, runnerId);
+    if (request !== h.request) return;
+    h.loading = false;
+    h.hubUrl = res.hub_url || state.data.settings.hub_url;
+    h.error = res.ok ? "" : res.error || "Catalog request failed.";
+    h.items = res.items || [];
+    h.page = res.page || 1;
+    h.pages = res.pages || 1;
+    h.total = res.total || 0;
+    renderHubCatalog();
   }
 
-  async function installFromHub(slug) {
-    const item = state.hub.items.find((m) => m.slug === slug);
-    if (!item) return;
-    if (!activeRunner()) {
-      showToast("Select a GTA VI runner installation on Play first.", "warn");
-      return;
-    }
-    tickSound(620);
+  async function installFromHub(slug, release = null) {
+    if (!activeRunner()) return showToast("Select an installation on Play first.", "warn");
+    if (state.hub.installingSlug) return showToast("Another mod is installing.", "info");
+    closeModal();
     state.hub.installingSlug = slug;
-    renderMods();
-    const res = await callApi("install_hub_mod", item.slug, item.download_url, item.sha256, item.file_name);
+    showToast("Downloading and verifying " + slug + "...", "info");
+    renderHubCatalog();
+    const res = await callApi("install_hub_mod", slug, release?.download_url || "",
+      release?.sha256 || "", release?.file_name || "", activeRunner().id);
     if (!res.ok) {
       state.hub.installingSlug = "";
-      showToast(res.error || "Install failed", "error");
-      renderMods();
+      showToast(res.error, "error");
+      renderHubCatalog();
     }
+  }
+
+  async function removeHubMod(slug) {
+    closeModal();
+    const res = await callApi("uninstall_hub_mod", slug, activeRunner()?.id);
+    showToast(res.ok ? "Mod uninstalled." : res.error, res.ok ? "success" : "error");
+    if (res.ok) loadHubCatalog(1, true);
+  }
+
+  async function openHubDetail(slug) {
+    openModal("Mod details", "Loading " + esc(slug) + "...");
+    const token = $("#modal-body").firstChild;
+    const res = await callApi("get_hub_mod", slug);
+    if ($("#modal-body").firstChild !== token || $("#modal-backdrop").hidden) return;
+    if (!res.ok) {
+      openModal("Could not load mod", esc(res.error), [{ label: "Retry", onClick: () => openHubDetail(slug) }]);
+      return;
+    }
+    const m = res.item;
+    const buttons = [{ label: "Close", onClick: closeModal }];
+    if (m.installed) buttons.push({ label: "Uninstall", onClick: () => removeHubMod(slug) });
+    if (!m.installed || m.update_available || state.hub.updates?.[slug]) {
+      buttons.push({ label: m.installed ? "Update" : "Install", cls: "btn-white", onClick: () => installFromHub(slug, m) });
+    }
+    const files = m.files || m.file_list || [m.file_name || m.slug];
+    const list = Array.isArray(files) ? files.map(f => f?.path || f?.name || f).join("\n") : files;
+    const changes = Array.isArray(m.changelog)
+      ? m.changelog.map(c => c?.notes || c?.changes || c).join("\n") : m.changelog;
+    openModal(m.title, `
+      <div class="hub-detail">
+        <div class="hub-gallery">${[m.cover_url, ...m.screenshots].filter(Boolean).map(src =>
+          '<img alt="" src="' + esc(src) + '">').join("")}</div>
+        <strong>${esc(m.author)} ${m.verified_author ? "&#10003;" : ""} / ${esc(m.latest_version)}</strong>
+        <p>${esc(m.summary)}</p>
+        <h4>Files</h4><pre>${esc(list)}</pre>
+        <h4>SHA-256</h4><code>${esc(m.sha256 || "Checked on download")}</code>
+        <h4>Changelog</h4><pre>${esc(changes || "No release notes.")}</pre>
+      </div>`, buttons);
   }
 
   function renderHubCatalog() {
-    const listEl = $("#mod-list");
-    const footEl = $("#mods-foot");
+    const listEl = $("#hub-list");
+    const footEl = $("#hub-foot");
     const h = state.hub;
+    $("#hub-source").textContent = h.hubUrl + "  /  " + (activeRunner()?.title || "Select an installation on Play");
+    $("#hub-installed").textContent = "Installed (" + h.installed.length + ")";
     const typeLabels = { script: "LUAU", plugin: "ASI", preset: "VPATCH", texture: "TEXTURE", pack: "PACK" };
 
-    if (h.loading && !h.items.length) {
-      listEl.innerHTML = `<div class="empty-block"><strong>Loading vise.website catalog...</strong>Fetching SHA-256 verified mod listings.</div>`;
+    for (const item of h.items) {
+      if (item.update_available) h.updates[item.slug] = item;
+    }
+    const updates = Object.keys(h.updates || {}).length;
+    if (updates) $("#hub-installed").textContent += " / " + updates + (updates === 1 ? " update" : " updates");
+    if (h.loading) {
+      listEl.innerHTML = `<div class="empty-block"><strong>Loading catalog...</strong></div>`;
       footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>SHA-256 verified downloads</span>`;
       return;
     }
@@ -949,24 +997,25 @@
 
     const cards = h.items
       .map((m) => {
-        const tLbl = typeLabels[m.mod_type] || "MOD";
+        const tLbl = typeLabels[m.mod_type] || String(m.mod_type || "MOD").toUpperCase();
         const isInstalling = h.installingSlug === m.slug;
         const hasNative = Array.isArray(m.risk_flags) && m.risk_flags.includes("native_binary");
         const thumb = m.cover_url
           ? `<img src="${esc(m.cover_url)}" alt="${esc(m.title)}" loading="lazy">`
           : `<div class="hub-thumb-fallback">${esc(tLbl)}</div>`;
-        const btnText = isInstalling ? "Installing..." : m.installed ? "Reinstall" : "Install";
+        const hasUpdate = m.update_available || h.updates[m.slug];
+        const btnText = isInstalling ? "Installing..." : hasUpdate ? "Update" : m.installed ? "Installed" : "Install";
         const btnCls = m.installed ? "btn-outline btn-xs hub-install-btn" : "btn-white btn-xs hub-install-btn";
         return `
           <div class="hub-card" data-hub-slug="${esc(m.slug)}">
             <div class="hub-thumb">
               ${thumb}
-              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${hasNative ? "Native C++ ASI plugin" : tLbl}">${esc(tLbl)}</span>
+              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${hasNative ? "Native C++ ASI plugin" : esc(tLbl)}">${esc(tLbl)}</span>
             </div>
             <div class="hub-info">
               <div class="hub-top">
-                <h4 class="hub-title" title="${esc(m.title)}">${esc(m.title)}</h4>
-                <span class="hub-ver">v${esc(m.latest_version || "1.0")}</span>
+                <button class="hub-title" title="${esc(m.title)}">${esc(m.title)}</button>
+                <span class="hub-ver">${esc(m.latest_version ? "v" + m.latest_version : "")}</span>
               </div>
               <p class="hub-summary">${esc(m.summary)}</p>
               <div class="hub-bottom">
@@ -976,11 +1025,8 @@
                   <span>${esc(m.size_label || "")}</span>
                 </div>
                 <div class="hub-actions">
-                  ${m.installed ? '<span class="hub-installed-tag">Installed</span>' : ""}
                   <button type="button" class="${btnCls}" data-hub-install="${esc(m.slug)}" ${isInstalling ? "disabled" : ""}>${btnText}</button>
-                  <button type="button" class="icon-btn" data-external="${esc(m.page_url)}" title="View on vise.website">
-                    <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                  </button>
+
                 </div>
               </div>
             </div>
@@ -1003,34 +1049,25 @@
     const next = $("#hub-next");
     if (next) next.onclick = () => loadHubCatalog(h.page + 1);
 
-    footEl.innerHTML = `<span>${fmtCompact(h.total)} mod${h.total === 1 ? "" : "s"} on ${esc(h.hubUrl)}</span><span>1-click installs verify SHA-256 automatically</span>`;
+    footEl.innerHTML = `<span>${fmtCompact(h.total)} mod${h.total === 1 ? "" : "s"} on ${esc(h.hubUrl)}</span><span>SHA-256 verified on install</span>`;
   }
 
   function renderMods() {
     const active = activeRunner();
-    const isBrowse = state.modsFilter === "browse";
-    const hubCtrls = $("#hub-controls");
-    if (hubCtrls) hubCtrls.hidden = !isBrowse;
-    const searchEl = $("#mods-search");
-    if (searchEl) {
-      searchEl.placeholder = isBrowse ? "Search vise.website..." : "Search mods and scripts...";
-    }
-
+    const patches = state.modsFilter === "patches";
+    $("#patch-panel").hidden = !patches;
+    $("#mod-list").hidden = patches;
+    $("#mods-foot").hidden = patches;
+    $("#mods-search").closest(".search-wrap").hidden = patches;
     const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
     const corePlugins = state.mods.plugins.filter((p) => p.is_core);
     const scripts = state.mods.scripts;
 
-    $("#mods-sub").textContent = isBrowse
-      ? `Browse & install SHA-256 verified mods directly into ${active ? active.title : "your active runner"}`
-      : active
+    $("#mods-sub").textContent = active
       ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${corePlugins.length} core VISE modules`
       : "Select an installation on Play to manage mods.";
 
-    if (isBrowse) {
-      renderHubCatalog();
-      syncInputGlyphs();
-      return;
-    }
+    if (patches) return;
 
     const q = state.modsQuery.trim().toLowerCase();
     const matches = (item) => !q || item.name.toLowerCase().includes(q);
@@ -1078,7 +1115,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Page 3: PRESETS
+  // Mods: XML tuning patches
   // ---------------------------------------------------------------------------
 
   async function loadPresets() {
@@ -1341,6 +1378,7 @@
   }
 
   function openModal(title, bodyHtml, buttons = []) {
+    $("#modal-body").onclick = null;
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = bodyHtml;
     const footer = $("#modal-footer");
@@ -1416,9 +1454,13 @@
       <div class="cfg-row">
         <div>
           <div class="cfg-title">Mod Hub URL</div>
-          <div class="cfg-desc">Catalog server used by Mods → Browse Hub.</div>
+          <div class="cfg-desc">Catalog server for the Hub tab.</div>
         </div>
         <input type="url" class="ctrl-input" id="pref-hub-url" value="${esc(hubUrl)}" placeholder="https://vise.website" style="min-width:210px">
+      </div>
+      <div class="cfg-row">
+        <div class="cfg-title">Open vise:// links in Manager</div>
+        <button class="btn-outline btn-xs" id="pref-register">Register</button>
       </div>
       <div class="cfg-row" style="border-bottom:none">
         <div>
@@ -1431,6 +1473,10 @@
       [{ label: "Done", cls: "btn-white", onClick: closeModal }]
     );
 
+    $("#pref-register").onclick = async () => {
+      const result = await callApi("register_protocol");
+      showToast(result.ok ? "Registered vise:// links." : result.error, result.ok ? "success" : "error");
+    };
     $("#pref-theme").onchange = async (e) => {
       const res = await callApi("update_preferences", { theme: e.target.value });
       if (res.ok) {
@@ -1451,9 +1497,8 @@
       const res = await callApi("update_preferences", { hub_url: e.target.value });
       if (res.ok) {
         state.data = res.state;
-        state.hub.loaded = false;
         showToast(`Mod Hub set to ${res.state.settings.hub_url}`, "info");
-        if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
+        if (state.page === "hub") loadHubCatalog(1, true);
       } else {
         showToast(res.error || "Invalid Hub URL", "error");
       }
@@ -1487,7 +1532,7 @@
 
   async function refreshActivePage() {
     if (state.page === "mods") await loadMods();
-    else if (state.page === "presets") await loadPresets();
+    else if (state.page === "hub") await loadHubCatalog(1, true);
     else if (state.page === "config") await loadConfig();
     else if (state.page === "logs") await loadLogs();
   }
@@ -1530,10 +1575,8 @@
     const res = await callApi("select_runner", id);
     if (res.ok) {
       state.data = res.state;
-      state.hub.loaded = false;
       renderGlobal();
       await refreshActivePage();
-      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
       if (keepFocus && state.page === "play") {
         const el = document.querySelector(`#install-menu .install-item[data-select-runner="${CSS.escape(id)}"]`);
         if (el) focusElement(el);
@@ -1546,10 +1589,8 @@
     if (res.cancelled) return;
     if (res.ok) {
       state.data = res.state;
-      state.hub.loaded = false;
       renderGlobal();
       await refreshActivePage();
-      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
       showToast("Added runner folder", "success");
     } else if (res.error) {
       showToast(res.error, "error");
@@ -1624,13 +1665,11 @@
       showToast(payload.message, payload.tone || "info");
     } else if (event === "hub_installed" && payload) {
       state.hub.installingSlug = "";
-      state.hub.items = state.hub.items.map((m) =>
-        m.slug === payload.slug ? { ...m, installed: true } : m
-      );
+      if (state.page === "hub") loadHubCatalog(1, true);
       if (state.page === "mods") loadMods();
     } else if (event === "hub_install_failed" && payload) {
       state.hub.installingSlug = "";
-      if (state.page === "mods" && state.modsFilter === "browse") renderMods();
+      renderHubCatalog();
     }
   };
 
@@ -1736,11 +1775,35 @@
       state.modsFilter = btn.dataset.filter;
       $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
       clearGamepadFocus();
-      if (state.modsFilter === "browse" && !state.hub.loaded && !state.hub.loading) {
-        loadHubCatalog(1);
-      } else {
-        renderMods();
-      }
+      renderMods();
+      if (state.modsFilter === "patches") loadPresets();
+    };
+    $("#hub-type").onchange = () => loadHubCatalog(1);
+    $("#hub-search").oninput = () => {
+      clearTimeout(state.hubSearchTimer);
+      state.hubSearchTimer = setTimeout(() => loadHubCatalog(1), 240);
+    };
+    $("#hub-installed").onclick = () => {
+      const rows = (state.hub.installed || []).map(m => `
+        <div class="cfg-row">
+          <span>${esc(m.title)} / ${esc(m.version)}</span>
+          ${state.hub.updates[m.slug] ? '<button class="text-btn" data-update="' + esc(m.slug) + '">Update available</button>' : ""}
+          <button class="btn-outline btn-xs" data-remove="${esc(m.slug)}">Uninstall</button>
+        </div>`);
+      openModal("Installed mods", rows.join("") || "No Hub mods installed.");
+      $("#modal-body").onclick = e => {
+        if (e.target.dataset.remove) removeHubMod(e.target.dataset.remove);
+        if (e.target.dataset.update) installFromHub(e.target.dataset.update);
+      };
+    };
+    $("#hub-list").onclick = e => {
+      const card = e.target.closest("[data-hub-slug]");
+      if (!card) return;
+      const slug = card.dataset.hubSlug;
+      const button = e.target.closest("[data-hub-install]");
+      const item = state.hub.items.find(m => m.slug === slug);
+      if (button && (!item.installed || state.hub.updates[slug] || item.update_available)) installFromHub(slug, item);
+      else openHubDetail(slug);
     };
     $("#hub-category").onchange = (e) => {
       state.hub.category = e.target.value;
@@ -1752,16 +1815,11 @@
     };
     $("#btn-hub-refresh").onclick = () => {
       tickSound(500);
-      loadHubCatalog(state.hub.page || 1);
+      loadHubCatalog(1, true);
     };
     $("#mods-search").oninput = (e) => {
       state.modsQuery = e.target.value;
-      if (state.modsFilter === "browse") {
-        clearTimeout(state.hubSearchTimer);
-        state.hubSearchTimer = setTimeout(() => loadHubCatalog(1), 240);
-      } else {
-        renderMods();
-      }
+      renderMods();
     };
     $("#mod-list").addEventListener("change", async (e) => {
       const input = e.target.closest("[data-toggle-kind]");
@@ -1782,11 +1840,9 @@
     $("#mod-list").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-reveal-file]");
       if (btn) callApi("reveal_file", btn.dataset.revealFile);
-      const instBtn = e.target.closest("[data-hub-install]");
-      if (instBtn) installFromHub(instBtn.dataset.hubInstall);
     });
 
-    // Presets page
+    // Patches filter
     $("#btn-open-presets-folder").onclick = () => {
       const act = activeRunner();
       if (act) callApi("open_path", `${act.runner_dir}\\mods`);
@@ -2010,6 +2066,11 @@
     if (initial && initial.app) {
       state.data = initial;
       renderGlobal();
+    }
+    const link = await callApi("take_startup_slug");
+    if (link?.slug) {
+      switchPage("hub");
+      openHubDetail(link.slug);
     }
     requestAnimationFrame(updateNavUnderline);
     setTimeout(updateNavUnderline, 120);

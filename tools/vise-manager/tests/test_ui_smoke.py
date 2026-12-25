@@ -35,7 +35,10 @@ def test_web_assets_exist_and_are_nonempty() -> None:
     html = (root / "index.html").read_text(encoding="utf-8")
     assert "page-play" in html
     assert "page-mods" in html
-    assert "page-presets" in html
+    assert 'data-page="hub"' in html and 'id="page-hub"' in html
+    assert 'data-page="presets"' not in html
+    assert 'data-filter="patches"' in html.split('id="page-mods"')[1].split('</section>')[0]
+    assert 'id="preset-groups"' in html and 'id="conflict-toggle"' in html
     assert "page-config" in html
     assert "page-logs" in html
     assert "pywebview-drag-region" in html

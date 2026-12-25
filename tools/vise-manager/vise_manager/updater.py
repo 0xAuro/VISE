@@ -1,4 +1,4 @@
-"""GitHub release lookup and atomic VISE bundle updates.
+"""VISE release lookup and atomic bundle updates.
 
 Implements Contract 1 from ``ARCHITECTURE.md`` using only the Python standard
 library. Network access is injectable (``opener`` / ``fetch_bytes``) so the whole
@@ -15,14 +15,17 @@ import re
 import shutil
 import stat
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
+from .hub import normalize_hub_url
 from .models import (
     ACCEPTED_BUNDLE_MANIFEST_SCHEMAS,
     APP_VERSION,
@@ -48,6 +51,9 @@ WINDOWS_ASSET_RE = re.compile(r"^VISE-Runner-Bundle-(\d+(?:\.\d+){1,3})-windows-
 USER_AGENT = f"VISE-Manager/{APP_VERSION}"
 DOWNLOAD_TIMEOUT = 30.0
 SHA256SUMS_NAME = "SHA256SUMS.txt"
+_RELEASE_API_PATH = "/api/v1/releases/"
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+_Release = TypeVar("_Release")
 
 _VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -67,6 +73,18 @@ _ALLOWED_ROOT_FILES = frozenset(
 
 PRE_VISE_PROXY_BACKUP_NAME = "xinput1_4.dll.pre-vise.bak"
 _DEFAULT_VICEHOOK_INI = "[keys]\r\nreload_key=145\r\n"
+
+
+@dataclass(slots=True)
+class RunnerReleaseInfo(ReleaseInfo):
+    sha256: str = ""
+    checksums_url: str = ""
+    checksums_sha256: str = ""
+    mirror_url: str = ""
+
+    @property
+    def source(self) -> str:
+        return "mirror" if self.mirror_url else "github"
 
 
 def find_running_runner_processes(runner_dir: Path) -> list[str]:
@@ -195,75 +213,111 @@ def _str_field(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def fetch_latest_release(timeout: float = 15.0, opener: Callable[..., Any] | None = None) -> ReleaseInfo:
-    """Fetch the latest stable VISE release and pick its Windows x64 bundle asset.
-
-    ``opener`` is an injectable ``urllib`` ``OpenerDirector``-like object with
-    ``open(request, timeout=...)``. Raises :class:`UpdateError` on network, HTTP,
-    JSON, or asset-selection errors.
-    """
+def _read_release_json(url: str, accept: str, timeout: float, open_url: Callable) -> dict[str, Any]:
     request = urllib.request.Request(
-        GITHUB_API_URL,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": USER_AGENT,
-        },
+        url,
+        headers={"Accept": accept, "User-Agent": USER_AGENT},
         method="GET",
     )
-    try:
-        if opener is None:
-            response = urllib.request.urlopen(request, timeout=timeout)
-        else:
-            response = opener.open(request, timeout=timeout)
-        payload = _read_response(response)
-    except UpdateError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise UpdateError(f"GitHub release lookup failed: HTTP {exc.code} {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise UpdateError(f"GitHub release lookup failed: {exc.reason}") from exc
-    except (TimeoutError, OSError) as exc:
-        raise UpdateError(f"GitHub release lookup failed: {exc}") from exc
-    except Exception as exc:
-        raise UpdateError(f"GitHub release lookup failed: {exc}") from exc
-
+    payload = _read_response(open_url(request, timeout=timeout))
     if isinstance(payload, (bytes, bytearray)):
         try:
             text = bytes(payload).decode("utf-8-sig")
         except UnicodeError as exc:
-            raise UpdateError(f"GitHub release response was not valid UTF-8: {exc}") from exc
+            raise UpdateError(f"Release response was not valid UTF-8: {exc}") from exc
     elif isinstance(payload, str):
         text = payload.lstrip("\ufeff")
     else:
-        raise UpdateError("GitHub release response was empty")
+        raise UpdateError("Release response was empty")
 
     try:
         data = json.loads(text)
     except (ValueError, RecursionError) as exc:
-        raise UpdateError(f"GitHub release response was not valid JSON: {exc}") from exc
+        raise UpdateError(f"Release response was not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
-        raise UpdateError("GitHub release response was not a JSON object")
+        raise UpdateError("Release response was not a JSON object")
+    return data
 
+
+def _fetch_release(
+    parse: Callable[[dict[str, Any], str], _Release],
+    timeout: float,
+    opener: Any,
+    hub_url: str | None,
+    on_fallback: Callable[[str], None] | None,
+) -> _Release:
+    try:
+        open_url = urllib.request.urlopen if opener is None else opener.open
+        data = _read_release_json(GITHUB_API_URL, "application/vnd.github+json", timeout, open_url)
+    except urllib.error.HTTPError as exc:
+        reason = f"HTTP {exc.code} {exc.reason}"
+        exc.close()
+        if exc.code not in (403, 404, 451) and not 500 <= exc.code <= 599:
+            raise UpdateError(f"GitHub release lookup failed: {reason}") from exc
+    except urllib.error.URLError as exc:
+        reason = str(exc.reason)
+    except (OSError, HTTPException) as exc:
+        reason = str(exc) or type(exc).__name__
+    except Exception as exc:
+        raise UpdateError(f"GitHub release lookup failed: {exc}") from exc
+    else:
+        return parse(data, "")
+
+    try:
+        mirror_url = normalize_hub_url(hub_url if hub_url is not None else os.environ.get("VISE_HUB_URL"))
+        latest_url = mirror_url + _RELEASE_API_PATH + "latest"
+        _validate_release_url(latest_url, mirror_url)
+        if on_fallback is not None:
+            on_fallback(f"GitHub unavailable ({reason}); using {mirror_url}")
+        data = _read_release_json(latest_url, "application/json", timeout, open_url)
+        return parse(data, mirror_url)
+    except Exception as exc:
+        raise UpdateError(f"GitHub release lookup failed: {reason}; mirror lookup failed: {exc}") from exc
+
+
+def _asset_sha256(asset: Mapping[str, Any], mirror_url: str) -> str:
+    if not mirror_url or "sha256" not in asset:
+        return ""
+    value = asset["sha256"]
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        raise UpdateError(f"Invalid mirror SHA-256 for {asset.get('name')!r}")
+    return value.lower()
+
+
+def fetch_latest_release(
+    timeout: float = 15.0,
+    opener: Any = None,
+    *,
+    hub_url: str | None = None,
+    on_fallback: Callable[[str], None] | None = None,
+) -> RunnerReleaseInfo:
+    """Fetch the latest Windows bundle from GitHub, falling back to the hub on outages."""
+    return _fetch_release(_parse_runner_release, timeout, opener, hub_url, on_fallback)
+
+
+def _parse_runner_release(data: dict[str, Any], mirror_url: str) -> RunnerReleaseInfo:
     tag = data.get("tag_name")
     if not isinstance(tag, str) or not tag.strip():
-        raise UpdateError("GitHub release is missing tag_name")
+        raise UpdateError("Release is missing tag_name")
     tag = tag.strip()
     version = tag[1:] if tag[:1] in ("v", "V") else tag
     version = version.strip()
     if not version:
-        raise UpdateError("GitHub release tag_name does not contain a version")
+        raise UpdateError("Release tag_name does not contain a version")
 
     assets = data.get("assets")
     if not isinstance(assets, list):
-        raise UpdateError("GitHub release has no assets")
+        raise UpdateError("Release has no assets")
     selected: Mapping[str, Any] | None = None
+    checksums: Mapping[str, Any] = {}
     for asset in assets:
         if not isinstance(asset, dict):
             continue
         name = asset.get("name")
-        if isinstance(name, str) and WINDOWS_ASSET_RE.match(name):
+        if name == SHA256SUMS_NAME:
+            checksums = asset
+        elif selected is None and isinstance(name, str) and WINDOWS_ASSET_RE.match(name):
             selected = asset
-            break
     if selected is None:
         raise UpdateError(f"No Windows x64 bundle asset found in release {tag}")
 
@@ -278,7 +332,11 @@ def fetch_latest_release(timeout: float = 15.0, opener: Callable[..., Any] | Non
         else 0
     )
 
-    return ReleaseInfo(
+    checksums_url = _str_field(checksums.get("browser_download_url")).strip()
+    if checksums and not checksums_url:
+        raise UpdateError(f"{SHA256SUMS_NAME} has no browser_download_url")
+
+    return RunnerReleaseInfo(
         tag=tag,
         version=version,
         name=_str_field(data.get("name")),
@@ -289,6 +347,10 @@ def fetch_latest_release(timeout: float = 15.0, opener: Callable[..., Any] | Non
         asset_url=asset_url.strip(),
         asset_size=asset_size,
         prerelease=bool(data.get("prerelease", False)),
+        checksums_url=checksums_url,
+        sha256=_asset_sha256(selected, mirror_url),
+        checksums_sha256=_asset_sha256(checksums, mirror_url),
+        mirror_url=mirror_url,
     )
 
 
@@ -819,30 +881,124 @@ def _rollback(
             pass
 
 
-def _download_asset(release: ReleaseInfo, timeout: float = DOWNLOAD_TIMEOUT) -> bytes:
-    """Default downloader for ``release.asset_url`` via urllib."""
-    url = release.asset_url.strip() if isinstance(release.asset_url, str) else ""
-    if not url:
-        raise UpdateError("Release asset URL is missing.")
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
-        method="GET",
-    )
+def _validate_release_url(url: str, mirror_url: str) -> None:
     try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-        data = _read_response(response)
-    except urllib.error.HTTPError as exc:
-        raise UpdateError(f"Failed to download release asset: HTTP {exc.code} {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise UpdateError(f"Failed to download release asset: {exc.reason}") from exc
-    except (TimeoutError, OSError) as exc:
-        raise UpdateError(f"Failed to download release asset: {exc}") from exc
-    except Exception as exc:
-        raise UpdateError(f"Failed to download release asset: {exc}") from exc
-    if not isinstance(data, (bytes, bytearray)):
-        raise UpdateError("Release asset download did not return bytes.")
-    return bytes(data)
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+        if port is None:
+            port = {"https": 443, "http": 80}.get(parsed.scheme)
+    except ValueError as exc:
+        raise UpdateError(f"Invalid release URL: {url!r}") from exc
+
+    path = urllib.parse.unquote(parsed.path)
+    if (not parsed.hostname or port == 0 or parsed.username is not None or "\\" in url or "\\" in path
+            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)
+            or any(part in (".", "..") for part in path.split("/"))):
+        raise UpdateError(f"Invalid release URL: {url!r}")
+
+    if mirror_url:
+        hub = urllib.parse.urlsplit(mirror_url)
+        hub_port = hub.port or {"https": 443, "http": 80}[hub.scheme]
+        prefix = urllib.parse.unquote(hub.path) + _RELEASE_API_PATH
+        if ((parsed.scheme, parsed.hostname, port) == (hub.scheme, hub.hostname, hub_port)
+                and (parsed.hostname != "vise.website" or port == 443)
+                and path.startswith(prefix)):
+            return
+    elif parsed.scheme == "https" and port == 443:
+        if parsed.hostname in ("objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+            return
+        if parsed.hostname == "github.com" and path.startswith("/letilav0/VISE/releases/download/"):
+            return
+    raise UpdateError(f"Release URL is outside its allowed source: {url!r}")
+
+
+class _ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, mirror_url: str):
+        self.mirror_url = mirror_url
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_release_url(newurl, self.mirror_url)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_release_file(
+    url: str, mirror_url: str, fetch: Callable[[], bytes] | None,
+) -> tuple[bytes, str | None]:
+    if fetch is not None:
+        data, header = fetch(), None
+    else:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(_ReleaseRedirectHandler(mirror_url))
+        try:
+            with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as response:
+                header = response.headers.get("X-Release-SHA256") if mirror_url else None
+                data = response.read()
+        except Exception as exc:
+            raise UpdateError(f"Failed to download release asset {url}: {exc}") from exc
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise UpdateError(f"Release asset {url} must contain nonempty bytes.")
+    return bytes(data), header
+
+
+def _verify_mirror_digest(name: str, actual: str, metadata: str, header: str | None) -> None:
+    if not metadata and header is None:
+        raise UpdateError(f"Mirror asset missing sha256: {name}")
+    for expected in (metadata or None, header):
+        if expected is not None:
+            if not _SHA256_RE.fullmatch(expected):
+                raise UpdateError(f"Invalid mirror SHA-256 for {name}")
+            if actual != expected.lower():
+                raise UpdateError(f"SHA-256 mismatch for {name}")
+
+
+def _verify_asset_digest(asset_name: str, actual: str, checksums_raw: bytes) -> None:
+    for expected, path in _parse_checksums(checksums_raw):
+        if Path(path).name.lower() == asset_name.lower():
+            if actual != expected:
+                raise UpdateError(f"SHA-256 mismatch for {asset_name} in {SHA256SUMS_NAME}")
+            return
+    raise UpdateError(f"{SHA256SUMS_NAME} does not list {asset_name}")
+
+
+def _download_verified_archive(
+    asset_name: str,
+    asset_url: str,
+    *,
+    checksums_url: str = "",
+    mirror_url: str = "",
+    sha256: str = "",
+    checksums_sha256: str = "",
+    fetch_asset: Callable[[], bytes] | None = None,
+    fetch_checksums: Callable[[str], bytes] | None = None,
+) -> bytes:
+    if mirror_url and not checksums_url:
+        raise UpdateError(f"Mirror release is missing {SHA256SUMS_NAME}.")
+    if mirror_url or fetch_asset is None:
+        _validate_release_url(asset_url, mirror_url)
+    if checksums_url and (mirror_url or fetch_checksums is None):
+        _validate_release_url(checksums_url, mirror_url)
+
+    payload, header = _download_release_file(asset_url, mirror_url, fetch_asset)
+    if not checksums_url:
+        return payload
+    digest = hashlib.sha256(payload).hexdigest()
+    if mirror_url:
+        _verify_mirror_digest(asset_name, digest, sha256, header)
+
+    checksums, header = _download_release_file(
+        checksums_url, mirror_url,
+        (lambda: fetch_checksums(checksums_url)) if fetch_checksums is not None else None,
+    )
+    if mirror_url:
+        _verify_mirror_digest(
+            SHA256SUMS_NAME, hashlib.sha256(checksums).hexdigest(), checksums_sha256, header,
+        )
+    _verify_asset_digest(asset_name, digest, checksums)
+    return payload
 
 
 def perform_update(
@@ -850,6 +1006,7 @@ def perform_update(
     *,
     work_dir: Path,
     fetch_bytes: Callable[[ReleaseInfo], bytes] | None = None,
+    fetch_checksums: Callable[[str], bytes] | None = None,
     progress: Callable[[str], None] | None = None,
     running_processes_fn: Callable[[Path], list[str]] | None = None,
 ) -> UpdateResult:
@@ -882,18 +1039,19 @@ def perform_update(
 
         log(f"Preparing update to VISE {plan.latest_version} in {runner_dir}")
 
-        # 1. Fetch and save the release archive under work_dir/downloads/.
-        if fetch_bytes is not None:
-            payload = fetch_bytes(plan.release)
-            log(f"Fetched release asset for VISE {plan.latest_version}")
-        else:
-            payload = _download_asset(plan.release)
-            log(f"Downloaded release asset from {plan.release.asset_url}")
-        if not isinstance(payload, (bytes, bytearray)):
-            raise UpdateError(f"fetch_bytes must return bytes, got {type(payload).__name__}")
-        payload = bytes(payload)
-        if not payload:
-            raise UpdateError("downloaded release archive is empty")
+        # 1. Verify release checksums before saving the archive under work_dir/downloads/.
+        release = plan.release
+        details = release if isinstance(release, RunnerReleaseInfo) else None
+        payload = _download_verified_archive(
+            release.asset_name,
+            release.asset_url,
+            checksums_url=details.checksums_url if details else "",
+            mirror_url=details.mirror_url if details else "",
+            sha256=details.sha256 if details else "",
+            checksums_sha256=details.checksums_sha256 if details else "",
+            fetch_asset=(lambda: fetch_bytes(release)) if fetch_bytes is not None else None,
+            fetch_checksums=fetch_checksums,
+        )
 
         downloads_dir = work / "downloads"
         downloads_dir.mkdir(parents=True, exist_ok=True)

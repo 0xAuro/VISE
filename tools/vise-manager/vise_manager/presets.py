@@ -291,19 +291,23 @@ def _parse_manifest(raw: str, preset_dir: Path, relative_dir: str) -> Optional[P
     )
 
 
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def _collect_manifests(directory: Path, found: list[Path], depth: int) -> None:
     """Recursively collect ``preset.json`` files (depth <= 8, no dot dirs/symlinks)."""
     if depth > MAX_DISCOVERY_DEPTH:
         return
     try:
-        if directory.is_symlink() or not directory.is_dir():
+        if _is_link(directory) or not directory.is_dir():
             return
         entries = list(directory.iterdir())
     except OSError:
         return
     for entry in entries:
         try:
-            if entry.is_symlink():
+            if _is_link(entry):
                 continue
             if entry.is_dir():
                 if entry.name.startswith("."):
@@ -378,7 +382,7 @@ def scan_presets(mods_root: Path) -> list[PresetInfo]:
     Missing ``mods_root`` yields an empty list.
     """
     mods_root = Path(mods_root)
-    if mods_root.is_symlink() or not mods_root.is_dir():
+    if _is_link(mods_root) or not mods_root.is_dir():
         return []
 
     found: list[Path] = []

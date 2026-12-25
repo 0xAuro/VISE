@@ -19,6 +19,7 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
+from .protocol import parse_vise_uri, register_protocol_handler
 from .bridge import ManagerBridge
 from .models import APP_NAME, APP_VERSION
 from .settings import load_settings
@@ -66,6 +67,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=None,
         help="Preselect a runner folder",
     )
+    parser.add_argument("--register-protocol", action="store_true", help="Register vise:// for this user")
+    parser.add_argument("uri", nargs="?", type=parse_vise_uri)
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -121,6 +124,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{APP_NAME} {APP_VERSION}", flush=True)
         return 0
 
+    if args.register_protocol:
+        try:
+            register_protocol_handler()
+            return 0
+        except OSError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+
     _set_windows_app_id()
 
     if args.self_test:
@@ -133,6 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings=settings,
         persist_settings=True,
         preselect_runner=args.runner,
+        startup_slug=args.uri,
     )
 
     index_path = web_root() / "index.html"

@@ -27,10 +27,10 @@
         <div class="nav-tabs" id="nav-tabs">
           <button type="button" class="nav-tab active" data-page="play">Play</button>
           <button type="button" class="nav-tab" data-page="mods">
-            Mods<sup class="tab-sup" id="sup-mods" hidden>0</sup>
+            Mods<sup class="tab-sup" id="sup-mods" hidden>0</sup><span class="tab-warn-dot" id="dot-conflicts" hidden></span>
           </button>
-          <button type="button" class="nav-tab" data-page="presets">
-            Presets<span class="tab-warn-dot" id="dot-conflicts" hidden></span>
+          <button type="button" class="nav-tab" data-page="hub">
+            Hub
           </button>
           <button type="button" class="nav-tab" data-page="config">
             Config<span class="tab-dirty-dot" id="dot-dirty" hidden></span>
@@ -150,33 +150,9 @@
               <button type="button" class="sub-tab" data-filter="user">User Mods</button>
               <button type="button" class="sub-tab" data-filter="script">Scripts</button>
               <button type="button" class="sub-tab" data-filter="core">Core VISE</button>
-              <span class="sub-tab-sep" aria-hidden="true"></span>
-              <button type="button" class="sub-tab sub-tab-hub" data-filter="browse">Browse Hub</button>
+              <button type="button" class="sub-tab" data-filter="patches">Patches</button>
             </div>
             <div class="mods-right-tools">
-              <div class="hub-controls" id="hub-controls" hidden>
-                <select class="ctrl-input ctrl-xs" id="hub-category" aria-label="Category">
-                  <option value="">All Categories</option>
-                  <option value="scripts">Scripts</option>
-                  <option value="plugins">Plugins</option>
-                  <option value="tuning">Tuning</option>
-                  <option value="vehicles">Vehicles</option>
-                  <option value="presets">Presets</option>
-                  <option value="textures">Textures</option>
-                  <option value="ui">UI</option>
-                  <option value="gameplay">Gameplay</option>
-                  <option value="tools">Tools</option>
-                </select>
-                <select class="ctrl-input ctrl-xs" id="hub-sort" aria-label="Sort">
-                  <option value="trending">Trending</option>
-                  <option value="popular">Popular</option>
-                  <option value="newest">Newest</option>
-                  <option value="updated">Updated</option>
-                </select>
-                <button type="button" class="icon-btn" id="btn-hub-refresh" title="Refresh catalog">
-                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-                </button>
-              </div>
               <div class="search-wrap">
                 <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
                 <input type="text" id="mods-search" placeholder="Search mods and scripts..." autocomplete="off">
@@ -184,25 +160,10 @@
             </div>
           </div>
 
-          <div class="scroll-region" id="mod-list"></div>
-
-          <div class="inner-foot" id="mods-foot"></div>
-        </div>
-      </section>
-
-      <!-- PAGE 3: PRESETS -->
-      <section class="page" id="page-presets">
-        <div class="inner-wrap">
-          <div class="inner-head">
-            <div>
-              <h1>Tuning Presets</h1>
-              <p class="inner-sub">Toggle XML tuning presets under <code>mods/patches/</code> and inspect patch overlaps.</p>
+          <div id="patch-panel" hidden>
+            <div class="inner-foot"><span>XML tuning presets &middot; mods/patches/</span>
+              <button type="button" class="text-btn" id="btn-open-presets-folder">Open Mods Folder</button>
             </div>
-            <div class="inner-head-actions">
-              <button type="button" class="btn-outline" id="btn-open-presets-folder">Open Mods Folder</button>
-            </div>
-          </div>
-
           <div class="conflict-strip" id="conflict-card" hidden>
             <div class="conflict-head" id="conflict-toggle">
               <div class="conflict-title">
@@ -215,6 +176,59 @@
           </div>
 
           <div class="scroll-region" id="preset-groups"></div>
+          </div>
+          <div class="scroll-region" id="mod-list"></div>
+          <div class="inner-foot" id="mods-foot"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 3: HUB -->
+      <section class="page" id="page-hub">
+        <div class="inner-wrap">
+          <div class="inner-head">
+            <div>
+              <h1>Browse Hub</h1>
+              <p class="inner-sub" id="hub-source"></p>
+            </div>
+            <button type="button" class="btn-outline" id="hub-installed">Installed</button>
+          </div>
+          <div class="sub-toolbar">
+            <div class="search-wrap">
+              <input type="search" id="hub-search" aria-label="Search Hub" placeholder="Search mods..." autocomplete="off">
+            </div>
+              <div class="hub-controls" id="hub-controls">
+                <select class="ctrl-input ctrl-xs" id="hub-category" aria-label="Category">
+                  <option value="">All Categories</option>
+                  <option value="scripts">Scripts</option>
+                  <option value="plugins">Plugins</option>
+                  <option value="tuning">Tuning</option>
+                  <option value="vehicles">Vehicles</option>
+                  <option value="presets">Presets</option>
+                  <option value="textures">Textures</option>
+                  <option value="ui">UI</option>
+                  <option value="gameplay">Gameplay</option>
+                  <option value="tools">Tools</option>
+                </select>
+                <select class="ctrl-input ctrl-xs" id="hub-type" aria-label="Format">
+                  <option value="">All Formats</option>
+                  <option value="script">Luau</option>
+                  <option value="plugin">ASI</option>
+                  <option value="preset">Patch</option>
+                  <option value="texture">Texture</option>
+                  <option value="pack">ZIP</option>
+                </select>
+                <select class="ctrl-input ctrl-xs" id="hub-sort" aria-label="Sort">
+                  <option value="trending">Trending</option>
+                  <option value="updated">Updated</option>
+                  <option value="downloads">Downloads</option>
+                </select>
+                <button type="button" class="icon-btn" id="btn-hub-refresh" title="Refresh catalog">
+                  <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+              </div>
+          </div>
+          <div class="scroll-region" id="hub-list"></div>
+          <div class="inner-foot" id="hub-foot"></div>
         </div>
       </section>
 

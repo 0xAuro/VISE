@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import sys
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from vise_manager.protocol import parse_vise_uri
 from vise_manager import hub as hub_mod
 from vise_manager.bridge import ManagerBridge
 from vise_manager.models import RunnerInstall
@@ -25,7 +30,7 @@ def _start_mock_hub(mod_bytes: bytes, *, tamper_download: bool = False, bad_head
             pass
 
         def do_GET(self):
-            if self.path.startswith("/api/v1/manager/catalog"):
+            if self.path.startswith("/api/v1/mods?") or self.path == "/api/v1/mods/vice-tuner-suite":
                 body = json.dumps(
                     {
                         "schema": "vise.hub_catalog.v1",
@@ -62,6 +67,8 @@ def _start_mock_hub(mod_bytes: bytes, *, tamper_download: bool = False, bad_head
                         ],
                     }
                 ).encode("utf-8")
+                if "?" not in self.path:
+                    body = json.dumps({"mod": json.loads(body)["items"][0]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -177,3 +184,273 @@ def test_hub_install_aborts_on_sha256_mismatch(tmp_path: Path, make_runner) -> N
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.fixture
+def live(tmp_path, make_runner):
+    root = make_runner("mock-live", version="1.0.0")
+    runner = RunnerInstall(id="test", launcher="Bogdy", label="Bogdy", runner_dir=root)
+
+    class Api(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, obj):
+            payload = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            if parsed.path == "/api/v1/mods":
+                server.params = parse_qs(parsed.query, keep_blank_values=True)
+                self.send({"mods": [server.item], "pagination": {"total": 27, "page": 2}})
+            elif parsed.path == "/api/v1/mods/drift":
+                self.send({"mod": server.item})
+            elif parsed.path == "/api/v1/mods/drift/download":
+                self.send_response(200)
+                if server.header:
+                    self.send_header("X-Mod-SHA256", server.header)
+                self.end_headers()
+                self.wfile.write(server.package)
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            server.batch = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path != "/api/v1/manager/check-updates" or server.fallback:
+                self.send_error(404)
+                return
+            self.send({"updates": [{"slug": "drift", "latest_version": "2"}]})
+
+    server = HTTPServer(("127.0.0.1", 0), Api)
+    server.package = b"test payload"
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.fallback = False
+    server.item = {"slug": "drift", "title": "Drift", "version": "1",
+                   "author": {"display_name": "Vice", "verified": True},
+                   "file_name": "drift.luau", "sha256": server.header, "cover_url": "/cover.jpg",
+                   "screenshots": ["/shot.jpg"], "files": ["drift.luau"], "changelog": "Initial"}
+    url = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        bridge = ManagerBridge(settings=ManagerSettings(), env={"VISE_HUB_URL": url},
+                               persist_settings=False, detect_fn=lambda _: [runner],
+                               work_dir=tmp_path / "work", startup_slug="drift")
+        assert bridge.get_state()["settings"]["hub_url"] == url
+        yield bridge, server, root, url
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_search_detail_and_deep_link(live):
+    bridge, server, root, url = live
+    assert bridge.take_startup_slug()["slug"] == "drift"
+    assert bridge.take_startup_slug()["slug"] is None
+    result = bridge.browse_hub_mods("a & b", "vehicles", "script", "downloads", 2, 10)
+    assert result["ok"] and result["pages"] == 3
+    assert server.params == {"q": ["a & b"], "category": ["vehicles"], "type": ["script"],
+                             "sort": ["downloads"], "limit": ["10"], "page": ["2"]}
+    item = bridge.get_hub_mod("drift")["item"]
+    assert item["cover_url"] == url + "/cover.jpg" and item["screenshots"] == [url + "/shot.jpg"]
+    assert item["verified_author"] and item["author"] == "Vice"
+    assert item["files"] == ["drift.luau"] and item["changelog"] == "Initial"
+    assert not (root / hub_mod.LEDGER).exists()
+
+
+@pytest.mark.parametrize("name,folder", [
+    ("drift.luau", "scripts"), ("drift.asi", "plugins"),
+    ("drift.vpatch.json", "mods/patches"), ("drift.dgtex", "mods/textures"),
+])
+def test_install_update_uninstall(live, name, folder):
+    bridge, server, root, url = live
+    server.item["file_name"] = name
+    result = bridge.install_hub_mod("drift", synchronous=True)
+    assert result["ok"], result
+    path = root / folder / name
+    assert path.read_bytes() == server.package
+    ledger = json.loads((root / "vise_hub_installed.json").read_text())
+    record = ledger["drift"]
+    assert record["files"] == [f"{folder}/{name}"]
+    assert record["source_url"] == url + "/api/v1/mods/drift/download"
+    assert record["installed_at"] and record["sha256"] == server.header
+    server.package = b"new release"
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(version="2", sha256=server.header)
+    assert bridge.check_hub_updates()["updates"]["drift"]["latest_version"] == "2"
+    assert server.batch == {"installed": [{"slug": "drift", "version": "1", "sha256": record["sha256"]}]}
+    server.fallback = True
+    assert "drift" in bridge.check_hub_updates()["updates"]
+    assert bridge.get_hub_mod("drift")["item"]["update_available"]
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert path.read_bytes() == server.package
+    assert bridge.check_hub_updates()["updates"] == {}
+    assert bridge.uninstall_hub_mod("drift")["ok"]
+    assert not path.exists() and hub_mod.load_ledger(root) == {}
+
+
+def package_zip(server, files):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name in files:
+            archive.writestr(name, name)
+    server.package = stream.getvalue()
+    server.header = hashlib.sha256(server.package).hexdigest()
+    server.item.update(file_name="drift.zip", sha256=server.header)
+
+
+def test_zip_routes_and_preserves_user_changes(live):
+    bridge, server, root, _ = live
+    files = ["scripts/lib/drift.luau", "plugins/drift.asi", "mods/stream/drift/car.yft",
+             "mods/patches/test.vpatch.json", "mods/textures/skin.dgtex", "other.luau"]
+    package_zip(server, files)
+    result = bridge.install_hub_mod("drift", synchronous=True)
+    assert result["ok"], result
+    for name in files:
+        assert (root / (name if "/" in name else "scripts/" + name)).read_text() == name
+    (root / "scripts/other.luau").write_text("custom")
+    assert not bridge.uninstall_hub_mod("drift")["ok"]
+    assert (root / files[0]).is_file()
+    assert (root / "scripts/other.luau").read_text() == "custom"
+
+
+@pytest.mark.parametrize("entry", ["../outside.luau", "/scripts/root.luau", "C:/evil.asi",
+                                   "mods/patches/../x", r"scripts\..\bad", "mods/textures/file:ads"])
+def test_zip_rejected_before_writes(live, entry):
+    bridge, server, root, _ = live
+    package_zip(server, ["scripts/good.luau", entry])
+    assert not bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert not (root / "scripts/good.luau").exists()
+    assert not (root.parent / "outside.luau").exists()
+    assert not (root / hub_mod.LEDGER).exists()
+
+
+@pytest.mark.parametrize("header", ["", "a" * 64, "invalid"])
+def test_reject_missing_or_conflicting_digest(live, header, tmp_path):
+    _, server, _, url = live
+    server.header = header
+    dest = tmp_path / "download"
+    with pytest.raises(hub_mod.HubError):
+        hub_mod.download_and_verify_mod(url + "/api/v1/mods/drift/download",
+                                        expected_sha256=server.item["sha256"] if header else "", dest_path=dest)
+    assert not dest.exists()
+
+
+def test_header_only(live):
+    bridge, server, root, _ = live
+    server.item.pop("sha256")
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert hub_mod.load_ledger(root)["drift"]["sha256"] == server.header
+
+
+def test_uri():
+    assert parse_vise_uri("vise://install/drift-2") == "drift-2"
+
+
+@pytest.mark.parametrize("invalid", ["", "a/b", "../test", "a%2Fb", "x#f", "abc?yes", "x\\y",
+                                     "abc.exe", "a\n", 'abc" --runner', "a"*129])
+def test_invalid_uri(invalid):
+    with pytest.raises(ValueError):
+        parse_vise_uri("vise://install/" + invalid)
+
+
+@pytest.mark.parametrize("uri", ["https://install/drift", "vise://delete/drift", "vise:///install/drift"])
+def test_wrong_action_or_scheme(uri):
+    with pytest.raises(ValueError):
+        parse_vise_uri(uri)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
+def test_cli_registers_per_user_protocol(monkeypatch):
+    import winreg
+    from contextlib import nullcontext
+    from vise_manager import app
+
+    values = {}
+
+    def create(parent, subkey):
+        return nullcontext((parent, subkey))
+
+    def set_value(key, name, reserved, kind, value):
+        assert kind == winreg.REG_SZ
+        values[key, name] = value
+
+    monkeypatch.setattr(winreg, "CreateKey", create)
+    monkeypatch.setattr(winreg, "SetValueEx", set_value)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Program Files\VISE Manager\vise.exe")
+    assert app.main(["--register-protocol"]) == 0
+    root = (winreg.HKEY_CURRENT_USER, r"Software\Classes\vise")
+    assert values[root, "URL Protocol"] == ""
+    assert values[(root, r"shell\open\command"), ""] == r'"C:\Program Files\VISE Manager\vise.exe" "%1"'
+
+
+def test_untracked_collision_and_rollback(live, monkeypatch):
+    bridge, server, root, _ = live
+    path = root / "scripts/drift.luau"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"personal")
+    assert not bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert path.read_bytes() == b"personal"
+    path.unlink()
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    original = path.read_bytes()
+    ledger = hub_mod.load_ledger(root)
+    package_zip(server, ["scripts/drift.luau", "scripts/second.luau"])
+    original_replace = Path.replace
+
+    def fail_ledger(self, target):
+        if target.name == hub_mod.LEDGER:
+            raise PermissionError("ledger busy")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_ledger)
+    result = bridge.install_hub_mod("drift", synchronous=True)
+    assert not result["ok"] and "ledger busy" in result["error"]
+    assert path.read_bytes() == original
+    assert not (root / "scripts/second.luau").exists()
+    assert hub_mod.load_ledger(root) == ledger
+
+
+def test_disabled_script_update_and_removal(live):
+    bridge, server, root, _ = live
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert bridge.toggle_script("drift.luau", False)["ok"]
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    assert not (root / "scripts/drift.luau").exists()
+    disabled = root / "scripts/.disabled/drift.luau"
+    assert disabled.is_file()
+    assert bridge.uninstall_hub_mod("drift")["ok"]
+    assert not disabled.exists()
+
+
+def test_wrapped_zip_and_clean_uninstall(live):
+    bridge, server, root, _ = live
+    package_zip(server, ["release/plugin.asi", "release/scripts/kit/entry.luau"])
+    res = bridge.install_hub_mod("drift", synchronous=True)
+    assert res["ok"], res
+    paths = [root / "plugins/plugin.asi", root / "scripts/kit/entry.luau"]
+    assert all(path.is_file() for path in paths)
+    assert bridge.uninstall_hub_mod("drift")["ok"]
+    assert all(not path.exists() for path in paths)
+
+
+def test_invalid_ledger_path_cannot_remove_outside_file(live):
+    bridge, server, root, _ = live
+    assert bridge.install_hub_mod("drift", synchronous=True)["ok"]
+    ledger = hub_mod.load_ledger(root)
+    victim = root.parent / "untouched.luau"
+    victim.write_bytes(server.package)
+    record = ledger["drift"]
+    record["files"].append("../untouched.luau")
+    record["hashes"]["../untouched.luau"] = server.header
+    (root / hub_mod.LEDGER).write_text(json.dumps(ledger))
+    assert not bridge.uninstall_hub_mod("drift")["ok"]
+    assert victim.read_bytes() == server.package
+    assert (root / "scripts/drift.luau").is_file()

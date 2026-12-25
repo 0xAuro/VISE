@@ -433,8 +433,13 @@ def test_scan_skips_symlinked_directories(tmp_path):
     mods.mkdir()
     try:
         (mods / "linked").symlink_to(real / "preset", target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip("symlinks are not available on this system")
+    except (OSError, NotImplementedError) as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            pytest.skip("symlinks are not available on this system")
+        # Exercise the same traversal boundary with an unprivileged directory junction.
+        import _winapi
+        _winapi.CreateJunction(str(real / "preset"), str(mods / "linked"))
+        assert (mods / "linked" / "preset.json").is_file()
     assert scan_presets(mods) == []
 
 

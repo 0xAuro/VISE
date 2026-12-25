@@ -1250,22 +1250,7 @@ code {
 .mod-row .reveal-btn { opacity: 0; }
 .mod-row:hover .reveal-btn { opacity: 1; }
 
-/* Browse VISE Mod Hub inside Mods page */
-.sub-tab-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--line);
-  margin: 0 2px;
-}
-.sub-tab-hub {
-  color: var(--accent);
-  opacity: 0.85;
-}
-.sub-tab-hub:hover,
-.sub-tab-hub.active {
-  color: var(--accent);
-  opacity: 1;
-}
+/* Hub catalog */
 .mods-right-tools {
   display: flex;
   align-items: center;
@@ -1943,3 +1928,22 @@ code {
 }
 
 [hidden] { display: none !important; }
+
+#patch-panel:not([hidden]) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#page-hub .sub-toolbar, .hub-controls { flex-wrap: wrap; }
+#page-hub .search-wrap { flex: 1; min-width: 160px; }
+.hub-grid { grid-template-columns: repeat(auto-fit, minmax(min(410px, 100%), 1fr)); }
+.hub-card { cursor: pointer; }
+.hub-title { padding: 0; text-align: left; }
+.hub-title:hover, .hub-card:hover .hub-title { color: var(--accent); }
+.hub-meta span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.hub-detail { overflow-wrap: anywhere; }
+.hub-detail h4 { margin-bottom: 4px; }
+.hub-detail pre { white-space: pre-wrap; margin: 0; }
+.hub-gallery { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 16px; }
+.hub-gallery img { height: 196px; max-width: 100%; object-fit: contain; }

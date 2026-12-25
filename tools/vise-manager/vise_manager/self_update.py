@@ -1,6 +1,6 @@
 """Self-auto-updater for VISE Manager desktop app.
 
-Checks the latest GitHub release for a ``VISE-Manager-<version>-windows-x64.zip``
+Checks the latest release for a ``VISE-Manager-<version>-windows-x64.zip``
 asset, verifies its SHA-256 digest against the release's ``SHA256SUMS.txt`` asset,
 stages the extracted update safely, and writes a detached Windows handoff script
 that swaps the frozen app folder and relaunches ``VISE-Manager.exe`` after exit.
@@ -8,16 +8,12 @@ that swaps the frozen app folder and relaunches ``VISE-Manager.exe`` after exit.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,14 +21,13 @@ from typing import Any, Callable, Mapping
 
 from .models import APP_VERSION, UpdateError
 from .updater import (
-    DOWNLOAD_TIMEOUT,
-    GITHUB_API_URL,
     SHA256SUMS_NAME,
-    USER_AGENT,
+    _asset_sha256,
     _compare_versions,
-    _parse_checksums,
+    _download_verified_archive,
+    _fetch_release,
     _parse_version,
-    _read_response,
+    _str_field,
     _validate_archive_entry_name,
 )
 
@@ -42,7 +37,7 @@ MANAGER_EXE_NAME = "VISE-Manager.exe"
 
 @dataclass(slots=True)
 class ManagerReleaseInfo:
-    """Latest VISE Manager app asset advertised by a GitHub release."""
+    """Latest VISE Manager app asset advertised by GitHub or the hub."""
 
     tag: str
     version: str
@@ -52,6 +47,13 @@ class ManagerReleaseInfo:
     checksums_url: str = ""
     html_url: str = ""
     notes: str = ""
+    sha256: str = ""
+    checksums_sha256: str = ""
+    mirror_url: str = ""
+
+    @property
+    def source(self) -> str:
+        return "mirror" if self.mirror_url else "github"
 
 
 @dataclass(slots=True)
@@ -80,32 +82,30 @@ def current_app_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _str_field(value: Any) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def parse_manager_release_payload(data: Mapping[str, Any]) -> ManagerReleaseInfo | None:
-    """Extract :class:`ManagerReleaseInfo` from a GitHub release JSON object.
+def parse_manager_release_payload(
+    data: Mapping[str, Any], mirror_url: str = "",
+) -> ManagerReleaseInfo | None:
+    """Extract :class:`ManagerReleaseInfo` from a release JSON object.
 
     Returns ``None`` when the release does not publish a ``VISE-Manager-*.zip``
     asset yet (e.g. older releases before v1.0.0).
     """
     if not isinstance(data, Mapping):
-        raise UpdateError("GitHub release response was not a JSON object")
+        raise UpdateError("Release response was not a JSON object")
     tag = _str_field(data.get("tag_name")).strip()
     if not tag:
-        raise UpdateError("GitHub release is missing tag_name")
+        raise UpdateError("Release is missing tag_name")
     version = tag[1:] if tag[:1] in ("v", "V") else tag
     version = version.strip()
     if not version or _parse_version(version) is None:
-        raise UpdateError(f"GitHub release tag_name does not contain a valid version: {tag!r}")
+        raise UpdateError(f"Release tag_name does not contain a valid version: {tag!r}")
 
     assets = data.get("assets")
     if not isinstance(assets, list):
         return None
 
     selected: Mapping[str, Any] | None = None
-    checksums_url = ""
+    checksums: Mapping[str, Any] = {}
     for asset in assets:
         if not isinstance(asset, Mapping):
             continue
@@ -113,7 +113,7 @@ def parse_manager_release_payload(data: Mapping[str, Any]) -> ManagerReleaseInfo
         if not name:
             continue
         if name == SHA256SUMS_NAME:
-            checksums_url = _str_field(asset.get("browser_download_url")).strip()
+            checksums = asset
         elif selected is None and MANAGER_ASSET_RE.match(name):
             selected = asset
 
@@ -134,53 +134,24 @@ def parse_manager_release_payload(data: Mapping[str, Any]) -> ManagerReleaseInfo
         asset_name=asset_name,
         asset_url=asset_url,
         asset_size=asset_size,
-        checksums_url=checksums_url,
+        checksums_url=_str_field(checksums.get("browser_download_url")).strip(),
         html_url=_str_field(data.get("html_url")),
         notes=_str_field(data.get("body")),
+        sha256=_asset_sha256(selected, mirror_url),
+        checksums_sha256=_asset_sha256(checksums, mirror_url),
+        mirror_url=mirror_url,
     )
 
 
 def fetch_latest_manager_release(
     timeout: float = 15.0,
-    opener: Callable[..., Any] | None = None,
+    opener: Any = None,
+    *,
+    hub_url: str | None = None,
+    on_fallback: Callable[[str], None] | None = None,
 ) -> ManagerReleaseInfo | None:
-    """Query GitHub for the latest VISE Manager app asset (or ``None`` if absent)."""
-    request = urllib.request.Request(
-        GITHUB_API_URL,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT},
-        method="GET",
-    )
-    try:
-        response = (
-            urllib.request.urlopen(request, timeout=timeout)
-            if opener is None
-            else opener.open(request, timeout=timeout)
-        )
-        payload = _read_response(response)
-    except UpdateError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise UpdateError(f"GitHub release lookup failed: HTTP {exc.code} {exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise UpdateError(f"GitHub release lookup failed: {exc.reason}") from exc
-    except Exception as exc:
-        raise UpdateError(f"GitHub release lookup failed: {exc}") from exc
-
-    if isinstance(payload, (bytes, bytearray)):
-        try:
-            text = bytes(payload).decode("utf-8-sig")
-        except UnicodeError as exc:
-            raise UpdateError(f"GitHub release response was not valid UTF-8: {exc}") from exc
-    elif isinstance(payload, str):
-        text = payload.lstrip("\ufeff")
-    else:
-        raise UpdateError("GitHub release response was empty")
-
-    try:
-        data = json.loads(text)
-    except (ValueError, RecursionError) as exc:
-        raise UpdateError(f"GitHub release response was not valid JSON: {exc}") from exc
-    return parse_manager_release_payload(data)
+    """Fetch the latest Manager asset from GitHub or the hub, if one is published."""
+    return _fetch_release(parse_manager_release_payload, timeout, opener, hub_url, on_fallback)
 
 
 def is_manager_update_available(
@@ -195,39 +166,6 @@ def is_manager_update_available(
     if cur is None or latest is None:
         return False
     return _compare_versions(latest, cur) > 0
-
-
-def _download_url(url: str, timeout: float = DOWNLOAD_TIMEOUT) -> bytes:
-    clean = (url or "").strip()
-    if not clean:
-        raise UpdateError("Download URL is missing.")
-    request = urllib.request.Request(
-        clean,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
-        method="GET",
-    )
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-        data = _read_response(response)
-    except Exception as exc:
-        raise UpdateError(f"Download failed for {clean}: {exc}") from exc
-    if not isinstance(data, (bytes, bytearray)) or not data:
-        raise UpdateError(f"Download returned empty payload for {clean}")
-    return bytes(data)
-
-
-def _verify_asset_digest(asset_name: str, payload: bytes, checksums_raw: bytes) -> None:
-    entries = _parse_checksums(checksums_raw)
-    expected: str | None = None
-    for digest, rel in entries:
-        if Path(rel).name.lower() == asset_name.lower():
-            expected = digest.lower()
-            break
-    if expected is None:
-        raise UpdateError(f"{SHA256SUMS_NAME} does not list {asset_name}")
-    actual = hashlib.sha256(payload).hexdigest().lower()
-    if actual != expected:
-        raise UpdateError(f"SHA-256 mismatch for {asset_name}")
 
 
 def _extract_manager_zip(zip_path: Path, stage_dir: Path) -> None:
@@ -335,30 +273,23 @@ def stage_manager_update(
         if not target_install.is_dir():
             raise UpdateError(f"VISE Manager install directory does not exist: {target_install}")
 
-        update_root = Path(work_dir) / "self-update"
-        update_root.mkdir(parents=True, exist_ok=True)
-
-        log(f"Downloading VISE Manager {release.version} ({release.asset_name})...")
-        payload = (
-            fetch_bytes(release)
-            if fetch_bytes is not None
-            else _download_url(release.asset_url)
-        )
-        if not isinstance(payload, (bytes, bytearray)) or not payload:
-            raise UpdateError("Downloaded VISE Manager archive is empty.")
-        payload = bytes(payload)
-
-        if release.checksums_url:
-            log(f"Verifying SHA-256 against {SHA256SUMS_NAME}...")
-            checksums_raw = (
-                fetch_checksums(release.checksums_url)
-                if fetch_checksums is not None
-                else _download_url(release.checksums_url)
-            )
-            _verify_asset_digest(release.asset_name, payload, checksums_raw)
-        else:
+        if not release.checksums_url:
             raise UpdateError(f"Release {release.tag} is missing {SHA256SUMS_NAME}; refusing unverified self-update.")
 
+        log(f"Downloading and verifying VISE Manager {release.version} ({release.asset_name})...")
+        payload = _download_verified_archive(
+            release.asset_name,
+            release.asset_url,
+            checksums_url=release.checksums_url,
+            mirror_url=release.mirror_url,
+            sha256=release.sha256,
+            checksums_sha256=release.checksums_sha256,
+            fetch_asset=(lambda: fetch_bytes(release)) if fetch_bytes is not None else None,
+            fetch_checksums=fetch_checksums,
+        )
+
+        update_root = Path(work_dir) / "self-update"
+        update_root.mkdir(parents=True, exist_ok=True)
         zip_path = update_root / release.asset_name
         zip_path.write_bytes(payload)
 

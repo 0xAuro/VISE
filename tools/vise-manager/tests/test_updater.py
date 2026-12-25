@@ -166,8 +166,9 @@ def snapshot_tree(root: Path) -> dict[str, bytes | None]:
 
 
 class FakeResponse:
-    def __init__(self, body: bytes | str):
+    def __init__(self, body: bytes | str, headers: dict[str, str] | None = None):
         self._body = body
+        self.headers = headers or {}
 
     def read(self):
         return self._body
@@ -180,15 +181,18 @@ class FakeResponse:
 
 
 class FakeOpener:
-    def __init__(self, body: bytes | str | Exception):
-        self.body = body
+    def __init__(self, *responses: bytes | str | FakeResponse | Exception):
+        self.responses = iter(responses)
         self.requests: list[tuple[Any, Any]] = []
 
     def open(self, request, timeout=None):
         self.requests.append((request, timeout))
-        if isinstance(self.body, Exception):
-            raise self.body
-        return FakeResponse(self.body)
+        response = next(self.responses)
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, FakeResponse):
+            return response
+        return FakeResponse(response)
 
 
 def release_json(version: str = "0.9.9", assets: list[dict[str, Any]] | None = None, **overrides: Any) -> bytes:
@@ -218,6 +222,31 @@ def release_json(version: str = "0.9.9", assets: list[dict[str, Any]] | None = N
     return json.dumps(data).encode("utf-8")
 
 
+def mirror_release_json(hub_url: str, archive: bytes, sums: bytes) -> bytes:
+    path = f"{hub_url}/api/v1/releases/v0.9.9"
+    return release_json(
+        html_url=f"{hub_url}/releases/v0.9.9",
+        draft=False,
+        assets=[
+            {
+                "name": name,
+                "browser_download_url": f"{path}/{name}",
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "content_type": content_type,
+            }
+            for name, payload, content_type in (
+                (make_release().asset_name, archive, "application/zip"),
+                ("SHA256SUMS.txt", sums, "text/plain; charset=utf-8"),
+            )
+        ],
+    )
+
+
+def github_http_error(status: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(GITHUB_API_URL, status, "unavailable", None, None)
+
+
 # ---------------------------------------------------------------------------
 # fetch_latest_release
 # ---------------------------------------------------------------------------
@@ -237,6 +266,8 @@ def test_fetch_latest_release_selects_windows_asset() -> None:
     assert release.asset_url == "https://example.invalid/win.zip"
     assert release.asset_size == 34
     assert release.prerelease is False
+    assert release.source == "github"
+    assert len(opener.requests) == 1
 
     request, timeout = opener.requests[0]
     assert request.full_url == GITHUB_API_URL
@@ -272,6 +303,7 @@ def test_fetch_latest_release_no_windows_asset() -> None:
     )
     with pytest.raises(UpdateError, match="Windows x64 bundle asset"):
         fetch_latest_release(opener=opener)
+    assert len(opener.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -295,19 +327,89 @@ def test_fetch_latest_release_rejects_bad_payloads(body: bytes) -> None:
     opener = FakeOpener(body)
     with pytest.raises(UpdateError):
         fetch_latest_release(opener=opener)
+    assert len(opener.requests) == 1
 
 
-def test_fetch_latest_release_network_errors() -> None:
-    opener = FakeOpener(urllib.error.URLError("offline"))
-    with pytest.raises(UpdateError, match="offline"):
-        fetch_latest_release(opener=opener)
-
-    http_error = urllib.error.HTTPError(
-        GITHUB_API_URL, 403, "rate limited", hdrs=None, fp=None
+@pytest.mark.parametrize("failure", [403, 404, 451, 500, 503, urllib.error.URLError("offline"), TimeoutError()])
+def test_fetch_latest_release_falls_back_to_configured_hub(failure) -> None:
+    hub_url = "http://127.0.0.1:8073"
+    archive = b"archive"
+    sums = b"checksums"
+    opener = FakeOpener(
+        github_http_error(failure) if isinstance(failure, int) else failure,
+        mirror_release_json(hub_url, archive, sums),
     )
-    opener = FakeOpener(http_error)
-    with pytest.raises(UpdateError, match="403"):
+    log: list[str] = []
+
+    release = fetch_latest_release(timeout=4.0, opener=opener, hub_url=hub_url + "/", on_fallback=log.append)
+
+    assert release.source == "mirror"
+    assert release.tag == "v0.9.9"
+    assert release.asset_size == len(archive)
+    assert release.sha256 == hashlib.sha256(archive).hexdigest()
+    assert release.checksums_sha256 == hashlib.sha256(sums).hexdigest()
+    assert [(req.full_url, timeout) for req, timeout in opener.requests] == [
+        (GITHUB_API_URL, 4.0), (hub_url + "/api/v1/releases/latest", 4.0),
+    ]
+    assert opener.requests[1][0].get_header("Accept") == "application/json"
+    assert opener.requests[1][0].get_header("User-agent") == updater.USER_AGENT
+    assert log[0].startswith("GitHub unavailable (") and log[0].endswith(f"using {hub_url}")
+
+
+@pytest.mark.parametrize("status", [400, 401, 422, 429])
+def test_fetch_latest_release_does_not_fall_back_for_other_http_errors(status) -> None:
+    opener = FakeOpener(github_http_error(status))
+    with pytest.raises(UpdateError, match=f"HTTP {status}"):
         fetch_latest_release(opener=opener)
+    assert len(opener.requests) == 1
+
+
+def test_fetch_latest_release_reports_both_lookup_failures() -> None:
+    opener = FakeOpener(github_http_error(404), urllib.error.URLError("mirror offline"))
+    with pytest.raises(UpdateError, match="GitHub release lookup failed: HTTP 404.*mirror lookup failed:.*mirror offline"):
+        fetch_latest_release(opener=opener)
+
+
+@pytest.mark.parametrize("hub_override", [None, "https://mirror.example/"])
+def test_fetch_latest_release_uses_environment_or_default(monkeypatch, hub_override) -> None:
+    if hub_override is None:
+        monkeypatch.delenv("VISE_HUB_URL", raising=False)
+    else:
+        monkeypatch.setenv("VISE_HUB_URL", hub_override)
+    hub_url = hub_override.rstrip("/") if hub_override else "https://vise.website"
+    opener = FakeOpener(github_http_error(404), mirror_release_json(hub_url, b"zip", b"sums"))
+
+    assert fetch_latest_release(opener=opener).mirror_url == hub_url
+    assert opener.requests[1][0].full_url == hub_url + "/api/v1/releases/latest"
+
+
+@pytest.mark.parametrize("hub_override", [None, "https://override.example/"])
+def test_bridge_resolves_hub_for_both_release_checks(tmp_path, monkeypatch, hub_override) -> None:
+    from vise_manager.bridge import ManagerBridge
+    from vise_manager.settings import ManagerSettings
+
+    configured_hub = "https://configured.example"
+    expected_hub = hub_override.rstrip("/") if hub_override else configured_hub
+    mirror_payload = mirror_release_json(expected_hub, b"zip", b"sums")
+    opener = FakeOpener(github_http_error(404), mirror_payload, github_http_error(451), mirror_payload)
+    monkeypatch.setattr(updater.urllib.request, "urlopen", opener.open)
+    bridge = ManagerBridge(
+        settings=ManagerSettings(hub_url=configured_hub),
+        persist_settings=False,
+        work_dir=tmp_path,
+        env={"VISE_HUB_URL": hub_override} if hub_override else {},
+        detect_fn=lambda _env: [],
+    )
+
+    result = bridge.check_updates(synchronous=True)
+
+    assert [req.full_url for req, _ in opener.requests] == [
+        GITHUB_API_URL, expected_hub + "/api/v1/releases/latest",
+        GITHUB_API_URL, expected_hub + "/api/v1/releases/latest",
+    ]
+    assert f"GitHub unavailable (HTTP 404 unavailable); using {expected_hub}" in [
+        entry["message"] for entry in result["state"]["activity"]
+    ]
 
 
 def test_fetch_latest_release_default_urlopen_is_offline_injectable(monkeypatch) -> None:
@@ -909,33 +1011,134 @@ def test_perform_update_default_download_is_offline_injectable(
     tmp_path: Path, make_runner, monkeypatch
 ) -> None:
     runner = make_runner("runner", version="0.9.8")
-    plan = plan_update(make_install(runner), inspect_install(runner), make_release("0.9.9"))
+    release = make_release("0.9.9")
+    release.asset_url = f"https://github.com/letilav0/VISE/releases/download/v0.9.9/{release.asset_name}"
+    plan = plan_update(make_install(runner), inspect_install(runner), release)
     archive = build_bundle_zip("0.9.9")
-    captured: dict[str, Any] = {}
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return False
-
-        def read(self):
-            return archive
-
-    def fake_urlopen(request, timeout=None):
-        captured["url"] = request.full_url
-        captured["timeout"] = timeout
-        return Response()
-
-    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    opener = FakeOpener(archive)
+    monkeypatch.setattr(updater.urllib.request, "build_opener", lambda _handler: opener)
     result = perform_update(plan, work_dir=tmp_path / "work")
 
     assert result.ok is True
-    assert captured["url"] == plan.release.asset_url
-    assert captured["timeout"] == updater.DOWNLOAD_TIMEOUT
+    request, timeout = opener.requests[0]
+    assert request.full_url == plan.release.asset_url
+    assert timeout == updater.DOWNLOAD_TIMEOUT
     assert result.downloaded_asset is not None
     assert result.downloaded_asset.read_bytes() == archive
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("matching", None),
+        ("metadata-only", None),
+        ("header-only", None),
+        ("zip-body", "SHA-256 mismatch for VISE-Runner-Bundle"),
+        ("zip-header", "SHA-256 mismatch for VISE-Runner-Bundle"),
+        ("checksum-body", "SHA-256 mismatch for SHA256SUMS.txt"),
+        ("sums-line", "in SHA256SUMS.txt"),
+        ("missing-digest", "Mirror asset missing sha256"),
+        ("missing-sums", "Mirror release is missing SHA256SUMS.txt"),
+        ("asset-url", "outside its allowed source"),
+        ("checksums-url", "outside its allowed source"),
+    ],
+)
+def test_perform_update_verifies_mirror_download(tmp_path, make_runner, monkeypatch, case, error) -> None:
+    hub_url = "http://127.0.0.1:8073"
+    runner = make_runner("runner", version="0.9.8")
+    before = snapshot_tree(runner)
+    archive = build_bundle_zip()
+    zip_digest = hashlib.sha256(archive).hexdigest()
+    sums_digest = "0" * 64 if case == "sums-line" else zip_digest
+    sums = f"{sums_digest}  {make_release().asset_name}\n".encode()
+    metadata = json.loads(mirror_release_json(hub_url, archive, sums))
+    asset, checksums = metadata["assets"]
+    zip_headers = {"X-Release-SHA256": asset["sha256"]}
+    sums_headers = {"X-Release-SHA256": checksums["sha256"]}
+
+    if case in ("header-only", "missing-digest"):
+        del asset["sha256"]
+        del checksums["sha256"]
+    if case in ("metadata-only", "missing-digest"):
+        zip_headers.clear()
+        sums_headers.clear()
+    if case == "zip-header":
+        zip_headers["X-Release-SHA256"] = "0" * 64
+    if case == "missing-sums":
+        metadata["assets"].remove(checksums)
+    if case == "asset-url":
+        asset["browser_download_url"] = "https://other.example/api/v1/releases/archive.zip"
+    if case == "checksums-url":
+        checksums["browser_download_url"] = f"{hub_url}/other/SHA256SUMS.txt"
+
+    lookup = FakeOpener(github_http_error(404), json.dumps(metadata))
+    release = fetch_latest_release(opener=lookup, hub_url=hub_url)
+    downloads = FakeOpener(
+        FakeResponse(archive + b"changed" if case == "zip-body" else archive, zip_headers),
+        FakeResponse(sums + b"changed" if case == "checksum-body" else sums, sums_headers),
+    )
+    monkeypatch.setattr(updater.urllib.request, "build_opener", lambda _handler: downloads)
+    plan = plan_update(make_install(runner), inspect_install(runner), release)
+    work_dir = tmp_path / "work"
+
+    result = perform_update(plan, work_dir=work_dir)
+
+    if error is None:
+        assert result.ok, result.error
+        assert (runner / "xinput1_4.dll").read_bytes() == b"MZ new proxy"
+        assert [req.full_url for req, _ in downloads.requests] == [release.asset_url, release.checksums_url]
+    else:
+        assert not result.ok and error in result.error
+        assert result.downloaded_asset is None
+        assert not list(work_dir.rglob("*"))
+        assert snapshot_tree(runner) == before
+        if case in ("asset-url", "checksums-url", "missing-sums"):
+            assert not downloads.requests
+
+
+def test_perform_update_checks_outer_github_sums_when_present(tmp_path, make_runner) -> None:
+    release = make_release()
+    payload = release_json(assets=[
+        {"name": release.asset_name, "browser_download_url": release.asset_url},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt"},
+    ])
+    release = fetch_latest_release(opener=FakeOpener(payload))
+    runner = make_runner("runner", version="0.9.8")
+    plan = plan_update(make_install(runner), inspect_install(runner), release)
+
+    result = perform_update(
+        plan,
+        work_dir=tmp_path / "work",
+        fetch_bytes=lambda _: build_bundle_zip(),
+        fetch_checksums=lambda _: f"{'0' * 64}  {release.asset_name}\n".encode(),
+    )
+
+    assert not result.ok and "in SHA256SUMS.txt" in result.error
+    assert result.downloaded_asset is None
+
+
+@pytest.mark.parametrize(
+    ("mirror_url", "target", "allowed"),
+    [
+        ("", "https://release-assets.githubusercontent.com/file", True),
+        ("", "https://github.com/another/repo/releases/download/v1.0/file", False),
+        ("https://vise.website", "https://vise.website/api/v1/releases/v1.0/file", True),
+        ("https://vise.website", "https://other.example/api/v1/releases/v1.0/file", False),
+        ("https://vise.website", "https://vise.website:8443/api/v1/releases/v1.0/file", False),
+        ("https://vise.website", "https://vise.website:0/api/v1/releases/v1.0/file", False),
+        ("https://vise.website", "https://user@vise.website/api/v1/releases/v1.0/file", False),
+        ("https://vise.website", "file:///api/v1/releases/v1.0/file", False),
+    ],
+)
+def test_release_redirects_are_limited_to_asset_sources(mirror_url, target, allowed) -> None:
+    handler = updater._ReleaseRedirectHandler(mirror_url)
+    request = updater.urllib.request.Request(GITHUB_API_URL)
+
+    if allowed:
+        assert handler.redirect_request(request, None, 302, "Found", {}, target).full_url == target
+    else:
+        with pytest.raises(UpdateError, match="release URL|Release URL"):
+            handler.redirect_request(request, None, 302, "Found", {}, target)
 
 
 def test_perform_update_reports_progress_on_validation_failure(

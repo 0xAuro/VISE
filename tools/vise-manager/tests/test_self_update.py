@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import urllib.error
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from vise_manager.models import UpdateError
 from vise_manager.self_update import (
     MANAGER_EXE_NAME,
     ManagerReleaseInfo,
@@ -18,6 +21,38 @@ from vise_manager.self_update import (
     parse_manager_release_payload,
     stage_manager_update,
 )
+from vise_manager.updater import GITHUB_API_URL
+
+
+def _manager_mirror_release(hub_url: str, archive: bytes, sums: bytes) -> dict:
+    return {
+        "tag_name": "v1.0.1",
+        "name": "VISE 1.0.1",
+        "body": "Bug fixes",
+        "published_at": "2026-12-25T00:00:00.000Z",
+        "html_url": f"{hub_url}/releases/v1.0.1",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "name": name,
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "content_type": content_type,
+                "browser_download_url": f"{hub_url}/api/v1/releases/v1.0.1/{name}",
+            }
+            for name, payload, content_type in (
+                ("VISE-Manager-1.0.1-windows-x64.zip", archive, "application/zip"),
+                ("SHA256SUMS.txt", sums, "text/plain; charset=utf-8"),
+            )
+        ],
+    }
+
+
+def _response(payload: bytes, digest: str | None = None) -> io.BytesIO:
+    response = io.BytesIO(payload)
+    response.headers = {} if digest is None else {"X-Release-SHA256": digest}
+    return response
 
 
 def _make_manager_zip(entries: dict[str, bytes]) -> bytes:
@@ -85,22 +120,105 @@ def test_fetch_latest_manager_release_injectable_opener() -> None:
         }
     ).encode("utf-8")
 
-    class _FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self) -> bytes:
-            return payload
-
-    class _FakeOpener:
-        def open(self, _req, timeout=None):
-            return _FakeResp()
-
-    rel = fetch_latest_manager_release(opener=_FakeOpener())
+    opener = Mock()
+    opener.open.side_effect = [_response(payload)]
+    rel = fetch_latest_manager_release(opener=opener, hub_url="https://mirror.example")
     assert rel is not None and rel.version == "1.2.0"
+    assert rel.source == "github"
+    opener.open.assert_called_once()
+    assert opener.open.call_args.args[0].full_url == GITHUB_API_URL
+
+
+@pytest.mark.parametrize("failure", [403, 404, 451, 500, 503, urllib.error.URLError("offline"), TimeoutError()])
+def test_fetch_latest_manager_release_falls_back_to_configured_hub(failure) -> None:
+    hub_url = "https://mirror.example"
+    data = _manager_mirror_release(hub_url, b"archive", b"sums")
+    if isinstance(failure, int):
+        failure = urllib.error.HTTPError(GITHUB_API_URL, failure, "unavailable", None, None)
+    opener = Mock()
+    opener.open.side_effect = [failure, _response(json.dumps(data).encode())]
+
+    release = fetch_latest_manager_release(timeout=8.0, opener=opener, hub_url=hub_url + "/")
+
+    assert release is not None and release.source == "mirror"
+    assert release.tag == "v1.0.1" and release.version == "1.0.1"
+    assert release.asset_size == len(b"archive")
+    assert release.notes == "Bug fixes"
+    assert release.sha256 == data["assets"][0]["sha256"]
+    assert release.checksums_sha256 == data["assets"][1]["sha256"]
+    calls = opener.open.call_args_list
+    assert [call.args[0].full_url for call in calls] == [GITHUB_API_URL, hub_url + "/api/v1/releases/latest"]
+    assert [call.kwargs["timeout"] for call in calls] == [8.0, 8.0]
+    assert calls[1].args[0].get_header("Accept") == "application/json"
+
+
+def test_fetch_latest_manager_release_keeps_github_response_without_manager_asset() -> None:
+    opener = Mock()
+    opener.open.side_effect = [_response(b'{"tag_name":"v1.0.1","assets":[]}')]
+
+    assert fetch_latest_manager_release(opener=opener) is None
+    opener.open.assert_called_once()
+
+
+def test_fetch_latest_manager_release_unauthorized_does_not_fall_back() -> None:
+    opener = Mock()
+    opener.open.side_effect = [urllib.error.HTTPError(GITHUB_API_URL, 401, "unauthorized", None, None)]
+
+    with pytest.raises(UpdateError, match="HTTP 401"):
+        fetch_latest_manager_release(opener=opener)
+    opener.open.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("matching", None),
+        ("zip-mismatch", "SHA-256 mismatch for VISE-Manager"),
+        ("sums-mismatch", "SHA-256 mismatch for SHA256SUMS.txt"),
+        ("sums-line", "in SHA256SUMS.txt"),
+        ("untrusted-url", "outside its allowed source"),
+    ],
+)
+def test_stage_manager_update_verifies_mirror_download(tmp_path, monkeypatch, case, error) -> None:
+    install_dir = tmp_path / "app"
+    install_dir.mkdir()
+    (install_dir / MANAGER_EXE_NAME).write_bytes(b"old exe")
+    work_dir = tmp_path / "work"
+    hub_url = "https://mirror.example"
+    archive = _make_manager_zip({MANAGER_EXE_NAME: b"MZ new exe"})
+    expected = "0" * 64 if case == "sums-line" else hashlib.sha256(archive).hexdigest()
+    sums = f"{expected}  VISE-Manager-1.0.1-windows-x64.zip\n".encode()
+    data = _manager_mirror_release(hub_url, archive, sums)
+    asset, checksums = data["assets"]
+    if case == "untrusted-url":
+        asset["browser_download_url"] = "https://other.example/api/v1/releases/v1.0.1/archive.zip"
+    lookup = Mock()
+    lookup.open.side_effect = [urllib.error.URLError("offline"), _response(json.dumps(data).encode())]
+    release = fetch_latest_manager_release(opener=lookup, hub_url=hub_url)
+    assert release is not None
+
+    downloads = Mock()
+    downloads.open.side_effect = [
+        _response(archive + b"changed" if case == "zip-mismatch" else archive, asset["sha256"]),
+        _response(sums + b"changed" if case == "sums-mismatch" else sums, checksums["sha256"]),
+    ]
+    monkeypatch.setattr("urllib.request.build_opener", lambda _handler: downloads)
+
+    result = stage_manager_update(release, install_dir=install_dir, work_dir=work_dir)
+
+    assert (install_dir / MANAGER_EXE_NAME).read_bytes() == b"old exe"
+    if error is None:
+        assert result.ok and result.relaunch_required
+        assert (result.staged_dir / MANAGER_EXE_NAME).read_bytes() == b"MZ new exe"
+        assert [call.args[0].full_url for call in downloads.open.call_args_list] == [
+            release.asset_url, release.checksums_url,
+        ]
+    else:
+        assert not result.ok and error in result.error
+        assert result.staged_dir is None and result.helper_script is None
+        assert not list(work_dir.rglob("*"))
+        if case == "untrusted-url":
+            downloads.open.assert_not_called()
 
 
 def test_stage_manager_update_verifies_sha256_and_writes_helper(tmp_path: Path) -> None:
