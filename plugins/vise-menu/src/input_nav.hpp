@@ -458,13 +458,14 @@ struct KbdNavActions {
     bool back             = false;
     bool secondary        = false;
     bool filter_backspace = false;
+    bool filter_paste     = false;
     char filter_chars[16]{};
     int  filter_char_count = 0;
 
     [[nodiscard]] bool any() const noexcept {
         return toggle || begin_filter || clear_filter || up || down || left || right ||
                page_up || page_down || home || end || select || back || secondary ||
-               filter_backspace || filter_char_count > 0;
+               filter_backspace || filter_paste || filter_char_count > 0;
     }
 };
 
@@ -499,6 +500,7 @@ public:
 
     void reset_filter_keys() noexcept {
         filter_bs_.reset();
+        filter_paste_.reset();
         for (auto& k : filter_keys_) {
             k.reset();
         }
@@ -538,6 +540,7 @@ public:
         constexpr int kVkUp        = 0x26;
         constexpr int kVkRight     = 0x27;
         constexpr int kVkDown      = 0x28;
+        constexpr int kVkInsert    = 0x2D;
         constexpr int kVkNumpad0   = 0x60;
         constexpr int kVkNumpad2   = 0x62;
         constexpr int kVkNumpad4   = 0x64;
@@ -611,6 +614,12 @@ public:
             }
             const bool bs_down = is_down(kVkBack);
             out.filter_backspace = filter_bs_.poll(bs_down, now_ms, true);
+            const bool paste_chord = (ctrl && !altgr && is_down('V')) ||
+                                     (shift && !ctrl && !altgr && is_down(kVkInsert));
+            out.filter_paste = filter_paste_.poll(paste_chord, now_ms, false);
+            if (out.filter_paste && is_down('V')) {
+                filter_keys_[static_cast<std::size_t>('V')].arm_held(now_ms);
+            }
             // Keep back_ latched if Backspace/Escape is held so exiting filter never leaks into nav_back().
             if (bs_down || esc_down) {
                 back_.arm_held(now_ms);
@@ -666,6 +675,7 @@ private:
     RepeatButtonState filter_activate_{};
     RepeatButtonState filter_esc_{};
     RepeatButtonState filter_bs_{};
+    RepeatButtonState filter_paste_{};
     std::array<RepeatButtonState, 256> filter_keys_{};
 };
 

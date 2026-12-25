@@ -592,6 +592,7 @@ struct InputPoller {
     RepeatButtonState filter_activate{};
     RepeatButtonState filter_esc{};
     RepeatButtonState filter_bs{};
+    RepeatButtonState filter_paste{};
     std::array<RepeatButtonState, 256> filter_keys{};
     GamepadNavPoller gamepad{};
     bool last_input_was_gamepad = false;
@@ -604,6 +605,7 @@ struct InputPoller {
 
     void reset_filter_keys() noexcept {
         filter_bs.reset();
+        filter_paste.reset();
         for (auto& k : filter_keys) {
             k.reset();
         }
@@ -787,6 +789,37 @@ struct InputPoller {
                 run_noexcept_action("kbd.filter_bs", [&]() { ui->filter_backspace(); });
             }
             const bool altgr_held = vk_down(VK_RMENU) && vk_down(VK_LCONTROL);
+            const bool paste_chord = (ctrl_held && !altgr_held && vk_down('V')) ||
+                                     (shift_held && !ctrl_held && !altgr_held && vk_down(VK_INSERT));
+            if (filter_paste.poll(paste_chord, now_ms, false)) {
+                if (vk_down('V')) {
+                    filter_keys[static_cast<std::size_t>('V')].arm_held(now_ms);
+                }
+                if (OpenClipboard(nullptr)) {
+                    std::string pasted;
+                    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                        if (const auto* wtext = static_cast<const wchar_t*>(GlobalLock(h))) {
+                            const int len = WideCharToMultiByte(CP_UTF8, 0, wtext, -1, nullptr, 0, nullptr, nullptr);
+                            if (len > 1) {
+                                std::string raw(static_cast<std::size_t>(len - 1), '\0');
+                                WideCharToMultiByte(CP_UTF8, 0, wtext, -1, raw.data(), len - 1, nullptr, nullptr);
+                                for (char ch : raw) {
+                                    if (ch == '\r' || ch == '\n') break;
+                                    pasted.push_back(ch == '\t' ? ' ' : ch);
+                                }
+                                while (!pasted.empty() && pasted.front() == ' ') pasted.erase(pasted.begin());
+                                while (!pasted.empty() && pasted.back() == ' ') pasted.pop_back();
+                            }
+                            GlobalUnlock(h);
+                        }
+                    }
+                    CloseClipboard();
+                    if (!pasted.empty()) {
+                        last_input_was_gamepad = false;
+                        run_noexcept_action("kbd.filter_paste", [&]() { ui->filter_push_utf8(pasted); });
+                    }
+                }
+            }
             if (!ctrl_held || altgr_held) {
                 for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {

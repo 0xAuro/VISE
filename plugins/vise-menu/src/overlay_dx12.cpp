@@ -473,6 +473,38 @@ bool is_process_foreground() noexcept {
     return fg_pid == GetCurrentProcessId();
 }
 
+std::string read_clipboard_utf8() {
+    if (!OpenClipboard(nullptr)) {
+        return {};
+    }
+    std::string out;
+    if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* wtext = static_cast<const wchar_t*>(GlobalLock(handle))) {
+            const int len = WideCharToMultiByte(CP_UTF8, 0, wtext, -1, nullptr, 0, nullptr, nullptr);
+            if (len > 1) {
+                std::string raw(static_cast<std::size_t>(len - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wtext, -1, raw.data(), len - 1, nullptr, nullptr);
+                // Strip line breaks/tabs and outer spaces so pasted hashes work cleanly.
+                for (char ch : raw) {
+                    if (ch == '\r' || ch == '\n') {
+                        break;
+                    }
+                    if (ch == '\t') {
+                        out.push_back(' ');
+                    } else {
+                        out.push_back(ch);
+                    }
+                }
+                while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+            }
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
 } // namespace
 
 // On-demand Win32 GDI Microsoft YaHei glyph atlas uploaded through Dx12ImGuiOverlay's
@@ -993,6 +1025,12 @@ void OverlayDx12::render() {
     if (kbd.back)             ui_->nav_back();
     if (kbd.secondary)        ui_->nav_secondary();
     if (kbd.filter_backspace) ui_->filter_backspace();
+    if (kbd.filter_paste) {
+        const std::string pasted = read_clipboard_utf8();
+        if (!pasted.empty()) {
+            ui_->filter_push_utf8(pasted);
+        }
+    }
     for (int i = 0; i < kbd.filter_char_count; ++i) {
         ui_->filter_push_char(kbd.filter_chars[i]);
     }
