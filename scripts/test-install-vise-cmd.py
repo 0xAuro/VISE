@@ -206,6 +206,25 @@ class InstallViseCmdTests(unittest.TestCase):
                 timeout=120,
             )
 
+        for stem in ("CoinTosser", "LMB", "Coroq", "CNF - Inevitable Build"):
+            child = self.root / stem / "bin"
+            child.mkdir(parents=True)
+            (child / (stem + ".exe")).touch()
+            result = run_for(child.parent)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((child / "xinput1_4.dll").is_file())
+            if stem.startswith("CNF"):
+                self.assertIn("amdxc64 stack overflow", result.stdout)
+
+        marker_bin = self.root / "Hustler-release" / "bin"
+        marker_bin.mkdir(parents=True)
+        (marker_bin.parent / "PLAY.cmd").touch()
+        (marker_bin / "hustler_game.dll").touch()
+        result = run_for(marker_bin.parent)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((marker_bin / "xinput1_4.dll").is_file())
+        self.assertFalse((marker_bin.parent / "xinput1_4.dll").exists())
+
         # Explicit install into pure native-mode package redirects into bin\ (hustler.exe)
         r_lsn = run_for(lsn_root)
         self.assertEqual(r_lsn.returncode, 0, r_lsn.stdout + r_lsn.stderr)

@@ -42,6 +42,14 @@ _VISE_MARKER_FILES: tuple[str, ...] = (
 # Runner executable patterns (lower-case globs), mirrored from scripts/vise-manage.py.
 _RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "larp*.exe",
+    "cointosser*.exe",
+    "larpsandwich*.exe",
+    "lmb*.exe",
+    "larpmorebetter*.exe",
+    "coroq*.exe",
+    "cnf*.exe",
+    "inevitable*.exe",
+    "fidelity-hustler*.exe",
     "cnf-larp*.exe",
     "aura*.exe",
     "scarlett*.exe",
@@ -99,6 +107,7 @@ _NON_RUNNER_EXE_PATTERNS: tuple[str, ...] = (
     "*updat*",
     "*launcher*",
     "*helper*",
+    "kelvaroq*",
     "vc_redist*",
     "build-script-*",
     "game_*",
@@ -124,6 +133,8 @@ _OBVIOUS_RUNNER_SUBDIRS: tuple[tuple[str, ...], ...] = (
 )
 
 _NATIVE_MODE_DLLS: tuple[str, ...] = ("hustler_game.dll", "darner_native.dll")
+_NATIVE_MODE_LAUNCHER = "PLAY.cmd"
+_KELVAROQ_HOOK_NAME = "vise_kelvaroq_hook.dll"
 
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -228,7 +239,7 @@ def find_runner_exe(runner_dir: Path) -> Path | None:
     plausible is found or the folder does not exist.
     """
     directory = Path(runner_dir)
-    if not directory.is_dir():
+    if not directory.is_dir() or (directory / _KELVAROQ_HOOK_NAME).is_file():
         return None
     files = [entry for entry in _iter_files(directory) if entry.suffix.lower() == ".exe"]
     if not files:
@@ -244,14 +255,15 @@ def find_runner_exe(runner_dir: Path) -> Path | None:
 
 
 def is_native_mode_dir(directory: Path) -> bool:
-    """Return True when ``directory`` contains a HUSTLER2 native-mode runtime DLL."""
-    for name in _NATIVE_MODE_DLLS:
-        try:
-            if (directory / name).is_file():
-                return True
-        except OSError:
-            continue
-    return False
+    """Return True when ``directory`` contains native runtime markers."""
+    try:
+        return any((directory / name).is_file() for name in _NATIVE_MODE_DLLS) or (
+            directory.name.lower() == "bin"
+            and (directory.parent / _NATIVE_MODE_LAUNCHER).is_file()
+            and (directory / PROXY_ENABLED_NAME).is_file()
+        )
+    except OSError:
+        return False
 
 
 def _has_vise_markers(directory: Path) -> bool:
@@ -267,7 +279,7 @@ def _has_vise_markers(directory: Path) -> bool:
 
 def _looks_like_runner_dir(directory: Path) -> bool:
     """Return True when ``directory`` looks like a VISE-capable runner folder."""
-    if not _safe_dir(directory):
+    if not _safe_dir(directory) or (directory / _KELVAROQ_HOOK_NAME).is_file():
         return False
     return (
         find_runner_exe(directory) is not None
@@ -550,11 +562,16 @@ def _candidate_vodka_dirs(root: Path) -> list[Path]:
 def _detect_vodka(env: Mapping[str, str]) -> list[RunnerInstall]:
     """Detect VODKA installs from its launcher config and ``*vodka*`` folders."""
     roaming = _env_value(env, "APPDATA")
-    config_path = (Path(roaming) / "app.skuza.vodka" / "launcher-config.json") if roaming else None
+    local = _env_value(env, "LOCALAPPDATA")
+    configs: list[Path] = []
+    if roaming:
+        configs.append(Path(roaming) / "app.skuza.vodka" / "launcher-config.json")
+    if local:
+        configs.extend(Path(local) / name / "launcher-config.json" for name in ("VODKA", "app.skuza.vodka"))
     candidates: list[tuple[Path, Path | None]] = []  # (runner_dir, source_path)
     seen_dirs: set[str] = set()
 
-    if config_path is not None:
+    for config_path in configs:
         exe = _read_vodka_exe(config_path)
         if exe is not None and _safe_dir(exe.parent):
             parent = exe.parent
@@ -562,8 +579,9 @@ def _detect_vodka(env: Mapping[str, str]) -> list[RunnerInstall]:
             runner_exe = find_runner_exe(parent)
             if exe_exists or runner_exe is not None or _has_vise_markers(parent) or _has_vodka_exe(parent):
                 key = os.path.normcase(str(parent.resolve()))
-                seen_dirs.add(key)
-                candidates.append((parent.resolve(), config_path))
+                if key not in seen_dirs:
+                    seen_dirs.add(key)
+                    candidates.append((parent.resolve(), config_path))
 
     # Also honor sibling ``vodka*.exe``-style layouts (e.g. %LOCALAPPDATA%\Programs\VODKA Launcher).
     for root in _vodka_layout_roots(env):
@@ -723,7 +741,7 @@ def _add_install(installs: list[RunnerInstall], seen: set[str], install: RunnerI
 
 
 def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
-    """Detect Darner (including native/), LarpSandwich_Native, Fidelity, and launcher folders."""
+    """Detect Windows proxy targets under launcher and runner folders."""
     known_launchers = {
         "americaslauncher": "AmericasLauncher",
         "ignition": "Ignition",
@@ -734,8 +752,19 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
         "larp-launcher": "LarpLauncher",
         "darner": "Darner",
         "larpsandwich": "LarpSandwich",
+        "fidelity-hustler": "Fidelity-Hustler",
         "fidelity": "Fidelity",
         "hustler": "Hustler",
+        "cointosser": "Hustler",
+        "lmb": "LMB",
+        "larpmorebetter": "LMB",
+        "coroq": "Coroq",
+        "cnf-kittygasm": "KittyGasm",
+        "cnf": "CNF",
+        "inevitable": "Inevitable",
+        "kittygasm": "KittyGasm",
+        "pengvin": "PengVIn",
+        "larp": "Larp",
     }
     roots: list[tuple[Path, str]] = []
     seen_roots: set[str] = set()
@@ -751,7 +780,7 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
                     continue
                 matched_label: str | None = None
                 for prefix, label in known_launchers.items():
-                    if low == prefix or low.startswith(prefix):
+                    if low.startswith(prefix):
                         matched_label = label
                         break
                 if matched_label is None:
@@ -766,6 +795,10 @@ def _detect_other_runners(env: Mapping[str, str]) -> list[RunnerInstall]:
     seen_ids: set[str] = set()
     for root, launcher_name in roots:
         for directory in _iter_scan_dirs(root, max_depth=3, max_dirs=120):
+            # The desktop manager installs the Windows xinput bundle. Kelvaroq
+            # hook bundles are installed separately as described in docs/kelvaroq.md.
+            if (directory / _KELVAROQ_HOOK_NAME).is_file():
+                continue
             exe = find_runner_exe(directory)
             native_mode = is_native_mode_dir(directory)
             if exe is None and not native_mode:

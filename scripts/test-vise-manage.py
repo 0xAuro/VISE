@@ -4852,10 +4852,13 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(res_redir.returncode, 0, res_redir.stdout + res_redir.stderr)
             self.assertEqual(Path(json.loads(res_redir.stdout)["target"]), pengvin_bin_dir)
 
-            # Adding a second Linux runner triggers multi-runner disambiguation.
+            # Additional Linux runners trigger multi-runner disambiguation.
             xmem_dir = fake_home / "opt" / "xmem"
             xmem_dir.mkdir(parents=True)
             (xmem_dir / "xmem").write_bytes(b"\x7fELF-stub")
+            nativ64_dir = fake_home / "opt" / "Nativ64"
+            nativ64_dir.mkdir(parents=True)
+            (nativ64_dir / "nativ64").write_bytes(b"\x7fELF-stub")
             res_multi = run_cli(
                 "install", "--bundle", str(linux_tar), "--platform", "linux", "--dry-run",
                 env=base_env,
@@ -4864,8 +4867,9 @@ local api = require( --[[ shared API ]] "api")
             self.assertIn("Multiple runner folders found", res_multi.stderr)
             self.assertIn(str(pengvin_bin_dir), res_multi.stderr)
             self.assertIn(str(xmem_dir), res_multi.stderr)
+            self.assertIn(str(nativ64_dir), res_multi.stderr)
 
-            # Clean up ~/Games/PengVIn and ~/opt/xmem, then test PENGVIN_DIR + Rust Linux target layout.
+            # Clear the auto-detected trees before testing the PENGVIN_DIR override.
             shutil.rmtree(fake_home / "Games")
             shutil.rmtree(fake_home / "opt")
 

@@ -48,8 +48,18 @@ $FLUXER_URL               = 'https://fluxer.gg/qVj9nZUv'
 $NATIVE_DB_URL            = 'https://letilav0.github.io/VISE/'
 $BUNDLED_KEROSENE_REL     = 'optional/kerosene.zip'
 
+# Nativ64 uses LD_PRELOAD on Linux.
+# For picker-based runners, install beside the game process exe after the picker runs.
 $RUNNER_PATTERNS = @(
     'larp*.exe',
+    'cointosser*.exe',
+    'larpsandwich*.exe',
+    'lmb*.exe',
+    'larpmorebetter*.exe',
+    'coroq*.exe',
+    'cnf*.exe',
+    'inevitable*.exe',
+    'fidelity-hustler*.exe',
     'cnf-larp*.exe',
     'aura*.exe',
     'scarlett*.exe',
@@ -487,6 +497,15 @@ function Show-MissingPayloadMessage {
     Write-Host '  folder, and run Install-VISE.cmd from there.' -ForegroundColor Yellow
 }
 
+function Test-IsNativeRunnerDir {
+    param([string]$Dir)
+    return ([IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
+            [IO.File]::Exists((Join-Path $Dir 'darner_native.dll')) -or
+            ((Split-Path -Leaf $Dir) -ieq 'bin' -and
+             [IO.File]::Exists((Join-Path (Split-Path -Parent $Dir) 'PLAY.cmd')) -and
+             [IO.File]::Exists((Join-Path $Dir 'xinput1_4.dll'))))
+}
+
 function Get-RunnerExesInDir {
     param([Parameter(Mandatory = $true)][string]$Dir)
     if (-not [System.IO.Directory]::Exists($Dir)) { return }
@@ -498,6 +517,7 @@ function Get-RunnerExesInDir {
 
     # A renamed runner needs a runner layout and one eligible executable.
     if ($exes.Count -ne 1 -or (Test-HasRawGameFiles $Dir)) { return }
+    if (Test-IsNativeRunnerDir $Dir) { return $exes }
     if (Test-IsAmericasBuildDir $Dir) { return $exes }
     if ((Split-Path -Leaf $Dir) -ieq 'bin') {
         $parent = Split-Path -Parent $Dir
@@ -567,18 +587,30 @@ function Test-HasVodkaLauncherOrSetup {
 }
 
 function Get-ConfiguredVodkaExe {
-    if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { return }
-    try {
-        $cfgPath = Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json'
-        $cfg = [System.IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json
-        $path = $cfg.paths.larpExe
-        if ($path -isnot [string] -or $path -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})') { return }
-        if ([System.IO.Path]::GetExtension($path) -ieq '.exe') {
-            return [System.IO.Path]::GetFullPath($path)
+    $configs = @(
+        if ($env:APPDATA) { Join-Path $env:APPDATA 'app.skuza.vodka\launcher-config.json' }
+        if ($env:LOCALAPPDATA) {
+            Join-Path $env:LOCALAPPDATA 'VODKA\launcher-config.json'
+            Join-Path $env:LOCALAPPDATA 'app.skuza.vodka\launcher-config.json'
         }
-    } catch {
-        # Absent or malformed launcher settings do not prevent normal discovery.
+    )
+    $stale = $null
+    foreach ($cfgPath in $configs) {
+        try {
+            $cfg = [IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json
+            $path = $cfg.paths.larpExe
+            if (-not $path) { $path = $cfg.paths.larp_exe }
+            if ($path -isnot [string] -or $path -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})') { continue }
+            if ([IO.Path]::GetExtension($path) -ieq '.exe') {
+                $fullPath = [IO.Path]::GetFullPath($path)
+                if ([IO.File]::Exists($fullPath)) { return $fullPath }
+                if (-not $stale) { $stale = $fullPath }
+            }
+        } catch {
+            # Try the next config when this one is missing or invalid.
+        }
     }
+    return $stale
 }
 
 function Get-ConfiguredVodkaRunner {
@@ -1544,7 +1576,7 @@ function Get-RunnerLocations {
             }
             foreach ($folder in $folders) {
                 $exes = @(Get-RunnerExesInDir $folder)
-                if ($exes.Count -gt 0) {
+                if ($exes.Count -gt 0 -or (Test-IsNativeRunnerDir $folder)) {
                     [PSCustomObject]@{ DirPath = $folder; RunnerExes = $exes }
                 }
             }
@@ -1565,9 +1597,7 @@ function Resolve-SubfolderRedirect {
     if ($here.Count -gt 0) {
         $nativeSub = Join-Path $Dir 'native'
         if ($Mode -eq 'install' -and
-            ([System.IO.File]::Exists((Join-Path $nativeSub 'darner_native.dll')) -or
-             [System.IO.File]::Exists((Join-Path $nativeSub 'hustler_game.dll'))) -and
-            @(Get-RunnerExesInDir $nativeSub).Count -gt 0) {
+            (Test-IsNativeRunnerDir $nativeSub)) {
             Write-Info "Native-mode runtime also found in '$nativeSub'. If you launch in Native mode, install VISE into '$nativeSub' as well."
         }
         return $here[0]
@@ -1617,9 +1647,7 @@ function Find-CandidateRunnerFolders {
         if (-not [System.IO.Directory]::Exists($norm)) { return }
         if ($seen.Add($norm)) {
             $label = Get-BogdyLauncherLabel -Dir $norm
-            if ([string]::IsNullOrWhiteSpace($label) -and
-                ([System.IO.File]::Exists((Join-Path $norm 'hustler_game.dll')) -or
-                 [System.IO.File]::Exists((Join-Path $norm 'darner_native.dll')))) {
+            if ([string]::IsNullOrWhiteSpace($label) -and (Test-IsNativeRunnerDir $norm)) {
                 $label = 'Native mode'
             }
             $candidates.Add([PSCustomObject]@{
@@ -1638,7 +1666,8 @@ function Find-CandidateRunnerFolders {
         if ([string]::IsNullOrWhiteSpace($Dir)) { return }
         if (-not [System.IO.Directory]::Exists($Dir)) { return }
         foreach ($location in Get-RunnerLocations $Dir) {
-            & $addCandidate $location.DirPath $location.RunnerExes[0] $false $Source
+            $exeName = $location.RunnerExes | Select-Object -First 1
+            & $addCandidate $location.DirPath $exeName $false $Source
         }
     }
 
@@ -1822,16 +1851,17 @@ function Resolve-ExplicitTargetPath {
     if ($null -eq $resolved) { return $null }
     $targetDir = $resolved.DirPath
     $runnerExes = @($resolved.RunnerExes)
+    $nativeMode = Test-IsNativeRunnerDir $targetDir
 
-    if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
+    if (-not $nativeMode -and $runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-IsPureGameDataFolder -Dir $targetDir)) {
         Write-GameDataTargetError -Dir $targetDir
         return $null
     }
-    if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-HasVodkaLauncherOrSetup -Dir $targetDir)) {
+    if (-not $nativeMode -and $runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-HasVodkaLauncherOrSetup -Dir $targetDir)) {
         Write-Err "Select the folder containing vodka.exe. No VODKA runner was found in '$targetDir'."
         return $null
     }
-    if ($runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-HasBogdyLauncherExe -Dir $targetDir)) {
+    if (-not $nativeMode -and $runnerExes.Count -eq 0 -and $Mode -eq 'install' -and (Test-HasBogdyLauncherExe -Dir $targetDir)) {
         $runtime = Resolve-BogdyRuntimeFromEnv
         if ([string]::IsNullOrWhiteSpace($runtime)) { return $null }
         $runtimeExes = @(Get-RunnerExesInDir $runtime)
@@ -1845,6 +1875,8 @@ function Resolve-ExplicitTargetPath {
 
     if ($runnerExes.Count -gt 0) {
         Write-Ok "Runner verified: $($runnerExes -join ', ') in $targetDir"
+    } elseif ($nativeMode) {
+        Write-Ok "Native runtime verified in $targetDir"
     } elseif ($Mode -eq 'uninstall' -and (Test-HasViseInstalled -Dir $targetDir)) {
         Write-Ok "Existing VISE installation detected in $targetDir"
     } else {
@@ -3294,6 +3326,9 @@ function Invoke-InstallCore {
 
     Write-Host ''
     Write-Info "Installing VISE into: $TargetDir"
+    if ($RunnerExes -match '^(kittygasm|cnf)' -or $TargetDir -match '(kittygasm|cnf)') {
+        Write-Warn 'KittyGasm with Chiev VI, the Steam overlay and the VISE overlay can cause an amdxc64 stack overflow. Set enable_overlay = false or disable Chiev VI or the Steam overlay.'
+    }
     if ($sameFolder) {
         Write-Info 'Bundle is already extracted directly inside the runner folder; verifying layout in place.'
     }

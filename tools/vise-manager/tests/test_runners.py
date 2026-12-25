@@ -488,3 +488,107 @@ def test_inspect_install_accepts_legacy_runner_bundle_schema(tmp_path: Path) -> 
     assert bundle.error is None
     assert bundle.version == "0.9.8"
     assert bundle.enabled is True
+
+
+@pytest.mark.parametrize(
+    ("release", "exe", "launcher"),
+    [
+        ("CoinTosser", "CoinTosser.exe", "Hustler"),
+        ("Hustler", "Hustler.exe", "Hustler"),
+        ("LarpSandwich", "LarpSandwich.exe", "LarpSandwich"),
+        ("LMB", "LMB-64.exe", "LMB"),
+        ("LarpMoreBetter", "LarpMoreBetter.exe", "LMB"),
+        ("Coroq", "Coroq.exe", "Coroq"),
+        ("CNF-KittyGasm", "CNF-KittyGasm.exe", "KittyGasm"),
+        ("CNF", "CNF - Inevitable Build.exe", "CNF"),
+        ("Inevitable", "Inevitable.exe", "Inevitable"),
+        ("Fidelity-Hustler", "Fidelity-Hustler.exe", "Fidelity-Hustler"),
+        ("PengVIn", "PengVIn.exe", "PengVIn"),
+    ],
+)
+def test_detect_windows_release(tmp_path: Path, release: str, exe: str, launcher: str) -> None:
+    local = tmp_path / "Local"
+    folder = local / (release + "-release") / "bin"
+    folder.mkdir(parents=True)
+    (folder / exe).touch()
+    (folder / "utility.exe").touch()
+    assert add_custom_runner(folder.parent).runner_dir == folder.resolve()
+    (found,) = detect_runners({"LOCALAPPDATA": str(local)})
+    assert found.runner_dir == folder.resolve()
+    assert found.runner_exe == folder / exe
+    assert found.launcher == launcher
+
+
+@pytest.mark.parametrize("marker", ["xinput1_4.dll", "hustler_game.dll"])
+def test_detect_hustler_native_markers(tmp_path: Path, marker: str) -> None:
+    local = tmp_path / "Local"
+    child = local / "Hustler-release" / "bin"
+    child.mkdir(parents=True)
+    (child.parent / "PLAY.cmd").touch()
+    (child / marker).touch()
+    assert add_custom_runner(child.parent).runner_dir == child.resolve()
+    (found,) = detect_runners({"LOCALAPPDATA": str(local)})
+    assert found.runner_dir == child.resolve()
+    assert found.launcher == "Hustler Native"
+    assert found.runner_exe is None
+
+
+def test_detect_game_process_after_larp_picker(tmp_path: Path) -> None:
+    picker = tmp_path / "Larp" / "larp-launcher.exe"
+    picker.parent.mkdir()
+    picker.touch()
+    env = {"LOCALAPPDATA": str(tmp_path)}
+    assert detect_runners(env) == []
+    with pytest.raises(RunnerError):
+        add_custom_runner(picker.parent)
+    child = picker.parent / "bin"
+    child.mkdir()
+    (child / "larp.exe").touch()
+    assert add_custom_runner(picker.parent).runner_dir == child.resolve()
+    assert [entry.runner_dir for entry in detect_runners(env)] == [child.resolve()]
+
+
+def test_detect_bogdy_before_standalone_runners(tmp_path: Path) -> None:
+    local = tmp_path / "Local"
+    version = local / "VIctoryBogdy" / "launcher" / "versions" / "v3.0.0"
+    downloads = tmp_path / "Downloads"
+    standalone = local / "Hustler-release" / "bin"
+    for directory in (version, downloads, standalone):
+        directory.mkdir(parents=True)
+    (version / "victory.exe").touch()
+    (downloads / "victory.exe").touch()
+    (standalone / "Hustler.exe").touch()
+    assert [entry.runner_dir for entry in detect_runners({"LOCALAPPDATA": str(local)})] == [
+        version.resolve(), standalone.resolve(),
+    ]
+
+
+def test_proxy_detection_skips_kelvaroq_and_linux_elf(tmp_path: Path) -> None:
+    kelvaroq = tmp_path / "Kelvaroq"
+    kelvaroq.mkdir()
+    (kelvaroq / "Kelvaroq.exe").touch()
+    with pytest.raises(RunnerError):
+        add_custom_runner(kelvaroq)
+    hook = tmp_path / "LarpHooks"
+    hook.mkdir()
+    (hook / "vise_kelvaroq_hook.dll").touch()
+    (hook / "vise_core.dll").touch()
+    (hook / "utility.exe").touch()
+    with pytest.raises(RunnerError):
+        add_custom_runner(hook)
+    linux = tmp_path / "PengVIn-Linux"
+    linux.mkdir()
+    (linux / "nativ64").write_bytes(b"\x7fELF")
+    assert detect_runners({"LOCALAPPDATA": str(tmp_path)}) == []
+
+
+def test_local_vodka_config_redirect(tmp_path: Path) -> None:
+    exe = tmp_path / "custom" / "vodka.exe"
+    exe.parent.mkdir()
+    exe.touch()
+    local = tmp_path / "Local"
+    config = local / "VODKA" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"paths": {"larp_exe": str(exe)}}), encoding="utf-8")
+    found = detect_runners({"LOCALAPPDATA": str(local)})
+    assert [entry.runner_dir for entry in found] == [exe.parent.resolve()]

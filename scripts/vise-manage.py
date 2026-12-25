@@ -197,6 +197,14 @@ VODKA_NON_RUNNER_EXES = ("vodka-launcher.exe", "vodka-setup.exe")
 
 WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "larp*.exe",
+    "cointosser*.exe",
+    "larpsandwich*.exe",
+    "lmb*.exe",
+    "larpmorebetter*.exe",
+    "coroq*.exe",
+    "cnf*.exe",
+    "inevitable*.exe",
+    "fidelity-hustler*.exe",
     "cnf-larp*.exe",
     "aura*.exe",
     "scarlett*.exe",
@@ -278,6 +286,7 @@ RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shade
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "pengvin",
     "pengvin-linux",
+    "nativ64",
     "xmem",
     "vesper",
     "victory",
@@ -4208,7 +4217,10 @@ def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
         if item is not None:
             yield item
         for child in _runner_dir_entries(container):
-            if child.is_dir() and (child.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(child.name)):
+            name = child.name.lower()
+            if child.is_dir() and (
+                name in LAUNCHER_FOLDERS or name.startswith("nativ64") or _is_runner_folder_name(name)
+            ):
                 item = _emit(child, False)
                 if item is not None:
                     yield item
