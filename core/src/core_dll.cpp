@@ -45,6 +45,7 @@
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/tracked_spawn.hpp>
+#include <vise/vehicle_part_params.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
@@ -1792,6 +1793,19 @@ void log_tracked_spawn_fault(const char* step,
     }
 }
 
+// VISE::_*_VEHICLE_PART_PARAM* turns itself off after a fault; this says where.
+void log_vehicle_part_params_fault(const char* step,
+                                   const void* target,
+                                   const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string("VISE::_*_VEHICLE_PART_PARAM*: game ") + step +
+                              " faulted; vehicle part parameter helpers are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
 // VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
 void log_item_give_fault(const char* step,
                          const void* target,
@@ -2698,6 +2712,53 @@ std::string offer_tracked_spawn(const vise::core::LocatorResult& located,
     state.on_fault = &log_tracked_spawn_fault;
     state.interceptor = &g_spawn_interceptor;
     if (vise::core::register_tracked_spawn_natives(registry, state) != VISE_OK) {
+        state.natives = nullptr;
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_vehicle_part_params(uint64_t image_base,
+                                      uint32_t image_size,
+                                      vise::core::VehiclePartParamsNative& state,
+                                      vise::core::NativeRegistry& registry)
+{
+    const uint64_t resolve_addr = image_base + vise::core::vehicle_part_resolve_rva;
+    const uint64_t archetype_addr = image_base + vise::core::vehicle_part_get_archetype_rva;
+    const uint64_t buckets_addr = image_base + vise::core::vehicle_param_map_buckets_rva;
+    const uint64_t count_addr = image_base + vise::core::vehicle_param_map_count_rva;
+    const uint64_t type_bool_addr = image_base + vise::core::vehicle_part_type_bool_rva;
+    const uint64_t type_f32_addr = image_base + vise::core::vehicle_part_type_f32_rva;
+    const uint64_t type_int_addr = image_base + vise::core::vehicle_part_type_int_rva;
+
+    if (!is_exec_in_image_bounds(resolve_addr, image_base, image_size) ||
+        !is_exec_in_image_bounds(archetype_addr, image_base, image_size)) {
+        return "vehicle resolver or archetype helper is not executable game code";
+    }
+    if (vise::core::vehicle_param_map_count_rva + sizeof(uint32_t) > image_size ||
+        vise::core::vehicle_part_type_bool_rva + sizeof(uintptr_t) > image_size) {
+        return "vehicle parameter map globals fall outside the game image";
+    }
+    uint8_t prologue[12]{};
+    if (!vise::core::default_vehicle_part_read(static_cast<uintptr_t>(resolve_addr), prologue,
+                                               sizeof(prologue)) ||
+        !vise::core::vehicle_resolve_prologue_matches(prologue, sizeof(prologue))) {
+        return "CVehicle* resolver prologue did not match build 1.0.2.1";
+    }
+
+    state.natives = &registry;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.resolve_vehicle = reinterpret_cast<uintptr_t (*)(const uint64_t*)>(resolve_addr);
+    state.get_archetype = reinterpret_cast<uintptr_t (*)(uintptr_t)>(archetype_addr);
+    state.param_map_buckets_addr = static_cast<uintptr_t>(buckets_addr);
+    state.param_map_count_addr = static_cast<uintptr_t>(count_addr);
+    state.type_obj_bool_addr = static_cast<uintptr_t>(type_bool_addr);
+    state.type_obj_f32_addr = static_cast<uintptr_t>(type_f32_addr);
+    state.type_obj_int_addr = static_cast<uintptr_t>(type_int_addr);
+    state.on_fault = &log_vehicle_part_params_fault;
+    state.disabled.store(false, std::memory_order_release);
+
+    if (vise::core::register_vehicle_part_param_natives(registry, state) != VISE_OK) {
         state.natives = nullptr;
         return "it could not be registered";
     }
@@ -8109,6 +8170,7 @@ private:
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
             vise::core::TrackedSpawnNative tracked_spawn_state{};
+            vise::core::VehiclePartParamsNative vehicle_part_params_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::SubtitleNative subtitle_state{};
             vise::core::SocialFeed social_feed;
@@ -8900,6 +8962,23 @@ private:
             } else {
                 log(VISE_LOG_INFO,
                     "VISE::_CREATE_*_TRACKED not offered: only verified for build 1.0.2.1");
+            }
+
+            // Typed vehicle part parameter access & runtime part/parameter introspection (#452).
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_vehicle_part_params(matched_base, match->identity.image_size,
+                                              vehicle_part_params_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO,
+                        "VISE::_*_VEHICLE_PART_PARAM* / _GET_VEHICLE_PART_* / _GET_VEHICLE_PARAM_* ready");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "VISE::_*_VEHICLE_PART_PARAM* not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO,
+                    "VISE::_*_VEHICLE_PART_PARAM* not offered: only verified for build 1.0.2.1");
             }
 
             // Record the 1.0.2.1 handlers now. The first enabled spawn filter or rule

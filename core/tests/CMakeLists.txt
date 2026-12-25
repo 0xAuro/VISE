@@ -94,6 +94,21 @@ endif()
 add_test(NAME vise.core.unicode_glyph_atlas COMMAND vise_unicode_glyph_atlas_tests)
 set_tests_properties(vise.core.unicode_glyph_atlas PROPERTIES TIMEOUT 15)
 
+add_executable(vise_vehicle_part_params_tests
+    vehicle_part_params_tests.cpp
+)
+target_link_libraries(vise_vehicle_part_params_tests PRIVATE vise::offline_core)
+target_compile_features(vise_vehicle_part_params_tests PRIVATE cxx_std_20)
+
+if(MSVC)
+    target_compile_options(vise_vehicle_part_params_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_vehicle_part_params_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_test(NAME vise.core.vehicle_part_params COMMAND vise_vehicle_part_params_tests)
+set_tests_properties(vise.core.vehicle_part_params PROPERTIES TIMEOUT 15)
+
 add_executable(vise_item_give_tests
     item_give_tests.cpp
 )

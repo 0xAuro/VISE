@@ -149,6 +149,61 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534554525831",
         "signature": "u32->b",
     },
+    "VISE::_GET_VEHICLE_PART_PARAM_F32": {
+        "name": "VISE::_GET_VEHICLE_PART_PARAM_F32",
+        "hash": "0x5649534556504746",
+        "signature": "h,u32,u32->b,f32",
+    },
+    "VISE::_SET_VEHICLE_PART_PARAM_F32": {
+        "name": "VISE::_SET_VEHICLE_PART_PARAM_F32",
+        "hash": "0x5649534556505346",
+        "signature": "h,u32,u32,f32->b",
+    },
+    "VISE::_GET_VEHICLE_PART_PARAM_I32": {
+        "name": "VISE::_GET_VEHICLE_PART_PARAM_I32",
+        "hash": "0x5649534556504749",
+        "signature": "h,u32,u32->b,i32",
+    },
+    "VISE::_SET_VEHICLE_PART_PARAM_I32": {
+        "name": "VISE::_SET_VEHICLE_PART_PARAM_I32",
+        "hash": "0x5649534556505349",
+        "signature": "h,u32,u32,i32->b",
+    },
+    "VISE::_GET_VEHICLE_PART_PARAM_BOOL": {
+        "name": "VISE::_GET_VEHICLE_PART_PARAM_BOOL",
+        "hash": "0x5649534556504742",
+        "signature": "h,u32,u32->b,b",
+    },
+    "VISE::_SET_VEHICLE_PART_PARAM_BOOL": {
+        "name": "VISE::_SET_VEHICLE_PART_PARAM_BOOL",
+        "hash": "0x5649534556505342",
+        "signature": "h,u32,u32,b->b",
+    },
+    "VISE::_RESET_VEHICLE_PART_PARAM": {
+        "name": "VISE::_RESET_VEHICLE_PART_PARAM",
+        "hash": "0x5649534556505254",
+        "signature": "h,u32,u32->b",
+    },
+    "VISE::_GET_VEHICLE_PART_COUNT": {
+        "name": "VISE::_GET_VEHICLE_PART_COUNT",
+        "hash": "0x5649534556505043",
+        "signature": "h->i32",
+    },
+    "VISE::_GET_VEHICLE_PART_ID_AT": {
+        "name": "VISE::_GET_VEHICLE_PART_ID_AT",
+        "hash": "0x5649534556505049",
+        "signature": "h,i32->u32",
+    },
+    "VISE::_GET_VEHICLE_PARAM_COUNT": {
+        "name": "VISE::_GET_VEHICLE_PARAM_COUNT",
+        "hash": "0x5649534556504D43",
+        "signature": "->i32",
+    },
+    "VISE::_GET_VEHICLE_PARAM_AT": {
+        "name": "VISE::_GET_VEHICLE_PARAM_AT",
+        "hash": "0x5649534556504D49",
+        "signature": "i32->u32,i32",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

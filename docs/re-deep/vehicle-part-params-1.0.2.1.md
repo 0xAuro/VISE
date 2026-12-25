@@ -139,3 +139,16 @@ local ok = VEHICLE._SET_VEHICLE_PART_PARAMETER(veh, partHash, paramHash, box)
 - Valid part ids and parameter ids are data-driven. This build does not embed a seat-index or steering-wheel enum for these three natives.
 - Static count at `0x0A020CE0` is 0, so the legal parameter-id set is fixed only after the runtime registrars run.
 - Float range is not clamped inside `0x05AD75E0` (it stores the `f32` and calls `0x04EDCAE0`). Do not assume a hard `0..1` clamp here; that clamp is proven on other vehicle natives, not on this writer.
+
+## VISE Built-in Helpers (`1.0.2.1`)
+
+Because `VEHICLE::_SET_VEHICLE_PART_PARAMETER` runs the RAGE script-heap dirty-page guard (`shr rcx, 9`) on its boxed value pointer, passing a raw stack pointer or float from script is unsafe. VISE exposes typed wrappers and runtime introspection built directly on the verified RVAs above:
+
+- `VISE::_GET_VEHICLE_PART_COUNT` (`h->i32`) / `VISE::_GET_VEHICLE_PART_ID_AT` (`h,i32->u32`) — enumerate per-model `part_id` hashes from `archetype+0x14C`/`+0x150`.
+- `VISE::_GET_VEHICLE_PARAM_COUNT` (`->i32`) / `VISE::_GET_VEHICLE_PARAM_AT` (`i32->u32,i32`) — enumerate registered runtime `(param_id, tag)` entries from `0x0A020CD8`/`0x0A020CE0` (`tag`: `1`=bool, `2`=f32, `3`=u32, `4`=i32).
+- `VISE::_GET_VEHICLE_PART_PARAM_F32` (`h,u32,u32->b,f32`) / `VISE::_SET_VEHICLE_PART_PARAM_F32` (`h,u32,u32,f32->b`)
+- `VISE::_GET_VEHICLE_PART_PARAM_I32` (`h,u32,u32->b,i32`) / `VISE::_SET_VEHICLE_PART_PARAM_I32` (`h,u32,u32,i32->b`)
+- `VISE::_GET_VEHICLE_PART_PARAM_BOOL` (`h,u32,u32->b,b`) / `VISE::_SET_VEHICLE_PART_PARAM_BOOL` (`h,u32,u32,b->b`)
+- `VISE::_RESET_VEHICLE_PART_PARAM` (`h,u32,u32->b`) — forwards to `VEHICLE::_SET_VEHICLE_PARAMETER_TO_DEFAULT`.
+
+Typed setters acquire a game-allocated script-heap box via `VEHICLE::_GET_VEHICLE_PART_PARAMETER`, verify the parameter's runtime tag, update `box+0x08` under SEH guards, and pass that box back to `VEHICLE::_SET_VEHICLE_PART_PARAMETER` on the same tick. Live occupant/seat-IK hand placement offsets remain unverified statically and are not synthesized here.
