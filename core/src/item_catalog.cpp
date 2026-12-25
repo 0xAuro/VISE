@@ -208,8 +208,8 @@ void publish_restore(WheelArrayHeader& header, uint8_t* data, uint16_t count, ui
 [[nodiscard]] bool keys_sorted(const uint8_t* data, uint16_t count, uint16_t stride) noexcept
 {
     uint32_t previous = 0;
-    for (uint16_t i = 0; i < count; ++i) {
-        const uint32_t key = read_u32(data + static_cast<std::size_t>(i) * stride);
+    for (std::size_t i = 0u; i < count; ++i) {
+        const uint32_t key = read_u32(data + i * stride);
         if (i > 0u && key < previous)
             return false;
         previous = key;
@@ -245,11 +245,11 @@ void publish_restore(WheelArrayHeader& header, uint8_t* data, uint16_t count, ui
 
 [[nodiscard]] uint16_t next_capacity(uint16_t count, uint16_t capacity) noexcept
 {
-    const uint32_t need = static_cast<uint32_t>(count) + 1u;
-    uint32_t cap = capacity;
-    if (cap >= need)
-        return capacity;
     const uint32_t max_rows = kWheelMaxRows;
+    const uint32_t need = static_cast<uint32_t>(count) + 1u;
+    const uint32_t cap = capacity;
+    if (cap >= need && cap <= max_rows)
+        return capacity;
     uint32_t grown = 1u;
     if (cap > 0u) {
         if (cap > max_rows / 2u)
@@ -273,7 +273,8 @@ void publish_restore(WheelArrayHeader& header, uint8_t* data, uint16_t count, ui
         return VISE_ERR_INVALID_ARG;
 
     const HeaderFields fields = load_header(*ref.header);
-    if (fields.capacity > kWheelMaxRows || fields.count > fields.capacity)
+    if (static_cast<uint32_t>(fields.capacity) > static_cast<uint32_t>(kWheelMaxRows) ||
+        fields.count > fields.capacity)
         return VISE_ERR_INVALID_ARG;
     if (fields.count > 0u && fields.data == nullptr)
         return VISE_ERR_INVALID_ARG;
@@ -402,7 +403,7 @@ void apply_inline(uint8_t* row, const TableSpec& spec, const CloneArgs& args) no
                                 const CloneArgs& args)
 {
     Built built{};
-    built.count = static_cast<uint16_t>(snap.count + 1u);
+    built.count = static_cast<uint16_t>(static_cast<uint32_t>(snap.count) + 1u);
     built.capacity = next_capacity(snap.count, snap.capacity);
     const std::size_t bytes = static_cast<std::size_t>(built.capacity) * spec.stride;
     built.rows = std::make_unique<uint8_t[]>(bytes);
@@ -615,7 +616,7 @@ vise_status_t ItemCatalog::register_work(WheelCatalogView& view,
 
     const uint32_t template_id = request.template_id == 0u ? kWheelDefaultTemplate : request.template_id;
     for (std::size_t i = 0; i < 4u; ++i) {
-        if (snaps[i].count == kWheelMaxRows)
+        if (snaps[i].count >= kWheelMaxRows)
             return VISE_ERR_OUT_OF_MEMORY;
         const std::size_t at = lower_bound_key(snaps[i].data, snaps[i].count, kSpecs[i].stride, template_id);
         if (at >= snaps[i].count || read_u32(snaps[i].data + at * kSpecs[i].stride) != template_id)
