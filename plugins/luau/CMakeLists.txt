@@ -159,6 +159,7 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         src/input_pad.cpp
         src/linux_evdev_input.cpp
     )
+    target_compile_definitions(vise_luau_ecosystem_tests PRIVATE VISE_STORAGE_TEST)
     target_compile_features(vise_luau_ecosystem_tests PRIVATE cxx_std_20)
     target_include_directories(vise_luau_ecosystem_tests PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"

@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -650,7 +651,7 @@ bool unit_storage_and_input()
                 vise::luau::DataValue(std::string(14000, 'x'));
         }
         CHECK(!store.set("too_big", vise::luau::DataValue(std::move(big_obj))));
-        CHECK(store.get("greeting") != nullptr);
+        CHECK(store.get("greeting").has_value());
     }
 
     // Three legal values together exceed the generic JSON parser's budget.
@@ -662,9 +663,11 @@ bool unit_storage_and_input()
         for (const char* key : {"first", "second", "third"})
             CHECK(store.set(key, vise::luau::DataValue(values)));
         std::string json;
+        CHECK(store.flush());
         CHECK(read_file_text(path, json) && !vise::luau::parse_json(json, parsed));
         vise::luau::ScriptStorage reopened(path);
-        CHECK(reopened.load() && reopened.size() == 3u);
+        CHECK(reopened.load());
+        CHECK(reopened.size() == 3u);
         CHECK(reopened.get("third") && *reopened.get("third") == vise::luau::DataValue(values));
         std::ofstream(path, std::ios::trunc) << R"({"key":1,"key":2})";
         CHECK(!reopened.load() && reopened.size() == 0u);
@@ -682,6 +685,7 @@ bool unit_storage_and_input()
             CHECK(!writer.set("nested", vise::luau::DataValue(std::move(nul_key))));
             auto staged = writer.stage();
             CHECK(!staged.set("msg", vise::luau::DataValue(std::string("bad\0nul", 7))));
+            CHECK(writer.flush());
             vise::luau::ScriptStorage check(path);
             CHECK(check.load() && check.size() == 1u);
         }
@@ -696,17 +700,19 @@ bool unit_storage_and_input()
         const auto path = good->parent_path() / "busy.json";
         vise::luau::ScriptStorage store(path);
         CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        CHECK(store.flush());
         std::ifstream reader(path, std::ios::binary);
         CHECK(reader.is_open());
-        CHECK(!store.set("value", vise::luau::DataValue(2.0)));
-        CHECK(store.get("value") && *store.get("value") == vise::luau::DataValue(1.0));
+        CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(!store.flush());
+        CHECK(store.get("value") == vise::luau::DataValue(2.0));
         reader.close();
         vise::luau::ScriptStorage reopened(path);
         CHECK(reopened.load() && reopened.get("value") &&
               *reopened.get("value") == vise::luau::DataValue(1.0));
         for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
             CHECK(entry.path().filename().string().find("busy.json.tmp.") != 0u);
-        CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(store.flush());
         CHECK(reopened.load() && reopened.get("value") &&
               *reopened.get("value") == vise::luau::DataValue(2.0));
     }
@@ -716,6 +722,7 @@ bool unit_storage_and_input()
         const auto path = good->parent_path() / "brief.json";
         vise::luau::ScriptStorage store(path);
         CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        CHECK(store.flush());
         auto reader = std::make_unique<std::ifstream>(path, std::ios::binary);
         CHECK(reader->is_open());
         std::thread release([&reader] {
@@ -724,33 +731,97 @@ bool unit_storage_and_input()
         });
         const bool saved = store.set("value", vise::luau::DataValue(2.0));
         release.join();
-        CHECK(saved);
+        CHECK(saved && store.flush());
         vise::luau::ScriptStorage reopened(path);
         CHECK(reopened.load() && reopened.get("value") &&
               *reopened.get("value") == vise::luau::DataValue(2.0));
     }
 #endif
 
-    // A commit failure leaves the destination snapshot intact.
+    // A failed commit preserves the destination. A failed background save can be retried.
     {
         const auto blocked = good->parent_path() / "blocked.json";
+        const auto backup = good->parent_path() / "blocked-backup.json";
         vise::luau::ScriptStorage store(blocked);
         CHECK(store.set("score", vise::luau::DataValue(4.0)));
         auto staged = store.stage();
         CHECK(staged.set("score", vise::luau::DataValue(5.0)));
-        CHECK(std::filesystem::remove(blocked));
+        CHECK(store.flush());
+        std::filesystem::rename(blocked, backup);
         CHECK(std::filesystem::create_directory(blocked));
         CHECK(!store.commit(std::move(staged)));
         CHECK(store.get("score") && std::get<double>(store.get("score")->value) == 4.0);
         CHECK(std::filesystem::is_directory(blocked));
+        CHECK(store.set("score", vise::luau::DataValue(6.0)));
+        CHECK(!store.flush() && store.get("score") == vise::luau::DataValue(6.0));
+        CHECK(std::filesystem::remove(blocked));
+        std::filesystem::rename(backup, blocked);
+        vise::luau::ScriptStorage reopened(blocked);
+        CHECK(reopened.load() && reopened.get("score") == vise::luau::DataValue(4.0));
+        CHECK(store.flush());
+        CHECK(reopened.load() && reopened.get("score") == vise::luau::DataValue(6.0));
+    }
+
+    {
+        using namespace vise::luau;
+        const auto path = good->parent_path() / "burst.json";
+        ScriptStorage store(path);
+        store.pause_writer(true);
+        bool accepted = true;
+        for (int i = 0; i < 10; ++i)
+            accepted = store.set("n", DataValue(static_cast<double>(i))) && accepted;
+        const auto before = store.get("n");
+        const bool absent = !std::filesystem::exists(path);
+        store.pause_writer(false);
+        CHECK(accepted && absent && before == DataValue(9.0));
+        CHECK(store.flush() && store.replacement_count() == 1u);
+        ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.get("n") == before);
+        CHECK(store.remove("n") && store.flush());
+        CHECK(reopened.load() && reopened.size() == 0u);
+
+        std::atomic<bool> consistent{true};
+        auto update = [&](const char* key) {
+            for (int i = 0; i < 500; ++i) {
+                const DataValue value(static_cast<double>(i));
+                if (!store.set(key, value) || store.get(key) != value || store.keys().empty())
+                    consistent = false;
+            }
+        };
+        std::thread other(update, "other");
+        update("main");
+        other.join();
+        CHECK(consistent && store.flush());
+        CHECK(reopened.load() && reopened.get("main") == DataValue(499.0) &&
+              reopened.get("other") == DataValue(499.0));
+        CHECK(store.clear() && store.flush());
+        CHECK(reopened.load() && reopened.size() == 0u);
+    }
+
+    // Lowering a limit applies to future writes. Destruction drains accepted updates.
+    {
+        using namespace vise::luau;
+        const auto path = good->parent_path() / "lower-limit.json";
+        const DataValue value(std::string(5000, 'x'));
+        {
+            ScriptStorage store(path);
+            store.pause_writer(true);
+            const bool accepted = store.set("value", value);
+            store.set_max_bytes(4096u);
+            const bool rejected = !store.set("value", value);
+            store.pause_writer(false);
+            CHECK(accepted && rejected);
+        }
+        ScriptStorage reopened(path);
+        CHECK(reopened.load() && reopened.get("value") == value);
     }
 
     // Reload from disk in fresh instance.
     {
         vise::luau::ScriptStorage reloaded(*good);
         CHECK(reloaded.load());
-        const auto* g = reloaded.get("greeting");
-        const auto* s = reloaded.get("score");
+        const auto g = reloaded.get("greeting");
+        const auto s = reloaded.get("score");
         CHECK(g && g->is_string() && std::get<std::string>(g->value) == "hello");
         CHECK(s && s->is_number() && std::get<double>(s->value) == 99.5);
         CHECK(reloaded.remove("score"));
@@ -1178,6 +1249,9 @@ bool storage_persistence_and_isolation()
 
         local ks = vise.storage.keys()
         assert(#ks == 5)
+        vise.on_unload(function(reason)
+            assert(reason == "shutdown" and vise.storage.set("closed", true))
+        end)
         vise.log("alpha_saved")
     )"));
 
@@ -1220,6 +1294,7 @@ bool storage_persistence_and_isolation()
         assert(type(obj) == "table" and obj.name == "Home" and obj.x == 10.5 and obj.y == -20.25)
         assert(vise.storage.get("ephemeral") == nil)
         assert(vise.storage.get("oversized") == nil)
+        assert(vise.storage.get("closed") == true)
         assert(vise.storage.clear() == true)
         assert(#vise.storage.keys() == 0)
         vise.log("alpha_reloaded_and_cleared")
@@ -1973,8 +2048,6 @@ bool showcases_smoke()
         ui.click_label = "Save Current Spot (NUMPAD0)";
         CHECK(host.dispatch_ui(1) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
-        CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "super_powers.json"));
-        CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "session_logger_hud.json"));
 
         // 3. leonida_tour: Click "Next (]) >" -> streams collision, teleports, settles, persists!
         ui.click_label = "Next (]) >";
@@ -1984,7 +2057,6 @@ bool showcases_smoke()
         CHECK(st.focus_called);
         CHECK(st.teleport_called);
         CHECK(st.clear_focus_called);
-        CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "leonida_tour.json"));
 
         // 4. storm_director: Click "Hurricane" -> sets weather state + Beaufort 12, then clean restore!
         ui.click_label = "Hurricane";
@@ -1993,7 +2065,6 @@ bool showcases_smoke()
         CHECK(st.weather_state_called);
         CHECK(st.beaufort_called);
         CHECK(st.last_beaufort == 12 && st.last_beaufort_enable);
-        CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "storm_director.json"));
 
         ui.click_label = "Restore Natural (-)";
         CHECK(host.dispatch_ui(1) == VISE_OK);
@@ -2006,7 +2077,6 @@ bool showcases_smoke()
         CHECK(host.core.dispatch(0.05) == VISE_OK);
         CHECK(st.gravity_well_called);
         CHECK(st.well_y > 210.0f); // cam_y=200 + 14m * +Y (radians yaw=0)!
-        CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "gravity_sandbox.json"));
 
         ui.click_label = "Bullet-Time: OFF (P)";
         CHECK(host.dispatch_ui(1) == VISE_OK);
@@ -2040,6 +2110,9 @@ bool showcases_smoke()
               host.logs.ui_failures == 0 && host.logs.event_failures == 0);
 
         host.plugin.stop();
+        for (const char* file : {"super_powers.json", "session_logger_hud.json", "leonida_tour.json",
+                                 "storm_director.json", "gravity_sandbox.json"})
+            CHECK(std::filesystem::is_regular_file(dir.path / ".data" / file));
         host.core.set_native_registry(nullptr);
     }
 
@@ -2110,7 +2183,6 @@ bool showcases_smoke()
         CHECK(host.dispatch_ui(1) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(st.siren_called && st.fullbeam_called);
-        CHECK(std::filesystem::is_regular_file(veh_dir.path / ".data" / "stunt_vehicle_plus.json"));
 
         ui.click_label.clear();
         CHECK(host.dispatch_ui(0) == VISE_OK);
@@ -2118,6 +2190,7 @@ bool showcases_smoke()
               host.logs.ui_failures == 0 && host.logs.event_failures == 0);
 
         host.plugin.stop();
+        CHECK(std::filesystem::is_regular_file(veh_dir.path / ".data" / "stunt_vehicle_plus.json"));
         host.core.set_native_registry(nullptr);
     }
 
@@ -2384,14 +2457,6 @@ bool showcases_smoke()
         ui.click_label = "Bookmark Now (F6)";
         CHECK(host.dispatch_ui(1) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
-        const auto inspector_json_path = dev_dir.path / ".data" / "native_inspector.json";
-        CHECK(std::filesystem::is_regular_file(inspector_json_path));
-        std::string inspector_json;
-        CHECK(read_file_text(inspector_json_path, inspector_json));
-        CHECK(inspector_json.find("\"bookmarks\"") != std::string::npos);
-        CHECK(inspector_json.find("\"Jason\"") != std::string::npos);
-        CHECK(inspector_json.find("0x6B13B6B43F959856") != std::string::npos);
-        CHECK(inspector_json.find("0x4892BE1F9E76DE37") != std::string::npos);
 
         // 2. native_inspector: Dump Snapshot -> emits "inspector:snapshot" with radians->90deg!
         ui.click_label = "Dump Snapshot (F7)";
@@ -2434,11 +2499,6 @@ bool showcases_smoke()
         CHECK(tk.swap_calls == 1);
         CHECK(tk.swap_args_valid);
         CHECK(has_log("obs_swap:Jason->Lucia:1:path_a_sync:partner_ped"));
-        const auto switcher_json_path = dev_dir.path / ".data" / "protagonist_switcher.json";
-        CHECK(std::filesystem::is_regular_file(switcher_json_path));
-        std::string switcher_json;
-        CHECK(read_file_text(switcher_json_path, switcher_json));
-        CHECK(switcher_json.find("\"swap_count\"") != std::string::npos);
 
         // 7. protagonist_switcher: PersChar fallback (_QUERY_PERSCHAR_INDEX_FROM_HASH ->
         //    _GET_PERSCHAR_PED_INDEX) triggered via cross-script "protagonist:swap" event!
@@ -2460,6 +2520,15 @@ bool showcases_smoke()
               host.logs.ui_failures == 0 && host.logs.event_failures == 0);
 
         host.plugin.stop();
+        std::string inspector_json;
+        CHECK(read_file_text(dev_dir.path / ".data" / "native_inspector.json", inspector_json));
+        CHECK(inspector_json.find("\"bookmarks\"") != std::string::npos);
+        CHECK(inspector_json.find("\"Jason\"") != std::string::npos);
+        CHECK(inspector_json.find("0x6B13B6B43F959856") != std::string::npos);
+        CHECK(inspector_json.find("0x4892BE1F9E76DE37") != std::string::npos);
+        std::string switcher_json;
+        CHECK(read_file_text(dev_dir.path / ".data" / "protagonist_switcher.json", switcher_json));
+        CHECK(switcher_json.find("\"swap_count\"") != std::string::npos);
         host.core.set_native_registry(nullptr);
     }
 
@@ -2725,7 +2794,6 @@ bool showcases_smoke()
         // Verify cancelled timer never fires a 3rd wave.
         CHECK(host.core.dispatch(0.200) == VISE_OK);
         CHECK(!has_chaos_log("chaos_obs_wave:3:"));
-        CHECK(std::filesystem::is_regular_file(chaos_dir.path / ".data" / "chaos_sandbox.json"));
 
         ui.click_label.clear();
         CHECK(host.dispatch_ui(0) == VISE_OK);
@@ -2734,6 +2802,7 @@ bool showcases_smoke()
               host.logs.timer_failures == 0);
 
         host.plugin.stop();
+        CHECK(std::filesystem::is_regular_file(chaos_dir.path / ".data" / "chaos_sandbox.json"));
         host.core.set_native_registry(nullptr);
     }
 
@@ -8235,15 +8304,15 @@ bool directory_watch_unit_tests()
             }
         }
 
-        // ScriptStorage::clear() must reject dangling symlinks instead of silently succeeding.
+        // A queued clear must fail to persist over a dangling symlink.
         {
             const auto dangling = dir.path / "dangling_state.json";
             std::error_code sym_ec;
             std::filesystem::create_symlink(dir.path / "does_not_exist.json", dangling, sym_ec);
             if (!sym_ec) {
                 vise::luau::ScriptStorage dangling_store(dangling);
-                CHECK(!dangling_store.clear());
-                std::filesystem::remove(dangling, sym_ec);
+                CHECK(dangling_store.clear());
+                CHECK(!dangling_store.flush() && std::filesystem::is_symlink(dangling));
             }
         }
 
@@ -8555,6 +8624,7 @@ bool unload_handlers_tests()
         CHECK(!dir.path.empty());
         CHECK(dir.write("c.luau", R"(
             assert(vise.storage.set("score", 1) == true)
+            vise.on_tick(function() assert(vise.storage.set("score", 4)) end)
             vise.on_unload(function(reason)
                 local set = vise.storage.set("score", 99)
                 local removed = vise.storage.remove("score")
@@ -8572,6 +8642,7 @@ bool unload_handlers_tests()
         CHECK(host.logs.reload_failures == 0);
 
         CHECK(dir.write("c.luau", R"(
+            assert(vise.storage.get("score") == 4)
             assert(vise.storage.set("score", 2) == true)
             vise.on_unload(function(reason)
                 vise.log("c_v2 unload:" .. reason .. ":" .. tostring(vise.storage.set("score", 3)))
@@ -8583,7 +8654,7 @@ bool unload_handlers_tests()
         CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.core.dispatch(0.25) == VISE_OK);
         CHECK(host.logs.reload_failures == 0 && host.logs.unload_failures == 0);
-        CHECK(has_info(host.logs, "c_v1 unload:reload:falsefalsefalse:1"));
+        CHECK(has_info(host.logs, "c_v1 unload:reload:falsefalsefalse:4"));
         CHECK(host.logs.last_info() == "c_v2 score:2");
 
         CHECK(std::filesystem::remove(dir.path / "c.luau"));
@@ -9890,6 +9961,8 @@ bool game_ui_map_points_tests()
 
     // A read-only store returns false without throwing. A point can still be
     // displayed, but the caller must know it was not saved.
+    CHECK(std::filesystem::remove(dir.path / "points.luau"));
+    CHECK(ticks(2));
     CHECK(dir.write(".data/points.json", "{broken"));
     CHECK(dir.write("points.luau", R"(
         local UI = require("game_ui")

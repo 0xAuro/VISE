@@ -2257,6 +2257,7 @@ public:
         perf_max_ms_ = 0.0;
         perf_total_ms_ = 0.0;
     }
+    bool flush_storage() noexcept { return !storage_ || storage_->flush(); }
     std::size_t storage_key_count() const noexcept { return storage_ ? storage_->size() : 0u; }
     std::size_t active_timer_count() const noexcept
     {
@@ -7082,7 +7083,7 @@ int Script::storage_get(lua_State* vm)
         lua_pushnil(vm);
         return 1;
     }
-    const vise::luau::DataValue* value = self.storage_->get(key);
+    const auto value = self.storage_->get(key);
     if (!value) {
         lua_pushnil(vm);
         return 1;
@@ -7104,7 +7105,7 @@ int Script::storage_set(lua_State* vm)
         return 1;
     }
     if (lua_isnoneornil(vm, 2)) {
-        const bool ok = (self.storage_->get(key) == nullptr) || self.storage_->remove(key);
+        const bool ok = self.storage_->remove(key, true);
         lua_pushboolean(vm, ok ? 1 : 0);
         return 1;
     }
@@ -7962,7 +7963,8 @@ void Script::unload(UnloadReason reason)
         event_bus_->unsubscribe_owner(this);
 
     in_tick_event_ = prev_in_tick_event;
-    storage_frozen_ = false;
+    if (!storage_frozen_ && storage_ && !storage_->flush())
+        host_.log(VISE_LOG_ERROR, "Luau storage flush failed on unload");
     release_owned_canvases();
     release_anim_resources();
     release_pose_overrides();
@@ -8369,6 +8371,14 @@ struct Runtime {
                 candidate_ptr->discard_gameui_map_sprites(running_ptr);
             }
         } rollback_guard{candidate.get(), script.get()};
+        // Drain the outgoing writer before the candidate reads or replaces its file.
+        if (script && script->storage_path() && !script->flush_storage()) {
+            constexpr auto error = "Luau reload rejected: storage flush failed";
+            host.log(VISE_LOG_ERROR, error);
+            if (out_error)
+                *out_error = error;
+            return false;
+        }
         const bool loaded = candidate->load(source, chunk);
         candidate->set_hot_state(nullptr);
         if (!loaded) {
