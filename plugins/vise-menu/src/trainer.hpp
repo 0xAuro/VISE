@@ -547,6 +547,7 @@ public:
 
     // Restores temporary player/entity/world states cleanly on unload.
     void shutdown_restore();
+    [[nodiscard]] bool has_pinned_async_tasks() const noexcept;
 
     // Thread-safe page builder invoked by MenuUi on the overlay render thread.
     [[nodiscard]] MenuPage build_page(const std::string& menu_id);
@@ -687,6 +688,10 @@ public:
     void spawn_bodyguard_by_hash(uint64_t model_hash64, const std::string& label,
                                  vise::NativeHandle source_outfit_ped = {});
     void spawn_bodyguard_by_name(const std::string& raw_input);
+    void begin_npc_spawn_on_tick(vise::NativeHandle ped, uint64_t model_hash64,
+                                 const std::string& label);
+    void spawn_npc_by_hash(uint64_t model_hash64, const std::string& label);
+    void spawn_npc_by_name(const std::string& raw_input);
     void delete_nearby_npc(std::size_t idx);
     void refresh_live_ped_models();
     void validate_ped_category(std::size_t category_idx);
@@ -1012,6 +1017,30 @@ private:
         double poll_timer_sec = 0.0;
     };
 
+    struct TrackedNpc {
+        vise::NativeHandle handle{};
+        std::string label;
+    };
+
+    enum class NpcSpawnPhase {
+        Idle,
+        WaitingModel,
+        WaitingSpawnTask,
+        Aborting,
+    };
+
+    struct AsyncNpcSpawn {
+        NpcSpawnPhase phase = NpcSpawnPhase::Idle;
+        uint64_t model_hash = 0u;
+        std::string label;
+        vise::Vec3 spawn_pos{};
+        float spawn_heading = 0.0f;
+        scarlett::AsyncEntityTask spawn_task{};
+        std::string abort_message;
+        double elapsed_sec = 0.0;
+        double poll_timer_sec = 0.0;
+    };
+
     struct CameraState {
         bool freecam = false;
         bool freeze_player = true;
@@ -1198,6 +1227,8 @@ private:
         OutfitStripPhase phase = OutfitStripPhase::Idle;
         uint32_t collection = kInvalidOutfitCollection;
         vise::NativeHandle ped{};
+        bool target_is_spawned_npc = false;
+        std::string label;
         uint64_t request_lo = 0u;
         uint32_t request_hi = 0u;
         double elapsed_sec = 0.0;
@@ -1386,6 +1417,24 @@ private:
     void prune_invalid_bodyguards();
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
+    void cancel_spawned_npc_animation(vise::NativeHandle target, bool stop_animation);
+    void erase_tracked_spawned_npc(vise::NativeHandle target);
+    [[nodiscard]] std::optional<TrackedNpc> find_tracked_spawned_npc(
+        std::size_t idx, vise::NativeHandle expected_handle) const;
+    [[nodiscard]] bool is_protected_npc_ped(vise::NativeHandle target, std::string& reason_out) const;
+    void delete_spawned_npc(std::size_t idx, vise::NativeHandle target_handle);
+    void delete_all_spawned_npcs();
+    void remove_spawned_npc_wardrobe_tag(std::size_t idx, vise::NativeHandle target_handle,
+                                         uint32_t tag_hash, const std::string& label = {});
+    void stop_spawned_npc_animation(std::size_t idx, vise::NativeHandle target_handle);
+    void play_curated_anim_on_spawned_npc(std::size_t idx, vise::NativeHandle target_handle,
+                                          const anims::CuratedAnimPreset& preset);
+    void request_spawned_npc_anim_playback(std::size_t idx, vise::NativeHandle target_handle,
+                                           const std::string& dict_input,
+                                           const std::string& clip_input);
+    void advance_npc_spawn(vise::NativeHandle ped, double dt);
+    void advance_spawned_npc_anim_tick(double dt);
+    [[nodiscard]] std::vector<TrackedNpc> spawned_npcs_snapshot() const;
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
@@ -1524,6 +1573,12 @@ private:
     MenuPage build_self_anim_favorites_page();
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
+    MenuPage build_spawned_npc_anim_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_favorites_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_all_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_category_page(std::size_t idx, const std::string& category_id);
+    MenuPage build_spawned_npc_anim_custom_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_zcd_page(std::size_t idx, const std::string& menu_id);
     MenuPage build_self_core_stats_page();
     MenuPage build_training_page(const std::string& menu_id);
     MenuPage build_sandbox_page(const std::string& menu_id);
@@ -1582,6 +1637,14 @@ private:
     MenuPage build_object_manage_page();
     MenuPage build_object_inspector_page(std::size_t idx);
     MenuPage build_wardrobe_models_hub_page();
+    MenuPage build_npc_spawner_page();
+    MenuPage build_npc_spawn_quick_picks_page();
+    MenuPage build_npc_spawn_all_page();
+    MenuPage build_npc_spawn_categories_page();
+    MenuPage build_npc_spawn_category_page(std::size_t category_idx);
+    MenuPage build_spawned_npcs_page();
+    MenuPage build_spawned_npc_page(std::size_t idx);
+    MenuPage build_spawned_npc_outfit_page(std::size_t idx);
     MenuPage build_model_changer_page();
     MenuPage build_model_quick_picks_page();
     MenuPage build_model_all_page();
@@ -1881,6 +1944,8 @@ private:
     vise::NativeHandle last_spawned_veh_{};
     vise::NativeHandle diag_last_veh_{};
     std::vector<TrackedBodyguard> bodyguards_;
+    mutable std::mutex spawned_npcs_mutex_;
+    std::vector<TrackedNpc> spawned_npcs_;
     std::size_t bodyguard_model_cursor_ = 0u;
     std::atomic<std::size_t> bodyguard_count_cached_{0u};
     std::atomic<uint32_t> law_pursuers_cached_{0u};
@@ -1901,6 +1966,7 @@ private:
     AsyncObjectSpawn pending_obj_spawn_{};
     AsyncPedMorph pending_ped_morph_{};
     AsyncBodyguardSpawn pending_bg_spawn_{};
+    AsyncNpcSpawn pending_npc_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
     HoverPreview hover_preview_;
     std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};
@@ -1953,6 +2019,8 @@ private:
 
     // Script-thread-only runtime state for Animation Player, Mission Replay, and Core Stats.
     anims::AnimRequestState anim_request_{};
+    anims::AnimRequestState spawned_npc_anim_request_{};
+    vise::NativeHandle spawned_npc_anim_target_{};
     custom_anims::CustomAnimCatalog custom_anim_catalog_{};
     vise_handle_t anim_registered_event_{};
     // Pause menu Quit Game row. The mutex only guards the handle and the confirm gate;

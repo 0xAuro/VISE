@@ -6394,6 +6394,34 @@ void test_animal_controls_logic() {
     CHECK(i18n.translate("This animal needs water") == "这种动物需要待在水里");
 }
 
+void test_npc_spawner_zh_cn_i18n() {
+    using namespace vise_menu;
+    MenuI18n i18n;
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.translate("NPC Spawner") == "NPC 生成器");
+    CHECK(i18n.translate("NPC SPAWNER") == "NPC 生成器");
+    CHECK(i18n.translate("Spawn Quick Picks") == "快速生成选项");
+    CHECK(i18n.translate("Search All NPCs") == "搜索所有 NPC");
+    CHECK(i18n.translate("Browse Categories") == "浏览类别");
+    CHECK(i18n.translate("Custom NPC (Name / 0xHash)") == "自定义 NPC（名称 / 0xHash）");
+    CHECK(i18n.translate("Spawned NPCs") == "已生成的 NPC");
+    CHECK(i18n.translate("SPAWNED NPCS") == "已生成的 NPC");
+    CHECK(i18n.translate("TRACKED NPCS (3)") == "已追踪的 NPC (3)");
+    CHECK(i18n.translate("NPC SPAWNER QUICK PICKS (12)") == "NPC 生成器快速选择 (12)");
+    CHECK(i18n.translate("SPAWN ALL NPCS (2530)") == "生成所有 NPC (2530)");
+    CHECK(i18n.translate("Police NPCS (42)  [/ SEARCH]").find("NPC (42)  [/ 搜索]") != std::string::npos);
+    CHECK(i18n.translate("Enter to spawn 'Cop' as an NPC [0x123456789ABCDEF0].") ==
+          "回车生成 NPC：Cop [0x123456789ABCDEF0]。");
+    CHECK(i18n.translate("crr_alligator_american_m_00 | Enter to spawn 'American Alligator 1' as an NPC [0xD824844D21A18524].")
+              .find("生成为 NPC [0xD824844D21A18524]。") != std::string::npos);
+    CHECK(i18n.translate("Verified model 'a_c_gator_01' [0x1111222233334444] - Enter to spawn NPC.") ==
+          "已验证模型 'a_c_gator_01' [0x1111222233334444] - 回车生成 NPC。");
+    CHECK(i18n.translate("Animals | Enter to spawn NPC [0x1111222233334444].").find("回车生成 NPC [0x1111222233334444]。") !=
+          std::string::npos);
+    CHECK(i18n.translate("Browse & search 15 Police models to spawn as NPCs.").find("15 个") != std::string::npos);
+    CHECK(i18n.translate("Type to filter Police NPC models.").find("NPC 模型。") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -6471,6 +6499,7 @@ int main() {
     test_auto_drive_and_movement_logic();
     test_world_chaos_logic();
     test_animal_controls_logic();
+    test_npc_spawner_zh_cn_i18n();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

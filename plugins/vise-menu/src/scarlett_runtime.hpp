@@ -748,6 +748,7 @@ enum class GiveItemFit : uint64_t {
 
 // Polls retired tasks. Deletes an entity that resolves after cancel or timeout.
 void poll_retired_async_tasks(const natives::Invoker& inv) noexcept;
+[[nodiscard]] bool has_retired_async_tasks() noexcept;
 
 // ---------------------------------------------------------------------------
 // Story Character Inventory Wardrobe (Jason / Lucia)

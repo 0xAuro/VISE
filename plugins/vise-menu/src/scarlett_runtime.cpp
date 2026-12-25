@@ -3960,6 +3960,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         uint32_t range_index = 0u;
         uint32_t next_token = 0u;
         bool token_valid = false;
+        bool scan_incomplete = false;
     };
     static ScanCursor s_cursor{};
     if (!s_cursor.active || s_cursor.prog != prog || s_cursor.tab != tab ||
@@ -3989,15 +3990,23 @@ uint32_t find_script_task_token_diag(uintptr_t base,
 
         TypeRangeEntry e{};
         if (!safe_read_bytes_cached(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
-                                    &e, sizeof(e), region_cache) ||
-            e.mod < 0x10000u || e.end_token <= e.base_token ||
+                                    &e, sizeof(e), region_cache)) {
+            s_cursor.scan_incomplete = true;
+            s_cursor.token_valid = false;
+            continue;
+        }
+        if (e.mod < 0x10000u || e.end_token <= e.base_token ||
             (e.end_token - e.base_token) > 200000u) {
             s_cursor.token_valid = false;
             continue;
         }
         uintptr_t recs = 0u;
-        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache) ||
-            recs < 0x10000u) {
+        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache)) {
+            s_cursor.scan_incomplete = true;
+            s_cursor.token_valid = false;
+            continue;
+        }
+        if (recs < 0x10000u) {
             s_cursor.token_valid = false;
             continue;
         }
@@ -4018,7 +4027,25 @@ uint32_t find_script_task_token_diag(uintptr_t base,
             const uintptr_t blk =
                 recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
             if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
-                break;
+                // Batch may straddle adjacent VirtualQuery regions or hit an unreadable page;
+                // fall back to cached per-record hash reads before marking the scan incomplete.
+                for (uint32_t t = 0u; t < n; ++t) {
+                    uint64_t h = 0u;
+                    const uintptr_t hash_addr =
+                        blk + static_cast<uintptr_t>(t) * static_cast<uintptr_t>(kRecStride) + 0x10u;
+                    if (!safe_read_cached(hash_addr, h, region_cache)) {
+                        s_cursor.scan_incomplete = true;
+                        continue;
+                    }
+                    if (h == type_hash) {
+                        const uint32_t found = first + t;
+                        s_cache.insert(prog, tab, count, type_hash, found);
+                        s_cursor = {};
+                        s_absent = {};
+                        return found;
+                    }
+                }
+                continue;
             }
             for (uint32_t t = 0u; t < n; ++t) {
                 uint64_t h = 0u;
@@ -4035,8 +4062,10 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         s_cursor.token_valid = false;
         s_cursor.range_index = i + 1u;
     }
+    if (!s_cursor.scan_incomplete) {
+        s_absent = AbsentScan{prog, tab, count, type_hash, true};
+    }
     s_cursor = {};
-    s_absent = AbsentScan{prog, tab, count, type_hash, true};
     return 0u;
 }
 
@@ -4085,6 +4114,7 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
     constexpr uint32_t kBatchCount = 128u;
     static std::array<uint8_t, kBatchCount * kRecStride> buf{};
     uint32_t found = 0u;
+    bool scan_incomplete = false;
 
     for (uint32_t i = 0u; i < count && i < 64u && found == 0u; ++i) {
         struct TypeRangeEntry {
@@ -4097,14 +4127,20 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
 
         TypeRangeEntry e{};
         if (!safe_read_bytes_cached(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
-                                    &e, sizeof(e), region_cache) ||
-            e.mod < 0x10000u || e.end_token <= e.base_token ||
+                                    &e, sizeof(e), region_cache)) {
+            scan_incomplete = true;
+            continue;
+        }
+        if (e.mod < 0x10000u || e.end_token <= e.base_token ||
             (e.end_token - e.base_token) > 200000u) {
             continue;
         }
         uintptr_t recs = 0u;
-        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache) ||
-            recs < 0x10000u) {
+        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache)) {
+            scan_incomplete = true;
+            continue;
+        }
+        if (recs < 0x10000u) {
             continue;
         }
         for (uint32_t first = e.base_token; first < e.end_token && found == 0u; first += kBatchCount) {
@@ -4112,7 +4148,20 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
             const uintptr_t blk =
                 recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
             if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
-                break;
+                for (uint32_t t = 0u; t < n; ++t) {
+                    uint64_t h = 0u;
+                    const uintptr_t hash_addr =
+                        blk + static_cast<uintptr_t>(t) * static_cast<uintptr_t>(kRecStride) + 0x10u;
+                    if (!safe_read_cached(hash_addr, h, region_cache)) {
+                        scan_incomplete = true;
+                        continue;
+                    }
+                    if (h == type_hash) {
+                        found = first + t;
+                        break;
+                    }
+                }
+                continue;
             }
             for (uint32_t t = 0u; t < n; ++t) {
                 uint64_t h = 0u;
@@ -4126,10 +4175,12 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
     }
 
     try {
-        if (s_known.size() > 256u) {
-            s_known.clear();
+        if (found != 0u || !scan_incomplete) {
+            if (s_known.size() > 256u) {
+                s_known.clear();
+            }
+            s_known.push_back(TokenEntry{prog, type_hash, found});
         }
-        s_known.push_back(TokenEntry{prog, type_hash, found});
     } catch (...) {
     }
     return found;
@@ -4921,6 +4972,16 @@ void poll_retired_async_tasks(const natives::Invoker& inv) noexcept {
         }
         slot = {};
     }
+}
+
+bool has_retired_async_tasks() noexcept {
+    const auto& retired = retired_async_tasks();
+    for (const AsyncEntityTask& slot : retired) {
+        if (async_entity_task_pinned(slot)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

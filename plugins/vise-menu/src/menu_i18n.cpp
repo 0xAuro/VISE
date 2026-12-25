@@ -993,6 +993,8 @@ std::string zh_menu_fields(std::string_view key) {
     if (auto x=between("Enter to spawn '","]."); !x.empty()) {
         if (const auto i=x.find("' as bodyguard ["); i!=V::npos)
             return "回车生成保镖：" + std::string(x.substr(0,i)) + " [" + std::string(x.substr(i+16)) + "]。";
+        if (const auto i=x.find("' as an NPC ["); i!=V::npos)
+            return "回车生成 NPC：" + std::string(x.substr(0,i)) + " [" + std::string(x.substr(i+13)) + "]。";
     }
     if (auto x=between("Spawn '"," as bodyguard."); !x.empty()) return "生成保镖：" + std::string(x.substr(0,x.find('\''))) + "。";
     constexpr V spawn = " | Enter to spawn as bodyguard [";
@@ -1271,6 +1273,7 @@ std::string zh_menu_fields(std::string_view key) {
     if (key.ends_with("].")) {
         constexpr V bg_named = " | Enter to spawn '";
         constexpr V bg_as = "' as bodyguard [";
+        constexpr V npc_as = "' as an NPC [";
         if (const auto i = key.find(bg_named); i != V::npos) {
             const auto name_start = i + bg_named.size();
             if (const auto j = key.find(bg_as, name_start); j != V::npos) {
@@ -1278,6 +1281,12 @@ std::string zh_menu_fields(std::string_view key) {
                 const auto name = key.substr(name_start, j - name_start);
                 const auto hash = key.substr(j + bg_as.size(), key.size() - (j + bg_as.size()) - 2);
                 return std::string(id) + " · 回车将“" + tr(name) + "”生成为保镖 [" + std::string(hash) + "]。";
+            }
+            if (const auto j = key.find(npc_as, name_start); j != V::npos) {
+                const auto id = key.substr(0, i);
+                const auto name = key.substr(name_start, j - name_start);
+                const auto hash = key.substr(j + npc_as.size(), key.size() - (j + npc_as.size()) - 2);
+                return std::string(id) + " · 回车将“" + tr(name) + "”生成为 NPC [" + std::string(hash) + "]。";
             }
         }
     }
@@ -1349,12 +1358,114 @@ std::string zh_menu_fields(std::string_view key) {
         return "脚本阶段 (" + std::string(x) + ")  [/ 搜索]";
     }
     if (key.ends_with(")  [/ SEARCH]")) {
-        constexpr V mid = " BODYGUARDS (";
-        if (const auto i = key.find(mid); i != V::npos && i > 0) {
-            const auto count = key.substr(i + mid.size(), key.size() - (i + mid.size()) - 13);
+        constexpr V bodyguards = " BODYGUARDS (";
+        constexpr V npcs = " NPCS (";
+        auto i = key.find(bodyguards);
+        bool is_npc = false;
+        if (i == V::npos) {
+            i = key.find(npcs);
+            is_npc = true;
+        }
+        if (i != V::npos && i > 0) {
+            const auto mid_len = is_npc ? npcs.size() : bodyguards.size();
+            const auto count = key.substr(i + mid_len, key.size() - (i + mid_len) - 13);
             if (num(count)) {
-                return tr(key.substr(0, i)) + "保镖 (" + std::string(count) + ")  [/ 搜索]";
+                return tr(key.substr(0, i)) + (is_npc ? " NPC (" : "保镖 (") + std::string(count) + ")  [/ 搜索]";
             }
+        }
+    }
+    if (auto x = between("Type to filter ", " NPC models."); !x.empty()) {
+        return "输入以筛选 " + tr(x) + " NPC 模型。";
+    }
+    if (key == "Find a category of NPCs to spawn.")
+        return "查找要生成的 NPC 类别。";
+    if (key == "Delete every NPC created by this spawner.")
+        return "删除此生成器创建的所有 NPC。";
+    if (key == "Spawn an NPC first to see it listed here.")
+        return "先生成一个 NPC，它才会显示在这里。";
+    if (key == "SPAWNED NPCS")
+        return "已生成的 NPC";
+    if (key == "Spawn Quick Picks")
+        return "快速生成选项";
+    if (key == "Search All NPCs")
+        return "搜索所有 NPC";
+    if (key == "Browse Categories")
+        return "浏览类别";
+    if (key == "Custom NPC (Name / 0xHash)")
+        return "自定义 NPC（名称 / 0xHash）";
+    if (key == "Spawned NPCs")
+        return "已生成的 NPC";
+    if (key == "NPC Spawner")
+        return "NPC 生成器";
+    if (key == "NPC SPAWNER CATEGORIES")
+        return "NPC 生成器类别";
+    if (key == "NPC SPAWNER")
+        return "NPC 生成器";
+    if (key == "Spawn, search, and manage separate world NPCs.")
+        return "生成、搜索和管理独立存在于游戏世界中的 NPC。";
+    if (key == "Spawn animals, police, SWAT, firefighters and other favorites as separate NPCs.")
+        return "将动物、警察、特警、消防员及其他常用角色作为独立 NPC 生成。";
+    if (key == "Browse and spawn NPCs from the full ped catalog.")
+        return "浏览完整角色目录并生成 NPC。";
+    if (key == "Browse NPCs by category: police, animals, gangs, workers and more.")
+        return "按类别浏览 NPC：警察、动物、帮派、工人等。";
+    if (key == "Enter a ped model name or 64-bit 0xHash, then press Enter to spawn it near you.")
+        return "输入角色模型名称或 64 位 0xHash，然后按回车在附近生成。";
+    if (key == "NPC MODEL")
+        return "NPC 模型";
+    if (key == "View and manage NPCs created by this spawner.")
+        return "查看和管理此生成器创建的 NPC。";
+    if (key == "Filter animals, police, SWAT, firefighter & paramedic favorites.")
+        return "筛选动物、警察、特警、消防员和急救人员等常用角色。";
+    if (key == "Type any ped or animal name to find an NPC to spawn.")
+        return "输入任意角色或动物名称，查找要生成的 NPC。";
+    if (key == "Delete All Spawned NPCs")
+        return "删除所有已生成的 NPC";
+    if (key == "No Spawned NPCs")
+        return "没有已生成的 NPC";
+    if (key == "Customize this NPC's outfit, animations, or delete it.")
+        return "自定义此 NPC 的服装、动画或将其删除。";
+    if (key == "Customize Outfit")
+        return "自定义服装";
+    if (key == "Remove individual clothing and accessory slots.")
+        return "移除单个服装和配饰槽位。";
+    if (key == "Delete NPC")
+        return "删除 NPC";
+    if (key == "Delete this NPC from the world.")
+        return "从世界中删除此 NPC。";
+    if (key == "NPC OUTFIT CUSTOMIZER")
+        return "NPC 服装自定义";
+    if (key == "NPC ANIMATION PLAYER")
+        return "NPC 动画播放器";
+    if (key == "Play animations on this spawned NPC.")
+        return "在此已生成的 NPC 上播放动画。";
+    if (auto x = between("TRACKED NPCS (", ")"); num(x))
+        return "已追踪的 NPC (" + std::string(x) + ")";
+    if (auto x = between("NPC SPAWNER QUICK PICKS (", ")"); num(x))
+        return "NPC 生成器快速选择 (" + std::string(x) + ")";
+    if (auto x = between("SPAWN ALL NPCS (", ")"); num(x))
+        return "生成所有 NPC (" + std::string(x) + ")";
+    if (key.starts_with("Verified model '") && key.ends_with(" - Enter to spawn NPC.")) {
+        constexpr V prefix = "Verified model '";
+        constexpr V suffix = " - Enter to spawn NPC.";
+        const auto end = key.size() - suffix.size();
+        const auto name_end = key.find("' [", prefix.size());
+        if (name_end != V::npos && name_end < end) {
+            return "已验证模型 '" +
+                std::string(key.substr(prefix.size(), name_end - prefix.size())) +
+                "' " +
+                std::string(key.substr(name_end + 2, end - name_end - 2)) +
+                " - 回车生成 NPC。";
+        }
+    }
+    constexpr V npc_spawn = " | Enter to spawn NPC [";
+    if (auto i = key.find(npc_spawn); i != V::npos && key.ends_with("].")) {
+        return tr(key.substr(0, i)) + " · 回车生成 NPC [" +
+               std::string(key.substr(i + npc_spawn.size(), key.size() - i - npc_spawn.size() - 2)) + "]。";
+    }
+    if (auto x = between("Browse & search ", " models to spawn as NPCs."); !x.empty()) {
+        if (const auto sp = x.find(' '); sp != V::npos && num(x.substr(0, sp))) {
+            return "浏览并搜索 " + std::string(x.substr(0, sp)) + " 个" + tr(x.substr(sp + 1)) + "模型以生成 NPC。";
         }
     }
     if (auto x = between("Browse & search ", " models to spawn as bodyguards."); !x.empty()) {

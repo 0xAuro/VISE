@@ -9237,6 +9237,44 @@ struct TrainerTestAccess {
         }
     }
 
+    static void seed_spawned_npc(Trainer& trainer, vise::NativeHandle handle, std::string label) {
+        std::lock_guard<std::mutex> lk(trainer.spawned_npcs_mutex_);
+        trainer.spawned_npcs_.push_back(Trainer::TrackedNpc{handle, std::move(label)});
+    }
+
+    static std::size_t spawned_npc_count(const Trainer& trainer) {
+        return trainer.spawned_npcs_snapshot().size();
+    }
+
+    static bool has_pending_npc_spawn(const Trainer& trainer) noexcept {
+        return trainer.pending_npc_spawn_.phase != Trainer::NpcSpawnPhase::Idle;
+    }
+
+    static bool has_active_spawned_npc_anim(const Trainer& trainer) noexcept {
+        return trainer.spawned_npc_anim_target_.valid() ||
+               trainer.spawned_npc_anim_request_.phase != anims::AnimRequestPhase::Idle;
+    }
+
+    static void seed_pending_npc_outfit_strip(Trainer& trainer,
+                                              vise::NativeHandle ped,
+                                              uint32_t collection,
+                                              uint64_t req_lo,
+                                              uint32_t req_hi,
+                                              std::string label) {
+        trainer.pending_outfit_strip_.phase = Trainer::OutfitStripPhase::WaitingRequest;
+        trainer.pending_outfit_strip_.collection = collection;
+        trainer.pending_outfit_strip_.ped = ped;
+        trainer.pending_outfit_strip_.target_is_spawned_npc = true;
+        trainer.pending_outfit_strip_.label = std::move(label);
+        trainer.pending_outfit_strip_.request_lo = req_lo;
+        trainer.pending_outfit_strip_.request_hi = req_hi;
+        trainer.pending_outfit_strip_.elapsed_sec = 0.0;
+    }
+
+    static bool has_pending_outfit_strip(const Trainer& trainer) noexcept {
+        return trainer.pending_outfit_strip_.phase != Trainer::OutfitStripPhase::Idle;
+    }
+
     static void seed_bookmark(Trainer& trainer, float x, float y, float z, std::string name) {
         std::lock_guard<std::mutex> lk(trainer.state_mutex_);
         (void)trainer.settings_store_.add_bookmark(x, y, z, 0.0f, std::move(name));
@@ -16507,6 +16545,384 @@ void test_world_chaos_menu() {
     CHECK(cleared_cops && cleared_cops->choice_index == 0);
 }
 
+void test_npc_spawner_lifecycle_and_safety() {
+    using namespace vise_menu;
+
+    struct NpcMock {
+        vise::NativeHandle player_ped{0x101u, 0x1u};
+        vise::NativeHandle partner_ped{0x202u, 0x1u};
+        vise::NativeHandle npc_a{0xA01u, 0x1u};
+        vise::NativeHandle npc_b{0xB02u, 0x1u};
+        vise::NativeHandle npc_gone{0xC03u, 0x1u};
+        bool player_ready = true;
+        bool model_valid = true;
+        bool model_loaded = false;
+        bool npc_a_exists = true;
+        bool npc_b_exists = true;
+        bool delete_should_succeed = true;
+        bool anim_dict_exists = true;
+        bool anim_dict_loaded = false;
+        bool outfit_req_loaded = false;
+        bool outfit_apply_ok = true;
+        int request_model_calls = 0;
+        int release_model_calls = 0;
+        int delete_ped_calls = 0;
+        int remove_anim_dict_calls = 0;
+        int request_anim_dict_calls = 0;
+        int play_scripted_anim_calls = 0;
+        int play_scenario_calls = 0;
+        int clear_tasks_calls = 0;
+        int release_coll_calls = 0;
+        int apply_outfit_calls = 0;
+
+        static void VISE_CALL log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t VISE_CALL query_cap_fn(void*, vise_str_view_t cap, int32_t* out_present) {
+            if (!out_present) return VISE_ERR_INVALID_ARG;
+            *out_present = (std::string_view(cap.data, cap.len) == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* m = static_cast<NpcMock*>(ctx);
+            if (!m || !nc) return VISE_ERR_INVALID_ARG;
+            nc->return_count = 0u;
+            auto ret_bool = [&](bool v) {
+                nc->returns[0] = v ? 1u : 0u;
+                nc->return_count = 1u;
+            };
+            auto ret_handle = [&](vise::NativeHandle hd) {
+                nc->returns[0] = hd.lo;
+                nc->returns[1] = hd.hi;
+                nc->return_count = 2u;
+            };
+            auto h_eq = [](vise::NativeHandle a, vise::NativeHandle b) {
+                return a.lo == b.lo && a.hi == b.hi;
+            };
+            auto arg_h = [&]() {
+                return vise::NativeHandle{nc->args[0], nc->args[1]};
+            };
+
+            if (hash == natives::hash::GET_PLAYER_PED || hash == natives::hash::PLAYER_PED_ID) {
+                ret_handle(m->player_ready ? m->player_ped : vise::NativeHandle{});
+            } else if (hash == natives::hash::GET_PARTNER_PED) {
+                ret_handle(m->partner_ped);
+            } else if (hash == natives::hash::GET_ENTITY_COORDS) {
+                nc->returns[0] = 0u;
+                nc->returns[1] = 0u;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::GET_ENTITY_HEADING) {
+                nc->returns[0] = 0u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::IS_PED_A_PLAYER && nc->arg_count >= 2u) {
+                ret_bool(h_eq(arg_h(), m->player_ped));
+            } else if (hash == natives::hash::IS_MODEL_VALID || hash == natives::hash::IS_MODEL_A_PED) {
+                ret_bool(m->model_valid);
+            } else if (hash == natives::hash::REQUEST_MODEL) {
+                ++m->request_model_calls;
+            } else if (hash == natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED) {
+                ++m->release_model_calls;
+            } else if (hash == natives::hash::HAS_MODEL_LOADED) {
+                ret_bool(m->model_loaded);
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST && nc->arg_count >= 2u) {
+                const auto h = arg_h();
+                bool ex = false;
+                if (h_eq(h, m->player_ped)) ex = m->player_ready;
+                else if (h_eq(h, m->partner_ped)) ex = true;
+                else if (h_eq(h, m->npc_a)) ex = m->npc_a_exists;
+                else if (h_eq(h, m->npc_b)) ex = m->npc_b_exists;
+                else if (h_eq(h, m->npc_gone)) ex = false;
+                ret_bool(ex);
+            } else if (hash == natives::hash::DELETE_PED && nc->arg_count >= 1u && nc->args[0] != 0u) {
+                ++m->delete_ped_calls;
+                auto* ah = reinterpret_cast<natives::AlignedHandle*>(static_cast<uintptr_t>(nc->args[0]));
+                if (m->delete_should_succeed && ah != nullptr) {
+                    if (h_eq(ah->to_handle(), m->npc_a)) m->npc_a_exists = false;
+                    if (h_eq(ah->to_handle(), m->npc_b)) m->npc_b_exists = false;
+                    ah->lo = 0u;
+                    ah->hi = 0u;
+                }
+            } else if (hash == natives::hash::DOES_ANIM_DICT_EXIST) {
+                ret_bool(m->anim_dict_exists);
+            } else if (hash == natives::hash::REQUEST_ANIM_DICT) {
+                ++m->request_anim_dict_calls;
+            } else if (hash == natives::hash::HAS_ANIM_DICT_LOADED) {
+                ret_bool(m->anim_dict_loaded);
+            } else if (hash == natives::hash::REMOVE_ANIM_DICT) {
+                ++m->remove_anim_dict_calls;
+            } else if (hash == natives::hash::PLAY_ENTITY_SCRIPTED_ANIM) {
+                ++m->play_scripted_anim_calls;
+            } else if (hash == natives::hash::IS_ENTITY_PLAYING_ANIM) {
+                ret_bool(true);
+            } else if (hash == natives::hash::TASK_START_SCENARIO_IN_PLACE_HASH ||
+                       hash == natives::hash::TASK_START_SCENARIO_AT_POSITION) {
+                ++m->play_scenario_calls;
+            } else if (hash == natives::hash::CLEAR_PED_TASKS ||
+                       hash == natives::hash::CLEAR_PED_TASKS_IMMEDIATELY) {
+                ++m->clear_tasks_calls;
+            } else if (hash == natives::hash::HAS_OUTFIT_REQUEST_LOADED) {
+                ret_bool(m->outfit_req_loaded);
+            } else if (hash == natives::hash::APPLY_OUTFIT_REQUEST_TO_PED) {
+                ++m->apply_outfit_calls;
+                ret_bool(m->outfit_apply_ok);
+            } else if (hash == natives::hash::RELEASE_OUTFIT_COLLECTION) {
+                ++m->release_coll_calls;
+            }
+            return VISE_OK;
+        }
+    };
+
+    NpcMock mock{};
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &NpcMock::log_fn;
+    host.query_capability = &NpcMock::query_cap_fn;
+    host.invoke_native = &NpcMock::invoke_fn;
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto cfg = tmp / L"vise_menu_npc_spawner_test_settings.json";
+    const auto favs = tmp / L"vise_menu_npc_spawner_test_favs.json";
+    {
+        std::error_code ec;
+        std::filesystem::remove(cfg, ec);
+        std::filesystem::remove(favs, ec);
+    }
+
+    Trainer trainer{};
+    trainer.set_settings_file_path(cfg);
+    trainer.set_favorites_file_path(favs);
+    std::vector<std::string> toasts;
+    trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+    trainer.on_script_tick(0.016);
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& r : page.rows) {
+            if (r.label == label) return &r;
+        }
+        return nullptr;
+    };
+    auto has_toast = [&](std::string_view needle) {
+        for (const auto& t : toasts) {
+            if (t.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // 1. Main menu exposes NPC Spawner and all subpages build cleanly.
+    const MenuPage main_page = trainer.build_page("main");
+    const MenuRow* spawner_row = find_row(main_page, "NPC Spawner");
+    CHECK(spawner_row != nullptr && spawner_row->kind == RowKind::Submenu &&
+          spawner_row->target_menu == "npc_spawner");
+
+    const MenuPage hub = trainer.build_page("npc_spawner");
+    CHECK(find_row(hub, "Spawn Quick Picks") != nullptr);
+    CHECK(find_row(hub, "Search All NPCs") != nullptr);
+    CHECK(find_row(hub, "Browse Categories") != nullptr);
+    CHECK(find_row(hub, "Custom NPC (Name / 0xHash)") != nullptr);
+    CHECK(find_row(hub, "Spawned NPCs") != nullptr);
+
+    const MenuPage quick = trainer.build_page("npc_spawn_quick");
+    CHECK(quick.searchable && quick.rows.size() > 5u);
+    const MenuPage all_page = trainer.build_page("npc_spawn_all");
+    CHECK(all_page.searchable && all_page.rows.size() > 100u);
+    const MenuPage cats_page = trainer.build_page("npc_spawn_categories");
+    CHECK(cats_page.searchable && cats_page.rows.size() > 3u);
+    const MenuPage cat0 = trainer.build_page("npc_spawn_cat_0");
+    CHECK(cat0.searchable && !cat0.rows.empty());
+    const MenuPage invalid_detail = trainer.build_page("npc_spawned_npc_99");
+    CHECK(find_row(invalid_detail, "NPC no longer tracked") != nullptr);
+    const MenuPage invalid_anim = trainer.build_page("npc_spawned_anim_99");
+    CHECK(find_row(invalid_anim, "NPC no longer tracked") != nullptr);
+
+    // 2. Spawn request validation, !ped.valid() timeout progression, and model release.
+    toasts.clear();
+    trainer.spawn_npc_by_name("   ");
+    CHECK(has_toast("Enter a valid ped model name"));
+
+    toasts.clear();
+    trainer.spawn_npc_by_hash(0x1122334455667788ULL, "TestCop");
+    trainer.on_script_tick(0.016);
+    CHECK(mock.request_model_calls == 1);
+    CHECK(TrainerTestAccess::has_pending_npc_spawn(trainer));
+
+    // Advance timeout even when player ped temporarily becomes invalid (dt clamped to 0.25s/tick).
+    mock.player_ready = false;
+    for (int tick = 0; tick < 52; ++tick) {
+        trainer.on_script_tick(0.25);
+    }
+    CHECK(!TrainerTestAccess::has_pending_npc_spawn(trainer));
+    CHECK(mock.release_model_calls == 1);
+    CHECK(has_toast("NPC spawn timed out: TestCop"));
+    mock.player_ready = true;
+
+    // 3. Tracked NPC management, handle binding, anim cancellation, and deletion safety.
+    TrainerTestAccess::seed_spawned_npc(trainer, mock.npc_a, "Alligator");
+    TrainerTestAccess::seed_spawned_npc(trainer, mock.npc_b, "SWAT Officer");
+    TrainerTestAccess::seed_spawned_npc(trainer, mock.npc_gone, "Vanished Ped");
+    TrainerTestAccess::seed_spawned_npc(trainer, mock.partner_ped, "Partner");
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 4u);
+
+    const MenuPage npc0_page = trainer.build_page("npc_spawned_npc_0");
+    CHECK(npc0_page.subtitle == "Alligator");
+    const MenuRow* del0 = find_row(npc0_page, "Delete NPC");
+    CHECK(del0 != nullptr && del0->on_activate);
+
+    // Start custom anim on npc_a, then switch to curated preset -> cancels pending custom dict first.
+    const MenuPage anim0_page = trainer.build_page("npc_spawned_anim_0");
+    const MenuRow* set_dict = find_row(anim0_page, "Set Anim Dict (Name or 0xHEX)");
+    const MenuRow* set_clip = find_row(anim0_page, "Set Anim Clip (Name or 0xHEX)");
+    const MenuRow* play_custom = find_row(anim0_page, "Play Custom Dict + Clip");
+    CHECK(set_dict && set_clip && play_custom);
+    set_dict->on_text_submit("0x12345678");
+    set_clip->on_text_submit("0x87654321");
+    play_custom->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.request_anim_dict_calls == 1);
+    CHECK(TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+
+    const MenuPage anim_all0 = trainer.build_page("npc_spawned_anim_all_0");
+    CHECK(anim_all0.rows.size() >= 2u && anim_all0.rows[1].on_activate);
+    anim_all0.rows[1].on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.remove_anim_dict_calls == 1);
+    CHECK(mock.play_scenario_calls == 1);
+    CHECK(!TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+
+    // Re-arm custom anim on npc_a, then test failed DELETE_PED retains npc_a.
+    play_custom->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+    mock.delete_should_succeed = false;
+    toasts.clear();
+    del0->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.delete_ped_calls == 1);
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 4u);
+    CHECK(has_toast("NPC deletion failed; NPC remains tracked"));
+    CHECK(!TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+
+    // Now allow DELETE_PED to succeed -> removes npc_a; re-firing stale del0 MUST NOT touch npc_b!
+    mock.delete_should_succeed = true;
+    toasts.clear();
+    del0->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 3u);
+    CHECK(has_toast("Deleted NPC: Alligator"));
+
+    toasts.clear();
+    del0->on_activate(); // stale handle (was npc_a, slot 0 is now npc_b)
+    trainer.on_script_tick(0.016);
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 3u);
+    CHECK(mock.npc_b_exists);
+    CHECK(has_toast("Spawned NPC changed; select it again"));
+
+    // 4. Shared outfit strip slot reservation & spawned NPC completion toast.
+    TrainerTestAccess::seed_pending_npc_outfit_strip(
+        trainer, mock.npc_b, 7u, 0xABCDu, 0x12u, "Hat");
+    toasts.clear();
+    trainer.remove_wardrobe_tag(0x5555u, "Hat");
+    trainer.on_script_tick(0.016);
+    CHECK(has_toast("Another outfit request is still pending"));
+    CHECK(TrainerTestAccess::has_pending_outfit_strip(trainer));
+
+    // Delete All must also wait while an NPC outfit strip is pending.
+    const MenuPage spawned_list = trainer.build_page("npc_spawned");
+    const MenuRow* del_all = find_row(spawned_list, "Delete All Spawned NPCs");
+    CHECK(del_all != nullptr && del_all->on_activate);
+    toasts.clear();
+    del_all->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(has_toast("Wait for the NPC outfit request to finish"));
+
+    // Complete outfit strip -> notifies success and releases collection.
+    mock.outfit_req_loaded = true;
+    toasts.clear();
+    trainer.on_script_tick(0.016);
+    CHECK(mock.apply_outfit_calls == 1);
+    CHECK(mock.release_coll_calls == 1);
+    CHECK(!TrainerTestAccess::has_pending_outfit_strip(trainer));
+    CHECK(has_toast("NPC outfit stripped: Hat"));
+
+    // Delete All now deletes npc_b, prunes npc_gone, and skips protected partner_ped.
+    toasts.clear();
+    del_all->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(!mock.npc_b_exists);
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 1u); // only protected partner_ped remains
+    CHECK(has_toast("Deleted 1 spawned NPC(s)"));
+
+    // 5. delete_nearby_npc cancels spawned NPC animation and removes tracked entry.
+    mock.npc_a_exists = true;
+    TrainerTestAccess::seed_spawned_npc(trainer, mock.npc_a, "Alligator");
+    NearbyPedEntry near_a{};
+    near_a.handle = mock.npc_a;
+    near_a.label = "Alligator";
+    near_a.model_hash64 = 0x11223344ULL;
+    TrainerTestAccess::seed_nearby_npcs(trainer, {near_a}, {{200, 200}});
+    const MenuPage anim1_page = trainer.build_page("npc_spawned_anim_1");
+    const MenuRow* play_custom1 = find_row(anim1_page, "Play Custom Dict + Clip");
+    CHECK(play_custom1 != nullptr);
+    play_custom1->on_activate();
+    trainer.on_script_tick(0.016);
+    CHECK(TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+    const int remove_before = mock.remove_anim_dict_calls;
+    trainer.delete_nearby_npc(0u);
+    trainer.on_script_tick(0.016);
+    CHECK(!TrainerTestAccess::has_active_spawned_npc_anim(trainer));
+    CHECK(mock.remove_anim_dict_calls == remove_before + 1);
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 1u);
+
+    // 6. Shutdown cleans tracked NPCs and reports no pinned async tasks.
+    CHECK(!trainer.has_pinned_async_tasks());
+    trainer.shutdown_restore();
+    CHECK(TrainerTestAccess::spawned_npc_count(trainer) == 0u);
+    trainer.detach_host();
+
+    // 7. Top toast renders cleanly with both Telemetry and Perf HUDs enabled.
+    MenuUi ui;
+    MenuSettings ui_settings = ui.settings();
+    ui_settings.show_telemetry_hud = true;
+    ui_settings.show_perf_hud = true;
+    ui.set_settings(ui_settings);
+    ui.set_open(true);
+    ui.set_page_builder([](const std::string& id) {
+        MenuPage p{};
+        p.id = id;
+        p.subtitle = "TEST";
+        MenuRow r{};
+        r.kind = RowKind::Action;
+        r.label = "Item";
+        r.description = "Desc";
+        p.rows.push_back(std::move(r));
+        return p;
+    });
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1920.0f, 1080.0f);
+    unsigned char* pixels = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    ImGui::NewFrame();
+    HudState hud{};
+    hud.natives_ready = true;
+    hud.fps = 60.0f;
+    hud.save_warning = SaveWarning::disguised;
+    hud.animal_hint = "This animal needs water";
+    ui.render(ImGui::GetBackgroundDrawList(), 1920.0f, 1080.0f, nullptr, nullptr, nullptr, hud, 0.016f);
+    ImGui::Render();
+    CHECK(ImGui::GetDrawData() != nullptr);
+    ImGui::DestroyContext(ctx);
+
+    {
+        std::error_code ec;
+        std::filesystem::remove(cfg, ec);
+        std::filesystem::remove(favs, ec);
+    }
+}
+
 int run_hover_preview_tests();
 
 int main() {
@@ -16581,6 +16997,7 @@ int main() {
     test_pause_without_script_ticks();
     test_pause_quit_row_registration_and_toggle();
     test_world_chaos_menu();
+    test_npc_spawner_lifecycle_and_safety();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

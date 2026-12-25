@@ -1804,7 +1804,9 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 double remaining_sec, const ThemePalette& pal,
                 float ui_scale = 1.0f,
                 const FallbackGlyphProvider* fb = nullptr,
-                bool top = false) {
+                bool top = false,
+                bool telemetry_shown = false,
+                bool perf_hud_shown = false) {
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -1824,7 +1826,16 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
 
     const float x0 = snap_px((screen_w - pill_w) * 0.5f);
     const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
-    const float y0 = snap_px(top ? margin : screen_h - margin - pill_h);
+    float top_y = margin;
+    if (top && (telemetry_shown || perf_hud_shown)) {
+        const float base_scale = std::clamp(screen_h / 1080.0f, 0.72f, 1.35f);
+        const float hud_scale = std::clamp(base_scale * s, 0.65f, 1.90f);
+        const float hud_clearance = (telemetry_shown && perf_hud_shown)
+            ? snap_px(92.0f * hud_scale)
+            : (telemetry_shown ? snap_px(58.0f * hud_scale) : snap_px(54.0f * hud_scale));
+        top_y = std::max(margin, hud_clearance);
+    }
+    const float y0 = snap_px(top ? top_y : screen_h - margin - pill_h);
     const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
 
@@ -4126,12 +4137,14 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                 ? "Story save submitted while disguised. Restore your protagonist before saving again."
                 : "NPC disguise active. Restore your original protagonist before saving.");
         const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
-        draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true);
+        draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true,
+                   settings_.show_telemetry_hud, settings_.show_perf_hud);
     }
     if (!hud.animal_hint.empty()) {
         const std::string hint = global_menu_i18n().translate(hud.animal_hint);
         draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal, hud_scale, fb,
-                   hud.save_warning == SaveWarning::none);
+                   hud.save_warning == SaveWarning::none,
+                   settings_.show_telemetry_hud, settings_.show_perf_hud);
     }
 }
 

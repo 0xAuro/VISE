@@ -2,6 +2,7 @@
 #include "menu_settings.hpp"
 #include "menu_overlay.hpp"
 #include "plugin_menu_registry.hpp"
+#include "scarlett_runtime.hpp"
 #include "trainer.hpp"
 
 #include <vise.hpp>
@@ -336,10 +337,28 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         rt->trainer.set_toast_sink({});
         rt->trainer.set_settings_sink({});
         rt->trainer.shutdown_restore();
+        const bool retain_runtime = rt->trainer.has_pinned_async_tasks();
+        const bool retain_module = retain_runtime || vise_menu::scarlett::has_retired_async_tasks();
         rt->trainer.detach_host();
 
+        if (retain_module) {
+#ifdef _WIN32
+            HMODULE pinned_mod = nullptr;
+            (void)GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&notify_core_menu_open),
+                &pinned_mod);
+#endif
+        }
+        if (retain_runtime) {
+            (void)rt.release();
+        }
+
         if (active_host != nullptr) {
-            vise::Host(active_host).log(VISE_LOG_INFO, "vise-menu unloaded cleanly");
+            vise::Host(active_host).log(
+                VISE_LOG_INFO,
+                retain_module ? "vise-menu shutdown complete; module retained for async task safety"
+                              : "vise-menu unloaded cleanly");
         }
     } catch (...) {
     }
