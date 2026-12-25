@@ -406,7 +406,210 @@ bool unit_storage_and_input()
             CHECK(!vise::core::read_game_input_pad(0x1000u, gated));
             vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
             vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+            vise::core::reset_game_input_state_for_tests();
         }
+
+#ifdef _WIN32
+        // GameInput pointer-cache + 500 ms disconnect backoff regression test:
+        // connected frames must issue zero VirtualQuery calls once vtables are cached,
+        // and disconnected polls must back off for 500 ms with zero repeated probing.
+        {
+            struct FakeRawGamepad {
+                std::uint32_t buttons;
+                float left_trigger;
+                float right_trigger;
+                float left_x;
+                float left_y;
+                float right_x;
+                float right_y;
+            };
+            struct FakeComObject {
+                void** vtable;
+            };
+            struct FakeGameInputEnv {
+                std::uint64_t now_ms = 1000u;
+                bool connected = false;
+                bool use_alt_vtable = false;
+                std::uint32_t buttons = 0x0004u;
+                int create_calls = 0;
+                int current_reading_calls = 0;
+                int reading_releases = 0;
+                int device_releases = 0;
+                FakeComObject input_obj{};
+                FakeComObject device_obj{};
+                FakeComObject reading_obj{};
+                void* input_vt[8]{};
+                void* device_vt[4]{};
+                void* reading_vt[24]{};
+                void* alt_reading_vt[24]{};
+
+                static FakeGameInputEnv& instance() noexcept
+                {
+                    static FakeGameInputEnv env{};
+                    return env;
+                }
+                static std::uint64_t clock_fn() noexcept { return instance().now_ms; }
+                static std::uint32_t WINAPI release_noop(void*) noexcept { return 0u; }
+                static std::uint32_t WINAPI release_device(void*) noexcept
+                {
+                    ++instance().device_releases;
+                    return 0u;
+                }
+                static std::uint32_t WINAPI release_reading(void*) noexcept
+                {
+                    ++instance().reading_releases;
+                    return 0u;
+                }
+                static void WINAPI get_device(void*, void** out_dev) noexcept
+                {
+                    if (out_dev)
+                        *out_dev = &instance().device_obj;
+                }
+                static bool WINAPI get_gamepad(void*, FakeRawGamepad* out_raw) noexcept
+                {
+                    auto& env = instance();
+                    if (!out_raw || !env.connected)
+                        return false;
+                    *out_raw = FakeRawGamepad{env.buttons, 0.25f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f};
+                    return true;
+                }
+                static std::int32_t WINAPI get_current_reading(void*, std::uint32_t, const void*,
+                                                               void** out_reading) noexcept
+                {
+                    auto& env = instance();
+                    ++env.current_reading_calls;
+                    if (!env.connected) {
+                        if (out_reading)
+                            *out_reading = nullptr;
+                        return -1;
+                    }
+                    env.reading_obj.vtable =
+                        env.use_alt_vtable ? env.alt_reading_vt : env.reading_vt;
+                    if (out_reading)
+                        *out_reading = &env.reading_obj;
+                    return 0;
+                }
+                static std::int32_t WINAPI create_fn(void** out_obj) noexcept
+                {
+                    auto& env = instance();
+                    ++env.create_calls;
+                    if (out_obj)
+                        *out_obj = &env.input_obj;
+                    return 0;
+                }
+            };
+            auto& s_gi = FakeGameInputEnv::instance();
+            s_gi = FakeGameInputEnv{};
+
+            s_gi.input_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_noop);
+            s_gi.input_vt[4] = reinterpret_cast<void*>(&FakeGameInputEnv::get_current_reading);
+            s_gi.device_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_device);
+            s_gi.reading_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_reading);
+            s_gi.reading_vt[6] = reinterpret_cast<void*>(&FakeGameInputEnv::get_device);
+            s_gi.reading_vt[22] = reinterpret_cast<void*>(&FakeGameInputEnv::get_gamepad);
+            s_gi.alt_reading_vt[2] = reinterpret_cast<void*>(&FakeGameInputEnv::release_reading);
+            s_gi.alt_reading_vt[6] = reinterpret_cast<void*>(&FakeGameInputEnv::get_device);
+            s_gi.alt_reading_vt[22] = reinterpret_cast<void*>(&FakeGameInputEnv::get_gamepad);
+            s_gi.input_obj.vtable = s_gi.input_vt;
+            s_gi.device_obj.vtable = s_gi.device_vt;
+            s_gi.reading_obj.vtable = s_gi.reading_vt;
+
+            vise::core::set_game_input_clock_for_tests(&FakeGameInputEnv::clock_fn);
+            vise::core::set_game_input_create_for_tests(
+                reinterpret_cast<void*>(&FakeGameInputEnv::create_fn));
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::on);
+
+            // 1) Disconnected backoff: single probe at t=1000, zero probes until t=1500.
+            vise::core::GameInputPadState gi_pad{};
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(s_gi.create_calls == 1);
+            CHECK(s_gi.current_reading_calls == 1);
+            const std::uint64_t vq_after_miss = vise::core::game_input_virtual_query_count_for_tests();
+            for (std::uint64_t dt = 1u; dt < vise::core::kGameInputRetryBackoffMs; dt += 16u) {
+                s_gi.now_ms = 1000u + dt;
+                CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            }
+            CHECK(s_gi.current_reading_calls == 1);
+            CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_miss);
+
+            // At t=1500 (500 ms elapsed), probe fires once again with zero extra VirtualQuery.
+            s_gi.now_ms = 1000u + vise::core::kGameInputRetryBackoffMs;
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(s_gi.current_reading_calls == 2);
+            CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_miss);
+
+            // 2) Connected steady state: validates reading vtable once, then 0 VirtualQuery per frame.
+            s_gi.connected = true;
+            s_gi.buttons = 0x0004u;
+            s_gi.now_ms = 2000u;
+            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(gi_pad.connected && gi_pad.buttons == 0x0004u);
+            const std::uint64_t vq_after_connected =
+                vise::core::game_input_virtual_query_count_for_tests();
+            s_gi.buttons = 0x0008u;
+            for (int frame = 0; frame < 50; ++frame) {
+                s_gi.now_ms += 16u;
+                CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+                CHECK(gi_pad.connected && gi_pad.buttons == 0x0008u);
+            }
+            CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_connected);
+            CHECK(s_gi.reading_releases == 51);
+
+            // 3) Reading vtable pointer change re-validates once, then returns to 0 VirtualQuery.
+            s_gi.use_alt_vtable = true;
+            s_gi.now_ms += 16u;
+            CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            const std::uint64_t vq_after_switch =
+                vise::core::game_input_virtual_query_count_for_tests();
+            CHECK(vq_after_switch > vq_after_connected);
+            for (int frame = 0; frame < 20; ++frame) {
+                s_gi.now_ms += 16u;
+                CHECK(vise::core::read_game_input_pad(0x1000u, gi_pad));
+            }
+            CHECK(vise::core::game_input_virtual_query_count_for_tests() == vq_after_switch);
+
+            // 4) Disconnect mid-session releases device and re-enters 500 ms backoff.
+            s_gi.connected = false;
+            s_gi.now_ms = 5000u;
+            const int calls_before_drop = s_gi.current_reading_calls;
+            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            CHECK(s_gi.device_releases == 1);
+            CHECK(s_gi.current_reading_calls == calls_before_drop + 1);
+            for (int frame = 0; frame < 20; ++frame) {
+                s_gi.now_ms += 16u;
+                CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            }
+            CHECK(s_gi.current_reading_calls == calls_before_drop + 1);
+
+            // 5) Luau poll_pad_backend() respects backoff and disarms g_pad.requested when idle.
+            vise::core::reset_game_input_state_for_tests();
+            s_gi.current_reading_calls = 0;
+            s_gi.now_ms = 10000u;
+            set_pad_game_image_base(0x1000u);
+            shutdown_pad_backend();
+            CHECK(!pad_polling_requested());
+            request_pad_polling();
+            CHECK(pad_polling_requested());
+            CHECK(!current_pad_state().connected);
+            const int probes_after_first = s_gi.current_reading_calls;
+            CHECK(probes_after_first <= 1);
+            for (int frame = 0; frame < 20; ++frame) {
+                request_pad_polling();
+                poll_pad_backend();
+            }
+            CHECK(s_gi.current_reading_calls == probes_after_first);
+            // Stop requesting pad input while disconnected -> polling disarms automatically.
+            poll_pad_backend();
+            poll_pad_backend();
+            CHECK(!pad_polling_requested());
+
+            shutdown_pad_backend();
+            set_pad_game_image_base(0u);
+            vise::core::set_game_input_create_for_tests(nullptr);
+            vise::core::set_game_input_clock_for_tests(nullptr);
+            vise::core::set_game_input_fallback_mode(vise::core::GameInputFallbackMode::automatic);
+        }
+#endif
 
         // Offline SDL3 mock injection seam (exercises DualSense reading and runner safety
         // cross-platform without physical hardware).

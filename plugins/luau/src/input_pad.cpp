@@ -126,6 +126,8 @@ constexpr std::string_view kViseVirtualPadName = "VISE Virtual Controller";
 
 // Asking empty slots is throttled to avoid unnecessary per-frame scanning overhead.
 constexpr auto rescan_interval = std::chrono::milliseconds(500);
+// Disconnected ticks with no script calling pad_* before disarming pad polling.
+constexpr std::uint32_t pad_idle_release_ticks = 2u;
 
 bool to_upper_name(std::string_view name, std::array<char, max_pad_name_bytes>& buffer,
                    std::string_view& upper) noexcept
@@ -289,8 +291,12 @@ struct Sdl3Runtime {
 
 struct PadBackend {
     bool requested = false;
+    bool requested_since_poll = false;
+    std::uint32_t idle_disconnected_ticks = 0u;
     PadState state{};
     bool last_used_sdl3 = false;
+    bool game_input_connected = false;
+    std::chrono::steady_clock::time_point game_input_next_scan{};
     Sdl3Runtime sdl3{};
 #ifdef _WIN32
     using GetStateFn = DWORD(WINAPI*)(DWORD, void*);
@@ -837,10 +843,18 @@ bool poll_game_input(PadState& out_state) noexcept
     const auto base = g_pad_game_image_base.load(std::memory_order_relaxed);
     if (base == 0u)
         return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_pad.game_input_connected && now < g_pad.game_input_next_scan)
+        return false;
     vise::core::GameInputPadState raw{};
     // Adopts vise_core's game_input_fallback. auto skips native_input.dll.
-    if (!vise::core::read_game_input_pad(base, raw) || !raw.connected)
+    if (!vise::core::read_game_input_pad(base, raw) || !raw.connected) {
+        g_pad.game_input_connected = false;
+        g_pad.game_input_next_scan = now + rescan_interval;
         return false;
+    }
+    g_pad.game_input_connected = true;
+    g_pad.game_input_next_scan = {};
     out_state = make_game_input_pad_state(raw.buttons, raw.left_trigger, raw.right_trigger,
                                           raw.left_x, raw.left_y, raw.right_x, raw.right_y);
     return true;
@@ -1099,10 +1113,17 @@ void set_pad_game_image_base(std::uint64_t image_base) noexcept
 
 void request_pad_polling() noexcept
 {
+    g_pad.requested_since_poll = true;
+    g_pad.idle_disconnected_ticks = 0u;
     if (g_pad.requested)
         return;
     g_pad.requested = true;
     poll_pad_backend();
+}
+
+bool pad_polling_requested() noexcept
+{
+    return g_pad.requested;
 }
 
 void poll_pad_backend() noexcept
@@ -1114,6 +1135,20 @@ void poll_pad_backend() noexcept
         return;
     }
 
+    const bool asked_recently = g_pad.requested_since_poll;
+    g_pad.requested_since_poll = false;
+    if (asked_recently) {
+        g_pad.idle_disconnected_ticks = 0u;
+    } else if (!g_pad.state.connected) {
+        ++g_pad.idle_disconnected_ticks;
+        if (g_pad.idle_disconnected_ticks >= pad_idle_release_ticks) {
+            g_pad.requested = false;
+            g_pad.idle_disconnected_ticks = 0u;
+            g_pad.game_input_connected = false;
+            return;
+        }
+    }
+
     PadState sdl_state{};
     bool sdl_is_virtual = false;
     const bool sdl_connected = poll_sdl3(sdl_state, sdl_is_virtual);
@@ -1121,13 +1156,15 @@ void poll_pad_backend() noexcept
     if (sdl_connected && is_playstation_or_nintendo(sdl_state.type)) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
+        g_pad.game_input_connected = false;
         return;
     }
 
 #ifdef _WIN32
     if (!sdl_connected && g_pad.last_used_sdl3) {
-        // SDL3 pad just disconnected: allow immediate XInput fallback without rescan delay.
+        // SDL3 pad just disconnected: allow immediate XInput/GameInput fallback without rescan delay.
         g_pad.next_scan = {};
+        g_pad.game_input_next_scan = {};
     }
     PadState xinput_state{};
     DWORD xinput_slot = xinput_slot_count;
@@ -1136,11 +1173,13 @@ void poll_pad_backend() noexcept
     if (sdl_connected && !sdl_is_virtual && (!xinput_connected || xinput_slot != 0u)) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
+        g_pad.game_input_connected = false;
         return;
     }
     if (xinput_connected) {
         g_pad.state = xinput_state;
         g_pad.last_used_sdl3 = false;
+        g_pad.game_input_connected = false;
         return;
     }
 #endif
@@ -1148,6 +1187,7 @@ void poll_pad_backend() noexcept
     if (sdl_connected) {
         g_pad.state = sdl_state;
         g_pad.last_used_sdl3 = true;
+        g_pad.game_input_connected = false;
         return;
     }
 

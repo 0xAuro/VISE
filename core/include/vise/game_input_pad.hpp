@@ -13,6 +13,7 @@
 // process lifetime; a reading obtained here is released again before return.
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,21 @@ inline std::atomic<GameInputNativeInputProbe>& game_input_native_input_probe() n
 inline void set_game_input_native_input_probe_for_tests(GameInputNativeInputProbe probe) noexcept
 {
     game_input_native_input_probe().store(probe, std::memory_order_release);
+}
+
+inline constexpr uint64_t kGameInputRetryBackoffMs = 500u;
+
+using GameInputClockFn = uint64_t (*)() noexcept;
+
+inline std::atomic<GameInputClockFn>& game_input_clock_override() noexcept
+{
+    static std::atomic<GameInputClockFn> clock_fn{nullptr};
+    return clock_fn;
+}
+
+inline void set_game_input_clock_for_tests(GameInputClockFn fn) noexcept
+{
+    game_input_clock_override().store(fn, std::memory_order_release);
 }
 
 [[nodiscard]] constexpr bool game_input_fallback_should_query(GameInputFallbackMode mode,
@@ -206,6 +222,38 @@ inline void note_game_input_fallback_suppressed() noexcept
 
 namespace game_input_detail {
 
+inline std::atomic<uint64_t>& virtual_query_counter() noexcept
+{
+    static std::atomic<uint64_t> count{0u};
+    return count;
+}
+
+inline std::atomic<void*>& test_create_fn_slot() noexcept
+{
+    static std::atomic<void*> fn{nullptr};
+    return fn;
+}
+
+inline std::atomic<void*>& cached_create_fn_slot() noexcept
+{
+    static std::atomic<void*> fn{nullptr};
+    return fn;
+}
+
+inline std::atomic<void*>& cached_input_object_slot() noexcept
+{
+    static std::atomic<void*> obj{nullptr};
+    return obj;
+}
+
+inline uint64_t monotonic_ms() noexcept
+{
+    if (const GameInputClockFn override_fn =
+            game_input_clock_override().load(std::memory_order_acquire))
+        return override_fn();
+    return ::GetTickCount64();
+}
+
 inline bool rva_in_image(uint32_t rva, uint64_t size) noexcept
 {
     return rva != 0u && static_cast<uint64_t>(rva) < size;
@@ -215,6 +263,7 @@ inline bool readable_memory(const void* address, size_t bytes) noexcept
 {
     if (address == nullptr || bytes == 0u)
         return false;
+    virtual_query_counter().fetch_add(1u, std::memory_order_relaxed);
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(address, &info, sizeof(info)) == 0u)
         return false;
@@ -244,8 +293,11 @@ inline void* read_vtable_slot(void** vtable, size_t slot) noexcept
 
 inline bool executable_memory(const void* address) noexcept
 {
+    if (address == nullptr)
+        return false;
+    virtual_query_counter().fetch_add(1u, std::memory_order_relaxed);
     MEMORY_BASIC_INFORMATION info{};
-    if (address == nullptr || VirtualQuery(address, &info, sizeof(info)) == 0u)
+    if (VirtualQuery(address, &info, sizeof(info)) == 0u)
         return false;
     if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u)
         return false;
@@ -408,7 +460,9 @@ inline void* find_game_input_create(uint64_t image_base) noexcept
 
 inline void* game_input_create_fn(uint64_t image_base) noexcept
 {
-    static std::atomic<void*> cached{nullptr};
+    if (void* const injected = test_create_fn_slot().load(std::memory_order_acquire))
+        return injected;
+    auto& cached = cached_create_fn_slot();
     void* fn = cached.load(std::memory_order_acquire);
     if (fn != nullptr)
         return fn;
@@ -479,25 +533,20 @@ inline bool native_input_blocks_fallback(uint64_t image_base) noexcept
     }
 
     bool present = ::GetModuleHandleW(L"native_input.dll") != nullptr;
-    if (!present)
-        present = create_fn_owned_by_native_input(find_game_input_create(image_base));
+    if (!present) {
+        if (void* const create_fn = game_input_create_fn(image_base))
+            present = create_fn_owned_by_native_input(create_fn);
+    }
     state.store(present ? 2u : 1u, std::memory_order_release);
     return present;
 }
 
 inline void* input_object(uint64_t image_base) noexcept
 {
-    static std::atomic<void*> cached{nullptr};
+    auto& cached = cached_input_object_slot();
     void* object = cached.load(std::memory_order_acquire);
-    if (object != nullptr) {
-        if (readable_memory(object, sizeof(void*)))
-            return object;
-        void* stale = object;
-        if (cached.compare_exchange_strong(stale, nullptr, std::memory_order_acq_rel))
-            object = nullptr;
-        else if (stale != nullptr && readable_memory(stale, sizeof(void*)))
-            return stale;
-    }
+    if (object != nullptr)
+        return object;
     void* const create_addr = game_input_create_fn(image_base);
     if (create_addr == nullptr)
         return nullptr;
@@ -510,6 +559,8 @@ inline void* input_object(uint64_t image_base) noexcept
             release_unknown(made);
         return nullptr;
     }
+    if (!readable_memory(made, sizeof(void*)))
+        return nullptr;
     void* expected = nullptr;
     if (!cached.compare_exchange_strong(expected, made, std::memory_order_acq_rel)) {
         release_unknown(made);
@@ -518,7 +569,65 @@ inline void* input_object(uint64_t image_base) noexcept
     return made;
 }
 
+struct ValidatedInputVtable {
+    void* object = nullptr;
+    void** vtable = nullptr;
+    void* current_slot = nullptr;
+};
+
+struct ValidatedReadingVtable {
+    void** vtable = nullptr;
+    void* release_slot = nullptr;
+    void* get_device_slot = nullptr;
+    void* gamepad_slot = nullptr;
+};
+
+struct GameInputRuntime {
+    SRWLOCK lock = SRWLOCK_INIT;
+    void* device = nullptr;
+    ValidatedInputVtable input_vt{};
+    ValidatedReadingVtable reading_vt{};
+    uint64_t next_retry_ms = 0u;
+    bool backoff_active = false;
+};
+
+inline GameInputRuntime& game_input_runtime() noexcept
+{
+    static GameInputRuntime runtime;
+    return runtime;
+}
+
 } // namespace game_input_detail
+
+[[nodiscard]] inline uint64_t game_input_virtual_query_count_for_tests() noexcept
+{
+    return game_input_detail::virtual_query_counter().load(std::memory_order_acquire);
+}
+
+inline void reset_game_input_state_for_tests() noexcept
+{
+    auto& rt = game_input_detail::game_input_runtime();
+    AcquireSRWLockExclusive(&rt.lock);
+    void* const held = rt.device;
+    rt.device = nullptr;
+    rt.input_vt = {};
+    rt.reading_vt = {};
+    rt.next_retry_ms = 0u;
+    rt.backoff_active = false;
+    ReleaseSRWLockExclusive(&rt.lock);
+    game_input_detail::release_unknown(held);
+    void* const obj =
+        game_input_detail::cached_input_object_slot().exchange(nullptr, std::memory_order_acq_rel);
+    game_input_detail::release_unknown(obj);
+    game_input_detail::cached_create_fn_slot().store(nullptr, std::memory_order_release);
+    game_input_detail::virtual_query_counter().store(0u, std::memory_order_release);
+}
+
+inline void set_game_input_create_for_tests(void* create_fn) noexcept
+{
+    game_input_detail::test_create_fn_slot().store(create_fn, std::memory_order_release);
+    reset_game_input_state_for_tests();
+}
 
 // Documented GameInputGamepadState (28 bytes).
 struct GameInputPadState {
@@ -538,69 +647,126 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
     adopt_game_input_fallback_from_core();
     // First answering gamepad. A null device filter returns whichever device
     // wrote last, so a later poll can see a different pad's release.
-    static SRWLOCK device_lock = SRWLOCK_INIT;
-    static void* device = nullptr;
-    const auto drop_device = []() noexcept {
-        AcquireSRWLockExclusive(&device_lock);
-        void* const held = device;
-        device = nullptr;
-        ReleaseSRWLockExclusive(&device_lock);
+    auto& rt = game_input_detail::game_input_runtime();
+    const auto drop_device = [&rt](bool clear_backoff) noexcept {
+        AcquireSRWLockExclusive(&rt.lock);
+        void* const held = rt.device;
+        rt.device = nullptr;
+        if (clear_backoff) {
+            rt.backoff_active = false;
+            rt.next_retry_ms = 0u;
+        }
+        ReleaseSRWLockExclusive(&rt.lock);
         game_input_detail::release_unknown(held);
     };
 
     const GameInputFallbackMode mode = game_input_fallback_mode();
     if (mode == GameInputFallbackMode::off) {
-        drop_device();
+        drop_device(true);
         return false;
     }
+
+    const uint64_t now_ms = game_input_detail::monotonic_ms();
+    {
+        AcquireSRWLockExclusive(&rt.lock);
+        const bool throttled = rt.backoff_active && now_ms < rt.next_retry_ms;
+        ReleaseSRWLockExclusive(&rt.lock);
+        if (throttled)
+            return false;
+    }
+
     if (mode == GameInputFallbackMode::automatic &&
         game_input_detail::native_input_blocks_fallback(image_base)) {
         note_game_input_fallback_suppressed();
-        drop_device();
+        drop_device(true);
         return false;
     }
+
     void* const object = game_input_detail::input_object(image_base);
     if (object == nullptr) {
-        drop_device();
+        AcquireSRWLockExclusive(&rt.lock);
+        void* const held = rt.device;
+        rt.device = nullptr;
+        rt.backoff_active = true;
+        rt.next_retry_ms = now_ms + kGameInputRetryBackoffMs;
+        ReleaseSRWLockExclusive(&rt.lock);
+        game_input_detail::release_unknown(held);
         return false;
     }
-    void** const vtable = static_cast<void**>(game_input_detail::read_pointer(object));
-    void* const current_slot = game_input_detail::read_vtable_slot(vtable, 4u);
-    if (current_slot == nullptr || !game_input_detail::executable_memory(current_slot))
-        return false;
+
+    AcquireSRWLockExclusive(&rt.lock);
+    void** vtable = nullptr;
+    if (rt.input_vt.object == object && rt.input_vt.vtable != nullptr &&
+        rt.input_vt.current_slot != nullptr) {
+        // Object was validated readable when cached; re-validate only if pointer or vtable changed.
+        std::memcpy(&vtable, object, sizeof(vtable));
+    }
+    if (rt.input_vt.object != object || rt.input_vt.vtable != vtable ||
+        rt.input_vt.current_slot == nullptr) {
+        vtable = static_cast<void**>(game_input_detail::read_pointer(object));
+        void* const slot = game_input_detail::read_vtable_slot(vtable, 4u);
+        if (slot == nullptr || !game_input_detail::executable_memory(slot)) {
+            rt.input_vt = {};
+            rt.backoff_active = true;
+            rt.next_retry_ms = now_ms + kGameInputRetryBackoffMs;
+            ReleaseSRWLockExclusive(&rt.lock);
+            return false;
+        }
+        rt.input_vt = {object, vtable, slot};
+    }
 
     using CurrentReadingFn = int32_t(WINAPI*)(void*, uint32_t, const void*, void**);
-    const auto current = reinterpret_cast<CurrentReadingFn>(current_slot);
+    const auto current = reinterpret_cast<CurrentReadingFn>(rt.input_vt.current_slot);
     constexpr uint32_t game_input_kind_gamepad = 0x00040000u;
-    AcquireSRWLockExclusive(&device_lock);
     void* reading = nullptr;
-    const int32_t hr = current(object, game_input_kind_gamepad, device, &reading);
+    const int32_t hr = current(object, game_input_kind_gamepad, rt.device, &reading);
     if (hr < 0 || reading == nullptr) {
-        void* const disconnected = device;
-        device = nullptr;
-        ReleaseSRWLockExclusive(&device_lock);
+        void* const disconnected = rt.device;
+        rt.device = nullptr;
+        rt.backoff_active = true;
+        rt.next_retry_ms = now_ms + kGameInputRetryBackoffMs;
+        ReleaseSRWLockExclusive(&rt.lock);
         if (reading != nullptr)
             game_input_detail::release_unknown(reading);
         game_input_detail::release_unknown(disconnected);
         return false;
     }
 
-    void** const reading_vtable = static_cast<void**>(game_input_detail::read_pointer(reading));
-    if (device == nullptr && reading_vtable != nullptr) {
-        void* const get_device_slot = game_input_detail::read_vtable_slot(reading_vtable, 6u);
-        if (get_device_slot != nullptr && game_input_detail::executable_memory(get_device_slot)) {
-            using GetDeviceFn = void(WINAPI*)(void*, void**);
-            void* found = nullptr;
-            reinterpret_cast<GetDeviceFn>(get_device_slot)(reading, &found);
-            if (found != nullptr)
-                device = found;
+    void** reading_vtable = nullptr;
+    if (reinterpret_cast<uintptr_t>(reading) >= 0x10000u)
+        std::memcpy(&reading_vtable, reading, sizeof(reading_vtable));
+
+    if (reading_vtable == nullptr || rt.reading_vt.vtable != reading_vtable) {
+        void** const verified_vt =
+            static_cast<void**>(game_input_detail::read_pointer(reading));
+        if (verified_vt != nullptr) {
+            void* const rel = game_input_detail::read_vtable_slot(verified_vt, 2u);
+            void* const dev = game_input_detail::read_vtable_slot(verified_vt, 6u);
+            void* const pad = game_input_detail::read_vtable_slot(verified_vt, 22u);
+            rt.reading_vt.vtable = verified_vt;
+            rt.reading_vt.release_slot =
+                (rel != nullptr && game_input_detail::executable_memory(rel)) ? rel : nullptr;
+            rt.reading_vt.get_device_slot =
+                (dev != nullptr && game_input_detail::executable_memory(dev)) ? dev : nullptr;
+            rt.reading_vt.gamepad_slot =
+                (pad != nullptr && game_input_detail::executable_memory(pad)) ? pad : nullptr;
+            reading_vtable = verified_vt;
+        } else {
+            reading_vtable = nullptr;
         }
     }
 
+    if (rt.device == nullptr && reading_vtable != nullptr &&
+        rt.reading_vt.get_device_slot != nullptr) {
+        using GetDeviceFn = void(WINAPI*)(void*, void**);
+        void* found = nullptr;
+        reinterpret_cast<GetDeviceFn>(rt.reading_vt.get_device_slot)(reading, &found);
+        if (found != nullptr)
+            rt.device = found;
+    }
+
     bool ok = false;
-    void* const gamepad_slot = game_input_detail::read_vtable_slot(reading_vtable, 22u);
-    if (reading_vtable != nullptr && gamepad_slot != nullptr &&
-        game_input_detail::executable_memory(gamepad_slot)) {
+    if (reading_vtable != nullptr && rt.reading_vt.gamepad_slot != nullptr) {
         struct RawGamepad {
             uint32_t buttons;
             float left_trigger;
@@ -613,7 +779,7 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
         static_assert(sizeof(RawGamepad) == 28u);
         RawGamepad raw{};
         using GamepadStateFn = bool(WINAPI*)(void*, RawGamepad*);
-        const auto get_gamepad = reinterpret_cast<GamepadStateFn>(gamepad_slot);
+        const auto get_gamepad = reinterpret_cast<GamepadStateFn>(rt.reading_vt.gamepad_slot);
         if (get_gamepad(reading, &raw)) {
             out.connected = true;
             out.buttons = raw.buttons;
@@ -626,12 +792,40 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
             ok = true;
         }
     }
-    game_input_detail::release_unknown(reading);
-    ReleaseSRWLockExclusive(&device_lock);
+
+    if (reading_vtable != nullptr && rt.reading_vt.release_slot != nullptr) {
+        using ReleaseFn = uint32_t(WINAPI*)(void*);
+        reinterpret_cast<ReleaseFn>(rt.reading_vt.release_slot)(reading);
+    } else {
+        game_input_detail::release_unknown(reading);
+    }
+
+    if (ok) {
+        rt.backoff_active = false;
+        rt.next_retry_ms = 0u;
+    } else {
+        rt.backoff_active = true;
+        rt.next_retry_ms = now_ms + kGameInputRetryBackoffMs;
+    }
+    ReleaseSRWLockExclusive(&rt.lock);
     return ok;
 }
 
 #else // !_WIN32
+
+[[nodiscard]] inline uint64_t game_input_virtual_query_count_for_tests() noexcept
+{
+    return 0u;
+}
+
+inline void reset_game_input_state_for_tests() noexcept
+{
+}
+
+inline void set_game_input_create_for_tests(void* create_fn) noexcept
+{
+    (void)create_fn;
+}
 
 struct GameInputPadState {
     bool connected = false;
