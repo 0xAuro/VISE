@@ -375,6 +375,13 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
 #define VISE_LUAU_SET_TEST_PAD \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_pad
 
+/* Offline test-host hook: flush any pending background vise.storage writes to disk
+ * before a test inspects the persisted JSON file. */
+typedef vise_status_t (VISE_CALL *vise_luau_flush_storage_fn)(void);
+
+#define VISE_LUAU_FLUSH_STORAGE \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_flush_storage
+
 /* DevBridge: evaluate a Luau expression or statement chunk on the script tick thread
  * with standard execution/memory budgets and print(...) capture.
  * timeout_ms == 0 defaults to 2000 ms; non-zero values are clamped to 50..10000 ms.

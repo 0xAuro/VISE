@@ -16277,6 +16277,21 @@ VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)
     return vise::luau::set_test_pad(control, value) ? VISE_OK : VISE_ERR_INVALID_ARG;
 }
 
+VISE_LUAU_FLUSH_STORAGE(void)
+{
+    ReentrantScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    bool ok = true;
+    if (runtime->active)
+        ok = runtime->active->flush_storage() && ok;
+    for (auto& entry : runtime->watched) {
+        if (entry.second.active)
+            ok = entry.second.active->flush_storage() && ok;
+    }
+    return ok ? VISE_OK : VISE_ERR_INTERNAL;
+}
+
 VISE_LUAU_DISPATCH_UI(int overlay_open)
 {
     ScopedLock lock(runtime_mutex);

@@ -576,6 +576,7 @@ struct Game {
     vise_luau_test_arg_fn test_arg = nullptr;
     vise_luau_set_test_key_fn set_test_key = nullptr; // null with an older plugin
     vise_luau_set_test_pad_fn set_test_pad = nullptr;
+    vise_luau_flush_storage_fn flush_storage = nullptr;
 
     // Every key up and the controller unplugged; afterwards only the tests press anything.
     void reset_input() const
@@ -1238,6 +1239,8 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
                 reply_error(game, "storage_read needs a script stem");
                 return;
             }
+            if (game.flush_storage != nullptr)
+                (void)game.flush_storage();
             const auto storage_path = vise::luau::resolve_storage_path(game.workspace, stem);
             if (!storage_path) {
                 reply_error(game, "invalid storage stem '" + stem + "'");
@@ -1831,6 +1834,7 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     game.test_arg = module.symbol<vise_luau_test_arg_fn>("vise_luau_test_arg");
     game.set_test_key = module.symbol<vise_luau_set_test_key_fn>("vise_luau_set_test_key");
     game.set_test_pad = module.symbol<vise_luau_set_test_pad_fn>("vise_luau_set_test_pad");
+    game.flush_storage = module.symbol<vise_luau_flush_storage_fn>("vise_luau_flush_storage");
     game.reset_input();
     const auto watch = module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
     const auto folder = utf8(workspace);
