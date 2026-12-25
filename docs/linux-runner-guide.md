@@ -275,9 +275,13 @@ If your PengVIn build produces a native Linux x86_64 ELF binary (`pengvin` or `p
    ```bash
    cd "$runner_dir"
    LD_PRELOAD="$PWD/libvise_core.so" ./xmem
+   # Nativ64, using the executable name from the installed release
+   LD_PRELOAD="$PWD/libvise_core.so" ./nativ64
    ```
 
    For a native runner started directly by Steam, use `LD_PRELOAD="/absolute/path/to/native-runner/libvise_core.so" %command%` in its launch options. When a wrapper starts the native binary, set the variable on the wrapper's `exec` invocation of the binary. The library uses its own directory as the VISE root. Set `VISE_ROOT_DIR` to an absolute directory containing the runtime assets if you store them separately.
+
+   Nativ64 uses the same deferred startup. For a single-threaded host that never calls `unshare` or `pthread_create`, add `VISE_LINUX_EAGER_WORKER=1` to the game process launch command. The preload log reports a matching title image or that it is still waiting for one.
 
 ### Managed native Linux installation
 
