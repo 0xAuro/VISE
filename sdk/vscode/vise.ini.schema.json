@@ -105,6 +105,11 @@
           "default": false,
           "description": "Automatically dismisses the startup title screen for both controller and keyboard players, including while the game window is unfocused in the background."
         },
+        "skip_intro_videos": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skips pre-world startup Bink videos (splash logos and the 4K intro) while leaving menu backgrounds and in-world TVs/cutscenes untouched. Automatically yields if the runner or another mod already intercepts Bink."
+        },
         "update_reminder": {
           "type": "boolean",
           "default": true,
