@@ -1290,8 +1290,9 @@ bool test_script_hook_watchdog_starts_once()
     std::atomic<uint64_t> hook_entries{0u};
     std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
     Watchdog watchdog(hook_entries, installed);
-    int ticks = 0;
-    const auto tick = [&] { ++ticks; };
+    std::atomic<uint64_t> total_ticks{0};
+    uint64_t ticks = 0;
+    const auto tick = [&] { ticks = total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u; };
     CHECK(watchdog.poll(deadline - ms(1)) == Decision::waiting);
     watchdog.dispatch_if_unentered(dispatch_lock, tick);
     CHECK(ticks == 0);
@@ -1398,6 +1399,9 @@ bool test_plugin_worker_watchdog_wakes_and_retires()
     // with plugin watching disabled and without a 20-second test delay.
     Watchdog watchdog(hook_entries, Clock::now() - Watchdog::grace_period);
     vise::offline::Core core;
+    g_perf_state_a = {};
+    vise::offline::Core::Plugin plugin(core);
+    CHECK(plugin.start(perf_entry_a) == VISE_OK);
     vise::offline::PluginManager manager(core);
     std::mutex mutex;
     std::condition_variable cv;
@@ -1405,17 +1409,18 @@ bool test_plugin_worker_watchdog_wakes_and_retires()
     std::vector<std::filesystem::path> requests;
     uint64_t ticks = 0u;
     uint64_t total = 0u;
-    static int starts = 0;
-    starts = 0;
+    std::string_view warning;
+    bool dispatched = false;
     std::thread worker([&] {
         total = vise::offline::run_plugin_worker(
             manager, {mutex, cv, stop, requests}, false, false, ms(1),
-            [&](double, uint64_t) {
+            [&](double dt, uint64_t) {
                 std::lock_guard lock(mutex);
+                dispatched = core.dispatch(dt) == VISE_OK;
                 ++ticks;
                 hook_entries.fetch_add(1u, std::memory_order_relaxed);
                 cv.notify_all();
-            }, [](auto) {}, [] {}, &watchdog, [] { ++starts; });
+            }, [](auto) {}, [] {}, &watchdog, [&] { warning = Watchdog::fallback_warning; });
     });
     std::unique_lock lock(mutex);
     const bool started = cv.wait_for(lock, std::chrono::seconds(2), [&] { return ticks != 0u; });
@@ -1429,7 +1434,8 @@ bool test_plugin_worker_watchdog_wakes_and_retires()
     CHECK(!repeated);
     CHECK(ticks == 1u);
     CHECK(total == 1u);
-    CHECK(starts == 1);
+    CHECK(warning == "script-thread hook installed but never entered after 20s; starting fallback worker tick loop");
+    CHECK(dispatched && g_perf_state_a.calls == 1u);
     return true;
 }
 

@@ -84,6 +84,7 @@
 #  define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
 #include <winhttp.h>
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <imgui.h>
@@ -173,6 +174,19 @@ void reset_runtime_tick_count() noexcept
 }
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+// Isolate SEH from the C++ installer frame so its RAII cleanup runs normally.
+HRESULT install_overlay_once(vise::core::Dx12ImGuiOverlay& overlay,
+                             const vise::core::Dx12ImGuiOverlay::Config& config) noexcept
+{
+    __try {
+        return overlay.install_auto_hook(config);
+    } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW
+                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        (void)_resetstkoflw();
+        return HRESULT_FROM_WIN32(ERROR_STACK_OVERFLOW);
+    }
+}
+
 // Graphics readiness and the menu's own install are checked by
 // wait_for_dx12_overlay_ready. This callback is only the boot gate.
 bool overlay_boot_settled() noexcept
@@ -185,6 +199,9 @@ bool overlay_boot_settled() noexcept
     obs.image_attached = g_matched_image_base.load(std::memory_order_acquire) != 0u;
     obs.runtime_active = g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE;
     obs.script_ticks = g_tick_count.load(std::memory_order_acquire);
+    if (!obs.script_ticks && GetModuleHandleW(L"gameoverlayrenderer64.dll") &&
+        GetModuleHandleW(L"shvi_core.dll"))
+        return false;
     obs.graphics_runtime_ready = true;
     obs.peer_install_pending = false;
     const int64_t started = g_overlay_boot_tick_ms.load(std::memory_order_acquire);
@@ -5158,9 +5175,10 @@ bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
 
 // For the first minute with the check on: how many ticks ran and how many
 // script contexts were passed over, every 10 s.
-void report_script_context_window(std::chrono::steady_clock::time_point now) noexcept
+void report_script_context_window(std::chrono::steady_clock::time_point now,
+                                  bool worker_fallback) noexcept
 {
-    if (!g_script_bridge.context_probe.load(std::memory_order_acquire))
+    if (!worker_fallback && !g_script_bridge.context_probe.load(std::memory_order_acquire))
         return;
     ++g_script_bridge.window_ticks;
     if (g_script_bridge.window_start == std::chrono::steady_clock::time_point{}) {
@@ -5199,6 +5217,14 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_start = now;
     g_script_bridge.window_ticks = 0u;
     g_script_bridge.window_passed = 0u;
+}
+
+void publish_script_dispatch(std::chrono::steady_clock::time_point now,
+                             bool worker_fallback) noexcept
+{
+    const auto ticks = g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    publish_runtime_tick_count(ticks);
+    report_script_context_window(now, worker_fallback);
 }
 
 bool pin_vise_core() noexcept;
@@ -5435,10 +5461,7 @@ void script_tick_detour(void* script_thread)
                             g_active_script_thread = 0u;
                             in_vise_tick = false;
 
-                            const uint64_t ticks =
-                                g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                            publish_runtime_tick_count(ticks);
-                            report_script_context_window(now);
+                            publish_script_dispatch(now, false);
                         }
                     }
                 }
@@ -10196,6 +10219,14 @@ private:
             vise::core::InlineHook script_hook{};
             bool using_script_thread_hook = false;
             std::optional<vise::core::ScriptHookWatchdog> script_hook_watchdog;
+            wchar_t launcher_path[MAX_PATH]{};
+            const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
+            const auto launcher_exe = launcher_length && launcher_length < MAX_PATH
+                ? std::filesystem::path(launcher_path) : std::filesystem::path{};
+            const auto host_prefix = [](const std::wstring& name, const wchar_t* prefix) {
+                return _wcsnicmp(name.c_str(), prefix, wcslen(prefix)) == 0;
+            };
+            const auto launcher_stem = launcher_exe.stem().wstring();
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
                 const auto& hook_cfg = *matched_profile->script_tick;
@@ -10274,12 +10305,17 @@ private:
                                         &hook_error,
                                         &g_script_bridge.original_interp)) {
                     using_script_thread_hook = true;
-                    // Never dispatch script fibers from the host worker thread while
-                    // the real script-thread inline hook is installed (#386): slow
-                    // boots (25-95s on shader compile / runner startup) enter the hook
-                    // legitimately once the world loads, and ticking off-thread without
-                    // a RAGE scrThread crashes native-calling plugins (e.g. Homestead)
-                    // and Luau scripts.
+                    // KittyGasm can leave this site unentered after boot (#268).
+                    // Other runners can legitimately take over 20s to enter it (#386).
+                    const auto is_kittygasm = [&](const std::wstring& name) {
+                        return host_prefix(name, L"kittygasm") || host_prefix(name, L"cnf-larp") ||
+                               host_prefix(name, L"cnf-kittygasm");
+                    };
+                    if (is_kittygasm(launcher_stem) || is_kittygasm(root_path.filename().wstring()) ||
+                        is_kittygasm(root_path.parent_path().filename().wstring())) {
+                        script_hook_watchdog.emplace(g_script_bridge.hook_entries,
+                                                     std::chrono::steady_clock::now());
+                    }
                     log(VISE_LOG_INFO,
                         "script-thread inline hook installed at " +
                             format_hex_u64(matched_base + hook_cfg.rva) +
@@ -10328,10 +10364,8 @@ private:
                 HWND reported_layer_window = nullptr;
             } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? anim_pose_bridge.api() : nullptr,
                                 wait_mutex_, wait_cv_};
-            wchar_t launcher_path[MAX_PATH]{};
-            const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
-            const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
-                ? "VISE (" + path_to_utf8(std::filesystem::path(launcher_path).filename()) + ")"
+            const std::string vicehook_layer = !launcher_exe.empty()
+                ? "VISE (" + path_to_utf8(launcher_exe.filename()) + ")"
                 : "VISE";
             std::filesystem::path resolved_log_path;
             {
@@ -10977,7 +11011,14 @@ private:
                                         stop, menu_install_pending, &overlay_boot_settled))
                                     return;
 
-                                const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
+                                const HRESULT overlay_hr = install_overlay_once(overlay, overlay_cfg);
+                                if (overlay_hr == HRESULT_FROM_WIN32(ERROR_STACK_OVERFLOW)) {
+                                    g_vicehook_overlay_blocked.store(true, std::memory_order_release);
+                                    core.set_overlay_enabled(false);
+                                    overlay_teardown.reset();
+                                    log(VISE_LOG_WARN, "DX12 overlay stack overflow; overlay disabled for session");
+                                    return;
+                                }
                                 if (SUCCEEDED(overlay_hr)) {
                                     if (overlay.wrapper_detected())
                                         log(VISE_LOG_WARN,
@@ -11166,10 +11207,12 @@ private:
                 if (script_hook_watchdog) {
                     // Carry the cadence and tick count across the handoff. The
                     // watchdog holds dispatch_lock until publication is complete.
-                    (void)g_script_bridge.scheduler.commit_dispatch(std::chrono::steady_clock::now());
-                    ticks = g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    const auto now = std::chrono::steady_clock::now();
+                    (void)g_script_bridge.scheduler.commit_dispatch(now);
+                    publish_script_dispatch(now, true);
+                } else {
+                    publish_runtime_tick_count(ticks);
                 }
-                publish_runtime_tick_count(ticks);
             };
             auto total_ticks = vise::offline::run_plugin_worker(
                 manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_,
@@ -11203,9 +11246,10 @@ private:
                         }
                         control.finish_reload();
                     }
-                }, script_hook_watchdog ? &*script_hook_watchdog : nullptr, [] {
-                    log_runtime_message(VISE_LOG_WARN,
-                        "script-thread hook installed but never entered after 20s; starting fallback worker tick loop");
+                }, script_hook_watchdog ? &*script_hook_watchdog : nullptr, [&] {
+                    log_runtime_message(VISE_LOG_WARN, vise::core::ScriptHookWatchdog::fallback_warning);
+                    log(VISE_LOG_WARN, "script ticks: worker fallback (interpreter at " +
+                                       format_hex_u32(matched_profile->script_tick->rva) + " was not entered)");
                 });
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
             if (overlay_install.joinable()) {

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 
 namespace vise::offline {
 
@@ -27,7 +28,7 @@ uint64_t run_plugin_worker(PluginManager& manager, PluginWorkerWait wait,
                            PluginManager::Clock::duration tick_interval,
                            Tick tick, PublishCounts publish_counts, CompatReload compat_reload = nullptr,
                            core::ScriptHookWatchdog* watchdog = nullptr,
-                           void (*on_watchdog_fallback)() = nullptr)
+                           const std::function<void()>& on_watchdog_fallback = {})
 {
     using Clock = PluginManager::Clock;
     using namespace std::chrono_literals;

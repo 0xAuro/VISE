@@ -13,6 +13,9 @@ public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto grace_period = std::chrono::seconds(20);
 
+    static constexpr const char* fallback_warning =
+        "script-thread hook installed but never entered after 20s; starting fallback worker tick loop";
+
     enum class Decision { waiting, start_fallback, fallback_running, retired };
 
     ScriptHookWatchdog(const std::atomic<uint64_t>& hook_entries,
