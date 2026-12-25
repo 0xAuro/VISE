@@ -52,13 +52,6 @@ bool ascii_iequals(std::string_view a, std::string_view b) noexcept
     return true;
 }
 
-bool ascii_istarts_with(std::string_view s, std::string_view prefix) noexcept
-{
-    if (s.size() < prefix.size())
-        return false;
-    return ascii_iequals(s.substr(0u, prefix.size()), prefix);
-}
-
 std::atomic<bool> g_world_entered{false};
 
 } // namespace
@@ -226,6 +219,13 @@ bool bink_skip_world_entered() noexcept
 #ifdef _WIN32
 
 namespace {
+
+bool ascii_istarts_with(std::string_view s, std::string_view prefix) noexcept
+{
+    if (s.size() < prefix.size())
+        return false;
+    return ascii_iequals(s.substr(0u, prefix.size()), prefix);
+}
 
 enum ExportIndex : size_t {
     kClose = 0,
