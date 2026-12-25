@@ -3942,9 +3942,13 @@ void Trainer::chaos_restore_weapons() {
             continue;
         }
         if ((slot.flags & chaos_logic::TouchGranted) != 0u) {
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
             inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
         }
         if ((slot.flags & chaos_logic::TouchCombat) != 0u) {
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
             inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
                             static_cast<int32_t>(chaos_logic::kCombatAbilityPoor));
             inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
@@ -4067,6 +4071,12 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
         if (chaos_logic::skip_ambient_ped(is_player, dead, population, in_vehicle)) {
             continue;
         }
+        const chaos_logic::TouchSlot* existing = chaos_rt_.find(ambient.lo, ambient.hi);
+        const uint8_t existing_flags = existing ? existing->flags : 0u;
+        const uint32_t best = inv_.call<uint32_t>(chaos_logic::kGetBestPedWeapon, ambient, false, false);
+        if (chaos_logic::chaos_ped_already_armed(existing_flags, best)) {
+            continue;
+        }
         const chaos_logic::ChaosWeapon& weapon = chaos_logic::pick_weapon(ambient.lo);
         if (!inv_.call<bool>(natives::hash::IS_WEAPON_VALID, weapon.key)) {
             continue;
@@ -4076,9 +4086,11 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
         }
         const bool owned = inv_.call<bool>(
             natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        bool armed = false;
         if (owned) {
             inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
                             static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+            armed = true;
         } else {
             int free_slot = -1;
             for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
@@ -4099,13 +4111,19 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
             if (free_slot >= 0) {
                 scarlett::AsyncEntityTask& slot = chaos_gives_[static_cast<std::size_t>(free_slot)];
                 slot = {};
-                if (scarlett::submit_give_item_task(inv_, ambient, weapon.key, weapon.ammo, slot)) {
+                if (scarlett::submit_give_item_task(
+                        inv_, ambient, weapon.key, chaos_logic::kChaosGiveItemCount, slot)) {
                     (void)chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchGranted);
+                    armed = true;
                     if (scarlett::async_entity_task_pinned(slot)) {
                         (void)scarlett::retire_async_entity_task(slot);
                     }
                 }
             }
+        }
+        if (armed) {
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, true);
+            inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, true);
         }
         inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
                         static_cast<int32_t>(chaos_logic::kCombatAbilityProfessional));
@@ -4128,6 +4146,8 @@ void Trainer::chaos_restore_arm() {
         if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
             continue;
         }
+        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, false);
+        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, false);
         inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
     }
     chaos_rt_.clear_mask(chaos_logic::TouchArmed);
@@ -4167,8 +4187,10 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
         if (chaos_logic::skip_ambient_ped(is_player, dead, population, in_vehicle)) {
             continue;
         }
+        const chaos_logic::TouchSlot* existing = chaos_rt_.find(ambient.lo, ambient.hi);
+        const uint8_t existing_flags = existing ? existing->flags : 0u;
         const uint32_t best = inv_.call<uint32_t>(chaos_logic::kGetBestPedWeapon, ambient, false, false);
-        if (!chaos_logic::weapon_is_unarmed(best)) {
+        if (chaos_logic::chaos_ped_already_armed(existing_flags, best)) {
             continue;
         }
         const chaos_logic::ChaosWeapon& weapon = chaos_logic::pick_weapon(ambient.lo);
@@ -4204,7 +4226,8 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
             if (free_slot >= 0) {
                 scarlett::AsyncEntityTask& slot = chaos_gives_[static_cast<std::size_t>(free_slot)];
                 slot = {};
-                if (scarlett::submit_give_item_task(inv_, ambient, weapon.key, weapon.ammo, slot)) {
+                if (scarlett::submit_give_item_task(
+                        inv_, ambient, weapon.key, chaos_logic::kChaosGiveItemCount, slot)) {
                     granted = true;
                     if (scarlett::async_entity_task_pinned(slot)) {
                         (void)scarlett::retire_async_entity_task(slot);
@@ -4215,6 +4238,8 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
         if (!granted || !chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchArmed)) {
             continue;
         }
+        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, ambient, true);
+        inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, ambient, true);
         chaos_rt_.arm_armed = true;
         ++applied;
     }
@@ -4835,7 +4860,8 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         prev_veh_god_ = true;
     }
 
-    // Auto-Repair (silently repairs chassis, burst tyres, and normalized [0..1] part health every ~0.5s when damaged)
+    // Auto-Repair (silently repairs chassis, detached bumpers/doors/parts, burst tyres,
+    // and normalized [0..1] part health every ~0.5s when damaged — including alongside god_mode)
     if (vst.auto_repair || vst.god_mode) {
         veh_repair_timer_ += dt;
         if (veh_repair_timer_ >= 0.5) {
@@ -4855,12 +4881,32 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 damaged = (!std::isfinite(eng) || eng < 0.995f) ||
                           (!std::isfinite(body) || body < 0.995f) ||
                           (!std::isfinite(tank) || tank < 0.995f);
+                if (!damaged) {
+                    const int32_t broken_parts =
+                        inv_.call<int32_t>(natives::hash::GET_VEHICLE_NUM_OF_BROKEN_OFF_PARTS, veh);
+                    const float body_dmg =
+                        inv_.call<float>(natives::hash::GET_VEHICLE_BODY_DAMAGE_LEVEL, veh);
+                    damaged = (broken_parts > 0) ||
+                              (std::isfinite(body_dmg) && body_dmg > 0.005f);
+                }
+                if (!damaged) {
+                    for (int32_t door = 0; door < 6; ++door) {
+                        if (inv_.call<bool>(natives::hash::IS_VEHICLE_DOOR_DAMAGED, veh, door) ||
+                            inv_.call<bool>(natives::hash::IS_VEHICLE_DOOR_BROKEN, veh, door)) {
+                            damaged = true;
+                            break;
+                        }
+                    }
+                }
             }
             if (damaged) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_FIXED, veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, veh, 1.0f);
+                if (vst.god_mode) {
+                    apply_vehicle_godmode_flags(inv_, veh, true);
+                }
                 // SET_VEHICLE_FIXED can reset vehicle physics/rig state in 1.0.2.1; re-sync handling & stance once.
                 ext.handling_tracker.invalidate_on_vehicle_exit();
             }

@@ -7813,6 +7813,10 @@ void test_wave6_bookmarks_fun_and_input_suppression() {
         float engine_health = 1.0f;
         float body_health = 1.0f;
         float tank_health = 1.0f;
+        int32_t broken_off_parts = 0;
+        float body_damage_level = 0.0f;
+        uint32_t door_damaged_mask = 0u;
+        uint32_t door_broken_mask = 0u;
         bool load_scene_started = false;
         std::vector<Wave6Call> calls;
 
@@ -7868,6 +7872,16 @@ void test_wave6_bookmarks_fun_and_input_suppression() {
                 ret_f32(st->body_health);
             } else if (hash == natives::hash::GET_VEHICLE_PETROL_TANK_HEALTH) {
                 ret_f32(st->tank_health);
+            } else if (hash == natives::hash::GET_VEHICLE_NUM_OF_BROKEN_OFF_PARTS) {
+                ret_u64(static_cast<uint64_t>(static_cast<uint32_t>(st->broken_off_parts)));
+            } else if (hash == natives::hash::GET_VEHICLE_BODY_DAMAGE_LEVEL) {
+                ret_f32(st->body_damage_level);
+            } else if (hash == natives::hash::IS_VEHICLE_DOOR_DAMAGED) {
+                const uint32_t door = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 99u;
+                ret_u64((door < 6u && ((st->door_damaged_mask & (1u << door)) != 0u)) ? 1u : 0u);
+            } else if (hash == natives::hash::IS_VEHICLE_DOOR_BROKEN) {
+                const uint32_t door = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 99u;
+                ret_u64((door < 6u && ((st->door_broken_mask & (1u << door)) != 0u)) ? 1u : 0u);
             } else if (hash == natives::hash::LOAD_SCENE_START_SPHERE) {
                 st->load_scene_started = true;
                 ret_u64(1u);
@@ -7978,19 +7992,64 @@ void test_wave6_bookmarks_fun_and_input_suppression() {
         CHECK(r_invis != nullptr && r_invis->on_toggle);
 
         // Auto-Repair: skips SET_VEHICLE_FIXED when undamaged, repairs every ~0.5s when damaged.
+        // Note: on_script_tick clamps dt to 0.25s, so two 0.25s ticks advance the 0.5s repair timer.
+        const auto step_repair_window = [&]() {
+            trainer.on_script_tick(0.25);
+            trainer.on_script_tick(0.25);
+        };
         r_autorep->on_toggle(true);
         mock.engine_health = 1.0f;
         mock.body_health = 1.0f;
         mock.tank_health = 1.0f;
         mock.calls.clear();
-        trainer.on_script_tick(0.6);
+        step_repair_window();
         CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 0u);
 
         mock.engine_health = 0.45f;
         mock.calls.clear();
-        trainer.on_script_tick(0.6);
+        step_repair_window();
         CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 1u);
         CHECK(count_calls(natives::hash::SET_VEHICLE_ENGINE_HEALTH) >= 1u);
+
+        // Detached bumper (broken_off_parts > 0) repairs even when health floats stay 1.0f & god_mode is ON.
+        const MenuRow* r_vgod = find_row(veh_page, "Vehicle God Mode");
+        CHECK(r_vgod != nullptr && r_vgod->on_toggle);
+        r_vgod->on_toggle(true);
+        mock.engine_health = 1.0f;
+        mock.body_health = 1.0f;
+        mock.tank_health = 1.0f;
+        mock.broken_off_parts = 1;
+        mock.calls.clear();
+        step_repair_window();
+        CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 1u);
+        CHECK(count_calls(natives::hash::SET_VEHICLE_STRONG) >= 1u);
+        mock.broken_off_parts = 0;
+
+        // Damaged / broken door or body damage level also triggers SET_VEHICLE_FIXED at 1.0f health.
+        mock.door_broken_mask = (1u << 1u);
+        mock.calls.clear();
+        step_repair_window();
+        CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 1u);
+        mock.door_broken_mask = 0u;
+
+        mock.door_damaged_mask = (1u << 0u);
+        mock.calls.clear();
+        step_repair_window();
+        CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 1u);
+        mock.door_damaged_mask = 0u;
+
+        mock.body_damage_level = 0.25f;
+        mock.calls.clear();
+        step_repair_window();
+        CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 1u);
+        mock.body_damage_level = 0.0f;
+
+        // Clean vehicle with both auto_repair & god_mode skips SET_VEHICLE_FIXED.
+        mock.calls.clear();
+        step_repair_window();
+        CHECK(count_calls(natives::hash::SET_VEHICLE_FIXED) == 0u);
+
+        r_vgod->on_toggle(false);
         r_autorep->on_toggle(false);
 
         // Horn Boost toggle flips state cleanly and respects menu_open state.
@@ -16066,6 +16125,7 @@ void test_world_chaos_menu() {
         vise::NativeHandle ambient{0xA11BULL, 0x3ULL};
         int32_t wanted_level = 1;
         bool weapon_owned = true;
+        uint32_t best_weapon = 0u;
         NearbyBlob vehicles{};
         NearbyBlob peds{};
         std::vector<RecordedCall> calls;
@@ -16166,6 +16226,10 @@ void test_world_chaos_menu() {
                     break;
                 case natives::hash::HAS_PED_GOT_WEAPON:
                     ret_bool(st->weapon_owned);
+                    break;
+                case chaos_logic::kGetBestPedWeapon:
+                    nc->returns[0] = st->best_weapon;
+                    nc->return_count = 1u;
                     break;
                 default:
                     break;
@@ -16321,7 +16385,11 @@ void test_world_chaos_menu() {
     const RecordedCall* equip = last_call(natives::hash::SET_CURRENT_PED_WEAPON);
     const RecordedCall* fight = last_call(natives::hash::SET_PED_COMBAT_ABILITY);
     const RecordedCall* attr = last_call(natives::hash::SET_PED_COMBAT_ATTRIBUTES);
+    const RecordedCall* inf_ammo = last_call(natives::hash::SET_PED_INFINITE_AMMO_ALL);
+    const RecordedCall* inf_clip = last_call(natives::hash::SET_PED_INFINITE_AMMO_CLIP);
     CHECK(equip && equip->arg_count == 8u && equip->args[0] == mock.ambient.lo && equip->args[2] == 0x42A2194Au);
+    CHECK(inf_ammo && inf_ammo->arg_count == 3u && inf_ammo->args[0] == mock.ambient.lo && inf_ammo->args[2] == 1u);
+    CHECK(inf_clip && inf_clip->arg_count == 3u && inf_clip->args[0] == mock.ambient.lo && inf_clip->args[2] == 1u);
     CHECK(fight && fight->arg_count == 3u && static_cast<int32_t>(fight->args[2]) == 2);
     CHECK(attr && attr->arg_count == 4u && static_cast<int32_t>(attr->args[2]) == 7 && attr->args[3] == 1u);
     CHECK(count_hash(natives::hash::GIVE_ITEM_TO_PED_ASYNC) == 0);
@@ -16393,6 +16461,20 @@ void test_world_chaos_menu() {
     const int after_weapon_off = chaos_calls();
     for (int i = 0; i < 8; ++i) trainer.on_script_tick(0.016);
     CHECK(chaos_calls() == after_weapon_off);
+
+    // Already-armed ambient peds are skipped so they never receive duplicate weapon drops.
+    mock.weapon_owned = true;
+    mock.best_weapon = chaos_logic::kChaosWeapons[0].key;
+    mock.calls.clear();
+    weapons->on_toggle(true);
+    trainer.on_script_tick(0.016);
+    CHECK(count_hash(natives::hash::SET_CURRENT_PED_WEAPON) == 0);
+    CHECK(count_hash(natives::hash::GIVE_ITEM_TO_PED_ASYNC) == 0);
+    CHECK(count_hash(natives::hash::SET_PED_INFINITE_AMMO_ALL) == 0);
+    CHECK(count_hash(natives::hash::SET_PED_COMBAT_ABILITY) == 0);
+    weapons->on_toggle(false);
+    trainer.on_script_tick(0.016);
+    mock.best_weapon = 0u;
 
     floor->on_int(4);
     cops->on_choice(3);

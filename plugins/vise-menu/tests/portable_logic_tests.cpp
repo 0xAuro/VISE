@@ -5956,6 +5956,13 @@ void test_world_chaos_logic() {
     const ChaosWeapon& again = pick_weapon(kChaosWeapons.size());
     CHECK(again.key == first.key);
     CHECK(pick_weapon(11u).key == kChaosWeapons[11].key);
+    CHECK(kChaosGiveItemCount == 1);
+    CHECK(!chaos_ped_already_armed(0u, 0u));
+    CHECK(!chaos_ped_already_armed(0u, kUnarmedWeapon));
+    CHECK(!chaos_ped_already_armed(TouchCombat, kUnarmedWeapon));
+    CHECK(chaos_ped_already_armed(TouchGranted, 0u));
+    CHECK(chaos_ped_already_armed(TouchArmed, kUnarmedWeapon));
+    CHECK(chaos_ped_already_armed(0u, kChaosWeapons[0].key));
     for (const ChaosWeapon& weapon : kChaosWeapons) {
         bool found = false;
         for (const auto& entry : vise_menu::kWeaponCatalog) {

@@ -16,6 +16,8 @@ inline constexpr double kSweepIntervalSec = 0.75;
 inline constexpr double kMaxTickStepSec = 0.25;
 inline constexpr int kMaxDriversPerSweep = 8;
 inline constexpr int kMaxWeaponPedsPerSweep = 6;
+// VI_GIVE_ITEM_TO_PED_ASYNC's count argument is item quantity (copies), NOT reserve ammo.
+inline constexpr int kChaosGiveItemCount = 1;
 inline constexpr int kNearbyReadCap = 24;
 inline constexpr int kMaxTracked = 32;
 
@@ -700,6 +702,12 @@ struct Runtime {
     return weapon == 0u || weapon == kUnarmedWeapon;
 }
 
+// Skip peds that already received a weapon from chaos sweeps or already carry a firearm.
+[[nodiscard]] inline bool chaos_ped_already_armed(uint8_t touch_flags, uint32_t best_weapon) noexcept {
+    return ((touch_flags & static_cast<uint8_t>(TouchGranted | TouchArmed)) != 0u) ||
+           !weapon_is_unarmed(best_weapon);
+}
+
 [[nodiscard]] inline AmbushPlan plan_ambush(int rate) noexcept {
     AmbushPlan plan{};
     const int clamped = clamp_ambush(rate);
@@ -787,6 +795,7 @@ static_assert((kAggressiveDriveStyle & 0x83u) == 0u);
 static_assert((kAggressiveDriveStyle & 0x200u) == 0x200u);
 static_assert((kAggressiveDriveStyle & 0x80000u) == 0x80000u);
 static_assert(kChaosWeapons.size() == 24u);
+static_assert(kChaosGiveItemCount == 1);
 static_assert(kSpeedPresets.size() == 4u);
 static_assert(kAmbushBatch[1] == 1 && kAmbushBatch[3] == 4);
 static_assert(kFlagOpenDoorArmIk == 13 && kFlagAllowEntryInterrupt == 44);
