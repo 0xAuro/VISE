@@ -485,6 +485,45 @@ struct PaintModItem {
 // carrying `trait_id` (e.g. kTraitWindowTint = 0x86, kTraitPlateStyle = 0x49).
 [[nodiscard]] std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept;
 
+struct LiveVehiclePreset {
+    uint32_t preset_hash = 0u;
+    uint32_t make_item_hash = 0u;
+};
+
+// Pure helper: drops zero hashes, deduplicates by preset_hash (keeping first non-zero
+// make_item_hash), and sorts ascending by preset_hash for deterministic UI display.
+[[nodiscard]] inline std::vector<LiveVehiclePreset> normalize_live_vehicle_presets(
+    std::vector<LiveVehiclePreset> items) {
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [](const LiveVehiclePreset& e) { return e.preset_hash == 0u; }),
+                items.end());
+    std::sort(items.begin(), items.end(), [](const LiveVehiclePreset& a, const LiveVehiclePreset& b) {
+        if (a.preset_hash != b.preset_hash) {
+            return a.preset_hash < b.preset_hash;
+        }
+        return a.make_item_hash > b.make_item_hash;
+    });
+    std::vector<LiveVehiclePreset> out;
+    out.reserve(items.size());
+    for (const auto& entry : items) {
+        if (!out.empty() && out.back().preset_hash == entry.preset_hash) {
+            if (out.back().make_item_hash == 0u && entry.make_item_hash != 0u) {
+                out.back().make_item_hash = entry.make_item_hash;
+            }
+            continue;
+        }
+        out.push_back(entry);
+    }
+    return out;
+}
+
+// SEH-guarded runtime enumerator walking g_VehiclePresetCatalog (0x0A922F18) relative to
+// g_ItemDatabaseBase (0x0AB83EC0), discovering all loaded vehicle presets (including story /
+// standout / uncatalogued variants not listed in factory_versions.hpp). Offline-safe.
+[[nodiscard]] std::vector<LiveVehiclePreset> enumerate_live_vehicle_presets(
+    const natives::Invoker& inv,
+    size_t max_entries = 8192u) noexcept;
+
 // ---------------------------------------------------------------------------
 // Verified 1.0.2.1 Radio & AnimPostFX Hashes
 // ---------------------------------------------------------------------------

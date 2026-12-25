@@ -76,6 +76,7 @@ constexpr uintptr_t kRvaPedLockComp             = 0x051CCAF0u; // CPed* -> PedLo
 constexpr uintptr_t kRvaPedLockTableRemove      = 0x019D0A70u; // LockTable::Remove(lock_table, kind, packed_key64)
 constexpr uintptr_t kRvaItemDatabaseBase     = 0x0AB83EC0u;
 constexpr uintptr_t kRvaModItemCatalog       = 0x0AB83EB8u;
+constexpr uintptr_t kRvaVehiclePresetCatalog = 0x0A922F18u;
 constexpr uintptr_t kRvaModelSlotArray       = 0x076D5C98u;
 constexpr uintptr_t kRvaModelSlotStride      = 0x076D5CA0u;
 constexpr uintptr_t kRvaModelMaxSlots        = 0x076D5CA8u;
@@ -2659,14 +2660,14 @@ struct ModItemIndex {
     uint32_t count = 0;
 };
 
-ModItemIndex read_mod_item_index() noexcept {
+ModItemIndex read_item_catalog_index(uintptr_t catalog_rva) noexcept {
     ModItemIndex index{};
     const uintptr_t base = game_image_base();
     uintptr_t catalog = 0;
     uint32_t capacity = 0;
     constexpr uint32_t kMaxCatalogEntries = 1u << 20;
     if (base == 0u ||
-        !safe_read(base + kRvaModItemCatalog, catalog) || catalog < 0x10000u ||
+        !safe_read(base + catalog_rva, catalog) || catalog < 0x10000u ||
         !safe_read(base + kRvaItemDatabaseBase, index.heap) || index.heap < 0x10000u ||
         !safe_read(catalog + 0x10u, capacity) ||
         !safe_read(catalog + 0x14u, index.count) ||
@@ -2676,6 +2677,10 @@ ModItemIndex read_mod_item_index() noexcept {
         return {};
     }
     return index;
+}
+
+ModItemIndex read_mod_item_index() noexcept {
+    return read_item_catalog_index(kRvaModItemCatalog);
 }
 
 uintptr_t read_mod_item(const ModItemIndex& index,
@@ -2811,6 +2816,39 @@ std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
         out.clear();
     }
     return out;
+}
+
+std::vector<LiveVehiclePreset> enumerate_live_vehicle_presets(const natives::Invoker& inv,
+                                                              size_t max_entries) noexcept {
+    std::vector<LiveVehiclePreset> raw;
+    const auto index = read_item_catalog_index(kRvaVehiclePresetCatalog);
+    if (index.count == 0u || max_entries == 0u) {
+        return raw;
+    }
+    ReadableRegionCache offset_cache{};
+    ReadableRegionCache heap_cache{};
+    try {
+        const size_t limit = std::min<size_t>(index.count, max_entries);
+        raw.reserve(limit);
+        for (uint32_t i = 0u; i < index.count && raw.size() < limit; ++i) {
+            const uintptr_t entry = read_mod_item(index, i, offset_cache, heap_cache);
+            if (entry == 0u) {
+                continue;
+            }
+            uint32_t preset_hash = 0u;
+            if (!safe_read_cached(entry + 0x20u, preset_hash, heap_cache) || preset_hash == 0u) {
+                continue;
+            }
+            uint32_t make_item = 0u;
+            if (inv.ready()) {
+                make_item = inv.call<uint32_t>(natives::hash::GET_VEHICLE_PRESET_MAKE_ITEM, preset_hash);
+            }
+            raw.push_back(LiveVehiclePreset{preset_hash, make_item});
+        }
+        return normalize_live_vehicle_presets(std::move(raw));
+    } catch (...) {
+        return {};
+    }
 }
 
 std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv) noexcept {

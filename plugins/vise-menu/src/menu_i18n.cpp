@@ -1267,6 +1267,18 @@ std::string zh_menu_fields(std::string_view key) {
     if (auto x = between("", " | Spawn this factory preset. The picture shows the base model."); !x.empty()) {
         return std::string(x) + " · 生成此原厂预设（预览图显示基础车型）。";
     }
+    if (auto x = between("", " | Spawn standout vehicle variant."); !x.empty()) {
+        return std::string(x) + " · 生成此特色载具变体。";
+    }
+    if (auto x = between("STANDOUT & NAMED VARIANTS (", ")"); !x.empty()) {
+        return "特色与命名变体 (" + std::string(x) + ")";
+    }
+    if (auto x = between("Standout & Named Variants (", ")"); !x.empty()) {
+        return "特色与命名变体 (" + std::string(x) + ")";
+    }
+    if (auto x = between("Browse all ", " curated wrapped, special, emergency, military, and service preset variants."); !x.empty()) {
+        return "浏览全部 " + std::string(x) + " 款精选涂装、特殊、警用、军用与服务载具预设变体。";
+    }
     if (auto x = between("", " | Choose a factory preset."); !x.empty()) {
         return std::string(x) + " · 选择原厂预设。";
     }

@@ -7033,6 +7033,19 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(emergency_page.rows.size() == 68u);
         CHECK(find_row(emergency_page, "Police Montagne") != nullptr);
         CHECK(find_row(emergency_page, "Police Lowline 6") != nullptr);
+
+        // Standout & Named Variants + Live Preset Catalog pages (#454)
+        CHECK(find_row(spawner, "Standout & Named Variants (80)") != nullptr);
+        CHECK(find_row(spawner, "Live Preset Catalog (Runtime)") != nullptr);
+        const MenuPage standout = trainer.build_page("veh_standout_variants");
+        CHECK(standout.searchable && standout.rows.size() == 81u);
+        CHECK(find_row(standout, "Invetero Coquette D10 (Wrapped 1)") != nullptr);
+        CHECK(find_row(standout, "Gruppe Sechs Stockade") != nullptr);
+        const MenuPage live_presets = trainer.build_page("veh_live_presets");
+        CHECK(live_presets.searchable);
+        CHECK(find_row(live_presets, "Apply Preset by 0xHash (Current Vehicle)") != nullptr);
+        CHECK(find_row(live_presets, "Scan Live Vehicle Preset Catalog") != nullptr);
+        CHECK(find_row(live_presets, "Unlisted / Standout Presets Only") != nullptr);
         const MenuPage service_page = trainer.build_page("veh_cat_service");
         CHECK(service_page.rows.size() == 12u);
         CHECK(find_row(service_page, "Stanier G2 Taxi 3") != nullptr);

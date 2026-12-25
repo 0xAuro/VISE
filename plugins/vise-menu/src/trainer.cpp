@@ -6032,6 +6032,32 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
     notify((spawn_beside ? "Cloning " : "Loading ") + display_name + "...");
 }
 
+void Trainer::apply_vehicle_preset_to_current(uint32_t preset_hash, const std::string& label) {
+    if (!inv_.ready()) {
+        notify("Natives unavailable");
+        return;
+    }
+    if (preset_hash == 0u) {
+        notify("Enter a non-zero 32-bit preset hash (e.g. 0x1AF8E89A)");
+        return;
+    }
+    const auto ped = get_player_ped();
+    const auto veh = get_player_vehicle(ped);
+    if (!veh.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
+        notify("Sit in a vehicle first");
+        return;
+    }
+    vise::NativeCall preset_call{};
+    preset_call.push_handle(veh);
+    preset_call.push_u32(preset_hash);
+    const bool ok = apply_vehicle_kit(preset_hash,
+        [&](uint32_t part) { return inv_.call<bool>(natives::hash::IS_MOD_INSTALLED_ON_VEHICLE, veh, part); },
+        [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
+        [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, part, false); });
+    const std::string tag = label.empty() ? format_hash32(preset_hash) : label;
+    notify(ok ? ("Applied preset: " + tag) : ("Preset rejected on this vehicle: " + tag));
+}
+
 void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     if (pending_spawn_.phase == SpawnPhase::Idle) {
         return;
@@ -10903,6 +10929,8 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "veh_handling")    return build_vehicle_handling_page();
     if (menu_id == "veh_spawner")     return build_vehicle_spawner_page();
     if (menu_id == "veh_versions" || menu_id.starts_with("veh_versions_")) return build_vehicle_versions_page(menu_id);
+    if (menu_id == "veh_standout_variants") return build_vehicle_standout_variants_page();
+    if (menu_id == "veh_live_presets")      return build_vehicle_live_presets_page();
     if (menu_id == "veh_favorites")   return build_vehicle_favorites_page();
     if (menu_id == "veh_recent")      return build_vehicle_recent_page();
     if (menu_id == "veh_search")      return build_vehicle_search_page();
@@ -14140,6 +14168,170 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
     return page;
 }
 
+MenuPage Trainer::build_vehicle_standout_variants_page() {
+    MenuPage page{};
+    page.id = "veh_standout_variants";
+    page.searchable = true;
+    page.subtitle = "STANDOUT & NAMED VARIANTS (" + std::to_string(kVehicleVariants.size()) + ")";
+    page.rows.reserve(kVehicleVariants.size() + 1u);
+    page.rows.push_back(make_search_trigger("Filter Standout Variants (/ or Ctrl+F)",
+                                            "Search wrapped, police, military, taxi, and named preset variants."));
+    VehicleFavoritesStore fav_snapshot;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_snapshot = favorites_;
+    }
+    for (const auto& variant : kVehicleVariants) {
+        auto row = make_vehicle_spawn_row(variant.model, variant.display,
+                                          fav_snapshot.is_favorite(variant.model), variant.preset_hash);
+        const auto code = format_hash32(variant.preset_hash);
+        row.id = make_row_id("veh_standout_variants", code);
+        row.description = std::string(variant.model) + " | " + code + " | Spawn standout vehicle variant.";
+        page.rows.push_back(std::move(row));
+    }
+    return page;
+}
+
+MenuPage Trainer::build_vehicle_live_presets_page() {
+    std::vector<scarlett::LiveVehiclePreset> presets;
+    bool scanned = false;
+    bool unlisted_only = true;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        presets = live_vehicle_presets_cache_;
+        scanned = live_vehicle_presets_scanned_;
+        unlisted_only = live_vehicle_presets_unlisted_only_;
+    }
+
+    MenuPage page{};
+    page.id = "veh_live_presets";
+    page.searchable = true;
+    page.subtitle = "LIVE PRESET CATALOG (RUNTIME)";
+    page.rows.push_back(make_search_trigger("Filter Runtime Presets (/ or Ctrl+F)",
+                                            "Search discovered preset hashes from g_VehiclePresetCatalog."));
+    page.rows.push_back(make_text_input(
+        "Apply Preset by 0xHash (Current Vehicle)",
+        "Enter any 32-bit 0xPresetHash from g_VehiclePresetCatalog to apply onto your current vehicle via _APPLY_VEHICLE_PRESET_BY_HASH.",
+        "0xPRESET",
+        [this](const std::string& raw) {
+            uint32_t preset_hash = 0u;
+            if (!parse_preset_hash32(raw, preset_hash)) {
+                notify("Enter a 32-bit 0xPresetHash (e.g. 0x1AF8E89A)");
+                return;
+            }
+            enqueue([this, preset_hash]() {
+                apply_vehicle_preset_to_current(preset_hash, format_hash32(preset_hash));
+            });
+        }));
+    page.rows.push_back(make_action(
+        "Scan Live Vehicle Preset Catalog",
+        "Walk live 1.0.2.1 g_VehiclePresetCatalog (0x0A922F18) to discover runtime presets, including story and standout variants.",
+        [this]() {
+            enqueue([this]() {
+                auto found = scarlett::enumerate_live_vehicle_presets(inv_);
+                const size_t total = found.size();
+                size_t unlisted = 0u;
+                for (const auto& entry : found) {
+                    const factory::Model* fm = nullptr;
+                    const factory::Version* fv = nullptr;
+                    if (!find_vehicle_variant_by_preset(entry.preset_hash) &&
+                        !factory::find_version_by_preset(entry.preset_hash, fm, fv)) {
+                        ++unlisted;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    live_vehicle_presets_cache_ = std::move(found);
+                    live_vehicle_presets_scanned_ = true;
+                }
+                if (total == 0u) {
+                    notify("No runtime vehicle presets found (game catalog not loaded yet)");
+                } else {
+                    notify("Found " + std::to_string(total) + " live preset(s) (" +
+                           std::to_string(unlisted) + " unlisted / standout)");
+                }
+            });
+        }));
+    page.rows.push_back(make_toggle(
+        "Unlisted / Standout Presets Only",
+        "Show only runtime presets absent from the static Factory Versions and Named Variants lists.",
+        unlisted_only,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            live_vehicle_presets_unlisted_only_ = v;
+        }));
+
+    if (!scanned) {
+        page.rows.push_back(make_section("NOT SCANNED YET"));
+        page.rows.push_back(make_action(
+            "Press 'Scan Live Vehicle Preset Catalog' above",
+            "Reads g_VehiclePresetCatalog directly from GTA VI 1.0.2.1 memory, or enter a model:0xPresetHash in Spawn by Name / 0xHash.",
+            {},
+            "IDLE"));
+        return page;
+    }
+
+    std::vector<scarlett::LiveVehiclePreset> shown;
+    shown.reserve(presets.size());
+    for (const auto& entry : presets) {
+        const factory::Model* fm = nullptr;
+        const factory::Version* fv = nullptr;
+        const bool known = find_vehicle_variant_by_preset(entry.preset_hash) != nullptr ||
+                           factory::find_version_by_preset(entry.preset_hash, fm, fv);
+        if (unlisted_only && known) {
+            continue;
+        }
+        shown.push_back(entry);
+    }
+
+    page.rows.push_back(make_section(
+        (unlisted_only ? "UNLISTED RUNTIME PRESETS (" : "ALL LIVE PRESETS (") +
+        std::to_string(shown.size()) + " / " + std::to_string(presets.size()) + ")"));
+    if (shown.empty()) {
+        page.rows.push_back(make_action(
+            "No matching presets",
+            unlisted_only
+                ? "All scanned presets are already in Factory Versions / Named Variants. Disable the filter above to list all."
+                : "No entries found in g_VehiclePresetCatalog.",
+            {},
+            "0"));
+        return page;
+    }
+
+    for (const auto& entry : shown) {
+        const std::string code = format_hash32(entry.preset_hash);
+        const factory::Model* fm = nullptr;
+        const factory::Version* fv = nullptr;
+        std::string label = "Runtime Preset " + code;
+        std::string right = "UNLISTED";
+        std::string desc = code + " | Apply to your current vehicle via _APPLY_VEHICLE_PRESET_BY_HASH.";
+        if (const auto* variant = find_vehicle_variant_by_preset(entry.preset_hash)) {
+            label = variant->display;
+            right = variant->model;
+            desc = std::string(variant->model) + " | " + code + " | Apply variant preset to your current vehicle.";
+        } else if (factory::find_version_by_preset(entry.preset_hash, fm, fv) && fm && fv) {
+            label = fv->display;
+            right = fm->model;
+            desc = std::string(fm->model) + " | " + code + " | Apply factory preset to your current vehicle.";
+        } else if (entry.make_item_hash != 0u) {
+            desc = code + " | Make item " + format_hash32(entry.make_item_hash) +
+                   " | Unlisted runtime preset; apply to your current vehicle.";
+        }
+        auto row = make_action(
+            label,
+            desc,
+            [this, hash = entry.preset_hash, label]() {
+                enqueue([this, hash, label]() {
+                    apply_vehicle_preset_to_current(hash, label);
+                });
+            },
+            right);
+        row.id = make_row_id("veh_live_presets", code);
+        page.rows.push_back(std::move(row));
+    }
+    return page;
+}
+
 void Trainer::ensure_installed_addons_loaded() {
     if (!installed_addons_loaded_) {
         reload_installed_addons();
@@ -14333,19 +14525,33 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "veh_search"));
     p.rows.push_back(make_submenu("Factory Versions (" + std::to_string(std::size(factory::versions)) + ")",
         "Browse factory presets by model. The pictures show the base vehicles.", "veh_versions"));
+    p.rows.push_back(make_submenu(
+        "Standout & Named Variants (" + std::to_string(kVehicleVariants.size()) + ")",
+        "Browse all " + std::to_string(kVehicleVariants.size()) + " curated wrapped, special, emergency, military, and service preset variants.",
+        "veh_standout_variants"));
+    p.rows.push_back(make_submenu(
+        "Live Preset Catalog (Runtime)",
+        "Scan GTA VI's live g_VehiclePresetCatalog for unlisted/story variants or apply any 0xPresetHash to your current vehicle.",
+        "veh_live_presets"));
 
     p.rows.push_back(make_text_input(
         "Spawn by Name / 0xHash",
-        "Enter any vehicle model name (MM3-64) or 64-bit 0xHash, then press Enter to spawn it with the current Spawn Options.",
+        "Enter a vehicle model name or 64-bit 0xHash, optionally followed by :0xPresetHash (e.g. caracara4x4:0x1AF8E89A), then press Enter.",
         "VEHICLE",
         [this](const std::string& raw) {
             VehicleSpawnInput in{};
             if (!resolve_vehicle_spawn_input(raw, in)) {
-                notify("Enter a vehicle model name or 0x... hash64");
+                notify("Enter a vehicle model name or 0x... hash64 (optional :0xPresetHash)");
                 return;
             }
+            if (in.factory_preset != 0u) {
+                if (const auto* fv = factory::find_version(in.model, in.factory_preset)) {
+                    in.display = fv->display;
+                }
+            }
             enqueue([this, in]() {
-                begin_vehicle_spawn_by_hash(in.hash, in.model, in.display, std::nullopt, false);
+                begin_vehicle_spawn_by_hash(in.hash, in.model, in.display, std::nullopt, false,
+                                            in.factory_preset);
             });
         }));
 

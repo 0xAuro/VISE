@@ -644,7 +644,48 @@ void test_vehicle_catalog() {
               in.display == "my_custom_car");
 
         CHECK(resolve_vehicle_spawn_input("0X1234ABCD", in));
-        CHECK(in.hash == 0x1234ABCDULL && in.model == "0x000000001234ABCD" && in.display == in.model);
+        CHECK(in.hash == 0x1234ABCDULL && in.model == "0x000000001234ABCD" && in.display == in.model &&
+              in.factory_preset == 0u);
+
+        // Optional :0xPresetHash and whitespace-separated 0xPresetHash (#454)
+        uint32_t preset32 = 0u;
+        CHECK(!parse_preset_hash32("", preset32));
+        CHECK(!parse_preset_hash32("0x0", preset32));
+        CHECK(!parse_preset_hash32("0x123456789", preset32));
+        CHECK(!parse_preset_hash32("1AF8E89A", preset32));
+        CHECK(parse_preset_hash32("  0x1af8e89a ", preset32) && preset32 == 0x1AF8E89Au);
+
+        CHECK(resolve_vehicle_spawn_input("caracara4x4:0x1AF8E89A", in));
+        CHECK(in.hash == natives::model_hash64("caracara4x4") && in.model == "caracara4x4" &&
+              in.factory_preset == 0x1AF8E89Au);
+
+        CHECK(resolve_vehicle_spawn_input("coquette4 0x5D4BA9DE", in));
+        CHECK(in.model == "coquette4" && in.factory_preset == 0x5D4BA9DEu &&
+              in.display == "Invetero Coquette D10 (Wrapped 1)");
+
+        CHECK(resolve_vehicle_spawn_input("0x9132b1fa6b156c7c:0xAABBCCDD", in));
+        CHECK(in.hash == 0x9132B1FA6B156C7CULL && in.model == "emerus" &&
+              in.factory_preset == 0xAABBCCDDu && in.display == "Progen Emerus [0xAABBCCDD]");
+
+        CHECK(!resolve_vehicle_spawn_input("caracara4x4:", in));
+        CHECK(!resolve_vehicle_spawn_input("caracara4x4:0x0", in));
+        CHECK(!resolve_vehicle_spawn_input("caracara4x4:nothex", in));
+        CHECK(!resolve_vehicle_spawn_input(":0x1AF8E89A", in));
+
+        CHECK(find_vehicle_variant_by_preset(0x5D4BA9DEu) != nullptr);
+        CHECK(find_vehicle_variant_by_preset(0u) == nullptr);
+
+        // normalize_live_vehicle_presets deduplication and deterministic sorting
+        const auto norm = scarlett::normalize_live_vehicle_presets({
+            {0u, 0x1111u},
+            {0x22222222u, 0u},
+            {0x11111111u, 0xAAAAu},
+            {0x22222222u, 0xBBBBu},
+            {0x11111111u, 0u},
+        });
+        CHECK(norm.size() == 2u);
+        CHECK(norm[0].preset_hash == 0x11111111u && norm[0].make_item_hash == 0xAAAAu);
+        CHECK(norm[1].preset_hash == 0x22222222u && norm[1].make_item_hash == 0xBBBBu);
     }
 }
 

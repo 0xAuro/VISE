@@ -1496,6 +1496,7 @@ private:
                                      std::optional<VehiclePreset> preset = std::nullopt,
                                      bool spawn_beside = false, uint32_t factory_preset = 0u,
                                      std::optional<bool> addon_seat = std::nullopt);
+    void apply_vehicle_preset_to_current(uint32_t preset_hash, const std::string& label);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1546,6 +1547,8 @@ private:
     void reload_installed_addons();
     MenuPage build_vehicle_spawner_page();
     MenuPage build_vehicle_versions_page(const std::string& id);
+    MenuPage build_vehicle_standout_variants_page();
+    MenuPage build_vehicle_live_presets_page();
     MenuPage build_vehicle_favorites_page();
     MenuPage build_vehicle_recent_page();
     MenuPage build_vehicle_search_page();
@@ -1768,6 +1771,9 @@ private:
     // Vehicle Forge index. Read on the overlay thread; Refresh reloads it.
     std::vector<forge_index::AddonPackage> installed_addons_;
     bool installed_addons_loaded_ = false;
+    std::vector<scarlett::LiveVehiclePreset> live_vehicle_presets_cache_;
+    bool live_vehicle_presets_scanned_ = false;
+    bool live_vehicle_presets_unlisted_only_ = true;
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;
