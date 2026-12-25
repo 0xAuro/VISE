@@ -208,17 +208,26 @@ namespace {
 
 using BinkFn = uintptr_t(__stdcall*)(vise::core::BinkMovieHeader*, uintptr_t, uintptr_t, uintptr_t);
 
-// Builds a clean executable trampoline stub in a dedicated VirtualAlloc block
-// (simulating an external mapped Bink2Scarlett.dll) that returns `ret_val` and
-// increments `*counter` via a plain clean prologue (non-hooked bytes: push rbx; ...).
+// Builds a clean executable trampoline stub in a dedicated VirtualAlloc block.
+// When `with_bink_pe_exports` is true, populates a minimal PE64 header + Export
+// Directory ("Bink2Scarlett.dll") at offset 0 so the block models a valid
+// manually-mapped Bink2 DLL; when false, it models an unverified private-memory
+// interceptor stub allocation that Layer 2 must yield to.
 struct StubPage {
+    static constexpr size_t kImageSize = 8192u;
+    static constexpr size_t kCodeStart = 0x1000u;
+
     uint8_t* mem = nullptr;
     size_t used = 0;
 
-    StubPage()
+    explicit StubPage(bool with_bink_pe_exports = false)
     {
         mem = static_cast<uint8_t*>(
-            VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (mem) {
+            std::memset(mem, 0, kImageSize);
+            used = with_bink_pe_exports ? kCodeStart : 0u;
+        }
     }
     ~StubPage()
     {
@@ -253,6 +262,92 @@ struct StubPage {
         p[o++] = 0xC3u; // ret
         used += 32u;
         return p;
+    }
+
+    void write_bink_export_directory(const std::array<const char*, 4>& names,
+                                     const std::array<void*, 4>& addrs)
+    {
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(mem);
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x80;
+
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(mem + 0x80);
+        nt->Signature = IMAGE_NT_SIGNATURE;
+        nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt->OptionalHeader.SizeOfImage = static_cast<DWORD>(kImageSize);
+
+        constexpr uint32_t kExpRva = 0x0400u;
+        constexpr uint32_t kDllNameRva = 0x0440u;
+        constexpr uint32_t kFuncsRva = 0x0480u;
+        constexpr uint32_t kNamesRva = 0x04C0u;
+        constexpr uint32_t kOrdsRva = 0x0500u;
+        uint32_t str_cur = 0x0540u;
+
+        std::memcpy(mem + kDllNameRva, "Bink2Scarlett.dll", 18u);
+
+        auto* exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(mem + kExpRva);
+        exp->Name = kDllNameRva;
+        exp->Base = 1u;
+        exp->NumberOfFunctions = 4u;
+        exp->NumberOfNames = 4u;
+        exp->AddressOfFunctions = kFuncsRva;
+        exp->AddressOfNames = kNamesRva;
+        exp->AddressOfNameOrdinals = kOrdsRva;
+
+        auto* funcs = reinterpret_cast<uint32_t*>(mem + kFuncsRva);
+        auto* name_rvas = reinterpret_cast<uint32_t*>(mem + kNamesRva);
+        auto* ords = reinterpret_cast<uint16_t*>(mem + kOrdsRva);
+        for (size_t i = 0; i < 4u; ++i) {
+            funcs[i] = static_cast<uint32_t>(
+                reinterpret_cast<uintptr_t>(addrs[i]) - reinterpret_cast<uintptr_t>(mem));
+            const size_t nlen = std::strlen(names[i]) + 1u;
+            std::memcpy(mem + str_cur, names[i], nlen);
+            name_rvas[i] = str_cur;
+            ords[i] = static_cast<uint16_t>(i);
+            str_cur += static_cast<uint32_t>((nlen + 7u) & ~size_t{7u});
+        }
+
+        auto& exp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        exp_dir.VirtualAddress = kExpRva;
+        exp_dir.Size = str_cur - kExpRva;
+    }
+};
+
+struct ScopedRunnerEnvClear {
+    static constexpr std::array<const char*, 5> kVars = {{
+        "LARP_SKIP_BINK",
+        "VICTORY_SKIP_BINK",
+        "KELVAROQ_SKIP_BINK",
+        "LARP_SKIP_INTRO",
+        "KELVAROQ_SKIP_INTRO",
+    }};
+
+    struct Saved {
+        const char* name = nullptr;
+        bool existed = false;
+        std::string value;
+    };
+    std::array<Saved, 5> saved{};
+
+    ScopedRunnerEnvClear()
+    {
+        for (size_t i = 0; i < kVars.size(); ++i) {
+            saved[i].name = kVars[i];
+            char buf[512]{};
+            const DWORD n = GetEnvironmentVariableA(kVars[i], buf, static_cast<DWORD>(sizeof(buf)));
+            if (n > 0u && n < sizeof(buf)) {
+                saved[i].existed = true;
+                saved[i].value.assign(buf, n);
+            }
+            SetEnvironmentVariableA(kVars[i], nullptr);
+        }
+    }
+
+    ~ScopedRunnerEnvClear()
+    {
+        for (const auto& s : saved) {
+            SetEnvironmentVariableA(s.name, s.existed ? s.value.c_str() : nullptr);
+        }
     }
 };
 
@@ -336,7 +431,9 @@ void test_end_to_end_iat_install_and_conflict_yields()
 {
     using namespace vise::core;
 
-    StubPage stubs;
+    ScopedRunnerEnvClear env_clear;
+
+    StubPage stubs(/*with_bink_pe_exports=*/true);
     CHECK(stubs.mem != nullptr);
     if (!stubs.mem)
         return;
@@ -346,12 +443,19 @@ void test_end_to_end_iat_install_and_conflict_yields()
     uint32_t async_calls = 0;
     uint32_t reg_calls = 0;
 
+    const std::array<const char*, 4> export_names = {{
+        "BinkClose",
+        "BinkWait",
+        "BinkDoFrameAsyncMulti",
+        "BinkRegisterFrameBuffers",
+    }};
     const std::array<void*, 4> orig_targets = {{
         stubs.emit(&close_calls, 0u),
         stubs.emit(&wait_calls, 77u),
         stubs.emit(&async_calls, 88u),
         stubs.emit(&reg_calls, 99u),
     }};
+    stubs.write_bink_export_directory(export_names, orig_targets);
 
     // 1. Test larp-loader / kelvaroq-loader shifted-to-terminator PE image!
     SyntheticPe pe;
@@ -467,6 +571,25 @@ void test_end_to_end_iat_install_and_conflict_yields()
     CHECK(!guard.active());
     for (size_t i = 0; i < 4u; ++i)
         CHECK(pe.iat[i] == orig_targets[i]);
+
+    // 4. Conflict yield: private executable VirtualAlloc stubs without Bink PE exports.
+    StubPage private_stubs(/*with_bink_pe_exports=*/false);
+    CHECK(private_stubs.mem != nullptr);
+    if (private_stubs.mem) {
+        const std::array<void*, 4> priv_targets = {{
+            private_stubs.emit(&close_calls, 0u),
+            private_stubs.emit(&wait_calls, 77u),
+            private_stubs.emit(&async_calls, 88u),
+            private_stubs.emit(&reg_calls, 99u),
+        }};
+        pe.build(/*shifted_to_terminator=*/true, priv_targets);
+        const auto rep_priv = guard.install(reinterpret_cast<uintptr_t>(pe.image.data()),
+                                            static_cast<uint32_t>(pe.image.size()));
+        CHECK(rep_priv.status == BinkSkipInstallStatus::yielded_iat_redirected);
+        CHECK(!guard.active());
+        for (size_t i = 0; i < 4u; ++i)
+            CHECK(pe.iat[i] == priv_targets[i]);
+    }
 }
 
 } // namespace

@@ -260,7 +260,7 @@ constexpr SettingRowDef kGeneralRows[] = {
      "Automatically advances past the startup title screen into gameplay, even if the game window is in the background.",
      false, false},
     {SettingKey::SkipIntroVideos, nullptr, "Skip Intro Videos",
-     "Skips startup logo and intro Bink videos before gameplay begins while leaving in-world TVs and menus untouched. Yields automatically if your runner or another mod already handles intro movies.",
+     "Skips startup logo and intro Bink videos before gameplay begins while leaving in-world TVs and menus untouched. Yields to recognized runner skip settings and common IAT/inline hooks.",
      false, false},
     {SettingKey::UpdateReminder, nullptr, "Update Reminder",
      "Checks GitHub once per session and displays a subtle bottom-right watermark when a newer VISE release is available.",

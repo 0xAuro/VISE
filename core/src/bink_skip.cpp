@@ -270,6 +270,7 @@ struct InstalledSlot {
 
 struct RuntimeState {
     std::atomic<bool> active{false};
+    std::atomic<bool> capturing_buffers{false};
     std::array<std::atomic<uintptr_t>, kExportCount> originals{};
     BinkSkipPolicy policy{};
     std::shared_mutex movies_mu;
@@ -471,15 +472,18 @@ uintptr_t __stdcall hook_register_frame_buffers(BinkMovieHeader* movie, uintptr_
 {
     const uintptr_t res = call_original(kRegisterFrameBuffers, movie, set_ptr, b, c);
     auto& r = runtime();
-    if (!r.active.load(std::memory_order_acquire) || !movie || set_ptr == 0u)
+    if ((!r.active.load(std::memory_order_acquire) &&
+         !r.capturing_buffers.load(std::memory_order_acquire)) ||
+        !movie || set_ptr == 0u) {
         return res;
+    }
 
     std::vector<BinkPlaneFill> fills;
     if (extract_bink_plane_fills_safe(movie, reinterpret_cast<const uint8_t*>(set_ptr), fills)) {
         std::unique_lock lk(r.movies_mu);
         auto& entry = r.movies[reinterpret_cast<uintptr_t>(movie)];
         entry.planes = std::move(fills);
-        if (entry.skipped == 1) {
+        if (entry.skipped == 1 && r.active.load(std::memory_order_acquire)) {
             write_black_planes(entry.planes);
             entry.filled = true;
         }
@@ -572,6 +576,81 @@ bool module_export_is_bink_seh(HMODULE mod) noexcept
             return false;
         const char* dll_name = reinterpret_cast<const char*>(base + exp->Name);
         return ascii_istarts_with(dll_name, "bink");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool module_export_matches_bink_fn_seh(const void* image_base, const char* expected_name,
+                                       uintptr_t bound_addr) noexcept
+{
+    if (!image_base || !expected_name)
+        return false;
+    __try {
+        const auto base = reinterpret_cast<uintptr_t>(image_base);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0)
+            return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return false;
+        }
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        if (bound_addr < base || bound_addr >= base + img_sz)
+            return false;
+        const auto& exp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (exp_dir.VirtualAddress == 0u || exp_dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+            static_cast<uint64_t>(exp_dir.VirtualAddress) + sizeof(IMAGE_EXPORT_DIRECTORY) > img_sz) {
+            return false;
+        }
+        const auto* exp =
+            reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dir.VirtualAddress);
+        if (exp->Name == 0u || exp->Name >= img_sz)
+            return false;
+        const char* dll_name = reinterpret_cast<const char*>(base + exp->Name);
+        if (!ascii_istarts_with(dll_name, "bink"))
+            return false;
+        if (exp->NumberOfNames == 0u || exp->NumberOfFunctions == 0u ||
+            exp->AddressOfFunctions == 0u || exp->AddressOfNames == 0u ||
+            exp->AddressOfNameOrdinals == 0u) {
+            return false;
+        }
+        if (static_cast<uint64_t>(exp->AddressOfFunctions) +
+                    static_cast<uint64_t>(exp->NumberOfFunctions) * sizeof(uint32_t) >
+                img_sz ||
+            static_cast<uint64_t>(exp->AddressOfNames) +
+                    static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint32_t) >
+                img_sz ||
+            static_cast<uint64_t>(exp->AddressOfNameOrdinals) +
+                    static_cast<uint64_t>(exp->NumberOfNames) * sizeof(uint16_t) >
+                img_sz) {
+            return false;
+        }
+        const auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+        const auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+        const auto* ordinals =
+            reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+        for (uint32_t i = 0u; i < exp->NumberOfNames; ++i) {
+            const uint32_t name_rva = names[i];
+            if (name_rva == 0u || name_rva >= img_sz)
+                continue;
+            const char* fn_name = reinterpret_cast<const char*>(base + name_rva);
+            if (std::strcmp(fn_name, expected_name) != 0)
+                continue;
+            const uint16_t ord = ordinals[i];
+            if (ord >= exp->NumberOfFunctions)
+                return false;
+            const uint32_t fn_rva = funcs[ord];
+            if (fn_rva == 0u || fn_rva >= img_sz)
+                return false;
+            if (fn_rva >= exp_dir.VirtualAddress &&
+                fn_rva < exp_dir.VirtualAddress + exp_dir.Size) {
+                return false;
+            }
+            return base + fn_rva == bound_addr;
+        }
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -817,6 +896,12 @@ BinkSkipInstallReport BinkSkipGuard::install(uint64_t image_base, uint32_t image
                 report.detail = std::string(kExportNames[imp.idx]) + " already wrapped by " + mod_name;
                 return report;
             }
+        } else if (!module_export_matches_bink_fn_seh(mbi.AllocationBase, kExportNames[imp.idx],
+                                                      imp.bound_addr)) {
+            report.status = BinkSkipInstallStatus::yielded_iat_redirected;
+            report.detail =
+                std::string(kExportNames[imp.idx]) + " does not resolve to a verified Bink export";
+            return report;
         }
         if (common_alloc_base == nullptr) {
             common_alloc_base = mbi.AllocationBase;
@@ -853,7 +938,11 @@ BinkSkipInstallReport BinkSkipGuard::install(uint64_t image_base, uint32_t image
     for (const auto& imp : imports)
         r.originals[imp.idx].store(imp.bound_addr, std::memory_order_release);
 
-    r.active.store(true, std::memory_order_release);
+    // Keep playback pass-through while swapping IAT slots so a rolled-back install
+    // can never mutate movie state; capture frame-buffer registrations in the meantime
+    // so successful activation can still fill them.
+    r.active.store(false, std::memory_order_release);
+    r.capturing_buffers.store(true, std::memory_order_release);
 
     // Layer 4: Atomic IAT swap with full rollback on any concurrent modification.
     std::vector<InstalledSlot> swapped;
@@ -864,7 +953,11 @@ BinkSkipInstallReport BinkSkipGuard::install(uint64_t image_base, uint32_t image
         if (!atomic_patch_slot(imp.iat_slot, expected, wrapper)) {
             for (auto it = swapped.rbegin(); it != swapped.rend(); ++it)
                 (void)atomic_patch_slot(it->iat_slot, it->wrapper, it->original);
-            r.active.store(false, std::memory_order_release);
+            r.capturing_buffers.store(false, std::memory_order_release);
+            {
+                std::unique_lock lk(r.movies_mu);
+                r.movies.clear();
+            }
             report.status = BinkSkipInstallStatus::yielded_iat_redirected;
             report.detail = std::string("IAT slot changed concurrently at ") + kExportNames[imp.idx];
             return report;
@@ -874,6 +967,7 @@ BinkSkipInstallReport BinkSkipGuard::install(uint64_t image_base, uint32_t image
 
     r.installed_slots = std::move(swapped);
     active_ = true;
+    r.active.store(true, std::memory_order_release);
     report.status = BinkSkipInstallStatus::installed;
     report.hooked_exports = r.installed_slots.size();
     report.detail = "installed on " + std::to_string(report.hooked_exports) + " Bink2 imports";
@@ -887,6 +981,7 @@ void BinkSkipGuard::uninstall() noexcept
     auto& r = runtime();
     std::lock_guard install_lk(r.install_mu);
     r.active.store(false, std::memory_order_release);
+    r.capturing_buffers.store(false, std::memory_order_release);
     for (auto it = r.installed_slots.rbegin(); it != r.installed_slots.rend(); ++it) {
         // Restore only if the slot still points to our wrapper (never clobber a later hook).
         (void)atomic_patch_slot(it->iat_slot, it->wrapper, it->original);

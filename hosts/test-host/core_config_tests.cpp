@@ -560,6 +560,10 @@ bool test_qol_opt_in_defaults_and_overrides()
     CHECK(!bad.config.hide_cursor);
     CHECK(!bad.config.auto_skip_intro);
     CHECK(!bad.config.skip_intro_videos);
+
+    const auto bad_videos = parse_core_config("skip_intro_videos = nah\n");
+    CHECK(!bad_videos.ok);
+    CHECK(!bad_videos.config.skip_intro_videos);
     return true;
 }
 
