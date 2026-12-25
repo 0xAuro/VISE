@@ -55,6 +55,7 @@ add_library(vise_offline_core STATIC
     src/plugin_binary.cpp
     src/pattern_scanner.cpp
     src/ped_spawn.cpp
+    src/tracked_spawn.cpp
     src/process_scanner.cpp
     src/profile.cpp
     src/spawn_intercept.cpp

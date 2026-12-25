@@ -1590,6 +1590,32 @@ local ok = vise.native.call("VISE::_CREATE_OBJECT", "u64,v3,b->i32",
 - Coordinates must satisfy `|x| < 32768`, `|y| < 32768`, and `|z| < 2700`; out-of-range coordinates return `0`.
 - Offered only on build `1.0.2.1`, where `OBJECT::CREATE_OBJECT_NO_OFFSET` (`0x04C129C0`), `STREAMING::REQUEST_MODEL` (`0x04461060`), and the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_CREATE_OBJECT")`.
 
+### Tracked Spawns (Getting the Created Entity Handle)
+
+When you need the exact 16-byte entity handle of the ped, vehicle, or object your script spawned without searching nearby entities of the same model, use the tracked variants with `VISE::_CREATE_RESULT` and `VISE::_CREATE_RELEASE`:
+
+```luau
+local req = vise.native.call("VISE::_CREATE_VEHICLE_TRACKED", "u64,v3,f32->u32",
+                             vise.mm3_64("caracara4x4"), x, y, z, heading)
+-- Also: VISE::_CREATE_PED_TRACKED ("u64,v3,f32->u32")
+--       VISE::_CREATE_OBJECT_TRACKED ("u64,v3,b->u32" or "u64,v3->u32")
+-- req == 0 means the spawn was refused (table full, blocked, invalid bounds, or no token).
+
+-- On subsequent ticks:
+-- state: 0 = unknown/released, 1 = pending, 2 = ready, 3 = failed
+local state, entity = vise.native.call("VISE::_CREATE_RESULT", "u32->i32,h", req)
+if state == 2 then
+    -- `entity` is the 16-byte handle created by this exact request.
+    vise.native.call("VISE::_CREATE_RELEASE", "u32->", req)
+elseif state == 3 then
+    vise.native.call("VISE::_CREATE_RELEASE", "u32->", req)
+end
+```
+
+- All five natives are script-thread only. Request IDs are non-zero `u32` values and are never reused while held by a caller (up to 64 concurrent tracked requests).
+- `VISE::_CREATE_RELEASE` drops the request ID without deleting the spawned entity; releasing a still-pending request hides its ID immediately while VISE finishes unpinning the async task safely in the background.
+- Offered only on build `1.0.2.1`; check `vise.native.resolve("VISE::_CREATE_RESULT")`.
+
 ### Giving a Ped an Item
 
 `VISE::_GIVE_ITEM_TO_PED` gives one inventory item, such as a weapon, to any ped: the player or one a script created. It goes through `WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS` (the title's own give-item task) with the active script's vehicle task token and a pinned async task holder, which a script cannot supply itself:

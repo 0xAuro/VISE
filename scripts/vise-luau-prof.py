@@ -124,6 +124,31 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534543524F31",
         "signature": "u64,v3,b->i32",
     },
+    "VISE::_CREATE_PED_TRACKED": {
+        "name": "VISE::_CREATE_PED_TRACKED",
+        "hash": "0x5649534554525031",
+        "signature": "u64,v3,f32->u32",
+    },
+    "VISE::_CREATE_VEHICLE_TRACKED": {
+        "name": "VISE::_CREATE_VEHICLE_TRACKED",
+        "hash": "0x5649534554525631",
+        "signature": "u64,v3,f32->u32",
+    },
+    "VISE::_CREATE_OBJECT_TRACKED": {
+        "name": "VISE::_CREATE_OBJECT_TRACKED",
+        "hash": "0x5649534554524F31",
+        "signature": "u64,v3,b->u32",
+    },
+    "VISE::_CREATE_RESULT": {
+        "name": "VISE::_CREATE_RESULT",
+        "hash": "0x5649534554525231",
+        "signature": "u32->i32,h",
+    },
+    "VISE::_CREATE_RELEASE": {
+        "name": "VISE::_CREATE_RELEASE",
+        "hash": "0x5649534554525831",
+        "signature": "u32->b",
+    },
     "VISE::_GIVE_ITEM_TO_PED": {
         "name": "VISE::_GIVE_ITEM_TO_PED",
         "hash": "0x5649534547495631",

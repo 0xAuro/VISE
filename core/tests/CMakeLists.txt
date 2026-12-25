@@ -64,6 +64,21 @@ endif()
 add_test(NAME vise.core.object_spawn COMMAND vise_object_spawn_tests)
 set_tests_properties(vise.core.object_spawn PROPERTIES TIMEOUT 15)
 
+add_executable(vise_tracked_spawn_tests
+    tracked_spawn_tests.cpp
+)
+target_link_libraries(vise_tracked_spawn_tests PRIVATE vise::offline_core)
+target_compile_features(vise_tracked_spawn_tests PRIVATE cxx_std_20)
+
+if(MSVC)
+    target_compile_options(vise_tracked_spawn_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_tracked_spawn_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_test(NAME vise.core.tracked_spawn COMMAND vise_tracked_spawn_tests)
+set_tests_properties(vise.core.tracked_spawn PROPERTIES TIMEOUT 15)
+
 add_executable(vise_item_give_tests
     item_give_tests.cpp
 )
