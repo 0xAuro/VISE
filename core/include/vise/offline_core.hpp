@@ -25,12 +25,12 @@ namespace vise::offline {
 // core alive until all its sessions have been destroyed.
 class Core {
 public:
-    static constexpr std::size_t tick_capacity = 16;
-    static constexpr std::size_t ui_capacity = 16;
+    static constexpr std::size_t tick_capacity = 64;
+    static constexpr std::size_t ui_capacity = 64;
     static constexpr std::size_t event_capacity = 64;
     static constexpr std::size_t script_capacity = vise::core::FiberScheduler::max_fibers;
-    static constexpr std::size_t hud_capacity = 16;
-    static constexpr std::size_t key_capacity = 16;
+    static constexpr std::size_t hud_capacity = 64;
+    static constexpr std::size_t key_capacity = 64;
     static constexpr std::size_t pause_capacity = 64;
     static constexpr std::size_t hook_capacity = 128;
     static constexpr std::size_t max_ui_tab_name = 64;
@@ -467,6 +467,7 @@ private:
     vise_status_t add_script(Plugin& owner, vise_script_fn callback, void* user,
                              vise_handle_t& handle) noexcept;
     void note_script_pool_exhausted() noexcept;
+    void log_callback_limit(const char* kind, std::size_t capacity) const noexcept;
     vise_status_t add_hud(Plugin& owner, vise_hud_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,

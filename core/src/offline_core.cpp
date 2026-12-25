@@ -657,6 +657,15 @@ void Core::note_script_pool_exhausted() noexcept
         log(VISE_LOG_WARN, message);
 }
 
+void Core::log_callback_limit(const char* kind, std::size_t capacity) const noexcept
+{
+    char message[128];
+    const int wrote = std::snprintf(message, sizeof(message),
+                                    "%s callback limit reached (%zu)", kind, capacity);
+    if (wrote > 0)
+        log(VISE_LOG_WARN, message);
+}
+
 Core::HudSlot* Core::find_hud_locked(vise_handle_t handle) noexcept
 {
     constexpr auto first_hud_id = static_cast<uint32_t>(
@@ -690,25 +699,28 @@ void Core::erase_hud_locked(HudSlot& slot) noexcept
 vise_status_t Core::add_hud(Plugin& owner, vise_hud_fn callback, void* user,
                             vise_handle_t& handle) noexcept
 {
-    std::scoped_lock lock(hud_mutex_);
-    HudSlot* available = nullptr;
-    for (auto& slot : hud_slots_) {
-        if (slot.owner == &owner && slot.callback == callback && slot.user == user)
-            return VISE_ERR_ALREADY_REGISTERED;
-        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
-            available = &slot;
+    {
+        std::scoped_lock lock(hud_mutex_);
+        HudSlot* available = nullptr;
+        for (auto& slot : hud_slots_) {
+            if (slot.owner == &owner && slot.callback == callback && slot.user == user)
+                return VISE_ERR_ALREADY_REGISTERED;
+            if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+                available = &slot;
+        }
+        if (available) {
+            const auto index = static_cast<std::size_t>(available - hud_slots_.data());
+            const auto id = static_cast<uint32_t>(
+                tick_capacity + ui_capacity + event_capacity + script_capacity + 1 + index);
+            const auto generation = available->generation + 1u;
+            *available = HudSlot{&owner, callback, user, generation};
+            handle = {id, generation};
+            hud_order_[hud_count_++] = handle;
+            return VISE_OK;
+        }
     }
-    if (!available)
-        return VISE_ERR_OUT_OF_MEMORY;
-
-    const auto index = static_cast<std::size_t>(available - hud_slots_.data());
-    const auto id = static_cast<uint32_t>(
-        tick_capacity + ui_capacity + event_capacity + script_capacity + 1 + index);
-    const auto generation = available->generation + 1u;
-    *available = HudSlot{&owner, callback, user, generation};
-    handle = {id, generation};
-    hud_order_[hud_count_++] = handle;
-    return VISE_OK;
+    log_callback_limit("hud", hud_capacity);
+    return VISE_ERR_OUT_OF_MEMORY;
 }
 
 Core::KeySlot* Core::find_key_locked(vise_handle_t handle) noexcept
@@ -745,25 +757,28 @@ void Core::erase_key_locked(KeySlot& slot) noexcept
 vise_status_t Core::add_key(Plugin& owner, vise_key_fn callback, void* user,
                             vise_handle_t& handle) noexcept
 {
-    std::scoped_lock lock(key_mutex_);
-    KeySlot* available = nullptr;
-    for (auto& slot : key_slots_) {
-        if (slot.owner == &owner && slot.callback == callback && slot.user == user)
-            return VISE_ERR_ALREADY_REGISTERED;
-        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
-            available = &slot;
+    {
+        std::scoped_lock lock(key_mutex_);
+        KeySlot* available = nullptr;
+        for (auto& slot : key_slots_) {
+            if (slot.owner == &owner && slot.callback == callback && slot.user == user)
+                return VISE_ERR_ALREADY_REGISTERED;
+            if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+                available = &slot;
+        }
+        if (available) {
+            const auto index = static_cast<std::size_t>(available - key_slots_.data());
+            const auto id = static_cast<uint32_t>(
+                tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity + 1 + index);
+            const auto generation = available->generation + 1u;
+            *available = KeySlot{&owner, callback, user, generation};
+            handle = {id, generation};
+            key_order_[key_count_++] = handle;
+            return VISE_OK;
+        }
     }
-    if (!available)
-        return VISE_ERR_OUT_OF_MEMORY;
-
-    const auto index = static_cast<std::size_t>(available - key_slots_.data());
-    const auto id = static_cast<uint32_t>(
-        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity + 1 + index);
-    const auto generation = available->generation + 1u;
-    *available = KeySlot{&owner, callback, user, generation};
-    handle = {id, generation};
-    key_order_[key_count_++] = handle;
-    return VISE_OK;
+    log_callback_limit("key", key_capacity);
+    return VISE_ERR_OUT_OF_MEMORY;
 }
 
 Core::PauseSlot* Core::find_pause_locked(vise_handle_t handle) noexcept
@@ -850,7 +865,7 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
                                     vise_handle_t& handle) noexcept
 {
     const std::string_view label(desc.label.data, desc.label.len);
-    std::scoped_lock lock(pause_mutex_);
+    std::unique_lock lock(pause_mutex_);
     if (!pause_menu_enabled_)
         return VISE_ERR_NOT_SUPPORTED;
 
@@ -863,8 +878,11 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
             available = &slot;
         }
     }
-    if (!available)
+    if (!available) {
+        lock.unlock();
+        log_callback_limit("pause", pause_capacity);
         return VISE_ERR_OUT_OF_MEMORY;
+    }
 
     const bool has_icon = desc.size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE;
     const uint32_t icon_kind = has_icon ? desc.icon_kind :
@@ -970,6 +988,7 @@ vise_status_t Core::add_hook(Plugin& owner, const vise_hook_desc_v1& desc,
 
     EntryHookResult result = EntryHookResult::ok;
     const char* reason = nullptr;
+    bool hook_limit_hit = false;
     {
         std::scoped_lock lock(hook_mutex_);
         // The plugin's own stop takes this lock after it leaves the running state.
@@ -988,19 +1007,24 @@ vise_status_t Core::add_hook(Plugin& owner, const vise_hook_desc_v1& desc,
                 slot.generation < std::numeric_limits<uint32_t>::max())
                 available = &slot;
         }
-        if (!available)
-            return VISE_ERR_OUT_OF_MEMORY;
-
-        result = available->hook.install(target, desc.detour, {desc.expected, desc.expected_len},
-                                         desc.original, &reason);
-        if (result == EntryHookResult::ok) {
-            ++available->generation;
-            available->owner = &owner;
-            available->rva = desc.target_rva;
-            ++hook_count_;
-            handle = hook_handle_for_slot(*available);
-            owner.used_hooks_.store(true, std::memory_order_release);
+        if (!available) {
+            hook_limit_hit = true;
+        } else {
+            result = available->hook.install(target, desc.detour, {desc.expected, desc.expected_len},
+                                             desc.original, &reason);
+            if (result == EntryHookResult::ok) {
+                ++available->generation;
+                available->owner = &owner;
+                available->rva = desc.target_rva;
+                ++hook_count_;
+                handle = hook_handle_for_slot(*available);
+                owner.used_hooks_.store(true, std::memory_order_release);
+            }
         }
+    }
+    if (hook_limit_hit) {
+        log_callback_limit("hook", hook_capacity);
+        return VISE_ERR_OUT_OF_MEMORY;
     }
 
     if (reason != nullptr) {
@@ -1426,37 +1450,40 @@ vise_status_t Core::add_event(Plugin& owner, vise_str_view_t name, vise_event_fn
     const std::string_view name_sv(name.data, name.len);
     const bool wildcard = (name_sv == "*");
 
-    std::scoped_lock lock(event_mutex_);
-    EventSlot* available = nullptr;
-    for (auto& slot : event_slots_) {
-        if (slot.owner == &owner && slot.callback == callback && slot.user == user &&
-            slot.name_len == name.len &&
-            std::memcmp(slot.name.data(), name.data, name.len) == 0) {
-            return VISE_ERR_ALREADY_REGISTERED;
+    {
+        std::scoped_lock lock(event_mutex_);
+        EventSlot* available = nullptr;
+        for (auto& slot : event_slots_) {
+            if (slot.owner == &owner && slot.callback == callback && slot.user == user &&
+                slot.name_len == name.len &&
+                std::memcmp(slot.name.data(), name.data, name.len) == 0) {
+                return VISE_ERR_ALREADY_REGISTERED;
+            }
+
+            // Retire an exhausted slot instead of making an old handle valid again.
+            if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
+                available = &slot;
         }
 
-        // Retire an exhausted slot instead of making an old handle valid again.
-        if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
-            available = &slot;
+        if (available) {
+            const auto index = static_cast<std::size_t>(available - event_slots_.data());
+            const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + 1 + index);
+            const auto generation = available->generation + 1;
+            *available = EventSlot{};
+            available->owner = &owner;
+            available->callback = callback;
+            available->user = user;
+            available->generation = generation;
+            std::copy_n(name.data, name.len, available->name.data());
+            available->name_len = name.len;
+            available->wildcard = wildcard;
+            handle = {id, generation};
+            event_order_[event_count_++] = handle;
+            return VISE_OK;
+        }
     }
-
-    if (!available)
-        return VISE_ERR_OUT_OF_MEMORY;
-
-    const auto index = static_cast<std::size_t>(available - event_slots_.data());
-    const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + 1 + index);
-    const auto generation = available->generation + 1;
-    *available = EventSlot{};
-    available->owner = &owner;
-    available->callback = callback;
-    available->user = user;
-    available->generation = generation;
-    std::copy_n(name.data, name.len, available->name.data());
-    available->name_len = name.len;
-    available->wildcard = wildcard;
-    handle = {id, generation};
-    event_order_[event_count_++] = handle;
-    return VISE_OK;
+    log_callback_limit("event", event_capacity);
+    return VISE_ERR_OUT_OF_MEMORY;
 }
 
 vise_status_t Core::emit_event_impl(Plugin* sender, vise_str_view_t name,
@@ -1646,8 +1673,10 @@ vise_status_t Core::add(Plugin& owner, vise_tick_fn callback, void* user,
             available = &slot;
     }
 
-    if (!available)
+    if (!available) {
+        log_callback_limit("tick", tick_capacity);
         return VISE_ERR_OUT_OF_MEMORY;
+    }
 
     const auto id = static_cast<uint32_t>(available - slots_.data() + 1);
     const auto generation = available->generation + 1;
@@ -1674,8 +1703,10 @@ vise_status_t Core::add_ui(Plugin& owner, vise_str_view_t tab_name, vise_ui_fn c
             available = &slot;
     }
 
-    if (!available)
+    if (!available) {
+        log_callback_limit("ui", ui_capacity);
         return VISE_ERR_OUT_OF_MEMORY;
+    }
 
     const auto index = static_cast<std::size_t>(available - ui_slots_.data());
     const auto id = static_cast<uint32_t>(tick_capacity + 1 + index);

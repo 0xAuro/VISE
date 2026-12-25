@@ -3020,13 +3020,88 @@ bool abi_16_log_read()
     }
     return true;
 }
+
+bool callback_capacity_limits()
+{
+    static_assert(Core::tick_capacity == 64);
+    static_assert(Core::ui_capacity == 64);
+    static_assert(Core::hud_capacity == 64);
+    static_assert(Core::key_capacity == 64);
+
+    struct WarnLog {
+        std::vector<std::string> warnings;
+    };
+    WarnLog captured{};
+    const auto sink = [](void* ctx, vise_log_level_t level, vise_str_view_t msg) noexcept {
+        if (level == VISE_LOG_WARN && ctx != nullptr && msg.data != nullptr) {
+            try {
+                static_cast<WarnLog*>(ctx)->warnings.emplace_back(msg.data, msg.len);
+            } catch (...) {
+            }
+        }
+    };
+    const auto has_warning = [&captured](std::string_view needle) {
+        for (const auto& line : captured.warnings) {
+            if (line.find(needle) != std::string::npos)
+                return true;
+        }
+        return false;
+    };
+
+    Core core(+sink, &captured, true);
+    Core::Plugin first(core);
+    CHECK(first.start(init_first) == VISE_OK);
+    const vise::Host api(first_api);
+
+    // Register > 16 (all 64) tick callbacks cleanly, dispatch all, then hit limit warning on 65th.
+    std::array<int, Core::tick_capacity> tick_calls{};
+    std::array<vise_handle_t, Core::tick_capacity> tick_handles{};
+    for (std::size_t i = 0; i < Core::tick_capacity; ++i)
+        CHECK(api.register_tick(count_tick, &tick_calls[i], &tick_handles[i]) == VISE_OK);
+    CHECK(core.dispatch(0.1) == VISE_OK);
+    for (std::size_t i = 0; i < Core::tick_capacity; ++i)
+        CHECK(tick_calls[i] == 1);
+    vise_handle_t overflow{};
+    CHECK(api.register_tick(count_tick, nullptr, &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(has_warning("tick callback limit reached (64)"));
+
+    // UI callback limit (64) + warning.
+    const auto noop_ui = [](void*) {};
+    std::array<int, Core::ui_capacity> ui_tags{};
+    std::array<vise_handle_t, Core::ui_capacity> ui_handles{};
+    for (std::size_t i = 0; i < Core::ui_capacity; ++i)
+        CHECK(api.register_ui("Tab", +noop_ui, &ui_tags[i], &ui_handles[i]) == VISE_OK);
+    CHECK(api.register_ui("Overflow", +noop_ui, nullptr, &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(has_warning("ui callback limit reached (64)"));
+
+    // HUD callback limit (64) + warning.
+    const auto noop_hud = [](void*, const vise_draw_api_v1*) {};
+    std::array<int, Core::hud_capacity> hud_tags{};
+    std::array<vise_handle_t, Core::hud_capacity> hud_handles{};
+    for (std::size_t i = 0; i < Core::hud_capacity; ++i)
+        CHECK(api.register_hud(+noop_hud, &hud_tags[i], &hud_handles[i]) == VISE_OK);
+    CHECK(api.register_hud(+noop_hud, nullptr, &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(has_warning("hud callback limit reached (64)"));
+
+    // Key callback limit (64) + warning.
+    const auto noop_key = [](void*, uint32_t, int32_t, uint32_t) {};
+    std::array<int, Core::key_capacity> key_tags{};
+    std::array<vise_handle_t, Core::key_capacity> key_handles{};
+    for (std::size_t i = 0; i < Core::key_capacity; ++i)
+        CHECK(api.register_key(+noop_key, &key_tags[i], &key_handles[i]) == VISE_OK);
+    CHECK(api.register_key(+noop_key, nullptr, &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(has_warning("key callback limit reached (64)"));
+
+    first.stop();
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
     if (scenario == "registration")
-        return registration() ? 0 : 1;
+        return (registration() && callback_capacity_limits()) ? 0 : 1;
     if (scenario == "dispatch")
         return (dispatch() && natives_abi()) ? 0 : 1;
     if (scenario == "lifecycle")
