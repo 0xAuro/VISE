@@ -49,7 +49,11 @@ int main(int argc, char** argv)
             std::wstring(copied) != LR"(D:\pack\data\ttdb\props.ttpf)")
             ++failures;
     }
-    for (int scenario = 0; scenario < 4; ++scenario) {
+    for (const auto* name : {L"VISE_GAME_DIR", L"LARP_GAME_DIR", L"VICTORY_GAME_EXE"})
+        SetEnvironmentVariableW(name, nullptr);
+    SetEnvironmentVariableW(L"APPDATA", root.c_str());
+    SetEnvironmentVariableW(L"LOCALAPPDATA", (root / "Local").c_str());
+    for (int scenario = 0; scenario < 11; ++scenario) {
         if (scenario == 1) {
             std::ofstream invalid(textures / "broken.dgtex", std::ios::binary);
             invalid << "invalid texture";
@@ -58,17 +62,39 @@ int main(int argc, char** argv)
             fs::remove(textures);
         }
         fs::path active_runner = runner;
-        if (scenario == 3) {
-            // VODKA lives in LocalAppData with stock data on a separate path.
+        if (scenario >= 3) {
             active_runner = root / "Local" / "VODKA";
+            if (scenario == 4) active_runner = root / "renamed";
+            if (scenario == 5) active_runner = root / "Hustler" / "bin";
+            if (scenario == 6) active_runner = root / "VictoryBogdy" / "versions" / "v3";
+            if (scenario == 7) active_runner = root / "LMB" / "bin";
             fs::create_directories(active_runner / "mods" / "textures");
             std::ofstream(active_runner / "mods" / "textures" / "broken.dgtex") << "invalid";
-            fs::create_directories(root / "app.skuza.vodka");
-            std::ofstream config(root / "app.skuza.vodka" / "launcher-config.json");
-            config << R"({"paths":{"gameDir":")" << (root / "game").generic_string() << R"("}})";
-            config.close();
-            if (!config || !SetEnvironmentVariableW(L"APPDATA", root.c_str())) return 1;
+            const auto roaming = root / "app.skuza.vodka" / "launcher-config.json";
+            const auto local = root / "Local" / "VODKA" / "launcher-config.json";
+            fs::create_directories(roaming.parent_path());
+            fs::remove(roaming);
+            fs::remove(local);
+            if (scenario == 3)
+                std::ofstream(roaming) << R"({"game_dir":")" << (root / "game").generic_string() << R"("})";
+            if (scenario == 4 || scenario == 8)
+                std::ofstream(local) << R"({"gamePath":")" << (root / (scenario == 4 ? "game" : "missing-title")).generic_string() << R"("})";
+            if (scenario == 5)
+                std::ofstream(active_runner.parent_path() / "game-dir.txt") << '"' << (root / "game").generic_string() << '"';
+            if (scenario == 6)
+                SetEnvironmentVariableW(L"VICTORY_GAME_EXE", (root / "game" / "game_scarlett_master.exe").c_str());
+            if (scenario == 7) {
+                SetEnvironmentVariableW(L"VICTORY_GAME_EXE", nullptr);
+                fs::create_directories(active_runner.parent_path() / "GTA6" / "data" / "ttdb");
+            }
+        }
+        if (scenario == 9)
+            SetEnvironmentVariableW(L"VISE_GAME_DIR", (root / "game").c_str());
+        if (scenario == 10) {
             SetEnvironmentVariableW(L"VISE_GAME_DIR", nullptr);
+            const auto darner = root / "Local" / "Darner";
+            fs::create_directories(darner);
+            std::ofstream(darner / "game-dir.txt") << (root / "game").generic_string();
         }
         vise_textures::start(active_runner, target);
         vise_textures::tick();
@@ -77,13 +103,18 @@ int main(int argc, char** argv)
         vise_textures::stop();
         std::vector<std::string> logs;
         vise_textures::drain_logs(logs);
+        const bool expect_game = scenario == 1 || (scenario >= 3 && scenario != 8);
         bool standby = false;
         bool game_data = false;
         for (const auto& line : logs) {
-            standby = standby || line.find((scenario == 1 || scenario == 3) ? "no texture files" : "standby: no .dgtex") != std::string::npos;
+            if (scenario == 8)
+                standby = standby || (line.find("missing-title") != std::string::npos &&
+                                      line.find("standby") != std::string::npos);
+            else
+                standby = standby || line.find(expect_game ? "no texture files" : "standby: no .dgtex") != std::string::npos;
             game_data = game_data || line.find("game folder:") != std::string::npos;
         }
-        if (!standby || (game_data != (scenario == 1 || scenario == 3)) || factory_calls != 0 ||
+        if (!standby || game_data != expect_game || factory_calls != 0 ||
             *slot != reinterpret_cast<void*>(&factory))
             ++failures;
     }

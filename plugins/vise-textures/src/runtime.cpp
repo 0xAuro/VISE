@@ -14,7 +14,6 @@
 #endif
 #include <Windows.h>
 
-#include "../../vodka_paths.hpp"
 #include "game_root.hpp"
 
 #include <algorithm>
@@ -825,44 +824,6 @@ std::filesystem::path exe_path() {
     return std::filesystem::path(path);
 }
 
-std::filesystem::path find_game_root(const std::filesystem::path& base_dir) {
-    namespace fs = std::filesystem;
-    for (const wchar_t* var : {L"VISE_GAME_DIR", L"LARP_GAME_DIR"}) {
-        const fs::path env_dir = vise::launcher::env(var);
-        if (has_game_data(env_dir)) return env_dir;
-    }
-    const auto executable = exe_path();
-    const auto exe = executable.parent_path();
-    if (has_game_data(exe)) return exe;
-    // Darner Native runs native\darner.exe one level below the folder holding data\ttdb.
-    if (exe.has_parent_path() && has_game_data(exe.parent_path())) return exe.parent_path();
-    if (has_game_data(base_dir)) return base_dir;
-    if (base_dir.has_parent_path()) {
-        if (has_game_data(base_dir.parent_path())) return base_dir.parent_path();
-        const auto sibling = base_dir.parent_path() / L"game";
-        if (has_game_data(sibling)) return sibling;
-    }
-    // LarpSandwich_Native / Hustler runners write game-dir.txt beside bin\.
-    for (const fs::path& dir : {base_dir, base_dir.parent_path(), exe, exe.parent_path()}) {
-        if (dir.empty()) continue;
-        const fs::path from_txt = read_game_dir_txt(dir / L"game-dir.txt");
-        if (has_game_data(from_txt)) return from_txt;
-    }
-    // A separate VODKA installation may keep both the executable and mods
-    // under LocalAppData. Avoid using stale launcher settings for other runners.
-    const auto is_vodka = [](const fs::path& dir) {
-        return _wcsicmp(dir.filename().c_str(), L"VODKA") == 0;
-    };
-    if (is_vodka(base_dir) || is_vodka(exe) ||
-        _wcsicmp(executable.filename().c_str(), L"vodka.exe") == 0) {
-        const fs::path configured = vise::launcher::vodkaFolder();
-        if (has_game_data(configured)) return configured;
-    }
-    std::error_code ec;
-    const auto cwd = fs::current_path(ec);
-    return !ec && has_game_data(cwd) ? cwd : fs::path{};
-}
-
 // A texture file and its size as the folder listing gave it. Asking for the size by
 // path opens the file each time, which costs milliseconds behind a virus scanner.
 struct FoundFile {
@@ -1086,9 +1047,11 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         return;
     }
     g_game = target.base;
-    const std::filesystem::path game_root = find_game_root(base_dir);
+    std::string tried;
+    const auto game_root = vise::launcher::find_game_root(
+        base_dir, exe_path().parent_path(), has_game_data, tried);
     if (!has_game_data(game_root)) {
-        log_line("game folder not found; set VISE_GAME_DIR to the folder containing data/ttdb; standby (nothing hooked)");
+        log_line("game folder not found; set VISE_GAME_DIR to the folder containing data/ttdb; standby (nothing hooked); tried:" + tried);
         return;
     }
     log_line("game folder: " + narrow(game_root.wstring()));

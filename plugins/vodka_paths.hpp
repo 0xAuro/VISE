@@ -46,10 +46,12 @@ inline std::string extract_json_path_key(const std::string& s, const char* key, 
 // Extract the UTF-8 path, accepting both camelCase ("gameDir") and snake_case
 // ("game_dir") keys and escaped separators used by VODKA launcher configs.
 inline std::string game_dir_utf8(const std::string& s) {
-    if (auto path = detail::extract_json_path_key(s, "\"gameDir\"", 9); !path.empty()) {
-        return path;
+    for (const char* key : {"\"gameDir\"", "\"game_dir\"", "\"gamePath\"", "\"game_path\"",
+                            "\"installDir\"", "\"titleDir\""}) {
+        auto path = detail::extract_json_path_key(s, key, std::char_traits<char>::length(key));
+        if (!path.empty()) return path;
     }
-    return detail::extract_json_path_key(s, "\"game_dir\"", 10);
+    return {};
 }
 
 #ifdef _WIN32
@@ -65,11 +67,9 @@ inline std::wstring env(const wchar_t* name) {
 
 // Vodka keeps the game in a separate directory. Read just the gameDir
 // string from its local launcher settings. Never modify launcher settings.
-inline std::wstring vodkaFolder() {
-    const auto app = env(L"APPDATA");
-    if (app.empty()) return {};
+inline std::wstring read_vodka_config(const std::wstring& file) {
     FILE* f = nullptr;
-    _wfopen_s(&f, (app + L"\\app.skuza.vodka\\launcher-config.json").c_str(), L"rb");
+    _wfopen_s(&f, file.c_str(), L"rb");
     if (!f) return {};
     std::string s(65536, 0);
     const size_t read = fread(s.data(), 1, s.size(), f);
@@ -84,5 +84,10 @@ inline std::wstring vodkaFolder() {
     return dir;
 }
 
+inline std::wstring vodkaFolder() {
+    const auto app = env(L"APPDATA");
+    if (app.empty()) return {};
+    return read_vodka_config(app + L"\\app.skuza.vodka\\launcher-config.json");
+}
 #endif
 } // namespace vise::launcher

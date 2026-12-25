@@ -583,6 +583,9 @@ void test_pool_io_roundtrip() {
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "data" / "ttdb" / "props", ec);
     using vise::launcher::game_dir_utf8;
+    check(game_dir_utf8(R"({"paths":{"gamePath":"D:\\GTA"}})") == R"(D:\GTA)", "nested gamePath");
+    check(game_dir_utf8(R"({"gameDir":null,"installDir":"D:\\GTA"})") == R"(D:\GTA)", "installDir fallback");
+    check(game_dir_utf8(R"({"titleDir":"unfinished)").empty(), "truncated titleDir");
     check(game_dir_utf8(R"({"paths":{"gameDir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
           "VODKA path with escaped backslashes");
     check(game_dir_utf8(R"({"paths":{"game_dir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
