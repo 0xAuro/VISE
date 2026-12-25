@@ -19,7 +19,13 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
-from .protocol import parse_vise_uri, register_protocol_handler
+from .protocol import (
+    SingleInstanceServer,
+    ensure_protocol_handler,
+    parse_vise_uri,
+    register_protocol_handler,
+    try_forward_deep_link,
+)
 from .bridge import ManagerBridge
 from .models import APP_NAME, APP_VERSION
 from .settings import load_settings
@@ -126,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.register_protocol:
         try:
-            register_protocol_handler()
+            register_protocol_handler(icon_path=app_icon_path())
             return 0
         except OSError as exc:
             print(exc, file=sys.stderr)
@@ -136,6 +142,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.self_test:
         return _run_self_test(args.runner)
+
+    if args.uri and try_forward_deep_link(args.uri):
+        return 0
+
+    icon = app_icon_path()
+    ensure_protocol_handler(icon_path=icon)
 
     import webview
 
@@ -147,8 +159,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         startup_slug=args.uri,
     )
 
+    ipc_server: SingleInstanceServer | None = None
+    try:
+        ipc_server = SingleInstanceServer(
+            on_install=bridge.handle_deep_link,
+            on_focus=bridge.focus_window,
+        )
+        ipc_server.start()
+    except OSError:
+        ipc_server = None
+
     index_path = web_root() / "index.html"
-    icon = app_icon_path()
     bg_color = "#0f1426" if settings.theme == "midnight" else "#191826"
 
     window = webview.create_window(
@@ -172,6 +193,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             bridge.check_updates()
 
     window.events.loaded += _on_loaded
+    if ipc_server is not None:
+        window.events.closed += ipc_server.close
 
     start_kwargs: dict[str, object] = {
         "http_server": True,
@@ -182,5 +205,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if icon.is_file():
         start_kwargs["icon"] = str(icon)
 
-    webview.start(**start_kwargs)  # type: ignore[arg-type]
+    try:
+        webview.start(**start_kwargs)  # type: ignore[arg-type]
+    finally:
+        if ipc_server is not None:
+            ipc_server.close()
     return 0

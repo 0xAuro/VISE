@@ -1947,3 +1947,6 @@ code {
 .hub-detail pre { white-space: pre-wrap; margin: 0; }
 .hub-gallery { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 16px; }
 .hub-gallery img { height: 196px; max-width: 100%; object-fit: contain; }
+.hub-target-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; margin-bottom: 14px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); font-size: 13px; color: var(--fg-2); }
+.hub-target-bar strong { color: var(--fg); }
+.hub-target-bar.is-warn { border-color: rgba(229, 181, 72, 0.5); color: var(--warn); }

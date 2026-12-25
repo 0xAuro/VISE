@@ -920,35 +920,70 @@
     if (res.ok) loadHubCatalog(1, true);
   }
 
-  async function openHubDetail(slug) {
-    openModal("Mod details", "Loading " + esc(slug) + "...");
+  async function openInstallPrompt(slug) {
+    if (!slug) return;
+    if (state.page !== "hub") {
+      await switchPage("hub", { silent: true });
+    }
+    await openHubDetail(slug, { fromLink: true });
+  }
+
+  async function openHubDetail(slug, { fromLink = false } = {}) {
+    openModal(fromLink ? "Install Mod" : "Mod details", "Loading " + esc(slug) + "...");
     const token = $("#modal-body").firstChild;
     const res = await callApi("get_hub_mod", slug);
     if ($("#modal-body").firstChild !== token || $("#modal-backdrop").hidden) return;
     if (!res.ok) {
-      openModal("Could not load mod", esc(res.error), [{ label: "Retry", onClick: () => openHubDetail(slug) }]);
+      openModal("Could not load mod", esc(res.error), [
+        { label: "Close", onClick: closeModal },
+        { label: "Retry", cls: "btn-white", onClick: () => openHubDetail(slug, { fromLink }) },
+      ]);
       return;
     }
     const m = res.item;
-    const buttons = [{ label: "Close", onClick: closeModal }];
+    const installs = (state.data && state.data.installs) || [];
+    const active = activeRunner();
+    const buttons = [{ label: fromLink ? "Cancel" : "Close", onClick: closeModal }];
     if (m.installed) buttons.push({ label: "Uninstall", onClick: () => removeHubMod(slug) });
     if (!m.installed || m.update_available || state.hub.updates?.[slug]) {
-      buttons.push({ label: m.installed ? "Update" : "Install", cls: "btn-white", onClick: () => installFromHub(slug, m) });
+      buttons.push({
+        label: m.installed ? "Update" : fromLink ? "Install Mod" : "Install",
+        cls: "btn-white",
+        onClick: () => installFromHub(slug, m),
+      });
     }
     const files = m.files || m.file_list || [m.file_name || m.slug];
     const list = Array.isArray(files) ? files.map(f => f?.path || f?.name || f).join("\n") : files;
     const changes = Array.isArray(m.changelog)
       ? m.changelog.map(c => c?.notes || c?.changes || c).join("\n") : m.changelog;
-    openModal(m.title, `
+    const targetBar = installs.length > 1
+      ? `<div class="hub-target-bar">
+           <label for="hub-detail-runner">Install to</label>
+           <select class="ctrl-input ctrl-xs" id="hub-detail-runner">${installs
+             .map(inst => `<option value="${esc(inst.id)}" ${active && inst.id === active.id ? "selected" : ""}>${esc(inst.title)}</option>`)
+             .join("")}</select>
+         </div>`
+      : active
+      ? `<div class="hub-target-bar"><span>Install to</span><strong>${esc(active.title)}</strong></div>`
+      : `<div class="hub-target-bar is-warn"><span>No GTA VI installation selected — pick a runner folder on Play first.</span></div>`;
+    openModal(fromLink ? `Install ${m.title}` : m.title, `
       <div class="hub-detail">
-        <div class="hub-gallery">${[m.cover_url, ...m.screenshots].filter(Boolean).map(src =>
+        <div class="hub-gallery">${[m.cover_url, ...(m.screenshots || [])].filter(Boolean).map(src =>
           '<img alt="" src="' + esc(src) + '">').join("")}</div>
+        ${targetBar}
         <strong>${esc(m.author)} ${m.verified_author ? "&#10003;" : ""} / ${esc(m.latest_version)}</strong>
         <p>${esc(m.summary)}</p>
         <h4>Files</h4><pre>${esc(list)}</pre>
         <h4>SHA-256</h4><code>${esc(m.sha256 || "Checked on download")}</code>
         <h4>Changelog</h4><pre>${esc(changes || "No release notes.")}</pre>
       </div>`, buttons);
+    const runnerSel = $("#hub-detail-runner");
+    if (runnerSel) {
+      runnerSel.onchange = async (e) => {
+        await selectRunner(e.target.value);
+        openHubDetail(slug, { fromLink });
+      };
+    }
   }
 
   function renderHubCatalog() {
@@ -1459,8 +1494,11 @@
         <input type="url" class="ctrl-input" id="pref-hub-url" value="${esc(hubUrl)}" placeholder="https://vise.website" style="min-width:210px">
       </div>
       <div class="cfg-row">
-        <div class="cfg-title">Open vise:// links in Manager</div>
-        <button class="btn-outline btn-xs" id="pref-register">Register</button>
+        <div>
+          <div class="cfg-title">Open vise:// links in Manager</div>
+          <div class="cfg-desc">${state.data && state.data.app && state.data.app.protocol_registered ? "Registered — clicking Install on vise.website opens this app directly." : "Register so clicking Install on vise.website opens this app directly."}</div>
+        </div>
+        <button class="btn-outline btn-xs" id="pref-register">${state.data && state.data.app && state.data.app.protocol_registered ? "Re-register" : "Register"}</button>
       </div>
       <div class="cfg-row" style="border-bottom:none">
         <div>
@@ -1670,6 +1708,8 @@
     } else if (event === "hub_install_failed" && payload) {
       state.hub.installingSlug = "";
       renderHubCatalog();
+    } else if (event === "deep_link" && payload && payload.slug) {
+      openInstallPrompt(payload.slug);
     }
   };
 
@@ -2069,8 +2109,7 @@
     }
     const link = await callApi("take_startup_slug");
     if (link?.slug) {
-      switchPage("hub");
-      openHubDetail(link.slug);
+      openInstallPrompt(link.slug);
     }
     requestAnimationFrame(updateNavUnderline);
     setTimeout(updateNavUnderline, 120);

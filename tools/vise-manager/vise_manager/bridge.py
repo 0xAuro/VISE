@@ -367,6 +367,7 @@ class ManagerBridge:
         self._persist_settings = persist_settings
         self._env = env
         self._startup_slug = startup_slug
+        self._ui_ready = False
         self._hub_override = (env if env is not None else os.environ).get("VISE_HUB_URL")
         self._settings_path = settings_path
         self._work_dir = work_dir or settings_mod.updates_work_dir(env)
@@ -513,6 +514,39 @@ class ManagerBridge:
             except Exception:
                 pass
         return {"ok": True}
+
+    def focus_window(self) -> None:
+        """Restore and raise the Manager window to the foreground."""
+        win = self._window
+        if win is not None:
+            try:
+                win.restore()
+            except Exception:
+                pass
+            try:
+                win.show()
+            except Exception:
+                pass
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                user32 = ctypes.windll.user32
+                hwnd = user32.FindWindowW(None, APP_NAME)
+                if hwnd:
+                    SW_RESTORE = 9
+                    HWND_TOPMOST = -1
+                    HWND_NOTOPMOST = -2
+                    SWP_NOMOVE = 0x0002
+                    SWP_NOSIZE = 0x0001
+                    SWP_SHOWWINDOW = 0x0040
+                    if user32.IsIconic(hwnd):
+                        user32.ShowWindow(hwnd, SW_RESTORE)
+                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     def open_external_url(self, url: str) -> dict[str, Any]:
         if isinstance(url, str) and url.startswith(("https://", "http://")):
@@ -695,11 +729,14 @@ class ManagerBridge:
                         conflict_count = len(presets_mod.detect_patch_conflicts(mods_root))
                 except Exception:
                     conflict_count = 0
+            from .protocol import is_protocol_registered
+
             return {
                 "app": {
                     "name": APP_NAME,
                     "version": APP_VERSION,
                     "frozen": self_update_mod.is_frozen_app(),
+                    "protocol_registered": is_protocol_registered(),
                 },
                 "settings": {**self._settings.to_dict(), "hub_url": self._hub_url()},
                 "installs": installs_data,
@@ -1273,13 +1310,26 @@ class ManagerBridge:
 
     def take_startup_slug(self):
         with self._lock:
+            self._ui_ready = True
             slug, self._startup_slug = self._startup_slug, None
             return {"slug": slug}
 
+    def handle_deep_link(self, slug: str) -> None:
+        clean = hub_mod.validate_slug(slug)
+        with self._lock:
+            ready = self._ui_ready
+            if not ready:
+                self._startup_slug = clean
+        self.focus_window()
+        if ready:
+            self._emit("deep_link", {"slug": clean})
+
     def register_protocol(self):
+        from .app import app_icon_path
         from .protocol import register_protocol_handler
         try:
-            register_protocol_handler()
+            register_protocol_handler(icon_path=app_icon_path())
+            self._emit("state", self.get_state())
             return {"ok": True}
         except OSError as exc:
             return {"ok": False, "error": str(exc)}

@@ -351,6 +351,79 @@ def test_header_only(live):
 
 def test_uri():
     assert parse_vise_uri("vise://install/drift-2") == "drift-2"
+    assert parse_vise_uri("vise://install/drift-2/") == "drift-2"
+    assert parse_vise_uri("VISE://install/drift-2") == "drift-2"
+
+
+def test_single_instance_deep_link_forwarding(tmp_path: Path):
+    from vise_manager.protocol import SingleInstanceServer, try_forward_deep_link
+
+    ipc_path = tmp_path / "manager-ipc.json"
+    received: list[str] = []
+    focused: list[bool] = []
+
+    assert try_forward_deep_link("drift-2", ipc_path=ipc_path) is False
+
+    server = SingleInstanceServer(
+        on_install=lambda slug: received.append(slug),
+        on_focus=lambda: focused.append(True),
+        ipc_path=ipc_path,
+    )
+    server.start()
+    try:
+        assert ipc_path.is_file()
+        assert try_forward_deep_link("drift-2", ipc_path=ipc_path) is True
+        assert try_forward_deep_link(None, ipc_path=ipc_path) is True
+        assert received == ["drift-2"]
+        assert focused == [True]
+
+        # Wrong token must be rejected cleanly
+        bad_path = tmp_path / "bad-ipc.json"
+        bad_path.write_text(json.dumps({"port": server.port, "token": "wrong", "pid": 1}), encoding="utf-8")
+        assert try_forward_deep_link("drift-2", ipc_path=bad_path) is False
+        assert received == ["drift-2"]
+    finally:
+        server.close()
+    assert not ipc_path.exists()
+
+
+def test_bridge_handle_deep_link_before_and_after_ui_ready(tmp_path: Path, make_runner):
+    root = make_runner("deep_link_runner", version="1.0.0")
+    install = RunnerInstall(id="r1", launcher="Bogdy", label="Bogdy", runner_dir=root)
+    events: list[tuple[str, object]] = []
+
+    class FakeWindow:
+        def __init__(self):
+            self.restored = 0
+            self.shown = 0
+
+        def restore(self):
+            self.restored += 1
+
+        def show(self):
+            self.shown += 1
+
+        def evaluate_js(self, code):
+            events.append(("js", code))
+
+    bridge = ManagerBridge(
+        settings=ManagerSettings(),
+        persist_settings=False,
+        work_dir=tmp_path / "work",
+        detect_fn=lambda _env=None: [install],
+    )
+    win = FakeWindow()
+    bridge.attach_window(win)
+
+    # Before UI boot finishes, deep link queues into startup_slug
+    bridge.handle_deep_link("vise-menu")
+    assert bridge.take_startup_slug()["slug"] == "vise-menu"
+    assert win.restored == 1
+
+    # After take_startup_slug() marks UI ready, deep link emits immediately
+    bridge.handle_deep_link("better-exhaust-flames")
+    assert bridge.take_startup_slug()["slug"] is None
+    assert any("deep_link" in code and "better-exhaust-flames" in code for _, code in events)
 
 
 @pytest.mark.parametrize("invalid", ["", "a/b", "../test", "a%2Fb", "x#f", "abc?yes", "x\\y",
