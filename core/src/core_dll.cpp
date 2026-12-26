@@ -9358,14 +9358,19 @@ private:
                             vise::core::inspect_lmb_relay(
                                 reinterpret_cast<const void*>(find_addr),
                                 std::span<const uint8_t>(kFindEntryStock.data(), 16u), relay);
-                        if (find_stock || find_lmb) {
+                        const bool find_shared = find_exec && !find_stock && !find_lmb &&
+                            match->identity.coff_timestamp == 0x6AF783D4u &&
+                            match->identity.image_size >= 184995840u &&
+                            vise::core::GameUiHook::matches(
+                                reinterpret_cast<const void*>(find_addr), kFindEntryRva);
+                        if (find_stock || find_lmb || find_shared) {
                             text_labels_cfg = std::move(located_labels);
                             log(VISE_LOG_INFO,
                                 std::string(vise::core::text_label_set_native_name) +
                                     ": words_of/find_entry pattern bypassed (" +
                                     labels_located.error +
                                     "); using verified 1.0.2.1 find_entry at 0x037580D0" +
-                                    (find_lmb ? " (LMB relay)" : ""));
+                                    (find_lmb ? " (LMB relay)" : find_shared ? " (shared entry)" : ""));
                         } else {
                             log(VISE_LOG_WARN,
                                 std::string(vise::core::text_label_set_native_name) +
@@ -10274,98 +10279,80 @@ private:
                 game_ui_scripts_dir, game_ui_packages_dir, &native_registry,
                 &has_valid_title_thread_tls,
                 &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
-                game_ui_hud_missing, config.min_log_level);
+                game_ui_hud_missing, config.min_log_level, match->identity.coff_timestamp);
 
-            // Game UI detours: every entry pattern below is a complete, non-RIP-relative
-            // x86-64 prologue verified for 1.0.2.1.
-            static vise::core::InlineHook text_lookup_hook{};
-            vise::core::InlineHook button_event_hook{};
+            // Game UI detours: only verified 1.0.2.1 sites may share an entry.
+            static vise::core::GameUiHook text_lookup_hook{};
+            vise::core::GameUiHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
-            vise::core::InlineHook asset_override_hook{};
-            vise::core::InlineHook picture_ready_hook{};
-            vise::core::InlineHook picture_size_hook{};
-            vise::core::JumpHook pause_parse_hook{};
-            vise::core::JumpHook pause_attach_hook{};
-            vise::core::JumpHook pause_send_hook{};
-            vise::core::JumpHook pause_route_hook{};
-            vise::core::InlineHook settings_count_hook{};
-            static vise::core::InlineHook settings_change_hook{};
-            vise::core::NearHook phone_register_hook{};
-            vise::core::NearHook phone_unregister_hook{};
-            vise::core::NearHook phone_field_hook{};
-            vise::core::NearHook phone_cleared_hook{};
-            vise::core::NearHook phone_text_hook{};
-            vise::core::NearHook phone_contact_peek_hook{};
-            vise::core::JumpHook phone_flow_hook{};
-            vise::core::InlineHook phone_item_source_hook{};
+            vise::core::GameUiHook asset_override_hook{};
+            vise::core::GameUiHook picture_ready_hook{};
+            vise::core::GameUiHook picture_size_hook{};
+            vise::core::GameUiHook pause_parse_hook{};
+            vise::core::GameUiHook pause_attach_hook{};
+            vise::core::GameUiHook pause_send_hook{};
+            vise::core::GameUiHook pause_route_hook{};
+            vise::core::GameUiHook settings_count_hook{};
+            static vise::core::GameUiHook settings_change_hook{};
+            vise::core::GameUiHook phone_register_hook{};
+            vise::core::GameUiHook phone_unregister_hook{};
+            vise::core::GameUiHook phone_field_hook{};
+            vise::core::GameUiHook phone_cleared_hook{};
+            vise::core::GameUiHook phone_text_hook{};
+            vise::core::GameUiHook phone_contact_peek_hook{};
+            vise::core::GameUiHook phone_flow_hook{};
+            vise::core::GameUiHook phone_item_source_hook{};
             vise::core::InlineHook phone_focus_pick_hook{};
             vise::core::JumpHook map_search_hook{};
             vise::core::CallHook map_style_test_hook{};
             vise::core::JumpHook map_sprite_lookup_hook{};
             vise::core::JumpHook map_sprite_set_hook{};
-            vise::core::JumpHook map_cat_setter_hook{};
+            vise::core::GameUiHook map_cat_setter_hook{};
             vise::core::CallHook map_cat_test_hooks[2]{};
             vise::core::CallHook map_row_first_search_hooks[3]{};
             vise::core::CallHook map_row_second_search_hook{};
             vise::core::CallHook map_row_record_search_hook{};
             vise::core::CallHook map_row_push_hook{};
             vise::core::CallHook map_row_colour_hook{};
-            vise::core::NearHook map_row_register_type_hook{};
-            vise::core::JumpHook map_row_event_deliver_hook{};
+            vise::core::GameUiHook map_row_register_type_hook{};
+            vise::core::GameUiHook map_row_event_deliver_hook{};
             vise::core::CallHook map_row_invoke_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
             bool override_ok = false;
             bool radio_ok = false;
             bool phone_ok = false;
-            if (g_game_ui.page_symbols_ok) {
-                constexpr std::array<uint8_t, 16> text_prologue = {
-                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
-                    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
-                };
-                constexpr std::array<uint8_t, 16> button_prologue = {
-                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
-                    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
-                };
+            // Text is independent of the alert manager. A rejected page
+            // function must not disable phone events, settings and map rows.
+            const auto install_ui = [matched_base, title_1021](vise::core::GameUiHook& hook,
+                    uint32_t rva, auto handler, std::atomic<void*>& original, std::string& error) {
+                if (!title_1021) {
+                    error = "unsupported UI image";
+                    return false;
+                }
+                return hook.install(reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva)),
+                                    rva, reinterpret_cast<void*>(handler), original, error);
+            };
+            if (title_1021) {
                 std::string hook_error;
                 if (config.game_ui_text) {
-                    auto& text_trampoline = vise::core::game_ui_text_original();
-                    void* const text_target = reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x37580D0u));
-                    const bool text_stock = text_lookup_hook.install(
-                        text_target,
-                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                        text_prologue, text_prologue.size(), &hook_error, &text_trampoline);
-                    const bool text_chained = !text_stock && text_lookup_hook.install_lmb_relay(
-                        text_target,
-                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                        text_prologue, &hook_error, &text_trampoline);
-                    if (text_stock || text_chained) {
-                        text_hook_ok = true;
-                        log(VISE_LOG_INFO, text_chained
-                            ? "game ui: text lookup hook chained in front of LMB relay"
-                            : "game ui: text lookup hook installed");
-                    } else {
+                    text_hook_ok = install_ui(text_lookup_hook, 0x37580D0u,
+                        &vise::core::game_ui_text_lookup, vise::core::game_ui_text_original(), hook_error);
+                    if (text_hook_ok)
+                        log(VISE_LOG_INFO, "game ui: text lookup hook installed (entry preserved)");
+                    else
                         log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
-                    }
                 } else {
                     log(VISE_LOG_INFO,
                         "game ui: text lookup hook skipped by vise.ini (game_ui_text = false)");
                 }
-                hook_error.clear();
-                std::atomic<void*> button_trampoline{nullptr};
-                if (button_event_hook.install(
-                        reinterpret_cast<void*>(static_cast<uintptr_t>(
-                            matched_base + 0x2358620u)),
-                        reinterpret_cast<void*>(&vise::core::game_ui_button_event),
-                        button_prologue, button_prologue.size(), &hook_error,
-                        &button_trampoline)) {
-                    vise::core::game_ui_button_hook_install(button_trampoline.load());
-                    button_hook_ok = true;
-                    log(VISE_LOG_INFO, "game ui: alert button hook installed");
-                } else {
-                    log(VISE_LOG_WARN,
-                        "game ui: alert button hook not installed: " + hook_error);
+                if (g_game_ui.page_symbols_ok) {
+                    button_hook_ok = install_ui(button_event_hook, 0x2358620u,
+                        &vise::core::game_ui_button_event, vise::core::game_ui_button_original(), hook_error);
+                    if (button_hook_ok)
+                        log(VISE_LOG_INFO, "game ui: alert button hook installed");
+                    else
+                        log(VISE_LOG_WARN, "game ui: alert button hook not installed: " + hook_error);
                 }
             }
             vise::core::game_ui_set_text_ready(g_game_ui, text_hook_ok);
@@ -10380,46 +10367,15 @@ private:
 
             if (g_game_ui.pause_symbols_ok && g_game_ui.page_ready) {
                 auto& tr = vise::core::game_ui_pause_trampolines();
-                constexpr std::array<uint8_t, 19> parse_prologue = {
-                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56,
-                    0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00,
-                };
-                constexpr std::array<uint8_t, 18> attach_prologue = {
-                    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83,
-                    0xEC, 0x50, 0x80, 0xB9, 0x7E, 0x01, 0x00, 0x00, 0x00,
-                };
-                constexpr std::array<uint8_t, 15> send_prologue = {
-                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B,
-                    0x01, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF,
-                };
-                constexpr std::array<uint8_t, 16> route_prologue = {
-                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
-                    0x89, 0xCF, 0x48, 0x89, 0xD6, 0x8B, 0x49, 0x1C,
-                };
                 std::string hook_error;
-                const auto at = [matched_base](uint32_t rva) {
-                    return reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + rva));
-                };
-                const bool parse_ok = pause_parse_hook.install(
-                    at(0x4062610u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_pause_parse_array),
-                    parse_prologue, 5u, std::nullopt, &hook_error, &tr.parse);
-                hook_error.clear();
-                const bool attach_ok = parse_ok && pause_attach_hook.install(
-                    at(0x57E5AB0u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_pause_attach), attach_prologue,
-                    5u, std::nullopt, &hook_error, &tr.attach);
-                hook_error.clear();
-                const bool send_ok = attach_ok && pause_send_hook.install(
-                    at(0x591110u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_pause_send), send_prologue,
-                    6u, std::nullopt, &hook_error, &tr.send);
-                hook_error.clear();
-                const bool route_ok = send_ok && pause_route_hook.install(
-                    at(0x22BEE30u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_pause_route), route_prologue,
-                    7u, std::nullopt, &hook_error, &tr.route);
+                const bool parse_ok = install_ui(pause_parse_hook, 0x4062610u,
+                    &vise::core::game_ui_pause_parse_array, tr.parse, hook_error);
+                const bool attach_ok = parse_ok && install_ui(pause_attach_hook, 0x57E5AB0u,
+                    &vise::core::game_ui_pause_attach, tr.attach, hook_error);
+                const bool send_ok = attach_ok && install_ui(pause_send_hook, 0x591110u,
+                    &vise::core::game_ui_pause_send, tr.send, hook_error);
+                const bool route_ok = send_ok && install_ui(pause_route_hook, 0x22BEE30u,
+                    &vise::core::game_ui_pause_route, tr.route, hook_error);
                 if (parse_ok && attach_ok && send_ok && route_ok) {
                     vise::core::game_ui_set_pause_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui pause rows: ready (four detours installed)");
@@ -10436,41 +10392,16 @@ private:
                                    (g_game_ui.pause_ready ? "ready" : "unavailable"));
 
             if (g_game_ui.settings_symbols_ok && text_hook_ok) {
-                constexpr std::array<uint8_t, 19> count_prologue = {
-                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48,
-                    0x89, 0xCF, 0x48, 0x8B, 0x89, 0x20, 0x02, 0x00, 0x00,
-                };
-                constexpr std::array<uint8_t, 19> change_prologue = {
-                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                    0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
-                };
                 std::string hook_error;
-                auto& count_trampoline = vise::core::game_ui_settings_count_original();
                 auto& change_trampoline = vise::core::game_ui_settings_change_original();
-                const auto at = [matched_base](uint32_t rva) {
-                    return reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + rva));
-                };
-                const bool count_ok = settings_count_hook.install(
-                    at(0x239E0A0u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_settings_section_count),
-                    count_prologue, count_prologue.size(), &hook_error, &count_trampoline);
-                hook_error.clear();
-                const bool change_stock = count_ok && settings_change_hook.install(
-                    at(0x23A7A20u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
-                    change_prologue, change_prologue.size(), &hook_error, &change_trampoline);
-                const bool change_chained = count_ok && !change_stock &&
-                    settings_change_hook.install_lmb_relay(
-                        at(0x23A7A20u),
-                        reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
-                        change_prologue, &hook_error, &change_trampoline);
-                const bool change_ok = change_stock || change_chained;
+                const bool count_ok = install_ui(settings_count_hook, 0x239E0A0u,
+                    &vise::core::game_ui_settings_section_count,
+                    vise::core::game_ui_settings_count_original(), hook_error);
+                const bool change_ok = count_ok && install_ui(settings_change_hook, 0x23A7A20u,
+                    &vise::core::game_ui_settings_value_change, change_trampoline, hook_error);
                 if (count_ok && change_ok) {
                     g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
                         change_trampoline.load(std::memory_order_acquire));
-                    if (change_chained)
-                        log(VISE_LOG_INFO, "game ui: settings change hook chained in front of LMB relay");
                     vise::core::game_ui_set_settings_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui settings rows: ready (two detours installed)");
                 } else {
@@ -10483,34 +10414,15 @@ private:
             log(VISE_LOG_INFO, std::string("game ui settings rows: ") +
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
 
-            if (g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
-                constexpr std::array<uint8_t, 15> asset_prologue = {
-                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
-                    0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
-                };
-                constexpr std::array<uint8_t, 19> ready_prologue = {
-                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
-                    0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B, 0x79, 0x08,
-                };
-                constexpr std::array<uint8_t, 15> size_prologue = {
-                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7,
-                    0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2,
-                };
-                const auto at = [matched_base](uint32_t rva) {
-                    return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
-                };
+            if (title_1021 && g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
                 auto& originals = vise::core::game_ui_picture_trampolines();
                 std::string hook_error;
-                const bool asset_ok = asset_override_hook.install(
-                    at(0x4037A10u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_asset_override),
-                    asset_prologue, asset_prologue.size(), &hook_error, &originals.asset);
-                const bool ready_ok = asset_ok && picture_ready_hook.install(
-                    at(0x13B8A20u), reinterpret_cast<void*>(&vise::core::game_ui_picture_ready),
-                    ready_prologue, ready_prologue.size(), &hook_error, &originals.ready);
-                override_ok = ready_ok && picture_size_hook.install(
-                    at(0x15BE960u), reinterpret_cast<void*>(&vise::core::game_ui_picture_size),
-                    size_prologue, size_prologue.size(), &hook_error, &originals.size);
+                const bool asset_ok = install_ui(asset_override_hook, 0x4037A10u,
+                        &vise::core::game_ui_asset_override, originals.asset, hook_error);
+                const bool ready_ok = asset_ok && install_ui(picture_ready_hook, 0x13B8A20u,
+                        &vise::core::game_ui_picture_ready, originals.ready, hook_error);
+                override_ok = ready_ok && install_ui(picture_size_hook, 0x15BE960u,
+                        &vise::core::game_ui_picture_size, originals.size, hook_error);
                 if (override_ok) {
                     log(VISE_LOG_INFO,
                         "game ui: picture asset override and image gates installed");
@@ -10556,75 +10468,25 @@ private:
             // heap. Watch the binding commands that name the home object and
             // the script's own wallpaper notification; the writer runs only
             // inside the grid fill window (M1) under the fault guard.
-            // The hook prologues must end on whole instructions. The symbol
-            // checks use shorter prefixes (they end inside the final `js`), so
-            // the hook lengths below include the full `js rel8`/`js rel32`.
             const bool enable_phone_hooks = config.game_ui_phone;
             if (!enable_phone_hooks) {
                 log(VISE_LOG_INFO,
                     "game ui: phone hooks skipped by vise.ini (game_ui_phone = false)");
             }
             if (enable_phone_hooks && g_game_ui.phone_symbols_ok) {
-                constexpr std::array<uint8_t, 18> register_prologue = {
-                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48,
-                    0x89, 0xCE, 0x0F, 0x88, 0x89, 0x00, 0x00, 0x00,
-                };
-                constexpr std::array<uint8_t, 14> unregister_prologue = {
-                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10,
-                    0x00, 0x48, 0x89, 0xCE, 0x78, 0x7F,
-                };
-                constexpr std::array<uint8_t, 15> field_prologue = {
-                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
-                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x28,
-                };
-                constexpr std::array<uint8_t, 15> cleared_prologue = {
-                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
-                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x28,
-                };
-                constexpr std::array<uint8_t, 16> phone_text_prologue = {
-                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83,
-                    0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x44,
-                };
                 std::string hook_error;
-                std::atomic<void*> register_trampoline{nullptr};
-                std::atomic<void*> unregister_trampoline{nullptr};
-                std::atomic<void*> field_trampoline{nullptr};
-                std::atomic<void*> cleared_trampoline{nullptr};
-                std::atomic<void*> text_trampoline{nullptr};
-                const bool register_ok = phone_register_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x44CCEE0u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_register_object),
-                    nullptr, register_prologue, 5u, &hook_error, &register_trampoline);
-                hook_error.clear();
-                const bool unregister_ok = register_ok && phone_unregister_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x44CE460u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_unregister_object),
-                    nullptr, unregister_prologue, 5u, &hook_error, &unregister_trampoline);
-                hook_error.clear();
-                const bool field_ok = unregister_ok && phone_field_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x44CC9A0u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_field_changed),
-                    nullptr, field_prologue, 6u, &hook_error, &field_trampoline);
-                hook_error.clear();
-                const bool cleared_ok = field_ok && phone_cleared_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x44CC860u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_array_cleared),
-                    nullptr, cleared_prologue, 6u, &hook_error, &cleared_trampoline);
-                hook_error.clear();
-                const bool text_ok = cleared_ok && phone_text_hook.install(
-                    reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(matched_base + 0x37589B0u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_text_created),
-                    nullptr, phone_text_prologue, 7u, &hook_error, &text_trampoline);
-                if (register_ok && unregister_ok && field_ok && cleared_ok && text_ok) {
-                    vise::core::game_ui_phone_hook_install(
-                        register_trampoline.load(), unregister_trampoline.load(),
-                        field_trampoline.load(), cleared_trampoline.load(),
-                        text_trampoline.load());
+                auto& tr = vise::core::game_ui_phone_trampolines();
+                const bool register_ok = install_ui(phone_register_hook, 0x44CCEE0u,
+                    &vise::core::game_ui_phone_register_object, tr.register_object, hook_error);
+                const bool unregister_ok = register_ok && install_ui(phone_unregister_hook, 0x44CE460u,
+                    &vise::core::game_ui_phone_unregister_object, tr.unregister_object, hook_error);
+                const bool field_ok = unregister_ok && install_ui(phone_field_hook, 0x44CC9A0u,
+                    &vise::core::game_ui_phone_field_changed, tr.field, hook_error);
+                const bool cleared_ok = field_ok && install_ui(phone_cleared_hook, 0x44CC860u,
+                    &vise::core::game_ui_phone_array_cleared, tr.cleared, hook_error);
+                const bool text_ok = cleared_ok && install_ui(phone_text_hook, 0x37589B0u,
+                    &vise::core::game_ui_phone_text_created, tr.text, hook_error);
+                if (text_ok) {
                     phone_ok = true;
                     log(VISE_LOG_INFO, "game ui: phone home and grid hooks installed");
                 } else {
@@ -10648,50 +10510,30 @@ private:
             bool peek_hook_ok = false;
             if (phone_ok && text_hook_ok &&
                 (g_game_ui.phone_contact_symbols_ok || g_game_ui.phone_event_symbols_ok)) {
-                constexpr std::array<uint8_t, 15> peek_prologue = {
-                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
-                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x35,
-                };
                 static std::atomic<void*> peek_trampoline{nullptr};
                 std::string hook_error;
-                peek_hook_ok = phone_contact_peek_hook.install(
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x44CCBA0u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_peek_message),
-                    &peek_trampoline, peek_prologue, 13u, &hook_error, &peek_trampoline);
+                peek_hook_ok = install_ui(phone_contact_peek_hook, 0x44CCBA0u,
+                    &vise::core::game_ui_phone_peek_message, peek_trampoline, hook_error);
                 if (!peek_hook_ok)
                     log(VISE_LOG_WARN, "game ui: phone peek hook not installed: " + hook_error);
             }
             vise::core::game_ui_set_phone_events_ready(g_game_ui, peek_hook_ok);
             vise::core::game_ui_set_phone_contacts_ready(g_game_ui, peek_hook_ok);
             if (peek_hook_ok && g_game_ui.phone_contacts_ready.load() && g_game_ui.phone_flow_symbols_ok) {
-                // Keep RCX (flow) and EDX (entry). Move through sub rsp,20h,
-                // stopping before the relative call at +0x0C.
-                constexpr std::array<uint8_t, 19> prologue = {
-                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x48,
-                    0x89, 0xCF, 0xE8, 0x9F, 0xF4, 0x42, 0xFC, 0x84, 0xC0,
-                };
                 std::string hook_error;
-                if (phone_flow_hook.install(
-                        reinterpret_cast<void*>(matched_base + vise::core::phone_flow_start_rva),
-                        reinterpret_cast<void*>(&vise::core::game_ui_phone_flow_start),
-                        prologue, 7u, std::nullopt, &hook_error,
-                        &vise::core::game_ui_phone_flow_original()))
+                if (install_ui(phone_flow_hook, vise::core::phone_flow_start_rva,
+                               &vise::core::game_ui_phone_flow_start,
+                               vise::core::game_ui_phone_flow_original(), hook_error))
                     log(VISE_LOG_INFO, "game ui: phone flow hook installed");
                 else
                     log(VISE_LOG_WARN, "game ui: phone flow hook not installed: " + hook_error);
             }
             bool item_source_hook_ok = false;
             if (phone_ok && peek_hook_ok && g_game_ui.phone_item_source_symbols_ok) {
-                constexpr std::array<uint8_t, 18> item_source_prologue = {
-                    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x00,
-                    0x00, 0x00, 0x83, 0xB9, 0x38, 0x01, 0x00, 0x00, 0x00,
-                };
                 std::string hook_error;
-                item_source_hook_ok = phone_item_source_hook.install(
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x023039C0u)),
-                    reinterpret_cast<void*>(&vise::core::game_ui_phone_item_source_request),
-                    item_source_prologue, item_source_prologue.size(), &hook_error,
-                    &vise::core::game_ui_phone_item_source_original());
+                item_source_hook_ok = install_ui(phone_item_source_hook, 0x023039C0u,
+                    &vise::core::game_ui_phone_item_source_request,
+                    vise::core::game_ui_phone_item_source_original(), hook_error);
                 if (item_source_hook_ok) {
                     log(VISE_LOG_INFO, "game ui: phone item source hook installed");
                 } else {
@@ -10866,9 +10708,6 @@ private:
             bool map_row_colour_ok = false;
             if (map_ok && phone_ok && text_hook_ok && g_game_ui.map_rows_symbols_ok) {
                 auto& tr = vise::core::game_ui_map_row_trampolines();
-                constexpr std::array<uint8_t, 10> cat_setter_prologue = {
-                    0x56, 0x57, 0x53, 0x4C, 0x8B, 0x0D, 0x3E, 0x1B, 0x64, 0x06,
-                };
                 constexpr std::array<uint8_t, 5> cat_test_0_call = {
                     0xE8, 0xE3, 0xB4, 0xC6, 0xFA,
                 };
@@ -10893,13 +10732,6 @@ private:
                 constexpr std::array<uint8_t, 5> push_call = {
                     0xE8, 0xFD, 0x52, 0xC8, 0xFE,
                 };
-                constexpr std::array<uint8_t, 18> register_type_prologue = {
-                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00,
-                    0x48, 0x89, 0xCE, 0x0F, 0x88, 0x8C, 0x00, 0x00, 0x00,
-                };
-                constexpr std::array<uint8_t, 10> event_deliver_prologue = {
-                    0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,
-                };
                 constexpr std::array<uint8_t, 5> invoke_call = {
                     0xE8, 0x49, 0x7B, 0x87, 0xFE,
                 };
@@ -10910,11 +10742,8 @@ private:
                     return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
                 };
                 std::string hook_error;
-                const bool ok1 = map_cat_setter_hook.install(
-                    addr(0x1586310u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_map_cat_set),
-                    cat_setter_prologue, 10u, vise::core::JumpHook::RipRelative{3u, 7u},
-                    &hook_error, &tr.cat_setter);
+                const bool ok1 = install_ui(map_cat_setter_hook, 0x1586310u,
+                    &vise::core::game_ui_map_cat_set, tr.cat_setter, hook_error);
                 const bool ok2 = ok1 && map_cat_test_hooks[0].install(
                     addr(0x556AE58u),
                     reinterpret_cast<void*>(&vise::core::game_ui_map_cat_shown_0),
@@ -10947,14 +10776,10 @@ private:
                     addr(0x3E9590Eu),
                     reinterpret_cast<void*>(&vise::core::game_ui_map_row_push),
                     push_call, tr.push, &hook_error);
-                const bool ok10 = ok9 && map_row_register_type_hook.install(
-                    addr(0x44CD140u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_register_type),
-                    nullptr, register_type_prologue, 5u, &hook_error, &tr.register_type);
-                const bool ok11 = ok10 && map_row_event_deliver_hook.install(
-                    addr(0xB449B0u),
-                    reinterpret_cast<void*>(&vise::core::game_ui_map_row_event_deliver),
-                    event_deliver_prologue, 10u, std::nullopt, &hook_error, &tr.event_deliver);
+                const bool ok10 = ok9 && install_ui(map_row_register_type_hook, 0x44CD140u,
+                    &vise::core::game_ui_map_row_register_type, tr.register_type, hook_error);
+                const bool ok11 = ok10 && install_ui(map_row_event_deliver_hook, 0xB449B0u,
+                    &vise::core::game_ui_map_row_event_deliver, tr.event_deliver, hook_error);
                 const bool ok12 = ok11 && map_row_invoke_hook.install(
                     addr(0x2303B62u),
                     reinterpret_cast<void*>(&vise::core::game_ui_map_row_invoke),

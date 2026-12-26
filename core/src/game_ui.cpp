@@ -18217,7 +18217,9 @@ bool verify_symbols(
     uint64_t image_base,
     uint32_t image_size,
     uint32_t& verified,
-    uint32_t& missing) noexcept
+    uint32_t& missing,
+    bool cooperative = false,
+    GameUiRuntime* diagnostics = nullptr) noexcept
 {
     verified = 0u;
     missing = 0u;
@@ -18232,7 +18234,15 @@ bool verify_symbols(
         const auto* entry = reinterpret_cast<const void*>(
             static_cast<uintptr_t>(image_base + spec.rva));
         if (length == 0u || length > 96u || end > image_size ||
-            (!pattern_matches(entry, spec.pattern) && !symbol_lmb_relay_matches(spec, entry))) {
+            (!pattern_matches(entry, spec.pattern) && !symbol_lmb_relay_matches(spec, entry) &&
+             !(cooperative && static_cast<uint64_t>(spec.rva) + GameUiHook::signature_size <= image_size &&
+               GameUiHook::matches(entry, spec.rva)))) {
+            if (diagnostics && diagnostics->log) {
+                char message[144]{};
+                std::snprintf(message, sizeof(message), "game ui: signature mismatch %s at +0x%08X",
+                              spec.name, spec.rva);
+                diagnostics->log(diagnostics->log_user, message);
+            }
             ++missing;
         } else {
             ++verified;
@@ -19906,11 +19916,7 @@ extern "C" void VISE_CALL game_ui_radio_parser(void* parser, void* storage_field
     apply_radio_after_parse(*runtime, static_cast<uint8_t*>(storage_field) - 8u);
 }
 
-std::atomic<void*> g_phone_register_original{nullptr};
-std::atomic<void*> g_phone_unregister_original{nullptr};
-std::atomic<void*> g_phone_field_original{nullptr};
-std::atomic<void*> g_phone_cleared_original{nullptr};
-std::atomic<void*> g_phone_text_original{nullptr};
+GameUiPhoneTrampolines g_phone_trampolines{};
 std::atomic<void*> g_phone_event_original{nullptr};
 std::atomic<void*> g_phone_item_source_original{nullptr};
 
@@ -19989,7 +19995,7 @@ extern "C" uint8_t VISE_CALL game_ui_phone_flow_start(void* flow, uint32_t entry
 
 extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void*) noexcept
 {
-    phone_forward(g_phone_register_original, cell);
+    phone_forward(g_phone_trampolines.register_object, cell);
     if (GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
         runtime && runtime->phone_ready.load(std::memory_order_acquire) &&
         !runtime->phone_disabled.load(std::memory_order_acquire)) {
@@ -20004,7 +20010,7 @@ extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void*) noexc
 
 extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void*) noexcept
 {
-    phone_forward(g_phone_unregister_original, cell);
+    phone_forward(g_phone_trampolines.unregister_object, cell);
     if (GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
         runtime && runtime->phone_ready.load(std::memory_order_acquire) &&
         !runtime->phone_disabled.load(std::memory_order_acquire)) {
@@ -20019,7 +20025,7 @@ extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void*) noe
 
 extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void*) noexcept
 {
-    phone_forward(g_phone_field_original, cell);
+    phone_forward(g_phone_trampolines.field, cell);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     if (!runtime || !runtime->phone_ready.load(std::memory_order_acquire) ||
         runtime->phone_disabled.load(std::memory_order_acquire))
@@ -20031,7 +20037,7 @@ extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void*) noexcep
 
 extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void*) noexcept
 {
-    phone_forward(g_phone_cleared_original, cell);
+    phone_forward(g_phone_trampolines.cleared, cell);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     if (!runtime || !runtime->phone_ready.load(std::memory_order_acquire) ||
         runtime->phone_disabled.load(std::memory_order_acquire))
@@ -20043,7 +20049,7 @@ extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void*) noexcep
 
 extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void*) noexcept
 {
-    phone_forward(g_phone_text_original, cell);
+    phone_forward(g_phone_trampolines.text, cell);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     if (!runtime || !runtime->phone_ready.load(std::memory_order_acquire) ||
         runtime->phone_disabled.load(std::memory_order_acquire))
@@ -20225,6 +20231,11 @@ extern "C" void VISE_CALL game_ui_phone_focus_pick(
     (void)game_ui_phone_column_pick(*runtime, *static_cast<GameUiFocusPick*>(out));
 }
 
+GameUiPhoneTrampolines& game_ui_phone_trampolines() noexcept
+{
+    return g_phone_trampolines;
+}
+
 void game_ui_phone_hook_install(
     void* register_original,
     void* unregister_original,
@@ -20232,11 +20243,11 @@ void game_ui_phone_hook_install(
     void* cleared_original,
     void* text_original) noexcept
 {
-    g_phone_register_original.store(register_original, std::memory_order_release);
-    g_phone_unregister_original.store(unregister_original, std::memory_order_release);
-    g_phone_field_original.store(field_original, std::memory_order_release);
-    g_phone_cleared_original.store(cleared_original, std::memory_order_release);
-    g_phone_text_original.store(text_original, std::memory_order_release);
+    g_phone_trampolines.register_object.store(register_original, std::memory_order_release);
+    g_phone_trampolines.unregister_object.store(unregister_original, std::memory_order_release);
+    g_phone_trampolines.field.store(field_original, std::memory_order_release);
+    g_phone_trampolines.cleared.store(cleared_original, std::memory_order_release);
+    g_phone_trampolines.text.store(text_original, std::memory_order_release);
 }
 
 void game_ui_clear_phone_reminders(GameUiRuntime& runtime) noexcept
@@ -21697,6 +21708,11 @@ std::atomic<void*>& game_ui_text_original() noexcept
 void game_ui_text_hook_install(void* original) noexcept
 {
     g_text_original.store(original, std::memory_order_release);
+}
+
+std::atomic<void*>& game_ui_button_original() noexcept
+{
+    return g_button_original;
 }
 
 void game_ui_button_hook_install(void* original) noexcept
@@ -23426,7 +23442,8 @@ bool init_game_ui(
     void* log_user,
     uint32_t& out_hud_verified,
     uint32_t& out_hud_missing,
-    vise_log_level_t min_log_level) noexcept
+    vise_log_level_t min_log_level,
+    uint32_t coff_timestamp) noexcept
 {
     game_ui_set_prompt_stack_ready(runtime, false);
     const bool map_rows_stopped = game_ui_map_rows_stop();
@@ -23822,10 +23839,11 @@ bool init_game_ui(
     }
 
     uint32_t override_verified = 0u;
+    const bool cooperative = coff_timestamp == 0x6AF783D4u && image_size >= 184995840u;
     uint32_t override_missing = 0u;
     const bool override_verified_all =
         verify_symbols(override_symbols, override_symbol_count, image_base, image_size,
-                       override_verified, override_missing);
+                       override_verified, override_missing, cooperative, &runtime);
     if (override_verified_all && verify_picture_gate(image_base, image_size)) {
         fill_override_symbols(image_base, runtime.game);
         runtime.picture_override_symbols_ok = true;
@@ -23835,7 +23853,7 @@ bool init_game_ui(
     uint32_t page_missing = 0u;
     const bool page_verified_all =
         verify_symbols(page_symbols, page_symbol_count, image_base, image_size, page_verified,
-                       page_missing);
+                       page_missing, cooperative, &runtime);
     if (page_verified_all) {
         fill_page_symbols(image_base, runtime.game);
         runtime.page_symbols_ok = true;
@@ -23843,7 +23861,7 @@ bool init_game_ui(
     uint32_t label_verified = 0u;
     uint32_t label_missing = 0u;
     if (verify_symbols(label_symbols, std::size(label_symbols), image_base, image_size,
-                       label_verified, label_missing))
+                       label_verified, label_missing, cooperative, &runtime))
         runtime.game.text_exists = reinterpret_cast<bool (*)(uint32_t)>(
             static_cast<uintptr_t>(image_base + text_exists_rva));
 
@@ -23864,7 +23882,7 @@ bool init_game_ui(
     uint32_t pause_missing = 0u;
     const bool pause_core_verified =
         verify_symbols(pause_symbols, pause_core_symbol_count, image_base, image_size,
-                       pause_verified, pause_missing);
+                       pause_verified, pause_missing, cooperative, &runtime);
     // The panel test is optional: without it the attach walk uses the known
     // container vtables instead, so one unverified symbol cannot take the
     // pause surface down.
@@ -23896,7 +23914,7 @@ bool init_game_ui(
     uint32_t settings_missing = 0u;
     const bool settings_verified_all =
         verify_symbols(settings_symbols, settings_symbol_count, image_base, image_size,
-                       settings_verified, settings_missing);
+                       settings_verified, settings_missing, cooperative, &runtime);
     if (settings_verified_all &&
         verify_data_checks(settings_data_checks, settings_data_check_count, image_base,
                            image_size)) {
@@ -23907,7 +23925,7 @@ bool init_game_ui(
     uint32_t phone_verified = 0u;
     uint32_t phone_missing = 0u;
     runtime.phone_symbols_ok = verify_symbols(phone_symbols, phone_symbol_count, image_base,
-                                              image_size, phone_verified, phone_missing);
+                                              image_size, phone_verified, phone_missing, cooperative, &runtime);
     if (runtime.phone_symbols_ok && hud_lock_object_rva < image_size)
         fill_phone_symbols(image_base, runtime.game);
     else
@@ -23917,7 +23935,7 @@ bool init_game_ui(
     runtime.phone_contact_symbols_ok =
         runtime.phone_symbols_ok && phone_cards_rva + sizeof(uint64_t) <= image_size &&
         verify_symbols(phone_contact_symbols, std::size(phone_contact_symbols), image_base,
-                       image_size, contacts_verified, contacts_missing);
+                       image_size, contacts_verified, contacts_missing, cooperative, &runtime);
     if (runtime.phone_contact_symbols_ok)
         fill_phone_contact_symbols(image_base, runtime.game);
 
@@ -23926,7 +23944,7 @@ bool init_game_ui(
     runtime.phone_item_source_symbols_ok =
         runtime.phone_contact_symbols_ok &&
         verify_symbols(phone_item_source_symbols, std::size(phone_item_source_symbols), image_base,
-                       image_size, item_source_verified, item_source_missing) &&
+                       image_size, item_source_verified, item_source_missing, cooperative, &runtime) &&
         verify_data_checks(phone_item_source_data_checks, std::size(phone_item_source_data_checks),
                            image_base, image_size);
     if (runtime.phone_item_source_symbols_ok)
@@ -23946,11 +23964,11 @@ bool init_game_ui(
     uint32_t event_missing = 0u;
     runtime.phone_event_symbols_ok = runtime.phone_symbols_ok &&
         verify_symbols(phone_event_symbols, std::size(phone_event_symbols), image_base,
-                       image_size, event_verified, event_missing);
+                       image_size, event_verified, event_missing, cooperative, &runtime);
     uint32_t flow_verified = 0u, flow_missing = 0u;
     runtime.phone_flow_symbols_ok = runtime.phone_event_symbols_ok &&
         verify_symbols(phone_flow_symbols, std::size(phone_flow_symbols), image_base,
-                       image_size, flow_verified, flow_missing);
+                       image_size, flow_verified, flow_missing, cooperative, &runtime);
     uint32_t queue_verified = 0u, queue_missing = 0u;
     if (runtime.phone_event_symbols_ok &&
         verify_symbols(phone_queue_symbols, std::size(phone_queue_symbols), image_base,
@@ -23997,7 +24015,7 @@ bool init_game_ui(
     runtime.map_rows_symbols_ok =
         runtime.map_symbols_ok && runtime.phone_item_source_symbols_ok &&
         verify_symbols(map_rows_symbols, map_rows_symbol_count, image_base, image_size,
-                       map_rows_verified, map_rows_missing) &&
+                       map_rows_verified, map_rows_missing, cooperative, &runtime) &&
         map_type_class_rva + sizeof(uint64_t) <= image_size &&
         map_blip_pool_rva + sizeof(void*) <= image_size &&
         map_ctx_stack_keys_rva + sizeof(void*) <= image_size &&

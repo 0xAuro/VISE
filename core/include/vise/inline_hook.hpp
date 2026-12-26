@@ -29,6 +29,30 @@ bool decode_lmb_relay(std::uintptr_t entry, std::span<const uint8_t> expected,
 bool inspect_lmb_relay(const void* entry, std::span<const uint8_t> expected,
                        LmbRelay& out) noexcept;
 
+// Only the listed 1.0.2.1 UI entries have verified bodies and stack layouts.
+// Intercept the common continuation for text, button and picture hooks.
+// Other UI hooks forward through the verified previous jump, if present.
+class GameUiHook {
+public:
+    static constexpr std::size_t signature_size = 46u;
+    static bool matches(const void* entry, uint32_t rva) noexcept;
+    bool install(void* entry, uint32_t rva, void* detour, std::atomic<void*>& original,
+                 std::string& error);
+    bool uninstall() noexcept;
+    bool installed() const noexcept { return site_ != nullptr; }
+    GameUiHook() = default;
+    ~GameUiHook() noexcept { (void)uninstall(); }
+    GameUiHook(const GameUiHook&) = delete;
+    GameUiHook& operator=(const GameUiHook&) = delete;
+private:
+    uint8_t* site_ = nullptr;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    std::array<uint8_t, signature_size> original_{};
+    std::array<uint8_t, signature_size> patched_{};
+    std::size_t offset_ = 0u;
+#endif
+};
+
 // A portable patch image. Both application and restoration require ownership
 // of the entire window; a successor's patch must never be overwritten.
 struct InlineHookPatch {

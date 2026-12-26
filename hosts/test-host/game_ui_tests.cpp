@@ -9,6 +9,7 @@
 #include <vise/game_ui_runtime.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/jump_hook.hpp>
+#include <vise/inline_hook.hpp>
 
 #include <algorithm>
 #include <array>
@@ -2433,7 +2434,7 @@ bool test_texture_sets_go_back_on_the_game_thread()
 // as large as the game's, with only the written pages in memory.
 class TestImage {
 public:
-    static constexpr std::size_t size = 0x0AB44000u;
+    static constexpr std::size_t size = 184995840u;
 
     TestImage()
     {
@@ -2622,6 +2623,139 @@ bool test_prompt_stack_observer()
     return true;
 }
 
+#if VISE_TEST_WIN64
+constexpr std::array<uint8_t, 46> text_code = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+        0x48, 0x83, 0xEC, 0x78, 0xC5, 0xF9, 0x7F, 0x74, 0x24, 0x60, 0x4C, 0x89,
+        0xCE, 0x44, 0x89, 0xC5, 0x89, 0xD3, 0x48, 0x89, 0xCF, 0x4D, 0x85, 0xC9,
+        0x74, 0x08, 0x48, 0x89, 0xF1, 0xE8, 0xB2, 0xB0, 0x25, 0xFD
+};
+constexpr std::array<uint8_t, 46> size_code = {
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x85, 0xD2, 0x74, 0x55, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD1, 0xE8,
+        0xE4, 0x7F, 0x9A, 0x03, 0x48, 0x85, 0xC0, 0x74, 0x45, 0x0F, 0xB7, 0x50,
+        0x06, 0x48, 0x8B, 0x0D, 0x7C, 0xF7, 0x67, 0x08, 0xC1, 0xE2
+};
+
+std::atomic<void*> shared_original{};
+int shared_calls = 0;
+using SharedFn = int (*)(void*, int, int, void*);
+
+int shared_detour(void* table, int hash, int exact, void* found)
+{
+    ++shared_calls;
+    return 100 + reinterpret_cast<SharedFn>(shared_original.load())(table, hash, exact, found);
+}
+
+bool test_shared_ui_hooks()
+{
+    hook_test::CodePage page;
+    CHECK(page.allocate());
+    auto* entry = page.bytes;
+    auto* relay = entry + 128;
+    const auto call = reinterpret_cast<SharedFn>(entry);
+    const auto target = reinterpret_cast<uintptr_t>(relay);
+    constexpr uint32_t text = 0x37580D0u;
+    constexpr uint32_t peek = 0x44CCBA0u;
+    constexpr std::array<uint8_t, 46> peek_code = {
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89,
+        0xCE, 0x78, 0x35, 0x48, 0x8D, 0x3D, 0x2A, 0x79, 0x60, 0x06, 0x48, 0x89,
+        0xF9, 0xE8, 0x82, 0x7F, 0xB3, 0xFB, 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x50,
+        0x08, 0x8B, 0x08, 0xE8, 0x64, 0x45, 0x00, 0x00, 0x48, 0x8B
+    };
+    std::string error;
+    // R9 == null takes the short branch to +46. Return the hash saved in
+    // EBX and undo the title frame. The foreign relay increments EDX first.
+    constexpr uint8_t epilogue[] = {
+        0x89, 0xD8, 0x48, 0x83, 0xC4, 0x78, 0x5B, 0x5D, 0x5F, 0x5E,
+        0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3,
+    };
+    for (int mode = 0; mode <= 3; ++mode) {
+        std::copy(text_code.begin(), text_code.end(), entry);
+        std::memcpy(entry + text_code.size(), epilogue, sizeof(epilogue));
+        relay[0] = 0xFF;
+        relay[1] = 0xC2;
+        std::copy_n(text_code.begin(), 16u, relay + 2);
+        relay[18] = 0xE9;
+        const int32_t back = 16 - (128 + 23);
+        std::memcpy(relay + 19, &back, sizeof(back));
+        if (mode == 1) {
+            entry[0] = 0xE9;
+            const int32_t disp = 128 - 5;
+            std::memcpy(entry + 1, &disp, sizeof(disp));
+            std::fill(entry + 5, entry + 16, uint8_t{0x90});
+        } else if (mode >= 2) {
+            entry[0] = 0xFF;
+            entry[1] = 0x25;
+            const int32_t disp = mode == 2 ? 0 : 250;
+            std::memcpy(entry + 2, &disp, sizeof(disp));
+            std::memcpy(entry + 6 + disp, &target, sizeof(target));
+        }
+        CHECK(FlushInstructionCache(GetCurrentProcess(), entry, 264u));
+        const int result = mode == 0 ? 7 : 8;
+        CHECK(call(nullptr, 7, 0, nullptr) == result);
+        auto before = text_code;
+        std::copy_n(entry, before.size(), before.begin());
+        CHECK(GameUiHook::matches(entry, text));
+        CHECK(!GameUiHook::matches(entry, peek));
+        GameUiHook hook;
+        shared_calls = 0;
+        CHECK(hook.install(entry, text, reinterpret_cast<void*>(&shared_detour), shared_original, error));
+        CHECK(std::equal(before.begin(), before.begin() + 25, entry));
+        CHECK(call(nullptr, 7, 0, nullptr) == result + 100 && shared_calls == 1);
+        CHECK(hook.uninstall());
+        CHECK(std::equal(before.begin(), before.end(), entry));
+        CHECK(call(nullptr, 7, 0, nullptr) == result);
+    }
+    // Natural size writes through RCX and branches before our hook for key zero.
+    // Both the stock entry and the relocated original must take that branch.
+    std::copy(size_code.begin(), size_code.end(), entry);
+    constexpr uint8_t finish[] = {0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3};
+    std::memcpy(entry + 0x66, finish, sizeof(finish));
+    CHECK(FlushInstructionCache(GetCurrentProcess(), entry, 0x66u + sizeof(finish)));
+    {
+        GameUiHook size_hook;
+        const auto size_detour = +[](uint64_t* out, uint64_t key) { *out = key; };
+        CHECK(size_hook.install(entry, 0x15BE960u, reinterpret_cast<void*>(size_detour),
+                                shared_original, error));
+        uint64_t out = 1;
+        using SizeFn = void (*)(uint64_t*, uint64_t);
+        reinterpret_cast<SizeFn>(entry)(&out, 7u);
+        CHECK(out == 7u);
+        reinterpret_cast<SizeFn>(entry)(&out, 0u);
+        CHECK(out == 0u);
+        out = 2;
+        reinterpret_cast<SizeFn>(shared_original.load())(&out, 0u);
+        CHECK(out == 0u && size_hook.uninstall());
+    }
+    // A near-style hook passes its published original slot as context.
+    std::copy(peek_code.begin(), peek_code.end(), entry);
+    entry[0] = 0xFF;
+    entry[1] = 0x25;
+    std::fill(entry + 2, entry + 14, uint8_t{0});
+    CHECK(!GameUiHook::matches(entry, peek)); // null target
+    std::memcpy(entry + 6, &target, sizeof(target));
+    relay[0] = 0x8D; relay[1] = 0x41; relay[2] = 0x01; relay[3] = 0xC3; // eax = ecx+1
+    CHECK(FlushInstructionCache(GetCurrentProcess(), entry, 132u));
+    const auto peek_detour = +[](int value, std::atomic<void*>* slot) {
+        return slot == &shared_original ? 10 + reinterpret_cast<int (*)(int)>(slot->load())(value) : -1;
+    };
+    GameUiHook hook;
+    entry[27] ^= 1u;
+    CHECK(!hook.install(entry, peek, reinterpret_cast<void*>(peek_detour), shared_original, error));
+    entry[27] ^= 1u;
+    CHECK(hook.install(entry, peek, reinterpret_cast<void*>(peek_detour), shared_original, error));
+    CHECK(reinterpret_cast<int (*)(int)>(entry)(2) == 13);
+    const auto prior = entry[1];
+    entry[1] ^= 1u;
+    CHECK(!hook.uninstall() && entry[1] != prior);
+    entry[1] = prior;
+    CHECK(hook.uninstall());
+    CHECK(reinterpret_cast<int (*)(int)>(entry)(2) == 3);
+    return true;
+}
+#endif
+
 bool test_lmb_symbol_verification()
 {
     using namespace vise::core;
@@ -2658,18 +2792,55 @@ bool test_lmb_symbol_verification()
         const uint64_t value = image.base() + check.value;
         CHECK(image.write(check.rva, &value, sizeof(value)));
     }
-    const auto initialize = [&](GameUiRuntime& runtime) {
+    const auto initialize = [&](GameUiRuntime& runtime, uint32_t timestamp = 0u) {
         uint32_t verified = 0u;
         uint32_t missing = 0u;
         return init_game_ui(runtime, image.base(), static_cast<uint32_t>(TestImage::size),
                             "1.0.2.1", {}, {}, nullptr, &fake_thread_ready,
-                            &fake_script_ready, nullptr, nullptr, verified, missing);
+                            &fake_script_ready, nullptr, nullptr, verified, missing, VISE_LOG_INFO, timestamp);
     };
     GameUiRuntime runtime;
     CHECK(initialize(runtime));
     CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
     CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
     game_ui_shutdown(runtime);
+#if VISE_TEST_WIN64
+    CHECK(test_shared_ui_hooks());
+    // Model the two failed groups from #520. Other image checks remain mandatory.
+    const std::array<Prologue, 11> pictures = {{
+        {0x1A2FED0u, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60}},
+        {0x1A2FFF8u, {0xE8, 0x23, 0x6F, 0x60, 0x02}},
+        {0x4036F20u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60}},
+        {0x13B8A20u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30}},
+        {0x13B88D7u, {0xE8, 0x44, 0x01, 0x00, 0x00}}, {0x22CAD03u, {0xE8, 0x18, 0xDD, 0x0E, 0xFF}},
+        {0x15BE764u, {0xE8, 0xF7, 0x01, 0x00, 0x00}}, {0x173CB25u, {0xE8, 0xF6, 0xBE, 0xC7, 0xFF}},
+        {0x13B89C7u, {0xE8, 0x04, 0x10, 0x5B, 0x00}},
+        {0x1CD5270u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x3D, 0, 0, 0, 0,
+                      0x89, 0xCE, 0x48, 0x89, 0xF9, 0xE8, 0, 0, 0, 0}},
+        {0x7000300u, {0xC3}},
+    }};
+    for (const auto& spec : pictures)
+        CHECK(image.write(spec.rva, spec.bytes.data(), spec.bytes.size()));
+    auto text = text_code;
+    text[0] = 0xE9;
+    const int32_t disp = 0x7000300 - 0x37580D5;
+    std::memcpy(text.data() + 1, &disp, sizeof(disp));
+    auto size = size_code;
+    size[0] = 0xFF;
+    size[1] = 0x25;
+    std::fill_n(size.begin() + 2, 4, uint8_t{0});
+    const auto foreign = image.base() + 0x7000300u;
+    std::memcpy(size.data() + 6, &foreign, sizeof(foreign));
+    CHECK(image.write(0x37580D0u, text.data(), text.size()));
+    CHECK(image.write(0x15BE960u, size.data(), size.size()));
+    CHECK(initialize(runtime));
+    CHECK(runtime.status_page_verified == 5u && !runtime.picture_override_symbols_ok);
+    game_ui_shutdown(runtime);
+    CHECK(initialize(runtime, 0x6AF783D4u));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(runtime.picture_override_symbols_ok && runtime.game.text_exists);
+    game_ui_shutdown(runtime);
+#endif
     const auto relay_for = [&](const Prologue& spec, uint32_t relay_rva) {
         const auto length = spec.bytes.size();
         std::array<uint8_t, 19> entry{};

@@ -363,7 +363,8 @@ bool init_game_ui(
     void* log_user,
     uint32_t& out_hud_verified,
     uint32_t& out_hud_missing,
-    vise_log_level_t min_log_level = VISE_LOG_INFO) noexcept;
+    vise_log_level_t min_log_level = VISE_LOG_INFO,
+    uint32_t coff_timestamp = 0u) noexcept;
 
 // Reserved synthetic id for the automatic multipage switcher tile.
 inline constexpr uint32_t phone_pager_app_id = 0x4C415000u;
@@ -1244,6 +1245,7 @@ void* game_ui_text_lookup_entry(uint32_t hash) noexcept;
 bool game_ui_text_is_ours(uint32_t hash) noexcept;
 void game_ui_text_reset() noexcept;
 std::atomic<void*>& game_ui_text_original() noexcept;
+std::atomic<void*>& game_ui_button_original() noexcept;
 // Asked on every LocalizedText lookup: the hash whose set text stands in for
 // `hash` right now, or 0 for none. Any thread. Null turns it off.
 using GameUiTextRedirect = uint32_t (*)(uint32_t hash) noexcept;
@@ -1308,6 +1310,10 @@ GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept;
 std::atomic<void*>& game_ui_settings_count_original() noexcept;
 std::atomic<void*>& game_ui_settings_change_original() noexcept;
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept;
+struct GameUiPhoneTrampolines {
+    std::atomic<void*> register_object{}, unregister_object{}, field{}, cleared{}, text{};
+};
+GameUiPhoneTrampolines& game_ui_phone_trampolines() noexcept;
 void game_ui_phone_hook_install(
     void* register_original,
     void* unregister_original,
