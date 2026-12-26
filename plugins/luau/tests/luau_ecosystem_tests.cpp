@@ -21,6 +21,8 @@
 #include "../src/package_watch.hpp"
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
+#include <vise/modshop_tables.hpp>
+#include <vise/vehicle_durability.hpp>
 #include "../src/vehicle_addons.hpp"
 #include "../src/weapon_catalog_runtime.hpp"
 #include <vise/offline_plugin.hpp>
@@ -52,6 +54,7 @@
 #include <wrl/client.h>
 #undef small
 #else
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
@@ -21133,6 +21136,536 @@ bool weapon_catalog_tests()
     return true;
 }
 
+class GlobalTestModule {
+public:
+    explicit GlobalTestModule(const std::filesystem::path& path)
+    {
+#ifdef _WIN32
+        handle_ = ::LoadLibraryW(path.c_str());
+#else
+        const auto utf8 = path.u8string();
+        const std::string narrow(utf8.begin(), utf8.end());
+        handle_ = ::dlopen(narrow.c_str(), RTLD_NOW | RTLD_GLOBAL);
+#endif
+    }
+
+    ~GlobalTestModule()
+    {
+        if (handle_) {
+#ifdef _WIN32
+            ::FreeLibrary(handle_);
+#else
+            ::dlclose(handle_);
+#endif
+        }
+    }
+
+    GlobalTestModule(const GlobalTestModule&) = delete;
+    GlobalTestModule& operator=(const GlobalTestModule&) = delete;
+
+    bool loaded() const noexcept { return handle_ != nullptr; }
+
+    template <typename Fn>
+    Fn symbol(const char* name) const noexcept
+    {
+        if (!handle_)
+            return nullptr;
+        Fn fn = nullptr;
+#ifdef _WIN32
+        FARPROC raw = ::GetProcAddress(handle_, name);
+        if (!raw)
+            return nullptr;
+        std::memcpy(&fn, &raw, sizeof(fn));
+#else
+        void* raw = ::dlsym(handle_, name);
+        if (!raw)
+            return nullptr;
+        std::memcpy(&fn, &raw, sizeof(fn));
+#endif
+        return fn;
+    }
+
+private:
+#ifdef _WIN32
+    HMODULE handle_ = nullptr;
+#else
+    void* handle_ = nullptr;
+#endif
+};
+
+bool modshop_and_durability_tests()
+{
+    // Phase 1: Genuine unavailable mode (no vise_core module loaded in-process).
+    {
+        Host offline;
+        CHECK(offline.start());
+        constexpr std::string_view kOfflineScript = R"(
+            assert(vise.modshop.is_available() == false)
+            assert(vise.modshop.status() == "unbound")
+            assert(#vise.modshop.list_registered() == 0)
+            assert(#vise.modshop.list_shop_items("CAR_SHOP") == 0)
+            assert(vise.modshop.get_part_status("hood_plate") == nil)
+            assert(vise.modshop.get_part_status(nil) == nil)
+            local ok, err = vise.modshop.register_part({ id = "rt_part" })
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.modshop.remove_part("rt_part")
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.modshop.clear()
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.modshop.set_price("mod_hood_stock", 1234)
+            assert(ok == false and err == "unavailable")
+            assert(vise.modshop.get_price("mod_hood_stock") == nil)
+            assert(vise.modshop.has_part("MOD_HOOD") == false)
+            local ms = vise.modshop.stats()
+            assert(ms.mods_queued == 0 and ms.parts_registered == 0 and ms.files_edited == 0)
+            assert(ms.live_price_sites == 0 and ms.edited_mask == 0)
+
+            assert(vise.vehicle.durability_available() == false)
+            assert(vise.vehicle.durability.is_available() == false)
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "r1", min_strength = 0.2, max_strength = 0.8, dent_scale = 0.5,
+            })
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.vehicle.durability.remove_crumple_rule("r1")
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.vehicle.durability.clear_crumple_rules()
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.vehicle.durability.set_vehicle_dent_scale(1234, 0.5)
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.vehicle.durability.set_bulletproof_glass_crash_safe(true)
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true)
+            assert(ok == false and err == "unavailable")
+            local ds = vise.vehicle.durability.stats()
+            assert(ds.crashes == 0 and ds.dents_applied == 0 and ds.dents_suppressed == 0)
+            assert(ds.glass_hits == 0 and ds.glass_kept == 0 and ds.ejections == 0)
+            assert(ds.ejections_blocked == 0 and ds.rules == 0)
+            assert(ds.glass_safe_owners == 0 and ds.windscreen_safe_owners == 0)
+
+            -- Tables must be read-only.
+            assert(pcall(function() (vise.modshop :: any).x = 1 end) == false)
+            assert(pcall(function() (vise.vehicle :: any).x = 1 end) == false)
+            assert(pcall(function() (vise.vehicle.durability :: any).x = 1 end) == false)
+
+            vise.log("modshop_durability_offline_ok")
+        )";
+        if (!run_logged(offline, kOfflineScript, "modshop_durability_offline_ok"))
+            return false;
+        offline.plugin.stop();
+    }
+
+    // Load stand-in vise_core module for Phases 2-4.
+    GlobalTestModule fake_core{std::filesystem::path(luau_fake_vise_core_path)};
+    CHECK(fake_core.loaded());
+
+    using ResetFn = void(VISE_CALL*)(void);
+    using SetModshopCfgFn = void(VISE_CALL*)(int, int, uint32_t, uint32_t, const char*);
+    using SetDurCfgFn = void(VISE_CALL*)(int, int, uint32_t, uint32_t, int);
+    using SeedPartFn = void(VISE_CALL*)(const char*, const char*, uint32_t, uint32_t, uint32_t,
+                                        uint32_t, float, int);
+    using SeedRuleFn = void(VISE_CALL*)(const char*, float, float, float);
+    using SetCountersFn = void(VISE_CALL*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                           uint64_t, uint64_t);
+    using CountFn = uint32_t(VISE_CALL*)(void);
+    using RuleScaleFn = float(VISE_CALL*)(const char*);
+    using PartPriceFn = int32_t(VISE_CALL*)(const char*);
+
+    const auto reset = fake_core.symbol<ResetFn>("fake_core_reset");
+    const auto set_ms_cfg = fake_core.symbol<SetModshopCfgFn>("fake_core_set_modshop_config");
+    const auto set_dur_cfg = fake_core.symbol<SetDurCfgFn>("fake_core_set_durability_config");
+    const auto seed_part = fake_core.symbol<SeedPartFn>("fake_core_seed_declarative_part");
+    const auto seed_rule = fake_core.symbol<SeedRuleFn>("fake_core_seed_declarative_rule");
+    const auto set_counters = fake_core.symbol<SetCountersFn>("fake_core_set_durability_counters");
+    const auto ms_parts = fake_core.symbol<CountFn>("fake_core_modshop_part_count");
+    const auto ms_clears = fake_core.symbol<CountFn>("fake_core_modshop_clear_owner_calls");
+    const auto dur_rules = fake_core.symbol<CountFn>("fake_core_durability_rule_count");
+    const auto dur_glass = fake_core.symbol<CountFn>("fake_core_durability_glass_owners");
+    const auto dur_ws = fake_core.symbol<CountFn>("fake_core_durability_windscreen_owners");
+    const auto dur_veh = fake_core.symbol<CountFn>("fake_core_durability_vehicle_override_count");
+    const auto dur_clears = fake_core.symbol<CountFn>("fake_core_durability_clear_owner_calls");
+    const auto rule_scale = fake_core.symbol<RuleScaleFn>("fake_core_durability_rule_dent_scale");
+    const auto part_price = fake_core.symbol<PartPriceFn>("fake_core_modshop_part_price");
+    CHECK(reset && set_ms_cfg && set_dur_cfg && seed_part && seed_rule && set_counters &&
+          ms_parts && ms_clears && dur_rules && dur_glass && dur_ws && dur_veh && dur_clears &&
+          rule_scale && part_price);
+
+    // Phase 2: Size-safe and version-gated rejection + base-only modshop table.
+    {
+        reset();
+        // Wrong version + truncated size rejected cleanly.
+        set_ms_cfg(1, 1, static_cast<uint32_t>(sizeof(vise_modshop_api_v1)), 99u, "ready");
+        set_dur_cfg(1, 1, 32u, VISE_VEHICLE_DURABILITY_API_VERSION, 0);
+        Host bad_abi;
+        CHECK(bad_abi.start());
+        constexpr std::string_view kBadAbiScript = R"(
+            assert(vise.modshop.is_available() == false)
+            assert(vise.modshop.status() == "unbound")
+            assert(vise.vehicle.durability_available() == false)
+            local ok, err = vise.vehicle.durability.set_bulletproof_glass_crash_safe(true)
+            assert(ok == false and err == "unavailable")
+            vise.log("bad_abi_rejected_ok")
+        )";
+        if (!run_logged(bad_abi, kBadAbiScript, "bad_abi_rejected_ok"))
+            return false;
+        bad_abi.plugin.stop();
+    }
+    {
+        reset();
+        // Base modshop size (up to stats, omitting appended set_price/get_price/has_part).
+        constexpr uint32_t kBaseModshopSize =
+            static_cast<uint32_t>(offsetof(vise_modshop_api_v1, stats) + sizeof(void*));
+        set_ms_cfg(1, 1, kBaseModshopSize, VISE_MODSHOP_API_VERSION, "ready");
+        seed_part("hood_plate", "reinforced_panels", vise::core::modshop_joaat("mod_hood_stock"),
+                  vise::core::modshop_joaat("MOD_HOOD"), vise::core::kModShopCarShop, 2500u, 0.85f,
+                  1);
+        Host base_only;
+        CHECK(base_only.start());
+        constexpr std::string_view kBaseOnlyScript = R"(
+            assert(vise.modshop.is_available() == true)
+            assert(vise.modshop.status() == "ready")
+            assert(#vise.modshop.list_registered() == 1)
+            local ok, err = vise.modshop.set_price("mod_hood_stock", 3000)
+            assert(ok == false and err == "unavailable")
+            assert(vise.modshop.get_price("mod_hood_stock") == nil)
+            assert(vise.modshop.has_part("MOD_HOOD") == false)
+            vise.log("base_only_size_gate_ok")
+        )";
+        if (!run_logged(base_only, kBaseOnlyScript, "base_only_size_gate_ok"))
+            return false;
+        base_only.plugin.stop();
+    }
+
+    // Phase 3: Full live-bridge mock round-trip + validation.
+    {
+        reset();
+        seed_part("hood_plate", "reinforced_panels", vise::core::modshop_joaat("mod_hood_stock"),
+                  vise::core::modshop_joaat("MOD_HOOD"), vise::core::kModShopCarShop, 2500u, 0.85f,
+                  1);
+        seed_part("named_shop_plate", "reinforced_panels",
+                  vise::core::modshop_joaat("mod_door_stock"),
+                  vise::core::modshop_joaat("MOD_DOOR"), vise::core::modshop_joaat("mod_shop"),
+                  1500u, 0.7f, 1);
+        seed_rule("modshop:reinforced_panels:hood_plate", 0.85f, 1.0f, 0.25f);
+        set_counters(11u, 7u, 500000u, 19u, 14u, 3u, 9u);
+
+        Host live;
+        CHECK(live.start());
+        constexpr std::string_view kRoundTripScript = R"(
+            assert(vise.modshop.is_available() == true)
+            assert(vise.modshop.status() == "ready")
+            local all = vise.modshop.list_registered()
+            assert(#all == 2 and all[1].id == "hood_plate" and all[1].source == "declarative")
+            assert(all[1].installed == true and all[1].available == true)
+            assert(all[1].price == 2500 and math.abs(all[1].strength - 0.85) < 0.001)
+            assert(all[1].reason == nil)
+
+            local car_items = vise.modshop.list_shop_items(0x497F3BBE)
+            assert(#car_items == 1 and car_items[1].id == "hood_plate")
+            local named_items = vise.modshop.list_shop_items("mod_shop")
+            assert(#named_items == 1 and named_items[1].id == "named_shop_plate")
+            assert(#vise.modshop.list_shop_items() == 2)
+            assert(#vise.modshop.list_shop_items("OTHER_SHOP") == 0)
+
+            local st = vise.modshop.get_part_status("hood_plate")
+            assert(st ~= nil and st.installed == true and st.mod_id == "reinforced_panels")
+            local miss = vise.modshop.get_part_status("unknown_part")
+            assert(miss ~= nil and miss.installed == false and miss.reason == "missing")
+            assert(vise.modshop.get_part_status(nil) == nil)
+
+            assert(vise.modshop.has_part("MOD_HOOD") == true)
+            assert(vise.modshop.has_part("NO_SUCH_PART") == false)
+            assert(vise.modshop.get_price("mod_hood_stock") == 2500)
+            local ok, err = vise.modshop.set_price("mod_hood_stock", 4200)
+            assert(ok == true and err == nil)
+            assert(vise.modshop.get_price("mod_hood_stock") == 4200)
+            ok, err = vise.modshop.set_price("mod_hood_stock", -5)
+            assert(ok == false and err == "invalid_price")
+            ok, err = vise.modshop.set_price("missing_item", 100)
+            assert(ok == false and err == "not_found")
+
+            ok, err = vise.modshop.register_part({
+                id = "runtime_bumper",
+                part = "MOD_BULL",
+                item = "mod_bull_rt",
+                price = 1800,
+                strength = 0.5,
+                coverage = 0.4,
+                dent_scale = 0.5,
+            })
+            assert(ok == true)
+            assert(#vise.modshop.list_registered() == 3)
+            local rt = vise.modshop.get_part_status("runtime_bumper")
+            assert(rt ~= nil and rt.source == "runtime" and rt.price == 1800)
+            ok, err = vise.modshop.remove_part("runtime_bumper")
+            assert(ok == true)
+            assert(#vise.modshop.list_registered() == 2)
+
+            local ms = vise.modshop.stats()
+            assert(ms.mods_queued == 1 and ms.parts_registered == 2 and ms.live_price_sites == 2)
+
+            -- Durability round-trip + validation.
+            assert(vise.vehicle.durability_available() == true)
+            assert(vise.vehicle.durability.is_available() == true)
+
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "bad id!", min_strength = 0.1, dent_scale = 0.5,
+            })
+            assert(ok == false and err == "invalid_rule")
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "bad_scale", min_strength = 0.1, max_strength = 0.5, dent_scale = 1.5,
+            })
+            assert(ok == false and err == "invalid_rule")
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "bad_bounds", min_strength = 0.6, max_strength = 0.3, dent_scale = 0.5,
+            })
+            assert(ok == false and err == "invalid_rule")
+
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "extra_soft_bumper",
+                min_strength = 0.2,
+                max_strength = 0.5,
+                dent_scale = 0.4,
+            })
+            assert(ok == true)
+            -- Update same owner rule + unbounded max_strength (nil).
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "extra_soft_bumper",
+                min_strength = 0.25,
+                dent_scale = 0.3,
+            })
+            assert(ok == true)
+            -- Cannot overwrite declarative owner 0 rule.
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "modshop:reinforced_panels:hood_plate",
+                min_strength = 0.1,
+                dent_scale = 0.5,
+            })
+            assert(ok == false and err == "id_in_use")
+
+            ok, err = vise.vehicle.durability.set_bulletproof_glass_crash_safe(true)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_bulletproof_glass_crash_safe(true)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_bulletproof_glass_crash_safe("yes" :: any)
+            assert(ok == false)
+
+            -- Per-vehicle dent scale with 16-byte handle, hex string, and integer.
+            local bin_veh = string.rep("\x01", 16)
+            ok, err = vise.vehicle.durability.set_vehicle_dent_scale(bin_veh, 0.35)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_vehicle_dent_scale(42, 0.5)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_vehicle_dent_scale(42, 0)
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.set_vehicle_dent_scale(0, 0.5)
+            assert(ok == false and err == "invalid_vehicle")
+
+            local ds = vise.vehicle.durability.stats()
+            assert(ds.crashes == 11 and ds.dents_applied == 7 and ds.dents_suppressed == 500000)
+            assert(ds.glass_hits == 19 and ds.glass_kept == 14)
+            assert(ds.ejections == 3 and ds.ejections_blocked == 9)
+            assert(ds.rules == 2 and ds.glass_safe_owners == 1 and ds.windscreen_safe_owners == 1)
+
+            ok, err = vise.vehicle.durability.remove_crumple_rule("extra_soft_bumper")
+            assert(ok == true)
+            ok, err = vise.vehicle.durability.remove_crumple_rule("extra_soft_bumper")
+            assert(ok == false and err == "not_found")
+            vise.log("modshop_durability_roundtrip_ok")
+        )";
+        if (!run_logged(live, kRoundTripScript, "modshop_durability_roundtrip_ok"))
+            return false;
+        CHECK(dur_glass() == 1u);
+        CHECK(dur_ws() == 1u);
+        CHECK(dur_veh() == 1u);
+        live.plugin.stop();
+        // Auto-cleanup released glass, windscreen, and bin_veh override; owner 0 survived!
+        CHECK(dur_glass() == 0u);
+        CHECK(dur_ws() == 0u);
+        CHECK(dur_veh() == 0u);
+        CHECK(dur_rules() == 1u);
+        CHECK(ms_parts() == 2u);
+
+        // Check not_supported & vehicle_unresolved status mapping.
+        Host err_modes;
+        CHECK(err_modes.start());
+        set_dur_cfg(1, 1, static_cast<uint32_t>(sizeof(vise_vehicle_durability_api_v1)),
+                    VISE_VEHICLE_DURABILITY_API_VERSION, 1);
+        if (!run_logged(err_modes, R"(
+            local ok, err = vise.vehicle.durability.set_vehicle_dent_scale(99, 0.5)
+            assert(ok == false and err == "not_supported")
+            vise.log("veh_not_supported_ok")
+        )",
+                        "veh_not_supported_ok")) {
+            return false;
+        }
+        set_dur_cfg(1, 1, static_cast<uint32_t>(sizeof(vise_vehicle_durability_api_v1)),
+                    VISE_VEHICLE_DURABILITY_API_VERSION, 2);
+        if (!run_logged(err_modes, R"(
+            local ok, err = vise.vehicle.durability.set_vehicle_dent_scale(99, 0.5)
+            assert(ok == false and err == "vehicle_unresolved")
+            vise.log("veh_unresolved_ok")
+        )",
+                        "veh_unresolved_ok")) {
+            return false;
+        }
+        err_modes.plugin.stop();
+    }
+
+    // Phase 4: Multi-script isolation + hot-reload, failed-candidate, and shutdown auto-cleanup.
+    {
+        reset();
+        seed_part("decl_hood", "reinforced_panels", vise::core::modshop_joaat("mod_hood_stock"),
+                  vise::core::modshop_joaat("MOD_HOOD"), vise::core::kModShopCarShop, 2500u, 0.85f,
+                  1);
+        seed_rule("decl_rule", 0.85f, 1.0f, 0.25f);
+
+        TempDir dir{"modshop-durability-reload"};
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("a.luau", R"(
+            assert(vise.modshop.register_part({ id = "part_a", part = "MOD_A", price = 1000 }) == true)
+            assert(vise.modshop.register_part({ id = "part_a_old", part = "MOD_AO", price = 500 }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_a", min_strength = 0.1, max_strength = 0.4, dent_scale = 0.5,
+            }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_a_old", min_strength = 0.4, max_strength = 0.6, dent_scale = 0.6,
+            }) == true)
+            assert(vise.vehicle.durability.set_bulletproof_glass_crash_safe(true) == true)
+            assert(vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true) == true)
+            assert(vise.vehicle.durability.set_vehicle_dent_scale(101, 0.4) == true)
+            vise.log("a_loaded")
+        )"));
+        CHECK(dir.write("b.luau", R"(
+            -- Cross-script ownership conflict must be rejected.
+            local ok, err = vise.modshop.register_part({ id = "part_a", part = "MOD_B" })
+            assert(ok == false and err == "id_in_use")
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "rule_a", min_strength = 0.1, max_strength = 0.4, dent_scale = 0.5,
+            })
+            assert(ok == false and err == "id_in_use")
+
+            assert(vise.modshop.register_part({ id = "part_b", part = "MOD_B", price = 3000 }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_b", min_strength = 0.2, max_strength = 0.6, dent_scale = 0.3,
+            }) == true)
+            assert(vise.vehicle.durability.set_bulletproof_glass_crash_safe(true) == true)
+            assert(vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true) == true)
+            assert(vise.vehicle.durability.set_vehicle_dent_scale(202, 0.2) == true)
+            vise.log("b_loaded")
+        )"));
+
+        Host watched;
+        CHECK(watched.start());
+        CHECK(watched.watch(dir.path) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.logs.reload_failures == 0u);
+        CHECK(ms_parts() == 4u);
+        CHECK(dur_rules() == 4u);
+        CHECK(dur_glass() == 2u);
+        CHECK(dur_ws() == 2u);
+        CHECK(dur_veh() == 2u);
+        CHECK(part_price("part_a") == 1000);
+        CHECK(std::fabs(rule_scale("rule_a") - 0.5f) < 0.001f);
+
+        // Hot-reload a.luau with the SAME ids (part_a, rule_a) updated to new values,
+        // dropping part_a_old and rule_a_old; must succeed cleanly without id_in_use!
+        CHECK(dir.write("a.luau", R"(
+            assert(vise.modshop.register_part({ id = "part_a", part = "MOD_A", price = 2000 }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_a", min_strength = 0.15, max_strength = 0.5, dent_scale = 0.2,
+            }) == true)
+            -- Cross-script and declarative collisions must still fail on reload!
+            local ok, err = vise.modshop.register_part({ id = "part_b", part = "MOD_X" })
+            assert(ok == false and err == "id_in_use")
+            ok, err = vise.vehicle.durability.add_crumple_rule({
+                id = "decl_rule", min_strength = 0.1, max_strength = 0.5, dent_scale = 0.5,
+            })
+            assert(ok == false and err == "id_in_use")
+            assert(vise.vehicle.durability.set_bulletproof_glass_crash_safe(true) == true)
+            assert(vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true) == true)
+            assert(vise.vehicle.durability.set_vehicle_dent_scale(101, 0.25) == true)
+            vise.log("a_same_id_reloaded")
+        )"));
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.logs.reload_failures == 0u);
+        CHECK(ms_parts() == 3u);  // decl_hood + part_a (v2) + part_b; part_a_old dropped!
+        CHECK(dur_rules() == 3u); // decl_rule + rule_a (v2) + rule_b; rule_a_old dropped!
+        CHECK(part_price("part_a") == 2000);
+        CHECK(part_price("part_a_old") == -1);
+        CHECK(std::fabs(rule_scale("rule_a") - 0.2f) < 0.001f);
+        CHECK(rule_scale("rule_a_old") < 0.0f);
+        CHECK(dur_glass() == 2u);
+        CHECK(dur_ws() == 2u);
+        CHECK(dur_veh() == 2u);
+
+        // Failed candidate reload of a.luau that re-registers SAME ids (part_a, rule_a)
+        // with mutated values + adds extra ids, then errors during init.
+        // CandidateRollbackGuard must release candidate's entries AND restore live a.luau's
+        // original part_a (price 2000) and rule_a (dent_scale 0.2) intact!
+        CHECK(dir.write("a.luau", R"(
+            assert(vise.modshop.register_part({ id = "part_a", part = "MOD_A", price = 9999 }) == true)
+            assert(vise.modshop.register_part({ id = "part_failed", part = "MOD_F", price = 777 }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_a", min_strength = 0.1, max_strength = 0.9, dent_scale = 0.9,
+            }) == true)
+            assert(vise.vehicle.durability.add_crumple_rule({
+                id = "rule_failed", min_strength = 0.1, max_strength = 0.5, dent_scale = 0.5,
+            }) == true)
+            assert(vise.vehicle.durability.set_bulletproof_glass_crash_safe(true) == true)
+            assert(vise.vehicle.durability.set_bulletproof_windscreen_eject_safe(true) == true)
+            assert(vise.vehicle.durability.set_vehicle_dent_scale(303, 0.5) == true)
+            error("deliberate_init_failure")
+        )"));
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.logs.reload_failures >= 1u);
+        CHECK(ms_parts() == 3u);
+        CHECK(dur_rules() == 3u);
+        CHECK(part_price("part_a") == 2000);
+        CHECK(part_price("part_failed") == -1);
+        CHECK(std::fabs(rule_scale("rule_a") - 0.2f) < 0.001f);
+        CHECK(rule_scale("rule_failed") < 0.0f);
+        CHECK(dur_glass() == 2u);
+        CHECK(dur_ws() == 2u);
+        CHECK(dur_veh() == 2u);
+
+        // Hot-reload a.luau into a clean script with NO vise.on_unload handler.
+        CHECK(dir.write("a.luau", R"(
+            vise.log("a_reloaded_empty")
+        )"));
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        CHECK(watched.core.dispatch(0.30) == VISE_OK);
+        // Script A's entries are gone; Script B + owner 0 declarative entries remain intact!
+        CHECK(ms_parts() == 2u);
+        CHECK(dur_rules() == 2u);
+        CHECK(part_price("part_a") == -1);
+        CHECK(rule_scale("rule_a") < 0.0f);
+        CHECK(dur_glass() == 1u);
+        CHECK(dur_ws() == 1u);
+        CHECK(dur_veh() == 1u);
+        CHECK(ms_clears() >= 1u);
+        CHECK(dur_clears() >= 1u);
+
+        // Shutdown must release Script B's entries while preserving owner 0 declarative rows.
+        watched.plugin.stop();
+        CHECK(ms_parts() == 1u);
+        CHECK(dur_rules() == 1u);
+        CHECK(dur_glass() == 0u);
+        CHECK(dur_ws() == 0u);
+        CHECK(dur_veh() == 0u);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -21241,8 +21774,10 @@ int main(int argc, char** argv)
         return vehicle_addons_tests() ? 0 : 1;
     if (scenario == "weapon_catalog")
         return weapon_catalog_tests() ? 0 : 1;
+    if (scenario == "modshop_and_durability")
+        return modshop_and_durability_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, or weapon_catalog\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, or modshop_and_durability\n",
         stderr);
     return 2;
 }

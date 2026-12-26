@@ -356,6 +356,26 @@ paths and traversal are rejected. Linux hosts return an unavailable error.
   `push_font` is false until the atlas has rebuilt the font (the frame after load).
 - `vise.ui.measure_text(text, font_id?) -> (number, number)` is the pixel size of
   the text. Omit `font_id` to measure with the font currently pushed.
+- `vise.modshop` exposes read and runtime controls over VISE's declarative ModShop
+  registry (pulled lazily from `vise_core.dll` via `vise_core_get_modshop_api_v1`):
+  `is_available()`, `status()` (`"ready"`, `"offline"`, `"prologue_mismatch"`,
+  `"unbound"`, `"idle"`), `list_registered()`, `list_shop_items(shop?)`,
+  `get_part_status(id)`, `register_part(opts)`, `remove_part(id)`, `clear()`,
+  `set_price(item, price)`, `get_price(item)`, `has_part(part)`, and `stats()`.
+  Runtime parts registered by a script are owner-scoped and automatically removed
+  on hot-reload, unload, or shutdown while declarative boot rows (owner `0`) stay intact.
+- `vise.vehicle.durability` (and convenience alias `vise.vehicle.durability_available()`)
+  exposes vehicle crumple scaling and bulletproof crash-glass / windscreen-ejection
+  protection (pulled lazily from `vise_core.dll` via
+  `vise_core_get_vehicle_durability_api_v1`): `is_available()`,
+  `add_crumple_rule({ id, min_strength, max_strength?, dent_scale })`,
+  `remove_crumple_rule(id)`, `clear_crumple_rules()`,
+  `set_vehicle_dent_scale(veh, scale)`,
+  `set_bulletproof_glass_crash_safe(enabled)`,
+  `set_bulletproof_windscreen_eject_safe(enabled)`, and `stats()`.
+  All crumple rules, refcounted glass/windscreen protection flags, and per-vehicle
+  overrides are owner-scoped and automatically released when a script hot-reloads,
+  unloads, or shuts down.
 
 Syntax and init errors reject the candidate and preserve the running script.
 A handler error retires that handler and its timer while other handlers

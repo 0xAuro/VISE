@@ -8485,6 +8485,143 @@ type ViseVehicleAddonsApi = {
     has: (model_or_hash: string | number) -> boolean,
 }
 
+type ViseModshopPartStatus = {
+    id: string,
+    mod_id: string,
+    source: "declarative" | "runtime",
+    -- True when startup PSO row injection succeeded for this part.
+    installed: boolean,
+    -- True when the 1.0.2.1 ModShop PSO hooks are verified.
+    available: boolean,
+    item_hash: number,
+    part_hash: number,
+    slot_hash: number,
+    shop_hash: number,
+    list_hash: number,
+    strength: number?,
+    price: number?,
+    dent_scale: number,
+    coverage: number,
+    -- Nil when installed; short status reason otherwise (for example "missing" or "runtime_only").
+    reason: string?,
+}
+
+type ViseModshopPartRegisterOptions = {
+    -- Required 1..64 byte identifier, unique across owners.
+    id: string,
+    mod_id: string?,
+    label: string?,
+    item: (number | string)?,
+    part: (number | string)?,
+    slot: (number | string)?,
+    shop: (number | string)?,
+    list: (number | string)?,
+    category: (number | string)?,
+    fits: (number | string)?,
+    price: number?,
+    strength: number?,
+    coverage: number?,
+    dent_scale: number?,
+}
+
+type ViseModshopStats = {
+    mods_queued: number,
+    parts_registered: number,
+    files_edited: number,
+    files_skipped: number,
+    files_rejected: number,
+    duplicate_rows: number,
+    live_price_sites: number,
+    reader_calls: number,
+    edited_mask: number,
+}
+
+type ViseModshopApi = {
+    -- False on offline hosts, Linux, or a prologue mismatch. Never errors.
+    is_available: () -> boolean,
+    -- Short status string: "ready" | "offline" | "prologue_mismatch" | "unbound" | "idle".
+    status: () -> string,
+    -- Declarative + runtime rows accepted in this process. Empty table when unbound.
+    list_registered: () -> { ViseModshopPartStatus },
+    -- Shop name or JOAAT hash (0 or nil matches all shops). Empty table when unbound.
+    list_shop_items: (shop_hash_or_name: (number | string)?) -> { ViseModshopPartStatus },
+    -- Nil id returns nil. Unknown id returns a status with installed=false and reason="missing".
+    get_part_status: (id: string) -> ViseModshopPartStatus?,
+    -- Registers or updates a runtime-tracked part entry owned by this script.
+    -- Automatically removed on hot-reload and unload.
+    register_part: (opts: ViseModshopPartRegisterOptions) -> (boolean, string?),
+    -- Removes one runtime part registered by this script.
+    remove_part: (id: string) -> (boolean, string?),
+    -- Removes all runtime parts registered by this script (declarative owner 0 rows stay).
+    clear: () -> (boolean, string?),
+    -- Updates a live published ModShop price patch site (item name or JOAAT hash).
+    set_price: (item_hash_or_name: number | string, price: number) -> (boolean, string?),
+    -- Reads a live published ModShop price patch site, or nil when absent.
+    get_price: (item_hash_or_name: number | string) -> number?,
+    -- True when a part hash (or JOAAT name) is tracked in the ModShop registry.
+    has_part: (part_hash_or_name: number | string) -> boolean,
+    -- Live ModShop telemetry snapshot (zeros when unbound).
+    stats: () -> ViseModshopStats,
+}
+
+type ViseCrumpleRule = {
+    -- 1..63 byte identifier ([A-Za-z0-9_:-.]), unique across owners.
+    id: string,
+    -- Inclusive lower strength bound (>= 0).
+    min_strength: number,
+    -- Exclusive upper strength bound; 0 or nil means unbounded.
+    max_strength: number?,
+    -- New-dent delta scale in [0, 1] (1 = stock dent, 0 = no new dent).
+    dent_scale: number,
+}
+
+type ViseDurabilityStats = {
+    crashes: number,
+    dents_applied: number,
+    dents_suppressed: number,
+    glass_hits: number,
+    glass_kept: number,
+    ejections: number,
+    ejections_blocked: number,
+    rules: number,
+    glass_safe_owners: number,
+    windscreen_safe_owners: number,
+    hooks_mask: number,
+    faults: number,
+    fast_forwards: number,
+    wanted_u: number,
+    kept_u: number,
+}
+
+type ViseVehicleDurabilityApi = {
+    -- True once the 1.0.2.1 crumple and glass durability hooks are verified.
+    is_available: () -> boolean,
+    -- Registers or updates an owner-scoped crumple scaling rule.
+    -- Automatically cleared on hot-reload and unload.
+    add_crumple_rule: (rule: ViseCrumpleRule) -> (boolean, string?),
+    -- Removes one crumple rule registered by this script.
+    remove_crumple_rule: (id: string) -> (boolean, string?),
+    -- Removes all crumple rules registered by this script (owner 0 declarative rules stay).
+    clear_crumple_rules: () -> (boolean, string?),
+    -- Per-vehicle dent scale override (scale <= 0 clears this vehicle's override).
+    -- Automatically cleared on hot-reload and unload.
+    set_vehicle_dent_scale: (veh: number | string, scale: number) -> (boolean, string?),
+    -- Owner-refcounted crash-glass protection for bulletproof vehicles.
+    -- Automatically released on hot-reload and unload.
+    set_bulletproof_glass_crash_safe: (enabled: boolean) -> (boolean, string?),
+    -- Owner-refcounted windscreen-ejection protection for bulletproof vehicles.
+    -- Automatically released on hot-reload and unload.
+    set_bulletproof_windscreen_eject_safe: (enabled: boolean) -> (boolean, string?),
+    -- Live vehicle durability telemetry snapshot (zeros when unbound).
+    stats: () -> ViseDurabilityStats,
+}
+
+type ViseVehicleApi = {
+    -- Convenience alias for vise.vehicle.durability.is_available().
+    durability_available: () -> boolean,
+    durability: ViseVehicleDurabilityApi,
+}
+
 type ViseShopObservedCollection = {
     -- Collection slot, 0..4.
     collection_id: number,
@@ -8748,6 +8885,8 @@ type ViseApi = {
     wardrobe: ViseWardrobeApi,
     anim: ViseAnimApi,
     vehicle_addons: ViseVehicleAddonsApi,
+    modshop: ViseModshopApi,
+    vehicle: ViseVehicleApi,
     shop: ViseShopApi,
     item: ViseItemApi,
     weapon: ViseWeaponApi,
