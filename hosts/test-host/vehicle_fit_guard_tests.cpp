@@ -37,6 +37,12 @@ bool fits(void* vehicle, std::uint32_t model, std::uint32_t flags)
     return *static_cast<Vehicle*>(vehicle)->parts == model && flags == 7u;
 }
 
+std::array<std::uint8_t, 0x3C1> component{};
+const void* lookup(std::uint32_t id)
+{
+    return id == 42u ? component.data() : nullptr;
+}
+
 using FitsFn = bool (*)(void*, std::uint32_t, std::uint32_t);
 
 } // namespace
@@ -90,6 +96,22 @@ int main()
 #else
     (void)without_parts;
 #endif
+    auto* const ped = code + 0x100u;
+    std::memcpy(ped, caller, sizeof(caller));
+    auto* const ped_stub = ped + 4u + 5u + 0x33u;
+    std::memcpy(ped_stub, jump, sizeof(jump));
+    const auto get_component = &lookup;
+    std::memcpy(ped_stub + sizeof(jump), &get_component, sizeof(get_component));
+    FlushInstructionCache(GetCurrentProcess(), ped, 0x100u);
+    const auto guarded = reinterpret_cast<const void* (*)(std::uint32_t)>(ped);
+    CHECK(guarded(0u) == nullptr);
+    CHECK(!vise::core::install_ped_component_guard(ped + 4u, other, &error));
+    CHECK(vise::core::install_ped_component_guard(ped + 4u, expected, &error));
+    component[0x3C0] = 4u;
+    CHECK(guarded(42u) == component.data());
+    const auto* missing = static_cast<const std::uint8_t*>(guarded(0u));
+    CHECK(missing && (missing[0x3C0] & 4u) == 0u);
+    CHECK(guarded(42u) == component.data());
     std::printf("[%s] vehicle_fit_guard\n", g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;
 }

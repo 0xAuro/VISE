@@ -20,6 +20,20 @@ using FitsFn = bool (*)(void* vehicle, std::uint32_t model, std::uint32_t flags)
 std::atomic<void*> g_fits{nullptr};
 std::atomic<std::uint32_t> g_faults{0u};
 
+std::atomic<void*> g_component{nullptr};
+
+const void* component_or_empty(std::uint32_t id)
+{
+    using Lookup = const void* (*)(std::uint32_t);
+    const auto lookup = reinterpret_cast<Lookup>(g_component.load(std::memory_order_acquire));
+    if (const auto* component = lookup(id))
+        return component;
+    // The verified test at +0x2144B3D reads bit 2 of byte 0x3C0. Clear
+    // skips the list walk and returns the predicate's default true result.
+    static constexpr std::array<std::uint8_t, 0x3C1> empty{};
+    return empty.data();
+}
+
 struct FitsCall {
     FitsFn fn = nullptr;
     void* vehicle = nullptr;
@@ -60,6 +74,14 @@ bool install_vehicle_fit_guard(void* site, const std::array<std::uint8_t, 5>& ex
         return hook.install(site, reinterpret_cast<void*>(&fits_or_faults), expected_call, g_fits,
                             out_error);
     }
+}
+
+bool install_ped_component_guard(void* site, const std::array<std::uint8_t, 5>& expected_call,
+                                 std::string* out_error)
+{
+    static CallHook& hook = *new CallHook();
+    return hook.install(site, reinterpret_cast<void*>(&component_or_empty), expected_call,
+                        g_component, out_error);
 }
 
 std::uint32_t vehicle_fit_faults() noexcept

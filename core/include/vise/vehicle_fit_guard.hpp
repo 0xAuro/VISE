@@ -27,6 +27,11 @@ inline constexpr std::array<std::uint8_t, 5> vehicle_fit_call_1021 = {0xE8u, 0x3
 bool install_vehicle_fit_guard(void* site, const std::array<std::uint8_t, 5>& expected_call,
                                std::string* out_error = nullptr);
 
+// IS_PED_ON_FOOT reads the result of its component lookup unconditionally.
+// Only this call may substitute an empty list for a missing component.
+bool install_ped_component_guard(void* site, const std::array<std::uint8_t, 5>& expected_call,
+                                 std::string* out_error = nullptr);
+
 // Vehicles that counted as not fitting because of a fault.
 std::uint32_t vehicle_fit_faults() noexcept;
 

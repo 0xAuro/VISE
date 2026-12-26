@@ -9515,12 +9515,11 @@ private:
                 }
             }
 
-            // Anachronic and other runners of the Hustler family, with the build whose
-            // addresses are known.
+            const bool title_1021 = matched_profile->build == "1.0.2.1" &&
+                                    match->identity.coff_timestamp == 0x6AF783D4u &&
+                                    match->identity.image_size >= 184995840u;
             const HMODULE hustler_module = GetModuleHandleW(L"hustler_game.dll");
-            const bool hustler_1021 = matched_profile->build == "1.0.2.1" &&
-                                      match->identity.coff_timestamp == 0x6AF783D4u &&
-                                      hustler_module != nullptr;
+            const bool hustler_1021 = title_1021 && hustler_module != nullptr;
             if (!config.enable_save_blob) {
                 log(VISE_LOG_INFO, "save blob disabled by vise.ini (enable_save_blob = false)");
             } else {
@@ -9549,9 +9548,19 @@ private:
                 }
             }
 
-            if (hustler_1021) {
-                std::string refused;
-                if (vise::core::install_vehicle_fit_guard(
+            if (title_1021) {
+                const auto matches = [&](uint32_t rva, std::span<const uint8_t> bytes) {
+                    const auto address = static_cast<uintptr_t>(matched_base + rva);
+                    return is_exec_in_image_bounds(address, matched_base, match->identity.image_size) &&
+                           code_bytes_match(reinterpret_cast<const void*>(address), bytes);
+                };
+                constexpr std::array<uint8_t, 23> fit_entry = {
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                    0x48, 0x83, 0xEC, 0x78, 0x0F, 0xB6, 0x81, 0xFA, 0x00, 0x00, 0x00};
+                std::string refused = "vehicle fit prologue or call mismatch";
+                if (matches(0x04AAD3A0u, fit_entry) &&
+                    matches(vise::core::vehicle_fit_call_rva_1021, vise::core::vehicle_fit_call_1021) &&
+                    vise::core::install_vehicle_fit_guard(
                         reinterpret_cast<void*>(static_cast<std::uintptr_t>(
                             matched_base + vise::core::vehicle_fit_call_rva_1021)),
                         vise::core::vehicle_fit_call_1021, &refused)) {
@@ -9560,6 +9569,26 @@ private:
                         "as one that does not fit)");
                 } else {
                     log(VISE_LOG_WARN, "vehicle search guard not installed: " + refused);
+                }
+
+                // PED::IS_PED_ON_FOOT (+0x4BD12C4 -> +0x2144AF0) is a separate
+                // path. Keep the native's normal epilogue even during despawn.
+                constexpr std::array<uint8_t, 5> predicate_call{0xE8, 0x27, 0x38, 0x57, 0xFD};
+                constexpr std::array<uint8_t, 5> component_call{0xE8, 0xB3, 0xC5, 0xC5, 0x02};
+                constexpr std::array<uint8_t, 12> component_entry{
+                    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00};
+                constexpr std::array<uint8_t, 18> component_test{
+                    0xF6, 0x80, 0xC0, 0x03, 0x00, 0x00, 0x04, 0x75, 0x12,
+                    0x89, 0xF0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3};
+                refused = "ped component lookup or test mismatch";
+                if (matches(0x04BD12C4u, predicate_call) && matches(0x04DA10F0u, component_entry) &&
+                    matches(0x02144B38u, component_call) && matches(0x02144B3Du, component_test) &&
+                    vise::core::install_ped_component_guard(
+                        reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + 0x02144B38u)),
+                        component_call, &refused)) {
+                    log(VISE_LOG_INFO, "IS_PED_ON_FOOT component guard installed");
+                } else {
+                    log(VISE_LOG_WARN, "IS_PED_ON_FOOT component guard not installed: " + refused);
                 }
             }
 
