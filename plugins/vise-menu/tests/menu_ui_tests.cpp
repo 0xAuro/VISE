@@ -4929,6 +4929,18 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
         CHECK(extras.subtitle == "SIRENS, LIGHTS & APPEARANCE");
         CHECK(find_row(extras, "Force All Lights On") == nullptr);
 
+        const MenuRow* siren_row = find_row(extras, "Emergency Siren");
+        CHECK(siren_row != nullptr && siren_row->kind == RowKind::Toggle && siren_row->on_toggle);
+        for (const bool on : {true, false}) {
+            mock.calls.clear();
+            siren_row->on_toggle(on);
+            trainer.on_script_tick(0.016);
+            const auto* c_siren = find_last(natives::hash::SET_VEHICLE_SPECIAL_LIGHTS);
+            CHECK(c_siren != nullptr && c_siren->arg_count == 3u &&
+                  c_siren->args[0] == mock.veh.lo && c_siren->args[1] == mock.veh.hi &&
+                  c_siren->args[2] == (on ? 1u : 0u));
+        }
+
         const MenuRow* hazard_row = find_row(extras, "Hazard Lights");
         CHECK(hazard_row != nullptr && hazard_row->kind == RowKind::Toggle && hazard_row->on_toggle);
         mock.calls.clear();

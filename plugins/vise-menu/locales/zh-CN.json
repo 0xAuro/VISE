@@ -897,7 +897,7 @@
   "No tracker installed in TRACKER slot": "TRACKER 槽位未安装追踪器",
   "Inspect Boost & Tracker Slots": "查看助推与追踪器槽位",
   "Reads current BOOST (0xCF237743) and TRACKER (0x8C570222) slot items on your vehicle.": "读取当前载具 BOOST (0xCF237743) 与 TRACKER (0x8C570222) 槽位中的项目。",
-  "Toggles emergency vehicle siren via SET_VEHICLE_SIREN.": "通过 SET_VEHICLE_SIREN 开关警用载具警笛。",
+  "Toggles emergency vehicle siren via _SET_VEHICLE_SPECIAL_LIGHTS.": "通过 _SET_VEHICLE_SPECIAL_LIGHTS 开关警用载具警笛。",
   "Mutes siren audio while keeping emergency lightbar active via SET_VEHICLE_HAS_MUTED_SIRENS.": "通过 SET_VEHICLE_HAS_MUTED_SIRENS 静音警笛声效同时保持警灯闪烁。",
   "Inspect Siren Status": "查看警笛状态",
   "Reads live IS_VEHICLE_SIREN_ON and IS_VEHICLE_SIREN_AUDIO_ON state.": "读取实时的 IS_VEHICLE_SIREN_ON 与 IS_VEHICLE_SIREN_AUDIO_ON 状态。",
