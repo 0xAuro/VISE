@@ -2346,6 +2346,10 @@ void OverlayD3D11::thread_main() {
         const bool should_show = overlay_hwnd_should_show(
             ui_->is_open(), any_content, ready_for_passive, hwnd_fallback, popup_suppressed);
 
+        if (!graphics_ready) {
+            (void)boot_wait.settled();
+        }
+
         if (!should_show) {
             if (overlay_visible && hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
