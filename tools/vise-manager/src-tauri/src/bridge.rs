@@ -431,19 +431,23 @@ impl ManagerBridge {
     }
 
     fn refresh_installs_sync(&self, preselect: Option<&Path>) {
-        let (env, custom_paths, last_runner, current_active) = match self.inner.lock() {
+        let (env, custom_paths, game_dir, last_runner, current_active) = match self.inner.lock() {
             Ok(st) => (
                 st.env.clone(),
                 st.settings.custom_runners.clone(),
+                st.settings.game_dir.clone(),
                 st.settings.last_runner.clone(),
                 st.active_id.clone(),
             ),
             Err(_) => return,
         };
 
-        let mut detected = runners::detect_runners(env.as_ref());
-        let saved_custom = runners::resolve_saved_custom_runners(&custom_paths, &detected);
-        detected.extend(saved_custom);
+        let (detected, found) = runners::discover_installs(env.as_ref(), &custom_paths, Path::new(&game_dir));
+        let found = found.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if found != game_dir {
+            self.inner.lock().unwrap().settings.game_dir = found;
+            self.save_settings();
+        }
 
         let mut next_active: Option<String> = None;
         if let Some(target_dir) = preselect {
@@ -463,7 +467,7 @@ impl ManagerBridge {
             let last_p = runners::current_runner_path(Path::new(&last_runner));
             next_active = detected
                 .iter()
-                .find(|i| runners::same_path(&i.runner_dir, last_p))
+                .find(|i| runners::same_path(&i.runner_dir, &last_p))
                 .map(|i| i.id.clone());
         }
         if next_active.is_none() {
@@ -595,6 +599,7 @@ impl ManagerBridge {
             "is_native_mode": is_native_mode,
             "is_script_hook": is_script_hook,
             "hook_dll_path": hook_dll_path,
+            "layout_warning": runners::layout_warning(&install.runner_dir),
             "runner_dir": install.runner_dir.to_string_lossy(),
             "runner_exe": install.runner_exe.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             "has_exe": has_exe,
@@ -719,6 +724,8 @@ impl ManagerBridge {
                 "frozen": true,
                 "protocol_registered": protocol::is_protocol_registered(),
             },
+            "game_dir": settings_val["game_dir"],
+            "game_dir_valid": settings_val["game_dir"].as_str().and_then(|s| runners::valid_game_dir(Path::new(s))).is_some(),
             "settings": settings_val,
             "installs": installs_data,
             "active_id": active,
@@ -920,7 +927,7 @@ impl ManagerBridge {
         let Some(install) = self.get_install(runner_id) else {
             return json!({ "ok": false, "error": "Only custom runner folders can be removed." });
         };
-        if !install.is_custom {
+        if !install.is_custom && install.detected_by != "sibling-scan" {
             return json!({ "ok": false, "error": "Only custom runner folders can be removed." });
         }
         {
@@ -929,7 +936,7 @@ impl ManagerBridge {
                 .custom_runners
                 .retain(|p| {
                     let path = Path::new(p);
-                    !runners::same_path(runners::current_runner_path(path), &install.runner_dir)
+                    !runners::same_path(&runners::current_runner_path(path), &install.runner_dir)
                         && !install.source_path.as_deref().is_some_and(|src| runners::same_path(path, src))
                 });
             if st.active_id.as_deref() == Some(install.id.as_str()) {
@@ -947,23 +954,47 @@ impl ManagerBridge {
         json!({ "ok": true, "state": state })
     }
 
+    pub fn set_game_dir(&self, path: Option<&str>) -> Value {
+        let folder = path.map(PathBuf::from).or_else(|| rfd::FileDialog::new()
+            .set_title("Select GTA VI 1.0.2.1 Game Folder").pick_folder());
+        let Some(folder) = folder else { return json!({"ok":false,"cancelled":true}) };
+        let Some(valid) = runners::valid_game_dir(&folder) else {
+            return json!({"ok":false,"error":"Choose the GTA VI folder containing game_scarlett_master.exe."});
+        };
+        {
+            let mut st = self.inner.lock().unwrap();
+            let mut settings = st.settings.clone();
+            settings.game_dir = valid.to_string_lossy().into_owned();
+            if let Err(e) = settings::save_settings(&settings, st.settings_path.as_deref(), st.env.as_ref()) {
+                return json!({"ok":false,"error":e.to_string()});
+            }
+            st.settings = settings;
+        }
+        self.refresh_installs_sync(None);
+        let state = self.get_state();
+        self.emit("state",state.clone());
+        json!({"ok":true,"state":state})
+    }
+
     pub fn launch_runner(&self, runner_id: Option<&str>) -> Value {
         let Some(install) = self.get_install(runner_id) else {
             return json!({ "ok": false, "error": "No runner selected." });
         };
         let env = self.inner.lock().ok().and_then(|s| s.env.clone());
+        let game = self.inner.lock().unwrap().settings.game_dir.clone();
         match runners::launch_runner_process(
             &install.runner_dir,
             install.runner_exe.as_deref(),
             install.launcher_dir.as_deref(),
             env.as_ref(),
+            Some(Path::new(&game)),
         ) {
             Ok(v) => {
                 let exe = v.get("exe").and_then(Value::as_str).unwrap_or("runner");
                 self.log(format!("Launched {}", exe), "info");
                 v
             }
-            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            Err(e) => json!({ "ok": false, "error": e.to_string(), "error_code": e.kind }),
         }
     }
 
@@ -1093,7 +1124,7 @@ impl ManagerBridge {
                         let tab_hint = if host == "Coroq" {
                             "add vise_kelvaroq_hook.dll in Coroq's Mods tab (Add a mod...)"
                         } else {
-                            "add vise_kelvaroq_hook.dll in Kelvaroq's Mods tab (Add a script hook.)"
+                            "VISE registered the script hook in Kelvaroq settings"
                         };
                         format!("{} VISE {} for {} — {}.", action, to_ver, host, tab_hint)
                     } else {
@@ -1101,7 +1132,7 @@ impl ManagerBridge {
                     };
                     me.log(&msg, "success");
                     me.emit("toast", json!({ "tone": "success", "message": msg }));
-                    if hook_host.is_some() && plan.current_version.is_none() {
+                    if hook_host == Some("Coroq") && plan.current_version.is_none() {
                         let has_ui = me
                             .inner
                             .lock()
@@ -2281,6 +2312,7 @@ impl ManagerBridge {
             "remove_custom_runner" => self.remove_custom_runner(str_arg(0)),
             "open_path" => self.open_path(str_arg(0)),
             "reveal_file" => self.reveal_file(str_arg(0).unwrap_or("")),
+            "set_game_dir" => self.set_game_dir(str_arg(0)),
             "launch_runner" => self.launch_runner(str_arg(0)),
             "check_updates" => self.check_updates(),
             "update_runner" => self.update_runner(str_arg(0), bool_arg(1, false)),
@@ -2378,6 +2410,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn picker_validates_persists_and_discovers_nearby_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("Games/Title");
+        let darner = tmp.path().join("Games/Darner");
+        let mut env = EnvMap::new();
+        env.insert("LOCALAPPDATA".into(),tmp.path().join("local").to_string_lossy().into_owned());
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&darner).unwrap();
+        fs::write(darner.join("darner.exe"),b"MZ").unwrap();
+        let bridge = ManagerBridge::new(Some(env.clone()),None,None);
+        assert_eq!(bridge.set_game_dir(Some(&game.to_string_lossy()))["ok"],false);
+        fs::write(game.join("game_scarlett_master.exe"),b"MZ").unwrap();
+        let result = bridge.set_game_dir(Some(&game.to_string_lossy()));
+        assert_eq!(result["state"]["game_dir_valid"],true);
+        let state = ManagerBridge::new(Some(env),None,None).get_state();
+        assert!(runners::same_path(Path::new(state["game_dir"].as_str().unwrap()),&game));
+        assert_eq!(state["installs"].as_array().unwrap().len(),1);
+        assert_eq!(state["installs"][0]["is_custom"],false);
+    }
+
+    #[test]
     fn custom_runner_keeps_its_family_and_selection_across_an_lmb_upgrade() {
         let tmp = tempfile::tempdir().unwrap();
         let mut env = EnvMap::new();
@@ -2400,11 +2453,12 @@ mod tests {
         assert_eq!(old.launcher, "LMB");
         assert!(runners::same_path(&old.runner_dir, &bin));
 
-        fs::write(package.join("larp-native.exe"), b"MZ").unwrap();
+        fs::write(package.join("larp.exe"), b"MZ").unwrap();
         let reloaded = open();
         let active = reloaded.get_install(None).unwrap();
         assert_eq!(active.launcher, "LMB Native");
-        assert!(active.is_custom);
+        assert!(!active.is_custom);
+        assert_eq!(active.detected_by,"sibling-scan");
         assert!(runners::same_path(&active.runner_dir, &package));
         assert_eq!(reloaded.remove_custom_runner(None)["ok"], true);
         assert_eq!(open().get_state()["installs"].as_array().unwrap().len(), 1);

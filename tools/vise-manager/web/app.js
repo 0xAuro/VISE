@@ -777,11 +777,13 @@
         </button>
       </div>
 
+      ${active.layout_warning ? `<div class="hero-warning">${esc(active.layout_warning)}</div>` : ""}
       ${active.manifest_error && active.installed ? `<div class="hero-warning">${esc(active.manifest_error)}</div>` : ""}
       ${!active.installed && active.existing_mod_count > 0 ? `<div class="hero-note">${esc(active.existing_mod_count)} existing mod / model asset${active.existing_mod_count === 1 ? "" : "s"} detected — preserved${active.legacy_mods_asi_count > 0 ? " & migrated cleanly" : ""} when VISE installs.</div>` : ""}
-      ${active.is_script_hook ? `<div class="hero-note">Script hook mode — ${active.installed ? `add <code>vise_kelvaroq_hook.dll</code> in ${esc(active.launcher)}'s Mods tab.` : `installs VISE-Kelvaroq cleanly into its own <code>VISE-Hook</code> folder (never drops <code>xinput1_4.dll</code>).`}</div>` : ""}
+      ${active.is_script_hook ? `<div class="hero-note">Script hook mode — ${active.installed ? active.launcher === "Kelvaroq" ? "VISE registers the hook in Kelvaroq settings during install and update." : `add <code>vise_kelvaroq_hook.dll</code> in ${esc(active.launcher)}'s Mods tab.` : `installs VISE-Kelvaroq cleanly into its own <code>VISE-Hook</code> folder (never drops <code>xinput1_4.dll</code>).`}</div>` : ""}
 
       <div class="hero-cta-row">${ctaButtons}</div>
+      ${!active.is_script_hook ? `<button type="button" id="hero-game" class="hero-util-link" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(data.game_dir || "Select your GTA VI 1.0.2.1 folder")}">${data.game_dir_valid ? "Game Folder · " + esc(data.game_dir) : "Set Game Folder"}</button>` : ""}
 
       <div class="hero-utils">
         ${active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-reveal-hook-btn" ${!active.hook_dll_path ? "disabled" : ""}>Reveal Hook DLL</button>` : `<label class="proxy-strip" title="Toggle xinput1_4.dll proxy">
@@ -804,6 +806,8 @@
     $("#hero-open-folder").onclick = () => callApi("open_path", active.runner_dir);
     const uBtn = $("#hero-update-cta");
     if (uBtn) uBtn.onclick = () => runUpdate(active.id, false);
+    const gameBtn = $("#hero-game");
+    if (gameBtn) gameBtn.onclick = () => browseGameFolder();
     const pBtn = $("#hero-play-cta");
     if (pBtn) pBtn.onclick = () => runLaunch(active.id);
     const proxyToggle = $("#hero-proxy-toggle");
@@ -1432,6 +1436,20 @@
     }
   }
 
+  function hubEntrySlug(entry) {
+    if (typeof entry === "string") return entry;
+    return entry && typeof entry.slug === "string" ? entry.slug : "";
+  }
+
+  function hubInstalledSlugSet(list) {
+    const out = new Set();
+    for (const entry of list || []) {
+      const s = hubEntrySlug(entry);
+      if (s) out.add(s);
+    }
+    return out;
+  }
+
   function refreshHubStatusInPlace() {
     const h = state.hub;
     const runnerId = activeRunner()?.id;
@@ -1439,13 +1457,19 @@
     const check = h.check = callApi("check_hub_updates");
     check.then((status) => {
       if (h.check !== check) return;
-      h.updates = status.updates || {};
-      h.installed = status.installed || [];
+      if (Array.isArray(status.installed)) {
+        h.installed = status.installed;
+      }
+      if (status.ok && status.updates && typeof status.updates === "object") {
+        h.updates = status.updates;
+      }
       if (Array.isArray(h.items) && h.items.length) {
-        const installedSet = new Set(h.installed);
+        const installedSet = hubInstalledSlugSet(h.installed);
         h.items.forEach((item) => {
           item.installed = installedSet.has(item.slug);
-          item.has_update = Boolean(h.updates[item.slug]);
+          const hasUpd = Boolean(h.updates && h.updates[item.slug]);
+          item.update_available = hasUpd;
+          item.has_update = hasUpd;
         });
       }
       if (!h.loading && state.page === "hub") renderHubCatalogPreservingScroll();
@@ -1457,11 +1481,12 @@
     const res = await callApi("uninstall_hub_mod", slug, activeRunner()?.id);
     showToast(res.ok ? "Mod uninstalled." : res.error, res.ok ? "success" : "error");
     if (res.ok) {
-      state.hub.installed = (state.hub.installed || []).filter((s) => s !== slug);
+      state.hub.installed = (state.hub.installed || []).filter((entry) => hubEntrySlug(entry) !== slug);
       delete state.hub.updates[slug];
       (state.hub.items || []).forEach((item) => {
         if (item.slug === slug) {
           item.installed = false;
+          item.update_available = false;
           item.has_update = false;
         }
       });
@@ -2066,6 +2091,19 @@
     ]);
   }
 
+  async function browseGameFolder() {
+    const res = await callApi("set_game_dir");
+    if (!res.ok) {
+      if (!res.cancelled) showToast(res.error || "Could not set Game Folder", "error");
+      return false;
+    }
+    state.data = res.state;
+    renderGlobal();
+    const label = $("#pref-game-path");
+    if (label) label.textContent = res.state.game_dir;
+    return true;
+  }
+
   function openPreferencesModal() {
     const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
     const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
@@ -2074,6 +2112,13 @@
       "Preferences",
       `
       <div class="cfg-row" style="padding-top:2px">
+        <div>
+          <div class="cfg-title">Game Folder</div>
+          <div class="cfg-desc" id="pref-game-path" style="overflow-wrap:anywhere">${esc(state.data?.game_dir_valid ? state.data.game_dir : "Optional · Choose the GTA VI 1.0.2.1 folder containing game_scarlett_master.exe.")}</div>
+        </div>
+        <button type="button" class="btn-white" id="pref-game">Browse…</button>
+      </div>
+      <div class="cfg-row">
         <div>
           <div class="cfg-title">Theme</div>
           <div class="cfg-desc">Matches vise.website Vice Dusk and Midnight palettes.</div>
@@ -2128,6 +2173,7 @@
       [{ label: "Done", cls: "btn-white", onClick: closeModal }]
     );
 
+    $("#pref-game").onclick = browseGameFolder;
     $("#pref-register").onclick = async () => {
       const result = await callApi("register_protocol");
       showToast(result.ok ? "Registered vise:// links." : result.error, result.ok ? "success" : "error");
@@ -2264,11 +2310,16 @@
     if (!res.ok && res.error) showToast(res.error, "error");
   }
 
-  async function runLaunch(runnerId) {
+  async function runLaunch(runnerId, retry = true) {
     tickSound(660);
     const res = await callApi("launch_runner", runnerId);
     if (res.ok) showToast(`Launched ${res.exe}`, "success");
-    else showToast(res.error || "Could not launch runner", "error");
+    else {
+      showToast(res.error || "Could not launch runner", "error");
+      if (retry && res.error_code === "no_game_dir" && await browseGameFolder()) {
+        await runLaunch(runnerId, false);
+      }
+    }
   }
 
   async function copyPath(text) {
@@ -2377,11 +2428,18 @@
       const slug = payload.slug || state.hub.installingSlug || "";
       state.hub.installingSlug = "";
       if (slug) {
-        if (!state.hub.installed.includes(slug)) state.hub.installed = [...state.hub.installed, slug];
+        if (!hubInstalledSlugSet(state.hub.installed).has(slug)) {
+          const matched = (state.hub.items || []).find((it) => it.slug === slug);
+          state.hub.installed = [
+            ...(state.hub.installed || []),
+            { slug, title: matched?.title || slug, version: matched?.latest_version || "" },
+          ];
+        }
         delete state.hub.updates[slug];
         (state.hub.items || []).forEach((item) => {
           if (item.slug === slug) {
             item.installed = true;
+            item.update_available = false;
             item.has_update = false;
           }
         });
@@ -2542,7 +2600,7 @@
     $("#hub-installed").onclick = () => {
       const rows = (state.hub.installed || []).map(m => `
         <div class="cfg-row">
-          <span>${esc(m.title)} / ${esc(m.version)}</span>
+          <span>${esc(m.title || m.slug)}${m.version ? " / " + esc(m.version) : ""}</span>
           ${state.hub.updates[m.slug] ? '<button class="text-btn" data-update="' + esc(m.slug) + '">Update available</button>' : ""}
           <button class="btn-outline btn-xs" data-remove="${esc(m.slug)}">Uninstall</button>
         </div>`);

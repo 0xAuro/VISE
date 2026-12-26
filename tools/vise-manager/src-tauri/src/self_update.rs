@@ -405,23 +405,29 @@ pub fn write_apply_script(
         &format!("set \"APP_EXE={}\"", exe_str),
         "set /a TRIES=0",
         ":wait_exit",
-        "tasklist /FI \"PID eq %TARGET_PID%\" 2>nul | find \"%TARGET_PID%\" >nul",
-        "if not errorlevel 1 (",
-        "    set /a TRIES+=1",
-        "    if %TRIES% GEQ 60 goto apply_now",
-        "    ping -n 2 127.0.0.1 >nul",
-        "    goto wait_exit",
-        ")",
+        "tasklist /FI \"PID eq %TARGET_PID%\" /FO CSV /NH >\"%~dp0wait-pid.txt\" 2>nul",
+        "if errorlevel 1 goto failed",
+        "for /f \"usebackq tokens=2 delims=,\" %%P in (\"%~dp0wait-pid.txt\") do if \"%%~P\"==\"%TARGET_PID%\" goto waiting",
+        "goto apply_now",
+        ":waiting",
+        "set /a TRIES+=1",
+        "if %TRIES% GEQ 60 goto failed",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto wait_exit",
         ":apply_now",
+        "del \"%~dp0wait-pid.txt\" >nul 2>&1",
+        "robocopy \"%STAGE_DIR%\" \"%INSTALL_DIR%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul",
+        "if errorlevel 8 goto failed",
         "if not exist \"%STAGE_DIR%\\_internal\" if exist \"%INSTALL_DIR%\\_internal\" (",
         "    rmdir /S /Q \"%INSTALL_DIR%\\_internal\" >nul 2>&1",
         ")",
-        "robocopy \"%STAGE_DIR%\" \"%INSTALL_DIR%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul",
-        "if errorlevel 8 exit /b 1",
         "rmdir /S /Q \"%STAGE_DIR%\" >nul 2>&1",
         "start \"\" \"%APP_EXE%\"",
         "del \"%~f0\" >nul 2>&1",
         "exit /b 0",
+        ":failed",
+        "echo Manager update failed. Close Manager and retry. Staged files retained. >\"%INSTALL_DIR%\\update-failed.log\"",
+        "exit /b 1",
         "",
     ];
     let script = lines.join("\r\n");
@@ -643,6 +649,9 @@ mod tests {
         write_apply_script(&script, 4321, &stage, &install).unwrap();
         let text = fs::read_to_string(&script).unwrap();
         assert!(text.contains("TARGET_PID=4321"));
+        assert!(text.contains("if %TRIES% GEQ 60 goto failed"));
+        assert!(text.contains("update-failed.log"));
+        assert!(text.find("if errorlevel 8 goto failed").unwrap() < text.find("_internal").unwrap());
         assert!(text.contains("robocopy"));
         assert!(text.contains("_internal"));
         assert!(text.contains("start \"\" \"%APP_EXE%\""));

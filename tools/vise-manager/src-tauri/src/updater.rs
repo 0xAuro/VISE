@@ -1,4 +1,5 @@
-﻿use crate::http_client;
+﻿mod kelvaroq;
+use crate::http_client;
 use crate::models::{
     is_accepted_bundle_schema, ExistingModsSummary, InstalledBundle, ReleaseInfo, RunnerInstall,
     UpdatePlan, UpdateResult, ViseError, ViseResult, CORE_PLUGIN_NAMES,
@@ -2894,6 +2895,9 @@ fn perform_update_from_zip_inner(
             log(format!("Updated {}", target));
         }
 
+        if hook_mode {
+            kelvaroq::sync(runner_dir,true).map_err(|e| e.to_string())?;
+        }
         Ok((migrated_mods, parked_conflicts))
     })();
 
@@ -3048,6 +3052,7 @@ fn uninstall_vise_inner(
     let mut seen: HashSet<String> = HashSet::new();
     let mut backup_dir: Option<PathBuf> = None;
 
+    kelvaroq::sync(runner_dir,false)?;
     for rel in targets {
         let low = rel.to_ascii_lowercase();
         if !seen.insert(low) {
@@ -3554,7 +3559,7 @@ mod tests {
         let install = make_install(&runner, "vodka");
         let release = make_release("1.0.0");
 
-        // 1. Simulate disk failure mid-write -> everything rolls back cleanly!
+        let mut writes = 0;
         let err = perform_update_from_zip_inner(
             &install,
             &release,
@@ -3564,12 +3569,8 @@ mod tests {
             None,
             &|_| Vec::new(),
             &mut |stage, dest| {
-                if dest
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|n| n.eq_ignore_ascii_case("vise_core.dll"))
-                    .unwrap_or(false)
-                {
+                writes += 1;
+                if writes == 2 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Other,
                         "simulated disk failure",
@@ -3580,6 +3581,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("simulated disk failure"));
+        assert_eq!(writes,2);
+        assert_eq!(fs::read(runner.join("mods/BogdyMenu.asi")).unwrap(),b"MZ bogdy");
+        assert!(!runner.join(EXTERNAL_DISABLED_DIR).exists());
         assert_eq!(
             fs::read(runner.join("mods/Kerosene.asi")).unwrap(),
             b"MZ kerosene"
@@ -3893,6 +3897,37 @@ mod tests {
         assert!(!hook_dir.join(KELVAROQ_HOOK_NAME).exists());
         assert!(!hook_dir.join("vise_core.dll").exists());
         assert!(hook_dir.join("vise.ini").is_file());
+    }
+
+    #[test]
+    fn kelvaroq_settings_preserve_hooks_and_unknown_keys() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("Kelvaroq/settings");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let hook = tmp.path().join("VISE-Hook").join(KELVAROQ_HOOK_NAME);
+        let original = serde_json::json!({"other":{"quality":1},"mods":["old.dll"],"scriptHooks":["first.dll"],
+            "games":[{"ownMods":true,"scriptHooks":["custom.dll"]},{"ownMods":false,"mods":[]}]});
+        let bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&file,&bytes).unwrap();
+        for _ in 0..2 { kelvaroq::test_sync(&file,&hook,true).unwrap(); }
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["scriptHooks"],serde_json::json!(["first.dll",hook]));
+        assert_eq!(data["games"][0]["scriptHooks"],serde_json::json!(["custom.dll",hook]));
+        assert_eq!(data["games"][1],original["games"][1]);
+        let backups: Vec<_> = fs::read_dir(file.parent().unwrap()).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s|s=="bak")).collect();
+        assert_eq!(backups.len(),1);
+        assert_eq!(fs::read(backups[0].path()).unwrap(),bytes);
+        kelvaroq::test_sync(&file,&hook,false).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap(),original);
+        for broken in ["{","[]",r#"{"scriptHooks":"unexpected"}"#] {
+            fs::write(&file,broken).unwrap();
+            assert!(kelvaroq::test_sync(&file,&hook,true).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(),broken);
+        }
+        fs::remove_file(&file).unwrap();
+        kelvaroq::test_sync(&file,&hook,true).unwrap();
+        assert!(file.is_file());
     }
 
     #[test]

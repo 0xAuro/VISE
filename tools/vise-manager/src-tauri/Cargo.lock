@@ -4137,6 +4137,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tempfile",
+ "toml",
  "walkdir",
  "windows-sys 0.59.0",
  "winreg 0.52.0",

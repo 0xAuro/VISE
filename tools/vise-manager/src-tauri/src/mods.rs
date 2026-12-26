@@ -2116,6 +2116,54 @@ pub fn is_proxy_enabled(runner_dir: &Path) -> bool {
     active.is_file() && !disabled.exists()
 }
 
+/// Recognize an installed bundle by its checksum, or a legacy proxy by its
+/// exported marker. Inspect bytes only, never load a DLL into Manager.
+fn verified_proxy(path: &Path) -> ViseResult<bool> {
+    use sha2::{Digest,Sha256};
+    let mut image = Vec::new();
+    File::open(path)?.take(16*1024*1024+1).read_to_end(&mut image)?;
+    if image.len() > 16*1024*1024 || !image.starts_with(b"MZ") { return Ok(false); }
+    let sums = path.with_file_name("SHA256SUMS.txt");
+    if sums.is_file() && !crate::updater::is_reparse_path(&sums) {
+        let mut text = String::new();
+        File::open(sums)?.take(4*1024*1024).read_to_string(&mut text)?;
+        for line in text.lines() {
+            if let Some((digest,file)) = line.split_once(char::is_whitespace) {
+                if file.trim().trim_start_matches('*').eq_ignore_ascii_case(PROXY_NAME)
+                    && hex::encode(Sha256::digest(&image)).eq_ignore_ascii_case(digest) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(has_proxy_export(&image).unwrap_or(false))
+}
+
+fn has_proxy_export(image: &[u8]) -> Option<bool> {
+    let word = |pos: usize| Some(u16::from_le_bytes(image.get(pos..pos+2)?.try_into().ok()?) as usize);
+    let dword = |pos: usize| Some(u32::from_le_bytes(image.get(pos..pos+4)?.try_into().ok()?) as usize);
+    let pe = dword(0x3c)?;
+    if image.get(pe..pe+4)? != b"PE\0\0" || word(pe+24)? != 0x20b { return None; }
+    let sections = pe + 24 + word(pe+20)?;
+    let count = word(pe+6)?.min(96);
+    let offset = |rva:usize| {
+        for i in 0..count {
+            let header = sections + i*40;
+            if let Some(delta) = rva.checked_sub(dword(header+12)?) {
+                if delta < dword(header+16)? { return Some(dword(header+20)? + delta); }
+            }
+        }
+        None
+    };
+    let exports = offset(dword(pe+24+112)?)?;
+    let names = offset(dword(exports+32)?)?;
+    for i in 0..dword(exports+24)?.min(4096) {
+        let start = offset(dword(names+i*4)?)?;
+        if image.get(start..)?.starts_with(b"vise_xinput_") { return Some(true); }
+    }
+    Some(false)
+}
+
 /// Enable or disable the VISE proxy and return the resulting enabled state.
 pub fn set_proxy_enabled(runner_dir: &Path, enabled: bool) -> ViseResult<bool> {
     let active = runner_dir.join(PROXY_NAME);
@@ -2157,6 +2205,9 @@ pub fn set_proxy_enabled(runner_dir: &Path, enabled: bool) -> ViseResult<bool> {
                 PROXY_DISABLED_NAME,
                 runner_dir.display()
             )));
+        }
+        if !verified_proxy(&disabled)? {
+            return Err(ViseError::mod_err("This xinput1_4.dll.off is not the VISE proxy."));
         }
         fs::rename(&disabled, &active)
             .map_err(|e| ViseError::mod_err(format!("Failed to enable VISE proxy: {}", e)))?;
@@ -3496,6 +3547,8 @@ mod tests {
         fs::write(root.join("plugins").join("vise-luau.asi"), b"asi:vise-luau.asi").unwrap();
         fs::write(root.join("plugins").join("hello.asi"), b"asi:hello.asi").unwrap();
         fs::write(root.join("scripts").join("example.luau"), b"print('hi')\n").unwrap();
+        use sha2::{Digest,Sha256};
+        fs::write(root.join("SHA256SUMS.txt"),format!("{}  xinput1_4.dll\n",hex::encode(Sha256::digest(b"MZ-PROXY")))).unwrap();
         if enabled_proxy {
             fs::write(root.join(PROXY_NAME), b"MZ-PROXY").unwrap();
         } else {
@@ -3711,6 +3764,10 @@ mod tests {
         // Missing files / missing dir
         let empty = TempDir::new().unwrap();
         assert!(set_proxy_enabled(empty.path(), true).is_err());
+        fs::write(empty.path().join(PROXY_DISABLED_NAME),b"MZ foreign XInput").unwrap();
+        assert!(set_proxy_enabled(empty.path(),true).is_err());
+        assert!(!empty.path().join(PROXY_NAME).exists());
+        fs::remove_file(empty.path().join(PROXY_DISABLED_NAME)).unwrap();
         assert!(set_proxy_enabled(empty.path(), false).is_err());
         assert!(set_proxy_enabled(&empty.path().join("nope"), false).is_err());
     }

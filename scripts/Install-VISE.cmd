@@ -56,7 +56,6 @@ $RUNNER_PATTERNS = @(
     'larpsandwich*.exe',
     'lmb*.exe',
     'larpmorebetter*.exe',
-    'coroq*.exe',
     'cnf*.exe',
     'inevitable*.exe',
     'fidelity-hustler*.exe',
@@ -139,7 +138,8 @@ $NOT_RUNNER_PATTERNS = @(
     '*trainer*', 'probe', 'larp-pack', 'sixm-server*', 'buildengine*',
     'play-series-*', 'play-ps5-*', 'quicksilver*',
     # Tequila's native\tequila-native.exe starts its optional native version; tequila.exe is the runner.
-    'tequila-native*'
+    'tequila-native*', 'larp-convert', 'larp-baker', 'larp-shader-baker',
+    'darner-native', 'make-pack', 'kelvaroq*', 'coroq*'
 )
 
 function Test-MatchesPattern {
@@ -1623,7 +1623,7 @@ function Test-IsGuiWrapperExeName {
     $wrappers = @(
         'bandaid.exe', 'ryuki.exe', 'dilih-stable.exe', 'gimzzylarp.exe', 'gimmzylarp.exe',
         'goldenhour.exe', 'darp.exe', 'delusion.exe', 'classy.exe', 'kxr.exe', 'nerr.exe',
-        'unvitect.exe', 'yotikz.exe', 'cnf - inevitable build.exe'
+        'unvitect.exe', 'yotikz.exe', 'cnf - inevitable build.exe', 'larpsandwich.exe', 'anachronic.exe'
     )
     return ($wrappers -contains $leaf)
 }
@@ -1638,6 +1638,55 @@ function Test-IsWrapperOnlyLocation {
     return $true
 }
 
+function Get-PackageRuntime {
+    param([string]$Dir)
+    $root = $Dir
+    if ((Split-Path -Leaf $Dir) -in @('bin','native','amd')) { $root = Split-Path -Parent $Dir }
+    if (-not $root) { return }
+    $native = Join-Path $root 'native'
+    $amd = Join-Path $root 'amd'
+    $bin = Join-Path $root 'bin'
+    if ($Dir -in @($root,$native) -and [IO.File]::Exists((Join-Path $root 'darner.exe'))) {
+        $active = $root
+        if ([IO.Directory]::Exists($native) -and
+            -not ([IO.File]::GetAttributes($native) -band [IO.FileAttributes]::ReparsePoint) -and
+            ([IO.File]::Exists((Join-Path $native 'xinput1_4.dll')) -or
+             ([IO.File]::Exists((Join-Path $native 'xinput1_4.dll.off')) -and
+              -not [IO.File]::Exists((Join-Path $root 'xinput1_4.dll'))))) {
+            $active = $native
+            if ([IO.File]::Exists((Join-Path $root 'xinput1_4.dll'))) {
+                Write-Info "Competing Darner proxies. Native XInput takes precedence."
+            }
+        }
+        return [PSCustomObject]@{ DirPath = $active; RunnerExes = @('darner.exe') }
+    }
+    if ($Dir -in @($root,$bin,$amd) -and [IO.Directory]::Exists($amd) -and
+        -not ([IO.File]::GetAttributes($amd) -band [IO.FileAttributes]::ReparsePoint) -and
+        ([IO.File]::Exists((Join-Path $amd 'hustler.exe')) -or [IO.File]::Exists((Join-Path $amd 'hustler_game.dll')))) {
+        $play = Join-Path $root 'PLAY.cmd'
+        if ([IO.File]::Exists((Join-Path $amd 'launch.cmd')) -or
+            ([IO.File]::Exists($play) -and (Get-Content -LiteralPath $play -TotalCount 256 | Select-String 'amd[\\/]'))) {
+            return [PSCustomObject]@{ DirPath = $amd; RunnerExes = @(Get-RunnerExesInDir $amd) }
+        }
+    }
+    if ($Dir -notin @($root,$bin) -or -not [IO.Directory]::Exists($bin) -or
+        ([IO.File]::GetAttributes($bin) -band [IO.FileAttributes]::ReparsePoint)) { return }
+    if ([IO.File]::Exists((Join-Path $root 'LarpSandwich.exe')) -or [IO.File]::Exists((Join-Path $root 'Anachronic.exe'))) {
+        return [PSCustomObject]@{ DirPath = $bin; RunnerExes = @(Get-RunnerExesInDir $bin) }
+    }
+    if ((Split-Path -Leaf $root) -match '^(lmb|larp[ -]?more[ -]?better)' -or (Test-LmbNativeMarkers $root) -or
+        (@('larp-launcher.exe','larp_runtime.dll','larp-manifest.json','moonshot-setup.json') |
+            Where-Object { [IO.File]::Exists((Join-Path $root $_)) })) {
+        if ([IO.File]::Exists((Join-Path $root 'larp.exe'))) {
+            if ([IO.File]::Exists((Join-Path $bin 'vise_core.dll'))) { Write-Info "Ignoring stale bin VISE. Moonshot uses the root runtime." }
+            return [PSCustomObject]@{ DirPath = $root; RunnerExes = @('larp.exe') }
+        }
+        if ([IO.File]::Exists((Join-Path $bin 'larp.exe'))) {
+            return [PSCustomObject]@{ DirPath = $bin; RunnerExes = @(Get-RunnerExesInDir $bin) }
+        }
+    }
+}
+
 function Get-RunnerLocations {
     param([string]$Dir)
     if (-not [System.IO.Directory]::Exists($Dir)) { return }
@@ -1649,8 +1698,10 @@ function Get-RunnerLocations {
                 Select-Object -ExpandProperty FullName)
         }
         foreach ($nested in $packages) {
+            $preferred = Get-PackageRuntime $nested
+            if ($preferred) { $preferred; continue }
             $folders = @($nested)
-            foreach ($sub in @('bin', 'Larp\bin', 'runtime\bin', 'native', 'amd', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
+            foreach ($sub in @('bin', 'Larp\bin', 'runtime\bin', 'native', 'amd', 'vesper', 'LARPSLOP', 'engine', 'runtime') + $RUST_OUTPUT_FOLDERS) {
                 $folders += [System.IO.Path]::Combine($nested, $sub)
             }
             foreach ($target in @('target', 'target\x86_64-pc-windows-msvc', 'runtime\target')) {
@@ -1662,6 +1713,9 @@ function Get-RunnerLocations {
             }
             $rootRuntime = $false
             foreach ($folder in $folders) {
+                if ($folder -match '\\target\\(diag|debug)$') { continue }
+                if ([IO.Directory]::Exists($folder) -and ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                if ((Split-Path -Leaf $folder) -ieq 'native' -and [IO.File]::Exists((Join-Path $folder 'darner-native.exe'))) { continue }
                 # An upgraded LMB package can still contain the previous bin runtime.
                 if ($rootRuntime -and $folder -ieq [IO.Path]::Combine($nested, 'bin')) { continue }
                 $exes = @(Get-RunnerExesInDir $folder)
@@ -1691,11 +1745,6 @@ function Resolve-SubfolderRedirect {
     }
     $here = @($matches | Where-Object DirPath -IEQ $Dir)
     if ($here.Count -gt 0) {
-        $nativeSub = Join-Path $Dir 'native'
-        if ($Mode -eq 'install' -and
-            (Test-IsNativeRunnerDir $nativeSub)) {
-            Write-Info "Native-mode runtime also found in '$nativeSub'. If you launch in Native mode, install VISE into '$nativeSub' as well."
-        }
         return $here[0]
     }
     if ($matches.Count -gt 1) {
@@ -1953,6 +2002,20 @@ function Resolve-ExplicitTargetPath {
         return $null
     }
 
+    if ($Mode -eq 'install') {
+        foreach ($gui in @('Coroq.exe','Kelvaroq.exe','kelvaroq-launcher.exe','coroq-launcher.exe')) {
+            if ([IO.File]::Exists((Join-Path $targetDir $gui)) -or [IO.File]::Exists((Join-Path $targetDir "bin\$gui"))) {
+                Write-Err "This launcher needs a script hook. Use VISE Manager to install VISE-Hook."
+                return $null
+            }
+        }
+        $outer = if ((Split-Path -Leaf $targetDir) -ieq 'native') { Split-Path -Parent $targetDir } else { $targetDir }
+        if ($outer -and [IO.File]::Exists((Join-Path $outer 'native\darner-native.exe')) -and
+            -not [IO.File]::Exists((Join-Path $outer 'darner.exe'))) {
+            Write-Err "Restore the outer Darner bootstrap before installing VISE."
+            return $null
+        }
+    }
     $resolved = Resolve-SubfolderRedirect -Dir $targetDir -Mode $Mode
     if ($null -eq $resolved) { return $null }
     $targetDir = $resolved.DirPath
@@ -2620,7 +2683,7 @@ function Read-XInputImageBytes {
         throw "'$LiteralPath' exceeds maximum inspection size (256MB)."
     }
     try {
-        return [System.IO.File]::ReadAllBytes($LiteralPath)
+        return ,([System.IO.File]::ReadAllBytes($LiteralPath))
     } catch {
         Set-InstallErrorPath -Exception $_.Exception -Path $LiteralPath
         throw

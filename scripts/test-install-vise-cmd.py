@@ -188,8 +188,35 @@ class InstallViseCmdTests(unittest.TestCase):
                 (runtime / name).touch()
             self.runner = root
             self.run_installer("/install")
-            record = json.loads((runtime / ".vise-install-manifest.json").read_text())
+            record = json.loads((root / "native" / ".vise-install-manifest.json").read_text())
+            self.assertFalse((root / "xinput1_4.dll").exists())
             self.assertEqual(record["runner_exes"], ["darner.exe"])
+
+    def test_split_package_runtime_and_setup_tools(self) -> None:
+        self.make_bundle("1")
+        for name, runtime, files in [
+            ("Macko", "amd", ["amd/hustler.exe", "amd/launch.cmd", "PLAY.cmd", "bin/hustler.exe"]),
+            ("LarpSandwich", "bin", ["LarpSandwich.exe", "bin/larp.exe", "START.cmd"]),
+            ("Anachronic", "bin", ["Anachronic.exe", "bin/hustler.exe", "bin/hustler_game.dll"]),
+            ("Darner", "native", ["darner.exe", "native/darner-native.exe", "native/xinput1_4.dll"]),
+            ("LMB", "bin", ["larp-launcher.exe", "larp_runtime.dll", "bin/larp.exe",
+                            "larp-convert.exe", "larp-baker.exe", "larp-shader-baker.exe"]),
+        ]:
+            with self.subTest(name=name):
+                self.runner = self.root / name
+                for rel in files:
+                    path = self.runner / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                self.run_installer("/install")
+                self.assertTrue((self.runner / runtime / "vise_core.dll").is_file())
+                self.assertFalse((self.runner / "vise_core.dll").exists())
+        self.runner = self.root / "tools"
+        self.runner.mkdir()
+        for name in ("larp-convert.exe", "larp-baker.exe", "larp-shader-baker.exe", "darner-native.exe"):
+            (self.runner / name).touch()
+        self.run_installer("/install", 1)
+        self.assertFalse((self.runner / "vise_core.dll").exists())
 
     def test_native_lmb_upgrade_prefers_root_over_legacy_bin(self) -> None:
         self.make_bundle("1")
@@ -200,14 +227,11 @@ class InstallViseCmdTests(unittest.TestCase):
         (old / "larp.exe").touch()
         (root / "game_scarlett_master.exe").touch()
         self.runner = root
-        for marker in ("lmb-native.exe", "larp_native.dll", "render.pack"):
-            (root / marker).touch()
-            self.run_installer("/install")
-            for rel in ("xinput1_4.dll", "vise_core.dll", "plugins/vise-menu.asi", "scripts/mymod.luau"):
-                self.assertTrue((root / rel).is_file())
-                self.assertFalse((old / rel).exists())
-                (root / rel).unlink()
-            (root / marker).unlink()
+        (root / "larp.exe").touch()
+        self.run_installer("/install")
+        for rel in ("xinput1_4.dll", "vise_core.dll", "plugins/vise-menu.asi", "scripts/mymod.luau"):
+            self.assertTrue((root / rel).is_file())
+            self.assertFalse((old / rel).exists())
 
     def test_missing_checksummed_binary_has_quarantine_guidance(self) -> None:
         self.make_bundle("1")
@@ -248,10 +272,17 @@ class InstallViseCmdTests(unittest.TestCase):
                 timeout=120,
             )
 
-        for stem in ("CoinTosser", "LMB", "Coroq", "CNF - Inevitable Build"):
+        for host in ("Coroq","Kelvaroq"):
+            app = self.root / host
+            app.mkdir()
+            (app / (host + ".exe")).touch()
+            self.assertIn("script hook", run_for(app).stdout)
+            self.assertFalse((app / "xinput1_4.dll").exists())
+
+        for stem in ("CoinTosser", "LMB", "CNF - Inevitable Build"):
             child = self.root / stem / "bin"
             child.mkdir(parents=True)
-            (child / (stem + ".exe")).touch()
+            (child / ("larp.exe" if stem == "CoinTosser" else stem + ".exe")).touch()
             result = run_for(child.parent)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((child / "xinput1_4.dll").is_file())
@@ -294,19 +325,19 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(r_lsn.returncode, 0, r_lsn.stdout + r_lsn.stderr)
         self.assertTrue((lsn_bin / "xinput1_4.dll").is_file())
 
-        # Explicit install into Darner root keeps standard install AND prints native-mode hint
+        # Both selections manage one bundle when native has no proxy.
         r_darner = run_for(darner_root)
         out_darner = r_darner.stdout + r_darner.stderr
         self.assertEqual(r_darner.returncode, 0, out_darner)
         self.assertTrue((darner_root / "xinput1_4.dll").is_file())
-        self.assertIn("Native-mode runtime also found", out_darner)
+        self.assertNotIn("as well", out_darner)
 
         # Explicit install into Darner\native succeeds cleanly
         r_native = run_for(darner_native)
         self.assertEqual(r_native.returncode, 0, r_native.stdout + r_native.stderr)
-        self.assertTrue((darner_native / "xinput1_4.dll").is_file())
+        self.assertFalse((darner_native / "xinput1_4.dll").exists())
 
-        # Auto-detection labels Darner\native as Native mode
+        # Auto-detection suppresses the generated child.
         darner_app = local / "Darner"
         (darner_app / "native").mkdir(parents=True)
         (darner_app / "darner.exe").touch()
@@ -322,7 +353,8 @@ class InstallViseCmdTests(unittest.TestCase):
         )
         out = res.stdout + res.stderr
         self.assertEqual(res.returncode, 0, out)
-        self.assertIn(f"] {darner_app / 'native'}  [darner.exe | Native mode]", out)
+        self.assertNotIn(f"] {darner_app / 'native'}  [", out)
+        self.assertIn(str(darner_app), out)
 
     def test_unknown_fork_discovery_requires_a_runner_layout(self) -> None:
         self.make_bundle("1")

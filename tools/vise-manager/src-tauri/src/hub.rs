@@ -670,7 +670,12 @@ pub fn download_and_verify_mod(
     let mut resp = client
         .get(trimmed)
         .send()
-        .map_err(|e| ViseError::hub(format!("Download network error: {}", e)))?;
+        .map_err(|e| ViseError::hub(if e.is_timeout() {
+            "The Mod Hub timed out. Try again later.".to_string()
+        } else { format!("Download network error: {}", e) }))?;
+    if resp.status().as_u16() == 404 {
+        return Err(ViseError::hub("Mod package not found. Refresh the Mod Hub listing."));
+    }
     if !resp.status().is_success() {
         return Err(ViseError::hub(format!(
             "Download failed with HTTP {}.",
@@ -739,7 +744,7 @@ pub fn download_and_verify_mod(
     if actual != expected {
         let _ = fs::remove_file(&tmp);
         return Err(ViseError::hub(format!(
-            "SHA-256 checksum mismatch (expected {}..., got {}...). Install aborted.",
+            "SHA-256 checksum mismatch (expected {}..., got {}...). Corrupt download removed.",
             &expected[..12],
             &actual[..12]
         )));
@@ -2611,13 +2616,11 @@ fn commit_ledger_change(
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
+            // The stage is on the same volume. Publish complete files without
+            // overwriting a user file created after the conflict check.
+            tempfile::TempPath::try_from_path(source.to_owned())?
+                .persist_noclobber(path).map_err(|e| e.error)?;
             created.push(path.clone());
-            let mut src = File::open(source)?;
-            std::io::copy(&mut src, &mut out)?;
         }
         let ledger_path = root.join(LEDGER_FILE_NAME);
         if is_link(&ledger_path) {

@@ -216,7 +216,6 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "larpsandwich*.exe",
     "lmb*.exe",
     "larpmorebetter*.exe",
-    "coroq*.exe",
     "cnf*.exe",
     "inevitable*.exe",
     "fidelity-hustler*.exe",
@@ -276,7 +275,8 @@ NOT_RUNNER_PATTERNS: Tuple[str, ...] = (
     "vc_redist*", "build-script-*", "game_*", "gta6", "gtavi", "ignition", "xsemu",
     "revive", "larpgpufixer", "shadermaker*", "packtool*", "dxc", "cargo", "rustc",
     # Tequila's native\tequila-native.exe starts its optional native version; tequila.exe is the runner.
-    "tequila-native*",
+    "tequila-native*", "larp-convert", "larp-baker", "larp-shader-baker",
+    "darner-native", "make-pack", "kelvaroq*", "coroq*",
 )
 RUNNER_FOLDER_PATTERNS = (
     "cnf*", "*darner*", "app.skuza.vodka", "cgbj*", "sandbar*", "slaktarnvi*", "whiplash*",
@@ -2995,6 +2995,9 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     runner_exes: List[str] = []
     if target_dir.is_dir():
+        if any((target_dir / prefix / exe).is_file() for prefix in ("", "bin")
+               for exe in ("Coroq.exe", "Kelvaroq.exe", "kelvaroq-launcher.exe", "coroq-launcher.exe")):
+            raise CliError("This launcher needs a script hook. Use VISE Manager to install VISE-Hook.")
         target_dir, _, _, runner_exes = resolve_runner_dir(str(target_dir))
         native_mode = _is_native_runner_dir(target_dir)
         if not runner_exes and not native_mode and _folder_has_bogdy_launcher(target_dir):
@@ -4041,7 +4044,7 @@ def _runner_folders(root: Path) -> Iterable[Path]:
     """Try the package itself, then release package and Rust output directories."""
     if root.is_dir():
         yield root
-        for subdir in ("bin", "native", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
+        for subdir in ("bin", "Larp/bin", "runtime/bin", "native", "amd", "vesper", "LARPSLOP", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
             yield root / subdir
         # PengVIn nightlies and launcher version trees keep the ELF under
         # launcher/versions/<ver>/bin or versions/<ver>, not next to the root.
@@ -4125,6 +4128,40 @@ def _runner_packages(root: Path) -> Iterable[Path]:
             yield child
 
 
+def _package_runtime(folder: Path) -> Optional[Tuple[Path, List[str]]]:
+    """Return the one directory that loads the proxy for split Windows packages."""
+    root = folder.parent if folder.name.lower() in ("native", "bin", "amd") else folder
+    native, hosted, amd = root / "native", root / "bin", root / "amd"
+    if (root / "darner.exe").is_file() and folder in (root, native):
+        if not _is_reparse_path(native) and (
+            (native / "xinput1_4.dll").is_file()
+            or ((native / "xinput1_4.dll.off").is_file() and not (root / "xinput1_4.dll").is_file())
+        ):
+            return native, ["darner.exe"]
+        return root, ["darner.exe"]
+    if folder in (root, amd, hosted) and not _is_reparse_path(amd) and (
+        (amd / "hustler.exe").is_file() or (amd / "hustler_game.dll").is_file()
+    ):
+        play = root / "PLAY.cmd"
+        targets_amd = False
+        if play.is_file() and not _is_reparse_path(play):
+            with play.open("rb") as script:
+                targets_amd = b"amd\\" in script.read(65536).lower().replace(b"/", b"\\")
+        if (amd / "launch.cmd").is_file() or targets_amd:
+            return amd, _find_runner_executables(amd)
+    if folder in (root, hosted) and hosted.is_dir() and not _is_reparse_path(hosted):
+        if any((root / name).is_file() for name in ("LarpSandwich.exe", "Anachronic.exe")):
+            return hosted, _find_runner_executables(hosted)
+        if (root / "larp-launcher.exe").is_file() or any(
+            (root / name).is_file() for name in (*LMB_NATIVE_DLLS, "larp_runtime.dll", "larp-manifest.json", "moonshot-setup.json")
+        ) or re.match(r"^(lmb|larp[ -]?more[ -]?better)", root.name, re.I):
+            if (root / "larp.exe").is_file():
+                return root, ["larp.exe"]
+            if (hosted / "larp.exe").is_file():
+                return hosted, _find_runner_executables(hosted)
+    return None
+
+
 def _runner_locations(root: Path, *, linux_only: bool = False) -> Iterable[Tuple[Path, List[str]]]:
     for package in _runner_packages(root):
         packages = [package]
@@ -4132,8 +4169,17 @@ def _runner_locations(root: Path, *, linux_only: bool = False) -> Iterable[Tuple
             packages.extend(child for child in _runner_dir_entries(package)
                             if child.is_dir() and _is_runner_folder_name(child.name))
         for nested in packages:
+            preferred = None if linux_only else _package_runtime(nested)
+            if preferred:
+                yield preferred
+                continue
             root_runtime = False
             for folder in _runner_folders(nested):
+                if _is_reparse_path(folder) or (folder.name.lower() in ("diag", "debug")
+                                                and folder.parent.name.lower() == "target"):
+                    continue
+                if folder.name.lower() == "native" and (folder / "darner-native.exe").is_file():
+                    continue
                 # Ignore the legacy bin left behind by an in-place LMB native upgrade.
                 if root_runtime and folder == nested / "bin":
                     continue
@@ -4470,6 +4516,9 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     if not requested_dir.is_dir():
         raise CliError(f"Target runner directory does not exist: '{requested_dir}'")
 
+    if requested_dir.name.lower() == "native" and (requested_dir / "darner-native.exe").is_file() \
+            and not (requested_dir.parent / "darner.exe").is_file():
+        raise CliError("Restore the outer Darner bootstrap before installing VISE.")
     for linux_only in (False, True):
         iterator = _runner_locations(requested_dir, linux_only=linux_only)
         launcher_like = bool(_launcher_kind(requested_dir) or _bogdy_launcher_root_from(requested_dir))
@@ -4482,6 +4531,10 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
             continue
         candidate, exes = located[0]
         resolved = candidate.resolve()
+        if resolved.name.lower() == "native" and (resolved.parent / "darner.exe").is_file() and (resolved.parent / "xinput1_4.dll").is_file():
+            print("Competing Darner proxies. Native XInput takes precedence.", file=sys.stderr)
+        if (resolved / "larp.exe").is_file() and (resolved / "bin" / "vise_core.dll").is_file():
+            print("The root runtime takes precedence over stale VISE files in bin.", file=sys.stderr)
         if resolved != requested_dir and launcher_like:
             matches = {item[0].resolve() for item in located}
             if len(matches) > 1:
@@ -10740,7 +10793,7 @@ def build_parser() -> argparse.ArgumentParser:
         "install",
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
-    p_install.add_argument("--target", help="Runner directory. If omitted, detect a native or Windows runner or launcher build.")
+    p_install.add_argument("--target", help="Select the package or runtime executable directory. VISE follows the active proxy location. Omit to auto-detect.")
     _add_pengvin_dir_aliases(p_install)
     p_install.add_argument(
         "--no-trainer", "--without-menu",
