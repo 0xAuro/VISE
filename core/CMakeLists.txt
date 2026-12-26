@@ -51,6 +51,7 @@ add_library(vise_offline_core STATIC
     src/vehicle_durability.cpp
     src/vehicle_fit_guard.cpp
     src/vehicle_handling_natives.cpp
+    src/vehicle_kits.cpp
     src/vehicle_mod_shop.cpp
     src/vehicle_part_params.cpp
     src/vehicle_shop_event.cpp

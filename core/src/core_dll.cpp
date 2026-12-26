@@ -23,6 +23,7 @@
 #include <vise/mod_package.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/vehicle_create.hpp>
+#include <vise/vehicle_kits.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/jump_hook.hpp>
 #include <vise/log_history.hpp>
@@ -6396,6 +6397,7 @@ void script_tick_detour(void* script_thread)
                                         vise::core::keep_native_items();
                                         run_weapon_bridge_tick();
                                         vise::core::keep_native_store();
+                                        vise::core::keep_vehicle_kits();
                                         vise::core::free_replaced_item_tables();
                                         const std::string visit = vise::core::take_vehicle_shop_event(
                                             g_script_bridge.core->has_event_subscription(vise::core::kVehicleShopEvent));
@@ -10562,6 +10564,7 @@ private:
                     if (!active)
                         return;
                     active = false;
+                    vise::core::shutdown_vehicle_kits();
                     vise::core::shutdown_native_counter();
                     vise::core::shutdown_native_store();
                     vise::core::shutdown_native_items();
@@ -10628,6 +10631,14 @@ private:
                                 log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
                             }) == VISE_OK) {
                         log(VISE_LOG_INFO, "VISE::_ITEM_COST_SET / _ITEM_COST_CLEAR / _STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready");
+                    }
+                    if (vise::core::register_vehicle_kits(
+                            native_registry, static_cast<uintptr_t>(matched_base),
+                            match->identity.image_size, &has_valid_title_thread_tls,
+                            [](bool warn, const char* line) {
+                                log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                            }) == VISE_OK) {
+                        log(VISE_LOG_INFO, "VISE::_VEHICLE_KIT_ADD ready");
                     }
                     if (vise::core::register_native_counter(
                             native_registry, static_cast<uintptr_t>(matched_base),
