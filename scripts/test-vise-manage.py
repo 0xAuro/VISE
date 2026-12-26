@@ -503,8 +503,8 @@ class ViseManageTests(unittest.TestCase):
                 result = run_cli("install", "--target", str(folder / selected), "--bundle", str(bundle),
                                  "--platform", "windows", "--json")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(Path(json.loads(result.stdout)["target"]), folder / runtime)
-                self.assertEqual(list(folder.rglob("vise_core.dll")), [folder / runtime / "vise_core.dll"])
+                self.assertEqual(Path(json.loads(result.stdout)["target"]).resolve(), (folder / runtime).resolve())
+                self.assertEqual([p.resolve() for p in folder.rglob("vise_core.dll")], [(folder / runtime / "vise_core.dll").resolve()])
         tools = root / "tools"
         tools.mkdir()
         for name in ("larp-convert.exe", "larp-baker.exe", "larp-shader-baker.exe", "darner-native.exe"):
