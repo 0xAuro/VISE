@@ -48,6 +48,7 @@
 #include <vise/ped_spawn.hpp>
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_cosmetics_natives.hpp>
+#include <vise/vehicle_durability.hpp>
 #include <vise/vehicle_fit_guard.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
@@ -67,6 +68,7 @@
 #include <vise/item_catalog.hpp>
 #include <vise/pose_weapon_natives.hpp>
 #include <vise/weapon_register.hpp>
+#include <vise/modshop_tables.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
 #include <vise/native_store.hpp>
@@ -442,6 +444,7 @@ struct LiveScriptBridge {
     // VISE::_SET_TEXT_LABEL's state when it is offered: its words are put back
     // after each tick. Set and cleared with `core`, under g_core_dispatch_mutex.
     vise::core::TextLabelsNative* text_labels = nullptr;
+    std::atomic<bool> modshop_labels_applied{false};
     vise::core::PedSpawnNative* ped_spawn = nullptr;
     // Only dispatch touches the holders. Plugin unload can request release
     // from a worker without running title code on that worker.
@@ -493,6 +496,15 @@ LiveScriptBridge g_script_bridge{};
 thread_local uintptr_t g_active_script_thread = 0u;
 vise::core::GameUiRuntime g_game_ui{};
 vise::core::SpawnInterceptor g_spawn_interceptor{};
+
+vise::core::ModShopRegistry& modshop_registry() noexcept
+{
+    // Intentionally immortal on process exit so DLL_PROCESS_DETACH never
+    // acquires locks or suspends threads under the OS loader lock.
+    // Explicit hook teardown runs on the worker shutdown path.
+    static auto* instance = new vise::core::ModShopRegistry();
+    return *instance;
+}
 
 struct PedSpawnInterceptHook {
     vise::core::NearHook hook;
@@ -1840,6 +1852,19 @@ void log_text_labels_fault(const char* step,
         log_runtime_fault(std::string(vise::core::text_label_set_native_name) + ": game " + step +
                               " faulted; text labels are off until the game restarts",
                           target, report);
+    } catch (...) {
+    }
+}
+
+void log_vehicle_durability_fault(const char* stage,
+                                  const void* target,
+                                  const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(
+            std::string("vehicle durability (") + (stage ? stage : "unknown") +
+                ") faulted; hook auto-disabled until game restart",
+            target, report);
     } catch (...) {
     }
 }
@@ -5977,6 +6002,7 @@ void clear_script_bridge() noexcept
         g_script_bridge.core = nullptr;
         g_script_bridge.story.store(nullptr, std::memory_order_release);
         g_script_bridge.text_labels = nullptr;
+        g_script_bridge.modshop_labels_applied.store(false, std::memory_order_release);
     }
     g_script_bridge.dispatch_lock.clear(std::memory_order_release);
 }
@@ -6338,6 +6364,15 @@ void script_tick_detour(void* script_thread)
                                         // tables (at most once a second).
                                         if (g_script_bridge.text_labels) {
                                             vehicle_labels::start(*g_script_bridge.text_labels);
+                                            if (!g_script_bridge.modshop_labels_applied.load(
+                                                    std::memory_order_acquire) &&
+                                                g_script_bridge.text_labels->thread_ready &&
+                                                g_script_bridge.text_labels->thread_ready()) {
+                                                modshop_registry().apply_labels(
+                                                    *g_script_bridge.text_labels);
+                                                g_script_bridge.modshop_labels_applied.store(
+                                                    true, std::memory_order_release);
+                                            }
                                             vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
                                         }
                                         vise::core::keep_native_items();
@@ -9079,6 +9114,78 @@ private:
                 }
             }
 
+            struct ModShopAndDurabilityGuard {
+                bool active = false;
+                void teardown() noexcept
+                {
+                    if (!active)
+                        return;
+                    active = false;
+                    modshop_registry().uninstall_hooks_keep_trampoline();
+                    vise::core::vehicle_durability().shutdown();
+                }
+                ~ModShopAndDurabilityGuard() noexcept { teardown(); }
+                ModShopAndDurabilityGuard() noexcept = default;
+                ModShopAndDurabilityGuard(const ModShopAndDurabilityGuard&) = delete;
+                ModShopAndDurabilityGuard& operator=(const ModShopAndDurabilityGuard&) = delete;
+            };
+            ModShopAndDurabilityGuard modshop_durability_guard{};
+            if (matched_profile->build == "1.0.2.1" &&
+                match->identity.coff_timestamp == vise::core::kPsoModShopCoffTimestamp &&
+                match->identity.image_size >= vise::core::kPsoModShopImageSize) {
+                modshop_durability_guard.active = true;
+
+                // Scan declarative ModShop manifests and arm verified startup
+                // PSO COPY/FIX hooks BEFORE plugins/Luau and before PSO loads.
+                const std::filesystem::path early_packages_dir =
+                    vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir);
+                auto& modshop = modshop_registry();
+                const auto scan = modshop.scan_and_load(root_path, early_packages_dir);
+                for (const auto& issue : scan.issues) {
+                    log(VISE_LOG_WARN,
+                        "modshop manifest skipped ('" + issue.source + "'): " + issue.reason);
+                }
+                if (scan.loaded_mods > 0u || scan.skipped_duplicates > 0u) {
+                    log(VISE_LOG_INFO,
+                        "modshop scan: loaded=" + std::to_string(scan.loaded_mods) +
+                            ", skipped_duplicates=" + std::to_string(scan.skipped_duplicates));
+                }
+                std::string modshop_error;
+                const bool modshop_ok = modshop.install_hooks(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base)),
+                    match->identity.image_size,
+                    match->identity.coff_timestamp,
+                    &modshop_error);
+                if (modshop_ok) {
+                    if (modshop.hooks_installed()) {
+                        log(VISE_LOG_INFO,
+                            "modshop: startup PSO COPY/FIX hooks installed (mods=" +
+                                std::to_string(scan.loaded_mods) + ")");
+                    } else {
+                        log(VISE_LOG_INFO,
+                            std::string("modshop: startup PSO hooks idle (status=") +
+                                modshop.status_string() + ", no declarative mods queued)");
+                    }
+                } else {
+                    log(VISE_LOG_WARN, "modshop: startup PSO hooks inactive: " + modshop_error);
+                }
+
+                // Bind 1.0.2.1 image bounds for VehicleDurability; hooks remain
+                // lazy with zero overhead until a mod opts into crumple rules
+                // or crash-glass / windscreen-ejection protection.
+                std::string durability_error;
+                if (vise::core::vehicle_durability().attach_game_image(
+                        static_cast<uintptr_t>(matched_base),
+                        static_cast<std::size_t>(match->identity.image_size),
+                        &log_vehicle_durability_fault,
+                        &durability_error)) {
+                    log(VISE_LOG_INFO,
+                        "vehicle durability: 1.0.2.1 sites verified (hooks lazy until opt-in)");
+                } else {
+                    log(VISE_LOG_WARN, "vehicle durability: inactive: " + durability_error);
+                }
+            }
+
             EarlyHookImageGuard early_hook_guard(matched_base, match->identity.image_size);
 
             // The normal load below finds the same modules. With the plugin watch
@@ -11519,6 +11626,7 @@ private:
                 g_script_bridge.story.store(story_build ? &story_state : nullptr,
                                             std::memory_order_release);
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
+                g_script_bridge.modshop_labels_applied.store(false, std::memory_order_release);
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;
                 g_script_bridge.scheduler.reset(tick_interval);
@@ -11602,6 +11710,7 @@ private:
                     g_script_bridge.core = nullptr;
                     g_script_bridge.story.store(nullptr, std::memory_order_release);
                     g_script_bridge.text_labels = nullptr;
+                    g_script_bridge.modshop_labels_applied.store(false, std::memory_order_release);
                     log(VISE_LOG_WARN,
                         "script-thread inline hook skipped (" + hook_error +
                             "); using worker tick loop");
@@ -12870,6 +12979,7 @@ private:
             if (phase2_tid != 0u)
                 log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
             manager.unload_all();
+            modshop_durability_guard.teardown();
             vicehook_compat.detach();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "vise_core worker stopped");
@@ -13168,6 +13278,26 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
     std::memcpy(out_api, &api, copy_size);
     std::memcpy(out_api, &copy_size, sizeof(copy_size));
     return 1;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_modshop_api_v1(void* out_api, uint32_t api_size)
+{
+    if (out_api == nullptr ||
+        api_size < offsetof(vise_modshop_api_v1, ctx) + sizeof(void*)) {
+        return 0;
+    }
+    const vise_modshop_api_v1* const api = modshop_registry().api();
+    if (api == nullptr || api->size == 0u || api->ctx == nullptr)
+        return 0;
+    const uint32_t copy_size = api_size < api->size ? api_size : api->size;
+    std::memcpy(out_api, api, copy_size);
+    std::memcpy(out_api, &copy_size, sizeof(copy_size));
+    return 1;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_vehicle_durability_api_v1(void* out_api, uint32_t api_size)
+{
+    return vise::core::vehicle_durability().copy_api(out_api, api_size);
 }
 
 VISE_CORE_API vise_status_t VISE_CALL vise_world_map_variant_v1(

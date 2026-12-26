@@ -69,6 +69,26 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.modshop_tables COMMAND vise_modshop_tables_tests)
     set_tests_properties(vise.offline.core.modshop_tables PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_core_modshop_durability_export_tests
+        core_modshop_durability_export_tests.cpp
+    )
+    target_link_libraries(vise_core_modshop_durability_export_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_core_modshop_durability_export_tests)
+    if(WIN32 AND TARGET vise_core_dll)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core_export_smoke_config.hpp" CONTENT [=[
+#pragma once
+constexpr auto core_dll_path = u8R"vise($<TARGET_FILE:vise_core_dll>)vise";
+]=])
+        target_include_directories(vise_core_modshop_durability_export_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+        target_compile_definitions(vise_core_modshop_durability_export_tests PRIVATE
+            VISE_HAS_CORE_EXPORT_SMOKE_DLL=1)
+        add_dependencies(vise_core_modshop_durability_export_tests vise_core_dll)
+    endif()
+    add_test(NAME vise.offline.core.modshop_durability_exports
+             COMMAND vise_core_modshop_durability_export_tests)
+    set_tests_properties(vise.offline.core.modshop_durability_exports PROPERTIES TIMEOUT 15)
+
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/native_map_fixture_config.hpp"
         CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json)vise\";\n")
 
