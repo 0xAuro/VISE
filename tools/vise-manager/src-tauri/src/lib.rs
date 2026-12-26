@@ -3,6 +3,8 @@ pub mod settings;
 pub mod http_client;
 pub mod runners;
 pub mod mods;
+mod saves;
+mod library;
 pub mod updater;
 pub mod self_update;
 pub mod hub;

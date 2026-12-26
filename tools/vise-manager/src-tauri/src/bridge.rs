@@ -1,8 +1,9 @@
-﻿use crate::models::{
+use crate::models::{
     env_value, format_size, is_core_plugin_name, EnvMap, InstalledBundle, ManagerReleaseInfo,
     ReleaseInfo, RunnerInstall, APP_NAME, APP_VERSION,
 };
 use crate::settings::{self, ManagerSettings};
+use crate::{library, saves, models::{ViseError, ViseResult}};
 use crate::{bundle, hub, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
 use base64::Engine;
 use chrono::Local;
@@ -317,6 +318,7 @@ struct BridgeState {
 #[derive(Clone)]
 pub struct ManagerBridge {
     inner: Arc<Mutex<BridgeState>>,
+    library_lock: Arc<Mutex<()>>,
 }
 
 impl ManagerBridge {
@@ -334,6 +336,7 @@ impl ManagerBridge {
         let loaded = settings::load_settings(resolved_settings_path.as_deref(), env.as_ref());
 
         let bridge = Self {
+            library_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(BridgeState {
                 env,
                 settings_path: resolved_settings_path,
@@ -589,7 +592,7 @@ impl ManagerBridge {
             ("installed".to_string(), "Installed".to_string())
         };
 
-        json!({
+        let mut result = json!({
             "id": install.id,
             "launcher": install.launcher,
             "title": title,
@@ -631,7 +634,9 @@ impl ManagerBridge {
             "update_reason": update_reason,
             "status": status,
             "status_label": status_label,
-        })
+        });
+        result["launch_modes"] = json!(runners::launch_mode_options(&install.runner_dir));
+        result
     }
 
     fn serialize_release(rel: Option<&ReleaseInfo>) -> Value {
@@ -980,17 +985,19 @@ impl ManagerBridge {
     }
 
     pub fn launch_runner(&self, runner_id: Option<&str>) -> Value {
+        let _lock = self.library_lock.lock().unwrap();
         let Some(install) = self.get_install(runner_id) else {
             return json!({ "ok": false, "error": "No runner selected." });
         };
         let env = self.inner.lock().ok().and_then(|s| s.env.clone());
-        let game = self.inner.lock().unwrap().settings.game_dir.clone();
+        let settings = self.inner.lock().unwrap().settings.clone();
         match runners::launch_runner_process(
             &install.runner_dir,
             install.runner_exe.as_deref(),
             install.launcher_dir.as_deref(),
             env.as_ref(),
-            Some(Path::new(&game)),
+            Some(Path::new(&settings.game_dir)),
+            settings.launch_mode.get(&install.id).map(String::as_str),
         ) {
             Ok(v) => {
                 let exe = v.get("exe").and_then(Value::as_str).unwrap_or("runner");
@@ -1879,6 +1886,48 @@ impl ManagerBridge {
         catalog
     }
 
+    fn install_hub_item(install: &RunnerInstall, base: &str, slug: &str, download_url: &str,
+        expected_sha256: &str, file_name: &str) -> Result<hub::HubInstalledEntry, String> {
+        let item = hub::fetch_hub_mod(base, slug).map_err(|e| e.to_string())?;
+        let item_dl = item
+            .get("download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let item_fn = item
+            .get("file_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let item_sha = item
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if (!download_url.is_empty() && download_url != item_dl)
+            || (!file_name.is_empty() && file_name != item_fn)
+            || (!expected_sha256.is_empty()
+                && !item_sha.is_empty()
+                && !expected_sha256.eq_ignore_ascii_case(item_sha))
+        {
+            return Err("Mod details changed. Refresh the Hub and try again.".into());
+        }
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let staged = tmp.path().join("package");
+        let pin_sha = if !item_sha.is_empty() {
+            item_sha
+        } else {
+            expected_sha256
+        };
+        hub::download_and_verify_mod(
+            item_dl,
+            (!pin_sha.is_empty()).then_some(pin_sha),
+            &staged,
+            hub::MAX_HUB_MOD_BYTES,
+            300,
+        )
+        .map_err(|e| e.to_string())?;
+        hub::install_hub_package(&install.runner_dir, &item, &staged)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn install_hub_mod(
         &self,
         slug: String,
@@ -1898,46 +1947,7 @@ impl ManagerBridge {
         let slug_ret = slug.clone();
         self.run_bg(format!("Installing {}", slug), move |me| {
             let base = me.hub_url();
-            let res: Result<hub::HubInstalledEntry, String> = (|| {
-                let item = hub::fetch_hub_mod(&base, &slug).map_err(|e| e.to_string())?;
-                let item_dl = item
-                    .get("download_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let item_fn = item
-                    .get("file_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let item_sha = item
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if (!download_url.is_empty() && download_url != item_dl)
-                    || (!file_name.is_empty() && file_name != item_fn)
-                    || (!expected_sha256.is_empty()
-                        && !item_sha.is_empty()
-                        && !expected_sha256.eq_ignore_ascii_case(item_sha))
-                {
-                    return Err("Mod details changed. Refresh the Hub and try again.".into());
-                }
-                let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let staged = tmp.path().join("package");
-                let pin_sha = if !item_sha.is_empty() {
-                    item_sha
-                } else {
-                    expected_sha256.as_str()
-                };
-                hub::download_and_verify_mod(
-                    item_dl,
-                    (!pin_sha.is_empty()).then_some(pin_sha),
-                    &staged,
-                    hub::MAX_HUB_MOD_BYTES,
-                    300,
-                )
-                .map_err(|e| e.to_string())?;
-                hub::install_hub_package(&install.runner_dir, &item, &staged)
-                    .map_err(|e| e.to_string())
-            })();
+            let res = Self::install_hub_item(&install, &base, &slug, &download_url, &expected_sha256, &file_name);
 
             match res {
                 Ok(record) => {
@@ -2295,6 +2305,90 @@ impl ManagerBridge {
     // Unified IPC Dispatcher (matches every callApi(...) in web/app.js)
     // -----------------------------------------------------------------------
 
+    fn library_call(&self, method: &str, args: &[Value], runner_index: usize) -> Value {
+        let _lock = self.library_lock.lock().unwrap();
+        let call = || -> ViseResult<Value> {
+            let arg = |idx: usize| args.get(idx).and_then(Value::as_str).unwrap_or_default();
+            let flag = |idx: usize| args.get(idx).and_then(Value::as_bool).unwrap_or(false);
+            let resolve = |id: &str| self.get_install(Some(id))
+                .filter(|i| id.is_empty() || i.id == id)
+                .ok_or_else(|| ViseError::runner("Select an available installation."));
+            let install = resolve(arg(runner_index))?;
+            let env = self.inner.lock().unwrap().env.clone();
+            let base = settings::default_settings_path(env.as_ref()).parent().unwrap().to_owned();
+            let store = saves::Saves { install: &install, base, env: env.as_ref() };
+            let profiles = || library::Library::new(&store);
+            let id = arg(0);
+            match method {
+                "get_profiles" => profiles()?.list(),
+                "capture_profile" => profiles()?.capture(id, flag(1), flag(2), arg(4)),
+                "rename_profile" | "duplicate_profile" => profiles()?.rename(id, arg(1), method == "duplicate_profile"),
+                "delete_profile" => profiles()?.delete(id),
+                "apply_profile" => profiles()?.apply(id),
+                "export_profile" => profiles()?.export(id, Path::new(arg(1))),
+                "import_profile" => profiles()?.import(Path::new(id)),
+                "import_hub_collection" => {
+                    let path = Path::new(id);
+                    let slugs = library::collection(path)?;
+                    // Bind confirmation to the exact list previewed in the UI.
+                    if args.get(2) != Some(&json!(slugs)) { return Ok(json!({"slugs":slugs})); }
+                    saves::guard(&install)?;
+                    let url = self.hub_url();
+                    for slug in &slugs {
+                        Self::install_hub_item(&install, &url, slug, "", "", "")?;
+                    }
+                    let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Collection");
+                    profiles()?.capture(title, false, false, "")
+                }
+                "get_saves" => store.list_slots(),
+                "backup_saves" => Ok(json!({"snapshot_id":store.backup(id)?})),
+                "restore_snapshot" => Ok(json!({"safety_id":store.restore(id)?})),
+                "delete_snapshot" => { store.delete(id)?; Ok(json!({})) }
+                "copy_saves" => {
+                    let target = resolve(id)?;
+                    if target.id == install.id { return Err(ViseError::runner("Choose a different installation.")); }
+                    let dst = saves::Saves { install:&target, base:store.base.clone(), env:env.as_ref() };
+                    Ok(json!({"safety_id":store.copy_to(&dst)?}))
+                }
+                "export_saves_zip" => { store.export_zip(id, Path::new(arg(1)), None)?; Ok(json!({})) }
+                "import_saves_zip" => Ok(json!({"safety_id":store.import_zip(Path::new(id))?})),
+                "set_launch_mode" => {
+                    let mut st = self.inner.lock().unwrap();
+                    let mut next = st.settings.clone();
+                    if id == "auto" {
+                        next.launch_mode.remove(&install.id);
+                    } else if runners::launch_mode_options(&install.runner_dir).contains(&id) {
+                        next.launch_mode.insert(install.id, id.into());
+                    } else { return Err(ViseError::runner("Launch mode unavailable for this installation.")); }
+                    settings::save_settings(&next, st.settings_path.as_deref(), env.as_ref())?;
+                    st.settings = next;
+                    Ok(json!({}))
+                }
+                _ => unreachable!(),
+            }
+        };
+        match call() {
+            Ok(mut v) => { v["ok"] = json!(true); v }
+            Err(err) => json!({"ok":false,"error":err.to_string(),"error_code":err.kind}),
+        }
+    }
+
+    fn library_dialog(kind: &str, save: bool) -> Value {
+        let dialog = rfd::FileDialog::new();
+        let dialog = match kind {
+            "saves" => dialog.add_filter("Save archive", &["zip"]).set_file_name("saves.zip"),
+            "collection" => dialog.add_filter("Hub collection", &["json"]),
+            "linked" => dialog.add_filter("Profile with saves", &["zip"]).set_file_name("profile.zip"),
+            "profile" if save => dialog.add_filter("Mod profile", &["json"]).set_file_name("profile.json"),
+            "profile" => dialog.add_filter("Mod profile", &["json","zip"]),
+            _ => return json!({"ok":false,"error":"Unknown file type."}),
+        };
+        match if save { dialog.save_file() } else { dialog.pick_file() } {
+            Some(path) => json!({"ok":true,"path":path}),
+            None => json!({"ok":false,"cancelled":true}),
+        }
+    }
+
     pub fn dispatch(&self, method: &str, args: &[Value]) -> Value {
         let str_arg = |idx: usize| -> Option<&str> {
             args.get(idx).and_then(Value::as_str)
@@ -2324,6 +2418,14 @@ impl ManagerBridge {
             "reveal_file" => self.reveal_file(str_arg(0).unwrap_or("")),
             "set_game_dir" => self.set_game_dir(str_arg(0)),
             "launch_runner" => self.launch_runner(str_arg(0)),
+            "library_dialog" => Self::library_dialog(str_arg(0).unwrap_or(""), bool_arg(1, false)),
+            "get_profiles" | "get_saves" => self.library_call(method, args, 0),
+            "delete_profile" | "apply_profile" | "import_profile" | "import_hub_collection"
+            | "backup_saves" | "restore_snapshot" | "delete_snapshot" | "copy_saves"
+            | "import_saves_zip" | "set_launch_mode" => self.library_call(method, args, 1),
+            "rename_profile" | "duplicate_profile" | "export_profile" | "export_saves_zip"
+                => self.library_call(method, args, 2),
+            "capture_profile" => self.library_call(method, args, 3),
             "check_updates" => self.check_updates(),
             "update_runner" => self.update_runner(str_arg(0), bool_arg(1, false)),
             "update_all_runners" => self.update_all_runners(),
@@ -2519,5 +2621,391 @@ mod tests {
         let pref = bridge.dispatch("update_preferences", &[json!({ "sound_effects": false })]);
         assert_eq!(pref["ok"], json!(true));
         assert!(local.join("VISE").join("manager-settings.json").is_file());
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use std::io::Write;
+
+    const TREE: &str =
+        "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0000~abc/v1";
+    fn put(path: &Path, data: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    fn fixture() -> (tempfile::TempDir, ManagerBridge) {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = EnvMap::from([("LOCALAPPDATA".into(), tmp.path().display().to_string())]);
+        let b = ManagerBridge::new(Some(env), None, None);
+        let mut installs = vec![];
+        for id in ["src", "dst"] {
+            let dir = tmp.path().join(id);
+            let slot = dir.join("data").join(TREE);
+            put(&slot.join("0"), id);
+            put(&slot.join("manifest"), "manifest");
+            put(&dir.join("data/7952987A/settings.ini"), id);
+            installs.push(RunnerInstall {
+                id: id.into(),
+                runner_dir: dir,
+                label: id.into(),
+                ..Default::default()
+            });
+        }
+        b.inner.lock().unwrap().installs = installs;
+        (tmp, b)
+    }
+    fn ok(b: &ManagerBridge, op: &str, args: Value) -> Value {
+        let v = b.dispatch(op, args.as_array().unwrap());
+        assert_eq!(v["ok"], true, "{op}: {v}");
+        v
+    }
+
+    #[test]
+    fn backup_restore_retains_mutated_bytes_and_replaces_whole_tree() {
+        let (tmp, b) = fixture();
+        let slot = tmp.path().join("src/data").join(TREE);
+        let list = ok(&b, "get_saves", json!(["src"]));
+        assert_eq!(list["slots"][0]["label"], "Slot 1");
+        assert_eq!(list["slots"][0]["file_count"], 2);
+        let snapshot = ok(&b, "backup_saves", json!(["Story", "src"]))["snapshot_id"].clone();
+        put(&slot.join("0"), "mutated");
+        put(&slot.join("1"), "extra");
+        let safety = ok(&b, "restore_snapshot", json!([snapshot, "src"]))["safety_id"].clone();
+        assert_ne!(snapshot, safety);
+        assert_eq!(fs::read(slot.join("0")).unwrap(), b"src");
+        assert!(!slot.join("1").exists());
+        let dir = tmp
+            .path()
+            .join("VISE/save-snapshots/src")
+            .join(safety.as_str().unwrap());
+        assert_eq!(fs::read(dir.join(TREE).join("0")).unwrap(), b"mutated");
+        assert!(!dir.join("7952987A/settings.ini").exists());
+        let m: Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(m["name"].as_str().unwrap().starts_with("pre-restore-"));
+        assert_eq!(m["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(m["file_count"], 3);
+    }
+
+    #[test]
+    fn copy_preserves_accounts_and_skips_settings_with_target_safety() {
+        let (tmp, b) = fixture();
+        let dst = tmp.path().join("dst/data");
+        let safety = ok(&b, "copy_saves", json!(["dst", "src"]))["safety_id"].clone();
+        assert_eq!(fs::read(dst.join(TREE).join("0")).unwrap(), b"src");
+        assert_eq!(fs::read(dst.join("7952987A/settings.ini")).unwrap(), b"dst");
+        assert_eq!(
+            fs::read(
+                tmp.path()
+                    .join("VISE/save-snapshots/dst")
+                    .join(safety.as_str().unwrap())
+                    .join(TREE)
+                    .join("0")
+            )
+            .unwrap(),
+            b"dst"
+        );
+        assert_eq!(
+            b.dispatch("copy_saves", &[json!("unknown"), json!("src")])["ok"],
+            false
+        );
+    }
+
+    #[test]
+    fn mismatched_xuid_or_scid_writes_nothing() {
+        for part in ["00000000-0000-0000-0000-00007952987a", "0009000000000001"] {
+            let (tmp, b) = fixture();
+            let dir = tmp.path().join("dst/data");
+            let account = dir.join(TREE.split_once(part).unwrap().0);
+            fs::rename(account.join(part), account.join("other")).unwrap();
+            let result = b.dispatch("copy_saves", &[json!("dst"), json!("src")]);
+            assert_eq!(result["ok"], false);
+            let err = result["error"].as_str().unwrap();
+            assert!(err.contains("other") && err.contains(part), "{err}");
+            assert!(!tmp.path().join("VISE/save-snapshots").exists());
+            assert_eq!(
+                fs::read(dir.join(TREE.replace(part, "other")).join("0")).unwrap(),
+                b"dst"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_roundtrip_and_traversal_rejection() {
+        let (tmp, b) = fixture();
+        let zip = tmp.path().join("saves.zip");
+        ok(&b, "export_saves_zip", json!(["live", zip, "src"]));
+        ok(&b, "import_saves_zip", json!([zip, "dst"]));
+        assert_eq!(
+            fs::read(tmp.path().join("dst/data").join(TREE).join("0")).unwrap(),
+            b"src"
+        );
+        for path in [
+            "saves/../../escape",
+            "saves/abc/../user/slot~123/v1/0",
+            r"saves\..\outside",
+            "saves/scid/xuid/name~a/v1/A:stream",
+        ] {
+            let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            w.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"bad").unwrap();
+            drop(w.finish().unwrap());
+            assert_eq!(
+                b.dispatch("import_saves_zip", &[json!(zip), json!("src")])["ok"],
+                false
+            );
+            assert!(!tmp.path().join("VISE/save-snapshots/src").exists());
+        }
+    }
+
+    #[test]
+    fn profile_switch_preserves_unlisted_mods_radio_groups_and_ini_comments() {
+        let (tmp, b) = fixture();
+        let dir = tmp.path().join("src");
+        put(&dir.join("plugins/A.asi"), "A");
+        put(&dir.join("scripts/file.luau"), "script");
+        put(&dir.join("scripts/lib/module.luau"), "module");
+        put(&dir.join("mods/stream/prop.zdr"), "asset");
+        put(&dir.join("packages/pack/stream/car.zdr"), "car");
+        put(&dir.join("vise.ini"), "[vise]\nenable_save_blob=true\n");
+        for id in ["alpha", "beta"] {
+            put(&dir.join(format!("mods/patches/{id}/preset.json")),&json!({
+                "schema":"vise.xml_preset.v1","id":id,"title":id,"group":"radio","default_enabled":id=="alpha","patches":["p.vpatch.json"]
+            }).to_string());
+        }
+        ok(&b, "capture_profile", json!(["On", false, true, "src"]));
+        mods::toggle_plugin(&dir, "A.asi", false).unwrap();
+        mods::toggle_script(&dir, "file.luau", false).unwrap();
+        mods::toggle_asset(&dir, "model", "prop.zdr", false).unwrap();
+        mods::toggle_package_subitem(&dir, "pack", "stream", "car.zdr", false).unwrap();
+        presets::toggle_preset(&dir, "beta", true).unwrap();
+        ok(&b, "capture_profile", json!(["Off", false, false, "src"]));
+        put(&dir.join("plugins/B.asi"), "B");
+        put(
+            &dir.join("vise.ini"),
+            "[vise]\nenable_save_blob=false ; keep\nother=42\n",
+        );
+        for id in ["on", "off", "on"] {
+            let on = id == "on";
+            ok(&b, "apply_profile", json!([id, "src"]));
+            assert_eq!(dir.join("plugins/A.asi").exists(), on);
+            assert_eq!(dir.join("plugins/.disabled/A.asi").exists(), !on);
+            assert_eq!(dir.join("scripts/file.luau").exists(), on);
+            assert_eq!(dir.join("mods/stream/prop.zdr").exists(), on);
+            assert_eq!(dir.join("packages/pack/stream/car.zdr").exists(), on);
+            assert_eq!(fs::read(dir.join("plugins/B.asi")).unwrap(), b"B");
+            assert!(dir.join("scripts/lib/module.luau").is_file());
+            let enabled: Vec<_> = presets::list_presets(&dir)
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id)
+                .collect();
+            assert_eq!(enabled, [if on { "alpha" } else { "beta" }]);
+        }
+        let ini = fs::read_to_string(dir.join("vise.ini")).unwrap();
+        assert!(ini.contains("true ; keep") && ini.contains("other=42"));
+        assert_eq!(ok(&b, "get_profiles", json!(["src"]))["active"], "on");
+        assert_eq!(ok(&b, "get_profiles", json!(["dst"]))["active"], "");
+        let file = tmp.path().join("p.json");
+        ok(&b, "export_profile", json!(["on", file, "src"]));
+        ok(&b, "import_profile", json!([file, "dst"]));
+        ok(&b, "duplicate_profile", json!(["on", "Copy", "dst"]));
+        ok(&b, "rename_profile", json!(["copy", "Renamed", "dst"]));
+        ok(&b, "delete_profile", json!(["on", "dst"]));
+        assert_eq!(
+            ok(&b, "get_profiles", json!(["dst"]))["profiles"][0]["name"],
+            "Renamed"
+        );
+    }
+
+    #[test]
+    fn linked_profile_import_is_inert_until_apply() {
+        let (tmp, b) = fixture();
+        let zip = tmp.path().join("story.zip");
+        ok(&b, "capture_profile", json!(["Story", true, false, "src"]));
+        ok(&b, "export_profile", json!(["story", zip, "src"]));
+        ok(&b, "import_profile", json!([zip, "dst"]));
+        let chunk = tmp.path().join("dst/data").join(TREE).join("0");
+        assert_eq!(fs::read(&chunk).unwrap(), b"dst");
+        ok(&b, "apply_profile", json!(["story", "dst"]));
+        assert_eq!(fs::read(&chunk).unwrap(), b"src");
+        ok(&b, "delete_profile", json!(["story", "dst"]));
+        assert_eq!(
+            ok(&b, "get_saves", json!(["dst"]))["snapshots"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn data_roots_match_launcher_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = EnvMap::from([("LOCALAPPDATA".into(), tmp.path().display().to_string())]);
+        for (runner, file, text, data) in [
+            (
+                "VIctoryBogdy/launcher/versions/v3.0.0",
+                "",
+                "",
+                "VIctoryBogdy/data",
+            ),
+            (
+                "ReVIctory",
+                "ReVIctory/Launch-ReVIctory.bat",
+                r#"set "VICTORY_DATA_DIR=%~dp0storage""#,
+                "ReVIctory/storage",
+            ),
+            (
+                "Victory",
+                "Victory/victory.toml",
+                "[paths]\ndata_dir='player'",
+                "Victory/player",
+            ),
+            (
+                "Vesper/vesper",
+                "Vesper/vesper/launcher.json",
+                r#"{"paths":{"dataDir":"custom"}}"#,
+                "Vesper/vesper/custom",
+            ),
+            (
+                "Macko/amd",
+                "Macko/PLAY.cmd",
+                r#"set "HUSTLER_AMD_HOME=%~dp0user""#,
+                "Macko/user/data",
+            ),
+            (
+                "Darner/native",
+                "Darner/Start-Darner.cmd",
+                "set \"DARNER_HOME=%~dp0DarnerData\"\nset \"DARNER_DATA_DIR=%DARNER_HOME%\\data\"",
+                "Darner/DarnerData/data",
+            ),
+            (
+                "Moonshot",
+                "Moonshot/lmb.toml",
+                "[meta]\ndata_dir='old'\n[overrides]\nLARP_DATA_DIR='new'",
+                "Moonshot/new",
+            ),
+            ("Larp/bin", "", "", "Larp/data"),
+            (
+                "Vodka",
+                "Vodka/launcher-config.json",
+                r#"{"paths":{"dataDir":"user"}}"#,
+                "Vodka/user",
+            ),
+        ] {
+            let runner_dir = tmp.path().join(runner);
+            fs::create_dir_all(&runner_dir).unwrap();
+            if !file.is_empty() {
+                put(&tmp.path().join(file), text);
+            }
+            let data = tmp.path().join(data);
+            fs::create_dir_all(if runner.starts_with("Darner") {
+                data.clone()
+            } else {
+                data.join("7952987A")
+            })
+            .unwrap();
+            let i = RunnerInstall {
+                runner_dir,
+                ..Default::default()
+            };
+            assert_eq!(
+                saves::resolve_save_root(&i, Some(&env)).unwrap(),
+                Some(data),
+                "{runner}"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_install_gets_an_empty_safety_snapshot_before_first_transfer() {
+        let (tmp, b) = fixture();
+        let data = tmp.path().join("dst/data");
+        fs::rename(data.join("7952987A"), tmp.path().join("old")).unwrap();
+        let list = ok(&b, "get_saves", json!(["dst"]));
+        assert_eq!(list["slots"], json!([]));
+        assert_eq!(Path::new(list["root"].as_str().unwrap()), data);
+        ok(&b, "copy_saves", json!(["dst", "src"]));
+        let list = ok(&b, "get_saves", json!(["dst"]));
+        assert_eq!(list["snapshots"][0]["file_count"], 0);
+        assert_eq!(fs::read(data.join(TREE).join("0")).unwrap(), b"src");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_install_process_blocks_save_writes() {
+        use std::os::windows::process::CommandExt;
+        let (tmp, b) = fixture();
+        let exe = tmp.path().join("dst/larp.exe");
+        fs::copy(
+            Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe"),
+            &exe,
+        )
+        .unwrap();
+        let mut process = Command::new(exe)
+            .args(["-n", "10", "127.0.0.1"])
+            .creation_flags(0x08000000)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let result = b.dispatch("copy_saves", &[json!("dst"), json!("src")]);
+        let _ = process.kill();
+        process.wait().unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["error"].as_str().unwrap().contains("larp.exe"),
+            "{result}"
+        );
+        assert!(!tmp.path().join("VISE/save-snapshots").exists());
+    }
+
+    #[test]
+    fn reparse_data_directory_is_refused() {
+        let (tmp, b) = fixture();
+        let dir = tmp.path().join("src");
+        let target = dir.join("real");
+        let data = dir.join("data");
+        fs::rename(&data, &target).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&data)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &data).unwrap();
+        let v = b.dispatch("backup_saves", &[json!("bad"), json!("src")]);
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("reparse"));
+        assert!(!tmp.path().join("VISE/save-snapshots").exists());
+    }
+
+    #[test]
+    fn launch_preferences_persist_per_install() {
+        let (tmp, b) = fixture();
+        put(&tmp.path().join("src/LarpSandwich.exe"), "MZ");
+        put(&tmp.path().join("src/START.cmd"), "");
+        ok(&b, "set_launch_mode", json!(["launcher", "src"]));
+        let env = b.inner.lock().unwrap().env.clone();
+        assert_eq!(
+            settings::load_settings(None, env.as_ref()).launch_mode["src"],
+            "launcher"
+        );
+        assert_eq!(
+            b.dispatch("set_launch_mode", &[json!("native"), json!("dst")])["ok"],
+            false
+        );
+        ok(&b, "set_launch_mode", json!(["auto", "src"]));
+        assert!(settings::load_settings(None, env.as_ref())
+            .launch_mode
+            .is_empty());
     }
 }

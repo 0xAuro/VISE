@@ -1,10 +1,11 @@
-﻿use crate::models::{
+use crate::models::{
     env_value, is_accepted_bundle_schema, EnvMap, InstalledBundle, LaunchTarget, RunnerInstall,
     ViseError, ViseResult,
 };
 mod game;
 mod launch;
 use launch::*;
+pub(crate) use launch::configured_data_dir;
 pub use game::{discover_installs, valid_game_dir};
 use game::*;
 use sha2::{Digest, Sha256};
@@ -3225,14 +3226,39 @@ pub fn find_launch_target(
     Some(direct_exe_target(runner_dir, &exe, env))
 }
 
+fn mode_root(dir: &Path) -> &Path {
+    dir.parent().filter(|_| path_name_lower(dir) == "bin").unwrap_or(dir)
+}
+
+fn hosted_script(root: &Path) -> Option<PathBuf> {
+    ["PLAY.cmd", "START.cmd", "launch.cmd", "run.cmd"].iter()
+        .find_map(|name| named_file(&root.join("bin"), name))
+}
+
+pub fn launch_mode_options(dir: &Path) -> Vec<&'static str> {
+    let root = mode_root(dir);
+    if darner_root(dir).is_some() || macko_runtime(root).is_some() { return vec![]; }
+    if safe_file(&root.join("LarpSandwich.exe")) && safe_file(&root.join("START.cmd")) {
+        return vec!["launcher", "classic"];
+    }
+    if safe_file(&root.join("larp-launcher.exe")) && safe_file(&root.join("larp.exe"))
+        && (has_lmb_native_dll(root) || (safe_file(&root.join("larp_runtime.dll")) && safe_file(&root.join("larp_hal.dll"))))
+        && safe_dir(&root.join("bin"))
+        && (safe_file(&root.join("bin/larp.exe")) || hosted_script(root).is_some()) {
+        return vec!["native", "classic"];
+    }
+    vec![]
+}
+
 pub fn launch_runner_process(
     runner_dir: &Path,
     runner_exe: Option<&Path>,
     launcher_dir: Option<&Path>,
     env: Option<&EnvMap>,
     saved: Option<&Path>,
+    mode: Option<&str>,
 ) -> ViseResult<serde_json::Value> {
-    let plan = plan_launch(runner_dir,runner_exe,launcher_dir,env,saved)?;
+    let plan = plan_launch(runner_dir,runner_exe,launcher_dir,env,saved,mode)?;
     let target = plan.target;
     if !launcher_dir.is_some_and(|ld| find_script_hook_exe(ld).is_some())
         && !is_script_hook_host(runner_dir) && !(lmb_setup(runner_dir) && target.args.is_empty()) {
@@ -3548,12 +3574,12 @@ mod tests {
         for name in ["darner.exe","darner-test.exe","native/darner.exe","native/darner-native.exe"] {
             touch_exe(&root.join(name));
         }
-        assert_eq!(plan_launch(&root,None,None,Some(&env),None).err().unwrap().kind,"no_game_dir");
+        assert_eq!(plan_launch(&root,None,None,Some(&env),None,None).err().unwrap().kind,"no_game_dir");
         touch_exe(&game.join(TITLE));
         for selected in [&root,&native] {
             let item = add_custom_runner(selected).unwrap();
             assert_eq!(item.runner_dir,root);
-            let plan = plan_launch(selected,Some(&native.join("darner.exe")),None,Some(&env),None).unwrap();
+            let plan = plan_launch(selected,Some(&native.join("darner.exe")),None,Some(&env),None,None).unwrap();
             assert_eq!(plan.target.path,root.join("darner.exe"));
             assert!(plan.target.args.is_empty() && plan.darner);
             assert_eq!(plan.vars,EnvMap::from([("DARNER_GAME_DIR".into(),game.to_string_lossy().into_owned())]));
@@ -3564,19 +3590,54 @@ mod tests {
         assert_eq!(current_runner_path(&root),native);
         assert!(layout_warning(&native).is_some());
         touch_text(&root.join("Start-Darner.cmd"),&format!("set \"DARNER_GAME_DIR={}\"\n",game.display()));
-        let plan = plan_launch(&native,None,Some(&root),Some(&env),None).unwrap();
+        let plan = plan_launch(&native,None,Some(&root),Some(&env),None,None).unwrap();
         assert_eq!(path_name_lower(&plan.target.path),"start-darner.cmd");
         assert_eq!(plan.target.cwd,root);
         touch_text(&root.join("Start-Darner.cmd"),&format!("set \"DARNER_GAME_DIR={}\"\n",game.join("gone").display()));
         env.insert("DARNER_GAME_DIR".into(),game.to_string_lossy().into_owned());
-        let plan = plan_launch(&native,None,None,Some(&env),None).unwrap();
+        let plan = plan_launch(&native,None,None,Some(&env),None,None).unwrap();
         assert_eq!(plan.target.path,root.join("darner.exe"));
         assert!(plan.vars.is_empty());
         touch_exe(&root.join(TITLE));
-        assert!(plan_launch(&root,None,None,Some(&EnvMap::new()),None).unwrap().vars.is_empty());
+        assert!(plan_launch(&root,None,None,Some(&EnvMap::new()),None,None).unwrap().vars.is_empty());
         fs::remove_file(root.join("darner.exe")).unwrap();
         assert!(add_custom_runner(&native).is_err());
         assert!(find_launch_target(&native,None,None,Some(&env)).is_none());
+    }
+
+    #[test]
+    fn launch_modes_require_two_working_targets_and_keep_darner_outer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let env = EnvMap::new();
+        let game = root.join("game");
+        touch_exe(&game.join(TITLE));
+        let plan = |dir: &Path, mode| plan_launch(dir, None, None, Some(&env), Some(&game), Some(mode)).unwrap().target;
+        let lmb = root.join("LMB");
+        for file in ["larp-launcher.exe","larp.exe","bin/larp.exe"] { touch_exe(&lmb.join(file)); }
+        assert!(launch_mode_options(&lmb).is_empty());
+        touch_exe(&lmb.join("larp_native.dll"));
+        assert_eq!(launch_mode_options(&lmb), ["native","classic"]);
+        let native = plan(&lmb,"native");
+        assert_eq!(native.path,lmb.join("larp-launcher.exe"));
+        assert_eq!(native.cwd,lmb);
+        assert_eq!(native.args,["--play"]);
+        let classic = plan(&lmb,"classic");
+        assert_eq!(classic.path,lmb.join("bin/larp.exe"));
+        assert_eq!(classic.args,run_args(&game));
+        let sandwich = root.join("LarpSandwich");
+        touch_exe(&sandwich.join("LarpSandwich.exe"));
+        touch_text(&sandwich.join("START.cmd"),"");
+        let bin = sandwich.join("bin");
+        touch_exe(&bin.join("larp.exe"));
+        assert_eq!(launch_mode_options(&bin),["launcher","classic"]);
+        assert_eq!(plan(&bin,"launcher").path,sandwich.join("LarpSandwich.exe"));
+        assert_eq!(plan(&bin,"classic").path,sandwich.join("START.cmd"));
+        let darner = root.join("Darner");
+        touch_exe(&darner.join("darner.exe"));
+        touch_exe(&darner.join("native/darner.exe"));
+        assert!(launch_mode_options(&darner).is_empty());
+        assert_eq!(plan(&darner.join("native"),"classic").path,darner.join("darner.exe"));
     }
 
     #[test]
@@ -3590,7 +3651,7 @@ mod tests {
         }
         touch_exe(&root.join("larp-launcher.exe"));
         let setup = add_custom_runner(&root).unwrap();
-        assert!(plan_launch(&setup.runner_dir,None,None,Some(&env),None).unwrap().target.args.is_empty());
+        assert!(plan_launch(&setup.runner_dir,None,None,Some(&env),None,None).unwrap().target.args.is_empty());
         fs::remove_file(root.join("larp-launcher.exe")).unwrap();
         for name in ["larp.exe","larp_runtime.dll","larp_hal.dll"] { touch_exe(&root.join(name)); }
         assert!(is_native_lmb_root(&root));
@@ -3601,7 +3662,7 @@ mod tests {
         touch_text(&root.join("lmb.toml"),&format!("[meta]\ngame_dir = '{}'\ndata_dir = 'data'\n",game.display()));
         assert_eq!(moonshot_source(&root),Some(game.clone()));
         touch_text(&root.join("larp-game-dir.txt"),&game.to_string_lossy());
-        let plan = plan_launch(&root,None,None,Some(&env),Some(&stale)).unwrap();
+        let plan = plan_launch(&root,None,None,Some(&env),Some(&stale),None).unwrap();
         assert_eq!(plan.target.path,root.join("larp.exe"));
         assert!(plan.target.args.is_empty() && !plan.target.needs_console);
         assert_eq!(plan.vars["LARP_GAME_DIR"],game.to_string_lossy());
@@ -3623,7 +3684,7 @@ mod tests {
             touch_exe(&dir.join(core));
             touch_text(&dir.join("launcher-config.json"),&serde_json::json!({"paths":{
                 "gameDir":game,"cacheDir":cache,"shaderReplace":shader,"larpExe":dir.join(core)}}).to_string());
-            let plan = plan_launch(&dir,None,None,Some(&env),None).unwrap();
+            let plan = plan_launch(&dir,None,None,Some(&env),None,None).unwrap();
             assert_eq!(plan.target.path,dir.join(core));
             assert_eq!(plan.target.args,run_args(&game));
             assert_eq!(plan.vars,EnvMap::from([("LARP_GAME_DIR".into(),game.to_string_lossy().into_owned()),
@@ -3631,7 +3692,7 @@ mod tests {
                 ("LARP_SHADER_REPLACE".into(),shader.to_string_lossy().into_owned())]));
             touch_exe(&dir.join(gui));
             touch_text(&dir.join("PLAY.cmd"),"");
-            let plan = plan_launch(&dir,None,None,Some(&env),None).unwrap();
+            let plan = plan_launch(&dir,None,None,Some(&env),None,None).unwrap();
             assert_eq!(plan.target.path,dir.join(gui));
             assert!(plan.target.args.is_empty() && plan.vars.is_empty());
         }
@@ -3673,7 +3734,7 @@ mod tests {
             let dir = folder.join(exe).parent().unwrap().to_owned();
             let item = found.iter().find(|i| same_path(&i.runner_dir,&dir)).unwrap();
             assert!(!item.is_custom);
-            let plan = plan_launch(&dir,item.runner_exe.as_deref(),item.launcher_dir.as_deref(),Some(&env),Some(&game)).unwrap();
+            let plan = plan_launch(&dir,item.runner_exe.as_deref(),item.launcher_dir.as_deref(),Some(&env),Some(&game),None).unwrap();
             assert!(same_path(&plan.target.path,&folder.join(target)),"{name} {:?}",plan.target.path);
             assert!(plan.target.args.is_empty());
             if target.ends_with(".exe") { assert!(plan.vars.is_empty()); }
@@ -3694,7 +3755,7 @@ mod tests {
             assert!(find_launch_target(&dir,Some(&engine),None,None).is_none());
             let gui = dir.join(format!("{host}.exe"));
             touch_exe(&gui);
-            let plan = plan_launch(&dir.join("VISE-Hook"),Some(&engine),Some(&dir),None,None).unwrap();
+            let plan = plan_launch(&dir.join("VISE-Hook"),Some(&engine),Some(&dir),None,None,None).unwrap();
             assert_eq!(plan.target.path,gui);
             assert!(plan.vars.is_empty() && plan.target.args.is_empty());
         }
@@ -3713,7 +3774,7 @@ mod tests {
             let matching: Vec<_> = items.iter().filter(|i| i.runner_dir.starts_with(&package)).collect();
             assert_eq!(matching.len(),1,"{matching:?}");
             let item = matching[0];
-            let plan = plan_launch(&item.runner_dir,item.runner_exe.as_deref(),item.launcher_dir.as_deref(),Some(&env),None).unwrap();
+            let plan = plan_launch(&item.runner_dir,item.runner_exe.as_deref(),item.launcher_dir.as_deref(),Some(&env),None,None).unwrap();
             assert!(same_path(&plan.target.path,&package.join(script)));
             if plan.darner { assert_eq!(plan.vars["DARNER_GAME_DIR"],game.to_string_lossy()); }
             else { assert_eq!(item.runner_dir,package.join("amd")); }

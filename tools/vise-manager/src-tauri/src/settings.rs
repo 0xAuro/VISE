@@ -15,6 +15,8 @@ pub const DEFAULT_HUB_URL: &str = "https://vise.website";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagerSettings {
     #[serde(default)]
+    pub launch_mode: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub game_dir: String,
     #[serde(default)]
     pub last_runner: String,
@@ -47,6 +49,7 @@ fn default_hub_url() -> String {
 impl Default for ManagerSettings {
     fn default() -> Self {
         Self {
+            launch_mode: Default::default(),
             game_dir: String::new(),
             last_runner: String::new(),
             custom_runners: Vec::new(),
