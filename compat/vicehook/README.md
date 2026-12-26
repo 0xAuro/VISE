@@ -137,9 +137,10 @@ mission entity counts (`scriptSpawnCount`, `scriptSpawnCounts`) bridge into
 VISE's guarded RAGE9 entity pool natives (`VISE::_POOL_GET_CAPACITY`,
 `VISE::_POOL_GET_COUNT`, `VISE::_POOL_SNAPSHOT`, `VISE::_POOL_SNAPSHOT_AT`)
 together with `ENTITY::GET_ENTITY_SCRIPT`, `SCRIPT::GET_ID_OF_THIS_THREAD`, and
-`SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID` (`poolCapacity` also maintains a
-tick-refreshed cache for off-script threads; `VH_WORLD_PICKUPS` remains
-unsupported). Per-vehicle handling overrides (`vehicleHandlingGet`/`Set`/`Reset`)
+`SCRIPT::GET_NAME_OF_SCRIPT_WITH_THIS_ID`. Off-script `poolCapacity` calls return
+the cached result or `FALSE` on a miss and request a refresh of that pool on a
+subsequent tick. `VH_WORLD_PICKUPS` remains unsupported.
+Per-vehicle handling overrides (`vehicleHandlingGet`/`Set`/`Reset`)
 bridge into `VISE::_GET_VEHICLE_HANDLING_F32`, `VISE::_SET_VEHICLE_HANDLING_F32`,
 and `VISE::_RESET_VEHICLE_HANDLING`, mapping `VH_HANDLING_TOP_SPEED` to
 `fInitialDriveMaxFlatVel` and accepting all 18 verified VISE handling field
@@ -159,7 +160,9 @@ characters. Nearest-colour paint matching (`paintNearest`,
 Delta E in CIELAB D65 over a cached 5-slot palette populated from the live
 1.0.2.1 mod-item catalog + `VEHICLE::_GET_PURCHASABLE_PAINT_RGB` (with a
 `VISE::_GET_PAINT_COUNT` / `_GET_PAINT_INFO_AT` / `_GET_PAINT_RGB` fallback on
-non-live hosts) and applies matches via `addVehiclePart`. On-foot camera view mode
+non-live hosts) and applies matches via `addVehiclePart`. The first script call
+loads the palette on demand. An off-script cache miss returns `FALSE` and
+requests a load on the script thread. On-foot camera view mode
 (`cameraViewMode`, `cameraViewModeSet`) uses the signature-verified 1.0.2.1
 on-foot camera component capture path with lazy arming, immediate disarm once
 captured, and automatic restoration on `-1`, plugin unload, or shutdown (plus a
