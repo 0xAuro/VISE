@@ -14678,14 +14678,14 @@ MenuPage Trainer::build_vehicle_extras_page() {
     p.rows.push_back(make_section("EMERGENCY SIRENS"));
 
     p.rows.push_back(make_toggle("Emergency Siren",
-        "Toggles emergency vehicle siren via SET_VEHICLE_SIREN.",
+        "Toggles emergency vehicle siren via _SET_VEHICLE_SPECIAL_LIGHTS.",
         vst.siren_on,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.siren_on = v; }
             enqueue([this, v]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::SET_VEHICLE_SIREN, veh, v);
+                inv_.call<void>(natives::hash::SET_VEHICLE_SPECIAL_LIGHTS, veh, v);
                 notify(v ? "Siren ON" : "Siren OFF");
             });
         }));

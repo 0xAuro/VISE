@@ -2264,7 +2264,7 @@ struct MockShowcaseState {
     bool entity_gravity_restored = false;
     bool veh_fixed_called = false;
     int tyre_fixed_count = 0;
-    bool siren_called = false;
+    bool siren_on = false;
     bool fullbeam_called = false;
     float vel_x = 0.0f;
     float vel_y = 0.0f;
@@ -2376,9 +2376,9 @@ vise_status_t mock_set_tyre_fixed(void* user, vise::core::NativeCallContext&) no
     return VISE_OK;
 }
 
-vise_status_t mock_set_siren(void* user, vise::core::NativeCallContext&) noexcept
+vise_status_t mock_set_siren(void* user, vise::core::NativeCallContext& ctx) noexcept
 {
-    static_cast<MockShowcaseState*>(user)->siren_called = true;
+    static_cast<MockShowcaseState*>(user)->siren_on = ctx.arg_u64(2u) != 0u;
     return VISE_OK;
 }
 
@@ -2730,7 +2730,7 @@ bool showcases_smoke()
         CHECK(reg.register_native(0x74B9AB107423A466ULL, mock_noop, &st, "VEHICLE::SET_VEHICLE_ENGINE_HEALTH") == VISE_OK);
         CHECK(reg.register_native(0x3465D18749B305EBULL, mock_noop, &st, "VEHICLE::SET_VEHICLE_ENGINE_ON") == VISE_OK);
         CHECK(reg.register_native(0xFE1F80AD8D9CCCDAULL, mock_return_true, &st, "VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY") == VISE_OK);
-        CHECK(reg.register_native(0xBF8DB1700AE93DC1ULL, mock_set_siren, &st, "VEHICLE::SET_VEHICLE_SIREN") == VISE_OK);
+        CHECK(reg.register_native(0x1B9107B9A2DDFF65ULL, mock_set_siren, &st, "VEHICLE::_SET_VEHICLE_SPECIAL_LIGHTS") == VISE_OK);
         CHECK(reg.register_native(0x9408EC238C9C66B2ULL, mock_set_fullbeam, &st, "VEHICLE::SET_VEHICLE_FULLBEAM") == VISE_OK);
         CHECK(reg.register_native(0x330984446DA4D737ULL, mock_noop, &st, "VEHICLE::_SET_VEHICLE_ALL_LIGHTS_ON") == VISE_OK);
         CHECK(reg.register_native(0x1561A233A564614AULL, mock_noop, &st, "VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS") == VISE_OK);
@@ -2769,7 +2769,12 @@ bool showcases_smoke()
         ui.click_label = "Start Lightshow (H)";
         CHECK(host.dispatch_ui(1) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
-        CHECK(st.siren_called && st.fullbeam_called);
+        CHECK(st.siren_on && st.fullbeam_called);
+
+        ui.click_label = "Stop Lightshow (H)";
+        CHECK(host.dispatch_ui(1) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(!st.siren_on);
 
         ui.click_label.clear();
         CHECK(host.dispatch_ui(0) == VISE_OK);
