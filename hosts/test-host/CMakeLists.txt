@@ -119,6 +119,34 @@ if(BUILD_TESTING)
                          vise.offline.core.plugin_hook PROPERTIES TIMEOUT 90)
     set_tests_properties(vise.offline.core.entry_hook PROPERTIES TIMEOUT 150)
 
+    add_executable(vise_early_hook_tests early_hook_tests.cpp)
+    target_link_libraries(vise_early_hook_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_early_hook_tests)
+    if(WIN32 AND TARGET vise_core_dll)
+        add_library(vise_early_hook_fixture SHARED early_hook_fixture.cpp)
+        target_link_libraries(vise_early_hook_fixture PRIVATE vise::sdk_cpp)
+        set_target_properties(vise_early_hook_fixture PROPERTIES
+            PREFIX ""
+            OUTPUT_NAME "early-hook-fixture"
+            SUFFIX ".asi"
+        )
+        vise_offline_warnings(vise_early_hook_fixture)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/early_hook_config.hpp" CONTENT [=[
+#pragma once
+constexpr auto core_dll_path = u8R"vise($<TARGET_FILE:vise_core_dll>)vise";
+constexpr auto early_hook_fixture_path = u8R"vise($<TARGET_FILE:vise_early_hook_fixture>)vise";
+]=])
+        target_include_directories(vise_early_hook_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+        target_compile_definitions(vise_early_hook_tests PRIVATE VISE_HAS_EARLY_HOOK_CORE_DLL=1)
+        add_dependencies(vise_early_hook_tests vise_core_dll vise_early_hook_fixture)
+    endif()
+    add_test(NAME vise.offline.core.early_hook COMMAND vise_early_hook_tests)
+    if(WIN32)
+        set_tests_properties(vise.offline.core.early_hook PROPERTIES TIMEOUT 90)
+    else()
+        set_tests_properties(vise.offline.core.early_hook PROPERTIES TIMEOUT 15)
+    endif()
+
     if(WIN32 AND TARGET vise_compat_vicehook)
         add_executable(vise_vicehook_idle_tests vicehook_idle_tests.cpp)
         target_link_libraries(vise_vicehook_idle_tests PRIVATE vise::offline_core vise::compat_vicehook)
@@ -128,6 +156,15 @@ if(BUILD_TESTING)
                 "$<TARGET_FILE:vise_compat_vicehook>" "$<TARGET_FILE_DIR:vise_vicehook_idle_tests>")
         add_test(NAME vise.compat.vicehook_idle COMMAND vise_vicehook_idle_tests)
         set_tests_properties(vise.compat.vicehook_idle PROPERTIES TIMEOUT 30)
+
+        add_executable(vise_vicehook_hook_bridge_tests vicehook_hook_bridge_tests.cpp)
+        target_link_libraries(vise_vicehook_hook_bridge_tests PRIVATE vise::offline_core vise::compat_vicehook)
+        vise_offline_warnings(vise_vicehook_hook_bridge_tests)
+        add_custom_command(TARGET vise_vicehook_hook_bridge_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:vise_compat_vicehook>" "$<TARGET_FILE_DIR:vise_vicehook_hook_bridge_tests>")
+        add_test(NAME vise.compat.vicehook_hook_bridge COMMAND vise_vicehook_hook_bridge_tests)
+        set_tests_properties(vise.compat.vicehook_hook_bridge PROPERTIES TIMEOUT 90)
     endif()
 
     add_executable(vise_inline_hook_tests inline_hook_tests.cpp)

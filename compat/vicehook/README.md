@@ -211,10 +211,18 @@ until verified 1.0.2.1 core backends exist.
 Audio uses Media Foundation and XAudio2, with camera-distance attenuation updated
 on the game thread. Mapped PE images are checked before the optional core handoff.
 
+Inline function hooks (`hookInstall` / `hookRemove`) verify up to 256 expected
+bytes (including 64-byte prologues and optional null/0 expected spans), route
+stock prologues through VISE's `register_hook` / `EntryHook` table, support
+5-byte `E9` jump chaining when a target already starts with a matching `jmp
+rel32`, enforce one bridge hook per target address, publish `*original` before
+patching, clean up module-owned hooks on unload and shutdown, and report
+`getHookFeature` `1` when the host enables `"hooks"`.
+
 `getHookFeature` answers only exact export names. As with upstream, a symbol's
 presence does not promise that its game backend is available. Host-specific
 surfaces without a verified VISE backend (pickup pool enumeration, outfit
-snapshots, marker introspection, per-plugin timings, arbitrary inline detours,
-present callbacks, vicerpf/streamed atlas jobs, shop/award mutations, raw script
-internals, and engine symbol/field reflection) return their documented
-unavailable values and report feature 0.
+snapshots, marker introspection, per-plugin timings, present callbacks,
+vicerpf/streamed atlas jobs, shop/award mutations, raw script internals, and
+engine symbol/field reflection) return their documented unavailable values and
+report feature 0.

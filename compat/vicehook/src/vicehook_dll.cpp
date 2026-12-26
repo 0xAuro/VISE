@@ -54,6 +54,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#  include <tlhelp32.h>
+#endif
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #endif
@@ -69,6 +72,9 @@ constexpr size_t kMaxWatchersPerNative = 4u;
 
 void extended_tick() noexcept;
 void extended_cleanup(HMODULE owner) noexcept;
+void platform_hooks_cleanup(HMODULE owner) noexcept;
+void platform_hooks_shutdown() noexcept;
+int platform_hook_feature(const char* name) noexcept;
 void forget_marker_colour(int id) noexcept;
 int extended_feature(const char* name) noexcept;
 int game_picture_texture(const char* name);
@@ -1237,6 +1243,7 @@ void VISE_CALL before_unload(void* module)
         }
     }
     run_unload_handlers(to_run);
+    platform_hooks_cleanup(mod);
     extended_cleanup(mod);
     wave3_cleanup(mod);
     vh0340_cleanup(mod);
@@ -1550,6 +1557,9 @@ int probe_hook_feature(const char* name) noexcept
     };
     if (!name_is(name, exports, std::size(exports)))
         return -1;
+    const int platform_hook = platform_hook_feature(name);
+    if (platform_hook != -2)
+        return runtime().canonical_name ? platform_hook : 0;
     const int extended = extended_feature(name);
     if (extended != -2)
         return runtime().canonical_name ? extended : 0;
@@ -1558,7 +1568,7 @@ int probe_hook_feature(const char* name) noexcept
         "giveItem", "spawnPedOutfit",
         "mapMarkerSprite", "mapMarkerColour", "mapMarkerScale", "mapMarkerInfo",
         "moneyGet", "moneyAdd",
-        "memRead", "memWrite", "hookInstall", "hookRemove", "patternFind", "getGameImage",
+        "memRead", "memWrite", "patternFind", "getGameImage",
         "getPluginTime",
         "presentRegister", "presentUnregister", "presentSeen",
     };
@@ -1740,6 +1750,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     unbind_owned_native_watches(rt, nullptr, true);
     wait_watch_calls_idle();
     cleanup_module_resources(rt, nullptr, true, true);
+    platform_hooks_shutdown();
     wave3_cleanup(nullptr);
     vh0340_shutdown();
 
@@ -1809,6 +1820,7 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     auto& rt = runtime();
     if (!services) {
         vise::compat::drop_scenes(nullptr);
+        platform_hooks_shutdown();
         extended_cleanup(nullptr);
         wave3_cleanup(nullptr);
         vh0340_shutdown();

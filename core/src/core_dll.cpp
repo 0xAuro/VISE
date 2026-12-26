@@ -137,6 +137,20 @@ static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
 
+extern "C" {
+typedef struct vise_early_hook_desc_v1 {
+    uint32_t size;
+    uint32_t flags;
+    uint64_t target_rva;
+    void* detour;
+    void** original;
+    const uint8_t* expected;
+    uint32_t expected_len;
+    uint32_t reserved;
+} vise_early_hook_desc_v1;
+}
+static_assert(sizeof(vise_early_hook_desc_v1) == sizeof(vise_hook_desc_v1));
+
 void (*g_vise_note_game_input_fallback)() noexcept = nullptr;
 
 namespace {
@@ -6364,6 +6378,193 @@ std::filesystem::path utf8_to_path(std::string_view utf8)
     return std::filesystem::path(u8);
 }
 
+struct EarlyHookSlot {
+    uint32_t id = 0u;
+    HMODULE owner = nullptr;
+    uint64_t rva = 0u;
+    vise::core::EntryHook hook{};
+};
+
+class EarlyHookRegistry {
+public:
+    void set_image(uint64_t base, uint64_t size) noexcept
+    {
+        std::scoped_lock lock(mutex_);
+        image_base_ = base;
+        image_size_ = size;
+    }
+
+    void clear_and_remove_all() noexcept
+    {
+        std::size_t disarmed = 0u;
+        {
+            std::scoped_lock lock(mutex_);
+            image_base_ = 0u;
+            image_size_ = 0u;
+            for (auto& slot : slots_) {
+                if (!slot.hook.installed())
+                    continue;
+                if (!slot.hook.uninstall()) {
+                    (void)slot.hook.disarm();
+                    ++disarmed;
+                }
+                slot.id = 0u;
+                slot.owner = nullptr;
+                slot.rva = 0u;
+            }
+            active_count_ = 0u;
+        }
+        if (disarmed != 0u) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg),
+                          "%zu early plugin hook(s) could not be removed on shutdown; "
+                          "they stay in place and call the original function",
+                          disarmed);
+            log_runtime_message(VISE_LOG_WARN, msg);
+        }
+    }
+
+    int register_hook(const vise_early_hook_desc_v1* desc, uint32_t* out_id,
+                      HMODULE owner) noexcept
+    {
+        if (out_id != nullptr)
+            *out_id = 0u;
+        if (desc == nullptr || out_id == nullptr)
+            return VISE_ERR_INVALID_ARG;
+        if (desc->size < sizeof(vise_early_hook_desc_v1) || desc->flags != 0u ||
+            desc->reserved != 0u || desc->detour == nullptr) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        if (desc->expected_len > vise::core::EntryHook::max_expected)
+            return VISE_ERR_INVALID_ARG;
+        if (desc->expected_len > 0u && desc->expected == nullptr)
+            return VISE_ERR_INVALID_ARG;
+        if (!vise::core::EntryHook::supported())
+            return VISE_ERR_NOT_SUPPORTED;
+        if (owner == nullptr)
+            return VISE_ERR_UNAVAILABLE;
+
+        std::size_t core_hook_count = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_active_core_mutex);
+            if (g_active_core != nullptr)
+                core_hook_count = g_active_core->hook_count();
+        }
+
+        vise::core::EntryHookResult result = vise::core::EntryHookResult::ok;
+        const char* reason = nullptr;
+        bool out_of_slots = false;
+        {
+            std::scoped_lock lock(mutex_);
+            if (image_base_ == 0u || image_size_ < vise::core::EntryPlan::patch_len)
+                return VISE_ERR_NOT_SUPPORTED;
+            if (desc->target_rva >= image_size_ ||
+                image_size_ - desc->target_rva < vise::core::EntryPlan::patch_len) {
+                return VISE_ERR_INVALID_ARG;
+            }
+
+            EarlyHookSlot* available = nullptr;
+            for (auto& slot : slots_) {
+                if (slot.hook.installed() && slot.rva == desc->target_rva) {
+                    if (slot.owner != nullptr || !slot.hook.uninstall())
+                        return VISE_ERR_ALREADY_REGISTERED;
+                    slot.id = 0u;
+                    slot.rva = 0u;
+                }
+                if (available == nullptr && !slot.hook.installed())
+                    available = &slot;
+            }
+            if (available == nullptr ||
+                active_count_ + core_hook_count >= vise::offline::Core::hook_capacity) {
+                out_of_slots = true;
+            } else {
+                void* const target = reinterpret_cast<void*>(
+                    static_cast<std::uintptr_t>(image_base_ + desc->target_rva));
+                result = available->hook.install(
+                    target, desc->detour, {desc->expected, desc->expected_len},
+                    desc->original, &reason);
+                if (result == vise::core::EntryHookResult::ok) {
+                    uint32_t id = next_id_++;
+                    if (id == 0u)
+                        id = next_id_++;
+                    available->id = id;
+                    available->owner = owner;
+                    available->rva = desc->target_rva;
+                    ++active_count_;
+                    *out_id = id;
+                }
+            }
+        }
+
+        if (out_of_slots) {
+            log_runtime_message(VISE_LOG_WARN, "early hook refused: hook capacity reached");
+            return VISE_ERR_OUT_OF_MEMORY;
+        }
+        if (reason != nullptr) {
+            char msg[224]{};
+            std::snprintf(msg, sizeof(msg), "early hook at image+0x%llx %s: %s",
+                          static_cast<unsigned long long>(desc->target_rva),
+                          result == vise::core::EntryHookResult::ok ? "installed, but" : "refused",
+                          reason);
+            log_runtime_message(VISE_LOG_WARN, msg);
+        }
+        switch (result) {
+        case vise::core::EntryHookResult::ok:           return VISE_OK;
+        case vise::core::EntryHookResult::bad_address:  return VISE_ERR_INVALID_ARG;
+        case vise::core::EntryHookResult::bytes_differ: return VISE_ERR_NOT_FOUND;
+        case vise::core::EntryHookResult::unsupported:  return VISE_ERR_NOT_SUPPORTED;
+        case vise::core::EntryHookResult::no_memory:    return VISE_ERR_OUT_OF_MEMORY;
+        case vise::core::EntryHookResult::busy:         return VISE_ERR_UNAVAILABLE;
+        }
+        return VISE_ERR_INTERNAL;
+    }
+
+    int unregister_hook(uint32_t id, HMODULE caller) noexcept
+    {
+        if (id == 0u || caller == nullptr)
+            return VISE_ERR_NOT_FOUND;
+        std::scoped_lock lock(mutex_);
+        for (auto& slot : slots_) {
+            if (!slot.hook.installed() || slot.id != id)
+                continue;
+            if (slot.owner != caller)
+                return VISE_ERR_NOT_FOUND;
+            if (!slot.hook.uninstall())
+                return VISE_ERR_UNAVAILABLE;
+            slot.id = 0u;
+            slot.owner = nullptr;
+            slot.rva = 0u;
+            if (active_count_ > 0u)
+                --active_count_;
+            return VISE_OK;
+        }
+        return VISE_ERR_NOT_FOUND;
+    }
+
+private:
+    std::mutex mutex_{};
+    std::array<EarlyHookSlot, vise::offline::Core::hook_capacity> slots_{};
+    std::size_t active_count_ = 0u;
+    uint32_t next_id_ = 1u;
+    uint64_t image_base_ = 0u;
+    uint64_t image_size_ = 0u;
+};
+
+EarlyHookRegistry g_early_hooks{};
+
+struct EarlyHookImageGuard {
+    EarlyHookImageGuard(uint64_t base, uint64_t size) noexcept
+    {
+        g_early_hooks.set_image(base, size);
+    }
+    ~EarlyHookImageGuard() noexcept
+    {
+        g_early_hooks.clear_and_remove_all();
+    }
+    EarlyHookImageGuard(const EarlyHookImageGuard&) = delete;
+    EarlyHookImageGuard& operator=(const EarlyHookImageGuard&) = delete;
+};
+
 // Calls the vise_plugin_start_early export of the plugins that have one. Only
 // the files' export tables are read for the others.
 void start_plugins_early(const std::filesystem::path& root_path, const vise::core::CoreConfig& config,
@@ -8877,6 +9078,8 @@ private:
                                                             : create_plain_error));
                 }
             }
+
+            EarlyHookImageGuard early_hook_guard(matched_base, match->identity.image_size);
 
             // The normal load below finds the same modules. With the plugin watch
             // on, plugins run from copies, so there it isn't possible.
@@ -12999,6 +13202,31 @@ VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_pol
 #else
     return vise::core::external_hud_buffer().read_snapshot(io_poll, false);
 #endif
+}
+
+VISE_CORE_API int VISE_CALL vise_core_early_register_hook_v1(
+    const vise_early_hook_desc_v1* desc, uint32_t* out_id)
+{
+    HMODULE owner = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(_ReturnAddress()), &owner)) {
+        owner = nullptr;
+    }
+    return g_early_hooks.register_hook(desc, out_id, owner);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_early_unregister_hook_v1(uint32_t id)
+{
+    HMODULE caller = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller)) {
+        caller = nullptr;
+    }
+    return g_early_hooks.unregister_hook(id, caller);
 }
 
 } // extern "C"
