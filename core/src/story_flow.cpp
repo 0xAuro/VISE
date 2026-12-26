@@ -1,6 +1,7 @@
 #include <vise/story_flow.hpp>
 
 #include <vise/fault_guard.hpp>
+#include <vise/readable_memory.hpp>
 #include <vise/save_blob.hpp>
 #include <vise_natives.hpp>
 
@@ -93,13 +94,7 @@ T read(uintptr_t at)
 
 bool readable(uintptr_t at, size_t size) noexcept
 {
-    MEMORY_BASIC_INFORMATION region{};
-    if (at < 0x10000u || at + size < at ||
-        !VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) ||
-        region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) != 0u ||
-        (region.Protect & 0xEEu) == 0u)
-        return false;
-    return at + size <= reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+    return memory_readable(at, size);
 }
 
 uintptr_t imported(uintptr_t program, uint32_t hash)
