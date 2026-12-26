@@ -782,8 +782,9 @@
       ${!active.installed && active.existing_mod_count > 0 ? `<div class="hero-note">${esc(active.existing_mod_count)} existing mod / model asset${active.existing_mod_count === 1 ? "" : "s"} detected — preserved${active.legacy_mods_asi_count > 0 ? " & migrated cleanly" : ""} when VISE installs.</div>` : ""}
       ${active.is_script_hook ? `<div class="hero-note">Script hook mode — ${active.installed ? active.launcher === "Kelvaroq" ? "VISE registers the hook in Kelvaroq settings during install and update." : `add <code>vise_kelvaroq_hook.dll</code> in ${esc(active.launcher)}'s Mods tab.` : `installs VISE-Kelvaroq cleanly into its own <code>VISE-Hook</code> folder (never drops <code>xinput1_4.dll</code>).`}</div>` : ""}
 
+      ${!active.is_script_hook && !data.game_dir_valid ? `<div class="hero-warning">GTA VI 1.0.2.1 folder not found yet — set it before launching runners that need it.</div>` : ""}
+
       <div class="hero-cta-row">${ctaButtons}</div>
-      ${!active.is_script_hook ? `<button type="button" id="hero-game" class="hero-util-link" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(data.game_dir || "Select your GTA VI 1.0.2.1 folder")}">${data.game_dir_valid ? "Game Folder · " + esc(data.game_dir) : "Set Game Folder"}</button>` : ""}
 
       <div class="hero-utils">
         ${active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-reveal-hook-btn" ${!active.hook_dll_path ? "disabled" : ""}>Reveal Hook DLL</button>` : `<label class="proxy-strip" title="Toggle xinput1_4.dll proxy">
@@ -793,6 +794,7 @@
             <span class="geo-track"></span>
           </span>
         </label>`}
+        ${!active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-game" title="${esc(data.game_dir_valid ? "GTA VI folder: " + data.game_dir : "Select your GTA VI 1.0.2.1 folder")}">${data.game_dir_valid ? "Game Folder" : "Set Game Folder"}</button>` : ""}
         <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>Release Notes</button>
         <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall</button>
         <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall</button>

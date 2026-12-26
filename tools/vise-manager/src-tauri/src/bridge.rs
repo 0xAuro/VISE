@@ -705,7 +705,10 @@ impl ManagerBridge {
         });
         let update_count = installs_data
             .iter()
-            .filter(|v| v.get("needs_update").and_then(Value::as_bool).unwrap_or(false))
+            .filter(|v| {
+                v.get("installed").and_then(Value::as_bool).unwrap_or(false)
+                    && v.get("needs_update").and_then(Value::as_bool).unwrap_or(false)
+            })
             .count();
 
         let active_inst = active
@@ -1194,6 +1197,13 @@ impl ManagerBridge {
             let mut failed = 0usize;
             for inst in installs {
                 let b = runners::inspect_install(&inst.runner_dir);
+                let installed = b.version.is_some()
+                    || inst.runner_dir.join("xinput1_4.dll").is_file()
+                    || inst.runner_dir.join("xinput1_4.dll.off").is_file()
+                    || inst.runner_dir.join("vise_kelvaroq_hook.dll").is_file();
+                if !installed {
+                    continue;
+                }
                 let plan = updater::plan_update(&inst, &b, &rel);
                 if !plan.needs_update {
                     continue;
