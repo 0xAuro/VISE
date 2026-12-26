@@ -102,6 +102,8 @@ GarageVehicle rich_garage_vehicle(std::size_t index) {
 
 bool garage_vehicle_matches(const GarageVehicle& got, const GarageVehicle& want) {
     if (got.name != want.name || got.model_hash != want.model_hash || got.model_name != want.model_name) return false;
+    if (got.captured != want.captured || got.factory_preset != want.factory_preset ||
+        got.has_tracker != want.has_tracker || got.roof_state != want.roof_state) return false;
     if (got.primary_paint != want.primary_paint || got.secondary_paint != want.secondary_paint ||
         got.pearlescent_paint != want.pearlescent_paint || got.tertiary_paint != want.tertiary_paint) return false;
     if (got.plate_text != want.plate_text || got.plate_type != want.plate_type || got.plate_style != want.plate_style) {
@@ -124,7 +126,7 @@ bool garage_vehicle_matches(const GarageVehicle& got, const GarageVehicle& want)
 }
 
 void test_garage_capacity() {
-    constexpr std::size_t kFixedNodesPerVehicle = 30;
+    constexpr std::size_t kFixedNodesPerVehicle = 34;
     constexpr std::size_t kNodesPerVehicle =
         kFixedNodesPerVehicle + kMaxGarageMods + 3u * kMaxGarageLightGroups;
     constexpr std::size_t kDocumentNodes = 3u + saved_entities::kMaxEntries * kNodesPerVehicle;
@@ -241,6 +243,16 @@ void test_manual_preset_capture() {
     };
     CHECK(read_factory_state(component, read) == snapshot);
     CHECK(!read_factory_state(0, read).complete());
+    CHECK(!read_factory_state(UINTPTR_MAX, read).complete());
+    const auto no_preset = read_factory_state(component, [](auto, auto& out) {
+        out = {123, 0};
+        return true;
+    });
+    CHECK(no_preset.kit == 123 && no_preset.preset == 0 && !no_preset.complete());
+    CHECK(!read_factory_state(component, [](auto, auto& out) {
+        out = {UINT32_MAX, 123};
+        return true;
+    }).complete());
     CHECK(!read_factory_state(component, [](auto, auto&){return false;}).complete());
     CHECK(!read_factory_state(component, [](auto, auto& out){
         out = {123, UINT32_MAX}; return true;
@@ -264,11 +276,9 @@ void test_manual_preset_capture() {
     CHECK(saved.captured == snapshot && saved.factory_preset == snapshot.preset);
     CHECK(saved.has_tracker == 0);
 
-    const auto before = read_file(path);
     auto other = car;
     other.name = "Second preset";
     other.captured.preset = other.factory_preset = 0xDEAD0011u;
-    CHECK(read_file(path) == before && store.entries().size() == 1);
     CHECK(store.put(other));
     car.factory_preset = 0; // Overriding the preset must preserve the original capture.
     CHECK(store.put(car, true));
@@ -278,6 +288,14 @@ void test_manual_preset_capture() {
     CHECK(reload.entries()[0].captured == snapshot && reload.entries()[0].factory_preset == 0);
     CHECK(reload.entries()[1].captured == other.captured);
     CHECK(reload.entries()[1].factory_preset == other.factory_preset);
+    CHECK(garage_vehicle_matches(reload.entries()[1], other));
+
+    // A zero preset is valid even with a fitted kit. Never borrow the other entry's preset.
+    car.captured = no_preset;
+    CHECK(store.put(car, true));
+    CHECK(reload.load(temp.path));
+    if (reload.entries().size() != 2) { CHECK(false); return; }
+    CHECK(garage_vehicle_matches(reload.entries()[0], car));
     CHECK(garage_vehicle_matches(reload.entries()[1], other));
 }
 

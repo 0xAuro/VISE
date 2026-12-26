@@ -6939,22 +6939,21 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 const bool want_seat = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
                 wait_for_modkit = want_seat && vehicle_.remove_trackers_on_spawn;
             }
-            if (pending_spawn_.garage || wait_for_modkit) {
+            if (wait_for_modkit) {
                 pending_spawn_.result_vehicle = found;
                 inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
-                if (wait_for_modkit) {
-                    // GTA VI 1.0.2.1 populates default vehicle modkit/parts (including anti-theft
-                    // trackers) over the first few script ticks after pool creation. Wait 4 ticks
-                    // before applying presets or warping the player in so default parts neither
-                    // overwrite presets nor trigger a tracker ping on entry.
-                    pending_spawn_.modkit_wait_ticks = 4;
-                    return;
-                }
+                // Let the stock kit and tracker settle before fitting parts or seating the player.
+                pending_spawn_.modkit_wait_ticks = 4;
+                return;
             }
         }
         if (pending_spawn_.garage) {
             if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, found)) {
                 abort_spawn("Garage vehicle disappeared during customization");
+                return;
+            }
+            if (inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, found) != pending_spawn_.garage->saved.model_hash) {
+                abort_spawn("Garage copy cancelled: wrong vehicle model");
                 return;
             }
         }
@@ -6974,7 +6973,8 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
                 [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, found, part, false); });
             if (!fitted) {
-                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
+                // abort_spawn already discards the pending garage entity.
+                if (!pending_spawn_.garage) inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
                 abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
                 return;
             }
@@ -6985,10 +6985,6 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             }
         }
         if (pending_spawn_.garage) {
-            if (inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, found) != pending_spawn_.garage->saved.model_hash) {
-                abort_spawn("Garage copy cancelled: wrong vehicle model");
-                return;
-            }
             if (!advance_garage_restore(found, elapsed)) return;
             if (pending_spawn_.garage->tracker_blocked || pending_spawn_.garage->unreadable) {
                 abort_spawn(pending_spawn_.garage->tracker_blocked ? "Garage copy cancelled: tracker still present" :
