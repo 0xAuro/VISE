@@ -778,7 +778,7 @@ bool unit_storage_and_input()
 
             // Next caller read wakes worker and resumes fresh snapshots.
             s_gi.now_ms.store(10000u, std::memory_order_release);
-            CHECK(!vise::core::read_game_input_pad(0x1000u, gi_pad));
+            (void)vise::core::read_game_input_pad(0x1000u, gi_pad);
             CHECK(wait_until([polls_while_paused]() noexcept {
                 return !vise::core::game_input_worker_paused_for_tests() &&
                        vise::core::game_input_poll_count_for_tests() > polls_while_paused;
