@@ -44,6 +44,7 @@ endforeach()
 
 add_library(vise_luau_plugin SHARED
     src/plugin.cpp
+    src/png_export.cpp
     src/anim_runtime.cpp
     src/weapon_catalog_runtime.cpp
     src/directory_watch.cpp
@@ -63,6 +64,7 @@ target_compile_features(vise_luau_plugin PRIVATE cxx_std_20)
 target_include_directories(vise_luau_plugin PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
 target_link_libraries(vise_luau_plugin PRIVATE vise_luau_host_api Luau.Compiler Luau.VM)
 if(WIN32)
+    target_link_libraries(vise_luau_plugin PRIVATE windowscodecs)
     set_target_properties(vise_luau_plugin PROPERTIES
         PREFIX ""
         OUTPUT_NAME "vise-luau"
@@ -169,7 +171,9 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         vise_luau_host_api
         ${CMAKE_DL_LIBS}
     )
-    if(NOT WIN32)
+    if(WIN32)
+        target_link_libraries(vise_luau_ecosystem_tests PRIVATE windowscodecs ole32)
+    else()
         target_link_libraries(vise_luau_ecosystem_tests PRIVATE Threads::Threads)
     endif()
     add_dependencies(vise_luau_ecosystem_tests vise_luau_plugin)
@@ -189,7 +193,7 @@ constexpr auto luau_fixtures_dir = u8R"vise(@PROJECT_SOURCE_DIR@/plugins/luau/te
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit story events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial audio_engine game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload exports debug_draw v070 anim vehicle_addons weapon_catalog packages)
+    foreach(_eco_scenario IN ITEMS unit story events storage png_export input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial audio_engine game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload exports debug_draw v070 anim vehicle_addons weapon_catalog packages)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}

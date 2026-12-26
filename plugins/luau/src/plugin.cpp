@@ -23,6 +23,7 @@
 #include "engine_audio.hpp"
 #include "opus_audio.hpp"
 #include "package_watch.hpp"
+#include "png_export.hpp"
 #include "spatial_audio.hpp"
 #include "storage.hpp"
 
@@ -2840,6 +2841,9 @@ private:
     static int gameui_radio_station_remove(lua_State*);
     static int gameui_radio_tile_set(lua_State*);
     static int gameui_picture_load(lua_State*);
+    static int screen_png(lua_State*, bool from_rgba);
+    static int capture_png(lua_State* vm) { return screen_png(vm, false); }
+    static int save_rgba_png(lua_State* vm) { return screen_png(vm, true); }
     static int gameui_picture_rgba(lua_State*);
     static int gameui_picture_release(lua_State*);
     static int gameui_picture_bind(lua_State*);
@@ -3534,6 +3538,14 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "platform");
     lua_pushcfunction(vm, stats, "vise.stats");
     lua_setfield(vm, -2, "stats");
+
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, capture_png, "vise.screen.capture_png");
+    lua_setfield(vm, -2, "capture_png");
+    lua_pushcfunction(vm, save_rgba_png, "vise.screen.save_rgba_png");
+    lua_setfield(vm, -2, "save_rgba_png");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "screen");
 
     lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, time_now, "vise.time.now");
@@ -13431,6 +13443,71 @@ int Script::gameui_picture_load(lua_State* vm)
     if (!script(vm).hold_gameui_picture(*bridge, key))
         return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
     return push_gameui_picture_key(vm, key);
+}
+
+int Script::screen_png(lua_State* vm, bool from_rgba)
+{
+    auto fail = [vm](const char* reason) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, reason);
+        return 2;
+    };
+    auto& self = script(vm);
+    if (!self.runtime_ || !self.runtime_->directory)
+        return fail("PNG export requires a watched scripts directory");
+    if (lua_type(vm, 1) != LUA_TSTRING) return fail("expected relative PNG path");
+    size_t length{};
+    const char* name = lua_tolstring(vm, 1, &length);
+    const auto integer = [vm](int index, unsigned minimum, unsigned maximum, unsigned& value) {
+        if (lua_type(vm, index) != LUA_TNUMBER) return false;
+        const double n = lua_tonumber(vm, index);
+        if (!(n >= minimum && n <= maximum && n == std::trunc(n))) return false;
+        value = static_cast<unsigned>(n);
+        return true;
+    };
+    unsigned width{}, height{};
+    const void* pixels = nullptr;
+    if (from_rgba) {
+        if (!integer(2, 1, 4096, width) || !integer(3, 1, 4096, height))
+            return fail("width and height must be integers in 1..4096");
+        size_t bytes{};
+        if (lua_type(vm, 4) == LUA_TSTRING) pixels = lua_tolstring(vm, 4, &bytes);
+        if (lua_type(vm, 4) == LUA_TBUFFER) pixels = lua_tobuffer(vm, 4, &bytes);
+        if (!pixels || bytes != width * height * 4u) return fail("expected width * height * 4 RGBA8 bytes");
+    }
+
+    vise::luau::png::Options opts{};
+    const int table = from_rgba ? 5 : 2;
+    if (!lua_isnoneornil(vm, table)) {
+        if (!lua_istable(vm, table)) return fail("expected PNG options table");
+        unsigned fields = 0;
+        lua_pushnil(vm);
+        while (lua_next(vm, table)) {
+            if (lua_type(vm, -2) != LUA_TSTRING) return fail("unknown PNG option");
+            size_t len{};
+            const char* key = lua_tolstring(vm, -2, &len);
+            const std::string_view field(key, len);
+            unsigned* value = nullptr;
+            if (field == "x") { value = &opts.x; fields |= 1u; }
+            else if (field == "y") { value = &opts.y; fields |= 2u; }
+            else if (field == "w") { value = &opts.w; fields |= 4u; }
+            else if (field == "h") { value = &opts.h; fields |= 8u; }
+            else if (field == "max_width") value = &opts.max_width;
+            else if (field == "max_height") value = &opts.max_height;
+            else return fail("unknown PNG option");
+            if (!integer(-1, field == "x" || field == "y" ? 0u : 1u, 8192u, *value))
+                return fail("invalid PNG dimension");
+            lua_pop(vm, 1);
+        }
+        if (fields && fields != 15u) return fail("crop requires x, y, w and h");
+    }
+    const auto result = vise::luau::png::save(self.runtime_->directory->directory(),
+        {name, length}, opts, static_cast<const std::uint8_t*>(pixels), width, height, self.host_.has_natives());
+    if (result.error) return fail(result.error);
+    lua_pushboolean(vm, 1);
+    lua_pushinteger(vm, static_cast<int>(result.width));
+    lua_pushinteger(vm, static_cast<int>(result.height));
+    return 3;
 }
 
 int Script::gameui_picture_rgba(lua_State* vm)

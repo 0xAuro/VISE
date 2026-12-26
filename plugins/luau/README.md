@@ -184,6 +184,38 @@ Offline test hosts (`vise-mod-test`) can fake keyboard keys with
 `vise_luau_set_test_pad(name, value)`: from the first call `vise.input` reads only
 the faked input, never the real keyboard or controllers. Game hosts never call them.
 
+### Export a screenshot or RGBA image on Windows
+
+`vise.screen.capture_png(path, options?)` takes one frame of the foreground
+game window using Windows Graphics Capture. To save a headshot, display it
+in the game first and crop to its position. Coordinates start at the top
+left of the captured window, including any visible window frame.
+
+```luau
+local ok, width, height = vise.screen.capture_png("portraits/jason.png", {
+    x = 100, y = 80, w = 512, h = 512,
+    max_width = 256, max_height = 256,
+})
+if not ok then vise.log(width) end -- the second result is the error message
+```
+
+`vise.screen.save_rgba_png(path, width, height, pixels, options?)` also
+works in a Windows offline host. Supply a string or buffer of tightly
+packed RGBA8 pixels, up to 4096 by 4096. Game UI picture keys do not
+expose decoded pixels. Keep the original bytes if you use `picture_rgba`.
+
+Both functions return `true, width, height` or `false, reason`. Omit all
+four crop fields for the full image. Crops must fit inside the source.
+Set either or both maximum dimensions to shrink the crop proportionally
+without enlarging it. Use integer pixels. These are synchronous operations
+for occasional exports. Capture waits up to 250 ms for a frame and requires
+the foreground window to belong to the live host.
+
+Files go under `vise_exports/` in the watched scripts directory. Use a new
+relative name ending in `.png`. Use ASCII letters, digits, underscores and
+hyphens, with `/` between folders. Existing files, linked folders, absolute
+paths and traversal are rejected. Linux hosts return an unavailable error.
+
 ### Luau script API and limits
 
 - `vise.log(message)` writes to the host console.

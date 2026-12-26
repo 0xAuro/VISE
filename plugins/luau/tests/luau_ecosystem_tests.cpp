@@ -47,7 +47,11 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <wincodec.h>
+#include <wrl/client.h>
+#undef small
+#else
 #include <unistd.h>
 #endif
 #if defined(__linux__)
@@ -1618,6 +1622,122 @@ bool native_to_luau_event_channel()
     native_plugin.stop();
     host.plugin.stop();
     active_bridge = nullptr;
+    return true;
+}
+
+#ifdef _WIN32
+bool check_png_pixel(const std::filesystem::path& path)
+{
+    using Microsoft::WRL::ComPtr;
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    CHECK(SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE);
+    struct Cleanup {
+        HRESULT result;
+        ~Cleanup() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } cleanup{hr};
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> rgba;
+    CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&factory))));
+    CHECK(SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                       WICDecodeMetadataCacheOnLoad, &decoder)));
+    CHECK(SUCCEEDED(decoder->GetFrame(0, &frame)));
+    CHECK(SUCCEEDED(factory->CreateFormatConverter(&rgba)));
+    CHECK(SUCCEEDED(rgba->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                                    nullptr, 0, WICBitmapPaletteTypeCustom)));
+    BYTE pixel[4]{};
+    CHECK(SUCCEEDED(rgba->CopyPixels(nullptr, 4, 4, pixel)));
+    CHECK(pixel[0] == 27 && pixel[1] == 63 && pixel[2] == 99 && pixel[3] == 127);
+    return true;
+}
+#endif
+
+bool png_export_tests()
+{
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            local ok, err = vise.screen.capture_png("sample.png")
+            assert(ok == false and string.find(err, "watched"))
+            vise.log("no directory")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(host.logs.last_info() == "no directory");
+    }
+    TempDir dir("png-export");
+    CHECK(!dir.path.empty());
+    const auto root = dir.path / "vise_exports";
+    std::filesystem::create_directory(root);
+    std::filesystem::create_directory(dir.path / "outside");
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(dir.path / "outside", root / "link", ec);
+    const bool linked = !ec;
+    CHECK(dir.write("png.luau", R"(
+        local screen = vise.screen
+        local rgba = string.rep(string.char(240, 10, 20, 128), 6 * 4)
+        local function reject(path, opts, why)
+            local ok, err = screen.save_rgba_png(path, 6, 4, rgba, opts)
+            assert(ok == false and string.find(err, why, 1, true), tostring(err))
+        end
+        for _, path in {"", "../a.png", "a/../b.png", "/a.png", "C:/a.png", "\\\\host\\a.png",
+                        "x\\a.png", "x//a.png", "x:stream.png", "file.txt", "NUL.png",
+                        "A/com1.png", "foo.png\0.png", "foo./a.png", "file.png.exe"} do
+            reject(path, nil, "invalid relative")
+        end
+        reject("bad.png", {x=1}, "crop requires")
+        reject("bad.png", {x=4,y=0,w=3,h=1}, "outside")
+        reject("bad.png", {max_height=0}, "dimension")
+        reject("bad.png", {max_width=2.5}, "dimension")
+        reject("bad.png", {max_width=0/0}, "dimension")
+        reject("bad.png", {max_width=math.huge}, "dimension")
+        reject("bad.png", {width=1}, "unknown")
+        assert(not screen.save_rgba_png("bad.png", 2, 2, "tiny"))
+        assert(not screen.save_rgba_png("bad.png", 0, 1, ""))
+        assert(not screen.capture_png("offline.png"))
+        local ok, w, h = screen.save_rgba_png("faces/test.png", 6, 4, buffer.fromstring(rgba),
+            {x=1, y=2, w=4, h=2, max_width=3, max_height=1})
+        if vise.platform() == "windows" then
+            assert(ok and w == 2 and h == 1, tostring(w))
+            reject("faces/test.png", nil, "exists")
+            local saved, width, height = screen.save_rgba_png("full.png",6,4,rgba,{max_width=200})
+            assert(saved and width == 6 and height == 4)
+            local colors = string.rep(string.char(1,2,3,4), 3) .. string.char(27,63,99,127)
+            assert(screen.save_rgba_png("pixel.png", 2, 2, colors, {x=1,y=1,w=1,h=1}))
+        else
+            assert(not ok and string.find(w, "Windows"))
+        end
+        vise.log("PNG checks complete")
+    )"));
+    if (linked) {
+        CHECK(dir.write("link.luau", R"(
+            assert(not vise.screen.save_rgba_png("link/escape.png", 1, 1, "abcd"))
+        )"));
+    }
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    for (const auto& error : host.logs.errors) std::fprintf(stderr, "%s\n", error.c_str());
+    CHECK(host.logs.errors.empty());
+    CHECK(host.logs.last_info() == "PNG checks complete");
+    CHECK(!std::filesystem::exists(dir.path / "outside/escape.png"));
+    CHECK(!std::filesystem::exists(root / "bad.png"));
+    CHECK(!std::filesystem::exists(root / "offline.png"));
+#ifdef _WIN32
+    std::string png;
+    CHECK(read_file_text(root / "faces/test.png", png));
+    CHECK(png.size() > 32 && png.starts_with("\x89PNG\r\n\x1a\n"));
+    CHECK(png.substr(12, 4) == "IHDR" && png[19] == 2 && png[23] == 1);
+    CHECK(check_png_pixel(root / "pixel.png"));
+    CHECK(read_file_text(root / "full.png", png));
+    CHECK(png.size() > 32 && png[19] == 6 && png[23] == 4);
+#else
+    CHECK(!std::filesystem::exists(root / "faces/test.png"));
+#endif
     return true;
 }
 
@@ -21027,6 +21147,8 @@ int main(int argc, char** argv)
                    : 1;
     if (scenario == "events")
         return (events_pubsub_and_hot_reload() && native_to_luau_event_channel()) ? 0 : 1;
+    if (scenario == "png_export")
+        return png_export_tests() ? 0 : 1;
     if (scenario == "storage")
         return storage_persistence_and_isolation() ? 0 : 1;
     if (scenario == "input")
