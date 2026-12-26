@@ -109,6 +109,19 @@ endif()
 add_test(NAME vise.core.vehicle_part_params COMMAND vise_vehicle_part_params_tests)
 set_tests_properties(vise.core.vehicle_part_params PROPERTIES TIMEOUT 15)
 
+add_executable(vise_vehicle_shop_event_tests
+    vehicle_shop_event_tests.cpp
+)
+target_link_libraries(vise_vehicle_shop_event_tests PRIVATE vise::offline_core)
+target_compile_features(vise_vehicle_shop_event_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_vehicle_shop_event_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_vehicle_shop_event_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.vehicle_shop_event COMMAND vise_vehicle_shop_event_tests)
+set_tests_properties(vise.core.vehicle_shop_event PROPERTIES TIMEOUT 15)
+
 add_executable(vise_pose_weapon_natives_tests
     pose_weapon_natives_tests.cpp
 )
@@ -543,6 +556,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_weapon_register_tests
     vise_vehicle_mod_shop_tests
     vise_vehicle_part_params_tests
+    vise_vehicle_shop_event_tests
     vise_pose_weapon_natives_tests
     vise_vehicle_handling_natives_tests
     vise_vehicle_cosmetics_natives_tests
