@@ -8,6 +8,7 @@ add_library(vise_offline_core STATIC
     src/entity_pools.cpp
     src/external_hud.cpp
     src/law_natives.cpp
+    src/modshop_tables.cpp
     src/shop_catalog.cpp
     src/entry_hook.cpp
     src/fault_guard.cpp
