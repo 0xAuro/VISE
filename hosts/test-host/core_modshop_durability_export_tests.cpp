@@ -1,4 +1,5 @@
 #include <vise/modshop_tables.hpp>
+#include <vise_story_script.h>
 #include <vise/vehicle_durability.hpp>
 
 #include <array>
@@ -116,6 +117,11 @@ void test_core_dll_exports()
         GetProcAddress(core, "vise_core_get_modshop_api_v1"));
     auto* const get_durability = reinterpret_cast<GetApiFn>(
         GetProcAddress(core, "vise_core_get_vehicle_durability_api_v1"));
+    auto* const get_scripts = reinterpret_cast<GetApiFn>(
+        GetProcAddress(core, "vise_core_get_story_script_api_v1"));
+    CHECK(get_scripts != nullptr);
+    vise_story_script_api_v1 scripts{};
+    CHECK(get_scripts && !get_scripts(&scripts, sizeof(scripts))); // No live Story VM.
     CHECK(get_modshop != nullptr);
     CHECK(get_durability != nullptr);
     if (!get_modshop || !get_durability) {

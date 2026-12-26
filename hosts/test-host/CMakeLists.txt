@@ -63,6 +63,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.shop_catalog COMMAND vise_shop_catalog_tests)
     set_tests_properties(vise.offline.core.shop_catalog PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_story_script_tests story_script_tests.cpp)
+    target_link_libraries(vise_story_script_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_story_script_tests)
+    add_test(NAME vise.offline.core.story_script COMMAND vise_story_script_tests)
+    set_tests_properties(vise.offline.core.story_script PROPERTIES TIMEOUT 15)
+
     add_executable(vise_modshop_tables_tests modshop_tables_tests.cpp)
     target_link_libraries(vise_modshop_tables_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_modshop_tables_tests)

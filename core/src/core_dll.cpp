@@ -6191,7 +6191,9 @@ void script_tick_detour(void* script_thread)
                 story->pending()) {
                 g_in_story_tick = true;
                 story_guard.tick_flag = true;
-                story->tick(reinterpret_cast<uintptr_t>(script_thread));
+                const auto redirected = g_title_load_slot.load(std::memory_order_acquire);
+                story->tick(reinterpret_cast<uintptr_t>(script_thread),
+                            redirected > 0 ? static_cast<uint32_t>(redirected) : 0u);
             }
         }
     }
@@ -13278,6 +13280,14 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
     std::memcpy(out_api, &api, copy_size);
     std::memcpy(out_api, &copy_size, sizeof(copy_size));
     return 1;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_story_script_api_v1(void* out_api, uint32_t api_size)
+{
+    if (!g_script_bridge.active.load(std::memory_order_acquire))
+        return 0;
+    auto* story = g_script_bridge.story.load(std::memory_order_acquire);
+    return story ? story->copy_script_api(out_api, api_size) : 0;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_get_modshop_api_v1(void* out_api, uint32_t api_size)

@@ -35,6 +35,7 @@ add_library(vise_offline_core STATIC
     src/native_counter.cpp
     src/save_blob.cpp
     src/story_flow.cpp
+    src/story_script.cpp
     src/hud_hint.cpp
     src/hook_memory.cpp
     src/interaction_text.cpp
