@@ -5441,9 +5441,7 @@ bool banner_point_inside(const vise_menu::banner::BannerGeometry& g, vise_menu::
 
 void test_menu_banner_geometry_and_theme_colors() {
     using namespace vise_menu::banner;
-    char expected_badge[16]{};
-    std::snprintf(expected_badge, sizeof(expected_badge), "v%d.%d.%d", vise_menu::kViseVersionMajor,
-                  vise_menu::kViseVersionMinor, vise_menu::kViseVersionPatch);
+    constexpr char expected_badge[] = "v" VISE_RELEASE_VERSION;
     const std::string_view badge(vise_menu::kViseVersionText.badge);
     const std::string_view build(vise_menu::kViseVersionText.build);
     CHECK(badge == expected_badge);
