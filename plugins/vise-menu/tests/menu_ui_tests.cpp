@@ -13644,6 +13644,30 @@ void test_toggle_keys_do_not_collide() {
     CHECK(menu_toggle_key_label(0x24) == "Home");
 }
 
+void test_menu_font_density_matches_painted_size() {
+    using vise_menu::compute_menu_layout;
+    using vise_menu::kMenuFontPx;
+    using vise_menu::menu_font_density;
+    vise_menu::MenuSettings s{};
+
+    // Glyphs are rasterized at the size the rows are painted at.
+    for (const float height : {1080.0f, 1440.0f, 2160.0f}) {
+        const float width = height * 16.0f / 9.0f;
+        const float painted = compute_menu_layout(s, width, height, false).body_size;
+        CHECK(approx_eq(menu_font_density(s, width, height, false) * kMenuFontPx, painted, 0.01f));
+    }
+
+    // Never below the font's own size, never past the cap.
+    CHECK(approx_eq(menu_font_density(s, 1280.0f, 720.0f, false), 1.0f));
+    s.ui_scale = 1.5f;
+    s.font_scale = 1.5f;
+    CHECK(approx_eq(menu_font_density(s, 7680.0f, 4320.0f, false), vise_menu::kMaxMenuFontDensity));
+
+    // Sizes past the CJK cap ask for the same atlas, so resizing does not rebuild it.
+    CHECK(menu_font_density(s, 3840.0f, 2152.0f, true) == vise_menu::kMaxCjkFontDensity);
+    CHECK(menu_font_density(s, 3840.0f, 2160.0f, true) == vise_menu::kMaxCjkFontDensity);
+}
+
 void test_menu_layout_scales_with_ui_scale_and_resolution() {
     using vise_menu::compute_menu_layout;
     vise_menu::MenuSettings s{};
@@ -18247,6 +18271,7 @@ int main() {
     test_fast_run_scripted_multiplier();
     test_world_poi_and_scenario_catalogs();
     test_toggle_keys_do_not_collide();
+    test_menu_font_density_matches_painted_size();
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
     test_vehicle_handling_and_spawn_options();
