@@ -133,8 +133,12 @@ struct ScriptProgramView {
 
     template<class T>
     static T field(uintptr_t address) noexcept {
+        const volatile uintptr_t raw = address;
+        if (raw == 0u) {
+            return T{};
+        }
         T value{};
-        std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+        std::memcpy(&value, reinterpret_cast<const void*>(static_cast<uintptr_t>(raw)), sizeof(value));
         return value;
     }
 
