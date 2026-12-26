@@ -271,6 +271,16 @@ constexpr auto early_hook_fixture_path = u8R"vise($<TARGET_FILE:vise_early_hook_
     add_test(NAME vise.offline.core.outfit_items COMMAND vise_outfit_items_tests)
     set_tests_properties(vise.offline.core.outfit_items PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_timecycle_tests timecycle_tests.cpp)
+    target_link_libraries(vise_timecycle_tests PRIVATE vise::offline_core)
+    if(MSVC)
+        target_compile_options(vise_timecycle_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_timecycle_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME vise.offline.core.timecycle COMMAND vise_timecycle_tests)
+    set_tests_properties(vise.offline.core.timecycle PROPERTIES TIMEOUT 15)
+
     add_executable(vise_timecycle_vars_tests timecycle_vars_tests.cpp)
     target_link_libraries(vise_timecycle_vars_tests PRIVATE vise::offline_core)
 

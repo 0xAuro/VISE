@@ -54,6 +54,7 @@ add_library(vise_offline_core STATIC
     src/vehicle_part_params.cpp
     src/pose_weapon_natives.cpp
     src/weather_wind_natives.cpp
+    src/timecycle.cpp
     src/timecycle_vars.cpp
     src/inline_hook.cpp
     src/jump_hook.cpp
