@@ -83,6 +83,11 @@ pub(crate) fn resolve_save_root(
     if let Some(p) = &local {
         check_path(p)?;
     }
+    if i.detected_by == "standalone-saves" {
+        let root = dir.join("data");
+        check_path(&root.join(TREE))?;
+        return Ok(Some(root));
+    }
     let family = format!(
         "{} {} {} {}",
         i.launcher,
@@ -101,9 +106,11 @@ pub(crate) fn resolve_save_root(
         candidates.push(p.clone());
     }
     let mut fresh = None;
+    let mut fallback = configured.clone();
     let probe_only = family.contains("kelvaroq") || family.contains("coroq");
     if configured.is_none() || family.contains("larpslop") {
         candidates.push(dir.join("data"));
+        fallback.get_or_insert_with(|| dir.join("data"));
         if let Some(p) = dir.parent() {
             candidates.push(p.join("data"));
         }
@@ -130,13 +137,16 @@ pub(crate) fn resolve_save_root(
             } else if family.contains("kelvaroq") {
                 candidates.extend([base.join("Kelvaroq"), base.join("Kelvaroq/data")]);
             } else if family.contains("darner") {
+                fallback = Some(base.join("darner/data"));
                 candidates.push(base.join("darner/data"));
             } else if family.contains("hustler") || family.contains("anachronic") {
+                fallback = Some(base.join("Hustler/data"));
                 candidates.push(base.join("Hustler/data"));
             } else if family.contains("larp") || family.contains("lmb") {
                 if family.contains("larpslop") {
                     candidates.push(base.join("larpslop/data"));
                 }
+                fallback = Some(base.join("larp/data"));
                 candidates.push(base.join("larp/data"));
             }
         }
@@ -146,11 +156,11 @@ pub(crate) fn resolve_save_root(
         if p.join(TITLE).is_dir() {
             return Ok(Some(p));
         }
-        if p.is_dir() && !probe_only && !p.join(TITLE).exists() {
+        if p.is_dir() && !probe_only {
             fresh.get_or_insert(p);
         }
     }
-    Ok(fresh)
+    Ok(fresh.or(fallback.filter(|_| !probe_only)))
 }
 
 pub(crate) fn slug(name: &str) -> String {
@@ -207,6 +217,10 @@ pub(crate) fn atomic_write(
 
 #[derive(Serialize)]
 struct Slot {
+    id: String,
+    container: String,
+    is_story_slot: bool,
+    size: u64,
     name: String,
     label: String,
     modified: String,
@@ -291,37 +305,60 @@ impl Tree {
             if name.is_empty() || hash.is_empty() {
                 return Err(invalid());
             }
-            let slot = tree.slots.entry(name.into()).or_insert_with(|| Slot {
+            // The same container can occur under several accounts.
+            let id = parts[..3].join("/");
+            let slot = tree.slots.entry(id.clone()).or_insert_with(|| Slot {
+                id,
+                container: parts[2].into(),
+                is_story_slot: name
+                    .strip_prefix("SARC")
+                    .is_some_and(|n| n.len() == 4 && n.parse::<u8>().is_ok_and(|n| n <= 15)),
+                size: 0,
                 name: name.into(),
                 label: label(name),
                 modified: String::new(),
                 bytes: 0,
                 file_count: 0,
             });
-            if depth == 4 {
-                if parts[3]
+            if depth == 4
+                && parts[3]
                     .strip_prefix('v')
                     .and_then(|s| s.parse::<u64>().ok())
                     .is_none()
-                {
-                    return Err(invalid());
-                }
-                let date: DateTime<Utc> = fs::metadata(path)?.modified()?.into();
-                slot.modified = slot
-                    .modified
-                    .clone()
-                    .max(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-            } else if depth == 5 {
+            {
+                return Err(invalid());
+            }
+            if depth == 5 {
                 if tree.files.len() >= MAX_FILES {
                     return Err(ViseError::runner("Save tree exceeds 20,000 files."));
                 }
-                let bytes = fs::metadata(path)?.len();
+                // Directory timestamps change when we stage a transfer or deletion.
+                // Use the newest chunk so untouched slots retain their save time.
+                let meta = entry.metadata().map_err(io::Error::from)?;
+                let date: DateTime<Utc> = meta.modified()?.into();
+                let modified = date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                if modified > slot.modified {
+                    slot.modified = modified;
+                }
+                let bytes = meta.len();
+                slot.size += bytes;
                 slot.bytes += bytes;
                 slot.file_count += 1;
                 tree.files.insert(rel.into(), bytes);
             }
         }
         Ok(tree)
+    }
+
+    fn slot_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|s| s.is_story_slot && s.file_count > 0)
+            .count()
+    }
+
+    fn summary(&self) -> Vec<&str> {
+        self.slots.values().map(|s| s.label.as_str()).collect()
     }
 
     fn compatible(&self, target: &Tree) -> ViseResult<()> {
@@ -350,6 +387,21 @@ impl Tree {
         hex::encode(hash.finalize())
     }
 
+    // v1 snapshots only hashed paths and lengths. Also verify the actual
+    // chunks for new backups, without invalidating old profile links.
+    fn content_digest(&self, root: &Path) -> ViseResult<String> {
+        let mut hash = Sha256::new();
+        hash.update(self.digest());
+        for (rel, size) in &self.files {
+            let path = root.join(rel);
+            check_path(&path)?;
+            if io::copy(&mut File::open(path)?, &mut hash)? != *size {
+                return Err(ViseError::runner("Save changed while verifying backup."));
+            }
+        }
+        Ok(hex::encode(hash.finalize()))
+    }
+
     fn copy_into(&self, dst: &Path) -> ViseResult<()> {
         fs::create_dir_all(dst)?;
         for dir in &self.directories {
@@ -367,77 +419,408 @@ impl Tree {
     }
 }
 
+fn validate_snapshot_id(id: &str) -> ViseResult<()> {
+    if id.len() < 18
+        || id.len() > 57
+        || !id.is_ascii()
+        || !id[17..]
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || !id[..17].bytes().enumerate().all(|(n, c)| match n {
+            8 => c == b'T',
+            15 => c == b'Z',
+            16 => c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+    {
+        return Err(ViseError::runner("Invalid snapshot id."));
+    }
+    Ok(())
+}
+
+// Standalone entries are local to save operations. They can never become launch targets.
+pub fn add_standalone(installs: &mut Vec<RunnerInstall>, env: Option<&EnvMap>) {
+    let Some(local) = env_value(env, "LOCALAPPDATA") else {
+        return;
+    };
+    for (folder, label) in [
+        ("VIctoryBogdy", "VIctory/Bogdy"),
+        ("Hustler", "Hustler"),
+        ("HustlerAMD", "Hustler AMD"),
+        ("larp", "Larp"),
+        ("darner", "Darner"),
+        ("ReVIctory", "ReVIctory"),
+        ("Vesper", "Vesper"),
+    ] {
+        let runner_dir = Path::new(&local).join(folder);
+        let tree = runner_dir.join("data").join(TREE);
+        if check_path(&tree).is_ok() && tree.is_dir() {
+            installs.push(RunnerInstall {
+                id: format!("standalone-{}", folder.to_ascii_lowercase()),
+                label: label.into(),
+                launcher: folder.into(),
+                runner_dir,
+                detected_by: "standalone-saves".into(),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+pub struct Vault {
+    pub base: PathBuf,
+}
+
+fn valid_name(name: &str) -> ViseResult<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(ViseError::runner(
+            "Enter a backup name of 1–120 characters.",
+        ));
+    }
+    Ok(name)
+}
+
+fn directories(dir: &Path) -> ViseResult<Vec<String>> {
+    check_path(dir)?;
+    let mut names = Vec::new();
+    if dir.try_exists()? {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && entry.file_type()?.is_dir() {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+impl Vault {
+    fn root(&self) -> PathBuf {
+        self.base.join("save-vault")
+    }
+
+    fn legacy(&self) -> PathBuf {
+        self.base.join("save-snapshots")
+    }
+
+    // Old snapshot ids were unique only within a runner. Qualify them in the
+    // shared index, leaving old profiles and the original on-disk ids intact.
+    fn locate(&self, key: &str, owner: Option<&str>) -> ViseResult<(PathBuf, Value)> {
+        let (legacy, id) = match key.strip_prefix("legacy:") {
+            Some(rest) => {
+                let (source, id) = rest.split_once(':').ok_or_else(invalid)?;
+                (Some(source), id)
+            }
+            None => (None, key),
+        };
+        validate_snapshot_id(id)?;
+        let mut dir = self.root().join(id);
+        if let Some(source) = legacy {
+            dir = self.legacy_path(source, id)?;
+        } else {
+            check_path(&dir)?;
+            if !dir.try_exists()? {
+                if let Some(source) = owner {
+                    let candidate = self.legacy_path(source, id)?;
+                    if candidate.try_exists()? {
+                        return self.locate(&format!("legacy:{source}:{id}"), None);
+                    }
+                }
+                let mut found = None;
+                for source in directories(&self.legacy())? {
+                    let path = self.legacy_path(&source, id)?;
+                    if path.try_exists()? && found.replace(source).is_some() {
+                        return Err(ViseError::runner(
+                            "Ambiguous legacy backup. Choose it from the vault.",
+                        ));
+                    }
+                }
+                let source =
+                    found.ok_or_else(|| ViseError::runner("Save backup no longer exists."))?;
+                return self.locate(&format!("legacy:{source}:{id}"), None);
+            }
+        }
+        let path = dir.join("manifest.json");
+        check_path(&path)?;
+        if fs::metadata(&path)?.len() > crate::library::MAX_JSON {
+            return Err(invalid());
+        }
+        let m: Value = serde_json::from_slice(&fs::read(path)?)?;
+        if m["schema"] != SCHEMA || m["id"] != id || legacy.is_some_and(|v| m["install_id"] != v) {
+            return Err(ViseError::runner("Invalid snapshot manifest."));
+        }
+        Ok((dir, m))
+    }
+
+    fn legacy_path(&self, source: &str, id: &str) -> ViseResult<PathBuf> {
+        if source.contains(['/', '\\']) || mods::validate_archive_parts(source)?.len() != 1 {
+            return Err(invalid());
+        }
+        let path = self.legacy().join(source).join(id);
+        check_path(&path)?;
+        Ok(path)
+    }
+
+    fn snapshot(&self, key: &str, owner: Option<&str>) -> ViseResult<Tree> {
+        let (dir, m) = self.locate(key, owner)?;
+        let tree = Tree::read(dir.join(TREE))?;
+        if !tree.root.is_dir()
+            || m["sha256"] != tree.digest()
+            || (!m["content_sha256"].is_null()
+                && m["content_sha256"] != tree.content_digest(&tree.root)?)
+        {
+            return Err(ViseError::runner("Incomplete or modified save snapshot."));
+        }
+        Ok(tree)
+    }
+
+    fn entry(&self, key: &str) -> ViseResult<Value> {
+        let (dir, mut m) = self.locate(key, None)?;
+        if key.starts_with("legacy:") {
+            let tree = Tree::read(dir.join(TREE))?;
+            m["id"] = json!(key);
+            m["source_install_id"] = m["install_id"].clone();
+            m["source_label"] = m["launcher"].clone();
+            m["slot_count"] = json!(tree.slot_count());
+            m["slots_summary"] = json!(tree.summary());
+            m["total_bytes"] = m["bytes"].clone();
+            m["is_safety_backup"] = json!(key
+                .rsplit_once(':')
+                .is_some_and(|(_, id)| id[17..].starts_with("pre-restore-")
+                    || id[17..].starts_with("pre-copy-")));
+        }
+        Ok(m)
+    }
+
+    fn list(&self, warnings: &mut Vec<String>) -> Vec<Value> {
+        let mut folders = |path: &Path| {
+            directories(path).unwrap_or_else(|err| {
+                warnings.push(err.to_string());
+                vec![]
+            })
+        };
+        let mut keys = folders(&self.root());
+        for source in folders(&self.legacy()) {
+            for id in folders(&self.legacy().join(&source)) {
+                keys.push(format!("legacy:{source}:{id}"));
+            }
+        }
+        let mut entries = Vec::new();
+        for key in keys {
+            match self.entry(&key) {
+                Ok(entry) => entries.push(entry),
+                Err(err) => warnings.push(format!("{key} — {err}")),
+            }
+        }
+        entries.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
+        entries
+    }
+
+    pub fn all_saves(
+        &self,
+        installs: &[RunnerInstall],
+        active: Option<&str>,
+        env: Option<&EnvMap>,
+    ) -> Value {
+        let mut seen = BTreeSet::new();
+        let mut builds = Vec::new();
+        let mut warnings = Vec::new();
+        let mut ordered: Vec<_> = installs.iter().collect();
+        ordered.sort_by_key(|i| Some(i.id.as_str()) != active);
+        for i in ordered {
+            let mut build = json!({
+                "install_id": i.id,"label":i.label,"launcher":i.launcher,
+                "is_active":Some(i.id.as_str()) == active, "root":null, "open_path":null,
+                "has_saves":false,"slot_count":0,"total_bytes":0,"newest_mtime":null,"slots":[]
+            });
+            let root = match resolve_save_root(i, env) {
+                Ok(Some(root)) => root,
+                result => {
+                    build["error"] =
+                        json!(result.err().map(|e| e.to_string()).unwrap_or_else(|| {
+                            "Launch this build once to locate its save folder.".into()
+                        }));
+                    builds.push(build);
+                    continue;
+                }
+            };
+            if !seen.insert(runners::norm_path_key(&root)) {
+                continue;
+            }
+            build["root"] = json!(root);
+            let path = root.join(TREE);
+            if path.is_dir() {
+                build["open_path"] = json!(path);
+            } else if root.is_dir() {
+                build["open_path"] = json!(root);
+            }
+            match Tree::read(path) {
+                Ok(tree) => {
+                    build["has_saves"] = json!(!tree.files.is_empty());
+                    build["slot_count"] = json!(tree.slot_count());
+                    build["total_bytes"] = json!(tree.files.values().sum::<u64>());
+                    build["newest_mtime"] = json!(tree
+                        .slots
+                        .values()
+                        .map(|s| &s.modified)
+                        .filter(|s| !s.is_empty())
+                        .max());
+                    build["slots"] = json!(tree.slots.values().collect::<Vec<_>>());
+                }
+                Err(err) => build["error"] = json!(err.to_string()),
+            }
+            builds.push(build);
+        }
+        builds.sort_by_key(|b| (b["is_active"] != true, b["has_saves"] != true));
+        let vault = self.list(&mut warnings);
+        json!({"builds":builds,"vault":vault,"warnings":warnings})
+    }
+
+    fn save_tree(
+        &self,
+        tree: &Tree,
+        name: &str,
+        source: Option<&RunnerInstall>,
+        safety: bool,
+    ) -> ViseResult<String> {
+        let now = Utc::now();
+        let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let name = if name.trim().is_empty() {
+            &stamp
+        } else {
+            valid_name(name)?
+        };
+        let dir = self.root();
+        let id = unique_id(
+            &dir,
+            &format!("{stamp}-{:09}-{}", now.timestamp_subsec_nanos(), slug(name)),
+            "",
+        )?;
+        fs::create_dir_all(&dir)?;
+        let tmp = tempfile::tempdir_in(&dir)?;
+        tree.copy_into(&tmp.path().join(TREE))?;
+        let content_digest = tree.content_digest(&tmp.path().join(TREE))?;
+        let (install, label) = source
+            .map(|i| (i.id.as_str(), i.label.as_str()))
+            .unwrap_or(("zip", "Imported ZIP"));
+        let bytes = tree.files.values().sum::<u64>();
+        let manifest = json!({
+            "schema":SCHEMA, "id":id, "name":name, "created_at":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+            "install_id":install, "source_install_id":install, "launcher":label, "source_label":label,
+            "file_count":tree.files.len(),"bytes":bytes,"total_bytes":bytes,"sha256":tree.digest(), "content_sha256":content_digest,
+            "is_safety_backup":safety,"slot_count":tree.slot_count(),"slots_summary":tree.summary()
+        });
+        fs::write(
+            tmp.path().join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        fs::rename(tmp.path(), dir.join(&id))?;
+        Ok(id)
+    }
+
+    pub fn import_zip(&self, path: &Path, name: &str) -> ViseResult<String> {
+        let (_tmp, tree, _) = unpack(path, false)?;
+        self.save_tree(&tree, name, None, false)
+    }
+
+    pub fn rename(&self, id: &str, name: &str) -> ViseResult<()> {
+        let (dir, mut m) = self.locate(id, None)?;
+        m["name"] = json!(valid_name(name)?);
+        atomic_write(&dir.join("manifest.json"), |f| {
+            Ok(serde_json::to_writer_pretty(f, &m)?)
+        })
+    }
+
+    pub fn delete(&self, id: &str, owner: Option<&str>) -> ViseResult<()> {
+        let (path, _) = self.locate(id, owner)?;
+        self.snapshot(id, owner)?;
+        for entry in WalkDir::new(&path) {
+            if updater::is_reparse_path(entry.map_err(io::Error::from)?.path()) {
+                return Err(invalid());
+            }
+        }
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    pub fn export(&self, id: &str, dest: &Path) -> ViseResult<()> {
+        export_zip(&self.snapshot(id, None)?, dest, None)
+    }
+}
+
+fn export_zip(tree: &Tree, dest: &Path, profile: Option<&[u8]>) -> ViseResult<()> {
+    if tree.files.is_empty() {
+        return Err(ViseError::runner("There are no saves to export."));
+    }
+    atomic_write(dest, |file| {
+        let mut zip = ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let prefix = if let Some(bytes) = profile {
+            zip.start_file("profile.json", options)
+                .map_err(io::Error::from)?;
+            zip.write_all(bytes)?;
+            TREE
+        } else {
+            "saves"
+        };
+        for rel in tree.files.keys() {
+            let path = tree.root.join(rel);
+            check_path(&path)?;
+            zip.start_file(
+                format!("{prefix}/{}", rel.to_string_lossy().replace('\\', "/")),
+                options,
+            )
+            .map_err(io::Error::from)?;
+            io::copy(&mut File::open(path)?, &mut zip)?;
+        }
+        zip.finish().map_err(io::Error::from)?;
+        Ok(())
+    })
+}
+
 pub(crate) struct Saves<'a> {
     pub install: &'a RunnerInstall,
-    pub base: PathBuf,
+    pub installs: &'a [RunnerInstall],
+    pub vault: &'a Vault,
     pub env: Option<&'a EnvMap>,
 }
 
 impl Saves<'_> {
     pub fn directory(&self, kind: &str) -> ViseResult<PathBuf> {
         if mods::validate_archive_parts(&self.install.id)?.len() != 1
-            || self.install.id.contains('/')
+            || self.install.id.contains(['/', '\\'])
         {
             return Err(invalid());
         }
-        let dir = self.base.join(kind).join(&self.install.id);
+        let dir = self.vault.base.join(kind).join(&self.install.id);
         check_path(&dir)?;
         Ok(dir)
     }
-    fn snapshots(&self) -> ViseResult<PathBuf> {
-        self.directory("save-snapshots")
+
+    fn guard_root(&self, root: &Path) -> ViseResult<()> {
+        guard(self.install)?;
+        for other in self.installs.iter().filter(|i| i.id != self.install.id) {
+            if let Ok(Some(path)) = resolve_save_root(other, self.env) {
+                if runners::same_path(&path.join(TREE), root) {
+                    guard(other)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn live(&self) -> ViseResult<Tree> {
-        guard(self.install)?;
         let root = resolve_save_root(self.install, self.env)?
-            .ok_or_else(|| ViseError::runner("No save folder for this runner."))?;
-        Tree::read(root.join(TREE))
-    }
-
-    fn snapshot_path(&self, id: &str) -> ViseResult<PathBuf> {
-        if id.len() < 18
-            || id.len() > 57
-            || !id.is_ascii()
-            || !id[17..]
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || !id[..17].bytes().enumerate().all(|(n, c)| match n {
-                8 => c == b'T',
-                15 => c == b'Z',
-                16 => c == b'-',
-                _ => c.is_ascii_digit(),
-            })
-        {
-            return Err(ViseError::runner("Invalid snapshot id."));
-        }
-        let dir = self.snapshots()?.join(id);
-        check_path(&dir.join("manifest.json"))?;
-        Ok(dir)
-    }
-
-    fn manifest(&self, id: &str) -> ViseResult<Value> {
-        let value: Value =
-            serde_json::from_slice(&fs::read(self.snapshot_path(id)?.join("manifest.json"))?)?;
-        if value["schema"] != SCHEMA || value["id"] != id || value["install_id"] != self.install.id
-        {
-            return Err(ViseError::runner("Invalid snapshot manifest."));
-        }
-        Ok(value)
-    }
-
-    fn snapshot(&self, id: &str) -> ViseResult<Tree> {
-        let m = self.manifest(id)?;
-        let path = self.snapshot_path(id)?.join(TREE);
-        let tree = Tree::read(path)?;
-        if m["sha256"] != tree.digest() || !tree.root.is_dir() {
-            return Err(ViseError::runner("Incomplete or modified save snapshot."));
-        }
-        Ok(tree)
+            .ok_or_else(|| ViseError::runner("No save folder for this runner."))?
+            .join(TREE);
+        self.guard_root(&root)?;
+        Tree::read(root)
     }
 
     pub fn list_slots(&self) -> ViseResult<Value> {
-        guard(self.install)?;
         let root = resolve_save_root(self.install, self.env)?;
         let mut slots = Vec::new();
         let mut open = root.clone();
@@ -448,42 +831,20 @@ impl Saves<'_> {
             }
             slots = tree.slots.into_values().collect();
         }
-        let mut snapshots = vec![];
-        let dir = self.snapshots()?;
-        if dir.try_exists()? {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let id = entry.file_name().to_string_lossy().into_owned();
-                if !id.starts_with('.') && entry.file_type()?.is_dir() {
-                    snapshots.push(self.manifest(&id)?);
-                }
+        let mut warnings = Vec::new();
+        let mut snapshots = self.vault.list(&mut warnings);
+        snapshots.retain(|m| m["install_id"] == self.install.id);
+        for m in &mut snapshots {
+            if let Some(id) = m["id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(&format!("legacy:{}:", self.install.id)))
+            {
+                m["id"] = json!(id);
             }
         }
-        snapshots.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
-        Ok(json!({"root":root,"open_path":open,"slots":slots,"snapshots":snapshots}))
-    }
-
-    fn save_tree(&self, tree: &Tree, name: &str) -> ViseResult<String> {
-        let now = Utc::now();
-        let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let name = if name.trim().is_empty() {
-            &stamp
-        } else {
-            name.trim()
-        };
-        let dir = self.snapshots()?;
-        let id = unique_id(&dir, &format!("{stamp}-{}", slug(name)), "")?;
-        fs::create_dir_all(&dir)?;
-        let tmp = tempfile::tempdir_in(&dir)?;
-        tree.copy_into(&tmp.path().join(TREE))?;
-        let manifest = json!({"schema":SCHEMA,"id":id,"name":name,"created_at":now.to_rfc3339(),"install_id":self.install.id,
-            "launcher":self.install.label,"source_path":tree.root,"file_count":tree.files.len(),"bytes":tree.files.values().sum::<u64>(),"sha256":tree.digest()});
-        fs::write(
-            tmp.path().join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?;
-        fs::rename(tmp.path(), dir.join(&id))?;
-        Ok(id)
+        Ok(
+            json!({"root":root,"open_path":open,"slots":slots,"snapshots":snapshots,"warnings":warnings}),
+        )
     }
 
     pub fn backup(&self, name: &str) -> ViseResult<String> {
@@ -491,23 +852,55 @@ impl Saves<'_> {
         if tree.files.is_empty() {
             return Err(ViseError::runner("There are no saves to back up yet."));
         }
-        self.save_tree(&tree, name)
+        self.vault.save_tree(&tree, name, Some(self.install), false)
     }
 
-    pub fn delete(&self, id: &str) -> ViseResult<()> {
-        guard(self.install)?;
-        self.snapshot(id)?;
-        let path = self.snapshot_path(id)?;
-        for entry in WalkDir::new(&path) {
-            if updater::is_reparse_path(entry.map_err(io::Error::from)?.path()) {
-                return Err(invalid());
-            }
+    fn safety(&self, dst: &Tree, action: &str) -> ViseResult<String> {
+        let name = format!("pre-{action}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"));
+        self.vault.save_tree(dst, &name, Some(self.install), true)
+    }
+
+    pub fn delete_live(&self, container: Option<&str>) -> ViseResult<String> {
+        let mut tree = self.live()?;
+        if tree.files.is_empty() {
+            return Err(ViseError::runner("No live saves to delete."));
         }
-        fs::remove_dir_all(path)?;
-        Ok(())
+        // Only use a path from the validated inventory, never one supplied by IPC.
+        let selected = if let Some(key) = container {
+            let mut matches = tree
+                .slots
+                .values()
+                .filter(|s| s.id == key || s.container == key);
+            let slot = matches
+                .next()
+                .ok_or_else(|| ViseError::runner("Save container no longer exists."))?;
+            if matches.next().is_some() {
+                return Err(ViseError::runner(
+                    "Choose a specific account's save container.",
+                ));
+            }
+            Some(PathBuf::from(&slot.id))
+        } else {
+            None
+        };
+        let id = self.safety(&tree, "delete")?;
+        if let Some(path) = selected {
+            tree.files.retain(|p, _| !p.starts_with(&path));
+            tree.directories.retain(|p| !p.starts_with(&path));
+        } else {
+            tree.files.clear();
+            tree.directories.retain(|p| p.components().count() <= 2);
+        }
+        self.swap(&tree, &tree.root, Some(&id), None)?;
+        Ok(id)
     }
 
-    fn replace(&self, src: &Tree, action: &str) -> ViseResult<String> {
+    fn replace(
+        &self,
+        src: &Tree,
+        action: &str,
+        source: Option<&Saves>,
+    ) -> ViseResult<Option<String>> {
         let dst = self.live()?;
         if src.files.is_empty() {
             return Err(ViseError::runner("No save files to transfer."));
@@ -518,25 +911,54 @@ impl Saves<'_> {
                 "These runners share the same save folder.",
             ));
         }
-        let id = self.save_tree(
-            &dst,
-            &format!("pre-{action}-{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
-        )?;
+        let id = if dst.files.is_empty() {
+            None
+        } else {
+            Some(self.safety(&dst, action)?)
+        };
+        self.swap(src, &dst.root, id.as_deref(), source)?;
+        Ok(id)
+    }
+
+    fn swap(
+        &self,
+        src: &Tree,
+        root: &Path,
+        safety: Option<&str>,
+        source: Option<&Saves>,
+    ) -> ViseResult<()> {
         let swap = || -> ViseResult<()> {
-            let parent = dst.root.parent().unwrap();
+            let parent = root.parent().ok_or_else(invalid)?;
             fs::create_dir_all(parent)?;
             let stage = tempfile::tempdir_in(parent)?;
             let new = stage.path().join("new");
             let old = stage.path().join("old");
             src.copy_into(&new)?;
-            guard(self.install)?;
-            check_path(&dst.root)?;
-            let existed = dst.root.try_exists()?;
-            if existed {
-                fs::rename(&dst.root, &old)?;
+            if let Some(store) = source {
+                store.guard_root(&src.root)?;
             }
-            if let Err(err) = fs::rename(new, &dst.root) {
-                if existed && fs::rename(&old, &dst.root).is_err() {
+            self.guard_root(root)?;
+            // A newly created container (or game start during staging) must
+            // never silently replace data that did not make it into the backup.
+            let current = Tree::read(root.to_owned())?;
+            if let Some(id) = safety {
+                let (_, manifest) = self.vault.locate(id, None)?;
+                if manifest["content_sha256"] != current.content_digest(root)? {
+                    return Err(ViseError::runner(
+                        "Live saves changed during transfer. Rescan and try again.",
+                    ));
+                }
+            } else if !current.files.is_empty() {
+                return Err(ViseError::runner(
+                    "New saves appeared during transfer. Rescan and try again.",
+                ));
+            }
+            let existed = root.try_exists()?;
+            if existed {
+                fs::rename(root, &old)?;
+            }
+            if let Err(err) = fs::rename(new, root) {
+                if existed && fs::rename(&old, root).is_err() {
                     return Err(ViseError::runner(format!(
                         "{err}. Original retained at {}",
                         stage.keep().display()
@@ -546,8 +968,21 @@ impl Saves<'_> {
             }
             Ok(())
         };
-        swap().map_err(|err| ViseError::runner(format!("{err} Safety snapshot: {id}")))?;
-        Ok(id)
+        swap().map_err(|err| match safety {
+            Some(id) => ViseError::runner(format!("{err} Safety snapshot: {id}")),
+            None => err,
+        })
+    }
+
+    fn snapshot(&self, id: &str) -> ViseResult<Tree> {
+        self.vault.snapshot(id, Some(&self.install.id))
+    }
+
+    pub fn check_snapshot(&self, id: &str) -> ViseResult<()> {
+        if self.snapshot(id)?.files.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     pub fn check_restore(&self, id: &str) -> ViseResult<()> {
@@ -558,55 +993,27 @@ impl Saves<'_> {
         src.compatible(&self.live()?)
     }
 
-    pub fn restore(&self, id: &str) -> ViseResult<String> {
-        self.replace(&self.snapshot(id)?, "restore")
+    pub fn restore(&self, id: &str) -> ViseResult<Option<String>> {
+        self.replace(&self.snapshot(id)?, "restore", None)
     }
 
-    pub fn copy_to(&self, dst: &Saves) -> ViseResult<String> {
-        dst.replace(&self.live()?, "copy")
+    pub fn copy_to(&self, dst: &Saves) -> ViseResult<Option<String>> {
+        dst.replace(&self.live()?, "copy", Some(self))
     }
 
     pub fn export_zip(&self, id: &str, dest: &Path, profile: Option<&[u8]>) -> ViseResult<()> {
-        guard(self.install)?;
         let tree = if id == "live" || id.is_empty() {
             self.live()?
         } else {
             self.snapshot(id)?
         };
-        if tree.files.is_empty() {
-            return Err(ViseError::runner("There are no saves to export."));
-        }
-        atomic_write(dest, |file| {
-            let mut zip = ZipWriter::new(file);
-            let options =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-            let prefix = if let Some(bytes) = profile {
-                zip.start_file("profile.json", options)
-                    .map_err(io::Error::from)?;
-                zip.write_all(bytes)?;
-                TREE
-            } else {
-                "saves"
-            };
-            for rel in tree.files.keys() {
-                let path = tree.root.join(rel);
-                check_path(&path)?;
-                zip.start_file(
-                    format!("{prefix}/{}", rel.to_string_lossy().replace('\\', "/")),
-                    options,
-                )
-                .map_err(io::Error::from)?;
-                io::copy(&mut File::open(path)?, &mut zip)?;
-            }
-            zip.finish().map_err(io::Error::from)?;
-            Ok(())
-        })
+        export_zip(&tree, dest, profile)
     }
 
-    pub fn import_zip(&self, path: &Path) -> ViseResult<String> {
+    pub fn import_zip(&self, path: &Path) -> ViseResult<Option<String>> {
         guard(self.install)?;
         let (_tmp, tree, _) = unpack(path, false)?;
-        self.replace(&tree, "restore")
+        self.replace(&tree, "restore", None)
     }
 
     pub fn import_linked(
@@ -616,7 +1023,8 @@ impl Saves<'_> {
     ) -> ViseResult<String> {
         let (_tmp, tree, bytes) = unpack(path, true)?;
         let name = validate(&bytes)?;
-        self.save_tree(&tree, &name)
+        self.vault
+            .save_tree(&tree, &name, Some(self.install), false)
     }
 }
 

@@ -42,11 +42,13 @@
     hubScroll: 0,
     profilesView: "profiles",
     selectedProfile: "",
-    selectedSnapshot: "",
+    expandedBuilds: new Set(),
+    showEmpty: false,
     libraryRequest: 0,
     libraryBusy: false,
+    libraryStatusTimer: null,
     libraryBar: null,
-    library: { profiles: [], active: "", root: null, openPath: null, slots: [], snapshots: [] },
+    library: { profiles: [], active: "", builds: [], vault: [], warnings: [] },
     modsExpanded: new Set(),
     hub: {
       loading: false,
@@ -144,6 +146,13 @@
   }
 
   function showToast(message, tone = "info") {
+    if (state.page === "profiles" && tone === "success") {
+      const status = $("#library-status");
+      status.textContent = message;
+      clearTimeout(state.libraryStatusTimer);
+      state.libraryStatusTimer = setTimeout(() => { status.textContent = ""; }, 3200);
+      return;
+    }
     const stack = $("#toast-stack");
     const el = document.createElement("div");
     el.className = `toast ${tone}`;
@@ -221,9 +230,9 @@
     state.profilesView = view;
     state.libraryBar = null;
     markView($("#profiles-view"), view);
-    const root = $("#save-root");
-    if (root) root.hidden = view !== "saves";
+    $("#library-list").scrollTop = 0;
     renderLibrary();
+    if (view === "saves") loadLibrary();
   }
 
   function paintHubBadge() {
@@ -415,7 +424,7 @@
   function getFocusableList() {
     if (!$("#modal-backdrop").hidden) {
       return $$(
-        "#modal-backdrop .cfg-row, #modal-backdrop .modal-footer button, #modal-backdrop #modal-close, #modal-body .library-option, #copy-target"
+        "#modal-backdrop .cfg-row, #modal-backdrop .modal-footer button, #modal-backdrop #modal-close, #modal-body .library-option"
       ).filter(isVisibleFocusable);
     }
     if ($("#activity-drawer").classList.contains("open")) {
@@ -445,7 +454,7 @@
       ].filter(isVisibleFocusable);
     }
     if (state.page === "profiles") {
-      return [$("#profiles-view .active"), ...$$("#library-list .profile-row, #library-list .snap-row, #library-list .library-option, #library-list button, #library-actions button")].filter(isVisibleFocusable);
+      return [$("#profiles-view .active"), ...$$("#library-actions button, #library-list button, #library-list input, #library-list select")].filter(isVisibleFocusable);
     }
     if (state.page === "config") {
       if (state.configSubtab === "guided") {
@@ -555,7 +564,12 @@
     if (!target) return;
     focusElement(target);
 
-    if (target.matches("#copy-target")) {
+    if (target.matches("#library-list input:not([type=checkbox])")) {
+      target.focus();
+      target.select();
+      return;
+    }
+    if (target.matches("#library-list select")) {
       target.selectedIndex = (target.selectedIndex + 1) % target.options.length;
       target.dispatchEvent(new Event("change"));
       return;
@@ -642,6 +656,12 @@
       toggleDrawer(false);
       clearGamepadFocus();
       syncInputGlyphs();
+      return;
+    }
+    if (state.page === "profiles" && state.libraryBar) {
+      if (state.profilesView === "saves") return onSaveAction("cancel-bar");
+      state.libraryBar = null;
+      renderLibrary();
       return;
     }
     if (state.page !== "play") {
@@ -2384,52 +2404,44 @@
     return m ? Number(m[1]) : 200;
   }
 
+
   async function loadLibrary() {
     const runner = activeRunner();
     const request = ++state.libraryRequest;
-    markView($("#profiles-view"), state.profilesView);
-    const sub = $("#profiles-sub");
-    if (sub) sub.textContent = runner ? runner.title : "Select an installation on Play.";
-    if (!runner) {
-      state.library = { profiles: [], active: "", root: null, openPath: null, slots: [], snapshots: [] };
-      renderLibrary();
-      return;
-    }
     const [profiles, saves] = await Promise.all([
-      callApi("get_profiles", runner.id),
-      callApi("get_saves", runner.id),
+      runner ? callApi("get_profiles", runner.id) : { ok: true },
+      callApi("get_all_saves"),
     ]);
     if (request !== state.libraryRequest) return;
     if (!profiles.ok) showToast(profiles.error || "Could not load profiles", "error");
-    if (!saves.ok) showToast(saves.error || "Could not load saves", "error");
     state.library = {
       profiles: profiles.profiles || [],
       active: profiles.active || "",
-      root: saves.ok ? saves.root || null : null,
-      openPath: saves.ok ? saves.open_path || saves.root || null : null,
-      slots: saves.slots || [],
-      snapshots: saves.snapshots || [],
+      builds: saves.builds || [],
+      vault: saves.vault || [],
+      warnings: saves.ok ? saves.warnings || [] : [saves.error || "Could not load saves"],
     };
-    if (state.selectedProfile && !state.library.profiles.some((p) => p.id === state.selectedProfile)) {
-      state.selectedProfile = "";
-    }
+    if (!state.library.profiles.some((p) => p.id === state.selectedProfile)) state.selectedProfile = "";
     renderLibrary();
   }
 
   function renderLibrary() {
-    const rootEl = $("#save-root");
     const actions = $("#library-actions");
     const list = $("#library-list");
-    if (!list || !actions) return;
     const saves = state.profilesView === "saves";
-    markView($("#profiles-view"), state.profilesView);
-    if (rootEl) {
-      rootEl.hidden = !saves;
-      rootEl.textContent = state.library.root ? String(state.library.root) : "No save folder for this runner.";
-    }
+    const focused = state.gpFocused || document.activeElement;
+    const action = focused?.dataset.lib;
+    const owner = focused?.closest("[data-build], [data-snapshot]");
+    const rowId = owner?.dataset.build || owner?.dataset.snapshot;
     const runner = activeRunner();
-    const selected = state.library.profiles.find((p) => p.id === state.selectedProfile);
+    const { builds, vault, profiles } = state.library;
+    markView($("#profiles-view"), state.profilesView);
+    const count = builds.filter((b) => b.has_saves).length;
+    $("#profiles-sub").textContent = saves
+      ? `${count} build${count === 1 ? "" : "s"} with saves · ${vault.length} shared backup${vault.length === 1 ? "" : "s"}`
+      : runner?.title || "Select an installation on Play.";
     if (!saves) {
+      const selected = profiles.find((p) => p.id === state.selectedProfile);
       actions.innerHTML = `
         <button type="button" class="btn-outline" data-lib="new">New</button>
         <button type="button" class="btn-outline" data-lib="import">Import</button>
@@ -2438,14 +2450,17 @@
       list.innerHTML = renderProfilesBody(runner);
     } else {
       actions.innerHTML = `
-        <button type="button" class="btn-outline" data-lib="backup">Backup</button>
-        <button type="button" class="btn-outline" data-lib="copy">Copy to...</button>
-        <button type="button" class="btn-outline" data-lib="export-zip">Export Zip</button>
-        <button type="button" class="btn-outline" data-lib="import-zip">Import Zip</button>
-        <button type="button" class="btn-white" data-lib="open-folder">Open Folder</button>`;
-      list.innerHTML = renderSavesBody(runner);
+        <button type="button" class="btn-outline" data-lib="import-zip">+ Import Zip</button>
+        <button type="button" class="btn-white" data-lib="rescan">Rescan Saves</button>`;
+      list.innerHTML = renderSavesBody();
+      if (focused?.matches("#save-name, #save-target")) {
+        libraryFocus(document.getElementById(focused.id));
+      } else if (action) {
+        const row = rowId ? list.querySelector(`[data-build="${CSS.escape(rowId)}"], [data-snapshot="${CSS.escape(rowId)}"]`) : $("#page-profiles");
+        libraryFocus(row?.querySelector(`[data-lib="${action}"]`));
+      }
     }
-    bindLibrary(list);
+    bindLibrary();
   }
 
   function renderProfilesBody(runner) {
@@ -2460,6 +2475,7 @@
     }
     const html = rows.map((p) => {
       const on = p.id === state.library.active;
+      const linked = state.library.vault.find((v) => v.id === p.save_snapshot_id || v.id === `legacy:${runner.id}:${p.save_snapshot_id}`);
       const sel = p.id === state.selectedProfile ? " selected" : "";
       const renaming = state.libraryBar && state.libraryBar.kind === "rename" && state.libraryBar.id === p.id;
       const duplicating = state.libraryBar && state.libraryBar.kind === "duplicate" && state.libraryBar.id === p.id;
@@ -2470,7 +2486,7 @@
         <div class="mod-name-wrap">
           ${name}
           ${on ? `<span class="mod-ext">ACTIVE</span>` : ""}
-          ${p.has_save ? `<span class="mod-ext">+ SAVE</span>` : ""}
+          ${p.has_save ? `<span class="mod-ext" title="${esc(linked?.name || "Backup missing")}">+ SAVE</span>` : ""}
           ${p.has_ini ? `<span class="mod-ext">+ INI</span>` : ""}
         </div>
         <div class="row-actions">
@@ -2490,7 +2506,11 @@
     const c = enabledModCounts();
     return `<form class="inline-bar" id="capture-bar">
       <input class="ctrl-input" id="profile-name" placeholder="Profile name" maxlength="48" autocomplete="off">
-      <label class="inline-check"><input type="checkbox" id="capture-save"> Include save snapshot</label>
+      <select class="ctrl-input" id="capture-save" aria-label="Linked save">
+        <option value="">No linked save</option>
+        <option value="live">Back up current saves</option>
+        ${state.library.vault.filter((v) => v.file_count).map((v) => `<option value="${esc(v.id)}">${esc(v.name)} · ${esc(v.source_label)}</option>`).join("")}
+      </select>
       <label class="inline-check"><input type="checkbox" id="capture-ini"> Include vise.ini keys</label>
       <span class="library-path">${c.plugins} plugins · ${c.scripts} scripts · ${c.assets} assets · ${c.patches} patches</span>
       <button type="submit" class="btn-white btn-xs">Capture</button>
@@ -2498,70 +2518,236 @@
     </form>`;
   }
 
-  function renderSavesBody(runner) {
-    if (!runner) {
-      return `<div class="empty-block"><strong>No installation selected</strong>Choose a runner on Play first.</div>`;
-    }
-    const note = `<p class="safety-note">Current saves are copied to a safety snapshot first.</p>`;
-    let bar = "";
-    if (state.libraryBar && state.libraryBar.kind === "backup") {
-      bar = `<form class="inline-bar" id="backup-bar">
-        <input class="ctrl-input" id="backup-name" placeholder="Snapshot name" maxlength="48" autocomplete="off">
-        <button type="submit" class="btn-white btn-xs">Backup</button>
-        <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">Cancel</button>
-      </form>`;
-    } else if (state.libraryBar && state.libraryBar.kind === "copy") {
-      const others = (state.data.installs || []).filter((i) => i.id !== runner.id);
-      bar = others.length
-        ? `<form class="inline-bar" id="copy-bar">
-            ${note}
-            <label class="library-option" for="copy-target">Destination</label>
-            <select class="ctrl-input ctrl-xs" id="copy-target">${others.map((i) => `<option value="${esc(i.id)}">${esc(i.title)}</option>`).join("")}</select>
-            <span class="library-path" id="copy-dest">Checking destination...</span>
-            <button type="submit" class="btn-white btn-xs">Copy</button>
-            <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">Cancel</button>
-          </form>`
-        : `<div class="empty-block"><strong>No other installation</strong>Add another runner before copying saves.</div>`;
-    }
-    const slots = [...(state.library.slots || [])].sort((a, b) => slotRank(a) - slotRank(b));
-    const slotHtml = slots.length
-      ? slots.map((s) => `<div class="mod-row snap-row">
-          <div class="mod-name-wrap"><span class="mod-name">${esc(s.label || s.name)}</span><span class="mod-ext">${esc(s.name)}</span></div>
-          <span class="mod-size">${esc(formatSize(s.bytes))}</span>
-          <span class="library-path">${esc(fmtWhen(s.modified))}</span>
-        </div>`).join("")
-      : `<div class="empty-block"><strong>No save containers yet.</strong></div>`;
-    const snaps = state.library.snapshots || [];
-    const snapHtml = snaps.length
-      ? snaps.map((s) => `<div class="mod-row snap-row${s.id === state.selectedSnapshot ? " selected" : ""}" data-snapshot="${esc(s.id)}">
-          <div class="mod-name-wrap"><span class="mod-name">${esc(s.name || s.id)}</span><span class="library-path">${esc(fmtWhen(s.created_at))}</span></div>
-          <span class="mod-size">${esc(formatSize(s.bytes))}</span>
-          <div class="row-actions">
-            <button type="button" class="text-btn" data-lib="restore">Restore</button>
-            <button type="button" class="text-btn" data-lib="export-snap">Export</button>
-            <button type="button" class="text-btn" data-lib="delete-snap">Delete</button>
-          </div>
-        </div>`).join("")
-      : `<div class="empty-block"><strong>No snapshots yet.</strong></div>`;
-    return `${bar}
-      <div class="mod-group-head">Live containers</div>
-      ${slotHtml}
-      <div class="mod-group-head">Saved snapshots</div>
-      ${note}
-      ${snapHtml}`;
+
+  function saveStats(item) {
+    return `${item.slot_count} slot${item.slot_count === 1 ? "" : "s"} · ${formatSize(item.total_bytes)}`;
   }
 
-  function bindLibrary(list) {
-    const copySel = $("#copy-target");
-    if (copySel) {
-      const preview = async () => {
-        const res = await callApi("get_saves", copySel.value);
-        const dest = $("#copy-dest");
-        if (!dest) return;
-        dest.textContent = res.ok && res.root ? String(res.root) : "No save folder for this runner.";
+  function saveButton(action, title, cls = "") {
+    return `<button type="button" class="text-btn ${cls}" data-lib="${action}" title="${esc(title)}">${esc(title)}</button>`;
+  }
+
+  function saveTargets(exclude) {
+    return state.library.builds.filter((b) => b.install_id !== exclude && b.root && !b.error);
+  }
+
+  function saveEditor(id) {
+    const bar = state.libraryBar;
+    if (!bar || bar.id !== id) return "";
+    const transfer = bar.kind === "copy" || bar.kind === "restore";
+    const labels = { backup: "Backup", rename: "Rename", import: "Import", copy: "Copy", restore: "Restore" };
+    const targets = transfer ? saveTargets(bar.kind === "copy" ? id : null) : [];
+    const selected = bar.target || targets.find((b) => b.is_active)?.install_id;
+    const field = transfer
+      ? `<select class="ctrl-input" id="save-target" aria-label="Destination build">
+          ${targets.map((b) => `<option value="${esc(b.install_id)}" ${b.install_id === selected ? "selected" : ""}>${esc(b.label)}${b.has_saves ? "" : " · Empty"}</option>`).join("")}
+        </select>
+        <span class="safety-note">Existing saves are backed up before replacement.</span>`
+      : `<input class="ctrl-input" id="save-name" aria-label="Backup name" required maxlength="120" autocomplete="off" value="${esc(bar.name)}">`;
+    return `<form class="inline-bar save-editor" id="save-editor">
+      ${field}
+      <button type="submit" class="btn-white btn-xs">${labels[bar.kind]}</button>
+      <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">Cancel</button>
+    </form>`;
+  }
+
+  function buildRow(build) {
+    const id = build.install_id;
+    const expanded = state.expandedBuilds.has(id);
+    const details = build.error || (build.has_saves ? saveStats(build) : "No saves yet");
+    const slots = [...build.slots].sort((a, b) => slotRank(a) - slotRank(b));
+    const accounts = new Set(slots.map((s) => s.id.slice(0, s.id.lastIndexOf("/"))));
+    const slotRows = expanded ? slots.map((s) => `
+      <div class="save-slot" data-slot="${esc(s.id)}">
+        <span class="mod-name">${esc(s.label)}</span>
+        <span class="library-path" title="${esc(s.id)}">${esc(accounts.size > 1 ? s.id : s.container)}</span>
+        <span class="mod-size">${formatSize(s.size)}</span>
+        <time>${esc(fmtWhen(s.modified))}</time>
+        ${saveButton("delete-slot", "Delete", "save-danger")}
+      </div>`).join("") : "";
+    return `<section data-build="${esc(id)}">
+      <div class="mod-row save-row ${build.is_active ? "save-active" : ""}">
+        <button type="button" class="save-toggle" data-lib="expand" aria-expanded="${expanded}">
+          <span class="save-caret" aria-hidden="true">${expanded ? "−" : "+"}</span>
+          <span class="mod-name" title="${esc(build.label)}">${esc(build.label)}</span>
+          ${build.is_active ? `<span class="mod-core-mark">Active</span>` : ""}
+          <span class="save-meta ${build.error ? "save-warning" : ""}" title="${esc(details)}">${esc(details)}</span>
+        </button>
+        <div class="row-actions">
+          ${build.has_saves ? saveButton("backup", "Backup", "accent-link") : ""}
+          ${build.has_saves && saveTargets(id).length ? saveButton("copy", "Copy to…") : ""}
+          ${build.has_saves ? saveButton("export", "Export") : ""}
+          ${build.open_path ? saveButton("open", "Open") : ""}
+          ${build.has_saves ? saveButton("delete", "Delete", "save-danger") : ""}
+        </div>
+      </div>
+      ${saveEditor(id)}
+      ${expanded ? `<div class="save-details"><div class="library-path" title="${esc(build.root)}">${esc(build.error || build.root)}</div>${slotRows}</div>` : ""}
+    </section>`;
+  }
+
+  function vaultRow(entry) {
+    const targets = saveTargets();
+    const active = targets.find((b) => b.is_active);
+    const canRestore = entry.file_count > 0;
+    const activeName = active?.label.replace(/ \(.*\)$/, "");
+    return `<section data-snapshot="${esc(entry.id)}">
+      <div class="mod-row save-row vault-row">
+        <div class="vault-info">
+          <div class="mod-name-wrap">
+            <span class="mod-name" title="${esc(entry.name)}">${esc(entry.name)}</span>
+            ${entry.is_safety_backup ? `<span class="mod-core-mark">Safety</span>` : ""}
+            <span class="mod-ext" title="${esc(entry.source_label)}">${esc(entry.source_label)}</span>
+          </div>
+          <div class="save-meta">${saveStats(entry)} · ${esc(fmtWhen(entry.created_at))}</div>
+        </div>
+        <div class="row-actions">
+          ${canRestore && active ? saveButton("quick-restore", `Restore to ${activeName}`, "accent-link quick-restore") : ""}
+          ${canRestore && targets.length ? saveButton("restore", "Restore to…") : ""}
+          ${saveButton("rename", "Rename")}
+          ${canRestore ? saveButton("export", "Export") : ""}
+          ${saveButton("delete", "Delete", "save-danger")}
+        </div>
+      </div>
+      ${saveEditor(entry.id)}
+    </section>`;
+  }
+
+  function renderSavesBody() {
+    const { builds, vault, warnings } = state.library;
+    const visible = builds.filter((b) => b.has_saves || b.is_active || b.error);
+    const empty = builds.filter((b) => !b.has_saves && !b.is_active && !b.error);
+    return `${saveEditor("import")}
+      ${warnings.map((w) => `<p class="safety-note save-warning">${esc(w)}</p>`).join("")}
+      <h2 class="mod-group-head">Detected builds with saves
+        ${empty.length ? `<button type="button" class="text-btn" data-lib="empty" aria-expanded="${state.showEmpty}">${state.showEmpty ? "Hide" : "Show"} empty builds (${empty.length})</button>` : ""}
+      </h2>
+      ${visible.map(buildRow).join("")}
+      ${!builds.length ? `<p class="safety-note">No builds detected. Add a runner on Play or import a ZIP.</p>` : ""}
+      ${state.showEmpty || !visible.length ? empty.map(buildRow).join("") : ""}
+      <h2 class="mod-group-head">Named Save Vault <span>${vault.length}</span></h2>
+      ${vault.length ? vault.map(vaultRow).join("") : `<p class="safety-note">Back up a build or import a ZIP to save a copy here.</p>`}`;
+  }
+
+  function libraryFocus(el) {
+    if (!el) return;
+    if (state.inputMode === "keyboard") el.focus();
+    else focusElement(el);
+  }
+
+  function editSave(bar) {
+    state.libraryBar = bar;
+    renderLibrary();
+    const field = $("#save-editor input, #save-editor select");
+    libraryFocus(field);
+    if (field?.tagName === "INPUT") field.select();
+  }
+
+  async function saveOperation(method, args, message) {
+    if (state.libraryBusy) return;
+    state.libraryBusy = true;
+    try {
+      const res = await callApi(method, ...args);
+      if (!res.ok) return showToast(res.error || "Save operation failed", "error");
+      state.libraryBar = null;
+      showToast(message + (res.safety_id ? " · Safety backup stored" : ""), "success");
+      await loadLibrary();
+    } finally {
+      state.libraryBusy = false;
+    }
+  }
+
+  function submitSave(e) {
+    e.preventDefault();
+    const { kind, id, path } = state.libraryBar;
+    const target = $("#save-target")?.value;
+    const name = $("#save-name")?.value.trim();
+    if (kind === "copy") return saveOperation("copy_saves_between", [id, target], "Saves copied");
+    if (kind === "restore") return saveOperation("restore_snapshot_to", [id, target], "Backup restored");
+    if (!name) return showToast("Enter a backup name.", "warn");
+    if (kind === "backup") return saveOperation("backup_saves_named", [id, name], "Backup stored");
+    if (kind === "rename") return saveOperation("rename_snapshot", [id, name], "Backup renamed");
+    if (kind === "import") return saveOperation("import_saves_zip_to_vault", [path, name], "Backup imported");
+  }
+
+  async function onSaveAction(action, row, slotId) {
+    if (state.libraryBusy) return;
+    if (action === "rescan") {
+      const res = await callApi("refresh_runners");
+      if (!res.ok) return showToast(res.error || "Rescan failed", "error");
+      state.data = res.state;
+      state.libraryBar = null;
+      renderGlobal();
+      return loadLibrary();
+    }
+    if (action === "import-zip") {
+      const path = await pickLibraryFile("saves", false);
+      if (path) editSave({ kind: "import", id: "import", path, name: path.split(/[\\/]/).pop().replace(/\.zip$/i, "") });
+      return;
+    }
+    if (action === "cancel-bar") {
+      const { kind, id } = state.libraryBar;
+      state.libraryBar = null;
+      renderLibrary();
+      const source = kind === "import" ? $("#library-actions") : $("#library-list").querySelector(`[data-build="${CSS.escape(id)}"], [data-snapshot="${CSS.escape(id)}"]`);
+      libraryFocus(source?.querySelector(`[data-lib="${kind === "import" ? "import-zip" : kind}"]`));
+      return;
+    }
+    if (action === "empty") {
+      state.showEmpty = !state.showEmpty;
+      renderLibrary();
+      return;
+    }
+    const id = row.dataset.build || row.dataset.snapshot;
+    const build = state.library.builds.find((b) => b.install_id === row.dataset.build);
+    const entry = state.library.vault.find((v) => v.id === row.dataset.snapshot);
+    if (action === "expand") {
+      if (state.expandedBuilds.has(id)) state.expandedBuilds.delete(id);
+      else state.expandedBuilds.add(id);
+      renderLibrary();
+      return;
+    }
+    if (action === "open") {
+      const res = await callApi("open_path", build.open_path);
+      if (!res.ok) showToast(res.error || "Could not open save folder", "error");
+      return;
+    }
+    if (action === "export") return exportSavesZip(build ? "live" : id, build?.install_id);
+    if (action === "backup") return editSave({ kind: action, id, name: `${build.label} — ${new Date().toLocaleDateString()}` });
+    if (action === "rename") return editSave({ kind: action, id, name: entry.name });
+    if (action === "copy" || action === "restore") return editSave({ kind: action, id });
+    if (action === "quick-restore") {
+      const active = state.library.builds.find((b) => b.is_active);
+      return saveOperation("restore_snapshot_to", [id, active.install_id], "Backup restored");
+    }
+    if (action === "delete" || action === "delete-slot") {
+      const slot = build?.slots.find((s) => s.id === slotId);
+      if (action === "delete-slot" && !slot) return;
+      const what = entry ? entry.name : `${slot ? slot.label : "All saves"} · ${build.label}`;
+      const note = entry ? "This permanently removes the backup. Profiles linked to it will lose access." : "A full safety backup will be stored in the vault first.";
+      const container = slot ? `<p class="library-path" title="${esc(slot.id)}">${esc(slot.id)}</p>` : "";
+      const method = entry ? "delete_snapshot" : slot ? "delete_live_save_slot" : "delete_live_saves";
+      openModal(entry ? "Delete backup" : "Delete live saves", `<p>Delete <strong>${esc(what)}</strong>?</p>${container}<p>${note}</p>`, [
+        { label: "Cancel", onClick: closeModal },
+        { label: "Delete", cls: "btn-danger", onClick: () => {
+          closeModal();
+          saveOperation(method, slot ? [id, slot.id] : [id], entry ? "Backup deleted" : "Live saves deleted");
+        } },
+      ]);
+      libraryFocus($("#modal-footer button"));
+    }
+  }
+
+  function bindLibrary() {
+    const editor = $("#save-editor");
+    if (editor) {
+      editor.onsubmit = submitSave;
+      editor.oninput = (e) => {
+        if (e.target.id === "save-name") state.libraryBar.name = e.target.value;
       };
-      copySel.onchange = preview;
-      preview();
+      editor.onchange = (e) => {
+        if (e.target.id === "save-target") state.libraryBar.target = e.target.value;
+      };
     }
     const capture = $("#capture-bar");
     if (capture) {
@@ -2570,7 +2756,8 @@
         const name = $("#profile-name").value.trim();
         if (!name) return showToast("Name the profile first.", "warn");
         const runner = activeRunner();
-        const res = await callApi("capture_profile", name, $("#capture-save").checked, $("#capture-ini").checked, runner.id);
+        const save = $("#capture-save").value;
+        const res = await callApi("capture_profile", name, save === "live", $("#capture-ini").checked, runner.id, "", save === "live" ? "" : save);
         if (!res.ok) return showToast(res.error || "Capture failed", "error");
         state.libraryBar = null;
         state.selectedProfile = res.id || "";
@@ -2578,36 +2765,13 @@
         await loadLibrary();
       };
     }
-    const backup = $("#backup-bar");
-    if (backup) {
-      backup.onsubmit = async (e) => {
-        e.preventDefault();
-        const res = await callApi("backup_saves", $("#backup-name").value.trim(), activeRunner().id);
-        if (!res.ok) return showToast(res.error || "Backup failed", "error");
-        state.libraryBar = null;
-        state.selectedSnapshot = res.snapshot_id || "";
-        showToast("Save snapshot stored", "success");
-        await loadLibrary();
-      };
-    }
-    const copy = $("#copy-bar");
-    if (copy) {
-      copy.onsubmit = async (e) => {
-        e.preventDefault();
-        const target = $("#copy-target").value;
-        const res = await callApi("copy_saves", target, activeRunner().id);
-        if (!res.ok) return showToast(res.error || "Copy failed", "error");
-        state.libraryBar = null;
-        showToast("Saves copied. Safety snapshot " + (res.safety_id || "stored") + ".", "success");
-      };
-    }
   }
 
-  async function onLibraryAction(action, row) {
+  async function onLibraryAction(action, row, slotId) {
+    if (state.profilesView === "saves") return onSaveAction(action, row, slotId);
     const runner = activeRunner();
     if (!runner) return showToast("Select an installation on Play first.", "warn");
     const profileId = row?.dataset.profile || state.selectedProfile;
-    const snapId = row?.dataset.snapshot || state.selectedSnapshot;
     if (action === "new") {
       state.profilesView = "profiles";
       state.libraryBar = { kind: "new" };
@@ -2627,29 +2791,7 @@
     }
     if (action === "import") return importProfile(runner.id);
     if (action === "collection") return importCollection(runner.id);
-    if (action === "export" || action === "export-snap") {
-      if (state.profilesView === "saves" || action === "export-snap") return exportSavesZip(snapId || "live", runner.id);
-      return exportProfile(profileId, runner.id);
-    }
-    if (action === "backup") {
-      state.libraryBar = { kind: "backup" };
-      renderLibrary();
-      const input = $("#backup-name");
-      if (input) input.focus();
-      return;
-    }
-    if (action === "copy") {
-      state.libraryBar = { kind: "copy" };
-      renderLibrary();
-      return;
-    }
-    if (action === "export-zip") return exportSavesZip(state.selectedSnapshot || "live", runner.id);
-    if (action === "import-zip") return importSavesZip(runner.id);
-    if (action === "open-folder") {
-      const path = state.library.openPath || state.library.root;
-      if (!path) return showToast("No save folder for this runner.", "warn");
-      return callApi("open_path", path);
-    }
+    if (action === "export") return exportProfile(profileId, runner.id);
     if (action === "switch") return applyProfile(profileId, runner.id);
     if (action === "rename") {
       state.libraryBar = { kind: "rename", id: profileId };
@@ -2673,8 +2815,6 @@
       return;
     }
     if (action === "delete") return confirmDeleteProfile(profileId, runner.id);
-    if (action === "restore") return confirmRestore(snapId, runner.id);
-    if (action === "delete-snap") return confirmDeleteSnapshot(snapId, runner.id);
   }
 
   async function applyProfile(id, installId) {
@@ -2697,34 +2837,6 @@
         if (!res.ok) return showToast(res.error || "Delete failed", "error");
         if (state.selectedProfile === id) state.selectedProfile = "";
         showToast("Profile deleted", "success");
-        await loadLibrary();
-      } },
-    ]);
-  }
-
-  function confirmRestore(id, installId) {
-    if (!id) return showToast("Select a snapshot first.", "warn");
-    openModal("Restore snapshot", `<p>Current saves are copied to a safety snapshot first.</p>`, [
-      { label: "Cancel", cls: "btn-outline", onClick: closeModal },
-      { label: "Restore", cls: "btn-white", onClick: async () => {
-        closeModal();
-        const res = await callApi("restore_snapshot", id, installId);
-        if (!res.ok) return showToast(res.error || "Restore failed", "error");
-        showToast("Restored. Safety snapshot " + (res.safety_id || "kept") + ".", "success");
-        await loadLibrary();
-      } },
-    ]);
-  }
-
-  function confirmDeleteSnapshot(id, installId) {
-    if (!id) return;
-    openModal("Delete snapshot", `<p>Delete this save snapshot? This does not touch the live save folder.</p>`, [
-      { label: "Cancel", cls: "btn-outline", onClick: closeModal },
-      { label: "Delete", cls: "btn-danger", onClick: async () => {
-        closeModal();
-        const res = await callApi("delete_snapshot", id, installId);
-        if (!res.ok) return showToast(res.error || "Delete failed", "error");
-        if (state.selectedSnapshot === id) state.selectedSnapshot = "";
         await loadLibrary();
       } },
     ]);
@@ -2792,25 +2904,6 @@
     const res = await callApi("export_saves_zip", id || "live", path, installId);
     showToast(res.ok ? "Saves exported" : res.error || "Export failed", res.ok ? "success" : "error");
   }
-
-  async function importSavesZip(installId) {
-    const path = await pickLibraryFile("saves", false);
-    if (!path) return;
-    openModal("Import saves", `<p>Current saves are copied to a safety snapshot first.</p>`, [
-      { label: "Cancel", cls: "btn-outline", onClick: closeModal },
-      { label: "Import", cls: "btn-white", onClick: async () => {
-        closeModal();
-        const res = await callApi("import_saves_zip", path, installId);
-        if (!res.ok) return showToast(res.error || "Import failed", "error");
-        showToast("Saves imported. Safety snapshot " + (res.safety_id || "kept") + ".", "success");
-        await loadLibrary();
-      } },
-    ]);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Navigation & Actions
-  // ---------------------------------------------------------------------------
 
   async function refreshActivePage({ forceHub = false } = {}) {
     if (state.page === "mods") {
@@ -3188,16 +3281,13 @@
     };
     $("#library-list").onclick = (e) => {
       const btn = e.target.closest("[data-lib]");
-      const row = e.target.closest("[data-profile], [data-snapshot]");
+      const row = e.target.closest("[data-profile], [data-build], [data-snapshot]");
       if (btn) {
-        onLibraryAction(btn.dataset.lib, row);
+        onLibraryAction(btn.dataset.lib, row, btn.closest("[data-slot]")?.dataset.slot);
         return;
       }
-      if (row?.dataset.profile) {
+      if (row?.dataset.profile && !e.target.closest("input")) {
         state.selectedProfile = row.dataset.profile;
-        renderLibrary();
-      } else if (row?.dataset.snapshot) {
-        state.selectedSnapshot = row.dataset.snapshot;
         renderLibrary();
       }
     };
@@ -3467,6 +3557,12 @@
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
       if (e.key === "Escape") {
+        if (state.page === "profiles" && state.libraryBar && $("#modal-backdrop").hidden) {
+          if (state.profilesView === "saves") return onSaveAction("cancel-bar");
+          state.libraryBar = null;
+          renderLibrary();
+          return;
+        }
         closeModal();
         toggleDrawer(false);
         return;
@@ -3492,7 +3588,14 @@
       if (typing || e.ctrlKey || e.altKey || e.metaKey) return;
       if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (state.page === "mods" || state.page === "profiles") && $("#modal-backdrop").hidden) {
         e.preventDefault();
-        moveGamepadFocus(0, e.key === "ArrowDown" ? 1 : -1);
+        if (state.page === "profiles") {
+          const list = getFocusableList();
+          const index = list.indexOf(document.activeElement);
+          const step = e.key === "ArrowDown" ? 1 : -1;
+          libraryFocus(list[index < 0 ? 0 : (index + step + list.length) % list.length]);
+        } else {
+          moveGamepadFocus(0, e.key === "ArrowDown" ? 1 : -1);
+        }
         return;
       }
 

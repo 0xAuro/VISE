@@ -90,7 +90,7 @@ impl Profile {
     }
 
     fn summary(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"has_save":self.save_snapshot_id.is_some(),"has_ini":!self.ini.is_empty(),
+        json!({"id":self.id,"name":self.name,"save_snapshot_id":self.save_snapshot_id,"has_save":self.save_snapshot_id.is_some(),"has_ini":!self.ini.is_empty(),
             "counts":[self.plugins.len(),self.scripts.len(),self.assets.len()+self.packages.len(),self.presets.len()],"hub_slugs":self.hub_slugs})
     }
 
@@ -357,6 +357,7 @@ impl<'a> Library<'a> {
         include_save: bool,
         include_ini: bool,
         replace_id: &str,
+        linked_id: &str,
     ) -> ViseResult<Value> {
         let mut p = Profile::capture(&self.store.install.runner_dir, title, include_ini)?;
         if !replace_id.is_empty() {
@@ -364,7 +365,10 @@ impl<'a> Library<'a> {
             p.id = original.id;
             p.created_at = original.created_at;
         }
-        if include_save {
+        if !linked_id.is_empty() {
+            self.store.check_snapshot(linked_id)?;
+            p.save_snapshot_id = Some(linked_id.into());
+        } else if include_save {
             p.save_snapshot_id = Some(self.store.backup(title)?);
         }
         self.save(p, replace_id.is_empty())

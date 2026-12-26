@@ -2310,18 +2310,50 @@ impl ManagerBridge {
         let call = || -> ViseResult<Value> {
             let arg = |idx: usize| args.get(idx).and_then(Value::as_str).unwrap_or_default();
             let flag = |idx: usize| args.get(idx).and_then(Value::as_bool).unwrap_or(false);
-            let resolve = |id: &str| self.get_install(Some(id))
-                .filter(|i| id.is_empty() || i.id == id)
-                .ok_or_else(|| ViseError::runner("Select an available installation."));
-            let install = resolve(arg(runner_index))?;
-            let env = self.inner.lock().unwrap().env.clone();
+            let (env, mut installs, active) = {
+                let st = self.inner.lock().unwrap();
+                (st.env.clone(), st.installs.clone(), st.active_id.clone())
+            };
+            for install in &mut installs {
+                install.label = clean_runner_title(&install.label).0;
+            }
+            let active = active.or_else(|| installs.first().map(|i| i.id.clone()));
             let base = settings::default_settings_path(env.as_ref()).parent().unwrap().to_owned();
-            let store = saves::Saves { install: &install, base, env: env.as_ref() };
-            let profiles = || library::Library::new(&store);
+            let vault = saves::Vault { base };
             let id = arg(0);
             match method {
+                "get_all_saves" => {
+                    saves::add_standalone(&mut installs, env.as_ref());
+                    return Ok(vault.all_saves(&installs, active.as_deref(), env.as_ref()));
+                }
+                "rename_snapshot" => { vault.rename(id, arg(1))?; return Ok(json!({})); }
+                "delete_snapshot" => {
+                    vault.delete(id, args.get(1).and_then(Value::as_str))?;
+                    return Ok(json!({}));
+                }
+                "import_saves_zip_to_vault" => return Ok(json!({"snapshot_id":vault.import_zip(Path::new(id),arg(1))?})),
+                "export_saves_zip" if !id.is_empty() && id != "live" && arg(2).is_empty() => {
+                    vault.export(id,Path::new(arg(1)))?;
+                    return Ok(json!({}));
+                }
+                "get_saves" | "backup_saves" | "restore_snapshot" | "copy_saves" | "export_saves_zip"
+                | "import_saves_zip" | "backup_saves_named" | "restore_snapshot_to" | "copy_saves_between"
+                | "delete_live_save_slot" | "delete_live_saves" => saves::add_standalone(&mut installs,env.as_ref()),
+                _ => {}
+            }
+            let resolve = |key: &str| {
+                installs.iter().find(|i| i.id == key)
+                    .ok_or_else(|| ViseError::runner("Select an available installation."))
+            };
+            let explicit = matches!(method, "backup_saves_named" | "restore_snapshot_to" | "copy_saves_between"
+                | "delete_live_saves" | "delete_live_save_slot");
+            let key = arg(runner_index);
+            let install = resolve(if !explicit && key.is_empty() { active.as_deref().unwrap_or("") } else { key })?;
+            let store = saves::Saves { install, installs:&installs, vault:&vault, env:env.as_ref() };
+            let profiles = || library::Library::new(&store);
+            match method {
                 "get_profiles" => profiles()?.list(),
-                "capture_profile" => profiles()?.capture(id, flag(1), flag(2), arg(4)),
+                "capture_profile" => profiles()?.capture(id, flag(1), flag(2), arg(4), arg(5)),
                 "rename_profile" | "duplicate_profile" => profiles()?.rename(id, arg(1), method == "duplicate_profile"),
                 "delete_profile" => profiles()?.delete(id),
                 "apply_profile" => profiles()?.apply(id),
@@ -2332,22 +2364,24 @@ impl ManagerBridge {
                     let slugs = library::collection(path)?;
                     // Bind confirmation to the exact list previewed in the UI.
                     if args.get(2) != Some(&json!(slugs)) { return Ok(json!({"slugs":slugs})); }
-                    saves::guard(&install)?;
+                    saves::guard(install)?;
                     let url = self.hub_url();
                     for slug in &slugs {
-                        Self::install_hub_item(&install, &url, slug, "", "", "")?;
+                        Self::install_hub_item(install, &url, slug, "", "", "")?;
                     }
                     let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Collection");
-                    profiles()?.capture(title, false, false, "")
+                    profiles()?.capture(title, false, false, "", "")
                 }
                 "get_saves" => store.list_slots(),
                 "backup_saves" => Ok(json!({"snapshot_id":store.backup(id)?})),
-                "restore_snapshot" => Ok(json!({"safety_id":store.restore(id)?})),
-                "delete_snapshot" => { store.delete(id)?; Ok(json!({})) }
-                "copy_saves" => {
-                    let target = resolve(id)?;
+                "backup_saves_named" => Ok(json!({"snapshot_id":store.backup(arg(1))?})),
+                "restore_snapshot" | "restore_snapshot_to" => Ok(json!({"safety_id":store.restore(id)?})),
+                "delete_live_save_slot" => Ok(json!({"safety_id":store.delete_live(Some(arg(1)))?})),
+                "delete_live_saves" => Ok(json!({"safety_id":store.delete_live(None)?})),
+                "copy_saves" | "copy_saves_between" => {
+                    let target = resolve(if method == "copy_saves" { id } else { arg(1) })?;
                     if target.id == install.id { return Err(ViseError::runner("Choose a different installation.")); }
-                    let dst = saves::Saves { install:&target, base:store.base.clone(), env:env.as_ref() };
+                    let dst = saves::Saves { install:target, ..store };
                     Ok(json!({"safety_id":store.copy_to(&dst)?}))
                 }
                 "export_saves_zip" => { store.export_zip(id, Path::new(arg(1)), None)?; Ok(json!({})) }
@@ -2358,7 +2392,7 @@ impl ManagerBridge {
                     if id == "auto" {
                         next.launch_mode.remove(&install.id);
                     } else if runners::launch_mode_options(&install.runner_dir).contains(&id) {
-                        next.launch_mode.insert(install.id, id.into());
+                        next.launch_mode.insert(install.id.clone(), id.into());
                     } else { return Err(ViseError::runner("Launch mode unavailable for this installation.")); }
                     settings::save_settings(&next, st.settings_path.as_deref(), env.as_ref())?;
                     st.settings = next;
@@ -2419,9 +2453,11 @@ impl ManagerBridge {
             "set_game_dir" => self.set_game_dir(str_arg(0)),
             "launch_runner" => self.launch_runner(str_arg(0)),
             "library_dialog" => Self::library_dialog(str_arg(0).unwrap_or(""), bool_arg(1, false)),
-            "get_profiles" | "get_saves" => self.library_call(method, args, 0),
+            "get_profiles" | "get_saves" | "get_all_saves" | "backup_saves_named" | "rename_snapshot"
+            | "copy_saves_between" | "delete_live_save_slot" | "delete_live_saves" | "import_saves_zip_to_vault"
+                => self.library_call(method, args, 0),
             "delete_profile" | "apply_profile" | "import_profile" | "import_hub_collection"
-            | "backup_saves" | "restore_snapshot" | "delete_snapshot" | "copy_saves"
+            | "backup_saves" | "restore_snapshot" | "restore_snapshot_to" | "delete_snapshot" | "copy_saves"
             | "import_saves_zip" | "set_launch_mode" => self.library_call(method, args, 1),
             "rename_profile" | "duplicate_profile" | "export_profile" | "export_saves_zip"
                 => self.library_call(method, args, 2),
@@ -2663,6 +2699,223 @@ mod library_tests {
     }
 
     #[test]
+    fn global_scan_groups_shared_roots_and_keeps_empty_active_build() {
+        let (tmp, b) = fixture();
+        let root = tmp.path();
+        put(
+            &root.join("VIctoryBogdy/data").join(TREE).join("0"),
+            "standalone",
+        );
+        fs::create_dir_all(root.join("darner/native")).unwrap();
+        put(
+            &root.join("darner/Start-Darner.cmd"),
+            "set \"DARNER_HOME=%~dp0fresh\"",
+        );
+        {
+            let mut state = b.inner.lock().unwrap();
+            let mut alias = state.installs[0].clone();
+            alias.id = "alias".into();
+            alias.runner_dir.push(".");
+            state.installs.push(alias);
+            state.installs.push(RunnerInstall {
+                id: "fresh".into(),
+                label: "Darner Native".into(),
+                runner_dir: root.join("darner/native"),
+                ..Default::default()
+            });
+            state.active_id = Some("fresh".into());
+        }
+        let scan = ok(&b, "get_all_saves", json!([]));
+        let builds = scan["builds"].as_array().unwrap();
+        assert_eq!(builds.len(), 4);
+        for item in &builds[1..] {
+            assert_eq!(item["has_saves"], true);
+            assert_eq!(item["slot_count"], 1);
+            assert!(item["newest_mtime"].is_string());
+            assert_eq!(item["slots"][0]["container"], "SARC0000~abc");
+            assert_eq!(item["slots"][0]["is_story_slot"], true);
+        }
+        assert_eq!(builds[0]["is_active"], true);
+        assert_eq!(builds[0]["has_saves"], false);
+        assert_eq!(ok(&b, "get_saves", json!([]))["slots"], json!([]));
+        assert_eq!(
+            b.dispatch("copy_saves_between", &[json!("src"), json!("alias")])["ok"],
+            false
+        );
+        let copy = ok(
+            &b,
+            "copy_saves_between",
+            json!(["standalone-victorybogdy", "fresh"]),
+        );
+        assert!(copy["safety_id"].is_null());
+        assert_eq!(
+            fs::read(root.join("darner/fresh/data").join(TREE).join("0")).unwrap(),
+            b"standalone"
+        );
+    }
+
+    #[test]
+    fn named_backup_renames_restores_across_builds_and_deletes_only_the_backup() {
+        let (tmp, b) = fixture();
+        let id = ok(&b, "backup_saves_named", json!(["src", "Story"]))["snapshot_id"].clone();
+        ok(&b, "rename_snapshot", json!([id, "Main Story 60%"]));
+        let entry = &ok(&b, "get_all_saves", json!([]))["vault"][0];
+        assert_eq!(entry["name"], "Main Story 60%");
+        assert_eq!(entry["source_install_id"], "src");
+        assert_eq!(entry["source_label"], "src");
+        assert_eq!(entry["total_bytes"], 11);
+        assert_eq!(entry["slots_summary"], json!(["Slot 1"]));
+        assert_eq!(entry["is_safety_backup"], false);
+        let res = ok(&b, "restore_snapshot_to", json!([id, "dst"]));
+        let vault = tmp.path().join("VISE/save-vault");
+        let safety = vault.join(res["safety_id"].as_str().unwrap());
+        assert_eq!(fs::read(safety.join(TREE).join("0")).unwrap(), b"dst");
+        ok(&b, "delete_snapshot", json!([id]));
+        assert!(!vault.join(id.as_str().unwrap()).exists());
+        assert_eq!(
+            ok(&b, "get_all_saves", json!([]))["vault"][0]["is_safety_backup"],
+            true
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("dst/data").join(TREE).join("0")).unwrap(),
+            b"src"
+        );
+    }
+
+    #[test]
+    fn vault_zip_import_without_installs_and_profile_link_are_inert_until_apply() {
+        let (tmp, b) = fixture();
+        let zip = tmp.path().join("story.zip");
+        ok(&b, "export_saves_zip", json!(["live", zip, "src"]));
+        let installs = std::mem::take(&mut b.inner.lock().unwrap().installs);
+        let id = ok(&b, "import_saves_zip_to_vault", json!([zip, "Imported"]))["snapshot_id"].clone();
+        assert_eq!(
+            ok(&b, "get_all_saves", json!([]))["vault"][0]["name"],
+            "Imported"
+        );
+        ok(
+            &b,
+            "export_saves_zip",
+            json!([id, tmp.path().join("out.zip")]),
+        );
+        b.inner.lock().unwrap().installs = installs;
+        ok(
+            &b,
+            "capture_profile",
+            json!(["Linked", false, false, "dst", "", id]),
+        );
+        let chunk = tmp.path().join("dst/data").join(TREE).join("0");
+        assert_eq!(fs::read(&chunk).unwrap(), b"dst");
+        ok(&b, "apply_profile", json!(["linked", "dst"]));
+        assert_eq!(fs::read(chunk).unwrap(), b"src");
+    }
+
+    #[test]
+    fn legacy_backups_remain_addressable_even_with_colliding_ids() {
+        let (tmp, b) = fixture();
+        let base = tmp.path().join("VISE");
+        let id = "20250101T020304Z-story";
+        for source in ["src", "dst"] {
+            let dir = base.join("save-snapshots").join(source).join(id);
+            let key = ok(&b, "backup_saves", json!(["Story", source]))["snapshot_id"].clone();
+            fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            fs::rename(base.join("save-vault").join(key.as_str().unwrap()), &dir).unwrap();
+            let file = dir.join("manifest.json");
+            let mut m: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            m["id"] = json!(id);
+            m.as_object_mut().unwrap().remove("slots_summary");
+            m.as_object_mut().unwrap().remove("content_sha256");
+            fs::write(file, serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        let scan = ok(&b, "get_all_saves", json!([]));
+        assert_eq!(scan["vault"].as_array().unwrap().len(), 2);
+        assert_eq!(b.dispatch("delete_snapshot", &[json!(id)])["ok"], false);
+        let key = format!("legacy:src:{id}");
+        ok(&b, "rename_snapshot", json!([key, "Renamed"]));
+        let old = ok(&b, "get_saves", json!(["src"]));
+        assert_eq!(old["snapshots"][0]["id"], id);
+        assert_eq!(old["snapshots"][0]["name"], "Renamed");
+        ok(&b, "restore_snapshot_to", json!([key, "dst"]));
+        assert_eq!(
+            fs::read(tmp.path().join("dst/data").join(TREE).join("0")).unwrap(),
+            b"src"
+        );
+        ok(&b, "delete_snapshot", json!([key]));
+        assert!(base.join("save-snapshots/dst").join(id).exists());
+    }
+
+    #[test]
+    fn live_deletions_preserve_full_safety_backups_and_ignore_untrusted_paths() {
+        let (tmp, b) = fixture();
+        let data = tmp.path().join("src/data");
+        let other = TREE.replace("SARC0000", "SARC0001");
+        put(&data.join(&other).join("0"), "other");
+        for key in ["../dst", "", "SARC0000", "SARC0000~wrong"] {
+            assert_eq!(
+                b.dispatch("delete_live_save_slot", &[json!("src"), json!(key)])["ok"],
+                false
+            );
+        }
+        let vault = tmp.path().join("VISE/save-vault");
+        assert!(!vault.exists());
+        let res = ok(&b, "delete_live_save_slot", json!(["src", "SARC0000~abc"]));
+        let safety = vault.join(res["safety_id"].as_str().unwrap());
+        assert_eq!(fs::read(safety.join(TREE).join("0")).unwrap(), b"src");
+        assert_eq!(fs::read(safety.join(&other).join("0")).unwrap(), b"other");
+        assert!(!data.join(TREE).parent().unwrap().exists());
+        assert!(data.join(&other).exists());
+        let res = ok(&b, "delete_live_saves", json!(["src"]));
+        let safety = vault.join(res["safety_id"].as_str().unwrap());
+        assert_eq!(fs::read(safety.join(&other).join("0")).unwrap(), b"other");
+        assert_eq!(ok(&b, "get_saves", json!(["src"]))["slots"], json!([]));
+        assert_eq!(
+            fs::read(data.join("7952987A/settings.ini")).unwrap(),
+            b"src"
+        );
+        assert_eq!(
+            ok(&b, "get_all_saves", json!([]))["vault"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn duplicate_container_names_require_an_account_and_bad_builds_are_isolated() {
+        let (tmp, b) = fixture();
+        let data = tmp.path().join("src/data");
+        let second = TREE.replace("0009000000000001", "second");
+        put(&data.join(&second).join("0"), "other");
+        put(&tmp.path().join("dst/data/7952987A/saves/bad"), "unexpected file");
+        let scan = ok(&b, "get_all_saves", json!([]));
+        assert_eq!(scan["builds"][0]["slot_count"], 2);
+        assert!(scan["builds"][1]["error"].is_string());
+        let args = [json!("src"), json!("SARC0000~abc")];
+        assert_eq!(b.dispatch("delete_live_save_slot", &args)["ok"], false);
+        let key = &scan["builds"][0]["slots"][0]["id"];
+        ok(&b, "delete_live_save_slot", json!(["src", key]));
+        assert!(!data.join(TREE).exists());
+        assert_eq!(fs::read(data.join(second).join("0")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn backup_failure_prevents_delete_and_same_size_corruption_blocks_restore() {
+        let (tmp, b) = fixture();
+        let vault = tmp.path().join("VISE/save-vault");
+        put(&vault, "blocked");
+        assert_eq!(b.dispatch("delete_live_saves", &[json!("dst")])["ok"], false);
+        fs::remove_file(&vault).unwrap();
+        let result = ok(&b, "backup_saves_named", json!(["src", "Clean"]));
+        let id = &result["snapshot_id"];
+        put(&vault.join(id.as_str().unwrap()).join(TREE).join("0"), "bad");
+        let restore = b.dispatch("restore_snapshot_to", &[id.clone(), json!("dst")]);
+        assert_eq!(restore["ok"], false);
+        assert!(restore["error"].as_str().unwrap().contains("modified"));
+        assert_eq!(fs::read(tmp.path().join("dst/data").join(TREE).join("0")).unwrap(), b"dst");
+    }
+
+    #[test]
     fn backup_restore_retains_mutated_bytes_and_replaces_whole_tree() {
         let (tmp, b) = fixture();
         let slot = tmp.path().join("src/data").join(TREE);
@@ -2678,7 +2931,7 @@ mod library_tests {
         assert!(!slot.join("1").exists());
         let dir = tmp
             .path()
-            .join("VISE/save-snapshots/src")
+            .join("VISE/save-vault")
             .join(safety.as_str().unwrap());
         assert_eq!(fs::read(dir.join(TREE).join("0")).unwrap(), b"mutated");
         assert!(!dir.join("7952987A/settings.ini").exists());
@@ -2693,13 +2946,13 @@ mod library_tests {
     fn copy_preserves_accounts_and_skips_settings_with_target_safety() {
         let (tmp, b) = fixture();
         let dst = tmp.path().join("dst/data");
-        let safety = ok(&b, "copy_saves", json!(["dst", "src"]))["safety_id"].clone();
+        let safety = ok(&b, "copy_saves_between", json!(["src", "dst"]))["safety_id"].clone();
         assert_eq!(fs::read(dst.join(TREE).join("0")).unwrap(), b"src");
         assert_eq!(fs::read(dst.join("7952987A/settings.ini")).unwrap(), b"dst");
         assert_eq!(
             fs::read(
                 tmp.path()
-                    .join("VISE/save-snapshots/dst")
+                    .join("VISE/save-vault")
                     .join(safety.as_str().unwrap())
                     .join(TREE)
                     .join("0")
@@ -2724,7 +2977,7 @@ mod library_tests {
             assert_eq!(result["ok"], false);
             let err = result["error"].as_str().unwrap();
             assert!(err.contains("other") && err.contains(part), "{err}");
-            assert!(!tmp.path().join("VISE/save-snapshots").exists());
+            assert!(!tmp.path().join("VISE/save-vault").exists());
             assert_eq!(
                 fs::read(dir.join(TREE.replace(part, "other")).join("0")).unwrap(),
                 b"dst"
@@ -2757,7 +3010,10 @@ mod library_tests {
                 b.dispatch("import_saves_zip", &[json!(zip), json!("src")])["ok"],
                 false
             );
-            assert!(!tmp.path().join("VISE/save-snapshots/src").exists());
+            assert_eq!(b.dispatch("import_saves_zip_to_vault", &[json!(zip),json!("Bad")])["ok"], false);
+            let vault = ok(&b,"get_all_saves",json!([]))["vault"].clone();
+            assert_eq!(vault.as_array().unwrap().len(),1);
+            assert_eq!(vault[0]["source_install_id"],"dst");
         }
     }
 
@@ -2923,7 +3179,7 @@ mod library_tests {
     }
 
     #[test]
-    fn fresh_install_gets_an_empty_safety_snapshot_before_first_transfer() {
+    fn fresh_install_skips_empty_safety_snapshot() {
         let (tmp, b) = fixture();
         let data = tmp.path().join("dst/data");
         fs::rename(data.join("7952987A"), tmp.path().join("old")).unwrap();
@@ -2932,7 +3188,7 @@ mod library_tests {
         assert_eq!(Path::new(list["root"].as_str().unwrap()), data);
         ok(&b, "copy_saves", json!(["dst", "src"]));
         let list = ok(&b, "get_saves", json!(["dst"]));
-        assert_eq!(list["snapshots"][0]["file_count"], 0);
+        assert_eq!(list["snapshots"], json!([]));
         assert_eq!(fs::read(data.join(TREE).join("0")).unwrap(), b"src");
     }
 
@@ -2954,14 +3210,24 @@ mod library_tests {
             .spawn()
             .unwrap();
         let result = b.dispatch("copy_saves", &[json!("dst"), json!("src")]);
+        let refused = [
+            b.dispatch("delete_live_saves", &[json!("dst")]),
+            b.dispatch("delete_live_save_slot", &[json!("dst"), json!("SARC0000~abc")]),
+            b.dispatch("copy_saves_between", &[json!("dst"), json!("src")]),
+            b.dispatch("copy_saves_between", &[json!("src"), json!("dst")]),
+        ];
         let _ = process.kill();
         process.wait().unwrap();
+        for response in refused {
+            assert_eq!(response["ok"], false);
+            assert!(response["error"].as_str().unwrap().contains("larp.exe"));
+        }
         assert_eq!(result["ok"], false);
         assert!(
             result["error"].as_str().unwrap().contains("larp.exe"),
             "{result}"
         );
-        assert!(!tmp.path().join("VISE/save-snapshots").exists());
+        assert!(!tmp.path().join("VISE/save-vault").exists());
     }
 
     #[test]
@@ -2985,7 +3251,7 @@ mod library_tests {
         let v = b.dispatch("backup_saves", &[json!("bad"), json!("src")]);
         assert_eq!(v["ok"], false);
         assert!(v["error"].as_str().unwrap().contains("reparse"));
-        assert!(!tmp.path().join("VISE/save-snapshots").exists());
+        assert!(!tmp.path().join("VISE/save-vault").exists());
     }
 
     #[test]

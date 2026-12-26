@@ -2177,10 +2177,10 @@ select.ctrl-input.ctrl-xs {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.profile-row, .snap-row {
-  grid-template-columns: minmax(0, 1fr) auto auto;
+.profile-row, .save-row {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
-.profile-row.selected, .snap-row.selected { border-left-color: var(--accent); background: rgba(255, 255, 255, 0.045); }
+.profile-row.selected { border-left-color: var(--accent); background: rgba(255, 255, 255, 0.045); }
 .row-actions { display: flex; align-items: center; gap: 12px; }
 .inline-bar {
   display: flex;
@@ -2197,7 +2197,60 @@ select.ctrl-input.ctrl-xs {
   font-size: 13px;
   color: var(--fg-2);
 }
-.library-option { font-size: 13px; color: var(--fg-2); }
+#library-status { color: var(--ok); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#library-list h2 { margin: 0; }
+#page-profiles :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#library-list .text-btn { min-height: 28px; }
+#library-list .save-danger:hover { color: var(--err); }
+.save-row .row-actions { gap: 16px; }
+.save-toggle {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 6px 0;
+  border: 0;
+  color: var(--fg);
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.save-caret { width: 14px; font: 16px var(--font-mono); color: var(--fg-3); }
+.save-toggle:hover .save-caret, .save-active .mod-core-mark { color: var(--accent); }
+.save-active { border-left-color: var(--accent); }
+.save-active .mod-core-mark { border-color: var(--accent-border); }
+.save-meta, .save-slot time { color: var(--fg-3); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.save-meta, .vault-info .mod-ext, .quick-restore {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.save-toggle .save-meta { margin-left: auto; padding-right: 10px; flex-shrink: 0; }
+.save-toggle .save-warning { flex-shrink: 1; }
+#library-list .save-warning { color: var(--warn); }
+.save-details, .save-editor { background: var(--bg-input); border-bottom: 1px solid var(--line); }
+.save-details { padding: 8px 10px 8px 36px; }
+.save-details .library-path { padding: 4px 0; }
+.save-slot {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr) 90px 170px auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+.save-slot .mod-name { color: var(--fg-2); }
+.save-editor { padding-left: 36px; }
+.save-editor .ctrl-input { flex: 1; max-width: 460px; }
+#capture-save { max-width: 300px; }
+.vault-row { padding-block: 9px; }
+.vault-info { min-width: 0; }
+.vault-info .mod-ext { max-width: 44%; }
+.vault-info .save-meta { margin-top: 3px; }
+.quick-restore { max-width: 245px; }
+@media (max-width: 1050px) {
+  .save-row .row-actions { gap: 11px; }
+  .quick-restore { max-width: 200px; }
+}
 .safety-note {
   margin: 8px 10px;
   font-size: 13px;
