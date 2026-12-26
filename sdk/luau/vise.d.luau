@@ -8871,6 +8871,165 @@ type ViseWeaponApi = {
     is_registered: (key: number | string) -> boolean,
     registered_count: () -> number,
     list_registered: () -> { ViseWeaponRegistration },
+    -- Live CWeaponInfo overrides belong to the script instance that set them.
+    tuning: ViseWeaponTuningApi,
+}
+
+type ViseTimecycleModifier = {
+    name_hash: number,
+    index: number,
+    var_count: number,
+    flags: number,
+    priority: number,
+    curve_index: number,
+    strength_scale: number,
+    child_count: number,
+}
+
+type ViseTimecycleActiveModifier = {
+    name_hash: number,
+    modifier_index: number,
+    strength: number,
+    priority: number,
+    flags: number,
+    -- 0 = extra pass, 1 = main pass.
+    pass: number,
+    is_vise_layer: boolean,
+}
+
+type ViseTimecycleScriptState = {
+    script_modifier_index: number,
+    script_modifier_hash: number,
+    script_modifier_strength: number,
+    transition_modifier_index: number,
+    transition_modifier_hash: number,
+    transition_strength: number,
+    transition_rate: number,
+    transitioning_out: boolean,
+    interior_blend: number,
+    global_modifier_scale: number,
+}
+
+type ViseTimecycleVar = {
+    name_hash: number,
+    index: number,
+    blend_type: number,
+    default_value: number,
+    game_value: number,
+    effective_value: number,
+    overridden: boolean,
+}
+
+-- Supply a modifier name or JOAAT32 hash in modifier or name.
+type ViseTimecyclePush = {
+    -- 1..63 byte layer id owned by this script.
+    id: string,
+    -- Strength in [0, 10].
+    strength: number,
+    fade_seconds: number?,
+    -- Omitted uses the modifier's built-in priority.
+    priority: number?,
+    layer_order: number?,
+} & ({ modifier: number | string } | { name: number | string })
+
+-- Supply a variable name, friendly alias, or JOAAT32 hash in var or name.
+type ViseTimecycleVarOverride = {
+    id: string,
+    value: number,
+    -- Blend factor in [0, 1]. Defaults to 1.
+    alpha: number?,
+    fade_seconds: number?,
+    -- 0 replace, 1 add, 2 multiply, 3 min, 4 max. `blend_mode` is an alias.
+    blend: number?,
+    blend_mode: number?,
+    priority: number?,
+} & ({ var: number | string } | { name: number | string })
+
+type ViseTimecycleStats = {
+    loaded_modifiers: number,
+    loaded_vars: number,
+    active_game_modifiers: number,
+    active_vise_modifiers: number,
+    active_var_overrides: number,
+    declarative_presets: number,
+    hook_installed: number,
+    frames_processed: number,
+    modifiers_pushed: number,
+    var_writes: number,
+    faults: number,
+}
+
+type ViseTimecycleApi = {
+    -- True once the 1.0.2.1 atmosphere image is bound.
+    is_available: () -> boolean,
+    -- "ready", "armed", "offline", "prologue_mismatch", "faulted", "shutdown", or "unbound".
+    status: () -> string,
+    -- Nil when the bridge is unbound.
+    get_script_state: () -> ViseTimecycleScriptState?,
+    -- Name or JOAAT32 hash. Nil when missing or unbound.
+    find_modifier: (key: number | string) -> ViseTimecycleModifier?,
+    list_modifiers: () -> { ViseTimecycleModifier },
+    list_active_modifiers: () -> { ViseTimecycleActiveModifier },
+    -- Name, alias, or JOAAT32 hash. Nil when missing or unbound.
+    get_var: (key: number | string) -> ViseTimecycleVar?,
+    -- Reload removes the outgoing script's layers on success and only the candidate's on failure.
+    set_var: (opts: ViseTimecycleVarOverride) -> (boolean, string?),
+    -- Omitting var removes every variable in the layer.
+    reset_var: (id: string, var: (number | string)?, fade_seconds: number?) -> (boolean, string?),
+    push_modifier: (opts: ViseTimecyclePush) -> (boolean, string?),
+    remove_modifier: (id: string, fade_seconds: number?) -> (boolean, string?),
+    -- fade_seconds omitted uses the preset's own fade.
+    apply_preset: (json: string, fade_seconds: number?) -> (boolean, string?),
+    clear: () -> (boolean, string?),
+    stats: () -> ViseTimecycleStats,
+}
+
+type ViseWeaponTuningScalar = "f32" | "u32" | "i32"
+
+type ViseWeaponTuningField = {
+    field_id: number,
+    scalar: ViseWeaponTuningScalar,
+    scalar_type: number,
+    target_block: number,
+    byte_offset: number,
+    flags: number,
+    min_value: number,
+    max_value: number,
+    name: string,
+}
+
+type ViseWeaponTuningValue = {
+    scalar: ViseWeaponTuningScalar,
+    scalar_type: number,
+    value: number,
+}
+
+type ViseWeaponTuningStats = {
+    available: boolean,
+    weapons_discovered: number,
+    active_overrides: number,
+    tracked_slots: number,
+    active_owners: number,
+    reads: number,
+    writes: number,
+    restores: number,
+    faults: number,
+}
+
+type ViseWeaponTuningApi = {
+    is_available: () -> boolean,
+    -- Nil when the weapon or field is absent, or the bridge is unbound.
+    get_field: (weapon: number | string, field: number | string) -> ViseWeaponTuningValue?,
+    get_original_field: (weapon: number | string, field: number | string) -> ViseWeaponTuningValue?,
+    -- Set clamp to true to limit a representable scalar to the field bounds.
+    -- Unload removes this script's overrides. A failed reload preserves the running script.
+    set_field: (weapon: number | string, field: number | string, value: number, clamp: boolean?) -> (boolean, string?),
+    reset_field: (weapon: number | string, field: number | string) -> (boolean, string?),
+    clear: () -> (boolean, string?),
+    list_fields: () -> { ViseWeaponTuningField },
+    find_field: (name: string) -> ViseWeaponTuningField?,
+    list_weapons: () -> { number },
+    stats: () -> ViseWeaponTuningStats,
 }
 
 type ViseScreenExportOptions = {
@@ -8951,6 +9110,7 @@ type ViseApi = {
     anim: ViseAnimApi,
     vehicle_addons: ViseVehicleAddonsApi,
     modshop: ViseModshopApi,
+    timecycle: ViseTimecycleApi,
     vehicle: ViseVehicleApi,
     shop: ViseShopApi,
     item: ViseItemApi,

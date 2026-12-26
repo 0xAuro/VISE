@@ -1,9 +1,10 @@
-// Test fixture: stand-in `vise_core.dll` / `libvise_core.so` exporting the
-// size-safe pull getters `vise_core_get_modshop_api_v1` and
-// `vise_core_get_vehicle_durability_api_v1` for offline Luau ecosystem tests.
+// Stand-in vise_core.dll / libvise_core.so for offline Luau tests of the
+// size-checked ModShop, durability, story, TimeCycle and weapon tuning APIs.
 
 #include <vise/modshop_tables.hpp>
+#include <vise/timecycle.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise/weapon_tuning.hpp>
 #include <vise_story_script.h>
 
 #include <algorithm>
@@ -98,6 +99,64 @@ struct FakeCoreState {
     uint64_t glass_kept = 0u;
     uint64_t ejections = 0u;
     uint64_t ejections_blocked = 0u;
+
+    bool timecycle_enabled = true;
+    bool timecycle_available = true;
+    uint32_t timecycle_api_size = static_cast<uint32_t>(sizeof(vise_timecycle_api_v1));
+    uint32_t timecycle_version = VISE_TIMECYCLE_API_VERSION;
+    std::string timecycle_status = "ready";
+    struct TcModifier {
+        std::string name;
+        uint32_t hash = 0u;
+        int32_t index = 0;
+        float strength_scale = 1.0f;
+    };
+    struct TcVar {
+        std::string name;
+        uint32_t hash = 0u;
+        uint32_t index = 0u;
+        float game_value = 0.0f;
+    };
+    struct TcLayer {
+        uint64_t owner = 0u;
+        std::string id;
+        std::string modifier;
+        uint32_t hash = 0u;
+        float strength = 0.0f;
+    };
+    struct TcOverride {
+        uint64_t owner = 0u;
+        std::string id;
+        uint32_t hash = 0u;
+        float value = 0.0f;
+        float alpha = 1.0f;
+        uint32_t blend = VISE_TC_BLEND_REPLACE;
+    };
+    struct TcPreset {
+        uint64_t owner = 0u;
+        std::string json;
+    };
+    std::vector<TcModifier> tc_modifiers;
+    std::vector<TcVar> tc_vars;
+    std::vector<TcLayer> tc_layers;
+    std::vector<TcOverride> tc_overrides;
+    std::vector<TcPreset> tc_presets;
+    vise_timecycle_script_state_v1 tc_script{};
+    uint32_t timecycle_clear_owner_calls = 0u;
+
+    bool weapon_tuning_enabled = true;
+    bool weapon_tuning_available = true;
+    uint32_t weapon_tuning_api_size = static_cast<uint32_t>(sizeof(vise_weapon_tuning_api_v1));
+    uint32_t weapon_tuning_version = VISE_WEAPON_TUNING_API_VERSION;
+    std::vector<uint32_t> weapon_hashes;
+    struct WtOverride {
+        uint64_t owner = 0u;
+        uint32_t weapon = 0u;
+        uint32_t field = 0u;
+        double value = 0.0;
+    };
+    std::vector<WtOverride> weapon_overrides;
+    uint32_t weapon_tuning_clear_owner_calls = 0u;
 
     bool story_enabled = true;
     uint32_t story_api_size = static_cast<uint32_t>(sizeof(vise_story_script_api_v1));
@@ -624,6 +683,601 @@ vise_story_result VISE_CALL story_status(void* ctx, uint32_t request_id, uint32_
     return st.status_result;
 }
 
+std::size_t bounded_id_len(const char* id) noexcept;
+
+const vise_weapon_tuning_field_desc_v1* tuning_fields(uint32_t& count) noexcept
+{
+    static const vise_weapon_tuning_field_desc_v1 kFields[] = {
+        {static_cast<uint32_t>(sizeof(vise_weapon_tuning_field_desc_v1)),
+         VISE_WEAPON_FIELD_DAMAGE, VISE_WEAPON_TUNING_SCALAR_F32,
+         VISE_WEAPON_TUNING_TARGET_AMMO_SPEC, vise::core::kWeaponTuningAmmoSpecDamageOffset,
+         VISE_WEAPON_TUNING_DESC_FLAG_OPTIONAL_SUBSTRUCT, 0.0, 100000.0,
+         "damage"},
+        {static_cast<uint32_t>(sizeof(vise_weapon_tuning_field_desc_v1)),
+         VISE_WEAPON_FIELD_CLIP_SIZE, VISE_WEAPON_TUNING_SCALAR_I32,
+         VISE_WEAPON_TUNING_TARGET_CLIP_ENTRY, vise::core::kWeaponTuningClipEntrySizeOffset,
+         VISE_WEAPON_TUNING_DESC_FLAG_OPTIONAL_SUBSTRUCT, 0.0, 10000.0,
+         "clip_size"},
+        {static_cast<uint32_t>(sizeof(vise_weapon_tuning_field_desc_v1)),
+         VISE_WEAPON_FIELD_FIRE_TYPE, VISE_WEAPON_TUNING_SCALAR_U32,
+         VISE_WEAPON_TUNING_TARGET_AMMO_SPEC, vise::core::kWeaponTuningAmmoSpecFireTypeOffset,
+         VISE_WEAPON_TUNING_DESC_FLAG_OPTIONAL_SUBSTRUCT, 0.0, 4.0,
+         "fire_type"},
+    };
+    count = 3u;
+    return kFields;
+}
+
+bool weapon_known(const FakeCoreState& st, uint32_t weapon)
+{
+    return std::find(st.weapon_hashes.begin(), st.weapon_hashes.end(), weapon) !=
+           st.weapon_hashes.end();
+}
+
+double weapon_original(uint32_t field)
+{
+    if (field == VISE_WEAPON_FIELD_CLIP_SIZE)
+        return 12.0;
+    if (field == VISE_WEAPON_FIELD_FIRE_TYPE)
+        return 1.0;
+    return 12.5;
+}
+
+int32_t VISE_CALL tc_is_available(void* ctx)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.timecycle_available ? 1 : 0;
+}
+
+vise_status_t VISE_CALL tc_status(void* ctx, char* out_buf, uint32_t buf_cap)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    copy_cstr(out_buf, buf_cap, st.timecycle_status);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_get_script_state(void* ctx, vise_timecycle_script_state_v1* out)
+{
+    if (!out || out->size < sizeof(vise_timecycle_script_state_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint32_t size = out->size;
+    *out = st.tc_script;
+    out->size = size;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_find_modifier(void* ctx, uint32_t name_hash, const char* name_or_null,
+                                         vise_timecycle_modifier_info_v1* out)
+{
+    if (!out || out->size < sizeof(vise_timecycle_modifier_info_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const std::string name = name_or_null ? name_or_null : "";
+    for (const auto& mod : st.tc_modifiers) {
+        if ((!name.empty() && mod.name == name) || (name.empty() && mod.hash == name_hash)) {
+            const uint32_t size = out->size;
+            *out = {};
+            out->size = size;
+            out->name_hash = mod.hash;
+            out->index = mod.index;
+            out->strength_scale = mod.strength_scale;
+            out->var_count = 2u;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t VISE_CALL tc_list_modifiers(void* ctx, vise_timecycle_modifier_info_v1* out,
+                                          uint32_t cap, uint32_t* out_count)
+{
+    if (!out_count)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    *out_count = static_cast<uint32_t>(st.tc_modifiers.size());
+    if (cap == 0u)
+        return VISE_OK;
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t n = std::min(cap, *out_count);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (out[i].size < sizeof(vise_timecycle_modifier_info_v1))
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t size = out[i].size;
+        out[i] = {};
+        out[i].size = size;
+        out[i].name_hash = st.tc_modifiers[i].hash;
+        out[i].index = st.tc_modifiers[i].index;
+        out[i].strength_scale = st.tc_modifiers[i].strength_scale;
+    }
+    *out_count = n;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_list_active(void* ctx, vise_timecycle_active_entry_v1* out, uint32_t cap,
+                                       uint32_t* out_count)
+{
+    if (!out_count)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    *out_count = static_cast<uint32_t>(st.tc_layers.size());
+    if (cap == 0u)
+        return VISE_OK;
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t n = std::min(cap, *out_count);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (out[i].size < sizeof(vise_timecycle_active_entry_v1))
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t size = out[i].size;
+        out[i] = {};
+        out[i].size = size;
+        out[i].name_hash = st.tc_layers[i].hash;
+        out[i].strength = st.tc_layers[i].strength;
+        out[i].is_vise_layer = 1u;
+        out[i].pass = 1u;
+    }
+    *out_count = n;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_get_var(void* ctx, uint32_t var_hash, const char* name_or_null,
+                                   vise_timecycle_var_info_v1* out)
+{
+    if (!out || out->size < sizeof(vise_timecycle_var_info_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const std::string name = name_or_null ? name_or_null : "";
+    const FakeCoreState::TcVar* found = nullptr;
+    for (const auto& var : st.tc_vars) {
+        if ((!name.empty() && var.name == name) || (name.empty() && var.hash == var_hash))
+            found = &var;
+    }
+    if (!found)
+        return VISE_ERR_NOT_FOUND;
+    float effective = found->game_value;
+    uint8_t overridden = 0u;
+    for (const auto& ov : st.tc_overrides) {
+        if (ov.hash != found->hash)
+            continue;
+        float target = ov.value;
+        switch (ov.blend) {
+        case VISE_TC_BLEND_ADD: target = effective + ov.value; break;
+        case VISE_TC_BLEND_MULTIPLY: target = effective * ov.value; break;
+        case VISE_TC_BLEND_MIN: target = std::min(effective, ov.value); break;
+        case VISE_TC_BLEND_MAX: target = std::max(effective, ov.value); break;
+        }
+        effective += (target - effective) * ov.alpha;
+        overridden = 1u;
+    }
+    const uint32_t size = out->size;
+    *out = {};
+    out->size = size;
+    out->name_hash = found->hash;
+    out->index = found->index;
+    out->default_value = found->game_value;
+    out->game_value = found->game_value;
+    out->effective_value = effective;
+    out->overridden = overridden;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_push_modifier(void* ctx, uint64_t owner_tag,
+                                         const vise_timecycle_modifier_push_v1* req)
+{
+    if (!req || req->size < sizeof(vise_timecycle_modifier_push_v1) || owner_tag == 0u)
+        return VISE_ERR_INVALID_ARG;
+    const std::size_t id_len = bounded_id_len(req->id);
+    if (id_len == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const std::string modifier = req->modifier_name ? req->modifier_name : "";
+    uint32_t hash = req->modifier_hash;
+    bool known = false;
+    for (const auto& mod : st.tc_modifiers) {
+        if ((!modifier.empty() && mod.name == modifier) ||
+            (modifier.empty() && mod.hash == req->modifier_hash)) {
+            known = true;
+            hash = mod.hash;
+        }
+    }
+    if (!known)
+        return VISE_ERR_NOT_FOUND;
+    const std::string id(req->id, id_len);
+    for (auto& layer : st.tc_layers) {
+        if (layer.owner == owner_tag && layer.id == id) {
+            layer.modifier = modifier;
+            layer.hash = hash;
+            layer.strength = req->strength;
+            return VISE_OK;
+        }
+    }
+    st.tc_layers.push_back(FakeCoreState::TcLayer{owner_tag, id, modifier, hash, req->strength});
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_remove_modifier(void* ctx, uint64_t owner_tag, const char* id,
+                                           float)
+{
+    if (!id || id[0] == '\0' || owner_tag == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto before = st.tc_layers.size();
+    st.tc_layers.erase(std::remove_if(st.tc_layers.begin(), st.tc_layers.end(),
+                                      [&](const FakeCoreState::TcLayer& layer) {
+                                          return layer.owner == owner_tag && layer.id == id;
+                                      }),
+                       st.tc_layers.end());
+    return st.tc_layers.size() == before ? VISE_ERR_NOT_FOUND : VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_set_var(void* ctx, uint64_t owner_tag,
+                                   const vise_timecycle_var_override_v1* req)
+{
+    if (!req || req->size < sizeof(vise_timecycle_var_override_v1) || owner_tag == 0u)
+        return VISE_ERR_INVALID_ARG;
+    const std::size_t id_len = bounded_id_len(req->id);
+    if (id_len == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const std::string var = req->var_name ? req->var_name : "";
+    uint32_t hash = req->var_hash;
+    bool known = false;
+    for (const auto& row : st.tc_vars) {
+        if ((!var.empty() && row.name == var) || (var.empty() && row.hash == req->var_hash)) {
+            known = true;
+            hash = row.hash;
+        }
+    }
+    if (!known)
+        return VISE_ERR_NOT_FOUND;
+    const std::string id(req->id, id_len);
+    for (auto& ov : st.tc_overrides) {
+        if (ov.owner == owner_tag && ov.id == id && ov.hash == hash) {
+            ov.value = req->value;
+            ov.alpha = req->alpha;
+            ov.blend = req->blend_mode;
+            return VISE_OK;
+        }
+    }
+    st.tc_overrides.push_back(
+        {owner_tag, id, hash, req->value, req->alpha, req->blend_mode});
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_remove_var(void* ctx, uint64_t owner_tag, const char* id,
+                                      uint32_t var_hash, const char* var_name_or_null, float)
+{
+    if (!id || id[0] == '\0' || owner_tag == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (var_name_or_null) {
+        const auto row = std::find_if(st.tc_vars.begin(), st.tc_vars.end(),
+                                      [&](const auto& v) { return v.name == var_name_or_null; });
+        if (row == st.tc_vars.end())
+            return VISE_ERR_NOT_FOUND;
+        var_hash = row->hash;
+    }
+    const auto before = st.tc_overrides.size();
+    std::erase_if(st.tc_overrides, [&](const auto& ov) {
+        return ov.owner == owner_tag && ov.id == id && (var_hash == 0u || ov.hash == var_hash);
+    });
+    return st.tc_overrides.size() == before ? VISE_ERR_NOT_FOUND : VISE_OK;
+}
+
+vise_status_t VISE_CALL tc_apply_preset(void* ctx, uint64_t owner_tag, const char* json_utf8,
+                                        uint32_t json_len, float, char* out_error,
+                                        uint32_t error_cap)
+{
+    if (!json_utf8 || json_len == 0u || owner_tag == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (json_utf8[0] != '{' || json_utf8[json_len - 1u] != '}') {
+        copy_cstr(out_error, error_cap, "invalid_json");
+        return VISE_ERR_INVALID_ARG;
+    }
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.tc_presets.push_back(
+        FakeCoreState::TcPreset{owner_tag, std::string(json_utf8, json_utf8 + json_len)});
+    return VISE_OK;
+}
+
+uint32_t VISE_CALL tc_clear_owner(void* ctx, uint64_t owner_tag)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    ++st.timecycle_clear_owner_calls;
+    uint32_t removed = 0u;
+    const auto drop = [&](auto& rows) {
+        const auto before = rows.size();
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [&](const auto& row) { return row.owner == owner_tag; }),
+                   rows.end());
+        removed += static_cast<uint32_t>(before - rows.size());
+    };
+    drop(st.tc_layers);
+    drop(st.tc_overrides);
+    drop(st.tc_presets);
+    return removed;
+}
+
+vise_status_t VISE_CALL tc_stats(void* ctx, vise_timecycle_stats_v1* out)
+{
+    if (!out || out->size < sizeof(vise_timecycle_stats_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint32_t size = out->size;
+    *out = {};
+    out->size = size;
+    out->loaded_modifiers = static_cast<uint32_t>(st.tc_modifiers.size());
+    out->loaded_vars = static_cast<uint32_t>(st.tc_vars.size());
+    out->active_vise_modifiers = static_cast<uint32_t>(st.tc_layers.size());
+    out->active_var_overrides = static_cast<uint32_t>(st.tc_overrides.size());
+    // Script presets do not count toward owner-zero declarative presets.
+    out->hook_installed = 1u;
+    return VISE_OK;
+}
+
+int32_t VISE_CALL wt_is_available(void* ctx)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.weapon_tuning_available ? 1 : 0;
+}
+
+vise_status_t VISE_CALL wt_list_fields(void* ctx, vise_weapon_tuning_field_desc_v1* out,
+                                       uint32_t cap, uint32_t* out_count)
+{
+    (void)ctx;
+    if (!out_count)
+        return VISE_ERR_INVALID_ARG;
+    uint32_t total = 0u;
+    const auto* fields = tuning_fields(total);
+    *out_count = total;
+    if (cap == 0u)
+        return VISE_OK;
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t n = std::min(cap, total);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (out[i].size < sizeof(vise_weapon_tuning_field_desc_v1))
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t size = out[i].size;
+        out[i] = fields[i];
+        out[i].size = size;
+    }
+    *out_count = n;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL wt_find_field(void* ctx, const char* name,
+                                      vise_weapon_tuning_field_desc_v1* out)
+{
+    (void)ctx;
+    if (!name || !out || out->size < sizeof(vise_weapon_tuning_field_desc_v1))
+        return VISE_ERR_INVALID_ARG;
+    uint32_t total = 0u;
+    const auto* fields = tuning_fields(total);
+    for (uint32_t i = 0u; i < total; ++i) {
+        if (std::strcmp(fields[i].name, name) == 0) {
+            const uint32_t size = out->size;
+            *out = fields[i];
+            out->size = size;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t VISE_CALL wt_list_weapons(void* ctx, uint32_t* out_hashes, uint32_t cap,
+                                        uint32_t* out_count)
+{
+    if (!out_count)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    *out_count = static_cast<uint32_t>(st.weapon_hashes.size());
+    if (cap == 0u)
+        return VISE_OK;
+    if (!out_hashes)
+        return VISE_ERR_INVALID_ARG;
+    const uint32_t n = std::min(cap, *out_count);
+    for (uint32_t i = 0u; i < n; ++i)
+        out_hashes[i] = st.weapon_hashes[i];
+    *out_count = n;
+    return VISE_OK;
+}
+
+bool fill_tuning_out(uint32_t field, double number, vise_weapon_tuning_value_v1* out)
+{
+    uint32_t total = 0u;
+    const auto* fields = tuning_fields(total);
+    const vise_weapon_tuning_field_desc_v1* desc = nullptr;
+    for (uint32_t i = 0u; i < total; ++i) {
+        if (fields[i].field_id == field)
+            desc = &fields[i];
+    }
+    if (!desc)
+        return false;
+    const uint32_t size = out->size;
+    *out = {};
+    out->size = size;
+    out->scalar_type = desc->scalar_type;
+    if (desc->scalar_type == VISE_WEAPON_TUNING_SCALAR_F32)
+        out->f32_value = static_cast<float>(number);
+    else if (desc->scalar_type == VISE_WEAPON_TUNING_SCALAR_I32)
+        out->i32_value = static_cast<int32_t>(number);
+    else
+        out->u32_value = static_cast<uint32_t>(number);
+    return true;
+}
+
+double effective_weapon_value(const FakeCoreState& st, uint32_t weapon, uint32_t field)
+{
+    double value = weapon_original(field);
+    for (const auto& ov : st.weapon_overrides) {
+        if (ov.weapon == weapon && ov.field == field)
+            value = ov.value;
+    }
+    return value;
+}
+
+vise_status_t VISE_CALL wt_get_field(void* ctx, uint32_t weapon_hash, uint32_t field_id,
+                                     vise_weapon_tuning_value_v1* out)
+{
+    if (!out || out->size < sizeof(vise_weapon_tuning_value_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!weapon_known(st, weapon_hash))
+        return VISE_ERR_NOT_FOUND;
+    if (!fill_tuning_out(field_id, effective_weapon_value(st, weapon_hash, field_id), out))
+        return VISE_ERR_NOT_FOUND;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL wt_get_original(void* ctx, uint32_t weapon_hash, uint32_t field_id,
+                                        vise_weapon_tuning_value_v1* out)
+{
+    if (!out || out->size < sizeof(vise_weapon_tuning_value_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!weapon_known(st, weapon_hash))
+        return VISE_ERR_NOT_FOUND;
+    if (!fill_tuning_out(field_id, weapon_original(field_id), out))
+        return VISE_ERR_NOT_FOUND;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL wt_set_field(void* ctx, uint64_t owner_id, uint32_t weapon_hash,
+                                     uint32_t field_id, const vise_weapon_tuning_value_v1* value,
+                                     uint32_t flags)
+{
+    if (!value || value->size < sizeof(vise_weapon_tuning_value_v1) || owner_id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    uint32_t total = 0u;
+    const auto* fields = tuning_fields(total);
+    const vise_weapon_tuning_field_desc_v1* desc = nullptr;
+    for (uint32_t i = 0u; i < total; ++i) {
+        if (fields[i].field_id == field_id)
+            desc = &fields[i];
+    }
+    if (!desc)
+        return VISE_ERR_NOT_FOUND;
+    if (desc->scalar_type != value->scalar_type)
+        return VISE_ERR_INVALID_ARG;
+    double number = static_cast<double>(value->f32_value);
+    if (desc->scalar_type == VISE_WEAPON_TUNING_SCALAR_I32)
+        number = static_cast<double>(value->i32_value);
+    else if (desc->scalar_type == VISE_WEAPON_TUNING_SCALAR_U32)
+        number = static_cast<double>(value->u32_value);
+    if (number < desc->min_value || number > desc->max_value) {
+        if ((flags & VISE_WEAPON_TUNING_SET_CLAMP) == 0u)
+            return VISE_ERR_INVALID_ARG;
+        if (number < desc->min_value)
+            number = desc->min_value;
+        if (number > desc->max_value)
+            number = desc->max_value;
+    }
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!weapon_known(st, weapon_hash))
+        return VISE_ERR_NOT_FOUND;
+    // Core promotes a repeat writer to the top of the override stack.
+    std::erase_if(st.weapon_overrides, [&](const auto& ov) {
+        return ov.owner == owner_id && ov.weapon == weapon_hash && ov.field == field_id;
+    });
+    st.weapon_overrides.push_back(FakeCoreState::WtOverride{owner_id, weapon_hash, field_id, number});
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL wt_reset_field(void* ctx, uint64_t owner_id, uint32_t weapon_hash,
+                                       uint32_t field_id)
+{
+    if (owner_id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto before = st.weapon_overrides.size();
+    st.weapon_overrides.erase(
+        std::remove_if(st.weapon_overrides.begin(), st.weapon_overrides.end(),
+                       [&](const FakeCoreState::WtOverride& ov) {
+                           return ov.owner == owner_id && ov.weapon == weapon_hash &&
+                                  ov.field == field_id;
+                       }),
+        st.weapon_overrides.end());
+    return st.weapon_overrides.size() == before ? VISE_ERR_NOT_FOUND : VISE_OK;
+}
+
+uint32_t VISE_CALL wt_clear_owner(void* ctx, uint64_t owner_id)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    ++st.weapon_tuning_clear_owner_calls;
+    const auto before = st.weapon_overrides.size();
+    st.weapon_overrides.erase(
+        std::remove_if(st.weapon_overrides.begin(), st.weapon_overrides.end(),
+                       [&](const FakeCoreState::WtOverride& ov) { return ov.owner == owner_id; }),
+        st.weapon_overrides.end());
+    return static_cast<uint32_t>(before - st.weapon_overrides.size());
+}
+
+uint32_t VISE_CALL wt_reset_all(void* ctx)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto n = static_cast<uint32_t>(st.weapon_overrides.size());
+    st.weapon_overrides.clear();
+    return n;
+}
+
+vise_status_t VISE_CALL wt_stats(void* ctx, vise_weapon_tuning_stats_v1* out)
+{
+    if (!out || out->size < sizeof(vise_weapon_tuning_stats_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint32_t size = out->size;
+    *out = {};
+    out->size = size;
+    out->available = st.weapon_tuning_available ? 1 : 0;
+    out->weapons_discovered = static_cast<uint32_t>(st.weapon_hashes.size());
+    out->active_overrides = static_cast<uint32_t>(st.weapon_overrides.size());
+    std::set<std::pair<uint32_t, uint32_t>> slots;
+    std::set<uint64_t> owners;
+    for (const auto& ov : st.weapon_overrides) {
+        slots.emplace(ov.weapon, ov.field);
+        owners.insert(ov.owner);
+    }
+    out->tracked_slots = static_cast<uint32_t>(slots.size());
+    out->active_owners = static_cast<uint32_t>(owners.size());
+    return VISE_OK;
+}
+
+std::size_t bounded_id_len(const char* id) noexcept
+{
+    if (!id)
+        return 0u;
+    std::size_t len = 0u;
+    while (len < VISE_TIMECYCLE_ID_MAX && id[len] != '\0')
+        ++len;
+    return len >= VISE_TIMECYCLE_ID_MAX ? 0u : len;
+}
+
 } // namespace
 
 extern "C" {
@@ -721,6 +1375,26 @@ FAKE_CORE_EXPORT void VISE_CALL fake_core_reset(void)
     st.glass_kept = 0u;
     st.ejections = 0u;
     st.ejections_blocked = 0u;
+
+    st.timecycle_enabled = true;
+    st.timecycle_available = true;
+    st.timecycle_api_size = static_cast<uint32_t>(sizeof(vise_timecycle_api_v1));
+    st.timecycle_version = VISE_TIMECYCLE_API_VERSION;
+    st.timecycle_status = "ready";
+    st.tc_modifiers.clear();
+    st.tc_vars.clear();
+    st.tc_layers.clear();
+    st.tc_overrides.clear();
+    st.tc_presets.clear();
+    st.tc_script = {};
+    st.timecycle_clear_owner_calls = 0u;
+    st.weapon_tuning_enabled = true;
+    st.weapon_tuning_available = true;
+    st.weapon_tuning_api_size = static_cast<uint32_t>(sizeof(vise_weapon_tuning_api_v1));
+    st.weapon_tuning_version = VISE_WEAPON_TUNING_API_VERSION;
+    st.weapon_hashes.clear();
+    st.weapon_overrides.clear();
+    st.weapon_tuning_clear_owner_calls = 0u;
 
     st.story_enabled = true;
     st.story_api_size = static_cast<uint32_t>(sizeof(vise_story_script_api_v1));
@@ -984,6 +1658,202 @@ FAKE_CORE_EXPORT int32_t VISE_CALL fake_core_modshop_part_price(const char* id)
             return static_cast<int32_t>(p.price);
     }
     return -1;
+}
+
+FAKE_CORE_EXPORT int VISE_CALL vise_core_get_timecycle_api_v1(void* out_api, uint32_t api_size)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.timecycle_enabled || !out_api ||
+        api_size < offsetof(vise_timecycle_api_v1, ctx) + sizeof(void*)) {
+        return 0;
+    }
+    vise_timecycle_api_v1 live{};
+    live.size = st.timecycle_api_size;
+    live.version = st.timecycle_version;
+    live.ctx = &st;
+    live.is_available = &tc_is_available;
+    live.status = &tc_status;
+    live.get_script_state = &tc_get_script_state;
+    live.find_modifier = &tc_find_modifier;
+    live.list_modifiers = &tc_list_modifiers;
+    live.list_active_modifiers = &tc_list_active;
+    live.get_var = &tc_get_var;
+    live.push_modifier = &tc_push_modifier;
+    live.remove_modifier = &tc_remove_modifier;
+    live.set_var_override = &tc_set_var;
+    live.remove_var_override = &tc_remove_var;
+    live.apply_preset_json = &tc_apply_preset;
+    live.clear_owner = &tc_clear_owner;
+    live.stats = &tc_stats;
+    const uint32_t max_copy = std::min<uint32_t>(api_size, static_cast<uint32_t>(sizeof(live)));
+    const uint32_t copy_bytes = std::min<uint32_t>(max_copy, live.size);
+    std::memcpy(out_api, &live, copy_bytes);
+    std::memcpy(out_api, &copy_bytes, sizeof(copy_bytes));
+    return 1;
+}
+
+FAKE_CORE_EXPORT int VISE_CALL vise_core_get_weapon_tuning_api_v1(void* out_api, uint32_t api_size)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.weapon_tuning_enabled || !out_api ||
+        api_size < offsetof(vise_weapon_tuning_api_v1, ctx) + sizeof(void*)) {
+        return 0;
+    }
+    vise_weapon_tuning_api_v1 live{};
+    live.size = st.weapon_tuning_api_size;
+    live.version = st.weapon_tuning_version;
+    live.ctx = &st;
+    live.is_available = &wt_is_available;
+    live.list_fields = &wt_list_fields;
+    live.find_field = &wt_find_field;
+    live.list_weapons = &wt_list_weapons;
+    live.get_field = &wt_get_field;
+    live.get_original_field = &wt_get_original;
+    live.set_field = &wt_set_field;
+    live.reset_field = &wt_reset_field;
+    live.clear_owner = &wt_clear_owner;
+    live.reset_all = &wt_reset_all;
+    live.stats = &wt_stats;
+    const uint32_t max_copy = std::min<uint32_t>(api_size, static_cast<uint32_t>(sizeof(live)));
+    const uint32_t copy_bytes = std::min<uint32_t>(max_copy, live.size);
+    std::memcpy(out_api, &live, copy_bytes);
+    std::memcpy(out_api, &copy_bytes, sizeof(copy_bytes));
+    return 1;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_timecycle_config(int enabled, int available,
+                                                               uint32_t api_size, uint32_t version,
+                                                               const char* status_text)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.timecycle_enabled = enabled != 0;
+    st.timecycle_available = available != 0;
+    st.timecycle_api_size = api_size;
+    st.timecycle_version = version;
+    st.timecycle_status = status_text ? status_text : "ready";
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_seed_timecycle(const char* modifier, uint32_t mod_hash,
+                                                         const char* var_name, uint32_t var_hash,
+                                                         float game_value)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (modifier && modifier[0] != '\0') {
+        FakeCoreState::TcModifier row{};
+        row.name = modifier;
+        row.hash = mod_hash;
+        row.index = static_cast<int32_t>(st.tc_modifiers.size());
+        st.tc_modifiers.push_back(std::move(row));
+    }
+    if (var_name && var_name[0] != '\0') {
+        FakeCoreState::TcVar row{};
+        row.name = var_name;
+        row.hash = var_hash;
+        row.index = static_cast<uint32_t>(st.tc_vars.size());
+        row.game_value = game_value;
+        st.tc_vars.push_back(std::move(row));
+    }
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_timecycle_script(int32_t index, uint32_t hash,
+                                                               float strength)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.tc_script.size = static_cast<uint32_t>(sizeof(st.tc_script));
+    st.tc_script.script_modifier_index = index;
+    st.tc_script.script_modifier_hash = hash;
+    st.tc_script.script_modifier_strength = strength;
+    st.tc_script.transition_modifier_index = -1;
+    st.tc_script.global_modifier_scale = 1.0f;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_timecycle_layer_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.tc_layers.size());
+}
+
+FAKE_CORE_EXPORT float VISE_CALL fake_core_timecycle_layer_strength(const char* id)
+{
+    if (!id)
+        return -1.0f;
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    float strength = -1.0f;
+    for (const auto& layer : st.tc_layers) {
+        if (layer.id == id)
+            strength = layer.strength;
+    }
+    return strength;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_timecycle_override_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.tc_overrides.size());
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_timecycle_preset_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.tc_presets.size());
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_timecycle_clear_owner_calls(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.timecycle_clear_owner_calls;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_weapon_tuning_config(int enabled, int available,
+                                                                    uint32_t api_size,
+                                                                    uint32_t version)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.weapon_tuning_enabled = enabled != 0;
+    st.weapon_tuning_available = available != 0;
+    st.weapon_tuning_api_size = api_size;
+    st.weapon_tuning_version = version;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_seed_weapon(uint32_t hash)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.weapon_hashes.push_back(hash);
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_weapon_override_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.weapon_overrides.size());
+}
+
+FAKE_CORE_EXPORT double VISE_CALL fake_core_weapon_field_value(uint32_t weapon, uint32_t field)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!weapon_known(st, weapon))
+        return -1.0;
+    return effective_weapon_value(st, weapon, field);
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_weapon_tuning_clear_owner_calls(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.weapon_tuning_clear_owner_calls;
 }
 
 } // extern "C"

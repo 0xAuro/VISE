@@ -22,7 +22,9 @@
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
 #include <vise/modshop_tables.hpp>
+#include <vise/timecycle.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise/weapon_tuning.hpp>
 #include <vise_story_script.h>
 #include "../src/vehicle_addons.hpp"
 #include "../src/weapon_catalog_runtime.hpp"
@@ -21194,6 +21196,300 @@ private:
 #endif
 };
 
+bool timecycle_weapon_tuning_tests()
+{
+    {
+        Host offline;
+        CHECK(offline.start());
+        constexpr std::string_view kOffline = R"(
+            assert(vise.timecycle.is_available() == false)
+            assert(vise.timecycle.status() == "unbound")
+            assert(vise.timecycle.get_script_state() == nil)
+            assert(vise.timecycle.find_modifier("underwater") == nil)
+            assert(#vise.timecycle.list_modifiers() == 0)
+            assert(#vise.timecycle.list_active_modifiers() == 0)
+            assert(vise.timecycle.get_var("fog") == nil)
+            local ok, err = vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 1 })
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.timecycle.set_var({ id = "mood", var = "fog", value = 0.2 })
+            assert(ok == false and err == "unavailable")
+            ok, err = vise.timecycle.clear()
+            assert(ok == false and err == "unavailable")
+            local ts = vise.timecycle.stats()
+            assert(ts.loaded_modifiers == 0 and ts.faults == 0)
+
+            assert(vise.weapon.tuning.is_available() == false)
+            assert(vise.weapon.tuning.get_field("pistol", "damage") == nil)
+            assert(#vise.weapon.tuning.list_fields() == 0)
+            assert(#vise.weapon.tuning.list_weapons() == 0)
+            ok, err = vise.weapon.tuning.set_field("pistol", "damage", 20)
+            assert(ok == false and err == "unavailable")
+            local ws = vise.weapon.tuning.stats()
+            assert(ws.available == false and ws.active_overrides == 0)
+
+            assert(pcall(function() (vise.timecycle :: any).x = 1 end) == false)
+            assert(pcall(function() (vise.weapon.tuning :: any).x = 1 end) == false)
+            assert(pcall(function() (vise.weapon :: any).x = 1 end) == false)
+            vise.log("tc_weapon_offline_ok")
+        )";
+        if (!run_logged(offline, kOffline, "tc_weapon_offline_ok"))
+            return false;
+        offline.plugin.stop();
+    }
+
+    GlobalTestModule fake_core{std::filesystem::path(luau_fake_vise_core_path)};
+    CHECK(fake_core.loaded());
+    using ResetFn = void(VISE_CALL*)(void);
+    using SetTcFn = void(VISE_CALL*)(int, int, uint32_t, uint32_t, const char*);
+    using SeedTcFn = void(VISE_CALL*)(const char*, uint32_t, const char*, uint32_t, float);
+    using SetScriptFn = void(VISE_CALL*)(int32_t, uint32_t, float);
+    using CountFn = uint32_t(VISE_CALL*)(void);
+    using StrengthFn = float(VISE_CALL*)(const char*);
+    using SetWtFn = void(VISE_CALL*)(int, int, uint32_t, uint32_t);
+    using SeedWeaponFn = void(VISE_CALL*)(uint32_t);
+    using FieldFn = double(VISE_CALL*)(uint32_t, uint32_t);
+    const auto reset = fake_core.symbol<ResetFn>("fake_core_reset");
+    const auto set_tc = fake_core.symbol<SetTcFn>("fake_core_set_timecycle_config");
+    const auto seed_tc = fake_core.symbol<SeedTcFn>("fake_core_seed_timecycle");
+    const auto set_script = fake_core.symbol<SetScriptFn>("fake_core_set_timecycle_script");
+    const auto layers = fake_core.symbol<CountFn>("fake_core_timecycle_layer_count");
+    const auto strength = fake_core.symbol<StrengthFn>("fake_core_timecycle_layer_strength");
+    const auto overrides = fake_core.symbol<CountFn>("fake_core_timecycle_override_count");
+    const auto presets = fake_core.symbol<CountFn>("fake_core_timecycle_preset_count");
+    const auto tc_clears = fake_core.symbol<CountFn>("fake_core_timecycle_clear_owner_calls");
+    const auto set_wt = fake_core.symbol<SetWtFn>("fake_core_set_weapon_tuning_config");
+    const auto seed_weapon = fake_core.symbol<SeedWeaponFn>("fake_core_seed_weapon");
+    const auto wt_count = fake_core.symbol<CountFn>("fake_core_weapon_override_count");
+    const auto wt_value = fake_core.symbol<FieldFn>("fake_core_weapon_field_value");
+    const auto wt_clears = fake_core.symbol<CountFn>("fake_core_weapon_tuning_clear_owner_calls");
+    CHECK(reset && set_tc && seed_tc && set_script && layers && strength && overrides && presets &&
+          tc_clears && set_wt && seed_weapon && wt_count && wt_value && wt_clears);
+
+    reset();
+    set_tc(1, 1, static_cast<uint32_t>(sizeof(vise_timecycle_api_v1)), 99u, "ready");
+    set_wt(1, 1, 32u, VISE_WEAPON_TUNING_API_VERSION);
+    {
+        Host bad;
+        CHECK(bad.start());
+        if (!run_logged(bad, R"(
+            assert(vise.timecycle.is_available() == false)
+            assert(vise.timecycle.status() == "unbound")
+            assert(vise.weapon.tuning.is_available() == false)
+            local ok, err = vise.weapon.tuning.set_field(1, "damage", 2)
+            assert(ok == false and err == "unavailable")
+            vise.log("tc_weapon_bad_abi_ok")
+        )",
+                        "tc_weapon_bad_abi_ok"))
+            return false;
+        bad.plugin.stop();
+    }
+
+    reset();
+    seed_tc("underwater", 0x11u, "fog", 0x22u, 0.4f);
+    set_script(3, 0x11u, 0.75f);
+    seed_weapon(0xA11u);
+    {
+        Host live;
+        CHECK(live.start());
+        if (!run_logged(live, R"(
+            assert(vise.timecycle.is_available() == true)
+            assert(vise.timecycle.status() == "ready")
+            local state = vise.timecycle.get_script_state()
+            assert(state ~= nil and state.script_modifier_index == 3)
+            assert(state.script_modifier_hash == 0x11 and math.abs(state.script_modifier_strength - 0.75) < 0.001)
+            assert(state.transitioning_out == false)
+            local mods = vise.timecycle.list_modifiers()
+            assert(#mods == 1 and mods[1].name_hash == 0x11)
+            local found = vise.timecycle.find_modifier("underwater")
+            assert(found ~= nil and found.index == 0)
+            assert(vise.timecycle.find_modifier("nope") == nil)
+            local var = vise.timecycle.get_var("fog")
+            assert(var ~= nil and math.abs(var.game_value - 0.4) < 0.001 and var.overridden == false)
+
+            local tc = vise.timecycle
+            assert(tc.find_modifier(0x11).index == found.index and tc.get_var(0x22).name_hash == 0x22)
+            assert(tc.find_modifier("underwater\0bad") == nil)
+            assert(not tc.set_var({ id = "mood", var = "fog", value = 1e100 }))
+            assert(not tc.set_var({ id = "mood", var = "fog", value = 1, blend = 5 }))
+            assert(not tc.set_var({ id = "mood", var = "fog", value = 1, alpha = 2 }))
+            assert(not tc.push_modifier({ id = "mood", name = 0x11, strength = 1, priority = -2 }))
+            assert(tc.push_modifier({ id = "tmp", name = 0x11, strength = 1, layer_order = -1 }))
+            assert(tc.remove_modifier("tmp", 0))
+            assert(not tc.remove_modifier("tmp"))
+            assert(tc.set_var({ id = "tmp", name = 0x22, value = 1, blend_mode = 0 }))
+            assert(tc.get_var("fog").effective_value == 1)
+            assert(tc.reset_var("tmp", "fog", 0))
+            assert(tc.set_var({ id = "tmp", var = "fog", value = 2 }))
+            assert(tc.reset_var("tmp"))
+            assert(not tc.get_var("fog").overridden)
+            assert(tc.push_modifier({ id = "tmp", name = "underwater", strength = 1 }))
+            assert(tc.clear() and #tc.list_active_modifiers() == 0)
+            assert(not tc.apply_preset("{"))
+            assert(not tc.apply_preset("{}", -1))
+
+            local ok, err = vise.timecycle.push_modifier({ id = "", modifier = "underwater", strength = 1 })
+            assert(ok == false and err == "invalid_id")
+            ok, err = vise.timecycle.push_modifier({ id = "mood", modifier = "missing", strength = 1 })
+            assert(ok == false and err == "not_found")
+            ok, err = vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 11 })
+            assert(ok == false and err == "invalid_strength")
+            ok, err = vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 0.5 })
+            assert(ok == true)
+            local active = vise.timecycle.list_active_modifiers()
+            assert(#active == 1 and active[1].is_vise_layer == true and math.abs(active[1].strength - 0.5) < 0.001)
+
+            ok, err = vise.timecycle.set_var({ id = "mood", var = "fog", value = 0.2, blend = 1, alpha = 0.5 })
+            assert(ok == true)
+            var = vise.timecycle.get_var("fog")
+            assert(var.overridden == true and math.abs(var.effective_value - 0.5) < 0.001)
+            ok, err = vise.timecycle.apply_preset("not-json")
+            assert(ok == false and err == "invalid_json")
+            ok, err = vise.timecycle.apply_preset([[{"schema":"vise.timecycle.v1","id":"haze","vars":{"fog":0.2}}]])
+            assert(ok == true)
+            local ts = vise.timecycle.stats()
+            assert(ts.loaded_modifiers == 1 and ts.active_vise_modifiers == 1)
+            assert(ts.active_var_overrides == 1 and ts.declarative_presets == 0)
+
+            assert(vise.weapon.tuning.is_available() == true)
+            local fields = vise.weapon.tuning.list_fields()
+            assert(#fields == 3 and fields[1].name == "damage" and fields[1].scalar == "f32")
+            local damage = vise.weapon.tuning.find_field("damage")
+            assert(damage ~= nil and damage.field_id == 1)
+            assert(vise.weapon.tuning.find_field("nope") == nil)
+            local weapons = vise.weapon.tuning.list_weapons()
+            assert(#weapons == 1 and weapons[1] == 0xA11)
+            local current = vise.weapon.tuning.get_field(0xA11, "damage")
+            assert(current ~= nil and current.scalar == "f32" and math.abs(current.value - 12.5) < 0.001)
+            local original = vise.weapon.tuning.get_original_field(0xA11, 1)
+            assert(original ~= nil and math.abs(original.value - 12.5) < 0.001)
+            local wt = vise.weapon.tuning
+            assert(wt.get_field(0xA11, 0) == nil and wt.get_field(1, 1) == nil)
+            assert(not wt.set_field(0xA11, 1, 1e100))
+            assert(not wt.set_field(0xA11, 1, 0/0))
+            assert(not wt.set_field(0xA11, "clip_size", 2.5))
+            assert(not wt.set_field(0xA11, "fire_type", -1))
+            assert(wt.set_field(0xA11, 32, 3))
+            local fire = wt.get_field(0xA11, "fire_type")
+            assert(fire.scalar == "u32" and fire.value == 3)
+            assert(wt.clear() and wt.get_field(0xA11, 32).value == 1)
+            ok, err = vise.weapon.tuning.set_field(0xA11, "damage", damage.max_value + 1)
+            assert(ok == false and err == "invalid_arg")
+            ok, err = vise.weapon.tuning.set_field(0xA11, "damage", damage.max_value + 1, true)
+            assert(ok == true)
+            current = vise.weapon.tuning.get_field(0xA11, "damage")
+            assert(current.value == damage.max_value)
+            assert(wt.get_original_field(0xA11, damage.field_id).value == original.value)
+            ok, err = vise.weapon.tuning.set_field(0xA11, "clip_size", 30)
+            assert(ok == true)
+            local clip = vise.weapon.tuning.get_field(0xA11, "clip_size")
+            assert(clip.scalar == "i32" and clip.value == 30)
+            ok, err = vise.weapon.tuning.reset_field(0xA11, "clip_size")
+            assert(ok == true)
+            clip = vise.weapon.tuning.get_field(0xA11, "clip_size")
+            assert(clip.value == 12)
+            ok, err = vise.weapon.tuning.reset_field(0xA11, "clip_size")
+            assert(ok == false and err == "not_found")
+            local ws = vise.weapon.tuning.stats()
+            assert(ws.available == true and ws.weapons_discovered == 1 and ws.active_overrides == 1)
+            vise.log("tc_weapon_roundtrip_ok")
+        )",
+                        "tc_weapon_roundtrip_ok"))
+            return false;
+        CHECK(layers() == 1u);
+        CHECK(overrides() == 1u);
+        CHECK(presets() == 1u);
+        CHECK(wt_count() == 1u);
+        live.plugin.stop();
+        CHECK(layers() == 0u);
+        CHECK(overrides() == 0u);
+        CHECK(presets() == 0u);
+        CHECK(wt_count() == 0u);
+        CHECK(tc_clears() == 2u);
+        CHECK(wt_clears() == 2u);
+        CHECK(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) == 12.5);
+    }
+
+    reset();
+    seed_tc("underwater", 0x11u, "fog", 0x22u, 0.4f);
+    seed_weapon(0xA11u);
+    TempDir dir{"timecycle-weapon-reload"};
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 0.5 }) == true)
+        assert(vise.timecycle.set_var({ id = "mood", var = "fog", value = 0.2 }) == true)
+        assert(vise.timecycle.apply_preset([[{"schema":"vise.timecycle.v1","id":"haze","vars":{"fog":0.2}}]]) == true)
+        assert(vise.weapon.tuning.set_field(0xA11, "damage", 40) == true)
+        vise.log("a_loaded")
+    )"));
+    CHECK(dir.write("b.luau", R"(
+        assert(vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 0.25 }) == true)
+        assert(vise.weapon.tuning.set_field(0xA11, "damage", 80) == true)
+        vise.log("b_loaded")
+    )"));
+    Host watched;
+    CHECK(watched.start());
+    CHECK(watched.watch(dir.path) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.logs.reload_failures == 0u);
+    CHECK(layers() == 2u);
+    CHECK(wt_count() == 2u);
+    CHECK(std::fabs(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) - 80.0) < 0.001);
+
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 0.9 }) == true)
+        assert(vise.weapon.tuning.set_field(0xA11, "damage", 55) == true)
+        vise.log("a_reloaded")
+    )"));
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.logs.reload_failures == 0u);
+    CHECK(layers() == 2u);
+    CHECK(presets() == 0u);
+    CHECK(overrides() == 0u);
+    CHECK(std::fabs(strength("mood") - 0.9f) < 0.001f);
+    CHECK(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) == 55.0);
+    CHECK(tc_clears() == 1u && wt_clears() == 1u);
+    CHECK(wt_count() == 2u);
+
+    CHECK(dir.write("a.luau", R"(
+        assert(vise.timecycle.push_modifier({ id = "mood", modifier = "underwater", strength = 0.1 }) == true)
+        assert(vise.timecycle.apply_preset([[{"schema":"vise.timecycle.v1","id":"haze","vars":{"fog":0.2}}]]) == true)
+        assert(vise.weapon.tuning.set_field(0xA11, "damage", 15) == true)
+        assert(vise.timecycle.set_var({ id = "tmp", var = "fog", value = 0.1 }))
+        error("deliberate_init_failure")
+    )"));
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.logs.reload_failures >= 1u);
+    CHECK(layers() == 2u);
+    CHECK(presets() == 0u);
+    CHECK(wt_count() == 2u);
+    CHECK(overrides() == 0u);
+    CHECK(std::fabs(strength("mood") - 0.9f) < 0.001f);
+    CHECK(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) == 55.0);
+    CHECK(tc_clears() == 2u && wt_clears() == 2u);
+
+    CHECK(std::filesystem::remove(dir.path / "a.luau"));
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(watched.core.dispatch(0.30) == VISE_OK);
+    CHECK(layers() == 1u);
+    CHECK(wt_count() == 1u);
+    CHECK(std::fabs(strength("mood") - 0.25f) < 0.001f);
+    CHECK(std::fabs(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) - 80.0) < 0.001);
+    CHECK(tc_clears() == 3u && wt_clears() == 3u);
+    watched.plugin.stop();
+    CHECK(layers() == 0u);
+    CHECK(wt_count() == 0u);
+    CHECK(tc_clears() == 4u && wt_clears() == 4u);
+    CHECK(wt_value(0xA11u, VISE_WEAPON_FIELD_DAMAGE) == 12.5);
+    return true;
+}
+
 bool modshop_and_durability_tests()
 {
     // Phase 1: Genuine unavailable mode (no vise_core module loaded in-process).
@@ -21916,10 +22212,12 @@ int main(int argc, char** argv)
         return weapon_catalog_tests() ? 0 : 1;
     if (scenario == "modshop_and_durability")
         return modshop_and_durability_tests() ? 0 : 1;
+    if (scenario == "timecycle_weapon_tuning")
+        return timecycle_weapon_tuning_tests() ? 0 : 1;
     if (scenario == "story_script")
         return story_script_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, or story_script\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, or story_script\n",
         stderr);
     return 2;
 }

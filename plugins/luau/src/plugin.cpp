@@ -4,7 +4,9 @@
 #include <vise/clothing_inventory.hpp>
 #include <vise/item_catalog.hpp>
 #include <vise/modshop_tables.hpp>
+#include <vise/timecycle.hpp>
 #include <vise/weapon_register.hpp>
+#include <vise/weapon_tuning.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
@@ -301,6 +303,8 @@ std::atomic<std::uint64_t> g_next_pose_owner_id{1u};
 std::atomic<std::uint64_t> g_next_shop_owner_id{1u};
 std::atomic<std::uint64_t> g_next_modshop_owner_id{1u};
 std::atomic<std::uint64_t> g_next_durability_owner_id{1u};
+std::atomic<std::uint64_t> g_next_timecycle_owner_id{1u};
+std::atomic<std::uint64_t> g_next_weapon_tuning_owner_id{1u};
 
 constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
@@ -380,6 +384,25 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
            api->add_crumple_rule && api->remove_crumple_rule && api->clear_owner_rules &&
            api->set_vehicle_dent_scale && api->set_glass_crash_safe &&
            api->set_windscreen_eject_safe && api->stats;
+}
+
+[[nodiscard]] bool timecycle_api_usable(const vise_timecycle_api_v1* api) noexcept
+{
+    return api && api->ctx && api->version == VISE_TIMECYCLE_API_VERSION &&
+           api->size >= sizeof(vise_timecycle_api_v1) && api->is_available && api->status &&
+           api->get_script_state && api->find_modifier && api->list_modifiers &&
+           api->list_active_modifiers && api->get_var && api->push_modifier &&
+           api->remove_modifier && api->set_var_override && api->remove_var_override &&
+           api->apply_preset_json && api->clear_owner && api->stats;
+}
+
+[[nodiscard]] bool weapon_tuning_api_usable(const vise_weapon_tuning_api_v1* api) noexcept
+{
+    return api && api->ctx && api->version == VISE_WEAPON_TUNING_API_VERSION &&
+           api->size >= sizeof(vise_weapon_tuning_api_v1) && api->is_available &&
+           api->list_fields && api->find_field && api->list_weapons && api->get_field &&
+           api->get_original_field && api->set_field && api->reset_field && api->clear_owner &&
+           api->stats;
 }
 
 [[nodiscard]] bool story_script_api_usable(const vise_story_script_api_v1* api) noexcept
@@ -2480,6 +2503,9 @@ public:
         shop_owner_id_ = g_next_shop_owner_id.fetch_add(1u, std::memory_order_relaxed);
         modshop_owner_id_ = g_next_modshop_owner_id.fetch_add(1u, std::memory_order_relaxed);
         durability_owner_id_ = g_next_durability_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        timecycle_owner_id_ = g_next_timecycle_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        weapon_tuning_owner_id_ =
+            g_next_weapon_tuning_owner_id.fetch_add(1u, std::memory_order_relaxed);
         text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
@@ -2505,6 +2531,8 @@ public:
         release_shop_entries();
         release_modshop_entries();
         release_durability_entries();
+        release_timecycle_entries();
+        release_weapon_tuning_entries();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -2566,9 +2594,11 @@ public:
     void release_shop_entries() noexcept;
     void release_modshop_entries() noexcept;
     void release_durability_entries() noexcept;
+    void release_timecycle_entries() noexcept;
+    void release_weapon_tuning_entries() noexcept;
     void set_replacing_script(Script* running) noexcept { replacing_script_ = running; }
     void commit_modshop_and_durability() noexcept;
-    void rollback_modshop_and_durability(Script* running) noexcept;
+    void rollback_core_overrides(Script* running) noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
@@ -2833,6 +2863,32 @@ private:
     static int durability_set_windscreen_eject_safe(lua_State*);
     static int durability_stats(lua_State*);
     static std::optional<vise_vehicle_durability_api_v1> durability_api(lua_State* vm);
+    static int timecycle_is_available(lua_State*);
+    static int timecycle_status(lua_State*);
+    static int timecycle_get_script_state(lua_State*);
+    static int timecycle_find_modifier(lua_State*);
+    static int timecycle_list_modifiers(lua_State*);
+    static int timecycle_list_active_modifiers(lua_State*);
+    static int timecycle_get_var(lua_State*);
+    static int timecycle_set_var(lua_State*);
+    static int timecycle_reset_var(lua_State*);
+    static int timecycle_push_modifier(lua_State*);
+    static int timecycle_remove_modifier(lua_State*);
+    static int timecycle_apply_preset(lua_State*);
+    static int timecycle_clear(lua_State*);
+    static int timecycle_stats(lua_State*);
+    static std::optional<vise_timecycle_api_v1> timecycle_api(lua_State* vm);
+    static int weapon_tuning_is_available(lua_State*);
+    static int weapon_tuning_get_field(lua_State*);
+    static int weapon_tuning_get_original_field(lua_State*);
+    static int weapon_tuning_set_field(lua_State*);
+    static int weapon_tuning_reset_field(lua_State*);
+    static int weapon_tuning_clear(lua_State*);
+    static int weapon_tuning_list_fields(lua_State*);
+    static int weapon_tuning_find_field(lua_State*);
+    static int weapon_tuning_list_weapons(lua_State*);
+    static int weapon_tuning_stats(lua_State*);
+    static std::optional<vise_weapon_tuning_api_v1> weapon_tuning_api(lua_State* vm);
     static int item_is_available(lua_State*);
     static int item_register_wheel_item(lua_State*);
     static int item_is_registered(lua_State*);
@@ -3256,6 +3312,10 @@ private:
     uint64_t durability_owner_id_ = 0u;
     bool modshop_touched_ = false;
     bool durability_touched_ = false;
+    bool timecycle_touched_ = false;
+    bool weapon_tuning_touched_ = false;
+    uint64_t timecycle_owner_id_ = 0u;
+    uint64_t weapon_tuning_owner_id_ = 0u;
     bool durability_glass_safe_ = false;
     bool durability_windscreen_safe_ = false;
     Script* replacing_script_ = nullptr;
@@ -3933,6 +3993,38 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "vehicle_addons");
 
+    lua_createtable(vm, 0, 14);
+    lua_pushcfunction(vm, timecycle_is_available, "vise.timecycle.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, timecycle_status, "vise.timecycle.status");
+    lua_setfield(vm, -2, "status");
+    lua_pushcfunction(vm, timecycle_get_script_state, "vise.timecycle.get_script_state");
+    lua_setfield(vm, -2, "get_script_state");
+    lua_pushcfunction(vm, timecycle_find_modifier, "vise.timecycle.find_modifier");
+    lua_setfield(vm, -2, "find_modifier");
+    lua_pushcfunction(vm, timecycle_list_modifiers, "vise.timecycle.list_modifiers");
+    lua_setfield(vm, -2, "list_modifiers");
+    lua_pushcfunction(vm, timecycle_list_active_modifiers, "vise.timecycle.list_active_modifiers");
+    lua_setfield(vm, -2, "list_active_modifiers");
+    lua_pushcfunction(vm, timecycle_get_var, "vise.timecycle.get_var");
+    lua_setfield(vm, -2, "get_var");
+    lua_pushcfunction(vm, timecycle_set_var, "vise.timecycle.set_var");
+    lua_setfield(vm, -2, "set_var");
+    lua_pushcfunction(vm, timecycle_reset_var, "vise.timecycle.reset_var");
+    lua_setfield(vm, -2, "reset_var");
+    lua_pushcfunction(vm, timecycle_push_modifier, "vise.timecycle.push_modifier");
+    lua_setfield(vm, -2, "push_modifier");
+    lua_pushcfunction(vm, timecycle_remove_modifier, "vise.timecycle.remove_modifier");
+    lua_setfield(vm, -2, "remove_modifier");
+    lua_pushcfunction(vm, timecycle_apply_preset, "vise.timecycle.apply_preset");
+    lua_setfield(vm, -2, "apply_preset");
+    lua_pushcfunction(vm, timecycle_clear, "vise.timecycle.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, timecycle_stats, "vise.timecycle.stats");
+    lua_setfield(vm, -2, "stats");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "timecycle");
+
     lua_createtable(vm, 0, 12);
     lua_pushcfunction(vm, modshop_is_available, "vise.modshop.is_available");
     lua_setfield(vm, -2, "is_available");
@@ -3991,7 +4083,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "vehicle");
 
-    lua_createtable(vm, 0, 10);
+    lua_createtable(vm, 0, 11);
     lua_pushcfunction(vm, weapon_is_available, "vise.weapon.is_available");
     lua_setfield(vm, -2, "is_available");
     lua_pushcfunction(vm, weapon_catalog, "vise.weapon.catalog");
@@ -4012,6 +4104,29 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "registered_count");
     lua_pushcfunction(vm, weapon_list_registered, "vise.weapon.list_registered");
     lua_setfield(vm, -2, "list_registered");
+    lua_createtable(vm, 0, 10);
+    lua_pushcfunction(vm, weapon_tuning_is_available, "vise.weapon.tuning.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, weapon_tuning_get_field, "vise.weapon.tuning.get_field");
+    lua_setfield(vm, -2, "get_field");
+    lua_pushcfunction(vm, weapon_tuning_get_original_field, "vise.weapon.tuning.get_original_field");
+    lua_setfield(vm, -2, "get_original_field");
+    lua_pushcfunction(vm, weapon_tuning_set_field, "vise.weapon.tuning.set_field");
+    lua_setfield(vm, -2, "set_field");
+    lua_pushcfunction(vm, weapon_tuning_reset_field, "vise.weapon.tuning.reset_field");
+    lua_setfield(vm, -2, "reset_field");
+    lua_pushcfunction(vm, weapon_tuning_clear, "vise.weapon.tuning.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, weapon_tuning_list_fields, "vise.weapon.tuning.list_fields");
+    lua_setfield(vm, -2, "list_fields");
+    lua_pushcfunction(vm, weapon_tuning_find_field, "vise.weapon.tuning.find_field");
+    lua_setfield(vm, -2, "find_field");
+    lua_pushcfunction(vm, weapon_tuning_list_weapons, "vise.weapon.tuning.list_weapons");
+    lua_setfield(vm, -2, "list_weapons");
+    lua_pushcfunction(vm, weapon_tuning_stats, "vise.weapon.tuning.stats");
+    lua_setfield(vm, -2, "stats");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "tuning");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "weapon");
 
@@ -8689,6 +8804,8 @@ void Script::unload(UnloadReason reason)
     release_shop_entries();
     release_modshop_entries();
     release_durability_entries();
+    release_timecycle_entries();
+    release_weapon_tuning_entries();
     stop_script_audio();
     vise::luau::engine_audio_release(this, host_, engine_audio_);
     vise::luau::spatial_stop_all(this);
@@ -9116,7 +9233,7 @@ struct Runtime {
                 if (!candidate_ptr)
                     return;
                 candidate_ptr->set_replacing_script(nullptr);
-                candidate_ptr->rollback_modshop_and_durability(running_ptr);
+                candidate_ptr->rollback_core_overrides(running_ptr);
                 candidate_ptr->set_hot_state(nullptr);
                 candidate_ptr->release_gameui_map_rows(running_ptr);
                 if (running_ptr)
@@ -9982,6 +10099,26 @@ struct Runtime {
         }
     }
 
+    void release_timecycle_resources() noexcept
+    {
+        if (active)
+            active->release_timecycle_entries();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_timecycle_entries();
+        }
+    }
+
+    void release_weapon_tuning_resources() noexcept
+    {
+        if (active)
+            active->release_weapon_tuning_entries();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_weapon_tuning_entries();
+        }
+    }
+
     std::optional<vise_modshop_api_v1> resolve_modshop_api() const noexcept
     {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
@@ -10033,11 +10170,63 @@ struct Runtime {
         return durability_api;
     }
 
+    std::optional<vise_timecycle_api_v1> resolve_timecycle_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        if (shutting_down)
+            return std::nullopt;
+        if (timecycle_api.has_value())
+            return timecycle_api;
+        const CoreGetApiFn getter = resolve_core_api_getter("vise_core_get_timecycle_api_v1");
+        if (!getter)
+            return std::nullopt;
+        vise_timecycle_api_v1 local{};
+        if (getter(&local, static_cast<uint32_t>(sizeof(local))) == 0)
+            return std::nullopt;
+        if (!timecycle_api_usable(&local))
+            return std::nullopt;
+        timecycle_api = local;
+        return timecycle_api;
+    }
+
+    std::optional<vise_timecycle_api_v1> cached_timecycle_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        return timecycle_api;
+    }
+
+    std::optional<vise_weapon_tuning_api_v1> resolve_weapon_tuning_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        if (shutting_down)
+            return std::nullopt;
+        if (weapon_tuning_api.has_value())
+            return weapon_tuning_api;
+        const CoreGetApiFn getter = resolve_core_api_getter("vise_core_get_weapon_tuning_api_v1");
+        if (!getter)
+            return std::nullopt;
+        vise_weapon_tuning_api_v1 local{};
+        if (getter(&local, static_cast<uint32_t>(sizeof(local))) == 0)
+            return std::nullopt;
+        if (!weapon_tuning_api_usable(&local))
+            return std::nullopt;
+        weapon_tuning_api = local;
+        return weapon_tuning_api;
+    }
+
+    std::optional<vise_weapon_tuning_api_v1> cached_weapon_tuning_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        return weapon_tuning_api;
+    }
+
     void clear_pulled_bridges() noexcept
     {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
         modshop_api.reset();
         durability_api.reset();
+        timecycle_api.reset();
+        weapon_tuning_api.reset();
         story_script_api.reset();
         last_story_request = 0u;
     }
@@ -10123,6 +10312,8 @@ struct Runtime {
     mutable std::mutex pulled_bridges_mutex;
     mutable std::optional<vise_modshop_api_v1> modshop_api;
     mutable std::optional<vise_vehicle_durability_api_v1> durability_api;
+    mutable std::optional<vise_timecycle_api_v1> timecycle_api;
+    mutable std::optional<vise_weapon_tuning_api_v1> weapon_tuning_api;
     mutable std::optional<vise_story_script_api_v1> story_script_api;
     mutable uint32_t last_story_request = 0u;
     std::atomic<std::uint64_t> script_thread_token{0u};
@@ -16497,16 +16688,42 @@ void Script::release_durability_entries() noexcept
     durability_vehicle_overrides_.clear();
 }
 
+void Script::release_timecycle_entries() noexcept
+{
+    if (!timecycle_touched_ || timecycle_owner_id_ == 0u)
+        return;
+    timecycle_touched_ = false;
+    const auto api =
+        runtime_ ? runtime_->cached_timecycle_api() : std::optional<vise_timecycle_api_v1>{};
+    if (!api || !api->clear_owner)
+        return;
+    (void)api->clear_owner(api->ctx, timecycle_owner_id_);
+}
+
+void Script::release_weapon_tuning_entries() noexcept
+{
+    if (!weapon_tuning_touched_ || weapon_tuning_owner_id_ == 0u)
+        return;
+    weapon_tuning_touched_ = false;
+    const auto api = runtime_ ? runtime_->cached_weapon_tuning_api()
+                              : std::optional<vise_weapon_tuning_api_v1>{};
+    if (!api || !api->clear_owner)
+        return;
+    (void)api->clear_owner(api->ctx, weapon_tuning_owner_id_);
+}
+
 void Script::commit_modshop_and_durability() noexcept
 {
     suspended_modshop_parts_.clear();
     suspended_crumple_rules_.clear();
 }
 
-void Script::rollback_modshop_and_durability(Script* running) noexcept
+void Script::rollback_core_overrides(Script* running) noexcept
 {
     release_modshop_entries();
     release_durability_entries();
+    release_timecycle_entries();
+    release_weapon_tuning_entries();
 
     if (running != nullptr) {
         if (!suspended_modshop_parts_.empty()) {
@@ -17374,6 +17591,766 @@ int Script::durability_stats(lua_State* vm)
 
 namespace {
 
+[[nodiscard]] const char* tuning_scalar_name(uint32_t scalar) noexcept
+{
+    switch (scalar) {
+    case VISE_WEAPON_TUNING_SCALAR_U32:
+        return "u32";
+    case VISE_WEAPON_TUNING_SCALAR_I32:
+        return "i32";
+    default:
+        return "f32";
+    }
+}
+
+[[nodiscard]] bool read_timecycle_id(lua_State* vm, int index, std::string& out)
+{
+    if (lua_type(vm, index) != LUA_TSTRING)
+        return false;
+    std::size_t len = 0u;
+    const char* text = lua_tolstring(vm, index, &len);
+    if (!text || len == 0u || len >= VISE_TIMECYCLE_ID_MAX ||
+        std::memchr(text, '\0', len) != nullptr)
+        return false;
+    out.assign(text, len);
+    return true;
+}
+
+[[nodiscard]] bool read_optional_fade(lua_State* vm, int index, float& out, bool nil_is_preset)
+{
+    if (lua_isnoneornil(vm, index)) {
+        out = nil_is_preset ? -1.0f : 0.0f;
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        return false;
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value < 0.0 || value > vise::core::kTimeCycleMaxFadeSeconds)
+        return false;
+    out = static_cast<float>(value);
+    return true;
+}
+
+// Keep the string alive across subsequent option lookups, including __index calls.
+struct TimecycleKey {
+    uint32_t hash = 0u;
+    std::string name;
+
+    const char* text() const noexcept { return name.empty() ? nullptr : name.c_str(); }
+};
+
+[[nodiscard]] bool read_timecycle_key(lua_State* vm, int index, TimecycleKey& key)
+{
+    if (lua_type(vm, index) != LUA_TSTRING)
+        return read_shop_u32(vm, index, key.hash, false);
+    std::size_t len = 0u;
+    const char* text = lua_tolstring(vm, index, &len);
+    if (!text || len == 0u || len > 128u || std::memchr(text, '\0', len) != nullptr)
+        return false;
+    key.name.assign(text, len);
+    return true;
+}
+
+[[nodiscard]] bool read_timecycle_order(lua_State* vm, const char* field, int32_t& out)
+{
+    lua_getfield(vm, 1, field);
+    const int type = lua_type(vm, -1);
+    const double value = type == LUA_TNUMBER ? lua_tonumber(vm, -1) : 0.0;
+    lua_pop(vm, 1);
+    if (type == LUA_TNIL)
+        return true;
+    if (type != LUA_TNUMBER || !std::isfinite(value) || value < INT32_MIN ||
+        value > INT32_MAX || std::floor(value) != value)
+        return false;
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
+void push_timecycle_modifier(lua_State* vm, const vise_timecycle_modifier_info_v1& info)
+{
+    lua_createtable(vm, 0, 8);
+    lua_pushnumber(vm, static_cast<double>(info.name_hash));
+    lua_setfield(vm, -2, "name_hash");
+    lua_pushnumber(vm, static_cast<double>(info.index));
+    lua_setfield(vm, -2, "index");
+    lua_pushnumber(vm, static_cast<double>(info.var_count));
+    lua_setfield(vm, -2, "var_count");
+    lua_pushnumber(vm, static_cast<double>(info.flags));
+    lua_setfield(vm, -2, "flags");
+    lua_pushnumber(vm, static_cast<double>(info.priority));
+    lua_setfield(vm, -2, "priority");
+    lua_pushnumber(vm, static_cast<double>(info.curve_index));
+    lua_setfield(vm, -2, "curve_index");
+    lua_pushnumber(vm, static_cast<double>(info.strength_scale));
+    lua_setfield(vm, -2, "strength_scale");
+    lua_pushnumber(vm, static_cast<double>(info.child_count));
+    lua_setfield(vm, -2, "child_count");
+}
+
+void push_timecycle_active(lua_State* vm, const vise_timecycle_active_entry_v1& entry)
+{
+    lua_createtable(vm, 0, 7);
+    lua_pushnumber(vm, static_cast<double>(entry.name_hash));
+    lua_setfield(vm, -2, "name_hash");
+    lua_pushnumber(vm, static_cast<double>(entry.modifier_index));
+    lua_setfield(vm, -2, "modifier_index");
+    lua_pushnumber(vm, static_cast<double>(entry.strength));
+    lua_setfield(vm, -2, "strength");
+    lua_pushnumber(vm, static_cast<double>(entry.priority));
+    lua_setfield(vm, -2, "priority");
+    lua_pushnumber(vm, static_cast<double>(entry.flags));
+    lua_setfield(vm, -2, "flags");
+    lua_pushnumber(vm, static_cast<double>(entry.pass));
+    lua_setfield(vm, -2, "pass");
+    lua_pushboolean(vm, entry.is_vise_layer ? 1 : 0);
+    lua_setfield(vm, -2, "is_vise_layer");
+}
+
+void push_timecycle_var(lua_State* vm, const vise_timecycle_var_info_v1& info)
+{
+    lua_createtable(vm, 0, 7);
+    lua_pushnumber(vm, static_cast<double>(info.name_hash));
+    lua_setfield(vm, -2, "name_hash");
+    lua_pushnumber(vm, static_cast<double>(info.index));
+    lua_setfield(vm, -2, "index");
+    lua_pushnumber(vm, static_cast<double>(info.blend_type));
+    lua_setfield(vm, -2, "blend_type");
+    lua_pushnumber(vm, static_cast<double>(info.default_value));
+    lua_setfield(vm, -2, "default_value");
+    lua_pushnumber(vm, static_cast<double>(info.game_value));
+    lua_setfield(vm, -2, "game_value");
+    lua_pushnumber(vm, static_cast<double>(info.effective_value));
+    lua_setfield(vm, -2, "effective_value");
+    lua_pushboolean(vm, info.overridden ? 1 : 0);
+    lua_setfield(vm, -2, "overridden");
+}
+
+void push_tuning_field(lua_State* vm, const vise_weapon_tuning_field_desc_v1& desc)
+{
+    lua_createtable(vm, 0, 9);
+    lua_pushnumber(vm, static_cast<double>(desc.field_id));
+    lua_setfield(vm, -2, "field_id");
+    lua_pushstring(vm, tuning_scalar_name(desc.scalar_type));
+    lua_setfield(vm, -2, "scalar");
+    lua_pushnumber(vm, static_cast<double>(desc.scalar_type));
+    lua_setfield(vm, -2, "scalar_type");
+    lua_pushnumber(vm, static_cast<double>(desc.target_block));
+    lua_setfield(vm, -2, "target_block");
+    lua_pushnumber(vm, static_cast<double>(desc.byte_offset));
+    lua_setfield(vm, -2, "byte_offset");
+    lua_pushnumber(vm, static_cast<double>(desc.flags));
+    lua_setfield(vm, -2, "flags");
+    lua_pushnumber(vm, desc.min_value);
+    lua_setfield(vm, -2, "min_value");
+    lua_pushnumber(vm, desc.max_value);
+    lua_setfield(vm, -2, "max_value");
+    const std::size_t name_len = bounded_cstr_len(desc.name, sizeof(desc.name));
+    lua_pushlstring(vm, desc.name, name_len);
+    lua_setfield(vm, -2, "name");
+}
+
+void push_tuning_value(lua_State* vm, const vise_weapon_tuning_value_v1& value)
+{
+    lua_createtable(vm, 0, 3);
+    lua_pushstring(vm, tuning_scalar_name(value.scalar_type));
+    lua_setfield(vm, -2, "scalar");
+    lua_pushnumber(vm, static_cast<double>(value.scalar_type));
+    lua_setfield(vm, -2, "scalar_type");
+    double shown = static_cast<double>(value.f32_value);
+    if (value.scalar_type == VISE_WEAPON_TUNING_SCALAR_U32)
+        shown = static_cast<double>(value.u32_value);
+    else if (value.scalar_type == VISE_WEAPON_TUNING_SCALAR_I32)
+        shown = static_cast<double>(value.i32_value);
+    lua_pushnumber(vm, shown);
+    lua_setfield(vm, -2, "value");
+}
+
+[[nodiscard]] bool resolve_tuning_field(const vise_weapon_tuning_api_v1& api, lua_State* vm,
+                                        int index, vise_weapon_tuning_field_desc_v1& out)
+{
+    out = {};
+    out.size = static_cast<uint32_t>(sizeof(out));
+    if (lua_type(vm, index) == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, index, &len);
+        if (!text || len == 0u || len >= VISE_WEAPON_TUNING_FIELD_NAME_MAX ||
+            std::memchr(text, '\0', len) != nullptr)
+            return false;
+        return api.find_field(api.ctx, text, &out) == VISE_OK && out.field_id != 0u;
+    }
+    uint32_t field_id = 0u;
+    if (!read_shop_u32(vm, index, field_id, false))
+        return false;
+    std::array<vise_weapon_tuning_field_desc_v1, VISE_WEAPON_FIELD_COUNT> rows{};
+    for (auto& row : rows)
+        row.size = static_cast<uint32_t>(sizeof(row));
+    uint32_t count = 0u;
+    if (api.list_fields(api.ctx, rows.data(), static_cast<uint32_t>(rows.size()), &count) !=
+            VISE_OK || count > rows.size())
+        return false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (rows[i].field_id == field_id) {
+            out = rows[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool fill_tuning_value(const vise_weapon_tuning_field_desc_v1& desc, double number,
+                                     vise_weapon_tuning_value_v1& out)
+{
+    if (!std::isfinite(number))
+        return false;
+    out = {};
+    out.size = static_cast<uint32_t>(sizeof(out));
+    out.scalar_type = desc.scalar_type;
+    switch (desc.scalar_type) {
+    case VISE_WEAPON_TUNING_SCALAR_F32:
+        if (std::abs(number) > std::numeric_limits<float>::max())
+            return false;
+        out.f32_value = static_cast<float>(number);
+        return true;
+    case VISE_WEAPON_TUNING_SCALAR_I32:
+        if (number < INT32_MIN || number > INT32_MAX || std::floor(number) != number)
+            return false;
+        out.i32_value = static_cast<int32_t>(number);
+        return true;
+    case VISE_WEAPON_TUNING_SCALAR_U32:
+        if (number < 0.0 || number > UINT32_MAX || std::floor(number) != number)
+            return false;
+        out.u32_value = static_cast<uint32_t>(number);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The bridges report a count first. The second call can return fewer rows if
+// the snapshot changed, and every ABI struct must carry its size on input.
+template <typename Row, typename List, typename Push>
+int push_core_list(lua_State* vm, void* ctx, List list, uint32_t limit, Push push)
+{
+    uint32_t count = 0u;
+    if (list(ctx, nullptr, 0u, &count) != VISE_OK || count == 0u || count > limit) {
+        lua_newtable(vm);
+        return 1;
+    }
+    std::vector<Row> rows(count);
+    if constexpr (requires(Row& row) { row.size; }) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+    }
+    uint32_t written = 0u;
+    if (list(ctx, rows.data(), count, &written) != VISE_OK || written > count)
+        written = 0u;
+    lua_createtable(vm, static_cast<int>(written), 0);
+    for (uint32_t i = 0u; i < written; ++i) {
+        push(vm, rows[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+[[nodiscard]] bool read_timecycle_float(lua_State* vm, const char* field, float& out,
+                                         double min_value, double max_value, bool optional = false)
+{
+    lua_getfield(vm, 1, field);
+    const int type = lua_type(vm, -1);
+    const double value = type == LUA_TNUMBER ? lua_tonumber(vm, -1) : 0.0;
+    lua_pop(vm, 1);
+    if (optional && type == LUA_TNIL)
+        return true;
+    if (type != LUA_TNUMBER || !std::isfinite(value) || value < min_value || value > max_value)
+        return false;
+    out = static_cast<float>(value);
+    return true;
+}
+
+[[nodiscard]] const char* read_timecycle_layer(lua_State* vm, const char* field,
+                                               char (&id)[VISE_TIMECYCLE_ID_MAX],
+                                               TimecycleKey& key, float& fade)
+{
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return "invalid_arg";
+    lua_getfield(vm, 1, "id");
+    std::string layer;
+    const bool id_ok = read_timecycle_id(vm, -1, layer);
+    lua_pop(vm, 1);
+    if (!id_ok)
+        return "invalid_id";
+    std::memcpy(id, layer.c_str(), layer.size() + 1u);
+
+    push_shop_field(vm, 1, field, "name");
+    const bool key_ok = read_timecycle_key(vm, -1, key);
+    lua_pop(vm, 1);
+    if (!key_ok)
+        return std::strcmp(field, "var") == 0 ? "invalid_var" : "invalid_modifier";
+
+    lua_getfield(vm, 1, "fade_seconds");
+    const bool fade_ok = read_optional_fade(vm, -1, fade, false);
+    lua_pop(vm, 1);
+    return fade_ok ? nullptr : "invalid_fade";
+}
+
+int push_override_result(lua_State* vm, vise_status_t status, bool& touched)
+{
+    if (status != VISE_OK)
+        return push_api_fail(vm, vise_status_name(status));
+    touched = true;
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+} // namespace
+
+std::optional<vise_timecycle_api_v1> Script::timecycle_api(lua_State* vm)
+{
+    auto* rt = script(vm).owner_runtime();
+    return rt ? rt->resolve_timecycle_api() : std::nullopt;
+}
+
+std::optional<vise_weapon_tuning_api_v1> Script::weapon_tuning_api(lua_State* vm)
+{
+    auto* rt = script(vm).owner_runtime();
+    return rt ? rt->resolve_weapon_tuning_api() : std::nullopt;
+}
+
+int Script::timecycle_is_available(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    lua_pushboolean(vm, api && api->is_available(api->ctx) != 0);
+    return 1;
+}
+
+int Script::timecycle_status(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    char buf[64]{};
+    if (!api || api->status(api->ctx, buf, static_cast<uint32_t>(sizeof(buf))) != VISE_OK ||
+        buf[0] == '\0')
+        lua_pushstring(vm, "unbound");
+    else
+        lua_pushlstring(vm, buf, bounded_cstr_len(buf, sizeof(buf)));
+    return 1;
+}
+
+int Script::timecycle_get_script_state(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    vise_timecycle_script_state_v1 state{};
+    state.size = static_cast<uint32_t>(sizeof(state));
+    if (!api || api->get_script_state(api->ctx, &state) != VISE_OK) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_createtable(vm, 0, 10);
+    lua_pushnumber(vm, state.script_modifier_index);
+    lua_setfield(vm, -2, "script_modifier_index");
+    lua_pushnumber(vm, state.script_modifier_hash);
+    lua_setfield(vm, -2, "script_modifier_hash");
+    lua_pushnumber(vm, state.script_modifier_strength);
+    lua_setfield(vm, -2, "script_modifier_strength");
+    lua_pushnumber(vm, state.transition_modifier_index);
+    lua_setfield(vm, -2, "transition_modifier_index");
+    lua_pushnumber(vm, state.transition_modifier_hash);
+    lua_setfield(vm, -2, "transition_modifier_hash");
+    lua_pushnumber(vm, state.transition_strength);
+    lua_setfield(vm, -2, "transition_strength");
+    lua_pushnumber(vm, state.transition_rate);
+    lua_setfield(vm, -2, "transition_rate");
+    lua_pushboolean(vm, state.transitioning_out != 0);
+    lua_setfield(vm, -2, "transitioning_out");
+    lua_pushnumber(vm, state.interior_blend);
+    lua_setfield(vm, -2, "interior_blend");
+    lua_pushnumber(vm, state.global_modifier_scale);
+    lua_setfield(vm, -2, "global_modifier_scale");
+    return 1;
+}
+
+int Script::timecycle_find_modifier(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    TimecycleKey key;
+    vise_timecycle_modifier_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    if (api && read_timecycle_key(vm, 1, key) &&
+        api->find_modifier(api->ctx, key.hash, key.text(), &info) == VISE_OK)
+        push_timecycle_modifier(vm, info);
+    else
+        lua_pushnil(vm);
+    return 1;
+}
+
+int Script::timecycle_list_modifiers(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api) {
+        lua_newtable(vm);
+        return 1;
+    }
+    return push_core_list<vise_timecycle_modifier_info_v1>(
+        vm, api->ctx, api->list_modifiers, vise::core::kTimeCycleMaxModifiersBound,
+        push_timecycle_modifier);
+}
+
+int Script::timecycle_list_active_modifiers(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api) {
+        lua_newtable(vm);
+        return 1;
+    }
+    return push_core_list<vise_timecycle_active_entry_v1>(
+        vm, api->ctx, api->list_active_modifiers, vise::core::kTimeCycleMaxActiveSnapshot,
+        push_timecycle_active);
+}
+
+int Script::timecycle_get_var(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    TimecycleKey key;
+    vise_timecycle_var_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    if (api && read_timecycle_key(vm, 1, key) &&
+        api->get_var(api->ctx, key.hash, key.text(), &info) == VISE_OK)
+        push_timecycle_var(vm, info);
+    else
+        lua_pushnil(vm);
+    return 1;
+}
+
+int Script::timecycle_set_var(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    vise_timecycle_var_override_v1 req{};
+    req.size = static_cast<uint32_t>(sizeof(req));
+    TimecycleKey key;
+    if (const char* error = read_timecycle_layer(vm, "var", req.id, key, req.fade_seconds))
+        return push_api_fail(vm, error);
+    req.var_hash = key.hash;
+    req.var_name = key.text();
+    if (!read_timecycle_float(vm, "value", req.value, std::numeric_limits<float>::lowest(),
+                              std::numeric_limits<float>::max()))
+        return push_api_fail(vm, "invalid_value");
+    req.alpha = 1.0f;
+    if (!read_timecycle_float(vm, "alpha", req.alpha, 0.0, 1.0, true))
+        return push_api_fail(vm, "invalid_alpha");
+    push_shop_field(vm, 1, "blend", "blend_mode");
+    const int type = lua_type(vm, -1);
+    const double blend = type == LUA_TNUMBER ? lua_tonumber(vm, -1) : 0.0;
+    lua_pop(vm, 1);
+    if ((type != LUA_TNIL && type != LUA_TNUMBER) || !std::isfinite(blend) ||
+        blend < 0.0 || blend > static_cast<double>(VISE_TC_BLEND_MAX) || std::floor(blend) != blend)
+        return push_api_fail(vm, "invalid_blend");
+    req.blend_mode = static_cast<uint32_t>(blend);
+    if (!read_timecycle_order(vm, "priority", req.priority))
+        return push_api_fail(vm, "invalid_priority");
+    auto& self = script(vm);
+    const auto st = api->set_var_override(api->ctx, self.timecycle_owner_id_, &req);
+    return push_override_result(vm, st, self.timecycle_touched_);
+}
+
+int Script::timecycle_reset_var(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    std::string id;
+    if (!read_timecycle_id(vm, 1, id))
+        return push_api_fail(vm, "invalid_id");
+    TimecycleKey key;
+    if (!lua_isnoneornil(vm, 2) && !read_timecycle_key(vm, 2, key))
+        return push_api_fail(vm, "invalid_var");
+    float fade = 0.0f;
+    if (!read_optional_fade(vm, 3, fade, false))
+        return push_api_fail(vm, "invalid_fade");
+    auto& self = script(vm);
+    const auto st = api->remove_var_override(api->ctx, self.timecycle_owner_id_, id.c_str(),
+                                              key.hash, key.text(), fade);
+    return push_override_result(vm, st, self.timecycle_touched_);
+}
+
+int Script::timecycle_push_modifier(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    vise_timecycle_modifier_push_v1 req{};
+    req.size = static_cast<uint32_t>(sizeof(req));
+    TimecycleKey key;
+    if (const char* error = read_timecycle_layer(vm, "modifier", req.id, key, req.fade_seconds))
+        return push_api_fail(vm, error);
+    req.modifier_hash = key.hash;
+    req.modifier_name = key.text();
+    if (!read_timecycle_float(vm, "strength", req.strength, 0.0,
+                              vise::core::kTimeCycleMaxModifierStrength))
+        return push_api_fail(vm, "invalid_strength");
+    req.priority = -1;
+    if (!read_timecycle_order(vm, "priority", req.priority) || req.priority < -1)
+        return push_api_fail(vm, "invalid_priority");
+    if (!read_timecycle_order(vm, "layer_order", req.layer_order))
+        return push_api_fail(vm, "invalid_layer_order");
+    auto& self = script(vm);
+    const auto st = api->push_modifier(api->ctx, self.timecycle_owner_id_, &req);
+    return push_override_result(vm, st, self.timecycle_touched_);
+}
+
+int Script::timecycle_remove_modifier(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    std::string id;
+    if (!read_timecycle_id(vm, 1, id))
+        return push_api_fail(vm, "invalid_id");
+    float fade = 0.0f;
+    if (!read_optional_fade(vm, 2, fade, false))
+        return push_api_fail(vm, "invalid_fade");
+    auto& self = script(vm);
+    const auto st = api->remove_modifier(api->ctx, self.timecycle_owner_id_, id.c_str(), fade);
+    return push_override_result(vm, st, self.timecycle_touched_);
+}
+
+int Script::timecycle_apply_preset(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    if (lua_type(vm, 1) != LUA_TSTRING)
+        return push_api_fail(vm, "invalid_json");
+    std::size_t len = 0u;
+    const char* json = lua_tolstring(vm, 1, &len);
+    if (!json || len == 0u || len > vise::core::kTimeCycleMaxJsonBytes ||
+        std::memchr(json, '\0', len) != nullptr)
+        return push_api_fail(vm, "invalid_json");
+    float fade = -1.0f;
+    if (!read_optional_fade(vm, 2, fade, true))
+        return push_api_fail(vm, "invalid_fade");
+    char error[256]{};
+    auto& self = script(vm);
+    // Core applies a preset in steps. Even a failed call can leave owned layers.
+    self.timecycle_touched_ = true;
+    const auto st = api->apply_preset_json(api->ctx, self.timecycle_owner_id_, json,
+                                           static_cast<uint32_t>(len), fade, error,
+                                           static_cast<uint32_t>(sizeof(error)));
+    if (st != VISE_OK && error[0] != '\0') {
+        lua_pushboolean(vm, 0);
+        lua_pushlstring(vm, error, bounded_cstr_len(error, sizeof(error)));
+        return 2;
+    }
+    return push_override_result(vm, st, self.timecycle_touched_);
+}
+
+int Script::timecycle_clear(lua_State* vm)
+{
+    const auto api = timecycle_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    auto& self = script(vm);
+    (void)api->clear_owner(api->ctx, self.timecycle_owner_id_);
+    self.timecycle_touched_ = false;
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::timecycle_stats(lua_State* vm)
+{
+    vise_timecycle_stats_v1 st{};
+    st.size = static_cast<uint32_t>(sizeof(st));
+    const auto api = timecycle_api(vm);
+    if (api && api->stats(api->ctx, &st) != VISE_OK)
+        st = {};
+    lua_createtable(vm, 0, 11);
+    lua_pushnumber(vm, static_cast<double>(st.loaded_modifiers));
+    lua_setfield(vm, -2, "loaded_modifiers");
+    lua_pushnumber(vm, static_cast<double>(st.loaded_vars));
+    lua_setfield(vm, -2, "loaded_vars");
+    lua_pushnumber(vm, static_cast<double>(st.active_game_modifiers));
+    lua_setfield(vm, -2, "active_game_modifiers");
+    lua_pushnumber(vm, static_cast<double>(st.active_vise_modifiers));
+    lua_setfield(vm, -2, "active_vise_modifiers");
+    lua_pushnumber(vm, static_cast<double>(st.active_var_overrides));
+    lua_setfield(vm, -2, "active_var_overrides");
+    lua_pushnumber(vm, static_cast<double>(st.declarative_presets));
+    lua_setfield(vm, -2, "declarative_presets");
+    lua_pushnumber(vm, static_cast<double>(st.hook_installed));
+    lua_setfield(vm, -2, "hook_installed");
+    lua_pushnumber(vm, static_cast<double>(st.frames_processed));
+    lua_setfield(vm, -2, "frames_processed");
+    lua_pushnumber(vm, static_cast<double>(st.modifiers_pushed));
+    lua_setfield(vm, -2, "modifiers_pushed");
+    lua_pushnumber(vm, static_cast<double>(st.var_writes));
+    lua_setfield(vm, -2, "var_writes");
+    lua_pushnumber(vm, static_cast<double>(st.faults));
+    lua_setfield(vm, -2, "faults");
+    return 1;
+}
+
+int Script::weapon_tuning_is_available(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    lua_pushboolean(vm, api && api->is_available(api->ctx) != 0);
+    return 1;
+}
+
+int Script::weapon_tuning_list_fields(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    if (!api) {
+        lua_newtable(vm);
+        return 1;
+    }
+    return push_core_list<vise_weapon_tuning_field_desc_v1>(
+        vm, api->ctx, api->list_fields, VISE_WEAPON_FIELD_COUNT, push_tuning_field);
+}
+
+int Script::weapon_tuning_find_field(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    vise_weapon_tuning_field_desc_v1 desc{};
+    if (api && lua_type(vm, 1) == LUA_TSTRING && resolve_tuning_field(*api, vm, 1, desc))
+        push_tuning_field(vm, desc);
+    else
+        lua_pushnil(vm);
+    return 1;
+}
+
+int Script::weapon_tuning_list_weapons(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    if (!api) {
+        lua_newtable(vm);
+        return 1;
+    }
+    return push_core_list<uint32_t>(
+        vm, api->ctx, api->list_weapons, vise::core::kWeaponTuningMaxCatalogRows,
+        [](lua_State* state, uint32_t hash) { lua_pushnumber(state, hash); });
+}
+
+namespace {
+
+int push_tuning_read(lua_State* vm, const std::optional<vise_weapon_tuning_api_v1>& api,
+                     bool original)
+{
+    uint32_t weapon = 0u;
+    vise_weapon_tuning_field_desc_v1 desc{};
+    if (!api || !read_shop_u32(vm, 1, weapon, false) || !resolve_tuning_field(*api, vm, 2, desc)) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    vise_weapon_tuning_value_v1 value{};
+    value.size = static_cast<uint32_t>(sizeof(value));
+    const auto get = original ? api->get_original_field : api->get_field;
+    if (get(api->ctx, weapon, desc.field_id, &value) == VISE_OK)
+        push_tuning_value(vm, value);
+    else
+        lua_pushnil(vm);
+    return 1;
+}
+
+} // namespace
+
+int Script::weapon_tuning_get_field(lua_State* vm)
+{
+    return push_tuning_read(vm, weapon_tuning_api(vm), false);
+}
+
+int Script::weapon_tuning_get_original_field(lua_State* vm)
+{
+    return push_tuning_read(vm, weapon_tuning_api(vm), true);
+}
+
+int Script::weapon_tuning_set_field(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    uint32_t weapon = 0u;
+    if (!read_shop_u32(vm, 1, weapon, false))
+        return push_api_fail(vm, "invalid_weapon");
+    vise_weapon_tuning_field_desc_v1 desc{};
+    if (!resolve_tuning_field(*api, vm, 2, desc))
+        return push_api_fail(vm, "invalid_field");
+    if (lua_type(vm, 3) != LUA_TNUMBER)
+        return push_api_fail(vm, "invalid_value");
+    vise_weapon_tuning_value_v1 value{};
+    if (!fill_tuning_value(desc, lua_tonumber(vm, 3), value))
+        return push_api_fail(vm, "invalid_value");
+    uint32_t flags = VISE_WEAPON_TUNING_SET_STRICT;
+    if (!lua_isnoneornil(vm, 4)) {
+        if (lua_type(vm, 4) != LUA_TBOOLEAN)
+            return push_api_fail(vm, "invalid_flags");
+        if (lua_toboolean(vm, 4) != 0)
+            flags = VISE_WEAPON_TUNING_SET_CLAMP;
+    }
+    auto& self = script(vm);
+    const auto st =
+        api->set_field(api->ctx, self.weapon_tuning_owner_id_, weapon, desc.field_id, &value, flags);
+    return push_override_result(vm, st, self.weapon_tuning_touched_);
+}
+
+int Script::weapon_tuning_reset_field(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    uint32_t weapon = 0u;
+    if (!read_shop_u32(vm, 1, weapon, false))
+        return push_api_fail(vm, "invalid_weapon");
+    vise_weapon_tuning_field_desc_v1 desc{};
+    if (!resolve_tuning_field(*api, vm, 2, desc))
+        return push_api_fail(vm, "invalid_field");
+    auto& self = script(vm);
+    const auto st = api->reset_field(api->ctx, self.weapon_tuning_owner_id_, weapon, desc.field_id);
+    return push_override_result(vm, st, self.weapon_tuning_touched_);
+}
+
+int Script::weapon_tuning_clear(lua_State* vm)
+{
+    const auto api = weapon_tuning_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+    auto& self = script(vm);
+    (void)api->clear_owner(api->ctx, self.weapon_tuning_owner_id_);
+    self.weapon_tuning_touched_ = false;
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::weapon_tuning_stats(lua_State* vm)
+{
+    vise_weapon_tuning_stats_v1 st{};
+    st.size = static_cast<uint32_t>(sizeof(st));
+    const auto api = weapon_tuning_api(vm);
+    if (api && api->stats(api->ctx, &st) != VISE_OK)
+        st = {};
+    lua_createtable(vm, 0, 9);
+    lua_pushboolean(vm, st.available ? 1 : 0);
+    lua_setfield(vm, -2, "available");
+    lua_pushnumber(vm, static_cast<double>(st.weapons_discovered));
+    lua_setfield(vm, -2, "weapons_discovered");
+    lua_pushnumber(vm, static_cast<double>(st.active_overrides));
+    lua_setfield(vm, -2, "active_overrides");
+    lua_pushnumber(vm, static_cast<double>(st.tracked_slots));
+    lua_setfield(vm, -2, "tracked_slots");
+    lua_pushnumber(vm, static_cast<double>(st.active_owners));
+    lua_setfield(vm, -2, "active_owners");
+    lua_pushnumber(vm, static_cast<double>(st.reads));
+    lua_setfield(vm, -2, "reads");
+    lua_pushnumber(vm, static_cast<double>(st.writes));
+    lua_setfield(vm, -2, "writes");
+    lua_pushnumber(vm, static_cast<double>(st.restores));
+    lua_setfield(vm, -2, "restores");
+    lua_pushnumber(vm, static_cast<double>(st.faults));
+    lua_setfield(vm, -2, "faults");
+    return 1;
+}
+
+namespace {
+
 void push_lstring_field(lua_State* vm, const char* key, std::string_view value)
 {
     lua_pushlstring(vm, value.data(), value.size());
@@ -18204,6 +19181,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->shop_api.store(nullptr, std::memory_order_release);
         runtime->release_modshop_resources();
         runtime->release_durability_resources();
+        runtime->release_timecycle_resources();
+        runtime->release_weapon_tuning_resources();
         runtime->clear_pulled_bridges();
         runtime->item_api.store(nullptr, std::memory_order_release);
         runtime->weapon_api.store(nullptr, std::memory_order_release);
