@@ -28,6 +28,8 @@
 #  include <cstring>
 #  include <unordered_map>
 
+#  include <vise/fault_guard.hpp>
+
 #  include "hook_memory.hpp"
 #endif
 
@@ -788,6 +790,97 @@ Import find_import(std::uint64_t image_base, const char* function)
     return {};
 }
 
+// Queries the game save interface object from `query` and wraps its vtable slots.
+// Shared between the direct-import path (install_save_blob) and the title-slot
+// QueryApiImpl path (LMB 0.9.1 native where the nine save wrappers stay stock).
+const char* wrap_game_save_vtable(QueryApiImplFn query, SaveBlobLog log) noexcept
+{
+    struct QueryCall {
+        QueryApiImplFn fn = nullptr;
+        HR hr = -1;
+        void* object = nullptr;
+    } call{query, -1, nullptr};
+    const auto fault = invoke_guarded(
+        [](void* user) {
+            auto& c = *static_cast<QueryCall*>(user);
+            c.hr = c.fn(&provider_id, &interface_id, &c.object);
+        },
+        &call);
+    if (fault.faulted)
+        return "QueryApiImpl faulted";
+    if (call.hr < 0 || !call.object)
+        return "the runtime has no game save object for this interface id";
+
+    void** vtable = nullptr;
+    SIZE_T copied = 0u;
+    if (!ReadProcessMemory(GetCurrentProcess(), call.object, &vtable, sizeof(vtable), &copied) ||
+        copied != sizeof(vtable) || !vtable)
+        return "game save object has no readable method table";
+
+    std::array<void*, slot_submit_async + 1u> slots_snapshot{};
+    if (!ReadProcessMemory(GetCurrentProcess(), vtable, slots_snapshot.data(),
+                           slots_snapshot.size() * sizeof(void*), &copied) ||
+        copied != slots_snapshot.size() * sizeof(void*))
+        return "game save method table unreadable";
+
+    constexpr std::array<std::size_t, 10> required_slots = {
+        slot_close_provider, slot_create_container, slot_close_container, slot_read_blobs,
+        slot_read_async,     slot_create_update,    slot_close_update,    slot_write_blob,
+        slot_delete_blob,    slot_submit_async,
+    };
+    for (const std::size_t idx : required_slots) {
+        if (!slots_snapshot[idx] ||
+            !executable(static_cast<std::uint64_t>(
+                reinterpret_cast<std::uintptr_t>(slots_snapshot[idx]))))
+            return "game save method table incomplete";
+    }
+
+    g_object = call.object;
+    g_write_blob = reinterpret_cast<WriteBlobFn>(slots_snapshot[slot_write_blob]);
+    g_delete_blob = reinterpret_cast<DeleteBlobFn>(slots_snapshot[slot_delete_blob]);
+    // Originals are set before each slot swaps, as the detours call them.
+    g_close_provider = reinterpret_cast<CloseProviderFn>(slots_snapshot[slot_close_provider]);
+    g_create_container = reinterpret_cast<CreateContainerFn>(slots_snapshot[slot_create_container]);
+    g_close_container = reinterpret_cast<CloseFn>(slots_snapshot[slot_close_container]);
+    g_read_blobs = reinterpret_cast<ReadBlobsFn>(slots_snapshot[slot_read_blobs]);
+    g_read_async = reinterpret_cast<ReadAsyncFn>(slots_snapshot[slot_read_async]);
+    g_create_update = reinterpret_cast<CreateUpdateFn>(slots_snapshot[slot_create_update]);
+    g_close_update = reinterpret_cast<CloseFn>(slots_snapshot[slot_close_update]);
+    g_submit_async = reinterpret_cast<SubmitAsyncFn>(slots_snapshot[slot_submit_async]);
+
+    const std::array<std::pair<std::size_t, void*>, 9> swaps = {{
+        {slot_close_provider, reinterpret_cast<void*>(&close_provider)},
+        {slot_create_container, reinterpret_cast<void*>(&create_container)},
+        {slot_close_container, reinterpret_cast<void*>(&close_container)},
+        {slot_create_update, reinterpret_cast<void*>(&create_update)},
+        {slot_close_update, reinterpret_cast<void*>(&close_update)},
+        {slot_read_blobs, reinterpret_cast<void*>(&read_blobs)},
+        {slot_read_async, reinterpret_cast<void*>(&read_async)},
+        {slot_write_blob, reinterpret_cast<void*>(&write_blob)},
+        {slot_submit_async, reinterpret_cast<void*>(&submit_async)},
+    }};
+    std::size_t swapped = 0;
+    for (; swapped < swaps.size(); ++swapped) {
+        if (!swap_slot(vtable, swaps[swapped].first, swaps[swapped].second))
+            break;
+    }
+    if (swapped != swaps.size()) {
+        const std::array<void*, 9> originals = {
+            reinterpret_cast<void*>(g_close_provider), reinterpret_cast<void*>(g_create_container),
+            reinterpret_cast<void*>(g_close_container), reinterpret_cast<void*>(g_create_update),
+            reinterpret_cast<void*>(g_close_update), reinterpret_cast<void*>(g_read_blobs),
+            reinterpret_cast<void*>(g_read_async), reinterpret_cast<void*>(g_write_blob),
+            reinterpret_cast<void*>(g_submit_async)};
+        for (std::size_t i = 0; i < swapped; ++i)
+            (void)swap_slot(vtable, swaps[i].first, originals[i]);
+        return "a game save slot could not be swapped";
+    }
+    save_blob_state::set_late_reader(&late_read);
+    save_blob_state::set_log(log);
+    g_installed.store(true, std::memory_order_release);
+    return nullptr;
+}
+
 } // namespace
 
 #  if VISE_NEAR_HOOK_WIN64
@@ -1075,55 +1168,129 @@ struct TitleFunctionsJob {
     std::uint64_t image_base = 0u;
     HMODULE runner = nullptr;
     SaveBlobTitleFunctions rvas{};
+    std::uint32_t query_api_impl_rva = 0u;
 };
 TitleFunctionsJob g_title_functions;
 
+std::uint32_t pe_image_size(std::uint64_t image_base) noexcept
+{
+    if (image_base == 0u)
+        return 0u;
+    IMAGE_DOS_HEADER dos{};
+    SIZE_T copied = 0u;
+    if (!ReadProcessMemory(GetCurrentProcess(),
+                           reinterpret_cast<const void*>(static_cast<uintptr_t>(image_base)),
+                           &dos, sizeof(dos), &copied) ||
+        copied != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0)
+        return 0u;
+    IMAGE_NT_HEADERS64 nt{};
+    const auto nt_addr = image_base + static_cast<std::uint64_t>(dos.e_lfanew);
+    if (!ReadProcessMemory(GetCurrentProcess(),
+                           reinterpret_cast<const void*>(static_cast<uintptr_t>(nt_addr)),
+                           &nt, sizeof(nt), &copied) ||
+        copied != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+        return 0u;
+    return nt.OptionalHeader.SizeOfImage;
+}
+
+// True when any of the nine title save wrappers has been patched with a jump
+// (or cannot be read), meaning the runner replaces those wrappers (#508) rather
+// than routing stock wrappers through the title's cached QueryApiImpl (#533).
+bool any_wrapper_patched(std::uint64_t image_base, const SaveBlobTitleFunctions& rvas) noexcept
+{
+    for (const auto rva : rvas) {
+        const auto address = static_cast<std::uintptr_t>(image_base + rva);
+        std::array<std::uint8_t, 2> head{};
+        SIZE_T copied = 0u;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                               head.data(), head.size(), &copied) ||
+            copied != head.size())
+            return true;
+        if (head[0] == 0xE9u || (head[0] == 0xFFu && head[1] == 0x25u))
+            return true;
+    }
+    return false;
+}
+
+// Reads the title's cached QueryApiImpl slot once populated with an executable
+// target outside the stock 1.0.2.1 title code (e.g. inside larp_runtime.dll).
+QueryApiImplFn read_title_query_api_impl(std::uint64_t image_base, std::uint32_t rva,
+                                         std::uint32_t image_size) noexcept
+{
+    if (image_base == 0u || rva == 0u || image_size == 0u || rva > image_size ||
+        image_size - rva < sizeof(std::uint64_t))
+        return nullptr;
+    std::uint64_t fn = 0u;
+    SIZE_T copied = 0u;
+    if (!ReadProcessMemory(GetCurrentProcess(),
+                           reinterpret_cast<const void*>(static_cast<uintptr_t>(image_base + rva)),
+                           &fn, sizeof(fn), &copied) ||
+        copied != sizeof(fn) || fn == 0u)
+        return nullptr;
+    constexpr std::uint64_t stock_1021_size = 184995840u;
+    const std::uint64_t stock_limit = std::min<std::uint64_t>(image_size, stock_1021_size);
+    if (fn >= image_base && fn - image_base < stock_limit)
+        return nullptr;
+    if (!executable(fn))
+        return nullptr;
+    return reinterpret_cast<QueryApiImplFn>(static_cast<uintptr_t>(fn));
+}
+
 // The runner replaces the functions once it has compiled the title's shaders,
-// which can take minutes, and starts the title right after that. The title
-// reads its first story save much later, behind its loading screens.
+// which can take minutes, and starts the title right after that. On runners
+// that keep the nine stock save wrappers (LMB 0.9.1), the title instead fills
+// its cached QueryApiImpl pointer at `query_api_impl_rva` once the runtime is
+// bound. Either way the first story save is read much later, behind loading
+// screens.
 DWORD WINAPI title_functions_thread(void*)
 {
-    const auto& [image_base, runner, rvas] = g_title_functions;
+    const auto& [image_base, runner, rvas, query_api_impl_rva] = g_title_functions;
     Jumps jumps{};
     ULONGLONG warn_at = GetTickCount64() + jump_warn_ms;
+    ULONGLONG next_query_try_at = 0u;
+    QueryApiImplFn last_failed_query = nullptr;
+    const char* last_failed_reason = nullptr;
     for (;;) {
         std::array<bool, tf_count> there{};
         for (std::size_t i = 0; i < tf_count; ++i)
             there[i] = read_jump(image_base, rvas[i], runner, jumps[i]);
         const bool all = std::all_of(there.begin(), there.end(), [](bool t) { return t; });
-        if (!all && GetTickCount64() >= warn_at) {
+        if (all) {
+            g_title_function_polls.fetch_add(1u, std::memory_order_release);
+            break;
+        }
+        if (query_api_impl_rva != 0u && !any_wrapper_patched(image_base, rvas)) {
+            const std::uint32_t img_size = pe_image_size(image_base);
+            if (const QueryApiImplFn query =
+                    read_title_query_api_impl(image_base, query_api_impl_rva, img_size)) {
+                const ULONGLONG now = GetTickCount64();
+                if (query != last_failed_query || now >= next_query_try_at) {
+                    const char* const refused = wrap_game_save_vtable(query, g_log);
+                    if (!refused) {
+                        g_title_function_polls.fetch_add(1u, std::memory_order_release);
+                        logf(false,
+                             "save blob: installed via title QueryApiImpl at +0x%08X "
+                             "(story saves carry the scripts' blobs)",
+                             query_api_impl_rva);
+                        return 0u;
+                    }
+                    if (query != last_failed_query || refused != last_failed_reason) {
+                        logf(true, "save blob: title QueryApiImpl at +0x%08X not ready yet: %s",
+                             query_api_impl_rva, refused);
+                        last_failed_query = query;
+                        last_failed_reason = refused;
+                    }
+                    next_query_try_at = now + 250u;
+                }
+            }
+        }
+        if (GetTickCount64() >= warn_at) {
             log_missing_jumps(rvas, there);
             warn_at = GetTickCount64() + jump_warn_ms;
         }
         g_title_function_polls.fetch_add(1u, std::memory_order_release);
-        if (all)
-            break;
         Sleep(jump_poll_ms);
     }
-    if (const char* refused = redirect_jumps(image_base, rvas, jumps)) {
-        logf(true, "save blob: not installed over the runner's save functions: %s", refused);
-        return 0u;
-    }
-    save_blob_state::set_late_reader(&late_read);
-    save_blob_state::set_log(g_log);
-    g_installed.store(true);
-    logf(false, "save blob: installed over the runner's save functions");
-    return 0u;
-}
-
-} // namespace
-
-const char* install_save_blob_over_title_functions(std::uint64_t image_base,
-                                                   const SaveBlobTitleFunctions& rvas,
-                                                   void* runner_module, SaveBlobLog log) noexcept
-{
-    if (!runner_module)
-        return "the runner's module is not loaded";
-    static std::atomic<bool> started{false};
-    if (g_installed.load() || started.exchange(true))
-        return "already installed";
-    g_log = log;
-    g_image_base = image_base;
     g_object = &g_no_runtime;
     g_close_provider = &to_runner::close_provider;
     g_create_container = &to_runner::create_container;
@@ -1135,7 +1302,32 @@ const char* install_save_blob_over_title_functions(std::uint64_t image_base,
     g_write_blob = &to_runner::write_blob;
     g_delete_blob = &to_runner::delete_blob;
     g_submit_async = &to_runner::submit_async;
-    g_title_functions = {image_base, static_cast<HMODULE>(runner_module), rvas};
+    if (const char* refused = redirect_jumps(image_base, rvas, jumps)) {
+        logf(true, "save blob: not installed over the runner's save functions: %s", refused);
+        return 0u;
+    }
+    save_blob_state::set_late_reader(&late_read);
+    save_blob_state::set_log(g_log);
+    g_installed.store(true, std::memory_order_release);
+    logf(false, "save blob: installed over the runner's save functions");
+    return 0u;
+}
+
+} // namespace
+
+const char* install_save_blob_over_title_functions(std::uint64_t image_base,
+                                                   const SaveBlobTitleFunctions& rvas,
+                                                   void* runner_module, SaveBlobLog log,
+                                                   std::uint32_t query_api_impl_rva) noexcept
+{
+    if (!runner_module)
+        return "the runner's module is not loaded";
+    static std::atomic<bool> started{false};
+    if (g_installed.load() || started.exchange(true))
+        return "already installed";
+    g_log = log;
+    g_image_base = image_base;
+    g_title_functions = {image_base, static_cast<HMODULE>(runner_module), rvas, query_api_impl_rva};
 
     // The detours stay for the process's life, and so must the module.
     HMODULE self = nullptr;
@@ -1162,7 +1354,7 @@ std::uint64_t save_blob_title_function_polls() noexcept
 }
 
 const char* install_save_blob_over_title_functions(std::uint64_t, const SaveBlobTitleFunctions&,
-                                                   void*, SaveBlobLog) noexcept
+                                                   void*, SaveBlobLog, std::uint32_t) noexcept
 {
     return "the title's save functions can only be changed on Windows x64";
 }
@@ -1209,56 +1401,7 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
     const auto query = reinterpret_cast<QueryApiImplFn>(proc(runtime, "QueryApiImpl"));
     if (!query)
         return "QueryApiImpl not found";
-    void* object = nullptr;
-    if (query(&provider_id, &interface_id, &object) < 0 || !object)
-        return "the runtime has no game save object for this interface id";
-    void** vtable = *reinterpret_cast<void***>(object);
-    if (!vtable || !vtable[slot_write_blob] || !vtable[slot_delete_blob])
-        return "game save method table incomplete";
-    g_object = object;
-    g_write_blob = reinterpret_cast<WriteBlobFn>(vtable[slot_write_blob]);
-    g_delete_blob = reinterpret_cast<DeleteBlobFn>(vtable[slot_delete_blob]);
-    // Originals are set before each slot swaps, as the detours call them.
-    g_close_provider = reinterpret_cast<CloseProviderFn>(vtable[slot_close_provider]);
-    g_create_container = reinterpret_cast<CreateContainerFn>(vtable[slot_create_container]);
-    g_close_container = reinterpret_cast<CloseFn>(vtable[slot_close_container]);
-    g_read_blobs = reinterpret_cast<ReadBlobsFn>(vtable[slot_read_blobs]);
-    g_read_async = reinterpret_cast<ReadAsyncFn>(vtable[slot_read_async]);
-    g_create_update = reinterpret_cast<CreateUpdateFn>(vtable[slot_create_update]);
-    g_close_update = reinterpret_cast<CloseFn>(vtable[slot_close_update]);
-    g_submit_async = reinterpret_cast<SubmitAsyncFn>(vtable[slot_submit_async]);
-
-    const std::array<std::pair<std::size_t, void*>, 9> slots = {{
-        {slot_close_provider, reinterpret_cast<void*>(&close_provider)},
-        {slot_create_container, reinterpret_cast<void*>(&create_container)},
-        {slot_close_container, reinterpret_cast<void*>(&close_container)},
-        {slot_create_update, reinterpret_cast<void*>(&create_update)},
-        {slot_close_update, reinterpret_cast<void*>(&close_update)},
-        {slot_read_blobs, reinterpret_cast<void*>(&read_blobs)},
-        {slot_read_async, reinterpret_cast<void*>(&read_async)},
-        {slot_write_blob, reinterpret_cast<void*>(&write_blob)},
-        {slot_submit_async, reinterpret_cast<void*>(&submit_async)},
-    }};
-    std::size_t swapped = 0;
-    for (; swapped < slots.size(); ++swapped) {
-        if (!swap_slot(vtable, slots[swapped].first, slots[swapped].second))
-            break;
-    }
-    if (swapped != slots.size()) {
-        const std::array<void*, 9> originals = {
-            reinterpret_cast<void*>(g_close_provider), reinterpret_cast<void*>(g_create_container),
-            reinterpret_cast<void*>(g_close_container), reinterpret_cast<void*>(g_create_update),
-            reinterpret_cast<void*>(g_close_update), reinterpret_cast<void*>(g_read_blobs),
-            reinterpret_cast<void*>(g_read_async), reinterpret_cast<void*>(g_write_blob),
-            reinterpret_cast<void*>(g_submit_async)};
-        for (std::size_t i = 0; i < swapped; ++i)
-            (void)swap_slot(vtable, slots[i].first, originals[i]);
-        return "a game save slot could not be swapped";
-    }
-    save_blob_state::set_late_reader(&late_read);
-    save_blob_state::set_log(log);
-    g_installed.store(true);
-    return nullptr;
+    return wrap_game_save_vtable(query, log);
 }
 
 bool save_blob_installed() noexcept
@@ -1284,7 +1427,7 @@ std::uint64_t save_blob_title_function_polls() noexcept
 }
 
 const char* install_save_blob_over_title_functions(std::uint64_t, const SaveBlobTitleFunctions&,
-                                                   void*, SaveBlobLog) noexcept
+                                                   void*, SaveBlobLog, std::uint32_t) noexcept
 {
     return "the game save API is Windows only";
 }
@@ -1302,7 +1445,8 @@ std::uint64_t save_blob_story_write_count() noexcept
 #endif
 
 const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitleFunctions& rvas,
-                                   void* main_module, void* native_module, SaveBlobLog log) noexcept
+                                   void* main_module, void* native_module, SaveBlobLog log,
+                                   std::uint32_t query_api_impl_rva) noexcept
 {
 #if defined(_WIN32) && VISE_NEAR_HOOK_WIN64
     // Darner may restore SizeOfImage, so neither a larger image nor a
@@ -1323,12 +1467,19 @@ const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitle
             }
         }
     }
-    if (owner)
-        return install_save_blob_over_title_functions(image_base, rvas, owner, log);
+    if (owner) {
+        // Known wrapper-patching service DLLs (#508) always replace the nine
+        // title functions; native executables without one (such as LMB 0.9.1)
+        // may either patch those nine jumps or keep stock wrappers and bind
+        // the title's cached QueryApiImpl slot (#533).
+        return install_save_blob_over_title_functions(image_base, rvas, owner, log,
+                                                      native_module ? 0u : query_api_impl_rva);
+    }
 #else
     (void)rvas;
     (void)main_module;
     (void)native_module;
+    (void)query_api_impl_rva;
 #endif
     return install_save_blob(image_base, log);
 }

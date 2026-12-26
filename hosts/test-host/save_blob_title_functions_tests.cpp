@@ -158,6 +158,7 @@ struct Title {
     // One call crosses an aligned 8-byte word, as some of the title's do.
     SaveBlobTitleFunctions rvas{0x400u, 0x500u, 0x604u, 0x700u, 0x805u,
                                 0xA00u, 0xB03u, 0xC00u, 0xD00u};
+    static constexpr std::uint32_t query_slot_rva = 0x0F00u;
 
     Title()
     {
@@ -165,6 +166,21 @@ struct Title {
             VirtualAlloc(nullptr, 0x2000u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
         if (image)
             std::memset(image, 0xCC, 0x1000u);
+    }
+
+    void write_stock_wrappers() const
+    {
+        static constexpr std::uint8_t prologue[8] = {
+            0x48u, 0x83u, 0xECu, 0x28u, 0x48u, 0x89u, 0x5Cu, 0x24u};
+        for (const auto rva : rvas)
+            std::memcpy(image + rva, prologue, sizeof(prologue));
+        std::memset(image + query_slot_rva, 0, sizeof(void*));
+    }
+
+    void set_query_slot(void* fn) const
+    {
+        auto* const slot = reinterpret_cast<void**>(image + query_slot_rva);
+        InterlockedExchangePointer(slot, fn);
     }
 
     // A bound loader is a trap: probing it instead of the native wrappers
@@ -394,11 +410,314 @@ void test_over_title_functions(std::string_view mode)
     CHECK(g_closed_containers >= 8);
 }
 
+// ---- LMB 0.9.1 path: stock 9 save wrappers + title's cached QueryApiImpl slot.
+
+struct LmbRuntime {
+    static constexpr std::size_t kSlotCloseProvider = 0x30u / 8u;
+    static constexpr std::size_t kSlotCreateContainer = 0x80u / 8u;
+    static constexpr std::size_t kSlotCloseContainer = 0x88u / 8u;
+    static constexpr std::size_t kSlotReadBlobs = 0xA0u / 8u;
+    static constexpr std::size_t kSlotReadAsync = 0xA8u / 8u;
+    static constexpr std::size_t kSlotCreateUpdate = 0xB8u / 8u;
+    static constexpr std::size_t kSlotCloseUpdate = 0xC0u / 8u;
+    static constexpr std::size_t kSlotWriteBlob = 0xC8u / 8u;
+    static constexpr std::size_t kSlotDeleteBlob = 0xD0u / 8u;
+    static constexpr std::size_t kSlotSubmitAsync = 0xE0u / 8u;
+
+    struct LmbUpdate {
+        Save* save = nullptr;
+        std::map<std::string, std::string> writes;
+        std::map<std::string, bool> deletes;
+    };
+
+    void* vtable[32]{};
+    void** obj_vtable = vtable;
+    std::map<std::string, Save> saves;
+    std::atomic<int> query_calls{0};
+    int fail_first_queries = 0;
+    int delete_calls = 0;
+    int close_provider_calls = 0;
+};
+
+LmbRuntime* g_lmb = nullptr;
+
+void __stdcall lmb_close_provider(void*, void* provider)
+{
+    CHECK(provider == g_provider);
+    ++g_lmb->close_provider_calls;
+}
+
+HR __stdcall lmb_create_container(void*, void* provider, const char* name, void** out)
+{
+    CHECK(provider == g_provider);
+    *out = &g_lmb->saves[name];
+    return 0;
+}
+
+void __stdcall lmb_close_container(void*, void*) {}
+
+HR __stdcall lmb_read_blobs(void*, void* container, const char* const* names, std::uint32_t* count,
+                            std::size_t size, std::uint8_t* out)
+{
+    auto& blobs = static_cast<Save*>(container)->blobs;
+    const auto it = blobs.find(names[0]);
+    if (*count != 1u || it == blobs.end())
+        return not_found;
+    if (size < 24u + it->second.size())
+        return static_cast<HR>(0x8007007Au);
+    std::memset(out, 0, 24u);
+    std::uint8_t* const payload = out + 24u;
+    std::memcpy(payload, it->second.data(), it->second.size());
+    const auto bytes = static_cast<std::uint32_t>(it->second.size());
+    std::memcpy(out + 8u, &bytes, sizeof(bytes));
+    std::memcpy(out + 16u, &payload, sizeof(payload));
+    return 0;
+}
+
+HR __stdcall lmb_read_async(void*, void* container, const char* const* names, std::uint32_t count,
+                            void*)
+{
+    CHECK(container != nullptr && count == 1u && std::strcmp(names[0], "Save Game Data") == 0);
+    return 0;
+}
+
+HR __stdcall lmb_create_update(void*, void* container, const char*, void** out)
+{
+    *out = new LmbRuntime::LmbUpdate{static_cast<Save*>(container), {}, {}};
+    return 0;
+}
+
+void __stdcall lmb_close_update(void*, void* update)
+{
+    delete static_cast<LmbRuntime::LmbUpdate*>(update);
+}
+
+HR __stdcall lmb_write_blob(void*, void* update, const char* blob, const std::uint8_t* data,
+                            std::size_t size)
+{
+    auto* const u = static_cast<LmbRuntime::LmbUpdate*>(update);
+    u->deletes.erase(blob);
+    u->writes[blob] = std::string(reinterpret_cast<const char*>(data), size);
+    return 0;
+}
+
+HR __stdcall lmb_delete_blob(void*, void* update, const char* blob)
+{
+    ++g_lmb->delete_calls;
+    auto* const u = static_cast<LmbRuntime::LmbUpdate*>(update);
+    u->writes.erase(blob);
+    u->deletes[blob] = true;
+    return 0;
+}
+
+HR __stdcall lmb_submit_async(void*, void* update, void*)
+{
+    auto* const u = static_cast<LmbRuntime::LmbUpdate*>(update);
+    for (const auto& [name, data] : u->writes)
+        u->save->blobs[name] = data;
+    for (const auto& entry : u->deletes)
+        u->save->blobs.erase(entry.first);
+    return 0;
+}
+
+HR __stdcall lmb_query_api_impl(const GUID*, const GUID*, void** out)
+{
+    const int n = g_lmb->query_calls.fetch_add(1) + 1;
+    if (n <= g_lmb->fail_first_queries)
+        return static_cast<HR>(0x80004005u); // E_FAIL while runtime initializes
+    *out = &g_lmb->obj_vtable;
+    return 0;
+}
+
+void init_lmb_runtime(LmbRuntime& rt)
+{
+    rt.vtable[LmbRuntime::kSlotCloseProvider] = reinterpret_cast<void*>(&lmb_close_provider);
+    rt.vtable[LmbRuntime::kSlotCreateContainer] = reinterpret_cast<void*>(&lmb_create_container);
+    rt.vtable[LmbRuntime::kSlotCloseContainer] = reinterpret_cast<void*>(&lmb_close_container);
+    rt.vtable[LmbRuntime::kSlotReadBlobs] = reinterpret_cast<void*>(&lmb_read_blobs);
+    rt.vtable[LmbRuntime::kSlotReadAsync] = reinterpret_cast<void*>(&lmb_read_async);
+    rt.vtable[LmbRuntime::kSlotCreateUpdate] = reinterpret_cast<void*>(&lmb_create_update);
+    rt.vtable[LmbRuntime::kSlotCloseUpdate] = reinterpret_cast<void*>(&lmb_close_update);
+    rt.vtable[LmbRuntime::kSlotWriteBlob] = reinterpret_cast<void*>(&lmb_write_blob);
+    rt.vtable[LmbRuntime::kSlotDeleteBlob] = reinterpret_cast<void*>(&lmb_delete_blob);
+    rt.vtable[LmbRuntime::kSlotSubmitAsync] = reinterpret_cast<void*>(&lmb_submit_async);
+}
+
+void test_lmb091_query_api_impl()
+{
+    const Title title;
+    CHECK(title.image != nullptr);
+    if (!title.image)
+        return;
+    title.write_stock_wrappers();
+    title.imports(false);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(title.image));
+
+    LmbRuntime rt{};
+    init_lmb_runtime(rt);
+    rt.fail_first_queries = 1; // verify retry once runtime finishes init
+    g_lmb = &rt;
+
+    // Shadow object (simulating system xgameruntime.dll) must stay untouched.
+    LmbRuntime shadow{};
+    init_lmb_runtime(shadow);
+
+    // Main executable IS the title (larp.exe), no wrapper-patching service DLL.
+    runtime_loads = 0;
+    CHECK(install_save_blob_1021(base, title.rvas, title.image, nullptr, nullptr,
+                                 Title::query_slot_rva) == nullptr);
+    CHECK(runtime_loads == 0); // never probes the bound kernel32 trap import
+
+    // Null, non-executable, and stock-title pointers in the slot are ignored.
+    CHECK(looked_at_everything());
+    CHECK(!save_blob_installed());
+    static int non_exec_data = 0;
+    title.set_query_slot(&non_exec_data);
+    CHECK(looked_at_everything());
+    CHECK(!save_blob_installed());
+    title.set_query_slot(title.image + title.rvas[0]);
+    CHECK(looked_at_everything());
+    CHECK(!save_blob_installed());
+
+    // Populate the slot with larp_runtime's QueryApiImpl.
+    title.set_query_slot(reinterpret_cast<void*>(&lmb_query_api_impl));
+    for (int i = 0; i < 1000 && !save_blob_installed(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(save_blob_installed());
+    CHECK(rt.query_calls.load() >= 2);
+    CHECK(runtime_loads == 0);
+    // Title's nine save wrapper bytes stay stock; shadow vtable stays untouched.
+    for (const auto rva : title.rvas)
+        CHECK(title.image[rva] == 0x48u);
+    CHECK(shadow.vtable[LmbRuntime::kSlotReadAsync] == reinterpret_cast<void*>(&lmb_read_async));
+    CHECK(rt.vtable[LmbRuntime::kSlotReadAsync] != reinterpret_cast<void*>(&lmb_read_async));
+    if (!save_blob_installed()) {
+        g_lmb = nullptr;
+        return;
+    }
+
+    using CloseProviderFn = void(__stdcall*)(void*, void*);
+    using CreateContainerFn = HR(__stdcall*)(void*, void*, const char*, void**);
+    using CloseFn = void(__stdcall*)(void*, void*);
+    using ReadAsyncFn = HR(__stdcall*)(void*, void*, const char* const*, std::uint32_t, void*);
+    using CreateUpdateFn = HR(__stdcall*)(void*, void*, const char*, void**);
+    using WriteBlobFn = HR(__stdcall*)(void*, void*, const char*, const std::uint8_t*, std::size_t);
+    using SubmitAsyncFn = HR(__stdcall*)(void*, void*, void*);
+
+    void* const obj = &rt.obj_vtable;
+    auto close_p = reinterpret_cast<CloseProviderFn>(rt.vtable[LmbRuntime::kSlotCloseProvider]);
+    auto create_c = reinterpret_cast<CreateContainerFn>(rt.vtable[LmbRuntime::kSlotCreateContainer]);
+    auto close_c = reinterpret_cast<CloseFn>(rt.vtable[LmbRuntime::kSlotCloseContainer]);
+    auto read_a = reinterpret_cast<ReadAsyncFn>(rt.vtable[LmbRuntime::kSlotReadAsync]);
+    auto create_u = reinterpret_cast<CreateUpdateFn>(rt.vtable[LmbRuntime::kSlotCreateUpdate]);
+    auto close_u = reinterpret_cast<CloseFn>(rt.vtable[LmbRuntime::kSlotCloseUpdate]);
+    auto write_b = reinterpret_cast<WriteBlobFn>(rt.vtable[LmbRuntime::kSlotWriteBlob]);
+    auto submit_a = reinterpret_cast<SubmitAsyncFn>(rt.vtable[LmbRuntime::kSlotSubmitAsync]);
+
+    const auto do_load = [&](const char* name) {
+        void* c = nullptr;
+        CHECK(create_c(obj, g_provider, name, &c) == 0 && c != nullptr);
+        const char* names[] = {"Save Game Data"};
+        CHECK(read_a(obj, c, names, 1u, nullptr) == 0);
+        close_c(obj, c);
+    };
+    const auto do_save = [&](const char* name) {
+        void* c = nullptr;
+        void* u = nullptr;
+        CHECK(create_c(obj, g_provider, name, &c) == 0 && c != nullptr);
+        CHECK(create_u(obj, c, "Story", &u) == 0 && u != nullptr);
+        const std::uint8_t data[] = {4u, 5u, 6u};
+        CHECK(write_b(obj, u, "Save Game Data", data, sizeof(data)) == 0);
+        CHECK(submit_a(obj, u, nullptr) == 0);
+        close_u(obj, u);
+        close_c(obj, c);
+    };
+
+    rt.saves["SARC0001"].blobs["Save Game Data"] = "title";
+    CHECK(!get("mod").present);
+    do_load("SARC0001");
+    Got got = get("mod");
+    CHECK(got.known && !got.present);
+    CHECK(save_blob_set("mod", got.generation, "lmb-data", 8u) == SaveBlobStatus::ok);
+    const auto writes_before = save_blob_story_write_count();
+    do_save("SARC0002");
+    CHECK(save_blob_story_write_count() == writes_before + 1u);
+    CHECK(rt.saves["SARC0002"].blobs["mod"] == "lmb-data");
+    do_load("SARC0001");
+    CHECK(!get("mod").present);
+    do_load("SARC0002");
+    CHECK(get("mod").data == "lmb-data");
+
+    // Late read through the wrapped larp_runtime object.
+    rt.saves["SARC0002"].blobs["late"] = "late-lmb";
+    CHECK(get("late").data == "late-lmb");
+
+    // New game drops blobs and the next save deletes through vtable slot_delete_blob.
+    (void)save_blob_state::reset_for_new_game();
+    do_save("SARC0002");
+    CHECK(rt.delete_calls >= 1);
+    CHECK(rt.saves["SARC0002"].blobs.count("mod") == 0u);
+    do_load("SARC0002");
+    got = get("mod");
+    CHECK(got.known && !got.present);
+
+    // Non-story container untouched.
+    do_save("PROFILE");
+    CHECK(rt.saves["PROFILE"].blobs.size() == 1u);
+    close_p(obj, g_provider);
+    CHECK(rt.close_provider_calls == 1);
+    g_lmb = nullptr;
+}
+
+// A runner that patches the nine title wrappers (#508) must never be diverted
+// into the QueryApiImpl path even if the title slot is populated.
+void test_patched_wrapper_blocks_query_path()
+{
+    const Title title;
+    CHECK(title.image != nullptr);
+    if (!title.image)
+        return;
+    title.write_stock_wrappers();
+    title.imports(false);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(title.image));
+
+    LmbRuntime rt{};
+    init_lmb_runtime(rt);
+    g_lmb = &rt;
+
+    // First wrapper starts with a jump AND query slot is already populated.
+    title.begin_to_replace(0u);
+    title.set_query_slot(reinterpret_cast<void*>(&lmb_query_api_impl));
+
+    void* const runner = GetModuleHandleW(nullptr);
+    CHECK(install_save_blob_over_title_functions(base, title.rvas, runner, nullptr,
+                                                 Title::query_slot_rva) == nullptr);
+    CHECK(looked_at_everything());
+    CHECK(!save_blob_installed());
+    CHECK(rt.query_calls.load() == 0);
+
+    // Once all nine wrappers jump into `runner`, the #508 path installs cleanly.
+    for (std::size_t i = 0; i < title.rvas.size(); ++i)
+        title.replace(i);
+    for (int i = 0; i < 1000 && !save_blob_installed(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(save_blob_installed());
+    CHECK(rt.query_calls.load() == 0);
+    g_lmb = nullptr;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
-    test_over_title_functions(argc > 1 ? argv[1] : "darner");
-    std::printf("[%s] over_title_functions\n", g_failures == 0 ? "PASS" : "FAIL");
+    const std::string_view mode = argc > 1 ? argv[1] : "darner";
+    if (mode == "lmb091")
+        test_lmb091_query_api_impl();
+    else if (mode == "patched_wrapper_blocks_query")
+        test_patched_wrapper_blocks_query_path();
+    else
+        test_over_title_functions(mode);
+    std::printf("[%s] over_title_functions (%.*s)\n", g_failures == 0 ? "PASS" : "FAIL",
+                static_cast<int>(mode.size()), mode.data());
     return g_failures == 0 ? 0 : 1;
 }

@@ -348,7 +348,7 @@ constexpr auto early_hook_fixture_path = u8R"vise($<TARGET_FILE:vise_early_hook_
     set_tests_properties(vise.offline.core.save_blob PROPERTIES TIMEOUT 15)
 
     if(WIN32)
-        foreach(runner IN ITEMS cointosser larpsandwich)
+        foreach(runner IN ITEMS cointosser larpsandwich lmb091 patched_wrapper_blocks_query)
             add_test(NAME vise.offline.core.save_blob_title_functions.${runner}
                      COMMAND vise_save_blob_title_functions_tests ${runner})
             set_tests_properties(vise.offline.core.save_blob_title_functions.${runner} PROPERTIES TIMEOUT 90)

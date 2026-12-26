@@ -72,21 +72,32 @@ inline constexpr SaveBlobTitleFunctions save_blob_title_functions_1021 = {
     0x055DFA60u, 0x055DFAF4u, 0x055DFB5Cu, 0x055DFC04u,
 };
 
-// Native wrappers can replace the title's save API after shader compilation.
+// Title's cached QueryApiImpl pointer used by the stock save wrappers via
+// +0x055DE048 on build 1.0.2.1 (populated on runners like LMB 0.9.1 that keep
+// the nine stock wrappers instead of patching jumps over them).
+inline constexpr std::uint32_t save_blob_query_api_impl_rva_1021 = 0x06E04EB0u;
+
+// Native wrappers can replace the title's save API after shader compilation, or
+// keep the stock wrappers and bind QueryApiImpl at `query_api_impl_rva` later.
 // Decide before touching the imports, even when a system runtime is available.
 // main_module is the host executable, native_module the runner's service DLL
 // when it has one. Call only on the verified 1.0.2.1 image.
-const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitleFunctions& rvas,
-                                   void* main_module, void* native_module, SaveBlobLog log) noexcept;
+const char* install_save_blob_1021(
+    std::uint64_t image_base, const SaveBlobTitleFunctions& rvas, void* main_module,
+    void* native_module, SaveBlobLog log,
+    std::uint32_t query_api_impl_rva = save_blob_query_api_impl_rva_1021) noexcept;
 
 // For a runner that has no console runtime and puts a jump to its own code at
-// the start of each of these functions (Anachronic / Hustler). Returns nullptr
-// when the wait for those jumps has begun on a thread of its own, else why not.
-// save_blob_installed() turns true once they lead through VISE. A jump counts
-// when it leads into `runner_module` (its HMODULE). Windows x64 only.
+// the start of each of these functions (Anachronic / Hustler / Darner / etc.),
+// or keeps the stock title functions and populates `query_api_impl_rva` once
+// its runtime binds (LMB 0.9.1). Returns nullptr when the wait has begun on a
+// thread of its own, else why not. save_blob_installed() turns true once the
+// runner's save calls lead through VISE. A jump counts when it leads into
+// `runner_module` (its HMODULE). Windows x64 only.
 const char* install_save_blob_over_title_functions(std::uint64_t image_base,
                                                    const SaveBlobTitleFunctions& rvas,
-                                                   void* runner_module, SaveBlobLog log) noexcept;
+                                                   void* runner_module, SaveBlobLog log,
+                                                   std::uint32_t query_api_impl_rva = 0u) noexcept;
 
 // How often that thread has looked at all the functions so far, for the tests.
 std::uint64_t save_blob_title_function_polls() noexcept;
