@@ -1,6 +1,8 @@
 #include <vise/modshop_tables.hpp>
+#include <vise/timecycle.hpp>
 #include <vise_story_script.h>
 #include <vise/vehicle_durability.hpp>
+#include <vise/weapon_tuning.hpp>
 
 #include <array>
 #include <cstddef>
@@ -99,6 +101,47 @@ void test_portable_pull_contracts()
     uint32_t written_size = 0u;
     std::memcpy(&written_size, oversized.data(), sizeof(written_size));
     CHECK(written_size == sizeof(vise_vehicle_durability_api_v1));
+
+    vise::core::TimeCycleManager timecycle;
+    CHECK(timecycle.copy_api(nullptr, sizeof(vise_timecycle_api_v1)) == 0);
+    CHECK(timecycle.copy_api(tiny.data(), static_cast<uint32_t>(tiny.size())) == 0);
+    CHECK(timecycle.copy_api(tiny.data(), 0u) == 0);
+    vise_timecycle_api_v1 tc_api{};
+    CHECK(timecycle.copy_api(&tc_api, sizeof(tc_api)) == 1);
+    CHECK(tc_api.size == sizeof(vise_timecycle_api_v1));
+    CHECK(tc_api.version == VISE_TIMECYCLE_API_VERSION);
+    CHECK(tc_api.ctx == &timecycle);
+    CHECK(tc_api.is_available != nullptr);
+    CHECK(tc_api.is_available(tc_api.ctx) == 0);
+    CHECK(tc_api.clear_owner != nullptr);
+    CHECK(tc_api.stats != nullptr);
+    std::array<uint8_t, sizeof(vise_timecycle_api_v1) + 32u> tc_over{};
+    CHECK(timecycle.copy_api(tc_over.data(), static_cast<uint32_t>(tc_over.size())) == 1);
+    uint32_t tc_written = 0u;
+    std::memcpy(&tc_written, tc_over.data(), sizeof(tc_written));
+    CHECK(tc_written == sizeof(vise_timecycle_api_v1));
+
+    vise::core::WeaponTuningManager weapons;
+    CHECK(weapons.copy_api(nullptr, sizeof(vise_weapon_tuning_api_v1)) == 0);
+    CHECK(weapons.copy_api(tiny.data(), static_cast<uint32_t>(tiny.size())) == 0);
+    CHECK(weapons.copy_api(tiny.data(), 0u) == 0);
+    vise_weapon_tuning_api_v1 wt_api{};
+    CHECK(weapons.copy_api(&wt_api, sizeof(wt_api)) == 1);
+    CHECK(wt_api.size == sizeof(vise_weapon_tuning_api_v1));
+    CHECK(wt_api.version == VISE_WEAPON_TUNING_API_VERSION);
+    CHECK(wt_api.ctx == &weapons);
+    CHECK(wt_api.is_available != nullptr);
+    CHECK(wt_api.is_available(wt_api.ctx) == 0);
+    CHECK(wt_api.list_fields != nullptr);
+    CHECK(wt_api.clear_owner != nullptr);
+    uint32_t field_count = 0u;
+    CHECK(wt_api.list_fields(wt_api.ctx, nullptr, 0u, &field_count) == VISE_OK);
+    CHECK(field_count == static_cast<uint32_t>(VISE_WEAPON_FIELD_COUNT));
+    std::array<uint8_t, sizeof(vise_weapon_tuning_api_v1) + 32u> wt_over{};
+    CHECK(weapons.copy_api(wt_over.data(), static_cast<uint32_t>(wt_over.size())) == 1);
+    uint32_t wt_written = 0u;
+    std::memcpy(&wt_written, wt_over.data(), sizeof(wt_written));
+    CHECK(wt_written == sizeof(vise_weapon_tuning_api_v1));
 }
 
 #if defined(_WIN32) && defined(VISE_HAS_CORE_EXPORT_SMOKE_DLL) && VISE_HAS_CORE_EXPORT_SMOKE_DLL
@@ -119,6 +162,10 @@ void test_core_dll_exports()
         GetProcAddress(core, "vise_core_get_vehicle_durability_api_v1"));
     auto* const get_scripts = reinterpret_cast<GetApiFn>(
         GetProcAddress(core, "vise_core_get_story_script_api_v1"));
+    auto* const get_timecycle = reinterpret_cast<GetApiFn>(
+        GetProcAddress(core, "vise_core_get_timecycle_api_v1"));
+    auto* const get_weapon_tuning = reinterpret_cast<GetApiFn>(
+        GetProcAddress(core, "vise_core_get_weapon_tuning_api_v1"));
     CHECK(get_scripts != nullptr);
     vise_story_script_api_v1 scripts{};
     CHECK(get_scripts && !get_scripts(&scripts, sizeof(scripts))); // No live Story VM.
@@ -271,6 +318,90 @@ void test_core_dll_exports()
     CHECK(vd_stats.rules == 0u);
     CHECK(vd_stats.glass_safe_owners == 0u);
     CHECK(vd_stats.windscreen_safe_owners == 0u);
+
+    // 3. TimeCycle export: zero-size rejection, prefix clamp, valid copy.
+    CHECK(get_timecycle != nullptr);
+    CHECK(get_weapon_tuning != nullptr);
+    if (!get_timecycle || !get_weapon_tuning) {
+        FreeLibrary(core);
+        return;
+    }
+    CHECK(get_timecycle(nullptr, sizeof(vise_timecycle_api_v1)) == 0);
+    CHECK(get_timecycle(tiny.data(), 0u) == 0);
+    CHECK(get_timecycle(tiny.data(), static_cast<uint32_t>(tiny.size())) == 0);
+
+    std::array<uint8_t, sizeof(vise_timecycle_api_v1) + 64u> big_tc{};
+    CHECK(get_timecycle(big_tc.data(), static_cast<uint32_t>(big_tc.size())) == 1);
+    uint32_t big_tc_size = 0u;
+    std::memcpy(&big_tc_size, big_tc.data(), sizeof(big_tc_size));
+    CHECK(big_tc_size == sizeof(vise_timecycle_api_v1));
+
+    constexpr uint32_t kMinTimecyclePrefix =
+        static_cast<uint32_t>(offsetof(vise_timecycle_api_v1, is_available));
+    vise_timecycle_api_v1 partial_tc{};
+    CHECK(get_timecycle(&partial_tc, kMinTimecyclePrefix) == 1);
+    CHECK(partial_tc.size == kMinTimecyclePrefix);
+    CHECK(partial_tc.version == VISE_TIMECYCLE_API_VERSION);
+    CHECK(partial_tc.ctx != nullptr);
+    CHECK(partial_tc.is_available == nullptr);
+
+    vise_timecycle_api_v1 tc{};
+    CHECK(get_timecycle(&tc, sizeof(tc)) == 1);
+    CHECK(tc.size == sizeof(vise_timecycle_api_v1));
+    CHECK(tc.version == VISE_TIMECYCLE_API_VERSION);
+    CHECK(tc.ctx != nullptr);
+    CHECK(tc.is_available != nullptr);
+    CHECK(tc.status != nullptr);
+    CHECK(tc.get_var != nullptr);
+    CHECK(tc.set_var_override != nullptr);
+    CHECK(tc.remove_var_override != nullptr);
+    CHECK(tc.push_modifier != nullptr);
+    CHECK(tc.remove_modifier != nullptr);
+    CHECK(tc.clear_owner != nullptr);
+    CHECK(tc.stats != nullptr);
+    CHECK(tc.is_available(tc.ctx) == 0);
+    char tc_status[32]{};
+    CHECK(tc.status(tc.ctx, tc_status, sizeof(tc_status)) == VISE_OK);
+
+    // 4. Weapon tuning export: zero-size rejection, clamp, offline field list.
+    CHECK(get_weapon_tuning(nullptr, sizeof(vise_weapon_tuning_api_v1)) == 0);
+    CHECK(get_weapon_tuning(tiny.data(), 0u) == 0);
+    CHECK(get_weapon_tuning(tiny.data(), static_cast<uint32_t>(tiny.size())) == 0);
+
+    std::array<uint8_t, sizeof(vise_weapon_tuning_api_v1) + 64u> big_wt{};
+    CHECK(get_weapon_tuning(big_wt.data(), static_cast<uint32_t>(big_wt.size())) == 1);
+    uint32_t big_wt_size = 0u;
+    std::memcpy(&big_wt_size, big_wt.data(), sizeof(big_wt_size));
+    CHECK(big_wt_size == sizeof(vise_weapon_tuning_api_v1));
+
+    constexpr uint32_t kMinWeaponPrefix =
+        static_cast<uint32_t>(offsetof(vise_weapon_tuning_api_v1, is_available));
+    vise_weapon_tuning_api_v1 partial_wt{};
+    CHECK(get_weapon_tuning(&partial_wt, kMinWeaponPrefix) == 1);
+    CHECK(partial_wt.size == kMinWeaponPrefix);
+    CHECK(partial_wt.version == VISE_WEAPON_TUNING_API_VERSION);
+    CHECK(partial_wt.ctx != nullptr);
+    CHECK(partial_wt.is_available == nullptr);
+
+    vise_weapon_tuning_api_v1 wt{};
+    CHECK(get_weapon_tuning(&wt, sizeof(wt)) == 1);
+    CHECK(wt.size == sizeof(vise_weapon_tuning_api_v1));
+    CHECK(wt.version == VISE_WEAPON_TUNING_API_VERSION);
+    CHECK(wt.ctx != nullptr);
+    CHECK(wt.is_available != nullptr);
+    CHECK(wt.list_fields != nullptr);
+    CHECK(wt.find_field != nullptr);
+    CHECK(wt.list_weapons != nullptr);
+    CHECK(wt.get_field != nullptr);
+    CHECK(wt.get_original_field != nullptr);
+    CHECK(wt.set_field != nullptr);
+    CHECK(wt.reset_field != nullptr);
+    CHECK(wt.clear_owner != nullptr);
+    CHECK(wt.stats != nullptr);
+    CHECK(wt.is_available(wt.ctx) == 0);
+    uint32_t exported_fields = 0u;
+    CHECK(wt.list_fields(wt.ctx, nullptr, 0u, &exported_fields) == VISE_OK);
+    CHECK(exported_fields == static_cast<uint32_t>(VISE_WEAPON_FIELD_COUNT));
 
     FreeLibrary(core);
 }

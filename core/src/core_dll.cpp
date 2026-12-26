@@ -48,7 +48,9 @@
 #include <vise/ped_spawn.hpp>
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_cosmetics_natives.hpp>
+#include <vise/timecycle.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise/weapon_tuning.hpp>
 #include <vise/vehicle_fit_guard.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
@@ -1864,6 +1866,19 @@ void log_vehicle_durability_fault(const char* stage,
         log_runtime_fault(
             std::string("vehicle durability (") + (stage ? stage : "unknown") +
                 ") faulted; hook auto-disabled until game restart",
+            target, report);
+    } catch (...) {
+    }
+}
+
+void log_timecycle_fault(const char* stage,
+                         const void* target,
+                         const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(
+            std::string("timecycle (") + (stage ? stage : "unknown") +
+                ") faulted; atmosphere hook stays disarmed until game restart",
             target, report);
     } catch (...) {
     }
@@ -9125,6 +9140,8 @@ private:
                     active = false;
                     modshop_registry().uninstall_hooks_keep_trampoline();
                     vise::core::vehicle_durability().shutdown();
+                    vise::core::timecycle_manager().shutdown();
+                    vise::core::weapon_tuning().shutdown();
                 }
                 ~ModShopAndDurabilityGuard() noexcept { teardown(); }
                 ModShopAndDurabilityGuard() noexcept = default;
@@ -9185,6 +9202,48 @@ private:
                         "vehicle durability: 1.0.2.1 sites verified (hooks lazy until opt-in)");
                 } else {
                     log(VISE_LOG_WARN, "vehicle durability: inactive: " + durability_error);
+                }
+
+                // Bind the 1.0.2.1 atmosphere image. The NearHook on 0x00494CA0
+                // stays unarmed until a modifier or variable override opts in.
+                std::string timecycle_error;
+                auto& timecycle = vise::core::timecycle_manager();
+                if (timecycle.attach_game_image(
+                        static_cast<uintptr_t>(matched_base),
+                        static_cast<std::size_t>(match->identity.image_size),
+                        match->identity.coff_timestamp,
+                        &log_timecycle_fault,
+                        &timecycle_error)) {
+                    log(VISE_LOG_INFO,
+                        std::string("timecycle: 1.0.2.1 image verified (status=") +
+                            timecycle.status_string() + ", hook lazy until opt-in)");
+                } else {
+                    log(VISE_LOG_WARN, "timecycle: inactive: " + timecycle_error);
+                }
+                const auto tc_scan = timecycle.scan_and_load(root_path, early_packages_dir);
+                for (const auto& issue : tc_scan.issues) {
+                    log(VISE_LOG_WARN,
+                        "timecycle preset skipped ('" + issue.source + "'): " + issue.reason);
+                }
+                if (tc_scan.loaded_presets > 0u || tc_scan.skipped_duplicates > 0u ||
+                    tc_scan.skipped_disabled > 0u) {
+                    log(VISE_LOG_INFO,
+                        "timecycle scan: loaded=" + std::to_string(tc_scan.loaded_presets) +
+                            ", skipped_duplicates=" + std::to_string(tc_scan.skipped_duplicates) +
+                            ", skipped_disabled=" + std::to_string(tc_scan.skipped_disabled));
+                }
+
+                // Bind the live CWeaponInfo catalog. Reads and writes stay
+                // fault-guarded and do nothing until a script sets a field.
+                const auto weapon_status = vise::core::weapon_tuning().attach_game_image(
+                    static_cast<uintptr_t>(matched_base),
+                    static_cast<std::size_t>(match->identity.image_size),
+                    match->identity.coff_timestamp);
+                if (weapon_status == VISE_OK) {
+                    log(VISE_LOG_INFO, "weapon tuning: 1.0.2.1 catalog bound");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("weapon tuning: inactive: ") + vise_status_name(weapon_status));
                 }
             }
 
@@ -13308,6 +13367,16 @@ VISE_CORE_API int VISE_CALL vise_core_get_modshop_api_v1(void* out_api, uint32_t
 VISE_CORE_API int VISE_CALL vise_core_get_vehicle_durability_api_v1(void* out_api, uint32_t api_size)
 {
     return vise::core::vehicle_durability().copy_api(out_api, api_size);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_timecycle_api_v1(void* out_api, uint32_t api_size)
+{
+    return vise::core::timecycle_manager().copy_api(out_api, api_size);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_weapon_tuning_api_v1(void* out_api, uint32_t api_size)
+{
+    return vise::core::weapon_tuning().copy_api(out_api, api_size);
 }
 
 VISE_CORE_API vise_status_t VISE_CALL vise_world_map_variant_v1(
