@@ -75,6 +75,16 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.modshop_tables COMMAND vise_modshop_tables_tests)
     set_tests_properties(vise.offline.core.modshop_tables PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_weapon_tuning_tests weapon_tuning_tests.cpp)
+    target_link_libraries(vise_weapon_tuning_tests PRIVATE vise::offline_core)
+    if(MSVC)
+        target_compile_options(vise_weapon_tuning_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_weapon_tuning_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME vise.offline.core.weapon_tuning COMMAND vise_weapon_tuning_tests)
+    set_tests_properties(vise.offline.core.weapon_tuning PROPERTIES TIMEOUT 15)
+
     add_executable(vise_core_modshop_durability_export_tests
         core_modshop_durability_export_tests.cpp
     )
