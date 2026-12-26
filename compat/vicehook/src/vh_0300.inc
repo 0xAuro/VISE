@@ -301,7 +301,7 @@ bool layer_recording_active() noexcept
 
 void layer_auto_end() noexcept
 {
-    if (g_layer_tls.active_layer > 0)
+    if (layer_recording_active())
         layerEnd();
 }
 
@@ -1990,6 +1990,7 @@ VH_API void layerFree(int layer)
             st.phone_overlay_claimed = false;
         }
     }
+    vh_parity_on_layer_freed(layer);
     if (release_overlay) {
         vise_gameui_api_v1 api{};
         if (ui_api(api) && VH_UI_HAS(api, phone_overlay_set))
@@ -2349,7 +2350,8 @@ VH_API BOOL phoneScreenOpen(void)
     return FALSE;
 }
 
-VH_API BOOL phoneScreenShow(int layer)
+namespace {
+BOOL phone_screen_show(int layer, HMODULE owner, int expected_layer = 0)
 {
     vise_gameui_api_v1 api{};
     if (!ui_api(api) || !api.available || !VH_UI_HAS(api, phone_screen_rect) ||
@@ -2361,10 +2363,14 @@ VH_API BOOL phoneScreenShow(int layer)
         {
             auto& st = ext030_state();
             std::scoped_lock lock(st.mutex);
-            st.phone_screen_layer = 0;
-            st.phone_screen_owner = nullptr;
-            release = st.phone_overlay_claimed;
-            st.phone_overlay_claimed = false;
+            // Since 0.33.0: 0 leaves another plugin's layer on and still returns TRUE.
+            if ((!expected_layer || st.phone_screen_layer == expected_layer) &&
+                (!owner || !st.phone_screen_owner || st.phone_screen_owner == owner)) {
+                st.phone_screen_layer = 0;
+                st.phone_screen_owner = nullptr;
+                release = st.phone_overlay_claimed;
+                st.phone_overlay_claimed = false;
+            }
         }
         if (release && VH_UI_HAS(api, phone_overlay_set))
             (void)api.phone_overlay_set(api.ctx, kPhoneOverlayToken, 0, nullptr);
@@ -2372,7 +2378,6 @@ VH_API BOOL phoneScreenShow(int layer)
     }
     if (layer < 0 || static_cast<size_t>(layer) > kMaxLayers)
         return FALSE;
-    const HMODULE owner = caller_owner(_ReturnAddress());
     auto& st = ext030_state();
     std::scoped_lock lock(st.mutex);
     if (!st.layers[static_cast<size_t>(layer - 1)].alive)
@@ -2380,6 +2385,26 @@ VH_API BOOL phoneScreenShow(int layer)
     st.phone_screen_layer = layer;
     st.phone_screen_owner = owner;
     return TRUE;
+}
+} // namespace
+
+VH_API BOOL phoneScreenShow(int layer)
+{
+    HMODULE owner = nullptr;
+    {
+        auto& rt = runtime();
+        std::scoped_lock lock(rt.mutex);
+        owner = current_script_module(rt, _ReturnAddress());
+        // A host call also has a return-address module. Only a registered
+        // script or a plugin callback is restricted to clearing its own layer.
+        if (layer == 0 && !g_in_plugin_callback &&
+            std::ranges::none_of(rt.scripts, [owner](const auto& script) {
+                return !script->unregister_requested && script->module == owner;
+            })) {
+            owner = nullptr;
+        }
+    }
+    return phone_screen_show(layer, owner);
 }
 
 namespace {

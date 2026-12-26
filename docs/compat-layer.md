@@ -68,7 +68,7 @@ Both bridges are implemented from scratch in MIT-licensed C++20. The ViceHook br
 
 ### 1. ViceHook (`ViceHook.dll` + `ViceHook.lib`)
 
-The Windows x64 bridge reports `0x002200` and exports 310 of the 351 ViceHook 0.34.0 SDK functions plus five VISE host bindings. See the [full list of missing functions](../compat/vicehook/README.md#missing-sdk-functions-through-0340) before relying on a newer import.
+The Windows x64 bridge reports `0x002200` and exports all **351 of 351 (100%)** ViceHook 0.34.0 SDK functions plus five VISE host bindings (`@1..@356`). See [ViceHook 0.34.0 SDK coverage](../compat/vicehook/README.md#vicehook-0340-sdk-coverage) for per-surface runtime behavior and `getHookFeature` availability notes.
 
 | Exports | First documented release | Behavior in VISE |
 | :--- | :--- | :--- |

@@ -56,6 +56,8 @@
 
 #if defined(_WIN32)
 #  include <tlhelp32.h>
+#  include <wincodec.h>
+#  include <wrl/client.h>
 #endif
 #if defined(_MSC_VER)
 #  include <intrin.h>
@@ -87,6 +89,12 @@ void vh0340_tick(double dt_seconds) noexcept;
 void vh0340_dispatch_captures_on_tick() noexcept;
 void vh0340_cleanup(HMODULE owner) noexcept;
 void vh0340_shutdown() noexcept;
+int vh_parity_feature(const char* name) noexcept;
+void vh_parity_tick() noexcept;
+void vh_parity_cleanup(HMODULE owner) noexcept;
+void vh_parity_shutdown() noexcept;
+void vh_parity_on_layer_freed(int layer) noexcept;
+void vh_parity_note_outfit_applied(Ped ped) noexcept;
 void vh0340_sync_pad_suppress_mask(bool nav_active) noexcept;
 void vh0340_rotate_pad_holds(bool nav_active) noexcept;
 bool input_owner_blocks_module(HMODULE mod) noexcept;
@@ -639,6 +647,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
     rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
     rt.last_tick_ms.store(GetTickCount64(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
+    vh_parity_tick(); // Queue phone and outfit events before extended_tick dispatches them.
     extended_tick();
     wave3_tick();
     vh0340_tick(dt_seconds);
@@ -1247,6 +1256,7 @@ void VISE_CALL before_unload(void* module)
     extended_cleanup(mod);
     wave3_cleanup(mod);
     vh0340_cleanup(mod);
+    vh_parity_cleanup(mod);
 
     unbind_owned_native_watches(rt, mod, false);
     wait_watch_calls_idle();
@@ -1549,6 +1559,8 @@ int probe_hook_feature(const char* name) noexcept
         return runtime().canonical_name ? w3 : 0;
     if (const int ext034 = vh0340_feature(name); ext034 != -2)
         return runtime().canonical_name ? ext034 : 0;
+    if (const int parity = vh_parity_feature(name); parity != -2)
+        return runtime().canonical_name ? parity : 0;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
 #include "../exports0200.inc"
@@ -1753,6 +1765,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     platform_hooks_shutdown();
     wave3_cleanup(nullptr);
     vh0340_shutdown();
+    vh_parity_shutdown();
 
     std::scoped_lock lock(rt.mutex);
     if (rt.host)
@@ -1824,6 +1837,7 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         extended_cleanup(nullptr);
         wave3_cleanup(nullptr);
         vh0340_shutdown();
+        vh_parity_shutdown();
     }
     rt.raster.stop(); // restarted on the next tick if the new services can show its pictures
     std::scoped_lock lock(rt.mutex);
@@ -4891,3 +4905,4 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap)
 #include "vh_0170.inc"
 #include "vh_wave3.inc"
 #include "vh_0340.inc"
+#include "vh_0340_parity.inc"

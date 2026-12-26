@@ -131,9 +131,10 @@ VH_API BOOL moneyAdd(int which, int64_t amount)
     return FALSE;
 }
 VH_API BOOL mapMarkerInfo(int, VhMarkerInfo* out) { if (out) *out = {}; return FALSE; }
-VH_API int worldGetAll(int kind, Entity* out, int cap)
+namespace {
+int world_snapshot(int kind, Entity* out, int cap)
 {
-    if (!script_context() || cap < 0 || (cap > 0 && !out))
+    if (cap < 0 || (cap > 0 && !out))
         return -1;
     if (kind < VH_WORLD_PEDS || kind > VH_WORLD_OBJECTS)
         return -1;
@@ -164,9 +165,59 @@ VH_API int worldGetAll(int kind, Entity* out, int cap)
     }
     return total;
 }
-VH_API uint32_t outfitSave(Ped) { return 0; }
-VH_API BOOL outfitApply(Ped, uint32_t) { return FALSE; }
-VH_API void outfitRelease(uint32_t) {}
+} // namespace
+
+VH_API int worldGetAll(int kind, Entity* out, int cap)
+{
+    return script_context() ? world_snapshot(kind, out, cap) : -1;
+}
+VH_API uint32_t outfitSave(Ped ped)
+{
+    if (!native_on_script_fiber() || !ped.valid())
+        return 0u;
+    if (!nativeExists(vise::natives::MISC::_REQUEST_OUTFIT_COLLECTION) ||
+        !nativeExists(vise::natives::MISC::_COPY_PED_OUTFIT_TO_COLLECTION)) {
+        return 0u;
+    }
+    vise_native_ctx_v1 req{};
+    if (!invoke_game_ctx(vise::natives::MISC::_REQUEST_OUTFIT_COLLECTION, {}, req) ||
+        req.return_count == 0u) {
+        return 0u;
+    }
+    const uint32_t coll = static_cast<uint32_t>(req.returns[0] & 0xFFFFFFFFu);
+    if (coll == 0u || (coll & 0xFFFFu) == 0xFFFFu)
+        return 0u;
+    if (!invoke_bool(vise::natives::MISC::_COPY_PED_OUTFIT_TO_COLLECTION, {ped.a, ped.b, coll})) {
+        (void)invoke_bool(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, {coll});
+        return 0u;
+    }
+    return coll;
+}
+VH_API BOOL outfitApply(Ped ped, uint32_t outfit)
+{
+    if (!native_on_script_fiber() || !ped.valid() || outfit == 0u || (outfit & 0xFFFFu) == 0xFFFFu)
+        return FALSE;
+    const bool has_load = nativeExists(0x564953454F434C31ull);
+    const bool has_apply = nativeExists(vise::natives::MISC::_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED);
+    if (!has_load && !has_apply)
+        return FALSE;
+    vh_parity_note_outfit_applied(ped);
+    if (has_load)
+        (void)invoke_bool(0x564953454F434C31ull, {outfit});
+    if (has_apply)
+        return invoke_bool(vise::natives::MISC::_FORCE_APPLY_OUTFIT_FROM_COLLECTION_TO_PED,
+                           {outfit, 0u, ped.a, ped.b, 0u})
+                   ? TRUE
+                   : FALSE;
+    return TRUE;
+}
+VH_API void outfitRelease(uint32_t outfit)
+{
+    if (script_context() && outfit != 0u && (outfit & 0xFFFFu) != 0xFFFFu &&
+        nativeExists(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION)) {
+        (void)invoke_bool(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, {outfit});
+    }
+}
 VH_API BOOL spawnPedOutfit(uint64_t model, Vector3 pos, float heading, uint32_t outfit, Ped* out)
 {
     return spawnPed(model, pos, heading, out) && out && outfitApply(*out, outfit);
