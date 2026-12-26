@@ -4,6 +4,7 @@
 #include "../../vodka_paths.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
+#include "pool_match.hpp"
 #include "residency.hpp"
 #include "start_gate.hpp"
 
@@ -560,6 +561,124 @@ void test_start_gate() {
     check(!gate.is_open() && !gate.wait(0ms), "a gate can be closed again");
 }
 
+void test_pool_match_handles_and_scan_windows() {
+    // Case-insensitive \pack\ filtering prevents pack pools from aliasing non-pack pools.
+    check(path_matches_pool(LR"(G:\Games\GTA6\data\ttdb\vehicles\ttdb_vehicles.ttpf)",
+                            "data\\ttdb\\vehicles\\ttdb_vehicles.ttpf", false),
+          "non-pack pool matches exact relative suffix");
+    check(!path_matches_pool(LR"(G:\Games\GTA6\Pack\data\ttdb\vehicles\ttdb_vehicles.ttpf)",
+                             "data\\ttdb\\vehicles\\ttdb_vehicles.ttpf", false),
+          "non-pack pool rejects mixed-case Pack segment");
+    check(!path_matches_pool(LR"(G:\Games\GTA6\PACK\data\ttdb\vehicles\ttdb_vehicles.ttpf)",
+                             "data\\ttdb\\vehicles\\ttdb_vehicles.ttpf", false),
+          "non-pack pool rejects uppercase PACK segment");
+    check(path_matches_pool(LR"(G:\Games\GTA6\PACK\data\ttdb\vehicles\ttdb_vehicles.ttpf)",
+                            "pack\\data\\ttdb\\vehicles\\ttdb_vehicles.ttpf", true),
+          "in_pack pool matches uppercase PACK segment");
+    check(!path_matches_pool(LR"(G:\Games\GTA6\xttdb_vehicles.ttpf)",
+                             "ttdb_vehicles.ttpf", false),
+          "path match requires separator boundary");
+
+    // PoolHandleTable preserves multiple open file handles and independent swap flags.
+    PoolHandleTable handles;
+    int fake_a = 1;
+    int fake_b = 2;
+    int fake_c = 3;
+    const std::size_t idx_a = handles.bind(&fake_a);
+    const std::size_t idx_a_dup = handles.bind(&fake_a);
+    const std::size_t idx_b = handles.bind(&fake_b);
+    check(idx_a == 0u && idx_a_dup == 0u && idx_b == 1u && handles.size() == 2u,
+          "duplicate bind deduplicates while second handle preserves first");
+    auto* bind_a = handles.find(&fake_a);
+    auto* bind_b = handles.find(&fake_b);
+    check(bind_a != nullptr && bind_b != nullptr && handles.find(&fake_c) == nullptr,
+          "both opened handles resolve lock-free");
+    check(!handles.any_swapped() && handles.any_unswapped(), "initial handle swap state");
+    bind_a->swapped.store(true);
+    check(handles.any_swapped() && handles.any_unswapped(),
+          "swapping first handle leaves second handle pending swap");
+    bind_b->swapped.store(true);
+    check(handles.any_swapped() && !handles.any_unswapped(),
+          "both handles swapped clears pending state");
+
+    // EarlyOpenQueue buffers and deduplicates early .ttpf opens before gate opens.
+    EarlyOpenQueue early;
+    early.record(LR"(D:\game\data\ttdb\vehicles\ttdb_vehicles.ttpf)", &fake_a);
+    early.record(LR"(D:\game\data\ttdb\vehicles\ttdb_vehicles.ttpf)", &fake_a);
+    early.record(LR"(D:\game\data\ttdb\vehicles\ttdb_vehicles_loose_0_1.ttpf)", &fake_b);
+    const auto drained = early.drain();
+    check(drained.size() == 2u && drained[0].file_object == &fake_a && drained[1].file_object == &fake_b,
+          "early open queue preserves unique opens in order");
+    check(early.drain().empty(), "draining early open queue empties it");
+
+    // Scan windows overlap by (record_size - align) so records straddling a window boundary are never missed.
+    constexpr std::uintptr_t base = 0x100000u;
+    constexpr std::size_t region_len = 0x2400u;
+    constexpr std::size_t window = 0x1000u;
+    constexpr std::size_t rec_size = 48u;
+    constexpr std::size_t align = 8u;
+    std::vector<std::uintptr_t> targets = {
+        base + 0u,
+        base + window - 48u,
+        base + window - 40u,  // straddles first 4 KiB window boundary
+        base + window - 24u,  // straddles first 4 KiB window boundary
+        base + window - 8u,   // straddles first 4 KiB window boundary
+        base + window,
+        base + 2u * window - 16u,  // straddles second window boundary
+        base + region_len - 48u,
+    };
+    std::vector<int> hits(targets.size(), 0);
+    for_each_scan_window(base, base + region_len, window, rec_size, align,
+                         [&](std::uintptr_t at, std::size_t n) {
+                             for (std::size_t i = 0; i + rec_size <= n; i += align) {
+                                 const std::uintptr_t addr = at + i;
+                                 for (std::size_t t = 0; t < targets.size(); ++t) {
+                                     if (addr == targets[t]) {
+                                         ++hits[t];
+                                     }
+                                 }
+                             }
+                             return true;
+                         });
+    bool all_once = true;
+    for (int h : hits) {
+        if (h != 1) {
+            all_once = false;
+        }
+    }
+    check(all_once, "every aligned 48-byte record including boundary straddlers is visited once");
+    check(ranges_overlap(0x1000u, 0x1000u, 0x1800u, 0x100u), "overlapping ranges detected");
+    check(!ranges_overlap(0x1000u, 0x1000u, 0x2000u, 0x100u), "adjacent ranges do not overlap");
+}
+
+void test_plan_all_large_pack_dedupe() {
+    const StockPool stock = make_stock();
+    std::vector<NamedDgtex> files;
+    files.reserve(1500u);
+    for (std::size_t i = 0; i < 1500u; ++i) {
+        NamedDgtex entry;
+        entry.file = "tex_" + std::to_string(i) + ".dgtex";
+        const std::uint64_t key = 0x3000u + static_cast<std::uint64_t>(i % 500u);
+        entry.item = make_item(DgtexAction::Add, key, 4096u, entry.file);
+        entry.item.pool_rel = (i % 2u == 0u) ? "data\\ttdb\\vehicles\\v.ttpf" : "DATA/TTDB/VEHICLES/V.TTPF";
+        entry.item.data.assign(4096u, static_cast<std::uint8_t>(i / 500u + 1u));
+        files.push_back(std::move(entry));
+    }
+    int reads = 0;
+    const StockPoolReader reader = [&](const std::string&, StockPool& out) {
+        ++reads;
+        out = stock;
+        return std::string();
+    };
+    std::vector<PoolPlan> plans;
+    std::vector<std::string> log;
+    check(plan_all(files, reader, plans, log).empty(), "large pack plan_all succeeds");
+    check(reads == 1 && plans.size() == 1u && plans[0].added == 500u,
+          "large pack deduplicates to 500 unique keys in one pool");
+    check(plans[0].region.size() == 500u * 4096u && plans[0].region[0] == 3u,
+          "later duplicate overwrites earlier duplicate across mixed case and slashes");
+}
+
 void test_pool_io_roundtrip() {
     namespace fs = std::filesystem;
     const StockPool stock = make_stock();
@@ -653,6 +772,8 @@ int main() {
     test_dgtex_budget();
     test_for_each_index();
     test_start_gate();
+    test_pool_match_handles_and_scan_windows();
+    test_plan_all_large_pack_dedupe();
     test_pool_io_roundtrip();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
