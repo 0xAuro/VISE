@@ -124,7 +124,7 @@ bool garage_vehicle_matches(const GarageVehicle& got, const GarageVehicle& want)
 }
 
 void test_garage_capacity() {
-    constexpr std::size_t kFixedNodesPerVehicle = 29;
+    constexpr std::size_t kFixedNodesPerVehicle = 30;
     constexpr std::size_t kNodesPerVehicle =
         kFixedNodesPerVehicle + kMaxGarageMods + 3u * kMaxGarageLightGroups;
     constexpr std::size_t kDocumentNodes = 3u + saved_entities::kMaxEntries * kNodesPerVehicle;
@@ -150,6 +150,8 @@ void test_garage_capacity() {
         CHECK(saved.name == "Legacy Comet");
         CHECK(saved.model_hash == 0xabull);
         CHECK(saved.model_name == "comet");
+        CHECK(saved.factory_preset == 0);
+        CHECK(saved.has_tracker == -1 && saved.roof_state == -1);
         CHECK(saved.plate_text == "LEGACY" && saved.plate_type == 1);
         CHECK(saved.mods.size() == 5 && saved.lights.size() == 1 && saved.lights.front().on);
         CHECK(!saved.handling.drift_mode && saved.handling.power_mult == 1.0f);
@@ -226,7 +228,61 @@ void test_garage_capacity() {
     CHECK(store.entries().size() == 256);
 }
 
+void test_manual_preset_capture() {
+    TempDirectory temp;
+    GarageStore store;
+    CHECK(store.load(temp.path));
+    constexpr uintptr_t component = 0x100000;
+    const VehicleFactoryState snapshot{0xAAAA0123u, 0xD6B5257Bu};
+    auto read = [&](uintptr_t addr, VehicleFactoryState& out) {
+        CHECK(addr == component + 0x2E0u);
+        out = snapshot;
+        return true;
+    };
+    CHECK(read_factory_state(component, read) == snapshot);
+    CHECK(!read_factory_state(0, read).complete());
+    CHECK(!read_factory_state(component, [](auto, auto&){return false;}).complete());
+    CHECK(!read_factory_state(component, [](auto, auto& out){
+        out = {123, UINT32_MAX}; return true;
+    }).complete());
+    GarageVehicle car = rich_garage_vehicle(3);
+    car.model_name = "gauntlet4";
+    car.model_hash = 0x1E4C5B339626C217ull;
+    car.captured = snapshot;
+    car.factory_preset = car.captured.preset;
+    car.has_tracker = 0;
+    car.name = "Manual";
+    const auto path = temp.path / "vise-menu-garage.json";
+    CHECK(store.entries().empty() && !std::filesystem::exists(path));
+    CHECK(store.put(car));
+    GarageStore reload;
+    CHECK(reload.load(temp.path));
+    CHECK(reload.entries().size() == 1);
+    if (reload.entries().size() != 1) return;
+    const auto& saved = reload.entries().front();
+    CHECK(garage_vehicle_matches(saved, car));
+    CHECK(saved.captured == snapshot && saved.factory_preset == snapshot.preset);
+    CHECK(saved.has_tracker == 0);
+
+    const auto before = read_file(path);
+    auto other = car;
+    other.name = "Second preset";
+    other.captured.preset = other.factory_preset = 0xDEAD0011u;
+    CHECK(read_file(path) == before && store.entries().size() == 1);
+    CHECK(store.put(other));
+    car.factory_preset = 0; // Overriding the preset must preserve the original capture.
+    CHECK(store.put(car, true));
+    CHECK(reload.load(temp.path));
+    CHECK(reload.entries().size() == 2);
+    if (reload.entries().size() != 2) return;
+    CHECK(reload.entries()[0].captured == snapshot && reload.entries()[0].factory_preset == 0);
+    CHECK(reload.entries()[1].captured == other.captured);
+    CHECK(reload.entries()[1].factory_preset == other.factory_preset);
+    CHECK(garage_vehicle_matches(reload.entries()[1], other));
+}
+
 void test_garage() {
+    test_manual_preset_capture();
     TempDirectory temp;
     const auto path = temp.path / "vise-menu-garage.json";
     GarageStore store;
@@ -241,6 +297,9 @@ void test_garage() {
     car.name = "  Lucia's \"Night\\Shift\"  ";
     car.model_hash = 0xFFEEDDCCBBAA9988ull;
     car.model_name = "comet";
+    car.factory_preset = 0xD6B5257Bu;
+    car.has_tracker = 0;
+    car.roof_state = 2;
     car.primary_paint = 0xFFFFFFFFu;
     car.secondary_paint = 2;
     car.pearlescent_paint = 3;
@@ -267,6 +326,8 @@ void test_garage() {
     const auto saved = loaded.entries().front();
     CHECK(saved.name == "Lucia's \"Night\\Shift\"");
     CHECK(saved.model_name == car.model_name && saved.model_hash == car.model_hash);
+    CHECK(saved.factory_preset == 0xD6B5257Bu);
+    CHECK(saved.has_tracker == 0 && saved.roof_state == 2);
     CHECK(saved.primary_paint == car.primary_paint && saved.secondary_paint == car.secondary_paint);
     CHECK(saved.pearlescent_paint == car.pearlescent_paint && saved.tertiary_paint == car.tertiary_paint);
     CHECK(saved.plate_text == car.plate_text && saved.plate_type == car.plate_type && saved.plate_style == car.plate_style);

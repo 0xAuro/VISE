@@ -2,6 +2,7 @@
 
 #include "saved_entities_io.hpp"
 #include "vehicle_handling.hpp"
+#include "vehicle_factory_read.hpp"
 
 namespace vise_menu {
 
@@ -17,6 +18,10 @@ struct GarageVehicle {
     std::string name;
     uint64_t model_hash = 0;
     std::string model_name;
+    uint32_t factory_preset = 0;
+    VehicleFactoryState captured{}; // retained even if the user overrides the preset
+    int roof_state = -1;
+    int has_tracker = -1; // -1 for legacy saves, infer from installed items
     // The paint finish and colors are encoded by the game's shop item hashes.
     uint32_t primary_paint = 0;
     uint32_t secondary_paint = 0;
@@ -44,10 +49,25 @@ public:
 
 struct GarageRestore {
     GarageVehicle saved;
-    std::vector<uint32_t> removals;
+    bool preset_applied = false;
+    bool preset_mismatch = false;
+    bool strip_trackers = false;
+    bool direct_clone = false;
+    bool cleaned = false;
+    unsigned tracker_checks = 0;
+    bool settling = false;
+    bool tracker_blocked = false;
+    bool unreadable = false;
+    size_t extra_count = 0;
+    std::vector<uint32_t> surplus;
+    size_t removed = 0;
+    std::vector<std::pair<uint32_t,uint32_t>> paint_swaps;
+    std::vector<uint32_t> missing;
     std::size_t next = 0;
-    double removal_deadline = 0.0;
-    double verify_deadline = 0.0;
+    unsigned pass = 0;
+    double ready_at = 0.0;
+    double started = -1.0;
+    bool loading = false;
     bool failed = false;
 };
 

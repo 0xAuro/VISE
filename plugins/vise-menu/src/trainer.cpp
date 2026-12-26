@@ -6831,8 +6831,16 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         notify(msg);
     };
     const auto spawn_message = [&](const char* success) {
-        return std::string(success) + pending_spawn_.display_name +
-               ((pending_spawn_.garage && pending_spawn_.garage->failed) ? " (some customization could not be restored)" : "");
+        std::string message = std::string(success) + pending_spawn_.display_name;
+        if (pending_spawn_.garage && pending_spawn_.garage->failed) {
+            const auto& copy = *pending_spawn_.garage;
+            if (!copy.missing.empty() || copy.extra_count)
+                message += " (missing: " + std::to_string(copy.missing.size()) + ", extra: " +
+                           std::to_string(copy.extra_count) + ")";
+            else if (copy.preset_mismatch) message += " (preset or kit not confirmed)";
+            else message += " (check plate or stance)";
+        }
+        return message;
     };
 
     if (!handles_equal(ped, pending_spawn_.owner_ped)) {
@@ -6899,6 +6907,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     }
 
     auto cleanup_previous = [&](vise::NativeHandle active_veh_after) {
+        if (pending_spawn_.garage && (pending_spawn_.garage->failed || pending_spawn_.garage->direct_clone)) return;
         const auto previous = pending_spawn_.previous_vehicle;
         if (previous.valid() &&
             !handles_equal(previous, pending_spawn_.result_vehicle) &&
@@ -6924,7 +6933,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             }
             if (result == 0) return;
 
-            bool wait_for_modkit = (pending_spawn_.factory_preset != 0u);
+            bool wait_for_modkit = pending_spawn_.garage.has_value() || pending_spawn_.factory_preset != 0u;
             if (!wait_for_modkit) {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 const bool want_seat = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
@@ -6948,7 +6957,44 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 abort_spawn("Garage vehicle disappeared during customization");
                 return;
             }
+        }
+        if (pending_spawn_.garage && pending_spawn_.garage->started < 0.0 &&
+            !pending_spawn_.garage->preset_applied && !pending_spawn_.garage->saved.plate_text.empty()) {
+            // Some plate shaders accept their text only during creation. Verify again after part fitting.
+            (void)scarlett::set_vehicle_plate_text(found, pending_spawn_.garage->saved.plate_text);
+        }
+        if (pending_spawn_.factory_preset != 0u &&
+            (!pending_spawn_.garage || !pending_spawn_.garage->preset_applied)) {
+            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+            vise::NativeCall preset_call{};
+            preset_call.push_handle(found);
+            preset_call.push_u32(pending_spawn_.factory_preset);
+            const bool fitted = apply_vehicle_kit(pending_spawn_.factory_preset,
+                [&](uint32_t part) { return inv_.call<bool>(natives::hash::IS_MOD_INSTALLED_ON_VEHICLE, found, part); },
+                [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
+                [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, found, part, false); });
+            if (!fitted) {
+                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
+                abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
+                return;
+            }
+            if (pending_spawn_.garage) {
+                pending_spawn_.garage->preset_applied = true;
+                pending_spawn_.modkit_wait_ticks = 4;
+                return;
+            }
+        }
+        if (pending_spawn_.garage) {
+            if (inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, found) != pending_spawn_.garage->saved.model_hash) {
+                abort_spawn("Garage copy cancelled: wrong vehicle model");
+                return;
+            }
             if (!advance_garage_restore(found, elapsed)) return;
+            if (pending_spawn_.garage->tracker_blocked || pending_spawn_.garage->unreadable) {
+                abort_spawn(pending_spawn_.garage->tracker_blocked ? "Garage copy cancelled: tracker still present" :
+                    "Garage copy cancelled: could not verify installed parts");
+                return;
+            }
         }
 
         bool spawn_inside = true;
@@ -6969,21 +7015,17 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             tag_blip = vehicle_.tag_spawned_vehicles_blip;
         }
 
-        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
-        if (pending_spawn_.factory_preset != 0u) {
-            vise::NativeCall preset_call{};
-            preset_call.push_handle(found);
-            preset_call.push_u32(pending_spawn_.factory_preset);
-            const bool fitted = apply_vehicle_kit(pending_spawn_.factory_preset,
-                [&](uint32_t part) { return inv_.call<bool>(natives::hash::IS_MOD_INSTALLED_ON_VEHICLE, found, part); },
-                [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
-                [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, found, part, false); });
-            if (!fitted) {
-                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
-                abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
-                return;
+        if (pending_spawn_.garage) {
+            remove_trackers = pending_spawn_.garage->strip_trackers;
+            if (pending_spawn_.garage->direct_clone) delete_prev = false;
+            if (!pending_spawn_.garage->missing.empty() || pending_spawn_.garage->extra_count ||
+                pending_spawn_.garage->preset_mismatch) {
+                // Do not swap the player out of the original for a partial copy.
+                spawn_inside = false;
+                delete_prev = false;
             }
         }
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
         if (remove_trackers) {
             (void)scarlett::remove_vehicle_trackers(inv_, found);
             scarlett::clear_vehicle_theft_and_alarm_state(inv_, found);
@@ -7047,6 +7089,13 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             last_spawned_model_ = pending_spawn_.model_name;
             favorites_.record_recent_spawn(pending_spawn_.model_name, pending_spawn_.display_name,
                                            pending_spawn_.factory_preset);
+        }
+        std::erase_if(spawn_versions_, [&](const SpawnVersion& v) {
+            return handles_equal(v.handle, found) || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, v.handle);
+        });
+        if (pending_spawn_.factory_preset) {
+            spawn_versions_.push_back({found, inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, found),
+                                       pending_spawn_.factory_preset});
         }
         save_favorites();
         if (spawn_inside) {
@@ -11884,7 +11933,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "wanted")          return build_wanted_page();
     if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
-    if (menu_id == "veh_garage" || menu_id.starts_with("veh_garage/")) return build_garage_page(menu_id);
+    if (menu_id == "veh_garage" || menu_id.starts_with("veh_garage/") || menu_id.starts_with("veh_garage_presets/")) return build_garage_page(menu_id);
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
     if (menu_id == "veh_handling")    return build_vehicle_handling_page();
@@ -13836,30 +13885,14 @@ MenuPage Trainer::build_vehicle_page() {
 
     p.rows.push_back(make_action(
         "Clone Current Vehicle",
-        "Reads your current vehicle's 64-bit model hash (GET_ENTITY_MODEL) and spawns a fresh copy beside you.",
+        "Copy this vehicle beside you using its installed parts, paint, plate and lights.",
         [this]() {
             enqueue([this]() {
-                const auto veh = get_player_vehicle(get_player_ped());
-                if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                const uint64_t mhash = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, veh);
-                if (mhash == 0u) { notify("Could not read vehicle model"); return; }
-                std::string model_name;
-                std::string disp = lookup_vehicle_display_name(mhash);
-                for (const auto& entry : kVehicleCatalog) {
-                    if (entry.expected_mm3_lo64 == mhash) {
-                        model_name = entry.model;
-                        break;
-                    }
-                }
-                if (disp.empty()) {
-                    char buf[32]{};
-                    std::snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(mhash));
-                    disp = buf;
-                }
-                if (model_name.empty()) {
-                    model_name = disp;
-                }
-                begin_vehicle_spawn_by_hash(mhash, model_name, disp, std::nullopt, true);
+                GarageVehicle copy;
+                if (!capture_garage_vehicle(copy)) return;
+                copy.name = lookup_vehicle_display_name(copy.model_hash);
+                if (copy.name.empty()) copy.name = copy.model_name;
+                spawn_garage_copy(std::move(copy), true);
             });
         },
         "CLONE"));
@@ -15120,7 +15153,7 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
         for (const auto& model : factory::models) {
             auto row = make_submenu(model.display, std::string(model.model) + " | Choose a factory preset.",
                                     "veh_versions_" + std::string(model.model));
-            row.right_text = std::to_string(model.count);
+            row.right_text = std::to_string(model.count + (std::string_view(model.model) == "gauntlet4"));
             row.picture = art::vehicle(natives::model_hash64(model.model));
             page.rows.push_back(std::move(row));
         }
@@ -15128,7 +15161,7 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
     }
     const auto* model = factory::find_model(std::string_view(id).substr(std::string_view("veh_versions_").size()));
     if (!model) return page;
-    page.subtitle = std::string(model->display) + " (" + std::to_string(model->count) + ")";
+    page.subtitle = std::string(model->display) + " (" + std::to_string(model->count + (std::string_view(model->model) == "gauntlet4")) + ")";
     bool favorite = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -15137,6 +15170,12 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
     page.rows.reserve(model->count + 2);
     page.rows.push_back(make_search_trigger("Filter Versions (/ or Ctrl+F)", "Search by name or preset ID."));
     page.rows.push_back(make_vehicle_spawn_row(model->model, model->display, favorite));
+    if (std::string_view(model->model) == "gauntlet4") {
+        auto row = make_vehicle_spawn_row(model->model, factory::devils_rope.display, favorite, factory::devils_rope.preset);
+        row.id = make_row_id(id, format_hash32(factory::devils_rope.preset));
+        row.description = "0xD6B5257B | Devil's Rope factory preset";
+        page.rows.push_back(std::move(row));
+    }
     for (size_t i = model->first; i < model->first + model->count; ++i) {
         const auto& version = factory::versions[i];
         auto row = make_vehicle_spawn_row(model->model, version.display, favorite, version.preset);
@@ -15567,7 +15606,7 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "Quick Search & Filter",
         "Filter all " + std::to_string(spawn_count) + " vehicle configurations by first letter, brand/make, type, or favorites.",
         "veh_search"));
-    p.rows.push_back(make_submenu("Factory Versions (" + std::to_string(std::size(factory::versions)) + ")",
+    p.rows.push_back(make_submenu("Factory Versions (" + std::to_string(std::size(factory::versions) + 1) + ")",
         "Browse factory presets by model. The pictures show the base vehicles.", "veh_versions"));
     p.rows.push_back(make_submenu(
         "Standout & Named Variants (" + std::to_string(kVehicleVariants.size()) + ")",

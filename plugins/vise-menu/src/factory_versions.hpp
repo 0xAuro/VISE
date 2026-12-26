@@ -3663,7 +3663,9 @@ inline const Model* find_model(std::string_view model) {
     for (const auto& row : models) if (model == row.model) return &row;
     return nullptr;
 }
+inline constexpr Version devils_rope{0xD6B5257Bu, "Devil's Rope Gauntlet"};
 inline const Version* find_version(std::string_view model, std::uint32_t key) {
+    if (model == "gauntlet4" && key == devils_rope.preset) return &devils_rope;
     if (key) {
         if (const auto* row = find_model(model)) {
             for (std::size_t i = row->first; i < row->first + row->count; ++i)
