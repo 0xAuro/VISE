@@ -763,6 +763,15 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
+            if (const char* rejected = resource_bind_error(entry, meta)) {
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index->record_bind_failure();
+                ++fail_count;
+                emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
+                                entry.local_utf8_path.c_str(), rejected);
+                continue;
+            }
+
             if (uint64_t number = 0u;
                 parse_entry_number_stem(entry.stem, number) && is_mount_only_stream_type(meta.file_type_id)) {
                 index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
@@ -856,6 +865,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
             try {
                 StreamAssetMeta meta{};
                 if (seh_query_collection_asset(fn_get_collection, game_base, handle, &meta)) {
+                    bool raw_resource = false;
                     if (index->lookup_override(
                             meta.file_type_id,
                             meta.hash32,
@@ -863,10 +873,17 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_raw_idx,
                             &matched_entry_idx,
                             &matched_path,
-                            &matched_gen) &&
+                            &matched_gen, &raw_resource) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
-                        if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
+                        if (!raw_resource &&
+                            seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) &&
+                            stock.is_resource) {
+                            index->mark_entry_state_if_generation(matched_gen, matched_entry_idx, StreamEntryState::Failed);
+                            index->record_bind_failure();
+                            emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
+                                            matched_path.c_str(), unreadable_resource_error(matched_path));
+                        } else if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true,
                                                         &stock_collection) &&
                              seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&

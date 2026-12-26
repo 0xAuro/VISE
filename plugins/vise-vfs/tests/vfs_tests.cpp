@@ -737,6 +737,53 @@ void mock_stream_log_collector(vise_vfs::StreamEventKind kind,
     }
 }
 
+void test_unreadable_resource_bind() {
+    using namespace vise_vfs;
+    for (const std::string path : {R"(G:\mods\ped.zdd)", R"(g:\mods\ped.zdd)", R"(D:\mods\ped.zdd)"}) {
+        for (const bool resource : {false, true}) {
+            StreamIndex index;
+            MockStreamBackend backend;
+            check(index.add_entry(path, "ped", "zdd"), "index drawable dictionary");
+            backend.raw_files[path] = {103u, {4u, 42u, 84u, resource}};
+            backend.existing_slots[MockStreamBackend::slot_key(4u, 42u)] = {true, 55u, 777u, false};
+            std::string error;
+            StreamRouter router(&index, &backend, [](StreamEventKind kind, const char*, const char* detail, void* ctx) {
+                if (kind == StreamEventKind::BindFailed) {
+                    *static_cast<std::string*>(ctx) = detail;
+                }
+            }, &error);
+            const auto sync = router.sync_pending();
+            if (resource) {
+                check(sync.late_replacements == 1u && backend.replace_calls.size() == 1u &&
+                      backend.replace_calls.front().is_resource && error.empty(), "readable resource replaces stock");
+            } else {
+                check(sync.failures == 1u && sync.bound_now == 0u && sync.late_replacements == 0u &&
+                      index.snapshot_entries().front().state == StreamEntryState::Failed &&
+                      !index.lookup_override(4u, 42u, 84u) && backend.replace_calls.empty() &&
+                      backend.registered_handles.empty(), "rsc=0 never publishes or swaps a resource");
+                check(error.find("rsc=0") != std::string::npos &&
+                      (error.find("Xbox package") != std::string::npos) == (path.front() != 'D'),
+                      "drive conflict advice is specific to G:");
+            }
+        }
+    }
+    StreamIndex index;
+    MockStreamBackend backend;
+    check(index.add_entry("D:/mods/ped.other", "ped", "other"), "index unknown extension");
+    backend.raw_files["D:/mods/ped.other"] = {1u, {55u, 42u, 84u, false}};
+    constexpr uint32_t stock = 0x10001u;
+    backend.rpf_assets[stock] = {55u, 42u, 84u, true};
+    StreamRouter router(&index, &backend);
+    uint32_t slot = kInvalidStrIndex;
+    check(router.bind_pending() == 1u && router.on_register_streaming_file(stock, slot) &&
+          backend.registered_handles.back() == stock && !index.lookup_override(55u, 42u, 84u) &&
+          router.sync_pending().late_replacements == 0u, "stock resource flag rules out a non-resource override");
+    StreamEntry entry{};
+    entry.ext = "other";
+    entry.is_resource = true;
+    check(resource_bind_error(entry, {}) != nullptr, "original resource flag requires a resource");
+}
+
 void test_stream_router_scenarios() {
     vise_vfs::StreamIndex index;
     MockStreamBackend backend;
@@ -768,7 +815,7 @@ void test_stream_router_scenarios() {
     backend.raw_files["F:/mods/stream/mount_car.zft"]    = {101u, {7u, 0x1001u, 0xA001ULL, true}};
     backend.raw_files["F:/mods/stream/addon_car.zft"]    = {102u, {7u, 0x2002u, 0xA002ULL, true}};
     backend.raw_files["F:/mods/stream/late_tex.ztd"]     = {103u, {8u, 0x3003u, 0xA003ULL, true}};
-    backend.raw_files["F:/mods/stream/resident_ped.zdd"] = {104u, {9u, 0x4004u, 0xA004ULL, false}};
+    backend.raw_files["F:/mods/stream/resident_ped.zdd"] = {104u, {9u, 0x4004u, 0xA004ULL, true}};
     // unknown.foo intentionally omitted from raw_files -> returns kInvalidRawEntryIndex
 
     // RPF handles (collectionId != 0)
@@ -4410,6 +4457,7 @@ int main() {
     test_loose_device_concurrent_bind_unbind();
     test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
+    test_unreadable_resource_bind();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

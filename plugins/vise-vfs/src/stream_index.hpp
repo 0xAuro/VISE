@@ -989,7 +989,7 @@ public:
             return false;
         }
         const auto& entry = entries_[it->second];
-        if (entry.raw_entry_idx == kInvalidRawEntryIndex) {
+        if (entry.raw_entry_idx == kInvalidRawEntryIndex || entry.state == StreamEntryState::Failed) {
             return false;
         }
         if (out_raw_entry_idx != nullptr) {
@@ -1016,7 +1016,7 @@ public:
             return false;
         }
         const auto& entry = entries_[it->second];
-        if (entry.raw_entry_idx == kInvalidRawEntryIndex) {
+        if (entry.raw_entry_idx == kInvalidRawEntryIndex || entry.state == StreamEntryState::Failed) {
             return false;
         }
         if (out_raw_entry_idx != nullptr) {
@@ -1036,7 +1036,8 @@ public:
                                        uint16_t* out_raw_entry_idx = nullptr,
                                        std::size_t* out_entry_idx = nullptr,
                                        std::string* out_local_path = nullptr,
-                                       uint64_t* out_generation = nullptr) const {
+                                       uint64_t* out_generation = nullptr,
+                                       bool* out_resource = nullptr) const {
         if (!enabled_.load(std::memory_order_acquire) ||
             file_type_id >= kInvalidFileTypeId ||
             bound_count_.load(std::memory_order_acquire) == 0u) {
@@ -1064,7 +1065,7 @@ public:
         }
 
         const auto& entry = entries_[matched_idx];
-        if (entry.raw_entry_idx == kInvalidRawEntryIndex) {
+        if (entry.raw_entry_idx == kInvalidRawEntryIndex || entry.state == StreamEntryState::Failed) {
             return false;
         }
         if (out_raw_entry_idx != nullptr) {
@@ -1075,6 +1076,9 @@ public:
         }
         if (out_local_path != nullptr) {
             *out_local_path = entry.local_utf8_path;
+        }
+        if (out_resource != nullptr) {
+            *out_resource = entry.is_resource;
         }
         if (out_generation != nullptr) {
             *out_generation = generation_.load(std::memory_order_acquire);
@@ -1304,6 +1308,42 @@ struct StreamAssetMeta {
     uint32_t resource_version = 0x100u; // Outside the two-nibble RSC8 version.
 };
 
+[[nodiscard]] inline const char* unreadable_resource_error(std::string_view path) noexcept {
+    if (path.starts_with("G:") || path.starts_with("g:")) {
+        return "RawStreamer returned rsc=0 (unreadable resource header). GTA VI reserves drive G: "
+               "for its internal Xbox package device. Move the runner folder to C:, D:, E: or F:.";
+    }
+    return "RawStreamer returned rsc=0 (unreadable resource header). Check the file and runner path.";
+}
+
+// A valid raw index does not imply GetResourceInfo could read the header.
+// Reject before publishing either hash so mount and late replacement agree.
+[[nodiscard]] inline const char* resource_bind_error(const StreamEntry& entry,
+                                                     const StreamAssetMeta& raw) {
+    if (raw.is_resource) {
+        return nullptr;
+    }
+    bool required = entry.is_resource || raw.file_type_id == kDrawableType || raw.file_type_id == 4u ||
+                    is_mount_only_stream_type(raw.file_type_id) || raw.file_type_id == kMapTypesFileTypeId ||
+                    raw.file_type_id == kClipDictFileTypeId || raw.file_type_id == kFrameFilterFileTypeId ||
+                    raw.file_type_id == kMotionMatcherFileTypeId;
+    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zmt", "zft", "zpt",
+                           "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
+        required = required || anim_detail::ext_is(entry.ext, ext);
+    }
+    const auto& path = entry.local_utf8_path;
+    if (!required) {
+        // Also recognize RSC8 files with an extension outside the known catalog.
+        std::ifstream file(std::filesystem::path(std::u8string(
+            reinterpret_cast<const char8_t*>(path.data()), path.size())), std::ios::binary);
+        char magic[4]{};
+        if (!file.read(magic, sizeof(magic)) || std::memcmp(magic, "RSC8", 4u) != 0) {
+            return nullptr;
+        }
+    }
+    return unreadable_resource_error(path);
+}
+
 inline void apply_entry_number(std::string_view stem, StreamAssetMeta& meta) noexcept {
     uint64_t number = 0u;
     if (parse_entry_number_stem(stem, number)) {
@@ -1497,6 +1537,14 @@ public:
                 continue;
             }
 
+            if (const char* rejected = resource_bind_error(entry, meta)) {
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index_->record_bind_failure();
+                ++failed;
+                emit_log(StreamEventKind::BindFailed, entry.local_utf8_path.c_str(), rejected);
+                continue;
+            }
+
             if (uint64_t number = 0u;
                 parse_entry_number_stem(entry.stem, number) && is_mount_only_stream_type(meta.file_type_id)) {
                 index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
@@ -1562,12 +1610,17 @@ public:
                 if (backend_->query_collection_asset(handle, meta) &&
                     meta.file_type_id < kInvalidFileTypeId) {
                     uint16_t raw_idx = kInvalidRawEntryIndex;
+                    bool raw_resource = false;
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
                                                 &raw_idx, &matched_entry_idx, &matched_path,
-                                                &matched_gen) &&
+                                                &matched_gen, &raw_resource) &&
                         raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta loose{};
-                        if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
+                        if (meta.is_resource && !raw_resource) {
+                            index_->mark_entry_state_if_generation(matched_gen, matched_entry_idx, StreamEntryState::Failed);
+                            index_->record_bind_failure();
+                            emit_log(StreamEventKind::BindFailed, matched_path.c_str(), unreadable_resource_error(matched_path));
+                        } else if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
                             (backend_->query_collection_asset(raw_idx, loose) &&
                              matches_map_override(meta, loose))) {
                             effective_handle = raw_idx;

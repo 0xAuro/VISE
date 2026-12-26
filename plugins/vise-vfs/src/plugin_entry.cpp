@@ -533,7 +533,9 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
         line.append(detail);
         line.append(")");
     }
-    log_hook_event(*rt, is_warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+    const auto level = kind == vise_vfs::StreamEventKind::BindFailed ? VISE_LOG_ERROR
+                     : is_warn ? VISE_LOG_WARN : VISE_LOG_INFO;
+    log_hook_event(*rt, level, line);
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
