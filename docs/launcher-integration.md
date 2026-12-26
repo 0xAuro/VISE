@@ -256,6 +256,32 @@ For packages, toggle the whole directory: `packages/<id>/` <-> `packages/.disabl
 
 ---
 
+### Tequila 0.7.1 experimental Native Renderer
+
+The launcher can start the native game in a child process under `native/`.
+A VISE log from the top-level runner can show
+`still waiting for a game image that matches a loaded profile` even while the
+native game is running. In that case, verify which process runs the VISE core.
+
+A bridge loaded through the native process's mod host can start VISE after the
+host begins running game scripts:
+
+1. Obtain the mapped game base from the mod host in the native child.
+2. Verify the PE identity and use a profile for that exact build. The tested
+   Tequila 0.7.1 native image for GTA VI 1.0.2.1 had COFF timestamp
+   `0x6AF783D4` and `SizeOfImage` `0x0B073000` (185020416 bytes).
+3. Load `vise_core.dll` from the VISE installation and call
+   `vise_core_set_game_image(base, size)` followed by
+   `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
+   loader lock. Keep the mapped image alive for the lifetime of the core.
+4. Verify that `vise.log` reports a matched image and a loaded Luau plugin.
+
+Verified manually with VISE 0.9.8 and a ViceHook script callback in Tequila
+0.7.1 with Experimental: Native PC renderer enabled. The log showed the
+adapted native image match and Leonida Account 0.5.0 registered its phone app.
+This records a tested integration path. Automatic installation of this
+bridge via VISE Manager was outside the scope of this test.
+
 ## 3. Programmatic `Install-VISE.cmd` Integration
 
 Launchers that prefer delegating installation and cleanup to VISE's first-party installer can invoke `Install-VISE.cmd` non-interactively from the extracted bundle root:
