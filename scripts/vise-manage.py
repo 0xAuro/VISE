@@ -271,6 +271,7 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
 # Downloaded setup programs and uninstallers match the patterns above (vodka-setup.exe) but are
 # not runners: a folder that only holds one of them (Downloads) is not a runner folder.
 NOT_RUNNER_PATTERNS: Tuple[str, ...] = (
+    "*-test", "*_test", "*-debug", "*_debug", "*-bench", "*_bench",
     "*setup*", "*install*", "unins*", "*crash*", "*updat*", "*launcher*", "*helper*",
     "vc_redist*", "build-script-*", "game_*", "gta6", "gtavi", "ignition", "xsemu",
     "revive", "larpgpufixer", "shadermaker*", "packtool*", "dxc", "cargo", "rustc",
@@ -278,7 +279,7 @@ NOT_RUNNER_PATTERNS: Tuple[str, ...] = (
     "tequila-native*",
 )
 RUNNER_FOLDER_PATTERNS = (
-    "cnf*", "app.skuza.vodka", "cgbj*", "sandbar*", "slaktarnvi*", "whiplash*",
+    "cnf*", "*darner*", "app.skuza.vodka", "cgbj*", "sandbar*", "slaktarnvi*", "whiplash*",
     "smoothlarp*", "darlinglucia*", "delusion*", "project*kovak*", "project*revive*", "revive*", "mandy*",
     "hitman-v7*", "longroad*", "kilo-nvidia*", "cool_fox*", "oldwolf*", "razda4a*", "fidelity*",
     "anachronic*",
@@ -2234,7 +2235,14 @@ def _verify_bundle_checksums(entries: Dict[str, bytes], platform: str) -> Option
         if rel in checked:
             raise CliError(f"Duplicate {name} entry for '{rel}'.")
         if rel not in entries:
-            raise CliError(f"{name} references missing bundle file '{rel}'.")
+            message = f"{name} references missing bundle file '{rel}'."
+            if platform == "windows" and rel.lower().endswith((".asi", ".dll")):
+                message += (
+                    " Windows Defender or another antivirus may have quarantined the file."
+                    " Check Windows Security > Protection History or your antivirus quarantine log."
+                    " Verify the release source before restoring files, then extract the bundle again and retry."
+                )
+            raise CliError(message)
         if sha256_bytes(entries[rel]) != match[1].lower():
             raise CliError(f"SHA-256 mismatch for '{rel}' in {name}.")
         checked.add(rel)
@@ -3868,10 +3876,13 @@ def _is_game_data_folder(directory: Path) -> bool:
             or (directory.name.lower() == "bin" and _has_raw_game_files(directory.parent)))
 
 
+LMB_NATIVE_DLLS = ("lmb_native.dll", "larp_native.dll", "larpmorebetter_native.dll", "lmb_game.dll", "larp_game.dll")
+
+
 def _is_native_runner_dir(directory: Path) -> bool:
     if not directory.is_dir() or _is_reparse_path(directory):
         return False
-    if any((directory / name).is_file() for name in ("hustler_game.dll", "darner_native.dll", "render.pack")):
+    if any((directory / name).is_file() for name in (*LMB_NATIVE_DLLS, "hustler_game.dll", "darner_native.dll", "render.pack")):
         return True
     if directory.name.lower() == "bin" and not _has_raw_game_files(directory.parent):
         if any((directory.parent / name).is_file() for name in ("PLAY.cmd", "START.cmd", "MAKE.cmd")):
@@ -4121,8 +4132,20 @@ def _runner_locations(root: Path, *, linux_only: bool = False) -> Iterable[Tuple
             packages.extend(child for child in _runner_dir_entries(package)
                             if child.is_dir() and _is_runner_folder_name(child.name))
         for nested in packages:
+            root_runtime = False
             for folder in _runner_folders(nested):
+                # Ignore the legacy bin left behind by an in-place LMB native upgrade.
+                if root_runtime and folder == nested / "bin":
+                    continue
                 exes = _find_runner_executables(folder, primary_only=not linux_only, linux_only=linux_only)
+                if not linux_only and folder == nested:
+                    root_runtime = (
+                        any(re.match(r"^(lmb|larp[ -]?more[ -]?better|larp[._-](native|znver|exe$))", exe, re.I)
+                            for exe in exes)
+                        or any((nested / name).is_file() for name in LMB_NATIVE_DLLS)
+                        or (re.match(r"^(lmb|larp[ -]?more[ -]?better)", nested.name, re.I)
+                            and (nested / "game_scarlett_master.exe").is_file() and (nested / "render.pack").is_file())
+                    )
                 if exes or (not linux_only and _is_native_runner_dir(folder)):
                     yield folder, exes
 
@@ -4379,6 +4402,18 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                 for root in _runner_dir_entries(container):
                     if root.is_dir() and (root.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(root.name)):
                         found.update(folder.resolve() for folder, _ in _runner_locations(root))
+        # Portable Darner packages are also commonly unpacked outside AppData.
+        for variable, subdir in (("ProgramFiles", ""), ("ProgramFiles(x86)", ""), ("USERPROFILE", "Games"),
+                                 ("USERPROFILE", "Desktop"), ("USERPROFILE", "Downloads"), ("USERPROFILE", "Documents")):
+            base = os.environ.get(variable)
+            if not base:
+                continue
+            for root in _runner_dir_entries(Path(base) / subdir):
+                if "darner" not in root.name.lower() or _is_reparse_path(root):
+                    continue
+                for folder in (root, root / "native"):
+                    if not _is_reparse_path(folder) and (folder / "darner.exe").is_file():
+                        found.add(folder.resolve())
         _apply_bogdy_discovery_preference(found)
         if (
             os.name != "nt"

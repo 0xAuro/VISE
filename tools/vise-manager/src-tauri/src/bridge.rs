@@ -460,10 +460,10 @@ impl ManagerBridge {
             }
         }
         if next_active.is_none() && !last_runner.is_empty() {
-            let last_p = PathBuf::from(&last_runner);
+            let last_p = runners::current_runner_path(Path::new(&last_runner));
             next_active = detected
                 .iter()
-                .find(|i| runners::same_path(&i.runner_dir, &last_p))
+                .find(|i| runners::same_path(&i.runner_dir, last_p))
                 .map(|i| i.id.clone());
         }
         if next_active.is_none() {
@@ -870,6 +870,16 @@ impl ManagerBridge {
             Ok(i) => i,
             Err(e) => return json!({ "ok": false, "error": e.to_string() }),
         };
+        // Keep the selected package so a rescan can follow runtime layout changes.
+        let source = install
+            .source_path
+            .as_deref()
+            .unwrap_or(&install.runner_dir);
+        let source = if source.is_file() {
+            source.parent().unwrap_or(source)
+        } else {
+            source
+        };
         let path_str = install.runner_dir.to_string_lossy().to_string();
         {
             let mut st = self.inner.lock().unwrap();
@@ -877,9 +887,11 @@ impl ManagerBridge {
                 .settings
                 .custom_runners
                 .iter()
-                .any(|p| runners::same_path(Path::new(p), &install.runner_dir))
+                .any(|p| runners::same_path(Path::new(p), source))
             {
-                st.settings.custom_runners.push(path_str.clone());
+                st.settings
+                    .custom_runners
+                    .push(source.to_string_lossy().into_owned());
             }
             st.settings.last_runner = path_str;
         }
@@ -915,7 +927,11 @@ impl ManagerBridge {
             let mut st = self.inner.lock().unwrap();
             st.settings
                 .custom_runners
-                .retain(|p| !runners::same_path(Path::new(p), &install.runner_dir));
+                .retain(|p| {
+                    let path = Path::new(p);
+                    !runners::same_path(runners::current_runner_path(path), &install.runner_dir)
+                        && !install.source_path.as_deref().is_some_and(|src| runners::same_path(path, src))
+                });
             if st.active_id.as_deref() == Some(install.id.as_str()) {
                 st.active_id = None;
             }
@@ -2360,6 +2376,39 @@ impl ManagerBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_runner_keeps_its_family_and_selection_across_an_lmb_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = EnvMap::new();
+        let local = tmp.path().join("local");
+        env.insert("LOCALAPPDATA".into(), local.to_string_lossy().into_owned());
+        let other = local.join("Darner");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("darner.exe"), b"MZ").unwrap();
+        let package = tmp.path().join("portable");
+        let bin = package.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(package.join("larp-launcher.exe"), b"MZ").unwrap();
+        fs::write(bin.join("larp.exe"), b"MZ").unwrap();
+
+        let open = || ManagerBridge::new(Some(env.clone()), None, None);
+        let bridge = open();
+        let added = bridge.add_custom_runner_path(&package.to_string_lossy());
+        assert_eq!(added["ok"], true);
+        let old = bridge.get_install(None).unwrap();
+        assert_eq!(old.launcher, "LMB");
+        assert!(runners::same_path(&old.runner_dir, &bin));
+
+        fs::write(package.join("larp-native.exe"), b"MZ").unwrap();
+        let reloaded = open();
+        let active = reloaded.get_install(None).unwrap();
+        assert_eq!(active.launcher, "LMB Native");
+        assert!(active.is_custom);
+        assert!(runners::same_path(&active.runner_dir, &package));
+        assert_eq!(reloaded.remove_custom_runner(None)["ok"], true);
+        assert_eq!(open().get_state()["installs"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn bridge_isolates_settings_and_groups_stream_addon_assets() {

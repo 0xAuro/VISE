@@ -26,8 +26,13 @@ use zip::ZipArchive;
 pub const DISABLED_DIR_NAME: &str = ".disabled";
 pub const PROXY_NAME: &str = "xinput1_4.dll";
 pub const PROXY_DISABLED_NAME: &str = "xinput1_4.dll.off";
-pub const MAX_MOD_ARCHIVE_ENTRIES: usize = 4096;
+pub const MAX_MOD_ARCHIVE_ENTRIES: usize = 25_000;
 pub const MAX_MOD_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 200;
+
+pub(crate) fn exceeds_compression_ratio(size: u64, compressed: u64) -> bool {
+    size > compressed.saturating_mul(MAX_COMPRESSION_RATIO)
+}
 
 pub const PLUGIN_EXTENSIONS: &[&str] = &[".asi"];
 pub const SCRIPT_EXTENSIONS: &[&str] = &[".luau"];
@@ -2478,7 +2483,9 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
         total_uncompressed = total_uncompressed
             .checked_add(file.size())
             .ok_or_else(|| ViseError::mod_err("Archive exceeds installation limits."))?;
-        if total_uncompressed > max_bytes {
+        if total_uncompressed > max_bytes
+            || exceeds_compression_ratio(file.size(), file.compressed_size())
+        {
             return Err(ViseError::mod_err("Archive exceeds installation limits."));
         }
 
@@ -3396,6 +3403,8 @@ pub fn install_mod_file(
                 let mut stream_in = archive.by_index(idx).map_err(|e| {
                     ViseError::mod_err(format!("Failed to read archive entry '{}': {}", entry.dest, e))
                 })?;
+                let declared_size = stream_in.size();
+                let start = total_bytes_written;
                 let mut stream_out = File::create(&dest)?;
                 loop {
                     let n = stream_in.read(&mut buf)?;
@@ -3405,7 +3414,9 @@ pub fn install_mod_file(
                     total_bytes_written = total_bytes_written
                         .checked_add(n as u64)
                         .ok_or_else(|| ViseError::mod_err("Archive exceeds installation limits."))?;
-                    if total_bytes_written > MAX_MOD_ARCHIVE_BYTES {
+                    if total_bytes_written > MAX_MOD_ARCHIVE_BYTES
+                        || total_bytes_written - start > declared_size
+                    {
                         drop(stream_out);
                         let _ = fs::remove_file(&dest);
                         return Err(ViseError::mod_err("Archive exceeds installation limits."));
@@ -3456,6 +3467,19 @@ pub fn install_mod_file(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) fn asset_pack(count: usize) -> ZipArchive<io::Cursor<Vec<u8>>> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..count {
+        zip.start_file(format!("mods/stream/cards/{i}.ztd"), options)
+            .unwrap();
+        zip.write_all(b"card").unwrap();
+    }
+    ZipArchive::new(zip.finish().unwrap()).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -3489,6 +3513,30 @@ mod tests {
             zw.write_all(data).unwrap();
         }
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn large_asset_pack_respects_count_size_and_ratio_limits() {
+        assert_eq!(MAX_MOD_ARCHIVE_ENTRIES, 25_000);
+        assert_eq!(MAX_MOD_ARCHIVE_BYTES, 512 * 1024 * 1024);
+        let plan = |zip: &mut ZipArchive<io::Cursor<Vec<u8>>>| {
+            plan_mod_archive(
+                zip,
+                "cards.zip",
+                None,
+                MAX_MOD_ARCHIVE_ENTRIES,
+                MAX_MOD_ARCHIVE_BYTES,
+            )
+        };
+        assert_eq!(plan(&mut asset_pack(25_000)).unwrap().entries.len(), 25_000);
+        assert!(plan(&mut asset_pack(25_001)).is_err());
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bomb.zip");
+        write_zip(&path, &[("scripts/test.luau", &vec![0; 1024 * 1024])]);
+        let result = install_mod_file(dir.path(), &path, false, None);
+        assert!(result.unwrap_err().message.contains("limits"));
+        assert!(!dir.path().join("scripts/test.luau").exists());
     }
 
     #[test]

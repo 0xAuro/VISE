@@ -716,7 +716,7 @@
     const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${launcherClean} Launcher`];
     if (active.is_native_mode) kickerParts.push("Native Build");
     if (active.is_default) kickerParts.push("Default");
-    if (active.is_custom) kickerParts.push("Custom");
+    if (active.is_custom && launcherClean !== "Custom") kickerParts.push("Added manually");
 
     const needsUpdate = !active.installed || active.needs_update;
     const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);

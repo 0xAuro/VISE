@@ -125,13 +125,14 @@ $RUNNER_PATTERNS = @(
     'jbox.exe',
     'leonida larp city.exe'
 )
-$RUNNER_FOLDER_PATTERNS = @('cnf*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
+$RUNNER_FOLDER_PATTERNS = @('cnf*', '*darner*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
     'smoothlarp*', 'darlinglucia*', 'delusion*', 'project*kovak*', 'project*revive*', 'revive*', 'mandy*',
     'hitman-v7*', 'longroad*', 'kilo-nvidia*', 'cool_fox*', 'oldwolf*', 'razda4a*', 'fidelity*', 'anachronic*') +
     @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4).TrimEnd('*') + '*' })
 $LAUNCHER_FOLDERS = @('AmericasLauncher', 'Ignition', 'XSEmu', 'VILauncher', 'ViceLauncher', 'LarpLauncher', 'Larp-Launcher', 'VIctoryBogdy')
 $RUST_OUTPUT_FOLDERS = @('release', 'diag', 'dist', 'fast')
 $NOT_RUNNER_PATTERNS = @(
+    '*-test', '*_test', '*-debug', '*_debug', '*-bench', '*_bench',
     '*setup*', '*install*', 'unins*', '*crash*', '*updat*', '*launcher*', '*helper*',
     'vc_redist*', 'build-script-*', 'game_*', 'gta6', 'gtavi', 'ignition', 'xsemu',
     'revive', 'larpgpufixer', 'shadermaker*', 'packtool*', 'dxc', 'cargo', 'rustc',
@@ -157,7 +158,7 @@ function Test-IsBogdyLauncherExeName {
 
 function Test-IsLarpDesktopLauncherExeName {
     param([string]$Name)
-    # larp-more-better's larp-launcher.exe is the desktop launcher. The runtime is bin\larp.exe or bin\larp-znver5.exe.
+    # The desktop launcher can sit beside a native runtime or above a legacy bin runtime.
     $leaf = [System.IO.Path]::GetFileName($Name)
     return ($leaf -like 'larp-launcher*.exe')
 }
@@ -513,9 +514,12 @@ function Test-LooksLikeTempZip {
     return ($BundleDir -match '\\Temp[0-9A-Za-z_]*_.*\.zip(\\|$)')
 }
 
+$QuarantineHint = 'Windows Defender or another antivirus may have quarantined the missing files. Check Windows Security > Protection History or your antivirus quarantine log. Verify the release source before restoring files, then extract the bundle again and retry.'
+
 function Show-MissingPayloadMessage {
     Write-Err 'Required VISE files (xinput1_4.dll / vise_core.dll) were not found next to Install-VISE.cmd!'
     Write-Host ''
+    if ([IO.File]::Exists((Join-Path $BundleDir 'SHA256SUMS.txt'))) { Write-Warn $QuarantineHint }
     if (Test-LooksLikeTempZip) {
         Write-Host '  It looks like you double-clicked Install-VISE.cmd directly inside the ZIP archive.' -ForegroundColor Yellow
     } else {
@@ -526,10 +530,21 @@ function Show-MissingPayloadMessage {
     Write-Host '  folder, and run Install-VISE.cmd from there.' -ForegroundColor Yellow
 }
 
+function Test-LmbNativeMarkers {
+    param([string]$Dir)
+    foreach ($name in @('lmb_native.dll', 'larp_native.dll', 'larpmorebetter_native.dll', 'lmb_game.dll', 'larp_game.dll')) {
+        if ([IO.File]::Exists((Join-Path $Dir $name))) { return $true }
+    }
+    return ((Split-Path -Leaf $Dir) -match '^(lmb|larp[ -]?more[ -]?better)' -and
+        [IO.File]::Exists((Join-Path $Dir 'game_scarlett_master.exe')) -and
+        [IO.File]::Exists((Join-Path $Dir 'render.pack')))
+}
+
 function Test-IsNativeRunnerDir {
     param([string]$Dir)
     if ([string]::IsNullOrWhiteSpace($Dir) -or -not [IO.Directory]::Exists($Dir)) { return $false }
-    if ([IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
+    if ((Test-LmbNativeMarkers $Dir) -or
+        [IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
         [IO.File]::Exists((Join-Path $Dir 'darner_native.dll')) -or
         [IO.File]::Exists((Join-Path $Dir 'render.pack'))) {
         return $true
@@ -1429,7 +1444,11 @@ function Assert-BundleChecksums {
     if ($requiredMissing.Count) {
         throw "SHA256SUMS.txt has no checksum for required VISE file $($requiredMissing -join ', ')"
     }
-    if ($expected.Count) { throw "Missing files from SHA256SUMS.txt: $($expected.Keys -join ', ')" }
+    if ($expected.Count) {
+        $message = "Missing files from SHA256SUMS.txt: $($expected.Keys -join ', ')"
+        if ($expected.Keys -match '\.(asi|dll)$') { $message += ". $QuarantineHint" }
+        throw $message
+    }
     if ($unlisted.Count) {
         # Another mod's .asi or a personal script dropped into the extracted bundle.
         # Do not install it. The copy loops below only read $verified.
@@ -1641,8 +1660,15 @@ function Get-RunnerLocations {
                     $folders += [System.IO.Path]::Combine($buildRoot, $output)
                 }
             }
+            $rootRuntime = $false
             foreach ($folder in $folders) {
+                # An upgraded LMB package can still contain the previous bin runtime.
+                if ($rootRuntime -and $folder -ieq [IO.Path]::Combine($nested, 'bin')) { continue }
                 $exes = @(Get-RunnerExesInDir $folder)
+                if ($folder -ieq $nested) {
+                    $rootRuntime = ($exes -match '^(lmb|larp[ -]?more[ -]?better|larp[._-](native|znver|exe$))') -or
+                        (Test-LmbNativeMarkers $nested)
+                }
                 if ($exes.Count -gt 0 -or (Test-IsNativeRunnerDir $folder)) {
                     [PSCustomObject]@{ DirPath = $folder; RunnerExes = $exes }
                 }
@@ -1771,6 +1797,14 @@ function Find-CandidateRunnerFolders {
                     & $inspectDir $entry.FullName 'AppData'
                 }
             }
+        }
+    }
+
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:USERPROFILE 'Games'))) {
+        if (-not $base) { continue }
+        foreach ($package in Get-ChildItem -LiteralPath $base -Directory -Filter '*darner*' -ErrorAction SilentlyContinue) {
+            if ($package.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            & $inspectDir $package.FullName 'Darner'
         }
     }
 

@@ -22,9 +22,9 @@ use std::sync::Mutex;
 use zip::ZipArchive;
 
 pub const MAX_HUB_MOD_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_HUB_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_HUB_UNCOMPRESSED_BYTES: u64 = crate::mods::MAX_MOD_ARCHIVE_BYTES;
 pub const MAX_HUB_JSON_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_MOD_ARCHIVE_ENTRIES: usize = 4096;
+pub use crate::mods::MAX_MOD_ARCHIVE_ENTRIES;
 
 /// Exact ledger filename matching `vise_manager/hub.py` (`LEDGER = "vise_hub_installed.json"`).
 pub const LEDGER_FILE_NAME: &str = "vise_hub_installed.json";
@@ -1678,7 +1678,9 @@ fn plan_mod_archive<R: Read + std::io::Seek>(
             .by_index(i)
             .map_err(|e| ViseError::hub(format!("Invalid mod archive '{}': {}", archive_name, e)))?;
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
-        if total_uncompressed > max_bytes {
+        if total_uncompressed > max_bytes
+            || crate::mods::exceeds_compression_ratio(entry.size(), entry.compressed_size())
+        {
             return Err(ViseError::hub("Archive exceeds installation limits."));
         }
         let orig = entry.name().to_string();
@@ -2505,8 +2507,9 @@ fn stage_hub_package(
                 let zf = archive.by_index(idx).map_err(|e| {
                     ViseError::hub(format!("Invalid mod archive '{}': {}", filename, e))
                 })?;
-                let copied = std::io::copy(&mut zf.take(remaining_bytes + 1), &mut out)?;
-                if copied > remaining_bytes {
+                let limit = remaining_bytes.min(zf.size());
+                let copied = std::io::copy(&mut zf.take(limit + 1), &mut out)?;
+                if copied > limit {
                     return Err(ViseError::hub("Archive exceeds installation limits."));
                 }
                 remaining_bytes -= copied;
@@ -2819,6 +2822,27 @@ mod tests {
             writer.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn hub_accepts_large_asset_packs_and_rejects_oversize_or_bomb_entries() {
+        let plan = |zip: &mut ZipArchive<Cursor<Vec<u8>>>| {
+            plan_mod_archive(
+                zip,
+                "cards.zip",
+                MAX_MOD_ARCHIVE_ENTRIES,
+                MAX_HUB_UNCOMPRESSED_BYTES,
+            )
+        };
+        assert_eq!(
+            plan(&mut crate::mods::asset_pack(25_000)).unwrap().0.len(),
+            25_000
+        );
+        assert!(plan(&mut crate::mods::asset_pack(25_001)).is_err());
+        let bomb = make_zip_bytes(&[("scripts/test.luau", &vec![0; 1024 * 1024])]);
+        let mut archive = ZipArchive::new(Cursor::new(bomb)).unwrap();
+        assert!(plan(&mut archive).is_err_and(|err| err.message.contains("limits")));
+        assert!(plan_mod_archive(&mut crate::mods::asset_pack(2), "cards.zip", 2, 7).is_err());
     }
 
     #[test]

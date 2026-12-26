@@ -278,7 +278,8 @@ class ViseManageTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         env = patch.dict(os.environ, APPDATA=str(Path(tmp.name) / "roaming"),
-                         LOCALAPPDATA=str(Path(tmp.name) / "local"))
+                         LOCALAPPDATA=str(Path(tmp.name) / "local"), USERPROFILE=tmp.name,
+                         **{"ProgramFiles": "", "ProgramFiles(x86)": ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -465,6 +466,75 @@ class ViseManageTests(unittest.TestCase):
                 "vise_core.dll" if platform == "windows" else "libvise_core.so", platform))
             self.assertFalse(mod._is_installable_vise_file(
                 "libvise_core.so" if platform == "windows" else "vise_core.dll", platform))
+
+    def test_darner_discovery_and_runtime_selection_exclude_development_builds(self) -> None:
+        root = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "app.darner.launcher"
+        bundle = root.parent.parent.parent / "bundle.zip"
+        self._create_windows_bundle_zip(bundle)
+        for runtime in (root, root / "native"):
+            runtime.mkdir(parents=True, exist_ok=True)
+            for name in ("darner-test.exe", "darner.exe", "LMB_TEST.exe", "victory-debug.exe", "larp-bench.exe"):
+                (runtime / name).touch()
+            result = run_cli("install", "--bundle", str(bundle), "--platform", "windows", "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), runtime.resolve())
+            report = run_cli("doctor", "--target", str(root), "--platform", "windows", "--json")
+            self.assertEqual(json.loads(report.stdout)["runner"]["executables"], ["darner.exe"])
+            (runtime / "darner.exe").unlink()
+
+    def test_portable_darner_under_user_games(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "Games" / "Portable Darner" / "native"
+            runtime.mkdir(parents=True)
+            (runtime / "darner.exe").touch()
+            (runtime / "darner-test.exe").touch()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            result = run_cli("install", "--bundle", str(bundle), "--platform", "windows", "--json",
+                             env=dict(os.environ, USERPROFILE=tmp))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), runtime.resolve())
+
+    def test_lmb_legacy_bin_and_native_root_install(self) -> None:
+        root = Path(os.environ["LOCALAPPDATA"]) / "LarpMoreBetter"
+        bundle = root.parent.parent / "bundle.zip"
+        self._create_windows_bundle_zip(bundle, "enable_overlay = true\\n")
+        old = root / "bin"
+        old.mkdir(parents=True)
+        (root / "larp-launcher.exe").touch()
+        (old / "larp.exe").touch()
+        for marker in (None, "LMB.exe", "larp-native.exe", "lmb_native.dll", "render.pack"):
+            with self.subTest(marker=marker):
+                if marker:
+                    (root / "game_scarlett_master.exe").touch()
+                    (root / marker).touch()
+                result = run_cli("install", "--bundle", str(bundle), "--platform", "windows", "--json")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                target = root if marker else old
+                self.assertEqual(Path(json.loads(result.stdout)["target"]), target.resolve())
+                for rel in ("vise_core.dll", "xinput1_4.dll", "vise.ini", "plugins/vise-menu.asi",
+                            "profiles/1.0.2.1.json", "scripts/vise_trainer.luau"):
+                    self.assertTrue((target / rel).is_file(), rel)
+                    (target / rel).unlink()
+                if marker:
+                    (root / marker).unlink()
+
+    def test_missing_checksummed_binary_has_quarantine_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle.zip"
+            target = Path(tmp) / "runner"
+            for missing in ("plugins/vise-mnk.asi", "extra.DLL", "docs/guide.txt"):
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    archive.writestr("vise_core.dll", b"core")
+                    archive.writestr("SHA256SUMS.txt", "0" * 64 + "  " + missing)
+                result = run_cli("install", "--target", str(target), "--bundle", str(bundle), "--json")
+                self.assertEqual(result.returncode, 2)
+                error = json.loads(result.stdout)["error"]
+                self.assertIn(missing, error)
+                for hint in ("Windows Defender", "quarantined", "Protection History"):
+                    self.assertEqual(hint in error, not missing.endswith(".txt"), error)
+                self.assertFalse(target.exists())
 
     def test_install_autodetects_americas_launcher_runner_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -809,6 +879,10 @@ class ViseManageTests(unittest.TestCase):
             runner_root = root / "bin"
             runner_bin = runner_root / "bin"
             (runner_bin / "kittygasm-test.exe").touch()
+            rejected = run_cli("install", "--target", str(runner_root), "--bundle", str(bundle))
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse((runner_bin / "xinput1_4.dll").exists())
+            (runner_bin / "kittygasm.exe").touch()
             result = run_cli("install", "--target", str(runner_root), "--bundle", str(bundle))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((runner_bin / "xinput1_4.dll").is_file())

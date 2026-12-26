@@ -179,6 +179,48 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertTrue((local / "Aura" / "engine" / "xinput1_4.dll").is_file())
         self.assertFalse((local / "Aura" / "xinput1_4.dll").exists())
 
+    def test_darner_excludes_development_builds_at_root_and_in_native(self) -> None:
+        self.make_bundle("1")
+        root = self.root / "Darner"
+        for runtime in (root / "native", root):
+            runtime.mkdir(parents=True, exist_ok=True)
+            for name in ("darner-test.exe", "darner.exe", "LMB_TEST.exe", "victory-debug.exe", "larp-bench.exe"):
+                (runtime / name).touch()
+            self.runner = root
+            self.run_installer("/install")
+            record = json.loads((runtime / ".vise-install-manifest.json").read_text())
+            self.assertEqual(record["runner_exes"], ["darner.exe"])
+
+    def test_native_lmb_upgrade_prefers_root_over_legacy_bin(self) -> None:
+        self.make_bundle("1")
+        root = self.root / "LarpMoreBetter"
+        old = root / "bin"
+        old.mkdir(parents=True)
+        (root / "larp-launcher.exe").touch()
+        (old / "larp.exe").touch()
+        (root / "game_scarlett_master.exe").touch()
+        self.runner = root
+        for marker in ("lmb-native.exe", "larp_native.dll", "render.pack"):
+            (root / marker).touch()
+            self.run_installer("/install")
+            for rel in ("xinput1_4.dll", "vise_core.dll", "plugins/vise-menu.asi", "scripts/mymod.luau"):
+                self.assertTrue((root / rel).is_file())
+                self.assertFalse((old / rel).exists())
+                (root / rel).unlink()
+            (root / marker).unlink()
+
+    def test_missing_checksummed_binary_has_quarantine_guidance(self) -> None:
+        self.make_bundle("1")
+        lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+                 for p in self.bundle.rglob("*") if p.is_file()]
+        for missing in ("plugins/vise-mnk.asi", "extra.DLL", "docs/guide.txt"):
+            (self.bundle / "SHA256SUMS.txt").write_text("".join(lines) + "0" * 64 + "  " + missing)
+            output = self.run_installer("/install", 1)
+            self.assertIn("Missing files from SHA256SUMS.txt: " + missing, output)
+            for hint in ("Windows Defender", "quarantined", "Protection History"):
+                self.assertEqual(hint in output.split("Missing files from SHA256SUMS.txt: ")[-1], not missing.endswith(".txt"), output)
+            self.assertFalse((self.runner / "vise_core.dll").exists())
+
     def test_native_mode_runners_detected_and_installed(self) -> None:
         self.make_bundle("1")
         local = self.root / "local"

@@ -1362,6 +1362,30 @@ fn parse_bundle_manifest(raw: &[u8]) -> ViseResult<serde_json::Map<String, serde
     Ok(obj.clone())
 }
 
+fn missing_bundle_file(rel: &str, stage_dir: &Path) -> ViseError {
+    let mut message = format!("Missing files from SHA256SUMS.txt: {}", rel);
+    let low = rel.to_ascii_lowercase();
+    if low.ends_with(".asi") || low.ends_with(".dll") {
+        message.push_str(&format!(
+            ". Windows Defender or another antivirus may have quarantined this file. \
+             Check Windows Security > Protection History or your antivirus quarantine log for files \
+             from {}. Verify the release source before restoring files, then retry the update.",
+            stage_dir.parent().unwrap_or(stage_dir).display()
+        ));
+    }
+    ViseError::update(message)
+}
+
+fn read_staged_file(path: &Path, rel: &str, stage_dir: &Path) -> ViseResult<Vec<u8>> {
+    fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            missing_bundle_file(rel, stage_dir)
+        } else {
+            err.into()
+        }
+    })
+}
+
 fn inspect_and_stage_bundle_zip(zip_path: &Path, work_dir: &Path) -> ViseResult<ValidatedBundle> {
     let file = File::open(zip_path).map_err(|e| {
         ViseError::update(format!("downloaded asset is not readable: {}", e))
@@ -1512,9 +1536,11 @@ fn inspect_and_stage_bundle_zip(zip_path: &Path, work_dir: &Path) -> ViseResult<
         let checksums = parse_checksums_bytes(&sums_raw)?;
 
         for (expected, rel) in &checksums {
-            let actual = digests.get(rel).ok_or_else(|| {
-                ViseError::update(format!("SHA256SUMS.txt lists missing file: {}", rel))
-            })?;
+            // An antivirus can remove a file after the extraction stream was hashed.
+            let actual = digests
+                .get(rel)
+                .filter(|_| files.get(rel).is_some_and(|path| path.is_file()))
+                .ok_or_else(|| missing_bundle_file(rel, &stage_dir))?;
             if actual != expected {
                 return Err(ViseError::update(format!(
                     "SHA-256 mismatch for {}",
@@ -2672,7 +2698,7 @@ fn perform_update_from_zip_inner(
 
     for rel in archive_rels {
         let staged_path = &bundle.files[&rel];
-        let content = fs::read(staged_path)?;
+        let content = read_staged_file(staged_path, &rel, &bundle.stage_dir)?;
         let low = rel.to_ascii_lowercase();
         if hook_mode && (low == PROXY_ENABLED_NAME || low == PROXY_DISABLED_NAME) {
             log(format!("Skipped {} in script-hook mode", rel));
@@ -3597,6 +3623,87 @@ mod tests {
             .is_file());
         assert!(!ok.migrated_mods.is_empty());
         assert!(!ok.parked_conflicts.is_empty());
+    }
+
+    #[test]
+    fn missing_bundle_binaries_report_quarantine_and_abort_verification() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("missing.zip");
+        for rel in ["plugins/vise-mnk.asi", "vise_core.DLL", "notes.txt"] {
+            let mut zip = ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file(SHA256SUMS_NAME, SimpleFileOptions::default())
+                .unwrap();
+            writeln!(zip, "{}  {}", "0".repeat(64), rel).unwrap();
+            zip.finish().unwrap();
+            let err = inspect_and_stage_bundle_zip(&path, tmp.path())
+                .err()
+                .unwrap();
+            assert!(err.message.contains(rel));
+            assert!(err.message.contains(SHA256SUMS_NAME));
+            for hint in ["Windows Defender", "quarantined", "Protection History"] {
+                assert_eq!(err.message.contains(hint), rel != "notes.txt");
+            }
+        }
+
+        let path = build_bundle_zip_file(tmp.path(), "1.0.2", &[], None, true, None);
+        let bundle = inspect_and_stage_bundle_zip(&path, tmp.path()).unwrap();
+        let rel = "plugins/hello.asi";
+        let staged = &bundle.files[rel];
+        fs::remove_file(staged).unwrap();
+        let err = read_staged_file(staged, rel, &bundle.stage_dir).unwrap_err();
+        assert!(err.message.contains("Windows Defender"));
+        assert!(err.message.contains(rel));
+    }
+
+    #[test]
+    fn native_lmb_update_and_mod_install_use_the_runtime_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("LarpMoreBetter");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("larp.exe"), b"legacy").unwrap();
+        fs::write(root.join("lmb-native.exe"), b"native").unwrap();
+        let install = crate::runners::add_custom_runner(&root).unwrap();
+        let archive = build_bundle_zip_file(
+            tmp.path(),
+            "1.0.2",
+            &[
+                ("vise.ini", b"enable_overlay = true\n"),
+                ("scripts/example.luau", b"-- example"),
+            ],
+            None,
+            true,
+            None,
+        );
+        perform_update_from_zip_inner(
+            &install,
+            &make_release("1.0.2"),
+            &archive,
+            &tmp.path().join("work"),
+            false,
+            None,
+            &|_| Vec::new(),
+            &mut atomic_replace_file,
+        )
+        .unwrap();
+        let plugin = tmp.path().join("cards.asi");
+        fs::write(&plugin, b"cards").unwrap();
+        crate::mods::install_mod_file(&install.runner_dir, &plugin, false, None).unwrap();
+        for rel in [
+            PROXY_ENABLED_NAME,
+            "vise_core.dll",
+            "vise.ini",
+            "profiles/1.0.2.1.json",
+            "plugins/cards.asi",
+            "scripts/example.luau",
+        ] {
+            assert!(root.join(rel).is_file(), "{rel}");
+            assert!(!bin.join(rel).exists());
+        }
+        assert!(crate::mods::list_plugins(&install.runner_dir)
+            .iter()
+            .any(|p| p.name == "cards.asi"));
+        assert!(!crate::mods::list_scripts(&install.runner_dir).is_empty());
     }
 
     #[test]
