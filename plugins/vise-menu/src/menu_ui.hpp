@@ -385,6 +385,16 @@ struct MenuLayout {
     float body_size = 0.0f; // body_ref * text_scale.
 };
 
+inline constexpr float kMenuFontPx = 17.0f;
+inline constexpr float kMaxMenuFontDensity = 4.0f;
+// Thousands of CJK glyphs: full density would need an 80 MB texture instead of 32 MB.
+inline constexpr float kMaxCjkFontDensity = 2.5f;
+
+// Glyph raster scale that matches the size the menu paints its rows at, so text is
+// not a 17px atlas stretched up on high-resolution screens.
+[[nodiscard]] float menu_font_density(const MenuSettings& settings, float screen_w, float screen_h,
+                                      bool full_cjk) noexcept;
+
 [[nodiscard]] MenuLayout compute_menu_layout(const MenuSettings& settings, float screen_w, float screen_h,
                                              bool show_filter) noexcept;
 
