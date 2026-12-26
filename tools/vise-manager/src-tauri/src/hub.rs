@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zip::ZipArchive;
 
-pub const MAX_HUB_MOD_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_HUB_MOD_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_HUB_UNCOMPRESSED_BYTES: u64 = crate::mods::MAX_MOD_ARCHIVE_BYTES;
 pub const MAX_HUB_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub use crate::mods::MAX_MOD_ARCHIVE_ENTRIES;

@@ -27,7 +27,7 @@ pub const DISABLED_DIR_NAME: &str = ".disabled";
 pub const PROXY_NAME: &str = "xinput1_4.dll";
 pub const PROXY_DISABLED_NAME: &str = "xinput1_4.dll.off";
 pub const MAX_MOD_ARCHIVE_ENTRIES: usize = 25_000;
-pub const MAX_MOD_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_MOD_ARCHIVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const MAX_COMPRESSION_RATIO: u64 = 200;
 
 pub(crate) fn exceeds_compression_ratio(size: u64, compressed: u64) -> bool {
@@ -3518,7 +3518,7 @@ mod tests {
     #[test]
     fn large_asset_pack_respects_count_size_and_ratio_limits() {
         assert_eq!(MAX_MOD_ARCHIVE_ENTRIES, 25_000);
-        assert_eq!(MAX_MOD_ARCHIVE_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_MOD_ARCHIVE_BYTES, 3 * 1024 * 1024 * 1024);
         let plan = |zip: &mut ZipArchive<io::Cursor<Vec<u8>>>| {
             plan_mod_archive(
                 zip,

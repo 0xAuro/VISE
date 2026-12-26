@@ -8671,6 +8671,26 @@ type ViseWeaponApi = {
     list_registered: () -> { ViseWeaponRegistration },
 }
 
+type ViseScreenExportOptions = {
+    x: number?,
+    y: number?,
+    w: number?,
+    h: number?,
+    max_width: number?,
+    max_height: number?,
+}
+
+type ViseScreenApi = {
+    -- Captures one frame of the foreground game window via Windows Graphics Capture
+    -- and writes a PNG under <scripts_dir>/vise_exports/<rel_path>.
+    -- Returns (true, width, height) or (false, reason).
+    capture_png: (path: string, opts: ViseScreenExportOptions?) -> (boolean, number | string, number?),
+    -- Encodes tightly packed RGBA8 pixels (string or buffer, up to 4096x4096) to a PNG
+    -- under <scripts_dir>/vise_exports/<rel_path>.
+    -- Returns (true, width, height) or (false, reason).
+    save_rgba_png: (path: string, width: number, height: number, pixels: string | buffer, opts: ViseScreenExportOptions?) -> (boolean, number | string, number?),
+}
+
 type ViseMod = {
     -- Package id; equals the `packages/<id>/` folder name.
     id: string,
@@ -8721,6 +8741,7 @@ type ViseApi = {
     audio: ViseAudioApi,
     menu: ViseMenuApi,
     ui: ViseUiApi,
+    screen: ViseScreenApi,
     gameui: ViseGameUiApi,
     story: ViseStoryApi,
     subtitle: ViseSubtitleApi,
