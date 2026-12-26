@@ -15166,21 +15166,16 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
     page.rows.reserve(model->count + 2);
     page.rows.push_back(make_search_trigger("Filter Versions (/ or Ctrl+F)", "Search by name or preset ID."));
     page.rows.push_back(make_vehicle_spawn_row(model->model, model->display, favorite));
-    if (std::string_view(model->model) == "gauntlet4") {
-        auto row = make_vehicle_spawn_row(model->model, factory::devils_rope.display, favorite, factory::devils_rope.preset);
-        row.id = make_row_id(id, format_hash32(factory::devils_rope.preset));
-        row.description = "0xD6B5257B | Devil's Rope factory preset";
-        page.rows.push_back(std::move(row));
-    }
-    for (size_t i = model->first; i < model->first + model->count; ++i) {
-        const auto& version = factory::versions[i];
+    const auto add_version = [&](const factory::Version& version) {
         auto row = make_vehicle_spawn_row(model->model, version.display, favorite, version.preset);
         const auto code = format_hash32(version.preset);
         row.id = make_row_id(id, code);
         row.description = std::string(model->model) + ":" + code +
                           " | Spawn this factory preset. The picture shows the base model.";
         page.rows.push_back(std::move(row));
-    }
+    };
+    if (std::string_view(model->model) == "gauntlet4") add_version(factory::devils_rope);
+    for (size_t i = model->first; i < model->first + model->count; ++i) add_version(factory::versions[i]);
     return page;
 }
 
