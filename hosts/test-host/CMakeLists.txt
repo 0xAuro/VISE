@@ -263,6 +263,16 @@ constexpr auto early_hook_fixture_path = u8R"vise($<TARGET_FILE:vise_early_hook_
     add_test(NAME vise.offline.core.vehicle_create COMMAND vise_vehicle_create_tests)
     set_tests_properties(vise.offline.core.vehicle_create PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_vehicle_durability_tests vehicle_durability_tests.cpp)
+    target_link_libraries(vise_vehicle_durability_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_vehicle_durability_tests)
+    add_test(NAME vise.offline.core.vehicle_durability COMMAND vise_vehicle_durability_tests)
+    if(WIN32)
+        set_tests_properties(vise.offline.core.vehicle_durability PROPERTIES TIMEOUT 90)
+    else()
+        set_tests_properties(vise.offline.core.vehicle_durability PROPERTIES TIMEOUT 15)
+    endif()
+
     add_executable(vise_spawn_intercept_tests spawn_intercept_tests.cpp)
     target_link_libraries(vise_spawn_intercept_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_spawn_intercept_tests)
