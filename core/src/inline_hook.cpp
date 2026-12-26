@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -79,6 +80,99 @@ bool read_process_code(std::uintptr_t address, std::span<uint8_t> bytes, void*) 
     return !invoke_guarded(read_thunk, &request).faulted;
 #endif
 }
+
+bool read_process_data(std::uintptr_t address, std::span<uint8_t> bytes, void*) noexcept
+{
+    if (!code_range(address, bytes.size()))
+        return false;
+#if VISE_NEAR_HOOK_WIN64
+    SIZE_T copied = 0u;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                             bytes.data(), bytes.size(), &copied) != 0 && copied == bytes.size();
+#else
+    CodeRead request{address, bytes};
+    return !invoke_guarded(read_thunk, &request).faulted;
+#endif
+}
+
+#if VISE_NEAR_HOOK_WIN64
+class RelayBlock {
+public:
+    static constexpr std::size_t code_bytes = hook_memory::block_size;
+    static constexpr std::size_t total_bytes = 2u * hook_memory::block_size;
+
+    RelayBlock() noexcept
+        : data_(VirtualAlloc(nullptr, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))
+    {
+    }
+    ~RelayBlock() noexcept
+    {
+        if (data_ != nullptr)
+            (void)VirtualFree(data_, 0u, MEM_RELEASE);
+    }
+    RelayBlock(const RelayBlock&) = delete;
+    RelayBlock& operator=(const RelayBlock&) = delete;
+
+    uint8_t* data() const noexcept { return static_cast<uint8_t*>(data_); }
+    bool make_code_executable() const noexcept
+    {
+        DWORD old = 0u;
+        return data_ != nullptr &&
+               VirtualProtect(data_, code_bytes, PAGE_EXECUTE_READ, &old) != 0 &&
+               FlushInstructionCache(GetCurrentProcess(), data_, code_bytes) != 0;
+    }
+    void retain() noexcept { data_ = nullptr; }
+
+private:
+    void* data_;
+};
+
+// Replaces an aligned pointer only while it still holds `from`.
+bool swap_pointer(void** slot, void* from, void* to) noexcept
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (slot == nullptr || VirtualQuery(slot, &mbi, sizeof(mbi)) == 0u ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u)
+        return false;
+    const DWORD protect = mbi.Protect & 0xFFu;
+    const bool executable = protect >= PAGE_EXECUTE;
+    const bool writable = protect == PAGE_READWRITE || protect == PAGE_WRITECOPY ||
+                          protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    DWORD old = 0u;
+    if (!writable && !VirtualProtect(slot, sizeof(void*),
+                                     executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &old))
+        return false;
+    const bool swapped = InterlockedCompareExchangePointer(slot, to, from) == from;
+    if (!writable) {
+        DWORD ignored = 0u;
+        (void)VirtualProtect(slot, sizeof(void*), old, &ignored);
+    }
+    return swapped;
+}
+
+struct WaitingRelay {
+    void** slot = nullptr;
+    void* from = nullptr;
+    void* to = nullptr;
+};
+
+std::mutex g_relay_mutex;
+std::array<WaitingRelay, 256> g_waiting_relays{};
+std::size_t g_waiting_count = 0u;
+std::atomic<bool> g_relays_armed{false};
+
+// What `slot` will hold once every queued install on it has been applied. Lock held.
+void* relay_after_waiting(void** slot, void* now) noexcept
+{
+    for (std::size_t i = 0u; i < g_waiting_count; ++i) {
+        if (g_waiting_relays[i].slot == slot)
+            now = g_waiting_relays[i].to;
+    }
+    return now;
+}
+#else
+std::atomic<bool> g_relays_armed{false};
+#endif
 
 #if VISE_NEAR_HOOK_WIN64
 class TrampolineBlock {
@@ -427,6 +521,81 @@ bool GameUiHook::install(void* entry, uint32_t rva, void* detour,
         error = "unverified UI entry or continuation";
         return false;
     }
+    std::uintptr_t relay_dest = 0u;
+    std::uintptr_t relay_slot = 0u;
+    if (bytes[0] == 0xE9u &&
+        std::memcmp(bytes.data() + 5u, site->code.data() + 5u, bytes.size() - 5u) == 0 &&
+        inspect_native_relay(entry, relay_dest, &relay_slot)) {
+        if (relay_dest == handler) {
+            error = "UI hook detour is already the native relay target";
+            return false;
+        }
+        RelayBlock block;
+        auto* const stub = block.data();
+        if (!stub) {
+            error = "could not allocate memory for UI native relay hook";
+            return false;
+        }
+        constexpr std::size_t detour_slot_offset = RelayBlock::code_bytes;
+        constexpr std::size_t trampoline_offset = 32u;
+        constexpr std::size_t adapter_offset = 64u;
+        constexpr uint32_t slot_disp = static_cast<uint32_t>(detour_slot_offset - 6u);
+        constexpr uint8_t stub_jump[] = {0xFFu, 0x25u,
+                                         static_cast<uint8_t>(slot_disp),
+                                         static_cast<uint8_t>(slot_disp >> 8u),
+                                         static_cast<uint8_t>(slot_disp >> 16u),
+                                         static_cast<uint8_t>(slot_disp >> 24u),
+                                         0xCCu, 0xCCu};
+        std::memcpy(stub, stub_jump, sizeof(stub_jump));
+        uint64_t entry_target = static_cast<uint64_t>(handler);
+        if (rva == 0x044CCBA0u) {
+            // The one-argument phone peek handler uses RDX for its original slot.
+            auto* adapter = stub + adapter_offset;
+            *adapter++ = 0x48u;
+            *adapter++ = 0xBAu;
+            auto* orig_slot = &original;
+            std::memcpy(adapter, &orig_slot, sizeof(orig_slot));
+            adapter += sizeof(orig_slot);
+            write_abs_jmp64(adapter, handler);
+            entry_target = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(stub + adapter_offset));
+        }
+        std::memcpy(stub + detour_slot_offset, &entry_target, sizeof(entry_target));
+        auto* const tramp = stub + trampoline_offset;
+
+        struct PrepareCtx {
+            RelayBlock* block;
+            uint8_t* tramp;
+            std::atomic<void*>* original;
+            void* before;
+        } ctx{&block, tramp, &original, nullptr};
+        const auto prepare = [](void* effective, void* user) noexcept -> bool {
+            auto& c = *static_cast<PrepareCtx*>(user);
+            write_abs_jmp64(c.tramp, reinterpret_cast<std::uintptr_t>(effective));
+            if (!c.block->make_code_executable())
+                return false;
+            c.before = c.original->exchange(c.tramp, std::memory_order_acq_rel);
+            return true;
+        };
+        const auto rollback = [](void* user) noexcept {
+            auto& c = *static_cast<PrepareCtx*>(user);
+            c.original->store(c.before, std::memory_order_release);
+        };
+        auto** const slot = reinterpret_cast<void**>(relay_slot);
+        void* chained_target = nullptr;
+        if (!hook_memory::install_native_relay_hook(
+                slot, reinterpret_cast<void*>(relay_dest), stub, prepare, rollback, &ctx,
+                &chained_target)) {
+            error = "LMB native relay pointer could not be queued or replaced";
+            return false;
+        }
+        block.retain();
+        site_ = static_cast<uint8_t*>(entry);
+        relay_slot_ = slot;
+        relay_stub_ = stub;
+        relay_original_ = chained_target;
+        relay_trampoline_ = tramp;
+        return true;
+    }
     hook_memory::ExecutableBlock block(address);
     auto* const stub = block.data();
     int32_t displacement = 0;
@@ -523,10 +692,29 @@ bool GameUiHook::install(void* entry, uint32_t rva, void* detour,
 bool GameUiHook::uninstall() noexcept
 {
 #if VISE_NEAR_HOOK_WIN64
+    if (!site_)
+        return false;
+    if (relay_slot_ != nullptr) {
+        auto* const slot_ptr = reinterpret_cast<volatile LONG64*>(
+            relay_stub_ + RelayBlock::code_bytes);
+        const auto tramp_val = static_cast<LONG64>(
+            reinterpret_cast<std::uintptr_t>(relay_trampoline_));
+        const LONG64 armed = InterlockedExchange64(slot_ptr, tramp_val);
+        if (!hook_memory::remove_native_relay_hook(relay_slot_, relay_stub_, relay_original_)) {
+            (void)InterlockedExchange64(slot_ptr, armed);
+            return false;
+        }
+        site_ = nullptr;
+        relay_slot_ = nullptr;
+        relay_stub_ = nullptr;
+        relay_original_ = nullptr;
+        relay_trampoline_ = nullptr;
+        return true;
+    }
     // A later entry hook may coexist with our body patch. Do not require
     // ownership of its prefix, or restore it over the later mod.
-    if (site_ && hook_memory::patch_code(site_ + offset_, std::span(patched_).subspan(offset_), 0u,
-                                         std::span(original_).subspan(offset_, 5u)).committed) {
+    if (hook_memory::patch_code(site_ + offset_, std::span(patched_).subspan(offset_), 0u,
+                                std::span(original_).subspan(offset_, 5u)).committed) {
         site_ = nullptr;
         return true;
     }
@@ -587,6 +775,195 @@ bool inspect_lmb_relay(const void* entry, std::span<const uint8_t> expected,
     return decode_lmb_relay(reinterpret_cast<std::uintptr_t>(entry), expected,
                             &read_process_code, nullptr, out);
 }
+
+bool decode_native_relay(std::uintptr_t entry, HookCodeReader read_code,
+                         HookCodeReader read_data, void* user,
+                         std::uintptr_t& destination, std::uintptr_t* out_slot) noexcept
+{
+    destination = 0u;
+    if (out_slot != nullptr)
+        *out_slot = 0u;
+    if (read_code == nullptr || read_data == nullptr || !code_range(entry, 5u))
+        return false;
+    std::array<uint8_t, 5> jump{};
+    if (!read_code(entry, jump, user) || jump[0] != 0xE9u)
+        return false;
+    int32_t displacement = 0;
+    std::memcpy(&displacement, jump.data() + 1u, sizeof(displacement));
+    const int64_t stub_signed = static_cast<int64_t>(entry) + 5 + displacement;
+    if (stub_signed <= 0)
+        return false;
+    const auto stub = static_cast<std::uintptr_t>(stub_signed);
+    if (!code_range(stub, 16u) || (stub < entry + 5u && stub + 16u > entry))
+        return false;
+    std::array<uint8_t, 16> code{};
+    if (!read_code(stub, code, user) || code[0] != 0xFFu || code[1] != 0x25u ||
+        !std::all_of(code.begin() + 6, code.end(), [](uint8_t b) { return b == 0xCCu; }))
+        return false;
+    std::memcpy(&displacement, code.data() + 2u, sizeof(displacement));
+    const int64_t slot_signed = static_cast<int64_t>(stub) + 6 + displacement;
+    if (slot_signed <= 0)
+        return false;
+    const auto slot = static_cast<std::uintptr_t>(slot_signed);
+    if (!code_range(slot, sizeof(uint64_t)) || (slot % sizeof(uint64_t)) != 0u ||
+        (slot < stub + 16u && slot + sizeof(uint64_t) > stub) ||
+        (slot < entry + 5u && slot + sizeof(uint64_t) > entry))
+        return false;
+    std::array<uint8_t, sizeof(uint64_t)> raw_ptr{};
+    if (!read_data(slot, raw_ptr, user))
+        return false;
+    uint64_t pointer = 0u;
+    std::memcpy(&pointer, raw_ptr.data(), sizeof(pointer));
+    constexpr uint64_t user_max = 0x00007FFFFFFFFFFFull;
+    if (pointer == 0u || pointer > user_max)
+        return false;
+    const auto target = static_cast<std::uintptr_t>(pointer);
+    std::array<uint8_t, 1> probe{};
+    if (target == entry || target == stub || !code_range(target, 1u) ||
+        !read_code(target, probe, user))
+        return false;
+    destination = target;
+    if (out_slot != nullptr)
+        *out_slot = slot;
+    return true;
+}
+
+bool inspect_native_relay(const void* entry, std::uintptr_t& destination,
+                          std::uintptr_t* out_slot) noexcept
+{
+    if (entry == nullptr) {
+        destination = 0u;
+        if (out_slot != nullptr)
+            *out_slot = 0u;
+        return false;
+    }
+    return decode_native_relay(reinterpret_cast<std::uintptr_t>(entry),
+                               &read_process_code, &read_process_data, nullptr,
+                               destination, out_slot);
+}
+
+#if VISE_NEAR_HOOK_WIN64
+namespace hook_memory {
+
+bool install_native_relay_hook(void** slot, void* current_target, void* stub,
+                               NativeRelayPrepareFn prepare,
+                               NativeRelayRollbackFn rollback,
+                               void* user, void** out_chained_target) noexcept
+{
+    if (slot == nullptr || current_target == nullptr || stub == nullptr || prepare == nullptr)
+        return false;
+    const std::lock_guard<std::mutex> lock(g_relay_mutex);
+    const bool armed = g_relays_armed.load(std::memory_order_acquire);
+    void* effective = current_target;
+    if (armed) {
+        uint64_t live = 0u;
+        SIZE_T copied = 0u;
+        std::array<uint8_t, 1> probe{};
+        if (ReadProcessMemory(GetCurrentProcess(), slot, &live, sizeof(live), &copied) != 0 &&
+            copied == sizeof(live) && live != 0u &&
+            read_process_code(static_cast<std::uintptr_t>(live), probe, nullptr)) {
+            effective = reinterpret_cast<void*>(static_cast<std::uintptr_t>(live));
+        }
+    } else {
+        effective = relay_after_waiting(slot, current_target);
+    }
+    if (effective == nullptr || effective == stub)
+        return false;
+    if (!prepare(effective, user))
+        return false;
+    bool ok = false;
+    if (armed) {
+        ok = swap_pointer(slot, effective, stub);
+    } else if (g_waiting_count < g_waiting_relays.size()) {
+        g_waiting_relays[g_waiting_count++] = {slot, effective, stub};
+        ok = true;
+    }
+    if (!ok) {
+        if (rollback != nullptr)
+            rollback(user);
+        return false;
+    }
+    if (out_chained_target != nullptr)
+        *out_chained_target = effective;
+    return true;
+}
+
+bool remove_native_relay_hook(void** slot, void* stub, void* chained_target) noexcept
+{
+    if (slot == nullptr || stub == nullptr || chained_target == nullptr)
+        return false;
+    const std::lock_guard<std::mutex> lock(g_relay_mutex);
+    for (std::size_t i = g_waiting_count; i-- > 0u;) {
+        if (g_waiting_relays[i].slot != slot)
+            continue;
+        if (g_waiting_relays[i].to != stub)
+            return false;
+        for (; i + 1u < g_waiting_count; ++i)
+            g_waiting_relays[i] = g_waiting_relays[i + 1u];
+        --g_waiting_count;
+        return true;
+    }
+    if (!g_relays_armed.load(std::memory_order_acquire))
+        return false;
+    return swap_pointer(slot, stub, chained_target);
+}
+
+} // namespace hook_memory
+
+std::size_t arm_native_relays(std::size_t* out_armed) noexcept
+{
+    if (out_armed != nullptr)
+        *out_armed = 0u;
+    if (g_relays_armed.load(std::memory_order_acquire))
+        return 0u;
+    const std::lock_guard<std::mutex> lock(g_relay_mutex);
+    if (g_relays_armed.load(std::memory_order_acquire))
+        return 0u;
+    std::size_t armed = 0u;
+    std::size_t failed = 0u;
+    for (std::size_t i = 0u; i < g_waiting_count; ++i) {
+        if (swap_pointer(g_waiting_relays[i].slot, g_waiting_relays[i].from, g_waiting_relays[i].to))
+            ++armed;
+        else
+            ++failed;
+    }
+    g_waiting_count = 0u;
+    g_relays_armed.store(true, std::memory_order_release);
+    if (out_armed != nullptr)
+        *out_armed = armed;
+    return failed;
+}
+
+bool native_relays_armed() noexcept
+{
+    return g_relays_armed.load(std::memory_order_acquire);
+}
+
+void reset_native_relays_for_test() noexcept
+{
+    const std::lock_guard<std::mutex> lock(g_relay_mutex);
+    g_waiting_count = 0u;
+    g_relays_armed.store(false, std::memory_order_release);
+}
+#else
+std::size_t arm_native_relays(std::size_t* out_armed) noexcept
+{
+    if (out_armed != nullptr)
+        *out_armed = 0u;
+    g_relays_armed.store(true, std::memory_order_release);
+    return 0u;
+}
+
+bool native_relays_armed() noexcept
+{
+    return g_relays_armed.load(std::memory_order_acquire);
+}
+
+void reset_native_relays_for_test() noexcept
+{
+    g_relays_armed.store(false, std::memory_order_release);
+}
+#endif
 
 bool InlineHookPatch::prepare(std::span<const uint8_t> snapshot, std::uintptr_t detour,
                               bool preserve_tail) noexcept

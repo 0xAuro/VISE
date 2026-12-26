@@ -18211,6 +18211,31 @@ bool symbol_lmb_relay_matches(const SymbolSpec& spec, const void* entry) noexcep
     return inspect_lmb_relay(entry, std::span(expected).first(length), relay);
 }
 
+// LMB 0.9 native: only the first five bytes differ, and they jump through an
+// import stub to LMB's own version of the function. Every byte from 5 on must
+// still match the stock title pattern.
+bool symbol_native_relay_matches(const SymbolSpec& spec, const void* entry) noexcept
+{
+    if (pattern_length(spec.pattern) < 13u)
+        return false;
+    const char* cursor = spec.pattern;
+    for (std::size_t i = 0u; i < 5u; ++i) {
+        while (*cursor == ' ')
+            ++cursor;
+        if (*cursor == '\0')
+            return false;
+        while (*cursor != ' ' && *cursor != '\0')
+            ++cursor;
+    }
+    while (*cursor == ' ')
+        ++cursor;
+    if (*cursor == '\0')
+        return false;
+    std::uintptr_t destination = 0u;
+    return inspect_native_relay(entry, destination) &&
+           pattern_matches(static_cast<const uint8_t*>(entry) + 5u, cursor);
+}
+
 bool verify_symbols(
     const SymbolSpec* specs,
     std::size_t count,
@@ -18235,6 +18260,7 @@ bool verify_symbols(
             static_cast<uintptr_t>(image_base + spec.rva));
         if (length == 0u || length > 96u || end > image_size ||
             (!pattern_matches(entry, spec.pattern) && !symbol_lmb_relay_matches(spec, entry) &&
+             !symbol_native_relay_matches(spec, entry) &&
              !(cooperative && static_cast<uint64_t>(spec.rva) + GameUiHook::signature_size <= image_size &&
                GameUiHook::matches(entry, spec.rva)))) {
             if (diagnostics && diagnostics->log) {
@@ -22868,6 +22894,18 @@ void observe_prompt_stack(GameUiRuntime& runtime) noexcept
 
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    // A real game script is running, so LMB's startup integrity checks are over.
+    if (!native_relays_armed()) {
+        std::size_t armed = 0u;
+        const std::size_t failed = arm_native_relays(&armed);
+        if ((armed != 0u || failed != 0u) && runtime.log) {
+            char message[128]{};
+            std::snprintf(message, sizeof(message),
+                          "LMB native relays: waiting hooks are live now; armed=%zu failed=%zu",
+                          armed, failed);
+            runtime.log(runtime.log_user, message);
+        }
+    }
     observe_prompt_stack(runtime);
     pump_notifications(runtime, true, runtime.texture_sets_closing.load());
     tick_phone_sound(runtime, runtime.phone_chime);

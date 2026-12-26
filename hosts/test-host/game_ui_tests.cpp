@@ -2754,6 +2754,164 @@ bool test_shared_ui_hooks()
     CHECK(reinterpret_cast<int (*)(int)>(entry)(2) == 3);
     return true;
 }
+
+// LMB 0.9.1 native import relays on GameUiHook sites (both body-hook sites like
+// text.lookup 0x37580D0, entry-hook sites like settings.change 0x23A7A20, and
+// RDX-slot sites like phone.peek 0x44CCBA0) must hook via the IAT pointer with
+// zero code modifications and activate only when game_ui_game_thread_tick runs.
+bool test_native_relay_ui_hooks()
+{
+    using namespace vise::core;
+    reset_native_relays_for_test();
+    CHECK(!native_relays_armed());
+
+    constexpr std::array<uint8_t, 46> settings_code = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+        0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00, 0x48, 0x8D, 0x59, 0x10, 0x48,
+        0x89, 0xD7, 0x48, 0x89, 0xCE, 0x48, 0x8D, 0xA9, 0xE8, 0x02, 0x00, 0x00,
+        0x48, 0x89, 0x5C, 0x24, 0x20, 0x48, 0x39, 0xD5, 0x0F, 0x84
+    };
+    constexpr std::array<uint8_t, 46> peek_code = {
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89,
+        0xCE, 0x78, 0x35, 0x48, 0x8D, 0x3D, 0x2A, 0x79, 0x60, 0x06, 0x48, 0x89,
+        0xF9, 0xE8, 0x82, 0x7F, 0xB3, 0xFB, 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x50,
+        0x08, 0x8B, 0x08, 0xE8, 0x64, 0x45, 0x00, 0x00, 0x48, 0x8B
+    };
+
+    hook_test::CodePage page;
+    CHECK(page.allocate());
+    const auto build_relay = [&](std::size_t entry_off, std::size_t stub_off, std::size_t slot_off,
+                                 std::size_t body_off, const std::array<uint8_t, 46>& stock,
+                                 std::span<const uint8_t> body) {
+        auto* const e = page.bytes + entry_off;
+        auto* const s = page.bytes + stub_off;
+        auto* const slot = page.bytes + slot_off;
+        auto* const b = page.bytes + body_off;
+        std::copy(stock.begin(), stock.end(), e);
+        e[0] = 0xE9u;
+        const auto d1 = static_cast<int32_t>(stub_off - (entry_off + 5u));
+        std::memcpy(e + 1u, &d1, sizeof(d1));
+        std::memset(s, 0xCC, 16u);
+        s[0] = 0xFFu;
+        s[1] = 0x25u;
+        const auto d2 = static_cast<int32_t>(slot_off - (stub_off + 6u));
+        std::memcpy(s + 2u, &d2, sizeof(d2));
+        std::memcpy(b, body.data(), body.size());
+        void* const target = b;
+        std::memcpy(slot, &target, sizeof(target));
+    };
+
+    // text.lookup relay body: returns edx + 3
+    constexpr uint8_t text_body[] = {0x8D, 0x42, 0x03, 0xC3};
+    // settings.change relay body: adds 5 to *(int*)rcx
+    constexpr uint8_t settings_body[] = {0x83, 0x01, 0x05, 0xC3};
+    // phone.peek relay body: returns ecx + 1
+    constexpr uint8_t peek_body[] = {0x8D, 0x41, 0x01, 0xC3};
+
+    build_relay(0x000u, 0x100u, 0x200u, 0x300u, text_code, text_body);
+    build_relay(0x400u, 0x500u, 0x600u, 0x700u, settings_code, settings_body);
+    build_relay(0x800u, 0x900u, 0xA00u, 0xB00u, peek_code, peek_body);
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+
+    std::array<uint8_t, 46> text_before{};
+    std::array<uint8_t, 46> settings_before{};
+    std::array<uint8_t, 46> peek_before{};
+    std::memcpy(text_before.data(), page.bytes + 0x000u, 46u);
+    std::memcpy(settings_before.data(), page.bytes + 0x400u, 46u);
+    std::memcpy(peek_before.data(), page.bytes + 0x800u, 46u);
+    void* text_iat_before = nullptr;
+    void* settings_iat_before = nullptr;
+    void* peek_iat_before = nullptr;
+    std::memcpy(&text_iat_before, page.bytes + 0x200u, sizeof(void*));
+    std::memcpy(&settings_iat_before, page.bytes + 0x600u, sizeof(void*));
+    std::memcpy(&peek_iat_before, page.bytes + 0xA00u, sizeof(void*));
+
+    static std::atomic<void*> settings_orig{nullptr};
+    static std::atomic<void*> peek_orig{nullptr};
+    settings_orig.store(nullptr);
+    peek_orig.store(nullptr);
+    shared_original.store(nullptr);
+    shared_calls = 0;
+
+    const auto settings_detour = +[](int* value, void* arg) {
+        *value += 50;
+        reinterpret_cast<void (*)(int*, void*)>(settings_orig.load())(value, arg);
+    };
+    const auto peek_detour = +[](int value, std::atomic<void*>* slot) {
+        return slot == &peek_orig ? 20 + reinterpret_cast<int (*)(int)>(slot->load())(value) : -1;
+    };
+
+    GameUiHook text_hook;
+    GameUiHook settings_hook;
+    GameUiHook peek_hook;
+    std::string error;
+    CHECK(text_hook.install(page.bytes + 0x000u, 0x37580D0u,
+                            reinterpret_cast<void*>(&shared_detour), shared_original, error));
+    CHECK(settings_hook.install(page.bytes + 0x400u, 0x23A7A20u,
+                                reinterpret_cast<void*>(settings_detour), settings_orig, error));
+    CHECK(peek_hook.install(page.bytes + 0x800u, 0x44CCBA0u,
+                            reinterpret_cast<void*>(peek_detour), peek_orig, error));
+
+    // Neither code bytes nor IAT slots are touched before the first script tick.
+    CHECK(std::memcmp(page.bytes + 0x000u, text_before.data(), 46u) == 0);
+    CHECK(std::memcmp(page.bytes + 0x400u, settings_before.data(), 46u) == 0);
+    CHECK(std::memcmp(page.bytes + 0x800u, peek_before.data(), 46u) == 0);
+    void* held = nullptr;
+    std::memcpy(&held, page.bytes + 0x200u, sizeof(void*));
+    CHECK(held == text_iat_before);
+    std::memcpy(&held, page.bytes + 0x600u, sizeof(void*));
+    CHECK(held == settings_iat_before);
+    std::memcpy(&held, page.bytes + 0xA00u, sizeof(void*));
+    CHECK(held == peek_iat_before);
+    // Originals are immediately callable even before arming.
+    CHECK(reinterpret_cast<SharedFn>(shared_original.load())(nullptr, 7, 0, nullptr) == 10);
+    int v = 1;
+    reinterpret_cast<void (*)(int*, void*)>(settings_orig.load())(&v, nullptr);
+    CHECK(v == 6);
+    CHECK(reinterpret_cast<int (*)(int)>(peek_orig.load())(4) == 5);
+    // Live entry calls still hit LMB directly until the first real game script tick.
+    CHECK(reinterpret_cast<SharedFn>(page.bytes + 0x000u)(nullptr, 7, 0, nullptr) == 10);
+    CHECK(shared_calls == 0);
+
+    // First game script tick arms every queued native relay hook.
+    GameUiRuntime rt{};
+    std::string logged;
+    rt.log_user = &logged;
+    rt.log = [](void* user, const char* msg) noexcept {
+        *static_cast<std::string*>(user) = msg ? msg : "";
+    };
+    game_ui_game_thread_tick(rt);
+    CHECK(native_relays_armed());
+    CHECK(logged.find("armed=3 failed=0") != std::string::npos);
+
+    // Code bytes STILL untouched; IAT slots now route through our detours.
+    CHECK(std::memcmp(page.bytes + 0x000u, text_before.data(), 46u) == 0);
+    CHECK(std::memcmp(page.bytes + 0x400u, settings_before.data(), 46u) == 0);
+    CHECK(std::memcmp(page.bytes + 0x800u, peek_before.data(), 46u) == 0);
+    CHECK(reinterpret_cast<SharedFn>(page.bytes + 0x000u)(nullptr, 7, 0, nullptr) == 110);
+    CHECK(shared_calls == 1);
+    v = 1;
+    reinterpret_cast<void (*)(int*, void*)>(page.bytes + 0x400u)(&v, nullptr);
+    CHECK(v == 56); // +50 detour, +5 original
+    CHECK(reinterpret_cast<int (*)(int)>(page.bytes + 0x800u)(4) == 25); // +20 detour, +1 original
+
+    // Uninstall restores all IAT pointers and leaves code bytes untouched.
+    CHECK(text_hook.uninstall());
+    CHECK(settings_hook.uninstall());
+    CHECK(peek_hook.uninstall());
+    std::memcpy(&held, page.bytes + 0x200u, sizeof(void*));
+    CHECK(held == text_iat_before);
+    std::memcpy(&held, page.bytes + 0x600u, sizeof(void*));
+    CHECK(held == settings_iat_before);
+    std::memcpy(&held, page.bytes + 0xA00u, sizeof(void*));
+    CHECK(held == peek_iat_before);
+    CHECK(reinterpret_cast<SharedFn>(page.bytes + 0x000u)(nullptr, 7, 0, nullptr) == 10);
+    v = 1;
+    reinterpret_cast<void (*)(int*, void*)>(page.bytes + 0x400u)(&v, nullptr);
+    CHECK(v == 6);
+    CHECK(reinterpret_cast<int (*)(int)>(page.bytes + 0x800u)(4) == 5);
+    return true;
+}
 #endif
 
 bool test_lmb_symbol_verification()
@@ -2806,6 +2964,75 @@ bool test_lmb_symbol_verification()
     game_ui_shutdown(runtime);
 #if VISE_TEST_WIN64
     CHECK(test_shared_ui_hooks());
+    CHECK(test_native_relay_ui_hooks());
+    // LMB 0.9.1 native import relays on non-hooked symbols (0x4B40 lock and
+    // 0x34BEB0 picture.create_texture) plus hooked sites verify without
+    // requiring cooperative mode, while corrupted tail bytes still fail.
+    {
+        const auto write_native_relay = [&](uint32_t rva, std::span<const uint8_t> stock,
+                                            uint32_t stub_rva, uint32_t slot_rva) {
+            std::vector<uint8_t> patched(stock.begin(), stock.end());
+            patched[0] = 0xE9u;
+            const auto d1 = static_cast<int32_t>(
+                static_cast<int64_t>(stub_rva) - static_cast<int64_t>(rva + 5u));
+            std::memcpy(patched.data() + 1u, &d1, sizeof(d1));
+            std::array<uint8_t, 16> stub{};
+            stub.fill(0xCCu);
+            stub[0] = 0xFFu;
+            stub[1] = 0x25u;
+            const auto d2 = static_cast<int32_t>(
+                static_cast<int64_t>(slot_rva) - static_cast<int64_t>(stub_rva + 6u));
+            std::memcpy(stub.data() + 2u, &d2, sizeof(d2));
+            const uint8_t ret = 0xC3u;
+            const uint64_t target = image.base() + 0x7000300u;
+            return image.write(0x7000300u, &ret, 1u) &&
+                   image.write(slot_rva, &target, sizeof(target)) &&
+                   image.write(stub_rva, stub.data(), stub.size()) &&
+                   image.write(rva, patched.data(), patched.size());
+        };
+        const std::array<Prologue, 15> hud_all = {{
+            {0x1390610u, {0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3}},
+            {0x1CA1CD0u, {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0xC6, 0x45, 0x8B, 0x40, 0x34}},
+            {0x4F97130u, {0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9}},
+            {0x0C1B970u, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD1, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF}},
+            {0x0004B40u, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C}},
+            {0x4D9DAB0u, {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF}},
+            {0x587B1A0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x31, 0xD2, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237E6E0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237F7D0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237EA50u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x04, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237F6F0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x06, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237F610u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x07, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237E7D0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x5A7A130u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x0B, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+            {0x237F0E0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xBA, 0x0C, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xE8}},
+        }};
+        for (const auto& spec : hud_all)
+            CHECK(image.write(spec.rva, spec.bytes.data(), spec.bytes.size()));
+        const std::array<uint8_t, 16> create_tex = {
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68
+        };
+        CHECK(write_native_relay(0x0004B40u, hud_all[4].bytes, 0x7001000u, 0x7002000u));
+        CHECK(write_native_relay(0x034BEB0u, create_tex, 0x7001020u, 0x7002008u));
+        CHECK(write_native_relay(0x37580D0u, prologues[0].bytes, 0x7001040u, 0x7002010u));
+        CHECK(write_native_relay(0x23A7A20u, prologues[10].bytes, 0x7001060u, 0x7002018u));
+        CHECK(initialize(runtime));
+        CHECK(runtime.hud_ready && runtime.status_hud_verified == 15u);
+        CHECK(runtime.status_picture_verified >= 1u);
+        CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+        CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+        game_ui_shutdown(runtime);
+        // Corrupting byte 6 of 0x4B40 must still fail HUD verification.
+        const uint8_t bad_byte = 0x00u;
+        CHECK(image.write(0x0004B46u, &bad_byte, 1u));
+        CHECK(initialize(runtime));
+        CHECK(!runtime.hud_ready && runtime.status_hud_verified == 14u);
+        game_ui_shutdown(runtime);
+        // Restore stock prologues for the remaining checks in this test.
+        CHECK(image.write(0x37580D0u, prologues[0].bytes.data(), prologues[0].bytes.size()));
+        CHECK(image.write(0x23A7A20u, prologues[10].bytes.data(), prologues[10].bytes.size()));
+    }
     // Model the two failed groups from #520. Other image checks remain mandatory.
     const std::array<Prologue, 11> pictures = {{
         {0x1A2FED0u, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60}},
