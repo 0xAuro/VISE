@@ -126,7 +126,9 @@ The struct only grows at its end. The newest entries, after `picture_bind`, are 
 `mission_flag_get` follows `phone_app_poll` and reads the flag `MISC::SET_MISSION_FLAG` sets.
 `phone_app_add_clone` and `phone_app_lock` follow it. `save_data_get` and `save_data_set` expose
 script data in story saves. The phone label API adds `phone_label_watch`, `phone_label_show` and
-`phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place.
+`phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place
+(`0..5` buttons, matching `page_show`; `buttons` may be `NULL` when `button_count == 0`). `page_poll`
+is safe to call from any thread (including render/UI threads without title TLS).
 
 `text_key` and `text_key_release` follow `page_update_buttons`.
 After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`,

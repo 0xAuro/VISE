@@ -3742,7 +3742,7 @@ static_assert(sizeof(AlertButtonConfig) == 0x18u);
 vise_status_t page_labels(AlertButtonConfig& config, const char* const* buttons,
                           uint32_t button_count) noexcept
 {
-    if (!buttons || !button_count || button_count > 5u)
+    if (button_count > 5u || (button_count > 0u && !buttons))
         return VISE_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < button_count; ++i) {
         std::string label;
@@ -3826,7 +3826,7 @@ vise_status_t page_show_impl(
         return VISE_ERR_UNAVAILABLE;
     if (!runtime.page_ready.load(std::memory_order_acquire))
         return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
-    if (!buttons || button_count == 0u || button_count > 5u || priority > 255u ||
+    if (button_count > 5u || (button_count > 0u && !buttons) || priority > 255u ||
         background > 6u)
         return VISE_ERR_INVALID_ARG;
 
@@ -3907,6 +3907,7 @@ vise_status_t page_update_impl(
     uint64_t handle,
     const char* heading,
     const char* body,
+    bool replace_buttons = false,
     const char* const* buttons = nullptr,
     uint32_t button_count = 0u) noexcept
 {
@@ -3936,7 +3937,7 @@ vise_status_t page_update_impl(
 
     // The title's alert_update accepts only heading and body. Push first so
     // invalid labels or a refused replacement leave the original page intact.
-    if (buttons) {
+    if (replace_buttons) {
         AlertButtonConfig config{};
         const auto status = page_labels(config, buttons, button_count);
         if (status != VISE_OK)
@@ -3979,7 +3980,6 @@ vise_status_t page_update_impl(
 }
 
 vise_status_t page_poll_impl(
-    GameUiRuntime& runtime,
     uint64_t handle,
     int32_t* out_slot) noexcept
 {
@@ -3988,8 +3988,6 @@ vise_status_t page_poll_impl(
     *out_slot = 0;
     if (handle == 0u)
         return VISE_ERR_INVALID_ARG;
-    if (!runtime.thread_ready || !runtime.thread_ready())
-        return VISE_ERR_UNAVAILABLE;
     const int32_t slot = PageEvents::instance().take(handle);
     if (slot < 0)
         return VISE_ERR_NOT_FOUND;
@@ -12082,9 +12080,9 @@ vise_status_t VISE_CALL api_page_update_buttons(
     void* ctx, uint64_t handle, const char* heading, const char* body,
     const char* const* buttons, uint32_t count) noexcept
 {
-    if (!ctx || !buttons)
-        return VISE_ERR_INVALID_ARG;
-    return page_update_impl(*static_cast<GameUiRuntime*>(ctx), handle, heading, body, buttons, count);
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? page_update_impl(*runtime, handle, heading, body, true, buttons, count)
+                   : VISE_ERR_INVALID_ARG;
 }
 
 vise_status_t VISE_CALL api_page_poll(
@@ -12092,8 +12090,7 @@ vise_status_t VISE_CALL api_page_poll(
     uint64_t handle,
     int32_t* out_slot) noexcept
 {
-    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
-    return runtime ? page_poll_impl(*runtime, handle, out_slot) : VISE_ERR_INVALID_ARG;
+    return ctx ? page_poll_impl(handle, out_slot) : VISE_ERR_INVALID_ARG;
 }
 
 vise_status_t VISE_CALL api_phone_app_add(
