@@ -23,6 +23,7 @@
 #include "../src/storage.hpp"
 #include <vise/modshop_tables.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise_story_script.h>
 #include "../src/vehicle_addons.hpp"
 #include "../src/weapon_catalog_runtime.hpp"
 #include <vise/offline_plugin.hpp>
@@ -21666,6 +21667,145 @@ bool modshop_and_durability_tests()
     return true;
 }
 
+bool story_script_tests()
+{
+    {
+        Host offline;
+        CHECK(offline.start());
+        constexpr std::string_view kOffline = R"(
+            local info, err = vise.story.inspect_script("demo")
+            assert(info == nil and err == "unbound")
+            local row, rerr = vise.story.inspect_type(1, 0)
+            assert(row == nil and rerr == "unbound")
+            local list, lerr = vise.story.list_script_types(1)
+            assert(list == nil and lerr == "unbound")
+            local id, st = vise.story.launch_with_args(1)
+            assert(id == nil and st == "unbound")
+            local status, serr = vise.story.launch_script_status()
+            assert(status == nil and serr == "unbound")
+            vise.log("story_script_offline_ok")
+        )";
+        if (!run_logged(offline, kOffline, "story_script_offline_ok"))
+            return false;
+        offline.plugin.stop();
+    }
+
+    GlobalTestModule fake_core{std::filesystem::path(luau_fake_vise_core_path)};
+    CHECK(fake_core.loaded());
+    using ResetFn = void(VISE_CALL*)(void);
+    using SetCfgFn = void(VISE_CALL*)(int, uint32_t, uint32_t);
+    using SeedFn = void(VISE_CALL*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t,
+                                    uint32_t, uint32_t, uint16_t, int);
+    using OutcomeFn = void(VISE_CALL*)(int, int, uint32_t);
+    using U32Fn = uint32_t(VISE_CALL*)(void);
+    const auto reset = fake_core.symbol<ResetFn>("fake_core_reset");
+    const auto set_cfg = fake_core.symbol<SetCfgFn>("fake_core_set_story_config");
+    const auto seed = fake_core.symbol<SeedFn>("fake_core_seed_story_program");
+    const auto outcome = fake_core.symbol<OutcomeFn>("fake_core_set_story_outcome");
+    const auto last_script = fake_core.symbol<U32Fn>("fake_core_story_last_script");
+    const auto last_payload = fake_core.symbol<U32Fn>("fake_core_story_last_payload");
+    const auto last_stage = fake_core.symbol<U32Fn>("fake_core_story_last_stage");
+    CHECK(reset && set_cfg && seed && outcome && last_script && last_payload && last_stage);
+    reset();
+    set_cfg(1, 4u, 99u);
+    {
+        Host rejected;
+        CHECK(rejected.start());
+        constexpr std::string_view kRejected = R"(
+            local info, err = vise.story.inspect_script(1)
+            assert(info == nil and err == "unbound")
+            vise.log("story_script_rejected_ok")
+        )";
+        if (!run_logged(rejected, kRejected, "story_script_rejected_ok"))
+            return false;
+        rejected.plugin.stop();
+    }
+
+    reset();
+    constexpr uint32_t kScript = 0xA11u;
+    seed(kScript, 0x10u, 20u, 1u, 0xD1BA5181F20C7C5Cull, 0u, 3u, 4u, 8u, 1);
+    seed(kScript, 0x11u, 30u, 0u, 0x22ull, 1u, 1u, 0u, 4u, 0);
+    {
+        Host live;
+        CHECK(live.start());
+        constexpr std::string_view kLive = R"(
+            local info = vise.story.inspect_script(0xA11)
+            assert(info.loaded == true)
+            assert(info.hash == 0xA11)
+            assert(info.entry_count == 2)
+            assert(info.first_hash == 0x10)
+            assert(info.first_pc == 20)
+            assert(info.first_argc == 1)
+            assert(#info.entries == 2)
+            assert(info.entries[2].hash == 0x11)
+            assert(info.entries[2].pc == 30)
+            assert(info.entries[2].argc == 0)
+            local named = vise.story.inspect_script("demo_script")
+            assert(named.loaded == false and named.hash ~= 0)
+            local missing = vise.story.inspect_script(0xB22)
+            assert(missing.loaded == false and #missing.entries == 0)
+            local row = vise.story.inspect_type(0xA11, 0)
+            assert(row.found == true)
+            assert(row.program_hash == 0xA11)
+            assert(row.type_hash == "0xD1BA5181F20C7C5C")
+            assert(row.local_index == 0)
+            assert(row.kind == 3)
+            assert(row.flags == 4)
+            assert(row.arg_kind == "value")
+            assert(row.payload_size == 8)
+            assert(row.has_ctor == true)
+            local by_hash = vise.story.inspect_type(0xA11, "0x22")
+            assert(by_hash.found == true and by_hash.arg_kind == "reference" and by_hash.has_ctor == false)
+            local none = vise.story.inspect_type(0xA11, 9)
+            assert(none.found == false)
+            local listed = vise.story.list_script_types(0xA11, 1)
+            assert(#listed == 1 and listed[1].kind == 3)
+            assert(#vise.story.list_script_types(0xA11) == 2)
+            assert(#vise.story.list_script_types(0xB22) == 0)
+            local bad_id, bad_err = vise.story.launch_with_args(0xA11, { 256 })
+            assert(bad_id == nil and bad_err == "payload must be a byte string or array of 0..255")
+            local id, st = vise.story.launch_with_args(0xA11, string.char(1, 2, 3, 4), {
+                stage_hash = 0x55,
+                entry_hash = 0x10,
+                skip_guid = true,
+            })
+            assert(id == 1 and st == "queued")
+            local status = vise.story.launch_script_status()
+            assert(status.result == "started")
+            assert(status.thread_id == 77)
+            assert(status.request_id == 1)
+            local again = vise.story.launch_script_status(1)
+            assert(again.thread_id == 77)
+            local idle = vise.story.launch_script_status(0)
+            assert(idle.result == "idle" and idle.thread_id == 0)
+            local gone, gone_err = vise.story.launch_with_args(0xB22)
+            assert(gone == nil and gone_err == "not_loaded")
+            assert(vise.story.launch_with_args(nil) == nil)
+            vise.log("story_script_live_ok")
+        )";
+        if (!run_logged(live, kLive, "story_script_live_ok"))
+            return false;
+        CHECK(last_script() == kScript);
+        CHECK(last_payload() == 4u);
+        CHECK(last_stage() == 0x55u);
+        live.plugin.stop();
+    }
+    outcome(VISE_STORY_SIZE_MISMATCH, VISE_STORY_IDLE, 0u);
+    {
+        Host mismatch;
+        CHECK(mismatch.start());
+        constexpr std::string_view kMismatch = R"(
+            local id, err = vise.story.launch_with_args(0xA11, { 9, 8 })
+            assert(id == nil and err == "size_mismatch")
+            vise.log("story_script_mismatch_ok")
+        )";
+        if (!run_logged(mismatch, kMismatch, "story_script_mismatch_ok"))
+            return false;
+        mismatch.plugin.stop();
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -21776,8 +21916,10 @@ int main(int argc, char** argv)
         return weapon_catalog_tests() ? 0 : 1;
     if (scenario == "modshop_and_durability")
         return modshop_and_durability_tests() ? 0 : 1;
+    if (scenario == "story_script")
+        return story_script_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, or modshop_and_durability\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, or story_script\n",
         stderr);
     return 2;
 }

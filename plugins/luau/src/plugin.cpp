@@ -10,6 +10,7 @@
 #include <vise/subtitle.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise_story_script.h>
 #include <vise_luau.h>
 
 #include "anim_runtime.hpp"
@@ -379,6 +380,36 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
            api->add_crumple_rule && api->remove_crumple_rule && api->clear_owner_rules &&
            api->set_vehicle_dent_scale && api->set_glass_crash_safe &&
            api->set_windscreen_eject_safe && api->stats;
+}
+
+[[nodiscard]] bool story_script_api_usable(const vise_story_script_api_v1* api) noexcept
+{
+    return api && api->ctx && api->version == VISE_STORY_SCRIPT_API_VERSION &&
+           api->size >= sizeof(vise_story_script_api_v1) && api->inspect && api->inspect_type &&
+           api->list_types && api->launch && api->status;
+}
+
+const char* story_result_name(vise_story_result result) noexcept
+{
+    switch (result) {
+    case VISE_STORY_IDLE: return "idle";
+    case VISE_STORY_QUEUED: return "queued";
+    case VISE_STORY_STARTED: return "started";
+    case VISE_STORY_BUSY: return "busy";
+    case VISE_STORY_NOT_LOADED: return "not_loaded";
+    case VISE_STORY_NO_ENTRY: return "no_entry";
+    case VISE_STORY_NEED_DESCRIPTOR: return "need_descriptor";
+    case VISE_STORY_SIZE_MISMATCH: return "size_mismatch";
+    case VISE_STORY_INVALID_TYPE: return "invalid_type";
+    case VISE_STORY_POINTER_SLOT: return "pointer_slot";
+    case VISE_STORY_UNAVAILABLE: return "unavailable";
+    case VISE_STORY_GC_CHANGED: return "gc_changed";
+    case VISE_STORY_START_FAILED: return "start_failed";
+    case VISE_STORY_SETUP_FAILED: return "setup_failed";
+    case VISE_STORY_TIMEOUT: return "timeout";
+    case VISE_STORY_EXPIRED: return "expired";
+    }
+    return "unavailable";
 }
 
 using CoreGetApiFn = int(VISE_CALL*)(void* out_api, uint32_t api_size);
@@ -2733,6 +2764,11 @@ private:
     static int story_flow_active_node(lua_State*);
     static int story_flow_refresh(lua_State*);
     static int story_flow_pass_node(lua_State*);
+    static int story_inspect_script(lua_State*);
+    static int story_inspect_type(lua_State*);
+    static int story_list_script_types(lua_State*);
+    static int story_launch_with_args(lua_State*);
+    static int story_launch_script_status(lua_State*);
     static int subtitle_show(lua_State*);
     static int subtitle_clear(lua_State*);
     static int wardrobe_count(lua_State*);
@@ -3742,7 +3778,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "native");
 
-    lua_createtable(vm, 0, 9);
+    lua_createtable(vm, 0, 14);
     lua_pushcfunction(vm, story_run_flow, "vise.story.run_flow");
     lua_setfield(vm, -2, "run_flow");
     lua_pushcfunction(vm, story_is_mission_active, "vise.story.is_mission_active");
@@ -3761,6 +3797,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "flow_refresh");
     lua_pushcfunction(vm, story_flow_pass_node, "vise.story.flow_pass_node");
     lua_setfield(vm, -2, "flow_pass_node");
+    lua_pushcfunction(vm, story_inspect_script, "vise.story.inspect_script");
+    lua_setfield(vm, -2, "inspect_script");
+    lua_pushcfunction(vm, story_inspect_type, "vise.story.inspect_type");
+    lua_setfield(vm, -2, "inspect_type");
+    lua_pushcfunction(vm, story_list_script_types, "vise.story.list_script_types");
+    lua_setfield(vm, -2, "list_script_types");
+    lua_pushcfunction(vm, story_launch_with_args, "vise.story.launch_with_args");
+    lua_setfield(vm, -2, "launch_with_args");
+    lua_pushcfunction(vm, story_launch_script_status, "vise.story.launch_script_status");
+    lua_setfield(vm, -2, "launch_script_status");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "story");
 
@@ -5167,6 +5213,167 @@ int Script::story_flow_pass_node(lua_State* vm)
     lua_pushboolean(vm, call.return_bool());
     return 1;
 }
+
+namespace {
+
+bool read_script_hash(lua_State* vm, int index, uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        const double raw = lua_tonumber(vm, index);
+        if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+            return false;
+        out = static_cast<uint32_t>(raw);
+        return true;
+    }
+    if (type != LUA_TSTRING)
+        return false;
+    std::size_t length = 0;
+    const char* text = lua_tolstring(vm, index, &length);
+    if (!text || length == 0)
+        return false;
+    const std::string_view view(text, length);
+    if (view.size() > 2 && view[0] == '0' && (view[1] == 'x' || view[1] == 'X')) {
+        uint64_t parsed = 0;
+        if (!parse_u64_string(view, parsed) || parsed == 0 || parsed > 4294967295ull)
+            return false;
+        out = static_cast<uint32_t>(parsed);
+        return true;
+    }
+    out = compute_joaat(view);
+    return out != 0u;
+}
+
+bool read_type_hash(lua_State* vm, int index, uint64_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        const double raw = lua_tonumber(vm, index);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > 9007199254740991.0 || std::floor(raw) != raw)
+            return false;
+        out = static_cast<uint64_t>(raw);
+        return true;
+    }
+    if (type != LUA_TSTRING)
+        return false;
+    std::size_t length = 0;
+    const char* text = lua_tolstring(vm, index, &length);
+    if (!text || length == 0)
+        return false;
+    return parse_u64_string(std::string_view(text, length), out);
+}
+
+void push_type_hash(lua_State* vm, uint64_t hash)
+{
+    char hex[19]{};
+    std::snprintf(hex, sizeof(hex), "0x%016llX", static_cast<unsigned long long>(hash));
+    lua_pushstring(vm, hex);
+}
+
+void push_story_type(lua_State* vm, const vise_story_type_v1& type, bool found)
+{
+    lua_createtable(vm, 0, 9);
+    lua_pushboolean(vm, found);
+    lua_setfield(vm, -2, "found");
+    lua_pushnumber(vm, type.program_hash);
+    lua_setfield(vm, -2, "program_hash");
+    push_type_hash(vm, type.type_hash);
+    lua_setfield(vm, -2, "type_hash");
+    lua_pushnumber(vm, type.local_index);
+    lua_setfield(vm, -2, "local_index");
+    lua_pushnumber(vm, type.kind);
+    lua_setfield(vm, -2, "kind");
+    lua_pushnumber(vm, type.flags);
+    lua_setfield(vm, -2, "flags");
+    lua_pushstring(vm, (type.flags & 0x1Cu) != 0u ? "value" : "reference");
+    lua_setfield(vm, -2, "arg_kind");
+    lua_pushnumber(vm, type.payload_size);
+    lua_setfield(vm, -2, "payload_size");
+    lua_pushboolean(vm, type.has_ctor != 0);
+    lua_setfield(vm, -2, "has_ctor");
+}
+
+bool read_payload(lua_State* vm, int index, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (lua_isnoneornil(vm, index))
+        return true;
+    if (lua_type(vm, index) == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* bytes = lua_tolstring(vm, index, &length);
+        if (!bytes || length > UINT16_MAX)
+            return false;
+        out.assign(reinterpret_cast<const uint8_t*>(bytes),
+                   reinterpret_cast<const uint8_t*>(bytes) + length);
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TTABLE)
+        return false;
+    const int count = lua_objlen(vm, index);
+    if (count < 0 || static_cast<unsigned>(count) > UINT16_MAX)
+        return false;
+    out.resize(static_cast<std::size_t>(count));
+    for (int i = 1; i <= count; ++i) {
+        lua_rawgeti(vm, index, i);
+        const double value = lua_type(vm, -1) == LUA_TNUMBER ? lua_tonumber(vm, -1) : -1.0;
+        lua_pop(vm, 1);
+        if (!std::isfinite(value) || value < 0.0 || value > 255.0 || std::floor(value) != value)
+            return false;
+        out[static_cast<std::size_t>(i - 1)] = static_cast<uint8_t>(value);
+    }
+    return true;
+}
+
+bool read_opt_u32_field(lua_State* vm, int table, const char* field, uint32_t& out, bool present_flag,
+                        uint8_t& flag)
+{
+    lua_getfield(vm, table, field);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return true;
+    }
+    const double raw = lua_type(vm, -1) == LUA_TNUMBER ? lua_tonumber(vm, -1) : -1.0;
+    lua_pop(vm, 1);
+    if (!std::isfinite(raw) || raw < 0.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+        return false;
+    out = static_cast<uint32_t>(raw);
+    if (present_flag)
+        flag = 1;
+    return true;
+}
+
+bool read_launch_options(lua_State* vm, int index, vise_story_launch_v1& options)
+{
+    if (lua_isnoneornil(vm, index))
+        return true;
+    if (lua_type(vm, index) != LUA_TTABLE)
+        return false;
+    if (!read_opt_u32_field(vm, index, "entry_hash", options.entry_hash, true, options.use_entry))
+        return false;
+    if (!read_opt_u32_field(vm, index, "stage_hash", options.stage_hash, false, options.use_entry))
+        return false;
+    if (!read_opt_u32_field(vm, index, "type_index", options.type_index, true, options.use_index))
+        return false;
+    lua_getfield(vm, index, "type_hash");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_type_hash(vm, lua_gettop(vm), options.type_hash)) {
+            lua_pop(vm, 1);
+            return false;
+        }
+    }
+    lua_pop(vm, 1);
+    lua_getfield(vm, index, "skip_guid");
+    if (!lua_isnil(vm, -1))
+        options.skip_guid = lua_toboolean(vm, -1) ? 1 : 0;
+    lua_pop(vm, 1);
+    lua_getfield(vm, index, "skip_unpause");
+    if (!lua_isnil(vm, -1))
+        options.skip_unpause = lua_toboolean(vm, -1) ? 1 : 0;
+    lua_pop(vm, 1);
+    return true;
+}
+
+} // namespace
 
 int Script::subtitle_show(lua_State* vm)
 {
@@ -9831,6 +10038,39 @@ struct Runtime {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
         modshop_api.reset();
         durability_api.reset();
+        story_script_api.reset();
+        last_story_request = 0u;
+    }
+
+    std::optional<vise_story_script_api_v1> resolve_story_script_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        if (shutting_down)
+            return std::nullopt;
+        if (story_script_api.has_value())
+            return story_script_api;
+        const CoreGetApiFn getter = resolve_core_api_getter("vise_core_get_story_script_api_v1");
+        if (!getter)
+            return std::nullopt;
+        vise_story_script_api_v1 local{};
+        if (getter(&local, static_cast<uint32_t>(sizeof(local))) == 0)
+            return std::nullopt;
+        if (!story_script_api_usable(&local))
+            return std::nullopt;
+        story_script_api = local;
+        return story_script_api;
+    }
+
+    void remember_story_request(uint32_t request_id) const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        last_story_request = request_id;
+    }
+
+    uint32_t story_request() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        return last_story_request;
     }
 
     void unload_all(Script::UnloadReason reason) noexcept
@@ -9883,6 +10123,8 @@ struct Runtime {
     mutable std::mutex pulled_bridges_mutex;
     mutable std::optional<vise_modshop_api_v1> modshop_api;
     mutable std::optional<vise_vehicle_durability_api_v1> durability_api;
+    mutable std::optional<vise_story_script_api_v1> story_script_api;
+    mutable uint32_t last_story_request = 0u;
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -16019,6 +16261,185 @@ int push_api_fail(lua_State* vm, const char* reason)
 }
 
 } // namespace
+
+int Script::story_inspect_script(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    const auto api = rt ? rt->resolve_story_script_api() : std::nullopt;
+    if (!api)
+        return story_error(vm, "unbound");
+    uint32_t hash = 0;
+    if (!read_script_hash(vm, 1, hash))
+        return story_error(vm, "expected a script name or hash");
+    uint32_t total = 0;
+    if (api->inspect(api->ctx, hash, nullptr, 0u, &total) == 0) {
+        lua_createtable(vm, 0, 7);
+        lua_pushboolean(vm, 0);
+        lua_setfield(vm, -2, "loaded");
+        lua_pushnumber(vm, hash);
+        lua_setfield(vm, -2, "hash");
+        lua_pushnumber(vm, 0);
+        lua_setfield(vm, -2, "entry_count");
+        lua_pushnumber(vm, 0);
+        lua_setfield(vm, -2, "first_hash");
+        lua_pushnumber(vm, 0);
+        lua_setfield(vm, -2, "first_pc");
+        lua_pushnumber(vm, 0);
+        lua_setfield(vm, -2, "first_argc");
+        lua_createtable(vm, 0, 0);
+        lua_setfield(vm, -2, "entries");
+        return 1;
+    }
+    const uint32_t cap = total > VISE_STORY_MAX_ENTRIES ? VISE_STORY_MAX_ENTRIES : total;
+    std::vector<vise_story_entry_v1> entries(cap);
+    uint32_t reported = 0;
+    if (cap != 0u &&
+        api->inspect(api->ctx, hash, entries.data(), cap, &reported) == 0)
+        return story_error(vm, "unavailable");
+    lua_createtable(vm, 0, 7);
+    lua_pushboolean(vm, 1);
+    lua_setfield(vm, -2, "loaded");
+    lua_pushnumber(vm, hash);
+    lua_setfield(vm, -2, "hash");
+    lua_pushnumber(vm, reported != 0u ? reported : total);
+    lua_setfield(vm, -2, "entry_count");
+    const uint32_t shown = cap;
+    lua_pushnumber(vm, shown ? entries[0].hash : 0u);
+    lua_setfield(vm, -2, "first_hash");
+    lua_pushnumber(vm, shown ? entries[0].pc : 0u);
+    lua_setfield(vm, -2, "first_pc");
+    lua_pushnumber(vm, shown ? entries[0].arg_count : 0u);
+    lua_setfield(vm, -2, "first_argc");
+    lua_createtable(vm, static_cast<int>(shown), 0);
+    for (uint32_t i = 0; i < shown; ++i) {
+        lua_createtable(vm, 0, 3);
+        lua_pushnumber(vm, entries[i].hash);
+        lua_setfield(vm, -2, "hash");
+        lua_pushnumber(vm, entries[i].pc);
+        lua_setfield(vm, -2, "pc");
+        lua_pushnumber(vm, entries[i].arg_count);
+        lua_setfield(vm, -2, "argc");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1));
+    }
+    lua_setfield(vm, -2, "entries");
+    return 1;
+}
+
+int Script::story_inspect_type(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    const auto api = rt ? rt->resolve_story_script_api() : std::nullopt;
+    if (!api)
+        return story_error(vm, "unbound");
+    uint32_t script_hash = 0;
+    if (!read_script_hash(vm, 1, script_hash))
+        return story_error(vm, "expected a script name or hash");
+    uint64_t type_hash = 0;
+    uint32_t index = 0;
+    const int selector = lua_type(vm, 2);
+    if (selector == LUA_TNUMBER) {
+        const double raw = lua_tonumber(vm, 2);
+        if (!std::isfinite(raw) || raw < 0.0 || std::floor(raw) != raw)
+            return story_error(vm, "expected a type hash or index");
+        if (raw < static_cast<double>(VISE_STORY_MAX_TYPES))
+            index = static_cast<uint32_t>(raw);
+        else if (raw <= 9007199254740991.0)
+            type_hash = static_cast<uint64_t>(raw);
+        else
+            return story_error(vm, "expected a type hash or index");
+    } else if (!read_type_hash(vm, 2, type_hash)) {
+        return story_error(vm, "expected a type hash or index");
+    }
+    vise_story_type_v1 type{};
+    const int found = api->inspect_type(api->ctx, script_hash, type_hash, index, &type);
+    if (!found)
+        type = {};
+    push_story_type(vm, type, found != 0);
+    return 1;
+}
+
+int Script::story_list_script_types(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    const auto api = rt ? rt->resolve_story_script_api() : std::nullopt;
+    if (!api)
+        return story_error(vm, "unbound");
+    uint32_t script_hash = 0;
+    if (!read_script_hash(vm, 1, script_hash))
+        return story_error(vm, "expected a script name or hash");
+    uint32_t limit = VISE_STORY_MAX_TYPES;
+    if (!lua_isnoneornil(vm, 2)) {
+        const double raw = luaL_checknumber(vm, 2);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > static_cast<double>(VISE_STORY_MAX_TYPES) ||
+            std::floor(raw) != raw)
+            return story_error(vm, "limit must be an integer 0..256");
+        limit = static_cast<uint32_t>(raw);
+    }
+    std::vector<vise_story_type_v1> types(limit);
+    const uint32_t count =
+        limit == 0u ? 0u : api->list_types(api->ctx, script_hash, types.data(), limit);
+    const uint32_t shown = count > limit ? limit : count;
+    lua_createtable(vm, static_cast<int>(shown), 0);
+    for (uint32_t i = 0; i < shown; ++i) {
+        push_story_type(vm, types[i], true);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+int Script::story_launch_with_args(lua_State* vm)
+{
+    auto* rt = script(vm).owner_runtime();
+    const auto api = rt ? rt->resolve_story_script_api() : std::nullopt;
+    if (!api)
+        return story_error(vm, "unbound");
+    vise_story_launch_v1 options{};
+    if (!read_script_hash(vm, 1, options.script_hash))
+        return story_error(vm, "expected a script name or hash");
+    std::vector<uint8_t> payload;
+    if (!read_payload(vm, 2, payload))
+        return story_error(vm, "payload must be a byte string or array of 0..255");
+    if (!read_launch_options(vm, 3, options))
+        return story_error(vm, "expected launch options");
+    uint32_t request_id = 0;
+    const auto result = api->launch(api->ctx, &options, payload.empty() ? nullptr : payload.data(),
+                                    static_cast<uint32_t>(payload.size()), &request_id);
+    if (rt)
+        rt->remember_story_request(request_id);
+    if (result == VISE_STORY_QUEUED || result == VISE_STORY_STARTED) {
+        lua_pushnumber(vm, request_id);
+        lua_pushstring(vm, story_result_name(result));
+        return 2;
+    }
+    lua_pushnil(vm);
+    lua_pushstring(vm, story_result_name(result));
+    return 2;
+}
+
+int Script::story_launch_script_status(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    const auto api = rt ? rt->resolve_story_script_api() : std::nullopt;
+    if (!api)
+        return story_error(vm, "unbound");
+    uint32_t request_id = rt ? rt->story_request() : 0u;
+    if (!lua_isnoneornil(vm, 1)) {
+        const double raw = luaL_checknumber(vm, 1);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+            return story_error(vm, "expected a uint32 request id");
+        request_id = static_cast<uint32_t>(raw);
+    }
+    uint32_t thread_id = 0;
+    const auto result = api->status(api->ctx, request_id, &thread_id);
+    lua_createtable(vm, 0, 3);
+    lua_pushstring(vm, story_result_name(result));
+    lua_setfield(vm, -2, "result");
+    lua_pushnumber(vm, thread_id);
+    lua_setfield(vm, -2, "thread_id");
+    lua_pushnumber(vm, request_id);
+    lua_setfield(vm, -2, "request_id");
+    return 1;
+}
 
 std::optional<vise_modshop_api_v1> Script::modshop_api(lua_State* vm)
 {

@@ -4,6 +4,7 @@
 
 #include <vise/modshop_tables.hpp>
 #include <vise/vehicle_durability.hpp>
+#include <vise_story_script.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -97,6 +98,23 @@ struct FakeCoreState {
     uint64_t glass_kept = 0u;
     uint64_t ejections = 0u;
     uint64_t ejections_blocked = 0u;
+
+    bool story_enabled = true;
+    uint32_t story_api_size = static_cast<uint32_t>(sizeof(vise_story_script_api_v1));
+    uint32_t story_version = VISE_STORY_SCRIPT_API_VERSION;
+    struct StoryProgram {
+        std::vector<vise_story_entry_v1> entries;
+        std::vector<vise_story_type_v1> types;
+    };
+    std::vector<std::pair<uint32_t, StoryProgram>> programs;
+    vise_story_result launch_result = VISE_STORY_QUEUED;
+    vise_story_result status_result = VISE_STORY_STARTED;
+    uint32_t status_thread = 77u;
+    uint32_t next_request = 0u;
+    uint32_t last_request = 0u;
+    uint32_t last_script = 0u;
+    uint32_t last_payload = 0u;
+    uint32_t last_stage = 0u;
 };
 
 FakeCoreState& state()
@@ -498,6 +516,114 @@ vise_status_t VISE_CALL dur_stats(void* ctx, vise_durability_stats_v1* out)
     return VISE_OK;
 }
 
+FakeCoreState::StoryProgram* find_program(FakeCoreState& st, uint32_t script) noexcept
+{
+    for (auto& entry : st.programs) {
+        if (entry.first == script)
+            return &entry.second;
+    }
+    return nullptr;
+}
+
+int VISE_CALL story_inspect(void* ctx, uint32_t script, vise_story_entry_v1* out, uint32_t capacity,
+                            uint32_t* count)
+{
+    if (!ctx || !count || (capacity && !out))
+        return 0;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto* program = find_program(st, script);
+    if (!program) {
+        *count = 0u;
+        return 0;
+    }
+    *count = static_cast<uint32_t>(program->entries.size());
+    const uint32_t n = std::min<uint32_t>(capacity, *count);
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = program->entries[i];
+    return 1;
+}
+
+int VISE_CALL story_inspect_type(void* ctx, uint32_t script, uint64_t hash, uint32_t index,
+                                 vise_story_type_v1* out)
+{
+    if (!ctx || !out)
+        return 0;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto* program = find_program(st, script);
+    if (!program)
+        return 0;
+    if (hash == 0u) {
+        if (index >= program->types.size())
+            return 0;
+        *out = program->types[index];
+        return 1;
+    }
+    for (const auto& type : program->types) {
+        if (type.type_hash == hash) {
+            *out = type;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t VISE_CALL story_list_types(void* ctx, uint32_t script, vise_story_type_v1* out,
+                                    uint32_t capacity)
+{
+    if (!ctx || !out || !capacity)
+        return 0;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto* program = find_program(st, script);
+    if (!program)
+        return 0;
+    const uint32_t n = std::min<uint32_t>(capacity, static_cast<uint32_t>(program->types.size()));
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = program->types[i];
+    return n;
+}
+
+vise_story_result VISE_CALL story_launch(void* ctx, const vise_story_launch_v1* options,
+                                         const void* bytes, uint32_t length, uint32_t* request_id)
+{
+    if (!ctx || !options || !request_id)
+        return VISE_STORY_UNAVAILABLE;
+    *request_id = 0u;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (length > UINT16_MAX || (length && !bytes))
+        return VISE_STORY_SIZE_MISMATCH;
+    if (!find_program(st, options->script_hash))
+        return VISE_STORY_NOT_LOADED;
+    if (!++st.next_request)
+        ++st.next_request;
+    st.last_request = st.next_request;
+    st.last_script = options->script_hash;
+    st.last_payload = length;
+    st.last_stage = options->stage_hash;
+    *request_id = st.last_request;
+    return st.launch_result;
+}
+
+vise_story_result VISE_CALL story_status(void* ctx, uint32_t request_id, uint32_t* thread_id)
+{
+    if (!ctx || !thread_id)
+        return VISE_STORY_UNAVAILABLE;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (request_id == 0u || request_id != st.last_request) {
+        *thread_id = 0u;
+        return VISE_STORY_IDLE;
+    }
+    *thread_id = st.status_result == VISE_STORY_STARTED || st.status_result == VISE_STORY_GC_CHANGED ||
+                         st.status_result == VISE_STORY_SETUP_FAILED
+                     ? st.status_thread
+                     : 0u;
+    return st.status_result;
+}
+
 } // namespace
 
 extern "C" {
@@ -595,6 +721,117 @@ FAKE_CORE_EXPORT void VISE_CALL fake_core_reset(void)
     st.glass_kept = 0u;
     st.ejections = 0u;
     st.ejections_blocked = 0u;
+
+    st.story_enabled = true;
+    st.story_api_size = static_cast<uint32_t>(sizeof(vise_story_script_api_v1));
+    st.story_version = VISE_STORY_SCRIPT_API_VERSION;
+    st.programs.clear();
+    st.launch_result = VISE_STORY_QUEUED;
+    st.status_result = VISE_STORY_STARTED;
+    st.status_thread = 77u;
+    st.next_request = 0u;
+    st.last_request = 0u;
+    st.last_script = 0u;
+    st.last_payload = 0u;
+    st.last_stage = 0u;
+}
+
+FAKE_CORE_EXPORT int VISE_CALL vise_core_get_story_script_api_v1(void* out_api, uint32_t api_size)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.story_enabled || !out_api ||
+        api_size < offsetof(vise_story_script_api_v1, ctx) + sizeof(void*)) {
+        return 0;
+    }
+    vise_story_script_api_v1 live{};
+    live.size = st.story_api_size;
+    live.version = st.story_version;
+    live.ctx = &st;
+    live.inspect = &story_inspect;
+    live.inspect_type = &story_inspect_type;
+    live.list_types = &story_list_types;
+    live.launch = &story_launch;
+    live.status = &story_status;
+    const uint32_t max_copy = std::min<uint32_t>(api_size, static_cast<uint32_t>(sizeof(live)));
+    const uint32_t copy_bytes = std::min<uint32_t>(max_copy, live.size);
+    std::memcpy(out_api, &live, copy_bytes);
+    std::memcpy(out_api, &copy_bytes, sizeof(copy_bytes));
+    return 1;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_story_config(int enabled, uint32_t api_size,
+                                                           uint32_t version)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.story_enabled = enabled != 0;
+    st.story_api_size = api_size;
+    st.story_version = version;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_seed_story_program(uint32_t script, uint32_t entry_hash,
+                                                             uint32_t pc, uint32_t argc,
+                                                             uint64_t type_hash, uint32_t local_index,
+                                                             uint32_t kind, uint32_t flags,
+                                                             uint16_t payload_size, int has_ctor)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    FakeCoreState::StoryProgram* program = nullptr;
+    for (auto& entry : st.programs) {
+        if (entry.first == script)
+            program = &entry.second;
+    }
+    if (!program) {
+        st.programs.push_back({script, {}});
+        program = &st.programs.back().second;
+    }
+    if (entry_hash != 0u)
+        program->entries.push_back(vise_story_entry_v1{entry_hash, pc, argc});
+    if (type_hash != 0u) {
+        vise_story_type_v1 type{};
+        type.type_hash = type_hash;
+        type.program_hash = script;
+        type.local_index = local_index;
+        type.kind = kind;
+        type.flags = flags;
+        type.payload_size = payload_size;
+        type.has_ctor = has_ctor ? 1 : 0;
+        type.is_value = (flags & 0x1Cu) ? 1 : 0;
+        program->types.push_back(type);
+    }
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_story_outcome(int launch_result, int status_result,
+                                                            uint32_t thread_id)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.launch_result = static_cast<vise_story_result>(launch_result);
+    st.status_result = static_cast<vise_story_result>(status_result);
+    st.status_thread = thread_id;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_story_last_script(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.last_script;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_story_last_payload(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.last_payload;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_story_last_stage(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.last_stage;
 }
 
 FAKE_CORE_EXPORT void VISE_CALL fake_core_set_modshop_config(int enabled, int available,

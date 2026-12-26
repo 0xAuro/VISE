@@ -8209,6 +8209,57 @@ type ViseStoryMission = {
 type ViseStoryFlowStatus =
     "idle" | "queued" | "running" | "completed" | "blocked" | "unavailable" | "faulted"
 
+type ViseStoryEntry = {
+    hash: number,
+    pc: number,
+    argc: number,
+}
+
+type ViseStoryScriptInfo = {
+    loaded: boolean,
+    hash: number,
+    entry_count: number,
+    first_hash: number,
+    first_pc: number,
+    first_argc: number,
+    entries: { ViseStoryEntry },
+}
+
+type ViseStoryArgKind = "reference" | "value"
+
+-- type_hash is "0x" plus 16 uppercase hex digits. Numbers below 256 select a local index.
+type ViseStoryTypeInfo = {
+    found: boolean,
+    program_hash: number,
+    type_hash: string,
+    local_index: number,
+    kind: number,
+    flags: number,
+    arg_kind: ViseStoryArgKind,
+    payload_size: number,
+    has_ctor: boolean,
+}
+
+type ViseStoryLaunchOptions = {
+    type_hash: (string | number)?,
+    entry_hash: number?,
+    stage_hash: number?,
+    type_index: number?,
+    skip_guid: boolean?,
+    skip_unpause: boolean?,
+}
+
+type ViseStoryLaunchResult =
+    "idle" | "queued" | "started" | "busy" | "not_loaded" | "no_entry" | "need_descriptor"
+    | "size_mismatch" | "invalid_type" | "pointer_slot" | "unavailable" | "gc_changed"
+    | "start_failed" | "setup_failed" | "timeout" | "expired"
+
+type ViseStoryLaunchStatus = {
+    result: ViseStoryLaunchResult,
+    thread_id: number,
+    request_id: number,
+}
+
 type ViseStoryApi = {
     -- Queues a story flow jump during a script tick. Use a numeric flow node, 0x hash,
     -- content ID or unique title. True means queued. The game may advance story progress.
@@ -8229,6 +8280,20 @@ type ViseStoryApi = {
     flow_refresh: () -> (boolean?, string?),
     -- Passes a node with result_code 0..4 (default 0). False means the game refused.
     flow_pass_node: (node_hash: number, result_code: number?) -> (boolean?, string?),
+    -- Loaded program entries. A missing program returns loaded = false. Unbound core returns nil, "unbound".
+    -- A string without a 0x prefix is a JOAAT script name.
+    inspect_script: (name_or_hash: number | string) -> (ViseStoryScriptInfo?, string?),
+    -- Type row. A number in 0..255 is a local index. Any other number or string is a type hash.
+    -- found is false when the program has no such type. Unbound core returns nil, "unbound".
+    inspect_type: (script_name_or_hash: number | string, type_hash_or_index: number | string) -> (ViseStoryTypeInfo?, string?),
+    -- Up to limit types (default 256, max 256). Empty when the program is missing.
+    list_script_types: (script_name_or_hash: number | string, limit: number?) -> ({ ViseStoryTypeInfo }?, string?),
+    -- Queues one parameterized launch. payload is a byte string or an array of 0..255.
+    -- Returns request_id, "queued" or "started". Failures return nil and a ViseStoryLaunchResult.
+    -- A nonzero thread id comes from launch_script_status, including when setup later fails.
+    launch_with_args: (name_or_hash: number | string, payload: (string | { number })?, opts: ViseStoryLaunchOptions?) -> (number?, string?),
+    -- Polls the last launch, or the request id argument. result "started" carries thread_id.
+    launch_script_status: (request_id: number?) -> (ViseStoryLaunchStatus?, string?),
 }
 
 type ViseSubtitleApi = {
