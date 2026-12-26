@@ -1701,8 +1701,8 @@ void Trainer::on_script_tick(double dt_seconds) {
 
     const auto queue_t0 = std::chrono::steady_clock::now();
     if (inv_.ready()) {
-        if (menu_open_.load(std::memory_order_acquire)) {
-            // The PAD native accepts action hashes. Keep look, steering and pause available.
+        if (menu_open_.load(std::memory_order_acquire) && menu_settings().lock_game_input) {
+            // Frame-scoped PAD actions leave the overlay's raw input readers untouched.
             static constexpr std::string_view controls[] = {
                 "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN", "INPUT_GAME_MENU_LEFT", "INPUT_GAME_MENU_RIGHT",
                 "INPUT_GAME_MENU_ACCEPT", "INPUT_GAME_MENU_CANCEL", "INPUT_GAME_MENU_OPTION",
@@ -1714,6 +1714,18 @@ void Trainer::on_script_tick(double dt_seconds) {
                 "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY", "INPUT_RELOAD", "INPUT_OPEN_WHEEL_MENU",
                 "INPUT_CONTEXT", "INPUT_CONTEXT_Y", "INPUT_COVER", "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
                 "INPUT_VEH_HORN", "INPUT_VEH_HANDBRAKE",
+                "INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_MOVE_UP_ONLY", "INPUT_MOVE_DOWN_ONLY",
+                "INPUT_MOVE_LEFT_ONLY", "INPUT_MOVE_RIGHT_ONLY", "INPUT_DUCK", "INPUT_DIVE",
+                "INPUT_LOOK_LR", "INPUT_LOOK_UD", "INPUT_LOOK_BEHIND", "INPUT_NEXT_CAMERA",
+                "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD", "INPUT_VEH_MOVE_LEFT_ONLY", "INPUT_VEH_MOVE_RIGHT_ONLY",
+                "INPUT_VEH_ACCELERATE", "INPUT_VEH_BRAKE", "INPUT_VEH_ATTACK2", "INPUT_VEH_PASSENGER_ATTACK",
+                "INPUT_VEH_PASSENGER_AIM", "INPUT_VEH_HEADLIGHT", "INPUT_VEH_NEXT_RADIO", "INPUT_VEH_PREV_RADIO",
+                "INPUT_SELECT_WEAPON", "INPUT_WEAPON_WHEEL_UD", "INPUT_WEAPON_WHEEL_LR",
+                "INPUT_WEAPON_WHEEL_NEXT", "INPUT_WEAPON_WHEEL_PREV", "INPUT_SELECT_NEXT_WEAPON",
+                "INPUT_SELECT_PREV_WEAPON", "INPUT_DRAW_WEAPON", "INPUT_ATTACK2", "INPUT_MELEE_ATTACK",
+                "INPUT_MELEE_BLOCK", "INPUT_MELEE_ATTACK_ALTERNATE", "INPUT_CHARACTER_WHEEL",
+                "INPUT_VEH_SELECT_NEXT_WEAPON", "INPUT_VEH_SELECT_PREV_WEAPON", "INPUT_CONTEXT_SECONDARY",
+                "INPUT_FRONTEND_PAUSE", "INPUT_FRONTEND_PAUSE_ALTERNATE",
             };
             static constexpr auto hashes = [] {
                 std::array<uint32_t, std::size(controls)> result{};
@@ -11238,6 +11250,32 @@ void Trainer::maybe_auto_save_toggles() {
     }
 }
 
+namespace {
+std::filesystem::path resolve_vise_ini_path();
+bool is_regular_unlinked_file(const std::filesystem::path& file);
+
+// An explicit runner override follows changes made in Settings. Otherwise
+// the per-user menu profile is the sole persistence location.
+void sync_input_lock_ini(bool& enabled, bool save) {
+    const auto path = resolve_vise_ini_path();
+    if (path.empty() || !is_regular_unlinked_file(path)) return;
+    wchar_t value[64]{};
+    if (!GetPrivateProfileStringW(L"vise", L"lock_game_input", L"", value, 64, path.c_str())) return;
+    if (save) {
+        (void)WritePrivateProfileStringW(L"vise", L"lock_game_input", enabled ? L"true" : L"false", path.c_str());
+    } else {
+        const std::wstring_view raw(value);
+        const auto token = raw.substr(0, raw.find_first_of(L";#"));
+        std::string ascii;
+        for (wchar_t ch : token) {
+            if (ch > 0x7f) return;
+            ascii.push_back(static_cast<char>(ch));
+        }
+        (void)vise::core::ini_bool_value(ascii, enabled);
+    }
+}
+} // namespace
+
 MenuSettings Trainer::load_settings() {
     MenuSettingsStore loader;
     {
@@ -11247,7 +11285,8 @@ MenuSettings Trainer::load_settings() {
 
     const bool loaded_ok = loader.load();
     const MenuProfileData profile = loader.data();
-    const MenuSettings clean_ui = sanitize_menu_settings(profile.ui);
+    MenuSettings clean_ui = sanitize_menu_settings(profile.ui);
+    sync_input_lock_ini(clean_ui.lock_game_input, false);
     const TrainerPreferences clean_prefs = sanitize_trainer_prefs(profile.prefs);
 
     {
@@ -11339,7 +11378,8 @@ bool Trainer::save_settings(const MenuSettings& settings) {
 
 void Trainer::reset_settings_to_defaults() {
     resume_game();
-    const MenuSettings defaults{};
+    MenuSettings defaults{};
+    sync_input_lock_ini(defaults.lock_game_input, true);
     const TrainerPreferences default_prefs{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -20477,6 +20517,17 @@ MenuPage Trainer::build_settings_page() {
         {"Off", "KM/H", "MPH"}, speedo_mode,
         [this](int idx) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.speedometer_mode = std::clamp(idx, 0, 2); }
+            maybe_auto_save_profile();
+        }));
+
+    p.rows.push_back(make_toggle("Lock Game Input",
+        "Block gameplay controls while the trainer is open. Turn off to move while browsing.",
+        cfg.lock_game_input,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.lock_game_input = v;
+            set_menu_settings(s);
+            sync_input_lock_ini(s.lock_game_input, true);
             maybe_auto_save_profile();
         }));
 

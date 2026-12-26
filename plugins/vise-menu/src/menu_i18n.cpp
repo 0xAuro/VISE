@@ -536,6 +536,8 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Shows a compact corner HUD bar with XYZ coords, clock, wanted stars, noclip status, and FPS.", "在屏幕角落显示紧凑信息栏（坐标、时间、通缉星级、穿墙状态与帧率）。"},
         {"Speedometer HUD", "数字车速表"},
         {"Enables the digital vehicle speedometer and selects KM/H or MPH units (persisted).", "启用载具数字车速表并选择 KM/H 或 MPH 单位（自动保存）。"},
+        {"Lock Game Input", "锁定游戏输入"},
+        {"Block gameplay controls while the trainer is open. Turn off to move while browsing.", "打开修改器时屏蔽游戏操作。关闭此项可在浏览菜单时移动。"},
         {"Xbox Gamepad Navigation", "Xbox 手柄导航"},
         {"Gamepad Open Combo", "手柄呼出组合键"},
         {"Menu Sound & Haptics", "菜单音效与震动"},

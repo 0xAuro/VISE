@@ -104,12 +104,14 @@ public:
             // Prefer VISE proxy's unmasked raw state reader when available so masking
             // menu-navigation buttons from the game never blocks vise-menu itself.
             get_state_ = reinterpret_cast<GetStateFn>(GetProcAddress(mod_, "vise_xinput_get_raw_state"));
-            if (!get_state_) {
+            // Only mask the host when our own reader bypasses the proxy mask.
+            if (get_state_) {
+                set_suppress_mask_ = reinterpret_cast<SetSuppressMaskFn>(
+                    GetProcAddress(mod_, "vise_xinput_set_suppress_mask"));
+            } else {
                 get_state_ = reinterpret_cast<GetStateFn>(GetProcAddress(mod_, "XInputGetState"));
             }
             set_state_ = reinterpret_cast<SetStateFn>(GetProcAddress(mod_, "XInputSetState"));
-            set_suppress_mask_ = reinterpret_cast<SetSuppressMaskFn>(
-                GetProcAddress(mod_, "vise_xinput_set_suppress_mask"));
             if (get_state_) {
                 break;
             }
@@ -2312,7 +2314,7 @@ void OverlayD3D11::thread_main() {
         });
         const bool menu_open_now = ui_->is_open();
         host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());
-        xinput.set_suppress_mask(menu_open_now ? kXInputMenuSuppressMask : 0u);
+        xinput.set_suppress_mask(gamepad_suppress_mask(menu_open_now, ui_->settings().lock_game_input));
         const bool hud_poll_due =
             (last_hud_poll == Clock::time_point{}) ||
             menu_open_now || prev_menu_open || last_any_content ||
