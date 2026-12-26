@@ -52,6 +52,7 @@
 #include <vise/vehicle_fit_guard.hpp>
 #include <vise/vehicle_handling_natives.hpp>
 #include <vise/vehicle_part_params.hpp>
+#include <vise/vehicle_shop_event.hpp>
 #include <vise/door_natives.hpp>
 #include <vise/entity_pools.hpp>
 #include <vise/weather_wind_natives.hpp>
@@ -6379,6 +6380,11 @@ void script_tick_detour(void* script_thread)
                                         run_weapon_bridge_tick();
                                         vise::core::keep_native_store();
                                         vise::core::free_replaced_item_tables();
+                                        const std::string visit = vise::core::take_vehicle_shop_event(
+                                            g_script_bridge.core->has_event_subscription(vise::core::kVehicleShopEvent));
+                                        if (!visit.empty())
+                                            (void)g_script_bridge.core->emit_event(vise::core::kVehicleShopEvent, visit,
+                                                                                   VISE_EVENT_EMIT_DEFERRED);
                                     }
                                 } catch (...) {
                                 }
@@ -10498,6 +10504,7 @@ private:
                     vise::core::shutdown_native_counter();
                     vise::core::shutdown_native_store();
                     vise::core::shutdown_native_items();
+                    vise::core::shutdown_vehicle_shop_event();
                     vise::core::restore_native_clothing_arrays(discard);
                 }
                 ~NativeClothingTeardown() {
@@ -10570,6 +10577,14 @@ private:
                         log(VISE_LOG_INFO, "VISE::_STORE_RACKS_WATCH / _STORE_COUNTER_OPEN ready");
                     }
                 }
+            }
+            if (matched_profile->build == "1.0.2.1") {
+                vise::core::start_vehicle_shop_event(
+                    static_cast<uintptr_t>(matched_base), match->identity.image_size,
+                    &has_valid_title_thread_tls, []() noexcept { return g_active_script_thread != 0u; },
+                    [](bool warn, const char* line) {
+                        log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                    });
             }
 
             const bool story_build = matched_profile->build == "1.0.2.1";
