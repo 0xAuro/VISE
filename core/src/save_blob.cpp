@@ -815,7 +815,7 @@ static_assert(tf_count == save_blob_title_function_count);
 
 constexpr std::size_t jump_len = 5u; // E9 rel32
 constexpr std::size_t stub_len = 16u;
-constexpr DWORD jump_poll_ms = 1u;
+constexpr DWORD jump_poll_ms = 50u;
 constexpr ULONGLONG jump_warn_ms = 5u * 60u * 1000u;
 
 std::array<std::atomic<void*>, tf_count> g_runner{};
@@ -954,19 +954,29 @@ using Jumps = std::array<JumpBytes, tf_count>;
 
 // Whether a jump at `address` leads into `module`, straight or by one relay
 // near it (jmp [rip+0] and the address).
-bool leads_into(std::uintptr_t address, const JumpBytes& jump, HMODULE module) noexcept
+bool leads_into(std::uint64_t base, std::uintptr_t address, const JumpBytes& jump,
+                HMODULE module) noexcept
 {
     constexpr std::array<std::uint8_t, 6> relay_jump = {0xFFu, 0x25u, 0u, 0u, 0u, 0u};
     constexpr std::size_t relay_len = relay_jump.size() + sizeof(std::uint64_t);
     std::uint64_t to = hook_memory::rel32_target(address + jump_len, jump.data() + 1u);
     if (!executable(to) || !executable(to + relay_len - 1u))
         return false;
-    const auto* const code = reinterpret_cast<const std::uint8_t*>(static_cast<uintptr_t>(to));
-    if (std::memcmp(code, relay_jump.data(), relay_jump.size()) == 0) {
-        std::memcpy(&to, code + relay_jump.size(), sizeof(to));
+    std::array<std::uint8_t, relay_len> code{};
+    SIZE_T copied = 0u;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(to),
+                           code.data(), code.size(), &copied) || copied != code.size())
+        return false;
+    if (std::equal(relay_jump.begin(), relay_jump.end(), code.begin())) {
+        std::memcpy(&to, code.data() + relay_jump.size(), sizeof(to));
         if (!executable(to))
             return false;
     }
+    // When the title itself is the host EXE, a half-written displacement
+    // can still land in stock title code. Only accept the added runner code.
+    if (to >= base && to - base < 184995840u &&
+        reinterpret_cast<std::uintptr_t>(module) == base)
+        return false;
     HMODULE owner = nullptr;
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -977,12 +987,16 @@ bool leads_into(std::uintptr_t address, const JumpBytes& jump, HMODULE module) n
 // Whether the function at `address` begins with a jump into `module`. A jump's
 // first byte may be there before its destination, for any length of time: until
 // then the title's own bytes stand for the destination, and lead elsewhere.
-bool read_jump(std::uintptr_t address, HMODULE module, JumpBytes& out) noexcept
+bool read_jump(std::uint64_t base, std::uint32_t rva, HMODULE module, JumpBytes& out) noexcept
 {
-    const auto* const at = reinterpret_cast<const volatile std::uint8_t*>(address);
-    for (std::size_t b = 0; b < jump_len; ++b)
-        out[b] = at[b];
-    return out[0] == 0xE9u && leads_into(address, out, module);
+    const auto address = static_cast<std::uintptr_t>(base + rva);
+    if (!module || !executable(address) || !executable(address + jump_len - 1u))
+        return false;
+    SIZE_T copied = 0u;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                           out.data(), out.size(), &copied) || copied != out.size())
+        return false;
+    return out[0] == 0xE9u && leads_into(base, address, out, module);
 }
 
 // The addresses of the functions that do not lead into the runner yet.
@@ -1075,7 +1089,7 @@ DWORD WINAPI title_functions_thread(void*)
     for (;;) {
         std::array<bool, tf_count> there{};
         for (std::size_t i = 0; i < tf_count; ++i)
-            there[i] = read_jump(static_cast<uintptr_t>(image_base + rvas[i]), runner, jumps[i]);
+            there[i] = read_jump(image_base, rvas[i], runner, jumps[i]);
         const bool all = std::all_of(there.begin(), there.end(), [](bool t) { return t; });
         if (!all && GetTickCount64() >= warn_at) {
             log_missing_jumps(rvas, there);
@@ -1286,5 +1300,37 @@ std::uint64_t save_blob_story_write_count() noexcept
 }
 
 #endif
+
+const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitleFunctions& rvas,
+                                   void* main_module, void* native_module, SaveBlobLog log) noexcept
+{
+#if defined(_WIN32) && VISE_NEAR_HOOK_WIN64
+    // Darner may restore SizeOfImage, so neither a larger image nor a
+    // readable import directory is required for a native title.
+    void* owner = native_module;
+    if (!owner && main_module) {
+        if (image_base == reinterpret_cast<std::uintptr_t>(main_module)) {
+            owner = main_module;
+        } else {
+            // A separately mapped title can already have jumps into the
+            // host. Never infer ownership from an arbitrary E9 destination.
+            JumpBytes bytes{};
+            for (const auto rva : rvas) {
+                if (read_jump(image_base, rva, static_cast<HMODULE>(main_module), bytes)) {
+                    owner = main_module;
+                    break;
+                }
+            }
+        }
+    }
+    if (owner)
+        return install_save_blob_over_title_functions(image_base, rvas, owner, log);
+#else
+    (void)rvas;
+    (void)main_module;
+    (void)native_module;
+#endif
+    return install_save_blob(image_base, log);
+}
 
 } // namespace vise::core

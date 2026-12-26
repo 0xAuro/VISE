@@ -9518,33 +9518,32 @@ private:
             const bool title_1021 = matched_profile->build == "1.0.2.1" &&
                                     match->identity.coff_timestamp == 0x6AF783D4u &&
                                     match->identity.image_size >= 184995840u;
-            const HMODULE hustler_module = GetModuleHandleW(L"hustler_game.dll");
-            const bool hustler_1021 = title_1021 && hustler_module != nullptr;
             if (!config.enable_save_blob) {
                 log(VISE_LOG_INFO, "save blob disabled by vise.ini (enable_save_blob = false)");
             } else {
                 constexpr vise::core::SaveBlobLog save_blob_log = [](bool warn, const char* line) {
                     log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
                 };
-                const char* const refused =
-                    vise::core::install_save_blob(matched_base, save_blob_log);
-                if (!refused) {
-                    log(VISE_LOG_INFO, "save blob installed (story saves carry the scripts' blobs)");
-                } else if (hustler_1021) {
-                    // Anachronic has no console runtime: it puts functions of its own
-                    // in place of the title's.
-                    if (const char* also_refused =
-                            vise::core::install_save_blob_over_title_functions(
-                                matched_base, vise::core::save_blob_title_functions_1021,
-                                hustler_module, save_blob_log)) {
-                        log(VISE_LOG_WARN, std::string("save blob not installed: ") + refused +
-                                               "; over the runner's functions: " + also_refused);
-                    } else {
-                        log(VISE_LOG_INFO, std::string("save blob: no console runtime (") + refused +
-                                               "); waiting for the runner's own save functions");
+                HMODULE native_module = nullptr;
+                if (title_1021) {
+                    for (const auto* name : {L"darner_native.dll", L"hustler_game.dll",
+                                             L"cointosser_native.dll", L"larpsandwich_native.dll"}) {
+                        native_module = GetModuleHandleW(name);
+                        if (native_module)
+                            break;
                     }
-                } else {
+                }
+                const char* const refused = title_1021
+                    ? vise::core::install_save_blob_1021(
+                          matched_base, vise::core::save_blob_title_functions_1021,
+                          GetModuleHandleW(nullptr), native_module, save_blob_log)
+                    : vise::core::install_save_blob(matched_base, save_blob_log);
+                if (refused) {
                     log(VISE_LOG_WARN, std::string("save blob not installed: ") + refused);
+                } else if (vise::core::save_blob_installed()) {
+                    log(VISE_LOG_INFO, "save blob installed (story saves carry the scripts' blobs)");
+                } else {
+                    log(VISE_LOG_INFO, "save blob: waiting for the runner's own save functions");
                 }
             }
 

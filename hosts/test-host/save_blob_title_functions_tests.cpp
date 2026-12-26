@@ -141,11 +141,23 @@ static_assert(std::size(g_runner_functions) == save_blob_title_function_count);
 
 // ---- The title: one page of functions, and the runner's stubs in the next.
 
+int runtime_loads = 0;
+void* __stdcall shadow_load(const char*, void*, DWORD)
+{
+    ++runtime_loads;
+    return g_provider;
+}
+
+void* __stdcall shadow_proc(void*, const char*)
+{
+    return nullptr;
+}
+
 struct Title {
     std::uint8_t* image = nullptr;
     // One call crosses an aligned 8-byte word, as some of the title's do.
-    SaveBlobTitleFunctions rvas{0x000u, 0x100u, 0x204u, 0x300u, 0x405u,
-                                0x500u, 0x603u, 0x700u, 0x800u};
+    SaveBlobTitleFunctions rvas{0x400u, 0x500u, 0x604u, 0x700u, 0x805u,
+                                0xA00u, 0xB03u, 0xC00u, 0xD00u};
 
     Title()
     {
@@ -153,6 +165,34 @@ struct Title {
             VirtualAlloc(nullptr, 0x2000u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
         if (image)
             std::memset(image, 0xCC, 0x1000u);
+    }
+
+    // A bound loader is a trap: probing it instead of the native wrappers
+    // would find a runtime that the title never uses. Darner's restored
+    // SizeOfImage leaves the same descriptor outside the image.
+    void imports(bool truncated) const
+    {
+        auto& dos = *reinterpret_cast<IMAGE_DOS_HEADER*>(image);
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x80;
+        auto& nt = *reinterpret_cast<IMAGE_NT_HEADERS64*>(image + 0x80u);
+        nt.Signature = IMAGE_NT_SIGNATURE;
+        nt.OptionalHeader.SizeOfImage = truncated ? 0x1800u : 0x2000u;
+        auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        dir.VirtualAddress = 0x1800u;
+        dir.Size = 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        auto& desc = *reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(image + 0x1800u);
+        desc.OriginalFirstThunk = 0x1900u;
+        desc.Name = 0x1A00u;
+        desc.FirstThunk = 0x1940u;
+        std::memcpy(image + 0x1A00u, "KERNEL32.dll", 13u);
+        std::memcpy(image + 0x1A22u, "LoadLibraryExA", 15u);
+        std::memcpy(image + 0x1A42u, "GetProcAddress", 15u);
+        const std::uint64_t names[] = {0x1A20u, 0x1A40u};
+        const std::uintptr_t slots[] = {reinterpret_cast<std::uintptr_t>(&shadow_load),
+                                        reinterpret_cast<std::uintptr_t>(&shadow_proc)};
+        std::memcpy(image + 0x1900u, names, sizeof(names));
+        std::memcpy(image + 0x1940u, slots, sizeof(slots));
     }
 
     // As the runner does it: the opcode first, over the title's own bytes.
@@ -235,7 +275,7 @@ bool looked_at_everything()
     return save_blob_title_function_polls() >= enough;
 }
 
-void test_over_title_functions()
+void test_over_title_functions(std::string_view mode)
 {
     const Title title;
     CHECK(title.image != nullptr);
@@ -245,7 +285,19 @@ void test_over_title_functions()
 
     void* const runner = GetModuleHandleW(nullptr);
     CHECK(install_save_blob_over_title_functions(base, title.rvas, nullptr, nullptr) != nullptr);
-    CHECK(install_save_blob_over_title_functions(base, title.rvas, runner, nullptr) == nullptr);
+    title.imports(mode == "darner");
+    // Check that this fixture really does reach the shadow loader in the
+    // absence of any native evidence.
+    CHECK(install_save_blob_1021(base, title.rvas, runner, nullptr, nullptr) != nullptr);
+    CHECK(runtime_loads == (mode == "darner" ? 0 : 1));
+    runtime_loads = 0;
+    if (mode == "larpsandwich") {
+        // Separately mapped host, with the first wrapper already replaced.
+        title.replace(0u);
+    }
+    void* const service = mode == "larpsandwich" ? nullptr : runner;
+    CHECK(install_save_blob_1021(base, title.rvas, runner, service, nullptr) == nullptr);
+    CHECK(runtime_loads == 0);
     CHECK(install_save_blob_over_title_functions(base, title.rvas, runner, nullptr) != nullptr);
 
     // Nothing is touched until the runner has replaced all of them.
@@ -344,9 +396,9 @@ void test_over_title_functions()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    test_over_title_functions();
+    test_over_title_functions(argc > 1 ? argv[1] : "darner");
     std::printf("[%s] over_title_functions\n", g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;
 }

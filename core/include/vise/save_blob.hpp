@@ -72,6 +72,13 @@ inline constexpr SaveBlobTitleFunctions save_blob_title_functions_1021 = {
     0x055DFA60u, 0x055DFAF4u, 0x055DFB5Cu, 0x055DFC04u,
 };
 
+// Native wrappers can replace the title's save API after shader compilation.
+// Decide before touching the imports, even when a system runtime is available.
+// main_module is the host executable, native_module the runner's service DLL
+// when it has one. Call only on the verified 1.0.2.1 image.
+const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitleFunctions& rvas,
+                                   void* main_module, void* native_module, SaveBlobLog log) noexcept;
+
 // For a runner that has no console runtime and puts a jump to its own code at
 // the start of each of these functions (Anachronic / Hustler). Returns nullptr
 // when the wait for those jumps has begun on a thread of its own, else why not.

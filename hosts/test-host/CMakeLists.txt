@@ -248,6 +248,11 @@ if(BUILD_TESTING)
     set_tests_properties(vise.offline.core.save_blob PROPERTIES TIMEOUT 15)
 
     if(WIN32)
+        foreach(runner IN ITEMS cointosser larpsandwich)
+            add_test(NAME vise.offline.core.save_blob_title_functions.${runner}
+                     COMMAND vise_save_blob_title_functions_tests ${runner})
+            set_tests_properties(vise.offline.core.save_blob_title_functions.${runner} PROPERTIES TIMEOUT 90)
+        endforeach()
         foreach(test IN ITEMS save_blob_title_functions vehicle_fit_guard)
             add_executable(vise_${test}_tests ${test}_tests.cpp)
             target_link_libraries(vise_${test}_tests PRIVATE vise::offline_core)
