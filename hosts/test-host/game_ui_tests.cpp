@@ -3912,7 +3912,11 @@ bool test_page()
     CHECK(g_fake.page_update_calls == 1);
     CHECK(g_fake.page_heading == game_ui_text_add("New heading"));
     const char* updated[] = {"Continue", "Cancel", "More"};
-    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", updated, 0u) == VISE_ERR_INVALID_ARG);
+    const char* six[] = {"1", "2", "3", "4", "5", "6"};
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", nullptr, 1u) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", six, 6u) ==
+          VISE_ERR_INVALID_ARG);
     ++g_fake.page_handle;
     CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Next", updated, 3u) == VISE_OK);
     CHECK(g_fake.page_heading == game_ui_text_add("New heading"));
@@ -3923,6 +3927,29 @@ bool test_page()
     payload.handle = g_fake.page_handle;
     game_ui_button_event(nullptr, &payload);
     CHECK(api->page_poll(api->ctx, handle, &slot) == VISE_OK && slot == 1);
+
+    // Off-thread poll reads VISE's mutex-guarded table without needing title TLS.
+    payload.action = 0x946F81F8u; // B -> slot 2
+    game_ui_button_event(nullptr, &payload);
+    g_fake.thread_ok = false;
+    CHECK(api->page_poll(api->ctx, handle, &slot) == VISE_OK && slot == 2);
+    CHECK(api->page_poll(api->ctx, handle, &slot) == VISE_OK && slot == 0);
+    g_fake.thread_ok = true;
+
+    // Replacing with 0 buttons (NULL or non-NULL pointer) clears buttons while keeping handle.
+    ++g_fake.page_handle;
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Saving...", nullptr, 0u) == VISE_OK);
+    CHECK(g_fake.page_heading == game_ui_text_add("New heading"));
+    CHECK(g_fake.page_body == "Saving...");
+    CHECK(g_fake.page_label_count == 0u);
+    CHECK(g_fake.page_priority == 3u && g_fake.page_background == 0x750CBA04u);
+    CHECK(g_fake.page_remove_calls == 2);
+
+    ++g_fake.page_handle;
+    CHECK(api->page_update_buttons(api->ctx, handle, nullptr, "Backdrop", updated, 0u) == VISE_OK);
+    CHECK(g_fake.page_body == "Backdrop");
+    CHECK(g_fake.page_label_count == 0u);
+    CHECK(g_fake.page_remove_calls == 3);
     g_fake.page_remove_calls = 0;
 
     CHECK(api->page_close(api->ctx, handle) == VISE_OK);
@@ -3933,9 +3960,29 @@ bool test_page()
     CHECK(api->page_close(api->ctx, handle) == VISE_OK);
     CHECK(g_fake.page_remove_calls == 2);
 
+    // Buttonless page_show (NULL or non-NULL buttons with button_count == 0).
+    ++g_fake.page_handle;
+    uint64_t buttonless = 0u;
+    CHECK(api->page_show(api->ctx, "Exiting", "Saving game...", nullptr, 0u, 1u, 4u,
+                         &buttonless) == VISE_OK);
+    CHECK(buttonless == g_fake.page_handle);
+    CHECK(g_fake.page_heading == game_ui_text_add("Exiting"));
+    CHECK(g_fake.page_body == "Saving game...");
+    CHECK(g_fake.page_label_count == 0u);
+    CHECK(g_fake.page_priority == 1u && g_fake.page_background == 0x5F9E8F30u);
+    CHECK(api->page_poll(api->ctx, buttonless, &slot) == VISE_OK && slot == 0);
+    CHECK(api->page_close(api->ctx, buttonless) == VISE_OK);
+
+    ++g_fake.page_handle;
+    CHECK(api->page_show(api->ctx, "Exiting", "Still saving...", buttons, 0u, 0u, 0u,
+                         &buttonless) == VISE_OK);
+    CHECK(g_fake.page_label_count == 0u);
+    CHECK(api->page_close(api->ctx, buttonless) == VISE_OK);
+
     CHECK(api->page_show(api->ctx, "", "Body", buttons, 1u, 0u, 0u, &handle) ==
           VISE_ERR_INVALID_ARG);
-    const char* six[] = {"1", "2", "3", "4", "5", "6"};
+    CHECK(api->page_show(api->ctx, "H", "B", nullptr, 1u, 0u, 0u, &handle) ==
+          VISE_ERR_INVALID_ARG);
     CHECK(api->page_show(api->ctx, "H", "B", six, 6u, 0u, 0u, &handle) ==
           VISE_ERR_INVALID_ARG);
     CHECK(api->page_show(api->ctx, "H", "B", buttons, 2u, 0u, 7u, &handle) ==
@@ -9095,6 +9142,7 @@ bool test_null_ctx_and_out_param_zeroing()
     CHECK(api->page_show(nullptr, "h", "b", nullptr, 0u, 0u, 0u, &handle) == VISE_ERR_INVALID_ARG);
     CHECK(api->page_close(nullptr, 1u) == VISE_ERR_INVALID_ARG);
     CHECK(api->page_update(nullptr, 1u, "h", "b") == VISE_ERR_INVALID_ARG);
+    CHECK(api->page_update_buttons(nullptr, 1u, "h", "b", nullptr, 0u) == VISE_ERR_INVALID_ARG);
     CHECK(api->page_poll(nullptr, 1u, &out_i) == VISE_ERR_INVALID_ARG);
     CHECK(api->pause_row_add(nullptr, "r", &id) == VISE_ERR_INVALID_ARG);
     CHECK(api->pause_row_remove(nullptr, 1u) == VISE_ERR_INVALID_ARG);
@@ -9258,7 +9306,12 @@ bool test_thread_gate_all_surfaces()
     uint64_t key = 0u;
     CHECK(api->group_close(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
     CHECK(api->hud_poll(api->ctx, 1u, &out_i) == VISE_ERR_UNAVAILABLE);
-    CHECK(api->page_poll(api->ctx, 1u, &out_i) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->page_show(api->ctx, "H", "B", nullptr, 0u, 0u, 0u, &key) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->page_update(api->ctx, 1u, "H", "B") == VISE_ERR_UNAVAILABLE);
+    CHECK(api->page_update_buttons(api->ctx, 1u, "H", "B", nullptr, 0u) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->page_close(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    // page_poll reads VISE's own mutex-guarded table and does not require title TLS.
+    CHECK(api->page_poll(api->ctx, 1u, &out_i) == VISE_ERR_NOT_FOUND);
     CHECK(api->pause_row_remove(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
     CHECK(api->settings_row_poll(api->ctx, 1u, &out_i, &out_c) == VISE_ERR_UNAVAILABLE);
     CHECK(api->radio_station_add(api->ctx, "R", 0u, &id) == VISE_ERR_UNAVAILABLE);

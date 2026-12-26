@@ -380,9 +380,12 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* group_close)(void* ctx, uint32_t id);
 
     /* An alert-based page: heading and body are literal UTF-8, buttons are
-     * 1..5 labels (A, B, X, Y, fifth). `priority` is 0..255 and `background`
-     * 0..6 (0 = no art). Returns the title's alert handle. page_poll() returns
-     * 1..5 for an A/B/X/Y/fifth press, or 0 when none. */
+     * 0..5 labels (A, B, X, Y, fifth; `buttons` may be NULL when
+     * `button_count == 0` for a buttonless status or backdrop alert).
+     * `priority` is 0..255 and `background` 0..6 (0 = no art). Returns the
+     * title's alert handle. page_poll() returns 1..5 for an A/B/X/Y/fifth
+     * press, or 0 when none, and is safe to call from any thread (including
+     * render/UI threads without title TLS). */
     vise_status_t (VISE_CALL* page_show)(
         void* ctx,
         const char* heading,
@@ -648,7 +651,8 @@ typedef struct vise_gameui_api_v1 {
      * script thread. on = 2: the first row only, the section's field reads 0
      * (its header hidden); a repeat request may switch between 1 and 2. */
     vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
-    /* Replace the buttons while retaining the caller's page handle. */
+    /* Replace the buttons (0..5; `buttons` may be NULL when `button_count == 0`
+     * to clear all buttons) while retaining the caller's page handle. */
     vise_status_t (VISE_CALL* page_update_buttons)(
         void* ctx, uint64_t handle, const char* heading, const char* body,
         const char* const* buttons, uint32_t button_count);
