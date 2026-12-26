@@ -4415,6 +4415,132 @@ void test_package_assets_overrides_stream_and_patches() {
     fs::remove_all(tmp, ec);
 }
 
+void test_issue_500_addon_map_types_and_g_drive_routing() {
+    using namespace vise_vfs;
+
+    // 1. G: -> xg: RawStreamer local-device escape (RVA 0x0096860C / 0x054F8A70).
+    check(raw_streamer_path_for_local_file(R"(G:\Vodka\mods\stream\addon\thor_hammer.ztyp)") ==
+              R"(xg:\Vodka\mods\stream\addon\thor_hammer.ztyp)",
+          "issue500: uppercase G:\\ translates to xg:\\ for RawStreamer");
+    check(raw_streamer_path_for_local_file("g:/vodka/mods/stream/addon/thor@idle.zcd") ==
+              "xg:/vodka/mods/stream/addon/thor@idle.zcd",
+          "issue500: lowercase g:/ translates to xg:/ for RawStreamer");
+    check(raw_streamer_path_for_local_file(R"(D:\Vodka\mods\stream\addon\thor_hammer.ztyp)") ==
+              R"(D:\Vodka\mods\stream\addon\thor_hammer.ztyp)",
+          "issue500: non-G drives remain unchanged");
+    check(raw_streamer_path_for_local_file(R"(xg:\Vodka\mods\stream\addon\thor_hammer.ztyp)") ==
+              R"(xg:\Vodka\mods\stream\addon\thor_hammer.ztyp)",
+          "issue500: already-escaped xg: paths are not double-prefixed");
+    check(raw_streamer_path_for_local_file("G:relative.ztyp") == "G:relative.ztyp",
+          "issue500: drive-relative G: path without slash is left alone");
+    const std::string max_g = "G:\\" + std::string(252u, 'a');
+    check(max_g.size() == 255u && raw_streamer_path_for_local_file(max_g) == max_g,
+          "issue500: 255-byte G: path does not overflow RawStreamer 255-char limit");
+
+    // 2. Contended try_sync() surfaces summary.contended so title tick retries immediately.
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        check(index.add_entry("F:/mods/stream/addon/thor_hammer.ztyp", "thor_hammer", "ztyp"),
+              "issue500: index addon ztyp");
+        backend.raw_files["F:/mods/stream/addon/thor_hammer.ztyp"] = {
+            85u, {kMapTypesFileTypeId, 0xA001u, 0xB001ULL, true}};
+        StreamRouter router(&index, &backend);
+        {
+            const auto held = index.try_sync();
+            check(static_cast<bool>(held), "issue500: acquire outer sync guard");
+            const auto busy = router.sync_pending(false);
+            check(busy.contended && busy.map_types_requested == 0u && busy.addons_registered == 0u,
+                  "issue500: contended main-thread sync reports contended=true");
+        }
+        const auto ok = router.sync_pending(false);
+        check(!ok.contended && ok.addons_registered == 1u && ok.map_types_requested == 1u &&
+                  ok.failures == 0u && index.state_counts().pending_map_types == 0u,
+              "issue500: uncontended sync registers addon and requests MapTypesStore reference");
+    }
+
+    // 3. MapTypesRequestDetail carries exact NotReady/Requested/Failed diagnostics
+    //    and non-resource .ztyp in RegisteredAddon is never silently ignored.
+    {
+        StreamIndex index;
+        std::size_t idx_ok = 0u;
+        std::size_t idx_fail = 0u;
+        std::size_t idx_rsc0 = 0u;
+        check(index.add_entry("F:/mods/stream/addon/storm_chest.ztyp", "storm_chest", "ztyp", 1024u, &idx_ok) &&
+                  index.add_entry("F:/mods/stream/addon/bad_slot.ztyp", "bad_slot", "ztyp", 1024u, &idx_fail) &&
+                  index.add_entry("F:/mods/stream/addon/broken_rsc0.ztyp", "broken_rsc0", "ztyp", 1024u, &idx_rsc0),
+              "issue500: index three ztyp diagnostics fixtures");
+        check(index.bind_entry(idx_ok, 10u, kMapTypesFileTypeId, 1u, 1u, true) &&
+                  index.bind_entry(idx_fail, 11u, kMapTypesFileTypeId, 2u, 2u, true) &&
+                  index.bind_entry(idx_rsc0, 12u, kMapTypesFileTypeId, 3u, 3u, false),
+              "issue500: bind three ztyp fixtures");
+        index.mark_entry_state(idx_ok, StreamEntryState::RegisteredAddon, 748300u);
+        index.mark_entry_state(idx_fail, StreamEntryState::RegisteredAddon, 748301u);
+        index.mark_entry_state(idx_rsc0, StreamEntryState::RegisteredAddon, 748302u);
+
+        struct CapturedLog {
+            StreamEventKind kind;
+            std::string detail;
+        };
+        std::vector<CapturedLog> logs;
+        auto log_fn = [&](StreamEventKind kind, const char*, const char* detail) {
+            logs.push_back(CapturedLog{kind, detail != nullptr ? detail : ""});
+        };
+
+        // Pass 1: NotReady propagates reason cleanly and fails the rsc=0 entry loudly.
+        StreamSyncSummary s1{};
+        request_registered_map_types(
+            index, s1,
+            [](uint32_t) {
+                MapTypesRequestDetail d{};
+                d.result = MapTypesRequestResult::NotReady;
+                d.reason = "CStreaming manager pointer (0x0764B240) not initialized yet";
+                return d;
+            },
+            log_fn);
+        check(s1.not_ready == 2u && s1.failures == 1u && s1.map_types_requested == 0u &&
+                  s1.map_types_not_ready_reason != nullptr &&
+                  std::string_view(s1.map_types_not_ready_reason).find("0x0764B240") != std::string_view::npos,
+              "issue500: NotReady surfaces diagnostic reason and rsc=0 ztyp fails loudly instead of silently skipping");
+        StreamEntry rsc0_after{};
+        check(index.get_entry(idx_rsc0, rsc0_after) && rsc0_after.state == StreamEntryState::Failed,
+              "issue500: rsc=0 ztyp transitioned to Failed");
+        check(logs.size() == 1u && logs[0].kind == StreamEventKind::SyncError &&
+                  logs[0].detail.find("rsc=0") != std::string::npos,
+              "issue500: rsc=0 ztyp emitted SyncError explaining unreadable RSC8 header");
+
+        // Pass 2: idx_ok succeeds with detailed Requested message, idx_fail fails with exact detail.
+        logs.clear();
+        StreamSyncSummary s2{};
+        request_registered_map_types(
+            index, s2,
+            [](uint32_t str_idx) {
+                MapTypesRequestDetail d{};
+                if (str_idx == 748300u) {
+                    d.result = MapTypesRequestResult::Requested;
+                    std::snprintf(d.detail, sizeof(d.detail),
+                                  "requested a permanent MapTypesStore reference (strIdx=%u localIdx=25 inserted)",
+                                  static_cast<unsigned>(str_idx));
+                } else {
+                    d.result = MapTypesRequestResult::Failed;
+                    std::snprintf(d.detail, sizeof(d.detail),
+                                  "failed to request the registered MapTypesStore resource: GetModuleSlot returned null");
+                }
+                return d;
+            },
+            log_fn);
+        check(s2.map_types_requested == 1u && s2.failures == 1u && s2.not_ready == 0u &&
+                  index.state_counts().pending_map_types == 0u,
+              "issue500: rich request outcomes update summary and clear pending_map_types");
+        check(logs.size() == 2u &&
+                  logs[0].kind == StreamEventKind::RequestedMapTypes &&
+                  logs[0].detail.find("requested a permanent MapTypesStore reference") != std::string::npos &&
+                  logs[1].kind == StreamEventKind::SyncError &&
+                  logs[1].detail.find("GetModuleSlot returned null") != std::string::npos,
+              "issue500: Requested and Failed events preserve canonical text and exact diagnostics");
+    }
+}
+
 #if defined(_WIN32)
 void test_current_process_module_enum() {
     constexpr std::size_t kStackModules = 1024u;
@@ -4463,6 +4589,7 @@ int main() {
     test_missing_entry_number();
     test_map_and_static_bounds_overrides();
     test_addon_map_types_requests();
+    test_issue_500_addon_map_types_and_g_drive_routing();
     test_rescan_keeps_pending_map_types_request();
     test_early_addon_registration_and_not_ready_retry();
     test_layer1_excludes_stream_and_layer2_rsc8_safety();

@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1308,6 +1309,30 @@ struct StreamAssetMeta {
     uint32_t resource_version = 0x100u; // Outside the two-nibble RSC8 version.
 };
 
+// GTA VI 1.0.2.1 `fiDevice::GetDevice` (RVA 0x0096860C) routes `G:`/`g:` paths
+// to `fiDeviceDirectStorage` (0x078F5E80), whose `GetResourceInfo` only checks
+// an in-memory package table and leaves loose host headers empty (`rsc=0`).
+// `fiDeviceLocal::FixName` (RVA 0x011348F0 -> 0x054F8A70) natively strips the
+// leading `'x'` from `"xg:"`, so passing `"xg:\..."` to `RawStreamer` bypasses
+// the `g:` DirectStorage branch, resolves `fiDeviceLocal` (0x078F5EB0), and
+// opens `"g:\..."` via Win32 `CreateFileW` / `GetFileAttributesExW`.
+[[nodiscard]] inline std::string raw_streamer_path_for_local_file(std::string_view local_utf8_path) {
+    constexpr std::size_t kRawStreamerMaxChars = 255u;
+    if (local_utf8_path.size() >= 3u &&
+        (local_utf8_path[0] == 'G' || local_utf8_path[0] == 'g') &&
+        local_utf8_path[1] == ':' &&
+        (local_utf8_path[2] == '\\' || local_utf8_path[2] == '/') &&
+        local_utf8_path.size() + 1u <= kRawStreamerMaxChars) {
+        std::string out;
+        out.reserve(local_utf8_path.size() + 1u);
+        out.push_back('x');
+        out.push_back('g');
+        out.append(local_utf8_path.substr(1u));
+        return out;
+    }
+    return std::string(local_utf8_path);
+}
+
 [[nodiscard]] inline const char* unreadable_resource_error(std::string_view path) noexcept {
     if (path.starts_with("G:") || path.starts_with("g:")) {
         return "RawStreamer returned rsc=0 (unreadable resource header). GTA VI reserves drive G: "
@@ -1364,16 +1389,28 @@ inline void apply_entry_number(std::string_view stem, StreamAssetMeta& meta) noe
 struct StreamSyncSummary {
     std::size_t bound_now = 0u;
     std::size_t addons_registered = 0u;
+    std::size_t map_types_requested = 0u;
     std::size_t late_replacements = 0u;
     std::size_t skipped_loaded = 0u;
     std::size_t failures = 0u;
     std::size_t not_ready = 0u;
+    bool contended = false;
+    const char* map_types_not_ready_reason = nullptr;
 };
 
 enum class MapTypesRequestResult {
     Requested,
     NotReady,
     Failed,
+};
+
+// Optional rich result returned by live `seh_request_map_types` (POD / noexcept-safe
+// for MSVC SEH blocks). `request_registered_map_types` accepts either plain
+// `MapTypesRequestResult` or `MapTypesRequestDetail`.
+struct MapTypesRequestDetail {
+    MapTypesRequestResult result = MapTypesRequestResult::Failed;
+    const char* reason = nullptr;
+    char detail[192]{};
 };
 
 // Run on the title thread after reconciliation so all companion drawables have
@@ -1385,24 +1422,51 @@ void request_registered_map_types(StreamIndex& index, StreamSyncSummary& summary
     const auto entries = index.snapshot_entries(&gen);
     for (std::size_t i = 0u; i < entries.size(); ++i) {
         const auto& entry = entries[i];
+        if (entry.state == StreamEntryState::RegisteredAddon &&
+            entry.file_type_id == kMapTypesFileTypeId &&
+            valid_stream_index(entry.str_index) && !entry.is_resource) {
+            index.mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+            ++summary.failures;
+            log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
+                "registered MapTypesStore add-on has rsc=0 (unreadable RSC8 resource header); cannot request archetype");
+            continue;
+        }
         if (!entry.needs_map_types_request()) {
             continue;
         }
-        switch (request(entry.str_index)) {
+        MapTypesRequestResult outcome = MapTypesRequestResult::Failed;
+        const char* not_ready_reason = nullptr;
+        const char* message = nullptr;
+        auto raw = request(entry.str_index);
+        if constexpr (std::is_same_v<std::decay_t<decltype(raw)>, MapTypesRequestDetail>) {
+            outcome = raw.result;
+            not_ready_reason = raw.reason;
+            if (raw.detail[0] != '\0') {
+                message = raw.detail;
+            }
+        } else {
+            outcome = raw;
+        }
+        switch (outcome) {
             case MapTypesRequestResult::Requested:
                 index.mark_entry_state_if_generation(
                     gen, i, StreamEntryState::RequestedMapTypes, entry.str_index);
+                ++summary.map_types_requested;
                 log(StreamEventKind::RequestedMapTypes, entry.local_utf8_path.c_str(),
-                    "requested a permanent MapTypesStore reference");
+                    message != nullptr ? message : "requested a permanent MapTypesStore reference");
                 break;
             case MapTypesRequestResult::NotReady:
                 ++summary.not_ready;
+                if (summary.map_types_not_ready_reason == nullptr &&
+                    not_ready_reason != nullptr && not_ready_reason[0] != '\0') {
+                    summary.map_types_not_ready_reason = not_ready_reason;
+                }
                 break;
             case MapTypesRequestResult::Failed:
                 index.mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 ++summary.failures;
                 log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
-                    "failed to request the registered MapTypesStore resource");
+                    message != nullptr ? message : "failed to request the registered MapTypesStore resource");
                 break;
         }
     }
@@ -1665,6 +1729,7 @@ public:
 
         const auto sync = index_->try_sync();
         if (!sync) {
+            summary.contended = true;
             summary.not_ready = early_addons_only ? 1u : 0u;
             return summary;
         }
