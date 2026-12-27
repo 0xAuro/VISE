@@ -292,7 +292,8 @@ paths and traversal are rejected. Linux hosts return an unavailable error.
   `"GameInput Controller"`, and leaves triggers/lightbar/rumble with the
   runner. When none of these has a pad, a DualSense or DualShock 4 is read from
   its own HID reports (backend `"hid"`, with its real type and name), for
-  runners that show it to nobody else; the device is only read. `pad_backend()`
+  runners that show it to nobody else; the device is only read, and not at all
+  with `VISE_HID_PAD=0` in the environment. `pad_backend()`
   returns `"sdl3"`, `"xinput"`, `"gameinput"`, `"hid"`, `"evdev"`, or
   `"none"`. Nothing is polled until a script asks, and no
   controller module is loaded for it. With no such module (offline hosts), on

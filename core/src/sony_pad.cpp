@@ -4,6 +4,7 @@
 #include <atomic>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,7 +19,9 @@
 
 #include <hidsdi.h>
 
+#include <algorithm>
 #include <cwchar>
+#include <string>
 #include <vector>
 #endif
 
@@ -138,6 +141,11 @@ bool sony_pad_device(std::uint16_t vendor, std::uint16_t product, SonyPadDevice&
     }
 }
 
+bool sony_adaptor_is_empty(std::span<const std::uint8_t> report) noexcept
+{
+    return report.size() > 31u && report[0] == dualshock4_usb.id && (report[31] & 0x04u) != 0u;
+}
+
 bool parse_sony_report(const SonyPadDevice& device, std::span<const std::uint8_t> report,
                        SonyPadState& out) noexcept
 {
@@ -146,7 +154,7 @@ bool parse_sony_report(const SonyPadDevice& device, std::span<const std::uint8_t
     const ReportLayout* const layout = layout_of(device, report[0]);
     if (layout == nullptr || report.size() < layout->length)
         return false;
-    if (device.dongle && report.size() > 31u && (report[31] & 0x04u) != 0u) {
+    if (device.dongle && sony_adaptor_is_empty(report)) {
         out = SonyPadState{};
         return true;
     }
@@ -263,6 +271,7 @@ struct OpenPad {
     HANDLE file = INVALID_HANDLE_VALUE;
     SonyPadDevice device{};
     DWORD report_bytes = 0u;
+    std::wstring path;
 };
 
 bool describe(const HidApi& api, HANDLE file, OpenPad& out) noexcept
@@ -286,7 +295,8 @@ bool describe(const HidApi& api, HANDLE file, OpenPad& out) noexcept
     return true;
 }
 
-bool open_pad(const HidApi& api, OpenPad& out)
+// The first controller that is not at one of the `skipped` paths.
+bool open_pad(const HidApi& api, const std::vector<std::wstring>& skipped, OpenPad& out)
 {
     GUID hid{};
     api.get_guid(&hid);
@@ -306,8 +316,10 @@ bool open_pad(const HidApi& api, OpenPad& out)
         auto* const detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(room.data());
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
         if (!api.get_detail(devices, &one, detail, bytes, nullptr, nullptr) ||
-            !path_is_sony(detail->DevicePath))
+            !path_is_sony(detail->DevicePath) ||
+            std::ranges::find(skipped, detail->DevicePath) != skipped.end())
             continue;
+        out.path = detail->DevicePath; // before the file is open: this can throw
         const HANDLE file = CreateFileW(detail->DevicePath, GENERIC_READ,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                         FILE_FLAG_OVERLAPPED, nullptr);
@@ -323,8 +335,9 @@ bool open_pad(const HidApi& api, OpenPad& out)
     return found;
 }
 
-// Until the controller goes or nobody asks any more.
-void read_pad(const OpenPad& pad, HANDLE event)
+// Until the controller goes or nobody asks any more. True if it is an adaptor that
+// says it has no controller.
+bool read_pad(const OpenPad& pad, HANDLE event)
 {
     std::vector<std::uint8_t> report(pad.report_bytes);
     SonyPadState state{};
@@ -334,7 +347,7 @@ void read_pad(const OpenPad& pad, HANDLE event)
         ResetEvent(event);
         if (!ReadFile(pad.file, report.data(), pad.report_bytes, nullptr, &io) &&
             GetLastError() != ERROR_IO_PENDING)
-            return;
+            return false;
         while (WaitForSingleObject(event, wait_ms) == WAIT_TIMEOUT) {
             if (unwanted()) {
                 CancelIoEx(pad.file, &io);
@@ -344,10 +357,12 @@ void read_pad(const OpenPad& pad, HANDLE event)
         // Waits for a cancelled read too: until then `io` and `report` are in use.
         DWORD got = 0u;
         if (!GetOverlappedResult(pad.file, &io, &got, TRUE) || unwanted())
-            return;
+            return false;
         const SonyPadState before = state;
         if (parse_sony_report(pad.device, std::span(report).first(got), state) && state != before)
             publish(state);
+        if (pad.device.dongle && got != 0u && sony_adaptor_is_empty(std::span(report).first(got)))
+            return true;
     }
 }
 
@@ -359,13 +374,26 @@ void find_and_read()
     const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (event == nullptr)
         return;
+    // Adaptors without a controller, in this look at the devices: another controller
+    // can stand behind them. The next look asks them again.
+    std::vector<std::wstring> empty;
     while (!unwanted()) {
         OpenPad pad{};
-        if (open_pad(api, pad)) {
-            read_pad(pad, event);
+        if (open_pad(api, empty, pad)) {
+            bool no_controller = false;
+            try {
+                no_controller = read_pad(pad, event);
+            } catch (...) {
+                // Out of memory: as if the controller had gone.
+            }
             CloseHandle(pad.file);
             publish(SonyPadState{});
+            if (no_controller) {
+                empty.push_back(std::move(pad.path));
+                continue;
+            }
         }
+        empty.clear();
         const ULONGLONG since = GetTickCount64();
         while (!unwanted() && GetTickCount64() - since < rescan_ms)
             Sleep(wait_ms);
@@ -392,6 +420,13 @@ DWORD WINAPI pad_thread(void* module)
         ReleaseSRWLockExclusive(&rt.lock);
     }
     FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0u);
+}
+
+// VISE_HID_PAD=0 leaves the devices alone. Tests use it on a PC with a controller.
+bool switched_off() noexcept
+{
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"VISE_HID_PAD", value, 2u) == 1u && value[0] == L'0';
 }
 
 void start_thread(Runtime& rt) noexcept
@@ -427,7 +462,7 @@ bool read_sony_pad(SonyPadState& out) noexcept
     const bool running = rt.running;
     out = rt.state;
     ReleaseSRWLockShared(&rt.lock);
-    if (!running)
+    if (!running && !switched_off())
         start_thread(rt);
     return out.connected;
 }

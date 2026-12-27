@@ -22221,6 +22221,12 @@ bool story_script_tests()
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    // A PlayStation controller on this PC must not answer where "none" is expected. The
+    // plugin has a reader of its own, so this goes through the environment.
+    if (!SetEnvironmentVariableW(L"VISE_HID_PAD", L"0"))
+        return 1;
+#endif
     const std::string_view scenario = argc == 2 ? argv[1] : "";
     if (scenario == "story")
         return story_tests() ? 0 : 1;

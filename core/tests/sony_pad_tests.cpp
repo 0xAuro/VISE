@@ -138,7 +138,11 @@ void test_adaptor()
 {
     auto bytes = report(64u, 0x01u, 1u, 8u, 5u);
     check_controls(shock_dongle, bytes);
+    CHECK(!sony_adaptor_is_empty(bytes));
     bytes[31] = 0x04u; // no controller on it
+    CHECK(sony_adaptor_is_empty(bytes));
+    CHECK(!sony_adaptor_is_empty(std::span(bytes).first(31u)));
+    CHECK(!sony_adaptor_is_empty({}));
     SonyPadState pad{};
     pad.connected = true;
     CHECK(parse_sony_report(shock_dongle, bytes, pad));

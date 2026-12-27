@@ -45,6 +45,9 @@ struct SonyPadState {
 [[nodiscard]] bool sony_pad_device(std::uint16_t vendor, std::uint16_t product,
                                    SonyPadDevice& out) noexcept;
 
+// Whether a report of the adaptor, its id included, says that no controller is on it.
+[[nodiscard]] bool sony_adaptor_is_empty(std::span<const std::uint8_t> report) noexcept;
+
 // Reads one input report, its id included. False, with `out` unchanged, for a
 // report that has no controls (another id, or too short). The adaptor's report
 // without a controller gives a disconnected state.
@@ -52,7 +55,8 @@ struct SonyPadState {
                                      std::span<const std::uint8_t> report,
                                      SonyPadState& out) noexcept;
 
-// The latest state of the first such controller; false when there is none. Does
+// The latest state of the first such controller; false when there is none, or when
+// the environment has VISE_HID_PAD=0. An adaptor without a controller is passed over. Does
 // not block: the first call starts a thread that finds and reads the device, and
 // that ends by itself when nobody has asked for a few seconds. Always false
 // outside Windows.
