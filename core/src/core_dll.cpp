@@ -13,6 +13,7 @@
 #include <vise/core_runtime.h>
 #include <vise/external_hud.hpp>
 #include <vise/fault_guard.hpp>
+#include <vise/game_backdrop.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/game_watchdog.hpp>
 #include <vise/save_blob.hpp>
@@ -12507,6 +12508,35 @@ private:
                     {scripts_dir,
                      vise::mod_package::packages_root_for_scripts(root_path,
                                                                   config.scripts_dir)});
+                {
+                    const auto pool_path = vise::core::find_ui_texture_pool(root_path);
+                    if (!pool_path.empty()) {
+                        vise::core::GameBackdropTexture backdrop_tex{};
+                        std::string backdrop_err;
+                        if (vise::core::load_game_backdrop_from_pool(
+                                pool_path, vise::core::kGameBackdropSettingsPalms,
+                                backdrop_tex, backdrop_err)) {
+                            if (overlay.upload_game_backdrop_bc7(
+                                    backdrop_tex.preset,
+                                    backdrop_tex.linear_blocks.data(),
+                                    backdrop_tex.linear_blocks.size(),
+                                    backdrop_tex.width, backdrop_tex.height)) {
+                                log(VISE_LOG_INFO,
+                                    "game backdrop: loaded settings palms (" +
+                                        std::to_string(backdrop_tex.width) + "x" +
+                                        std::to_string(backdrop_tex.height) +
+                                        " BC7) from '" + path_to_utf8(pool_path) + "'");
+                            }
+                        } else {
+                            log(VISE_LOG_WARN,
+                                "game backdrop: failed to decode settings palms from '" +
+                                    path_to_utf8(pool_path) + "': " + backdrop_err);
+                        }
+                    } else {
+                        log(VISE_LOG_INFO,
+                            "game backdrop: data/ttdb/ui/ttdb_ui.ttpf not located; using gradient fallback");
+                    }
+                }
                 g_game_ui.overlay_game_atlas_store = &vise::core::store_installed_game_atlas;
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();

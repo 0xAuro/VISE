@@ -610,11 +610,18 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
     const SettingsLayout L(d.viewport_width, d.viewport_height);
     const float s = L.s;
 
-    // 1. Full-screen native Settings warm plum-magenta backdrop (#7C4177 -> #4C2657).
-    d.draw_rect_gradient(d.ctx, 0.f, 0.f, L.w, L.h,
-                         0.486f, 0.255f, 0.467f, alpha,
-                         0.298f, 0.149f, 0.341f, alpha,
-                         VISE_GRADIENT_VERTICAL);
+    // 1. Full-screen native Settings backdrop (4-corner diagonal plum gradient +
+    //    crisp 3-palm silhouette when loaded; vertical plum gradient fallback).
+    const bool drew_native_backdrop =
+        d.size >= offsetof(vise_draw_api_v1, draw_game_backdrop) + sizeof(d.draw_game_backdrop) &&
+        d.draw_game_backdrop != nullptr &&
+        d.draw_game_backdrop(d.ctx, 0u, 0.f, 0.f, L.w, L.h, 1.f, 1.f, 1.f, alpha) != 0;
+    if (!drew_native_backdrop) {
+        d.draw_rect_gradient(d.ctx, 0.f, 0.f, L.w, L.h,
+                             0.486f, 0.255f, 0.467f, alpha,
+                             0.298f, 0.149f, 0.341f, alpha,
+                             VISE_GRADIENT_VERTICAL);
+    }
 
     const auto text = [&](float x, float y, std::string_view str, float size_px, int weight,
                           float r, float g, float b, float a, int align = VISE_TEXT_ALIGN_LEFT) {
