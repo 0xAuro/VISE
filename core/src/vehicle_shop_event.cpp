@@ -36,6 +36,7 @@ std::string VehicleShopVisits::take(uint64_t now_ms, bool wanted)
 } // namespace vise::core
 
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
+#include <vise/native_items.hpp>
 #include <vise/vehicle_mod_shop.hpp>
 #include "native_clothing_memory.hpp"
 
@@ -115,8 +116,10 @@ std::string take_vehicle_shop_event(bool subscribed)
 {
     if (!g_state || g_state->stopping || !g_state->thread_ready || !g_state->thread_ready())
         return {};
-    if (subscribed && !g_state->hook_tried)
+    if (subscribed && !g_state->hook_tried) {
+        prepare_native_items();
         install_hook();
+    }
     return g_state->visits.take(::GetTickCount64(), subscribed);
 }
 

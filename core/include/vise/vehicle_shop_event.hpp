@@ -37,7 +37,8 @@ void start_vehicle_shop_event(uintptr_t image_base, uint32_t image_size, Vehicle
                               VehicleShopEventCheck in_vise_tick, VehicleShopEventLog log) noexcept;
 // The event that is due, empty if none is. Call on the game script thread each
 // tick, with whether a plugin subscribes to it. The first time one does, this
-// installs the hook.
+// installs the hook, and those for adding kits, so that the game doesn't stop
+// for them once the player is at a shop.
 std::string take_vehicle_shop_event(bool subscribed);
 void shutdown_vehicle_shop_event() noexcept;
 
