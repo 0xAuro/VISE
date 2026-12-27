@@ -13453,11 +13453,19 @@ void test_fast_run_scripted_multiplier() {
     mock.calls.clear();
     trainer.on_script_tick(0.016);
     CHECK(count(mock, natives::hash::DISABLE_CONTROL_ACTION) > 0u);
+    CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [](const CallRec& c) {
+        return c.hash == natives::hash::SET_PLAYER_CONTROL && c.argc == 3u && c.args[0] == 0u &&
+               c.args[1] == 0u && c.args[2] == 0u;
+    }));
     trainer.set_menu_input_state(false, false);
     mock.calls.clear();
     trainer.on_script_tick(0.016);
     CHECK(count(mock, natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER) == 0u);
     CHECK(count(mock, natives::hash::DISABLE_CONTROL_ACTION) == 0u);
+    CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [](const CallRec& c) {
+        return c.hash == natives::hash::SET_PLAYER_CONTROL && c.argc == 3u && c.args[0] == 0u &&
+               c.args[1] == 1u && c.args[2] == 0u;
+    }));
 
     const MenuPage self = trainer.build_page("self");
     const auto focus = std::find_if(self.rows.begin(), self.rows.end(), [](const MenuRow& row) {

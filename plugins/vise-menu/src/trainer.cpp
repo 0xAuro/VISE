@@ -1739,6 +1739,17 @@ void Trainer::on_script_tick(double dt_seconds) {
                     inv_.call<void>(natives::hash::DISABLE_CONTROL_ACTION, group, control, true);
                 }
             }
+            // PAD::DISABLE_ALL_CONTROL_ACTIONS is not in the 1.0.2.1 native map.
+            // SET_PLAYER_CONTROL(0, false) is the title's own pad lock: it drops
+            // gameplay input after the device read, so XInput, GameInput, SDL3,
+            // DualSense HID, DS4Windows and Steam Input all stop moving and firing.
+            inv_.call<void>(natives::hash::SET_PLAYER_CONTROL, static_cast<int32_t>(0), false,
+                            static_cast<int32_t>(0));
+            menu_control_suppressed_ = true;
+        } else if (menu_control_suppressed_) {
+            inv_.call<void>(natives::hash::SET_PLAYER_CONTROL, static_cast<int32_t>(0), true,
+                            static_cast<int32_t>(0));
+            menu_control_suppressed_ = false;
         }
         poll_quick_hotkeys();
     }
