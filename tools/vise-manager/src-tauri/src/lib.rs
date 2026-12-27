@@ -5,6 +5,7 @@ pub mod runners;
 pub mod mods;
 mod saves;
 mod library;
+mod release_signature;
 pub mod updater;
 pub mod self_update;
 pub mod hub;
