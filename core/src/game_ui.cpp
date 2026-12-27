@@ -10856,6 +10856,23 @@ void raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t
     report(runtime, line);
 }
 
+void refresh_phone_messenger_row(GameUiRuntime& runtime, const PhoneMessengerRow& row,
+                                 GameUiRuntime::PhoneMessengerThread& entry)
+{
+    phone_write(row.object + 0x0Cu, entry.header_label_hash);
+    phone_write(row.object + 0x18u, entry.body_label_hash);
+    phone_write(row.object + 0x28u, entry.picture_key);
+    phone_write(row.object + messenger_row_unread, entry.unread);
+    (void)phone_notify_field(runtime, row.object + 0x0Cu);
+    (void)phone_notify_field(runtime, row.object + 0x18u);
+    (void)phone_notify_field(runtime, row.object + 0x28u);
+    (void)phone_notify_field(runtime, row.object + messenger_row_unread);
+    entry.rendered_header = entry.header_label_hash;
+    entry.rendered_body = entry.body_label_hash;
+    entry.rendered_picture = entry.picture_key;
+    entry.rendered_unread = entry.unread;
+}
+
 void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
 {
     const uint64_t object = phone_messenger_object(runtime, thread);
@@ -10877,7 +10894,8 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
         }
     }
 
-    GameUiRuntime::PhoneMessengerThread* missing = nullptr;
+    GameUiRuntime::PhoneMessengerThread* moving = nullptr;
+    PhoneMessengerRow moving_row{};
     for (auto& entry : runtime.phone_messenger_threads) {
         if (entry.conv_id == 0u)
             continue;
@@ -10899,40 +10917,34 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
             entry = {};
             return;
         }
-        if (!present) {
-            // The list starts again with the game's own rows each time it opens.
-            // Add the oldest text first: the newest one ends on top.
-            if (!missing || entry.text_order < missing->text_order)
-                missing = &entry;
+        // The list starts again with the game's own rows each time it opens, and
+        // several texts can come before a tick. Place the oldest one first: the
+        // newest ends on top.
+        if (!present || entry.listed_order != entry.text_order) {
+            const bool can_place =
+                present || (stock_source.object && list.count < contacts_max_rows);
+            if (can_place && (!moving || entry.text_order < moving->text_order)) {
+                moving = &entry;
+                moving_row = found_row;
+            }
             continue;
         }
         if (entry.rendered_header != entry.header_label_hash ||
             entry.rendered_body != entry.body_label_hash ||
             entry.rendered_unread != entry.unread ||
             entry.rendered_picture != entry.picture_key) {
-            const bool new_text = entry.unread != 0u && (entry.rendered_unread == 0u ||
-                                                       entry.rendered_body != entry.body_label_hash);
-            phone_write(found_row.object + 0x0Cu, entry.header_label_hash);
-            phone_write(found_row.object + 0x18u, entry.body_label_hash);
-            phone_write(found_row.object + 0x28u, entry.picture_key);
-            phone_write(found_row.object + 0x46u, entry.unread);
-            (void)phone_notify_field(runtime, found_row.object + 0x0Cu);
-            (void)phone_notify_field(runtime, found_row.object + 0x18u);
-            (void)phone_notify_field(runtime, found_row.object + 0x28u);
-            (void)phone_notify_field(runtime, found_row.object + 0x46u);
-            entry.rendered_header = entry.header_label_hash;
-            entry.rendered_body = entry.body_label_hash;
-            entry.rendered_picture = entry.picture_key;
-            entry.rendered_unread = entry.unread;
-            if (new_text)
-                raise_phone_messenger_row(runtime, thread, entry.conv_id);
+            refresh_phone_messenger_row(runtime, found_row, entry);
             return;
         }
     }
-    if (missing && stock_source.object) {
-        append_phone_messenger_row(runtime, thread, list, stock_source, *missing);
-        raise_phone_messenger_row(runtime, thread, missing->conv_id);
-    }
+    if (!moving)
+        return;
+    if (moving_row.object)
+        refresh_phone_messenger_row(runtime, moving_row, *moving);
+    else
+        append_phone_messenger_row(runtime, thread, list, stock_source, *moving);
+    moving->listed_order = moving->text_order;
+    raise_phone_messenger_row(runtime, thread, moving->conv_id);
 }
 
 void read_phone_peek_args(void* user)

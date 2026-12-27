@@ -841,6 +841,7 @@ struct GameUiRuntime {
         uint32_t rendered_chat_generation = 0u;
         int32_t pending_reply = -1;
         uint64_t text_order = 0u;        // rank of the last text among all conversations
+        uint64_t listed_order = 0u;      // text_order its row was last placed for
     };
     static constexpr uint32_t first_phone_messenger_id = 0x564D0001u;
     static constexpr std::size_t phone_messenger_max_threads = 16u;

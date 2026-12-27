@@ -8334,6 +8334,44 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(!runtime.phone_messenger_threads[0].unread);
     CHECK(peek(back) == back);
     CHECK(peek(back) == back);
+    // The list follows the order of the texts, whoever wrote them and whatever
+    // the slot of their conversation.
+    const auto threads_before = runtime.phone_messenger_threads;
+    auto& first = runtime.phone_messenger_threads[0];
+    auto on_top = [&](uint32_t top, uint32_t second) {
+        return word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == top &&
+               word(ptr(rows, 48), 8) == second && ptr(rows, 56) == row;
+    };
+    for (int i = 0; i < 4; ++i)
+        CHECK(peek() == Event{});
+    CHECK(on_top(first.conv_id, target.conv_id));
+    // A text the player sends raises its conversation too, still read.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Sent", false, 22, true) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    CHECK(!ptr(rows, 40)[0x46]);
+    // Two texts before the next tick: the last one ends on top, in both orders.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "One", true, 22) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Two", true, 11) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Three", true, 11) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Four", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // Same with a conversation that has no row yet: its older text stays below.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Five", true, 11) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Six", true, 22) == VISE_OK);
+    put(rows, 48, row);
+    put(rows, 56, nullptr);
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // Reading a conversation, or a new picture, moves nothing.
+    const auto redraws = g_fake.phone_cleared_calls;
+    first.unread = 0u;
+    first.picture_key = 33u;
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    CHECK(!ptr(rows, 48)[0x46] && word(ptr(rows, 48), 0x28) == 33u);
+    CHECK(g_fake.phone_cleared_calls == redraws);
+    runtime.phone_messenger_threads = threads_before;
     unbind(app);
     CHECK(launch(launcher, 0, 0) && launch(messenger, normal, normal));
 
