@@ -13455,6 +13455,175 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     return true;
 }
 
+bool test_settings_pages_api()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_pages_symbols_ok = true;
+    runtime.image_base = 0x140000000ull;
+    game_ui_set_settings_pages_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->settings_page_create != nullptr);
+    CHECK(api->settings_page_destroy != nullptr);
+    CHECK(api->settings_page_tab_add != nullptr);
+    CHECK(api->settings_page_section_add != nullptr);
+    CHECK(api->settings_page_row_add != nullptr);
+    CHECK(api->settings_page_row_set_int != nullptr);
+    CHECK(api->settings_page_row_set_float != nullptr);
+    CHECK(api->settings_page_row_set_range != nullptr);
+    CHECK(api->settings_page_row_poll != nullptr);
+    CHECK(api->settings_page_open != nullptr);
+    CHECK(api->settings_page_is_open != nullptr);
+
+    // Invalid argument checks
+    uint32_t page = 99u;
+    CHECK(api->settings_page_create(api->ctx, nullptr, &page) == VISE_ERR_INVALID_ARG);
+    CHECK(page == 0u);
+    CHECK(api->settings_page_create(api->ctx, "Test Page", &page) == VISE_OK);
+    CHECK(page != 0u);
+
+    uint32_t tab = 0u;
+    CHECK(api->settings_page_tab_add(api->ctx, page, "General", &tab) == VISE_OK);
+    CHECK(tab != 0u);
+    uint32_t sec = 0u;
+    CHECK(api->settings_page_section_add(api->ctx, tab, "Camera", &sec) == VISE_OK);
+    CHECK(sec != 0u);
+
+    // BOOL row
+    vise_gameui_settings_row_desc_v1 bool_desc{};
+    bool_desc.size = sizeof(bool_desc);
+    bool_desc.kind = VISE_SETTINGS_ROW_BOOL;
+    bool_desc.label = "Enable Feature";
+    bool_desc.help = "Turns the feature on or off.";
+    bool_desc.int_default = 1;
+    bool_desc.int_value = 0;
+    uint32_t row_bool = 0u;
+    CHECK(api->settings_page_row_add(api->ctx, sec, &bool_desc, &row_bool) == VISE_OK);
+    CHECK(row_bool != 0u);
+
+    // INT slider row
+    vise_gameui_settings_row_desc_v1 int_desc{};
+    int_desc.size = sizeof(int_desc);
+    int_desc.kind = VISE_SETTINGS_ROW_INT;
+    int_desc.label = "FOV";
+    int_desc.int_min = 70;
+    int_desc.int_max = 120;
+    int_desc.int_step = 1;
+    int_desc.int_default = 90;
+    int_desc.int_value = 105;
+    uint32_t row_int = 0u;
+    CHECK(api->settings_page_row_add(api->ctx, sec, &int_desc, &row_int) == VISE_OK);
+
+    // FLOAT slider row
+    vise_gameui_settings_row_desc_v1 flt_desc{};
+    flt_desc.size = sizeof(flt_desc);
+    flt_desc.kind = VISE_SETTINGS_ROW_FLOAT;
+    flt_desc.label = "Scale";
+    flt_desc.float_min = 0.5f;
+    flt_desc.float_max = 2.0f;
+    flt_desc.float_step = 0.05f;
+    flt_desc.float_default = 1.0f;
+    flt_desc.float_value = 1.35f;
+    uint32_t row_flt = 0u;
+    CHECK(api->settings_page_row_add(api->ctx, sec, &flt_desc, &row_flt) == VISE_OK);
+
+    // LIST choice row
+    const char* choices[] = {"Off", "Sport", "Full"};
+    vise_gameui_settings_row_desc_v1 list_desc{};
+    list_desc.size = sizeof(list_desc);
+    list_desc.kind = VISE_SETTINGS_ROW_LIST;
+    list_desc.label = "Traction Control";
+    list_desc.options = choices;
+    list_desc.option_count = 3u;
+    list_desc.int_default = 0;
+    list_desc.int_value = 1;
+    uint32_t row_list = 0u;
+    CHECK(api->settings_page_row_add(api->ctx, sec, &list_desc, &row_list) == VISE_OK);
+
+    // ACTION row
+    vise_gameui_settings_row_desc_v1 act_desc{};
+    act_desc.size = sizeof(act_desc);
+    act_desc.kind = VISE_SETTINGS_ROW_ACTION;
+    act_desc.label = "Reset Defaults";
+    const char* act_labels[] = {"Reset"};
+    act_desc.options = act_labels;
+    act_desc.option_count = 1u;
+    uint32_t row_act = 0u;
+    CHECK(api->settings_page_row_add(api->ctx, sec, &act_desc, &row_act) == VISE_OK);
+
+    // Verify initial values via poll (changed == 0)
+    int32_t iv = -1;
+    float fv = -1.f;
+    int32_t ch = -1;
+    CHECK(api->settings_page_row_poll(api->ctx, row_bool, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 0 && ch == 0);
+    CHECK(api->settings_page_row_poll(api->ctx, row_int, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 105 && ch == 0);
+    CHECK(api->settings_page_row_poll(api->ctx, row_flt, nullptr, &fv, &ch) == VISE_OK);
+    CHECK(std::fabs(fv - 1.35f) < 0.001f && ch == 0);
+    CHECK(api->settings_page_row_poll(api->ctx, row_list, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 1 && ch == 0);
+
+    // Dynamic range expansion & shrinking clamps current value
+    CHECK(api->settings_page_row_set_range(api->ctx, row_int, 70, 150, 1, 0.f, 0.f, 0.f) == VISE_OK);
+    CHECK(api->settings_page_row_set_int(api->ctx, row_int, 140) == VISE_OK);
+    CHECK(api->settings_page_row_poll(api->ctx, row_int, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 140 && ch == 0);
+    CHECK(api->settings_page_row_set_range(api->ctx, row_int, 70, 120, 1, 0.f, 0.f, 0.f) == VISE_OK);
+    CHECK(api->settings_page_row_poll(api->ctx, row_int, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 120 && ch == 0);
+
+    // Simulate game writing to bool value pointer & firing settings_value_change
+    game_ui_settings_hook_install(
+        nullptr,
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_settings_value_change)));
+    uint32_t changed_page = 0u;
+    uint32_t changed_row = 0u;
+    runtime.settings_page_on_change = [](void* u, uint32_t pid, uint32_t rid) noexcept {
+        auto* pair = static_cast<std::pair<uint32_t*, uint32_t*>*>(u);
+        *pair->first = pid;
+        *pair->second = rid;
+    };
+    std::pair<uint32_t*, uint32_t*> cb_ctx{&changed_page, &changed_row};
+    runtime.settings_page_on_change_user = &cb_ctx;
+
+    runtime.settings_page_int_values[0] = 1;
+    game_ui_settings_value_change(nullptr, &runtime.settings_page_int_values[0]);
+    CHECK(g_ps.settings_original_changes == 0);
+    game_ui_settings_value_changed(&runtime.settings_page_int_values[0]);
+    CHECK(changed_page == page && changed_row == row_bool);
+    CHECK(api->settings_page_row_poll(api->ctx, row_bool, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 1 && ch == 1);
+    CHECK(api->settings_page_row_poll(api->ctx, row_bool, &iv, nullptr, &ch) == VISE_OK);
+    CHECK(iv == 1 && ch == 0);
+
+    // Page open status starts closed; focused row is 0 when closed; live help & select_tab work.
+    CHECK(api->settings_page_row_set_help != nullptr);
+    CHECK(api->settings_page_get_focused_row != nullptr);
+    CHECK(api->settings_page_select_tab != nullptr);
+    CHECK(api->settings_page_row_set_help(api->ctx, row_bool, "Hold ~LBLIP_31~ + ~LBLIP_32~.") ==
+          VISE_OK);
+    CHECK(api->settings_page_row_set_help(api->ctx, row_bool, "Updated ~LBLIP_36~.") == VISE_OK);
+    uint32_t focused_row = 99u;
+    CHECK(api->settings_page_get_focused_row(api->ctx, page, &focused_row) == VISE_OK);
+    CHECK(focused_row == 0u);
+    CHECK(api->settings_page_select_tab(api->ctx, page, tab) == VISE_OK);
+    CHECK(runtime.settings_page_pending_tab_index.load(std::memory_order_acquire) == 0);
+    int32_t is_open = -1;
+    CHECK(api->settings_page_is_open(api->ctx, page, &is_open) == VISE_OK);
+    CHECK(is_open == 0);
+
+    // Destroy page cleans up rows
+    CHECK(api->settings_page_destroy(api->ctx, page) == VISE_OK);
+    CHECK(api->settings_page_row_poll(api->ctx, row_bool, &iv, nullptr, &ch) == VISE_ERR_NOT_FOUND);
+    CHECK(api->settings_page_destroy(api->ctx, page) == VISE_ERR_NOT_FOUND);
+
+    game_ui_set_settings_pages_ready(runtime, false);
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == "--map-sprite-variants")
@@ -13508,6 +13677,7 @@ int main(int argc, char** argv)
         !test_prompt() ||
         !test_prompt_action_and_picture_source() || !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change() ||
+        !test_settings_pages_api() ||
         !test_settings_display(1, 8) || !test_settings_display(2, 8) ||
         !test_settings_display(3, 8) || !test_settings_display(8, 8) ||
         !test_settings_display(3, 2) || !test_settings_display(3, 0) ||

@@ -195,7 +195,9 @@ SRWLOCK g_overlay_hook_lock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_overlay_detour_cv = CONDITION_VARIABLE_INIT;
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 ImFont* g_draw_text_fonts[kTextWeightCount][std::size(kDrawTextSizesPx)]{};
-std::atomic<uint32_t> g_text_weights_wanted{1u};
+// Pre-bake Regular (0), SemiBold (1), and Bold (2) during initial overlay boot so
+// opening VISE Plugins for the first time never stalls on a lazy font-atlas rebuild.
+std::atomic<uint32_t> g_text_weights_wanted{0x7u};
 float g_text_pixel_scale = 1.0f;
 #endif
 std::atomic<SwapChainPresentFn> g_orig_present{nullptr};

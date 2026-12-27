@@ -346,6 +346,8 @@ void Core::set_pause_menu_backend(const PauseMenuBackend* backend) noexcept
         pause_menu_enabled_ = true;
     } else {
         plugins_open_ = false;
+        plugins_native_return_armed_.store(false, std::memory_order_release);
+        plugins_transition_mask_.store(false, std::memory_order_release);
         pause_backend_ = {};
         pause_menu_enabled_ = false;
     }
@@ -357,6 +359,8 @@ void Core::set_pause_menu_enabled(bool enabled) noexcept
     pause_menu_enabled_ = enabled;
     if (!enabled) {
         plugins_open_ = false;
+        plugins_native_return_armed_.store(false, std::memory_order_release);
+        plugins_transition_mask_.store(false, std::memory_order_release);
         pause_backend_ = {};
     }
 }
@@ -844,6 +848,8 @@ uint32_t Core::erase_pause_locked(PauseSlot& slot) noexcept
             return 0u;
         }
         plugins_open_ = false;
+        plugins_native_return_armed_.store(false, std::memory_order_release);
+        plugins_transition_mask_.store(false, std::memory_order_release);
         plugins_row_ = 0u;
         plugins_ = {};
     }
