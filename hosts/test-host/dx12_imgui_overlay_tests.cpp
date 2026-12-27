@@ -1344,8 +1344,10 @@ int run()
         if (!state.px_api_present || state.px_regular_w[0] <= 0.0f ||
             state.px_regular_h[0] != 20.0f || state.px_regular_h[1] != 20.0f ||
             state.px_bad_size_w != 0.0f || state.px_bad_weight_w != 0.0f ||
-            state.px_semibold_w[0] != state.px_regular_w[0] ||
-            (semibold_on_disk && state.px_semibold_w[1] <= state.px_regular_w[1])) {
+            (semibold_on_disk ? (state.px_semibold_w[0] <= state.px_regular_w[0] ||
+                                 state.px_semibold_w[1] <= state.px_regular_w[1])
+                              : (state.px_semibold_w[0] != state.px_regular_w[0] ||
+                                 state.px_semibold_w[1] != state.px_regular_w[1]))) {
             std::fprintf(stderr,
                          "text px: api=%d regular=%f,%f h=%f,%f semibold=%f,%f bad_size=%f bad_weight=%f disk=%d\n",
                          state.px_api_present ? 1 : 0, state.px_regular_w[0], state.px_regular_w[1],

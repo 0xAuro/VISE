@@ -304,6 +304,36 @@ typedef struct vise_gameui_prompt_stack_v1 {
     uint32_t hashes[16];
 } vise_gameui_prompt_stack_v1;
 
+/* Row kinds for native Settings Pages (settings_page_row_add). */
+enum {
+    VISE_SETTINGS_ROW_BOOL = 0,
+    VISE_SETTINGS_ROW_INT = 1,
+    VISE_SETTINGS_ROW_FLOAT = 2,
+    VISE_SETTINGS_ROW_LIST = 3,
+    VISE_SETTINGS_ROW_ACTION = 4,
+};
+
+/* Descriptor for a single row inside a native Settings Page section. */
+typedef struct vise_gameui_settings_row_desc_v1 {
+    uint32_t size;              /* Must be sizeof(vise_gameui_settings_row_desc_v1) */
+    uint32_t kind;              /* VISE_SETTINGS_ROW_* */
+    const char* label;          /* Required UTF-8 label (1..255 bytes) */
+    const char* help;           /* Optional UTF-8 description shown at the bottom */
+    int32_t int_value;          /* Initial value (BOOL: 0/1, INT: value, LIST: 0..option_count-1) */
+    int32_t int_min;            /* INT: minimum value */
+    int32_t int_max;            /* INT: maximum value */
+    int32_t int_step;           /* INT: step (>= 1; <= 0 defaults to 1) */
+    int32_t int_default;        /* Default value for Restore Default / Restore All */
+    float float_value;          /* FLOAT: initial value */
+    float float_min;            /* FLOAT: minimum value */
+    float float_max;            /* FLOAT: maximum value */
+    float float_step;           /* FLOAT: step (> 0; <= 0 defaults to 0.1f) */
+    float float_default;        /* FLOAT: default value for Restore Default / Restore All */
+    const char* const* options; /* LIST: array of option labels (option_count entries) */
+    uint32_t option_count;      /* LIST: number of options (1..128) */
+    uint32_t flags;             /* Reserved, must be 0 */
+} vise_gameui_settings_row_desc_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -919,6 +949,83 @@ typedef struct vise_gameui_api_v1 {
         void* ctx,
         const vise_gameui_atlas** out_atlas,
         const char** out_reason);
+
+    /* Check size before use. Native Settings Pages: multiple plugins and scripts
+     * can each register a dedicated page rendered inside the title's own
+     * Settings screen (native tabs, section headers, switches, int/float
+     * sliders, choice lists, action rows, descriptions, and Restore Default /
+     * Restore All) without installing competing hooks. Stock Settings stays
+     * untouched when opened normally. */
+    vise_status_t (VISE_CALL* settings_page_create)(
+        void* ctx,
+        const char* title,
+        uint32_t* out_page_id);
+    vise_status_t (VISE_CALL* settings_page_destroy)(
+        void* ctx,
+        uint32_t page_id);
+    vise_status_t (VISE_CALL* settings_page_tab_add)(
+        void* ctx,
+        uint32_t page_id,
+        const char* label,
+        uint32_t* out_tab_id);
+    vise_status_t (VISE_CALL* settings_page_section_add)(
+        void* ctx,
+        uint32_t tab_id,
+        const char* label,
+        uint32_t* out_section_id);
+    vise_status_t (VISE_CALL* settings_page_row_add)(
+        void* ctx,
+        uint32_t section_id,
+        const vise_gameui_settings_row_desc_v1* desc,
+        uint32_t* out_row_id);
+    vise_status_t (VISE_CALL* settings_page_row_set_int)(
+        void* ctx,
+        uint32_t row_id,
+        int32_t value);
+    vise_status_t (VISE_CALL* settings_page_row_set_float)(
+        void* ctx,
+        uint32_t row_id,
+        float value);
+    vise_status_t (VISE_CALL* settings_page_row_set_range)(
+        void* ctx,
+        uint32_t row_id,
+        int32_t int_min,
+        int32_t int_max,
+        int32_t int_step,
+        float float_min,
+        float float_max,
+        float float_step);
+    vise_status_t (VISE_CALL* settings_page_row_poll)(
+        void* ctx,
+        uint32_t row_id,
+        int32_t* out_int_value,
+        float* out_float_value,
+        int32_t* out_changed);
+    vise_status_t (VISE_CALL* settings_page_open)(
+        void* ctx,
+        uint32_t page_id);
+    vise_status_t (VISE_CALL* settings_page_is_open)(
+        void* ctx,
+        uint32_t page_id,
+        int32_t* out_open);
+    /* Updates a row's help/description text live (supports native inline
+     * button icon tokens such as ~INPUT_FRONTEND_ACCEPT~). Reuses one text slot per row. */
+    vise_status_t (VISE_CALL* settings_page_row_set_help)(
+        void* ctx,
+        uint32_t row_id,
+        const char* help);
+    /* Writes the row_id currently focused on an active settings page (or 0
+     * if the page is not open or focus is outside the shown rows). */
+    vise_status_t (VISE_CALL* settings_page_get_focused_row)(
+        void* ctx,
+        uint32_t page_id,
+        uint32_t* out_row_id);
+    /* Switches the active tab of an open settings page to tab_id on the next
+     * UI update tick. */
+    vise_status_t (VISE_CALL* settings_page_select_tab)(
+        void* ctx,
+        uint32_t page_id,
+        uint32_t tab_id);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
