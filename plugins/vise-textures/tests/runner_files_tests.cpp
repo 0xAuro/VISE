@@ -120,6 +120,8 @@ struct Runner {
     BOOL (*read)(HANDLE, std::uint64_t, void*, DWORD, DWORD*) = nullptr;
     BOOL (*close)(HANDLE) = nullptr;
     std::uint64_t (*position)(HANDLE) = nullptr;
+    void (*other_mod)(BOOL) = nullptr;
+    void* (*set_import)(int, void*) = nullptr;  // nullptr: a function that asks Windows itself
 
     bool load(const char* path) {
         const HMODULE module = LoadLibraryA(path);
@@ -132,7 +134,8 @@ struct Runner {
             return function != nullptr;
         };
         return bind(open, "runner_open") && bind(read, "runner_read") && bind(close, "runner_close") &&
-               bind(position, "runner_position");
+               bind(position, "runner_position") && bind(other_mod, "runner_other_mod") &&
+               bind(set_import, "runner_set_import");
     }
 
     Bytes bytes(HANDLE file, std::uint64_t at, std::size_t count) const {
@@ -306,6 +309,44 @@ int main(int argc, char** argv) {
         const HANDLE file = runner.open(pool.c_str(), 0u);
         check(runner.bytes(file, 0u, 4096u) == part(stock, 0u, 4096u), "after stop() the runner sees the stock file");
         runner.close(file);
+    }
+
+    // Another mod comes in front, stays there over a restart, and goes after the next stop:
+    // that leaves the plugin's own functions in the slots.
+    const auto stock_seen = [&] {
+        const HANDLE file = runner.open(pool.c_str(), 0u);
+        check(runner.bytes(file, 0u, 4096u) == part(stock, 0u, 4096u), "stopped, with another mod about");
+        runner.close(file);
+    };
+    vise_textures::start(base, target, false);
+    runner.other_mod(TRUE);
+    test_pool(runner, pool, stock);
+    vise_textures::stop();
+    stock_seen();
+    vise_textures::start(base, target, false);
+    test_pool(runner, pool, stock);
+    vise_textures::stop();
+    (void)logged();
+    // A third mod in its place, which does not lead here: no claim that textures are replaced,
+    // however often the plugin starts.
+    for (const int which : {0, 1, 2}) {
+        void* const others = runner.set_import(which, nullptr);
+        for (int i = 0; i < 2; ++i) {
+            vise_textures::start(base, target, false);
+            stock_seen();
+            vise_textures::stop();
+            check(logged().find("this runner reads the texture pools itself") == std::string::npos,
+                  "an unknown hook is not taken for one that leads here");
+        }
+        runner.set_import(which, others);
+    }
+    runner.other_mod(FALSE);
+    stock_seen();
+    for (int i = 0; i < 2; ++i) {
+        vise_textures::start(base, target, false);
+        test_pool(runner, pool, stock);
+        vise_textures::stop();
+        stock_seen();
     }
 
     VirtualFree(image, 0u, MEM_RELEASE);

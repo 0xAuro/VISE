@@ -23,6 +23,7 @@ struct Import {
     std::array<void**, 4> slots{};
     std::size_t count = 0;
     void* original = nullptr;
+    void* in_front = nullptr;  // another mod's function that remove() found in a slot; it may call on to ours
 };
 
 Import g_create_import;
@@ -254,6 +255,30 @@ void restore(const Import& import, void* function) noexcept {
     }
 }
 
+// For remove() alone: ours was in the slot until now, so what stands there may call on to
+// it. What a failed install() finds need not.
+void remember_in_front(Import& import, void* function) noexcept {
+    for (std::size_t i = 0; i < import.count; ++i) {
+        if (*import.slots[i] != function && *import.slots[i] != import.original) {
+            import.in_front = *import.slots[i];
+        }
+    }
+}
+
+// Leads the slots of one import to `function`, or keeps it where another mod still calls
+// it from: the slot holds that mod's function then (or ours, if the mod has gone again),
+// and calling on to it from ours would never end. Any other function there may lead to
+// ours or not, so it is left alone.
+template <typename Fn>
+bool take(Import& import, const Import& found, std::atomic<Fn>& target, void* function) noexcept {
+    if (import.in_front != nullptr && found.original != import.original) {
+        return found.original == import.in_front || found.original == function;
+    }
+    import = found;
+    target.store(reinterpret_cast<Fn>(import.original), std::memory_order_release);
+    return replace(import, function);
+}
+
 }  // namespace
 
 HMODULE find_runner() noexcept {
@@ -267,19 +292,19 @@ std::string install(HMODULE runner, ViewOf view_of, Log log) {
     if (g_installed.load(std::memory_order_acquire)) {
         return {};
     }
-    if (!find_import(runner, "CreateFileW", g_create_import) || !find_import(runner, "ReadFile", g_read_import) ||
-        !find_import(runner, "CloseHandle", g_close_import)) {
+    Import create;
+    Import read;
+    Import close;
+    if (!find_import(runner, "CreateFileW", create) || !find_import(runner, "ReadFile", read) ||
+        !find_import(runner, "CloseHandle", close)) {
         return "the runner does not import CreateFileW, ReadFile and CloseHandle";
     }
-    g_create.store(reinterpret_cast<CreateFn>(g_create_import.original), std::memory_order_release);
-    g_read.store(reinterpret_cast<ReadFn>(g_read_import.original), std::memory_order_release);
-    g_close.store(reinterpret_cast<CloseFn>(g_close_import.original), std::memory_order_release);
     g_log.store(log, std::memory_order_release);
     g_view_of.store(view_of);
     // CreateFileW last: until it is in, the other two know no handle and only pass on.
-    if (!replace(g_close_import, reinterpret_cast<void*>(&close_handle)) ||
-        !replace(g_read_import, reinterpret_cast<void*>(&read_file)) ||
-        !replace(g_create_import, reinterpret_cast<void*>(&create_file))) {
+    if (!take(g_close_import, close, g_close, reinterpret_cast<void*>(&close_handle)) ||
+        !take(g_read_import, read, g_read, reinterpret_cast<void*>(&read_file)) ||
+        !take(g_create_import, create, g_create, reinterpret_cast<void*>(&create_file))) {
         restore(g_read_import, reinterpret_cast<void*>(&read_file));
         restore(g_close_import, reinterpret_cast<void*>(&close_handle));
         g_view_of.store(nullptr);
@@ -293,6 +318,9 @@ void remove() noexcept {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    remember_in_front(g_create_import, reinterpret_cast<void*>(&create_file));
+    remember_in_front(g_read_import, reinterpret_cast<void*>(&read_file));
+    remember_in_front(g_close_import, reinterpret_cast<void*>(&close_handle));
     restore(g_create_import, reinterpret_cast<void*>(&create_file));
     restore(g_read_import, reinterpret_cast<void*>(&read_file));
     restore(g_close_import, reinterpret_cast<void*>(&close_handle));
