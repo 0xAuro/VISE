@@ -588,7 +588,8 @@ struct GameUiRuntime {
     std::atomic<bool> settings_page_redraw{false};
     std::atomic<bool> settings_page_refresh_widgets{false};
     std::atomic<bool> settings_page_route_passthrough{false};
-    std::atomic<int32_t> settings_page_pending_tab_index{-1};
+    uint32_t settings_page_pending_tab_page_id = 0u;
+    int32_t settings_page_pending_tab_index = -1;
     std::array<uint32_t, max_settings_page_rows> settings_page_shown_slots{};
     uint32_t settings_page_shown_count = 0u;
     uint32_t settings_page_next_list_base = 6200000u;
@@ -600,6 +601,7 @@ struct GameUiRuntime {
     uint32_t next_settings_page_row_id = 1u;
     void (*settings_page_on_change)(void* user, uint32_t page_id, uint32_t row_id) noexcept = nullptr;
     void* settings_page_on_change_user = nullptr;
+    std::atomic<uint32_t> settings_page_cb_in_flight{0u};
 
     // Phone: the home object found by its _REGISTER_OBJECT name, the picture
     // key to keep writing into home+0x50, and our tracked grid apps.

@@ -58,6 +58,7 @@ public:
         // How many default entries may take a native row of their own before the
         // rest share VISE Plugins. 0 bundles all of them.
         std::size_t direct_rows = 0;
+        bool (*is_native_settings_open)(void* user) noexcept = nullptr;
     };
 
     enum class StartFailure {

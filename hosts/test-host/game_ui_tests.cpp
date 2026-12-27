@@ -13610,13 +13610,16 @@ bool test_settings_pages_api()
     CHECK(api->settings_page_get_focused_row(api->ctx, page, &focused_row) == VISE_OK);
     CHECK(focused_row == 0u);
     CHECK(api->settings_page_select_tab(api->ctx, page, tab) == VISE_OK);
-    CHECK(runtime.settings_page_pending_tab_index.load(std::memory_order_acquire) == 0);
+    CHECK(runtime.settings_page_pending_tab_page_id == page);
+    CHECK(runtime.settings_page_pending_tab_index == 0);
     int32_t is_open = -1;
     CHECK(api->settings_page_is_open(api->ctx, page, &is_open) == VISE_OK);
     CHECK(is_open == 0);
 
-    // Destroy page cleans up rows
+    // Destroy page cleans up rows and pending tab selection
     CHECK(api->settings_page_destroy(api->ctx, page) == VISE_OK);
+    CHECK(runtime.settings_page_pending_tab_page_id == 0u);
+    CHECK(runtime.settings_page_pending_tab_index == -1);
     CHECK(api->settings_page_row_poll(api->ctx, row_bool, &iv, nullptr, &ch) == VISE_ERR_NOT_FOUND);
     CHECK(api->settings_page_destroy(api->ctx, page) == VISE_ERR_NOT_FOUND);
 

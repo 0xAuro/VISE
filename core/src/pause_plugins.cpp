@@ -1266,13 +1266,19 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
                         (void)pause_backend_.set_page_active(pause_backend_.user, row, true, false);
                         lock.lock();
                     }
+                    const bool pause_still_open =
+                        !pause_backend_.is_pause_open ||
+                        pause_backend_.is_pause_open(pause_backend_.user);
+                    if (!pause_still_open) {
+                        lock.unlock();
+                        paint(draw, layout, page, 1.f);
+                        return;
+                    }
+                } else {
                     lock.unlock();
                     paint(draw, layout, page, 1.f);
                     return;
                 }
-                lock.unlock();
-                paint(draw, layout, page, 1.f);
-                return;
             }
             state.settings_open = true;
             state.settings_opened_at = now;
@@ -1322,6 +1328,13 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
             // native Settings screen replaces the Pause Menu (no pause-menu blip).
             paint(draw, layout, page, 1.f);
             (void)dispatch_pause_select(handle);
+            const bool pending_native = pause_backend_.is_native_settings_open &&
+                                        pause_backend_.is_native_settings_open(pause_backend_.user);
+            if (!pending_native) {
+                plugins_transition_mask_.store(false, std::memory_order_release);
+                if (!plugins_child_active_.load(std::memory_order_acquire))
+                    plugins_native_return_armed_.store(false, std::memory_order_release);
+            }
             return;
         }
     }

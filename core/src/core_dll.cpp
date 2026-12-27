@@ -11363,6 +11363,10 @@ private:
                     // The game menu holds four VISE rows. Two stay free for Quit Game
                     // and for the VISE Plugins row that lists the remaining entries.
                     backend.direct_rows = plugins_submenu ? 0u : 2u;
+                    backend.is_native_settings_open = [](void* user) noexcept {
+                        return vise::core::game_ui_any_settings_page_active(
+                            *static_cast<vise::core::GameUiRuntime*>(user));
+                    };
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
                         g_game_ui,
@@ -11890,7 +11894,9 @@ private:
                     else if (rid == row_game_ui_phone) next.game_ui_phone = iv != 0;
                     else if (rid == row_game_ui_text) next.game_ui_text = iv != 0;
                     else return;
-                    (void)write_fn_ptr(this, next);
+                    if (!write_fn_ptr(this, next)) {
+                        sync_native_rows();
+                    }
                 }
 
                 ~ViseSettingsBridgeGuard()
