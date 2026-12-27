@@ -714,6 +714,8 @@ def build_luau_definitions(
             'type VisePadBackend = "sdl3" | "xinput" | "gameinput" | "evdev" | "none"',
             "",
             "type ViseInputApi = {",
+            "    -- Shared Mods key from [luau] in vise.ini, nil if absent or invalid.",
+            "    mods_key: () -> string?,",
             "    -- Polls a Win32 virtual-key code (0..255). Returns false when unavailable or out of range.",
             "    is_key_down: (vk: number) -> boolean,",
             '    -- Polls whether a key (numeric VK 0..255 or friendly name like "F7", "SPACE", "NUMPAD5")',

@@ -5919,56 +5919,102 @@ bool require_and_config_limits()
 
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
     {
-        const auto defaults = vise::luau::parse_luau_limits_from_ini("");
+        const auto defaults = vise::luau::parse_luau_config_from_ini("").limits;
         CHECK(defaults.max_scripts == 64u);
         CHECK(defaults.max_source_bytes == vise::luau::default_max_source_bytes);
         CHECK(defaults.max_storage_bytes == vise::luau::default_max_storage_bytes);
         CHECK(defaults.max_memory_bytes == 16u * 1024u * 1024u);
 
-        const auto valid = vise::luau::parse_luau_limits_from_ini(
+        const auto valid = vise::luau::parse_luau_config_from_ini(
             "[vise]\n"
             "tick_hz = 60\n"
             "max_scripts = 24\n"
             "max_source_bytes = 131072\n"
             "max_storage_bytes = 262144\n"
-            "max_memory_bytes = 25165824\n");
+            "max_memory_bytes = 25165824\n").limits;
         CHECK(valid.max_scripts == 24u);
         CHECK(valid.max_memory_bytes == 25165824u);
         CHECK(valid.max_source_bytes == 131072u);
         CHECK(valid.max_storage_bytes == 262144u);
 
         // Below minimum -> clamped up to safe floor.
-        const auto too_small = vise::luau::parse_luau_limits_from_ini(
+        const auto too_small = vise::luau::parse_luau_config_from_ini(
             "[luau]\n"
             "max_scripts = 0\n"
             "max_source_bytes = 12\n"
             "max_storage_bytes = 0\n"
-            "max_memory_bytes = 1024\n");
+            "max_memory_bytes = 1024\n").limits;
         CHECK(too_small.max_memory_bytes == 8u * 1024u * 1024u);
         CHECK(too_small.max_scripts == vise::luau::min_max_scripts);
         CHECK(too_small.max_source_bytes == vise::luau::min_max_source_bytes);
         CHECK(too_small.max_storage_bytes == vise::luau::min_max_storage_bytes);
 
         // Above maximum / integer overflow -> clamped to safe upper bound (cannot OOM).
-        const auto too_large = vise::luau::parse_luau_limits_from_ini(
+        const auto too_large = vise::luau::parse_luau_config_from_ini(
             "[vise]\n"
             "max_scripts = 999999\n"
             "max_source_bytes = 999999999999999999999999999\n"
             "max_storage_bytes = 500000000\n"
-            "max_memory_bytes = 1073741824\n");
+            "max_memory_bytes = 1073741824\n").limits;
         CHECK(too_large.max_memory_bytes == 32u * 1024u * 1024u);
         CHECK(too_large.max_scripts == vise::luau::upper_max_scripts);
         CHECK(too_large.max_source_bytes == vise::luau::upper_max_source_bytes);
         CHECK(too_large.max_storage_bytes == vise::luau::upper_max_storage_bytes);
 
         // Malformed / negative values ignored safely (retain defaults).
-        const auto garbage = vise::luau::parse_luau_limits_from_ini(
+        const auto garbage = vise::luau::parse_luau_config_from_ini(
             "[vise]\n"
             "max_scripts = -5\n"
             "max_source_bytes = abc\n"
             "max_storage_bytes = 12.5\n"
-            "max_memory_bytes = 16MiB\n");
+            "max_memory_bytes = 16MiB\n").limits;
         CHECK(garbage == defaults);
+
+        using vise::luau::parse_luau_config_from_ini;
+        CHECK(parse_luau_config_from_ini("[luau]\nmods_key = F25\n").mods_key.empty());
+        CHECK(parse_luau_config_from_ini("[vise]\nmods_key = F9\n").mods_key.empty());
+        CHECK(parse_luau_config_from_ini("[luau]\nMODS_KEY = HOME ; hub\n").mods_key == "HOME");
+        CHECK(parse_luau_config_from_ini("[luau]\nmods_key = ;\n").mods_key.empty());
+        CHECK(parse_luau_config_from_ini("[luau]\nmods_key = SEMICOLON\n").mods_key == "SEMICOLON");
+        for (const auto* key : {"UP", "Down", "LEFT", "RIGHT", "RETURN", "enter", "BACK",
+                                "BACKSPACE", "SPACE", "spacebar", "F", "q", "E"}) {
+            const std::string ini = std::string("[luau]\nmods_key = ") + key;
+            CHECK(parse_luau_config_from_ini(ini).mods_key.empty());
+        }
+    }
+
+    // Nested scripts_dir uses the explicit host root for the shared key only.
+    {
+        TempDir dir("unit-nested-config");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        const auto scripts = dir.path / "custom" / "scripts";
+        CHECK(std::filesystem::create_directories(scripts, ec) && !ec);
+        CHECK(dir.write("vise.ini", "[vise]\nscripts_dir = custom/scripts\n[luau]\nmods_key = F9\nmax_scripts = 3\n"));
+        CHECK(dir.write("custom/vise.ini", "[luau]\nmods_key = F11\nmax_scripts = 17\n"));
+        CHECK(dir.write("custom/scripts/key.luau", R"(
+            vise.log("nested mods key " .. vise.input.mods_key())
+        )"));
+        using vise::luau::load_luau_config_for_scripts_dir;
+        CHECK(load_luau_config_for_scripts_dir(scripts).mods_key == "F11");
+        CHECK(load_luau_config_for_scripts_dir(scripts, dir.path).limits.max_scripts == 17u);
+
+        Host host;
+        CHECK(host.start());
+        const auto watch = host.module.symbol<vise_luau_watch_directory_with_root_fn>(
+            "vise_luau_watch_directory_with_root");
+        CHECK(watch);
+        const auto directory = scripts.u8string();
+        const auto root = dir.path.u8string();
+        const std::string directory_text(directory.begin(), directory.end());
+        const std::string root_text(root.begin(), root.end());
+        CHECK(watch(vise::view(directory_text), vise::view("relative")) == VISE_ERR_INVALID_ARG);
+        CHECK(watch(vise::view(directory_text), vise::view(root_text + "/other")) == VISE_ERR_INVALID_ARG);
+        CHECK(watch(vise::view(directory_text), vise::view(root_text)) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "nested mods key F9"));
+        host.plugin.stop();
     }
 
     // 2. Unit tests: resolve_module_path strict sandboxing.
@@ -6018,12 +6064,12 @@ bool require_and_config_limits()
                              "max_scripts = 17\n"
                              "max_source_bytes = 8192\n"
                              "max_storage_bytes = 12288\n"));
-        const auto from_trailing = vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts / "");
+        const auto from_trailing = vise::luau::load_luau_config_for_scripts_dir(cfg_scripts / "").limits;
         CHECK(from_trailing.max_scripts == 17u);
         CHECK(from_trailing.max_source_bytes == 8192u);
         CHECK(from_trailing.max_storage_bytes == 12288u);
 
-        const auto from_dot = vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts / ".");
+        const auto from_dot = vise::luau::load_luau_config_for_scripts_dir(cfg_scripts / ".").limits;
         CHECK(from_dot.max_scripts == 17u);
         CHECK(from_dot.max_source_bytes == 8192u);
         CHECK(from_dot.max_storage_bytes == 12288u);
@@ -9308,7 +9354,7 @@ bool directory_watch_unit_tests()
             CHECK(out.empty());
         }
 
-        // load_luau_limits_for_scripts_dir() must reject symlinked and oversized vise.ini files.
+        // load_luau_config_for_scripts_dir() must reject symlinked and oversized vise.ini files.
         {
             const auto cfg_root = dir.path / "cfg_hardening";
             const auto cfg_scripts = cfg_root / "scripts";
@@ -9323,7 +9369,7 @@ bool directory_watch_unit_tests()
             std::error_code sym_ec;
             std::filesystem::create_symlink(real_ini, sym_ini, sym_ec);
             if (!sym_ec) {
-                const auto limits = vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts);
+                const auto limits = vise::luau::load_luau_config_for_scripts_dir(cfg_scripts).limits;
                 CHECK(limits == vise::luau::LuauLimits{});
                 std::filesystem::remove(sym_ini, sym_ec);
             }
@@ -9334,7 +9380,7 @@ bool directory_watch_unit_tests()
                 out << "[luau]\nmax_scripts = 32\n# " << std::string(260u * 1024u, 'a') << "\n";
             }
             const auto oversized_limits =
-                vise::luau::load_luau_limits_for_scripts_dir(cfg_scripts);
+                vise::luau::load_luau_config_for_scripts_dir(cfg_scripts).limits;
             CHECK(oversized_limits == vise::luau::LuauLimits{});
         }
     }
@@ -10985,6 +11031,57 @@ bool ui_kit_tests()
     }
     CHECK(libs >= 8u);
 
+    // Both scripts register a mod in their own VM. Either can host the shared list.
+    {
+        CHECK(dir.write("vise.ini", "[luau]\nmods_key = f9\n"));
+        const char* mod = R"(
+            local UI = require("ui_kit")
+            UI.draw.use("record")
+            assert(UI.mods_key == "f9")
+            UI.register(name, function() end)
+            vise.on_tick(function(dt)
+                local was_open = UI.busy()
+                UI.tick(dt)
+                if UI.busy() ~= was_open then
+                    assert(table.concat(UI.mods(), ",") == "Alpha,Beta")
+                    vise.log(UI.busy() and "HUB_OPEN" or "HUB_CLOSED")
+                end
+            end)
+        )";
+        CHECK(dir.write("alpha.luau", std::string("local name = 'Alpha'\n") + mod));
+        CHECK(dir.write("beta.luau", std::string("local name = 'Beta'\n") + mod));
+        Host keys;
+        CHECK(keys.start());
+        const auto set_key = keys.module.symbol<vise_luau_set_test_key_fn>("vise_luau_set_test_key");
+        const auto set_pad = keys.module.symbol<vise_luau_set_test_pad_fn>("vise_luau_set_test_pad");
+        CHECK(set_key && set_pad);
+        CHECK(set_key(vise::view(std::string_view{}), 0) == VISE_OK);
+        CHECK(set_pad(vise::view(std::string_view{}), 0) == VISE_OK);
+        CHECK(keys.watch(dir.path) == VISE_OK);
+        CHECK(keys.core.dispatch(0.0) == VISE_OK);
+        CHECK(keys.core.dispatch(0.25) == VISE_OK);
+        CHECK(keys.core.dispatch(0.016) == VISE_OK);
+        CHECK(set_key(vise::view("F7"), 1) == VISE_OK);
+        CHECK(keys.core.dispatch(0.016) == VISE_OK);
+        CHECK(!has_info(keys.logs, "HUB_OPEN"));
+        CHECK(set_key(vise::view("F7"), 0) == VISE_OK);
+        CHECK(set_key(vise::view("F9"), 1) == VISE_OK);
+        CHECK(keys.core.dispatch(0.016) == VISE_OK);
+        CHECK(std::count(keys.logs.infos.begin(), keys.logs.infos.end(), "HUB_OPEN") == 1);
+        CHECK(set_key(vise::view("F9"), 0) == VISE_OK);
+        CHECK(set_pad(vise::view("LB"), 1) == VISE_OK);
+        CHECK(keys.core.dispatch(0.016) == VISE_OK);
+        CHECK(!has_info(keys.logs, "HUB_CLOSED"));
+        CHECK(set_pad(vise::view("RB"), 1) == VISE_OK);
+        CHECK(keys.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(keys.logs, "HUB_CLOSED"));
+        CHECK(set_pad(vise::view(std::string_view{}), 0) == VISE_OK);
+        CHECK(keys.logs.reload_failures == 0u && keys.logs.tick_failures == 0u);
+        keys.plugin.stop();
+        for (const char* file : {"vise.ini", "alpha.luau", "beta.luau"})
+            CHECK(std::filesystem::remove(dir.path / file, ec) && !ec);
+    }
+
     std::size_t examples = 0;
     for (const auto& entry : std::filesystem::directory_iterator(examples_dir, ec)) {
         const auto name = entry.path().filename().string();
@@ -11006,6 +11103,7 @@ bool ui_kit_tests()
     // itself is two adjacent literals for the same reason.
     static const char* const ui_kit_script = R"(
         local UI = require("ui_kit")
+        assert(UI.mods_key == "F7" and UI.mods_pad[1] == "LB" and UI.mods_pad[2] == "RB")
         local Draw, Input = UI.draw, UI.input
         Draw.use("record")
         Draw.set_screen(1920, 1080)
