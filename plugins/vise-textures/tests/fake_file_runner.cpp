@@ -23,6 +23,13 @@ extern "C" __declspec(dllexport) BOOL runner_read(HANDLE file, std::uint64_t at,
     return ReadFile(file, out, bytes, got, &place);
 }
 
+// The handle's own position, which a read with a place moves too.
+extern "C" __declspec(dllexport) std::uint64_t runner_position(HANDLE file) {
+    LARGE_INTEGER none{};
+    LARGE_INTEGER position{};
+    return SetFilePointerEx(file, none, &position, FILE_CURRENT) ? static_cast<std::uint64_t>(position.QuadPart) : ~0ull;
+}
+
 extern "C" __declspec(dllexport) BOOL runner_close(HANDLE file) {
     return CloseHandle(file);
 }

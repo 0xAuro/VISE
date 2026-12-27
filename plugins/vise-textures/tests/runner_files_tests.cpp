@@ -119,6 +119,7 @@ struct Runner {
     HANDLE (*open)(const wchar_t*, DWORD) = nullptr;
     BOOL (*read)(HANDLE, std::uint64_t, void*, DWORD, DWORD*) = nullptr;
     BOOL (*close)(HANDLE) = nullptr;
+    std::uint64_t (*position)(HANDLE) = nullptr;
 
     bool load(const char* path) {
         const HMODULE module = LoadLibraryA(path);
@@ -130,7 +131,8 @@ struct Runner {
             std::memcpy(&function, &proc, sizeof(function));
             return function != nullptr;
         };
-        return bind(open, "runner_open") && bind(read, "runner_read") && bind(close, "runner_close");
+        return bind(open, "runner_open") && bind(read, "runner_read") && bind(close, "runner_close") &&
+               bind(position, "runner_position");
     }
 
     Bytes bytes(HANDLE file, std::uint64_t at, std::size_t count) const {
@@ -223,6 +225,17 @@ void test_pool(const Runner& runner, const fs::path& pool, const Bytes& stock) {
           "a read across the stock end has both");
     check(runner.bytes(file, kFileSize + 2u * 8192u - 10u, 100u).size() == 10u, "a read is cut at the new end");
     check(runner.bytes(file, kFileSize + 2u * 8192u, 16u).empty(), "nothing is behind the new end");
+    std::uint8_t byte = 0u;
+    DWORD got = 77u;
+    check(!runner.read(file, kFileSize + 2u * 8192u, &byte, 1u, &got) && GetLastError() == ERROR_HANDLE_EOF &&
+              got == 0u,
+          "a read behind the new end fails with no bytes");
+
+    // The handle's position follows, whichever part a read had.
+    for (const std::uint64_t at : {std::uint64_t{0u}, kFileSize - 100u, kFileSize + 100u}) {
+        check(runner.bytes(file, at, 200u).size() == 200u && runner.position(file) == at + 200u,
+              "the position is behind the bytes read");
+    }
     check(runner.close(file) != FALSE, "the pool closes");
 }
 

@@ -20,7 +20,7 @@ namespace vise_textures::runner_files {
 
 // What to show in place of the file at `path`, which the runner has just opened for
 // reading, or nullptr for the file itself. Called on the runner's threads for .ttpf
-// files only; may wait. The view must stay for the process's life.
+// files only; may wait. The view must stay until idle() says that nobody has it.
 using ViewOf = const PoolFileView* (*)(const wchar_t* path) noexcept;
 // One line for the log. Called on the runner's threads.
 using Log = void (*)(const char* line) noexcept;
@@ -33,5 +33,9 @@ using Log = void (*)(const char* line) noexcept;
 
 // Gives the runner its imports back, and waits briefly for threads inside.
 void remove() noexcept;
+
+// Whether the imports are back and no thread of the runner is in here, so that no view
+// is in use any more. A thread that is still reading makes this false.
+[[nodiscard]] bool idle() noexcept;
 
 }  // namespace vise_textures::runner_files

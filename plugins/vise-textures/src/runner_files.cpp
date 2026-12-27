@@ -33,12 +33,14 @@ std::atomic<ReadFn> g_read{nullptr};
 std::atomic<CloseFn> g_close{nullptr};
 std::atomic<ViewOf> g_view_of{nullptr};
 std::atomic<Log> g_log{nullptr};
+// Counted before g_view_of is looked at, and idle() looks the other way round: both in
+// the one order that all threads agree on.
 std::atomic<int> g_inside{0};
 std::atomic<bool> g_installed{false};
 
 struct Inside {
-    Inside() noexcept { g_inside.fetch_add(1, std::memory_order_acq_rel); }
-    ~Inside() noexcept { g_inside.fetch_sub(1, std::memory_order_acq_rel); }
+    Inside() noexcept { g_inside.fetch_add(1); }
+    ~Inside() noexcept { g_inside.fetch_sub(1); }
     Inside(const Inside&) = delete;
     Inside& operator=(const Inside&) = delete;
 };
@@ -75,7 +77,7 @@ HANDLE WINAPI create_file(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_AT
     const DWORD error = GetLastError();
     const bool reads = (access & (GENERIC_READ | FILE_READ_DATA)) != 0u &&
                        (access & (GENERIC_WRITE | FILE_WRITE_DATA)) == 0u;
-    const ViewOf view_of = g_view_of.load(std::memory_order_acquire);
+    const ViewOf view_of = g_view_of.load();
     if (file != INVALID_HANDLE_VALUE && path != nullptr && reads && view_of != nullptr && is_pool_path(path)) {
         if (const PoolFileView* const view = view_of(path)) {
             if ((flags & FILE_FLAG_OVERLAPPED) != 0u) {
@@ -113,6 +115,9 @@ BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVER
     const PoolFileView* const view = view_of_handle(file);
     if (view == nullptr) {
         return original(file, out, bytes, done, place);
+    }
+    if (done != nullptr) {
+        *done = 0u;  // as ReadFile does before anything can fail
     }
     if (place == nullptr) {
         static std::atomic<bool> said{false};
@@ -155,7 +160,11 @@ BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVER
         static std::atomic<bool> said{false};
         log_once(said, "the runner read new texture data");
     }
-    // As Windows leaves it after such a read.
+    // As Windows leaves it after such a read. The stock part, if any, has moved the file's
+    // position only to the stock end.
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(at + got);
+    (void)SetFilePointerEx(file, position, nullptr, FILE_BEGIN);
     place->Internal = 0u;  // STATUS_SUCCESS
     place->InternalHigh = got;
     if (place->hEvent != nullptr) {
@@ -266,13 +275,14 @@ std::string install(HMODULE runner, ViewOf view_of, Log log) {
     g_read.store(reinterpret_cast<ReadFn>(g_read_import.original), std::memory_order_release);
     g_close.store(reinterpret_cast<CloseFn>(g_close_import.original), std::memory_order_release);
     g_log.store(log, std::memory_order_release);
-    g_view_of.store(view_of, std::memory_order_release);
+    g_view_of.store(view_of);
     // CreateFileW last: until it is in, the other two know no handle and only pass on.
     if (!replace(g_close_import, reinterpret_cast<void*>(&close_handle)) ||
         !replace(g_read_import, reinterpret_cast<void*>(&read_file)) ||
         !replace(g_create_import, reinterpret_cast<void*>(&create_file))) {
         restore(g_read_import, reinterpret_cast<void*>(&read_file));
         restore(g_close_import, reinterpret_cast<void*>(&close_handle));
+        g_view_of.store(nullptr);
         return "the runner's imports cannot be changed";
     }
     g_installed.store(true, std::memory_order_release);
@@ -286,13 +296,25 @@ void remove() noexcept {
     restore(g_create_import, reinterpret_cast<void*>(&create_file));
     restore(g_read_import, reinterpret_cast<void*>(&read_file));
     restore(g_close_import, reinterpret_cast<void*>(&close_handle));
-    g_view_of.store(nullptr, std::memory_order_release);
+    g_view_of.store(nullptr);
     const ULONGLONG since = GetTickCount64();
     while (g_inside.load(std::memory_order_acquire) > 0 && GetTickCount64() - since < 500u) {
         Sleep(1u);
     }
     const std::unique_lock lock(g_handles_mx);
     g_handles.clear();
+}
+
+bool idle() noexcept {
+    if (g_installed.load(std::memory_order_acquire) || g_view_of.load() != nullptr) {
+        return false;
+    }
+    {
+        // One that was on its way in when remove() stopped waiting may have come since.
+        const std::unique_lock lock(g_handles_mx);
+        g_handles.clear();
+    }
+    return g_inside.load() == 0;
 }
 
 }  // namespace vise_textures::runner_files

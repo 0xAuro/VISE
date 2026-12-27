@@ -108,6 +108,8 @@ struct FilePool {
     std::atomic<bool> opened{false};
 };
 std::vector<std::unique_ptr<FilePool>> g_file_pools;
+// Those of an earlier start() that a thread of the runner was still reading: kept.
+std::vector<std::unique_ptr<FilePool>> g_file_pools_in_use;
 std::atomic<bool> g_by_files{false};
 std::uintptr_t g_game = 0;
 std::atomic<bool> g_stop{false};
@@ -947,6 +949,15 @@ void log_runner_line(const char* line) noexcept {
     }
 }
 
+void drop_file_pools() {
+    if (!g_file_pools.empty() && !runner_files::idle()) {
+        for (auto& pool : g_file_pools) {
+            g_file_pools_in_use.push_back(std::move(pool));
+        }
+    }
+    g_file_pools.clear();
+}
+
 // Whether the runner reads the pools itself and its file calls lead here now.
 bool hook_runner_files() {
     const HMODULE runner = runner_files::find_runner();
@@ -1083,6 +1094,9 @@ void worker() {
             if (g_stop.load(std::memory_order_acquire)) {
                 return;
             }
+        }
+        if (g_stop.load(std::memory_order_acquire)) {
+            return;  // stop() opened the gate: the texture files may still be read in
         }
         if (g_file_pools.empty()) {
             runner_files::remove();
@@ -1622,7 +1636,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         g_set_fault = false;
         g_next_check = 0;
         g_pools.clear();
-        g_file_pools.clear();
+        drop_file_pools();
         g_game = target.base;
         {
             std::lock_guard<std::mutex> lock(g_log_mx);
@@ -1671,7 +1685,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     g_set_fault = false;
     g_next_check = 0;
     g_pools.clear();
-    g_file_pools.clear();
+    drop_file_pools();
     {
         std::lock_guard<std::mutex> lock(g_log_mx);
         g_log_lines.clear();
@@ -1706,16 +1720,21 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     };
     const auto start_worker = [] {
         g_stop.store(false, std::memory_order_release);
-        hook_runner_files();
         g_thread = std::thread(worker);
     };
+    // Before the texture files are read: it decides what they are made into.
+    hook_runner_files();
     const bool started = any_dgtex_header(paths);
     if (started) {
         start_worker();
     }
     stage_dgtex(paths, reader);
-    if (!started && !g_pools.empty()) {
-        start_worker();  // The files could not be opened for the first look, but could be read now
+    if (!started) {
+        if (!g_pools.empty() || !g_file_pools.empty()) {
+            start_worker();  // The files could not be opened for the first look, but could be read now
+        } else {
+            runner_files::remove();
+        }
     }
 }
 
