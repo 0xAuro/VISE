@@ -5,6 +5,7 @@
 #include "pool_io.hpp"
 #include "pool_match.hpp"
 #include "residency.hpp"
+#include "runner_files.hpp"
 #include "start_gate.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -99,6 +100,15 @@ struct PoolState {
 
 std::vector<std::unique_ptr<PoolState>> g_pools;
 EarlyOpenQueue g_early_opens;
+
+// A runner that reads the pools with file code of its own (runner_files.hpp): the
+// plans are shown to it as files, and DirectStorage is left alone. g_pools is empty then.
+struct FilePool {
+    PoolFileView view;
+    std::atomic<bool> opened{false};
+};
+std::vector<std::unique_ptr<FilePool>> g_file_pools;
+std::atomic<bool> g_by_files{false};
 std::uintptr_t g_game = 0;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_early_active{false};
@@ -896,6 +906,63 @@ void remove_ds_hooks() {
     g_early_done.store(false, std::memory_order_release);
 }
 
+// ---- pools as files -------------------------------------------------------------------------------
+const PoolFileView* file_view_of(const wchar_t* path) noexcept {
+    try {
+        wchar_t copied[kMaxPathChars]{};
+        if (!copy_pool_path(copied, kMaxPathChars, path)) {
+            return nullptr;
+        }
+        if (!g_ready.is_open()) {
+            const ULONGLONG since = GetTickCount64();
+            const bool ready = g_ready.wait(kMaxHold);
+            log_line(format("held %s for %.1f s until the texture files were read%s", narrow(copied).c_str(),
+                            static_cast<double>(GetTickCount64() - since) / 1000.0, ready ? "" : "; gave up waiting"));
+            if (!ready) {
+                return nullptr;
+            }
+        }
+        if (g_stop.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        const std::wstring normal = without_dot_segments(copied);
+        for (const auto& pool : g_file_pools) {
+            const PoolPlan& plan = pool->view.plan();
+            if (path_matches_pool(normal, plan.rel, plan.in_pack)) {
+                if (!pool->opened.exchange(true)) {
+                    log_line("the runner opened " + plan.rel + format("; it sees %u replaced texture(s)", plan.replaced));
+                }
+                return &pool->view;
+            }
+        }
+    } catch (...) {
+    }
+    return nullptr;
+}
+
+void log_runner_line(const char* line) noexcept {
+    try {
+        log_line(line);
+    } catch (...) {
+    }
+}
+
+// Whether the runner reads the pools itself and its file calls lead here now.
+bool hook_runner_files() {
+    const HMODULE runner = runner_files::find_runner();
+    if (runner == nullptr) {
+        return false;
+    }
+    const std::string error = runner_files::install(runner, &file_view_of, &log_runner_line);
+    if (!error.empty()) {
+        log_line(error + "; trying DirectStorage");
+        return false;
+    }
+    g_by_files.store(true, std::memory_order_release);
+    log_line(format("this runner reads the texture pools itself: watching its files from %.2f s", secs()));
+    return true;
+}
+
 // ---- longer chunk tables --------------------------------------------------------------------------
 bool swap_one(PoolState& pool, std::uint8_t* rec) {
     const PoolPlan& plan = pool.plan;
@@ -1010,6 +1077,18 @@ void swap_tables() {
 
 void worker() {
  try {
+    if (g_by_files.load(std::memory_order_acquire)) {
+        // The runner's own threads do the rest.
+        while (!g_ready.wait(std::chrono::milliseconds(250))) {
+            if (g_stop.load(std::memory_order_acquire)) {
+                return;
+            }
+        }
+        if (g_file_pools.empty()) {
+            runner_files::remove();
+        }
+        return;
+    }
     // Keep NORMAL priority while arming/installing hooks so the hook setup is not starved
     // by parallel .dgtex reader threads on 6-core CPUs.
     std::string error = "not tried";
@@ -1343,6 +1422,16 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
         log_line(std::move(line));
     }
 
+    const bool by_files = g_by_files.load(std::memory_order_acquire);
+    if (by_files) {
+        const std::size_t adding = std::erase_if(
+            valid, [](const NamedDgtex& file) { return file.item.action == DgtexAction::Add; });
+        if (adding != 0u) {
+            log_line(format("%zu file(s) add a texture, and with this runner textures can only be replaced; skipped",
+                            adding));
+        }
+    }
+
     std::vector<PoolPlan> plans;
     std::vector<std::string> plan_log;
     const std::string error = plan_all(valid, reader, plans, plan_log);
@@ -1351,6 +1440,19 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
     }
     if (!error.empty()) {
         log_line("doing nothing: " + error);
+        return;
+    }
+    if (by_files) {
+        for (PoolPlan& plan : plans) {
+            const std::string rel = plan.rel;
+            auto pool = std::make_unique<FilePool>();
+            if (const std::string why = PoolFileView::make(std::move(plan), pool->view); !why.empty()) {
+                log_line(rel + ": NOT changing this pool: " + why);
+                continue;
+            }
+            g_file_pools.push_back(std::move(pool));
+        }
+        log_line("applying " + std::to_string(g_file_pools.size()) + " pool(s) of texture changes");
         return;
     }
     g_pools.clear();
@@ -1520,6 +1622,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         g_set_fault = false;
         g_next_check = 0;
         g_pools.clear();
+        g_file_pools.clear();
         g_game = target.base;
         {
             std::lock_guard<std::mutex> lock(g_log_mx);
@@ -1529,8 +1632,10 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         log_line("game folder: " + narrow(game_root.wstring()));
         // Arm the DStorageGetFactory IAT hook synchronously BEFORE spawning staging/worker
         // so the game's first DirectStorage call cannot beat us.
-        std::string arm_err;
-        (void)try_arm_iat_hook_now(arm_err);
+        if (!hook_runner_files()) {
+            std::string arm_err;
+            (void)try_arm_iat_hook_now(arm_err);
+        }
         g_thread = std::thread(worker);
         g_stage_thread = std::thread([base_dir, game_root] {
             struct OpenOnExit {
@@ -1566,6 +1671,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     g_set_fault = false;
     g_next_check = 0;
     g_pools.clear();
+    g_file_pools.clear();
     {
         std::lock_guard<std::mutex> lock(g_log_mx);
         g_log_lines.clear();
@@ -1600,6 +1706,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     };
     const auto start_worker = [] {
         g_stop.store(false, std::memory_order_release);
+        hook_runner_files();
         g_thread = std::thread(worker);
     };
     const bool started = any_dgtex_header(paths);
@@ -1687,6 +1794,8 @@ void stop() {
         }
         g_set_owner = 0;
     }
+    runner_files::remove();
+    g_by_files.store(false, std::memory_order_release);
     remove_ds_hooks();
     // Wait briefly for any game thread already inside a DirectStorage detour to exit cleanly.
     const ULONGLONG drain_start = GetTickCount64();
