@@ -182,13 +182,9 @@ void Trainer::spawn_garage_copy(GarageVehicle saved, bool beside) {
     if (strip_trackers) std::erase_if(saved.mods, scarlett::is_tracker_mod_hash);
     if (saved.factory_preset) {
         const auto* base = find_catalog_vehicle_by_hash(saved.model_hash);
-        // Story presets may be missing from the catalog. Only accept those if the
-        // kit and matching preset came from the saved vehicle itself.
-        const bool captured = saved.captured.complete() && saved.captured.preset == saved.factory_preset;
-        if (!captured && (!base || !factory::find_version(base->model, saved.factory_preset))) {
-            notify("Unknown factory preset for this vehicle");
-            return;
-        }
+        const bool listed = base && factory::find_version(base->model, saved.factory_preset);
+        saved.factory_preset = garage_spawn_preset(saved, listed, spawn_versions_);
+        if (!saved.factory_preset) notify("Unverified preset. Restoring saved parts only.");
     }
     begin_vehicle_spawn_by_hash(saved.model_hash, saved.model_name, saved.name, std::nullopt, beside, saved.factory_preset);
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {

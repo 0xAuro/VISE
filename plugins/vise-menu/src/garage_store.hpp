@@ -41,6 +41,20 @@ struct GarageVehicle {
     float tank_health = 1.0f;
 };
 
+// A remembered spawn is evidence only for that exact model/preset pair.
+// Never manufacture a live capture or persist a trust flag in the garage file.
+inline uint32_t garage_spawn_preset(const GarageVehicle& car, bool listed, const auto& successful_spawns) {
+    const auto key = car.factory_preset;
+    if (!key || key == UINT32_MAX) return 0;
+    if (listed || (car.captured.complete() && car.captured.preset == key)) return key;
+    if (!car.captured.preset) {
+        for (const auto& spawn : successful_spawns) {
+            if (spawn.model == car.model_hash && spawn.preset == key) return key;
+        }
+    }
+    return 0; // No corroboration after reload: restore the saved parts only.
+}
+
 // Saved garage uses the shared 256-slot ceiling (saved_entities::kMaxEntries).
 class GarageStore : public saved_entities::Store<GarageVehicle> {
 public:

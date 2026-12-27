@@ -1,3 +1,4 @@
+#include "factory_versions.hpp"
 #include "garage_store.hpp"
 #include "prop_sets.hpp"
 #include "weapon_catalog.hpp"
@@ -230,6 +231,17 @@ void test_garage_capacity() {
     CHECK(store.entries().size() == 256);
 }
 
+void test_devils_rope_lookup() {
+    constexpr auto key = 0xD6B5257Bu;
+    const factory::Model* model = nullptr;
+    const factory::Version* version = nullptr;
+    CHECK(factory::find_version_by_preset(key, model, version));
+    CHECK(model && std::string_view(model->model) == "gauntlet4");
+    CHECK(version && version == factory::find_version("gauntlet4", key));
+    CHECK(!factory::find_version_by_preset(0, model, version));
+    CHECK(!model && !version);
+}
+
 void test_manual_preset_capture() {
     TempDirectory temp;
     GarageStore store;
@@ -297,9 +309,30 @@ void test_manual_preset_capture() {
     if (reload.entries().size() != 2) { CHECK(false); return; }
     CHECK(garage_vehicle_matches(reload.entries()[0], car));
     CHECK(garage_vehicle_matches(reload.entries()[1], other));
+
+    // The game reports zero even though this unlisted preset was fitted successfully.
+    struct Spawn { uint64_t model; uint32_t preset; };
+    car.factory_preset = other.factory_preset;
+    std::vector<Spawn> known{{car.model_hash, car.factory_preset}};
+    CHECK(garage_spawn_preset(car, false, known) == car.factory_preset);
+    CHECK(store.put(car, true));
+    CHECK(reload.load(temp.path));
+    if (reload.entries().empty()) { CHECK(false); return; }
+    const auto& restored = reload.entries().front();
+    CHECK(restored.captured.preset == 0);
+    CHECK(garage_spawn_preset(restored, false, known) == car.factory_preset);
+    known = {{car.model_hash + 1, car.factory_preset}, {car.model_hash, car.factory_preset + 1}};
+    CHECK(garage_spawn_preset(restored, false, known) == 0);
+    known.clear();
+    CHECK(garage_spawn_preset(restored, false, known) == 0);
+    CHECK(garage_vehicle_matches(restored, car));
+    CHECK(garage_spawn_preset(other, false, known) == other.factory_preset);
+    car.factory_preset = snapshot.preset;
+    CHECK(garage_spawn_preset(car, true, known) == snapshot.preset);
 }
 
 void test_garage() {
+    test_devils_rope_lookup();
     test_manual_preset_capture();
     TempDirectory temp;
     const auto path = temp.path / "vise-menu-garage.json";

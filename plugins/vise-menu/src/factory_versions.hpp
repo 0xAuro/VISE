@@ -3678,6 +3678,11 @@ inline bool find_version_by_preset(std::uint32_t key, const Model*& out_model, c
     out_model = nullptr;
     out_version = nullptr;
     if (!key) return false;
+    if (key == devils_rope.preset) {
+        out_model = find_model("gauntlet4");
+        out_version = &devils_rope;
+        return out_model != nullptr;
+    }
     for (const auto& m : models) {
         for (std::size_t i = m.first; i < m.first + m.count; ++i) {
             if (versions[i].preset == key) {
