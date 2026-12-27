@@ -266,15 +266,28 @@ native game is running. In that case, verify which process runs the VISE core.
 A bridge loaded through the native process's mod host can start VISE after the
 host begins running game scripts:
 
-1. Obtain the mapped game base from the mod host in the native child.
-2. Verify the PE identity and use a profile for that exact build. The tested
+1. Check whether the user enabled VISE for this launch before loading the
+   core. Honor the launcher's VISE setting, if it has one. If the installation
+   uses removal or renaming of the VISE XInput proxy as its disable switch,
+   also skip the bridge when that proxy is disabled. A direct bootstrap does
+   not check the proxy switch. For a manually installed standalone bridge,
+   disable the bridge in the native mod host to prevent it from starting VISE.
+2. Obtain the mapped game base from the mod host in the native child.
+3. Verify the PE identity and use a profile for that exact build. The tested
    Tequila 0.7.1 native image for GTA VI 1.0.2.1 had COFF timestamp
    `0x6AF783D4` and `SizeOfImage` `0x0B073000` (185020416 bytes).
-3. Load `vise_core.dll` from the VISE installation and call
-   `vise_core_set_game_image(base, size)` followed by
-   `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
+4. Give the native child exclusive access to its VISE log before bootstrapping.
+   Either prevent the top-level core from starting or stop it and wait for it
+   to close the log before starting the child core against the same root.
+   Alternatively, give the child its own VISE root with the required profiles,
+   plugins, and scripts. Bootstrap opens `vise.log` with truncation, so two
+   cores sharing a root can overwrite each other's output.
+5. Load `vise_core.dll` and call `vise_core_set_game_image(base, size)` followed
+   by `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
    loader lock. Keep the mapped image alive for the lifetime of the core.
-4. Verify that `vise.log` reports a matched image and a loaded Luau plugin.
+6. Record the child's bootstrap return value separately. A return value of
+   `1` means startup was accepted. Confirm the image match and Luau plugin
+   load in an intact log written only by that child.
 
 Verified manually with VISE 0.9.8 and a ViceHook script callback in Tequila
 0.7.1 with Experimental: Native PC renderer enabled. The log showed the
