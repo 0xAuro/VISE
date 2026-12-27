@@ -23,6 +23,7 @@ struct Import {
     std::array<void**, 4> slots{};
     std::size_t count = 0;
     void* original = nullptr;
+    bool left_in = false;  // remove() found another function in a slot, which may call on to ours
 };
 
 Import g_create_import;
@@ -246,12 +247,27 @@ bool replace(const Import& import, void* function) noexcept {
 }
 
 // Only where the slot still leads here: another mod may have been put in front since.
-void restore(const Import& import, void* function) noexcept {
+void restore(Import& import, void* function) noexcept {
     for (std::size_t i = 0; i < import.count; ++i) {
         if (*import.slots[i] == function) {
             set_slot(import.slots[i], import.original);
+        } else if (*import.slots[i] != import.original) {
+            import.left_in = true;
         }
     }
+}
+
+// Leads the slots of one import to `function`, or keeps it where another mod still calls
+// it from: the slot holds that mod's function then (or ours, if the mod has gone again),
+// and calling on to it from ours would never end.
+template <typename Fn>
+bool take(Import& import, const Import& found, std::atomic<Fn>& target, void* function) noexcept {
+    if (import.left_in && found.original != import.original) {
+        return true;
+    }
+    import = found;
+    target.store(reinterpret_cast<Fn>(import.original), std::memory_order_release);
+    return replace(import, function);
 }
 
 }  // namespace
@@ -267,19 +283,19 @@ std::string install(HMODULE runner, ViewOf view_of, Log log) {
     if (g_installed.load(std::memory_order_acquire)) {
         return {};
     }
-    if (!find_import(runner, "CreateFileW", g_create_import) || !find_import(runner, "ReadFile", g_read_import) ||
-        !find_import(runner, "CloseHandle", g_close_import)) {
+    Import create;
+    Import read;
+    Import close;
+    if (!find_import(runner, "CreateFileW", create) || !find_import(runner, "ReadFile", read) ||
+        !find_import(runner, "CloseHandle", close)) {
         return "the runner does not import CreateFileW, ReadFile and CloseHandle";
     }
-    g_create.store(reinterpret_cast<CreateFn>(g_create_import.original), std::memory_order_release);
-    g_read.store(reinterpret_cast<ReadFn>(g_read_import.original), std::memory_order_release);
-    g_close.store(reinterpret_cast<CloseFn>(g_close_import.original), std::memory_order_release);
     g_log.store(log, std::memory_order_release);
     g_view_of.store(view_of);
     // CreateFileW last: until it is in, the other two know no handle and only pass on.
-    if (!replace(g_close_import, reinterpret_cast<void*>(&close_handle)) ||
-        !replace(g_read_import, reinterpret_cast<void*>(&read_file)) ||
-        !replace(g_create_import, reinterpret_cast<void*>(&create_file))) {
+    if (!take(g_close_import, close, g_close, reinterpret_cast<void*>(&close_handle)) ||
+        !take(g_read_import, read, g_read, reinterpret_cast<void*>(&read_file)) ||
+        !take(g_create_import, create, g_create, reinterpret_cast<void*>(&create_file))) {
         restore(g_read_import, reinterpret_cast<void*>(&read_file));
         restore(g_close_import, reinterpret_cast<void*>(&close_handle));
         g_view_of.store(nullptr);
