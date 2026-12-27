@@ -9,6 +9,8 @@ namespace {
 
 int g_failures = 0;
 
+#ifdef _WIN32
+
 void check(bool cond, const char* expr, int line)
 {
     if (!cond) {
@@ -18,8 +20,6 @@ void check(bool cond, const char* expr, int line)
 }
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
-
-#ifdef _WIN32
 
 void dummy_target_a() {}
 void dummy_target_b() {}
