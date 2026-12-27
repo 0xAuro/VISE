@@ -3685,6 +3685,7 @@ local api = require( --[[ shared API ]] "api")
                 "[luau]\n"
                 "max_scripts = 16\n"
                 "max_source_bytes = 131072\n"
+                "mods_key = F9\n"
                 "max_storage_bytes = 131072\n",
                 encoding="utf-8",
             )
@@ -3694,6 +3695,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertTrue(rep_ok["config"]["ok"])
             self.assertEqual(rep_ok["config"]["values"]["max_scripts"], 16)
             self.assertEqual(rep_ok["config"]["values"]["max_storage_bytes"], 131072)
+            self.assertEqual(rep_ok["config"]["values"]["mods_key"], "F9")
             self.assertEqual(rep_ok["config"]["ignored_luau_keys"], [])
             limits_chk = next(c for c in rep_ok["checks"] if c["id"] == "config.luau_limits")
             self.assertEqual(limits_chk["severity"], "ok")

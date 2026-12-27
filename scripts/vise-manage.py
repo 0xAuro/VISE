@@ -110,6 +110,7 @@ LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_storage_bytes": (LUAU_MIN_STORAGE_BYTES, LUAU_MAX_STORAGE_BYTES_UPPER),
     "max_memory_bytes": (LUAU_MIN_MEMORY_BYTES, LUAU_MAX_MEMORY_BYTES_UPPER),
 }
+LUAU_SECTION_KEYS = (*LUAU_LIMIT_BOUNDS, "mods_key")
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_BUNDLE_FILES = 512
 MAX_BUNDLE_ENTRY_BYTES = 128 * 1024 * 1024
@@ -622,7 +623,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                     line_no,
                     f"unsupported section '[{section}]'",
                     f"Remove unsupported section '[{section}]'. vise.ini accepts [vise] for core "
-                    "settings, [luau] for " + ", ".join(LUAU_LIMIT_BOUNDS)
+                    "settings, [luau] for " + ", ".join(LUAU_SECTION_KEYS)
                     + ", [dev_bridge] and [tracer].",
                 )
             continue
@@ -675,7 +676,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
         if key == "overlay_enabled":
             key = "enable_overlay"
-        if active_section == "luau" and key not in LUAU_LIMIT_BOUNDS:
+        if active_section == "luau" and key not in LUAU_SECTION_KEYS:
             suggestion = _suggest_vise_ini_key(raw_key)
             result.ignored_luau_keys.append(
                 {
@@ -825,6 +826,9 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config[key] = value
+        elif active_section == "luau" and key == "mods_key":
+            # The plugin resolves the name with the same table as vise.input.is_down.
+            result.config[key] = value
         elif key in LUAU_LIMIT_BOUNDS:
             min_v, max_v = LUAU_LIMIT_BOUNDS[key]
             if re.fullmatch(r"[+-]?\d+", value):
@@ -6108,11 +6112,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     for ignored in cfg_result.ignored_luau_keys:
         if ignored["core_key"]:
-            fix = f"Move '{ignored['key']}' under [vise]; [luau] only takes {', '.join(LUAU_LIMIT_BOUNDS)}."
+            fix = f"Move '{ignored['key']}' under [vise]; [luau] only takes {', '.join(LUAU_SECTION_KEYS)}."
         elif ignored["suggestion"]:
             fix = f"Replace '{ignored['key']}' with '{ignored['suggestion']}' under [luau]."
         else:
-            fix = f"Remove '{ignored['key']}'; [luau] only takes {', '.join(LUAU_LIMIT_BOUNDS)}."
+            fix = f"Remove '{ignored['key']}'; [luau] only takes {', '.join(LUAU_SECTION_KEYS)}."
         add_check(
             f"config.vise_ini.ignored_luau_key.{ignored['key']}",
             "warn",

@@ -86,9 +86,17 @@ its own key with `UI.open_with`.
 
 The scripts' kits tell each other their lists on the `vise.ui_kit.mods` event,
 and one of them shows the page. A script that is unloaded or reloaded leaves
-the list. `UI.mods()` returns the names; `UI.open_mods()` opens the page from
-your own code; `UI.mods_key` and `UI.mods_pad` change the keys (set them
-before the first `UI.register`, the same in every script).
+the list. `UI.mods()` returns the names and `UI.open_mods()` opens the page from
+your own code.
+
+Players can [set a shared keyboard default](../getting-started.md) with
+`mods_key = F9` under `[luau]` in `vise.ini` and restart. Use one key name
+accepted by `vise.input.is_down`, such as `F9` or `HOME`. The kit reads
+`vise.input.mods_key()` when loaded and falls back to **F7** for an absent
+or unknown name or an older plugin. The pad shortcut stays **LB + RB**.
+
+A script can still override `UI.mods_key` and `UI.mods_pad` before its first
+`UI.register`. Prefer the shared default because any script can host the list.
 
 ## Examples
 

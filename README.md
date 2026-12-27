@@ -101,7 +101,7 @@ On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods),
 | Action | Keyboard | Controller (Xbox / PlayStation DualSense) |
 | :--- | :--- | :--- |
 | **Open / Close VISE Menu** | `Insert` *(fresh installs)* or `F4` *(upgrades)* | `LB / L1 + D-Pad Right` or `RB + D-Pad Left` *(customizable)* |
-| **Shared Mods Hub (UI Kit)** | `F10` | `LB + RB` / `L1 + R1` |
+| **Shared Mods Hub (UI Kit)** | `F7` | `LB + RB` / `L1 + R1` |
 | **In-Game Native Console** | `~` *(enable `vise-console.asi`)* | — |
 | **Navigate** | `Arrow Keys` or `Numpad 8 / 2 / 4 / 6` | `D-Pad` / `Left Stick` |
 | **Select / Toggle** | `Enter` or `Numpad 5` | `A` / `Cross` |

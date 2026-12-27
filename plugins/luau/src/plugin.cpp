@@ -2912,6 +2912,7 @@ private:
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
+    static int input_mods_key(lua_State*);
     static int input_is_key_down(lua_State*);
     static int input_is_down(lua_State*);
     static int input_just_pressed(lua_State*);
@@ -4138,7 +4139,9 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "memory");
 
-    lua_createtable(vm, 0, 10);
+    lua_createtable(vm, 0, 11);
+    lua_pushcfunction(vm, input_mods_key, "vise.input.mods_key");
+    lua_setfield(vm, -2, "mods_key");
     lua_pushcfunction(vm, input_is_key_down, "vise.input.is_key_down");
     lua_setfield(vm, -2, "is_key_down");
     lua_pushcfunction(vm, input_is_down, "vise.input.is_down");
@@ -10365,6 +10368,7 @@ struct Runtime {
     ModuleFingerprintCache module_fingerprints;
     std::optional<vise::luau::PackageWatch> packages;
     vise::luau::LuauLimits limits;
+    std::string mods_key;
     std::map<std::u8string, WatchedScript> watched;
     std::set<std::u8string> package_slot_reported;
     std::set<std::u8string> flat_slot_reported;
@@ -10373,6 +10377,16 @@ struct Runtime {
     std::shared_ptr<DevBridgeState> dev_bridge = std::make_shared<DevBridgeState>();
     std::map<std::u8string, bool> package_oversized_reported;
 };
+
+int Script::input_mods_key(lua_State* vm)
+{
+    const auto* runtime = script(vm).runtime_;
+    if (runtime && !runtime->mods_key.empty())
+        lua_pushlstring(vm, runtime->mods_key.data(), runtime->mods_key.size());
+    else
+        lua_pushnil(vm);
+    return 1;
+}
 
 // A file's extension in lower case, dot included.
 std::string lowercase_extension(const std::filesystem::path& file)
@@ -19339,8 +19353,8 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
         if (scripts_missing && !packages_present)
             return VISE_ERR_INVALID_ARG;
 
-        const vise::luau::LuauLimits limits =
-            vise::luau::load_luau_limits_for_scripts_dir(path);
+        auto config = vise::luau::load_luau_config_for_scripts_dir(path);
+        const auto& limits = config.limits;
         // Build every piece in local state first: a failure here must leave the
         // runtime unregistered so the host can retry the whole call.
         vise::luau::DirectoryWatch directory_watch(path, limits.max_scripts,
@@ -19384,6 +19398,7 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
         directory_watch.set_shadowed_names(shadowed_flat);
 
         runtime->limits = limits;
+        runtime->mods_key = std::move(config.mods_key);
         runtime->queued_storage.set_max_bytes(limits.max_storage_bytes);
         runtime->directory.emplace(std::move(directory_watch));
         runtime->packages = std::move(packages);
