@@ -13491,6 +13491,7 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     // 2) Simulate another GC move right before UnregisterObject (without any
     //    intervening refresh): UnregisterObject(home_final) must still clear phone_home!
     init_home(home_final, kGcTag);
+    g_fake.phone_bound_object = home_final; // the game's handle follows the move
     uint64_t unreg_args[1] = {reinterpret_cast<uint64_t>(home_final)};
     void* unreg_cell[1] = {unreg_args};
     game_ui_phone_unregister_object(unreg_cell, nullptr);
@@ -13504,6 +13505,33 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     void* reg2_cell[1] = {reg2_args};
     game_ui_phone_register_object(reg2_cell, nullptr);
     CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_final) + 8u);
+
+    // 4) Reopening the phone at once: the new home registers before the old one
+    //    unregisters. The late unregister of the old home (home_final) must not
+    //    clear the new one (home_new), which the game still has bound.
+    init_home(home_new, kGcTag);
+    g_fake.phone_bound_object = home_new;
+    uint64_t reopen_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_new)};
+    void* reopen_cell[1] = {reopen_args};
+    game_ui_phone_register_object(reopen_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_new) + 8u);
+    game_ui_phone_unregister_object(unreg_cell, nullptr); // home_final, late
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_new) + 8u);
+    CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 1);
+
+    // 5) The same, and the new home has moved since it registered.
+    init_home(home_old, kGcTag);
+    std::memset(home_new, 0, sizeof(home_new));
+    g_fake.phone_bound_object = home_old;
+    game_ui_phone_unregister_object(unreg_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_old) + 8u);
+
+    // 6) Its own unregister still closes it, also once nothing is bound any more.
+    g_fake.phone_bound_object = nullptr;
+    uint64_t close_args[1] = {reinterpret_cast<uint64_t>(home_old)};
+    void* close_cell[1] = {close_args};
+    game_ui_phone_unregister_object(close_cell, nullptr);
+    CHECK(runtime.phone_home.load() == 0u);
 
     game_ui_set_phone_ready(runtime, false);
     return true;

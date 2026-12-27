@@ -6985,6 +6985,8 @@ bool phone_read_vm_class(uint64_t object, uint64_t& klass) noexcept;
 bool phone_read_vm_type(uint64_t object, uint32_t& type) noexcept;
 uint64_t phone_resolve_home_unchecked(GameUiRuntime& runtime) noexcept;
 uint64_t phone_resolve_home(GameUiRuntime& runtime, bool holds_ui_lock) noexcept;
+uint64_t phone_bound_home(GameUiRuntime& runtime) noexcept;
+void phone_update_moved_home(GameUiRuntime& runtime, uint64_t old_home, uint64_t new_home) noexcept;
 bool phone_home_class_ok(uint64_t home) noexcept;
 
 bool phone_call_blocks_sms(const GameUiRuntime& runtime) noexcept
@@ -7263,8 +7265,22 @@ void phone_unregister_checked(void* user)
         phone_call_on_unregister(*call.runtime, args[0]);
         return;
     }
-    if (home == 0u || (args[0] != home - 8u && read_fallback_type() != phone_class_home))
+    if (home == 0u)
         return;
+    if (args[0] != home - 8u) {
+        if (read_fallback_type() != phone_class_home)
+            return;
+        // Either the GC moved the current home, or this is an older one closing
+        // late: reopening the phone at once registers the new home before the
+        // old one unregisters. The game knows which home is bound now, so a
+        // different live one stays.
+        const uint64_t live = phone_bound_home(*call.runtime);
+        if (live != 0u && live - 8u != args[0]) {
+            if (live != home)
+                phone_update_moved_home(*call.runtime, home, live);
+            return;
+        }
+    }
     phone_lifecycle_on_home_unregister(*call.runtime);
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
@@ -10809,6 +10825,16 @@ uint64_t phone_resolve_home(GameUiRuntime& runtime, bool holds_ui_lock) noexcept
     if (root.bound || runtime.phone_home_bound_seen.load(std::memory_order_acquire))
         return 0u;
     return cached;
+}
+
+// The field base (+8) of the UiHomeScreen the game has bound now, or 0 when it
+// has none or can't be asked. Caller must not hold the UI lock.
+uint64_t phone_bound_home(GameUiRuntime& runtime) noexcept
+{
+    if (!runtime.game.phone_binding_registry || !runtime.game.phone_resolve_ui_handle)
+        return 0u;
+    PhoneBindingRoot root{&runtime, 0u, 0u, phone_name_home, phone_class_home, false, false};
+    return lookup_phone_binding(root) && root.object != 0u ? root.object + 8u : 0u;
 }
 
 uint64_t phone_contacts_object(GameUiRuntime& runtime, uint32_t thread) noexcept
