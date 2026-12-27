@@ -8254,8 +8254,31 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(word(app, 0x50) == target.header_label_hash && word(chat, 16) == 5);
     CHECK(word(app, 0x58) == 22 && word(inbox, 16) == 1);
     CHECK(peek() == Event{} && peek() == Event{});
-    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 56), 8) == target.conv_id);
-    CHECK(!ptr(rows, 56)[0x46]);
+    // Each conversation lands on top of the list, above the game's own row.
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == target.conv_id);
+    CHECK(word(ptr(rows, 48), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(ptr(rows, 56) == row && word(row, 8) == 100u);
+    CHECK(!ptr(rows, 40)[0x46]);
+    // A new text raises its conversation. A quiet tick moves nothing.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Newer", true, 11) == VISE_OK);
+    const auto appended = g_fake.phone_appended_calls, cleared = g_fake.phone_cleared_calls;
+    CHECK(peek() == Event{});
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(word(ptr(rows, 48), 8) == target.conv_id && ptr(rows, 56) == row);
+    CHECK(g_fake.phone_cleared_calls == cleared + 1 && g_fake.phone_appended_calls == appended + 3);
+    CHECK(peek() == Event{} && peek() == Event{});
+    CHECK(word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(g_fake.phone_cleared_calls == cleared + 1 && g_fake.phone_appended_calls == appended + 3);
+    // The game fills a reopened list with its own rows only. The conversation
+    // with the newest text is back on top, though it was created first.
+    put(rows, 8, 1u);
+    put(inbox, 16, 1u);
+    put(rows, 40, row);
+    put(rows, 48, nullptr);
+    put(rows, 56, nullptr);
+    CHECK(peek() == Event{} && peek() == Event{});
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(word(ptr(rows, 48), 8) == target.conv_id && ptr(rows, 56) == row);
     CHECK(!peek({focus, 1, target.conv_id})[0]);
     CHECK(runtime.phone_messenger_active_conv.load() == target.conv_id);
     for (uint32_t i = 0; i < 3; ++i) {
@@ -8273,9 +8296,39 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == 1);
     CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == -1);
     CHECK(peek(back) == back && !runtime.phone_messenger_active_conv.load());
+    // Back in the list, another custom conversation can be picked at once: the
+    // script gets one of its own conversations again, which it needs to open the
+    // chat screen, and never hears of ours.
+    CHECK(app[0x69] == 0u);
+    runtime.published_phone_messenger[0] = true;
+    const uint32_t first_conv = runtime.phone_messenger_threads[0].conv_id;
+    constexpr uint32_t focus_lost = 0xDA4D50F6u;
+    CHECK(peek({focus, 0, first_conv}) == Event{focus, 2, 100u} && app[0x69] == 1u);
+    CHECK(runtime.phone_messenger_focused_conv.load() == first_conv);
+    // The one the player saw last is given back as the script knew it.
+    CHECK(peek({focus, 7, 100u}) == Event{focus, 7, 100u});
+    CHECK(runtime.phone_messenger_focused_conv.load() == 0u);
+    CHECK(peek({focus, 0, first_conv}) == Event{focus, 7, 100u});
+    CHECK(!peek({focus_lost, 7, 100u})[0]); // late, it would drop the selection
+    CHECK(!peek({focus_lost, 0, first_conv})[0]);
+    CHECK(peek({focus_lost, 7, 100u}) == Event{focus_lost, 7, 100u});
+    // With no conversation of the game's in the list, the focus stays hidden.
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    CHECK(peek({focus, 0, first_conv}) == Event{} && word(inbox, 16) == 2);
+    CHECK(runtime.phone_messenger_focused_conv.load() == first_conv);
+    put(rows, 8, 3u);
+    put(inbox, 16, 3u);
+    // Another custom row, maybe from another mod, stands on the same one.
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 7, 100u});
+    CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
+    CHECK(!peek({focus_lost, 1, target.conv_id})[0]);
+    // A focus elsewhere is not taken for a conversation.
+    CHECK(peek({focus, 3, 4242u}) == Event{focus, 3, 4242u});
+    CHECK(runtime.phone_messenger_stock_conv == 100u);
     peek();
     CHECK(!g_fake.phone_peek_has_event && !game_ui_phone_messenger_poll_open(runtime, 22));
-    CHECK(!peek({focus, 1, GameUiRuntime::first_phone_messenger_id})[0]);
+    CHECK(peek({focus, 1, GameUiRuntime::first_phone_messenger_id}) == Event{focus, 7, 100u});
     CHECK(peek({select, 0, accept}) == Event{select, 0, accept});
     CHECK(game_ui_phone_messenger_poll_open(runtime, 11));
     CHECK(!runtime.phone_messenger_threads[0].unread);

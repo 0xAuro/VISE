@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Custom Conversations in Messages (`core/`, #554):** the conversation with the newest text now stands at the top of the Messages list instead of the bottom, and one custom conversation opens after another without going through one of the game's own first.
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
 - **Frame Generation Stutter Under `frame_gen_compat = auto` (`core/`):** routes the Pause Menu `VISE Plugins` / `VISE Settings` overlay through `vise-menu`'s external D3D11 overlay when DX12 hooking is skipped, and stops built-in Pause Menu entries from forcing an in-process DX12 `Present()` hook on Tequila/VODKA with DLSS/FSR Frame Generation active.
 - **VISE Manager Windows Self-Update Helper (`tools/vise-manager/`):** strips `\\?\` verbatim UNC prefixes from the helper working directory, fixes locale-dependent `tasklist /FO CSV` PID waiting, replaces conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` flags so no stalled CMD window opens, logs `robocopy` errors, and ensures the process exits cleanly so `VISE-Manager.exe` can be replaced.

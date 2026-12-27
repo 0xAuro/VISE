@@ -600,6 +600,7 @@ constexpr uint64_t messenger_response_uid = 0x08u;
 constexpr uint64_t messenger_response_text = 0x10u;
 constexpr uint64_t messenger_response_raw = 0x18u;
 constexpr uint64_t messenger_accept_visible = 0x69u;
+constexpr uint64_t messenger_row_unread = 0x46u;
 constexpr uint64_t messenger_app_script_offset = 0x3BCEF8u;
 constexpr uint64_t messenger_response_script_offset = 0x2F9670u;
 constexpr uint32_t phone_social_name = 0xAFA03EAFu;
@@ -10800,6 +10801,61 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
     report(runtime, line);
 }
 
+// Moves a conversation to the top of the Messages list, where the game shows
+// its own newest texts. The view only learns of rows appended at the end, so,
+// as in the home grid, it sees an empty list and then one append for each row.
+void raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t conv_id)
+{
+    PhoneContactList list{};
+    if (!runtime.game.phone_notify_cleared || !refresh_phone_messenger_list(runtime, thread, list))
+        return;
+    uint32_t index = 0u;
+    while (index < list.count && phone_messenger_row(list, index).conv_id != conv_id)
+        ++index;
+    if (index == 0u || index >= list.count)
+        return;
+
+    const auto element = [&list](uint32_t at) {
+        return list.storage + phone_array_elements + static_cast<uint64_t>(at) * 8u;
+    };
+    uint64_t raised = 0u;
+    if (!phone_read(element(index), raised) || !raised)
+        return;
+    // Nothing allocates between these stores, so the row cannot be collected.
+    for (uint32_t i = index; i > 0u; --i) {
+        uint64_t above = 0u;
+        if (!phone_read(element(i - 1u), above) ||
+            !phone_store_item(runtime, list.storage, i, reinterpret_cast<void*>(above)))
+            return;
+    }
+    if (!phone_store_item(runtime, list.storage, 0u, reinterpret_cast<void*>(raised)))
+        return;
+
+    const uint32_t count = list.count;
+    uint32_t changes = list.changes;
+    phone_write(list.list + phone_list_count, 0u);
+    phone_write(list.list + phone_list_changes, ++changes);
+    if (!phone_notify_one(runtime, runtime.game.phone_notify_cleared, list.field)) {
+        phone_write(list.list + phone_list_count, count);
+        return;
+    }
+    for (uint32_t shown = 1u; shown <= count; ++shown) {
+        // A notify can allocate, and a collection can move the list.
+        if (!refresh_phone_messenger_list(runtime, thread, list))
+            return;
+        phone_write(list.list + phone_list_count, shown);
+        phone_write(list.list + phone_list_changes, ++changes);
+        if (!phone_notify_appended(runtime, list.field)) {
+            phone_write(list.list + phone_list_count, count);
+            return;
+        }
+    }
+    char line[120] = {};
+    std::snprintf(line, sizeof(line), "game ui phone: messenger row raised id=0x%08X from=%u count=%u",
+                  conv_id, index, count);
+    report(runtime, line);
+}
+
 void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
 {
     const uint64_t object = phone_messenger_object(runtime, thread);
@@ -10821,6 +10877,7 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
         }
     }
 
+    GameUiRuntime::PhoneMessengerThread* missing = nullptr;
     for (auto& entry : runtime.phone_messenger_threads) {
         if (entry.conv_id == 0u)
             continue;
@@ -10843,14 +10900,18 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
             return;
         }
         if (!present) {
-            if (stock_source.object)
-                append_phone_messenger_row(runtime, thread, list, stock_source, entry);
-            return;
+            // The list starts again with the game's own rows each time it opens.
+            // Add the oldest text first: the newest one ends on top.
+            if (!missing || entry.text_order < missing->text_order)
+                missing = &entry;
+            continue;
         }
         if (entry.rendered_header != entry.header_label_hash ||
             entry.rendered_body != entry.body_label_hash ||
             entry.rendered_unread != entry.unread ||
             entry.rendered_picture != entry.picture_key) {
+            const bool new_text = entry.unread != 0u && (entry.rendered_unread == 0u ||
+                                                       entry.rendered_body != entry.body_label_hash);
             phone_write(found_row.object + 0x0Cu, entry.header_label_hash);
             phone_write(found_row.object + 0x18u, entry.body_label_hash);
             phone_write(found_row.object + 0x28u, entry.picture_key);
@@ -10863,8 +10924,14 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
             entry.rendered_body = entry.body_label_hash;
             entry.rendered_picture = entry.picture_key;
             entry.rendered_unread = entry.unread;
+            if (new_text)
+                raise_phone_messenger_row(runtime, thread, entry.conv_id);
             return;
         }
+    }
+    if (missing && stock_source.object) {
+        append_phone_messenger_row(runtime, thread, list, stock_source, *missing);
+        raise_phone_messenger_row(runtime, thread, missing->conv_id);
     }
 }
 
@@ -11718,6 +11785,60 @@ void note_contacts_bridge_pointer(GameUiRuntime& runtime, uint64_t record,
     report(runtime, line);
 }
 
+bool phone_messenger_custom_conv(uint32_t conv_id) noexcept
+{
+    return conv_id >= GameUiRuntime::first_phone_messenger_id &&
+           conv_id < GameUiRuntime::first_phone_messenger_id +
+                         GameUiRuntime::phone_messenger_max_threads;
+}
+
+// The script opens the chat screen only while one of its own conversations is
+// selected, and drops that selection when a chat closes. Finds the one to give
+// it back while a custom row has the focus: the last it was told about if it is
+// still listed, else a conversation already read.
+bool phone_messenger_stock_selection(GameUiRuntime& runtime, uint32_t& index,
+                                     uint32_t& conv_id) noexcept
+{
+    PhoneContactList list{};
+    if (!refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
+        return false;
+    uint32_t found = 0u;
+    bool found_read = false;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        const auto row = phone_messenger_row(list, i);
+        if (!row.object || !row.conv_id || phone_messenger_custom_conv(row.conv_id))
+            continue;
+        if (row.conv_id == runtime.phone_messenger_stock_conv) {
+            index = runtime.phone_messenger_stock_index;
+            conv_id = row.conv_id;
+            return true;
+        }
+        uint8_t unread = 0u;
+        const bool read = phone_read(row.object + messenger_row_unread, unread) && !unread;
+        if (!found || (read && !found_read)) {
+            found = row.conv_id;
+            found_read = read;
+            index = i;
+        }
+    }
+    conv_id = found;
+    return found != 0u;
+}
+
+void note_phone_messenger_stock_focus(GameUiRuntime& runtime, const PhoneUiEvent& event) noexcept
+{
+    PhoneContactList list{};
+    if (!event.hash || !refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
+        return;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        if (phone_messenger_row(list, i).conv_id == event.hash) {
+            runtime.phone_messenger_stock_index = event.index;
+            runtime.phone_messenger_stock_conv = event.hash;
+            return;
+        }
+    }
+}
+
 void phone_contact_peek_checked(void* user)
 {
     auto& call = *static_cast<PhoneContactPeek*>(user);
@@ -11790,6 +11911,21 @@ void phone_contact_peek_checked(void* user)
                 runtime.phone_messenger_focused_conv.store(event.hash, std::memory_order_release);
                 runtime.phone_messenger_active_conv.store(0u, std::memory_order_release);
                 runtime.phone_messenger_focused_reply.store(0u, std::memory_order_release);
+                // Leaving a custom chat hides Accept, and the script never sees
+                // the focus of this row.
+                set_messenger_accept_visible(runtime, 1u);
+                uint32_t stock_index = 0u;
+                uint32_t stock_conv = 0u;
+                if (phone_messenger_stock_selection(runtime, stock_index, stock_conv)) {
+                    phone_write(call.record, event.type);
+                    phone_write(call.record + 4u, stock_index);
+                    phone_write(call.record + 8u, stock_conv);
+                }
+                char line[160] = {};
+                std::snprintf(line, sizeof(line),
+                              "game ui phone: messenger focus id=0x%08X stands on stock=0x%08X index=%u",
+                              event.hash, stock_conv, stock_index);
+                report(runtime, line);
             } else if (event.type == phone_event_focus_lost) {
                 uint32_t expected = event.hash;
                 runtime.phone_messenger_focused_conv.compare_exchange_strong(
@@ -11848,8 +11984,17 @@ void phone_contact_peek_checked(void* user)
                 }
             } else if (event.type == phone_event_focus) {
                 runtime.phone_messenger_focused_conv.store(0u, std::memory_order_release);
+            } else if (event.type == phone_event_focus_lost &&
+                       event.hash == runtime.phone_messenger_stock_conv) {
+                // The view can report the row it left after the one it entered.
+                phone_write(call.record, uint32_t{0});
+                phone_write(call.record + 4u, uint32_t{0});
+                phone_write(call.record + 8u, uint32_t{0});
+                return;
             }
         }
+        if (event.type == phone_event_focus)
+            note_phone_messenger_stock_focus(runtime, event);
     }
     if (!has_event && !runtime.phone_disabled.load(std::memory_order_acquire)) {
         const uint32_t m_thread = phone_contact_thread(runtime);
@@ -23455,6 +23600,7 @@ vise_status_t game_ui_phone_messenger_upsert(GameUiRuntime& runtime, uint32_t co
             entry.msgs[GameUiRuntime::phone_messenger_max_msgs - 1u] = {msg_hash, outgoing};
         }
         ++entry.chat_generation;
+        entry.text_order = ++runtime.phone_messenger_text_count;
         entry.active = true;
     }
     return VISE_OK;
