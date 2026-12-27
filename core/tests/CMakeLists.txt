@@ -563,6 +563,17 @@ endif()
 add_test(NAME vise.core.readable_memory COMMAND vise_readable_memory_tests)
 set_tests_properties(vise.core.readable_memory PROPERTIES TIMEOUT 15)
 
+add_executable(vise_game_input_pad_tests game_input_pad_tests.cpp)
+target_link_libraries(vise_game_input_pad_tests PRIVATE vise::offline_core)
+target_compile_features(vise_game_input_pad_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_game_input_pad_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_game_input_pad_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.game_input_pad COMMAND vise_game_input_pad_tests)
+set_tests_properties(vise.core.game_input_pad PROPERTIES TIMEOUT 15)
+
 add_custom_target(vise_core_tests DEPENDS
     vise_core_reliability_tests
     vise_program_task_cache_tests
@@ -599,6 +610,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_mod_package_tests
     vise_bink_skip_tests
     vise_readable_memory_tests
+    vise_game_input_pad_tests
 )
 if(TARGET vise_mapped_image_tests)
     add_dependencies(vise_core_tests vise_mapped_image_tests)
