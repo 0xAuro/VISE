@@ -358,6 +358,15 @@ constexpr SymbolSpec page_symbols[] = {
      "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"},
 };
 
+// AlertManager::Update (0xCAC2C0): runs every frame on the title UI thread even
+// while gameplay scripts are paused under an open alert page, letting off-thread
+// page_close / page_update calls drain on the very next frame.
+constexpr uint32_t page_alert_tick_rva = 0xCAC2C0u;
+constexpr SymbolSpec page_alert_tick_symbol = {
+    "page.alert_tick", page_alert_tick_rva,
+    "41 57 41 56 41 54 56 57 55 53 48 81 EC E0 00 00 00",
+};
+
 // DOES_TEXT_LABEL_EXIST's body: the title's text lock around its lookup, so
 // a label slot can be checked against the title's own texts before first use.
 constexpr uint32_t text_exists_rva = 0x1CD5270u;
@@ -2054,9 +2063,11 @@ private:
 
 std::atomic<void*> g_text_original{nullptr};
 std::atomic<void*> g_button_original{nullptr};
+std::atomic<void*> g_alert_tick_original{nullptr};
 
 using TextLookupFn = void* (*)(void*, uint32_t, uint8_t, void*);
 using ButtonEventFn = void (*)(void*, void*);
+using AlertTickFn = void (*)(void*);
 
 struct LongTextProbe {
     const char* source = nullptr;
@@ -3871,15 +3882,84 @@ vise_status_t page_show_impl(
     return VISE_OK;
 }
 
-vise_status_t page_close_impl(GameUiRuntime& runtime, uint64_t handle) noexcept
-{
-    if (handle == 0u)
-        return VISE_ERR_INVALID_ARG;
-    if (!runtime.thread_ready || !runtime.thread_ready())
-        return VISE_ERR_UNAVAILABLE;
-    if (!runtime.page_ready.load(std::memory_order_acquire))
-        return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+constexpr std::size_t max_pending_page_ops = 64u;
+constexpr std::size_t alert_manager_mutex_owner_offset = 0x20Cu;
 
+void clear_pending_page_ops(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.page_ops_mutex);
+    runtime.pending_page_ops.clear();
+    runtime.has_pending_page_ops.store(false, std::memory_order_release);
+}
+
+bool enqueue_pending_page_op(GameUiRuntime& runtime, GameUiRuntime::PendingPageOp op) noexcept
+{
+    try {
+        std::lock_guard<std::mutex> guard(runtime.page_ops_mutex);
+        auto& q = runtime.pending_page_ops;
+        if (op.kind == GameUiRuntime::PendingPageOp::Kind::close) {
+            // A close supersedes any earlier queued update or duplicate close for this handle.
+            q.erase(std::remove_if(q.begin(), q.end(),
+                                   [h = op.handle](const GameUiRuntime::PendingPageOp& e) {
+                                       return e.handle == h;
+                                   }),
+                    q.end());
+        } else {
+            // Keep at most one pending update per handle; drop updates after a queued close.
+            for (const auto& existing : q) {
+                if (existing.handle == op.handle &&
+                    existing.kind == GameUiRuntime::PendingPageOp::Kind::close)
+                    return true;
+            }
+            for (auto& existing : q) {
+                if (existing.handle == op.handle) {
+                    existing = std::move(op);
+                    runtime.has_pending_page_ops.store(true, std::memory_order_release);
+                    return true;
+                }
+            }
+        }
+        if (q.size() >= max_pending_page_ops)
+            return false;
+        q.push_back(std::move(op));
+        runtime.has_pending_page_ops.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+struct AlertMutexProbe {
+    GameUiGame* game = nullptr;
+    bool unlocked = false;
+};
+
+void alert_mutex_probe_thunk(void* user)
+{
+    auto& probe = *static_cast<AlertMutexProbe*>(user);
+    if (!probe.game || !probe.game->alert_manager)
+        return;
+    void* const manager = probe.game->alert_manager();
+    if (!manager)
+        return;
+    uint32_t owner_tid = 0u;
+    std::memcpy(&owner_tid,
+                static_cast<const uint8_t*>(manager) + alert_manager_mutex_owner_offset,
+                sizeof(owner_tid));
+    probe.unlocked = (owner_tid == 0xFFFFFFFFu);
+}
+
+bool alert_manager_mutex_is_unlocked(GameUiRuntime& runtime) noexcept
+{
+    if (runtime.image_base == 0u)
+        return true; // Unit-test fakes use compact sentinel manager structs.
+    AlertMutexProbe probe{&runtime.game, false};
+    const auto fault = invoke_guarded(alert_mutex_probe_thunk, &probe);
+    return !fault.faulted && probe.unlocked;
+}
+
+vise_status_t execute_page_close_on_title_thread(GameUiRuntime& runtime, uint64_t handle) noexcept
+{
     // A hot reload clears the tracking map while the title still owns the
     // alert. Close must be idempotent: always ask the title to remove the
     // handle, and only report failure when the manager is gone.
@@ -3902,47 +3982,22 @@ vise_status_t page_close_impl(GameUiRuntime& runtime, uint64_t handle) noexcept
     return call.removed ? VISE_OK : VISE_ERR_UNAVAILABLE;
 }
 
-vise_status_t page_update_impl(
+vise_status_t execute_page_update_on_title_thread(
     GameUiRuntime& runtime,
     uint64_t handle,
-    const char* heading,
-    const char* body,
-    bool replace_buttons = false,
-    const char* const* buttons = nullptr,
-    uint32_t button_count = 0u) noexcept
+    uint32_t heading_hash,
+    const char* body_text,
+    bool replace_buttons,
+    const AlertButtonConfig* buttons_cfg) noexcept
 {
-    if (handle == 0u)
-        return VISE_ERR_INVALID_ARG;
-    if (!runtime.thread_ready || !runtime.thread_ready())
-        return VISE_ERR_UNAVAILABLE;
-    if (!runtime.page_ready.load(std::memory_order_acquire))
-        return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
-
     PageEntry page{};
     if (!PageEvents::instance().find(handle, page))
         return VISE_ERR_NOT_FOUND;
-    uint32_t heading_hash = page.heading;
+    if (heading_hash == 0u)
+        heading_hash = page.heading;
 
-    std::string body_text;
-    if (!read_page_text(body, body_text) || body_text.empty())
-        return VISE_ERR_INVALID_ARG;
-    if (heading && heading[0]) {
-        std::string heading_text;
-        if (!read_text(heading, heading_text) || heading_text.empty())
-            return VISE_ERR_INVALID_ARG;
-        heading_hash = TextHook::instance().add(heading_text);
-        if (heading_hash == 0u)
-            return VISE_ERR_OUT_OF_MEMORY;
-    }
-
-    // The title's alert_update accepts only heading and body. Push first so
-    // invalid labels or a refused replacement leave the original page intact.
     if (replace_buttons) {
-        AlertButtonConfig config{};
-        const auto status = page_labels(config, buttons, button_count);
-        if (status != VISE_OK)
-            return status;
-        PagePushCall push{&runtime.game, heading_hash, body_text.c_str(), &config,
+        PagePushCall push{&runtime.game, heading_hash, body_text, buttons_cfg,
                           page.priority, page.background, 0u};
         if (invoke_guarded(page_push_thunk, &push).faulted) {
             runtime.page_ready.store(false, std::memory_order_release);
@@ -3966,17 +4021,90 @@ vise_status_t page_update_impl(
     call.game = &runtime.game;
     call.handle = page.live;
     call.heading = heading_hash;
-    call.body = body_text.c_str();
+    call.body = body_text;
     call.update = true;
     const auto fault = invoke_guarded(page_handle_thunk, &call);
     if (fault.faulted) {
         runtime.page_ready.store(false, std::memory_order_release);
         report(runtime,
-                       "game ui: page update faulted; pages are off until the game restarts");
+               "game ui: page update faulted; pages are off until the game restarts");
         return VISE_ERR_INTERNAL;
     }
     PageEvents::instance().update(handle, heading_hash, page.live);
     return VISE_OK;
+}
+
+vise_status_t page_close_impl(GameUiRuntime& runtime, uint64_t handle) noexcept
+{
+    if (handle == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.page_ready.load(std::memory_order_acquire))
+        return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    if (!runtime.thread_ready || !runtime.thread_ready()) {
+        GameUiRuntime::PendingPageOp op{};
+        op.kind = GameUiRuntime::PendingPageOp::Kind::close;
+        op.handle = handle;
+        return enqueue_pending_page_op(runtime, std::move(op)) ? VISE_OK : VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    game_ui_drain_pending_page_ops(runtime, false);
+    return execute_page_close_on_title_thread(runtime, handle);
+}
+
+vise_status_t page_update_impl(
+    GameUiRuntime& runtime,
+    uint64_t handle,
+    const char* heading,
+    const char* body,
+    bool replace_buttons = false,
+    const char* const* buttons = nullptr,
+    uint32_t button_count = 0u) noexcept
+{
+    if (handle == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.page_ready.load(std::memory_order_acquire))
+        return runtime.page_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+
+    PageEntry page{};
+    if (!PageEvents::instance().find(handle, page))
+        return VISE_ERR_NOT_FOUND;
+    uint32_t heading_hash = 0u;
+
+    std::string body_text;
+    if (!read_page_text(body, body_text) || body_text.empty())
+        return VISE_ERR_INVALID_ARG;
+    if (heading && heading[0]) {
+        std::string heading_text;
+        if (!read_text(heading, heading_text) || heading_text.empty())
+            return VISE_ERR_INVALID_ARG;
+        heading_hash = TextHook::instance().add(heading_text);
+        if (heading_hash == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    AlertButtonConfig config{};
+    if (replace_buttons) {
+        const auto status = page_labels(config, buttons, button_count);
+        if (status != VISE_OK)
+            return status;
+    }
+
+    if (!runtime.thread_ready || !runtime.thread_ready()) {
+        GameUiRuntime::PendingPageOp op{};
+        op.kind = replace_buttons ? GameUiRuntime::PendingPageOp::Kind::update_buttons
+                                  : GameUiRuntime::PendingPageOp::Kind::update;
+        op.handle = handle;
+        op.heading_hash = heading_hash;
+        op.body = std::move(body_text);
+        if (replace_buttons)
+            std::memcpy(op.button_labels, config.labels, sizeof(op.button_labels));
+        return enqueue_pending_page_op(runtime, std::move(op)) ? VISE_OK : VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    game_ui_drain_pending_page_ops(runtime, false);
+    return execute_page_update_on_title_thread(
+        runtime, handle, heading_hash, body_text.c_str(), replace_buttons,
+        replace_buttons ? &config : nullptr);
 }
 
 vise_status_t page_poll_impl(
@@ -21738,6 +21866,11 @@ std::atomic<void*>& game_ui_button_original() noexcept
     return g_button_original;
 }
 
+std::atomic<void*>& game_ui_alert_tick_original() noexcept
+{
+    return g_alert_tick_original;
+}
+
 void game_ui_button_hook_install(void* original) noexcept
 {
     g_button_original.store(original, std::memory_order_release);
@@ -21751,9 +21884,60 @@ void game_ui_set_text_ready(GameUiRuntime& runtime, bool ready) noexcept
 
 void game_ui_set_pages_ready(GameUiRuntime& runtime, bool text_hook_active) noexcept
 {
-    runtime.page_ready.store(runtime.page_symbols_ok && text_hook_active,
-                             std::memory_order_release);
+    const bool ready = runtime.page_symbols_ok && text_hook_active;
+    runtime.page_ready.store(ready, std::memory_order_release);
+    if (!ready)
+        clear_pending_page_ops(runtime);
     refresh_game_ui_status(runtime);
+}
+
+void game_ui_drain_pending_page_ops(GameUiRuntime& runtime, bool check_alert_mutex) noexcept
+{
+    if (!runtime.has_pending_page_ops.load(std::memory_order_acquire))
+        return;
+    if (!runtime.page_ready.load(std::memory_order_acquire))
+        return;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return;
+    thread_local bool draining = false;
+    if (draining)
+        return;
+    if (check_alert_mutex && !alert_manager_mutex_is_unlocked(runtime))
+        return;
+
+    std::vector<GameUiRuntime::PendingPageOp> batch;
+    {
+        std::lock_guard<std::mutex> guard(runtime.page_ops_mutex);
+        if (runtime.pending_page_ops.empty()) {
+            runtime.has_pending_page_ops.store(false, std::memory_order_release);
+            return;
+        }
+        batch.swap(runtime.pending_page_ops);
+        runtime.has_pending_page_ops.store(false, std::memory_order_release);
+    }
+
+    struct DrainGuard {
+        bool& flag;
+        ~DrainGuard() { flag = false; }
+    };
+    draining = true;
+    const DrainGuard guard{draining};
+
+    for (const auto& op : batch) {
+        if (!runtime.page_ready.load(std::memory_order_acquire))
+            break;
+        if (op.kind == GameUiRuntime::PendingPageOp::Kind::close) {
+            (void)execute_page_close_on_title_thread(runtime, op.handle);
+        } else if (op.kind == GameUiRuntime::PendingPageOp::Kind::update) {
+            (void)execute_page_update_on_title_thread(
+                runtime, op.handle, op.heading_hash, op.body.c_str(), false, nullptr);
+        } else {
+            AlertButtonConfig config{};
+            std::memcpy(config.labels, op.button_labels, sizeof(config.labels));
+            (void)execute_page_update_on_title_thread(
+                runtime, op.handle, op.heading_hash, op.body.c_str(), true, &config);
+        }
+    }
 }
 
 void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept
@@ -22322,6 +22506,8 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
     // Record state before forwarding: a nested focus delivery must win. Clear
     // visuals afterwards, since the original may paint an unfocused clone.
     original(widget, message);
+    if (runtime->has_pending_page_ops.load(std::memory_order_relaxed))
+        game_ui_drain_pending_page_ops(*runtime, true);
     const bool still_open = pause_is_open(*runtime);
     std::lock_guard<std::mutex> guard(runtime->pause_mutex);
     if (!still_open) {
@@ -22477,6 +22663,8 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
         const PauseRouteScope scope(router);
         result = original(router, event);
     }
+    if (runtime && runtime->has_pending_page_ops.load(std::memory_order_relaxed))
+        game_ui_drain_pending_page_ops(*runtime, true);
     if (runtime) {
         const bool still_open = pause_is_open(*runtime);
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
@@ -22568,6 +22756,10 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
     uint8_t exact,
     void* table_found) noexcept
 {
+    if (GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire)) {
+        if (runtime->has_pending_page_ops.load(std::memory_order_relaxed))
+            game_ui_drain_pending_page_ops(*runtime, true);
+    }
     void* entry = nullptr;
     if (const GameUiTextRedirect redirect = g_text_redirect.load(std::memory_order_acquire)) {
         if (const uint32_t other = redirect(hash))
@@ -22638,6 +22830,22 @@ extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noe
         if (GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire))
             pause_page_button(*runtime, handle);
     }
+    if (GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire)) {
+        if (runtime->has_pending_page_ops.load(std::memory_order_relaxed))
+            game_ui_drain_pending_page_ops(*runtime, true);
+    }
+}
+
+void VISE_CALL game_ui_alert_tick(void* manager) noexcept
+{
+    if (GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire)) {
+        if (runtime->has_pending_page_ops.load(std::memory_order_relaxed))
+            game_ui_drain_pending_page_ops(*runtime, true);
+    }
+    const auto original = reinterpret_cast<AlertTickFn>(
+        g_alert_tick_original.load(std::memory_order_acquire));
+    if (original)
+        original(manager);
 }
 
 GameUiRuntime::~GameUiRuntime() noexcept
@@ -22904,6 +23112,7 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
         }
     }
     observe_prompt_stack(runtime);
+    game_ui_drain_pending_page_ops(runtime, false);
     pump_notifications(runtime, true, runtime.texture_sets_closing.load());
     tick_phone_sound(runtime, runtime.phone_chime);
     sync_handset(runtime);
@@ -23003,6 +23212,7 @@ bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::millise
 
 void game_ui_shutdown(GameUiRuntime& runtime) noexcept
 {
+    clear_pending_page_ops(runtime);
     game_ui_clear_phone_reminders(runtime);
     if (runtime.thread_ready && runtime.thread_ready())
         release_phone_resources(runtime);
@@ -23893,6 +24103,11 @@ bool init_game_ui(
         fill_page_symbols(image_base, runtime.game);
         runtime.page_symbols_ok = true;
     }
+    uint32_t page_tick_verified = 0u;
+    uint32_t page_tick_missing = 0u;
+    runtime.page_tick_symbol_ok = verify_symbols(
+        &page_alert_tick_symbol, 1u, image_base, image_size, page_tick_verified,
+        page_tick_missing, cooperative, &runtime);
     uint32_t label_verified = 0u;
     uint32_t label_missing = 0u;
     if (verify_symbols(label_symbols, std::size(label_symbols), image_base, image_size,
