@@ -73,6 +73,8 @@ std::string plan_pool(const StockPool& stock, const std::string& rel, bool in_pa
     out.file_size = stock.file_size;
     out.virtual_size = stock.virtual_size;
     out.etpf = stock.etpf;
+    out.size_word = stock.size_word;
+    out.after_chunks = stock.after_chunks;
     out.chunk_count = stock.chunk_count;
     out.header = stock.header;
     out.records = stock.records;

@@ -3,6 +3,7 @@
 #include "game_root.hpp"
 #include "../../vodka_paths.hpp"
 #include "planner.hpp"
+#include "pool_file_view.hpp"
 #include "pool_io.hpp"
 #include "pool_match.hpp"
 #include "residency.hpp"
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -760,7 +762,59 @@ void test_pool_io_roundtrip() {
 
 }  // namespace
 
+void test_pool_file_view() {
+    StockPool stock = make_stock();
+    stock.size_word = 0x0200000000000000ull | stock.virtual_size;
+    stock.after_chunks.fill(0x5A);
+    const DgtexItem item = make_item(DgtexAction::Replace, 0x2000u, 8192);
+    const std::vector<const DgtexItem*> items{&item};
+    std::vector<std::string> log;
+    PoolPlan plan;
+    check(plan_pool(stock, "pool", false, items, plan, log).empty(), "a replacement plans");
+    const PoolPlan planned = plan;
+    PoolFileView view;
+    check(PoolFileView::make(std::move(plan), view).empty(), "a replacement can be shown as a file");
+    check(view.size() == stock.file_size + 8192u, "the new data follows the file");
+
+    // A whole read over a stock file of 0x77.
+    std::vector<std::uint8_t> all(static_cast<std::size_t>(view.size()) + 50u, 0x77);
+    check(view.apply(0u, all) == view.size(), "a read ends with the file");
+    check(std::memcmp(all.data(), "RDS5", 4) == 0 && read_u32(all, 4) == planned.new_chunks.size(), "the longer table's head");
+    check(std::memcmp(all.data() + 16, planned.new_chunks.data(), planned.new_chunks.size() * 8u) == 0, "the longer table");
+    check(all[16 + planned.new_chunks.size() * 8u] == 0x5A, "the bytes behind the table");
+    check(std::memcmp(all.data() + stock.etpf + 16u, planned.records.data(), planned.records.size()) == 0, "the records");
+    check(all[static_cast<std::size_t>(stock.etpf)] == 0x77 && all[static_cast<std::size_t>(stock.file_size) - 1u] == 0x77,
+          "everything else is the stock file's");
+    check(all[static_cast<std::size_t>(stock.file_size)] == 0xAB && all.back() == 0x77, "the new data, and nothing behind it");
+
+    // In parts of any size the same comes out, from the directory on.
+    for (const std::size_t step : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+        std::vector<std::uint8_t> parts(all.size(), 0x77);
+        for (std::size_t at = static_cast<std::size_t>(stock.etpf); at < parts.size(); at += step) {
+            const std::size_t bytes = (std::min)(step, parts.size() - at);
+            if (view.changes(at, bytes)) {
+                view.apply(at, std::span(parts).subspan(at, bytes));
+            }
+        }
+        check(std::equal(parts.begin() + static_cast<std::ptrdiff_t>(stock.etpf), parts.end(),
+                         all.begin() + static_cast<std::ptrdiff_t>(stock.etpf)),
+              "reads in parts agree with one read");
+    }
+    check(!view.changes(stock.etpf, 16u) && view.changes(stock.etpf, 17u), "the records begin 16 bytes into the directory");
+    check(!view.changes(stock.file_size - 1u, 1u) && view.changes(stock.file_size - 1u, 2u), "the stock end");
+    check(!view.changes(0u, 0u) && view.changes(~0ull, 1u), "an empty read, and one far behind");
+    check(view.apply(view.size(), all) == 0u, "nothing is behind the end");
+
+    const DgtexItem added = make_item(DgtexAction::Add, 0x3000u, 4096);
+    PoolPlan adding;
+    check(plan_pool(stock, "pool", false, {&added}, adding, log).empty(), "an addition plans");
+    check(!PoolFileView::make(std::move(adding), view).empty(), "and is refused as a file");
+
+    check(without_dot_segments(L"a\\.\\b/./c\\..\\d") == L"a\\b/c\\..\\d", "\"\\.\\\" steps go");
+}
+
 int main() {
+    test_pool_file_view();
     test_parse_valid_and_invalid();
     test_find_entry();
     test_plan_pool_add();

@@ -53,6 +53,18 @@ inline bool contains_pack_segment(std::wstring_view path) noexcept {
     return false;
 }
 
+// `path` without "\.\" steps, which a runner may leave in the paths it opens.
+inline std::wstring without_dot_segments(std::wstring path) {
+    for (std::size_t at = 0; at + 2 < path.size();) {
+        if (is_sep_w(path[at]) && path[at + 1] == L'.' && is_sep_w(path[at + 2])) {
+            path.erase(at, 2);
+        } else {
+            ++at;
+        }
+    }
+    return path;
+}
+
 // Case-insensitive suffix match for a pool's relative ASCII path with a directory boundary
 // before it and case-insensitive "\pack\" filtering so pack and non-pack pools never alias.
 inline bool path_matches_pool(std::wstring_view normalized_path, std::string_view plan_rel, bool in_pack) noexcept {
