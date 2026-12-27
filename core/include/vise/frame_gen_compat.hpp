@@ -73,6 +73,15 @@ struct FrameGenSignals {
     return vicehook_plugins || hud_callbacks > bridge_hud_callbacks || ui_callbacks > 0u;
 }
 
+// Pause menu entries (including the built-in VISE Settings screen) draw through
+// vise-menu's external D3D11 overlay whenever it is loaded, so they must not
+// force an in-process DX12 Present hook under DLSS/FSR Frame Generation.
+[[nodiscard]] constexpr bool frame_gen_pause_overlay_required(
+    std::size_t pause_entries, bool external_d3d11_overlay_loaded) noexcept
+{
+    return !external_d3d11_overlay_loaded && pause_entries > 0u;
+}
+
 // FACILITY_ITF | code 0x0319. Severity bit set so SUCCEEDED() is false and the
 // installer stops instead of retrying, but it is not a device failure.
 inline constexpr std::uint32_t frame_gen_safe_skip_hr = 0x80040319u;
