@@ -784,6 +784,37 @@ void test_unreadable_resource_bind() {
     check(resource_bind_error(entry, {}) != nullptr, "original resource flag requires a resource");
 }
 
+// A .zmt is an RSC8 resource or plain RBF0/PSIN data, as its stock asset is: only the first needs a resource header.
+void test_raw_meta_bind() {
+    using namespace vise_vfs;
+    const auto path = (std::filesystem::temp_directory_path() / "vise_vfs_raw_meta.zmt").generic_string();
+    for (const bool wrapped : {false, true}) {
+        std::ofstream(path, std::ios::binary) << (wrapped ? "RSC8" : "RBF0") << "data";
+        StreamIndex index;
+        MockStreamBackend backend;
+        check(index.add_entry(path, "vise_vfs_raw_meta", "zmt"), "index meta");
+        backend.raw_files[path] = {226u, {11u, 42u, 84u, false}};
+        constexpr uint32_t stock = 0x10001u;
+        backend.rpf_assets[stock] = {11u, 42u, 84u, false};
+        std::vector<StreamEventKind> events;
+        StreamRouter router(&index, &backend, mock_stream_log_collector, &events);
+        const auto bound = router.bind_pending();
+        uint32_t slot = kInvalidStrIndex;
+        check(router.on_register_streaming_file(stock, slot), "stock meta mounts");
+        const bool failed = std::find(events.begin(), events.end(), StreamEventKind::BindFailed) != events.end();
+        if (wrapped) {
+            check(bound == 0u && failed && backend.registered_handles.back() == stock,
+                  "an RSC8 .zmt with rsc=0 is still rejected");
+        } else {
+            check(bound == 1u && !failed && backend.registered_handles.back() == 226u &&
+                      index.snapshot_entries().front().state == StreamEntryState::InterceptedAtMount,
+                  "a raw .zmt replaces its raw stock asset");
+        }
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 void test_stream_router_scenarios() {
     vise_vfs::StreamIndex index;
     MockStreamBackend backend;
@@ -4584,6 +4615,7 @@ int main() {
     test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
     test_unreadable_resource_bind();
+    test_raw_meta_bind();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

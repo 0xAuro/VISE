@@ -1352,7 +1352,9 @@ struct StreamAssetMeta {
                     is_mount_only_stream_type(raw.file_type_id) || raw.file_type_id == kMapTypesFileTypeId ||
                     raw.file_type_id == kClipDictFileTypeId || raw.file_type_id == kFrameFilterFileTypeId ||
                     raw.file_type_id == kMotionMatcherFileTypeId;
-    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zmt", "zft", "zpt",
+    // Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts,
+    // say), for which rsc=0 is right. One that starts with RSC8 is still caught below.
+    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
                            "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
         required = required || anim_detail::ext_is(entry.ext, ext);
     }
