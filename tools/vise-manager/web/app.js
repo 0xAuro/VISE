@@ -2065,25 +2065,24 @@
       groups.get(f.group).push(f);
     });
 
-    $("#config-guided-groups").innerHTML = Array.from(groups.entries())
-      .map(([group, fields]) => {
-        const rows = fields
-          .map((f) => {
-            const k = `${f.section}.${f.key}`;
-            const cur = state.guidedDraft[k] ?? f.default;
-            let ctrl = "";
-            if (f.kind === "bool") {
-              const checked = ["true", "1", "yes", "on"].includes(String(cur).toLowerCase());
-              ctrl = `<label class="geo-switch"><input type="checkbox" data-ini-key="${esc(k)}" ${checked ? "checked" : ""}><span class="geo-track"></span></label>`;
-            } else if (f.kind === "select") {
-              const opts = f.options.includes(cur) ? f.options : [...f.options, cur];
-              ctrl = `<select class="ctrl-input" data-ini-key="${esc(k)}">${opts
-                .map((o) => `<option value="${esc(o)}" ${o === cur ? "selected" : ""}>${esc(o)}</option>`)
-                .join("")}</select>`;
-            } else {
-              ctrl = `<input type="number" class="ctrl-input" data-ini-key="${esc(k)}" min="${f.min}" max="${f.max}" value="${esc(cur)}">`;
-            }
-            return `
+    const groupHtml = (group, fields) => {
+      const rows = fields
+        .map((f) => {
+          const k = `${f.section}.${f.key}`;
+          const cur = state.guidedDraft[k] ?? f.default;
+          let ctrl = "";
+          if (f.kind === "bool") {
+            const checked = ["true", "1", "yes", "on"].includes(String(cur).toLowerCase());
+            ctrl = `<label class="geo-switch"><input type="checkbox" data-ini-key="${esc(k)}" ${checked ? "checked" : ""}><span class="geo-track"></span></label>`;
+          } else if (f.kind === "select") {
+            const opts = f.options.includes(cur) ? f.options : [...f.options, cur];
+            ctrl = `<select class="ctrl-input" data-ini-key="${esc(k)}">${opts
+              .map((o) => `<option value="${esc(o)}" ${o === cur ? "selected" : ""}>${esc(o)}</option>`)
+              .join("")}</select>`;
+          } else {
+            ctrl = `<input type="number" class="ctrl-input" data-ini-key="${esc(k)}" min="${f.min}" max="${f.max}" value="${esc(cur)}">`;
+          }
+          return `
               <div class="cfg-row">
                 <div>
                   <div class="cfg-title">${esc(f.title)}</div>
@@ -2091,10 +2090,31 @@
                 </div>
                 ${ctrl}
               </div>`;
-          })
-          .join("");
-        return `<div class="cfg-group"><h3>${esc(group)}</h3>${rows}</div>`;
-      })
+        })
+        .join("");
+      return `<div class="cfg-group" data-cfg-group="${esc(group)}"><h3>${esc(group)}</h3>${rows}</div>`;
+    };
+
+    // Runtime (4) stays left. In-Game (3) and Luau Runtime (2) share the right
+    // column so neither side exceeds five compact rows.
+    const columnNames = [["Runtime"], ["In-Game", "Luau Runtime"]];
+    const placed = new Set();
+    const columns = columnNames.map((names) =>
+      names
+        .filter((name) => groups.has(name))
+        .map((name) => {
+          placed.add(name);
+          return groupHtml(name, groups.get(name));
+        })
+        .join("")
+    );
+    for (const [name, fields] of groups) {
+      if (placed.has(name)) continue;
+      const target = columns[0].length <= columns[1].length ? 0 : 1;
+      columns[target] += groupHtml(name, fields);
+    }
+    $("#config-guided-groups").innerHTML = columns
+      .map((html) => `<div class="cfg-col">${html}</div>`)
       .join("");
   }
 
