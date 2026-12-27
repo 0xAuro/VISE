@@ -405,9 +405,13 @@ pub fn write_apply_script(
         &format!("set \"APP_EXE={}\"", exe_str),
         "set /a TRIES=0",
         ":wait_exit",
-        "tasklist /FI \"PID eq %TARGET_PID%\" /FO CSV /NH >\"%~dp0wait-pid.txt\" 2>nul",
-        "if errorlevel 1 goto failed",
-        "for /f \"usebackq tokens=2 delims=,\" %%P in (\"%~dp0wait-pid.txt\") do if \"%%~P\"==\"%TARGET_PID%\" goto waiting",
+        "tasklist /FI \"PID eq %TARGET_PID%\" /FO TABLE /NH >\"%~dp0wait-pid.txt\" 2>nul",
+        "if errorlevel 1 (",
+        "    ping -n 3 127.0.0.1 >nul",
+        "    goto apply_now",
+        ")",
+        "findstr /R /C:\" %TARGET_PID% \" \"%~dp0wait-pid.txt\" >nul 2>&1",
+        "if not errorlevel 1 goto waiting",
         "goto apply_now",
         ":waiting",
         "set /a TRIES+=1",
@@ -416,8 +420,9 @@ pub fn write_apply_script(
         "goto wait_exit",
         ":apply_now",
         "del \"%~dp0wait-pid.txt\" >nul 2>&1",
-        "robocopy \"%STAGE_DIR%\" \"%INSTALL_DIR%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul",
+        "robocopy \"%STAGE_DIR%\" \"%INSTALL_DIR%\" /E /R:8 /W:1 /NFL /NDL /NJH /NJS /NP >\"%~dp0robocopy.log\" 2>&1",
         "if errorlevel 8 goto failed",
+        "del \"%~dp0robocopy.log\" >nul 2>&1",
         "if not exist \"%STAGE_DIR%\\_internal\" if exist \"%INSTALL_DIR%\\_internal\" (",
         "    rmdir /S /Q \"%INSTALL_DIR%\\_internal\" >nul 2>&1",
         ")",
@@ -427,6 +432,7 @@ pub fn write_apply_script(
         "exit /b 0",
         ":failed",
         "echo Manager update failed. Close Manager and retry. Staged files retained. >\"%INSTALL_DIR%\\update-failed.log\"",
+        "if exist \"%~dp0robocopy.log\" type \"%~dp0robocopy.log\" >>\"%INSTALL_DIR%\\update-failed.log\"",
         "exit /b 1",
         "",
     ];
@@ -478,18 +484,18 @@ pub fn launch_self_update_helper(staged_dir: &Path) -> ViseResult<()> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
 
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let script_str = validate_cmd_path(&script_path)?;
+        let helper_dir_str = validate_cmd_path(&helper_dir)?;
         Command::new("cmd.exe")
             .args(["/c", &script_str])
-            .current_dir(&helper_dir)
+            .current_dir(&helper_dir_str)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| {
                 ViseError::update(format!("Failed to launch self-update helper script: {}", e))
@@ -651,6 +657,8 @@ mod tests {
         assert!(text.contains("TARGET_PID=4321"));
         assert!(text.contains("if %TRIES% GEQ 60 goto failed"));
         assert!(text.contains("update-failed.log"));
+        assert!(!text.contains("delims=,"));
+        assert!(text.contains("/FO TABLE /NH"));
         assert!(text.find("if errorlevel 8 goto failed").unwrap() < text.find("_internal").unwrap());
         assert!(text.contains("robocopy"));
         assert!(text.contains("_internal"));

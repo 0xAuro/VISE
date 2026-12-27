@@ -1314,6 +1314,8 @@ impl ManagerBridge {
                     if let Some(app) = me.inner.lock().ok().and_then(|s| s.app_handle.clone()) {
                         app.exit(0);
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::process::exit(0);
                 }
                 Err(e) => {
                     let err = e.to_string();

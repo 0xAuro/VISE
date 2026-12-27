@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
 - **Frame Generation Stutter Under `frame_gen_compat = auto` (`core/`):** routes the Pause Menu `VISE Plugins` / `VISE Settings` overlay through `vise-menu`'s external D3D11 overlay when DX12 hooking is skipped, and stops built-in Pause Menu entries from forcing an in-process DX12 `Present()` hook on Tequila/VODKA with DLSS/FSR Frame Generation active.
+- **VISE Manager Windows Self-Update Helper (`tools/vise-manager/`):** strips `\\?\` verbatim UNC prefixes from the helper working directory, fixes locale-dependent `tasklist /FO CSV` PID waiting, replaces conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` flags so no stalled CMD window opens, logs `robocopy` errors, and ensures the process exits cleanly so `VISE-Manager.exe` can be replaced.
 - **Raw `.zmt` Overrides Refused Since 1.1.0 (`plugins/vise-vfs/`):** `.zmt` files that are not RSC8 resources, such as the phone's layouts, replace their stock asset again instead of failing with `RawStreamer returned rsc=0`.
 
 ## [1.1.0] - 2026-12-27
