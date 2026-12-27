@@ -40,6 +40,10 @@ local World = require("ui_kit_world")
 
 local UI = {}
 UI.draw = Draw
+
+function UI.phone_surface(on: boolean)
+    Draw.phone_mode(on)
+end
 UI.input = Input
 UI.parts = Parts
 UI.look = Look

@@ -1,4 +1,6 @@
 #include <vise/game_ui_runtime.hpp>
+#include <vise/soft_raster.hpp>
+#include <vise/sprite_budget.hpp>
 #include "phone_page_layout.hpp"
 
 #include <vise/fault_guard.hpp>
@@ -15780,6 +15782,174 @@ vise_status_t VISE_CALL api_prompt_shown(void* ctx, uint32_t id, int32_t* out_sh
     return result;
 }
 
+struct RasterGlyphUser {
+    SoftAtlasPage game;
+    SoftAtlasPage extra;
+};
+
+bool raster_glyph_lookup(void* user, uint8_t weight, uint32_t code, float size_px,
+                         SoftGlyph& out) noexcept
+{
+    const auto* pages = static_cast<const RasterGlyphUser*>(user);
+    if (!pages)
+        return false;
+    return soft_lookup_kit_glyph(pages->game, pages->extra.atlas ? &pages->extra : nullptr,
+                                 weight, code, size_px, out);
+}
+
+vise_status_t raster_frame_impl(
+    GameUiRuntime& runtime, const char* name, uint32_t width, uint32_t height,
+    const uint8_t* commands, std::size_t command_bytes,
+    const vise_gameui_raster_image_v1* images, uint32_t image_count,
+    uint64_t* out_key, int32_t* out_skipped) noexcept
+{
+    if (out_key)
+        *out_key = 0u;
+    if (out_skipped)
+        *out_skipped = 0;
+    if (!out_key || !out_skipped)
+        return VISE_ERR_INVALID_ARG;
+    TextProbe probe{};
+    if (!probe_text(name, probe) || probe.length == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (width == 0u || height == 0u || width > kSoftRasterPhoneMaxWidth ||
+        height > kSoftRasterPhoneMaxHeight ||
+        !valid_picture_rgba(width, height, static_cast<std::size_t>(width) * height * 4u))
+        return VISE_ERR_INVALID_ARG;
+    if (command_bytes > kSoftRasterMaxCommandBytes || image_count > 64u ||
+        (command_bytes > 0u && !commands) || (image_count > 0u && !images))
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+
+    std::string picture_name;
+    try {
+        picture_name.assign(probe.bytes.data(), probe.length);
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+
+    GameUiRuntime::RasterFrameSlot* slot = nullptr;
+    for (auto& entry : runtime.raster_frames) {
+        if (entry.name == picture_name && entry.width == width && entry.height == height) {
+            slot = &entry;
+            break;
+        }
+    }
+    const auto keep_last = [&](vise_status_t status) noexcept {
+        if (slot && slot->good && slot->key != 0u) {
+            *out_key = slot->key;
+            *out_skipped = 2;
+            return VISE_OK;
+        }
+        return status;
+    };
+
+    SoftRasterImage views[64]{};
+    for (uint32_t i = 0u; i < image_count; ++i) {
+        views[i].id = images[i].id;
+        views[i].width = images[i].width;
+        views[i].height = images[i].height;
+        views[i].rgba = images[i].rgba;
+    }
+
+    SoftRasterRequest request{};
+    request.width = width;
+    request.height = height;
+    request.commands = commands;
+    request.command_bytes = command_bytes;
+    request.images = image_count ? views : nullptr;
+    request.image_count = image_count;
+
+    RasterGlyphUser glyphs{};
+    glyphs.game.atlas = &runtime.game_atlas.atlas;
+    glyphs.game.alpha = runtime.raster_game_alpha.empty() ? nullptr : runtime.raster_game_alpha.data();
+    glyphs.game.width = runtime.game_atlas.atlas.width;
+    glyphs.game.height = runtime.game_atlas.atlas.height;
+    glyphs.extra.atlas = &runtime.glyph_atlas.atlas;
+    glyphs.extra.alpha = runtime.raster_unicode_alpha.empty() ? nullptr : runtime.raster_unicode_alpha.data();
+    glyphs.extra.width = runtime.glyph_atlas.atlas.width;
+    glyphs.extra.height = runtime.glyph_atlas.atlas.height;
+    SoftGlyphSource source{&glyphs, &raster_glyph_lookup};
+    request.glyphs = &source;
+
+    uint64_t hash = 0u;
+    if (!soft_raster_hash(request, hash))
+        return keep_last(VISE_ERR_INVALID_ARG);
+    if (slot && slot->good && slot->hash == hash) {
+        *out_key = slot->key;
+        *out_skipped = 1;
+        return VISE_OK;
+    }
+
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
+    try {
+        if (runtime.raster_pixels.size() < bytes)
+            runtime.raster_pixels.resize(bytes);
+    } catch (...) {
+        return keep_last(VISE_ERR_OUT_OF_MEMORY);
+    }
+
+    const vise_status_t drawn = soft_raster_render(request, runtime.raster_pixels.data(), &hash);
+    if (drawn != VISE_OK)
+        return keep_last(drawn);
+
+    const vise_status_t uploaded = picture_rgba_impl(
+        runtime, picture_name.c_str(), width, height, runtime.raster_pixels.data(), bytes, out_key);
+    if (uploaded != VISE_OK)
+        return keep_last(uploaded);
+
+    try {
+        if (!slot) {
+            runtime.raster_frames.push_back({});
+            slot = &runtime.raster_frames.back();
+            slot->name = picture_name;
+            slot->width = width;
+            slot->height = height;
+        }
+        slot->hash = hash;
+        slot->key = *out_key;
+        slot->good = true;
+    } catch (...) {
+        return VISE_OK;
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_raster_frame(
+    void* ctx, const char* name, uint32_t width, uint32_t height,
+    const uint8_t* commands, std::size_t command_bytes,
+    const vise_gameui_raster_image_v1* images, uint32_t image_count,
+    uint64_t* out_key, int32_t* out_skipped) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? raster_frame_impl(*runtime, name, width, height, commands, command_bytes,
+                                       images, image_count, out_key, out_skipped)
+                   : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_sprite_budget(void*, vise_gameui_sprite_budget_v1* out) noexcept
+{
+    if (!out)
+        return VISE_ERR_INVALID_ARG;
+    const SpriteBudgetView view = sprite_budget_view();
+    const uint32_t size = out->size == 0u ? static_cast<uint32_t>(sizeof(*out)) : out->size;
+    if (size < sizeof(uint32_t) * 2u)
+        return VISE_ERR_INVALID_ARG;
+    vise_gameui_sprite_budget_v1 full{};
+    full.size = static_cast<uint32_t>(sizeof(full));
+    full.frame = view.frame;
+    full.current = view.current;
+    full.peak = view.peak;
+    full.cap = view.cap;
+    full.warn_at = view.warn_at;
+    full.other = view.other;
+    const uint32_t copy = std::min(size, full.size);
+    std::memcpy(out, &full, copy);
+    out->size = copy;
+    return VISE_OK;
+}
+
 vise_status_t VISE_CALL api_picture_rgba(
     void* ctx, const char* name, uint32_t width, uint32_t height,
     const uint8_t* pixels, std::size_t byte_len, uint64_t* out_key) noexcept
@@ -16078,6 +16248,7 @@ vise_status_t game_atlas_impl(
             return waiting("the game's picture store is not ready yet");
         if (inserted != VISE_OK)
             return fail(inserted, "the atlas could not be added as a picture: ", vise_status_name(inserted));
+        soft_atlas_copy_alpha(state.atlas, runtime.raster_game_alpha);
         std::vector<uint8_t>().swap(state.atlas.rgba); // the game has its own copy now
 
         std::size_t glyphs = 0u;
@@ -16358,6 +16529,7 @@ vise_status_t glyph_atlas_impl(GameUiRuntime& runtime,
         state.published_key = key;
         state.published_name = name;
         build_glyph_atlas_view(state, key, state.published_name);
+        soft_atlas_copy_alpha(state.atlas, runtime.raster_unicode_alpha);
         std::vector<uint8_t>().swap(state.atlas.rgba);
         state.built_revision = state.building_revision;
         state.stage = GameUiRuntime::GlyphAtlas::Stage::ready;
@@ -26272,6 +26444,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.settings_page_row_set_help = &api_settings_page_row_set_help;
     api.settings_page_get_focused_row = &api_settings_page_get_focused_row;
     api.settings_page_select_tab = &api_settings_page_select_tab;
+    api.raster_frame = &api_raster_frame;
+    api.sprite_budget = &api_sprite_budget;
     return &api;
 }
 

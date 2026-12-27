@@ -79,6 +79,19 @@ endif()
 add_test(NAME vise.core.tracked_spawn COMMAND vise_tracked_spawn_tests)
 set_tests_properties(vise.core.tracked_spawn PROPERTIES TIMEOUT 15)
 
+add_executable(vise_soft_raster_tests
+    soft_raster_tests.cpp
+)
+target_link_libraries(vise_soft_raster_tests PRIVATE vise::offline_core)
+target_compile_features(vise_soft_raster_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_soft_raster_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_soft_raster_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.soft_raster COMMAND vise_soft_raster_tests)
+set_tests_properties(vise.core.soft_raster PROPERTIES TIMEOUT 15)
+
 add_executable(vise_unicode_glyph_atlas_tests
     unicode_glyph_atlas_tests.cpp
 )

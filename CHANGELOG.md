@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Software Raster Phone Picture & 400-Sprite Budget (`core/`, `plugins/luau/`, `scripts/lib/`):** composites UI-kit draw commands into one CPU RGBA picture (`vise.gameui.raster_frame`, at most 512×1024) and counts `GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV` calls through `NativeRegistry::invoke` (`sprite_budget`, cap 400, warn 360). `vise-luau.asi` only forwards the blob and still imports `KERNEL32.dll` alone.
 - **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning, Pause Menu `VISE Plugins` / `VISE Settings`, and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) — and fall back to the title's GameInput snapshot — when SDL3 and XInput have no pad, as on VODKA 0.9.2 and Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
 - **Start Menu and Desktop Shortcuts in VISE Manager (`tools/vise-manager/`):** Preferences can add VISE Manager to the Start Menu, so Windows search finds it, and to the desktop.
 

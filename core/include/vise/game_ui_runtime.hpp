@@ -1316,6 +1316,21 @@ struct GameUiRuntime {
     uint32_t status_map_rows_verified = 0u;
     vise_gameui_api_v1 api{};
 
+    // Last good software-raster uploads. The pixel buffer is reused so a
+    // 512x1024 frame does not allocate every tick.
+    struct RasterFrameSlot {
+        std::string name;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint64_t hash = 0u;
+        uint64_t key = 0u;
+        bool good = false;
+    };
+    std::vector<RasterFrameSlot> raster_frames;
+    std::vector<uint8_t> raster_pixels;
+    std::vector<uint8_t> raster_game_alpha;
+    std::vector<uint8_t> raster_unicode_alpha;
+
     GameUiRuntime() = default;
     ~GameUiRuntime() noexcept;
 };

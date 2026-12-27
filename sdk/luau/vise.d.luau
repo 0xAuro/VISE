@@ -8095,6 +8095,11 @@ type ViseGameUiApi = {
     page_close: (handle: ViseGameUiKey) -> (boolean, string?),
     picture_load: (path: string, name: string?) -> (string | boolean, string?),
     picture_rgba: (name: string, width: number, height: number, pixels: buffer | string) -> (string | boolean, string?),
+    -- Software-raster a command buffer into one picture. A second return of
+    -- "unchanged" means the previous picture was kept. "retained" means the
+    -- last good picture was kept after a bad command list or a time budget.
+    raster_frame: (name: string, width: number, height: number, commands: buffer, images: { { id: number, width: number, height: number, rgba: buffer | string } }?) -> (string | boolean, string?),
+    sprite_budget: () -> ({ frame: number, current: number, peak: number, cap: number, warn: number, over: boolean, other: number } | boolean, string?),
     picture_release: (key: ViseGameUiKey) -> (boolean, string?),
     picture_bind: (asset_key: ViseGameUiKey, picture_key: ViseGameUiKey?) -> (boolean, string?),
     mission_flag: () -> (boolean?, string?),

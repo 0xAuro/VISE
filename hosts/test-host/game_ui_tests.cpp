@@ -1426,6 +1426,19 @@ bool test_picture_rgba()
     CHECK(rgba("", 1, 2, 8) == VISE_ERR_INVALID_ARG);
     CHECK(rgba("chart", 0, 2, 8) == VISE_ERR_INVALID_ARG);
     CHECK(rgba("chart", 1, 4097, 8) == VISE_ERR_INVALID_ARG);
+    CHECK(api->raster_frame != nullptr && api->sprite_budget != nullptr);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, raster_frame) + sizeof(api->raster_frame));
+    {
+        vise_gameui_api_v1 old_gate = *api;
+        old_gate.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, raster_frame));
+        CHECK(old_gate.size < offsetof(vise_gameui_api_v1, raster_frame) + sizeof(old_gate.raster_frame));
+        uint64_t raster_key = 0u;
+        int32_t skipped = 0;
+        CHECK(api->raster_frame(api->ctx, "chart", 0u, 2u, nullptr, 0u, nullptr, 0u, &raster_key,
+                                &skipped) == VISE_ERR_INVALID_ARG);
+        CHECK(api->raster_frame(api->ctx, "chart", 513u, 2u, nullptr, 0u, nullptr, 0u, &raster_key,
+                                &skipped) == VISE_ERR_INVALID_ARG);
+    }
     CHECK(rgba("chart", UINT32_MAX, UINT32_MAX, SIZE_MAX) == VISE_ERR_INVALID_ARG);
     CHECK(rgba("chart", 1, 2, 7) == VISE_ERR_INVALID_ARG);
     CHECK(api->picture_rgba(api->ctx, "chart", 1, 2, nullptr, 8, &key) == VISE_ERR_INVALID_ARG);
@@ -1458,6 +1471,25 @@ bool test_picture_rgba()
     CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_NOT_FOUND);
     CHECK(g_fake.remove_calls == 1);
     CHECK(rgba("chart", 1, 2, 8) == VISE_OK && key == chart);
+    {
+        uint64_t raster_key = 0u;
+        int32_t skipped = 0;
+        const int uploads = g_fake.create_calls;
+        CHECK(api->raster_frame(api->ctx, "raster", 2u, 2u, nullptr, 0u, nullptr, 0u, &raster_key,
+                                &skipped) == VISE_OK);
+        CHECK(raster_key != 0u && skipped == 0 && g_fake.create_calls == uploads + 1);
+        CHECK(api->raster_frame(api->ctx, "raster", 2u, 2u, nullptr, 0u, nullptr, 0u, &raster_key,
+                                &skipped) == VISE_OK);
+        CHECK(skipped == 1 && g_fake.create_calls == uploads + 1);
+        uint8_t bad[1] = {0};
+        CHECK(api->raster_frame(api->ctx, "raster", 2u, 2u, bad, 1u, nullptr, 0u, &raster_key,
+                                &skipped) == VISE_OK);
+        CHECK(skipped == 2 && raster_key != 0u);
+        vise_gameui_sprite_budget_v1 budget{};
+        budget.size = sizeof(budget);
+        CHECK(api->sprite_budget(api->ctx, &budget) == VISE_OK);
+        CHECK(budget.cap == 400u && budget.warn_at == 360u);
+    }
     game_ui_shutdown(runtime);
     CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_NOT_SUPPORTED);
     CHECK(g_fake.remove_calls == 1);

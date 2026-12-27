@@ -2600,6 +2600,7 @@ public:
     void commit_modshop_and_durability() noexcept;
     void rollback_core_overrides(Script* running) noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
+    bool hold_gameui_picture_once(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
     void detach_spawn() noexcept { release_spawn_entries(); }
@@ -3050,6 +3051,8 @@ private:
     static int capture_png(lua_State* vm) { return screen_png(vm, false); }
     static int save_rgba_png(lua_State* vm) { return screen_png(vm, true); }
     static int gameui_picture_rgba(lua_State*);
+    static int gameui_raster_frame(lua_State*);
+    static int gameui_sprite_budget(lua_State*);
     static int gameui_picture_release(lua_State*);
     static int gameui_picture_bind(lua_State*);
     static int gameui_game_atlas(lua_State*);
@@ -4479,6 +4482,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "picture_load");
     lua_pushcfunction(vm, gameui_picture_rgba, "vise.gameui.picture_rgba");
     lua_setfield(vm, -2, "picture_rgba");
+    lua_pushcfunction(vm, gameui_raster_frame, "vise.gameui.raster_frame");
+    lua_setfield(vm, -2, "raster_frame");
+    lua_pushcfunction(vm, gameui_sprite_budget, "vise.gameui.sprite_budget");
+    lua_setfield(vm, -2, "sprite_budget");
     lua_pushcfunction(vm, gameui_picture_release, "vise.gameui.picture_release");
     lua_setfield(vm, -2, "picture_release");
     lua_pushcfunction(vm, gameui_picture_bind, "vise.gameui.picture_bind");
@@ -13292,6 +13299,13 @@ void Script::release_gameui_pictures() noexcept
     }
 }
 
+bool Script::hold_gameui_picture_once(const vise_gameui_api_v1& bridge, uint64_t key) noexcept
+{
+    if (key == 0u || gameui_pictures_.find(key) != gameui_pictures_.end())
+        return true;
+    return hold_gameui_picture(bridge, key);
+}
+
 bool Script::hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept
 {
     if (key == 0u)
@@ -14327,6 +14341,162 @@ int Script::gameui_picture_rgba(lua_State* vm)
     if (!script(vm).hold_gameui_picture(*bridge, key))
         return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
     return push_gameui_picture_key(vm, key);
+}
+
+int Script::gameui_raster_frame(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, raster_frame),
+                           sizeof(bridge->raster_frame)) ||
+        !bridge->raster_frame)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    std::size_t name_len = 0u;
+    const char* name = lua_type(vm, 1) == LUA_TSTRING ? lua_tolstring(vm, 1, &name_len) : nullptr;
+    if (!name || name_len == 0u || name_len > 255u || std::memchr(name, '\0', name_len)) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "name must be a non-empty string of at most 255 bytes without NUL");
+        return 2;
+    }
+    const double width = lua_tonumber(vm, 2);
+    const double height = lua_tonumber(vm, 3);
+    if (lua_type(vm, 2) != LUA_TNUMBER || lua_type(vm, 3) != LUA_TNUMBER ||
+        !(width >= 1.0 && width <= 512.0 && height >= 1.0 && height <= 1024.0) ||
+        std::trunc(width) != width || std::trunc(height) != height) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "width and height must be integers in 1..512 by 1..1024");
+        return 2;
+    }
+    const auto w = static_cast<uint32_t>(width);
+    const auto h = static_cast<uint32_t>(height);
+    std::size_t cmd_len = 0u;
+    const void* commands = nullptr;
+    if (lua_type(vm, 4) == LUA_TBUFFER)
+        commands = lua_tobuffer(vm, 4, &cmd_len);
+    else if (lua_isnoneornil(vm, 4)) {
+        commands = nullptr;
+        cmd_len = 0u;
+    } else {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "commands must be a buffer");
+        return 2;
+    }
+    if (cmd_len > (1u << 20)) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "commands must be at most 1 MiB");
+        return 2;
+    }
+
+    vise_gameui_raster_image_v1 images[64]{};
+    uint32_t image_count = 0u;
+    if (!lua_isnoneornil(vm, 5)) {
+        if (lua_type(vm, 5) != LUA_TTABLE) {
+            lua_pushboolean(vm, 0);
+            lua_pushliteral(vm, "images must be a table or nil");
+            return 2;
+        }
+        const int n = lua_objlen(vm, 5);
+        if (n < 0 || n > 64) {
+            lua_pushboolean(vm, 0);
+            lua_pushliteral(vm, "images must hold at most 64 pictures");
+            return 2;
+        }
+        for (int i = 1; i <= n; ++i) {
+            lua_rawgeti(vm, 5, i);
+            if (lua_type(vm, -1) != LUA_TTABLE) {
+                lua_pop(vm, 1);
+                lua_pushboolean(vm, 0);
+                lua_pushliteral(vm, "each image must be a table");
+                return 2;
+            }
+            lua_getfield(vm, -1, "id");
+            lua_getfield(vm, -2, "width");
+            lua_getfield(vm, -3, "height");
+            lua_getfield(vm, -4, "rgba");
+            const double id = lua_tonumber(vm, -4);
+            const double iw = lua_tonumber(vm, -3);
+            const double ih = lua_tonumber(vm, -2);
+            std::size_t pixel_len = 0u;
+            const void* pixels = nullptr;
+            if (lua_type(vm, -1) == LUA_TBUFFER)
+                pixels = lua_tobuffer(vm, -1, &pixel_len);
+            else if (lua_type(vm, -1) == LUA_TSTRING)
+                pixels = lua_tolstring(vm, -1, &pixel_len);
+            const bool dims = lua_type(vm, -4) == LUA_TNUMBER && lua_type(vm, -3) == LUA_TNUMBER &&
+                              lua_type(vm, -2) == LUA_TNUMBER && id >= 0.0 && id <= 65535.0 &&
+                              std::trunc(id) == id && iw >= 1.0 && ih >= 1.0 &&
+                              iw <= 4096.0 && ih <= 4096.0 && std::trunc(iw) == iw && std::trunc(ih) == ih;
+            const auto image_w = static_cast<uint32_t>(iw);
+            const auto image_h = static_cast<uint32_t>(ih);
+            if (!dims || !pixels ||
+                pixel_len != static_cast<std::size_t>(image_w) * image_h * 4u) {
+                lua_pop(vm, 5);
+                lua_pushboolean(vm, 0);
+                lua_pushliteral(vm, "image id, width, height or rgba is invalid");
+                return 2;
+            }
+            images[image_count].id = static_cast<uint16_t>(id);
+            images[image_count].width = image_w;
+            images[image_count].height = image_h;
+            images[image_count].rgba = static_cast<const uint8_t*>(pixels);
+            ++image_count;
+            lua_pop(vm, 5);
+        }
+    }
+
+    uint64_t key = 0u;
+    int32_t skipped = 0;
+    const auto status = bridge->raster_frame(
+        bridge->ctx, name, w, h, static_cast<const uint8_t*>(commands), cmd_len,
+        image_count ? images : nullptr, image_count, &key, &skipped);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    if (!script(vm).hold_gameui_picture_once(*bridge, key))
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    push_gameui_picture_key(vm, key);
+    if (skipped == 1) {
+        lua_pushliteral(vm, "unchanged");
+        return 2;
+    }
+    if (skipped == 2) {
+        lua_pushliteral(vm, "retained");
+        return 2;
+    }
+    return 1;
+}
+
+int Script::gameui_sprite_budget(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, sprite_budget),
+                           sizeof(bridge->sprite_budget)) ||
+        !bridge->sprite_budget)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    vise_gameui_sprite_budget_v1 budget{};
+    budget.size = sizeof(budget);
+    const auto status = bridge->sprite_budget(bridge->ctx, &budget);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    lua_createtable(vm, 0, 7);
+    lua_pushinteger(vm, budget.frame);
+    lua_setfield(vm, -2, "frame");
+    lua_pushinteger(vm, budget.current);
+    lua_setfield(vm, -2, "current");
+    lua_pushinteger(vm, budget.peak);
+    lua_setfield(vm, -2, "peak");
+    lua_pushinteger(vm, budget.cap);
+    lua_setfield(vm, -2, "cap");
+    lua_pushinteger(vm, budget.warn_at);
+    lua_setfield(vm, -2, "warn");
+    lua_pushboolean(vm, budget.current >= budget.cap);
+    lua_setfield(vm, -2, "over");
+    lua_pushinteger(vm, budget.other);
+    lua_setfield(vm, -2, "other");
+    return 1;
 }
 
 int Script::gameui_picture_release(lua_State* vm)

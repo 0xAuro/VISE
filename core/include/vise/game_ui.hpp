@@ -334,6 +334,26 @@ typedef struct vise_gameui_settings_row_desc_v1 {
     uint32_t flags;             /* Reserved, must be 0 */
 } vise_gameui_settings_row_desc_v1;
 
+/* One borrowed RGBA8 image the software raster may sample. `id` matches an
+ * image command. Pixels stay valid only for the call. */
+typedef struct vise_gameui_raster_image_v1 {
+    uint16_t id;
+    uint32_t width;
+    uint32_t height;
+    const uint8_t* rgba;
+} vise_gameui_raster_image_v1;
+
+/* Script-sprite counters. Calls that bypass NativeRegistry are not counted. */
+typedef struct vise_gameui_sprite_budget_v1 {
+    uint32_t size;     /* sizeof(vise_gameui_sprite_budget_v1) */
+    uint32_t frame;    /* MISC::GET_FRAME_COUNT, 0 if unknown */
+    uint32_t current;  /* script sprites invoked this frame */
+    uint32_t peak;     /* max current since process start */
+    uint32_t cap;      /* 400 */
+    uint32_t warn_at;  /* 360 */
+    uint32_t other;    /* the two non-script sprite hashes this frame */
+} vise_gameui_sprite_budget_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -1026,6 +1046,30 @@ typedef struct vise_gameui_api_v1 {
         void* ctx,
         uint32_t page_id,
         uint32_t tab_id);
+
+    /* Software raster of a command buffer into one picture_rgba slot.
+     * Same name, width, height and content hash skips the upload and returns
+     * the previous key with *out_skipped = 1. A bad command list or a frame
+     * that runs past the time budget keeps the previous good key
+     * (*out_skipped = 2) instead of uploading black. Width is at most 512 and
+     * height at most 1024. Script thread only. */
+    vise_status_t (VISE_CALL* raster_frame)(
+        void* ctx,
+        const char* name,
+        uint32_t width,
+        uint32_t height,
+        const uint8_t* commands,
+        size_t command_bytes,
+        const vise_gameui_raster_image_v1* images,
+        uint32_t image_count,
+        uint64_t* out_key,
+        int32_t* out_skipped);
+
+    /* Copies the process-wide script-sprite counters. `ctx` is unused.
+     * Counts only calls that pass through NativeRegistry::invoke. */
+    vise_status_t (VISE_CALL* sprite_budget)(
+        void* ctx,
+        vise_gameui_sprite_budget_v1* out);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

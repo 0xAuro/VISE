@@ -30,6 +30,7 @@
 #include <vise/log_history.hpp>
 #include <vise/log_writer.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/sprite_budget.hpp>
 #include <vise/native_stub.hpp>
 #include <vise/native_tracer.hpp>
 #include "hook_memory.hpp"
@@ -1012,6 +1013,18 @@ void log_game_ui_message(void*, const char* text) noexcept
         log_runtime_message(VISE_LOG_WARN, text ? std::string_view(text) : std::string_view{});
     } catch (...) {
     }
+}
+
+void log_sprite_budget(uint32_t current, int over) noexcept
+{
+    char line[160]{};
+    if (over)
+        std::snprintf(line, sizeof(line),
+                      "game ui: script sprites %u/400, over the game cap", current);
+    else
+        std::snprintf(line, sizeof(line),
+                      "game ui: script sprites %u/400 (warn 360)", current);
+    log_game_ui_message(nullptr, line);
 }
 
 struct VerifyNativeHandlerContext {
@@ -6379,8 +6392,11 @@ void script_tick_detour(void* script_thread)
                             }
 
                             const double dt_seconds = g_script_bridge.scheduler.commit_dispatch(now);
-                            if (game_frame.has_value())
+                            if (game_frame.has_value()) {
+                                vise::core::sprite_budget_set_log(&log_sprite_budget);
+                                vise::core::sprite_budget_roll(*game_frame);
                                 g_script_bridge.scheduler.note_tick_frame(*game_frame);
+                            }
 
                             in_vise_tick = true;
                             {

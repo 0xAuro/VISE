@@ -136,6 +136,16 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 `map_sprite_swap` follows `picture_rgba` (see [Swapping a title sprite](map.md#swapping-a-title-sprite)).
 `text_set` and `text_clear` follow `map_sprite_swap`.
 `phone_screen_state` and `phone_overlay_set` follow `text_clear`.
+
+`raster_frame` and `sprite_budget` are the last two pointers, after `settings_page_select_tab`.
+Older tables whose `size` stops before `offsetof(vise_gameui_api_v1, raster_frame) + sizeof(raster_frame)`
+answer `VISE_ERR_NOT_SUPPORTED`. `raster_frame` composites a command buffer into one
+`picture_rgba` (at most 512×1024). An unchanged `(name, width, height, content hash)` skips
+the upload and returns the cached key (`*out_skipped = 1`). A bad command list or a frame
+that runs past the soft time budget keeps the previous good key (`*out_skipped = 2`).
+`sprite_budget` copies how many `GRAPHICS::_DRAW_SCRIPT_SPRITE_WITH_UV` calls passed through
+`NativeRegistry::invoke` this frame (cap 400, warn 360). Draws that never enter that registry
+are not counted.
 The `phone_contact_callable_*` entries follow `phone_overlay_set`;
 `text_override`, `phone_select_watch` and `phone_select_poll` follow `picture_source` (after the `prompt_show_for`, `prompt_shown` and `picture_key` entries).
 `phone_app_dot(ctx, id, on)` follows `save_data_reset`. Pass the registered tile ID

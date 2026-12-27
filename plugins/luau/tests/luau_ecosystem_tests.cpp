@@ -12214,6 +12214,87 @@ R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
         CHECK(std::count(ui.hud_texts.begin(), ui.hud_texts.end(), std::string("after the bad pieces")) == 0);
         ohost.plugin.stop();
     }
+
+    {
+        struct RasterState {
+            int calls = 0;
+        } raster_state;
+        vise_gameui_api_v1 raster_bridge{};
+        raster_bridge.version = VISE_GAMEUI_API_VERSION;
+        raster_bridge.available = 1u;
+        raster_bridge.ctx = &raster_state;
+        raster_bridge.raster_frame = [](void* ctx, const char* name, uint32_t, uint32_t, const uint8_t*,
+                                        size_t, const vise_gameui_raster_image_v1*, uint32_t,
+                                        uint64_t* out_key, int32_t* out_skipped) -> vise_status_t {
+            if (!name || std::strcmp(name, "phone") != 0)
+                return VISE_ERR_INVALID_ARG;
+            ++static_cast<RasterState*>(ctx)->calls;
+            if (out_key)
+                *out_key = 0x55u;
+            if (out_skipped)
+                *out_skipped = 0;
+            return VISE_OK;
+        };
+        raster_bridge.sprite_budget = [](void*, vise_gameui_sprite_budget_v1* out) -> vise_status_t {
+            if (!out)
+                return VISE_ERR_INVALID_ARG;
+            out->size = sizeof(*out);
+            out->frame = 3u;
+            out->current = 1u;
+            out->peak = 4u;
+            out->cap = 400u;
+            out->warn_at = 360u;
+            out->other = 0u;
+            return VISE_OK;
+        };
+
+        TempDir rdir("gameui-raster");
+        CHECK(!rdir.path.empty());
+        CHECK(rdir.write("raster.luau", R"lua(
+            local step = 0
+            vise.on_tick(function()
+                if step ~= 0 then
+                    return
+                end
+                step = 1
+                local key, why = vise.gameui.raster_frame("phone", 2, 2, buffer.create(0))
+                if type(key) ~= "string" then
+                    vise.log("RASTER_" .. tostring(why))
+                    return
+                end
+                vise.log("RASTER_KEY_" .. key)
+                local budget, berr = vise.gameui.sprite_budget()
+                if type(budget) ~= "table" then
+                    vise.log("BUDGET_" .. tostring(berr))
+                    return
+                end
+                vise.log("BUDGET_" .. tostring(budget.current) .. "_" .. tostring(budget.cap))
+            end)
+        )lua"));
+        Host old_host;
+        CHECK(old_host.start() && old_host.set_gameui_bridge);
+        raster_bridge.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, raster_frame));
+        CHECK(old_host.set_gameui_bridge(&raster_bridge) == VISE_OK);
+        CHECK(old_host.watch(rdir.path) == VISE_OK);
+        CHECK(old_host.core.dispatch(0.0) == VISE_OK);
+        CHECK(old_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(old_host.logs, "RASTER_not_supported"));
+        CHECK(raster_state.calls == 0);
+        old_host.plugin.stop();
+
+        Host full_host;
+        CHECK(full_host.start() && full_host.set_gameui_bridge);
+        raster_bridge.size = sizeof(raster_bridge);
+        CHECK(full_host.set_gameui_bridge(&raster_bridge) == VISE_OK);
+        CHECK(full_host.watch(rdir.path) == VISE_OK);
+        CHECK(full_host.core.dispatch(0.0) == VISE_OK);
+        CHECK(full_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(raster_state.calls == 1);
+        CHECK(has_info(full_host.logs, "RASTER_KEY_0x0000000000000055"));
+        CHECK(has_info(full_host.logs, "BUDGET_1_400"));
+        CHECK(full_host.logs.tick_failures == 0u);
+        full_host.plugin.stop();
+    }
     return true;
 }
 

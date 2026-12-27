@@ -22,6 +22,8 @@ add_library(vise_offline_core STATIC
     src/map_shapes.cpp
     src/perf_budget.cpp
     src/swf_raster.cpp
+    src/soft_raster.cpp
+    src/sprite_budget.cpp
     src/game_ui.cpp
     src/map_rows.cpp
     src/game_watchdog.cpp
