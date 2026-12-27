@@ -2247,10 +2247,39 @@ pub fn is_protected_runtime_name(filename: &str) -> bool {
     low.starts_with("scripthook") && low.ends_with(".dll")
 }
 
-/// True for dangerous executable / script extensions refused everywhere.
+/// True for dangerous executable / script extensions refused everywhere unless
+/// permitted as a nested companion helper executable inside a mod subfolder.
 pub fn is_blocked_executable_name(filename: &str) -> bool {
     let ext = ext_with_dot_lower(filename);
     !ext.is_empty() && BLOCKED_EXECUTABLE_EXTENSIONS.iter().any(|&e| e == ext)
+}
+
+/// Companion helper `.exe` tools (e.g. mesh/asset converters invoked by a native plugin)
+/// are permitted only when nested inside a mod subfolder under `plugins/<mod>/...` or
+/// `packages/<id>/...`, never at archive root and never as setup/installer executables.
+pub fn is_allowed_companion_exe_parts(parts: &[String]) -> bool {
+    if parts.len() < 3 {
+        return false;
+    }
+    let leaf = match parts.last() {
+        Some(l) => l.to_ascii_lowercase(),
+        None => return false,
+    };
+    if !leaf.ends_with(".exe") {
+        return false;
+    }
+    let stem = &leaf[..leaf.len() - 4];
+    if stem.is_empty() {
+        return false;
+    }
+    for tok in stem.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(tok, "setup" | "installer" | "install" | "uninst" | "uninstall") {
+            return false;
+        }
+    }
+    parts[..parts.len() - 2]
+        .iter()
+        .any(|seg| seg.eq_ignore_ascii_case("plugins") || seg.eq_ignore_ascii_case("packages"))
 }
 
 fn is_doc_filename(filename: &str) -> bool {
@@ -2396,7 +2425,7 @@ pub fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<Path
             dest
         )));
     }
-    if is_blocked_executable_name(leaf) {
+    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
         return Err(ViseError::mod_err(format!(
             "Blocked executable file is not allowed: {}",
             dest
@@ -2567,7 +2596,7 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
         }
 
         let leaf = parts.last().unwrap();
-        if is_blocked_executable_name(leaf) {
+        if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
             return Err(ViseError::mod_err(format!(
                 "Blocked executable file is not allowed in mod archive: {}",
                 orig
@@ -4287,6 +4316,34 @@ mod tests {
         let err = install_mod_file(&runner, &exe_zip, false, None).unwrap_err();
         assert!(err.message.contains("Blocked executable"));
         assert!(!runner.join("plugins/Good.asi").exists());
+
+        // Setup exe even inside plugins/<mod>/ is still blocked
+        let nested_setup_zip = staging.join("nested_setup.zip");
+        write_zip(
+            &nested_setup_zip,
+            &[
+                ("plugins/MyMod.asi", b"MZ"),
+                ("plugins/MyMod/Setup.exe", b"MZ-SETUP"),
+            ],
+        );
+        let err = install_mod_file(&runner, &nested_setup_zip, false, None).unwrap_err();
+        assert!(err.message.contains("Blocked executable"));
+
+        // Companion helper exe nested under plugins/<mod>/converter/ is allowed
+        let helper_zip = staging.join("extended_shops.zip");
+        write_zip(
+            &helper_zip,
+            &[
+                ("ExtendedShops-1.3.4/bin/plugins/ExtendedShops.asi", b"MZ-ASI"),
+                (
+                    "ExtendedShops-1.3.4/bin/plugins/ExtendedShops/converter/esconvert.exe",
+                    b"MZ-HELPER",
+                ),
+            ],
+        );
+        let (installed, _skipped) = install_mod_file(&runner, &helper_zip, false, None).unwrap();
+        assert!(installed.iter().any(|f| f.ends_with("plugins/ExtendedShops/converter/esconvert.exe")));
+        assert!(runner.join("plugins/ExtendedShops/converter/esconvert.exe").exists());
 
         // Dev/doc-only zip refused
         let dev_zip = staging.join("dev_only.zip");
