@@ -215,7 +215,7 @@
           "minLength": 1,
           "maxLength": 16,
           "default": "F7",
-          "description": "Keyboard default for the UI kit's shared Mods page. Use a single vise.input key name such as F9 or HOME."
+          "description": "Keyboard default for the UI kit's shared Mods page. Use a single non-menu key such as F9, HOME or SEMICOLON. Menu controls fall back to F7."
         },
         "max_scripts": {
           "type": "integer",

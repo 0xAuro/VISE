@@ -19296,7 +19296,7 @@ VISE_LUAU_QUEUE_SOURCE(vise_str_view_t source)
     }
 }
 
-VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
+static vise_status_t watch_scripts(vise_str_view_t directory, vise_str_view_t root)
 {
     ScopedLock lock(runtime_mutex);
     if (!runtime || runtime->shutting_down)
@@ -19353,7 +19353,21 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
         if (scripts_missing && !packages_present)
             return VISE_ERR_INVALID_ARG;
 
-        auto config = vise::luau::load_luau_config_for_scripts_dir(path);
+        std::filesystem::path config_root;
+        if (root.len != 0) {
+            if (!root.data || root.len > 4096)
+                return VISE_ERR_INVALID_ARG;
+            const auto text = vise::view(root);
+            if (text.find('\0') != std::string_view::npos)
+                return VISE_ERR_INVALID_ARG;
+            config_root = std::u8string(text.begin(), text.end());
+            if (!config_root.is_absolute())
+                return VISE_ERR_INVALID_ARG;
+            const auto relative = path.lexically_normal().lexically_relative(config_root.lexically_normal());
+            if (relative.empty() || *relative.begin() == "..")
+                return VISE_ERR_INVALID_ARG;
+        }
+        auto config = vise::luau::load_luau_config_for_scripts_dir(path, config_root);
         const auto& limits = config.limits;
         // Build every piece in local state first: a failure here must leave the
         // runtime unregistered so the host can retry the whole call.
@@ -19408,6 +19422,18 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
     } catch (const std::filesystem::filesystem_error&) {
         return VISE_ERR_INVALID_ARG;
     }
+}
+
+VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
+{
+    return watch_scripts(directory, {});
+}
+
+VISE_LUAU_WATCH_DIRECTORY_WITH_ROOT(vise_str_view_t directory, vise_str_view_t root)
+{
+    if (root.len == 0)
+        return VISE_ERR_INVALID_ARG;
+    return watch_scripts(directory, root);
 }
 
 VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)

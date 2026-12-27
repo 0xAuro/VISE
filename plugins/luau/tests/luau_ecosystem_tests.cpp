@@ -5974,6 +5974,47 @@ bool require_and_config_limits()
         CHECK(parse_luau_config_from_ini("[luau]\nmods_key = F25\n").mods_key.empty());
         CHECK(parse_luau_config_from_ini("[vise]\nmods_key = F9\n").mods_key.empty());
         CHECK(parse_luau_config_from_ini("[luau]\nMODS_KEY = HOME ; hub\n").mods_key == "HOME");
+        CHECK(parse_luau_config_from_ini("[luau]\nmods_key = ;\n").mods_key.empty());
+        CHECK(parse_luau_config_from_ini("[luau]\nmods_key = SEMICOLON\n").mods_key == "SEMICOLON");
+        for (const auto* key : {"UP", "Down", "LEFT", "RIGHT", "RETURN", "enter", "BACK",
+                                "BACKSPACE", "SPACE", "spacebar", "F", "q", "E"}) {
+            const std::string ini = std::string("[luau]\nmods_key = ") + key;
+            CHECK(parse_luau_config_from_ini(ini).mods_key.empty());
+        }
+    }
+
+    // Nested scripts_dir uses the explicit host root for the shared key only.
+    {
+        TempDir dir("unit-nested-config");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        const auto scripts = dir.path / "custom" / "scripts";
+        CHECK(std::filesystem::create_directories(scripts, ec) && !ec);
+        CHECK(dir.write("vise.ini", "[vise]\nscripts_dir = custom/scripts\n[luau]\nmods_key = F9\nmax_scripts = 3\n"));
+        CHECK(dir.write("custom/vise.ini", "[luau]\nmods_key = F11\nmax_scripts = 17\n"));
+        CHECK(dir.write("custom/scripts/key.luau", R"(
+            vise.log("nested mods key " .. vise.input.mods_key())
+        )"));
+        using vise::luau::load_luau_config_for_scripts_dir;
+        CHECK(load_luau_config_for_scripts_dir(scripts).mods_key == "F11");
+        CHECK(load_luau_config_for_scripts_dir(scripts, dir.path).limits.max_scripts == 17u);
+
+        Host host;
+        CHECK(host.start());
+        const auto watch = host.module.symbol<vise_luau_watch_directory_with_root_fn>(
+            "vise_luau_watch_directory_with_root");
+        CHECK(watch);
+        const auto directory = scripts.u8string();
+        const auto root = dir.path.u8string();
+        const std::string directory_text(directory.begin(), directory.end());
+        const std::string root_text(root.begin(), root.end());
+        CHECK(watch(vise::view(directory_text), vise::view("relative")) == VISE_ERR_INVALID_ARG);
+        CHECK(watch(vise::view(directory_text), vise::view(root_text + "/other")) == VISE_ERR_INVALID_ARG);
+        CHECK(watch(vise::view(directory_text), vise::view(root_text)) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(has_info(host.logs, "nested mods key F9"));
+        host.plugin.stop();
     }
 
     // 2. Unit tests: resolve_module_path strict sandboxing.

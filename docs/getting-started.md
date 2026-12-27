@@ -94,6 +94,8 @@ Scripts that use the UI kit share one Mods page. It opens with **F7** or **LB + 
 mods_key = F9
 ```
 
+Choose a key outside the menu controls (arrows, Enter, Backspace, Space, F, Q and E). These controls and unknown names fall back to **F7**. Write `SEMICOLON` for the semicolon key because `;` starts a comment.
+
 This changes the [UI kit](ui/kit.md) default for all scripts. **LB + RB**, the trainer and individual mod shortcuts keep their own bindings.
 
 ### Controls (Keyboard, Xbox XInput & PlayStation DualSense SDL3)

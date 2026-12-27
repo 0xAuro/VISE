@@ -97,6 +97,12 @@ source leaves that VM and its timers in place. A stable deletion retires
 the script and its timers. An unreadable or oversized snapshot keeps the last
 working scripts active.
 
+For nested `scripts_dir` values, the Windows and Linux hosts pass the VISE root
+to the optional `vise_luau_watch_directory_with_root` entry point. This lets the
+shared Mods key come from the root `vise.ini`. The original watcher still works
+with older hosts and plugins. The search for script limits and packages is
+unchanged.
+
 The watcher tracks the first 64 distinct module names requested by each VM,
 including nested imports and missing files. Two matching polls of a changed
 `scripts/lib/` dependency reload its consumers. A failed initialization keeps

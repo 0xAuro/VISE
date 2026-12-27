@@ -61,7 +61,9 @@ LuauConfig parse_luau_config_from_ini(std::string_view ini_text) noexcept;
 
 // Loads optional Luau settings from `<scripts_dir>/../vise.ini` (standard VISE layout)
 // or `<scripts_dir>/vise.ini` (fallback for isolated script directories).
-LuauConfig load_luau_config_for_scripts_dir(const std::filesystem::path& scripts_dir) noexcept;
+// An explicit host root takes precedence for mods_key only, not script limits.
+LuauConfig load_luau_config_for_scripts_dir(
+    const std::filesystem::path& scripts_dir, const std::filesystem::path& root = {}) noexcept;
 
 // Validates a sandboxed Luau require() module name (e.g. "math_helpers" or "math/vec")
 // and resolves it strictly inside `<scripts_dir>/lib/<module_name>.luau`.

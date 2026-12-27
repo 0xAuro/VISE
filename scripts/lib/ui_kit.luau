@@ -637,7 +637,8 @@ end
 -- tell each other their lists on an event; the one whose id sorts first shows
 -- the page, and picking another script's row asks that script to open it.
 -- Each script starts with the same [luau] mods_key from vise.ini (F7 by default).
--- Assign UI.mods_key or UI.mods_pad before the first UI.register to override.
+-- If overriding UI.mods_key or UI.mods_pad, set the same values in every
+-- script before its first UI.register. Only the host handles the shortcut.
 
 local MODS_EVENT = "vise.ui_kit.mods"
 local mods_key = vise and vise.input and vise.input.mods_key

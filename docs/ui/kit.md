@@ -91,12 +91,15 @@ your own code.
 
 Players can [set a shared keyboard default](../getting-started.md) with
 `mods_key = F9` under `[luau]` in `vise.ini` and restart. Use one key name
-accepted by `vise.input.is_down`, such as `F9` or `HOME`. The kit reads
-`vise.input.mods_key()` when loaded and falls back to **F7** for an absent
-or unknown name or an older plugin. The pad shortcut stays **LB + RB**.
+accepted by `vise.input.is_down`, such as `F9` or `HOME`. Use `SEMICOLON`
+for the semicolon key because a literal `;` starts an INI comment.
+The kit reads `vise.input.mods_key()` at load time. Missing or unknown keys,
+older plugins and keys reserved for menu actions (arrows, Enter, Backspace,
+Space, F, Q and E) keep **F7**. The controller shortcut stays **LB + RB**.
 
-A script can still override `UI.mods_key` and `UI.mods_pad` before its first
-`UI.register`. Prefer the shared default because any script can host the list.
+Only the script hosting the list handles the shortcut. If you override
+`UI.mods_key` or `UI.mods_pad`, use the same values in every script before
+its first `UI.register`. Any of them can become the host.
 
 ## Examples
 
