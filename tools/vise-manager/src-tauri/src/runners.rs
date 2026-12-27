@@ -3529,8 +3529,9 @@ mod tests {
     #[test]
     fn lmb_legacy_native_and_upgraded_layouts_have_one_active_runtime() {
         let tmp = tempfile::tempdir().unwrap();
-        let local = tmp.path().join("local");
-        let env = env_pair(&local, &tmp.path().join("roaming"));
+        let base = resolve_path(tmp.path());
+        let local = base.join("local");
+        let env = env_pair(&local, &base.join("roaming"));
         let root = local.join("larp-more-better");
         let bin = root.join("bin");
         touch_exe(&root.join("larp-launcher.exe"));
@@ -3567,9 +3568,10 @@ mod tests {
     #[test]
     fn darner_bootstrap_proxy_precedence_and_scoped_game_override() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("Darner");
+        let base = resolve_path(tmp.path());
+        let root = base.join("Darner");
         let native = root.join("native");
-        let game = tmp.path().join("Game");
+        let game = base.join("Game");
         let mut env = EnvMap::new();
         for name in ["darner.exe","darner-test.exe","native/darner.exe","native/darner-native.exe"] {
             touch_exe(&root.join(name));
@@ -3608,7 +3610,7 @@ mod tests {
     #[test]
     fn launch_modes_require_two_working_targets_and_keep_darner_outer() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let root = resolve_path(tmp.path());
         let env = EnvMap::new();
         let game = root.join("game");
         touch_exe(&game.join(TITLE));
@@ -3643,7 +3645,8 @@ mod tests {
     #[test]
     fn moonshot_setup_and_direct_source_beat_stale_parent() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("portable");
+        let base = resolve_path(tmp.path());
+        let root = base.join("portable");
         let env = EnvMap::new();
         for tool in ["larp-convert.exe","larp-baker.exe","larp-shader-baker.exe"] {
             touch_exe(&root.join(tool));
@@ -3655,10 +3658,10 @@ mod tests {
         fs::remove_file(root.join("larp-launcher.exe")).unwrap();
         for name in ["larp.exe","larp_runtime.dll","larp_hal.dll"] { touch_exe(&root.join(name)); }
         assert!(is_native_lmb_root(&root));
-        let stale = tmp.path().join("old");
-        let game = tmp.path().join("recorded");
+        let stale = base.join("old");
+        let game = base.join("recorded");
         for g in [&game,&stale] { touch_exe(&g.join(TITLE)); }
-        touch_text(&tmp.path().join("game-dir.txt"),&stale.to_string_lossy());
+        touch_text(&base.join("game-dir.txt"),&stale.to_string_lossy());
         touch_text(&root.join("lmb.toml"),&format!("[meta]\ngame_dir = '{}'\ndata_dir = 'data'\n",game.display()));
         assert_eq!(moonshot_source(&root),Some(game.clone()));
         touch_text(&root.join("larp-game-dir.txt"),&game.to_string_lossy());
@@ -3673,12 +3676,13 @@ mod tests {
     #[test]
     fn translation_gui_and_bare_core_contracts() {
         let tmp = tempfile::tempdir().unwrap();
-        let game = tmp.path().join("Game Files");
+        let base = resolve_path(tmp.path());
+        let game = base.join("Game Files");
         touch_exe(&game.join(TITLE));
         let env = EnvMap::new();
         for (core,gui) in [("vodka.exe","vodka-launcher.exe"),("vodka-continued.exe","vodka-continued-launcher.exe"),
             ("tequila.exe","tequila-launcher.exe"),("tequila.exe","tequila-launcher-x64.exe")] {
-            let dir = tmp.path().join(gui);
+            let dir = base.join(gui);
             let cache = dir.join("managed");
             let shader = dir.join("replacements");
             touch_exe(&dir.join(core));
@@ -3701,7 +3705,7 @@ mod tests {
     #[test]
     fn sibling_discovery_resolves_wrappers_and_rejects_unrelated_folders() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("packages");
+        let root = resolve_path(tmp.path()).join("packages");
         let game = root.join("Title");
         touch_exe(&game.join(TITLE));
         let env = EnvMap::new();
@@ -3747,8 +3751,9 @@ mod tests {
     #[test]
     fn hook_hosts_only_select_public_gui_even_with_saved_engine() {
         let tmp = tempfile::tempdir().unwrap();
+        let base = resolve_path(tmp.path());
         for host in ["Kelvaroq","Coroq"] {
-            let dir = tmp.path().join(host);
+            let dir = base.join(host);
             let engine = dir.join("native").join(format!("{host}-engine.exe"));
             touch_exe(&engine);
             touch_exe(&dir.join(format!("{host}-cli.exe")));
@@ -4277,13 +4282,14 @@ mod tests {
     #[test]
     fn cli_larp_receives_run_args_and_needs_console() {
         let tmp = tempfile::tempdir().unwrap();
-        let game = tmp.path().join("GTA6");
+        let base = resolve_path(tmp.path());
+        let game = base.join("GTA6");
         touch_exe(&game.join("game_scarlett_master.exe"));
-        let release = tmp.path().join("wieszjak").join("target").join("release");
+        let release = base.join("wieszjak").join("target").join("release");
         touch_exe(&release.join("larp.exe"));
         touch_text(&release.join("game-dir.txt"), &game.to_string_lossy());
 
-        let inst = add_custom_runner(&tmp.path().join("wieszjak")).unwrap();
+        let inst = add_custom_runner(&base.join("wieszjak")).unwrap();
         assert!(same_path(&inst.runner_dir, &release));
 
         let target = find_launch_target(
