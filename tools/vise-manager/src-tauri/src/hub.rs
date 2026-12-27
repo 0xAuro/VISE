@@ -1006,6 +1006,10 @@ fn is_blocked_executable_name(filename: &str) -> bool {
     BLOCKED_EXECUTABLE_EXTENSIONS.contains(&ext.as_str())
 }
 
+fn is_allowed_companion_exe_parts(parts: &[String]) -> bool {
+    crate::mods::is_allowed_companion_exe_parts(parts)
+}
+
 fn is_doc_filename(filename: &str) -> bool {
     let low = filename.to_ascii_lowercase();
     let ext = file_suffix_lower(&low);
@@ -1221,7 +1225,7 @@ fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<String> 
             dest
         )));
     }
-    if is_blocked_executable_name(leaf) {
+    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
         return Err(ViseError::hub(format!(
             "Blocked executable file is not allowed: {}",
             dest
@@ -1279,7 +1283,7 @@ fn route_hub_name(name: &str) -> ViseResult<String> {
             name
         )));
     }
-    if is_blocked_executable_name(leaf) {
+    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
         return Err(ViseError::hub(format!(
             "Blocked executable file is not allowed: {}",
             name
@@ -1708,7 +1712,7 @@ fn plan_mod_archive<R: Read + std::io::Seek>(
             continue;
         }
         let leaf = parts.last().unwrap();
-        if is_blocked_executable_name(leaf) {
+        if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
             return Err(ViseError::hub(format!(
                 "Blocked executable file is not allowed in mod archive: {}",
                 orig
