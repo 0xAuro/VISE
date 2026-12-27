@@ -77,6 +77,9 @@ if(BUILD_TESTING)
         add_test(NAME vise.offline.textures_runtime_regression COMMAND vise_textures_runtime_regression_tests
             "${CMAKE_CURRENT_BINARY_DIR}/runtime-regression-fixture")
         set_tests_properties(vise.offline.textures_runtime_regression PROPERTIES TIMEOUT 15)
+        add_test(NAME vise.offline.textures_readonly_iat COMMAND vise_textures_runtime_regression_tests
+            "${CMAKE_CURRENT_BINARY_DIR}/runtime-regression-fixture" "--readonly-iat")
+        set_tests_properties(vise.offline.textures_readonly_iat PROPERTIES TIMEOUT 15)
 
         # Stands in for the module of a runner that reads the pools with file code of its own.
         add_library(vise_textures_fake_runner SHARED tests/fake_file_runner.cpp)

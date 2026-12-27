@@ -5,6 +5,7 @@
 #include <vise/subtitle.hpp>
 #include <vise/weapon_register.hpp>
 #include <vise/game_input_pad.hpp>
+#include <vise/sony_pad.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
@@ -395,6 +396,27 @@ bool unit_storage_and_input()
         CHECK(gi_rest.axes[pad_axis_rx] == 0.0f && gi_rest.axes[pad_axis_ry] == 0.0f);
         CHECK(gi_rest.axes[pad_axis_lt] > 0.04f && gi_rest.axes[pad_axis_lt] < 0.06f);
         CHECK(gi_rest.axes[pad_axis_rt] == 0.0f);
+
+        // A PlayStation controller from its HID reports: its own type and name, the
+        // XInput dead zones, and the two buttons XInput does not have.
+        vise::core::SonyPadState sony{};
+        CHECK(!make_sony_pad_state(sony).connected);
+        sony.connected = true;
+        sony.model = vise::core::SonyPadModel::dualsense;
+        sony.buttons = pad_a | pad_dpad_up | vise::core::sony_pad_guide |
+                       vise::core::sony_pad_touchpad;
+        sony.left_trigger = 255u;
+        sony.left_x = 32767;
+        sony.left_y = 128; // at rest
+        const PadState hid = make_sony_pad_state(sony);
+        CHECK(hid.connected && hid.type == PadType::DualSense);
+        CHECK(hid.backend == PadBackendKind::Hid && pad_backend_name(hid.backend) == "hid");
+        CHECK(hid.name_view() == "DualSense Controller");
+        CHECK(hid.buttons == (pad_a | pad_dpad_up | pad_guide | pad_touchpad | pad_left_trigger));
+        CHECK(hid.axes[pad_axis_lx] == 1.0f && hid.axes[pad_axis_ly] == 0.0f);
+        CHECK(hid.axes[pad_axis_lt] == 1.0f && hid.axes[pad_axis_rt] == 0.0f);
+        sony.model = vise::core::SonyPadModel::dualshock4;
+        CHECK(make_sony_pad_state(sony).type == PadType::DualShock);
 
         // game_input_fallback is per module. off never reads or spawns a worker,
         // auto skips a native_input probe without spawning, on attempts the read.
@@ -991,6 +1013,23 @@ bool unit_storage_and_input()
         shutdown_pad_backend();
         CHECK(s_mock.quit_calls == 1);
         CHECK(s_mock.open_handles == 0);
+
+        // Without a pad in SDL3 the HID reader is asked, and SDL3 comes first again.
+        s_mock = MockSdl3{};
+        s_mock.connected = false;
+        set_sdl3_test_api(&mock_api);
+        vise::core::set_sony_pad_for_tests(&sony);
+        request_pad_polling();
+        if (current_pad_backend() != "xinput" && current_pad_backend() != "gameinput") {
+            CHECK(current_pad_backend() == "hid");
+            CHECK(current_pad_type() == "dualshock");
+        }
+        shutdown_pad_backend();
+        s_mock.connected = true;
+        request_pad_polling();
+        CHECK(current_pad_backend() == "sdl3");
+        shutdown_pad_backend();
+        vise::core::set_sony_pad_for_tests(nullptr);
 
         // Restore real dynamic probing.
         set_sdl3_test_api(nullptr);
@@ -22280,6 +22319,12 @@ bool story_script_tests()
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    // A PlayStation controller on this PC must not answer where "none" is expected. The
+    // plugin has a reader of its own, so this goes through the environment.
+    if (!SetEnvironmentVariableW(L"VISE_HID_PAD", L"0"))
+        return 1;
+#endif
     const std::string_view scenario = argc == 2 ? argv[1] : "";
     if (scenario == "story")
         return story_tests() ? 0 : 1;

@@ -241,11 +241,89 @@ void write_pool_record(std::uint8_t* rec, void* file_obj, const PoolFixture& fx,
     write_u32(rec + 40, fx.chunk_count);
 }
 
+int run_readonly_iat_test(const std::filesystem::path& base_root) {
+    namespace fs = std::filesystem;
+    const fs::path root = base_root / ("ro_" + std::to_string(GetCurrentProcessId()));
+    const fs::path runner = root / "runner";
+    const fs::path game = root / "game";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    PoolFixture fx{};
+    write_stock_pool_and_dgtex(game, runner, fx);
+    SetEnvironmentVariableW(L"VISE_GAME_DIR", game.c_str());
+
+    constexpr std::size_t image_size = 0x0B06D000u;
+    constexpr std::size_t import_rva = 0x6793FB8u;
+    const std::size_t page_off = import_rva & ~std::size_t{4095};
+    HANDLE mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
+        0, static_cast<DWORD>(image_size), nullptr);
+    if (mapping == nullptr) {
+        return 1;
+    }
+    auto* rw_view = static_cast<unsigned char*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0));
+    if (rw_view == nullptr ||
+        VirtualAlloc(rw_view + page_off, 4096u, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+        if (rw_view) UnmapViewOfFile(rw_view);
+        CloseHandle(mapping);
+        return 1;
+    }
+    *reinterpret_cast<void**>(rw_view + import_rva) = reinterpret_cast<void*>(&fake_get_factory);
+    UnmapViewOfFile(rw_view);
+
+    auto* ro_view = static_cast<unsigned char*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    if (ro_view == nullptr) {
+        CloseHandle(mapping);
+        return 1;
+    }
+    auto* const iat_slot = reinterpret_cast<void* const*>(ro_view + import_rva);
+    const vise_textures::TargetImage target{
+        true, reinterpret_cast<std::uintptr_t>(ro_view), image_size, 0x6AF783D4u, "1.0.2.1"};
+
+    vise_textures::start(runner, target, /*before_game=*/true);
+    check(*iat_slot == reinterpret_cast<void*>(&fake_get_factory),
+          "read-only IAT slot remains untouched");
+
+    // Fallback direct factory probe must hook OpenFile + CreateQueue + Queue Enqueue without
+    // patching the read-only IAT slot.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline &&
+           g_factory_vtbl[4] == reinterpret_cast<void*>(&fake_open_file)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(g_factory_vtbl[4] != reinterpret_cast<void*>(&fake_open_file),
+          "read-only IAT fallback hooked factory OpenFile");
+    check(g_factory_vtbl[10] != reinterpret_cast<void*>(&fake_create_queue),
+          "read-only IAT fallback hooked factory CreateQueue");
+    check(g_queue_vtbl_a[3] != reinterpret_cast<void*>(&fake_enqueue_a),
+          "read-only IAT fallback hooked queue Enqueue");
+
+    vise_textures::stop();
+    check(g_factory_vtbl[4] == reinterpret_cast<void*>(&fake_open_file),
+          "read-only IAT fallback restored OpenFile on stop");
+    check(g_factory_vtbl[10] == reinterpret_cast<void*>(&fake_create_queue),
+          "read-only IAT fallback restored CreateQueue on stop");
+    check(g_queue_vtbl_a[3] == reinterpret_cast<void*>(&fake_enqueue_a),
+          "read-only IAT fallback restored Queue A Enqueue on stop");
+
+    UnmapViewOfFile(ro_view);
+    CloseHandle(mapping);
+    fs::remove_all(root, ec);
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "vise_textures_readonly_iat_tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::puts("vise_textures_readonly_iat_tests PASS");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
-    if (argc != 2) {
+    if (argc < 2 || argc > 3) {
         return 1;
     }
 
@@ -253,6 +331,10 @@ int main(int argc, char** argv) {
     g_factory_vtbl[10] = reinterpret_cast<void*>(&fake_create_queue);
     g_queue_vtbl_a[3] = reinterpret_cast<void*>(&fake_enqueue_a);
     g_queue_vtbl_b[3] = reinterpret_cast<void*>(&fake_enqueue_b);
+
+    if (argc == 3 && std::strcmp(argv[2], "--readonly-iat") == 0) {
+        return run_readonly_iat_test(fs::path(argv[1]));
+    }
 
     const fs::path root = fs::path(argv[1]) / std::to_string(GetCurrentProcessId());
     const fs::path runner = root / "runner";

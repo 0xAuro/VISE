@@ -119,8 +119,34 @@ std::atomic<bool> g_stop{false};
 std::atomic<bool> g_early_active{false};
 std::atomic<bool> g_before_game{false};
 std::atomic<int> g_in_hook{0};
-std::thread g_thread;
-std::thread g_stage_thread;
+// Detach joinable threads on static destruction so an abrupt runner exit that
+// skips vise_plugin_shutdown() never triggers std::terminate() (0xc0000409).
+struct DetachOnExitThread {
+    std::thread thread;
+
+    DetachOnExitThread() noexcept = default;
+    ~DetachOnExitThread() noexcept {
+        if (thread.joinable()) {
+            thread.detach();
+        }
+    }
+    DetachOnExitThread(const DetachOnExitThread&) = delete;
+    DetachOnExitThread& operator=(const DetachOnExitThread&) = delete;
+
+    DetachOnExitThread& operator=(std::thread&& other) noexcept {
+        if (thread.joinable()) {
+            thread.detach();
+        }
+        thread = std::move(other);
+        return *this;
+    }
+
+    bool joinable() const noexcept { return thread.joinable(); }
+    void join() { thread.join(); }
+};
+
+DetachOnExitThread g_thread;
+DetachOnExitThread g_stage_thread;
 
 struct HookScope {
     HookScope() noexcept { g_in_hook.fetch_add(1, std::memory_order_acq_rel); }
@@ -616,16 +642,34 @@ HRESULT seh_create_queue(CreateQueueFn fn, void* factory, const DsQueueDesc* des
     return seh_call_create_queue(fn, factory, desc, nullptr, o);
 }
 
+bool seh_exchange_pointer(void** slot, void* fn) noexcept {
+    __try {
+        InterlockedExchangePointer(slot, fn);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool patch_slot(void** slot, void* fn) {
     DWORD prot = 0;
     if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &prot) == 0) {
         return false;
     }
-    InterlockedExchangePointer(slot, fn);
+    const bool ok = seh_exchange_pointer(slot, fn);
     DWORD ignored = 0;
     VirtualProtect(slot, sizeof(void*), prot, &ignored);
-    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
-    return true;
+    if (ok) {
+        FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+    }
+    return ok;
+}
+
+// Larp More Better 0.9.1+ (larp_hal.dll) verifies every HAL IAT slot against its own
+// exports during startup and aborts on any mismatch ("incorrect HAL IAT target for
+// DStorageGetFactory"). Leave the IAT untouched and hook the COM factory directly instead.
+bool runner_verifies_hal_iat() noexcept {
+    return GetModuleHandleW(L"larp_hal.dll") != nullptr;
 }
 
 void** factory_slot() { return reinterpret_cast<void**>(g_game + kGetFactoryIatRva); }
@@ -803,6 +847,7 @@ bool try_arm_iat_hook_now(std::string& error_out) {
     }
     g_real_factory.store(reinterpret_cast<GetFactoryFn>(target_fn), std::memory_order_release);
     if (!patch_slot(slot, reinterpret_cast<void*>(&first_get_factory))) {
+        g_real_factory.store(nullptr, std::memory_order_release);
         error_out = "cannot change the game's DirectStorage import";
         return false;
     }
@@ -829,38 +874,50 @@ std::string install_before_game() {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         return !g_stop.load(std::memory_order_acquire);
     };
-    const ULONGLONG begin = GetTickCount64();
-    std::string arm_err;
-    while (!g_iat_armed.load(std::memory_order_acquire) &&
-           !g_factory_hooked.load(std::memory_order_acquire)) {
-        if (try_arm_iat_hook_now(arm_err)) {
-            break;
+    const bool skip_iat = runner_verifies_hal_iat();
+    bool iat_failed = false;
+    if (!skip_iat) {
+        const ULONGLONG begin = GetTickCount64();
+        std::string arm_err;
+        while (!g_iat_armed.load(std::memory_order_acquire) &&
+               !g_factory_hooked.load(std::memory_order_acquire)) {
+            if (try_arm_iat_hook_now(arm_err)) {
+                break;
+            }
+            if (!arm_err.empty()) {
+                log_line("early DirectStorage IAT hook skipped (" + arm_err +
+                         "); falling back to direct factory hook");
+                iat_failed = true;
+                break;
+            }
+            if (GetTickCount64() - begin > 60000u) {
+                return "the game's DirectStorage import was never bound";
+            }
+            if (!wait(1)) {
+                return "stopped";
+            }
         }
-        if (!arm_err.empty()) {
-            return arm_err;
+    } else {
+        log_line("larp_hal.dll detected; skipping DStorageGetFactory IAT hook and hooking factory directly");
+    }
+    if (!skip_iat && !iat_failed) {
+        const ULONGLONG armed_at = GetTickCount64();
+        while (!g_early_done.load(std::memory_order_acquire) &&
+               !g_factory_hooked.load(std::memory_order_acquire) &&
+               GetTickCount64() - armed_at < kEarlyCallWaitMs) {
+            if (!wait(5)) {
+                std::lock_guard<std::mutex> lock(g_hook_mx);
+                disarm_iat_hook_locked();
+                return "stopped";
+            }
         }
-        if (GetTickCount64() - begin > 60000u) {
-            return "the game's DirectStorage import was never bound";
-        }
-        if (!wait(1)) {
-            return "stopped";
+        if (g_factory_hooked.load(std::memory_order_acquire)) {
+            return {};
         }
     }
-    const ULONGLONG armed_at = GetTickCount64();
-    while (!g_early_done.load(std::memory_order_acquire) &&
-           !g_factory_hooked.load(std::memory_order_acquire) &&
-           GetTickCount64() - armed_at < kEarlyCallWaitMs) {
-        if (!wait(5)) {
-            std::lock_guard<std::mutex> lock(g_hook_mx);
-            disarm_iat_hook_locked();
-            return "stopped";
-        }
-    }
-    if (g_factory_hooked.load(std::memory_order_acquire)) {
-        return {};
-    }
-    // The game did not call DStorageGetFactory within kEarlyCallWaitMs (e.g. already called it
-    // before VISE attached): restore the IAT slot and fall back to the direct hook loop.
+    // Either the runner verifies/locks its IAT (LMB 0.9.1 / Tequila Native) or the game did not
+    // call DStorageGetFactory within kEarlyCallWaitMs: ensure the IAT is untouched and hook the
+    // DirectStorage factory COM vtable directly.
     GetFactoryFn real_fn = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_hook_mx);
@@ -868,17 +925,26 @@ std::string install_before_game() {
             return {};
         }
         disarm_iat_hook_locked();
-        real_fn = g_real_factory.load(std::memory_order_acquire);
+        if (!skip_iat && !iat_failed) {
+            real_fn = g_real_factory.load(std::memory_order_acquire);
+        }
     }
     std::string error = "not tried";
-    for (int tries = 0; !g_stop.load(std::memory_order_acquire) && tries < 120; ++tries) {
+    const int fast_tries = (skip_iat || iat_failed) ? 200 : 0;
+    for (int tries = 0; !g_stop.load(std::memory_order_acquire) && tries < fast_tries + 120; ++tries) {
         error = real_fn != nullptr ? install_ds_hooks_with(real_fn) : install_ds_hooks();
         if (error.empty()) {
             log_line(format("DirectStorage hooks set on fallback probe, at %.2f s", secs()));
             return {};
         }
-        for (int i = 0; i < 10 && !g_stop.load(std::memory_order_acquire); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (tries < fast_tries) {
+            if (!wait(50)) {
+                return "stopped";
+            }
+        } else {
+            for (int i = 0; i < 10 && !g_stop.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
         }
     }
     return error;
@@ -907,6 +973,7 @@ void remove_ds_hooks() {
     }
     g_open_file_slot = nullptr;
     g_create_queue_slot = nullptr;
+    g_real_factory.store(nullptr, std::memory_order_release);
     g_factory_hooked.store(false, std::memory_order_release);
     g_early_done.store(false, std::memory_order_release);
 }
@@ -1651,8 +1718,9 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         log_line(std::string("vise-textures 0.1.0 loaded (GTA VI 1.0.2.1 / VISE)"));
         log_line("game folder: " + narrow(game_root.wstring()));
         // Arm the DStorageGetFactory IAT hook synchronously BEFORE spawning staging/worker
-        // so the game's first DirectStorage call cannot beat us.
-        if (!hook_runner_files()) {
+        // so the game's first DirectStorage call cannot beat us — unless the runner reads
+        // pools directly or verifies its HAL IAT slots on startup (LMB 0.9.1+).
+        if (!hook_runner_files() && !runner_verifies_hal_iat()) {
             std::string arm_err;
             (void)try_arm_iat_hook_now(arm_err);
         }

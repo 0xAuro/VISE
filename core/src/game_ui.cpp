@@ -8,6 +8,7 @@
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/save_blob.hpp>
 #include <vise/script_memory_cache.hpp>
+#include <vise/sony_pad.hpp>
 #include <vise/text_messages.hpp>
 
 #include <algorithm>
@@ -8790,6 +8791,16 @@ bool phone_game_input_pad(GameUiRuntime& runtime, GameUiPhonePad& out) noexcept
     return true;
 }
 
+// A PlayStation controller that neither XInput nor the title's GameInput shows.
+bool phone_sony_pad(GameUiPhonePad& out) noexcept
+{
+    vise::core::SonyPadState raw{};
+    if (!vise::core::read_sony_pad(raw))
+        return false;
+    out = GameUiPhonePad{static_cast<uint16_t>(raw.buttons), raw.left_x, raw.left_y};
+    return true;
+}
+
 // Whether the open home has pages to turn (controllers are read only then).
 bool phone_pages_to_turn(GameUiRuntime& runtime) noexcept
 {
@@ -8867,6 +8878,8 @@ void phone_nav_tick(GameUiRuntime& runtime) noexcept
                     active_pad = 1u;
                 else if (phone_game_input_pad(runtime, pad))
                     active_pad = 2u;
+                else if (phone_sony_pad(pad))
+                    active_pad = 3u;
                 if (active_pad != 0u)
                     phone_pad_directions(pad, up, down);
             }

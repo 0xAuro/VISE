@@ -43,6 +43,7 @@ foreach(_luau_target IN ITEMS Luau.Common Luau.Ast Luau.Bytecode Luau.Compiler L
 endforeach()
 
 add_library(vise_luau_plugin SHARED
+    "${PROJECT_SOURCE_DIR}/core/src/sony_pad.cpp"
     src/plugin.cpp
     src/png_export.cpp
     src/anim_runtime.cpp

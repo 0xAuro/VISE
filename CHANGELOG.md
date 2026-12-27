@@ -8,10 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) when SDL3, XInput and the title's GameInput have no pad, as on Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
+
 ### Fixed
 
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
+- **Frame Generation Stutter Under `frame_gen_compat = auto` (`core/`):** routes the Pause Menu `VISE Plugins` / `VISE Settings` overlay through `vise-menu`'s external D3D11 overlay when DX12 hooking is skipped, and stops built-in Pause Menu entries from forcing an in-process DX12 `Present()` hook on Tequila/VODKA with DLSS/FSR Frame Generation active.
+- **VISE Manager Windows Self-Update Helper (`tools/vise-manager/`):** strips `\\?\` verbatim UNC prefixes from the helper working directory, fixes locale-dependent `tasklist /FO CSV` PID waiting, replaces conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` flags so no stalled CMD window opens, logs `robocopy` errors, and ensures the process exits cleanly so `VISE-Manager.exe` can be replaced.
 - **Texture Replacements on Anachronic (`plugins/vise-textures/`):** `.dgtex` files in `mods/textures` had no effect on a runner that reads the `.ttpf` pools with file code of its own, because the title's DirectStorage factory is never used there. When `hustler_game.dll` is loaded, `vise-textures.asi` now leads that module's `CreateFileW`, `ReadFile` and `CloseHandle` imports through itself and shows it each changed pool as one file. Replacing textures works there, adding does not and is logged.
+- **`vise-textures.asi` Startup Crashes on Tequila 0.7.2 Native & Larp More Better 0.9.1 (`plugins/vise-textures/`, #564, #568):** guards IAT/vtable writes with SEH so a read-only `DStorageGetFactory` IAT slot falls back cleanly to direct COM factory hooking instead of raising `0xc0000005`, skips `DStorageGetFactory` IAT patching when `larp_hal.dll` is loaded so LMB 0.9.1's HAL IAT check succeeds, and detaches background threads on abrupt process exit so DLL teardown never triggers `std::terminate()` (`0xc0000409`).
+- **GameInput Controller Detection on Larp More Better 0.9.1 (`core/`, `plugins/luau/`, #567):** fixes the 2-byte `IMAGE_IMPORT_BY_NAME` `Hint` offset when matching `GameInputCreate` by name and accepts `larp_hal.dll` import descriptors as a fallback after `GameInput.dll`, restoring phone page turning and `vise.input.pad_*` on LMB 0.9.1.
 - **Raw `.zmt` Overrides Refused Since 1.1.0 (`plugins/vise-vfs/`):** `.zmt` files that are not RSC8 resources, such as the phone's layouts, replace their stock asset again instead of failing with `RawStreamer returned rsc=0`.
 
 ## [1.1.0] - 2026-12-27

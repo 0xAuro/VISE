@@ -349,8 +349,11 @@ public:
             luau_ui_bound_ && luau_dispatch_ui_ != nullptr &&
             (luau_has_ui_handlers_ == nullptr || luau_has_ui_handlers_(0) != 0);
         const bool has_native_hud = core_->hud_count() > vicehook_hud_callbacks_;
+        const bool pause_open = core_->pause_plugins_open();
+        const bool pause_child = core_->pause_plugins_child_active();
+        const bool has_pause_plugins = pause_open || pause_child;
 
-        if (!has_watermark && !has_luau_hud && !has_native_hud) {
+        if (!has_watermark && !has_luau_hud && !has_native_hud && !has_pause_plugins) {
             if (buffer.has_published_commands())
                 buffer.clear_published();
             return buffer.read_snapshot(io_poll, slots_restored);
@@ -387,20 +390,28 @@ public:
                 }
                 capture_.restore_clip_depth(clip_saved);
             }
-            if (has_native_hud) {
+            if (has_native_hud || has_pause_plugins) {
                 const vise_draw_api_v1 draw_api =
                     vise::core::make_external_overlay_draw_api(vw, vh);
-                vise::offline::Core::HudCallbackScope hud_scope{};
-                hud_scope.context = &capture_;
-                hud_scope.save = [](void* ctx) noexcept -> uint64_t {
-                    return static_cast<uint64_t>(
-                        static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->save_clip_depth());
-                };
-                hud_scope.restore = [](void* ctx, uint64_t packed) noexcept {
-                    static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->restore_clip_depth(
-                        static_cast<std::size_t>(packed));
-                };
-                (void)core_->dispatch_hud(&draw_api, &hud_scope);
+                if (pause_child)
+                    core_->render_pause_plugins_backdrop(draw_api);
+                if (has_native_hud) {
+                    vise::offline::Core::HudCallbackScope hud_scope{};
+                    hud_scope.context = &capture_;
+                    hud_scope.save = [](void* ctx) noexcept -> uint64_t {
+                        return static_cast<uint64_t>(
+                            static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->save_clip_depth());
+                    };
+                    hud_scope.restore = [](void* ctx, uint64_t packed) noexcept {
+                        static_cast<vise::core::ExternalHudCaptureContext*>(ctx)->restore_clip_depth(
+                            static_cast<std::size_t>(packed));
+                    };
+                    (void)core_->dispatch_hud(&draw_api, &hud_scope);
+                }
+                if (pause_open) {
+                    core_->render_pause_plugins(draw_api, vise::core::sample_pause_input(draw_api),
+                                                GetTickCount64());
+                }
             }
         }
         buffer.publish(capture_, slots_restored);
@@ -12466,7 +12477,7 @@ private:
                 overlay_cfg.use_default_window = false;
                 overlay_cfg.frame_gen_compat = config.frame_gen_compat;
                 overlay_cfg.in_process_overlay_required =
-                    core.pause_entry_count() > 0u ||
+                    vise::core::frame_gen_pause_overlay_required(core.pause_entry_count(), vise_menu_loaded) ||
                     vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
                         core.hud_count(), vicehook_hud_callbacks, core.ui_count());
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
