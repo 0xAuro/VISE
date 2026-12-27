@@ -13,6 +13,7 @@ add_library(vise_offline_core STATIC
     src/entry_hook.cpp
     src/fault_guard.cpp
     src/fiber_scheduler.cpp
+    src/game_backdrop.cpp
     src/game_files.cpp
     src/kit_atlas.cpp
     src/unicode_glyph_atlas.cpp
