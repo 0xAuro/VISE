@@ -9307,9 +9307,12 @@ bool test_thread_gate_all_surfaces()
     CHECK(api->group_close(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
     CHECK(api->hud_poll(api->ctx, 1u, &out_i) == VISE_ERR_UNAVAILABLE);
     CHECK(api->page_show(api->ctx, "H", "B", nullptr, 0u, 0u, 0u, &key) == VISE_ERR_UNAVAILABLE);
-    CHECK(api->page_update(api->ctx, 1u, "H", "B") == VISE_ERR_UNAVAILABLE);
-    CHECK(api->page_update_buttons(api->ctx, 1u, "H", "B", nullptr, 0u) == VISE_ERR_UNAVAILABLE);
-    CHECK(api->page_close(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
+    // page_update / page_update_buttons / page_close are thread-safe: unknown
+    // handles return VISE_ERR_NOT_FOUND immediately and valid operations queue
+    // for the next title-thread drain instead of returning VISE_ERR_UNAVAILABLE.
+    CHECK(api->page_update(api->ctx, 1u, "H", "B") == VISE_ERR_NOT_FOUND);
+    CHECK(api->page_update_buttons(api->ctx, 1u, "H", "B", nullptr, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->page_close(api->ctx, 1u) == VISE_OK);
     // page_poll reads VISE's own mutex-guarded table and does not require title TLS.
     CHECK(api->page_poll(api->ctx, 1u, &out_i) == VISE_ERR_NOT_FOUND);
     CHECK(api->pause_row_remove(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
@@ -9320,6 +9323,57 @@ bool test_thread_gate_all_surfaces()
     CHECK(api->picture_load(api->ctx, "x.png", "x", &key) == VISE_ERR_UNAVAILABLE);
     CHECK(api->picture_release(api->ctx, 1u) == VISE_ERR_UNAVAILABLE);
     CHECK(api->picture_bind(api->ctx, 1u, 1u) == VISE_ERR_UNAVAILABLE);
+    return true;
+}
+
+bool test_page_off_thread_queue()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.page_symbols_ok = true;
+    game_ui_set_pages_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+
+    // Open on title thread.
+    g_fake.thread_ok = true;
+    uint64_t handle = 0u;
+    CHECK(api->page_show(api->ctx, "Quit Game", "Save first?", nullptr, 0u, 0u, 1u, &handle) ==
+          VISE_OK);
+    CHECK(handle != 0u);
+    CHECK(g_fake.page_push_calls == 1);
+
+    // Off-thread update_buttons queues without touching the title alert manager yet.
+    g_fake.thread_ok = false;
+    CHECK(api->page_update_buttons(api->ctx, handle, "Exiting", "Saving...", nullptr, 0u) ==
+          VISE_OK);
+    CHECK(g_fake.page_push_calls == 1);
+    CHECK(runtime.has_pending_page_ops.load(std::memory_order_acquire));
+
+    // Draining on a title thread applies the replacement atomically (push + remove old).
+    g_fake.page_handle = handle + 1u;
+    g_fake.thread_ok = true;
+    game_ui_drain_pending_page_ops(runtime, false);
+    CHECK(!runtime.has_pending_page_ops.load(std::memory_order_acquire));
+    CHECK(g_fake.page_push_calls == 2);
+    CHECK(g_fake.page_remove_calls == 1);
+    CHECK(g_fake.page_body == "Saving...");
+
+    // Off-thread update followed by off-thread close collapses into a single close.
+    g_fake.thread_ok = false;
+    CHECK(api->page_update(api->ctx, handle, "Still", "Working") == VISE_OK);
+    CHECK(api->page_close(api->ctx, handle) == VISE_OK);
+    CHECK(g_fake.page_remove_calls == 1);
+
+    g_fake.thread_ok = true;
+    game_ui_drain_pending_page_ops(runtime, false);
+    CHECK(g_fake.page_update_calls == 0);
+    CHECK(g_fake.page_remove_calls == 2);
+
+    // Unknown handle off-thread reports VISE_ERR_NOT_FOUND so callers can probe safely.
+    g_fake.thread_ok = false;
+    CHECK(api->page_update_buttons(api->ctx, ~uint64_t{0}, "", "", nullptr, 0u) ==
+          VISE_ERR_NOT_FOUND);
     return true;
 }
 
@@ -13520,7 +13574,8 @@ int main(int argc, char** argv)
         !test_mission_flag_get() ||
         !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||
-        !test_thread_gate_all_surfaces() || !test_group_capacity_no_prompt_leak() ||
+        !test_thread_gate_all_surfaces() || !test_page_off_thread_queue() ||
+        !test_group_capacity_no_prompt_leak() ||
         !test_text_hook_fixed_double_buffer_and_no_slot_leaks() ||
         !test_page_body_control_chars_and_newlines() ||
         !test_radio_hardening_null_storage_rollback_and_disabled() ||

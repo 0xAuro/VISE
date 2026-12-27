@@ -603,6 +603,7 @@ public:
         uint32_t local_idx = vise_vfs::kInvalidLocalSlot;
         uint32_t str_index = vise_vfs::kInvalidStrIndex;
         bool loaded = false;
+        bool is_resource = false;
     };
 
     struct ReplaceCall {
@@ -720,6 +721,14 @@ public:
         return false;
     }
 
+    bool slot_is_resource(uint32_t str_index) override {
+        const auto is = [str_index](const auto& slot) {
+            return slot.second.str_index == str_index && slot.second.is_resource;
+        };
+        return std::any_of(existing_slots.begin(), existing_slots.end(), is) ||
+               std::any_of(existing_slots_64.begin(), existing_slots_64.end(), is);
+    }
+
     void replace_object_handle(uint32_t str_index,
                                uint32_t raw_handle,
                                bool is_resource) override {
@@ -782,6 +791,70 @@ void test_unreadable_resource_bind() {
     entry.ext = "other";
     entry.is_resource = true;
     check(resource_bind_error(entry, {}) != nullptr, "original resource flag requires a resource");
+}
+
+// A .zmt is an RSC8 resource or plain RBF0/PSIN data, as its stock asset is: only the first needs a resource header.
+void test_raw_meta_bind() {
+    using namespace vise_vfs;
+    const auto path = (std::filesystem::temp_directory_path() / "vise_vfs_raw_meta.zmt").generic_string();
+    for (const bool wrapped : {false, true}) {
+        std::ofstream(path, std::ios::binary) << (wrapped ? "RSC8" : "RBF0") << "data";
+        StreamIndex index;
+        MockStreamBackend backend;
+        check(index.add_entry(path, "vise_vfs_raw_meta", "zmt"), "index meta");
+        backend.raw_files[path] = {226u, {11u, 42u, 84u, false}};
+        constexpr uint32_t stock = 0x10001u;
+        backend.rpf_assets[stock] = {11u, 42u, 84u, false};
+        std::vector<StreamEventKind> events;
+        StreamRouter router(&index, &backend, mock_stream_log_collector, &events);
+        const auto bound = router.bind_pending();
+        uint32_t slot = kInvalidStrIndex;
+        check(router.on_register_streaming_file(stock, slot), "stock meta mounts");
+        const bool failed = std::find(events.begin(), events.end(), StreamEventKind::BindFailed) != events.end();
+        if (wrapped) {
+            check(bound == 0u && failed && backend.registered_handles.back() == stock,
+                  "an RSC8 .zmt with rsc=0 is still rejected");
+        } else {
+            check(bound == 1u && !failed && backend.registered_handles.back() == 226u &&
+                      index.snapshot_entries().front().state == StreamEntryState::InterceptedAtMount,
+                  "a raw .zmt replaces its raw stock asset");
+        }
+    }
+
+    // Added while the game runs: the archive is mounted already, and only the slot says what its asset is.
+    std::ofstream(path, std::ios::binary) << "RBF0data";
+    for (const bool numbered : {false, true}) {
+        for (const bool stock_resource : {false, true}) {
+            StreamIndex index;
+            MockStreamBackend backend;
+            check(numbered ? index.add_entry(path, "0x0000000000000054", "zmt")
+                           : index.add_entry(path, "vise_vfs_raw_meta", "zmt"), "index late meta");
+            backend.raw_files[path] = {226u, {11u, 42u, 84u, false}};
+            const MockStreamBackend::ExistingSlotSpec slot{true, 55u, 777u, false, stock_resource};
+            backend.existing_slots[MockStreamBackend::slot_key(11u, 42u)] = slot;
+            backend.existing_slots_64[{11u, 84u}] = slot;
+            std::vector<StreamEventKind> events;
+            StreamRouter router(&index, &backend, mock_stream_log_collector, &events);
+            const auto sync = router.sync_pending();
+            const bool failed = std::find(events.begin(), events.end(), StreamEventKind::BindFailed) != events.end();
+            if (stock_resource) {
+                check(sync.failures == 1u && sync.late_replacements == 0u && failed && backend.replace_calls.empty() &&
+                          index.snapshot_entries().front().state == StreamEntryState::Failed,
+                      "a raw .zmt never replaces a stock resource late");
+            } else {
+                check(sync.failures == 0u && sync.late_replacements == 1u && !failed &&
+                          backend.replace_calls.size() == 1u && backend.replace_calls.front().raw_handle == 226u &&
+                          !backend.replace_calls.front().is_resource,
+                      "a raw .zmt replaces a raw stock asset late");
+            }
+        }
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    StreamEntry gone{};
+    gone.ext = "zmt";
+    gone.local_utf8_path = path;
+    check(resource_bind_error(gone, {}) != nullptr, "a .zmt that cannot be read is not taken for a raw one");
 }
 
 void test_stream_router_scenarios() {
@@ -4584,6 +4657,7 @@ int main() {
     test_shutdown_runtime_leaks_on_drain_timeout();
     test_stream_index_scan_and_lookup();
     test_unreadable_resource_bind();
+    test_raw_meta_bind();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

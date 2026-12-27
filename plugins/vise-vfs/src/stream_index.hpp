@@ -1352,7 +1352,9 @@ struct StreamAssetMeta {
                     is_mount_only_stream_type(raw.file_type_id) || raw.file_type_id == kMapTypesFileTypeId ||
                     raw.file_type_id == kClipDictFileTypeId || raw.file_type_id == kFrameFilterFileTypeId ||
                     raw.file_type_id == kMotionMatcherFileTypeId;
-    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zmt", "zft", "zpt",
+    // Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts,
+    // say), for which rsc=0 is right. One that starts with RSC8 is still caught below.
+    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
                            "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
         required = required || anim_detail::ext_is(entry.ext, ext);
     }
@@ -1362,7 +1364,11 @@ struct StreamAssetMeta {
         std::ifstream file(std::filesystem::path(std::u8string(
             reinterpret_cast<const char8_t*>(path.data()), path.size())), std::ios::binary);
         char magic[4]{};
-        if (!file.read(magic, sizeof(magic)) || std::memcmp(magic, "RSC8", 4u) != 0) {
+        if (!file.read(magic, sizeof(magic))) {
+            // Nothing says that a .zmt is raw if it cannot be read.
+            return anim_detail::ext_is(entry.ext, "zmt") ? unreadable_resource_error(path) : nullptr;
+        }
+        if (std::memcmp(magic, "RSC8", 4u) != 0) {
             return nullptr;
         }
     }
@@ -1539,6 +1545,9 @@ public:
 
     // strStreamingInfoManager::IsLoaded(str_index).
     virtual bool is_loaded(uint32_t str_index) = 0;
+
+    // The flag SetResourceFlag(str_index) set last: whether the slot's asset is an RSC8 resource.
+    virtual bool slot_is_resource(uint32_t str_index) = 0;
 
     // SetObjectHandle(&str_index, raw_handle) + SetResourceFlag(str_index, is_resource).
     virtual void replace_object_handle(uint32_t str_index,
@@ -1794,6 +1803,13 @@ public:
                              entry.local_utf8_path.c_str(),
                              "RegisterStreamingFile failed for add-on asset");
                 }
+            } else if (plan.action == StreamSyncAction::ReplaceLate && !entry.is_resource &&
+                       backend_->slot_is_resource(plan.str_index)) {
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index_->record_bind_failure();
+                ++summary.failures;
+                emit_log(StreamEventKind::BindFailed, entry.local_utf8_path.c_str(),
+                         unreadable_resource_error(entry.local_utf8_path));
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
                 backend_->replace_object_handle(
                     plan.str_index,

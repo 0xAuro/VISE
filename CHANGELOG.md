@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
 - **Texture Replacements on Anachronic (`plugins/vise-textures/`):** `.dgtex` files in `mods/textures` had no effect on a runner that reads the `.ttpf` pools with file code of its own, because the title's DirectStorage factory is never used there. When `hustler_game.dll` is loaded, `vise-textures.asi` now leads that module's `CreateFileW`, `ReadFile` and `CloseHandle` imports through itself and shows it each changed pool as one file. Replacing textures works there, adding does not and is logged.
+- **Raw `.zmt` Overrides Refused Since 1.1.0 (`plugins/vise-vfs/`):** `.zmt` files that are not RSC8 resources, such as the phone's layouts, replace their stock asset again instead of failing with `RawStreamer returned rsc=0`.
 
 ## [1.1.0] - 2026-12-27
 

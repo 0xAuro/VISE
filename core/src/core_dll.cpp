@@ -10681,6 +10681,7 @@ private:
             // Game UI detours: only verified 1.0.2.1 sites may share an entry.
             static vise::core::GameUiHook text_lookup_hook{};
             vise::core::GameUiHook button_event_hook{};
+            vise::core::GameUiHook alert_tick_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::GameUiHook asset_override_hook{};
             vise::core::GameUiHook picture_ready_hook{};
@@ -10750,6 +10751,13 @@ private:
                         log(VISE_LOG_INFO, "game ui: alert button hook installed");
                     else
                         log(VISE_LOG_WARN, "game ui: alert button hook not installed: " + hook_error);
+                }
+                if (g_game_ui.page_tick_symbol_ok) {
+                    if (install_ui(alert_tick_hook, 0xCAC2C0u, &vise::core::game_ui_alert_tick,
+                                   vise::core::game_ui_alert_tick_original(), hook_error))
+                        log(VISE_LOG_INFO, "game ui: alert tick hook installed");
+                    else
+                        log(VISE_LOG_WARN, "game ui: alert tick hook not installed: " + hook_error);
                 }
             }
             vise::core::game_ui_set_text_ready(g_game_ui, text_hook_ok);
@@ -12363,7 +12371,12 @@ private:
                         std::filesystem::is_directory(packages_dir, packages_ec) && !packages_ec;
                     if (scripts_ready || packages_ready) {
                         const std::string utf8_scripts_dir = path_to_utf8(scripts_dir);
-                        const vise_status_t watch_status = watch_dir(vise::view(utf8_scripts_dir));
+                        const auto watch_with_root =
+                            manager.find_loaded_symbol<vise_luau_watch_directory_with_root_fn>(
+                                "vise_luau_watch_directory_with_root", "vise-luau.asi");
+                        const vise_status_t watch_status = watch_with_root && root_path.is_absolute()
+                            ? watch_with_root(vise::view(utf8_scripts_dir), vise::view(path_to_utf8(root_path)))
+                            : watch_dir(vise::view(utf8_scripts_dir));
                         if (watch_status == VISE_OK) {
                             g_luau_watch_active.store(1u, std::memory_order_relaxed);
                             log(VISE_LOG_INFO,
@@ -13055,6 +13068,7 @@ private:
             (void)pause_send_hook.uninstall();
             (void)pause_attach_hook.uninstall();
             (void)pause_parse_hook.uninstall();
+            (void)alert_tick_hook.uninstall();
             (void)button_event_hook.uninstall();
             (void)text_lookup_hook.uninstall();
 
