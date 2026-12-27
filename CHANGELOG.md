@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Story saves on native runners (`core/`, #508):** Tequila, Darner, CoinTosser and LarpSandwich replace the nine title save wrappers with jumps into the host EXE. Those jumps were ignored because they land inside the game image, so story blobs stayed on `waiting for the runner's own save functions`. A finished jump into the host EXE or its service DLL is now the runner's save path. A jump that still has the stock prologue bytes is not.
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
 - **Frame Generation Stutter Under `frame_gen_compat = auto` (`core/`):** routes the Pause Menu `VISE Plugins` / `VISE Settings` overlay through `vise-menu`'s external D3D11 overlay when DX12 hooking is skipped, and stops built-in Pause Menu entries from forcing an in-process DX12 `Present()` hook on Tequila/VODKA with DLSS/FSR Frame Generation active.
 - **VISE Manager Windows Self-Update Helper (`tools/vise-manager/`):** strips `\\?\` verbatim UNC prefixes from the helper working directory, fixes locale-dependent `tasklist /FO CSV` PID waiting, replaces conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` flags so no stalled CMD window opens, logs `robocopy` errors, and ensures the process exits cleanly so `VISE-Manager.exe` can be replaced.
