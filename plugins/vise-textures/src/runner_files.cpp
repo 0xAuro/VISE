@@ -23,7 +23,7 @@ struct Import {
     std::array<void**, 4> slots{};
     std::size_t count = 0;
     void* original = nullptr;
-    bool left_in = false;  // remove() found another function in a slot, which may call on to ours
+    void* in_front = nullptr;  // another mod's function that remove() found in a slot; it may call on to ours
 };
 
 Import g_create_import;
@@ -252,18 +252,19 @@ void restore(Import& import, void* function) noexcept {
         if (*import.slots[i] == function) {
             set_slot(import.slots[i], import.original);
         } else if (*import.slots[i] != import.original) {
-            import.left_in = true;
+            import.in_front = *import.slots[i];
         }
     }
 }
 
 // Leads the slots of one import to `function`, or keeps it where another mod still calls
 // it from: the slot holds that mod's function then (or ours, if the mod has gone again),
-// and calling on to it from ours would never end.
+// and calling on to it from ours would never end. Any other function there may lead to
+// ours or not, so it is left alone.
 template <typename Fn>
 bool take(Import& import, const Import& found, std::atomic<Fn>& target, void* function) noexcept {
-    if (import.left_in && found.original != import.original) {
-        return true;
+    if (import.in_front != nullptr && found.original != import.original) {
+        return found.original == import.in_front || found.original == function;
     }
     import = found;
     target.store(reinterpret_cast<Fn>(import.original), std::memory_order_release);

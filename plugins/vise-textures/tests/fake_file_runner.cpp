@@ -35,6 +35,14 @@ BOOL WINAPI other_close(HANDLE object) {
     return g_next_close(object);
 }
 
+// A third one, which asks Windows itself.
+HANDLE WINAPI direct_create(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security, DWORD disposition,
+                            DWORD flags, HANDLE like) {
+    static const auto create = reinterpret_cast<decltype(&CreateFileW)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileW")));
+    return create(path, access, share, security, disposition, flags, like);
+}
+
 void* swap_slot(void** slot, void* function) {
     DWORD protection = 0u;
     VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection);
@@ -44,6 +52,10 @@ void* swap_slot(void** slot, void* function) {
 }
 
 }  // namespace
+
+extern "C" __declspec(dllexport) void* runner_set_create(void* function) {
+    return swap_slot(&__imp_CreateFileW, function != nullptr ? function : reinterpret_cast<void*>(&direct_create));
+}
 
 extern "C" __declspec(dllexport) void runner_other_mod(BOOL in) {
     if (in) {
