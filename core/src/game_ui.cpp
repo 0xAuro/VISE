@@ -10729,7 +10729,7 @@ void write_messenger_row_fields(uint64_t row, const GameUiRuntime::PhoneMessenge
     phone_write(row + 0x46u, entry.unread);
 }
 
-void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
+bool append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
                                 const PhoneMessengerRow& source,
                                 GameUiRuntime::PhoneMessengerThread& entry)
 {
@@ -10741,7 +10741,7 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
     uint32_t row_flags = 0u;
     if (!phone_read(source.klass + 0x6Cu, row_flags) || (row_flags & 0x405Cu) != 0u ||
         !grow_phone_messenger_list(runtime, thread, list))
-        return;
+        return false;
 
     const uint32_t index = list.count;
     const uint64_t elem_class = list.wrapper_class;
@@ -10751,32 +10751,32 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room ||
             !phone_store_item(runtime, list.storage, index, wrapper))
-            return;
+            return false;
         phone_write(list.storage + phone_array_length, index + 1u);
 
         void* item = nullptr;
         if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room)
-            return;
+            return false;
         uint64_t rooted_wrapper = 0u;
         uint64_t rooted_class = 0u;
         if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
                         rooted_wrapper) || !rooted_wrapper ||
             !phone_read(rooted_wrapper, rooted_class) || rooted_class != elem_class)
-            return;
+            return false;
         const uint64_t row = reinterpret_cast<uint64_t>(item);
         write_messenger_row_fields(row, entry, stock_picture);
         phone_write(rooted_wrapper + phone_wrapper_word, wrapper_kind);
         if (!store_phone_reference(runtime.game, rooted_wrapper + phone_wrapper_item, row))
-            return;
+            return false;
     } else {
         void* item = nullptr;
         if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room ||
             !phone_store_item(runtime, list.storage, index, item))
-            return;
+            return false;
         phone_write(list.storage + phone_array_length, index + 1u);
         const uint64_t row = reinterpret_cast<uint64_t>(item);
         write_messenger_row_fields(row, entry, stock_picture);
@@ -10799,6 +10799,7 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
                   "game ui phone: messenger row added id=0x%08X count=%u wrapped=%u",
                   entry.conv_id, index + 1u, source.wrapped ? 1u : 0u);
     report(runtime, line);
+    return true;
 }
 
 // Moves a conversation to the top of the Messages list, where the game shows
@@ -10919,11 +10920,15 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
         }
         // The list starts again with the game's own rows each time it opens, and
         // several texts can come before a tick. Place the oldest one first: the
-        // newest ends on top.
+        // newest ends on top. Rows already there go before missing ones, which
+        // the game may refuse to create.
         if (!present || entry.listed_order != entry.text_order) {
             const bool can_place =
                 present || (stock_source.object && list.count < contacts_max_rows);
-            if (can_place && (!moving || entry.text_order < moving->text_order)) {
+            const bool moving_present = moving_row.object != 0u;
+            if (can_place && (!moving || (present != moving_present
+                                              ? present
+                                              : entry.text_order < moving->text_order))) {
                 moving = &entry;
                 moving_row = found_row;
             }
@@ -10939,10 +10944,17 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
     }
     if (!moving)
         return;
-    if (moving_row.object)
+    if (moving_row.object) {
         refresh_phone_messenger_row(runtime, moving_row, *moving);
-    else
-        append_phone_messenger_row(runtime, thread, list, stock_source, *moving);
+    } else {
+        if (!append_phone_messenger_row(runtime, thread, list, stock_source, *moving))
+            return;
+        // Rows with a newer text go back above this one.
+        for (auto& entry : runtime.phone_messenger_threads) {
+            if (entry.text_order > moving->text_order)
+                entry.listed_order = 0u;
+        }
+    }
     moving->listed_order = moving->text_order;
     raise_phone_messenger_row(runtime, thread, moving->conv_id);
 }

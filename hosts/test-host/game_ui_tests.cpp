@@ -8363,7 +8363,31 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     put(rows, 56, nullptr);
     put(rows, 8, 2u);
     put(inbox, 16, 2u);
-    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // B is placed, then A gets its row, then B goes back above it.
+    for (int i = 0; i < 3; ++i)
+        CHECK(peek() == Event{});
+    CHECK(on_top(target.conv_id, first.conv_id));
+    // The game refuses a row to B, whose text is older. A, already listed, shows
+    // its own newer text all the same, and stays above B once B gets its row.
+    first.unread = 0u;
+    CHECK(peek() == Event{} && !ptr(rows, 48)[0x46]);
+    put(rows, 40, ptr(rows, 48));
+    put(rows, 48, row);
+    put(rows, 56, nullptr);
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    const auto pool_used = g_fake.phone_pool_used;
+    g_fake.phone_pool_used = 64u;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Seven", true, 22) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Eight", true, 11) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && peek() == Event{});
+    CHECK(word(inbox, 16) == 2 && word(ptr(rows, 40), 8) == first.conv_id && ptr(rows, 40)[0x46]);
+    const auto refused = g_fake.phone_cleared_calls;
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == refused);
+    g_fake.phone_pool_used = pool_used;
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Nine", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
     // Reading a conversation, or a new picture, moves nothing.
     const auto redraws = g_fake.phone_cleared_calls;
     first.unread = 0u;
