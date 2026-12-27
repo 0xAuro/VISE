@@ -7076,7 +7076,7 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
                 if (row.picture.key) ++previews_seen;
             }
         }
-        CHECK(presets_seen == 3344u && previews_seen == 3253u);
+        CHECK(presets_seen == 3345u && previews_seen == 3254u);
         CHECK(trainer.build_page("veh_versions_nonexistent").rows.empty());
         const auto super_page = trainer.build_page("veh_cat_super");
         const auto* model_row = find_row(super_page, "Progen Emerus");
