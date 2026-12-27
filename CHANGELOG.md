@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) when SDL3, XInput and the title's GameInput have no pad, as on Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
+- **Start Menu and Desktop Shortcuts in VISE Manager (`tools/vise-manager/`):** Preferences can add VISE Manager to the Start Menu, so Windows search finds it, and to the desktop.
 
 ### Fixed
 
