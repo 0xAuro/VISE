@@ -276,11 +276,12 @@ host begins running game scripts:
 3. Verify the PE identity and use a profile for that exact build. The tested
    Tequila 0.7.1 native image for GTA VI 1.0.2.1 had COFF timestamp
    `0x6AF783D4` and `SizeOfImage` `0x0B073000` (185020416 bytes).
-4. Reuse the existing VISE root so the child sees the same configuration,
-   loose mods, packages, and VFS settings. Prevent the top-level core from
-   starting, or stop it and wait for it to close the log before bootstrapping
-   the child. Bootstrap truncates `vise.log`, so the child must be its only
-   writer.
+4. Reuse the existing VISE root to keep the installed files and configuration
+   in place. The manual test below used the default directory layout.
+   Package texture discovery with a custom `scripts_dir` was outside this
+   test. Prevent the top-level core from starting, or stop it and wait for it
+   to close the log before bootstrapping the child. Bootstrap truncates
+   `vise.log`, so the child must be its only writer.
 5. Load `vise_core.dll` and call `vise_core_set_game_image(base, size)` followed
    by `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
    loader lock. Keep the mapped image alive for the lifetime of the core.
