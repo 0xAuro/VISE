@@ -13,4 +13,5 @@ pub mod ini_edit;
 pub mod log_tail;
 pub mod bundle;
 pub mod protocol;
+pub mod shortcuts;
 pub mod bridge;

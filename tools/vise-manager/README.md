@@ -62,6 +62,7 @@ tools/vise-manager/
 │     ├─ mods.rs, hub.rs         # mod/package/asset manager + vise.website Hub client
 │     ├─ presets.rs, ini_edit.rs # XML preset conflict engine + lossless vise.ini editor
 │     ├─ log_tail.rs, bundle.rs  # vise.log tailer + redacted support bundle exporter
+│     ├─ shortcuts.rs            # Start Menu + desktop shortcuts
 │     ├─ protocol.rs, settings.rs, http_client.rs, models.rs
 ├─ web/                          # Vice Dusk UI (index.html, app.js, styles.css, fonts, art)
 └─ assets/vise-manager.ico       # source hollow-V app icon

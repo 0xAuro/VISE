@@ -3,6 +3,7 @@ use crate::models::{
     ReleaseInfo, RunnerInstall, APP_NAME, APP_VERSION,
 };
 use crate::settings::{self, ManagerSettings};
+use crate::shortcuts::{self, ShortcutPlace};
 use crate::{library, saves, models::{ViseError, ViseResult}};
 use crate::{bundle, hub, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
 use base64::Engine;
@@ -731,6 +732,8 @@ impl ManagerBridge {
                 "version": APP_VERSION,
                 "frozen": true,
                 "protocol_registered": protocol::is_protocol_registered(),
+                "start_menu_shortcut": shortcuts::shortcut_exists(ShortcutPlace::StartMenu),
+                "desktop_shortcut": shortcuts::shortcut_exists(ShortcutPlace::Desktop),
             },
             "game_dir": settings_val["game_dir"],
             "game_dir_valid": settings_val["game_dir"].as_str().and_then(|s| runners::valid_game_dir(Path::new(s))).is_some(),
@@ -1778,6 +1781,16 @@ impl ManagerBridge {
         }
     }
 
+    pub fn create_shortcut(&self, place: &str) -> Value {
+        let Some(place) = ShortcutPlace::parse(place) else {
+            return json!({ "ok": false, "error": "Unknown shortcut location." });
+        };
+        match shortcuts::create_shortcut(place) {
+            Ok(_) => json!({ "ok": true, "state": self.get_state() }),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        }
+    }
+
     pub fn get_hub_mod(&self, slug: &str) -> Value {
         let hub_url = self.hub_url();
         let mut item = match hub::fetch_hub_mod(&hub_url, slug) {
@@ -2514,6 +2527,7 @@ impl ManagerBridge {
             "browse_and_install_mod" => self.browse_and_install_mod(str_arg(0)),
             "take_startup_slug" => self.take_startup_slug(),
             "register_protocol" => self.register_protocol(),
+            "create_shortcut" => self.create_shortcut(str_arg(0).unwrap_or("")),
             "get_hub_mod" => self.get_hub_mod(str_arg(0).unwrap_or("")),
             "check_hub_updates" => self.check_hub_updates(),
             "uninstall_hub_mod" => self.uninstall_hub_mod(str_arg(0).unwrap_or(""), str_arg(1)),

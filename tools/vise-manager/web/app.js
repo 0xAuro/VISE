@@ -2260,6 +2260,8 @@
     const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
     const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
     const hubUrl = (state.data && state.data.settings.hub_url) || "https://vise.website";
+    const hasStartMenu = Boolean(state.data?.app?.start_menu_shortcut);
+    const hasDesktop = Boolean(state.data?.app?.desktop_shortcut);
     openModal(
       "Preferences",
       `
@@ -2314,6 +2316,20 @@
         </div>
         <button class="btn-outline btn-xs" id="pref-register">${state.data && state.data.app && state.data.app.protocol_registered ? "Re-register" : "Register"}</button>
       </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Start Menu shortcut</div>
+          <div class="cfg-desc">Add VISE Manager to the Start Menu to find it in Windows search. Re-create it if you moved the app.</div>
+        </div>
+        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-start">${hasStartMenu ? "Re-create in Start Menu" : "Add to Start Menu"}</button>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Desktop shortcut</div>
+          <div class="cfg-desc">Place a VISE Manager shortcut on your desktop. Re-create it if you moved the app.</div>
+        </div>
+        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-desktop">${hasDesktop ? "Re-create on Desktop" : "Add to Desktop"}</button>
+      </div>
       <div class="cfg-row" style="border-bottom:none">
         <div>
           <div class="cfg-title">Settings folder</div>
@@ -2330,6 +2346,19 @@
       const result = await callApi("register_protocol");
       showToast(result.ok ? "Registered vise:// links." : result.error, result.ok ? "success" : "error");
     };
+    const addShortcut = async (btn, place, label, message) => {
+      btn.disabled = true;
+      const res = await callApi("create_shortcut", place);
+      btn.disabled = false;
+      if (!res.ok) return showToast(res.error || "Could not create the shortcut", "error");
+      state.data = res.state;
+      btn.textContent = label;
+      showToast(message, "success");
+    };
+    $("#pref-shortcut-start").onclick = (e) =>
+      addShortcut(e.currentTarget, "start_menu", "Re-create in Start Menu", "Added VISE Manager to the Start Menu.");
+    $("#pref-shortcut-desktop").onclick = (e) =>
+      addShortcut(e.currentTarget, "desktop", "Re-create on Desktop", "Added VISE Manager to the desktop.");
     $("#pref-theme").onchange = async (e) => {
       const res = await callApi("update_preferences", { theme: e.target.value });
       if (res.ok) {
