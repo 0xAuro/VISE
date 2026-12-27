@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.
+- **Raw `.zmt` Overrides Refused Since 1.1.0 (`plugins/vise-vfs/`):** `.zmt` files that are not RSC8 resources, such as the phone's layouts, replace their stock asset again instead of failing with `RawStreamer returned rsc=0`.
 
 ## [1.1.0] - 2026-12-27
 

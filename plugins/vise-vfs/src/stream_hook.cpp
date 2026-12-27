@@ -73,6 +73,7 @@ constexpr uintptr_t kRvaMakeStrIndex                = 0x04D9EDB0u;
 constexpr uintptr_t kRvaIsLoaded                    = 0x04E51F40u;
 constexpr uintptr_t kRvaSetObjectHandle             = 0x05561790u;
 constexpr uintptr_t kRvaSetResourceFlag             = 0x055AEC40u;
+constexpr uintptr_t kRvaResourceFlagsPtr            = 0x0ABCC5B0u; // uint32_t*: one bit per str_index, written by SetResourceFlag
 constexpr uintptr_t kRvaMapTypesStore               = 0x07C21AC8u;
 constexpr uintptr_t kRvaMapTypesVtable              = 0x061D0ED0u;
 // The static initializer at 0x05BB1EA0 runs the constructor (0x05BB1EE0, which
@@ -711,6 +712,19 @@ MapTypesRequestDetail seh_request_map_types(uintptr_t base, GetStreamingModuleFn
 #endif
 }
 
+// The bit SetResourceFlag writes. An unreadable one counts as set, so a raw file
+// never takes the place of what may be a resource.
+bool slot_is_resource(uintptr_t game_base, uint32_t str_index) noexcept {
+    const uint32_t bit = str_index & 0x0FFFFFFFu;
+    uintptr_t flags = 0u;
+    uint32_t word = 0u;
+    if (!safe_read_bytes(game_base + kRvaResourceFlagsPtr, &flags, sizeof(flags)) || flags == 0u ||
+        !safe_read_bytes(flags + static_cast<uintptr_t>(bit >> 5u) * sizeof(word), &word, sizeof(word))) {
+        return true;
+    }
+    return ((word >> (bit & 31u)) & 1u) != 0u;
+}
+
 bool seh_replace_object_handle(SetObjectHandleFn fn_set_handle,
                                SetResourceFlagFn fn_set_resource,
                                uint32_t str_index,
@@ -925,9 +939,10 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_gen, &raw_resource) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
+                        // A stock asset that does not say what it is may be a resource.
                         if (!raw_resource &&
-                            seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) &&
-                            stock.is_resource) {
+                            (!seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) ||
+                             stock.is_resource)) {
                             index->mark_entry_state_if_generation(matched_gen, matched_entry_idx, StreamEntryState::Failed);
                             index->record_bind_failure();
                             emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
@@ -1325,6 +1340,13 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                                     entry.local_utf8_path.c_str(),
                                     "RegisterStreamingFile failed or returned an invalid streaming index");
                 }
+            } else if (plan.action == StreamSyncAction::ReplaceLate && !entry.is_resource &&
+                       slot_is_resource(g_stream_hook.game_base, plan.str_index)) {
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index->record_bind_failure();
+                ++summary.failures;
+                emit_stream_log(active_log_fn, active_log_user, StreamEventKind::BindFailed,
+                                entry.local_utf8_path.c_str(), unreadable_resource_error(entry.local_utf8_path));
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
                 if (seh_replace_object_handle(g_stream_hook.fn_set_object_handle,
                                               g_stream_hook.fn_set_resource_flag,
