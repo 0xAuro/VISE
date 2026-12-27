@@ -296,7 +296,8 @@ public:
                 bool luau_ui_bound,
                 vise_luau_dispatch_ui_fn luau_dispatch_ui,
                 LuauHasUiHandlersFn luau_has_ui_handlers,
-                std::size_t vicehook_hud_callbacks) noexcept
+                std::size_t vicehook_hud_callbacks,
+                uint64_t image_base) noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
         core_ = core;
@@ -304,6 +305,7 @@ public:
         luau_dispatch_ui_ = luau_dispatch_ui;
         luau_has_ui_handlers_ = luau_has_ui_handlers;
         vicehook_hud_callbacks_ = vicehook_hud_callbacks;
+        image_base_ = image_base;
         attached_.store(true, std::memory_order_release);
     }
 
@@ -316,6 +318,7 @@ public:
         luau_dispatch_ui_ = nullptr;
         luau_has_ui_handlers_ = nullptr;
         vicehook_hud_callbacks_ = 0u;
+        image_base_ = 0u;
         vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
     }
 
@@ -409,7 +412,8 @@ public:
                     (void)core_->dispatch_hud(&draw_api, &hud_scope);
                 }
                 if (pause_open) {
-                    core_->render_pause_plugins(draw_api, vise::core::sample_pause_input(draw_api),
+                    core_->render_pause_plugins(draw_api,
+                                                vise::core::sample_pause_input(draw_api, image_base_),
                                                 GetTickCount64());
                 }
             }
@@ -426,6 +430,7 @@ private:
     vise_luau_dispatch_ui_fn luau_dispatch_ui_ = nullptr;
     LuauHasUiHandlersFn luau_has_ui_handlers_ = nullptr;
     std::size_t vicehook_hud_callbacks_ = 0u;
+    uint64_t image_base_ = 0u;
     vise::core::ExternalHudCaptureContext capture_{};
 };
 
@@ -12568,8 +12573,9 @@ private:
                     }
                     if (core.pause_plugins_open()) {
                         const auto draw = vise::core::make_public_overlay_draw_api(&overlay);
-                        core.render_pause_plugins(draw, vise::core::sample_pause_input(draw),
-                                                  GetTickCount64());
+                        core.render_pause_plugins(
+                            draw, vise::core::sample_pause_input(draw, g_game_ui.image_base),
+                            GetTickCount64());
                     }
                 });
                 overlay_hud_active_ctx.overlay = &overlay;
@@ -12584,7 +12590,7 @@ private:
                 vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::standby);
                 external_hud_host().attach(&core, luau_ui_bound, luau_dispatch_ui,
                                            overlay_hud_active_ctx.luau_has_ui_handlers,
-                                           vicehook_hud_callbacks);
+                                           vicehook_hud_callbacks, g_game_ui.image_base);
                 overlay.set_hud_active_fn(
                     [](void* raw) noexcept -> bool {
                         auto* const ctx = static_cast<OverlayHudActiveCtx*>(raw);

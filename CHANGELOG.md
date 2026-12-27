@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) when SDL3, XInput and the title's GameInput have no pad, as on Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
+- **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning, Pause Menu `VISE Plugins` / `VISE Settings`, and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) — and fall back to the title's GameInput snapshot — when SDL3 and XInput have no pad, as on VODKA 0.9.2 and Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
 
 ### Fixed
 
