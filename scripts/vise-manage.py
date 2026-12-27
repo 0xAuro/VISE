@@ -6143,8 +6143,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "config.vise_ini.ignored_luau_key.mods_key",
                 "warn",
                 f"Unknown or reserved mods_key on line {ignored['line']}. "
-                f"The shared binding is {cfg_result.config['mods_key']}.",
-                "Set [luau] mods_key to a free key such as F9, then restart the game.",
+                f"Parsed mods_key: {cfg_result.config['mods_key']}.",
+                "Set [luau] mods_key to a key unused by your mods, then restart the game.",
                 path=str(ini_path),
             )
             continue

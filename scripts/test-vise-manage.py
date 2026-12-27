@@ -3702,7 +3702,15 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(report["config"]["values"]["mods_key"], "F7")
             warning = next(c for c in report["checks"] if c["id"] == "config.vise_ini.ignored_luau_key.mods_key")
             self.assertEqual(warning["severity"], "warn")
-            self.assertIn("F7", warning["message"])
+            self.assertIn("Parsed mods_key: F7", warning["message"])
+
+            (target / "vise.ini").write_text("[luau]\nmods_key = F9\nmods_key = DOWN\n", encoding="utf-8")
+            result = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            warning = next(c for c in report["checks"] if c["id"] == "config.vise_ini.ignored_luau_key.mods_key")
+            self.assertIn("Parsed mods_key: F9", warning["message"])
+            self.assertNotIn("shared binding is", warning["message"])
 
     def test_doctor_accepts_luau_section_and_warns_on_keys_it_ignores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

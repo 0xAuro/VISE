@@ -94,7 +94,9 @@ Scripts that use the UI kit share one Mods page. By default, **F7** or **LB + RB
 mods_key = F9
 ```
 
-Choose a key outside the menu controls (arrows, Enter, Backspace, Space, F, Q and E). These controls and unknown names fall back to **F7**. Write `SEMICOLON` for the semicolon key because `;` starts a comment.
+Use this example only if **F9** is free. The Delivery Run example already uses **F9**. With both shortcuts on the same key, one press can open Mods and start or stop a run.
+
+Avoid menu controls (arrows, Enter, Backspace, Space, F, Q and E). These controls and unknown names leave the last valid setting in place, or **F7** if there is none. Write `SEMICOLON` for the semicolon key because `;` starts a comment.
 
 Remove existing `UI.mods_key` assignments from scripts that should use the shared [UI kit](ui/kit.md#one-mods-menu-for-every-mod) setting. A script can still override the key before registration. **LB + RB**, the trainer and individual mod shortcuts keep their own bindings.
 

@@ -93,9 +93,16 @@ Players can [set a shared keyboard default](../getting-started.md) with
 `mods_key = F9` under `[luau]` in `vise.ini` and restart. Use one key name
 accepted by `vise.input.is_down`, such as `F9` or `HOME`. Use `SEMICOLON`
 for the semicolon key because a literal `;` starts an INI comment.
-The kit reads `vise.input.mods_key()` at load time. Missing or unknown keys,
-older plugins and keys reserved for menu actions (arrows, Enter, Backspace,
-Space, F, Q and E) keep **F7**. The controller shortcut stays **LB + RB**.
+Choose a key unused by your mods. The kit can dispatch both actions on
+one press. For example, `ui_kit_hud.luau` binds Delivery Run to **F9**.
+
+The kit reads `vise.input.mods_key()` at load time. Unknown names and keys
+reserved for menu actions (arrows, Enter, Backspace, Space, F, Q and E)
+leave the previous valid value in place. The default and the fallback on
+older plugins are **F7**. The controller shortcut stays **LB + RB**.
+
+Doctor reports the value it parsed from `vise.ini`. The live binding can
+differ if Luau skips a linked INI file or the host script overrides the key.
 
 Only the script hosting the list handles the shortcut. If you override
 `UI.mods_key` or `UI.mods_pad`, use the same values in every script before
