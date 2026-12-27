@@ -1653,6 +1653,7 @@ extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept;
 
 void game_ui_set_prompt_stack_ready(GameUiRuntime& runtime, bool ready) noexcept;
 bool game_ui_any_settings_page_active(GameUiRuntime& runtime) noexcept;
+bool game_ui_any_settings_page_pending_or_active(GameUiRuntime& runtime) noexcept;
 // Caller holds prompt_stack_mutex across a complete sample.
 void game_ui_record_observed_prompt(
     GameUiRuntime& runtime, uint32_t hash, uint64_t now_ms) noexcept;

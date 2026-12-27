@@ -26064,6 +26064,21 @@ bool game_ui_any_settings_page_active(GameUiRuntime& runtime) noexcept
            (now - runtime.settings_page_active_last_ms) < 250u;
 }
 
+bool game_ui_any_settings_page_pending_or_active(GameUiRuntime& runtime) noexcept
+{
+    if (!runtime.settings_pages_ready.load(std::memory_order_acquire))
+        return false;
+    const uint64_t now = settings_pages_now_ms();
+    std::lock_guard<std::mutex> guard(runtime.settings_pages_mutex);
+    if (runtime.settings_page_pending_id != 0u &&
+        (now - runtime.settings_page_pending_ms) < 2500u)
+        return true;
+    return runtime.settings_page_active_id != 0u &&
+           runtime.settings_page_active_screen != nullptr &&
+           runtime.settings_page_rendered &&
+           (now - runtime.settings_page_active_last_ms) < 250u;
+}
+
 bool init_game_ui(
     GameUiRuntime& runtime,
     uint64_t image_base,

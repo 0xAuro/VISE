@@ -11364,7 +11364,7 @@ private:
                     // and for the VISE Plugins row that lists the remaining entries.
                     backend.direct_rows = plugins_submenu ? 0u : 2u;
                     backend.is_native_settings_open = [](void* user) noexcept {
-                        return vise::core::game_ui_any_settings_page_active(
+                        return vise::core::game_ui_any_settings_page_pending_or_active(
                             *static_cast<vise::core::GameUiRuntime*>(user));
                     };
                     core_ref.set_pause_menu_backend(&backend);
