@@ -939,9 +939,10 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_gen, &raw_resource) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
+                        // A stock asset that does not say what it is may be a resource.
                         if (!raw_resource &&
-                            seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) &&
-                            stock.is_resource) {
+                            (!seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) ||
+                             stock.is_resource)) {
                             index->mark_entry_state_if_generation(matched_gen, matched_entry_idx, StreamEntryState::Failed);
                             index->record_bind_failure();
                             emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,

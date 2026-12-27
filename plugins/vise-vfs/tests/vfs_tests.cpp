@@ -851,6 +851,10 @@ void test_raw_meta_bind() {
     }
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+    StreamEntry gone{};
+    gone.ext = "zmt";
+    gone.local_utf8_path = path;
+    check(resource_bind_error(gone, {}) != nullptr, "a .zmt that cannot be read is not taken for a raw one");
 }
 
 void test_stream_router_scenarios() {

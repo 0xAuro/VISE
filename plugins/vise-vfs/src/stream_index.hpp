@@ -1364,7 +1364,11 @@ struct StreamAssetMeta {
         std::ifstream file(std::filesystem::path(std::u8string(
             reinterpret_cast<const char8_t*>(path.data()), path.size())), std::ios::binary);
         char magic[4]{};
-        if (!file.read(magic, sizeof(magic)) || std::memcmp(magic, "RSC8", 4u) != 0) {
+        if (!file.read(magic, sizeof(magic))) {
+            // Nothing says that a .zmt is raw if it cannot be read.
+            return anim_detail::ext_is(entry.ext, "zmt") ? unreadable_resource_error(path) : nullptr;
+        }
+        if (std::memcmp(magic, "RSC8", 4u) != 0) {
             return nullptr;
         }
     }
