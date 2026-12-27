@@ -510,7 +510,7 @@ class ConfigParseResult:
     explicit_keys: Dict[str, str] = field(default_factory=dict)
     duplicate_keys: List[Dict[str, Any]] = field(default_factory=list)
     clamped_limits: List[Dict[str, Any]] = field(default_factory=list)
-    # Keys under [luau] other than the Luau limits: the core skips them, so they have no effect.
+    # Unknown [luau] entries and Mods shortcuts the Luau plugin ignores.
     ignored_luau_keys: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -520,6 +520,29 @@ def _strip_inline_comment(line: str) -> str:
             line = line[:idx]
             break
     return line.strip(" \t\r")
+
+
+# Keep the standalone doctor in sync with input_keys.cpp and is_mods_toggle.
+# Leave out the UI kit controls, including their aliases.
+_MODS_NAMED_KEYS = frozenset("""
+    LMB MOUSE1 RMB MOUSE2 MMB MOUSE3 XBUTTON1 MOUSE4 XBUTTON2 MOUSE5
+    TAB SHIFT CTRL CONTROL ALT MENU PAUSE CAPSLOCK CAPS ESC ESCAPE
+    PAGEUP PGUP PAGEDOWN PGDN END HOME INSERT INS DELETE DEL
+    MULTIPLY ADD SUBTRACT DECIMAL DIVIDE
+    LSHIFT RSHIFT LCTRL LCONTROL RCTRL RCONTROL LALT LMENU RALT RMENU
+    SEMICOLON EQUALS PLUS COMMA MINUS PERIOD SLASH GRAVE TILDE LBRACKET BACKSLASH RBRACKET APOSTROPHE
+""".split())
+
+
+def _is_mods_toggle(value: str) -> bool:
+    if not value.isascii() or not 1 <= len(value) <= 16:
+        return False
+    name = value.upper()
+    if len(name) == 1:
+        return (name.isalnum() and name not in "FQE") or name in "-=[];',./\\`"
+    if re.fullmatch(r"F[0-9]{1,2}", name):
+        return 1 <= int(name[1:]) <= 24
+    return name in _MODS_NAMED_KEYS or re.fullmatch(r"NUM(PAD)?[0-9]", name) is not None
 
 
 def _suggest_vise_ini_key(raw_key: str) -> Optional[str]:
@@ -676,7 +699,12 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
         if key == "overlay_enabled":
             key = "enable_overlay"
-        if active_section == "luau" and key not in LUAU_SECTION_KEYS:
+        if active_section == "luau" and (
+            key not in LUAU_SECTION_KEYS or (key == "mods_key" and not _is_mods_toggle(value))
+        ):
+            if key == "mods_key":
+                # Invalid entries leave the last valid binding in effect.
+                result.config.setdefault(key, "F7")
             suggestion = _suggest_vise_ini_key(raw_key)
             result.ignored_luau_keys.append(
                 {
@@ -827,7 +855,6 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             else:
                 result.config[key] = value
         elif active_section == "luau" and key == "mods_key":
-            # The plugin resolves the name with the same table as vise.input.is_down.
             result.config[key] = value
         elif key in LUAU_LIMIT_BOUNDS:
             min_v, max_v = LUAU_LIMIT_BOUNDS[key]
@@ -6032,7 +6059,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "config.vise_ini",
             "ok",
             (
-                f"vise.ini valid (tick_hz={cfg_result.config['tick_hz']}, "
+                f"vise.ini {'parsed' if cfg_result.ignored_luau_keys else 'valid'} (tick_hz={cfg_result.config['tick_hz']}, "
                 f"log_level={cfg_result.config['log_level']}, "
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
                 f"enable_plugin_watch={str(cfg_result.config['enable_plugin_watch']).lower()}, "
@@ -6111,6 +6138,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     for ignored in cfg_result.ignored_luau_keys:
+        if ignored["key"] == "mods_key":
+            add_check(
+                "config.vise_ini.ignored_luau_key.mods_key",
+                "warn",
+                f"Unknown or reserved mods_key on line {ignored['line']}. "
+                f"The shared binding is {cfg_result.config['mods_key']}.",
+                "Set [luau] mods_key to a free key such as F9, then restart the game.",
+                path=str(ini_path),
+            )
+            continue
         if ignored["core_key"]:
             fix = f"Move '{ignored['key']}' under [vise]; [luau] only takes {', '.join(LUAU_SECTION_KEYS)}."
         elif ignored["suggestion"]:

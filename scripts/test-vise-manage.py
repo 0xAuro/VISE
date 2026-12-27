@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import runpy
 import shutil
 import signal
 import struct
@@ -3665,6 +3666,43 @@ local api = require( --[[ shared API ]] "api")
                 self.assertIn("maximum inspection size", info.error or "")
             finally:
                 mod.MAX_BINARY_INSPECT_BYTES = orig_cap
+
+    def test_mods_key_names_match_the_luau_input_keys_except_navigation(self) -> None:
+        mod = self._load_manager()
+        validator = runpy.run_path(str(SCRIPT_DIR / "validate-luau-scripts.py"))
+        reserved = {"BACKSPACE", "BACK", "ENTER", "RETURN", "SPACE", "SPACEBAR", "LEFT", "UP", "RIGHT", "DOWN"}
+        for name in validator["INPUT_NAMED_KEYS"] | validator["INPUT_SINGLE_CHAR_SYMBOLS"]:
+            with self.subTest(name=name):
+                self.assertEqual(mod._is_mods_toggle(name), name not in reserved)
+
+    def test_mods_key_uses_the_last_valid_toggle(self) -> None:
+        mod = self._load_manager()
+        for key in ("f01", "F24", "PGDN", "Mouse5", "NUMPAD8", "num9", "rcontrol", "SEMICOLON", "=", "0"):
+            with self.subTest(key=key):
+                parsed = mod.parse_vise_ini_text(f"[luau]\nmods_key = {key}\n")
+                self.assertEqual(parsed.config["mods_key"], key)
+                self.assertEqual(parsed.ignored_luau_keys, [])
+        for key in ("F99", "F0", "DOWN", "Return", "spacebar", "BACKSPACE", "q", "F９"):
+            with self.subTest(key=key):
+                parsed = mod.parse_vise_ini_text(f"[luau]\nmods_key = F9\nmods_key = {key}\n")
+                self.assertEqual(parsed.config["mods_key"], "F9")
+                self.assertEqual(parsed.ignored_luau_keys[0]["line"], 3)
+
+    def test_doctor_warns_when_the_mods_key_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode, 0)
+            (target / "vise.ini").write_text("[luau]\nmods_key = F99\n", encoding="utf-8")
+            result = run_cli("doctor", "--target", str(target), "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["config"]["values"]["mods_key"], "F7")
+            warning = next(c for c in report["checks"] if c["id"] == "config.vise_ini.ignored_luau_key.mods_key")
+            self.assertEqual(warning["severity"], "warn")
+            self.assertIn("F7", warning["message"])
 
     def test_doctor_accepts_luau_section_and_warns_on_keys_it_ignores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
