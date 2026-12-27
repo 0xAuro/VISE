@@ -7405,7 +7405,7 @@ type VisePadAxis = "LX" | "LY" | "RX" | "RY" | "LT" | "RT" | string
 type VisePadType = "dualsense" | "dualshock" | "xbox" | "nintendo" | "generic" | "none"
 
 -- Active gamepad backend returned by vise.input.pad_backend().
-type VisePadBackend = "sdl3" | "xinput" | "gameinput" | "evdev" | "none"
+type VisePadBackend = "sdl3" | "xinput" | "gameinput" | "hid" | "evdev" | "none"
 
 type ViseInputApi = {
     -- Polls a Win32 virtual-key code (0..255). Returns false when unavailable or out of range.
@@ -7417,7 +7417,7 @@ type ViseInputApi = {
     -- Rising-edge key press detector (true once per press per script tick, Win32 and Linux evdev).
     -- Accepts numeric VK 0..255 or friendly key name. Returns false when offline/invalid.
     just_pressed: (vk_or_name: ViseKeyCode) -> boolean,
-    -- True while a gamepad is connected via SDL3, XInput, or the game's GameInput devices
+    -- True while a gamepad is connected via SDL3, XInput, the game's GameInput devices, or HID
     -- (false when disconnected/offline).
     pad_connected: () -> boolean,
     -- True while a gamepad button is held. LT / RT count as held past the trigger threshold.
@@ -7433,7 +7433,7 @@ type ViseInputApi = {
     pad_type: () -> VisePadType,
     -- Display name of the active controller (e.g. "DualSense Wireless Controller"), or nil if disconnected.
     pad_name: () -> string?,
-    -- Active gamepad backend ("sdl3", "xinput", "gameinput", "evdev", or "none").
+    -- Active gamepad backend ("sdl3", "xinput", "gameinput", "hid", "evdev", or "none").
     pad_backend: () -> VisePadBackend,
 }
 

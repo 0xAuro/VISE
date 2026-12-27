@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **PlayStation Controllers Without SDL3 or XInput (`core/`, `plugins/luau/`):** the phone's page turning and `vise.input.pad_*` now read a DualSense, DualShock 4 or its USB adaptor from its HID reports (USB and Bluetooth) when SDL3, XInput and the title's GameInput have no pad, as on Anachronic. `pad_backend()` then returns `"hid"`. The device is opened for shared reading and never written to, and the reading ends a few seconds after the last question.
+
 ### Fixed
 
 - **Stutter When the First Custom Full Kit Is Added at a Shop (`core/`):** installs the hooks for adding kits as soon as a plugin subscribes to `vise:vehicle_shop`, so the game doesn't stop for them at the shop.

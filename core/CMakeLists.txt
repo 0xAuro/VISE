@@ -49,6 +49,7 @@ add_library(vise_offline_core STATIC
     src/vehicle_create.cpp
     src/vehicle_cosmetics_natives.cpp
     src/vehicle_durability.cpp
+    src/sony_pad.cpp
     src/vehicle_fit_guard.cpp
     src/vehicle_handling_natives.cpp
     src/vehicle_kits.cpp
