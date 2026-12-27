@@ -279,15 +279,20 @@ host begins running game scripts:
 4. Give the native child exclusive access to its VISE log before bootstrapping.
    Either prevent the top-level core from starting or stop it and wait for it
    to close the log before starting the child core against the same root.
-   Alternatively, give the child its own VISE root with the required profiles,
-   plugins, and scripts. Bootstrap opens `vise.log` with truncation, so two
-   cores sharing a root can overwrite each other's output.
+   Alternatively, give the child its own VISE root. Carry over the applicable
+   `vise.ini`, the configured profiles, plugins and scripts directories, and
+   the installed package tree, including disabled packages. Preserve the
+   layout described under [Package Root](#package-root-packagesid): with
+   `scripts_dir=custom/scripts`, packages belong in `custom/packages/`.
+   Bootstrap opens `vise.log` with truncation, so two cores sharing a root
+   can overwrite each other's output.
 5. Load `vise_core.dll` and call `vise_core_set_game_image(base, size)` followed
    by `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
    loader lock. Keep the mapped image alive for the lifetime of the core.
 6. Record the child's bootstrap return value separately. A return value of
    `1` means startup was accepted. Confirm the image match and Luau plugin
-   load in an intact log written only by that child.
+   load in an intact log written only by that child. If using a separate root,
+   also verify that an expected enabled package loads.
 
 Verified manually with VISE 0.9.8 and a ViceHook script callback in Tequila
 0.7.1 with Experimental: Native PC renderer enabled. The log showed the
