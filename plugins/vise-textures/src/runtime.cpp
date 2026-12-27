@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -107,6 +108,8 @@ struct FilePool {
     PoolFileView view;
     std::atomic<bool> opened{false};
 };
+// The lock is for the list. A view that was found in it is kept by drop_file_pools().
+std::shared_mutex g_file_pools_mx;
 std::vector<std::unique_ptr<FilePool>> g_file_pools;
 // Those of an earlier start() that a thread of the runner was still reading: kept.
 std::vector<std::unique_ptr<FilePool>> g_file_pools_in_use;
@@ -924,10 +927,11 @@ const PoolFileView* file_view_of(const wchar_t* path) noexcept {
                 return nullptr;
             }
         }
+        const std::wstring normal = without_dot_segments(copied);
+        const std::shared_lock lock(g_file_pools_mx);
         if (g_stop.load(std::memory_order_acquire)) {
             return nullptr;
         }
-        const std::wstring normal = without_dot_segments(copied);
         for (const auto& pool : g_file_pools) {
             const PoolPlan& plan = pool->view.plan();
             if (path_matches_pool(normal, plan.rel, plan.in_pack)) {
@@ -950,6 +954,7 @@ void log_runner_line(const char* line) noexcept {
 }
 
 void drop_file_pools() {
+    const std::unique_lock lock(g_file_pools_mx);
     if (!g_file_pools.empty() && !runner_files::idle()) {
         for (auto& pool : g_file_pools) {
             g_file_pools_in_use.push_back(std::move(pool));
@@ -1464,6 +1469,7 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
                 log_line(rel + ": NOT changing this pool: " + why);
                 continue;
             }
+            const std::unique_lock lock(g_file_pools_mx);
             g_file_pools.push_back(std::move(pool));
         }
         log_line("applying " + std::to_string(g_file_pools.size()) + " pool(s) of texture changes");

@@ -309,11 +309,10 @@ bool idle() noexcept {
     if (g_installed.load(std::memory_order_acquire) || g_view_of.load() != nullptr) {
         return false;
     }
-    {
-        // One that was on its way in when remove() stopped waiting may have come since.
-        const std::unique_lock lock(g_handles_mx);
-        g_handles.clear();
-    }
+    // One that was on its way in when remove() stopped waiting may have come since. The
+    // lock is held for the count too: whoever still has to put a handle in is inside.
+    const std::unique_lock lock(g_handles_mx);
+    g_handles.clear();
     return g_inside.load() == 0;
 }
 
