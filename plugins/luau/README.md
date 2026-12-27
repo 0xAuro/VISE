@@ -296,8 +296,12 @@ paths and traversal are rejected. Linux hosts return an unavailable error.
   title outside XInput/SDL, such as VODKA's native PlayStation HID DualSense;
   that fallback reports backend `"gameinput"`, type `"generic"`, and name
   `"GameInput Controller"`, and leaves triggers/lightbar/rumble with the
-  runner. `pad_backend()` returns `"sdl3"`, `"xinput"`, `"gameinput"`,
-  `"evdev"`, or `"none"`. Nothing is polled until a script asks, and no
+  runner. When none of these has a pad, a DualSense or DualShock 4 is read from
+  its own HID reports (backend `"hid"`, with its real type and name), for
+  runners that show it to nobody else; the device is only read, and not at all
+  with `VISE_HID_PAD=0` in the environment. `pad_backend()`
+  returns `"sdl3"`, `"xinput"`, `"gameinput"`, `"hid"`, `"evdev"`, or
+  `"none"`. Nothing is polled until a script asks, and no
   controller module is loaded for it. With no such module (offline hosts), on
   Linux, with no pad, and for unknown names, the answers are `false` and `0`.
 - `vise.events.on(name, fn) -> token`, `vise.events.off(token) -> boolean`,
