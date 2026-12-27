@@ -3184,7 +3184,7 @@ bool Dx12ImGuiOverlay::update_canvas(uint32_t canvas_id, const uint8_t* rgba,
     for (LiveCanvas& canvas : canvases_) {
         if (canvas.id != canvas_id)
             continue;
-        if (canvas.compat_layer)
+        if (canvas.compat_layer || canvas.static_backdrop || canvas.bc7_unorm)
             return false;
         uint32_t eff_stride = 0u;
         if (!validate_live_canvas_update(canvas.width, canvas.height, byte_len,

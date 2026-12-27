@@ -700,9 +700,9 @@ bool load_game_backdrop_from_pool(const std::filesystem::path& pool_path,
         return false;
     }
 
-    // Locate the chunk(s) covering [base_va, base_va + layout_size).
+    // Locate the chunk(s) contiguously covering [base_va, base_va + layout_size).
     std::vector<uint8_t> tiled(layout_size, 0u);
-    bool matched_any = false;
+    uint64_t covered_end = base_va;
     for (uint32_t i = 0u; i + 1u < chunk_count; ++i) {
         const uint64_t word = rows[i];
         const uint64_t next = rows[i + 1u];
@@ -712,7 +712,7 @@ bool load_game_backdrop_from_pool(const std::filesystem::path& pool_path,
             continue;
         if (va >= base_va + layout_size)
             break;
-        if (va < base_va || va_end > base_va + layout_size || va_end <= va) {
+        if (va != covered_end || va_end > base_va + layout_size || va_end <= va) {
             error_out = "misaligned backdrop chunk span";
             return false;
         }
@@ -753,10 +753,10 @@ bool load_game_backdrop_from_pool(const std::filesystem::path& pool_path,
             error_out = "unsupported RDS5 chunk codec";
             return false;
         }
-        matched_any = true;
+        covered_end = va_end;
     }
-    if (!matched_any) {
-        error_out = "no RDS5 chunk found for backdrop texture";
+    if (covered_end != base_va + layout_size) {
+        error_out = "incomplete RDS5 chunk coverage for backdrop texture";
         return false;
     }
 

@@ -265,6 +265,17 @@ int test_roundtrip_64k_zlib_and_4k_raw()
                 bad, vise::core::kGameBackdropSettingsPalms, tex, err)) {
             return fail("non-RDS5 file must fail cleanly");
         }
+        // Partial chunk coverage (32 KiB instead of required 64 KiB layout) must be rejected.
+        std::vector<uint8_t> partial_chunk(32768u, 0x42u);
+        const auto partial_pool = tmp / "partial_64k.ttpf";
+        if (!write_synthetic_pool(partial_pool, 0x7186C9C8F9D86E69ull, 256u, 256u, 0u, 0u,
+                                  partial_chunk, static_cast<uint32_t>(partial_chunk.size()))) {
+            return fail("could not write partial synthetic pool");
+        }
+        if (vise::core::load_game_backdrop_from_pool(
+                partial_pool, vise::core::kGameBackdropSettingsPalms, tex, err)) {
+            return fail("incomplete RDS5 chunk coverage must be rejected");
+        }
     }
 
     // 4. find_ui_texture_pool locates ttdb_ui.ttpf in vise_root and sibling layouts

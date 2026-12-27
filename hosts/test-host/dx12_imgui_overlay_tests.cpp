@@ -839,6 +839,11 @@ int test_game_backdrop_upload_and_api()
         return fail("non-block-aligned BC7 width must be rejected");
     if (!overlay.upload_game_backdrop_bc7(VISE_BACKDROP_SETTINGS, small_bc7.data(), small_bc7.size(), 16u, 16u))
         return fail("valid BC7 backdrop upload failed");
+    // A plugin guessing the static backdrop's internal canvas ID must be rejected
+    // by update_canvas before copying RGBA bytes into the smaller BC7 staging buffer.
+    std::vector<uint8_t> bogus_rgba(16u * 16u * 4u, 0xCCu);
+    if (overlay.update_canvas(1u, bogus_rgba.data(), bogus_rgba.size(), 16u * 4u))
+        return fail("update_canvas must reject static BC7 backdrop canvas IDs");
     if (overlay.draw_game_backdrop(VISE_BACKDROP_SETTINGS, 0.0f, 0.0f, 320.0f, 180.0f, 1.0f, 1.0f, 1.0f, 1.0f))
         return fail("draw_game_backdrop must wait for an active ImGui frame");
     // Static backdrop must not consume a live plugin canvas slot.
