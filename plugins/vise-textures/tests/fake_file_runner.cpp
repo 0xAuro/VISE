@@ -42,6 +42,16 @@ HANDLE WINAPI direct_create(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileW")));
     return create(path, access, share, security, disposition, flags, like);
 }
+BOOL WINAPI direct_read(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVERLAPPED place) {
+    static const auto read = reinterpret_cast<decltype(&ReadFile)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadFile")));
+    return read(file, out, bytes, done, place);
+}
+BOOL WINAPI direct_close(HANDLE object) {
+    static const auto close = reinterpret_cast<decltype(&CloseHandle)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CloseHandle")));
+    return close(object);
+}
 
 void* swap_slot(void** slot, void* function) {
     DWORD protection = 0u;
@@ -53,8 +63,12 @@ void* swap_slot(void** slot, void* function) {
 
 }  // namespace
 
-extern "C" __declspec(dllexport) void* runner_set_create(void* function) {
-    return swap_slot(&__imp_CreateFileW, function != nullptr ? function : reinterpret_cast<void*>(&direct_create));
+// Import 0 is CreateFileW, 1 ReadFile and 2 CloseHandle.
+extern "C" __declspec(dllexport) void* runner_set_import(int which, void* function) {
+    void** const slots[] = {&__imp_CreateFileW, &__imp_ReadFile, &__imp_CloseHandle};
+    void* const direct[] = {reinterpret_cast<void*>(&direct_create), reinterpret_cast<void*>(&direct_read),
+                            reinterpret_cast<void*>(&direct_close)};
+    return swap_slot(slots[which], function != nullptr ? function : direct[which]);
 }
 
 extern "C" __declspec(dllexport) void runner_other_mod(BOOL in) {

@@ -247,11 +247,19 @@ bool replace(const Import& import, void* function) noexcept {
 }
 
 // Only where the slot still leads here: another mod may have been put in front since.
-void restore(Import& import, void* function) noexcept {
+void restore(const Import& import, void* function) noexcept {
     for (std::size_t i = 0; i < import.count; ++i) {
         if (*import.slots[i] == function) {
             set_slot(import.slots[i], import.original);
-        } else if (*import.slots[i] != import.original) {
+        }
+    }
+}
+
+// For remove() alone: ours was in the slot until now, so what stands there may call on to
+// it. What a failed install() finds need not.
+void remember_in_front(Import& import, void* function) noexcept {
+    for (std::size_t i = 0; i < import.count; ++i) {
+        if (*import.slots[i] != function && *import.slots[i] != import.original) {
             import.in_front = *import.slots[i];
         }
     }
@@ -310,6 +318,9 @@ void remove() noexcept {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    remember_in_front(g_create_import, reinterpret_cast<void*>(&create_file));
+    remember_in_front(g_read_import, reinterpret_cast<void*>(&read_file));
+    remember_in_front(g_close_import, reinterpret_cast<void*>(&close_handle));
     restore(g_create_import, reinterpret_cast<void*>(&create_file));
     restore(g_read_import, reinterpret_cast<void*>(&read_file));
     restore(g_close_import, reinterpret_cast<void*>(&close_handle));
