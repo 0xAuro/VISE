@@ -5937,6 +5937,118 @@ vise_status_t settings_page_is_open_impl(
     return VISE_OK;
 }
 
+// Row ids never repeat, so a stale controller slot cannot be mistaken for a new row.
+bool sp_row_shown_locked(const GameUiRuntime& runtime, std::size_t slot) noexcept
+{
+    for (std::size_t hop = 0u; hop < runtime.settings_page_rows.size(); ++hop) {
+        const auto& row = runtime.settings_page_rows[slot];
+        if (row.visible_when_id == 0u)
+            return true;
+        const std::size_t at = row.visible_when_slot;
+        const auto& controller = runtime.settings_page_rows[at];
+        if (!controller.active || controller.id != row.visible_when_id)
+            return true;
+        const int32_t value =
+            runtime.settings_page_int_values[at] -
+            (controller.kind == VISE_SETTINGS_ROW_LIST ? controller.list_base : 0);
+        if (value < row.visible_min || value > row.visible_max)
+            return false;
+        slot = at;
+    }
+    return true;
+}
+
+// Which of the built rows rules hide now, and how many lines the list then has: one for each
+// shown row and two for each section with a header, less the gap above the first.
+uint64_t sp_hidden_rows_locked(const GameUiRuntime& runtime, uint32_t& lines) noexcept
+{
+    uint64_t hidden = 14695981039346656037ull; // FNV-1a over the hidden slots
+    uint32_t rows = 0u, sections = 0u, last_section = 0u;
+    for (uint32_t i = 0u; i < runtime.settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime.settings_page_shown_slots[i];
+        if (slot >= runtime.settings_page_rows.size())
+            continue;
+        if (!sp_row_shown_locked(runtime, slot)) {
+            hidden = (hidden ^ (slot + 1u)) * 1099511628211ull;
+            continue;
+        }
+        ++rows;
+        if (runtime.settings_page_rows[slot].section_id != last_section) {
+            last_section = runtime.settings_page_rows[slot].section_id;
+            ++sections;
+        }
+    }
+    lines = sections ? rows + sections * 2u - 1u : 0u;
+    return hidden;
+}
+
+// The slot of the row at a focus position, which counts shown rows only.
+std::size_t sp_focused_slot_locked(const GameUiRuntime& runtime, uint32_t focus) noexcept
+{
+    for (uint32_t i = 0u; i < runtime.settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime.settings_page_shown_slots[i];
+        if (slot >= runtime.settings_page_rows.size() || !sp_row_shown_locked(runtime, slot))
+            continue;
+        if (focus-- == 0u)
+            return slot;
+    }
+    return runtime.settings_page_rows.size();
+}
+
+vise_status_t settings_page_row_set_visible_when_impl(
+    GameUiRuntime& runtime,
+    uint32_t row_id,
+    uint32_t controller_row_id,
+    int32_t min_value,
+    int32_t max_value) noexcept
+{
+    if (row_id == 0u || row_id == controller_row_id ||
+        (controller_row_id != 0u && min_value > max_value))
+        return VISE_ERR_INVALID_ARG;
+    const vise_status_t ready = settings_pages_require_ready(runtime);
+    if (ready != VISE_OK)
+        return ready;
+
+    std::lock_guard<std::mutex> guard(runtime.settings_pages_mutex);
+    auto& rows = runtime.settings_page_rows;
+    const auto find = [&rows](uint32_t id) noexcept {
+        std::size_t slot = 0u;
+        while (slot < rows.size() && !(rows[slot].active && rows[slot].id == id))
+            ++slot;
+        return slot;
+    };
+    const std::size_t slot = find(row_id);
+    if (slot == rows.size())
+        return VISE_ERR_NOT_FOUND;
+    auto& row = rows[slot];
+    if (controller_row_id == 0u) {
+        row.visible_when_id = 0u;
+    } else {
+        const std::size_t at = find(controller_row_id);
+        if (at == rows.size())
+            return VISE_ERR_NOT_FOUND;
+        const auto& controller = rows[at];
+        if (controller.page_id != row.page_id ||
+            (controller.kind != VISE_SETTINGS_ROW_BOOL &&
+             controller.kind != VISE_SETTINGS_ROW_INT &&
+             controller.kind != VISE_SETTINGS_ROW_LIST))
+            return VISE_ERR_INVALID_ARG;
+        // Refuse loops: the new controller must not already depend on this row.
+        for (std::size_t up = at; rows[up].visible_when_id != 0u;) {
+            if (rows[up].visible_when_id == row_id)
+                return VISE_ERR_INVALID_ARG;
+            up = rows[up].visible_when_slot;
+        }
+        row.visible_when_id = controller_row_id;
+        row.visible_when_slot = static_cast<uint32_t>(at);
+        row.visible_min = min_value;
+        row.visible_max = max_value;
+    }
+    if (runtime.settings_page_active_id == row.page_id)
+        runtime.settings_page_redraw.store(true, std::memory_order_release);
+    return VISE_OK;
+}
+
 vise_status_t settings_page_row_set_help_impl(
     GameUiRuntime& runtime, uint32_t row_id, const char* help) noexcept
 {
@@ -6071,8 +6183,8 @@ vise_status_t settings_page_get_focused_row_impl(
             }
         }
     }
-    if (!call.widget && call.focus < runtime.settings_page_shown_count) {
-        const std::size_t fallback = runtime.settings_page_shown_slots[call.focus];
+    if (!call.widget) {
+        const std::size_t fallback = sp_focused_slot_locked(runtime, call.focus);
         if (fallback < runtime.settings_page_rows.size() &&
             runtime.settings_page_rows[fallback].active &&
             runtime.settings_page_rows[fallback].page_id == page_id) {
@@ -15885,6 +15997,17 @@ vise_status_t VISE_CALL api_settings_page_is_open(
     return settings_page_is_open_impl(*runtime, page_id, out_open);
 }
 
+vise_status_t VISE_CALL api_settings_page_row_set_visible_when(
+    void* ctx, uint32_t row_id, uint32_t controller_row_id,
+    int32_t min_value, int32_t max_value) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    return settings_page_row_set_visible_when_impl(
+        *runtime, row_id, controller_row_id, min_value, max_value);
+}
+
 vise_status_t VISE_CALL api_settings_page_row_set_help(
     void* ctx, uint32_t row_id, const char* help) noexcept
 {
@@ -24730,6 +24853,43 @@ void sp_configure_as_list(
     *reinterpret_cast<void***>(w + 0x60u) = g_sp_list_vtable + sp_vtable_part;
 }
 
+// Visibility override for rows with a rule. Slot 8 (+0x40) is a row's visibility function: the
+// game asks it while counting and laying out rows, and 2 in the row's state byte means hidden.
+constexpr std::size_t sp_vtable_visibility = 8u;
+constexpr std::size_t sp_rule_kinds = 5u; // switch, int, float, list, action
+void* g_sp_rule_vtables[sp_rule_kinds][sp_vtable_len]{};
+void* const* g_sp_rule_sources[sp_rule_kinds]{};
+bool (*g_sp_rule_orig[sp_rule_kinds])(void*){};
+
+bool sp_widget_hidden(const void* widget) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime)
+        return false;
+    std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+    for (uint32_t i = 0u; i < runtime->settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime->settings_page_shown_slots[i];
+        if (slot < runtime->settings_page_rows.size() &&
+            runtime->settings_page_rows[slot].live_widget == widget)
+            return !sp_row_shown_locked(*runtime, slot);
+    }
+    return false;
+}
+
+template <std::size_t K>
+bool VISE_CALL sp_rule_visibility(void* widget) noexcept
+{
+    if (sp_widget_hidden(widget)) {
+        static_cast<uint8_t*>(widget)[0x38u] = 2u;
+        return false;
+    }
+    return g_sp_rule_orig[K] ? g_sp_rule_orig[K](widget) : true;
+}
+
+constexpr bool (VISE_CALL* sp_rule_hooks[sp_rule_kinds])(void*) noexcept = {
+    &sp_rule_visibility<0>, &sp_rule_visibility<1>, &sp_rule_visibility<2>,
+    &sp_rule_visibility<3>, &sp_rule_visibility<4>};
+
 struct SpRowRef {
     void* field = nullptr;
     void* type = nullptr;
@@ -25115,11 +25275,15 @@ void sp_fill_rows_thunk(void* user) noexcept
             if (b.slot < rt.settings_page_rows.size() && rt.settings_page_rows[b.slot].active) {
                 rt.settings_page_rows[b.slot].live_widget = b.widget;
                 rt.settings_page_rows[b.slot].live_vt_kind = b.vt_kind;
+                if (rt.settings_page_rows[b.slot].visible_when_id != 0u)
+                    game_ui_settings_install_row_rule(b.widget, b.vt_kind);
                 if (rt.settings_page_shown_count < rt.settings_page_shown_slots.size())
                     rt.settings_page_shown_slots[rt.settings_page_shown_count++] =
                         static_cast<uint32_t>(b.slot);
             }
         }
+        uint32_t lines = 0u;
+        rt.settings_page_hidden_rows = sp_hidden_rows_locked(rt, lines);
     }
 
     // 6. Let the title's section_count sort sections/rows and compute exact counts
@@ -25341,6 +25505,63 @@ extern "C" void VISE_CALL game_ui_settings_fill_tabs(void* screen) noexcept
     original(screen);
 }
 
+void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept
+{
+    if (!widget || kind >= sp_rule_kinds)
+        return;
+    std::lock_guard<std::mutex> guard(g_sp_vtable_mutex);
+    void** const source = *static_cast<void***>(widget);
+    if (source == g_sp_rule_vtables[kind])
+        return;
+    if (g_sp_rule_sources[kind] != source) {
+        // Every measured settings vtable is sp_vtable_len (12). Action rows are not longer
+        // than that in the builds we have, so do not read past the known slots.
+        constexpr std::size_t len = sp_vtable_len;
+        std::memcpy(g_sp_rule_vtables[kind], source, len * sizeof(void*));
+        if (sp_vtable_visibility < len) {
+            g_sp_rule_orig[kind] = reinterpret_cast<bool (*)(void*)>(source[sp_vtable_visibility]);
+            g_sp_rule_vtables[kind][sp_vtable_visibility] =
+                reinterpret_cast<void*>(sp_rule_hooks[kind]);
+        }
+        g_sp_rule_sources[kind] = source;
+    }
+    *static_cast<void***>(widget) = g_sp_rule_vtables[kind];
+}
+
+bool game_ui_settings_prepare_relayout(void* rows) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime || !rows)
+        return false;
+    uint32_t lines = 0u;
+    uint64_t hidden = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+        hidden = sp_hidden_rows_locked(*runtime, lines);
+        if (hidden == runtime->settings_page_hidden_rows)
+            return false;
+    }
+    // The game's redraw keeps the old row range of a list under 18 lines, so rows that appear
+    // are never placed. It clears and places every row when the list looks scrolled.
+    // Remember the hidden set only after those stores return. A fault leaves the old hash
+    // so the next update retries the reset.
+    if (lines < 18u) {
+        if (invoke_guarded(
+                [](void* list) noexcept {
+                    write_u32(list, 0x118u, 1u);                // first shown line
+                    static_cast<uint8_t*>(list)[0x230u] = 1u;   // lines changed
+                },
+                rows)
+                .faulted)
+            return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+        runtime->settings_page_hidden_rows = hidden;
+    }
+    return true;
+}
+
 extern "C" void VISE_CALL game_ui_settings_fill_rows(void* rows, const uint32_t* tab) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, const uint32_t*)>(
@@ -25414,8 +25635,8 @@ extern "C" void VISE_CALL game_ui_settings_press_a(void* screen) noexcept
                 runtime->settings_page_rows[call.val].active &&
                 runtime->settings_page_rows[call.val].kind == VISE_SETTINGS_ROW_ACTION) {
                 action_slot = call.val;
-            } else if (call.focus < runtime->settings_page_shown_count) {
-                const std::size_t shown_slot = runtime->settings_page_shown_slots[call.focus];
+            } else {
+                const std::size_t shown_slot = sp_focused_slot_locked(*runtime, call.focus);
                 if (shown_slot < GameUiRuntime::max_settings_page_rows &&
                     runtime->settings_page_rows[shown_slot].active &&
                     runtime->settings_page_rows[shown_slot].kind == VISE_SETTINGS_ROW_ACTION) {
@@ -25569,8 +25790,8 @@ extern "C" void VISE_CALL game_ui_settings_restore_one(void* screen) noexcept
         if (widget_slot >= 0 &&
             static_cast<std::size_t>(widget_slot) < runtime->settings_page_rows.size()) {
             slot = static_cast<std::size_t>(widget_slot);
-        } else if (!call.widget && call.focus < runtime->settings_page_shown_count) {
-            slot = runtime->settings_page_shown_slots[call.focus];
+        } else if (!call.widget) {
+            slot = sp_focused_slot_locked(*runtime, call.focus);
         }
         if (slot < runtime->settings_page_rows.size() &&
             sp_restore_slot_locked(*runtime, slot)) {
@@ -25646,6 +25867,9 @@ extern "C" void VISE_CALL game_ui_settings_update(void* screen) noexcept
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const bool ours = runtime && screen && sp_is_our_active_screen(*runtime, screen);
     if (ours) {
+        if (game_ui_settings_prepare_relayout(
+                static_cast<uint8_t*>(screen) + settings_screen_rows_offset))
+            runtime->settings_page_redraw.store(true, std::memory_order_release);
         const bool need_shadow =
             runtime->settings_page_refresh_widgets.exchange(false, std::memory_order_acq_rel);
         const bool need_redraw =
@@ -26664,6 +26888,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.settings_page_open = &api_settings_page_open;
     api.settings_page_is_open = &api_settings_page_is_open;
     api.settings_page_row_set_help = &api_settings_page_row_set_help;
+    api.settings_page_row_set_visible_when = &api_settings_page_row_set_visible_when;
     api.settings_page_get_focused_row = &api_settings_page_get_focused_row;
     api.settings_page_select_tab = &api_settings_page_select_tab;
     api.raster_frame = &api_raster_frame;

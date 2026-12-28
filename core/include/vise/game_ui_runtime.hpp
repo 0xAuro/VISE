@@ -575,6 +575,11 @@ struct GameUiRuntime {
         float float_default = 0.0f;
         int32_t list_base = 0;
         std::vector<uint32_t> option_hashes;
+        // Shown only while the row at visible_when_slot is within the range.
+        uint32_t visible_when_id = 0u; // controller row id, 0 = always shown
+        uint32_t visible_when_slot = 0u;
+        int32_t visible_min = 0;
+        int32_t visible_max = 0;
         bool changed = false;
         int32_t action_count = 0;
         // Cached widget pointer from the active tab for in-place shadow invalidation
@@ -598,6 +603,7 @@ struct GameUiRuntime {
     uint64_t settings_page_active_last_ms = 0u;
     bool settings_page_rendered = false;
     std::atomic<bool> settings_page_redraw{false};
+    uint64_t settings_page_hidden_rows = 0u; // which built rows rules hid at the last layout
     std::atomic<bool> settings_page_refresh_widgets{false};
     std::atomic<bool> settings_page_route_passthrough{false};
     uint32_t settings_page_pending_tab_page_id = 0u;
@@ -1570,6 +1576,13 @@ void game_ui_set_map_sprites_ready(
 bool game_ui_map_stop() noexcept;
 bool game_ui_map_sprites_stop() noexcept;
 void game_ui_page_events_reset() noexcept;
+
+// Gives a built settings page row the visibility override that applies its rule.
+void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept;
+
+// Call before the page redraws. When rules changed which rows show, marks the rows list so the
+// game places every row again, and returns true.
+bool game_ui_settings_prepare_relayout(void* rows) noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
 // after the address table and the data vtables byte-match for the build.

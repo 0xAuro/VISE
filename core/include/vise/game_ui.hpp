@@ -1070,6 +1070,19 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* sprite_budget)(
         void* ctx,
         vise_gameui_sprite_budget_v1* out);
+
+    /* Show a native settings page row only while the controller row, a switch,
+     * int or list row on the same page, holds a value in [min_value, max_value].
+     * A list row's value is its option index. A hidden controller hides its
+     * dependents too. controller_row_id 0 removes the rule. VISE applies the
+     * rule inside the menu, so it works while plugin ticks are stopped. Hidden
+     * rows keep their values. Check table size before use. */
+    vise_status_t (VISE_CALL* settings_page_row_set_visible_when)(
+        void* ctx,
+        uint32_t row_id,
+        uint32_t controller_row_id,
+        int32_t min_value,
+        int32_t max_value);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus
