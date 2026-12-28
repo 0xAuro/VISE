@@ -38,11 +38,14 @@ bool contains_arabic(std::string_view text) noexcept {
     return false;
 }
 
-std::string arabic_visual_line(std::string_view text) {
+namespace {
+enum class ArabicPass { Join, Reorder, Both };
+
+std::string transform_arabic(std::string_view text, [[maybe_unused]] ArabicPass pass) {
 #if defined(_WIN32) && __has_include(<icu.h>)
     // Load the system ICU only when Arabic is drawn. Older Wine environments
     // without ICU must still be able to load the menu and other locales.
-    if (text.empty() || text.size() > 65536) return std::string(text);
+    if (text.empty() || text.size() > 262144) return std::string(text);
     static const auto icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!icu) return std::string(text);
     static const auto shape = std::bit_cast<decltype(&u_shapeArabic)>(GetProcAddress(icu, "u_shapeArabic"));
@@ -61,7 +64,7 @@ std::string arabic_visual_line(std::string_view text) {
     std::vector<UChar> logical;
     const std::wstring_view line(input.data(), length);
     for (std::size_t i = 0; i < line.size(); ++i) {
-        if (line[i] >= L'0' && line[i] <= L'9' && (!i || line[i - 1] == L' ')) {
+        if (pass != ArabicPass::Join && line[i] >= L'0' && line[i] <= L'9' && (!i || line[i - 1] == L' ')) {
             const auto end = line.find_first_not_of(L"0123456789.,", i);
             if (end != line.npos && end + 1 < line.size() && line[end] == L' ' &&
                 ((line[end + 1] >= L'a' && line[end + 1] <= L'z') ||
@@ -72,15 +75,22 @@ std::string arabic_visual_line(std::string_view text) {
         logical.push_back(line[i]);
     }
     const int units = static_cast<int>(logical.size());
-    std::vector<UChar> joined(units);
+    std::vector<UChar> buffer(units);
     UErrorCode status = U_ZERO_ERROR;
-    const int count = shape(logical.data(), units, joined.data(), units, U_SHAPE_LETTERS_SHAPE, &status);
-    if (U_FAILURE(status)) return std::string(text);
-    auto* bidi = open();
-    if (!bidi) return std::string(text);
-    set(bidi, joined.data(), count, UBIDI_DEFAULT_RTL, nullptr, &status);
-    const int n = reorder(bidi, logical.data(), units, UBIDI_DO_MIRRORING | UBIDI_REMOVE_BIDI_CONTROLS, &status);
-    close(bidi);
+    int n = units;
+    if (pass != ArabicPass::Reorder) {
+        n = shape(logical.data(), units, buffer.data(), units, U_SHAPE_LETTERS_SHAPE, &status);
+        if (U_FAILURE(status)) return std::string(text);
+        logical.swap(buffer);
+    }
+    if (pass != ArabicPass::Join) {
+        auto* bidi = open();
+        if (!bidi) return std::string(text);
+        set(bidi, logical.data(), n, UBIDI_DEFAULT_RTL, nullptr, &status);
+        n = reorder(bidi, buffer.data(), units, UBIDI_DO_MIRRORING | UBIDI_REMOVE_BIDI_CONTROLS, &status);
+        close(bidi);
+        logical.swap(buffer);
+    }
     if (U_SUCCESS(status) && n > 0 && n <= length) {
         std::copy_n(logical.begin(), n, input.begin());
         std::string output(static_cast<std::size_t>(n) * 3u, '\0');
@@ -93,6 +103,63 @@ std::string arabic_visual_line(std::string_view text) {
     }
 #endif
     return std::string(text);
+}
+
+} // namespace
+
+std::string arabic_visual_line(std::string_view text) {
+    return transform_arabic(text, ArabicPass::Both);
+}
+
+// Join each paragraph before choosing line breaks. This keeps the contextual
+// forms on both sides of a split and leaves lam-alef ligatures indivisible.
+// Reorder each completed line independently, never the sequence of lines.
+std::string layout_arabic_text(std::string_view text, float wrap,
+                               const std::function<float(const char*)>& advance) {
+    std::string output;
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        const auto paragraph = text.substr(0, end);
+        if (wrap <= 0.0f) {
+            output += arabic_visual_line(paragraph);
+        } else {
+            const auto joined = transform_arabic(paragraph, ArabicPass::Join);
+            const std::string_view line(joined);
+            std::size_t start = 0, space = line.npos, pos = 0;
+            float width = 0.0f;
+            while (pos < line.size()) {
+                const auto before = pos;
+                std::uint32_t cp = 0;
+                if (!decode_utf8_codepoint(line, pos, cp)) {
+                    pos = before + 1;
+                    continue;
+                }
+                if (cp == ' ') space = before;
+                char glyph[5]{};
+                line.copy(glyph, pos - before, before);
+                const float w = advance(glyph);
+                const bool mark = (cp >= 0xFE70 && cp <= 0xFE7F) ||
+                                  (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670;
+                if (before > start && width + w > wrap && !mark) {
+                    const bool at_space = space != line.npos && space > start;
+                    const auto cut = at_space ? space : before;
+                    output += transform_arabic(line.substr(start, cut - start), ArabicPass::Reorder);
+                    start = cut + (at_space ? 1u : 0u);
+                    if (start < line.size()) output += '\n';
+                    pos = start;
+                    space = line.npos;
+                    width = 0.0f;
+                    continue;
+                }
+                width += w;
+            }
+            output += transform_arabic(line.substr(start), ArabicPass::Reorder);
+        }
+        if (end == text.npos) break;
+        output += '\n';
+        text.remove_prefix(end + 1);
+    }
+    return output;
 }
 
 namespace {

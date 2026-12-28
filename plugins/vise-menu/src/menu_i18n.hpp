@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -61,7 +62,7 @@ struct LocaleDescriptor {
     if (lower == "es" || lower == "es-es" || lower == "es-mx") {
         return "es";
     }
-    if (lower == "ar" || lower == "ar-sa" || lower == "ar-eg" || lower == "ar-ae") {
+    if (lower == "ar") {
         return "ar";
     }
     if (lower == "de" || lower == "de-de") {
@@ -89,6 +90,8 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp);
 // Arabic stays in logical order in the locale, search index and saved settings.
 [[nodiscard]] bool contains_arabic(std::string_view text) noexcept;
 [[nodiscard]] std::string arabic_visual_line(std::string_view text);
+[[nodiscard]] std::string layout_arabic_text(std::string_view text, float wrap,
+                                             const std::function<float(const char*)>& advance);
 
 // Upper case for headings: Latin letters with their accents. Other scripts stay as they are.
 [[nodiscard]] std::string to_upper_latin(std::string_view text);

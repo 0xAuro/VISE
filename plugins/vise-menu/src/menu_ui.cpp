@@ -336,40 +336,12 @@ bool text_needs_glyph_fallback(std::string_view text, ImFont* font, const Fallba
 ImVec2 measure_visual_text(ImFont* font, float font_size, const char* text,
                            float wrap_w, const FallbackGlyphProvider* fb);
 
-// Wrap logical words before bidi reordering so the first line stays first.
-// Measurement and drawing must use the same shaped glyphs and line breaks.
+// ImGui and the fallback atlas must not wrap already reordered Arabic.
 std::string layout_arabic(ImFont* font, float size, std::string_view text, float wrap,
                           const FallbackGlyphProvider* fb) {
-    std::string output;
-    while (!text.empty()) {
-        const auto end = text.find('\n');
-        auto line = text.substr(0, end);
-        if (wrap > 0.0f) {
-            const float space = font->CalcTextSizeA(size, FLT_MAX, 0, " ").x;
-            float width = 0;
-            std::size_t start = 0;
-            while (start < line.size()) {
-                auto next = line.find(' ', start);
-                if (next == std::string_view::npos) next = line.size();
-                const auto word = arabic_visual_line(line.substr(start, next - start));
-                const float w = measure_visual_text(font, size, word.c_str(), 0.0f, fb).x;
-                if (start && width + w > wrap) {
-                    output += arabic_visual_line(line.substr(0, start - 1));
-                    output += '\n';
-                    line.remove_prefix(start);
-                    next -= start;
-                    width = 0;
-                }
-                width += w + space;
-                start = next + 1;
-            }
-        }
-        output += arabic_visual_line(line);
-        if (end == std::string_view::npos) break;
-        output += '\n';
-        text.remove_prefix(end + 1);
-    }
-    return output;
+    return layout_arabic_text(text, wrap, [&](const char* glyph) {
+        return measure_visual_text(font, size, glyph, 0.0f, fb).x;
+    });
 }
 
 ImVec2 measure_utf8_text(ImFont* font, float font_size, const char* text,
@@ -381,6 +353,7 @@ ImVec2 measure_utf8_text(ImFont* font, float font_size, const char* text,
     if (contains_arabic(text)) {
         shaped = layout_arabic(font, font_size, text, wrap_w, fb);
         text = shaped.c_str();
+        wrap_w = 0.0f;
     }
     return measure_visual_text(font, font_size, text, wrap_w, fb);
 }
@@ -444,6 +417,7 @@ void draw_utf8_text(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, I
     if (contains_arabic(text)) {
         shaped = layout_arabic(font, font_size, text, wrap_w, fb);
         text = shaped.c_str();
+        wrap_w = 0.0f;
     }
     const std::string_view sv(text);
     if (!text_needs_glyph_fallback(sv, font, fb)) {

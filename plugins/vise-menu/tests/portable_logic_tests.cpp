@@ -3732,12 +3732,35 @@ void test_community_locale_packs() {
         "Control Pipe Status",
     }};
 
-    CHECK(sanitize_language_code("AR_sa") == "ar");
+    CHECK(sanitize_language_code("AR") == "ar");
+    // Existing regional packs keep their original identity across reloads.
+    {
+        ScopedTempDir regional("arabic_locales");
+        for (std::string code : {"ar", "ar-SA", "ar-EG", "ar-AE"}) {
+            std::ofstream file(regional.path / (code + ".json"), std::ios::binary);
+            file << R"({"Settings":")" << code << R"("})";
+        }
+        MenuI18n packs(regional.path);
+        for (const auto* code : {"ar-SA", "ar-EG", "ar-AE", "ar"}) {
+            CHECK(packs.set_language(code));
+            packs.refresh_locales();
+            CHECK(packs.language() == code);
+            CHECK(packs.translate("Settings") == code);
+        }
+    }
+    const auto unit = [](const char*) { return 1.0f; };
+    CHECK(layout_arabic_text("ABCDE", 2, unit) == "AB\nCD\nE");
+    CHECK(layout_arabic_text("a bc\n\nxyz", 2, unit) == "a\nbc\n\nxy\nz");
+    CHECK(layout_arabic_text("A", 0.5f, unit) == "A");
     CHECK(contains_arabic("العربية"));
     CHECK(!contains_arabic("Windows 11"));
 #if defined(_WIN32) && __has_include(<icu.h>)
     CHECK(arabic_visual_line("باب") == "\uFE8F\uFE8E\uFE91");
     CHECK(arabic_visual_line("مركبة 0xD6B5257B").starts_with("0xD6B5257B"));
+    CHECK(layout_arabic_text("بببب", 2, unit) == "\uFE92\uFE91\n\uFE90\uFE92");
+    CHECK(layout_arabic_text("بببب", 0, unit) == arabic_visual_line("بببب"));
+    CHECK(layout_arabic_text("باب 1234", 3, unit) == "\uFE8F\uFE8E\uFE91\n123\n4");
+    CHECK(layout_arabic_text("لا", 1, unit) == arabic_visual_line("لا"));
     CHECK(arabic_visual_line("سرعة 125 km/h").find("125 km/h") != std::string::npos);
 #endif
     for (const auto& pack : kPacks) {
