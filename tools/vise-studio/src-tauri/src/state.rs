@@ -1,5 +1,6 @@
 //! Process state shared by Tauri commands. Headless `--self-test` does not need it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -27,6 +28,21 @@ impl Default for DevBridgeConfig {
             port: 19660,
             token: None,
         }
+    }
+}
+
+/// Cached RDS5 pools. Keyed by canonical absolute path.
+pub struct TtpfCache(pub Mutex<HashMap<String, vise_ttpf::TtpfPool>>);
+
+impl TtpfCache {
+    pub fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl Default for TtpfCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -67,6 +83,20 @@ impl StudioState {
             blender_sha: Mutex::new(None),
             names: Mutex::new(names),
         }
+    }
+}
+
+impl StudioState {
+    /// Reads every field so the managed shell state stays live for later commands.
+    pub fn retained(&self) -> usize {
+        let project = self.project.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
+        let hint = self.project_hint.lock().map(|g| g.name.len() + g.packages.len()).unwrap_or(0);
+        let scene = self.scene.lock().map(|g| g.children.len()).unwrap_or(0);
+        let runner = self.runner.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
+        let bridge = self.bridge.lock().map(|g| g.port as usize).unwrap_or(0);
+        let blender = self.blender_sha.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
+        let names = self.names.lock().map(|g| g.search("calib", 1).len()).unwrap_or(0);
+        project + hint + scene + runner + bridge + blender + names
     }
 }
 

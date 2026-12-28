@@ -12,10 +12,11 @@
       {
         "label": "main",
         "title": "VISE Studio",
-        "width": 1600,
-        "height": 900,
-        "minWidth": 1100,
-        "minHeight": 680,
+        "width": 1440,
+        "height": 860,
+        "minWidth": 1280,
+        "minHeight": 720,
+        "zoomHotkeysEnabled": false,
         "resizable": true,
         "center": true,
         "backgroundColor": "#191826"

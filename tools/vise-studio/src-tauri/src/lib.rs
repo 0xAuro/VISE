@@ -7,32 +7,30 @@ pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
 
 pub fn run() {
+    let studio = state::StudioState::new();
+    let _retained = studio.retained();
     tauri::Builder::default()
-        .manage(state::StudioState::new())
+        .manage(studio)
+        .manage(state::TtpfCache::new())
         .invoke_handler(tauri::generate_handler![
             commands::studio_bootstrap,
-            commands::detect_runners_cmd,
-            commands::browse_folder,
+            commands::browse_directory,
             commands::pick_folder,
+            commands::pick_file,
             commands::inspect_asset,
+            commands::read_file_hex,
+            commands::open_ttpf_pool,
+            commands::list_ttpf_entries,
+            commands::decode_ttpf_entry_vimg1,
+            commands::load_image_vimg1,
+            commands::export_ttpf_png,
+            commands::encode_dgtex_file,
             commands::load_mesh_vmesh1,
-            commands::load_texture_vimg1,
-            commands::encode_dgtex,
-            commands::export_glb_cmd,
-            commands::import_glb_cmd,
-            commands::diff_vpatch,
-            commands::export_timecycle,
-            commands::export_weapon_tuning,
-            commands::package_mod,
-            commands::push_live,
-            commands::devbridge_health,
-            commands::devbridge_reload,
-            commands::devbridge_eval,
-            commands::devbridge_perf,
-            commands::devbridge_screenshot,
-            commands::send_fk_pose,
-            commands::poll_blender_bridge_cmd,
+            commands::export_mesh_glb,
+            commands::reveal_in_explorer,
             commands::hash_lookup,
+            commands::devbridge_ping,
+            commands::devbridge_reload,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");

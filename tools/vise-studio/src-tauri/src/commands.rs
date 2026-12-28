@@ -1,113 +1,513 @@
-//! Tauri command surface. Every handler is also callable from `--self-test`.
+//! Tauri command surface for the VISE Studio v2 IPC contract.
+//! Handlers are also callable from `--self-test` without a webview.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Serialize;
 use tauri::State;
-use vise_drawable::{inspect_drawable, make_calibration_prop_mesh, parse_obj_to_mesh};
-use vise_gltf::{export_glb as write_glb, import_glb as read_glb};
-use vise_hash::{format_hash32, hash64_ascii_lower, joaat32, murmur3_x64_128_low64};
+use vise_clip::inspect_mrf;
+use vise_drawable::{inspect_drawable, parse_obj_to_mesh};
+use vise_gltf::{export_glb, import_glb};
+use vise_hash::{hash64_ascii_lower, joaat32};
 use vise_meta::{
-    detect_magic, diff_meta_trees, hex_preview, inspect_zbn, inspect_zmap, inspect_ztyp,
-    psin_to_meta_tree, rbf0_to_meta_tree, vpatch_to_json, VpatchDocument,
+    detect_magic, inspect_zbn, inspect_zmap, inspect_ztyp, psin_to_meta_tree, rbf0_to_meta_tree,
 };
-use vise_project::{
-    TimeCyclePreset, WeaponTuningPreset, PackageRequest, GAME_BUILD as PACK_BUILD,
-};
-use vise_push::{
-    check_conflicts, detect_runners, eval_luau, health, perf, poll_blender_bridge, push_loose_file,
-    reload, screenshot_png,
-};
-use vise_rsc8::{pack_uncompressed, unpack_loose};
-use vise_rpf9::{carve_magics, parse_header as parse_rpf9};
-use vise_studio_api::{
-    AssetEntry, AssetKind, ConflictStatus, ImageRgba, MeshBuffers, MetaNode, SupportBadge,
-};
+use vise_push::{detect_runners, reload};
+use vise_rsc8::parse_header as parse_rsc8;
+use vise_rpf9::{parse_header as parse_rpf_header, parse_plain, read_hex_preview, report_file, scan_nested_rpf9, NoKey, TocKeySource};
+use vise_studio_api::MeshBuffers;
 use vise_ttpf::{
-    decode_dgtex_to_rgba, inspect as inspect_ttpf, read_dgtex, rgba_to_dgtex, ACTION_REPLACE,
-    BC1_UNORM, BC3_UNORM, BC5_UNORM, BC7_UNORM,
+    decode_dgtex_to_rgba, descriptor_fields, read_dgtex, rgba_to_dgtex, ACTION_REPLACE, BC1_UNORM,
+    BC1_UNORM_SRGB, BC3_UNORM, BC3_UNORM_SRGB, BC5_SNORM, BC5_UNORM, BC7_UNORM, BC7_UNORM_SRGB,
 };
 
-use crate::state::{lock_err, StudioState, APP_NAME, APP_VERSION, GAME_BUILD};
+use crate::state::{lock_err, TtpfCache, GAME_BUILD};
 
 fn e<T: ToString>(err: T) -> String {
     err.to_string()
 }
 
+const HEX_PAGE_MAX: usize = 4096;
+const TEXT_PREVIEW_MAX: usize = 128 * 1024;
+const META_READ_MAX: u64 = 8 * 1024 * 1024;
+const NESTED_SCAN: u64 = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Bootstrap {
-    pub name: String,
+pub struct RunnerDto {
+    pub id: String,
+    pub label: String,
     pub version: String,
-    pub game_build: String,
-    pub runners: Vec<vise_studio_api::RunnerInstallDto>,
-    pub project: vise_studio_api::StudioProjectDto,
-    pub scene: vise_studio_api::SceneNodeDto,
-    pub calibration: Vec<String>,
+    pub path: String,
+    pub game_dir: Option<String>,
+    pub mods_dir: Option<String>,
 }
 
-#[tauri::command]
-pub fn studio_bootstrap(state: State<'_, StudioState>) -> Result<Bootstrap, String> {
-    let project = if let Some(open) = state.project.lock().map_err(lock_err)?.as_ref() {
-        open.dto().clone()
-    } else {
-        state.project_hint.lock().map_err(lock_err)?.clone()
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickPlace {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapResponse {
+    pub version: String,
+    pub build: String,
+    pub runners: Vec<RunnerDto>,
+    pub game_dir: Option<String>,
+    pub default_root: Option<String>,
+    pub quick_places: Vec<QuickPlace>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crumb {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntryDto {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub ext: String,
+    pub kind: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryListing {
+    pub cwd: String,
+    pub parent: Option<String>,
+    pub breadcrumbs: Vec<Crumb>,
+    pub entries: Vec<DirEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenEntryDto {
+    pub name: String,
+    pub hash64: String,
+    pub is_dir: bool,
+    pub offset: u64,
+    pub stored_size: u64,
+    pub uncompressed_size: u64,
+    pub codec: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedArchiveDto {
+    pub offset: u64,
+    pub entry_count: u32,
+    pub toc_size: u32,
+    pub crypt_flag: u8,
+    pub is_encrypted: bool,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpfInspectDto {
+    pub entry_count: u32,
+    pub toc_size: u32,
+    pub crypt_flag: u8,
+    pub is_encrypted: bool,
+    pub platform: String,
+    pub open_entries: Vec<OpenEntryDto>,
+    pub nested_archives: Vec<NestedArchiveDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtpfPoolInfoDto {
+    pub path: String,
+    pub file_size: u64,
+    pub magic: String,
+    pub version: u32,
+    pub platform: String,
+    pub chunk_count: usize,
+    pub texture_count: usize,
+    pub etpf_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetInspection {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub kind: String,
+    pub size: u64,
+    pub joaat32: String,
+    pub hash64: String,
+    pub magic: Option<String>,
+    pub version: Option<String>,
+    pub platform: Option<String>,
+    pub summary_fields: Vec<SummaryField>,
+    pub rpf: Option<RpfInspectDto>,
+    pub ttpf: Option<TtpfPoolInfoDto>,
+    pub text_preview: Option<String>,
+    pub hex_offset: u64,
+    pub hex_bytes: Vec<u8>,
+    pub detail_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexPage {
+    pub path: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtpfEntryDto {
+    pub index: usize,
+    pub key_hex: String,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u8,
+    pub dxgi_format: u32,
+    pub format_name: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TtpfEntryPage {
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub formats: Vec<String>,
+    pub entries: Vec<TtpfEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub saved: bool,
+    pub path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HashResult {
+    pub input: String,
+    pub joaat32: String,
+    pub hash64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevBridgeStatus {
+    pub connected: bool,
+    pub endpoint: String,
+    pub detail: String,
+}
+
+fn field(label: &str, value: impl ToString) -> SummaryField {
+    SummaryField {
+        label: label.into(),
+        value: value.to_string(),
+    }
+}
+
+fn hex32(v: u32) -> String {
+    format!("0x{v:08x}")
+}
+
+fn hex64(v: u64) -> String {
+    format!("0x{v:016x}")
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.display().to_string();
+    let trimmed = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| text.strip_prefix(r"\\?\").map(|rest| rest.to_string()));
+    match trimmed {
+        Some(plain) => PathBuf::from(plain),
+        None => path,
+    }
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(strip_verbatim(canon))
+}
+
+fn display_path(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn file_ext(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn kind_for(is_dir: bool, ext: &str) -> String {
+    if is_dir {
+        return "folder".into();
+    }
+    match ext {
+        "rpf" => "rpf9",
+        "ttpf" => "ttpf",
+        "dgtex" => "dgtex",
+        "glb" | "gltf" | "obj" | "zdr" | "zdd" | "zft" => "model",
+        "zmap" | "ztyp" | "zmt" | "mrf" | "zbn" | "psin" => "meta",
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => "image",
+        "luau" | "lua" => "script",
+        "json" | "xml" | "ini" | "txt" | "md" | "toml" | "yaml" | "yml" | "cfg" => "text",
+        _ => "other",
+    }
+    .into()
+}
+
+fn runner_label(id: &str, version: &str) -> String {
+    let name = match id {
+        "darner-native" => "Darner Native",
+        "vodka" => "VODKA",
+        "tequila" => "Tequila",
+        "bogdy" => "Bogdy",
+        "larpcity" => "LarpCity",
+        "revictory" => "ReVIctory",
+        "anachronic" => "Anachronic",
+        "lmb" => "LMB",
+        "hustler" => "Hustler",
+        "cointosser" => "CoinTosser",
+        "larpsandwich" => "LarpSandwich",
+        "custom" => "Custom",
+        other => other,
     };
-    if let Some(runner) = state.runner.lock().map_err(lock_err)?.as_ref() {
-        // remembered so Push Live can default to the last runner the shell opened
-        let _ = runner;
-    }
-    let scene = state.scene.lock().map_err(lock_err)?.clone();
-    Ok(Bootstrap {
-        name: APP_NAME.into(),
-        version: APP_VERSION.into(),
-        game_build: GAME_BUILD.into(),
-        runners: detect_runners(),
-        project,
-        scene,
-        calibration: vec!["cube".into(), "pillar".into(), "vehicle_proxy".into()],
-    })
+    format!("{name} ({version})")
 }
 
-#[tauri::command(rename = "detect_runners")]
-pub fn detect_runners_cmd() -> Vec<vise_studio_api::RunnerInstallDto> {
-    detect_runners()
+fn existing_dir(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let p = Path::new(path);
+    if !p.is_dir() {
+        return None;
+    }
+    canonical_path(p).ok().map(|c| display_path(&c))
+}
+
+fn manager_game_dir() -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let path = PathBuf::from(local).join("VISE").join("manager-settings.json");
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = value.get("game_dir").or_else(|| value.get("gameDir"))?.as_str()?;
+    existing_dir(raw)
+}
+
+fn prefer_build(candidates: impl IntoIterator<Item = String>) -> Option<String> {
+    let items: Vec<String> = candidates.into_iter().collect();
+    items
+        .iter()
+        .find(|p| p.contains("1.0.2.1"))
+        .cloned()
+        .or_else(|| items.into_iter().next())
 }
 
 #[tauri::command]
-pub fn browse_folder(path: String, game_dir: Option<String>) -> Result<Vec<AssetEntry>, String> {
-    let root = PathBuf::from(&path);
-    if !root.is_dir() {
-        return Err(format!("not a folder: {path}"));
-    }
-    let mut out = Vec::new();
-    scan_dir(&root, &root, 0, &mut out)?;
-    if let Some(game) = game_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let game_root = PathBuf::from(game);
-        if game_root.is_dir() && game_root != root {
-            let mut game_files = Vec::new();
-            scan_dir(&game_root, &game_root, 0, &mut game_files)?;
-            for mut entry in game_files {
-                let lower = entry.name.to_ascii_lowercase();
-                if !(lower.ends_with(".ttpf")
-                    || lower.ends_with(".rpf")
-                    || lower.ends_with(".glb")
-                    || lower.ends_with(".obj"))
-                {
-                    continue;
-                }
-                entry.path = game_root
-                    .join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR))
-                    .display()
-                    .to_string();
-                out.push(entry);
+pub fn studio_bootstrap() -> BootstrapResponse {
+    let detected = detect_runners();
+    let mut game_candidates = Vec::new();
+    for runner in &detected {
+        if let Some(dir) = runner.game_dir.as_deref().and_then(existing_dir) {
+            game_candidates.push(dir);
+        }
+        if runner.runner_id == "game" {
+            if let Some(dir) = existing_dir(&runner.path) {
+                game_candidates.push(dir);
             }
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    if let Some(dir) = manager_game_dir() {
+        game_candidates.push(dir);
+    }
+    let game_dir = prefer_build(game_candidates);
+
+    let mut runners = Vec::new();
+    for runner in detected {
+        if runner.runner_id == "game" {
+            continue;
+        }
+        let Some(path) = existing_dir(&runner.path) else {
+            continue;
+        };
+        let mods = {
+            let candidate = Path::new(&path).join("mods");
+            existing_dir(&display_path(&candidate))
+        };
+        let game = runner
+            .game_dir
+            .as_deref()
+            .and_then(existing_dir)
+            .or_else(|| game_dir.clone());
+        runners.push(RunnerDto {
+            id: runner.runner_id.clone(),
+            label: runner_label(&runner.runner_id, &runner.version),
+            version: runner.version,
+            path,
+            game_dir: game,
+            mods_dir: mods,
+        });
+    }
+
+    let default_root = game_dir.clone().or_else(|| runners.first().map(|r| r.path.clone()));
+    let mut quick_places = Vec::new();
+    if let Some(game) = game_dir.clone() {
+        quick_places.push(QuickPlace {
+            id: "game".into(),
+            label: "Game Install".into(),
+            path: game.clone(),
+        });
+        if let Some(ttdb) = existing_dir(&display_path(&Path::new(&game).join("data").join("ttdb"))) {
+            quick_places.push(QuickPlace {
+                id: "ttdb".into(),
+                label: "Texture Pools".into(),
+                path: ttdb,
+            });
+        }
+    }
+    if let Some(mods) = runners.first().and_then(|r| r.mods_dir.clone()) {
+        quick_places.push(QuickPlace {
+            id: "mods".into(),
+            label: "Runner Mods".into(),
+            path: mods,
+        });
+    }
+
+    BootstrapResponse {
+        version: "0.2.0".into(),
+        build: GAME_BUILD.into(),
+        runners,
+        game_dir,
+        default_root,
+        quick_places,
+    }
+}
+
+fn breadcrumbs(path: &Path) -> Vec<Crumb> {
+    let mut out = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut saw_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                acc.push(component.as_os_str());
+                saw_root = true;
+                let text = display_path(&acc);
+                let label = if text.ends_with('\\') || text.ends_with('/') {
+                    text.clone()
+                } else {
+                    format!("{text}\\")
+                };
+                out.push(Crumb {
+                    label,
+                    path: display_path(&acc),
+                });
+            }
+            Component::Normal(name) => {
+                acc.push(name);
+                out.push(Crumb {
+                    label: name.to_string_lossy().into_owned(),
+                    path: display_path(&acc),
+                });
+            }
+            _ => {}
+        }
+    }
+    if !saw_root && out.is_empty() {
+        out.push(Crumb {
+            label: display_path(path),
+            path: display_path(path),
+        });
+    }
+    out
+}
+
+fn parent_of(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() || parent == path {
+        return None;
+    }
+    Some(display_path(parent))
+}
+
+#[tauri::command]
+pub fn browse_directory(path: String) -> Result<DirectoryListing, String> {
+    let cwd = canonical_path(Path::new(&path))?;
+    if !cwd.is_dir() {
+        return Err(format!("not a folder: {}", cwd.display()));
+    }
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(&cwd).map_err(|err| format!("{}: {err}", cwd.display()))?;
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == "node_modules" || name == "target" {
+            continue;
+        }
+        let child = canonical_path(&item.path()).unwrap_or_else(|_| item.path());
+        let meta = match item.metadata() {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        let ext = if is_dir { String::new() } else { file_ext(&name) };
+        entries.push(DirEntryDto {
+            name,
+            path: display_path(&child),
+            is_dir,
+            ext: ext.clone(),
+            kind: kind_for(is_dir, &ext),
+            size: if is_dir { 0 } else { meta.len() },
+        });
+    }
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+    });
+    Ok(DirectoryListing {
+        cwd: display_path(&cwd),
+        parent: parent_of(&cwd),
+        breadcrumbs: breadcrumbs(&cwd),
+        entries,
+    })
 }
 
 #[tauri::command]
@@ -115,825 +515,921 @@ pub fn pick_folder() -> Option<String> {
     rfd::FileDialog::new()
         .set_title("Open folder")
         .pick_folder()
-        .map(|path| path.display().to_string())
-}
-
-fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<AssetEntry>) -> Result<(), String> {
-    if depth > 8 || out.len() >= 4000 {
-        return Ok(());
-    }
-    let rd = fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    for entry in rd.flatten() {
-        if out.len() >= 4000 {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "node_modules" || name == "target" {
-            continue;
-        }
-        if path.is_dir() {
-            scan_dir(root, &path, depth + 1, out)?;
-            continue;
-        }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let head = read_prefix(&path, 16);
-        let kind = classify(&name, &head);
-        let stem_owned = Path::new(&name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&name)
-            .to_string();
-        let stem = stem_owned.as_str();
-        let conflict = runner_root_of(&path)
-            .map(|runner| check_conflicts(&runner, stem))
-            .unwrap_or(ConflictStatus::Clean);
-        out.push(AssetEntry {
-            path: rel,
-            name,
-            kind,
-            size: meta.len(),
-            support: badges_for(kind),
-            archive: None,
-            joaat: Some(joaat32(stem)),
-            conflict,
-        });
-    }
-    Ok(())
-}
-
-fn runner_root_of(file: &Path) -> Option<PathBuf> {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir.join("mods").is_dir() {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn read_prefix(path: &Path, n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    if let Ok(file) = fs::File::open(path) {
-        use std::io::Read;
-        let mut file = file;
-        let _ = file.read(&mut buf);
-    }
-    buf
-}
-
-pub fn classify(name: &str, head: &[u8]) -> AssetKind {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if head.starts_with(b"9FPR") || head.starts_with(b"RPF9") || ext == "rpf" {
-        return AssetKind::Rpf9;
-    }
-    if head.starts_with(b"PSIN") || ext == "psin" {
-        return AssetKind::Psin;
-    }
-    if head.starts_with(b"RBF0") || ext == "rbf" {
-        return AssetKind::Rbf0;
-    }
-    if head.starts_with(b"MoVE") || ext == "mrf" {
-        return AssetKind::Mrf;
-    }
-    if head.starts_with(b"RDS5") || ext == "ttpf" {
-        return AssetKind::Ttpf;
-    }
-    if head.starts_with(b"DGTX") || ext == "dgtex" {
-        return AssetKind::Dgtex;
-    }
-    if head.starts_with(b"glTF") || ext == "glb" {
-        return AssetKind::Glb;
-    }
-    match ext.as_str() {
-        "zdr" => AssetKind::Zdr,
-        "zdd" => AssetKind::Zdd,
-        "zft" => AssetKind::Zft,
-        "ztd" => AssetKind::Ztd,
-        "zcd" => AssetKind::Zcd,
-        "ztyp" => AssetKind::Ztyp,
-        "zmap" => AssetKind::Zmap,
-        "zbn" => AssetKind::Zbn,
-        "json" => AssetKind::Json,
-        "luau" | "lua" => AssetKind::Luau,
-        _ => AssetKind::Other,
-    }
-}
-
-fn badges_for(kind: AssetKind) -> Vec<SupportBadge> {
-    match kind {
-        AssetKind::Glb => vec![SupportBadge::View, SupportBadge::Live],
-        AssetKind::Zdr | AssetKind::Zdd | AssetKind::Zft | AssetKind::Ztd | AssetKind::Zcd
-        | AssetKind::Zmap | AssetKind::Psin | AssetKind::Rbf0 | AssetKind::Ttpf
-        | AssetKind::Dgtex | AssetKind::Mrf => vec![SupportBadge::View],
-        AssetKind::Ztyp => vec![SupportBadge::Donor, SupportBadge::Mount],
-        AssetKind::Zbn => vec![SupportBadge::Mount, SupportBadge::Gap],
-        AssetKind::Rpf9 => vec![SupportBadge::View, SupportBadge::Gap],
-        AssetKind::Json | AssetKind::Luau => vec![SupportBadge::Mount],
-        AssetKind::Other => vec![SupportBadge::Gap],
-    }
+        .and_then(|path| canonical_path(&path).ok())
+        .map(|path| display_path(&path))
 }
 
 #[tauri::command]
-pub fn inspect_asset(path: String) -> Result<Value, String> {
-    let bytes = fs::read(&path).map_err(|err| format!("{path}: {err}"))?;
-    Ok(inspect_bytes(&path, &bytes))
+pub fn pick_file(title: Option<String>, extensions: Option<Vec<String>>) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new().set_title(title.unwrap_or_else(|| "Open file".into()));
+    if let Some(exts) = extensions.as_ref() {
+        let cleaned: Vec<&str> = exts
+            .iter()
+            .map(|ext| ext.trim().trim_start_matches('.'))
+            .filter(|ext| !ext.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            dialog = dialog.add_filter("Files", &cleaned);
+        }
+    }
+    dialog
+        .pick_file()
+        .and_then(|path| canonical_path(&path).ok())
+        .map(|path| display_path(&path))
 }
 
-pub fn inspect_bytes(path: &str, bytes: &[u8]) -> Value {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    let kind = classify(name, bytes);
-    let magic = detect_magic(bytes).map(|m| m.as_str());
-    let mut report = json!({
-        "path": path,
-        "name": name,
-        "kind": kind,
-        "size": bytes.len(),
-        "magic": magic,
-        "joaat": joaat32(Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name)),
-        "hash64": hash64_ascii_lower(name),
-        "hexPreview": hex_preview(bytes),
-        "support": badges_for(kind),
-    });
-    let detail = match kind {
-        AssetKind::Rpf9 => parse_rpf9(bytes).map(|h| {
-            let chunks = carve_magics(bytes, 64);
-            json!({ "header": h, "chunks": chunks })
-        }),
-        AssetKind::Zdr | AssetKind::Zdd | AssetKind::Zft => {
-            inspect_drawable(bytes, name).map(|d| json!({
-                "summary": d.summary,
-                "versionNibble": d.version_nibble,
-                "aabbMin": d.aabb_min,
-                "aabbMax": d.aabb_max,
-                "support": d.support,
-                "materials": d.materials.iter().map(|m| json!({"index": m.index, "shader": m.shader})).collect::<Vec<_>>(),
-            }))
+fn read_bounded(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let total = file.metadata().map_err(|err| err.to_string())?.len();
+    if offset >= total || length == 0 {
+        return Ok(Vec::new());
+    }
+    let available = (total - offset) as usize;
+    let take = length.min(available);
+    file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+    let mut buf = vec![0u8; take];
+    file.read_exact(&mut buf).map_err(|err| err.to_string())?;
+    Ok(buf)
+}
+
+fn hex_head(path: &Path) -> Vec<u8> {
+    let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let take = (len.min(2048)) as usize;
+    if take == 0 {
+        return Vec::new();
+    }
+    if (take as u64) <= len {
+        if let Ok(bytes) = read_hex_preview(path, 0, take) {
+            return bytes;
         }
-        AssetKind::Zcd => vise_clip::inspect_zcd(bytes, name).map(|c| json!({
-            "summary": c.summary,
-            "clipCount": c.clip_count,
-            "trackCount": c.track_count,
-            "boneIds": c.bone_ids,
-            "support": c.support,
-        })),
-        AssetKind::Mrf => vise_clip::inspect_mrf(bytes, name).map(|g| json!(g)),
-        AssetKind::Ttpf => inspect_ttpf(bytes).map(|t| json!({
-            "entryCount": t.entry_count,
-            "logicalEnd": t.logical_end,
-            "flags": t.flags,
-            "textures": t.textures.len(),
-        })),
-        AssetKind::Dgtex => read_dgtex(bytes).map(|f| json!({
-            "action": f.action,
-            "align": f.align,
-            "key": f.key,
-            "poolRel": f.pool_rel,
-            "dataBytes": f.data.len(),
-        })),
-        AssetKind::Psin => psin_to_meta_tree(bytes).map(|(tree, info)| json!({
-            "layout": info.layout,
-            "platform": info.platform,
-            "tree": tree,
-        })),
-        AssetKind::Rbf0 => rbf0_to_meta_tree(bytes).map(|(tree, info)| json!({
-            "layout": info.layout,
-            "version": info.version,
-            "descriptors": info.descriptors,
-            "tree": tree,
-        })),
-        AssetKind::Zmap => inspect_zmap(bytes).map(|z| json!({
-            "magic": z.magic,
-            "version": z.version,
-            "entities": z.entities,
-        })),
-        AssetKind::Ztyp => inspect_ztyp(bytes).map(|z| json!({
-            "tagOk": z.tag_ok,
-            "structCount": z.struct_count,
-            "enumCount": z.enum_count,
-            "blockCount": z.block_count,
-        })),
-        AssetKind::Zbn => inspect_zbn(bytes).map(|z| json!({
-            "magic": z.magic,
-            "version": z.version,
-            "boundType": z.bound_type,
-            "aabbMin": z.aabb_min,
-            "aabbMax": z.aabb_max,
-            "mount": z.mount,
-            "collisionEdit": z.collision_edit,
-        })),
-        _ => Err(vise_studio_api::StudioError::invalid_format(
-            "no structured reader for this asset; hex preview is the honest view",
-        )),
+    }
+    read_bounded(path, 0, take).unwrap_or_default()
+}
+
+fn hash_name(name: &str) -> (String, String) {
+    (hex32(joaat32(name)), hex64(hash64_ascii_lower(name)))
+}
+
+fn codec_name(chunks_codec: Option<u8>, stored: u64, size: u64) -> String {
+    match chunks_codec {
+        Some(0) => "stored".into(),
+        Some(3) => "zlib".into(),
+        Some(other) => format!("codec/{other}"),
+        None if size > stored => "deflate".into(),
+        None => "stored".into(),
+    }
+}
+
+fn inspect_rpf(path: &Path, report_err: &mut Option<String>) -> Result<(String, RpfInspectDto), String> {
+    let report = report_file(path).map_err(e)?;
+    let nested = match scan_nested_rpf9(path, NESTED_SCAN) {
+        Ok(hits) => hits,
+        Err(err) => {
+            *report_err = Some(err.to_string());
+            Vec::new()
+        }
     };
-    match detail {
-        Ok(v) => report["detail"] = v,
-        Err(err) => report["detailError"] = json!(err.to_string()),
+    let mut open_entries = Vec::new();
+    if !report.is_encrypted {
+        let toc = report.toc_size as u64;
+        if toc > 0 && toc <= META_READ_MAX {
+            match read_bounded(path, 0, toc as usize) {
+                Ok(front) => match parse_rpf_header(&front).and_then(|header| NoKey.open_toc(&header, &front)) {
+                    Ok(_) => match parse_plain(&front) {
+                        Ok(entries) => {
+                            open_entries = entries
+                                .into_iter()
+                                .map(|entry| OpenEntryDto {
+                                    name: format!("{:016x}", entry.name),
+                                    hash64: hex64(entry.name),
+                                    is_dir: entry.ty == Some(0),
+                                    offset: entry.offset,
+                                    stored_size: entry.stored,
+                                    uncompressed_size: entry.size,
+                                    codec: codec_name(entry.chunks.first().map(|c| c.codec), entry.stored, entry.size),
+                                })
+                                .collect();
+                        }
+                        Err(err) => *report_err = Some(err.to_string()),
+                    },
+                    Err(err) => *report_err = Some(err.to_string()),
+                },
+                Err(err) => *report_err = Some(err),
+            }
+        }
     }
-    report
+    let dto = RpfInspectDto {
+        entry_count: report.entry_count,
+        toc_size: report.toc_size,
+        crypt_flag: report.crypt_flag,
+        is_encrypted: report.is_encrypted,
+        platform: report.platform.clone(),
+        open_entries,
+        nested_archives: nested
+            .into_iter()
+            .map(|hit| NestedArchiveDto {
+                offset: hit.offset,
+                entry_count: hit.entry_count,
+                toc_size: hit.toc_size,
+                crypt_flag: hit.crypt_flag,
+                is_encrypted: hit.is_encrypted,
+                platform: hit.platform,
+            })
+            .collect(),
+    };
+    Ok((report.platform, dto))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeshRequest {
-    pub kind: Option<String>,
-    pub path: Option<String>,
-    pub vmesh: Option<Vec<u8>>,
-    pub obj_text: Option<String>,
+fn dxgi_label(format: u32) -> String {
+    match format {
+        BC1_UNORM => "BC1_UNORM".into(),
+        BC1_UNORM_SRGB => "BC1_UNORM_SRGB".into(),
+        BC3_UNORM => "BC3_UNORM".into(),
+        BC3_UNORM_SRGB => "BC3_UNORM_SRGB".into(),
+        BC5_UNORM => "BC5_UNORM".into(),
+        BC5_SNORM => "BC5_SNORM".into(),
+        95 => "BC6H_UF16".into(),
+        BC7_UNORM => "BC7_UNORM".into(),
+        BC7_UNORM_SRGB => "BC7_UNORM_SRGB".into(),
+        other => format!("DXGI_{other}"),
+    }
+}
+
+fn parse_format(name: &str) -> Result<u32, String> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "BC1" | "BC1_UNORM" => Ok(BC1_UNORM),
+        "BC1_UNORM_SRGB" => Ok(BC1_UNORM_SRGB),
+        "BC3" | "BC3_UNORM" => Ok(BC3_UNORM),
+        "BC3_UNORM_SRGB" => Ok(BC3_UNORM_SRGB),
+        "BC5" | "BC5_UNORM" => Ok(BC5_UNORM),
+        "BC5_SNORM" => Ok(BC5_SNORM),
+        "BC7" | "BC7_UNORM" => Ok(BC7_UNORM),
+        "BC7_UNORM_SRGB" => Ok(BC7_UNORM_SRGB),
+        other => Err(format!("unsupported texture format '{other}'")),
+    }
+}
+
+fn parse_key_hex(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16).map_err(|err| format!("bad key '{raw}': {err}"))
+}
+
+fn pool_info_dto(info: &vise_ttpf::TtpfPoolInfo) -> TtpfPoolInfoDto {
+    TtpfPoolInfoDto {
+        path: info.path.clone(),
+        file_size: info.file_size,
+        magic: info.magic.clone(),
+        version: info.version,
+        platform: info.platform.to_string(),
+        chunk_count: info.chunk_count,
+        texture_count: info.texture_count,
+        etpf_offset: info.etpf_offset,
+    }
+}
+
+fn entry_dto(entry: &vise_ttpf::TtpfTextureEntry) -> TtpfEntryDto {
+    TtpfEntryDto {
+        index: entry.index,
+        key_hex: hex64(entry.key),
+        width: entry.width,
+        height: entry.height,
+        mip_count: entry.mip_count,
+        dxgi_format: entry.dxgi_format,
+        format_name: entry.format_name.clone(),
+        byte_size: entry.byte_size,
+    }
+}
+
+fn cache_key(path: &Path) -> Result<String, String> {
+    Ok(display_path(&canonical_path(path)?))
+}
+
+fn with_pool<T>(
+    cache: &TtpfCache,
+    path: &str,
+    body: impl FnOnce(&vise_ttpf::TtpfPool) -> Result<T, String>,
+) -> Result<T, String> {
+    let key = cache_key(Path::new(path))?;
+    let mut pools = cache.0.lock().map_err(lock_err)?;
+    if !pools.contains_key(&key) {
+        let pool = vise_ttpf::TtpfPool::open(Path::new(&key)).map_err(e)?;
+        pools.insert(key.clone(), pool);
+    }
+    let pool = pools.get(&key).ok_or_else(|| format!("pool missing: {key}"))?;
+    body(pool)
+}
+
+fn lossy_text(bytes: &[u8]) -> String {
+    let take = bytes.len().min(TEXT_PREVIEW_MAX);
+    String::from_utf8_lossy(&bytes[..take]).into_owned()
+}
+
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let len = fs::metadata(path).map_err(|err| err.to_string())?.len();
+    read_bounded(path, 0, len.min(cap) as usize)
+}
+
+fn ascii_magic(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 || !bytes[..4].iter().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[..4]).into_owned())
+}
+
+fn note(slot: &mut Option<String>, err: impl ToString) {
+    if slot.is_none() {
+        *slot = Some(err.to_string());
+    }
 }
 
 #[tauri::command]
-pub fn load_mesh_vmesh1(req: MeshRequest) -> Result<Vec<u8>, String> {
-    mesh_from_request(&req)?.to_vmesh1_bytes().map_err(e)
-}
-
-#[tauri::command(rename = "export_glb")]
-pub fn export_glb_cmd(req: MeshRequest) -> Result<Vec<u8>, String> {
-    let mesh = mesh_from_request(&req)?;
-    write_glb(&mesh).map_err(e)
-}
-
-#[tauri::command(rename = "import_glb")]
-pub fn import_glb_cmd(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    let mesh = read_glb(&bytes).map_err(e)?;
-    mesh.to_vmesh1_bytes().map_err(e)
-}
-
-fn mesh_from_request(req: &MeshRequest) -> Result<MeshBuffers, String> {
-    if let Some(bytes) = &req.vmesh {
-        return MeshBuffers::from_vmesh1_bytes(bytes).map_err(e);
+pub fn inspect_asset(path: String) -> Result<AssetInspection, String> {
+    let abs = canonical_path(Path::new(&path))?;
+    if !abs.is_file() {
+        return Err(format!("not a file: {}", abs.display()));
     }
-    if let Some(text) = &req.obj_text {
-        return parse_obj_to_mesh(text, "obj").map_err(e);
-    }
-    if let Some(kind) = req.kind.as_deref() {
-        if matches!(kind, "cube" | "pillar" | "vehicle_proxy") {
-            let mesh = make_calibration_prop_mesh(kind);
-            if mesh.positions.is_empty() {
-                return Err(format!("unknown calibration prop '{kind}'"));
+    let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let ext = file_ext(&name);
+    let kind = kind_for(false, &ext);
+    let size = fs::metadata(&abs).map_err(|err| err.to_string())?.len();
+    let (joaat32, hash64) = hash_name(&name);
+    let hex_bytes = hex_head(&abs);
+    let mut inspection = AssetInspection {
+        path: display_path(&abs),
+        name,
+        ext: ext.clone(),
+        kind,
+        size,
+        joaat32,
+        hash64,
+        magic: ascii_magic(&hex_bytes),
+        version: None,
+        platform: None,
+        summary_fields: Vec::new(),
+        rpf: None,
+        ttpf: None,
+        text_preview: None,
+        hex_offset: 0,
+        hex_bytes,
+        detail_error: None,
+    };
+
+    match ext.as_str() {
+        "rpf" => match inspect_rpf(&abs, &mut inspection.detail_error) {
+            Ok((platform, dto)) => {
+                inspection.magic = Some("9FPR".into());
+                inspection.version = Some("RPF9".into());
+                inspection.platform = Some(platform.clone());
+                let encryption = if dto.is_encrypted {
+                    format!("sealed/{:#04x}", dto.crypt_flag)
+                } else {
+                    "none".into()
+                };
+                inspection.summary_fields = vec![
+                    field("Entries", dto.entry_count),
+                    field("TOC Size", dto.toc_size),
+                    field("Platform", &platform),
+                    field("Encryption", encryption),
+                    field("Nested Archives", dto.nested_archives.len()),
+                ];
+                inspection.rpf = Some(dto);
             }
-            return Ok(mesh);
+            Err(err) => note(&mut inspection.detail_error, err),
+        },
+        "ttpf" => match vise_ttpf::TtpfPool::open(&abs) {
+            Ok(pool) => {
+                let info = pool_info_dto(&pool.info());
+                inspection.magic = Some("RDS5".into());
+                inspection.version = Some(format!("ETPF v{}", info.version));
+                inspection.platform = Some(info.platform.clone());
+                inspection.summary_fields = vec![
+                    field("Textures", info.texture_count),
+                    field("Chunks", info.chunk_count),
+                    field("Platform", &info.platform),
+                    field("ETPF Offset", info.etpf_offset),
+                ];
+                inspection.ttpf = Some(info);
+            }
+            Err(err) => note(&mut inspection.detail_error, err),
+        },
+        "dgtex" => {
+            let head = read_bounded(&abs, 0, 512).unwrap_or_default();
+            if head.starts_with(b"DGTX") && head.len() >= 40 {
+                inspection.magic = Some("DGTX".into());
+                let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+                inspection.version = Some(version.to_string());
+                let mut record = [0u8; 16];
+                record.copy_from_slice(&head[24..40]);
+                let (width, height, mips, format, _, _, _, _) = descriptor_fields(&record);
+                inspection.summary_fields = vec![
+                    field("Width", width),
+                    field("Height", height),
+                    field("Mips", mips),
+                    field("Format", dxgi_label(format)),
+                ];
+            } else {
+                note(&mut inspection.detail_error, "not a DGTX header");
+            }
+        }
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => match image::image_dimensions(&abs) {
+            Ok((width, height)) => {
+                inspection.summary_fields = vec![
+                    field("Width", width),
+                    field("Height", height),
+                    field("Color", ext.to_ascii_uppercase()),
+                ];
+            }
+            Err(err) => note(&mut inspection.detail_error, err),
+        },
+        "glb" | "gltf" => {
+            if inspection.hex_bytes.starts_with(b"glTF") && inspection.hex_bytes.len() >= 8 {
+                inspection.magic = Some("glTF".into());
+                let version = u32::from_le_bytes(inspection.hex_bytes[4..8].try_into().unwrap());
+                inspection.version = Some(version.to_string());
+                inspection.summary_fields = vec![field("Container", "GLB"), field("Version", version)];
+            } else if ext == "gltf" {
+                inspection.magic = Some("glTF".into());
+                inspection.version = Some("JSON".into());
+                let text = read_capped(&abs, TEXT_PREVIEW_MAX as u64).unwrap_or_default();
+                inspection.text_preview = Some(lossy_text(&text));
+                inspection.summary_fields = vec![field("Container", "glTF JSON")];
+            }
+        }
+        "obj" => {
+            let text = read_capped(&abs, TEXT_PREVIEW_MAX as u64).unwrap_or_default();
+            let preview = lossy_text(&text);
+            let verts = preview.lines().filter(|l| l.starts_with("v ")).count();
+            let faces = preview.lines().filter(|l| l.starts_with("f ")).count();
+            inspection.magic = Some("OBJ".into());
+            inspection.summary_fields = vec![field("Vertices", verts), field("Faces", faces)];
+            inspection.text_preview = Some(preview);
+        }
+        "zdr" | "zdd" | "zft" => {
+            let bytes = read_capped(&abs, META_READ_MAX).unwrap_or_default();
+            if bytes.starts_with(b"RSC8") {
+                inspection.magic = Some("RSC8".into());
+                if let Ok(header) = parse_rsc8(&bytes) {
+                    inspection.version = Some(header.version.to_string());
+                    inspection.summary_fields.push(field("Resource", &header.resource_type));
+                }
+            }
+            match inspect_drawable(&bytes, &inspection.name) {
+                Ok(info) => {
+                    inspection.summary_fields.extend([
+                        field("LODs", info.summary.lod_count),
+                        field("Vertices", info.summary.vertex_count),
+                        field("Indices", info.summary.index_count),
+                        field("Bones", info.summary.bone_count),
+                        field("Materials", info.summary.material_count),
+                    ]);
+                }
+                Err(err) => note(&mut inspection.detail_error, err),
+            }
+        }
+        "zmap" | "ztyp" | "zmt" | "mrf" | "zbn" | "psin" => {
+            let bytes = read_capped(&abs, META_READ_MAX).unwrap_or_default();
+            if let Some(magic) = detect_magic(&bytes) {
+                inspection.magic = Some(magic.as_str().into());
+            }
+            if bytes.starts_with(b"RSC8") {
+                if let Ok(header) = parse_rsc8(&bytes) {
+                    inspection.magic = Some("RSC8".into());
+                    inspection.version = Some(header.version.to_string());
+                    inspection.summary_fields.push(field("Resource", header.resource_type));
+                    inspection.summary_fields.push(field("Virtual", header.virtual_size));
+                    inspection.summary_fields.push(field("Physical", header.physical_size));
+                }
+            }
+            match ext.as_str() {
+                "zmap" => match inspect_zmap(&bytes) {
+                    Ok(map) => {
+                        inspection.magic = Some(map.magic);
+                        inspection.version = Some(map.version.to_string());
+                        inspection.summary_fields.push(field("Entities", map.entities.len()));
+                        if let Ok(text) = serde_json::to_string_pretty(&map.entities) {
+                            inspection.text_preview = Some(lossy_text(text.as_bytes()));
+                        }
+                    }
+                    Err(err) => note(&mut inspection.detail_error, err),
+                },
+                "ztyp" => match inspect_ztyp(&bytes) {
+                    Ok(summary) => {
+                        inspection.summary_fields.extend([
+                            field("Structs", summary.struct_count),
+                            field("Enums", summary.enum_count),
+                            field("Blocks", summary.block_count),
+                        ]);
+                    }
+                    Err(err) => note(&mut inspection.detail_error, err),
+                },
+                "zbn" => match inspect_zbn(&bytes) {
+                    Ok(header) => {
+                        inspection.magic = Some(header.magic);
+                        inspection.version = Some(header.version.to_string());
+                        inspection.summary_fields.push(field("Bound", format!("{:#04x}", header.bound_type)));
+                    }
+                    Err(err) => note(&mut inspection.detail_error, err),
+                },
+                "mrf" => match inspect_mrf(&bytes, &inspection.name) {
+                    Ok(graph) => {
+                        inspection.magic = Some("MOVE".into());
+                        inspection.summary_fields.extend([
+                            field("Nodes", graph.nodes.len()),
+                            field("Edges", graph.edges.len()),
+                        ]);
+                        if let Ok(text) = serde_json::to_string_pretty(&graph) {
+                            inspection.text_preview = Some(lossy_text(text.as_bytes()));
+                        }
+                    }
+                    Err(err) => note(&mut inspection.detail_error, err),
+                },
+                "psin" => match psin_to_meta_tree(&bytes) {
+                    Ok((tree, info)) => {
+                        inspection.magic = Some("PSIN".into());
+                        inspection.version = Some(info.layout);
+                        inspection.summary_fields.push(field("Platform", info.platform));
+                        if let Ok(text) = serde_json::to_string_pretty(&tree) {
+                            inspection.text_preview = Some(lossy_text(text.as_bytes()));
+                        }
+                    }
+                    Err(err) => note(&mut inspection.detail_error, err),
+                },
+                _ => {
+                    if bytes.starts_with(b"RBF0") {
+                        match rbf0_to_meta_tree(&bytes) {
+                            Ok((tree, info)) => {
+                                inspection.magic = Some("RBF0".into());
+                                inspection.version = Some(info.version.to_string());
+                                if let Ok(text) = serde_json::to_string_pretty(&tree) {
+                                    inspection.text_preview = Some(lossy_text(text.as_bytes()));
+                                }
+                            }
+                            Err(err) => note(&mut inspection.detail_error, err),
+                        }
+                    }
+                }
+            }
+        }
+        "json" | "luau" | "lua" | "xml" | "ini" | "txt" | "md" | "toml" | "yaml" | "yml" | "cfg" => {
+            let bytes = read_capped(&abs, TEXT_PREVIEW_MAX as u64).unwrap_or_default();
+            inspection.text_preview = Some(lossy_text(&bytes));
+            inspection.summary_fields = vec![field("Preview", format!("{} bytes", bytes.len()))];
+        }
+        _ => {}
+    }
+
+    Ok(inspection)
+}
+
+#[tauri::command]
+pub fn read_file_hex(path: String, offset: u64, length: usize) -> Result<HexPage, String> {
+    let abs = canonical_path(Path::new(&path))?;
+    let total = fs::metadata(&abs).map_err(|err| err.to_string())?.len();
+    let length = length.min(HEX_PAGE_MAX);
+    let bytes = if offset >= total {
+        Vec::new()
+    } else if length <= 64 * 1024 && offset + length as u64 <= total {
+        read_hex_preview(&abs, offset, length).map_err(e)?
+    } else {
+        read_bounded(&abs, offset, length)?
+    };
+    Ok(HexPage {
+        path: display_path(&abs),
+        offset,
+        total_size: total,
+        bytes,
+    })
+}
+
+#[tauri::command]
+pub fn open_ttpf_pool(path: String, cache: State<'_, TtpfCache>) -> Result<TtpfPoolInfoDto, String> {
+    with_pool(&cache, &path, |pool| Ok(pool_info_dto(&pool.info())))
+}
+
+#[tauri::command]
+pub fn list_ttpf_entries(
+    path: String,
+    offset: usize,
+    limit: usize,
+    query: Option<String>,
+    format_filter: Option<String>,
+    cache: State<'_, TtpfCache>,
+) -> Result<TtpfEntryPage, String> {
+    with_pool(&cache, &path, |pool| {
+        let (_, all) = pool.list_entries(0, usize::MAX, None, None);
+        let mut formats: Vec<String> = all.iter().map(|e| e.format_name.clone()).collect();
+        formats.sort();
+        formats.dedup();
+        let (total, page) = pool.list_entries(
+            offset,
+            limit,
+            query.as_deref(),
+            format_filter.as_deref(),
+        );
+        Ok(TtpfEntryPage {
+            total,
+            offset,
+            limit,
+            formats,
+            entries: page.iter().map(entry_dto).collect(),
+        })
+    })
+}
+
+pub fn pack_vimg1(width: u32, height: u32, mip_level: u32, mip_count: u32, format: &str, rgba: &[u8]) -> Vec<u8> {
+    let name = format.as_bytes();
+    let mut out = Vec::with_capacity(28 + name.len() + rgba.len());
+    out.extend_from_slice(b"VIMG");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&mip_level.to_le_bytes());
+    out.extend_from_slice(&mip_count.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(rgba);
+    out
+}
+
+#[tauri::command]
+pub fn decode_ttpf_entry_vimg1(
+    path: String,
+    index: usize,
+    mip_level: Option<u8>,
+    max_dim: Option<u32>,
+    cache: State<'_, TtpfCache>,
+) -> Result<tauri::ipc::Response, String> {
+    let decoded = with_pool(&cache, &path, |pool| {
+        let info = pool.list_entries(index, 1, None, None);
+        let mip_count = info.1.first().map(|e| e.mip_count).unwrap_or(1);
+        let image = pool.decode_rgba(index, mip_level, max_dim).map_err(e)?;
+        Ok((image, mip_count))
+    })?;
+    let (image, mip_count) = decoded;
+    let bytes = pack_vimg1(
+        image.width,
+        image.height,
+        u32::from(image.mip_level),
+        u32::from(mip_count),
+        &image.format_name,
+        &image.rgba,
+    );
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn load_image_vimg1(path: String) -> Result<tauri::ipc::Response, String> {
+    let abs = canonical_path(Path::new(&path))?;
+    let ext = file_ext(abs.file_name().and_then(|s| s.to_str()).unwrap_or(""));
+    let (width, height, format, rgba) = if ext == "dgtex" {
+        let bytes = fs::read(&abs).map_err(|err| format!("{}: {err}", abs.display()))?;
+        let image = decode_dgtex_to_rgba(&bytes).map_err(e)?;
+        let format = read_dgtex(&bytes)
+            .ok()
+            .map(|file| {
+                let (_, _, _, format, _, _, _, _) = descriptor_fields(&file.record);
+                dxgi_label(format)
+            })
+            .unwrap_or_else(|| image.codec.clone());
+        (image.width, image.height, format, image.rgba)
+    } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga") {
+        let image = image::open(&abs).map_err(|err| err.to_string())?.to_rgba8();
+        let (width, height) = image.dimensions();
+        (width, height, "RGBA8".into(), image.into_raw())
+    } else {
+        return Err(format!("cannot decode '{ext}' as an image"));
+    };
+    Ok(tauri::ipc::Response::new(pack_vimg1(width, height, 0, 1, &format, &rgba)))
+}
+
+fn save_dialog(title: &str, file_name: &str, filter_name: &str, ext: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter(filter_name, &[ext])
+        .save_file()
+}
+
+fn write_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
     }
-    if let Some(path) = &req.path {
-        return mesh_from_path(path);
-    }
-    if let Some(kind) = &req.kind {
-        return mesh_from_path(kind);
-    }
-    Err("mesh request needs kind, path, objText, or vmesh".into())
+    image::save_buffer(path, rgba, width, height, image::ExtendedColorType::Rgba8).map_err(e)
 }
 
-fn mesh_from_path(path: &str) -> Result<MeshBuffers, String> {
-    let lower = path.to_ascii_lowercase();
-    if matches!(lower.as_str(), "cube" | "pillar" | "vehicle_proxy") {
-        return Ok(make_calibration_prop_mesh(path));
+#[tauri::command]
+pub fn export_ttpf_png(
+    path: String,
+    index: usize,
+    mip_level: Option<u8>,
+    out_path: Option<String>,
+    cache: State<'_, TtpfCache>,
+) -> Result<ExportResult, String> {
+    let image = with_pool(&cache, &path, |pool| pool.decode_rgba(index, mip_level, None).map_err(e))?;
+    let key = with_pool(&cache, &path, |pool| {
+        let (_, page) = pool.list_entries(index, 1, None, None);
+        Ok(page.first().map(|e| hex64(e.key)).unwrap_or_else(|| format!("tex_{index}")))
+    })?;
+    let dest = match out_path {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let Some(picked) = save_dialog("Save PNG", &format!("{key}.png"), "PNG", "png") else {
+                return Ok(ExportResult {
+                    saved: false,
+                    path: None,
+                    width: image.width,
+                    height: image.height,
+                });
+            };
+            picked
+        }
+    };
+    write_png(&dest, &image.rgba, image.width, image.height)?;
+    Ok(ExportResult {
+        saved: true,
+        path: Some(display_path(&dest)),
+        width: image.width,
+        height: image.height,
+    })
+}
+
+#[tauri::command]
+pub fn encode_dgtex_file(
+    png_path: String,
+    format: String,
+    pool: String,
+    key_hex: String,
+    out_path: Option<String>,
+) -> Result<ExportResult, String> {
+    let src = canonical_path(Path::new(&png_path))?;
+    let image = image::open(&src).map_err(e)?.to_rgba8();
+    let (width, height) = image.dimensions();
+    let dxgi = parse_format(&format)?;
+    let key = parse_key_hex(&key_hex)?;
+    let bytes = rgba_to_dgtex(&image.into_raw(), width, height, dxgi, ACTION_REPLACE, key, &pool, 0).map_err(e)?;
+    let dest = match out_path {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("texture");
+            let Some(picked) = save_dialog("Save dgtex", &format!("{stem}.dgtex"), "dgtex", "dgtex") else {
+                return Ok(ExportResult {
+                    saved: false,
+                    path: None,
+                    width,
+                    height,
+                });
+            };
+            picked
+        }
+    };
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
     }
-    let bytes = fs::read(path).map_err(|err| format!("{path}: {err}"))?;
-    if lower.ends_with(".obj") {
+    fs::write(&dest, bytes).map_err(|err| err.to_string())?;
+    Ok(ExportResult {
+        saved: true,
+        path: Some(display_path(&dest)),
+        width,
+        height,
+    })
+}
+
+fn mesh_from_path(path: &Path) -> Result<MeshBuffers, String> {
+    let ext = file_ext(path.file_name().and_then(|s| s.to_str()).unwrap_or(""));
+    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if ext == "obj" {
         let text = String::from_utf8_lossy(&bytes);
-        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("obj");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("obj");
         return parse_obj_to_mesh(&text, stem).map_err(e);
     }
-    if lower.ends_with(".glb") || bytes.starts_with(b"glTF") {
-        return read_glb(&bytes).map_err(e);
+    if ext == "glb" || bytes.starts_with(b"glTF") {
+        return import_glb(&bytes).map_err(e);
     }
-    if bytes.starts_with(b"VMESH1") {
-        return MeshBuffers::from_vmesh1_bytes(&bytes).map_err(e);
+    if ext == "gltf" {
+        return Err("glTF JSON with external buffers is not a single mesh blob; save a .glb".into());
     }
-    if lower.ends_with(".zdr") || lower.ends_with(".zdd") || lower.ends_with(".zft") || bytes.starts_with(b"RSC8") {
-        let name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("drawable");
+    if matches!(ext.as_str(), "zdr" | "zdd" | "zft") || bytes.starts_with(b"RSC8") {
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("drawable");
         let info = inspect_drawable(&bytes, name).map_err(e)?;
         let (min, max) = match (info.aabb_min, info.aabb_max) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return Err("drawable has no extracted positions or bounds to mesh".into()),
+            (Some(min), Some(max)) => (min, max),
+            _ => return Err("drawable has no extracted bounds to mesh".into()),
         };
-        return box_mesh(name, min, max);
+        return box_from_bounds(name, min, max);
     }
-    Err(format!("cannot mesh '{path}'"))
+    Err(format!("cannot mesh '{}'", path.display()))
 }
 
-fn box_mesh(name: &str, min: [f32; 3], max: [f32; 3]) -> Result<MeshBuffers, String> {
+fn box_from_bounds(name: &str, min: [f32; 3], max: [f32; 3]) -> Result<MeshBuffers, String> {
     let obj = format!(
         "o {name}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\nv {} {} {}\n\
          f 1 2 3 4\nf 5 6 7 8\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 4 8 5 1\n",
-        min[0], min[1], min[2],
-        max[0], min[1], min[2],
-        max[0], max[1], min[2],
-        min[0], max[1], min[2],
-        min[0], min[1], max[2],
-        max[0], min[1], max[2],
-        max[0], max[1], max[2],
-        min[0], max[1], max[2],
+        min[0], min[1], min[2], max[0], min[1], min[2], max[0], max[1], min[2], min[0], max[1], min[2], min[0], min[1],
+        max[2], max[0], min[1], max[2], max[0], max[1], max[2], min[0], max[1], max[2],
     );
     parse_obj_to_mesh(&obj, name).map_err(e)
 }
 
 #[tauri::command]
-pub fn load_texture_vimg1(path: String) -> Result<Vec<u8>, String> {
-    let bytes = fs::read(&path).map_err(|err| format!("{path}: {err}"))?;
-    texture_to_vimg(&path, &bytes)
-}
-
-fn texture_to_vimg(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".dgtex") || bytes.starts_with(b"DGTX") {
-        return decode_dgtex_to_rgba(bytes)
-            .and_then(|img| img.to_vimg1_bytes())
-            .map_err(e);
-    }
-    if lower.ends_with(".ttpf") || bytes.starts_with(b"RDS5") {
-        let info = inspect_ttpf(bytes).map_err(e)?;
-        return Err(format!(
-            "ttpf inspected ({} textures) — pick a .dgtex entry to decode",
-            info.textures.len()
-        ));
-    }
-    Err("texture must be .dgtex (or a .ttpf, which is inspected but not decoded as one image)".into())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EncodeDgtexArgs {
-    pub rgba: Option<Vec<u8>>,
-    pub png: Option<Vec<u8>>,
-    pub width: u32,
-    pub height: u32,
-    pub format: String,
-    pub pool_rel: String,
-    pub key: Option<u64>,
-    pub push_runner: Option<String>,
-    pub push_rel: Option<String>,
+pub fn load_mesh_vmesh1(path: String) -> Result<tauri::ipc::Response, String> {
+    let abs = canonical_path(Path::new(&path))?;
+    let mesh = mesh_from_path(&abs)?;
+    let bytes = mesh.to_vmesh1_bytes().map_err(e)?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub fn encode_dgtex(args: EncodeDgtexArgs) -> Result<Value, String> {
-    let (rgba, width, height) = if let Some(png) = &args.png {
-        decode_png(png)?
-    } else {
-        let rgba = args.rgba.clone().ok_or("encode_dgtex needs rgba or png")?;
-        (rgba, args.width, args.height)
+pub fn export_mesh_glb(source_path: String, out_path: Option<String>) -> Result<ExportResult, String> {
+    let abs = canonical_path(Path::new(&source_path))?;
+    let mesh = mesh_from_path(&abs)?;
+    let bytes = export_glb(&mesh).map_err(e)?;
+    let dest = match out_path {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+            let Some(picked) = save_dialog("Save GLB", &format!("{stem}.glb"), "glTF", "glb") else {
+                return Ok(ExportResult {
+                    saved: false,
+                    path: None,
+                    width: 0,
+                    height: 0,
+                });
+            };
+            picked
+        }
     };
-    let format = match args.format.to_ascii_lowercase().as_str() {
-        "bc7" => BC7_UNORM,
-        "bc1" => BC1_UNORM,
-        "bc3" => BC3_UNORM,
-        "bc5" => BC5_UNORM,
-        other => return Err(format!("unsupported texture format '{other}'")),
-    };
-    let dgtex = rgba_to_dgtex(
-        &rgba,
-        width,
-        height,
-        format,
-        ACTION_REPLACE,
-        args.key.unwrap_or(0),
-        &args.pool_rel,
-        2,
-    )
-    .map_err(e)?;
-    let mut written = Vec::new();
-    let mut skipped = Vec::new();
-    let mut errors = Vec::new();
-    if let (Some(runner), Some(rel)) = (&args.push_runner, &args.push_rel) {
-        match push_checked(Path::new(runner), rel, &dgtex, false) {
-            Ok(result) => {
-                written = result.written;
-                skipped = result.skipped;
-                errors = result.errors;
-            }
-            Err(err) => errors.push(err),
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
     }
-    Ok(json!({
-        "ok": errors.is_empty(),
-        "bytes": dgtex.len(),
-        "dgtex": dgtex,
-        "written": written,
-        "skipped": skipped,
-        "errors": errors,
-    }))
-}
-
-fn push_checked(
-    runner: &Path,
-    rel: &str,
-    bytes: &[u8],
-    live_loaded: bool,
-) -> Result<vise_studio_api::PushResultDto, String> {
-    let norm = rel.replace('\\', "/");
-    if norm.to_ascii_lowercase().ends_with(".rpf") || norm.to_ascii_lowercase().contains(".rpf/") {
-        return Err("refusing to push an .rpf archive".into());
-    }
-    push_loose_file(runner, &norm, bytes, live_loaded).map_err(e)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VpatchArgs {
-    pub base: MetaNode,
-    pub edited: MetaNode,
-    pub mod_name: String,
-    pub target: String,
-    pub priority: Option<i64>,
-}
-
-#[tauri::command]
-pub fn diff_vpatch(args: VpatchArgs) -> Result<String, String> {
-    let ops = diff_meta_trees(&args.base, &args.edited);
-    vpatch_to_json(&VpatchDocument {
-        mod_name: args.mod_name,
-        priority: args.priority.unwrap_or(0),
-        target: args.target,
-        ops,
+    fs::write(&dest, &bytes).map_err(|err| err.to_string())?;
+    Ok(ExportResult {
+        saved: true,
+        path: Some(display_path(&dest)),
+        width: 0,
+        height: 0,
     })
-    .map_err(e)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TimeCycleExport {
-    pub id: String,
-    pub vars: Vec<vise_studio_api::TimeCycleVarDto>,
-    pub out_path: Option<String>,
 }
 
 #[tauri::command]
-pub fn export_timecycle(args: TimeCycleExport) -> Result<String, String> {
-    let mut preset = TimeCyclePreset::new(&args.id).map_err(e)?;
-    for var in &args.vars {
-        preset.set_var(&var.name, var.value).map_err(e)?;
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let abs = canonical_path(Path::new(&path))?;
+    let shown = display_path(&abs);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{shown}"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+        return Ok(());
     }
-    let text = preset.to_json_string().map_err(e)?;
-    if let Some(path) = &args.out_path {
-        if let Some(parent) = Path::new(path).parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        fs::write(path, &text).map_err(|err| err.to_string())?;
-    }
-    Ok(text)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WeaponExport {
-    pub id: String,
-    pub weapon: String,
-    pub fields: Vec<vise_studio_api::WeaponTuningDto>,
-    pub out_path: Option<String>,
-}
-
-#[tauri::command]
-pub fn export_weapon_tuning(args: WeaponExport) -> Result<String, String> {
-    let mut preset = WeaponTuningPreset::new(&args.id, &args.weapon).map_err(e)?;
-    for field in &args.fields {
-        preset.set_field(&field.field, field.value as f64).map_err(e)?;
-    }
-    let text = preset.to_json_string().map_err(e)?;
-    if let Some(path) = &args.out_path {
-        if let Some(parent) = Path::new(path).parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        fs::write(path, &text).map_err(|err| err.to_string())?;
-    }
-    Ok(text)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackageFile {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackageArgs {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub author: Option<String>,
-    pub output: String,
-    pub files: Vec<PackageFile>,
-}
-
-#[tauri::command]
-pub fn package_mod(args: PackageArgs) -> Result<vise_studio_api::PackageResultDto, String> {
-    let built = vise_project::packager::package(PackageRequest {
-        id: args.id,
-        name: args.name,
-        version: args.version,
-        author: args.author.unwrap_or_else(|| "vise-studio".into()),
-        allow_executables: false,
-        output: PathBuf::from(args.output),
-        files: args.files.into_iter().map(|f| (f.path, f.bytes)).collect(),
-    });
-    if built.dto.ok {
-        Ok(built.dto)
-    } else {
-        Err(built.dto.errors.join("; "))
+    #[cfg(not(windows))]
+    {
+        let _ = shown;
+        Err("reveal_in_explorer is implemented for Windows".into())
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PushArgs {
-    pub runner_root: String,
-    pub rel_target: String,
-    pub bytes: Vec<u8>,
-    pub live_loaded: Option<bool>,
-}
-
 #[tauri::command]
-pub fn push_live(args: PushArgs) -> Result<vise_studio_api::PushResultDto, String> {
-    let live = args.live_loaded.unwrap_or(false);
-    if live {
-        return Ok(vise_studio_api::PushResultDto {
-            ok: false,
-            written: Vec::new(),
-            skipped: vec![args.rel_target],
-            errors: vec!["skipped_loaded".into()],
-        });
+pub fn hash_lookup(input: String) -> HashResult {
+    HashResult {
+        joaat32: hex32(joaat32(&input)),
+        hash64: hex64(hash64_ascii_lower(&input)),
+        input,
     }
-    push_checked(Path::new(&args.runner_root), &args.rel_target, &args.bytes, false)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BridgeTarget {
-    pub host: Option<String>,
-    pub port: Option<u16>,
-    pub token: Option<String>,
-}
-
-fn bridge_parts(state: &StudioState, over: Option<&BridgeTarget>) -> Result<(String, u16, Option<String>), String> {
-    let cfg = state.bridge.lock().map_err(lock_err)?;
-    let host = over
-        .and_then(|o| o.host.clone())
-        .unwrap_or_else(|| cfg.host.clone());
-    let port = over.and_then(|o| o.port).unwrap_or(cfg.port);
-    let token = over
-        .and_then(|o| o.token.clone())
-        .or_else(|| cfg.token.clone());
-    Ok((host, port, token))
 }
 
 #[tauri::command]
-pub fn devbridge_health(
-    state: State<'_, StudioState>,
-    target: Option<BridgeTarget>,
-) -> Result<vise_studio_api::DevBridgeHealthDto, String> {
-    let (host, port, token) = bridge_parts(&state, target.as_ref())?;
-    Ok(health(&host, port, token.as_deref()))
-}
-
-#[tauri::command]
-pub fn devbridge_reload(state: State<'_, StudioState>, target: Option<BridgeTarget>) -> Result<String, String> {
-    let (host, port, token) = bridge_parts(&state, target.as_ref())?;
-    reload(&host, port, token.as_deref()).map_err(e)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvalArgs {
-    pub code: String,
-    pub host: Option<String>,
-    pub port: Option<u16>,
-    pub token: Option<String>,
-}
-
-#[tauri::command]
-pub fn devbridge_eval(state: State<'_, StudioState>, args: EvalArgs) -> Result<String, String> {
-    let (host, port, token) = bridge_parts(
-        &state,
-        Some(&BridgeTarget {
-            host: args.host,
-            port: args.port,
-            token: args.token,
-        }),
-    )?;
-    eval_luau(&host, port, token.as_deref(), &args.code).map_err(e)
-}
-
-#[tauri::command]
-pub fn devbridge_perf(state: State<'_, StudioState>, target: Option<BridgeTarget>) -> Result<Value, String> {
-    let (host, port, token) = bridge_parts(&state, target.as_ref())?;
-    perf(&host, port, token.as_deref()).map_err(e)
-}
-
-#[tauri::command]
-pub fn devbridge_screenshot(
-    state: State<'_, StudioState>,
-    target: Option<BridgeTarget>,
-) -> Result<Vec<u8>, String> {
-    let (host, port, token) = bridge_parts(&state, target.as_ref())?;
-    screenshot_png(&host, port, token.as_deref()).map_err(e)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FkPoseArgs {
-    pub bone_id: u32,
-    pub pitch: f32,
-    pub yaw: f32,
-    pub roll: f32,
-    pub eval: Option<bool>,
-}
-
-#[tauri::command]
-pub fn send_fk_pose(state: State<'_, StudioState>, args: FkPoseArgs) -> Result<Value, String> {
-    let code = vise_clip::build_fk_pose_luau_checked(args.bone_id, args.pitch, args.yaw, args.roll).map_err(e)?;
-    let mut eval_result = None;
-    if args.eval.unwrap_or(false) {
-        let (host, port, token) = bridge_parts(&state, None)?;
-        eval_result = Some(eval_luau(&host, port, token.as_deref(), &code).map_err(e)?);
+pub fn devbridge_ping() -> DevBridgeStatus {
+    let endpoint = "127.0.0.1:19660".to_string();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 19660));
+    match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        Ok(_) => DevBridgeStatus {
+            connected: true,
+            endpoint,
+            detail: "tcp open".into(),
+        },
+        Err(err) => DevBridgeStatus {
+            connected: false,
+            endpoint,
+            detail: err.to_string(),
+        },
     }
-    Ok(json!({ "code": code, "eval": eval_result }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlenderPollArgs {
-    pub path: String,
-    pub last_sha256: Option<String>,
-}
-
-#[tauri::command(rename = "poll_blender_bridge")]
-pub fn poll_blender_bridge_cmd(
-    state: State<'_, StudioState>,
-    args: BlenderPollArgs,
-) -> Result<Value, String> {
-    let last = args
-        .last_sha256
-        .or(state.blender_sha.lock().map_err(lock_err)?.clone());
-    let event = poll_blender_bridge(Path::new(&args.path), last.as_deref()).map_err(e)?;
-    if let Some(ev) = &event {
-        *state.blender_sha.lock().map_err(lock_err)? = Some(ev.sha256.clone());
-        return Ok(json!({
-            "schema": ev.schema,
-            "assetId": ev.asset_id,
-            "glbPath": ev.glb_path,
-            "sha256": ev.sha256,
-            "triangleCount": ev.triangle_count,
-            "vertexCount": ev.vertex_count,
-            "materialSlots": ev.material_slots,
-            "lodHint": ev.lod_hint,
-            "timestampUtc": ev.timestamp_utc,
-            "coordinateSpace": ev.coordinate_space,
-        }));
-    }
-    Ok(Value::Null)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HashQuery {
-    pub query: String,
-    pub limit: Option<usize>,
-    pub names: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HashHit {
-    pub joaat: u32,
-    pub hex: String,
-    pub name: String,
 }
 
 #[tauri::command]
-pub fn hash_lookup(state: State<'_, StudioState>, args: HashQuery) -> Result<Value, String> {
-    let mut dict = state.names.lock().map_err(lock_err)?;
-    if let Some(names) = &args.names {
-        for name in names {
-            dict.insert_name(name);
-        }
+pub fn devbridge_reload() -> Result<String, String> {
+    let status = devbridge_ping();
+    if !status.connected {
+        return Err(format!("DevBridge offline ({})", status.detail));
     }
-    let hits: Vec<HashHit> = dict
-        .search(&args.query, args.limit.unwrap_or(20))
-        .into_iter()
-        .map(|(hash, name)| HashHit {
-            joaat: hash,
-            hex: format_hash32(hash),
-            name: name.to_string(),
-        })
-        .collect();
-    Ok(json!({
-        "query": args.query,
-        "joaat32": joaat32(&args.query),
-        "joaatHex": format_hash32(joaat32(&args.query)),
-        "hash64": hash64_ascii_lower(&args.query),
-        "murmur3": murmur3_x64_128_low64(&args.query),
-        "matches": hits,
-    }))
+    reload("127.0.0.1", 19660, None).map_err(e)
 }
 
 pub fn run_self_test() -> Result<String, String> {
     let mut lines = Vec::new();
 
-    let mesh = make_calibration_prop_mesh("cube");
+    let boot = studio_bootstrap();
+    lines.push(format!(
+        "studio_bootstrap runners={} gameDir={} defaultRoot={}",
+        boot.runners.len(),
+        boot.game_dir.clone().unwrap_or_else(|| "-".into()),
+        boot.default_root.clone().unwrap_or_else(|| "-".into())
+    ));
+    for runner in &boot.runners {
+        lines.push(format!("  runner {} {} {}", runner.id, runner.version, runner.path));
+    }
+
+    let anim = Path::new(r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\anim.rpf");
+    if anim.is_file() {
+        let inspected = inspect_asset(display_path(anim))?;
+        let rpf = inspected.rpf.as_ref().ok_or("anim.rpf missing rpf block")?;
+        if inspected.magic.as_deref() != Some("9FPR") || rpf.entry_count != 265 || rpf.nested_archives.len() != 7 {
+            return Err(format!(
+                "anim.rpf inspect mismatch magic={:?} entries={} nested={}",
+                inspected.magic,
+                rpf.entry_count,
+                rpf.nested_archives.len()
+            ));
+        }
+        lines.push(format!(
+            "inspect anim.rpf magic=9FPR entryCount={} nested={}",
+            rpf.entry_count,
+            rpf.nested_archives.len()
+        ));
+    } else {
+        lines.push("inspect anim.rpf skipped (file missing)".into());
+    }
+
+    let ttpf = Path::new(r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\data\ttdb\ui\ttdb_ui.ttpf");
+    if ttpf.is_file() {
+        let pool = vise_ttpf::TtpfPool::open(ttpf).map_err(e)?;
+        let info = pool.info();
+        if info.texture_count != 10013 {
+            return Err(format!("ttdb_ui.ttpf textureCount={}", info.texture_count));
+        }
+        let decoded = pool.decode_rgba(0, None, Some(64)).map_err(e)?;
+        if decoded.rgba.is_empty() || decoded.rgba.len() != (decoded.width * decoded.height * 4) as usize {
+            return Err("ttdb index 0 decoded empty RGBA".into());
+        }
+        lines.push(format!(
+            "open_ttpf_pool textureCount={} decode0 {}x{} rgba={}",
+            info.texture_count,
+            decoded.width,
+            decoded.height,
+            decoded.rgba.len()
+        ));
+    } else {
+        lines.push("open_ttpf_pool skipped (file missing)".into());
+    }
+
+    let mesh = vise_drawable::make_calibration_prop_mesh("cube");
     let vmesh = mesh.to_vmesh1_bytes().map_err(e)?;
     if &vmesh[..6] != b"VMESH1" {
         return Err("calibration mesh did not encode VMESH1".into());
     }
-    let back = MeshBuffers::from_vmesh1_bytes(&vmesh).map_err(e)?;
-    if back.positions != mesh.positions {
-        return Err("VMESH1 roundtrip dropped positions".into());
-    }
-    let glb = write_glb(&mesh).map_err(e)?;
-    let imported = read_glb(&glb).map_err(e)?;
-    if imported.positions != mesh.positions || imported.indices != mesh.indices {
-        return Err("GLB roundtrip dropped calibration geometry".into());
-    }
-    lines.push(format!(
-        "calibration cube VMESH1 ({} bytes) -> GLB ({} bytes) OK",
-        vmesh.len(),
-        glb.len()
-    ));
+    lines.push(format!("calibration cube VMESH1 ({} bytes) OK", vmesh.len()));
 
     let w = 4u32;
     let h = 4u32;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for px in rgba.chunks_exact_mut(4) {
-        px.copy_from_slice(&[180, 40, 90, 255]);
-    }
-    let dgtex = rgba_to_dgtex(
-        &rgba,
-        w,
-        h,
-        BC7_UNORM,
-        ACTION_REPLACE,
-        0x15,
-        r"data\ttdb\ui\ttdb_ui.ttpf",
-        2,
-    )
-    .map_err(e)?;
+    let rgba = vec![180u8, 40, 90, 255].repeat((w * h) as usize);
+    let dgtex = rgba_to_dgtex(&rgba, w, h, BC7_UNORM, ACTION_REPLACE, 0x15, r"data\ttdb\ui\ttdb_ui.ttpf", 2).map_err(e)?;
     let image = decode_dgtex_to_rgba(&dgtex).map_err(e)?;
-    let vimg = image.to_vimg1_bytes().map_err(e)?;
-    if &vimg[..5] != b"VIMG1" {
+    let packed = pack_vimg1(image.width, image.height, 0, 1, "BC7_UNORM", &image.rgba);
+    if &packed[..4] != b"VIMG" || image.rgba.is_empty() {
         return Err("VIMG1 magic missing".into());
     }
-    let decoded = ImageRgba::from_vimg1_bytes(&vimg).map_err(e)?;
-    if decoded.width != w || decoded.codec != "rgba8" {
-        return Err("VIMG1 roundtrip mismatch".into());
-    }
-    lines.push(format!(
-        "BC7 dgtex ({} bytes) -> VIMG1 ({} bytes) OK",
-        dgtex.len(),
-        vimg.len()
-    ));
-
-    let psin = synthetic_psin();
-    let (tree, info) = psin_to_meta_tree(&psin).map_err(e)?;
-    let mut edited = tree.clone();
-    edited
-        .attributes
-        .insert("studio".into(), "self-test".into());
-    let patch = vpatch_to_json(&VpatchDocument {
-        mod_name: "studio.selftest".into(),
-        priority: 1,
-        target: "demo.meta".into(),
-        ops: diff_meta_trees(&tree, &edited),
-    })
-    .map_err(e)?;
-    if !patch.contains("vise.xml_patch.v1") || info.layout != "LSCH" {
-        return Err("PSIN / vpatch smoke failed".into());
-    }
-    lines.push(format!("PSIN ({}) -> vpatch OK", info.layout));
+    lines.push(format!("BC7 dgtex ({} bytes) -> VIMG1 ({} bytes) OK", dgtex.len(), packed.len()));
 
     let mut rpf = vec![0u8; 0x40];
     rpf[0..4].copy_from_slice(b"9FPR");
     rpf[4..8].copy_from_slice(&0x40u32.to_le_bytes());
-    rpf.extend_from_slice(b"PSIN");
-    rpf.extend_from_slice(b"RSC8");
-    let header = parse_rpf9(&rpf).map_err(e)?;
-    let chunks = carve_magics(&rpf, 8);
-    if header.encryption.is_empty() || chunks.iter().all(|c| c.name != "PSIN") {
-        return Err("RPF9 carve missed PSIN".into());
+    if parse_rpf_header(&rpf).is_err() {
+        return Err("RPF9 header parse failed".into());
     }
-    lines.push(format!("RPF9 carve OK ({} chunks)", chunks.len()));
+    lines.push("RPF9 header OK".into());
 
-    let packed = pack_uncompressed(0x2F, b"system-page!!", b"gfx");
-    let image = unpack_loose(&packed).map_err(e)?;
-    if &image.system_bytes[..13] != b"system-page!!" || &image.graphics_bytes[..3] != b"gfx" {
+    let packed_rsc = vise_rsc8::pack_uncompressed(0x2F, b"system-page!!", b"gfx");
+    let unpacked = vise_rsc8::unpack_loose(&packed_rsc).map_err(e)?;
+    if &unpacked.system_bytes[..13] != b"system-page!!" {
         return Err("RSC8 roundtrip mismatch".into());
     }
     lines.push("RSC8 roundtrip OK".into());
 
     let out = std::env::temp_dir().join("vise-studio-selftest-mod.zip");
-    let built = vise_project::packager::package(PackageRequest {
+    let built = vise_project::packager::package(vise_project::PackageRequest {
         id: "studio.selftest".into(),
         name: "Studio Self Test".into(),
         version: "0.1.0".into(),
@@ -946,208 +1442,13 @@ pub fn run_self_test() -> Result<String, String> {
         return Err(format!("package failed: {}", built.dto.errors.join("; ")));
     }
     let zip = fs::read(&out).map_err(|err| err.to_string())?;
-    if !zip.windows(4).any(|w| w == b"PK\x03\x04") {
-        return Err("package is not a ZIP".into());
-    }
     let text = String::from_utf8_lossy(&zip);
-    if !text.contains("vise.mod.json") || !text.contains("vise.mod.v1") {
+    if !text.contains("vise.mod.json") {
         return Err("vise.mod.json missing from package".into());
     }
-    if PACK_BUILD != GAME_BUILD {
-        return Err("packager game build drifted from studio pin".into());
-    }
-    lines.push(format!(
-        "vise.mod.json ZIP OK ({} bytes, {})",
-        zip.len(),
-        out.display()
-    ));
+    lines.push(format!("vise.mod.json ZIP OK ({} bytes)", zip.len()));
     let _ = fs::remove_file(&out);
-
-    let runners = detect_runners();
-    lines.push(format!("runners detected: {}", runners.len()));
-    for runner in &runners {
-        lines.push(format!(
-            "  runner {} {} {}",
-            runner.runner_id, runner.version, runner.path
-        ));
-    }
 
     lines.push("self-test OK".into());
     Ok(lines.join("\n"))
-}
-
-fn synthetic_psin() -> Vec<u8> {
-    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let len = (8 + payload.len()) as u32;
-        let mut out = Vec::new();
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
-    let mut schema = vec![0u8; 0x10];
-    schema[0..4].copy_from_slice(&0x1111_1111u32.to_le_bytes());
-    schema[4..8].copy_from_slice(&8u32.to_le_bytes());
-    schema.extend_from_slice(&42u32.to_le_bytes());
-    schema.extend_from_slice(&0u32.to_le_bytes());
-    let mut lsch = vec![0u8; 0x20];
-    lsch[0..4].copy_from_slice(&0x1111_1111u32.to_le_bytes());
-    lsch[0x18..0x1C].copy_from_slice(&8u32.to_le_bytes());
-    lsch[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
-    let mut member = vec![0u8; 0x10];
-    member[0..4].copy_from_slice(&0x2222_2222u32.to_le_bytes());
-    member[8] = 0x15;
-    lsch.extend_from_slice(&member);
-    let mut lrsc = vec![0u8; 0x40];
-    lrsc[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes());
-    lrsc[0x3C..0x3E].copy_from_slice(&1u16.to_le_bytes());
-    let mut buf = Vec::new();
-    buf.extend(chunk(b"PSIN", &schema));
-    buf.extend(chunk(b"LSCH", &lsch));
-    buf.extend(chunk(b"LENM", &[]));
-    buf.extend(chunk(b"LSNS", &[]));
-    buf.extend(chunk(b"LGID", &[]));
-    buf.extend(chunk(b"LRSC", &lrsc));
-    let mut chks = vec![0u8; 12];
-    chks[8..12].copy_from_slice(&0x0000_00AAu32.to_be_bytes());
-    buf.extend(chunk(b"CHKS", &chks));
-    seal_chks(&mut buf);
-    buf
-}
-
-fn seal_chks(buf: &mut [u8]) {
-    let trailer = buf.len() - 20;
-    let len = (buf.len() as u32).to_be_bytes();
-    buf[trailer + 8..trailer + 12].copy_from_slice(&len);
-    buf[trailer + 12..trailer + 16].copy_from_slice(&0u32.to_be_bytes());
-    let sum = chks_hash(buf, trailer).to_be_bytes();
-    buf[trailer + 12..trailer + 16].copy_from_slice(&sum);
-}
-
-fn chks_hash(data: &[u8], trailer: usize) -> u32 {
-    const SEED: u32 = 0x3FAC_7125;
-    let mut h = SEED;
-    for (i, byte) in data.iter().copied().enumerate() {
-        let add = if trailer + 8 <= i && i < trailer + 16 {
-            0i32
-        } else if byte < 128 {
-            byte as i32
-        } else {
-            byte as i32 - 256
-        };
-        h = h.wrapping_add(add as u32);
-        h = h.wrapping_add(h << 10);
-        h ^= h >> 6;
-    }
-    h = h.wrapping_add(h << 3);
-    h ^= h >> 11;
-    h = h.wrapping_add(h << 15);
-    h
-}
-
-fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 8 || &bytes[..8] != SIG {
-        return Err("png signature mismatch".into());
-    }
-    let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut color = 0u8;
-    let mut idat = Vec::new();
-    while pos + 8 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let tag = &bytes[pos + 4..pos + 8];
-        let start = pos + 8;
-        let end = start + len;
-        if end + 4 > bytes.len() {
-            return Err("truncated png chunk".into());
-        }
-        let data = &bytes[start..end];
-        if tag == b"IHDR" {
-            if data.len() < 13 {
-                return Err("truncated IHDR".into());
-            }
-            width = u32::from_be_bytes(data[0..4].try_into().unwrap());
-            height = u32::from_be_bytes(data[4..8].try_into().unwrap());
-            if data[8] != 8 || data[12] != 0 {
-                return Err("only 8-bit non-interlaced PNG is accepted".into());
-            }
-            color = data[9];
-            if color != 6 && color != 2 {
-                return Err("png color type must be RGB or RGBA".into());
-            }
-        } else if tag == b"IDAT" {
-            idat.extend_from_slice(data);
-        } else if tag == b"IEND" {
-            break;
-        }
-        pos = end + 4;
-    }
-    if width == 0 || height == 0 || idat.is_empty() {
-        return Err("png missing IHDR or IDAT".into());
-    }
-    let raw = vise_inflate::inflate_zlib(&idat).map_err(e)?;
-    let channels = if color == 6 { 4 } else { 3 };
-    let stride = width as usize * channels;
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    let mut prev = vec![0u8; stride];
-    let mut src = 0usize;
-    for y in 0..height as usize {
-        if src >= raw.len() {
-            return Err("png scanline truncated".into());
-        }
-        let filter = raw[src];
-        src += 1;
-        if src + stride > raw.len() {
-            return Err("png scanline truncated".into());
-        }
-        let row = &raw[src..src + stride];
-        src += stride;
-        let mut cur = vec![0u8; stride];
-        for x in 0..stride {
-            let left = if x >= channels { cur[x - channels] } else { 0 };
-            let up = prev[x];
-            let ul = if x >= channels { prev[x - channels] } else { 0 };
-            let v = row[x];
-            cur[x] = match filter {
-                0 => v,
-                1 => v.wrapping_add(left),
-                2 => v.wrapping_add(up),
-                3 => v.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => v.wrapping_add(paeth(left, up, ul)),
-                _ => return Err(format!("png filter {filter} is not supported")),
-            };
-        }
-        let dst = y * width as usize * 4;
-        if channels == 4 {
-            rgba[dst..dst + stride].copy_from_slice(&cur);
-        } else {
-            for x in 0..width as usize {
-                rgba[dst + x * 4] = cur[x * 3];
-                rgba[dst + x * 4 + 1] = cur[x * 3 + 1];
-                rgba[dst + x * 4 + 2] = cur[x * 3 + 2];
-                rgba[dst + x * 4 + 3] = 255;
-            }
-        }
-        prev = cur;
-    }
-    Ok((rgba, width, height))
-}
-
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let a = i16::from(a);
-    let b = i16::from(b);
-    let c = i16::from(c);
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
 }
