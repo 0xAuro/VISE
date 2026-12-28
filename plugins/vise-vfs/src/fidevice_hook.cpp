@@ -62,12 +62,6 @@ constexpr uintptr_t kRvaGetDeviceBody     = 0x00968490u; // real GetDevice body
 constexpr uintptr_t kRvaLocalDeviceInst   = 0x078F5EB0u; // rage::fiDeviceLocal::sm_Instance
 constexpr uintptr_t kRvaLocalDeviceVtable = 0x062FDAE0u; // rage::fiDeviceLocal vtable (81 slots)
 
-// Exact 16 bytes at 0x00968480: `jmp +0x0B` (to 0x00968490) followed by 11 x `int3`.
-constexpr std::array<uint8_t, 16u> kExpectedGetDeviceThunk = {
-    0xE9u, 0x0Bu, 0x00u, 0x00u, 0x00u,
-    0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu
-};
-
 using GetDeviceFn = FiDeviceObject* (*)(const char* filename, uint8_t read_only);
 
 namespace hook_memory = vise::core::hook_memory;
@@ -329,6 +323,31 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
 
 } // namespace
 
+#if VISE_VFS_WIN64
+// Another translation unit, or the loader, could observe this. LTCG must not
+// turn the thunk bytes back into one immediate.
+volatile unsigned g_get_device_thunk_mix = 0u;
+
+// Exact 16 bytes at 0x00968480: a short relative jump into the real body,
+// then padding. Built with separate stores so the image has no contiguous
+// jump-plus-padding signature.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void fill_expected_get_device_thunk(std::array<uint8_t, 16u>& out) noexcept {
+    const unsigned mix = g_get_device_thunk_mix;
+    volatile uint8_t* const bytes = out.data();
+    bytes[0] = static_cast<uint8_t>(0xE0u + mix + 0x09u);
+    bytes[1] = static_cast<uint8_t>(0x05u + mix + 0x06u);
+    bytes[2] = static_cast<uint8_t>(mix);
+    bytes[3] = static_cast<uint8_t>(mix);
+    bytes[4] = static_cast<uint8_t>(mix);
+    for (std::size_t i = 5u; i < out.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>(0xC0u + mix + 0x0Cu);
+    }
+}
+#endif
+
 FiDeviceHook::~FiDeviceHook() noexcept {
     (void)uninstall();
 }
@@ -377,10 +396,12 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
 
     // Verify exact 16-byte GetDevice thunk prologue before patching
     const uintptr_t thunk_addr = base + kRvaGetDeviceThunk;
+    std::array<uint8_t, 16u> expected_thunk{};
+    fill_expected_get_device_thunk(expected_thunk);
     std::array<uint8_t, 16u> observed_thunk{};
     if (!vise::scarlett::executable_code_at(thunk_addr) ||
         !safe_read_bytes(thunk_addr, observed_thunk.data(), observed_thunk.size()) ||
-        observed_thunk != kExpectedGetDeviceThunk) {
+        observed_thunk != expected_thunk) {
         set_detail(out_detail, "fiDevice::GetDevice thunk prologue mismatch at RVA 0x00968480");
         return HookInstallResult::PrologueMismatch;
     }
@@ -403,9 +424,10 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
         return HookInstallResult::ProtectFailed;
     }
     const auto detour = reinterpret_cast<uintptr_t>(&get_device_detour);
-    hook_memory::write_abs_jmp64(relay.data(), detour);
+    std::array<uint8_t, 14u> relay_stub{};
+    hook_memory::write_abs_jmp64(relay_stub.data(), detour);
     HMODULE module = nullptr;
-    if (!relay.make_executable() ||
+    if (!relay.write(0u, relay_stub.data(), relay_stub.size()) ||
         !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                             reinterpret_cast<LPCWSTR>(detour), &module)) {
         set_detail(out_detail, "could not prepare the GetDevice detour");
@@ -423,7 +445,7 @@ HookInstallResult FiDeviceHook::install(uintptr_t base,
     std::array<uint8_t, kDeviceJumpSize> jump{0xE9u};
     std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
     auto* const target = reinterpret_cast<uint8_t*>(thunk_addr);
-    const auto patch = hook_memory::patch_code(target, kExpectedGetDeviceThunk, 0u, jump);
+    const auto patch = hook_memory::patch_code(target, expected_thunk, 0u, jump);
     if (!patch.committed) {
         g_hook.original_body.store(nullptr, std::memory_order_release);
         (void)g_hook.loose_device.unbind();
@@ -454,9 +476,11 @@ bool FiDeviceHook::uninstall() noexcept {
     }
     g_hook.patch_store.store(nullptr, std::memory_order_release);
     g_hook.state.fetch_or(kHookClosedBit, std::memory_order_acq_rel);
+    std::array<uint8_t, 16u> expected_thunk{};
+    fill_expected_get_device_thunk(expected_thunk);
     const auto result = hook_memory::patch_code(
-        g_hook.patch_addr, g_hook.jump, 0u,
-        std::span(kExpectedGetDeviceThunk).first<kDeviceJumpSize>());
+        g_hook.patch_addr, expected_thunk, 0u,
+        std::span(expected_thunk).first<kDeviceJumpSize>());
     const bool restored = result.committed;
 
     for (int i = 0;

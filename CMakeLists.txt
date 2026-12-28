@@ -42,6 +42,17 @@ if(MSVC AND (VISE_BUILD_LUAU_PLUGIN OR (VISE_BUILD_PLUGINS AND VISE_BUILD_MENU_P
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+# Release images keep a CodeView record whose path is the PDB file name only.
+# /MT stays as set above. CFG and CET stay off (runtime hooks).
+if(MSVC)
+    foreach(_vise_link_flags
+            CMAKE_EXE_LINKER_FLAGS_RELEASE
+            CMAKE_SHARED_LINKER_FLAGS_RELEASE
+            CMAKE_MODULE_LINKER_FLAGS_RELEASE)
+        string(APPEND ${_vise_link_flags} " /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO")
+    endforeach()
+endif()
+
 if(VISE_BUILD_LUAU_TESTS AND NOT VISE_BUILD_HOSTS)
     message(FATAL_ERROR "VISE_BUILD_LUAU_TESTS requires VISE_BUILD_HOSTS")
 endif()

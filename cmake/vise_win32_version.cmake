@@ -115,16 +115,25 @@ function(vise_attach_win32_version TARGET)
     # Shipping PE hygiene for all Windows DLLs / .asi plugins (#480, #426):
     # - /RELEASE computes a valid non-zero PE OptionalHeader CheckSum
     # - /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT make ASLR + DEP flags explicit
-    # - /PDBALTPATH:%_PDB% strips local build host paths from CodeView debug info
+    # - /DEBUG writes an RSDS CodeView record; /PDBALTPATH:%_PDB% keeps only
+    #   the PDB file name (no build-machine path)
+    # - /OPT:REF /OPT:ICF stay on, because /DEBUG used to turn /OPT:REF off
     # Intentionally omit /guard:cf and /CETCOMPAT because plugins invoke
     # dynamically resolved game RVAs and runtime hook trampolines.
     if(MSVC)
+        # Literal file name, not %_PDB%. CMake turns each '%' into '%%' in a
+        # vcxproj, and link.exe then stores the percent signs in the CodeView
+        # record. OUTPUT_NAME.pdb is the same string %_PDB% would expand to.
         target_link_options("${TARGET}" PRIVATE
             /DYNAMICBASE
             /HIGHENTROPYVA
             /NXCOMPAT
             /RELEASE
-            /PDBALTPATH:%_PDB%
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/DEBUG>
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/OPT:REF>
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/OPT:ICF>
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/INCREMENTAL:NO>
+            "/PDBALTPATH:${_out_name}.pdb"
         )
     endif()
 endfunction()
