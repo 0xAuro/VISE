@@ -1171,7 +1171,11 @@ ScriptStorage::SaveResult ScriptStorage::persist(const DataObject& snapshot, std
 
 #ifndef _WIN32
         // Persist the directory entry as well when the first save creates .data.
-        if (!sync_directory(scripts_dir))
+        // sync_directory refuses links, and the configured scripts folder may be one.
+        std::error_code root_ec;
+        const auto real_scripts_dir =
+            std::filesystem::canonical(scripts_dir.empty() ? "." : scripts_dir, root_ec);
+        if (root_ec || !sync_directory(real_scripts_dir))
             return SaveResult::failed;
 #endif
 
