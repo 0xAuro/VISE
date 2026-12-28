@@ -8340,7 +8340,8 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     // The one the player saw last is given back as the script knew it.
     CHECK(peek({focus, 7, 100u}) == Event{focus, 7, 100u});
     CHECK(runtime.phone_messenger_focused_conv.load() == 0u);
-    CHECK(peek({focus, 0, first_conv}) == Event{focus, 7, 100u});
+    // The stock row is at list index 2 after the reorder, not the index the script last sent.
+    CHECK(peek({focus, 0, first_conv}) == Event{focus, 2, 100u});
     CHECK(!peek({focus_lost, 7, 100u})[0]); // late, it would drop the selection
     CHECK(!peek({focus_lost, 0, first_conv})[0]);
     CHECK(peek({focus_lost, 7, 100u}) == Event{focus_lost, 7, 100u});
@@ -8352,14 +8353,14 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     put(rows, 8, 3u);
     put(inbox, 16, 3u);
     // Another custom row, maybe from another mod, stands on the same one.
-    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 7, 100u});
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
     CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
     CHECK(!peek({focus_lost, 1, target.conv_id})[0]);
     // An unread conversation of the game's is only given back to a script that
     // was already on it.
     const uint8_t stock_unread = row[0x46];
     row[0x46] = 1u;
-    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 7, 100u});
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
     runtime.phone_messenger_stock_conv = 0u;
     CHECK(peek({focus, 1, target.conv_id}) == Event{});
     CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
@@ -8372,7 +8373,7 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(runtime.phone_messenger_stock_conv == 100u);
     peek();
     CHECK(!g_fake.phone_peek_has_event && !game_ui_phone_messenger_poll_open(runtime, 22));
-    CHECK(peek({focus, 1, GameUiRuntime::first_phone_messenger_id}) == Event{focus, 7, 100u});
+    CHECK(peek({focus, 1, GameUiRuntime::first_phone_messenger_id}) == Event{focus, 2, 100u});
     CHECK(peek({select, 0, accept}) == Event{select, 0, accept});
     CHECK(game_ui_phone_messenger_poll_open(runtime, 11));
     CHECK(!runtime.phone_messenger_threads[0].unread);
