@@ -1,0 +1,13 @@
+[package]
+name = "vise-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "PSO / meta (zmap, ztyp, zbn, psin, rbf0, vpatch) worker for VISE Studio."
+
+[dependencies]
+vise-studio-api = { path = "../vise-studio-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

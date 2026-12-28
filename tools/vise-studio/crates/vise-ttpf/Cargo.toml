@@ -1,0 +1,13 @@
+[package]
+name = "vise-ttpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Clean-room RDS5/ETPF, Gfx10 tile, BCn and DGTX reader/writer for VISE Studio."
+
+[dependencies]
+vise-studio-api = { path = "../vise-studio-api" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"

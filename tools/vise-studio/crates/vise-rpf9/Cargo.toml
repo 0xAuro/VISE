@@ -1,0 +1,15 @@
+[package]
+name = "vise-rpf9"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "RPF9 plaintext prefix reader and payload carver for VISE Studio."
+
+[dependencies]
+vise-studio-api = { path = "../vise-studio-api" }
+vise-hash = { path = "../vise-hash" }
+vise-inflate = { path = "../vise-inflate" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
