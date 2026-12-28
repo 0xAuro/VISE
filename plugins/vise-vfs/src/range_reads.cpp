@@ -126,18 +126,51 @@ bool set_slot(void** slot, void* function) noexcept {
     return true;
 }
 
+// Which file is at a path and which version of it: volume serial, file index, size
+// and change time (which writes to the file move).
+using StockStamp = std::array<std::uint64_t, 4>;
+constexpr std::size_t kStampSize = 2u;
+
+bool stamp_of(HANDLE h, StockStamp& out) noexcept {
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    if (GetFileInformationByHandle(h, &info) == 0 ||
+        GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) == 0) {
+        return false;
+    }
+    out = {info.dwVolumeSerialNumber,
+           (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow,
+           (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32u) | info.nFileSizeLow,
+           static_cast<std::uint64_t>(basic.ChangeTime.QuadPart)};
+    return true;
+}
+
+// The stamp of the file now at `path`, through an attributes-only handle.
+bool stock_stamp(const std::wstring& path, StockStamp& out) noexcept {
+    const HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const bool ok = stamp_of(h, out);
+    CloseHandle(h);
+    return ok;
+}
+
 // The stock bytes of a window, read from the file at `path` (the one the title
 // opened) through vise-vfs' own handle: read-only, shared, never through the hooked
-// imports. False when that file no longer has the title file's size.
-bool read_stock_window(const std::wstring& path, std::uint64_t expected_size, std::uint64_t at,
+// imports. False when the file there is no longer the one `expected` was taken of,
+// or that version of it.
+bool read_stock_window(const std::wstring& path, const StockStamp& expected, std::uint64_t at,
                        std::span<std::uint8_t> out) noexcept {
     const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-    LARGE_INTEGER size{};
-    bool ok = GetFileSizeEx(h, &size) != 0 && static_cast<std::uint64_t>(size.QuadPart) == expected_size;
+    StockStamp now{};
+    bool ok = stamp_of(h, now) && now == expected;
     std::size_t done = 0u;
     while (ok && done < out.size()) {
         OVERLAPPED place{};
@@ -664,10 +697,14 @@ std::atomic<bool> g_ds_hooks{false};
 // it was opened with. Like Win32 handles, which title file (if any) it reads is decided
 // at its first read after each change of the ranges. There is no close hook: an
 // address handed out again belongs to the newer open, which replaces the entry.
+// `stamp` is the file at that path right after the title opened it (while ranges are
+// loaded; else at its first ranged read), and is what its stock bytes must come from.
 struct DsFile {
     std::wstring path;
     std::uint64_t generation = ~std::uint64_t{0};
     std::string key;
+    StockStamp stamp{};
+    bool stamped = false;
 };
 constexpr std::size_t kMaxDsFiles = 65536u;
 std::shared_mutex g_ds_files_mx;
@@ -675,10 +712,11 @@ std::unordered_map<const void*, DsFile> g_ds_files;
 std::atomic<std::size_t> g_ds_file_count{0u};
 
 // Answers handed to the queue: kept for the process lifetime, as the queue may read
-// them after Enqueue returns. Keyed by the file the title opened, the window, and the
-// digest of the range bytes inside it, so a Rescan that leaves a window as it was
-// reuses its answer instead of charging the budget again.
-using ServedKey = std::tuple<std::wstring, std::uint64_t, std::uint32_t, br::Sha256>;
+// them after Enqueue returns. Keyed by the file the title opened and its stamp, the
+// window, and the digest of the range bytes inside it, so a Rescan that leaves a
+// window as it was reuses its answer instead of charging the budget again, and a
+// file changed at that path gets a new one.
+using ServedKey = std::tuple<std::wstring, StockStamp, std::uint64_t, std::uint32_t, br::Sha256>;
 std::mutex g_served_mx;
 std::map<ServedKey, std::unique_ptr<std::vector<std::uint8_t>>> g_served;
 
@@ -802,11 +840,16 @@ HRESULT ds_open_file(void* factory, const wchar_t* path, const GUID* iid, void**
     try {
         wchar_t copied[kMaxPathChars]{};
         const bool named = path != nullptr && seh_copy_path(copied, kMaxPathChars, path);
+        DsFile file;
+        if (named) {
+            file.path = full_path(copied);
+            file.stamped = g_have_ranges.load(std::memory_order_acquire) && stock_stamp(file.path, file.stamp);
+        }
         const std::unique_lock lock(g_ds_files_mx);
         if (!named) {
             g_ds_files.erase(opened);
         } else if (g_ds_files.size() < kMaxDsFiles || g_ds_files.find(opened) != g_ds_files.end()) {
-            g_ds_files.insert_or_assign(opened, DsFile{full_path(copied), ~std::uint64_t{0}, {}});
+            g_ds_files.insert_or_assign(opened, std::move(file));
         } else {
             g_ds_files.erase(opened);
             log_once("ds-files", {}, "[vise-vfs] byte ranges: more than 65536 DirectStorage files opened; files "
@@ -818,10 +861,10 @@ HRESULT ds_open_file(void* factory, const wchar_t* path, const GUID* iid, void**
     return hr;
 }
 
-// The title file a DirectStorage file reads under the ranges of `generation`, and the
-// path it was opened with, or nullptr.
+// The title file a DirectStorage file reads under the ranges of `generation`, the
+// path it was opened with and its stamp, or nullptr.
 const br::TitleFile* ranged_ds_file(const void* opened, const br::Snapshot& snap, std::uint64_t generation,
-                                    std::wstring& path) {
+                                    std::wstring& path, StockStamp& stamp) {
     DsFile copy;
     {
         const std::shared_lock lock(g_ds_files_mx);
@@ -834,11 +877,21 @@ const br::TitleFile* ranged_ds_file(const void* opened, const br::Snapshot& snap
                 return nullptr;
             }
             path = it->second.path;
+            stamp = it->second.stamp;
             return snap.find_key(it->second.key);
         }
         copy = it->second;
     }
-    const br::TitleFile* const tf = snap.match_open_path(copy.path);
+    const br::TitleFile* tf = snap.match_open_path(copy.path);
+    if (tf != nullptr && !copy.stamped) {
+        copy.stamped = stock_stamp(copy.path, copy.stamp);
+        if (!copy.stamped) {
+            log_once("ds-stamp", tf->key,
+                     "[vise-vfs] byte ranges: could not tell which file " + narrow(copy.path.c_str()) +
+                         " is; DirectStorage reads of it are stock");
+            tf = nullptr;
+        }
+    }
     if (tf != nullptr) {
         log_once("ds-open", tf->key,
                  "[vise-vfs] byte ranges: serving " + tf->rel + " to DirectStorage reads of " +
@@ -849,9 +902,15 @@ const br::TitleFile* ranged_ds_file(const void* opened, const br::Snapshot& snap
         if (const auto it = g_ds_files.find(opened); it != g_ds_files.end() && it->second.path == copy.path) {
             it->second.generation = generation;
             it->second.key = tf != nullptr ? tf->key : std::string{};
+            if (!it->second.stamped && copy.stamped) {
+                it->second.stamp = copy.stamp;
+                it->second.stamped = true;
+            }
+            copy.stamp = it->second.stamp;
         }
     }
     path = std::move(copy.path);
+    stamp = copy.stamp;
     return tf;
 }
 
@@ -871,14 +930,19 @@ HRESULT ds_create_queue(void* factory, const DsQueueDesc* desc, const GUID* iid,
     return hr;
 }
 
-// The stock window with the ranges over it, kept for the process lifetime; nullptr
-// when it cannot be read or the budget is spent.
 // The stock window of the file the title opened, with the ranges over it, kept for
 // the process lifetime; nullptr when it cannot be read, the file is not the size the
-// title file had at load, or the budget is spent.
-const std::uint8_t* served_window(const std::wstring& path, const br::TitleFile& tf, std::uint64_t at,
-                                  std::uint32_t size) {
-    ServedKey key{path, at, size, tf.ranges.window_digest(at, size)};
+// title file had at load, the file at the path is no longer the one `stamp` was
+// taken of, or the budget is spent.
+const std::uint8_t* served_window(const std::wstring& path, const StockStamp& stamp, const br::TitleFile& tf,
+                                  std::uint64_t at, std::uint32_t size) {
+    if (stamp[kStampSize] != tf.size) {
+        log_once("stock-size", tf.key,
+                 "[vise-vfs] byte ranges: " + narrow(path.c_str()) + " is not the size " + tf.rel +
+                     " had when the ranges were loaded; DirectStorage reads of it are stock");
+        return nullptr;
+    }
+    ServedKey key{path, stamp, at, size, tf.ranges.window_digest(at, size)};
     std::lock_guard lock(g_served_mx);
     if (const auto it = g_served.find(key); it != g_served.end()) {
         return it->second->data();
@@ -890,10 +954,10 @@ const std::uint8_t* served_window(const std::wstring& path, const br::TitleFile&
         return nullptr;
     }
     auto buffer = std::make_unique<std::vector<std::uint8_t>>(size);
-    if (!read_stock_window(path, tf.size, at, *buffer)) {
+    if (!read_stock_window(path, stamp, at, *buffer)) {
         log_once("stock-read", tf.key,
                  "[vise-vfs] byte ranges: could not read stock bytes of " + narrow(path.c_str()) +
-                     ", or it is not the size " + tf.rel + " had when the ranges were loaded; "
+                     ", or the file there changed since the title opened it; "
                      "DirectStorage reads of it are stock");
         return nullptr;
     }
@@ -919,13 +983,14 @@ void ds_enqueue(void* queue, const DsRequest* r) noexcept {
         std::uint64_t generation = 0u;
         const auto snap = snapshot(&generation);
         std::wstring path;
-        const br::TitleFile* const tf = snap ? ranged_ds_file(req.source, *snap, generation, path) : nullptr;
+        StockStamp stamp{};
+        const br::TitleFile* const tf = snap ? ranged_ds_file(req.source, *snap, generation, path, stamp) : nullptr;
         if (tf != nullptr && tf->ranges.touches(req.offset, req.source_size)) {
             if ((req.options & kZlibFlag) != 0u || req.source_size != req.destination_size) {
                 log_once("ds-compressed", tf->key,
                          "[vise-vfs] byte ranges: a compressed DirectStorage read of " + tf->rel +
                              " covers a range; compressed reads are not changed");
-            } else if (const std::uint8_t* const bytes = served_window(path, *tf, req.offset, req.source_size)) {
+            } else if (const std::uint8_t* const bytes = served_window(path, stamp, *tf, req.offset, req.source_size)) {
                 DsRequest mine = req;
                 mine.options = req.options | kMemorySourceFlag;
                 mine.source = bytes;
