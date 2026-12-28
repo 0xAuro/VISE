@@ -449,6 +449,13 @@ using JsonValue = xml_patch::detail::JsonValue;
                                                 ? std::string("must be a string")
                                                 : error));
         }
+        // A texture pool's reads belong to vise-textures, which answers them itself and
+        // installs the pool's extended chunk table off them; a range over one would take
+        // those reads away from it, so pools are not ranged.
+        if (const std::string folded = fold_key(decl.file);
+            folded.size() >= 5u && folded.compare(folded.size() - 5u, 5u, ".ttpf") == 0) {
+            return fail(where + "file: a .ttpf texture pool belongs to vise-textures; ranges do not change it");
+        }
         const JsonValue* offset = detail::field(item, "offset");
         if (offset == nullptr || !detail::parse_offset(*offset, decl.offset)) {
             return fail(where + "offset: must be a non-negative integer or a \"0x...\" string");

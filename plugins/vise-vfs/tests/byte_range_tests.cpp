@@ -101,6 +101,8 @@ void test_parse_rejects() {
     rejects(manifest_with(R"({"file":"common:/data/a.meta","offset":0,"data":"b"})"), "mount prefix");
     rejects(manifest_with(R"({"file":"a//b","offset":0,"data":"b"})"), "empty segment");
     rejects(manifest_with(R"({"file":"a","offset":0,"data":"../b"})"), "data escapes the package");
+    rejects(manifest_with(R"({"file":"data/tex/pool0.TTPF","offset":0,"data":"b"})"),
+            "a texture pool is vise-textures' file");
     rejects(manifest_with(R"({"file":"a","offset":-1,"data":"b"})"), "negative offset");
     rejects(manifest_with(R"({"file":"a","offset":1.5,"data":"b"})"), "fractional offset");
     rejects(manifest_with(R"({"file":"a","offset":"0xZZ","data":"b"})"), "bad hex offset");

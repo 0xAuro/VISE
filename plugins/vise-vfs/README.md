@@ -63,7 +63,7 @@ packages/<id>/ranges/
 
 | Key | Meaning |
 | :--- | :--- |
-| `file` | Title file, relative to the game folder (the folder `vise-textures` also uses: the one with `data/ttdb`). `/` or `\`; no drive, `:`, `.` or `..` segment; at most 250 bytes. |
+| `file` | Title file, relative to the game folder (the folder `vise-textures` also uses: the one with `data/ttdb`). `/` or `\`; no drive, `:`, `.` or `..` segment; at most 250 bytes. Not a `.ttpf` texture pool: its reads belong to `vise-textures`, so a manifest naming one is rejected. |
 | `offset` | Where the range starts in that file: a non-negative integer, or a string with a decimal or `0x` hex number. |
 | `data` | File inside `ranges/` whose bytes replace the stock bytes from `offset` on, not reached through a symbolic link or junction. 1 byte to 64 MiB. The range is `offset` to `offset + size of data`, and it must end inside the title file. |
 | `expect` | Optional. The stock bytes the range replaces, as hex (spaces between bytes allowed), at most 4096 bytes and exactly as long as `data`. |
