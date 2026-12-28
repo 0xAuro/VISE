@@ -13588,14 +13588,6 @@ bool test_settings_pages_api()
     uint32_t row_bool = 0u;
     CHECK(api->settings_page_row_add(api->ctx, sec, &bool_desc, &row_bool) == VISE_OK);
     CHECK(row_bool != 0u);
-    CHECK(api->settings_page_row_set_visible != nullptr);
-    CHECK(api->settings_page_row_set_visible(api->ctx, 0u, 0) == VISE_ERR_INVALID_ARG);
-    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 2) == VISE_ERR_INVALID_ARG);
-    CHECK(api->settings_page_row_set_visible(api->ctx, 0xFFFFFFFFu, 0) == VISE_ERR_NOT_FOUND);
-    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 0) == VISE_OK);
-    CHECK(api->settings_page_row_set_int(api->ctx, row_bool, 1) == VISE_OK);
-    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 1) == VISE_OK);
-    CHECK(api->settings_page_row_set_int(api->ctx, row_bool, 0) == VISE_OK);
 
     // INT slider row
     vise_gameui_settings_row_desc_v1 int_desc{};
@@ -13648,6 +13640,55 @@ bool test_settings_pages_api()
     CHECK(api->settings_page_row_add(api->ctx, sec, &act_desc, &row_act) == VISE_OK);
 
     // Verify initial values via poll (changed == 0)
+    // A row can follow another row's value, also through a chain of rules.
+    {
+        const auto follow = api->settings_page_row_set_visible_when;
+        CHECK(follow != nullptr);
+        CHECK(follow(api->ctx, row_int, row_int, 0, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, row_flt, 0, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, row_list, 2, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, 0xFFFFFFFFu, 0, 1) == VISE_ERR_NOT_FOUND);
+        CHECK(follow(api->ctx, row_int, row_list, 1, 2) == VISE_OK);
+        CHECK(follow(api->ctx, row_bool, row_int, 70, 120) == VISE_OK);
+        CHECK(follow(api->ctx, row_list, row_bool, 0, 1) == VISE_ERR_INVALID_ARG); // loop
+
+        static void* stock_table[32]{};
+        stock_table[8] = reinterpret_cast<void*>(+[](void* w) -> bool {
+            static_cast<uint8_t*>(w)[0x38u] = 0u;
+            return true;
+        });
+        struct FakeRow {
+            void** table = stock_table;
+            uint8_t rest[0x80]{};
+        } widget;
+        auto* const bytes = reinterpret_cast<uint8_t*>(&widget);
+        const auto shown = [&widget] {
+            return reinterpret_cast<bool (*)(void*)>(widget.table[8])(&widget);
+        };
+        std::size_t slot = 0u; // the dependent switch, two rules below the list
+        while (runtime.settings_page_rows[slot].id != row_bool)
+            ++slot;
+        runtime.settings_page_rows[slot].live_widget = &widget;
+        runtime.settings_page_shown_slots[0] = static_cast<uint32_t>(slot);
+        runtime.settings_page_shown_count = 1u;
+        game_ui_settings_install_row_rule(&widget, 0u);
+        CHECK(widget.table != stock_table);
+
+        CHECK(shown() && bytes[0x38u] == 0u); // list on 1, int 105
+        CHECK(api->settings_page_row_set_int(api->ctx, row_list, 0) == VISE_OK);
+        CHECK(!shown() && bytes[0x38u] == 2u); // its controller is hidden
+        CHECK(api->settings_page_row_set_int(api->ctx, row_list, 1) == VISE_OK);
+        CHECK(shown() && bytes[0x38u] == 0u);
+        CHECK(follow(api->ctx, row_bool, row_int, 110, 120) == VISE_OK);
+        CHECK(!shown()); // int 105 is outside the range
+        CHECK(follow(api->ctx, row_bool, 0u, 0, 0) == VISE_OK);
+        CHECK(follow(api->ctx, row_int, 0u, 0, 0) == VISE_OK);
+        CHECK(shown() && bytes[0x38u] == 0u);
+
+        runtime.settings_page_rows[slot].live_widget = nullptr;
+        runtime.settings_page_shown_count = 0u;
+    }
+
     int32_t iv = -1;
     float fv = -1.f;
     int32_t ch = -1;
