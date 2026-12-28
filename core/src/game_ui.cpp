@@ -11875,32 +11875,39 @@ bool append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
 // Moves a conversation to the top of the Messages list, where the game shows
 // its own newest texts. The view only learns of rows appended at the end, so,
 // as in the home grid, it sees an empty list and then one append for each row.
-void raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t conv_id)
+// False if the list could not be read, so nothing has moved and a later tick can
+// try again.
+bool raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t conv_id)
 {
+    // Without this notify, rows stay where they are for good.
+    if (!runtime.game.phone_notify_cleared)
+        return true;
     PhoneContactList list{};
-    if (!runtime.game.phone_notify_cleared || !refresh_phone_messenger_list(runtime, thread, list))
-        return;
+    if (!refresh_phone_messenger_list(runtime, thread, list))
+        return false;
     uint32_t index = 0u;
     while (index < list.count && phone_messenger_row(list, index).conv_id != conv_id)
         ++index;
-    if (index == 0u || index >= list.count)
-        return;
+    if (index >= list.count)
+        return false;
+    if (index == 0u)
+        return true;
 
     const auto element = [&list](uint32_t at) {
         return list.storage + phone_array_elements + static_cast<uint64_t>(at) * 8u;
     };
     uint64_t raised = 0u;
     if (!phone_read(element(index), raised) || !raised)
-        return;
+        return false;
     // Nothing allocates between these stores, so the row cannot be collected.
     for (uint32_t i = index; i > 0u; --i) {
         uint64_t above = 0u;
         if (!phone_read(element(i - 1u), above) ||
             !phone_store_item(runtime, list.storage, i, reinterpret_cast<void*>(above)))
-            return;
+            return true;
     }
     if (!phone_store_item(runtime, list.storage, 0u, reinterpret_cast<void*>(raised)))
-        return;
+        return true;
 
     const uint32_t count = list.count;
     uint32_t changes = list.changes;
@@ -11908,23 +11915,24 @@ void raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t
     phone_write(list.list + phone_list_changes, ++changes);
     if (!phone_notify_one(runtime, runtime.game.phone_notify_cleared, list.field)) {
         phone_write(list.list + phone_list_count, count);
-        return;
+        return true;
     }
     for (uint32_t shown = 1u; shown <= count; ++shown) {
         // A notify can allocate, and a collection can move the list.
         if (!refresh_phone_messenger_list(runtime, thread, list))
-            return;
+            return true;
         phone_write(list.list + phone_list_count, shown);
         phone_write(list.list + phone_list_changes, ++changes);
         if (!phone_notify_appended(runtime, list.field)) {
             phone_write(list.list + phone_list_count, count);
-            return;
+            return true;
         }
     }
     char line[120] = {};
     std::snprintf(line, sizeof(line), "game ui phone: messenger row raised id=0x%08X from=%u count=%u",
                   conv_id, index, count);
     report(runtime, line);
+    return true;
 }
 
 void refresh_phone_messenger_row(GameUiRuntime& runtime, const PhoneMessengerRow& row,
@@ -12025,8 +12033,8 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
                 entry.listed_order = 0u;
         }
     }
-    moving->listed_order = moving->text_order;
-    raise_phone_messenger_row(runtime, thread, moving->conv_id);
+    if (raise_phone_messenger_row(runtime, thread, moving->conv_id))
+        moving->listed_order = moving->text_order;
 }
 
 void read_phone_peek_args(void* user)
@@ -12889,7 +12897,7 @@ bool phone_messenger_custom_conv(uint32_t conv_id) noexcept
 // The script opens the chat screen only while one of its own conversations is
 // selected, and drops that selection when a chat closes. Finds the one to give
 // it back while a custom row has the focus: the last it was told about if it is
-// still listed, else a conversation already read.
+// still listed, else a conversation already read. Never another unread one.
 bool phone_messenger_stock_selection(GameUiRuntime& runtime, uint32_t& index,
                                      uint32_t& conv_id) noexcept
 {
@@ -12897,7 +12905,6 @@ bool phone_messenger_stock_selection(GameUiRuntime& runtime, uint32_t& index,
     if (!refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
         return false;
     uint32_t found = 0u;
-    bool found_read = false;
     for (uint32_t i = 0u; i < list.count; ++i) {
         const auto row = phone_messenger_row(list, i);
         if (!row.object || !row.conv_id || phone_messenger_custom_conv(row.conv_id))
@@ -12908,10 +12915,8 @@ bool phone_messenger_stock_selection(GameUiRuntime& runtime, uint32_t& index,
             return true;
         }
         uint8_t unread = 0u;
-        const bool read = phone_read(row.object + messenger_row_unread, unread) && !unread;
-        if (!found || (read && !found_read)) {
+        if (!found && phone_read(row.object + messenger_row_unread, unread) && !unread) {
             found = row.conv_id;
-            found_read = read;
             index = i;
         }
     }

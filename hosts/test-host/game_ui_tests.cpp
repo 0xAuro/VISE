@@ -8355,6 +8355,18 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 7, 100u});
     CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
     CHECK(!peek({focus_lost, 1, target.conv_id})[0]);
+    // An unread conversation of the game's is only given back to a script that
+    // was already on it.
+    const uint8_t stock_unread = row[0x46];
+    row[0x46] = 1u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 7, 100u});
+    runtime.phone_messenger_stock_conv = 0u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{});
+    CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
+    row[0x46] = 0u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
+    row[0x46] = stock_unread;
+    CHECK(peek({focus, 7, 100u}) == Event{focus, 7, 100u});
     // A focus elsewhere is not taken for a conversation.
     CHECK(peek({focus, 3, 4242u}) == Event{focus, 3, 4242u});
     CHECK(runtime.phone_messenger_stock_conv == 100u);
@@ -8419,6 +8431,18 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     g_fake.phone_pool_used = pool_used;
     CHECK(peek() == Event{} && peek() == Event{} && on_top(first.conv_id, target.conv_id));
     CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Nine", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // The list cannot be read when a row should move: a later tick moves it.
+    static uint8_t* moved_rows = nullptr;
+    moved_rows = rows;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Ten", true, 11) == VISE_OK);
+    const auto unmoved = g_fake.phone_cleared_calls;
+    g_fake.phone_lock_hook = +[]() { std::memset(moved_rows + 8, 0, 4u); };
+    CHECK(peek() == Event{} && !g_fake.phone_lock_hook && g_fake.phone_cleared_calls == unmoved);
+    put(rows, 8, 3u);
+    CHECK(on_top(target.conv_id, first.conv_id));
+    CHECK(peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Eleven", true, 22) == VISE_OK);
     CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
     // Reading a conversation, or a new picture, moves nothing.
     const auto redraws = g_fake.phone_cleared_calls;
