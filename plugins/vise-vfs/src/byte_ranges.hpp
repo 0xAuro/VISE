@@ -8,6 +8,8 @@
 
 #include "xml_patch_engine.hpp"
 
+#include <vise/mod_package.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -15,9 +17,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <exception>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -199,11 +204,16 @@ inline char fold_char(char ch) noexcept {
 
 // A relative path inside a known root: `/` or `\` separators, no empty, `.` or `..`
 // segment, no drive, mount prefix or stream name (`:`), no control characters, at
-// most kMaxPathBytes bytes. `out` uses `/` and keeps the author's case.
+// most kMaxPathBytes bytes, valid UTF-8 (a Windows path cannot be built from anything
+// else). `out` uses `/` and keeps the author's case.
 [[nodiscard]] inline bool normalize_relative(std::string_view raw, std::string& out, std::string& error) {
     out.clear();
     if (raw.empty()) {
         error = "empty path";
+        return false;
+    }
+    if (!vise::mod_package::detail::valid_utf8(raw)) {
+        error = "not valid UTF-8";
         return false;
     }
     if (raw.size() > kMaxPathBytes) {
@@ -257,22 +267,60 @@ inline wchar_t fold_wchar(wchar_t ch) noexcept {
 }
 
 // How a path the game opens is compared with a title file: ASCII case fold, `\`
-// separators, without a `\\?\` prefix and without `\.\` steps.
+// separators, without a `\\?\` prefix, with `.` steps dropped and `..` steps
+// applied. The Win32 hooks make the path absolute (GetFullPathNameW) first; this
+// keeps the comparison right for whatever is left.
 [[nodiscard]] inline std::wstring fold_open_path(std::wstring_view path) {
-    std::wstring out;
-    out.reserve(path.size());
+    std::wstring in;
+    in.reserve(path.size());
     for (const wchar_t ch : path) {
-        out.push_back(fold_wchar(ch));
+        in.push_back(fold_wchar(ch));
     }
-    if (out.rfind(L"\\\\?\\", 0) == 0u) {
-        out.erase(0, 4);
+    if (in.rfind(L"\\\\?\\", 0) == 0u) {
+        in.erase(0, 4);
     }
-    for (std::size_t at = 0; at + 2u < out.size();) {
-        if (out[at] == L'\\' && out[at + 1u] == L'.' && out[at + 2u] == L'\\') {
-            out.erase(at, 2);
-        } else {
-            ++at;
+    // Leading separators (root or UNC `\\`) and a drive (`c:`) stay as they are.
+    std::size_t start = 0u;
+    while (start < in.size() && in[start] == L'\\') {
+        ++start;
+    }
+    std::wstring head = in.substr(0, start);
+    bool rooted = start > 0u;
+    if (start == 0u && in.size() >= 2u && in[1] == L':') {
+        head = in.substr(0, 2);
+        start = 2u;
+        rooted = in.size() > 2u && in[2] == L'\\';
+        while (start < in.size() && in[start] == L'\\') {
+            head.push_back(L'\\');
+            ++start;
         }
+    }
+    std::vector<std::wstring_view> segs;
+    const std::wstring_view rest = std::wstring_view(in).substr(start);
+    std::size_t at = 0u;
+    while (at <= rest.size()) {
+        std::size_t end = rest.find(L'\\', at);
+        if (end == std::wstring_view::npos) {
+            end = rest.size();
+        }
+        const std::wstring_view seg = rest.substr(at, end - at);
+        if (seg == L"..") {
+            if (!segs.empty() && segs.back() != L"..") {
+                segs.pop_back();
+            } else if (!rooted) {
+                segs.push_back(seg);
+            }
+        } else if (!seg.empty() && seg != L".") {
+            segs.push_back(seg);
+        }
+        at = end + 1u;
+    }
+    std::wstring out = head;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(L'\\');
+        }
+        out.append(segs[i]);
     }
     return out;
 }
@@ -470,9 +518,96 @@ struct Overlap {
     std::uint64_t size = 0u;
 };
 
+// One declared range of a title file, before overlaps are resolved.
+struct Layer {
+    std::uint64_t offset = 0u;
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    std::uint32_t origin = 0u;
+};
+
 // The ranges of one title file as sorted, non-overlapping pieces.
 class RangeSet {
 public:
+    // Replaces the set with `layers`, given in priority order, lowest first: where
+    // layers overlap the later one wins, exactly as adding them one by one with add()
+    // does, but in one sweep (O(n log n)). Each stretch where a layer hides another is
+    // reported once, as the winner over the layer that would show without it. Empty
+    // layers and layers that would wrap the 64-bit offset are ignored.
+    void build(const std::vector<Layer>& layers, std::vector<Overlap>* overlaps = nullptr) {
+        struct Event {
+            std::uint64_t at;
+            std::size_t layer;
+            bool start;
+        };
+        std::vector<Event> events;
+        events.reserve(layers.size() * 2u);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            const Layer& l = layers[i];
+            if (!l.bytes || l.bytes->empty() ||
+                l.offset > std::numeric_limits<std::uint64_t>::max() - l.bytes->size()) {
+                continue;
+            }
+            events.push_back(Event{l.offset, i, true});
+            events.push_back(Event{l.offset + l.bytes->size(), i, false});
+        }
+        std::sort(events.begin(), events.end(),
+                  [](const Event& a, const Event& b) { return a.at < b.at; });
+        pieces_.clear();
+        std::set<std::size_t> active;
+        std::size_t e = 0u;
+        while (e < events.size()) {
+            const std::uint64_t at = events[e].at;
+            for (; e < events.size() && events[e].at == at; ++e) {
+                if (events[e].start) {
+                    active.insert(events[e].layer);
+                } else {
+                    active.erase(events[e].layer);
+                }
+            }
+            if (active.empty() || e == events.size()) {
+                continue;
+            }
+            const std::uint64_t to = events[e].at;
+            const auto top = active.rbegin();
+            const Layer& w = layers[*top];
+            if (!pieces_.empty() && pieces_.back().origin == w.origin && pieces_.back().bytes == w.bytes &&
+                pieces_.back().end() == at) {
+                pieces_.back().size += to - at;
+            } else {
+                pieces_.push_back(Piece{at, to - at, w.bytes, at - w.offset, w.origin});
+            }
+            if (overlaps != nullptr && active.size() > 1u) {
+                const std::uint32_t hidden = layers[*std::next(top)].origin;
+                if (!overlaps->empty() && overlaps->back().later == w.origin && overlaps->back().earlier == hidden &&
+                    overlaps->back().offset + overlaps->back().size == at) {
+                    overlaps->back().size += to - at;
+                } else {
+                    overlaps->push_back(Overlap{hidden, w.origin, at, to - at});
+                }
+            }
+        }
+    }
+
+    // SHA-256 over the range bytes inside [at, at + size) and where they sit: two
+    // windows with the same digest over the same stock bytes read the same.
+    [[nodiscard]] Sha256 window_digest(std::uint64_t at, std::uint64_t size) const noexcept {
+        Sha256Hasher hasher;
+        const std::uint64_t end = clamp_end(at, size);
+        for (auto it = first_ending_after(at); size != 0u && it != pieces_.end() && it->offset < end; ++it) {
+            const std::uint64_t from = std::max(it->offset, at);
+            const std::uint64_t to = std::min(it->end(), end);
+            std::array<std::uint8_t, 16> where{};
+            for (std::size_t i = 0; i < 8u; ++i) {
+                where[i] = static_cast<std::uint8_t>((from - at) >> (8u * i));
+                where[8u + i] = static_cast<std::uint8_t>((to - from) >> (8u * i));
+            }
+            hasher.update(where.data(), where.size());
+            hasher.update(it->bytes->data() + static_cast<std::size_t>(it->bytes_at + (from - it->offset)),
+                          static_cast<std::size_t>(to - from));
+        }
+        return hasher.finish();
+    }
+
     // Adds `bytes` at `offset`. Where it overlaps what is there, the new range wins: add
     // ranges in priority order, lowest first. Empty ranges and ranges that would wrap
     // the 64-bit offset are ignored and return false.
@@ -581,6 +716,7 @@ private:
 
 struct TitleFile {
     std::string rel;              // as first declared, `/` separators
+    std::vector<Layer> layers;    // as loaded, lowest priority first; `ranges` is built from them
     std::string key;              // fold_key(rel)
     std::wstring open_suffix;     // `\` + rel, folded as fold_open_path() folds
     std::filesystem::path path;   // title root / rel
@@ -709,6 +845,24 @@ inline std::wstring folded_wide(const std::filesystem::path& p) {
     return true;
 }
 
+// `data_path` (= `dir` / `rel`) has no symbolic link or reparse point on the way
+// down from `dir`, and once resolved it is still inside `dir`.
+[[nodiscard]] inline bool contained_data_file(const std::filesystem::path& dir, std::string_view rel,
+                                              const std::filesystem::path& data_path) {
+    if (vise::mod_package::is_link_or_reparse_point(dir)) {
+        return false;
+    }
+    std::filesystem::path walk = dir;
+    for (const auto& part : utf8_path(rel)) {
+        walk /= part;
+        if (vise::mod_package::is_link_or_reparse_point(walk)) {
+            return false;
+        }
+    }
+    std::string reason;
+    return vise::mod_package::contained_regular_file(data_path, dir, reason);
+}
+
 [[nodiscard]] inline bool read_at(const std::filesystem::path& p, std::uint64_t offset, std::size_t size,
                                   std::vector<std::uint8_t>& out) {
     out.assign(size, 0u);
@@ -794,87 +948,97 @@ inline std::wstring folded_wide(const std::filesystem::path& p) {
                 ++report.skipped;
                 report.note(where + why + "; skipped");
             };
-            if (title_root.empty()) {
-                skip("no game folder found");
-                continue;
-            }
-            std::uint64_t data_size = 0u;
-            const std::filesystem::path data_path = pkg.dir / detail::utf8_path(decl.data);
-            if (!detail::plain_file(data_path, data_size, false)) {
-                skip("data file " + decl.data + " is missing or not a plain file");
-                continue;
-            }
-            if (data_size == 0u || data_size > kMaxRangeBytes) {
-                skip("data file " + decl.data + " is empty or larger than 64 MiB");
-                continue;
-            }
-            if (report.bytes + data_size > kMaxTotalBytes) {
-                skip("range budget (512 MiB) full");
-                continue;
-            }
-            const std::filesystem::path title_path = title_root / detail::utf8_path(decl.file);
-            std::uint64_t title_size = 0u;
-            if (!detail::plain_file(title_path, title_size, true)) {
-                skip("title file not found");
-                continue;
-            }
-            if (decl.offset > title_size || data_size > title_size - decl.offset) {
-                skip("offset " + std::to_string(decl.offset) + " + " + std::to_string(data_size) +
-                     " bytes runs past the end of the title file (" + std::to_string(title_size) + " bytes)");
-                continue;
-            }
-            if (!decl.expect.empty() && decl.expect.size() != data_size) {
-                skip("expect has " + std::to_string(decl.expect.size()) + " bytes, the data file " +
-                     std::to_string(data_size));
-                continue;
-            }
-            if (!decl.expect.empty() || decl.has_expect_sha256) {
-                std::vector<std::uint8_t> stock;
-                if (!detail::read_at(title_path, decl.offset, static_cast<std::size_t>(data_size), stock)) {
-                    skip("stock bytes could not be read");
+            try {
+                if (title_root.empty()) {
+                    skip("no game folder found");
                     continue;
                 }
-                if (!stock_matches(decl, stock)) {
-                    skip("the title file differs from what the range expects (sha256 of the stock range " +
-                         to_hex(sha256(stock)) + ")");
+                std::uint64_t data_size = 0u;
+                const std::filesystem::path data_path = pkg.dir / detail::utf8_path(decl.data);
+                if (!detail::contained_data_file(pkg.dir, decl.data, data_path) ||
+                    !detail::plain_file(data_path, data_size, false)) {
+                    skip("data file " + decl.data + " is missing, not a plain file, or reached through a link");
                     continue;
                 }
-            }
-            auto bytes = std::make_shared<std::vector<std::uint8_t>>();
-            if (!detail::read_at(data_path, 0u, static_cast<std::size_t>(data_size), *bytes)) {
-                skip("data file " + decl.data + " could not be read");
-                continue;
-            }
-            const std::string key = fold_key(decl.file);
-            TitleFile* file = nullptr;
-            for (TitleFile& f : snap->files) {
-                if (f.key == key) {
-                    file = &f;
-                    break;
+                if (data_size == 0u || data_size > kMaxRangeBytes) {
+                    skip("data file " + decl.data + " is empty or larger than 64 MiB");
+                    continue;
                 }
+                if (report.bytes + data_size > kMaxTotalBytes) {
+                    skip("range budget (512 MiB) full");
+                    continue;
+                }
+                const std::filesystem::path title_path = title_root / detail::utf8_path(decl.file);
+                std::uint64_t title_size = 0u;
+                if (!detail::plain_file(title_path, title_size, true)) {
+                    skip("title file not found");
+                    continue;
+                }
+                if (decl.offset > title_size || data_size > title_size - decl.offset) {
+                    skip("offset " + std::to_string(decl.offset) + " + " + std::to_string(data_size) +
+                         " bytes runs past the end of the title file (" + std::to_string(title_size) + " bytes)");
+                    continue;
+                }
+                if (!decl.expect.empty() && decl.expect.size() != data_size) {
+                    skip("expect has " + std::to_string(decl.expect.size()) + " bytes, the data file " +
+                         std::to_string(data_size));
+                    continue;
+                }
+                if (!decl.expect.empty() || decl.has_expect_sha256) {
+                    std::vector<std::uint8_t> stock;
+                    if (!detail::read_at(title_path, decl.offset, static_cast<std::size_t>(data_size), stock)) {
+                        skip("stock bytes could not be read");
+                        continue;
+                    }
+                    if (!stock_matches(decl, stock)) {
+                        skip("the title file differs from what the range expects (sha256 of the stock range " +
+                             to_hex(sha256(stock)) + ")");
+                        continue;
+                    }
+                }
+                auto bytes = std::make_shared<std::vector<std::uint8_t>>();
+                if (!detail::read_at(data_path, 0u, static_cast<std::size_t>(data_size), *bytes)) {
+                    skip("data file " + decl.data + " could not be read");
+                    continue;
+                }
+                const std::string key = fold_key(decl.file);
+                TitleFile* file = nullptr;
+                for (TitleFile& f : snap->files) {
+                    if (f.key == key) {
+                        file = &f;
+                        break;
+                    }
+                }
+                if (file == nullptr) {
+                    TitleFile f;
+                    f.rel = decl.file;
+                    f.key = key;
+                    f.path = title_path;
+                    f.open_full = detail::folded_wide(title_path);
+                    f.open_suffix = L"\\" + detail::folded_wide(detail::utf8_path(decl.file));
+                    f.size = title_size;
+                    snap->files.push_back(std::move(f));
+                    file = &snap->files.back();
+                }
+                const auto origin = static_cast<std::uint32_t>(snap->origins.size());
+                snap->origins.push_back(Origin{pkg.id, decl.index, decl.data});
+                file->layers.push_back(Layer{decl.offset, std::move(bytes), origin});
+                report.bytes += data_size;
+                ++report.loaded;
+            } catch (const std::exception& ex) {
+                skip(std::string("could not be loaded (") + ex.what() + ")");
             }
-            if (file == nullptr) {
-                TitleFile f;
-                f.rel = decl.file;
-                f.key = key;
-                f.path = title_path;
-                f.open_full = detail::folded_wide(title_path);
-                f.open_suffix = L"\\" + detail::folded_wide(detail::utf8_path(decl.file));
-                f.size = title_size;
-                snap->files.push_back(std::move(f));
-                file = &snap->files.back();
-            }
-            const auto origin = static_cast<std::uint32_t>(snap->origins.size());
-            snap->origins.push_back(Origin{pkg.id, decl.index, decl.data});
-            overlaps.clear();
-            (void)file->ranges.add(decl.offset, std::move(bytes), origin, &overlaps);
-            for (const Overlap& o : overlaps) {
-                ++report.overlaps;
-                report.note(file->rel + " bytes " + std::to_string(o.offset) + "-" + std::to_string(o.offset + o.size) +
-                            ": " + snap->describe(o.later) + " wins over " + snap->describe(o.earlier));
-            }
-            report.bytes += data_size;
-            ++report.loaded;
+        }
+    }
+    for (TitleFile& file : snap->files) {
+        overlaps.clear();
+        file.ranges.build(file.layers, &overlaps);
+        file.layers.clear();
+        file.layers.shrink_to_fit();
+        for (const Overlap& o : overlaps) {
+            ++report.overlaps;
+            report.note(file.rel + " bytes " + std::to_string(o.offset) + "-" + std::to_string(o.offset + o.size) +
+                        ": " + snap->describe(o.later) + " wins over " + snap->describe(o.earlier));
         }
     }
     std::sort(snap->files.begin(), snap->files.end(),

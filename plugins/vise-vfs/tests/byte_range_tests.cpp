@@ -235,6 +235,125 @@ void test_open_path_match() {
     snap.excluded.push_back(L"d:\\runner\\mods\\");
     check(snap.match_open_path(L"D:\\Runner\\mods\\g\\x64\\a.rpf") == nullptr, "loose override under mods/");
     check(snap.match_open_path(L"D:\\Runner\\modsx\\x64\\a.rpf") == &snap.files[0], "only below the folder");
+    check(snap.match_open_path(L"D:\\Runner\\game\\..\\mods\\g\\x64\\a.rpf") == nullptr,
+          "dot-dot into an excluded folder");
+    check(snap.match_open_path(L"D:\\Runner\\mods\\..\\game\\x64\\a.rpf") == &snap.files[0],
+          "dot-dot out of an excluded folder");
+    check(snap.match_open_path(L"D:\\Game\\x64\\..\\x64\\a.rpf") == &snap.files[0], "dot-dot inside the path");
+}
+
+void test_fold_open_path() {
+    check(br::fold_open_path(L"C:\\A\\..\\..\\b") == L"c:\\b", "dot-dot stops at the root");
+    check(br::fold_open_path(L"..\\a\\.\\b") == L"..\\a\\b", "relative dot-dot kept");
+    check(br::fold_open_path(L"\\\\server\\share\\x\\..\\y") == L"\\\\server\\share\\y", "UNC path");
+    check(br::fold_open_path(L"\\\\?\\C:\\Game\\.\\A.rpf") == L"c:\\game\\a.rpf", "long prefix");
+    check(br::fold_open_path(L"c:a\\b") == L"c:a\\b", "drive-relative path");
+}
+
+void test_utf8_paths() {
+    std::string out;
+    std::string error;
+    check(!br::normalize_relative(std::string("x64/\xC3\x28.rpf"), out, error) && error == "not valid UTF-8",
+          "invalid UTF-8 path refused");
+    check(!br::normalize_relative(std::string("x64/\xED\xA0\x80.rpf"), out, error), "surrogate refused");
+    check(br::normalize_relative("x64/caf\xC3\xA9.rpf", out, error) && out == "x64/caf\xC3\xA9.rpf",
+          "valid UTF-8 path kept");
+    const auto r = br::parse_manifest(manifest_with("{\"file\":\"a\xFF.rpf\",\"offset\":0,\"data\":\"b\"}"));
+    check(!r.ok && r.error.find("not valid UTF-8") != std::string::npos, "manifest with invalid UTF-8 rejected");
+}
+
+void test_build_matches_add() {
+    // Pseudo-random layers: build() must give the same bytes as add() one by one.
+    std::uint32_t seed = 12345u;
+    const auto next = [&seed](std::uint32_t mod) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 8) % mod;
+    };
+    for (int round = 0; round < 50; ++round) {
+        std::vector<br::Layer> layers;
+        br::RangeSet by_add;
+        const std::uint32_t count = 1u + next(12u);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint64_t offset = next(200u);
+            const auto size = static_cast<std::size_t>(1u + next(40u));
+            auto bytes = std::make_shared<std::vector<std::uint8_t>>(size);
+            for (std::size_t k = 0; k < size; ++k) {
+                (*bytes)[k] = static_cast<std::uint8_t>(i * 16u + k);
+            }
+            layers.push_back(br::Layer{offset, bytes, i});
+            (void)by_add.add(offset, bytes, i);
+        }
+        br::RangeSet built;
+        built.build(layers);
+        std::vector<std::uint8_t> a(256u, 0xEEu);
+        std::vector<std::uint8_t> b(256u, 0xEEu);
+        (void)by_add.splice(0u, a);
+        (void)built.splice(0u, b);
+        check(a == b, "build() and add() give the same bytes");
+        check(built.covered_bytes() == by_add.covered_bytes(), "build() and add() cover the same bytes");
+        bool sorted = true;
+        for (std::size_t k = 1; k < built.pieces().size(); ++k) {
+            sorted = sorted && built.pieces()[k - 1].end() <= built.pieces()[k].offset;
+        }
+        check(sorted, "built pieces sorted and apart");
+    }
+
+    // Three layers over one stretch: the report names the winner over the next one down.
+    br::RangeSet stack;
+    std::vector<br::Overlap> overlaps;
+    stack.build({{0u, bytes_of(10u, 1u), 0u}, {0u, bytes_of(10u, 2u), 1u}, {5u, bytes_of(10u, 3u), 2u}}, &overlaps);
+    check(stack.pieces().size() == 2u && stack.pieces()[0].origin == 1u && stack.pieces()[0].size == 5u &&
+              stack.pieces()[1].origin == 2u && stack.pieces()[1].offset == 5u && stack.pieces()[1].size == 10u,
+          "stacked layers resolved");
+    check(overlaps.size() == 2u && overlaps[0].later == 1u && overlaps[0].earlier == 0u && overlaps[0].size == 5u &&
+              overlaps[1].later == 2u && overlaps[1].earlier == 1u && overlaps[1].offset == 5u &&
+              overlaps[1].size == 5u,
+          "one overlap per stretch, against the layer it hides");
+
+    // Adjacent stretches of one layer stay one piece.
+    br::RangeSet split;
+    split.build({{0u, bytes_of(30u, 1u), 0u}, {10u, bytes_of(5u, 2u), 1u}, {10u, bytes_of(5u, 3u), 2u}});
+    check(split.pieces().size() == 3u && split.pieces()[2].bytes_at == 15u, "remnant after the stack");
+}
+
+void test_window_digest() {
+    br::RangeSet one;
+    br::RangeSet same;
+    br::RangeSet moved;
+    (void)one.add(10u, bytes_of(4u, 7u), 0u);
+    (void)same.add(10u, bytes_of(4u, 7u), 5u);
+    (void)moved.add(11u, bytes_of(4u, 7u), 0u);
+    check(one.window_digest(0u, 64u) == same.window_digest(0u, 64u), "same bytes, same digest");
+    check(one.window_digest(0u, 64u) != moved.window_digest(0u, 64u), "moved range, other digest");
+    check(one.window_digest(0u, 64u) != one.window_digest(1u, 64u), "other window start, other digest");
+    check(one.window_digest(20u, 8u) == br::RangeSet{}.window_digest(20u, 8u), "window without ranges");
+}
+
+void test_data_links() {
+    const auto root = make_root("links");
+    const auto game = root / "game";
+    write_file(game / "a.rpf", "0123456789");
+    write_file(root / "outside" / "payload.bin", "XX");
+    const auto ranges = root / "packages" / "lnk" / "ranges";
+    write_file(ranges / "ranges.json", manifest_with(R"(
+        {"file":"a.rpf","offset":0,"data":"link/payload.bin"},
+        {"file":"a.rpf","offset":4,"data":"direct.bin"})"));
+    write_file(ranges / "direct.bin", "YY");
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(root / "outside", ranges / "link", ec);
+    if (ec) {
+        std::fprintf(stderr, "note: no symlinks here (%s); link case not run\n", ec.message().c_str());
+    } else {
+        br::LoadReport report;
+        const auto snap = br::load({{"lnk", ranges}}, game, report);
+        check(report.loaded == 1u && report.skipped == 1u, "data behind a linked folder skipped");
+        check(!report.messages.empty() && report.messages[0].find("reached through a link") != std::string::npos,
+              "link skip reason");
+        const br::TitleFile* a = snap->find_key("a.rpf");
+        check(a != nullptr && a->ranges.covered_bytes() == 2u && a->ranges.pieces()[0].offset == 4u,
+              "only the direct range loaded");
+    }
+    std::filesystem::remove_all(root, ec);
 }
 
 void test_load() {
@@ -259,7 +378,7 @@ void test_load() {
     // Package "bbb" (loads later) overlaps bytes 12..20 and wins there.
     write_file(pkgs / "bbb" / "ranges" / "two.bin", "22222222");
     write_file(pkgs / "bbb" / "ranges" / "ranges.json", manifest_with(R"(
-        {"file":"X64\\Audio\\BANK.rpf","offset":"0xC","data":"two.bin",
+        {"file":"x64\\audio\\bank.rpf","offset":"0xC","data":"two.bin",
          "expect_sha256":"0000000000000000000000000000000000000000000000000000000000000000"},
         {"file":"x64/audio/bank.rpf","offset":12,"data":"two.bin"},
         {"file":"other.rpf","offset":2,"data":"two.bin"})"));
@@ -281,6 +400,13 @@ void test_load() {
     check(report.overlaps == 1u, "one overlap");
     check(report.files == 2u && snap->files.size() == 2u, "two title files");
     check(report.messages.size() == 7u, "a message per skip, overlap and rejected manifest");
+    bool sha_reason = false;
+    for (const std::string& m : report.messages) {
+        if (m.rfind("bbb ranges[0] x64/audio/bank.rpf: the title file differs from what the range expects", 0) == 0u) {
+            sha_reason = true;
+        }
+    }
+    check(sha_reason, "the sha256 range is skipped for its stock bytes, not a missing file");
     const br::TitleFile* bank = snap->find_key("x64/audio/bank.rpf");
     check(bank != nullptr, "bank found by key");
     if (bank != nullptr) {
@@ -327,7 +453,12 @@ int main() {
     test_overlaps();
     test_splice_windows();
     test_open_path_match();
+    test_fold_open_path();
+    test_utf8_paths();
+    test_build_matches_add();
+    test_window_digest();
     test_load();
+    test_data_links();
     std::printf("vise_vfs_byte_range_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
