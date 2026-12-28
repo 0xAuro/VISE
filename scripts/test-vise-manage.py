@@ -423,6 +423,7 @@ class ViseManageTests(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         official = (
+            "plugins/locales/ar.json",
             "plugins/locales/de.json",
             "plugins/locales/es.json",
             "plugins/locales/fr.json",

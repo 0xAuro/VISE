@@ -21,9 +21,79 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <bit>
+#if __has_include(<icu.h>)
+#include <icu.h>
+#endif
 #endif
 
 namespace vise_menu {
+
+bool contains_arabic(std::string_view text) noexcept {
+    // UTF-8 lead bytes for U+0600..U+06FF.
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead >= 0xD8 && lead <= 0xDB) return true;
+    }
+    return false;
+}
+
+std::string arabic_visual_line(std::string_view text) {
+#if defined(_WIN32) && __has_include(<icu.h>)
+    // Load the system ICU only when Arabic is drawn. Older Wine environments
+    // without ICU must still be able to load the menu and other locales.
+    if (text.empty() || text.size() > 65536) return std::string(text);
+    static const auto icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!icu) return std::string(text);
+    static const auto shape = std::bit_cast<decltype(&u_shapeArabic)>(GetProcAddress(icu, "u_shapeArabic"));
+    static const auto open = std::bit_cast<decltype(&ubidi_open)>(GetProcAddress(icu, "ubidi_open"));
+    static const auto close = std::bit_cast<decltype(&ubidi_close)>(GetProcAddress(icu, "ubidi_close"));
+    static const auto set = std::bit_cast<decltype(&ubidi_setPara)>(GetProcAddress(icu, "ubidi_setPara"));
+    static const auto reorder = std::bit_cast<decltype(&ubidi_writeReordered)>(GetProcAddress(icu, "ubidi_writeReordered"));
+    if (!shape || !open || !close || !set || !reorder) return std::string(text);
+
+    const int capacity = static_cast<int>(text.size());
+    std::wstring input(capacity, 0);
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), capacity, input.data(), capacity);
+    if (length <= 0) return std::string(text);
+    // Keep a number and its Latin unit together (e.g. 125 km/h). The
+    // directional mark is removed by ICU before glyphs reach ImGui.
+    std::vector<UChar> logical;
+    const std::wstring_view line(input.data(), length);
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] >= L'0' && line[i] <= L'9' && (!i || line[i - 1] == L' ')) {
+            const auto end = line.find_first_not_of(L"0123456789.,", i);
+            if (end != line.npos && end + 1 < line.size() && line[end] == L' ' &&
+                ((line[end + 1] >= L'a' && line[end + 1] <= L'z') ||
+                 (line[end + 1] >= L'A' && line[end + 1] <= L'Z'))) {
+                logical.push_back(0x200E);
+            }
+        }
+        logical.push_back(line[i]);
+    }
+    const int units = static_cast<int>(logical.size());
+    std::vector<UChar> joined(units);
+    UErrorCode status = U_ZERO_ERROR;
+    const int count = shape(logical.data(), units, joined.data(), units, U_SHAPE_LETTERS_SHAPE, &status);
+    if (U_FAILURE(status)) return std::string(text);
+    auto* bidi = open();
+    if (!bidi) return std::string(text);
+    set(bidi, joined.data(), count, UBIDI_DEFAULT_RTL, nullptr, &status);
+    const int n = reorder(bidi, logical.data(), units, UBIDI_DO_MIRRORING | UBIDI_REMOVE_BIDI_CONTROLS, &status);
+    close(bidi);
+    if (U_SUCCESS(status) && n > 0 && n <= length) {
+        std::copy_n(logical.begin(), n, input.begin());
+        std::string output(static_cast<std::size_t>(n) * 3u, '\0');
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, input.data(), n, output.data(),
+                                              static_cast<int>(output.size()), nullptr, nullptr);
+        if (bytes > 0) {
+            output.resize(bytes);
+            return output;
+        }
+    }
+#endif
+    return std::string(text);
+}
 
 namespace {
 
@@ -244,6 +314,7 @@ std::string default_display_name_for_code(std::string_view code) {
     if (code == "pt-BR") return "Português (BR)";
     if (code == "it")    return "Italiano";
     if (code == "pl")    return "Polski";
+    if (code == "ar")    return "العربية";
     if (code == "tr")    return "Türkçe";
     if (code == "vi")    return "Tiếng Việt";
     return std::string(code);
@@ -2288,7 +2359,15 @@ constexpr std::pair<std::string_view, std::string_view> kVietnameseSaveWarnings[
      "Đã yêu cầu lưu cốt truyện khi đang cải trang. Hãy khôi phục nhân vật chính trước khi lưu lại."},
 };
 
+constexpr std::pair<std::string_view, std::string_view> kArabicSaveWarnings[] = {
+    {"NPC disguise active. Restore your original protagonist before saving.",
+     "أنت متنكر بشخصية أخرى. استعد شخصيتك الأصلية قبل الحفظ."},
+    {"Story save submitted while disguised. Restore your protagonist before saving again.",
+     "أرسلت طلب حفظ القصة أثناء التنكر. استعد شخصيتك الأصلية قبل الحفظ مجددا."},
+};
+
 std::span<const std::pair<std::string_view, std::string_view>> builtin_save_warnings(std::string_view code) noexcept {
+    if (code == "ar") return kArabicSaveWarnings;
     if (code == "ko-KR") return kKoreanSaveWarnings;
     if (code == "vi") return kVietnameseSaveWarnings;
     return {};

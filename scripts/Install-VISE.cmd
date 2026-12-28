@@ -2209,6 +2209,7 @@ function Get-InPlaceFallbackFiles {
         'plugins/.disabled/hello.asi',
         'plugins/.disabled/vise-console.asi',
         'plugins/locales/README.txt',
+        'plugins/locales/ar.json',
         'plugins/locales/de.json',
         'plugins/locales/es.json',
         'plugins/locales/fr.json',
