@@ -883,7 +883,15 @@ void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::P
         rt.title_root = find_title_root(rt);
     }
     br::LoadReport report;
-    auto snap = br::load(roots, rt.title_root, report, {rt.mods_dir, rt.packages_dir});
+    std::shared_ptr<const br::Snapshot> snap;
+    try {
+        snap = br::load(roots, rt.title_root, report, {rt.mods_dir, rt.packages_dir});
+    } catch (const std::exception& ex) {
+        // Keep the ranges that were active; the rest of vise-vfs carries on.
+        log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] byte ranges (") + label +
+                                            "): loading failed (" + ex.what() + "); ranges unchanged");
+        return;
+    }
     const bool problems = report.skipped > 0u || report.bad_manifests > 0u;
     log_msg(rt.host, problems ? VISE_LOG_WARN : VISE_LOG_INFO, br::format_summary(report, label));
     for (const std::string& message : report.messages) {

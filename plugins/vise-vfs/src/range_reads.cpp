@@ -126,17 +126,20 @@ bool set_slot(void** slot, void* function) noexcept {
     return true;
 }
 
-// Reading a title file for the stock bytes of a window. vise-vfs' own handles, opened
-// read-only and shared, never through the hooked imports.
-bool read_stock_window(const br::TitleFile& file, std::uint64_t at, std::span<std::uint8_t> out) noexcept {
-    const HANDLE h = CreateFileW(file.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+// The stock bytes of a window, read from the file at `path` (the one the title
+// opened) through vise-vfs' own handle: read-only, shared, never through the hooked
+// imports. False when that file no longer has the title file's size.
+bool read_stock_window(const std::wstring& path, std::uint64_t expected_size, std::uint64_t at,
+                       std::span<std::uint8_t> out) noexcept {
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) != 0 && static_cast<std::uint64_t>(size.QuadPart) == expected_size;
     std::size_t done = 0u;
-    bool ok = true;
-    while (done < out.size()) {
+    while (ok && done < out.size()) {
         OVERLAPPED place{};
         const std::uint64_t pos = at + done;
         place.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFu);
@@ -154,11 +157,45 @@ bool read_stock_window(const br::TitleFile& file, std::uint64_t at, std::span<st
     return ok;
 }
 
+std::string narrow(const wchar_t* path) {
+    std::string out;
+    if (path == nullptr) {
+        return out;
+    }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+    if (n > 1) {
+        out.resize(static_cast<std::size_t>(n));
+        WideCharToMultiByte(CP_UTF8, 0, path, -1, out.data(), n, nullptr, nullptr);
+        out.pop_back();
+    }
+    return out;
+}
+
+// `path` made absolute against the current directory, with `.` and `..` applied,
+// as Windows itself resolves it when it opens the file. The path as given when
+// that fails.
+std::wstring full_path(const wchar_t* path) {
+    std::wstring out(MAX_PATH, L'\0');
+    for (int tries = 0; tries < 2; ++tries) {
+        const DWORD n = GetFullPathNameW(path, static_cast<DWORD>(out.size()), out.data(), nullptr);
+        if (n == 0u) {
+            break;
+        }
+        if (n < out.size()) {
+            out.resize(n);
+            return out;
+        }
+        out.assign(n, L'\0');
+    }
+    return std::wstring(path);
+}
+
 // ---- Win32 file imports ---------------------------------------------------------------------
 
 using CreateFn = decltype(&CreateFileW);
 using ReadFn = decltype(&ReadFile);
 using CloseFn = decltype(&CloseHandle);
+using CancelFn = decltype(&CancelIoEx);
 
 struct Import {
     std::array<void**, 4> slots{};
@@ -245,9 +282,11 @@ struct ModuleHooks {
     Import create;
     Import read;
     Import close;
+    Import cancel;  // CancelIoEx, when the module imports it
     std::atomic<CreateFn> o_create{nullptr};
     std::atomic<ReadFn> o_read{nullptr};
     std::atomic<CloseFn> o_close{nullptr};
+    std::atomic<CancelFn> o_cancel{nullptr};
     bool uses_ports = false;
     bool installed = false;
 };
@@ -256,83 +295,114 @@ std::array<ModuleHooks, kModules> g_modules;
 std::mutex g_install_mx;
 std::atomic<bool> g_file_hooks{false};
 
-struct OpenRanged {
-    std::string key;
+// Every read-only handle the hooked modules open while the hooks are in, with its full
+// path. Which title file (if any) a handle reads is decided at its first read after
+// each change of the ranges, so a Rescan that adds ranges reaches files already open.
+struct OpenFile {
+    std::wstring path;
     bool overlapped = false;
+    bool port_module = false;
+    std::uint64_t generation = ~std::uint64_t{0};  // ranges generation `key` was decided for
+    std::string key;                               // title file, empty for none
 };
+constexpr std::size_t kMaxTrackedHandles = 65536u;
 std::shared_mutex g_handles_mx;
-std::unordered_map<HANDLE, OpenRanged> g_handles;
+std::unordered_map<HANDLE, OpenFile> g_handles;
 std::atomic<std::size_t> g_handle_count{0u};
 
-bool ranged_handle(HANDLE file, OpenRanged& out) noexcept {
-    if (g_handle_count.load(std::memory_order_acquire) == 0u) {
-        return false;
-    }
-    try {
-        const std::shared_lock lock(g_handles_mx);
-        const auto it = g_handles.find(file);
-        if (it == g_handles.end()) {
-            return false;
-        }
-        out = it->second;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-std::string narrow(const wchar_t* path) {
-    std::string out;
-    if (path == nullptr) {
-        return out;
-    }
-    const int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
-    if (n > 1) {
-        out.resize(static_cast<std::size_t>(n));
-        WideCharToMultiByte(CP_UTF8, 0, path, -1, out.data(), n, nullptr, nullptr);
-        out.pop_back();
-    }
-    return out;
-}
-
 void note_open(HANDLE file, const wchar_t* path, DWORD flags, bool uses_ports) noexcept {
-    if (!g_have_ranges.load(std::memory_order_acquire)) {
-        return;
-    }
     try {
-        const auto snap = snapshot();
-        if (!snap || snap->empty()) {
+        OpenFile entry{full_path(path), (flags & FILE_FLAG_OVERLAPPED) != 0u, uses_ports, ~std::uint64_t{0}, {}};
+        const std::unique_lock lock(g_handles_mx);
+        if (g_handles.size() >= kMaxTrackedHandles && g_handles.find(file) == g_handles.end()) {
+            log_once("handles", {}, "[vise-vfs] byte ranges: more than 65536 files open; files opened from now "
+                                    "on are read stock");
             return;
         }
-        const br::TitleFile* const tf = snap->match_open_path(path);
-        if (tf == nullptr) {
-            return;
-        }
-        LARGE_INTEGER size{};
-        if (GetFileSizeEx(file, &size) == 0 || static_cast<std::uint64_t>(size.QuadPart) != tf->size) {
-            log_once("size", tf->key,
-                     "[vise-vfs] byte ranges: " + narrow(path) + " is not the size " + tf->rel +
-                         " had when the ranges were loaded; its reads are not changed");
-            return;
-        }
-        const bool overlapped = (flags & FILE_FLAG_OVERLAPPED) != 0u;
-        if (overlapped && uses_ports) {
-            log_once("port", tf->key,
-                     "[vise-vfs] byte ranges: " + tf->rel +
-                         " is opened for reads that may finish at a completion port, which is not supported; "
-                         "its reads are not changed");
-            return;
-        }
-        {
-            const std::unique_lock lock(g_handles_mx);
-            g_handles.insert_or_assign(file, OpenRanged{tf->key, overlapped});
-            g_handle_count.store(g_handles.size(), std::memory_order_release);
-        }
-        log_once("open", tf->key, "[vise-vfs] byte ranges: serving " + tf->rel + " to " + narrow(path));
+        g_handles.insert_or_assign(file, std::move(entry));
+        g_handle_count.store(g_handles.size(), std::memory_order_release);
     } catch (...) {
         // Out of memory: this handle reads the stock file.
     }
 }
+
+// The title file `file` reads under the ranges of `generation`, or nullptr.
+const br::TitleFile* ranged_file(HANDLE file, const br::Snapshot& snap, std::uint64_t generation,
+                                 bool& overlapped) noexcept {
+    try {
+        OpenFile copy;
+        {
+            const std::shared_lock lock(g_handles_mx);
+            const auto it = g_handles.find(file);
+            if (it == g_handles.end()) {
+                return nullptr;
+            }
+            overlapped = it->second.overlapped;
+            if (it->second.generation == generation) {
+                return it->second.key.empty() ? nullptr : snap.find_key(it->second.key);
+            }
+            copy = it->second;
+        }
+        const br::TitleFile* tf = snap.match_open_path(copy.path);
+        if (tf != nullptr) {
+            LARGE_INTEGER size{};
+            if (GetFileSizeEx(file, &size) == 0 || static_cast<std::uint64_t>(size.QuadPart) != tf->size) {
+                log_once("size", tf->key,
+                         "[vise-vfs] byte ranges: " + narrow(copy.path.c_str()) + " is not the size " + tf->rel +
+                             " had when the ranges were loaded; its reads are not changed");
+                tf = nullptr;
+            } else if (copy.overlapped && copy.port_module) {
+                log_once("port", tf->key,
+                         "[vise-vfs] byte ranges: " + tf->rel +
+                             " is opened for reads that may finish at a completion port, which is not supported; "
+                             "its reads are not changed");
+                tf = nullptr;
+            } else {
+                log_once("open", tf->key,
+                         "[vise-vfs] byte ranges: serving " + tf->rel + " to " + narrow(copy.path.c_str()));
+            }
+        }
+        {
+            const std::unique_lock lock(g_handles_mx);
+            if (const auto it = g_handles.find(file); it != g_handles.end()) {
+                it->second.generation = generation;
+                it->second.key = tf != nullptr ? tf->key : std::string{};
+            }
+        }
+        return tf;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// Ranged overlapped reads run under an OVERLAPPED of vise-vfs. A CancelIoEx that names
+// the caller's structure is passed on with ours, so it still cancels that one read.
+std::mutex g_pending_mx;
+std::unordered_map<const OVERLAPPED*, OVERLAPPED*> g_pending;
+
+struct PendingRead {
+    const OVERLAPPED* caller = nullptr;
+    bool registered = false;
+    PendingRead(const OVERLAPPED* place, OVERLAPPED* mine) noexcept : caller(place) {
+        try {
+            const std::lock_guard lock(g_pending_mx);
+            g_pending.insert_or_assign(place, mine);
+            registered = true;
+        } catch (...) {
+        }
+    }
+    ~PendingRead() noexcept {
+        if (registered) {
+            try {
+                const std::lock_guard lock(g_pending_mx);
+                g_pending.erase(caller);
+            } catch (...) {
+            }
+        }
+    }
+    PendingRead(const PendingRead&) = delete;
+    PendingRead& operator=(const PendingRead&) = delete;
+};
 
 // A stock read that has ended when this returns, on either kind of handle.
 BOOL read_stock(ReadFn original, CloseFn close, bool overlapped, HANDLE file, LPVOID out, DWORD bytes, DWORD& got,
@@ -348,9 +418,13 @@ BOOL read_stock(ReadFn original, CloseFn close, bool overlapped, HANDLE file, LP
     if (mine.hEvent == nullptr) {
         return FALSE;
     }
-    BOOL ok = original(file, out, bytes, nullptr, &mine);
-    if (ok || GetLastError() == ERROR_IO_PENDING) {
-        ok = GetOverlappedResult(file, &mine, &got, TRUE);
+    BOOL ok = FALSE;
+    {
+        const PendingRead pending(place, &mine);
+        ok = original(file, out, bytes, nullptr, &mine);
+        if (ok || GetLastError() == ERROR_IO_PENDING) {
+            ok = GetOverlappedResult(file, &mine, &got, TRUE);
+        }
     }
     const DWORD error = GetLastError();
     close(mine.hEvent);
@@ -399,21 +473,40 @@ BOOL WINAPI close_handle(HANDLE object) noexcept {
 }
 
 template <std::size_t M>
+BOOL WINAPI cancel_io_ex(HANDLE file, LPOVERLAPPED place) noexcept {
+    const Inside inside;
+    const CancelFn original = g_modules[M].o_cancel.load(std::memory_order_acquire);
+    if (place != nullptr) {
+        try {
+            // Held across the call: the read cannot drop its structure meanwhile.
+            const std::lock_guard lock(g_pending_mx);
+            if (const auto it = g_pending.find(place); it != g_pending.end()) {
+                return original(file, it->second);
+            }
+        } catch (...) {
+        }
+    }
+    return original(file, place);
+}
+
+template <std::size_t M>
 BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVERLAPPED place) noexcept {
     const Inside inside;
     ModuleHooks& m = g_modules[M];
     const ReadFn original = m.o_read.load(std::memory_order_acquire);
-    OpenRanged ranged;
-    if (bytes == 0u || out == nullptr || !ranged_handle(file, ranged)) {
+    if (bytes == 0u || out == nullptr || g_handle_count.load(std::memory_order_acquire) == 0u ||
+        !g_have_ranges.load(std::memory_order_acquire)) {
         return original(file, out, bytes, done, place);
     }
     std::shared_ptr<const br::Snapshot> snap;
+    std::uint64_t generation = 0u;
     try {
-        snap = snapshot();
+        snap = snapshot(&generation);
     } catch (...) {
     }
-    const br::TitleFile* const tf = snap ? snap->find_key(ranged.key) : nullptr;
-    if (tf == nullptr || (ranged.overlapped && place == nullptr)) {
+    bool overlapped = false;
+    const br::TitleFile* const tf = snap ? ranged_file(file, *snap, generation, overlapped) : nullptr;
+    if (tf == nullptr || (overlapped && place == nullptr)) {
         return original(file, out, bytes, done, place);
     }
     std::uint64_t at = 0u;
@@ -433,14 +526,13 @@ BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVER
     if (done != nullptr) {
         *done = 0u;
     }
-    if (ranged.overlapped && place->hEvent != nullptr) {
+    if (overlapped && place->hEvent != nullptr) {
         // A reused manual-reset event can already be signaled. Clear it so a waiter
         // cannot run before the range bytes are in the buffer.
         ResetEvent(place->hEvent);
     }
     DWORD got = 0u;
-    if (!read_stock(original, m.o_close.load(std::memory_order_acquire), ranged.overlapped, file, out, bytes, got,
-                    place)) {
+    if (!read_stock(original, m.o_close.load(std::memory_order_acquire), overlapped, file, out, bytes, got, place)) {
         return FALSE;
     }
     tf->ranges.splice(at, std::span(static_cast<std::uint8_t*>(out), static_cast<std::size_t>(got)));
@@ -473,19 +565,25 @@ std::string install_module() {
         !find_import(m.module, "CloseHandle", close)) {
         return "the module does not import CreateFileW, ReadFile and CloseHandle, or another mod changed them";
     }
+    Import cancel;
+    const bool has_cancel = find_import(m.module, "CancelIoEx", cancel);
     Import port;
     m.uses_ports = find_import(m.module, "CreateIoCompletionPort", port);
     m.create = create;
     m.read = read;
     m.close = close;
+    m.cancel = has_cancel ? cancel : Import{};
     m.o_create.store(reinterpret_cast<CreateFn>(create.original), std::memory_order_release);
     m.o_read.store(reinterpret_cast<ReadFn>(read.original), std::memory_order_release);
     m.o_close.store(reinterpret_cast<CloseFn>(close.original), std::memory_order_release);
-    // CreateFileW last: until it is in, the other two know no handle and only pass on.
+    m.o_cancel.store(has_cancel ? reinterpret_cast<CancelFn>(cancel.original) : nullptr, std::memory_order_release);
+    // CreateFileW last: until it is in, the others know no handle and only pass on.
     if (!replace(m.close, reinterpret_cast<void*>(&close_handle<M>)) ||
+        (has_cancel && !replace(m.cancel, reinterpret_cast<void*>(&cancel_io_ex<M>))) ||
         !replace(m.read, reinterpret_cast<void*>(&read_file<M>)) ||
         !replace(m.create, reinterpret_cast<void*>(&create_file<M>))) {
         restore(m.read, reinterpret_cast<void*>(&read_file<M>));
+        restore(m.cancel, reinterpret_cast<void*>(&cancel_io_ex<M>));
         restore(m.close, reinterpret_cast<void*>(&close_handle<M>));
         return "the module's imports cannot be changed";
     }
@@ -501,6 +599,7 @@ void remove_module() noexcept {
     }
     restore(m.create, reinterpret_cast<void*>(&create_file<M>));
     restore(m.read, reinterpret_cast<void*>(&read_file<M>));
+    restore(m.cancel, reinterpret_cast<void*>(&cancel_io_ex<M>));
     restore(m.close, reinterpret_cast<void*>(&close_handle<M>));
     m.installed = false;
 }
@@ -561,17 +660,27 @@ void** g_open_file_slot = nullptr;
 void** g_create_queue_slot = nullptr;
 std::atomic<bool> g_ds_hooks{false};
 
-// IDStorageFile objects of ranged files. An address the factory hands out again for
-// another file is dropped at that open, so a stale entry cannot be read through.
+// Every IDStorageFile the factory hands out while the hooks are in, with the full path
+// it was opened with. Like Win32 handles, which title file (if any) it reads is decided
+// at its first read after each change of the ranges. There is no close hook: an
+// address handed out again belongs to the newer open, which replaces the entry.
+struct DsFile {
+    std::wstring path;
+    std::uint64_t generation = ~std::uint64_t{0};
+    std::string key;
+};
+constexpr std::size_t kMaxDsFiles = 65536u;
 std::shared_mutex g_ds_files_mx;
-std::unordered_map<const void*, std::string> g_ds_files;
+std::unordered_map<const void*, DsFile> g_ds_files;
 std::atomic<std::size_t> g_ds_file_count{0u};
 
 // Answers handed to the queue: kept for the process lifetime, as the queue may read
-// them after Enqueue returns. Keyed by (ranges generation, file, offset, size).
+// them after Enqueue returns. Keyed by the file the title opened, the window, and the
+// digest of the range bytes inside it, so a Rescan that leaves a window as it was
+// reuses its answer instead of charging the budget again.
+using ServedKey = std::tuple<std::wstring, std::uint64_t, std::uint32_t, br::Sha256>;
 std::mutex g_served_mx;
-std::map<std::tuple<std::uint64_t, std::string, std::uint64_t, std::uint32_t>, std::unique_ptr<std::vector<std::uint8_t>>>
-    g_served;
+std::map<ServedKey, std::unique_ptr<std::vector<std::uint8_t>>> g_served;
 
 bool seh_read_ptr(void** dst, void* const* src) noexcept {
     __try {
@@ -691,30 +800,59 @@ HRESULT ds_open_file(void* factory, const wchar_t* path, const GUID* iid, void**
         return hr;
     }
     try {
-        const br::TitleFile* tf = nullptr;
-        std::shared_ptr<const br::Snapshot> snap;
         wchar_t copied[kMaxPathChars]{};
-        if (g_have_ranges.load(std::memory_order_acquire) && path != nullptr &&
-            seh_copy_path(copied, kMaxPathChars, path)) {
-            snap = snapshot();
-            tf = snap ? snap->match_open_path(copied) : nullptr;
+        const bool named = path != nullptr && seh_copy_path(copied, kMaxPathChars, path);
+        const std::unique_lock lock(g_ds_files_mx);
+        if (!named) {
+            g_ds_files.erase(opened);
+        } else if (g_ds_files.size() < kMaxDsFiles || g_ds_files.find(opened) != g_ds_files.end()) {
+            g_ds_files.insert_or_assign(opened, DsFile{full_path(copied), ~std::uint64_t{0}, {}});
+        } else {
+            g_ds_files.erase(opened);
+            log_once("ds-files", {}, "[vise-vfs] byte ranges: more than 65536 DirectStorage files opened; files "
+                                     "opened from now on are read stock");
         }
-        if (tf != nullptr || g_ds_file_count.load(std::memory_order_acquire) != 0u) {
-            const std::unique_lock lock(g_ds_files_mx);
-            if (tf != nullptr) {
-                g_ds_files.insert_or_assign(opened, tf->key);
-            } else {
-                g_ds_files.erase(opened);
-            }
-            g_ds_file_count.store(g_ds_files.size(), std::memory_order_release);
-        }
-        if (tf != nullptr) {
-            log_once("ds-open", tf->key,
-                     "[vise-vfs] byte ranges: serving " + tf->rel + " to DirectStorage reads of " + narrow(copied));
-        }
+        g_ds_file_count.store(g_ds_files.size(), std::memory_order_release);
     } catch (...) {
     }
     return hr;
+}
+
+// The title file a DirectStorage file reads under the ranges of `generation`, and the
+// path it was opened with, or nullptr.
+const br::TitleFile* ranged_ds_file(const void* opened, const br::Snapshot& snap, std::uint64_t generation,
+                                    std::wstring& path) {
+    DsFile copy;
+    {
+        const std::shared_lock lock(g_ds_files_mx);
+        const auto it = g_ds_files.find(opened);
+        if (it == g_ds_files.end()) {
+            return nullptr;
+        }
+        if (it->second.generation == generation) {
+            if (it->second.key.empty()) {
+                return nullptr;
+            }
+            path = it->second.path;
+            return snap.find_key(it->second.key);
+        }
+        copy = it->second;
+    }
+    const br::TitleFile* const tf = snap.match_open_path(copy.path);
+    if (tf != nullptr) {
+        log_once("ds-open", tf->key,
+                 "[vise-vfs] byte ranges: serving " + tf->rel + " to DirectStorage reads of " +
+                     narrow(copy.path.c_str()));
+    }
+    {
+        const std::unique_lock lock(g_ds_files_mx);
+        if (const auto it = g_ds_files.find(opened); it != g_ds_files.end() && it->second.path == copy.path) {
+            it->second.generation = generation;
+            it->second.key = tf != nullptr ? tf->key : std::string{};
+        }
+    }
+    path = std::move(copy.path);
+    return tf;
 }
 
 HRESULT ds_create_queue(void* factory, const DsQueueDesc* desc, const GUID* iid, void** out_queue) noexcept {
@@ -735,9 +873,12 @@ HRESULT ds_create_queue(void* factory, const DsQueueDesc* desc, const GUID* iid,
 
 // The stock window with the ranges over it, kept for the process lifetime; nullptr
 // when it cannot be read or the budget is spent.
-const std::uint8_t* served_window(std::uint64_t generation, const br::TitleFile& tf, std::uint64_t at,
+// The stock window of the file the title opened, with the ranges over it, kept for
+// the process lifetime; nullptr when it cannot be read, the file is not the size the
+// title file had at load, or the budget is spent.
+const std::uint8_t* served_window(const std::wstring& path, const br::TitleFile& tf, std::uint64_t at,
                                   std::uint32_t size) {
-    const auto key = std::make_tuple(generation, tf.key, at, size);
+    ServedKey key{path, at, size, tf.ranges.window_digest(at, size)};
     std::lock_guard lock(g_served_mx);
     if (const auto it = g_served.find(key); it != g_served.end()) {
         return it->second->data();
@@ -749,14 +890,16 @@ const std::uint8_t* served_window(std::uint64_t generation, const br::TitleFile&
         return nullptr;
     }
     auto buffer = std::make_unique<std::vector<std::uint8_t>>(size);
-    if (!read_stock_window(tf, at, *buffer)) {
-        log_once("stock-read", tf.key, "[vise-vfs] byte ranges: could not read stock bytes of " + tf.rel +
-                                           "; DirectStorage reads of it are stock");
+    if (!read_stock_window(path, tf.size, at, *buffer)) {
+        log_once("stock-read", tf.key,
+                 "[vise-vfs] byte ranges: could not read stock bytes of " + narrow(path.c_str()) +
+                     ", or it is not the size " + tf.rel + " had when the ranges were loaded; "
+                     "DirectStorage reads of it are stock");
         return nullptr;
     }
     tf.ranges.splice(at, *buffer);
     const std::uint8_t* const data = buffer->data();
-    g_served.emplace(key, std::move(buffer));
+    g_served.emplace(std::move(key), std::move(buffer));
     g_ds_bytes.fetch_add(size, std::memory_order_relaxed);
     return data;
 }
@@ -765,29 +908,24 @@ void ds_enqueue(void* queue, const DsRequest* r) noexcept {
     const Inside inside;
     const EnqueueFn original = find_original_enqueue(queue);
     DsRequest req{};
-    if (g_ds_file_count.load(std::memory_order_acquire) == 0u || !seh_copy_request(&req, r) ||
-        req.source == nullptr || (req.options & kMemorySourceFlag) != 0u || req.source_size == 0u) {
+    if (g_ds_file_count.load(std::memory_order_acquire) == 0u || !g_have_ranges.load(std::memory_order_acquire) ||
+        !seh_copy_request(&req, r) || req.source == nullptr || (req.options & kMemorySourceFlag) != 0u ||
+        req.source_size == 0u) {
         seh_call_enqueue(original, queue, r);
         return;
     }
     bool served = false;
     try {
-        std::string key;
-        {
-            const std::shared_lock lock(g_ds_files_mx);
-            if (const auto it = g_ds_files.find(req.source); it != g_ds_files.end()) {
-                key = it->second;
-            }
-        }
         std::uint64_t generation = 0u;
-        const auto snap = key.empty() ? nullptr : snapshot(&generation);
-        const br::TitleFile* const tf = snap ? snap->find_key(key) : nullptr;
+        const auto snap = snapshot(&generation);
+        std::wstring path;
+        const br::TitleFile* const tf = snap ? ranged_ds_file(req.source, *snap, generation, path) : nullptr;
         if (tf != nullptr && tf->ranges.touches(req.offset, req.source_size)) {
             if ((req.options & kZlibFlag) != 0u || req.source_size != req.destination_size) {
                 log_once("ds-compressed", tf->key,
                          "[vise-vfs] byte ranges: a compressed DirectStorage read of " + tf->rel +
                              " covers a range; compressed reads are not changed");
-            } else if (const std::uint8_t* const bytes = served_window(generation, *tf, req.offset, req.source_size)) {
+            } else if (const std::uint8_t* const bytes = served_window(path, *tf, req.offset, req.source_size)) {
                 DsRequest mine = req;
                 mine.options = req.options | kMemorySourceFlag;
                 mine.source = bytes;
