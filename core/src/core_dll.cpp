@@ -13,6 +13,7 @@
 #include <vise/core_runtime.h>
 #include <vise/external_hud.hpp>
 #include <vise/fault_guard.hpp>
+#include <vise/game_backdrop.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/game_watchdog.hpp>
 #include <vise/save_blob.hpp>
@@ -29,6 +30,7 @@
 #include <vise/log_history.hpp>
 #include <vise/log_writer.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/sprite_budget.hpp>
 #include <vise/native_stub.hpp>
 #include <vise/native_tracer.hpp>
 #include "hook_memory.hpp"
@@ -297,7 +299,8 @@ public:
                 vise_luau_dispatch_ui_fn luau_dispatch_ui,
                 LuauHasUiHandlersFn luau_has_ui_handlers,
                 std::size_t vicehook_hud_callbacks,
-                uint64_t image_base) noexcept
+                uint64_t image_base,
+                vise::core::GameUiRuntime* game_ui) noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
         core_ = core;
@@ -306,6 +309,7 @@ public:
         luau_has_ui_handlers_ = luau_has_ui_handlers;
         vicehook_hud_callbacks_ = vicehook_hud_callbacks;
         image_base_ = image_base;
+        game_ui_ = game_ui;
         attached_.store(true, std::memory_order_release);
     }
 
@@ -319,6 +323,7 @@ public:
         luau_has_ui_handlers_ = nullptr;
         vicehook_hud_callbacks_ = 0u;
         image_base_ = 0u;
+        game_ui_ = nullptr;
         vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
     }
 
@@ -331,6 +336,32 @@ public:
         auto& buffer = vise::core::external_hud_buffer();
         if (io_poll->viewport_width > 0.0f && io_poll->viewport_height > 0.0f)
             buffer.set_viewport_size(io_poll->viewport_width, io_poll->viewport_height);
+
+        if (attached_.load(std::memory_order_acquire)) {
+            std::uint64_t frames = 0u;
+            bool have_overlay = false;
+            {
+                std::lock_guard<std::mutex> overlay_lock(g_active_overlay_mutex);
+                if (g_active_dx12_overlay != nullptr) {
+                    have_overlay = true;
+                    frames = g_active_dx12_overlay->stats().frames_rendered;
+                }
+            }
+            if (have_overlay) {
+                if (frames != dx12_frames_seen_) {
+                    dx12_frames_seen_ = frames;
+                    dx12_idle_polls_ = 0u;
+                } else if (dx12_idle_polls_ < vise::core::kExternalHudIdlePolls) {
+                    ++dx12_idle_polls_;
+                }
+                const auto next = vise::core::external_hud_mode_after_present_sample(
+                    buffer.mode(), frames, dx12_idle_polls_, hud_promoted_from_idle_dx12_);
+                if (next != buffer.mode()) {
+                    hud_promoted_from_idle_dx12_ = next == vise::core::ExternalHudMode::external_active;
+                    buffer.set_mode(next);
+                }
+            }
+        }
 
         if (!attached_.load(std::memory_order_acquire) ||
             !buffer.is_external_active(slots_restored)) {
@@ -347,6 +378,12 @@ public:
             return buffer.read_snapshot(io_poll, slots_restored);
         }
 
+        if (game_ui_ != nullptr && core_->pause_plugins_native_return_armed()) {
+            core_->tick_pause_plugins_native_return(
+                vise::core::game_ui_any_settings_page_active(*game_ui_),
+                GetTickCount64());
+        }
+
         const bool has_watermark = vise::core::update_reminder_state().watermark_visible();
         const bool has_luau_hud =
             luau_ui_bound_ && luau_dispatch_ui_ != nullptr &&
@@ -354,7 +391,8 @@ public:
         const bool has_native_hud = core_->hud_count() > vicehook_hud_callbacks_;
         const bool pause_open = core_->pause_plugins_open();
         const bool pause_child = core_->pause_plugins_child_active();
-        const bool has_pause_plugins = pause_open || pause_child;
+        const bool pause_transition_mask = core_->pause_plugins_transition_mask_active();
+        const bool has_pause_plugins = pause_open || pause_child || pause_transition_mask;
 
         if (!has_watermark && !has_luau_hud && !has_native_hud && !has_pause_plugins) {
             if (buffer.has_published_commands())
@@ -396,7 +434,7 @@ public:
             if (has_native_hud || has_pause_plugins) {
                 const vise_draw_api_v1 draw_api =
                     vise::core::make_external_overlay_draw_api(vw, vh);
-                if (pause_child)
+                if (pause_child || pause_transition_mask)
                     core_->render_pause_plugins_backdrop(draw_api);
                 if (has_native_hud) {
                     vise::offline::Core::HudCallbackScope hud_scope{};
@@ -431,7 +469,11 @@ private:
     LuauHasUiHandlersFn luau_has_ui_handlers_ = nullptr;
     std::size_t vicehook_hud_callbacks_ = 0u;
     uint64_t image_base_ = 0u;
+    vise::core::GameUiRuntime* game_ui_ = nullptr;
     vise::core::ExternalHudCaptureContext capture_{};
+    std::uint64_t dx12_frames_seen_ = 0u;
+    std::uint32_t dx12_idle_polls_ = 0u;
+    bool hud_promoted_from_idle_dx12_ = false;
 };
 
 ExternalHudHost& external_hud_host() noexcept
@@ -971,6 +1013,18 @@ void log_game_ui_message(void*, const char* text) noexcept
         log_runtime_message(VISE_LOG_WARN, text ? std::string_view(text) : std::string_view{});
     } catch (...) {
     }
+}
+
+void log_sprite_budget(uint32_t current, int over) noexcept
+{
+    char line[160]{};
+    if (over)
+        std::snprintf(line, sizeof(line),
+                      "game ui: script sprites %u/400, over the game cap", current);
+    else
+        std::snprintf(line, sizeof(line),
+                      "game ui: script sprites %u/400 (warn 360)", current);
+    log_game_ui_message(nullptr, line);
 }
 
 struct VerifyNativeHandlerContext {
@@ -6338,8 +6392,11 @@ void script_tick_detour(void* script_thread)
                             }
 
                             const double dt_seconds = g_script_bridge.scheduler.commit_dispatch(now);
-                            if (game_frame.has_value())
+                            if (game_frame.has_value()) {
+                                vise::core::sprite_budget_set_log(&log_sprite_budget);
+                                vise::core::sprite_budget_roll(*game_frame);
                                 g_script_bridge.scheduler.note_tick_frame(*game_frame);
+                            }
 
                             in_vise_tick = true;
                             {
@@ -10708,6 +10765,14 @@ private:
             vise::core::GameUiHook pause_route_hook{};
             vise::core::GameUiHook settings_count_hook{};
             static vise::core::GameUiHook settings_change_hook{};
+            vise::core::GameUiHook settings_fill_tabs_hook{};
+            vise::core::GameUiHook settings_fill_rows_hook{};
+            vise::core::GameUiHook settings_press_a_hook{};
+            vise::core::GameUiHook settings_value_changed_hook{};
+            vise::core::GameUiHook settings_restore_all_hook{};
+            vise::core::GameUiHook settings_restore_one_hook{};
+            vise::core::GameUiHook settings_to_text_hook{};
+            vise::core::GameUiHook settings_update_hook{};
             vise::core::GameUiHook phone_register_hook{};
             vise::core::GameUiHook phone_unregister_hook{};
             vise::core::GameUiHook phone_field_hook{};
@@ -10834,6 +10899,44 @@ private:
             }
             log(VISE_LOG_INFO, std::string("game ui settings rows: ") +
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
+
+            if (g_game_ui.settings_pages_symbols_ok && g_game_ui.settings_ready && text_hook_ok) {
+                auto& sptr = vise::core::game_ui_settings_pages_trampolines();
+                std::string hook_error;
+                const bool ok1 = install_ui(settings_fill_tabs_hook, 0x23A5590u,
+                    &vise::core::game_ui_settings_fill_tabs, sptr.fill_tabs, hook_error);
+                const bool ok2 = ok1 && install_ui(settings_fill_rows_hook, 0x239D470u,
+                    &vise::core::game_ui_settings_fill_rows, sptr.fill_rows, hook_error);
+                const bool ok3 = ok2 && install_ui(settings_press_a_hook, 0x23ACCD0u,
+                    &vise::core::game_ui_settings_press_a, sptr.press_a, hook_error);
+                const bool ok4 = ok3 && install_ui(settings_value_changed_hook, 0x23A3420u,
+                    &vise::core::game_ui_settings_value_changed, sptr.value_changed, hook_error);
+                const bool ok5 = ok4 && install_ui(settings_restore_all_hook, 0x23A6F10u,
+                    &vise::core::game_ui_settings_restore_all, sptr.restore_all, hook_error);
+                const bool ok6 = ok5 && install_ui(settings_restore_one_hook, 0x23A70B0u,
+                    &vise::core::game_ui_settings_restore_one, sptr.restore_one, hook_error);
+                const bool ok7 = ok6 && install_ui(settings_to_text_hook, 0x22EAF80u,
+                    &vise::core::game_ui_settings_to_text, sptr.to_text, hook_error);
+                const bool ok8 = ok7 && install_ui(settings_update_hook, 0x23A5BF0u,
+                    &vise::core::game_ui_settings_update, sptr.update, hook_error);
+                if (ok8) {
+                    vise::core::game_ui_set_settings_pages_ready(g_game_ui, true);
+                    log(VISE_LOG_INFO, "game ui settings pages: ready (eight detours installed)");
+                } else {
+                    (void)settings_update_hook.uninstall();
+                    (void)settings_to_text_hook.uninstall();
+                    (void)settings_restore_one_hook.uninstall();
+                    (void)settings_restore_all_hook.uninstall();
+                    (void)settings_value_changed_hook.uninstall();
+                    (void)settings_press_a_hook.uninstall();
+                    (void)settings_fill_rows_hook.uninstall();
+                    (void)settings_fill_tabs_hook.uninstall();
+                    log(VISE_LOG_WARN,
+                        "game ui settings pages: not installed: " + hook_error);
+                }
+            }
+            log(VISE_LOG_INFO, std::string("game ui settings pages: ") +
+                                   (g_game_ui.settings_pages_ready ? "ready" : "unavailable"));
 
             if (title_1021 && g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
                 auto& originals = vise::core::game_ui_picture_trampolines();
@@ -11341,6 +11444,10 @@ private:
                     // The game menu holds four VISE rows. Two stay free for Quit Game
                     // and for the VISE Plugins row that lists the remaining entries.
                     backend.direct_rows = plugins_submenu ? 0u : 2u;
+                    backend.is_native_settings_open = [](void* user) noexcept {
+                        return vise::core::game_ui_any_settings_page_pending_or_active(
+                            *static_cast<vise::core::GameUiRuntime*>(user));
+                    };
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
                         g_game_ui,
@@ -11684,11 +11791,205 @@ private:
                             return false;
                         }
                     };
+                    write_fn_ptr = b.write;
                     core_ref.set_vise_settings_backend(&b);
+                    init_native_settings_page();
+                    if (native_page_id != 0u) {
+                        b.open_native = [](void* user) noexcept -> bool {
+                            if (!user) return false;
+                            return static_cast<ViseSettingsBridgeGuard*>(user)->open_native_page();
+                        };
+                        core_ref.set_vise_settings_backend(&b);
+                    }
+                }
+
+                uint32_t native_page_id = 0u;
+                uint32_t row_hide_cursor = 0u;
+                uint32_t row_auto_skip_intro = 0u;
+                uint32_t row_skip_intro_videos = 0u;
+                uint32_t row_update_reminder = 0u;
+                uint32_t row_frame_gen_compat = 0u;
+                uint32_t row_save_blob = 0u;
+                uint32_t row_luau_watch = 0u;
+                uint32_t row_log_level = 0u;
+                uint32_t row_game_ui_phone = 0u;
+                uint32_t row_game_ui_text = 0u;
+                bool (*write_fn_ptr)(void*, const vise::offline::Core::ViseSettingsValues&) noexcept = nullptr;
+
+                void init_native_settings_page() noexcept
+                {
+                    if (!g_game_ui.settings_pages_ready.load(std::memory_order_acquire))
+                        return;
+                    const auto* api = vise::core::make_game_ui_api(g_game_ui);
+                    if (!api || !api->settings_page_create)
+                        return;
+                    uint32_t page_id = 0u;
+                    if (api->settings_page_create(api->ctx, "VISE Settings", &page_id) != VISE_OK ||
+                        page_id == 0u)
+                        return;
+
+                    uint32_t tab_general = 0u;
+                    uint32_t tab_advanced = 0u;
+                    uint32_t sec_qol = 0u;
+                    uint32_t sec_compat = 0u;
+                    uint32_t sec_runtime = 0u;
+                    if (api->settings_page_tab_add(api->ctx, page_id, "General", &tab_general) != VISE_OK ||
+                        api->settings_page_tab_add(api->ctx, page_id, "Advanced", &tab_advanced) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_general, "Quality of Life", &sec_qol) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_general, "Compatibility", &sec_compat) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_advanced, "Runtime & Hooks", &sec_runtime) != VISE_OK) {
+                        (void)api->settings_page_destroy(api->ctx, page_id);
+                        return;
+                    }
+
+                    const auto add_bool = [&](uint32_t sec, const char* label, const char* help,
+                                              bool val, bool def, uint32_t& out_id) -> bool {
+                        vise_gameui_settings_row_desc_v1 d{};
+                        d.size = sizeof(d);
+                        d.kind = VISE_SETTINGS_ROW_BOOL;
+                        d.label = label;
+                        d.help = help;
+                        d.int_value = val ? 1 : 0;
+                        d.int_default = def ? 1 : 0;
+                        return api->settings_page_row_add(api->ctx, sec, &d, &out_id) == VISE_OK;
+                    };
+                    const auto add_list = [&](uint32_t sec, const char* label, const char* help,
+                                              const char* const* opts, uint32_t count,
+                                              int32_t val, int32_t def, uint32_t& out_id) -> bool {
+                        vise_gameui_settings_row_desc_v1 d{};
+                        d.size = sizeof(d);
+                        d.kind = VISE_SETTINGS_ROW_LIST;
+                        d.label = label;
+                        d.help = help;
+                        d.options = opts;
+                        d.option_count = count;
+                        d.int_value = val;
+                        d.int_default = def;
+                        return api->settings_page_row_add(api->ctx, sec, &d, &out_id) == VISE_OK;
+                    };
+
+                    static constexpr const char* kFgOpts[] = {"Auto", "Safe", "Off"};
+                    static constexpr const char* kLogOpts[] = {"Error", "Warn", "Info", "Debug"};
+                    const bool ok =
+                        add_bool(sec_qol, "Hide Cursor on Controller",
+                                 "Automatically hides the Windows mouse cursor while using a controller and restores it when you move the mouse or type.",
+                                 cached.hide_cursor, false, row_hide_cursor) &&
+                        add_bool(sec_qol, "Auto-Skip Title Screen",
+                                 "Automatically advances past the startup title screen into gameplay, even when the game is in the background. Restart required.",
+                                 cached.auto_skip_intro, false, row_auto_skip_intro) &&
+                        add_bool(sec_qol, "Skip Intro Videos",
+                                 "Skips startup logo and intro videos before gameplay begins while leaving in-world TVs untouched. Restart required.",
+                                 cached.skip_intro_videos, false, row_skip_intro_videos) &&
+                        add_bool(sec_qol, "Update Reminder",
+                                 "Checks GitHub once per session and displays a subtle watermark when a newer VISE release is available.",
+                                 cached.update_reminder, true, row_update_reminder) &&
+                        add_list(sec_compat, "Frame Gen Compatibility",
+                                 "Auto keeps overlays active when plugins need them; Safe prioritizes DLSS/FSR Frame Generation; Off disables compatibility handling. Restart required.",
+                                 kFgOpts, 3u, static_cast<int32_t>(cached.frame_gen_compat), 0, row_frame_gen_compat) &&
+                        add_bool(sec_compat, "Story Save Blobs",
+                                 "Stores plugin and script state inside story save files. Restart required.",
+                                 cached.enable_save_blob, true, row_save_blob) &&
+                        add_bool(sec_runtime, "Luau Script Hot-Reload",
+                                 "Watches the scripts directory and automatically reloads edited Luau scripts without restarting. Restart required.",
+                                 cached.enable_luau_watch, true, row_luau_watch) &&
+                        add_list(sec_runtime, "Log Level",
+                                 "Minimum severity written to vise.log. Keep Info for normal play or switch to Debug for troubleshooting. Restart required.",
+                                 kLogOpts, 4u, static_cast<int32_t>(cached.log_level), 2, row_log_level) &&
+                        add_bool(sec_runtime, "Game UI Phone Hooks",
+                                 "Enables VISE's native phone app, contacts, and messaging hooks. Restart required.",
+                                 cached.game_ui_phone, true, row_game_ui_phone) &&
+                        add_bool(sec_runtime, "Game UI Text Hooks",
+                                 "Enables VISE's custom text label and override hooks. Restart required.",
+                                 cached.game_ui_text, true, row_game_ui_text);
+                    if (!ok) {
+                        (void)api->settings_page_destroy(api->ctx, page_id);
+                        return;
+                    }
+                    native_page_id = page_id;
+                    vise::core::game_ui_set_settings_page_change_callback(
+                        g_game_ui,
+                        [](void* user, uint32_t pid, uint32_t rid) noexcept {
+                            if (!user) return;
+                            auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
+                            if (pid != self.native_page_id) return;
+                            self.on_native_row_changed(rid);
+                        },
+                        this);
+                }
+
+                void sync_native_rows() noexcept
+                {
+                    if (native_page_id == 0u) return;
+                    const auto* api = &g_game_ui.api;
+                    if (!api->settings_page_row_set_int) return;
+                    vise::offline::Core::ViseSettingsValues cur{};
+                    {
+                        std::scoped_lock lk(mu);
+                        cached.update_reminder = vise::core::update_reminder_state().enabled();
+                        cur = cached;
+                    }
+                    (void)api->settings_page_row_set_int(api->ctx, row_hide_cursor, cur.hide_cursor ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_auto_skip_intro, cur.auto_skip_intro ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_skip_intro_videos, cur.skip_intro_videos ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_update_reminder, cur.update_reminder ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_frame_gen_compat, static_cast<int32_t>(cur.frame_gen_compat));
+                    (void)api->settings_page_row_set_int(api->ctx, row_save_blob, cur.enable_save_blob ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_luau_watch, cur.enable_luau_watch ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_log_level, static_cast<int32_t>(cur.log_level));
+                    (void)api->settings_page_row_set_int(api->ctx, row_game_ui_phone, cur.game_ui_phone ? 1 : 0);
+                    (void)api->settings_page_row_set_int(api->ctx, row_game_ui_text, cur.game_ui_text ? 1 : 0);
+                }
+
+                bool open_native_page() noexcept
+                {
+                    if (native_page_id == 0u ||
+                        !g_game_ui.settings_pages_ready.load(std::memory_order_acquire))
+                        return false;
+                    sync_native_rows();
+                    const auto* api = &g_game_ui.api;
+                    return api->settings_page_open &&
+                           api->settings_page_open(api->ctx, native_page_id) == VISE_OK;
+                }
+
+                void on_native_row_changed(uint32_t rid) noexcept
+                {
+                    const auto* api = &g_game_ui.api;
+                    if (!api->settings_page_row_poll || !write_fn_ptr) return;
+                    int32_t iv = 0;
+                    int32_t chg = 0;
+                    if (api->settings_page_row_poll(api->ctx, rid, &iv, nullptr, &chg) != VISE_OK)
+                        return;
+                    vise::offline::Core::ViseSettingsValues next{};
+                    {
+                        std::scoped_lock lk(mu);
+                        next = cached;
+                    }
+                    if (rid == row_hide_cursor) next.hide_cursor = iv != 0;
+                    else if (rid == row_auto_skip_intro) next.auto_skip_intro = iv != 0;
+                    else if (rid == row_skip_intro_videos) next.skip_intro_videos = iv != 0;
+                    else if (rid == row_update_reminder) next.update_reminder = iv != 0;
+                    else if (rid == row_frame_gen_compat) next.frame_gen_compat = static_cast<uint8_t>(std::clamp(iv, 0, 2));
+                    else if (rid == row_save_blob) next.enable_save_blob = iv != 0;
+                    else if (rid == row_luau_watch) next.enable_luau_watch = iv != 0;
+                    else if (rid == row_log_level) next.log_level = static_cast<uint8_t>(std::clamp(iv, 0, 3));
+                    else if (rid == row_game_ui_phone) next.game_ui_phone = iv != 0;
+                    else if (rid == row_game_ui_text) next.game_ui_text = iv != 0;
+                    else return;
+                    if (!write_fn_ptr(this, next)) {
+                        sync_native_rows();
+                    }
                 }
 
                 ~ViseSettingsBridgeGuard()
                 {
+                    if (native_page_id != 0u) {
+                        vise::core::game_ui_set_settings_page_change_callback(
+                            g_game_ui, nullptr, nullptr);
+                        if (g_game_ui.api.settings_page_destroy)
+                            (void)g_game_ui.api.settings_page_destroy(
+                                g_game_ui.api.ctx, native_page_id);
+                        native_page_id = 0u;
+                    }
                     core_ref.set_vise_settings_backend(nullptr);
                 }
             } vise_settings_bridge_guard(core, this, root_path / L"vise.ini", config, qol_worker);
@@ -12507,6 +12808,35 @@ private:
                     {scripts_dir,
                      vise::mod_package::packages_root_for_scripts(root_path,
                                                                   config.scripts_dir)});
+                {
+                    const auto pool_path = vise::core::find_ui_texture_pool(root_path);
+                    if (!pool_path.empty()) {
+                        vise::core::GameBackdropTexture backdrop_tex{};
+                        std::string backdrop_err;
+                        if (vise::core::load_game_backdrop_from_pool(
+                                pool_path, vise::core::kGameBackdropSettingsPalms,
+                                backdrop_tex, backdrop_err)) {
+                            if (overlay.upload_game_backdrop_bc7(
+                                    backdrop_tex.preset,
+                                    backdrop_tex.linear_blocks.data(),
+                                    backdrop_tex.linear_blocks.size(),
+                                    backdrop_tex.width, backdrop_tex.height)) {
+                                log(VISE_LOG_INFO,
+                                    "game backdrop: loaded settings palms (" +
+                                        std::to_string(backdrop_tex.width) + "x" +
+                                        std::to_string(backdrop_tex.height) +
+                                        " BC7) from '" + path_to_utf8(pool_path) + "'");
+                            }
+                        } else {
+                            log(VISE_LOG_WARN,
+                                "game backdrop: failed to decode settings palms from '" +
+                                    path_to_utf8(pool_path) + "': " + backdrop_err);
+                        }
+                    } else {
+                        log(VISE_LOG_INFO,
+                            "game backdrop: data/ttdb/ui/ttdb_ui.ttpf not located; using gradient fallback");
+                    }
+                }
                 g_game_ui.overlay_game_atlas_store = &vise::core::store_installed_game_atlas;
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
@@ -12567,15 +12897,25 @@ private:
                             saved.stack_depth = static_cast<std::size_t>(packed);
                             static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
                         };
-                        if (core.pause_plugins_child_active())
+                        if (core.pause_plugins_child_active() ||
+                            core.pause_plugins_transition_mask_active())
                             core.render_pause_plugins_backdrop(draw_api);
                         (void)core.dispatch_hud(&draw_api, &scope);
+                    }
+                    if (core.pause_plugins_native_return_armed()) {
+                        core.tick_pause_plugins_native_return(
+                            vise::core::game_ui_any_settings_page_active(g_game_ui),
+                            GetTickCount64());
                     }
                     if (core.pause_plugins_open()) {
                         const auto draw = vise::core::make_public_overlay_draw_api(&overlay);
                         core.render_pause_plugins(
                             draw, vise::core::sample_pause_input(draw, g_game_ui.image_base),
                             GetTickCount64());
+                    } else if (core.hud_count() == 0u &&
+                               core.pause_plugins_transition_mask_active()) {
+                        const auto draw = vise::core::make_public_overlay_draw_api(&overlay);
+                        core.render_pause_plugins_backdrop(draw);
                     }
                 });
                 overlay_hud_active_ctx.overlay = &overlay;
@@ -12590,7 +12930,8 @@ private:
                 vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::standby);
                 external_hud_host().attach(&core, luau_ui_bound, luau_dispatch_ui,
                                            overlay_hud_active_ctx.luau_has_ui_handlers,
-                                           vicehook_hud_callbacks, g_game_ui.image_base);
+                                           vicehook_hud_callbacks, g_game_ui.image_base,
+                                           &g_game_ui);
                 overlay.set_hud_active_fn(
                     [](void* raw) noexcept -> bool {
                         auto* const ctx = static_cast<OverlayHudActiveCtx*>(raw);
@@ -12598,7 +12939,9 @@ private:
                             return true;
                         if (vise::core::update_reminder_state().watermark_visible())
                             return true;
-                        if (ctx->core->pause_plugins_open() || ctx->core->pause_plugins_child_active())
+                        if (ctx->core->pause_plugins_open() ||
+                            ctx->core->pause_plugins_child_active() ||
+                            ctx->core->pause_plugins_native_return_armed())
                             return true;
                         if (ctx->luau_ui_bound && ctx->luau_dispatch_ui != nullptr) {
                             if (ctx->luau_has_ui_handlers == nullptr ||
@@ -13079,6 +13422,14 @@ private:
             (void)radio_parser_hook.uninstall();
             (void)archive_create_hook.uninstall_keep_trampoline();
             (void)archive_create_plain_hook.uninstall_keep_trampoline();
+            (void)settings_update_hook.uninstall();
+            (void)settings_to_text_hook.uninstall();
+            (void)settings_restore_one_hook.uninstall();
+            (void)settings_restore_all_hook.uninstall();
+            (void)settings_value_changed_hook.uninstall();
+            (void)settings_press_a_hook.uninstall();
+            (void)settings_fill_rows_hook.uninstall();
+            (void)settings_fill_tabs_hook.uninstall();
             (void)settings_change_hook.uninstall();
             (void)settings_count_hook.uninstall();
             (void)pause_route_hook.uninstall();

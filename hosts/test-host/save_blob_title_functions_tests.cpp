@@ -706,6 +706,77 @@ void test_patched_wrapper_blocks_query_path()
     g_lmb = nullptr;
 }
 
+// Native runners are the host EXE. Their E9 lands in that same module (or a
+// relay whose FF 25 does). That used to be rejected as "still inside the
+// stock image".
+#define VISE_SAVE_SITE(n)                                                                          \
+    extern "C" __declspec(noinline) int vise_save_site_##n(int v)                                  \
+    {                                                                                              \
+        volatile int x = v + n;                                                                    \
+        x = x * 3 + 1;                                                                             \
+        x = x * 5 + n;                                                                             \
+        return x;                                                                                  \
+    }
+VISE_SAVE_SITE(0)
+VISE_SAVE_SITE(1)
+VISE_SAVE_SITE(2)
+VISE_SAVE_SITE(3)
+VISE_SAVE_SITE(4)
+VISE_SAVE_SITE(5)
+VISE_SAVE_SITE(6)
+VISE_SAVE_SITE(7)
+VISE_SAVE_SITE(8)
+
+void test_native_exe_hooks()
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    CHECK(exe != nullptr);
+    const auto base = reinterpret_cast<std::uintptr_t>(exe);
+    void* const sites[] = {
+        reinterpret_cast<void*>(&vise_save_site_0), reinterpret_cast<void*>(&vise_save_site_1),
+        reinterpret_cast<void*>(&vise_save_site_2), reinterpret_cast<void*>(&vise_save_site_3),
+        reinterpret_cast<void*>(&vise_save_site_4), reinterpret_cast<void*>(&vise_save_site_5),
+        reinterpret_cast<void*>(&vise_save_site_6), reinterpret_cast<void*>(&vise_save_site_7),
+        reinterpret_cast<void*>(&vise_save_site_8),
+    };
+    SaveBlobTitleFunctions rvas{};
+    for (std::size_t i = 0; i < rvas.size(); ++i) {
+        const auto at = reinterpret_cast<std::uintptr_t>(sites[i]);
+        CHECK(at > base);
+        rvas[i] = static_cast<std::uint32_t>(at - base);
+    }
+
+    // One site jumps at a private page, not the runner. The rest are real.
+    void* const alien = VirtualAlloc(nullptr, 0x1000u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    CHECK(alien != nullptr);
+    std::memset(alien, 0xC3, 0x100u);
+    auto aim = [&](std::size_t index, const void* to) {
+        auto* const at = static_cast<std::uint8_t*>(sites[index]);
+        DWORD old = 0u;
+        CHECK(VirtualProtect(at, 16u, PAGE_EXECUTE_READWRITE, &old) != 0);
+        const auto displacement = static_cast<std::int32_t>(
+            reinterpret_cast<const std::uint8_t*>(to) - (at + 5u));
+        at[0] = 0xE9u;
+        std::memcpy(at + 1u, &displacement, sizeof(displacement));
+        DWORD ignored = 0u;
+        CHECK(VirtualProtect(at, 16u, old, &ignored) != 0);
+        FlushInstructionCache(GetCurrentProcess(), at, 16u);
+    };
+    for (std::size_t i = 0; i < rvas.size(); ++i)
+        aim(i, i + 1u == rvas.size() ? alien : g_runner_functions[i]);
+
+    CHECK(install_save_blob_over_title_functions(static_cast<std::uint64_t>(base), rvas, exe,
+                                                 nullptr) == nullptr);
+    CHECK(looked_at_everything());
+    CHECK(!save_blob_installed());
+    aim(rvas.size() - 1u, g_runner_functions[rvas.size() - 1u]);
+    for (int i = 0; i < 1000 && !save_blob_installed(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(save_blob_installed());
+    if (alien)
+        VirtualFree(alien, 0u, MEM_RELEASE);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -715,6 +786,8 @@ int main(int argc, char** argv)
         test_lmb091_query_api_impl();
     else if (mode == "patched_wrapper_blocks_query")
         test_patched_wrapper_blocks_query_path();
+    else if (mode == "native_exe")
+        test_native_exe_hooks();
     else
         test_over_title_functions(mode);
     std::printf("[%s] over_title_functions (%.*s)\n", g_failures == 0 ? "PASS" : "FAIL",

@@ -47,6 +47,7 @@ Every screen and piece, with a picture and its code: [gallery.md](gallery.md).
    | Line | Means |
    |---|---|
    | `ui_kit: drawing with game (game sprites)` | the kit draws with the game's sprites |
+   | `ui_kit: drawing with raster (one picture)` | a phone surface opted into one software-raster picture (`Draw.phone_mode(true)`) |
    | `game ui atlas: built 2048x1024 from the game's files: 8 fonts, 976 glyphs, 39 icons ...`, then `ui_kit: text and buttons now in the game's own font and icons` | the game's own font and button icons are in use, a few seconds after the first frame |
    | `ui_kit: the game's look is not ready (<why>): the kit's own font and buttons for now` | the kit's own Roboto atlas and stand-ins; `<why>` says what VISE could not read or make |
 

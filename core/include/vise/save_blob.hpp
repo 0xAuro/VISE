@@ -93,11 +93,13 @@ const char* install_save_blob_1021(
 // its runtime binds (LMB 0.9.1). Returns nullptr when the wait has begun on a
 // thread of its own, else why not. save_blob_installed() turns true once the
 // runner's save calls lead through VISE. A jump counts when it leads into
-// `runner_module` (its HMODULE). Windows x64 only.
+// `runner_module` or `host_module` (each an HMODULE). A jump into the host EXE
+// counts: native runners link their save code into that image. Windows x64 only.
 const char* install_save_blob_over_title_functions(std::uint64_t image_base,
                                                    const SaveBlobTitleFunctions& rvas,
                                                    void* runner_module, SaveBlobLog log,
-                                                   std::uint32_t query_api_impl_rva = 0u) noexcept;
+                                                   std::uint32_t query_api_impl_rva = 0u,
+                                                   void* host_module = nullptr) noexcept;
 
 // How often that thread has looked at all the functions so far, for the tests.
 std::uint64_t save_blob_title_function_polls() noexcept;

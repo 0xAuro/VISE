@@ -13,6 +13,7 @@ add_library(vise_offline_core STATIC
     src/entry_hook.cpp
     src/fault_guard.cpp
     src/fiber_scheduler.cpp
+    src/game_backdrop.cpp
     src/game_files.cpp
     src/kit_atlas.cpp
     src/unicode_glyph_atlas.cpp
@@ -21,6 +22,8 @@ add_library(vise_offline_core STATIC
     src/map_shapes.cpp
     src/perf_budget.cpp
     src/swf_raster.cpp
+    src/soft_raster.cpp
+    src/sprite_budget.cpp
     src/game_ui.cpp
     src/map_rows.cpp
     src/game_watchdog.cpp

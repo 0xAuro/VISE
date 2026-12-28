@@ -1045,11 +1045,48 @@ using JumpBytes = std::array<std::uint8_t, jump_len>;
 
 using Jumps = std::array<JumpBytes, tf_count>;
 
+// Build 1.0.2.1 save-wrapper prologues (Tequila's service table). A jump whose
+// displacement is still these bytes is the opcode written before the
+// destination: the title's own code, not the runner's hook.
+struct StockTail {
+    std::uint32_t rva;
+    std::uint8_t b1, b2, b3, b4;
+};
+constexpr StockTail kStockSaveTails[] = {
+    {0x055DF32Cu, 0x53u, 0x48u, 0x83u, 0xECu}, // B30 close provider
+    {0x055DF6C0u, 0x8Bu, 0xC4u, 0x57u, 0x48u}, // R40 create container
+    {0x055DF754u, 0x53u, 0x48u, 0x83u, 0xECu}, // B30 close container
+    {0x055DF864u, 0x8Bu, 0xC4u, 0x41u, 0x56u}, // S50 read blobs
+    {0x055DF918u, 0x8Bu, 0xC4u, 0x41u, 0x56u}, // S40 read async
+    {0x055DFA60u, 0x8Bu, 0xC4u, 0x57u, 0x48u}, // R40 create update
+    {0x055DFAF4u, 0x53u, 0x48u, 0x83u, 0xECu}, // B30 close update
+    {0x055DFB5Cu, 0x8Bu, 0xC4u, 0x41u, 0x56u}, // S40 write blob
+    {0x055DFC04u, 0x8Bu, 0xC4u, 0x57u, 0x48u}, // R30 submit async
+};
+
+bool displacement_is_stock_tail(std::uint32_t rva, const JumpBytes& jump) noexcept
+{
+    for (const StockTail& tail : kStockSaveTails) {
+        if (tail.rva == rva && jump[1] == tail.b1 && jump[2] == tail.b2 && jump[3] == tail.b3 &&
+            jump[4] == tail.b4)
+            return true;
+    }
+    return false;
+}
+
 // Whether a jump at `address` leads into `module`, straight or by one relay
 // near it (jmp [rip+0] and the address).
+//
+// Native runners (Tequila, Darner, CoinTosser, LarpSandwich) are the host EXE.
+// Their hooks are E9 into that same image, or E9 into a nearby page that
+// relays with FF 25 into the EXE. Rejecting every target inside the stock
+// 1.0.2.1 image size dropped all of those: the rebuilt EXE is smaller than
+// 184995840 and the hook lives in it. A half-written jump is still refused,
+// by the stock prologue bytes above, not by the image size.
 bool leads_into(std::uint64_t base, std::uintptr_t address, const JumpBytes& jump,
                 HMODULE module) noexcept
 {
+    (void)base;
     constexpr std::array<std::uint8_t, 6> relay_jump = {0xFFu, 0x25u, 0u, 0u, 0u, 0u};
     constexpr std::size_t relay_len = relay_jump.size() + sizeof(std::uint64_t);
     std::uint64_t to = hook_memory::rel32_target(address + jump_len, jump.data() + 1u);
@@ -1065,11 +1102,6 @@ bool leads_into(std::uint64_t base, std::uintptr_t address, const JumpBytes& jum
         if (!executable(to))
             return false;
     }
-    // When the title itself is the host EXE, a half-written displacement
-    // can still land in stock title code. Only accept the added runner code.
-    if (to >= base && to - base < 184995840u &&
-        reinterpret_cast<std::uintptr_t>(module) == base)
-        return false;
     HMODULE owner = nullptr;
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1080,7 +1112,8 @@ bool leads_into(std::uint64_t base, std::uintptr_t address, const JumpBytes& jum
 // Whether the function at `address` begins with a jump into `module`. A jump's
 // first byte may be there before its destination, for any length of time: until
 // then the title's own bytes stand for the destination, and lead elsewhere.
-bool read_jump(std::uint64_t base, std::uint32_t rva, HMODULE module, JumpBytes& out) noexcept
+bool read_jump(std::uint64_t base, std::uint32_t rva, HMODULE module, HMODULE also,
+               JumpBytes& out) noexcept
 {
     const auto address = static_cast<std::uintptr_t>(base + rva);
     if (!module || !executable(address) || !executable(address + jump_len - 1u))
@@ -1089,7 +1122,11 @@ bool read_jump(std::uint64_t base, std::uint32_t rva, HMODULE module, JumpBytes&
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
                            out.data(), out.size(), &copied) || copied != out.size())
         return false;
-    return out[0] == 0xE9u && leads_into(base, address, out, module);
+    if (out[0] != 0xE9u || displacement_is_stock_tail(rva, out))
+        return false;
+    if (leads_into(base, address, out, module))
+        return true;
+    return also != nullptr && also != module && leads_into(base, address, out, also);
 }
 
 // The addresses of the functions that do not lead into the runner yet.
@@ -1167,6 +1204,7 @@ const char* redirect_jumps(std::uint64_t image_base, const SaveBlobTitleFunction
 struct TitleFunctionsJob {
     std::uint64_t image_base = 0u;
     HMODULE runner = nullptr;
+    HMODULE host = nullptr;
     SaveBlobTitleFunctions rvas{};
     std::uint32_t query_api_impl_rva = 0u;
 };
@@ -1244,7 +1282,7 @@ QueryApiImplFn read_title_query_api_impl(std::uint64_t image_base, std::uint32_t
 // screens.
 DWORD WINAPI title_functions_thread(void*)
 {
-    const auto& [image_base, runner, rvas, query_api_impl_rva] = g_title_functions;
+    const auto& [image_base, runner, host, rvas, query_api_impl_rva] = g_title_functions;
     Jumps jumps{};
     ULONGLONG warn_at = GetTickCount64() + jump_warn_ms;
     ULONGLONG next_query_try_at = 0u;
@@ -1253,7 +1291,7 @@ DWORD WINAPI title_functions_thread(void*)
     for (;;) {
         std::array<bool, tf_count> there{};
         for (std::size_t i = 0; i < tf_count; ++i)
-            there[i] = read_jump(image_base, rvas[i], runner, jumps[i]);
+            there[i] = read_jump(image_base, rvas[i], runner, host, jumps[i]);
         const bool all = std::all_of(there.begin(), there.end(), [](bool t) { return t; });
         if (all) {
             g_title_function_polls.fetch_add(1u, std::memory_order_release);
@@ -1318,7 +1356,8 @@ DWORD WINAPI title_functions_thread(void*)
 const char* install_save_blob_over_title_functions(std::uint64_t image_base,
                                                    const SaveBlobTitleFunctions& rvas,
                                                    void* runner_module, SaveBlobLog log,
-                                                   std::uint32_t query_api_impl_rva) noexcept
+                                                   std::uint32_t query_api_impl_rva,
+                                                   void* host_module) noexcept
 {
     if (!runner_module)
         return "the runner's module is not loaded";
@@ -1327,7 +1366,8 @@ const char* install_save_blob_over_title_functions(std::uint64_t image_base,
         return "already installed";
     g_log = log;
     g_image_base = image_base;
-    g_title_functions = {image_base, static_cast<HMODULE>(runner_module), rvas, query_api_impl_rva};
+    g_title_functions = {image_base, static_cast<HMODULE>(runner_module),
+                         static_cast<HMODULE>(host_module), rvas, query_api_impl_rva};
 
     // The detours stay for the process's life, and so must the module.
     HMODULE self = nullptr;
@@ -1354,7 +1394,7 @@ std::uint64_t save_blob_title_function_polls() noexcept
 }
 
 const char* install_save_blob_over_title_functions(std::uint64_t, const SaveBlobTitleFunctions&,
-                                                   void*, SaveBlobLog, std::uint32_t) noexcept
+                                                   void*, SaveBlobLog, std::uint32_t, void*) noexcept
 {
     return "the title's save functions can only be changed on Windows x64";
 }
@@ -1427,7 +1467,7 @@ std::uint64_t save_blob_title_function_polls() noexcept
 }
 
 const char* install_save_blob_over_title_functions(std::uint64_t, const SaveBlobTitleFunctions&,
-                                                   void*, SaveBlobLog, std::uint32_t) noexcept
+                                                   void*, SaveBlobLog, std::uint32_t, void*) noexcept
 {
     return "the game save API is Windows only";
 }
@@ -1460,7 +1500,7 @@ const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitle
             // host. Never infer ownership from an arbitrary E9 destination.
             JumpBytes bytes{};
             for (const auto rva : rvas) {
-                if (read_jump(image_base, rva, static_cast<HMODULE>(main_module), bytes)) {
+                if (read_jump(image_base, rva, static_cast<HMODULE>(main_module), nullptr, bytes)) {
                     owner = main_module;
                     break;
                 }
@@ -1472,8 +1512,13 @@ const char* install_save_blob_1021(std::uint64_t image_base, const SaveBlobTitle
         // title functions; native executables without one (such as LMB 0.9.1)
         // may either patch those nine jumps or keep stock wrappers and bind
         // the title's cached QueryApiImpl slot (#533).
+        // Service DLLs patch jumps into the host EXE (or the other way around).
+        // Accept either module. A native EXE with no service DLL is `owner`.
+        void* const host = (native_module && main_module && native_module != main_module)
+                               ? main_module
+                               : nullptr;
         return install_save_blob_over_title_functions(image_base, rvas, owner, log,
-                                                      native_module ? 0u : query_api_impl_rva);
+                                                      native_module ? 0u : query_api_impl_rva, host);
     }
 #else
     (void)rvas;

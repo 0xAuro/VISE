@@ -3128,6 +3128,8 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "page_close",
         "picture_load",
         "picture_rgba",
+        "raster_frame",
+        "sprite_budget",
         "picture_release",
         "picture_bind",
         "mission_flag",

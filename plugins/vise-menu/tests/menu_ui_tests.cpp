@@ -7076,7 +7076,7 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
                 if (row.picture.key) ++previews_seen;
             }
         }
-        CHECK(presets_seen == 3344u && previews_seen == 3253u);
+        CHECK(presets_seen == 3345u && previews_seen == 3254u);
         CHECK(trainer.build_page("veh_versions_nonexistent").rows.empty());
         const auto super_page = trainer.build_page("veh_cat_super");
         const auto* model_row = find_row(super_page, "Progen Emerus");
@@ -13453,11 +13453,19 @@ void test_fast_run_scripted_multiplier() {
     mock.calls.clear();
     trainer.on_script_tick(0.016);
     CHECK(count(mock, natives::hash::DISABLE_CONTROL_ACTION) > 0u);
+    CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [](const CallRec& c) {
+        return c.hash == natives::hash::SET_PLAYER_CONTROL && c.argc == 3u && c.args[0] == 0u &&
+               c.args[1] == 0u && c.args[2] == 0u;
+    }));
     trainer.set_menu_input_state(false, false);
     mock.calls.clear();
     trainer.on_script_tick(0.016);
     CHECK(count(mock, natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER) == 0u);
     CHECK(count(mock, natives::hash::DISABLE_CONTROL_ACTION) == 0u);
+    CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [](const CallRec& c) {
+        return c.hash == natives::hash::SET_PLAYER_CONTROL && c.argc == 3u && c.args[0] == 0u &&
+               c.args[1] == 1u && c.args[2] == 0u;
+    }));
 
     const MenuPage self = trainer.build_page("self");
     const auto focus = std::find_if(self.rows.begin(), self.rows.end(), [](const MenuRow& row) {
