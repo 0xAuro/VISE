@@ -11872,11 +11872,39 @@ bool append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
     return true;
 }
 
+// The view only learns of rows appended at the end, so, as in the home grid, it
+// sees an empty list and then one append for each row. If the list cannot be
+// read on the way, a later tick starts the redraw again.
+void redraw_phone_messenger_list(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list)
+{
+    const uint32_t count = list.count;
+    uint32_t changes = list.changes;
+    phone_write(list.list + phone_list_count, 0u);
+    phone_write(list.list + phone_list_changes, ++changes);
+    if (!phone_notify_one(runtime, runtime.game.phone_notify_cleared, list.field)) {
+        phone_write(list.list + phone_list_count, count);
+        return;
+    }
+    for (uint32_t shown = 1u; shown <= count; ++shown) {
+        // A notify can allocate, and a collection can move the list.
+        if (!refresh_phone_messenger_list(runtime, thread, list)) {
+            runtime.phone_messenger_redraw_rows = count;
+            runtime.phone_messenger_redraw_count = shown - 1u;
+            runtime.phone_messenger_redraw_changes = changes;
+            return;
+        }
+        phone_write(list.list + phone_list_count, shown);
+        phone_write(list.list + phone_list_changes, ++changes);
+        if (!phone_notify_appended(runtime, list.field)) {
+            phone_write(list.list + phone_list_count, count);
+            return;
+        }
+    }
+}
+
 // Moves a conversation to the top of the Messages list, where the game shows
-// its own newest texts. The view only learns of rows appended at the end, so,
-// as in the home grid, it sees an empty list and then one append for each row.
-// False if the list could not be read, so nothing has moved and a later tick can
-// try again.
+// its own newest texts. False if the list could not be read, so nothing has
+// moved and a later tick can try again.
 bool raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t conv_id)
 {
     // Without this notify, rows stay where they are for good.
@@ -11893,41 +11921,24 @@ bool raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t
     if (index == 0u)
         return true;
 
-    const auto element = [&list](uint32_t at) {
-        return list.storage + phone_array_elements + static_cast<uint64_t>(at) * 8u;
-    };
-    uint64_t raised = 0u;
-    if (!phone_read(element(index), raised) || !raised)
-        return false;
-    // Nothing allocates between these stores, so the row cannot be collected.
+    // Everything is read before the first store: a failed read moves nothing.
+    std::array<uint64_t, contacts_max_rows> rows{};
+    for (uint32_t i = 0u; i <= index; ++i) {
+        if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(i) * 8u, rows[i]) ||
+            !rows[i])
+            return false;
+    }
+    // Nothing allocates between these stores, so no row can be collected. A
+    // store that faults turns the phone bridge off.
     for (uint32_t i = index; i > 0u; --i) {
-        uint64_t above = 0u;
-        if (!phone_read(element(i - 1u), above) ||
-            !phone_store_item(runtime, list.storage, i, reinterpret_cast<void*>(above)))
+        if (!phone_store_item(runtime, list.storage, i, reinterpret_cast<void*>(rows[i - 1u])))
             return true;
     }
-    if (!phone_store_item(runtime, list.storage, 0u, reinterpret_cast<void*>(raised)))
+    if (!phone_store_item(runtime, list.storage, 0u, reinterpret_cast<void*>(rows[index])))
         return true;
 
     const uint32_t count = list.count;
-    uint32_t changes = list.changes;
-    phone_write(list.list + phone_list_count, 0u);
-    phone_write(list.list + phone_list_changes, ++changes);
-    if (!phone_notify_one(runtime, runtime.game.phone_notify_cleared, list.field)) {
-        phone_write(list.list + phone_list_count, count);
-        return true;
-    }
-    for (uint32_t shown = 1u; shown <= count; ++shown) {
-        // A notify can allocate, and a collection can move the list.
-        if (!refresh_phone_messenger_list(runtime, thread, list))
-            return true;
-        phone_write(list.list + phone_list_count, shown);
-        phone_write(list.list + phone_list_changes, ++changes);
-        if (!phone_notify_appended(runtime, list.field)) {
-            phone_write(list.list + phone_list_count, count);
-            return true;
-        }
-    }
+    redraw_phone_messenger_list(runtime, thread, list);
     char line[120] = {};
     std::snprintf(line, sizeof(line), "game ui phone: messenger row raised id=0x%08X from=%u count=%u",
                   conv_id, index, count);
@@ -11960,6 +11971,15 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
     PhoneContactList list{};
     if (!read_phone_contact_vm_list(object, messenger_conv_list_field, list))
         return;
+
+    // Start a redraw again, unless the game has filled the list since.
+    const uint32_t redraw_rows = std::exchange(runtime.phone_messenger_redraw_rows, 0u);
+    if (redraw_rows && list.count == runtime.phone_messenger_redraw_count &&
+        list.changes == runtime.phone_messenger_redraw_changes && redraw_rows <= list.room) {
+        list.count = redraw_rows;
+        redraw_phone_messenger_list(runtime, thread, list);
+        return;
+    }
 
     PhoneMessengerRow stock_source{};
     for (uint32_t i = 0u; i < list.count; ++i) {

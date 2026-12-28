@@ -743,6 +743,11 @@ struct GameUiRuntime {
     // Only touched where the script peeks its events.
     uint32_t phone_messenger_stock_index = 0u;
     uint32_t phone_messenger_stock_conv = 0u;
+    // A redraw of the Messages list that could not go on: the rows the list has,
+    // then its count and changes when it stopped. No rows: nothing is pending.
+    uint32_t phone_messenger_redraw_rows = 0u;
+    uint32_t phone_messenger_redraw_count = 0u;
+    uint32_t phone_messenger_redraw_changes = 0u;
     std::atomic<uint32_t> phone_messenger_active_conv{0u};
     std::atomic<uint32_t> phone_messenger_focused_reply{0u};
     std::atomic<uint64_t> phone_social_obj{0u};

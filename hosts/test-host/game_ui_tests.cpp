@@ -8444,6 +8444,38 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(peek() == Event{} && on_top(first.conv_id, target.conv_id));
     CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Eleven", true, 22) == VISE_OK);
     CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // It cannot be read any more once it was emptied for the redraw: the rows
+    // come back, all of them.
+    static uint8_t* moved_list = nullptr;
+    moved_list = inbox;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Twelve", true, 11) == VISE_OK);
+    const int emptied = g_fake.phone_cleared_calls;
+    static void (*lock_hook)() = nullptr;
+    lock_hook = +[]() {
+        uint32_t count = 0u;
+        std::memcpy(&count, moved_list + 16, 4u);
+        if (count)
+            g_fake.phone_lock_hook = lock_hook;
+        else
+            std::memset(moved_rows + 32, 0, 8u);
+    };
+    void* const rows_class = ptr(rows, 32);
+    g_fake.phone_lock_hook = lock_hook;
+    CHECK(peek() == Event{} && !g_fake.phone_lock_hook && word(inbox, 16) == 0u);
+    CHECK(g_fake.phone_cleared_calls == emptied + 1);
+    CHECK(peek() == Event{} && word(inbox, 16) == 0u);
+    put(rows, 32, rows_class);
+    CHECK(peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(g_fake.phone_cleared_calls == emptied + 2);
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == emptied + 2);
+    // The game filled the list again in the meantime: its own count is kept.
+    runtime.phone_messenger_redraw_rows = 3u;
+    runtime.phone_messenger_redraw_count = 0u;
+    runtime.phone_messenger_redraw_changes = 0u;
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == emptied + 2);
+    CHECK(!runtime.phone_messenger_redraw_rows && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Thirteen", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
     // Reading a conversation, or a new picture, moves nothing.
     const auto redraws = g_fake.phone_cleared_calls;
     first.unread = 0u;
