@@ -29,6 +29,9 @@ namespace vise_vfs {
 // GTA VI 1.0.2.1 local UTF-8 path cap (matches fiDeviceLocal::FixName 255-char buffer).
 inline constexpr std::size_t kStreamMaxPathBytes = 250u;
 
+// `<stream file>.needs`: the textures a loose stream file needs (stream_needs.hpp).
+inline constexpr std::string_view kNeedsSidecarExt = "needs";
+
 // Verified RAGE9 1.0.2.1 sentinel constants for RawStreamer / strPackfileManager.
 inline constexpr uint16_t kInvalidRawEntryIndex = 0xFFFFu;
 inline constexpr uint32_t kInvalidFileTypeId    = 0xFFu;
@@ -306,6 +309,8 @@ struct StreamScanStats {
     bool hit_file_limit = false;
     // "stem.ext kept 'winner' skipped 'loser'" — first sorted path wins.
     std::vector<std::string> stem_collisions;
+    // `<file>.needs` sidecars (stream_needs.hpp), sorted. Not stream files.
+    std::vector<std::string> needs_sidecars;
 };
 
 struct StreamCounters {
@@ -736,6 +741,14 @@ public:
                     std::string utf8_local(
                         reinterpret_cast<const char*>(u8_full.data()), u8_full.size());
 
+                    if (ext == kNeedsSidecarExt) {
+                        if (stats.needs_sidecars.size() < max_files) {
+                            stats.needs_sidecars.push_back(std::move(utf8_local));
+                        }
+                        it.increment(ec);
+                        continue;
+                    }
+
                     if (utf8_local.empty() ||
                         stream_detail::has_control_chars(utf8_local) ||
                         stream_detail::has_parent_traversal_segment(utf8_local)) {
@@ -845,6 +858,7 @@ public:
                   });
 
         stats.file_count = next_entries.size();
+        std::sort(stats.needs_sidecars.begin(), stats.needs_sidecars.end());
 
         {
             std::unique_lock lock(mutex_);

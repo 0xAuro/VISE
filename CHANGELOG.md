@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **VISE Studio (`tools/vise-studio/`):** adds an MIT open-source Rust + Tauri v2 visual 3D asset workbench for GTA VI 1.0.2.1 with 5 task modes (Explorer & Archive + `Ctrl+K`, Model/Vehicle/Prop + WebGL2 3D PBR viewport & W/E/R gizmos + Blender 4.x live GLB bridge, Texture & Material `.ttpf`/BC1–BC7/`.dgtex`, Animation & Rig `.zcd`/`.mrf`/FK pose, and World/Map & Tuning `.zmap`/TimeCycle/Weapons/PSIN `.vpatch.json` + 1-click `vise.website` ZIP packager) plus atomic Push Live via DevBridge.
 - **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
+- **Textures a loose model needs (`plugins/vise-vfs/`, `plugins/vise-textures/src/residency.hpp`, #606):** a `<file>.needs` sidecar next to a loose `.zft`, `.zdr` or `.zdd` in `mods/stream/` (or a package's `stream/`) lists 64-bit texture keys. While the file's streaming slot holds it and is loaded, `vise-vfs` holds the base mips of those textures through the title's texture sets, as `vise-textures` does for added textures, and lets them go when the slot unloads. The stock texture list stays; the sidecar adds to it. The texture-set addresses and the pool room check moved into `residency.hpp` so both plugins use the same ones.
 
 ### Fixed
 
