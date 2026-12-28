@@ -870,7 +870,9 @@ bool set_raw_key(uintptr_t game_base, uint32_t raw_handle, uint64_t key) noexcep
     return key == 0u || g_raw_hash64_slot != nullptr;
 }
 
-void restore_raw_hash64_slot() noexcept {
+// False while the slot still holds the detour (the swap failed, or another hook went
+// in front of it, which is left alone); the cleared keys make the detour pass through.
+bool restore_raw_hash64_slot() noexcept {
     for (auto& key : g_raw_keys) {
         key.store(0u, std::memory_order_release);
     }
@@ -881,6 +883,7 @@ void restore_raw_hash64_slot() noexcept {
             g_raw_hash64_slot = nullptr;
         }
     }
+    return g_raw_hash64_slot == nullptr;
 }
 
 void emit_stream_log(StreamLogFn log_fn,
@@ -1653,7 +1656,7 @@ bool StreamHook::uninstall() noexcept {
     for (auto& slot : g_stock_handles) {
         slot.store(0u, std::memory_order_release);
     }
-    restore_raw_hash64_slot();
+    const bool raw_restored = restore_raw_hash64_slot();
     if (g_stream_hook.patch_addr != nullptr) {
         const auto result = hook_memory::patch_code(
             g_stream_hook.patch_addr, g_stream_hook.jump, 0u,
@@ -1671,7 +1674,7 @@ bool StreamHook::uninstall() noexcept {
     for (int i = 0; i < 200 && g_stream_hook.in_flight.load(std::memory_order_acquire) != 0u; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return restored && g_stream_hook.in_flight.load(std::memory_order_acquire) == 0u;
+    return restored && raw_restored && g_stream_hook.in_flight.load(std::memory_order_acquire) == 0u;
 #else
     return true;
 #endif
