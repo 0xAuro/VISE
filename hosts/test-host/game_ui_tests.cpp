@@ -8286,8 +8286,31 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(word(app, 0x50) == target.header_label_hash && word(chat, 16) == 5);
     CHECK(word(app, 0x58) == 22 && word(inbox, 16) == 1);
     CHECK(peek() == Event{} && peek() == Event{});
-    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 56), 8) == target.conv_id);
-    CHECK(!ptr(rows, 56)[0x46]);
+    // Each conversation lands on top of the list, above the game's own row.
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == target.conv_id);
+    CHECK(word(ptr(rows, 48), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(ptr(rows, 56) == row && word(row, 8) == 100u);
+    CHECK(!ptr(rows, 40)[0x46]);
+    // A new text raises its conversation. A quiet tick moves nothing.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Newer", true, 11) == VISE_OK);
+    const auto appended = g_fake.phone_appended_calls, cleared = g_fake.phone_cleared_calls;
+    CHECK(peek() == Event{});
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(word(ptr(rows, 48), 8) == target.conv_id && ptr(rows, 56) == row);
+    CHECK(g_fake.phone_cleared_calls == cleared + 1 && g_fake.phone_appended_calls == appended + 3);
+    CHECK(peek() == Event{} && peek() == Event{});
+    CHECK(word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(g_fake.phone_cleared_calls == cleared + 1 && g_fake.phone_appended_calls == appended + 3);
+    // The game fills a reopened list with its own rows only. The conversation
+    // with the newest text is back on top, though it was created first.
+    put(rows, 8, 1u);
+    put(inbox, 16, 1u);
+    put(rows, 40, row);
+    put(rows, 48, nullptr);
+    put(rows, 56, nullptr);
+    CHECK(peek() == Event{} && peek() == Event{});
+    CHECK(word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == runtime.phone_messenger_threads[0].conv_id);
+    CHECK(word(ptr(rows, 48), 8) == target.conv_id && ptr(rows, 56) == row);
     CHECK(!peek({focus, 1, target.conv_id})[0]);
     CHECK(runtime.phone_messenger_active_conv.load() == target.conv_id);
     for (uint32_t i = 0; i < 3; ++i) {
@@ -8305,14 +8328,163 @@ bool test_sms_notification_open(GameUiRuntime& runtime, uint8_t* app, uint8_t* s
     CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == 1);
     CHECK(game_ui_phone_messenger_poll_reply(runtime, 22) == -1);
     CHECK(peek(back) == back && !runtime.phone_messenger_active_conv.load());
+    // Back in the list, another custom conversation can be picked at once: the
+    // script gets one of its own conversations again, which it needs to open the
+    // chat screen, and never hears of ours.
+    CHECK(app[0x69] == 0u);
+    runtime.published_phone_messenger[0] = true;
+    const uint32_t first_conv = runtime.phone_messenger_threads[0].conv_id;
+    constexpr uint32_t focus_lost = 0xDA4D50F6u;
+    CHECK(peek({focus, 0, first_conv}) == Event{focus, 2, 100u} && app[0x69] == 1u);
+    CHECK(runtime.phone_messenger_focused_conv.load() == first_conv);
+    // The one the player saw last is given back as the script knew it.
+    CHECK(peek({focus, 7, 100u}) == Event{focus, 7, 100u});
+    CHECK(runtime.phone_messenger_focused_conv.load() == 0u);
+    // The stock row is at list index 2 after the reorder, not the index the script last sent.
+    CHECK(peek({focus, 0, first_conv}) == Event{focus, 2, 100u});
+    CHECK(!peek({focus_lost, 7, 100u})[0]); // late, it would drop the selection
+    CHECK(!peek({focus_lost, 0, first_conv})[0]);
+    CHECK(peek({focus_lost, 7, 100u}) == Event{focus_lost, 7, 100u});
+    // With no conversation of the game's in the list, the focus stays hidden.
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    CHECK(peek({focus, 0, first_conv}) == Event{} && word(inbox, 16) == 2);
+    CHECK(runtime.phone_messenger_focused_conv.load() == first_conv);
+    put(rows, 8, 3u);
+    put(inbox, 16, 3u);
+    // Another custom row, maybe from another mod, stands on the same one.
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
+    CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
+    CHECK(!peek({focus_lost, 1, target.conv_id})[0]);
+    // An unread conversation of the game's is only given back to a script that
+    // was already on it.
+    const uint8_t stock_unread = row[0x46];
+    row[0x46] = 1u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
+    runtime.phone_messenger_stock_conv = 0u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{});
+    CHECK(runtime.phone_messenger_focused_conv.load() == target.conv_id);
+    row[0x46] = 0u;
+    CHECK(peek({focus, 1, target.conv_id}) == Event{focus, 2, 100u});
+    row[0x46] = stock_unread;
+    CHECK(peek({focus, 7, 100u}) == Event{focus, 7, 100u});
+    // A focus elsewhere is not taken for a conversation.
+    CHECK(peek({focus, 3, 4242u}) == Event{focus, 3, 4242u});
+    CHECK(runtime.phone_messenger_stock_conv == 100u);
     peek();
     CHECK(!g_fake.phone_peek_has_event && !game_ui_phone_messenger_poll_open(runtime, 22));
-    CHECK(!peek({focus, 1, GameUiRuntime::first_phone_messenger_id})[0]);
+    CHECK(peek({focus, 1, GameUiRuntime::first_phone_messenger_id}) == Event{focus, 2, 100u});
     CHECK(peek({select, 0, accept}) == Event{select, 0, accept});
     CHECK(game_ui_phone_messenger_poll_open(runtime, 11));
     CHECK(!runtime.phone_messenger_threads[0].unread);
     CHECK(peek(back) == back);
     CHECK(peek(back) == back);
+    // The list follows the order of the texts, whoever wrote them and whatever
+    // the slot of their conversation.
+    const auto threads_before = runtime.phone_messenger_threads;
+    auto& first = runtime.phone_messenger_threads[0];
+    auto on_top = [&](uint32_t top, uint32_t second) {
+        return word(inbox, 16) == 3 && word(ptr(rows, 40), 8) == top &&
+               word(ptr(rows, 48), 8) == second && ptr(rows, 56) == row;
+    };
+    for (int i = 0; i < 4; ++i)
+        CHECK(peek() == Event{});
+    CHECK(on_top(first.conv_id, target.conv_id));
+    // A text the player sends raises its conversation too, still read.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Sent", false, 22, true) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    CHECK(!ptr(rows, 40)[0x46]);
+    // Two texts before the next tick: the last one ends on top, in both orders.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "One", true, 22) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Two", true, 11) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Three", true, 11) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Four", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // Same with a conversation that has no row yet: its older text stays below.
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Five", true, 11) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Six", true, 22) == VISE_OK);
+    put(rows, 48, row);
+    put(rows, 56, nullptr);
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    // B is placed, then A gets its row, then B goes back above it.
+    for (int i = 0; i < 3; ++i)
+        CHECK(peek() == Event{});
+    CHECK(on_top(target.conv_id, first.conv_id));
+    // The game refuses a row to B, whose text is older. A, already listed, shows
+    // its own newer text all the same, and stays above B once B gets its row.
+    first.unread = 0u;
+    CHECK(peek() == Event{} && !ptr(rows, 48)[0x46]);
+    put(rows, 40, ptr(rows, 48));
+    put(rows, 48, row);
+    put(rows, 56, nullptr);
+    put(rows, 8, 2u);
+    put(inbox, 16, 2u);
+    const auto pool_used = g_fake.phone_pool_used;
+    g_fake.phone_pool_used = 64u;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Seven", true, 22) == VISE_OK);
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Eight", true, 11) == VISE_OK);
+    CHECK(peek() == Event{} && peek() == Event{} && peek() == Event{});
+    CHECK(word(inbox, 16) == 2 && word(ptr(rows, 40), 8) == first.conv_id && ptr(rows, 40)[0x46]);
+    const auto refused = g_fake.phone_cleared_calls;
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == refused);
+    g_fake.phone_pool_used = pool_used;
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Nine", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // The list cannot be read when a row should move: a later tick moves it.
+    static uint8_t* moved_rows = nullptr;
+    moved_rows = rows;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Ten", true, 11) == VISE_OK);
+    const auto unmoved = g_fake.phone_cleared_calls;
+    g_fake.phone_lock_hook = +[]() { std::memset(moved_rows + 8, 0, 4u); };
+    CHECK(peek() == Event{} && !g_fake.phone_lock_hook && g_fake.phone_cleared_calls == unmoved);
+    put(rows, 8, 3u);
+    CHECK(on_top(target.conv_id, first.conv_id));
+    CHECK(peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Eleven", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // It cannot be read any more once it was emptied for the redraw: the rows
+    // come back, all of them.
+    static uint8_t* moved_list = nullptr;
+    moved_list = inbox;
+    CHECK(game_ui_phone_messenger_upsert(runtime, 11, "A", "Twelve", true, 11) == VISE_OK);
+    const int emptied = g_fake.phone_cleared_calls;
+    static void (*lock_hook)() = nullptr;
+    lock_hook = +[]() {
+        uint32_t count = 0u;
+        std::memcpy(&count, moved_list + 16, 4u);
+        if (count)
+            g_fake.phone_lock_hook = lock_hook;
+        else
+            std::memset(moved_rows + 32, 0, 8u);
+    };
+    void* const rows_class = ptr(rows, 32);
+    g_fake.phone_lock_hook = lock_hook;
+    CHECK(peek() == Event{} && !g_fake.phone_lock_hook && word(inbox, 16) == 0u);
+    CHECK(g_fake.phone_cleared_calls == emptied + 1);
+    CHECK(peek() == Event{} && word(inbox, 16) == 0u);
+    put(rows, 32, rows_class);
+    CHECK(peek() == Event{} && on_top(first.conv_id, target.conv_id));
+    CHECK(g_fake.phone_cleared_calls == emptied + 2);
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == emptied + 2);
+    // The game filled the list again in the meantime: its own count is kept.
+    runtime.phone_messenger_redraw_rows = 3u;
+    runtime.phone_messenger_redraw_count = 0u;
+    runtime.phone_messenger_redraw_changes = 0u;
+    CHECK(peek() == Event{} && g_fake.phone_cleared_calls == emptied + 2);
+    CHECK(!runtime.phone_messenger_redraw_rows && on_top(first.conv_id, target.conv_id));
+    CHECK(game_ui_phone_messenger_upsert(runtime, 22, "B", "Thirteen", true, 22) == VISE_OK);
+    CHECK(peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    // Reading a conversation, or a new picture, moves nothing.
+    const auto redraws = g_fake.phone_cleared_calls;
+    first.unread = 0u;
+    first.picture_key = 33u;
+    CHECK(peek() == Event{} && peek() == Event{} && on_top(target.conv_id, first.conv_id));
+    CHECK(!ptr(rows, 48)[0x46] && word(ptr(rows, 48), 0x28) == 33u);
+    CHECK(g_fake.phone_cleared_calls == redraws);
+    runtime.phone_messenger_threads = threads_before;
     unbind(app);
     CHECK(launch(launcher, 0, 0) && launch(messenger, normal, normal));
 
@@ -13523,6 +13695,7 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     // 2) Simulate another GC move right before UnregisterObject (without any
     //    intervening refresh): UnregisterObject(home_final) must still clear phone_home!
     init_home(home_final, kGcTag);
+    g_fake.phone_bound_object = home_final; // the game's handle follows the move
     uint64_t unreg_args[1] = {reinterpret_cast<uint64_t>(home_final)};
     void* unreg_cell[1] = {unreg_args};
     game_ui_phone_unregister_object(unreg_cell, nullptr);
@@ -13536,6 +13709,33 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     void* reg2_cell[1] = {reg2_args};
     game_ui_phone_register_object(reg2_cell, nullptr);
     CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_final) + 8u);
+
+    // 4) Reopening the phone at once: the new home registers before the old one
+    //    unregisters. The late unregister of the old home (home_final) must not
+    //    clear the new one (home_new), which the game still has bound.
+    init_home(home_new, kGcTag);
+    g_fake.phone_bound_object = home_new;
+    uint64_t reopen_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_new)};
+    void* reopen_cell[1] = {reopen_args};
+    game_ui_phone_register_object(reopen_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_new) + 8u);
+    game_ui_phone_unregister_object(unreg_cell, nullptr); // home_final, late
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_new) + 8u);
+    CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 1);
+
+    // 5) The same, and the new home has moved since it registered.
+    init_home(home_old, kGcTag);
+    std::memset(home_new, 0, sizeof(home_new));
+    g_fake.phone_bound_object = home_old;
+    game_ui_phone_unregister_object(unreg_cell, nullptr);
+    CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_old) + 8u);
+
+    // 6) Its own unregister still closes it, also once nothing is bound any more.
+    g_fake.phone_bound_object = nullptr;
+    uint64_t close_args[1] = {reinterpret_cast<uint64_t>(home_old)};
+    void* close_cell[1] = {close_args};
+    game_ui_phone_unregister_object(close_cell, nullptr);
+    CHECK(runtime.phone_home.load() == 0u);
 
     game_ui_set_phone_ready(runtime, false);
     return true;
@@ -13640,6 +13840,62 @@ bool test_settings_pages_api()
     CHECK(api->settings_page_row_add(api->ctx, sec, &act_desc, &row_act) == VISE_OK);
 
     // Verify initial values via poll (changed == 0)
+    // A row can follow another row's value, also through a chain of rules.
+    {
+        const auto follow = api->settings_page_row_set_visible_when;
+        CHECK(follow != nullptr);
+        CHECK(follow(api->ctx, row_int, row_int, 0, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, row_flt, 0, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, row_list, 2, 1) == VISE_ERR_INVALID_ARG);
+        CHECK(follow(api->ctx, row_int, 0xFFFFFFFFu, 0, 1) == VISE_ERR_NOT_FOUND);
+        CHECK(follow(api->ctx, row_int, row_list, 1, 2) == VISE_OK);
+        CHECK(follow(api->ctx, row_bool, row_int, 70, 120) == VISE_OK);
+        CHECK(follow(api->ctx, row_list, row_bool, 0, 1) == VISE_ERR_INVALID_ARG); // loop
+
+        static void* stock_table[32]{};
+        stock_table[8] = reinterpret_cast<void*>(+[](void* w) -> bool {
+            static_cast<uint8_t*>(w)[0x38u] = 0u;
+            return true;
+        });
+        struct FakeRow {
+            void** table = stock_table;
+            uint8_t rest[0x80]{};
+        } widget;
+        auto* const bytes = reinterpret_cast<uint8_t*>(&widget);
+        const auto shown = [&widget] {
+            return reinterpret_cast<bool (*)(void*)>(widget.table[8])(&widget);
+        };
+        std::size_t slot = 0u; // the dependent switch, two rules below the list
+        while (runtime.settings_page_rows[slot].id != row_bool)
+            ++slot;
+        runtime.settings_page_rows[slot].live_widget = &widget;
+        runtime.settings_page_shown_slots[0] = static_cast<uint32_t>(slot);
+        runtime.settings_page_shown_count = 1u;
+        game_ui_settings_install_row_rule(&widget, 0u);
+        CHECK(widget.table != stock_table);
+
+        CHECK(shown() && bytes[0x38u] == 0u); // list on 1, int 105
+        CHECK(api->settings_page_row_set_int(api->ctx, row_list, 0) == VISE_OK);
+        CHECK(!shown() && bytes[0x38u] == 2u); // its controller is hidden
+        // A change in which rows show marks the short list to be placed again, once.
+        uint8_t list[0x240]{};
+        CHECK(game_ui_settings_prepare_relayout(list));
+        CHECK(list[0x118u] == 1u && list[0x230u] == 1u);
+        std::memset(list, 0, sizeof(list));
+        CHECK(!game_ui_settings_prepare_relayout(list));
+        CHECK(list[0x118u] == 0u && list[0x230u] == 0u);
+        CHECK(api->settings_page_row_set_int(api->ctx, row_list, 1) == VISE_OK);
+        CHECK(shown() && bytes[0x38u] == 0u);
+        CHECK(follow(api->ctx, row_bool, row_int, 110, 120) == VISE_OK);
+        CHECK(!shown()); // int 105 is outside the range
+        CHECK(follow(api->ctx, row_bool, 0u, 0, 0) == VISE_OK);
+        CHECK(follow(api->ctx, row_int, 0u, 0, 0) == VISE_OK);
+        CHECK(shown() && bytes[0x38u] == 0u);
+
+        runtime.settings_page_rows[slot].live_widget = nullptr;
+        runtime.settings_page_shown_count = 0u;
+    }
+
     int32_t iv = -1;
     float fv = -1.f;
     int32_t ch = -1;

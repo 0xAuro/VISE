@@ -676,6 +676,7 @@ constexpr uint64_t messenger_response_uid = 0x08u;
 constexpr uint64_t messenger_response_text = 0x10u;
 constexpr uint64_t messenger_response_raw = 0x18u;
 constexpr uint64_t messenger_accept_visible = 0x69u;
+constexpr uint64_t messenger_row_unread = 0x46u;
 constexpr uint64_t messenger_app_script_offset = 0x3BCEF8u;
 constexpr uint64_t messenger_response_script_offset = 0x2F9670u;
 constexpr uint32_t phone_social_name = 0xAFA03EAFu;
@@ -5936,6 +5937,118 @@ vise_status_t settings_page_is_open_impl(
     return VISE_OK;
 }
 
+// Row ids never repeat, so a stale controller slot cannot be mistaken for a new row.
+bool sp_row_shown_locked(const GameUiRuntime& runtime, std::size_t slot) noexcept
+{
+    for (std::size_t hop = 0u; hop < runtime.settings_page_rows.size(); ++hop) {
+        const auto& row = runtime.settings_page_rows[slot];
+        if (row.visible_when_id == 0u)
+            return true;
+        const std::size_t at = row.visible_when_slot;
+        const auto& controller = runtime.settings_page_rows[at];
+        if (!controller.active || controller.id != row.visible_when_id)
+            return true;
+        const int32_t value =
+            runtime.settings_page_int_values[at] -
+            (controller.kind == VISE_SETTINGS_ROW_LIST ? controller.list_base : 0);
+        if (value < row.visible_min || value > row.visible_max)
+            return false;
+        slot = at;
+    }
+    return true;
+}
+
+// Which of the built rows rules hide now, and how many lines the list then has: one for each
+// shown row and two for each section with a header, less the gap above the first.
+uint64_t sp_hidden_rows_locked(const GameUiRuntime& runtime, uint32_t& lines) noexcept
+{
+    uint64_t hidden = 14695981039346656037ull; // FNV-1a over the hidden slots
+    uint32_t rows = 0u, sections = 0u, last_section = 0u;
+    for (uint32_t i = 0u; i < runtime.settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime.settings_page_shown_slots[i];
+        if (slot >= runtime.settings_page_rows.size())
+            continue;
+        if (!sp_row_shown_locked(runtime, slot)) {
+            hidden = (hidden ^ (slot + 1u)) * 1099511628211ull;
+            continue;
+        }
+        ++rows;
+        if (runtime.settings_page_rows[slot].section_id != last_section) {
+            last_section = runtime.settings_page_rows[slot].section_id;
+            ++sections;
+        }
+    }
+    lines = sections ? rows + sections * 2u - 1u : 0u;
+    return hidden;
+}
+
+// The slot of the row at a focus position, which counts shown rows only.
+std::size_t sp_focused_slot_locked(const GameUiRuntime& runtime, uint32_t focus) noexcept
+{
+    for (uint32_t i = 0u; i < runtime.settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime.settings_page_shown_slots[i];
+        if (slot >= runtime.settings_page_rows.size() || !sp_row_shown_locked(runtime, slot))
+            continue;
+        if (focus-- == 0u)
+            return slot;
+    }
+    return runtime.settings_page_rows.size();
+}
+
+vise_status_t settings_page_row_set_visible_when_impl(
+    GameUiRuntime& runtime,
+    uint32_t row_id,
+    uint32_t controller_row_id,
+    int32_t min_value,
+    int32_t max_value) noexcept
+{
+    if (row_id == 0u || row_id == controller_row_id ||
+        (controller_row_id != 0u && min_value > max_value))
+        return VISE_ERR_INVALID_ARG;
+    const vise_status_t ready = settings_pages_require_ready(runtime);
+    if (ready != VISE_OK)
+        return ready;
+
+    std::lock_guard<std::mutex> guard(runtime.settings_pages_mutex);
+    auto& rows = runtime.settings_page_rows;
+    const auto find = [&rows](uint32_t id) noexcept {
+        std::size_t slot = 0u;
+        while (slot < rows.size() && !(rows[slot].active && rows[slot].id == id))
+            ++slot;
+        return slot;
+    };
+    const std::size_t slot = find(row_id);
+    if (slot == rows.size())
+        return VISE_ERR_NOT_FOUND;
+    auto& row = rows[slot];
+    if (controller_row_id == 0u) {
+        row.visible_when_id = 0u;
+    } else {
+        const std::size_t at = find(controller_row_id);
+        if (at == rows.size())
+            return VISE_ERR_NOT_FOUND;
+        const auto& controller = rows[at];
+        if (controller.page_id != row.page_id ||
+            (controller.kind != VISE_SETTINGS_ROW_BOOL &&
+             controller.kind != VISE_SETTINGS_ROW_INT &&
+             controller.kind != VISE_SETTINGS_ROW_LIST))
+            return VISE_ERR_INVALID_ARG;
+        // Refuse loops: the new controller must not already depend on this row.
+        for (std::size_t up = at; rows[up].visible_when_id != 0u;) {
+            if (rows[up].visible_when_id == row_id)
+                return VISE_ERR_INVALID_ARG;
+            up = rows[up].visible_when_slot;
+        }
+        row.visible_when_id = controller_row_id;
+        row.visible_when_slot = static_cast<uint32_t>(at);
+        row.visible_min = min_value;
+        row.visible_max = max_value;
+    }
+    if (runtime.settings_page_active_id == row.page_id)
+        runtime.settings_page_redraw.store(true, std::memory_order_release);
+    return VISE_OK;
+}
+
 vise_status_t settings_page_row_set_help_impl(
     GameUiRuntime& runtime, uint32_t row_id, const char* help) noexcept
 {
@@ -6070,8 +6183,8 @@ vise_status_t settings_page_get_focused_row_impl(
             }
         }
     }
-    if (!call.widget && call.focus < runtime.settings_page_shown_count) {
-        const std::size_t fallback = runtime.settings_page_shown_slots[call.focus];
+    if (!call.widget) {
+        const std::size_t fallback = sp_focused_slot_locked(runtime, call.focus);
         if (fallback < runtime.settings_page_rows.size() &&
             runtime.settings_page_rows[fallback].active &&
             runtime.settings_page_rows[fallback].page_id == page_id) {
@@ -6987,6 +7100,8 @@ bool phone_read_vm_class(uint64_t object, uint64_t& klass) noexcept;
 bool phone_read_vm_type(uint64_t object, uint32_t& type) noexcept;
 uint64_t phone_resolve_home_unchecked(GameUiRuntime& runtime) noexcept;
 uint64_t phone_resolve_home(GameUiRuntime& runtime, bool holds_ui_lock) noexcept;
+uint64_t phone_bound_home(GameUiRuntime& runtime) noexcept;
+void phone_update_moved_home(GameUiRuntime& runtime, uint64_t old_home, uint64_t new_home) noexcept;
 bool phone_home_class_ok(uint64_t home) noexcept;
 
 bool phone_call_blocks_sms(const GameUiRuntime& runtime) noexcept
@@ -7265,8 +7380,22 @@ void phone_unregister_checked(void* user)
         phone_call_on_unregister(*call.runtime, args[0]);
         return;
     }
-    if (home == 0u || (args[0] != home - 8u && read_fallback_type() != phone_class_home))
+    if (home == 0u)
         return;
+    if (args[0] != home - 8u) {
+        if (read_fallback_type() != phone_class_home)
+            return;
+        // Either the GC moved the current home, or this is an older one closing
+        // late: reopening the phone at once registers the new home before the
+        // old one unregisters. The game knows which home is bound now, so a
+        // different live one stays.
+        const uint64_t live = phone_bound_home(*call.runtime);
+        if (live != 0u && live - 8u != args[0]) {
+            if (live != home)
+                phone_update_moved_home(*call.runtime, home, live);
+            return;
+        }
+    }
     phone_lifecycle_on_home_unregister(*call.runtime);
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
@@ -10813,6 +10942,16 @@ uint64_t phone_resolve_home(GameUiRuntime& runtime, bool holds_ui_lock) noexcept
     return cached;
 }
 
+// The field base (+8) of the UiHomeScreen the game has bound now, or 0 when it
+// has none or can't be asked. Caller must not hold the UI lock.
+uint64_t phone_bound_home(GameUiRuntime& runtime) noexcept
+{
+    if (!runtime.game.phone_binding_registry || !runtime.game.phone_resolve_ui_handle)
+        return 0u;
+    PhoneBindingRoot root{&runtime, 0u, 0u, phone_name_home, phone_class_home, false, false};
+    return lookup_phone_binding(root) && root.object != 0u ? root.object + 8u : 0u;
+}
+
 uint64_t phone_contacts_object(GameUiRuntime& runtime, uint32_t thread) noexcept
 {
     const uint64_t direct = runtime.phone_contacts_obj.load(std::memory_order_acquire);
@@ -11798,7 +11937,7 @@ void write_messenger_row_fields(uint64_t row, const GameUiRuntime::PhoneMessenge
     phone_write(row + 0x46u, entry.unread);
 }
 
-void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
+bool append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
                                 const PhoneMessengerRow& source,
                                 GameUiRuntime::PhoneMessengerThread& entry)
 {
@@ -11810,7 +11949,7 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
     uint32_t row_flags = 0u;
     if (!phone_read(source.klass + 0x6Cu, row_flags) || (row_flags & 0x405Cu) != 0u ||
         !grow_phone_messenger_list(runtime, thread, list))
-        return;
+        return false;
 
     const uint32_t index = list.count;
     const uint64_t elem_class = list.wrapper_class;
@@ -11820,32 +11959,32 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room ||
             !phone_store_item(runtime, list.storage, index, wrapper))
-            return;
+            return false;
         phone_write(list.storage + phone_array_length, index + 1u);
 
         void* item = nullptr;
         if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room)
-            return;
+            return false;
         uint64_t rooted_wrapper = 0u;
         uint64_t rooted_class = 0u;
         if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(index) * 8u,
                         rooted_wrapper) || !rooted_wrapper ||
             !phone_read(rooted_wrapper, rooted_class) || rooted_class != elem_class)
-            return;
+            return false;
         const uint64_t row = reinterpret_cast<uint64_t>(item);
         write_messenger_row_fields(row, entry, stock_picture);
         phone_write(rooted_wrapper + phone_wrapper_word, wrapper_kind);
         if (!store_phone_reference(runtime.game, rooted_wrapper + phone_wrapper_item, row))
-            return;
+            return false;
     } else {
         void* item = nullptr;
         if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
             !refresh_phone_messenger_list(runtime, thread, list) ||
             list.wrapper_class != elem_class || list.count != index || index >= list.room ||
             !phone_store_item(runtime, list.storage, index, item))
-            return;
+            return false;
         phone_write(list.storage + phone_array_length, index + 1u);
         const uint64_t row = reinterpret_cast<uint64_t>(item);
         write_messenger_row_fields(row, entry, stock_picture);
@@ -11868,6 +12007,98 @@ void append_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, PhoneCo
                   "game ui phone: messenger row added id=0x%08X count=%u wrapped=%u",
                   entry.conv_id, index + 1u, source.wrapped ? 1u : 0u);
     report(runtime, line);
+    return true;
+}
+
+// The view only learns of rows appended at the end, so, as in the home grid, it
+// sees an empty list and then one append for each row. If the list cannot be
+// read on the way, a later tick starts the redraw again.
+void redraw_phone_messenger_list(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list)
+{
+    const uint32_t count = list.count;
+    uint32_t changes = list.changes;
+    phone_write(list.list + phone_list_count, 0u);
+    phone_write(list.list + phone_list_changes, ++changes);
+    if (!phone_notify_one(runtime, runtime.game.phone_notify_cleared, list.field)) {
+        phone_write(list.list + phone_list_count, count);
+        return;
+    }
+    for (uint32_t shown = 1u; shown <= count; ++shown) {
+        // A notify can allocate, and a collection can move the list.
+        if (!refresh_phone_messenger_list(runtime, thread, list)) {
+            runtime.phone_messenger_redraw_rows = count;
+            runtime.phone_messenger_redraw_count = shown - 1u;
+            runtime.phone_messenger_redraw_changes = changes;
+            return;
+        }
+        phone_write(list.list + phone_list_count, shown);
+        phone_write(list.list + phone_list_changes, ++changes);
+        if (!phone_notify_appended(runtime, list.field)) {
+            phone_write(list.list + phone_list_count, count);
+            return;
+        }
+    }
+}
+
+// Moves a conversation to the top of the Messages list, where the game shows
+// its own newest texts. False if the list could not be read, so nothing has
+// moved and a later tick can try again.
+bool raise_phone_messenger_row(GameUiRuntime& runtime, uint32_t thread, uint32_t conv_id)
+{
+    // Without this notify, rows stay where they are for good.
+    if (!runtime.game.phone_notify_cleared)
+        return true;
+    PhoneContactList list{};
+    if (!refresh_phone_messenger_list(runtime, thread, list))
+        return false;
+    uint32_t index = 0u;
+    while (index < list.count && phone_messenger_row(list, index).conv_id != conv_id)
+        ++index;
+    if (index >= list.count)
+        return false;
+    if (index == 0u)
+        return true;
+
+    // Everything is read before the first store: a failed read moves nothing.
+    std::array<uint64_t, contacts_max_rows> rows{};
+    for (uint32_t i = 0u; i <= index; ++i) {
+        if (!phone_read(list.storage + phone_array_elements + static_cast<uint64_t>(i) * 8u, rows[i]) ||
+            !rows[i])
+            return false;
+    }
+    // Nothing allocates between these stores, so no row can be collected. A
+    // store that faults turns the phone bridge off.
+    for (uint32_t i = index; i > 0u; --i) {
+        if (!phone_store_item(runtime, list.storage, i, reinterpret_cast<void*>(rows[i - 1u])))
+            return true;
+    }
+    if (!phone_store_item(runtime, list.storage, 0u, reinterpret_cast<void*>(rows[index])))
+        return true;
+
+    const uint32_t count = list.count;
+    redraw_phone_messenger_list(runtime, thread, list);
+    char line[120] = {};
+    std::snprintf(line, sizeof(line), "game ui phone: messenger row raised id=0x%08X from=%u count=%u",
+                  conv_id, index, count);
+    report(runtime, line);
+    return true;
+}
+
+void refresh_phone_messenger_row(GameUiRuntime& runtime, const PhoneMessengerRow& row,
+                                 GameUiRuntime::PhoneMessengerThread& entry)
+{
+    phone_write(row.object + 0x0Cu, entry.header_label_hash);
+    phone_write(row.object + 0x18u, entry.body_label_hash);
+    phone_write(row.object + 0x28u, entry.picture_key);
+    phone_write(row.object + messenger_row_unread, entry.unread);
+    (void)phone_notify_field(runtime, row.object + 0x0Cu);
+    (void)phone_notify_field(runtime, row.object + 0x18u);
+    (void)phone_notify_field(runtime, row.object + 0x28u);
+    (void)phone_notify_field(runtime, row.object + messenger_row_unread);
+    entry.rendered_header = entry.header_label_hash;
+    entry.rendered_body = entry.body_label_hash;
+    entry.rendered_picture = entry.picture_key;
+    entry.rendered_unread = entry.unread;
 }
 
 void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
@@ -11878,6 +12109,15 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
     PhoneContactList list{};
     if (!read_phone_contact_vm_list(object, messenger_conv_list_field, list))
         return;
+
+    // Start a redraw again, unless the game has filled the list since.
+    const uint32_t redraw_rows = std::exchange(runtime.phone_messenger_redraw_rows, 0u);
+    if (redraw_rows && list.count == runtime.phone_messenger_redraw_count &&
+        list.changes == runtime.phone_messenger_redraw_changes && redraw_rows <= list.room) {
+        list.count = redraw_rows;
+        redraw_phone_messenger_list(runtime, thread, list);
+        return;
+    }
 
     PhoneMessengerRow stock_source{};
     for (uint32_t i = 0u; i < list.count; ++i) {
@@ -11891,6 +12131,8 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
         }
     }
 
+    GameUiRuntime::PhoneMessengerThread* moving = nullptr;
+    PhoneMessengerRow moving_row{};
     for (auto& entry : runtime.phone_messenger_threads) {
         if (entry.conv_id == 0u)
             continue;
@@ -11912,30 +12154,45 @@ void update_phone_messenger(GameUiRuntime& runtime, uint32_t thread)
             entry = {};
             return;
         }
-        if (!present) {
-            if (stock_source.object)
-                append_phone_messenger_row(runtime, thread, list, stock_source, entry);
-            return;
+        // The list starts again with the game's own rows each time it opens, and
+        // several texts can come before a tick. Place the oldest one first: the
+        // newest ends on top. Rows already there go before missing ones, which
+        // the game may refuse to create.
+        if (!present || entry.listed_order != entry.text_order) {
+            const bool can_place =
+                present || (stock_source.object && list.count < contacts_max_rows);
+            const bool moving_present = moving_row.object != 0u;
+            if (can_place && (!moving || (present != moving_present
+                                              ? present
+                                              : entry.text_order < moving->text_order))) {
+                moving = &entry;
+                moving_row = found_row;
+            }
+            continue;
         }
         if (entry.rendered_header != entry.header_label_hash ||
             entry.rendered_body != entry.body_label_hash ||
             entry.rendered_unread != entry.unread ||
             entry.rendered_picture != entry.picture_key) {
-            phone_write(found_row.object + 0x0Cu, entry.header_label_hash);
-            phone_write(found_row.object + 0x18u, entry.body_label_hash);
-            phone_write(found_row.object + 0x28u, entry.picture_key);
-            phone_write(found_row.object + 0x46u, entry.unread);
-            (void)phone_notify_field(runtime, found_row.object + 0x0Cu);
-            (void)phone_notify_field(runtime, found_row.object + 0x18u);
-            (void)phone_notify_field(runtime, found_row.object + 0x28u);
-            (void)phone_notify_field(runtime, found_row.object + 0x46u);
-            entry.rendered_header = entry.header_label_hash;
-            entry.rendered_body = entry.body_label_hash;
-            entry.rendered_picture = entry.picture_key;
-            entry.rendered_unread = entry.unread;
+            refresh_phone_messenger_row(runtime, found_row, entry);
             return;
         }
     }
+    if (!moving)
+        return;
+    if (moving_row.object) {
+        refresh_phone_messenger_row(runtime, moving_row, *moving);
+    } else {
+        if (!append_phone_messenger_row(runtime, thread, list, stock_source, *moving))
+            return;
+        // Rows with a newer text go back above this one.
+        for (auto& entry : runtime.phone_messenger_threads) {
+            if (entry.text_order > moving->text_order)
+                entry.listed_order = 0u;
+        }
+    }
+    if (raise_phone_messenger_row(runtime, thread, moving->conv_id))
+        moving->listed_order = moving->text_order;
 }
 
 void read_phone_peek_args(void* user)
@@ -12788,6 +13045,58 @@ void note_contacts_bridge_pointer(GameUiRuntime& runtime, uint64_t record,
     report(runtime, line);
 }
 
+bool phone_messenger_custom_conv(uint32_t conv_id) noexcept
+{
+    return conv_id >= GameUiRuntime::first_phone_messenger_id &&
+           conv_id < GameUiRuntime::first_phone_messenger_id +
+                         GameUiRuntime::phone_messenger_max_threads;
+}
+
+// The script opens the chat screen only while one of its own conversations is
+// selected, and drops that selection when a chat closes. Finds the one to give
+// it back while a custom row has the focus: the last it was told about if it is
+// still listed, else a conversation already read. Never another unread one.
+bool phone_messenger_stock_selection(GameUiRuntime& runtime, uint32_t& index,
+                                     uint32_t& conv_id) noexcept
+{
+    PhoneContactList list{};
+    if (!refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
+        return false;
+    uint32_t found = 0u;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        const auto row = phone_messenger_row(list, i);
+        if (!row.object || !row.conv_id || phone_messenger_custom_conv(row.conv_id))
+            continue;
+        if (row.conv_id == runtime.phone_messenger_stock_conv) {
+            // The list is reordered by last text, so the stored index is stale.
+            index = i;
+            conv_id = row.conv_id;
+            return true;
+        }
+        uint8_t unread = 0u;
+        if (!found && phone_read(row.object + messenger_row_unread, unread) && !unread) {
+            found = row.conv_id;
+            index = i;
+        }
+    }
+    conv_id = found;
+    return found != 0u;
+}
+
+void note_phone_messenger_stock_focus(GameUiRuntime& runtime, const PhoneUiEvent& event) noexcept
+{
+    PhoneContactList list{};
+    if (!event.hash || !refresh_phone_messenger_list(runtime, phone_contact_thread(runtime), list))
+        return;
+    for (uint32_t i = 0u; i < list.count; ++i) {
+        if (phone_messenger_row(list, i).conv_id == event.hash) {
+            runtime.phone_messenger_stock_index = event.index;
+            runtime.phone_messenger_stock_conv = event.hash;
+            return;
+        }
+    }
+}
+
 void phone_contact_peek_checked(void* user)
 {
     auto& call = *static_cast<PhoneContactPeek*>(user);
@@ -12860,6 +13169,21 @@ void phone_contact_peek_checked(void* user)
                 runtime.phone_messenger_focused_conv.store(event.hash, std::memory_order_release);
                 runtime.phone_messenger_active_conv.store(0u, std::memory_order_release);
                 runtime.phone_messenger_focused_reply.store(0u, std::memory_order_release);
+                // Leaving a custom chat hides Accept, and the script never sees
+                // the focus of this row.
+                set_messenger_accept_visible(runtime, 1u);
+                uint32_t stock_index = 0u;
+                uint32_t stock_conv = 0u;
+                if (phone_messenger_stock_selection(runtime, stock_index, stock_conv)) {
+                    phone_write(call.record, event.type);
+                    phone_write(call.record + 4u, stock_index);
+                    phone_write(call.record + 8u, stock_conv);
+                }
+                char line[160] = {};
+                std::snprintf(line, sizeof(line),
+                              "game ui phone: messenger focus id=0x%08X stands on stock=0x%08X index=%u",
+                              event.hash, stock_conv, stock_index);
+                report(runtime, line);
             } else if (event.type == phone_event_focus_lost) {
                 uint32_t expected = event.hash;
                 runtime.phone_messenger_focused_conv.compare_exchange_strong(
@@ -12918,8 +13242,17 @@ void phone_contact_peek_checked(void* user)
                 }
             } else if (event.type == phone_event_focus) {
                 runtime.phone_messenger_focused_conv.store(0u, std::memory_order_release);
+            } else if (event.type == phone_event_focus_lost &&
+                       event.hash == runtime.phone_messenger_stock_conv) {
+                // The view can report the row it left after the one it entered.
+                phone_write(call.record, uint32_t{0});
+                phone_write(call.record + 4u, uint32_t{0});
+                phone_write(call.record + 8u, uint32_t{0});
+                return;
             }
         }
+        if (event.type == phone_event_focus)
+            note_phone_messenger_stock_focus(runtime, event);
     }
     if (!has_event && !runtime.phone_disabled.load(std::memory_order_acquire)) {
         const uint32_t m_thread = phone_contact_thread(runtime);
@@ -15662,6 +15995,17 @@ vise_status_t VISE_CALL api_settings_page_is_open(
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
     return settings_page_is_open_impl(*runtime, page_id, out_open);
+}
+
+vise_status_t VISE_CALL api_settings_page_row_set_visible_when(
+    void* ctx, uint32_t row_id, uint32_t controller_row_id,
+    int32_t min_value, int32_t max_value) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    return settings_page_row_set_visible_when_impl(
+        *runtime, row_id, controller_row_id, min_value, max_value);
 }
 
 vise_status_t VISE_CALL api_settings_page_row_set_help(
@@ -24509,6 +24853,43 @@ void sp_configure_as_list(
     *reinterpret_cast<void***>(w + 0x60u) = g_sp_list_vtable + sp_vtable_part;
 }
 
+// Visibility override for rows with a rule. Slot 8 (+0x40) is a row's visibility function: the
+// game asks it while counting and laying out rows, and 2 in the row's state byte means hidden.
+constexpr std::size_t sp_vtable_visibility = 8u;
+constexpr std::size_t sp_rule_kinds = 5u; // switch, int, float, list, action
+void* g_sp_rule_vtables[sp_rule_kinds][sp_vtable_len]{};
+void* const* g_sp_rule_sources[sp_rule_kinds]{};
+bool (*g_sp_rule_orig[sp_rule_kinds])(void*){};
+
+bool sp_widget_hidden(const void* widget) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime)
+        return false;
+    std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+    for (uint32_t i = 0u; i < runtime->settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime->settings_page_shown_slots[i];
+        if (slot < runtime->settings_page_rows.size() &&
+            runtime->settings_page_rows[slot].live_widget == widget)
+            return !sp_row_shown_locked(*runtime, slot);
+    }
+    return false;
+}
+
+template <std::size_t K>
+bool VISE_CALL sp_rule_visibility(void* widget) noexcept
+{
+    if (sp_widget_hidden(widget)) {
+        static_cast<uint8_t*>(widget)[0x38u] = 2u;
+        return false;
+    }
+    return g_sp_rule_orig[K] ? g_sp_rule_orig[K](widget) : true;
+}
+
+constexpr bool (VISE_CALL* sp_rule_hooks[sp_rule_kinds])(void*) noexcept = {
+    &sp_rule_visibility<0>, &sp_rule_visibility<1>, &sp_rule_visibility<2>,
+    &sp_rule_visibility<3>, &sp_rule_visibility<4>};
+
 struct SpRowRef {
     void* field = nullptr;
     void* type = nullptr;
@@ -24894,11 +25275,15 @@ void sp_fill_rows_thunk(void* user) noexcept
             if (b.slot < rt.settings_page_rows.size() && rt.settings_page_rows[b.slot].active) {
                 rt.settings_page_rows[b.slot].live_widget = b.widget;
                 rt.settings_page_rows[b.slot].live_vt_kind = b.vt_kind;
+                if (rt.settings_page_rows[b.slot].visible_when_id != 0u)
+                    game_ui_settings_install_row_rule(b.widget, b.vt_kind);
                 if (rt.settings_page_shown_count < rt.settings_page_shown_slots.size())
                     rt.settings_page_shown_slots[rt.settings_page_shown_count++] =
                         static_cast<uint32_t>(b.slot);
             }
         }
+        uint32_t lines = 0u;
+        rt.settings_page_hidden_rows = sp_hidden_rows_locked(rt, lines);
     }
 
     // 6. Let the title's section_count sort sections/rows and compute exact counts
@@ -25120,6 +25505,62 @@ extern "C" void VISE_CALL game_ui_settings_fill_tabs(void* screen) noexcept
     original(screen);
 }
 
+void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept
+{
+    if (!widget || kind >= sp_rule_kinds)
+        return;
+    std::lock_guard<std::mutex> guard(g_sp_vtable_mutex);
+    void** const source = *static_cast<void***>(widget);
+    if (source == g_sp_rule_vtables[kind])
+        return;
+    if (g_sp_rule_sources[kind] != source) {
+        // Every measured settings vtable is sp_vtable_len (12). Action rows are not longer
+        // than that in the builds we have, so do not read past the known slots.
+        constexpr std::size_t len = sp_vtable_len;
+        static_assert(sp_vtable_visibility < len);
+        std::memcpy(g_sp_rule_vtables[kind], source, len * sizeof(void*));
+        g_sp_rule_orig[kind] = reinterpret_cast<bool (*)(void*)>(source[sp_vtable_visibility]);
+        g_sp_rule_vtables[kind][sp_vtable_visibility] =
+            reinterpret_cast<void*>(sp_rule_hooks[kind]);
+        g_sp_rule_sources[kind] = source;
+    }
+    *static_cast<void***>(widget) = g_sp_rule_vtables[kind];
+}
+
+bool game_ui_settings_prepare_relayout(void* rows) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime || !rows)
+        return false;
+    uint32_t lines = 0u;
+    uint64_t hidden = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+        hidden = sp_hidden_rows_locked(*runtime, lines);
+        if (hidden == runtime->settings_page_hidden_rows)
+            return false;
+    }
+    // The game's redraw keeps the old row range of a list under 18 lines, so rows that appear
+    // are never placed. It clears and places every row when the list looks scrolled.
+    // Remember the hidden set only after those stores return. A fault leaves the old hash
+    // so the next update retries the reset.
+    if (lines < 18u) {
+        if (invoke_guarded(
+                [](void* list) noexcept {
+                    write_u32(list, 0x118u, 1u);                // first shown line
+                    static_cast<uint8_t*>(list)[0x230u] = 1u;   // lines changed
+                },
+                rows)
+                .faulted)
+            return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+        runtime->settings_page_hidden_rows = hidden;
+    }
+    return true;
+}
+
 extern "C" void VISE_CALL game_ui_settings_fill_rows(void* rows, const uint32_t* tab) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, const uint32_t*)>(
@@ -25193,8 +25634,8 @@ extern "C" void VISE_CALL game_ui_settings_press_a(void* screen) noexcept
                 runtime->settings_page_rows[call.val].active &&
                 runtime->settings_page_rows[call.val].kind == VISE_SETTINGS_ROW_ACTION) {
                 action_slot = call.val;
-            } else if (call.focus < runtime->settings_page_shown_count) {
-                const std::size_t shown_slot = runtime->settings_page_shown_slots[call.focus];
+            } else {
+                const std::size_t shown_slot = sp_focused_slot_locked(*runtime, call.focus);
                 if (shown_slot < GameUiRuntime::max_settings_page_rows &&
                     runtime->settings_page_rows[shown_slot].active &&
                     runtime->settings_page_rows[shown_slot].kind == VISE_SETTINGS_ROW_ACTION) {
@@ -25348,8 +25789,8 @@ extern "C" void VISE_CALL game_ui_settings_restore_one(void* screen) noexcept
         if (widget_slot >= 0 &&
             static_cast<std::size_t>(widget_slot) < runtime->settings_page_rows.size()) {
             slot = static_cast<std::size_t>(widget_slot);
-        } else if (!call.widget && call.focus < runtime->settings_page_shown_count) {
-            slot = runtime->settings_page_shown_slots[call.focus];
+        } else if (!call.widget) {
+            slot = sp_focused_slot_locked(*runtime, call.focus);
         }
         if (slot < runtime->settings_page_rows.size() &&
             sp_restore_slot_locked(*runtime, slot)) {
@@ -25425,6 +25866,9 @@ extern "C" void VISE_CALL game_ui_settings_update(void* screen) noexcept
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const bool ours = runtime && screen && sp_is_our_active_screen(*runtime, screen);
     if (ours) {
+        if (game_ui_settings_prepare_relayout(
+                static_cast<uint8_t*>(screen) + settings_screen_rows_offset))
+            runtime->settings_page_redraw.store(true, std::memory_order_release);
         const bool need_shadow =
             runtime->settings_page_refresh_widgets.exchange(false, std::memory_order_acq_rel);
         const bool need_redraw =
@@ -26201,6 +26645,7 @@ vise_status_t game_ui_phone_messenger_upsert(GameUiRuntime& runtime, uint32_t co
             entry.msgs[GameUiRuntime::phone_messenger_max_msgs - 1u] = {msg_hash, outgoing};
         }
         ++entry.chat_generation;
+        entry.text_order = ++runtime.phone_messenger_text_count;
         entry.active = true;
     }
     return VISE_OK;
@@ -26442,6 +26887,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.settings_page_open = &api_settings_page_open;
     api.settings_page_is_open = &api_settings_page_is_open;
     api.settings_page_row_set_help = &api_settings_page_row_set_help;
+    api.settings_page_row_set_visible_when = &api_settings_page_row_set_visible_when;
     api.settings_page_get_focused_row = &api_settings_page_get_focused_row;
     api.settings_page_select_tab = &api_settings_page_select_tab;
     api.raster_frame = &api_raster_frame;

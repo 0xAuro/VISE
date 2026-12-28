@@ -9984,7 +9984,8 @@ private:
                 HMODULE native_module = nullptr;
                 if (title_1021) {
                     for (const auto* name : {L"darner_native.dll", L"hustler_game.dll",
-                                             L"cointosser_native.dll", L"larpsandwich_native.dll"}) {
+                                             L"cointosser_native.dll", L"larpsandwich_native.dll",
+                                             L"tequila_native.dll"}) {
                         native_module = GetModuleHandleW(name);
                         if (native_module)
                             break;

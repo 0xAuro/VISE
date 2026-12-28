@@ -159,6 +159,13 @@ the full extended surface on x64):
   an open settings page (or `0`), enabling live HUD previews and contextual overlays.
 - `settings_page_select_tab(ctx, page_id, tab_id)` switches the active tab of an open settings page
   on the next UI tick.
+- `settings_page_row_set_visible_when(ctx, row_id, controller_row_id, min_value, max_value)` shows
+  a row only while the controller, a switch, int or list row on the same page, is within the range
+  (a list row's value is its option index). Pass `controller_row_id = 0` to remove the rule. VISE
+  applies rules inside the menu, so rows appear and disappear as the player changes the controller,
+  while plugin ticks are stopped. A hidden controller hides its dependents, empty sections lose
+  their header, and hidden rows keep their values. Set rules before opening the page. Check the API
+  table size through this member before calling it.
 
 ### Defaults, Restore Default, & Restore All
 

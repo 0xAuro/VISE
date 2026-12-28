@@ -575,6 +575,11 @@ struct GameUiRuntime {
         float float_default = 0.0f;
         int32_t list_base = 0;
         std::vector<uint32_t> option_hashes;
+        // Shown only while the row at visible_when_slot is within the range.
+        uint32_t visible_when_id = 0u; // controller row id, 0 = always shown
+        uint32_t visible_when_slot = 0u;
+        int32_t visible_min = 0;
+        int32_t visible_max = 0;
         bool changed = false;
         int32_t action_count = 0;
         // Cached widget pointer from the active tab for in-place shadow invalidation
@@ -598,6 +603,7 @@ struct GameUiRuntime {
     uint64_t settings_page_active_last_ms = 0u;
     bool settings_page_rendered = false;
     std::atomic<bool> settings_page_redraw{false};
+    uint64_t settings_page_hidden_rows = 0u; // which built rows rules hid at the last layout
     std::atomic<bool> settings_page_refresh_widgets{false};
     std::atomic<bool> settings_page_route_passthrough{false};
     uint32_t settings_page_pending_tab_page_id = 0u;
@@ -739,6 +745,15 @@ struct GameUiRuntime {
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_messenger_obj{0u};
     std::atomic<uint32_t> phone_messenger_focused_conv{0u};
+    // The last of the game's own conversations its script was told is focused.
+    // Only touched where the script peeks its events.
+    uint32_t phone_messenger_stock_index = 0u;
+    uint32_t phone_messenger_stock_conv = 0u;
+    // A redraw of the Messages list that could not go on: the rows the list has,
+    // then its count and changes when it stopped. No rows: nothing is pending.
+    uint32_t phone_messenger_redraw_rows = 0u;
+    uint32_t phone_messenger_redraw_count = 0u;
+    uint32_t phone_messenger_redraw_changes = 0u;
     std::atomic<uint32_t> phone_messenger_active_conv{0u};
     std::atomic<uint32_t> phone_messenger_focused_reply{0u};
     std::atomic<uint64_t> phone_social_obj{0u};
@@ -954,10 +969,13 @@ struct GameUiRuntime {
         uint32_t chat_generation = 0u;
         uint32_t rendered_chat_generation = 0u;
         int32_t pending_reply = -1;
+        uint64_t text_order = 0u;        // rank of the last text among all conversations
+        uint64_t listed_order = 0u;      // text_order its row was last placed for
     };
     static constexpr uint32_t first_phone_messenger_id = 0x564D0001u;
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
+    uint64_t phone_messenger_text_count = 0u; // phone_mutex
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
     // A launcher and its streamed Messenger child can start on different ticks,
     // and Home can register (retiring HUD notices) right before launcher start.
@@ -1558,6 +1576,13 @@ void game_ui_set_map_sprites_ready(
 bool game_ui_map_stop() noexcept;
 bool game_ui_map_sprites_stop() noexcept;
 void game_ui_page_events_reset() noexcept;
+
+// Gives a built settings page row the visibility override that applies its rule.
+void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept;
+
+// Call before the page redraws. When rules changed which rows show, marks the rows list so the
+// game places every row again, and returns true.
+bool game_ui_settings_prepare_relayout(void* rows) noexcept;
 
 // Detours for the pause list and the Settings rows. Installed by the core only
 // after the address table and the data vtables byte-match for the build.
