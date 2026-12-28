@@ -808,7 +808,32 @@ void test_pool_file_view() {
     const DgtexItem added = make_item(DgtexAction::Add, 0x3000u, 4096);
     PoolPlan adding;
     check(plan_pool(stock, "pool", false, {&added}, adding, log).empty(), "an addition plans");
-    check(!PoolFileView::make(std::move(adding), view).empty(), "and is refused as a file");
+    PoolPlan unread = adding;
+    check(!PoolFileView::make(std::move(unread), view).empty(), "but not as a file while the directory's end is unknown");
+    std::uint32_t behind = 0;
+    std::memcpy(&behind, stock.header.data() + 12, 4u);
+    adding.after_keys.assign(behind, 0x6B);
+    adding.new_chunks[1] = 0x2000u / 256u;  // where the pixels begin
+    PoolPlan crowded = adding;
+    crowded.new_chunks[1] = (stock.etpf + 256u) / 256u;  // the pixels begin right behind the stock directory
+    crowded.after_keys.assign(4096u, 0x6B);
+    const std::uint32_t much = 4096u;
+    std::memcpy(crowded.header.data() + 12, &much, 4u);
+    check(PoolFileView::make(std::move(crowded), view) == "no room for a longer texture list", "a list without room");
+
+    const PoolPlan longer = adding;
+    check(PoolFileView::make(std::move(adding), view).empty(), "an addition can be shown as a file");
+    check(!view.keys_read(), "nobody has read its keys yet");
+    std::vector<std::uint8_t> with(static_cast<std::size_t>(view.size()), 0x77);
+    check(view.apply(0u, with) == view.size() && view.keys_read(), "a read has the keys");
+    std::size_t at = static_cast<std::size_t>(stock.etpf);
+    check(read_u32(with, at + 8u) == stock.textures + 1u, "the directory counts one more");
+    check(std::memcmp(with.data() + at + 16u, longer.records.data(), longer.records.size()) == 0, "its records");
+    at += 16u + longer.records.size();
+    check(std::memcmp(with.data() + at, longer.keys.data(), longer.keys.size() * 8u) == 0, "its keys");
+    at += longer.keys.size() * 8u;
+    check(with[at] == 0x6B && with[at + behind - 1u] == 0x6B && with[at + behind] == 0x77,
+          "what stood behind the keys follows, then the stock file's own again");
 
     check(without_dot_segments(L"a\\.\\b/./c\\..\\d") == L"a\\b/c\\..\\d", "\"\\.\\\" steps go");
 }

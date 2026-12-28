@@ -79,6 +79,7 @@ std::string plan_pool(const StockPool& stock, const std::string& rel, bool in_pa
     out.header = stock.header;
     out.records = stock.records;
     out.keys = stock.keys;
+    out.after_keys = stock.after_keys;
     out.stock_chunks = stock.chunks;
 
     // Replaced textures keep their index places; added ones are appended in key order.

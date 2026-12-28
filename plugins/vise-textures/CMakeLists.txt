@@ -98,6 +98,12 @@ if(BUILD_TESTING)
             target_compile_options(vise_textures_fake_runner PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
 
+        # The same module under the name that Tequila's native version has.
+        add_custom_command(TARGET vise_textures_fake_runner POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/fake-tequila"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different $<TARGET_FILE:vise_textures_fake_runner>
+                "${CMAKE_CURRENT_BINARY_DIR}/fake-tequila/tequila_native.dll")
+
         add_executable(vise_textures_runner_files_tests
             tests/runner_files_tests.cpp src/runtime.cpp src/runner_files.cpp src/dgtex.cpp src/planner.cpp src/pool_io.cpp)
         target_include_directories(vise_textures_runner_files_tests PRIVATE
@@ -115,6 +121,10 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_BINARY_DIR}/runner-files-fixture"
             $<TARGET_FILE:vise_textures_fake_runner>)
         set_tests_properties(vise.offline.textures_runner_files PROPERTIES TIMEOUT 15)
+        add_test(NAME vise.offline.textures_runner_files_tequila COMMAND vise_textures_runner_files_tests
+            "${CMAKE_CURRENT_BINARY_DIR}/runner-files-fixture"
+            "${CMAKE_CURRENT_BINARY_DIR}/fake-tequila/tequila_native.dll")
+        set_tests_properties(vise.offline.textures_runner_files_tequila PROPERTIES TIMEOUT 15)
     endif()
     add_executable(vise_textures_tests
         tests/texture_tests.cpp

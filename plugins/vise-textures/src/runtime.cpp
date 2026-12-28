@@ -106,7 +106,9 @@ EarlyOpenQueue g_early_opens;
 // plans are shown to it as files, and DirectStorage is left alone. g_pools is empty then.
 struct FilePool {
     PoolFileView view;
+    std::vector<BaseMipSet> base_sets;  // only the tick and stop() use them once the list is filled
     std::atomic<bool> opened{false};
+    bool keys_logged = false;  // the tick's
 };
 // The lock is for the list. A view that was found in it is kept by drop_file_pools().
 std::shared_mutex g_file_pools_mx;
@@ -1003,7 +1005,7 @@ const PoolFileView* file_view_of(const wchar_t* path) noexcept {
             const PoolPlan& plan = pool->view.plan();
             if (path_matches_pool(normal, plan.rel, plan.in_pack)) {
                 if (!pool->opened.exchange(true)) {
-                    log_line("the runner opened " + plan.rel + format("; it sees %u replaced texture(s)", plan.replaced));
+                    log_line("the runner opened " + plan.rel + format("; it sees %u replaced and %u added texture(s)", plan.replaced, plan.added));
                 }
                 return &pool->view;
             }
@@ -1427,6 +1429,32 @@ std::vector<FoundFile> find_dgtex(const std::filesystem::path& base_dir) {
     return paths;
 }
 
+// The sets view the plan's keys: it must stay where it is.
+std::vector<BaseMipSet> base_sets_of(const PoolPlan& plan) {
+    std::vector<BaseMipSet> sets;
+    auto keys = plan.added_keys();
+    while (!keys.empty()) {
+        const auto size = std::min(keys.size(), BaseMipSet::max_keys);
+        sets.push_back(BaseMipSet{keys.first(size)});
+        keys = keys.subspan(size);
+    }
+    return sets;
+}
+
+// Calls fn(plan, sets, ready) for every pool, whichever way it is served. `ready`: the
+// game has the added keys.
+template <typename Fn>
+void for_each_set_list(Fn&& fn) {
+    for (auto& pool : g_pools) {
+        fn(pool->plan, pool->base_sets,
+           pool->handles.any_swapped() && pool->keys_served.load(std::memory_order_acquire) != 0u);
+    }
+    const std::shared_lock lock(g_file_pools_mx);
+    for (auto& pool : g_file_pools) {
+        fn(pool->view.plan(), pool->base_sets, pool->view.keys_read());
+    }
+}
+
 void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
     struct Loaded {
         NamedDgtex entry;
@@ -1508,16 +1536,6 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
         log_line(std::move(line));
     }
 
-    const bool by_files = g_by_files.load(std::memory_order_acquire);
-    if (by_files) {
-        const std::size_t adding = std::erase_if(
-            valid, [](const NamedDgtex& file) { return file.item.action == DgtexAction::Add; });
-        if (adding != 0u) {
-            log_line(format("%zu file(s) add a texture, and with this runner textures can only be replaced; skipped",
-                            adding));
-        }
-    }
-
     std::vector<PoolPlan> plans;
     std::vector<std::string> plan_log;
     const std::string error = plan_all(valid, reader, plans, plan_log);
@@ -1528,7 +1546,7 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
         log_line("doing nothing: " + error);
         return;
     }
-    if (by_files) {
+    if (g_by_files.load(std::memory_order_acquire)) {
         for (PoolPlan& plan : plans) {
             const std::string rel = plan.rel;
             auto pool = std::make_unique<FilePool>();
@@ -1536,6 +1554,7 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
                 log_line(rel + ": NOT changing this pool: " + why);
                 continue;
             }
+            pool->base_sets = base_sets_of(pool->view.plan());
             const std::unique_lock lock(g_file_pools_mx);
             g_file_pools.push_back(std::move(pool));
         }
@@ -1547,12 +1566,7 @@ void stage_dgtex(const std::vector<FoundFile>& paths, StockPoolReader& reader) {
     for (PoolPlan& plan : plans) {
         auto state = std::make_unique<PoolState>();
         state->plan = std::move(plan);
-        auto keys = state->plan.added_keys();
-        while (!keys.empty()) {
-            const auto size = std::min(keys.size(), BaseMipSet::max_keys);
-            state->base_sets.push_back(BaseMipSet{keys.first(size)});
-            keys = keys.subspan(size);
-        }
+        state->base_sets = base_sets_of(state->plan);
         g_pools.push_back(std::move(state));
     }
     // Replay any .ttpf opens that arrived before staging completed (including any whose
@@ -1813,7 +1827,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
 }
 
 void tick() {
-    if (g_stop.load(std::memory_order_acquire) || !g_ready.is_open() || g_set_fault || g_pools.empty()) {
+    if (g_stop.load(std::memory_order_acquire) || !g_ready.is_open() || g_set_fault) {
         return;
     }
     const auto now = GetTickCount64();
@@ -1821,22 +1835,30 @@ void tick() {
         return;
     }
     g_next_check = now + 250;
+    {
+        const std::shared_lock lock(g_file_pools_mx);
+        for (auto& pool : g_file_pools) {
+            if (!pool->keys_logged && pool->view.keys_read()) {
+                pool->keys_logged = true;
+                log_line("served the keys of " + pool->view.plan().rel);  // as with DirectStorage
+            }
+        }
+    }
     // The manager destroys its pools at 0x3E43250. Handles are indices
     // into that instance and cannot be polled or released in another one.
     if (g_set_owner && game_word(kSetPool) != g_set_owner) {
-        for (auto& pool : g_pools) {
-            for (auto& set : pool->base_sets) {
+        for_each_set_list([](const PoolPlan&, std::vector<BaseMipSet>& sets, bool) {
+            for (auto& set : sets) {
                 set = BaseMipSet{set.keys};
             }
-        }
+        });
         g_set_owner = 0;
     }
-    for (auto& pool : g_pools) {
-        if (!pool->handles.any_swapped() ||
-            !pool->keys_served.load(std::memory_order_acquire)) {
-            continue;
+    for_each_set_list([](const PoolPlan& plan, std::vector<BaseMipSet>& sets, bool ready) {
+        if (!ready || g_set_fault) {
+            return;
         }
-        for (auto& set : pool->base_sets) {
+        for (auto& set : sets) {
             if (set.resident) {
                 continue;
             }
@@ -1854,15 +1876,15 @@ void tick() {
             }
             if (!seh_update_set(set, false)) {
                 g_set_fault = true;
-                log_line("texture-set call faulted; stopping base mip requests for " + pool->plan.rel);
+                log_line("texture-set call faulted; stopping base mip requests for " + plan.rel);
                 return;
             }
             if (set.resident || (!pending && set.requested())) {
                 log_line(format("base mips %s for %zu added texture(s) in %s",
-                                set.resident ? "loaded" : "requested", set.keys.size(), pool->plan.rel.c_str()));
+                                set.resident ? "loaded" : "requested", set.keys.size(), plan.rel.c_str()));
             }
         }
-    }
+    });
 }
 
 void stop() {
@@ -1878,13 +1900,13 @@ void stop() {
     } catch (...) {
     }
     if (g_set_owner && game_word(kSetPool) == g_set_owner) {
-        for (auto& pool : g_pools) {
-            for (auto& set : pool->base_sets) {
+        for_each_set_list([](const PoolPlan& plan, std::vector<BaseMipSet>& sets, bool) {
+            for (auto& set : sets) {
                 if (set.requested() && !seh_update_set(set, true)) {
-                    log_line("could not release base mips for " + pool->plan.rel);
+                    log_line("could not release base mips for " + plan.rel);
                 }
             }
-        }
+        });
         g_set_owner = 0;
     }
     runner_files::remove();
