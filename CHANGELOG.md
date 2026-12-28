@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
 
+### Fixed
+
+- **Story saves when the title jumps land in `tequila_native.dll` (`core/src/core_dll.cpp`, #580):** treats `tequila_native.dll` as a save-function owner, the same way as the other service DLLs, so the nine title jumps that land inside that DLL install the story blob (#508 follow-up).
+
 ## [1.2.0] - 2026-12-28
 
 [Full release notes](docs/releases/v1.2.0.md)
