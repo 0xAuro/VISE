@@ -1,0 +1,37 @@
+[package]
+name = "vise-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "VISE Studio desktop shell."
+
+[lib]
+name = "vise_studio_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "VISE-Studio"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vise-studio-api = { path = "../crates/vise-studio-api" }
+vise-hash = { path = "../crates/vise-hash" }
+vise-inflate = { path = "../crates/vise-inflate" }
+vise-rpf9 = { path = "../crates/vise-rpf9" }
+vise-rsc8 = { path = "../crates/vise-rsc8" }
+vise-ttpf = { path = "../crates/vise-ttpf" }
+vise-drawable = { path = "../crates/vise-drawable" }
+vise-clip = { path = "../crates/vise-clip" }
+vise-meta = { path = "../crates/vise-meta" }
+vise-scene = { path = "../crates/vise-scene" }
+vise-gltf = { path = "../crates/vise-gltf" }
+vise-project = { path = "../crates/vise-project" }
+vise-push = { path = "../crates/vise-push" }

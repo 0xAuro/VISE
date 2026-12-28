@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **VISE Studio (`tools/vise-studio/`):** adds an MIT open-source Rust + Tauri v2 visual 3D asset workbench for GTA VI 1.0.2.1 with 5 task modes (Explorer & Archive + `Ctrl+K`, Model/Vehicle/Prop + WebGL2 3D PBR viewport & W/E/R gizmos + Blender 4.x live GLB bridge, Texture & Material `.ttpf`/BC1–BC7/`.dgtex`, Animation & Rig `.zcd`/`.mrf`/FK pose, and World/Map & Tuning `.zmap`/TimeCycle/Weapons/PSIN `.vpatch.json` + 1-click `vise.website` ZIP packager) plus atomic Push Live via DevBridge.
 - **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
 
 ### Fixed
