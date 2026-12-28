@@ -1,0 +1,15 @@
+[package]
+name = "vise-gltf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Clean-room glTF 2.0 / GLB interchange for VISE Studio."
+
+[dependencies]
+vise-studio-api = { path = "../vise-studio-api" }
+vise-drawable = { path = "../vise-drawable" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"

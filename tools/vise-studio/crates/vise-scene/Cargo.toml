@@ -1,0 +1,15 @@
+[package]
+name = "vise-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Z-up scene graph and TRS math for VISE Studio."
+
+[dependencies]
+vise-studio-api = { path = "../vise-studio-api" }
+vise-meta = { path = "../vise-meta" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
