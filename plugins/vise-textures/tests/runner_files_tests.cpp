@@ -197,6 +197,20 @@ void test_overlapped(const Runner& runner, const fs::path& pool, const Bytes& st
     }
 }
 
+// A pool that has become shorter than it was when the plugin looked: the read ends with
+// what there is, and the waiting reader is told.
+void test_short_read(const Runner& runner, const fs::path& pool, const Bytes& stock) {
+    fs::resize_file(pool, kFileSize - 0x800u);
+    const HANDLE file = runner.open(pool.c_str(), FILE_FLAG_OVERLAPPED);
+    Bytes out(0x2000u, 0xEEu);
+    DWORD got = 0u;
+    check(runner.read_overlapped(file, kFileSize - 0x1000u, out.data(), 0x2000u, &got) && got == 0x800u &&
+              part(out, 0u, 0x800u) == part(stock, kFileSize - 0x1000u, 0x800u),
+          "a short read ends");
+    runner.close(file);
+    write(pool, stock);
+}
+
 std::string logged() {
     std::string all;
     std::vector<std::string> lines;
@@ -339,6 +353,7 @@ int main(int argc, char** argv) {
         test_pool(runner, pool, stock);
         test_pool(runner, pool, stock);  // most likely with the same handle
         test_overlapped(runner, pool, stock);
+        test_short_read(runner, pool, stock);
         test_other_files(runner, game, stock);
         vise_textures::tick();
         vise_textures::stop();

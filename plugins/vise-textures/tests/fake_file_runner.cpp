@@ -108,8 +108,15 @@ extern "C" __declspec(dllexport) BOOL runner_read_overlapped(HANDLE file, std::u
     place.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     BOOL ok = ReadFile(file, out, bytes, nullptr, &place);
     if (ok || GetLastError() == ERROR_IO_PENDING) {
-        ok = WaitForSingleObject(place.hEvent, 5000u) == WAIT_OBJECT_0 &&
-             GetOverlappedResult(file, &place, got, FALSE);
+        const bool in_time = WaitForSingleObject(place.hEvent, 5000u) == WAIT_OBJECT_0;
+        if (!in_time) {
+            CancelIoEx(file, &place);  // Windows writes to `place` and `out` until the read has ended
+        }
+        ok = GetOverlappedResult(file, &place, got, in_time ? FALSE : TRUE);
+        if (!in_time) {
+            ok = FALSE;
+            SetLastError(WAIT_TIMEOUT);
+        }
     }
     const DWORD error = GetLastError();
     CloseHandle(place.hEvent);

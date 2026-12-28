@@ -140,6 +140,15 @@ BOOL read_stock(ReadFn original, const OpenPool& pool, HANDLE file, LPVOID out, 
     return ok;
 }
 
+// Tells the caller's structure and event that the read has ended.
+void finish(LPOVERLAPPED place, DWORD got) noexcept {
+    place->Internal = 0u;  // STATUS_SUCCESS
+    place->InternalHigh = got;
+    if (place->hEvent != nullptr) {
+        SetEvent(place->hEvent);
+    }
+}
+
 BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVERLAPPED place) noexcept {
     const Inside inside;
     const ReadFn original = g_read.load(std::memory_order_acquire);
@@ -177,6 +186,9 @@ BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVER
             if (done != nullptr) {
                 *done = got;
             }
+            if (pool.overlapped) {
+                finish(place, got);  // read_stock() had a structure of its own
+            }
             return TRUE;
         }
     }
@@ -200,11 +212,7 @@ BOOL WINAPI read_file(HANDLE file, LPVOID out, DWORD bytes, LPDWORD done, LPOVER
         position.QuadPart = static_cast<LONGLONG>(at + got);
         (void)SetFilePointerEx(file, position, nullptr, FILE_BEGIN);
     }
-    place->Internal = 0u;  // STATUS_SUCCESS
-    place->InternalHigh = got;
-    if (place->hEvent != nullptr) {
-        SetEvent(place->hEvent);
-    }
+    finish(place, got);
     return TRUE;
 }
 
